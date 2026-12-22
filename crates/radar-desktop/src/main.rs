@@ -120,7 +120,7 @@ fn main() {
         rt.spawn(async move {
             sse_engine.run_sse_loop(sse_rx).await;
         });
-        engine.spawn_local_fallback_loops(shutdown_rx);
+        engine.spawn_local_fallback_loops(rt.handle(), shutdown_rx);
 
         init_state_cell = Some(AppState::from_engine(
             engine.clone(),

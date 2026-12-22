@@ -341,12 +341,16 @@ impl DesktopEngine {
         Ok(inserted)
     }
 
-    /// Spawns background loops for local residential-IP fallback scraping.
-    pub fn spawn_local_fallback_loops(&self, shutdown_rx: watch::Receiver<bool>) {
+    /// Spawns local residential-IP fallback scraping loops on the given Tokio handle.
+    pub fn spawn_local_fallback_loops(
+        &self,
+        handle: &tokio::runtime::Handle,
+        shutdown_rx: watch::Receiver<bool>,
+    ) {
         for platform in Platform::ALL {
             let engine = self.clone();
             let mut stop = shutdown_rx.clone();
-            tokio::spawn(async move {
+            handle.spawn(async move {
                 loop {
                     if *stop.borrow() {
                         break;
