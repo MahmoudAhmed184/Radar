@@ -1,0 +1,70 @@
+name: Build Radar Server (x86_64 Linux)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "crates/radar-core/**"
+      - "crates/radar-storage/**"
+      - "crates/radar-server/**"
+      - "fixtures/**"
+      - "deploy/**"
+      - ".github/workflows/build-server.yml"
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build-server:
+    name: Test & Build radar-server (x86_64-unknown-linux-gnu)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install native build dependencies for BoringSSL (wreq)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential \
+            cmake \
+            clang \
+            perl \
+            pkg-config
+
+      - name: Install Rust 1.100.0 toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.0"
+          targets: x86_64-unknown-linux-gnu
+          components: clippy, rustfmt
+
+      - name: Cache Cargo registry and target directory
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: radar-server-x86_64
+
+      - name: Run core, storage, and server tests
+        run: cargo test -p radar-core -p radar-storage -p radar-server --locked
+
+      - name: Build release radar-server binary
+        run: cargo build --release --target x86_64-unknown-linux-gnu -p radar-server --locked
+
+      - name: Package binary, checksum, and systemd unit
+        run: |
+          mkdir -p dist
+          cp target/x86_64-unknown-linux-gnu/release/radar-server dist/radar-server
+          cp deploy/systemd/radar-server.service dist/radar-server.service
+          (cd dist && sha256sum radar-server > radar-server.sha256)
+          ls -lh dist/
+
+      - name: Upload radar-server artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: radar-server-x86_64-linux
+          path: dist/
+          retention-days: 14
