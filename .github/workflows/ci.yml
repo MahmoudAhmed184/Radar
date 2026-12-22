@@ -22,6 +22,8 @@ concurrency:
 
 env:
   CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_DEV_STRIP: debuginfo
   CARGO_PROFILE_TEST_DEBUG: "0"
   CARGO_PROFILE_TEST_STRIP: debuginfo
 
@@ -139,7 +141,8 @@ jobs:
     timeout-minutes: 45
     env:
       CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
-      CARGO_BUILD_JOBS: "2"
+      CARGO_BUILD_JOBS: "1"
+      CMAKE_BUILD_PARALLEL_LEVEL: "2"
     steps:
       - uses: actions/checkout@v4
       - name: Install native build deps, mold, and Linux desktop runtime libraries
@@ -162,21 +165,21 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          CARGO_BUILD_JOBS=1 cargo nextest run --profile ci --locked --no-fail-fast \
-            --config 'profile.test.package.rune.opt-level="s"' \
-            --config 'profile.test.package.rune.codegen-units=32' \
-            --config 'profile.test.package.rune-runtime.opt-level="s"' \
-            --config 'profile.test.package.rune-runtime.codegen-units=32' \
-            --config 'profile.test.package.rune-runtime-a11y.opt-level="s"' \
-            --config 'profile.test.package.rune-runtime-a11y.codegen-units=32' \
-            --config 'profile.test.package.rune-runtime-paint.opt-level="s"' \
-            --config 'profile.test.package.rune-runtime-paint.codegen-units=32' \
-            --config 'profile.test.package.rune-host.opt-level="s"' \
-            --config 'profile.test.package.rune-host.codegen-units=32' \
-            --config 'profile.test.package.rune-shell.opt-level="s"' \
-            --config 'profile.test.package.rune-shell.codegen-units=32' \
-            --config 'profile.test.package.rune-devtools.opt-level="s"' \
-            --config 'profile.test.package.rune-devtools.codegen-units=32' \
+          cargo nextest run --profile ci --locked --no-fail-fast \
+            --config 'profile.dev.package.rune.opt-level="s"' \
+            --config 'profile.dev.package.rune.codegen-units=32' \
+            --config 'profile.dev.package.rune-runtime.opt-level="s"' \
+            --config 'profile.dev.package.rune-runtime.codegen-units=32' \
+            --config 'profile.dev.package.rune-runtime-a11y.opt-level="s"' \
+            --config 'profile.dev.package.rune-runtime-a11y.codegen-units=32' \
+            --config 'profile.dev.package.rune-runtime-paint.opt-level="s"' \
+            --config 'profile.dev.package.rune-runtime-paint.codegen-units=32' \
+            --config 'profile.dev.package.rune-host.opt-level="s"' \
+            --config 'profile.dev.package.rune-host.codegen-units=32' \
+            --config 'profile.dev.package.rune-shell.opt-level="s"' \
+            --config 'profile.dev.package.rune-shell.codegen-units=32' \
+            --config 'profile.dev.package.rune-devtools.opt-level="s"' \
+            --config 'profile.dev.package.rune-devtools.codegen-units=32' \
             -p radar-desktop
       - name: Build radar-desktop for headless snapshot verification
         shell: bash
