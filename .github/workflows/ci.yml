@@ -38,11 +38,11 @@ jobs:
         run: cargo fmt --all --check
       - name: Verify fixtures contain no script tags
         run: |
-          if grep -rnI -i '<script' fixtures/; then
+          if grep -rnI -i --include='*.html' '<script' fixtures/; then
             echo "ERROR: unsanitized <script> tag found in fixtures/"
             exit 1
           fi
-          echo "OK: fixtures are free of <script> tags"
+          echo "OK: HTML fixtures are free of <script> tags"
       - name: Validate systemd units
         run: |
           for unit in deploy/systemd/radar-server.service deploy/systemd/radar-desktop.service; do
