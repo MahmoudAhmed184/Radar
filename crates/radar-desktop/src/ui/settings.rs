@@ -31,7 +31,7 @@ pub fn view(s: &AppState, k: &Kit, hair: f32, compact: bool) -> El {
         .w_full()
         .gap(2.0)
         .child(
-            text("Settings & Health")
+            text("Settings")
                 .font(PAGE_TITLE)
                 .color(k.c.text_base),
         )

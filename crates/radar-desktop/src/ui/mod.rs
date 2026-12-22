@@ -268,7 +268,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         ))
         .child(sidebar_nav_row(
             "nav-settings",
-            "Settings & Health",
+            "Settings",
             &ic::SETTINGS_GEAR,
             ActiveView::Settings,
             s.active_view == ActiveView::Settings,
