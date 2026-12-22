@@ -3,6 +3,14 @@
 All notable changes to Radar are documented in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.1.1] - 2026-12-23
+
+Patch release fixing an immediate startup panic in the non-headless `radar-desktop` binary.
+
+### Fixed
+- **Desktop startup panic without an entered Tokio runtime**: Updated `DesktopEngine::spawn_local_fallback_loops` to accept an explicit `handle: &tokio::runtime::Handle` and spawn background tasks via `handle.spawn(...)` instead of bare `tokio::spawn(...)` (`crates/radar-desktop/src/engine.rs`), matching `run_sse_loop` and `ui::state::AppState::tokio_handle` without holding `rt.enter()` across `app.run()`.
+- **Regression coverage**: Added synchronous `spawn_local_fallback_loops_works_without_ambient_tokio_runtime` test in `crates/radar-desktop/tests/desktop_e2e_tests.rs` verifying fallback loop spawning outside any entered Tokio runtime.
+
 ## [0.1.0] - 2026-12-22
 
 First full V1 release of **Radar** — a Tailscale-only freelance job monitor for Mostaql, Khamsat (`community/requests`), Nafezly, and Kafiil with a zero-GPU-idle native OpenCode-styled Rune desktop client for CachyOS KDE Plasma.
