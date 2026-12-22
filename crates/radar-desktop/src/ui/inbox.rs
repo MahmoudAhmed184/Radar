@@ -1,29 +1,26 @@
 use crate::ui::state::AppState;
-use crate::ui::theme::Palette;
-use radar_core::{DesktopJob, JobSource, NotificationState, Platform, TriageStatus};
+use crate::ui::theme::{DETAIL_TITLE, MONO_XS, platform_tile, status_dot, triage_badge_variant};
+use radar_core::{DesktopJob, JobSource, NotificationState, TriageStatus};
 use radar_storage::JobListFilter;
-use rune::tok::{radius, type_};
-use rune::{El, col, el, row, text};
+use rune::{Color, Direction, El, TextStyle, col, el, icon, row, spacer, text};
+use rune_kit::{Badge, BadgeVariant, Button, ButtonVariant, ControlSize, Divider, Kit};
+use rune_theme_opencode::icons as ic;
 
-fn filter_tab(
+fn filter_tab_btn(
     key: &'static str,
     label: &'static str,
     active: bool,
-    p: Palette,
     target: JobListFilter,
+    k: &Kit,
 ) -> El {
-    row()
-        .key(key)
-        .role("tab")
-        .label(label)
-        .focusable(true)
-        .h(30.0)
-        .px(12.0)
-        .items_center()
-        .justify_center()
-        .radius(radius::MD)
-        .fill(if active { p.accent } else { p.surface_alt })
-        .border(1.0, if active { p.accent } else { p.border_subtle })
+    Button::new(label)
+        .variant(if active {
+            ButtonVariant::Neutral
+        } else {
+            ButtonVariant::GhostMuted
+        })
+        .control_size(ControlSize::Small)
+        .pressed(active)
         .on_press(move |s: &mut AppState| {
             s.inbox_filter = target;
             if let Some(eng) = &s.engine
@@ -31,80 +28,92 @@ fn filter_tab(
             {
                 s.jobs = jobs;
             }
-            if let Some(first) = s.visible_jobs().first() {
-                s.selected_job_id = Some(first.id);
-            }
+            s.selected_job_id = s.visible_jobs().first().map(|j| j.id);
         })
-        .child(text(label).font(type_::LABEL).color(if active {
-            p.on_accent
-        } else {
-            p.theme.text
-        }))
-}
-
-fn platform_chip(
-    key: &'static str,
-    label: &'static str,
-    active: bool,
-    p: Palette,
-    target: Option<Platform>,
-) -> El {
-    row()
+        .build(k)
         .key(key)
-        .role("button")
-        .label(label)
-        .focusable(true)
-        .h(26.0)
-        .px(8.0)
-        .items_center()
-        .justify_center()
-        .radius(radius::SM)
-        .fill(if active { p.selected_bg } else { p.theme.card })
-        .border(1.0, if active { p.accent } else { p.border_subtle })
-        .on_press(move |s: &mut AppState| {
-            s.platform_filter = target;
-            if let Some(eng) = &s.engine
-                && let Ok(jobs) = eng.store.list_jobs(s.inbox_filter, target, 500)
-            {
-                s.jobs = jobs;
-            }
-        })
-        .child(text(label).font(crate::ui::theme::MICRO).color(if active {
-            p.accent
-        } else {
-            p.theme.text_secondary
-        }))
 }
 
 fn format_budget(job: &DesktopJob) -> String {
     match (job.job.budget_min, job.job.budget_max) {
         (Some(lo), Some(hi)) if (lo - hi).abs() < 0.01 => format!("${lo:.0}"),
-        (Some(lo), Some(hi)) => format!("${lo:.0} – ${hi:.0}"),
-        _ => "Unlisted budget".to_string(),
+        (Some(lo), Some(hi)) => format!("${lo:.0}–${hi:.0}"),
+        _ => "Unlisted".to_string(),
     }
 }
 
-fn badge(label: String, fg: rune::Color, bg: rune::Color) -> El {
-    row()
-        .h(22.0)
-        .px(8.0)
-        .items_center()
-        .justify_center()
-        .radius(radius::SM)
-        .fill(bg)
-        .child(text(label).font(crate::ui::theme::MICRO).color(fg))
+fn meta_field(label: &'static str, value: String, mono: bool, k: &Kit) -> El {
+    col()
+        .gap(2.0)
+        .min_w(0.0)
+        .child(text(label).font(k.ty.small).color(k.c.text_faint))
+        .child(
+            text(value)
+                .font(if mono { k.ty.mono } else { k.ty.ui_medium })
+                .color(k.c.text_base)
+                .single_line(),
+        )
 }
 
-fn job_row_card(item: &DesktopJob, selected: bool, p: Palette) -> El {
+fn job_row(item: &DesktopJob, selected: bool, k: &Kit) -> El {
     let job_id = item.id;
-    let (plat_fg, plat_bg) = p.platform_colors(item.job.platform);
-    let (tri_fg, tri_bg) = p.triage_colors(item.triage_status);
     let budget = format_budget(item);
     let offers = item
         .job
         .offers_count
         .map(|n| format!("{n} offers"))
-        .unwrap_or_else(|| "— offers".to_string());
+        .unwrap_or_else(|| "—".to_string());
+    let unread_matched = item.triage_status == TriageStatus::Unread && item.is_matched;
+
+    let mut top = row()
+        .w_full()
+        .center_y()
+        .gap(6.0)
+        .child(platform_tile(item.job.platform, 16.0, k))
+        .child(
+            text(item.job.platform.display_name())
+                .font(k.ty.small_medium)
+                .color(k.c.text_muted),
+        );
+    if unread_matched {
+        top = top.child(status_dot(
+            rune_theme_opencode::scale("blue", k.dark, 9),
+            6.0,
+        ));
+    }
+    top = top.child(spacer()).child(
+        text(item.job.posted_raw.as_deref().unwrap_or("recent"))
+            .font(k.ty.small)
+            .color(k.c.text_faint),
+    );
+
+    let status_badge = match item.triage_status {
+        TriageStatus::Unread if item.is_matched => Some(
+            Badge::new("Matched")
+                .variant(BadgeVariant::Success)
+                .build(k),
+        ),
+        TriageStatus::Unread => None,
+        other => Some(
+            Badge::new(other.display_name())
+                .variant(triage_badge_variant(other))
+                .build(k),
+        ),
+    };
+
+    let mut bottom = row()
+        .w_full()
+        .center_y()
+        .gap(8.0)
+        .child(
+            text(format!("{budget} · {offers}"))
+                .font(MONO_XS)
+                .color(k.c.text_muted),
+        )
+        .child(spacer());
+    if let Some(b) = status_badge {
+        bottom = bottom.child(b);
+    }
 
     col()
         .key(format!("job-row-{job_id}"))
@@ -112,228 +121,175 @@ fn job_row_card(item: &DesktopJob, selected: bool, p: Palette) -> El {
         .label(item.job.title.clone())
         .focusable(true)
         .w_full()
-        .padding(12.0)
-        .gap(6.0)
-        .radius(radius::MD)
+        .min_w(0.0)
+        .px(10.0)
+        .py(9.0)
+        .gap(5.0)
+        .radius(k.radius.md)
         .fill(if selected {
-            p.selected_bg
+            k.c.layer_02
         } else {
-            p.theme.card
+            Color::TRANSPARENT
         })
-        .border(1.0, if selected { p.accent } else { p.border_subtle })
+        .hover(if selected {
+            Color::TRANSPARENT
+        } else {
+            k.c.hover
+        })
         .on_press(move |s: &mut AppState| {
             s.selected_job_id = Some(job_id);
         })
-        .child(
-            row()
-                .w_full()
-                .items_center()
-                .gap(6.0)
-                .child(badge(
-                    item.job.platform.display_name().to_string(),
-                    plat_fg,
-                    plat_bg,
-                ))
-                .child(badge(
-                    item.triage_status.display_name().to_string(),
-                    tri_fg,
-                    tri_bg,
-                ))
-                .child(el().grow(1.0))
-                .child(
-                    text(item.job.posted_raw.as_deref().unwrap_or("recent"))
-                        .font(crate::ui::theme::MICRO)
-                        .color(p.theme.text_secondary),
-                ),
-        )
+        .child(top)
         .child(
             text(item.job.title.clone())
-                .font(type_::BODY)
-                .color(p.theme.text)
+                .font(TextStyle::new(13.0, if selected { 560.0 } else { 460.0 }).lh(18.5))
+                .color(k.c.text_base)
                 .w_full()
                 .wrap()
-                .max_lines(2),
+                .max_lines(2)
+                .dir(Direction::Auto),
         )
-        .child(
-            row()
-                .w_full()
-                .items_center()
-                .gap(12.0)
-                .child(text(budget).font(type_::LABEL).color(p.theme.text))
-                .child(
-                    text(offers)
-                        .font(crate::ui::theme::MICRO)
-                        .color(p.theme.text_secondary),
-                )
-                .child(el().grow(1.0))
-                .child(
-                    text(if item.is_matched { "MATCHED" } else { "" })
-                        .font(crate::ui::theme::MICRO)
-                        .color(p.success),
-                ),
-        )
+        .child(bottom)
 }
 
-fn triage_button(
+fn triage_btn(
     key: &'static str,
     label: &'static str,
     active: bool,
-    p: Palette,
     job_id: i64,
     status: TriageStatus,
+    k: &Kit,
 ) -> El {
-    row()
-        .key(key)
-        .role("button")
-        .label(label)
-        .focusable(true)
-        .h(30.0)
-        .px(12.0)
-        .items_center()
-        .justify_center()
-        .radius(radius::MD)
-        .fill(if active { p.accent } else { p.surface_alt })
-        .border(1.0, if active { p.accent } else { p.border_subtle })
+    Button::new(label)
+        .variant(if active {
+            ButtonVariant::Contrast
+        } else {
+            ButtonVariant::Neutral
+        })
+        .control_size(ControlSize::Regular)
+        .pressed(active)
         .on_press(move |s: &mut AppState| {
             s.set_triage(job_id, status);
         })
-        .child(text(label).font(type_::LABEL).color(if active {
-            p.on_accent
-        } else {
-            p.theme.text
-        }))
+        .build(k)
+        .key(key)
 }
 
-pub fn view(s: &AppState, p: Palette) -> El {
+pub fn view(s: &AppState, k: &Kit, _hair: f32, compact: bool) -> El {
     let visible = s.visible_jobs();
-    let list_col = visible
-        .iter()
-        .fold(col().key("inbox-list").w_full().gap(8.0), |c, item| {
-            c.child(job_row_card(item, s.selected_job_id == Some(item.id), p))
-        });
+    let list_w = if compact { 286.0 } else { 408.0 };
 
-    let list_pane = col()
-        .w(430.0)
-        .h_full()
-        .gap(10.0)
-        .child(
-            row()
-                .w_full()
-                .gap(6.0)
-                .child(filter_tab(
-                    "tab-all",
-                    "All",
-                    s.inbox_filter == JobListFilter::All,
-                    p,
-                    JobListFilter::All,
-                ))
-                .child(filter_tab(
-                    "tab-matched",
-                    "Matched",
-                    s.inbox_filter == JobListFilter::Matched,
-                    p,
-                    JobListFilter::Matched,
-                ))
-                .child(filter_tab(
-                    "tab-unread",
-                    "Unread",
-                    s.inbox_filter == JobListFilter::Unread,
-                    p,
-                    JobListFilter::Unread,
-                ))
-                .child(filter_tab(
-                    "tab-saved",
-                    "Saved",
-                    s.inbox_filter == JobListFilter::Saved,
-                    p,
-                    JobListFilter::Saved,
-                ))
-                .child(filter_tab(
-                    "tab-applied",
-                    "Applied",
-                    s.inbox_filter == JobListFilter::Applied,
-                    p,
-                    JobListFilter::Applied,
-                ))
-                .child(filter_tab(
-                    "tab-dismissed",
-                    "Dismissed",
-                    s.inbox_filter == JobListFilter::Dismissed,
-                    p,
-                    JobListFilter::Dismissed,
-                )),
-        )
-        .child(
-            row()
-                .w_full()
-                .gap(6.0)
-                .child(platform_chip(
-                    "plat-all",
-                    "All Sites",
-                    s.platform_filter.is_none(),
-                    p,
-                    None,
-                ))
-                .child(platform_chip(
-                    "plat-mostaql",
-                    "Mostaql",
-                    s.platform_filter == Some(Platform::Mostaql),
-                    p,
-                    Some(Platform::Mostaql),
-                ))
-                .child(platform_chip(
-                    "plat-khamsat",
-                    "Khamsat",
-                    s.platform_filter == Some(Platform::Khamsat),
-                    p,
-                    Some(Platform::Khamsat),
-                ))
-                .child(platform_chip(
-                    "plat-nafezly",
-                    "Nafezly",
-                    s.platform_filter == Some(Platform::Nafezly),
-                    p,
-                    Some(Platform::Nafezly),
-                ))
-                .child(platform_chip(
-                    "plat-kafiil",
-                    "Kafiil",
-                    s.platform_filter == Some(Platform::Kafiil),
-                    p,
-                    Some(Platform::Kafiil),
-                )),
-        )
-        .child(if visible.is_empty() {
+    let tabs = row()
+        .key("inbox-tabs")
+        .w_full()
+        .px(10.0)
+        .py(10.0)
+        .gap(2.0)
+        .center_y()
+        .flex_wrap()
+        .child(filter_tab_btn(
+            "tab-all",
+            "All",
+            s.inbox_filter == JobListFilter::All,
+            JobListFilter::All,
+            k,
+        ))
+        .child(filter_tab_btn(
+            "tab-matched",
+            "Matched",
+            s.inbox_filter == JobListFilter::Matched,
+            JobListFilter::Matched,
+            k,
+        ))
+        .child(filter_tab_btn(
+            "tab-unread",
+            "Unread",
+            s.inbox_filter == JobListFilter::Unread,
+            JobListFilter::Unread,
+            k,
+        ))
+        .child(filter_tab_btn(
+            "tab-saved",
+            "Saved",
+            s.inbox_filter == JobListFilter::Saved,
+            JobListFilter::Saved,
+            k,
+        ))
+        .child(filter_tab_btn(
+            "tab-applied",
+            "Applied",
+            s.inbox_filter == JobListFilter::Applied,
+            JobListFilter::Applied,
+            k,
+        ))
+        .child(filter_tab_btn(
+            "tab-dismissed",
+            "Dismissed",
+            s.inbox_filter == JobListFilter::Dismissed,
+            JobListFilter::Dismissed,
+            k,
+        ));
+
+    let list_body = if visible.is_empty() {
+        col()
+            .key("inbox-empty")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .px(24.0)
+            .gap(8.0)
+            .center()
+            .child(icon(&ic::MAGNIFYING_GLASS, 20.0).color(k.c.icon_faint))
+            .child(
+                text("No jobs match this view")
+                    .font(k.ty.ui_medium)
+                    .color(k.c.text_muted),
+            )
+            .child(
+                text("Switch tabs or choose another source from the sidebar.")
+                    .font(k.ty.small)
+                    .color(k.c.text_faint)
+                    .w_full()
+                    .wrap(),
+            )
+    } else {
+        visible.iter().fold(
             col()
+                .key("inbox-list")
                 .w_full()
                 .grow(1.0)
-                .items_center()
-                .justify_center()
-                .radius(radius::MD)
-                .fill(p.theme.card)
-                .border(1.0, p.border_subtle)
-                .child(
-                    text("No jobs match this view yet.")
-                        .font(type_::BODY)
-                        .color(p.theme.text_secondary),
-                )
-        } else {
-            list_col
-        });
+                .min_h(0.0)
+                .padding(8.0)
+                .gap(2.0),
+            |c, item| c.child(job_row(item, s.selected_job_id == Some(item.id), k)),
+        )
+    };
 
-    let detail_pane = if let Some(item) = s.selected_job() {
-        let (plat_fg, plat_bg) = p.platform_colors(item.job.platform);
-        let (tri_fg, tri_bg) = p.triage_colors(item.triage_status);
+    let list_pane = col()
+        .w(list_w)
+        .h_full()
+        .min_w(0.0)
+        .min_h(0.0)
+        .child(tabs)
+        .child(Divider::horizontal().build(k))
+        .child(list_body);
+
+    // Only display a detail record when it belongs to the currently visible list.
+    let selected = s
+        .selected_job()
+        .filter(|sel| visible.iter().any(|v| v.id == sel.id));
+
+    let detail_pane = if let Some(item) = selected {
         let open_url = item.job.url.clone();
         let source_label = match item.source {
-            JobSource::Server => "Synced from server",
-            JobSource::LocalFallback => "Scraped locally (residential IP)",
+            JobSource::Server => "Server sync",
+            JobSource::LocalFallback => "Local IP fallback",
         };
         let notif_label = match item.notification_state {
             NotificationState::Dispatched => "Alert sent",
-            NotificationState::SuppressedQuietHours => "Silent (Quiet Hours)",
-            NotificationState::SuppressedPaused => "Silent (Alerts Paused)",
-            NotificationState::NotMatched => "No active filter match",
+            NotificationState::SuppressedQuietHours => "Silent · Quiet Hours",
+            NotificationState::SuppressedPaused => "Silent · Alerts Paused",
+            NotificationState::NotMatched => "No active match",
         };
         let matched_names: Vec<String> = s
             .profiles
@@ -341,224 +297,274 @@ pub fn view(s: &AppState, p: Palette) -> El {
             .filter(|pr| item.matched_profile_ids.contains(&pr.id))
             .map(|pr| pr.name.clone())
             .collect();
-        let tags_row = item.job.skills.iter().fold(row().gap(6.0), |r, skill| {
-            r.child(badge(skill.clone(), p.theme.text, p.muted_soft))
-        });
 
-        col()
-            .key("inbox-detail")
-            .grow(1.0)
-            .h_full()
-            .padding(20.0)
-            .gap(14.0)
-            .radius(radius::LG)
-            .fill(p.theme.card)
-            .border(1.0, p.border_subtle)
+        let mut tags_row = item.job.skills.iter().fold(
+            row().w_full().gap(6.0).center_y().flex_wrap(),
+            |r, skill| {
+                r.child(
+                    Badge::new(skill.clone())
+                        .variant(BadgeVariant::Neutral)
+                        .build(k),
+                )
+            },
+        );
+        if matched_names.is_empty() {
+            tags_row = tags_row.child(
+                Badge::new("No profile match")
+                    .variant(BadgeVariant::Subtle)
+                    .build(k),
+            );
+        } else {
+            tags_row = tags_row.child(
+                Badge::new(format!("Matched: {}", matched_names.join(", ")))
+                    .icon(&ic::CHECK)
+                    .variant(BadgeVariant::Success)
+                    .build(k),
+            );
+        }
+
+        let header = col()
+            .w_full()
+            .min_w(0.0)
+            .px(if compact { 16.0 } else { 24.0 })
+            .pt(16.0)
+            .pb(14.0)
+            .gap(10.0)
             .child(
                 row()
                     .w_full()
-                    .items_center()
+                    .min_w(0.0)
+                    .center_y()
                     .gap(8.0)
-                    .child(badge(
-                        item.job.platform.display_name().to_string(),
-                        plat_fg,
-                        plat_bg,
-                    ))
-                    .child(badge(
-                        item.triage_status.display_name().to_string(),
-                        tri_fg,
-                        tri_bg,
-                    ))
-                    .child(badge(
-                        notif_label.to_string(),
-                        p.theme.text_secondary,
-                        p.muted_soft,
-                    ))
-                    .child(el().grow(1.0))
+                    .child(platform_tile(item.job.platform, 18.0, k))
                     .child(
-                        row()
-                            .key("open-in-browser")
-                            .role("button")
-                            .label("Open in Browser")
-                            .focusable(true)
-                            .h(32.0)
-                            .px(16.0)
-                            .items_center()
-                            .justify_center()
-                            .radius(radius::MD)
-                            .fill(p.accent)
-                            .on_press(move |s: &mut AppState| {
+                        text(item.job.platform.display_name())
+                            .font(k.ty.ui_medium)
+                            .color(k.c.text_muted),
+                    )
+                    .child(text("/").font(k.ty.ui).color(k.c.text_faint))
+                    .child(
+                        text(format!("#{}", item.job.external_id))
+                            .font(MONO_XS)
+                            .color(k.c.text_faint),
+                    )
+                    .child(
+                        Badge::new(item.triage_status.display_name())
+                            .variant(triage_badge_variant(item.triage_status))
+                            .build(k),
+                    )
+                    .child(spacer())
+                    .child(
+                        Button::new("Open in Browser")
+                            .icon(&ic::SQUARE_ARROW_TOP_RIGHT)
+                            .variant(ButtonVariant::Contrast)
+                            .control_size(ControlSize::Regular)
+                            .on_press(move |st: &mut AppState| {
                                 if !rune::is_headless() {
                                     let _ = open::that_detached(&open_url);
                                 }
-                                s.status_message = format!("Opened {open_url} in browser");
+                                st.status_message = format!("Opened {open_url} in browser");
                             })
-                            .child(
-                                text("Open in Browser")
-                                    .font(type_::LABEL)
-                                    .color(p.on_accent),
-                            ),
+                            .build(k)
+                            .key("open-in-browser"),
                     ),
             )
             .child(
                 text(item.job.title.clone())
-                    .font(crate::ui::theme::HEADING)
-                    .color(p.theme.text)
+                    .font(DETAIL_TITLE)
+                    .color(k.c.text_base)
+                    .w_full()
+                    .wrap()
+                    .dir(Direction::Auto),
+            );
+
+        let meta_strip = row()
+            .w_full()
+            .min_w(0.0)
+            .px(if compact { 16.0 } else { 24.0 })
+            .py(12.0)
+            .gap(20.0)
+            .flex_wrap()
+            .child(meta_field("Budget", format_budget(item), true, k))
+            .child(meta_field(
+                "Offers",
+                item.job
+                    .offers_count
+                    .map(|n| n.to_string())
+                    .unwrap_or_else(|| "—".into()),
+                true,
+                k,
+            ))
+            .child(meta_field(
+                "Category",
+                item.job
+                    .category
+                    .as_deref()
+                    .unwrap_or("Uncategorized")
+                    .to_string(),
+                false,
+                k,
+            ))
+            .child(meta_field("Origin", source_label.to_string(), false, k));
+
+        let desc_body = if item.job.description.is_empty() {
+            col().w_full().child(
+                text("No full description available for this listing.")
+                    .font(k.ty.body)
+                    .color(k.c.text_muted)
                     .w_full()
                     .wrap(),
             )
-            .child(
-                row()
-                    .w_full()
-                    .padding(12.0)
-                    .gap(24.0)
-                    .radius(radius::MD)
-                    .fill(p.surface_alt)
-                    .border(1.0, p.border_subtle)
-                    .child(
-                        col()
-                            .gap(2.0)
-                            .child(
-                                text("Budget")
-                                    .font(crate::ui::theme::MICRO)
-                                    .color(p.theme.text_secondary),
-                            )
-                            .child(
-                                text(format_budget(item))
-                                    .font(type_::BODY)
-                                    .color(p.theme.text),
-                            ),
-                    )
-                    .child(
-                        col()
-                            .gap(2.0)
-                            .child(
-                                text("Existing Offers")
-                                    .font(crate::ui::theme::MICRO)
-                                    .color(p.theme.text_secondary),
-                            )
-                            .child(
-                                text(
-                                    item.job
-                                        .offers_count
-                                        .map(|n| n.to_string())
-                                        .unwrap_or_else(|| "—".into()),
-                                )
-                                .font(type_::BODY)
-                                .color(p.theme.text),
-                            ),
-                    )
-                    .child(
-                        col()
-                            .gap(2.0)
-                            .child(
-                                text("Category")
-                                    .font(crate::ui::theme::MICRO)
-                                    .color(p.theme.text_secondary),
-                            )
-                            .child(
-                                text(item.job.category.as_deref().unwrap_or("Uncategorized"))
-                                    .font(type_::BODY)
-                                    .color(p.theme.text),
-                            ),
-                    )
-                    .child(
-                        col()
-                            .gap(2.0)
-                            .child(
-                                text("Origin")
-                                    .font(crate::ui::theme::MICRO)
-                                    .color(p.theme.text_secondary),
-                            )
-                            .child(text(source_label).font(type_::BODY).color(p.theme.text)),
-                    ),
+        } else {
+            item.job.description.split('\n').enumerate().fold(
+                col().w_full().gap(4.0),
+                |c, (idx, line)| {
+                    if line.trim().is_empty() {
+                        c.child(el().key(format!("desc-sp-{idx}")).h(6.0))
+                    } else {
+                        c.child(
+                            text(line.to_string())
+                                .key(format!("desc-ln-{idx}"))
+                                .font(k.ty.body)
+                                .color(k.c.text_base)
+                                .w_full()
+                                .wrap()
+                                .dir(Direction::Auto),
+                        )
+                    }
+                },
             )
+        };
+
+        let body = col()
+            .grow(1.0)
+            .w_full()
+            .min_w(0.0)
+            .min_h(0.0)
+            .px(if compact { 16.0 } else { 24.0 })
+            .py(16.0)
+            .gap(12.0)
             .child(tags_row)
-            .child(if matched_names.is_empty() {
-                text("Matched Profiles: None")
-                    .font(crate::ui::theme::MICRO)
-                    .color(p.theme.text_secondary)
-            } else {
-                text(format!("Matched Profiles: {}", matched_names.join(", ")))
-                    .font(crate::ui::theme::MICRO)
-                    .color(p.success)
-            })
             .child(
                 col()
                     .w_full()
                     .grow(1.0)
+                    .min_w(0.0)
+                    .min_h(0.0)
                     .padding(16.0)
-                    .radius(radius::MD)
-                    .fill(p.surface_alt)
-                    .border(1.0, p.border_subtle)
-                    .child(
-                        text(if item.job.description.is_empty() {
-                            "No full description available for this listing."
-                        } else {
-                            item.job.description.as_str()
-                        })
-                        .font(type_::BODY)
-                        .color(p.theme.text)
-                        .w_full()
-                        .wrap(),
-                    ),
-            )
+                    .radius(k.radius.lg)
+                    .fill(k.c.layer_01)
+                    .border(0.5, k.c.border_muted)
+                    .child(desc_body),
+            );
+
+        let triage_footer = row()
+            .w_full()
+            .min_w(0.0)
+            .px(if compact { 16.0 } else { 24.0 })
+            .py(12.0)
+            .gap(6.0)
+            .center_y()
+            .flex_wrap()
             .child(
-                row()
+                text("Triage")
+                    .font(k.ty.small_medium)
+                    .color(k.c.text_faint)
+                    .pr(4.0),
+            )
+            .child(triage_btn(
+                "triage-unread",
+                "Unread",
+                item.triage_status == TriageStatus::Unread,
+                item.id,
+                TriageStatus::Unread,
+                k,
+            ))
+            .child(triage_btn(
+                "triage-saved",
+                "Saved",
+                item.triage_status == TriageStatus::Saved,
+                item.id,
+                TriageStatus::Saved,
+                k,
+            ))
+            .child(triage_btn(
+                "triage-applied",
+                "Applied",
+                item.triage_status == TriageStatus::Applied,
+                item.id,
+                TriageStatus::Applied,
+                k,
+            ))
+            .child(triage_btn(
+                "triage-dismissed",
+                "Dismissed",
+                item.triage_status == TriageStatus::Dismissed,
+                item.id,
+                TriageStatus::Dismissed,
+                k,
+            ))
+            .child(spacer())
+            .child(
+                Badge::new(notif_label)
+                    .variant(BadgeVariant::Subtle)
+                    .build(k),
+            );
+
+        col()
+            .key("inbox-detail")
+            .grow(1.0)
+            .min_w(0.0)
+            .h_full()
+            .min_h(0.0)
+            .child(
+                col()
+                    .key("inbox-detail-filled")
                     .w_full()
-                    .items_center()
-                    .gap(8.0)
-                    .child(
-                        text("Triage:")
-                            .font(type_::LABEL)
-                            .color(p.theme.text_secondary),
-                    )
-                    .child(triage_button(
-                        "triage-unread",
-                        "Unread",
-                        item.triage_status == TriageStatus::Unread,
-                        p,
-                        item.id,
-                        TriageStatus::Unread,
-                    ))
-                    .child(triage_button(
-                        "triage-saved",
-                        "Saved",
-                        item.triage_status == TriageStatus::Saved,
-                        p,
-                        item.id,
-                        TriageStatus::Saved,
-                    ))
-                    .child(triage_button(
-                        "triage-applied",
-                        "Applied",
-                        item.triage_status == TriageStatus::Applied,
-                        p,
-                        item.id,
-                        TriageStatus::Applied,
-                    ))
-                    .child(triage_button(
-                        "triage-dismissed",
-                        "Dismissed",
-                        item.triage_status == TriageStatus::Dismissed,
-                        p,
-                        item.id,
-                        TriageStatus::Dismissed,
-                    )),
+                    .h_full()
+                    .min_w(0.0)
+                    .min_h(0.0)
+                    .child(header)
+                    .child(Divider::horizontal().build(k))
+                    .child(meta_strip)
+                    .child(Divider::horizontal().build(k))
+                    .child(body)
+                    .child(Divider::horizontal().build(k))
+                    .child(triage_footer),
             )
     } else {
         col()
+            .key("inbox-detail")
             .grow(1.0)
+            .min_w(0.0)
             .h_full()
-            .items_center()
-            .justify_center()
-            .radius(radius::LG)
-            .fill(p.theme.card)
-            .border(1.0, p.border_subtle)
+            .min_h(0.0)
             .child(
-                text("Select a job to inspect details.")
-                    .font(type_::BODY)
-                    .color(p.theme.text_secondary),
+                col()
+                    .key("inbox-detail-empty")
+                    .w_full()
+                    .h_full()
+                    .gap(8.0)
+                    .center()
+                    .child(icon(&ic::FILE_DOCUMENT, 22.0).color(k.c.icon_faint))
+                    .child(
+                        text(if visible.is_empty() {
+                            "Nothing to display"
+                        } else {
+                            "Select a job to inspect details"
+                        })
+                        .font(k.ty.ui_medium)
+                        .color(k.c.text_muted),
+                    )
+                    .child(
+                        text(if visible.is_empty() {
+                            "Jobs matching the active filter will appear here."
+                        } else {
+                            "Pick a listing from the list on the left."
+                        })
+                        .font(k.ty.small)
+                        .color(k.c.text_faint),
+                    ),
             )
     };
 
@@ -566,7 +572,9 @@ pub fn view(s: &AppState, p: Palette) -> El {
         .key("view-inbox")
         .w_full()
         .h_full()
-        .gap(16.0)
+        .min_w(0.0)
+        .min_h(0.0)
         .child(list_pane)
+        .child(Divider::vertical().build(k))
         .child(detail_pane)
 }

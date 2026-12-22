@@ -134,6 +134,8 @@ fn main() {
     let spec = AppSpec::<AppState> {
         min_size: Some((960.0, 620.0)),
         on_key: Some(on_key),
+        fonts: rune_theme_opencode::FONTS,
+        families: rune_theme_opencode::FAMILIES,
         scenes: &[
             ("inbox", |s: &mut AppState| {
                 s.seed_demo_data();

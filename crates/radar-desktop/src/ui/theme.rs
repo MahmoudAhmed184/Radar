@@ -1,117 +1,154 @@
 use radar_core::{HealthStatus, Platform, TriageStatus};
-use rune::tok;
-use rune::{Color, TextStyle, TrayIcon, hex};
+use rune::{Color, El, TextStyle, TrayIcon, col, el, row, text};
+use rune_kit::{BadgeVariant, Kit};
 
-pub const MICRO: TextStyle = TextStyle::new(11.0, 500.0);
-pub const HEADING: TextStyle = TextStyle::new(16.0, 600.0);
+/// OpenCode page heading (`15 / 22` semibold, matching `examples/cursed-settings`).
+pub const PAGE_TITLE: TextStyle = TextStyle::new(15.0, 620.0).lh(22.0).tracking(-0.08);
+/// OpenCode detail pane title (`16 / 23` semibold).
+pub const DETAIL_TITLE: TextStyle = TextStyle::new(16.0, 600.0).lh(23.0).tracking(-0.10);
+/// OpenCode card/column section title (`13 / 16` medium).
+pub const SECTION_TITLE: TextStyle = TextStyle::new(13.0, 530.0).lh(16.0);
+/// Compact monospace metadata (`11 / 16` IBM Plex Mono).
+pub const MONO_XS: TextStyle = TextStyle::new(11.0, 450.0).mono().lh(16.0);
 
-/// Semantic color tokens layered on top of `rune::tok::Theme`.
-#[derive(Clone, Copy)]
-pub struct Palette {
-    pub theme: tok::Theme,
-    pub dark: bool,
-    pub sidebar_bg: Color,
-    pub surface_alt: Color,
-    pub selected_bg: Color,
-    pub border_subtle: Color,
-    pub accent: Color,
-    pub accent_soft: Color,
-    pub success: Color,
-    pub success_soft: Color,
-    pub warning: Color,
-    pub warning_soft: Color,
-    pub danger: Color,
-    pub danger_soft: Color,
-    pub muted_soft: Color,
-    pub on_accent: Color,
+/// Returns OpenCode's resolved `rune-kit` token bundle for dark or light appearance.
+pub fn kit(dark: bool) -> &'static Kit {
+    rune_theme_opencode::kit(dark)
 }
 
-impl Palette {
-    pub fn for_mode(dark: bool) -> Self {
-        let theme = tok::theme(dark);
-        if dark {
-            Self {
-                theme,
-                dark,
-                sidebar_bg: hex("#15181f").unwrap(),
-                surface_alt: hex("#1f242e").unwrap(),
-                selected_bg: hex("#23324a").unwrap(),
-                border_subtle: hex("#2a3140").unwrap(),
-                accent: hex("#3b82f6").unwrap(),
-                accent_soft: hex("#1e2f4a").unwrap(),
-                success: hex("#34d399").unwrap(),
-                success_soft: hex("#14332a").unwrap(),
-                warning: hex("#fbbf24").unwrap(),
-                warning_soft: hex("#382b12").unwrap(),
-                danger: hex("#f87171").unwrap(),
-                danger_soft: hex("#3c1b1d").unwrap(),
-                muted_soft: hex("#252a34").unwrap(),
-                on_accent: hex("#ffffff").unwrap(),
-            }
-        } else {
-            Self {
-                theme,
-                dark,
-                sidebar_bg: hex("#f3f4f6").unwrap(),
-                surface_alt: hex("#f9fafb").unwrap(),
-                selected_bg: hex("#dbeafe").unwrap(),
-                border_subtle: hex("#e5e7eb").unwrap(),
-                accent: hex("#2563eb").unwrap(),
-                accent_soft: hex("#eff6ff").unwrap(),
-                success: hex("#059669").unwrap(),
-                success_soft: hex("#ecfdf5").unwrap(),
-                warning: hex("#d97706").unwrap(),
-                warning_soft: hex("#fffbeb").unwrap(),
-                danger: hex("#dc2626").unwrap(),
-                danger_soft: hex("#fef2f2").unwrap(),
-                muted_soft: hex("#e5e7eb").unwrap(),
-                on_accent: hex("#ffffff").unwrap(),
-            }
-        }
-    }
+/// Platform monogram initial and OpenCode scale colors (`(initial, bg, fg)`).
+pub fn platform_meta(platform: Platform, k: &Kit) -> (&'static str, Color, Color) {
+    let (initial, scale_name) = match platform {
+        Platform::Mostaql => ("M", "cobalt"),
+        Platform::Khamsat => ("K", "mint"),
+        Platform::Nafezly => ("N", "lilac"),
+        Platform::Kafiil => ("F", "ember"),
+    };
+    let bg = rune_theme_opencode::scale(scale_name, k.dark, 9);
+    let fg = if bg.luminance() > 0.45 {
+        k.c.black
+    } else {
+        k.c.white
+    };
+    (initial, bg, fg)
+}
 
-    pub fn platform_colors(self, platform: Platform) -> (Color, Color) {
-        match (platform, self.dark) {
-            (Platform::Mostaql, true) => (hex("#60a5fa").unwrap(), hex("#172554").unwrap()),
-            (Platform::Mostaql, false) => (hex("#1d4ed8").unwrap(), hex("#dbeafe").unwrap()),
-            (Platform::Khamsat, true) => (hex("#34d399").unwrap(), hex("#064e3b").unwrap()),
-            (Platform::Khamsat, false) => (hex("#047857").unwrap(), hex("#d1fae5").unwrap()),
-            (Platform::Nafezly, true) => (hex("#a78bfa").unwrap(), hex("#2e1065").unwrap()),
-            (Platform::Nafezly, false) => (hex("#6d28d9").unwrap(), hex("#ede9fe").unwrap()),
-            (Platform::Kafiil, true) => (hex("#fbbf24").unwrap(), hex("#451a03").unwrap()),
-            (Platform::Kafiil, false) => (hex("#b45309").unwrap(), hex("#fef3c7").unwrap()),
-        }
-    }
+/// Iconic OpenCode square monogram tile (as seen in `demo/opencode/home.png`).
+pub fn platform_tile(platform: Platform, size: f32, k: &Kit) -> El {
+    let (initial, bg, fg) = platform_meta(platform, k);
+    let radius = (size * 0.22).max(3.0);
+    el().size(size, size)
+        .radius(radius)
+        .fill(bg)
+        .center()
+        .a11y_hidden()
+        .child(
+            text(initial)
+                .font(TextStyle::new(size * 0.56, 650.0).lh(size))
+                .color(fg),
+        )
+}
 
-    pub fn health_colors(self, status: HealthStatus) -> (Color, Color) {
-        match status {
-            HealthStatus::Healthy => (self.success, self.success_soft),
-            HealthStatus::Backoff => (self.warning, self.warning_soft),
-            HealthStatus::Warning => (self.danger, self.danger_soft),
-            HealthStatus::Idle | HealthStatus::Disabled => {
-                (self.theme.text_secondary, self.muted_soft)
-            }
-        }
-    }
+/// Tiny circular status indicator dot.
+pub fn status_dot(color: Color, size: f32) -> El {
+    el().size(size, size)
+        .radius(size * 0.5)
+        .fill(color)
+        .a11y_hidden()
+}
 
-    pub fn triage_colors(self, status: TriageStatus) -> (Color, Color) {
-        match status {
-            TriageStatus::Unread => (self.accent, self.accent_soft),
-            TriageStatus::Saved => (self.warning, self.warning_soft),
-            TriageStatus::Applied => (self.success, self.success_soft),
-            TriageStatus::Dismissed => (self.theme.text_secondary, self.muted_soft),
-        }
+pub fn health_badge_variant(status: HealthStatus) -> BadgeVariant {
+    match status {
+        HealthStatus::Healthy => BadgeVariant::Success,
+        HealthStatus::Backoff => BadgeVariant::Warning,
+        HealthStatus::Warning => BadgeVariant::Danger,
+        HealthStatus::Idle | HealthStatus::Disabled => BadgeVariant::Neutral,
     }
 }
 
-/// Generates a 44×44 RGBA radar ring-and-dot tray icon.
-/// Shows an accent notification dot in the top-right when `has_unread` is true.
+pub fn health_dot_color(status: HealthStatus, k: &Kit) -> Color {
+    match status {
+        HealthStatus::Healthy => k.c.success.icon,
+        HealthStatus::Backoff => k.c.warning.icon,
+        HealthStatus::Warning => k.c.danger.icon,
+        HealthStatus::Idle | HealthStatus::Disabled => k.c.icon_faint,
+    }
+}
+
+pub fn triage_badge_variant(status: TriageStatus) -> BadgeVariant {
+    match status {
+        TriageStatus::Unread => BadgeVariant::Subtle,
+        TriageStatus::Saved => BadgeVariant::Warning,
+        TriageStatus::Applied => BadgeVariant::Success,
+        TriageStatus::Dismissed => BadgeVariant::Neutral,
+    }
+}
+
+/// OpenCode settings section: titled header above a rounded `layer_01` card with hairline dividers.
+pub fn section_card(
+    k: &Kit,
+    hair: f32,
+    key: &str,
+    title: &str,
+    trailing: Option<El>,
+    rows: Vec<El>,
+) -> El {
+    let mut inner = col().key("rows").w_full();
+    let count = rows.len();
+    for (idx, item) in rows.into_iter().enumerate() {
+        inner = inner.child(item);
+        if idx + 1 < count {
+            inner = inner.child(
+                el().key(format!("sep-{idx}"))
+                    .h(hair)
+                    .w_full()
+                    .fill(k.c.border_base)
+                    .a11y_hidden(),
+            );
+        }
+    }
+
+    let mut head = row()
+        .key("head")
+        .w_full()
+        .min_h(24.0)
+        .center_y()
+        .justify_between()
+        .gap(8.0)
+        .child(text(title).font(SECTION_TITLE).color(k.c.text_base));
+    if let Some(right) = trailing {
+        head = head.child(right);
+    }
+
+    col()
+        .key(key)
+        .w_full()
+        .min_w(0.0)
+        .gap(8.0)
+        .child(head)
+        .child(
+            col()
+                .key(format!("{key}-card"))
+                .w_full()
+                .min_w(0.0)
+                .radius(k.radius.lg)
+                .fill(k.c.layer_01)
+                .border(0.5, k.c.border_muted)
+                .px(16.0)
+                .child(inner),
+        )
+}
+
+/// Generates a 44×44 RGBA radar ring-and-dot tray icon tuned for both dark and light KDE panels.
+/// Outer neutral metal rings carry a subtle dark halo so they stay legible on light panels too;
+/// unread matched alerts add an OpenCode ember (`#fc533a`) notification dot.
 pub fn tray_icon_rgba(has_unread: bool) -> TrayIcon {
     const SIZE: u32 = 44;
     let center = (SIZE as f32 - 1.0) * 0.5;
-    let base_rgb = [235u8, 240, 248];
-    let dot_rgb = [59u8, 130, 246];
-    let badge_rgb = [239u8, 68, 68];
+    let ring_rgb = [226u8, 229, 235];
+    let halo_rgb = [28u8, 30, 36];
+    let core_rgb = [148u8, 163, 184];
+    let ember_rgb = [252u8, 83, 58];
     let mut pixels = vec![0u8; (SIZE * SIZE * 4) as usize];
 
     for y in 0..SIZE {
@@ -119,31 +156,48 @@ pub fn tray_icon_rgba(has_unread: bool) -> TrayIcon {
             let dx = x as f32 - center;
             let dy = y as f32 - center;
             let dist = (dx * dx + dy * dy).sqrt();
-            let outer_ring = (1.6 - (dist - 14.0).abs()).clamp(0.0, 1.0);
-            let inner_ring = (1.3 - (dist - 8.5).abs()).clamp(0.0, 1.0);
-            let core_dot = (4.0 - dist).clamp(0.0, 1.0);
 
-            let mut r = base_rgb[0] as f32;
-            let mut g = base_rgb[1] as f32;
-            let mut b = base_rgb[2] as f32;
-            let mut a = outer_ring.max(inner_ring * 0.85);
+            let outer_halo = (2.5 - (dist - 14.0).abs()).clamp(0.0, 1.0) * 0.55;
+            let inner_halo = (2.1 - (dist - 8.5).abs()).clamp(0.0, 1.0) * 0.45;
+            let outer_ring = (1.5 - (dist - 14.0).abs()).clamp(0.0, 1.0);
+            let inner_ring = (1.2 - (dist - 8.5).abs()).clamp(0.0, 1.0) * 0.9;
+            let core_halo = (4.8 - dist).clamp(0.0, 1.0) * 0.55;
+            let core_dot = (3.8 - dist).clamp(0.0, 1.0);
 
-            if core_dot > a {
-                r = dot_rgb[0] as f32;
-                g = dot_rgb[1] as f32;
-                b = dot_rgb[2] as f32;
-                a = core_dot;
+            let mut r = halo_rgb[0] as f32;
+            let mut g = halo_rgb[1] as f32;
+            let mut b = halo_rgb[2] as f32;
+            let mut a = outer_halo.max(inner_halo).max(core_halo);
+
+            let ring_a = outer_ring.max(inner_ring);
+            if ring_a > 0.01 {
+                let out_a = ring_a + a * (1.0 - ring_a);
+                if out_a > 0.0 {
+                    r = (ring_rgb[0] as f32 * ring_a + r * a * (1.0 - ring_a)) / out_a;
+                    g = (ring_rgb[1] as f32 * ring_a + g * a * (1.0 - ring_a)) / out_a;
+                    b = (ring_rgb[2] as f32 * ring_a + b * a * (1.0 - ring_a)) / out_a;
+                    a = out_a;
+                }
+            }
+
+            if core_dot > 0.01 {
+                let out_a = core_dot + a * (1.0 - core_dot);
+                let fill = if has_unread { core_rgb } else { ring_rgb };
+                r = (fill[0] as f32 * core_dot + r * a * (1.0 - core_dot)) / out_a;
+                g = (fill[1] as f32 * core_dot + g * a * (1.0 - core_dot)) / out_a;
+                b = (fill[2] as f32 * core_dot + b * a * (1.0 - core_dot)) / out_a;
+                a = out_a;
             }
 
             if has_unread {
                 let bdx = x as f32 - 34.0;
                 let bdy = y as f32 - 10.0;
                 let bdist = (bdx * bdx + bdy * bdy).sqrt();
-                let badge = (6.8 - bdist).clamp(0.0, 1.0);
-                if badge > 0.05 {
-                    r = badge_rgb[0] as f32;
-                    g = badge_rgb[1] as f32;
-                    b = badge_rgb[2] as f32;
+                let badge = (6.6 - bdist).clamp(0.0, 1.0);
+                if badge > 0.02 {
+                    r = ember_rgb[0] as f32;
+                    g = ember_rgb[1] as f32;
+                    b = ember_rgb[2] as f32;
                     a = badge.max(a);
                 }
             }
