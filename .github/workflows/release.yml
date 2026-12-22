@@ -111,6 +111,10 @@ jobs:
             --config 'profile.test.package.rune-shell.codegen-units=32' \
             --config 'profile.test.package.rune-devtools.opt-level="s"' \
             --config 'profile.test.package.rune-devtools.codegen-units=32' \
+            --config 'profile.test.package.rune-kit-core.opt-level="s"' \
+            --config 'profile.test.package.rune-kit-core.codegen-units=32' \
+            --config 'profile.test.package.rune-theme-opencode.opt-level="s"' \
+            --config 'profile.test.package.rune-theme-opencode.codegen-units=32' \
             -p radar-desktop
       - name: Build release radar-desktop binary
         run: cargo build --release --locked --target x86_64-unknown-linux-gnu -p radar-desktop

@@ -180,6 +180,10 @@ jobs:
             --config 'profile.dev.package.rune-shell.codegen-units=32' \
             --config 'profile.dev.package.rune-devtools.opt-level="s"' \
             --config 'profile.dev.package.rune-devtools.codegen-units=32' \
+            --config 'profile.dev.package.rune-kit-core.opt-level="s"' \
+            --config 'profile.dev.package.rune-kit-core.codegen-units=32' \
+            --config 'profile.dev.package.rune-theme-opencode.opt-level="s"' \
+            --config 'profile.dev.package.rune-theme-opencode.codegen-units=32' \
             -p radar-desktop
       - name: Build radar-desktop for headless snapshot verification
         shell: bash
@@ -199,7 +203,11 @@ jobs:
             --config 'profile.dev.package.rune-shell.opt-level="s"' \
             --config 'profile.dev.package.rune-shell.codegen-units=32' \
             --config 'profile.dev.package.rune-devtools.opt-level="s"' \
-            --config 'profile.dev.package.rune-devtools.codegen-units=32'
+            --config 'profile.dev.package.rune-devtools.codegen-units=32' \
+            --config 'profile.dev.package.rune-kit-core.opt-level="s"' \
+            --config 'profile.dev.package.rune-kit-core.codegen-units=32' \
+            --config 'profile.dev.package.rune-theme-opencode.opt-level="s"' \
+            --config 'profile.dev.package.rune-theme-opencode.codegen-units=32'
       - name: Render and verify headless UI snapshots and element trees
         run: |
           set -euo pipefail
