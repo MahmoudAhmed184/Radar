@@ -57,3 +57,102 @@ fn desktop_ui_navigates_three_views_triages_job_and_toggles_local_fallback() {
         .unwrap();
     assert!(mostaql_fb.enabled);
 }
+
+fn rect_of(rt: &Runtime<AppState>, key: &str) -> [f32; 4] {
+    rt.presented(key)
+        .unwrap_or_else(|| panic!("missing presented rect for key '{key}'"))
+        .0
+}
+
+fn assert_close(label: &str, a: f32, b: f32) {
+    assert!(
+        (a - b).abs() <= 0.01,
+        "{label} mismatch: left={a:.3}, right={b:.3} (diff={:.3})",
+        (a - b).abs()
+    );
+}
+
+fn assert_settings_top_cards_aligned(rt: &Runtime<AppState>, ctx: &str) {
+    let q_head = rect_of(rt, "section-quiet-head");
+    let r_head = rect_of(rt, "section-remote-head");
+    assert_close(&format!("{ctx} head.y"), q_head[1], r_head[1]);
+    assert_close(&format!("{ctx} head.h"), q_head[3], r_head[3]);
+    assert_close(&format!("{ctx} head.h == 24"), q_head[3], 24.0);
+
+    let q_card = rect_of(rt, "section-quiet-card");
+    let r_card = rect_of(rt, "section-remote-card");
+    assert!(
+        r_card[0] > q_card[0],
+        "{ctx} cards should sit side-by-side in one row: q={q_card:?}, r={r_card:?}"
+    );
+    assert_close(&format!("{ctx} card.y"), q_card[1], r_card[1]);
+    assert_close(&format!("{ctx} card.w"), q_card[2], r_card[2]);
+    assert_close(&format!("{ctx} card.h"), q_card[3], r_card[3]);
+
+    let q_sep = rect_of(rt, "section-quiet-sep-0");
+    let r_sep = rect_of(rt, "section-remote-sep-0");
+    assert_close(&format!("{ctx} sep.y"), q_sep[1], r_sep[1]);
+
+    let q_row = rect_of(rt, "quiet-window-row");
+    let r_row = rect_of(rt, "server-window-row");
+    assert_close(&format!("{ctx} window_row.y"), q_row[1], r_row[1]);
+    assert_close(&format!("{ctx} window_row.h"), q_row[3], r_row[3]);
+
+    let q_lbl = rect_of(rt, "quiet-window-label");
+    let r_lbl = rect_of(rt, "server-window-label");
+    assert_close(&format!("{ctx} window_label.y"), q_lbl[1], r_lbl[1]);
+    assert_close(&format!("{ctx} window_label.h"), q_lbl[3], r_lbl[3]);
+
+    let q_start = rect_of(rt, "quiet-start");
+    let q_end = rect_of(rt, "quiet-end");
+    let r_start = rect_of(rt, "server-start");
+    let r_end = rect_of(rt, "server-end");
+    for (name, r) in [
+        ("quiet-end", q_end),
+        ("server-start", r_start),
+        ("server-end", r_end),
+    ] {
+        assert_close(&format!("{ctx} {name}.y vs quiet-start"), q_start[1], r[1]);
+        assert_close(&format!("{ctx} {name}.h vs quiet-start"), q_start[3], r[3]);
+    }
+
+    let q_save = rect_of(rt, "quiet-save");
+    let r_save = rect_of(rt, "server-schedule-save");
+    assert_close(&format!("{ctx} bottom_btn.y"), q_save[1], r_save[1]);
+    assert_close(&format!("{ctx} bottom_btn.h"), q_save[3], r_save[3]);
+
+    assert!(
+        q_save[0] + q_save[2] <= q_card[0] + q_card[2] + 0.01,
+        "{ctx} quiet-save overflows quiet card: btn={q_save:?}, card={q_card:?}"
+    );
+    assert!(
+        r_save[0] + r_save[2] <= r_card[0] + r_card[2] + 0.01,
+        "{ctx} server-schedule-save overflows remote card: btn={r_save:?}, card={r_card:?}"
+    );
+}
+
+#[test]
+fn settings_top_cards_share_grid_row_header_height_card_height_and_bottom_baseline() {
+    let env = Env {
+        system_dark: true,
+        scale: 1.0,
+    };
+    for size in [(1280.0, 800.0), (960.0, 620.0)] {
+        let mut rt = Runtime::new(init_demo(), view, size, env);
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        tap(&mut rt, "nav-settings");
+        for _ in 0..3 {
+            rt.frame(1.0 / 60.0);
+        }
+        let tag = format!("{}x{} default", size.0, size.1);
+        assert_settings_top_cards_aligned(&rt, &tag);
+
+        tap(&mut rt, "server-pause-toggle");
+        for _ in 0..3 {
+            rt.frame(1.0 / 60.0);
+        }
+        let tag_paused = format!("{}x{} paused", size.0, size.1);
+        assert_settings_top_cards_aligned(&rt, &tag_paused);
+    }
+}

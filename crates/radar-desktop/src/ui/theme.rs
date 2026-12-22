@@ -1,5 +1,5 @@
 use radar_core::{HealthStatus, Platform, TriageStatus};
-use rune::{Color, El, TextStyle, TrayIcon, col, el, row, text};
+use rune::{Color, El, GridTrack, TextStyle, TrayIcon, el, row, text};
 use rune_kit::{BadgeVariant, Kit};
 
 /// OpenCode page heading (`15 / 22` semibold, matching `examples/cursed-settings`).
@@ -84,7 +84,9 @@ pub fn triage_badge_variant(status: TriageStatus) -> BadgeVariant {
     }
 }
 
-/// OpenCode settings section: titled header above a rounded `layer_01` card with hairline dividers.
+const SECTION_HEAD_HEIGHT: f32 = 24.0;
+
+/// OpenCode settings section: fixed-height header above a rounded `layer_01` grid card with hairline dividers.
 pub fn section_card(
     k: &Kit,
     hair: f32,
@@ -93,13 +95,20 @@ pub fn section_card(
     trailing: Option<El>,
     rows: Vec<El>,
 ) -> El {
-    let mut inner = col().key("rows").w_full();
+    let mut row_tracks: Vec<GridTrack> = Vec::with_capacity(rows.len() * 2);
+    let mut card_children: Vec<El> = Vec::with_capacity(rows.len() * 2);
     let count = rows.len();
     for (idx, item) in rows.into_iter().enumerate() {
-        inner = inner.child(item);
+        row_tracks.push(if idx == 0 {
+            GridTrack::fr(1.0)
+        } else {
+            GridTrack::auto()
+        });
+        card_children.push(item);
         if idx + 1 < count {
-            inner = inner.child(
-                el().key(format!("sep-{idx}"))
+            row_tracks.push(GridTrack::fixed(hair));
+            card_children.push(
+                el().key(format!("{key}-sep-{idx}"))
                     .h(hair)
                     .w_full()
                     .fill(k.c.border_base)
@@ -109,34 +118,46 @@ pub fn section_card(
     }
 
     let mut head = row()
-        .key("head")
+        .key(format!("{key}-head"))
         .w_full()
-        .min_h(24.0)
+        .h(SECTION_HEAD_HEIGHT)
         .center_y()
         .justify_between()
         .gap(8.0)
-        .child(text(title).font(SECTION_TITLE).color(k.c.text_base));
+        .child(
+            text(title)
+                .font(SECTION_TITLE)
+                .color(k.c.text_base)
+                .single_line(),
+        );
     if let Some(right) = trailing {
         head = head.child(right);
     }
 
-    col()
-        .key(key)
+    let mut card = el()
+        .key(format!("{key}-card"))
         .w_full()
         .min_w(0.0)
-        .gap(8.0)
+        .radius(k.radius.lg)
+        .fill(k.c.layer_01)
+        .border(0.5, k.c.border_muted)
+        .px(16.0)
+        .grid_columns(&[GridTrack::new(0.0, 1.0)])
+        .grid_rows(&row_tracks)
+        .items_stretch();
+    for child in card_children {
+        card = card.child(child);
+    }
+
+    el().key(key)
+        .w_full()
+        .min_w(0.0)
+        .grid_columns(&[GridTrack::new(0.0, 1.0)])
+        .grid_rows(&[GridTrack::fixed(SECTION_HEAD_HEIGHT), GridTrack::fr(1.0)])
+        .gaps(8.0, 0.0)
+        .items_stretch()
         .child(head)
-        .child(
-            col()
-                .key(format!("{key}-card"))
-                .w_full()
-                .min_w(0.0)
-                .radius(k.radius.lg)
-                .fill(k.c.layer_01)
-                .border(0.5, k.c.border_muted)
-                .px(16.0)
-                .child(inner),
-        )
+        .child(card)
 }
 
 /// Generates a 44×44 RGBA radar ring-and-dot tray icon tuned for both dark and light KDE panels.

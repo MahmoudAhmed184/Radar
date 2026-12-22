@@ -1,7 +1,7 @@
 use crate::ui::state::AppState;
 use crate::ui::theme::{MONO_XS, PAGE_TITLE, health_badge_variant, platform_tile, section_card};
 use radar_core::{HealthStatus, Platform};
-use rune::{El, TextEdit, col, icon, row, spacer, text};
+use rune::{El, GridTrack, TextEdit, col, el, icon, row, text};
 use rune_kit::{Badge, BadgeVariant, Button, ButtonVariant, ControlSize, Kit, Switch, TextInput};
 use rune_theme_opencode::icons as ic;
 
@@ -43,6 +43,10 @@ pub fn view(s: &AppState, k: &Kit, hair: f32, compact: bool) -> El {
                 .wrap(),
         );
 
+    let time_w = if compact { 66.0 } else { 74.0 };
+    let field_gap = if compact { 6.0 } else { 8.0 };
+    let label_pr = if compact { 2.0 } else { 4.0 };
+
     let quiet_card = section_card(
         k,
         hair,
@@ -51,6 +55,7 @@ pub fn view(s: &AppState, k: &Kit, hair: f32, compact: bool) -> El {
         None,
         vec![
             row()
+                .key("quiet-toggle-row")
                 .w_full()
                 .py(12.0)
                 .gap(12.0)
@@ -85,35 +90,42 @@ pub fn view(s: &AppState, k: &Kit, hair: f32, compact: bool) -> El {
                         .key("quiet-toggle"),
                 ),
             row()
+                .key("quiet-window-row")
                 .w_full()
                 .py(12.0)
                 .gap(8.0)
                 .center_y()
-                .flex_wrap()
+                .justify_between()
                 .child(
-                    text("Window")
-                        .font(k.ty.ui_medium)
-                        .color(k.c.text_muted)
-                        .pr(4.0),
+                    row()
+                        .gap(field_gap)
+                        .center_y()
+                        .child(
+                            text("Window")
+                                .key("quiet-window-label")
+                                .font(k.ty.ui_medium)
+                                .color(k.c.text_muted)
+                                .single_line()
+                                .pr(label_pr),
+                        )
+                        .child(time_input(
+                            "quiet-start",
+                            "Quiet Hours Start",
+                            time_w,
+                            &s.quiet_start_input,
+                            k,
+                            |st| &mut st.quiet_start_input,
+                        ))
+                        .child(text("–").font(k.ty.ui).color(k.c.text_faint))
+                        .child(time_input(
+                            "quiet-end",
+                            "Quiet Hours End",
+                            time_w,
+                            &s.quiet_end_input,
+                            k,
+                            |st| &mut st.quiet_end_input,
+                        )),
                 )
-                .child(time_input(
-                    "quiet-start",
-                    "Quiet Hours Start",
-                    78.0,
-                    &s.quiet_start_input,
-                    k,
-                    |st| &mut st.quiet_start_input,
-                ))
-                .child(text("–").font(k.ty.ui).color(k.c.text_faint))
-                .child(time_input(
-                    "quiet-end",
-                    "Quiet Hours End",
-                    78.0,
-                    &s.quiet_end_input,
-                    k,
-                    |st| &mut st.quiet_end_input,
-                ))
-                .child(spacer())
                 .child(
                     Button::new("Save")
                         .variant(ButtonVariant::Neutral)
@@ -148,6 +160,7 @@ pub fn view(s: &AppState, k: &Kit, hair: f32, compact: bool) -> El {
         ),
         vec![
             row()
+                .key("server-url-row")
                 .w_full()
                 .py(12.0)
                 .gap(8.0)
@@ -172,35 +185,42 @@ pub fn view(s: &AppState, k: &Kit, hair: f32, compact: bool) -> El {
                         .key("server-url-save"),
                 ),
             row()
+                .key("server-window-row")
                 .w_full()
                 .py(12.0)
                 .gap(8.0)
                 .center_y()
-                .flex_wrap()
+                .justify_between()
                 .child(
-                    text("12h Window")
-                        .font(k.ty.ui_medium)
-                        .color(k.c.text_muted)
-                        .pr(4.0),
+                    row()
+                        .gap(field_gap)
+                        .center_y()
+                        .child(
+                            text("12h Window")
+                                .key("server-window-label")
+                                .font(k.ty.ui_medium)
+                                .color(k.c.text_muted)
+                                .single_line()
+                                .pr(label_pr),
+                        )
+                        .child(time_input(
+                            "server-start",
+                            "Window Start (EET)",
+                            time_w,
+                            &s.server_start_input,
+                            k,
+                            |st| &mut st.server_start_input,
+                        ))
+                        .child(text("–").font(k.ty.ui).color(k.c.text_faint))
+                        .child(time_input(
+                            "server-end",
+                            "Window End (EET)",
+                            time_w,
+                            &s.server_end_input,
+                            k,
+                            |st| &mut st.server_end_input,
+                        )),
                 )
-                .child(time_input(
-                    "server-start",
-                    "Window Start (EET)",
-                    74.0,
-                    &s.server_start_input,
-                    k,
-                    |st| &mut st.server_start_input,
-                ))
-                .child(text("–").font(k.ty.ui).color(k.c.text_faint))
-                .child(time_input(
-                    "server-end",
-                    "Window End (EET)",
-                    74.0,
-                    &s.server_end_input,
-                    k,
-                    |st| &mut st.server_end_input,
-                ))
-                .child(spacer())
                 .child(
                     Button::new("Update")
                         .variant(ButtonVariant::Contrast)
@@ -406,11 +426,14 @@ pub fn view(s: &AppState, k: &Kit, hair: f32, compact: bool) -> El {
         .gap(16.0)
         .child(header)
         .child(
-            row()
+            el().key("settings-top-grid")
                 .w_full()
+                .min_w(0.0)
+                .grid_columns(&[GridTrack::new(0.0, 1.0), GridTrack::new(0.0, 1.0)])
+                .items_stretch()
                 .gap(16.0)
-                .child(col().grow(1.0).min_w(0.0).child(quiet_card))
-                .child(col().grow(1.0).min_w(0.0).child(remote_card)),
+                .child(quiet_card)
+                .child(remote_card),
         )
         .child(health_card)
         .child(storage_card)
