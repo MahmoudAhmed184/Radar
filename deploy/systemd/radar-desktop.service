@@ -1,0 +1,17 @@
+[Unit]
+Description=Radar Desktop Client (KDE Plasma Tray, Zero-GPU Idle)
+After=graphical-session.target network-online.target
+PartOf=graphical-session.target
+
+[Service]
+Type=simple
+# Starts silently into the KDE Plasma StatusNotifierItem tray without initializing GPU.
+ExecStart=%h/.local/bin/radar-desktop --minimized
+Restart=on-failure
+RestartSec=5
+Environment=RUST_LOG=radar_desktop=info,radar_core=info
+# Optional Tailscale server URL override (also configurable in Settings & Health):
+# Environment=RADAR_SERVER_URL=http://100.x.y.z:8787
+
+[Install]
+WantedBy=graphical-session.target

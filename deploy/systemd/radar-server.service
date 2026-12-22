@@ -1,0 +1,30 @@
+[Unit]
+Description=Radar Freelance Job Monitor Server (Tailscale-only)
+After=network-online.target tailscaled.service
+Wants=network-online.target tailscaled.service
+
+[Service]
+Type=simple
+User=radar
+Group=radar
+StateDirectory=radar
+Environment=RADAR_PORT=8787
+Environment=RADAR_DB_PATH=/var/lib/radar/server.db
+# Optional explicit override; otherwise auto-detected strictly via `tailscale ip -4`
+# Environment=RADAR_BIND_IP=100.x.y.z
+Environment=RUST_LOG=radar_server=info,radar_core=info
+ExecStart=/usr/local/bin/radar-server
+Restart=on-failure
+RestartSec=10
+
+# Hardening
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/radar
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+
+[Install]
+WantedBy=multi-user.target
