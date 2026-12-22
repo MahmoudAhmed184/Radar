@@ -129,6 +129,13 @@ fn assert_settings_top_cards_aligned(rt: &Runtime<AppState>, ctx: &str) {
         r_save[0] + r_save[2] <= r_card[0] + r_card[2] + 0.01,
         "{ctx} server-schedule-save overflows remote card: btn={r_save:?}, card={r_card:?}"
     );
+
+    let settings_rect = rect_of(rt, "view-settings");
+    let status_bar = rect_of(rt, "status-bar");
+    assert!(
+        settings_rect[1] + settings_rect[3] <= status_bar[1] + 0.01,
+        "{ctx} view-settings overlaps status-bar: settings={settings_rect:?}, status={status_bar:?}"
+    );
 }
 
 #[test]
@@ -157,6 +164,27 @@ fn settings_top_cards_share_grid_row_header_height_card_height_and_bottom_baseli
     }
 }
 
+fn child_rect(rt: &Runtime<AppState>, parent_key: &str, child_key: &str) -> [f32; 4] {
+    let all = rt.elements();
+    let p = all
+        .iter()
+        .position(|e| e.key.as_deref() == Some(parent_key) && !e.exiting)
+        .unwrap_or_else(|| panic!("missing parent element '{parent_key}'"));
+    let within = |mut i: usize| {
+        while let Some(up) = all[i].parent {
+            if up == p {
+                return true;
+            }
+            i = up;
+        }
+        false
+    };
+    let i = (0..all.len())
+        .find(|&i| !all[i].exiting && all[i].key.as_deref() == Some(child_key) && within(i))
+        .unwrap_or_else(|| panic!("missing child '{child_key}' inside '{parent_key}'"));
+    all[i].rect
+}
+
 #[test]
 fn sidebar_trailing_indicators_align_on_one_vertical_axis() {
     const ROWS: [&str; 8] = [
@@ -183,32 +211,30 @@ fn sidebar_trailing_indicators_align_on_one_vertical_axis() {
         }
 
         let ctx = format!("{}x{}", size.0, size.1);
-        let toggle = rect_of(&rt, "sidebar-toggle");
-        let axis_x = toggle[0] + toggle[2] * 0.5;
-        let first_slot = rect_of(&rt, &format!("{}-trailing", ROWS[0]));
-        assert_close(&format!("{ctx} first slot.w"), first_slot[2], 24.0);
-        assert_close(&format!("{ctx} toggle.cx"), axis_x, 192.0);
+        let first_slot = child_rect(&rt, ROWS[0], "status");
+        assert_close(&format!("{ctx} first slot.w"), first_slot[2], 20.0);
+        let axis_x = first_slot[0] + first_slot[2] * 0.5;
 
         for row_key in ROWS {
             let row = rect_of(&rt, row_key);
-            let slot = rect_of(&rt, &format!("{row_key}-trailing"));
-            let ind = rect_of(&rt, &format!("{row_key}-indicator"));
+            let slot = child_rect(&rt, row_key, "status");
+            let mark = child_rect(&rt, row_key, "status-mark");
 
             assert_close(&format!("{ctx} {row_key} slot.x"), slot[0], first_slot[0]);
-            assert_close(&format!("{ctx} {row_key} slot.w"), slot[2], 24.0);
+            assert_close(&format!("{ctx} {row_key} slot.w"), slot[2], 20.0);
             assert!(
                 slot[0] + slot[2] <= row[0] + row[2] + 0.01,
                 "{ctx} {row_key} slot overflows row: slot={slot:?}, row={row:?}"
             );
 
-            let ind_cx = ind[0] + ind[2] * 0.5;
-            let ind_cy = ind[1] + ind[3] * 0.5;
+            let mark_cx = mark[0] + mark[2] * 0.5;
+            let mark_cy = mark[1] + mark[3] * 0.5;
             let row_cy = row[1] + row[3] * 0.5;
-            assert_close(&format!("{ctx} {row_key} indicator.cx"), ind_cx, axis_x);
-            assert_close(&format!("{ctx} {row_key} indicator.cy"), ind_cy, row_cy);
+            assert_close(&format!("{ctx} {row_key} status-mark.cx"), mark_cx, axis_x);
+            assert_close(&format!("{ctx} {row_key} status-mark.cy"), mark_cy, row_cy);
             assert!(
-                ind[0] >= slot[0] - 0.01 && ind[0] + ind[2] <= slot[0] + slot[2] + 0.01,
-                "{ctx} {row_key} indicator overflows slot: ind={ind:?}, slot={slot:?}"
+                mark[0] >= slot[0] - 0.01 && mark[0] + mark[2] <= slot[0] + slot[2] + 0.01,
+                "{ctx} {row_key} status-mark overflows slot: mark={mark:?}, slot={slot:?}"
             );
         }
     }

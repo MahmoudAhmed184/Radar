@@ -1,8 +1,11 @@
 use crate::ui::state::AppState;
-use crate::ui::theme::{MONO_XS, PAGE_TITLE, health_badge_variant, platform_tile, section_card};
+use crate::ui::theme::{PAGE_TITLE, health_badge_variant, platform_tile, section_card};
 use radar_core::{HealthStatus, Platform};
-use rune::{El, GridTrack, TextEdit, col, el, icon, row, text};
-use rune_kit::{Badge, BadgeVariant, Button, ButtonVariant, ControlSize, Kit, Switch, TextInput};
+use rune::{El, GridTrack, ScrollSpec, TextEdit, Tx, col, el, icon, row, text};
+use rune_kit::{
+    Badge, BadgeVariant, Button, ButtonVariant, ControlSize, Kit, ListRow, ScrollBar, Switch,
+    TextInput,
+};
 use rune_theme_opencode::icons as ic;
 
 fn time_input(
@@ -12,16 +15,18 @@ fn time_input(
     edit: &TextEdit,
     k: &Kit,
     accessor: impl for<'a> Fn(&'a mut AppState) -> &'a mut TextEdit + 'static,
+    on_submit: impl Fn(&mut AppState, &mut Tx) + 'static,
 ) -> El {
     TextInput::new(edit)
         .label(label)
         .width(Some(width))
         .on_edit(accessor)
+        .on_submit(on_submit)
         .build(k)
         .key(key)
 }
 
-pub fn view(s: &AppState, k: &Kit, hair: f32, compact: bool) -> El {
+pub fn view(s: &AppState, k: &Kit, compact: bool) -> El {
     let server_paused = s
         .server_health
         .as_ref()
@@ -30,11 +35,7 @@ pub fn view(s: &AppState, k: &Kit, hair: f32, compact: bool) -> El {
     let header = col()
         .w_full()
         .gap(2.0)
-        .child(
-            text("Settings")
-                .font(PAGE_TITLE)
-                .color(k.c.text_base),
-        )
+        .child(text("Settings").font(PAGE_TITLE).color(k.c.text_base))
         .child(
             text("Quiet hours, Tailscale server controls, platform scraper health, and local storage.")
                 .font(k.ty.ui)
@@ -43,56 +44,39 @@ pub fn view(s: &AppState, k: &Kit, hair: f32, compact: bool) -> El {
                 .wrap(),
         );
 
-    let time_w = if compact { 62.0 } else { 74.0 };
+    let time_w = if compact { 58.0 } else { 72.0 };
     let field_gap = if compact { 6.0 } else { 8.0 };
     let label_pr = if compact { 2.0 } else { 4.0 };
 
     let quiet_card = section_card(
         k,
-        hair,
         "section-quiet",
         "Desktop Quiet Hours (EET)",
         None,
         vec![
-            row()
+            ListRow::new("Suppress popups")
                 .key("quiet-toggle-row")
-                .w_full()
-                .py(12.0)
-                .gap(12.0)
-                .center_y()
-                .child(
-                    col()
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .gap(2.0)
-                        .child(
-                            text("Suppress popups")
-                                .font(k.ty.ui_medium)
-                                .color(k.c.text_base),
-                        )
-                        .child(
-                            text("Matched jobs still save to Unread and update the tray badge without replay.")
-                                .font(k.ty.small)
-                                .color(k.c.text_muted)
-                                .w_full()
-                                .wrap(),
-                        ),
+                .control_size(ControlSize::Large)
+                .description(
+                    "Matched jobs still save to Unread and update the tray badge without replay.",
                 )
-                .child(
+                .trailing(
                     Switch::new(s.quiet_hours.enabled)
+                        .key("quiet-toggle")
                         .label("Quiet Hours Enabled")
                         .hide_label()
                         .on_toggle(|st: &mut AppState| {
                             st.quiet_hours.enabled = !st.quiet_hours.enabled;
                             st.save_quiet_hours();
                         })
-                        .build(k)
-                        .key("quiet-toggle"),
-                ),
+                        .build(k),
+                )
+                .build(k),
             row()
                 .key("quiet-window-row")
                 .w_full()
-                .py(12.0)
+                .px(12.0)
+                .py(10.0)
                 .gap(8.0)
                 .center_y()
                 .justify_between()
@@ -115,6 +99,7 @@ pub fn view(s: &AppState, k: &Kit, hair: f32, compact: bool) -> El {
                             &s.quiet_start_input,
                             k,
                             |st| &mut st.quiet_start_input,
+                            |st, _| st.save_quiet_hours(),
                         ))
                         .child(text("–").font(k.ty.ui).color(k.c.text_faint))
                         .child(time_input(
@@ -124,12 +109,13 @@ pub fn view(s: &AppState, k: &Kit, hair: f32, compact: bool) -> El {
                             &s.quiet_end_input,
                             k,
                             |st| &mut st.quiet_end_input,
+                            |st, _| st.save_quiet_hours(),
                         )),
                 )
                 .child(
                     Button::new("Save")
-                        .variant(ButtonVariant::Neutral)
-                        .control_size(ControlSize::Regular)
+                        .variant(ButtonVariant::Contrast)
+                        .control_size(ControlSize::Large)
                         .on_press(|st: &mut AppState| st.save_quiet_hours())
                         .build(k)
                         .key("quiet-save"),
@@ -139,7 +125,6 @@ pub fn view(s: &AppState, k: &Kit, hair: f32, compact: bool) -> El {
 
     let remote_card = section_card(
         k,
-        hair,
         "section-remote",
         "Remote Server (Tailscale)",
         Some(
@@ -153,33 +138,33 @@ pub fn view(s: &AppState, k: &Kit, hair: f32, compact: bool) -> El {
             } else {
                 ButtonVariant::Neutral
             })
-            .control_size(ControlSize::Small)
             .on_press(|st: &mut AppState| st.toggle_server_pause())
             .build(k)
             .key("server-pause-toggle"),
         ),
         vec![
-            row()
-                .key("server-url-row")
+            el().key("server-url-row")
                 .w_full()
-                .py(12.0)
-                .gap(8.0)
-                .center_y()
+                .px(12.0)
+                .py(10.0)
+                .grid_columns(&[GridTrack::new(0.0, 1.0), GridTrack::auto()])
+                .grid_rows(&[GridTrack::fr(1.0)])
+                .gaps(0.0, 8.0)
+                .items_center()
                 .child(
-                    col().grow(1.0).min_w(0.0).child(
-                        TextInput::new(&s.server_url_input)
-                            .label("Tailscale Server URL")
-                            .leading_icon(&ic::SERVER)
-                            .width(None)
-                            .on_edit(|st: &mut AppState| &mut st.server_url_input)
-                            .build(k)
-                            .key("server-url"),
-                    ),
+                    TextInput::new(&s.server_url_input)
+                        .label("Tailscale Server URL")
+                        .leading_icon(&ic::SERVER)
+                        .width(None)
+                        .on_edit(|st: &mut AppState| &mut st.server_url_input)
+                        .on_submit(|st: &mut AppState, _| st.save_server_url())
+                        .build(k)
+                        .key("server-url"),
                 )
                 .child(
                     Button::new("Connect")
                         .variant(ButtonVariant::Neutral)
-                        .control_size(ControlSize::Regular)
+                        .control_size(ControlSize::Large)
                         .on_press(|st: &mut AppState| st.save_server_url())
                         .build(k)
                         .key("server-url-save"),
@@ -187,7 +172,8 @@ pub fn view(s: &AppState, k: &Kit, hair: f32, compact: bool) -> El {
             row()
                 .key("server-window-row")
                 .w_full()
-                .py(12.0)
+                .px(12.0)
+                .py(10.0)
                 .gap(8.0)
                 .center_y()
                 .justify_between()
@@ -210,6 +196,7 @@ pub fn view(s: &AppState, k: &Kit, hair: f32, compact: bool) -> El {
                             &s.server_start_input,
                             k,
                             |st| &mut st.server_start_input,
+                            |st, _| st.save_server_schedule(),
                         ))
                         .child(text("–").font(k.ty.ui).color(k.c.text_faint))
                         .child(time_input(
@@ -219,12 +206,13 @@ pub fn view(s: &AppState, k: &Kit, hair: f32, compact: bool) -> El {
                             &s.server_end_input,
                             k,
                             |st| &mut st.server_end_input,
+                            |st, _| st.save_server_schedule(),
                         )),
                 )
                 .child(
                     Button::new("Update")
                         .variant(ButtonVariant::Contrast)
-                        .control_size(ControlSize::Regular)
+                        .control_size(ControlSize::Large)
                         .on_press(|st: &mut AppState| st.save_server_schedule())
                         .build(k)
                         .key("server-schedule-save"),
@@ -268,74 +256,45 @@ pub fn view(s: &AppState, k: &Kit, hair: f32, compact: bool) -> El {
                 Platform::Kafiil => "fb-kafiil",
             };
 
-            row()
+            let status_badge = Badge::new(status.as_str().to_uppercase())
+                .variant(health_badge_variant(status))
+                .mono()
+                .build(k);
+            let origin_badge = Badge::new(if local_on { "Local IP" } else { "Azure Server" })
+                .variant(if local_on {
+                    BadgeVariant::Accent
+                } else {
+                    BadgeVariant::Subtle
+                })
+                .build(k);
+
+            ListRow::new(plat.display_name())
                 .key(format!("health-row-{}", plat.as_str()))
-                .w_full()
-                .py(11.0)
-                .gap(14.0)
-                .center_y()
-                .child(platform_tile(plat, 20.0, k))
-                .child(
-                    col()
-                        .w(110.0)
-                        .gap(1.0)
-                        .child(
-                            text(plat.display_name())
-                                .font(k.ty.ui_medium)
-                                .color(k.c.text_base),
-                        )
-                        .child(
-                            text(if local_on { "Local IP" } else { "Azure Server" })
-                                .font(k.ty.small)
-                                .color(if local_on {
-                                    k.c.info.fg
-                                } else {
-                                    k.c.text_faint
-                                }),
-                        ),
-                )
-                .child(
-                    row().w(84.0).center_y().child(
-                        Badge::new(status.as_str().to_uppercase())
-                            .variant(health_badge_variant(status))
-                            .mono()
-                            .build(k),
-                    ),
-                )
-                .child(
-                    col()
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .gap(2.0)
-                        .child(
-                            text(format!("{http_str} — {err_str}"))
-                                .font(k.ty.ui_compact)
-                                .color(k.c.text_base)
-                                .w_full()
-                                .wrap(),
-                        )
-                        .child(text(counts).font(MONO_XS).color(k.c.text_faint)),
-                )
-                .child(
+                .control_size(ControlSize::Large)
+                .leading(platform_tile(plat, 20.0, k))
+                .title_with(move |font, ink| {
                     row()
                         .center_y()
                         .gap(8.0)
-                        .child(text("Local IP").font(k.ty.small).color(k.c.text_muted))
-                        .child(
-                            Switch::new(local_on)
-                                .label(format!("Local Fallback {}", plat.display_name()))
-                                .hide_label()
-                                .on_toggle(move |st: &mut AppState| st.toggle_local_fallback(plat))
-                                .build(k)
-                                .key(toggle_key),
-                        ),
+                        .flex_wrap()
+                        .child(text(plat.display_name()).font(font).color(ink))
+                        .child(status_badge)
+                        .child(origin_badge)
+                })
+                .description(format!("{http_str} — {err_str}  ·  {counts}"))
+                .trailing(
+                    Switch::new(local_on)
+                        .key(toggle_key)
+                        .label("Local IP")
+                        .on_toggle(move |st: &mut AppState| st.toggle_local_fallback(plat))
+                        .build(k),
                 )
+                .build(k)
         })
         .collect();
 
     let health_card = section_card(
         k,
-        hair,
         "section-health",
         "Platform Health & Local Residential-IP Fallback",
         Some(
@@ -347,79 +306,48 @@ pub fn view(s: &AppState, k: &Kit, hair: f32, compact: bool) -> El {
         health_rows,
     );
 
+    let kwallet_badge = Badge::new(if s.kwallet_ready {
+        "KWallet Ready"
+    } else {
+        "KWallet Unavailable"
+    })
+    .icon(&ic::SHIELD)
+    .variant(if s.kwallet_ready {
+        BadgeVariant::Success
+    } else {
+        BadgeVariant::Warning
+    })
+    .build(k);
+
+    let scope_badge = Badge::new(if s.kwallet_has_gemini_key {
+        "v2 key stored"
+    } else {
+        "v1 scope"
+    })
+    .variant(BadgeVariant::Subtle)
+    .build(k);
+
     let storage_card = section_card(
         k,
-        hair,
         "section-storage",
         "Local Storage & V2 Readiness",
         None,
         vec![
-            row()
-                .w_full()
-                .py(12.0)
-                .gap(12.0)
-                .center_y()
-                .child(
-                    row()
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .gap(10.0)
-                        .center_y()
-                        .child(icon(&ic::LOCK, 16.0).color(k.c.icon_muted).a11y_hidden())
-                        .child(
-                            col()
-                                .grow(1.0)
-                                .min_w(0.0)
-                                .gap(2.0)
-                                .child(
-                                    text("SQLite WAL active")
-                                        .font(k.ty.ui_medium)
-                                        .color(k.c.text_base),
-                                )
-                                .child(
-                                    text("Reserved v2 tables: past_proposals, default_templates, system_prompts, drafts")
-                                        .font(MONO_XS)
-                                        .color(k.c.text_faint)
-                                        .w_full()
-                                        .wrap(),
-                                ),
-                        ),
+            ListRow::new("SQLite WAL active")
+                .key("storage-wal-row")
+                .control_size(ControlSize::Large)
+                .leading(icon(&ic::LOCK, 16.0).color(k.c.icon_muted))
+                .description(
+                    "Reserved v2 tables: past_proposals, default_templates, system_prompts, drafts",
                 )
-                .child(
-                    row()
-                        .gap(6.0)
-                        .center_y()
-                        .child(
-                            Badge::new(if s.kwallet_ready {
-                                "KWallet Ready"
-                            } else {
-                                "KWallet Unavailable"
-                            })
-                            .icon(&ic::SHIELD)
-                            .variant(if s.kwallet_ready {
-                                BadgeVariant::Success
-                            } else {
-                                BadgeVariant::Warning
-                            })
-                            .build(k),
-                        )
-                        .child(
-                            Badge::new(if s.kwallet_has_gemini_key {
-                                "v2 key stored"
-                            } else {
-                                "v1 scope"
-                            })
-                            .variant(BadgeVariant::Subtle)
-                            .build(k),
-                        ),
-                ),
+                .trailing_accessory(kwallet_badge)
+                .trailing_accessory(scope_badge)
+                .build(k),
         ],
     );
 
-    col()
-        .key("view-settings")
+    let content = col()
         .w_full()
-        .h_full()
         .min_w(0.0)
         .px(if compact { 16.0 } else { 24.0 })
         .py(18.0)
@@ -436,5 +364,17 @@ pub fn view(s: &AppState, k: &Kit, hair: f32, compact: bool) -> El {
                 .child(remote_card),
         )
         .child(health_card)
-        .child(storage_card)
+        .child(storage_card);
+
+    col()
+        .key("view-settings")
+        .w_full()
+        .grow(1.0)
+        .min_w(0.0)
+        .min_h(0.0)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .child(content)
+        .scroll_bar(k)
 }

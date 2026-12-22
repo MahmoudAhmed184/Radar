@@ -1,9 +1,12 @@
 use crate::ui::state::AppState;
-use crate::ui::theme::{DETAIL_TITLE, MONO_XS, platform_tile, status_dot, triage_badge_variant};
+use crate::ui::theme::{DETAIL_TITLE, platform_tile, status_dot, triage_badge_variant};
 use radar_core::{DesktopJob, JobSource, NotificationState, TriageStatus};
 use radar_storage::JobListFilter;
-use rune::{Color, Direction, El, TextStyle, col, el, icon, row, spacer, text};
-use rune_kit::{Badge, BadgeVariant, Button, ButtonVariant, ControlSize, Divider, Kit};
+use rune::{Direction, El, Tx, col, el, row, spacer, text};
+use rune_kit::{
+    Badge, BadgeVariant, Button, ButtonVariant, Callout, ControlSize, Divider, Kit, ListRow,
+    SegmentedControl,
+};
 use rune_theme_opencode::icons as ic;
 
 fn filter_tab_btn(
@@ -63,29 +66,8 @@ fn job_row(item: &DesktopJob, selected: bool, k: &Kit) -> El {
         .offers_count
         .map(|n| format!("{n} offers"))
         .unwrap_or_else(|| "—".to_string());
+    let posted = item.job.posted_raw.as_deref().unwrap_or("recent");
     let unread_matched = item.triage_status == TriageStatus::Unread && item.is_matched;
-
-    let mut top = row()
-        .w_full()
-        .center_y()
-        .gap(6.0)
-        .child(platform_tile(item.job.platform, 16.0, k))
-        .child(
-            text(item.job.platform.display_name())
-                .font(k.ty.small_medium)
-                .color(k.c.text_muted),
-        );
-    if unread_matched {
-        top = top.child(status_dot(
-            rune_theme_opencode::scale("blue", k.dark, 9),
-            6.0,
-        ));
-    }
-    top = top.child(spacer()).child(
-        text(item.job.posted_raw.as_deref().unwrap_or("recent"))
-            .font(k.ty.small)
-            .color(k.c.text_faint),
-    );
 
     let status_badge = match item.triage_status {
         TriageStatus::Unread if item.is_matched => Some(
@@ -101,83 +83,46 @@ fn job_row(item: &DesktopJob, selected: bool, k: &Kit) -> El {
         ),
     };
 
-    let mut bottom = row()
-        .w_full()
-        .center_y()
-        .gap(8.0)
-        .child(
-            text(format!("{budget} · {offers}"))
-                .font(MONO_XS)
-                .color(k.c.text_muted),
-        )
-        .child(spacer());
-    if let Some(b) = status_badge {
-        bottom = bottom.child(b);
-    }
-
-    col()
+    let title = item.job.title.clone();
+    let mut row_builder = ListRow::new(item.job.title.clone())
         .key(format!("job-row-{job_id}"))
-        .role("button")
-        .label(item.job.title.clone())
-        .focusable(true)
-        .w_full()
-        .min_w(0.0)
-        .px(10.0)
-        .py(9.0)
-        .gap(5.0)
-        .radius(k.radius.md)
-        .fill(if selected {
-            k.c.layer_02
-        } else {
-            Color::TRANSPARENT
-        })
-        .hover(if selected {
-            Color::TRANSPARENT
-        } else {
-            k.c.hover
-        })
-        .on_press(move |s: &mut AppState| {
-            s.selected_job_id = Some(job_id);
-        })
-        .child(top)
-        .child(
-            text(item.job.title.clone())
-                .font(TextStyle::new(13.0, if selected { 560.0 } else { 460.0 }).lh(18.5))
-                .color(k.c.text_base)
+        .control_size(ControlSize::Large)
+        .selected(selected)
+        .leading(platform_tile(item.job.platform, 20.0, k))
+        .title_with(move |font, ink| {
+            text(title)
+                .font(font)
+                .color(ink)
                 .w_full()
                 .wrap()
                 .max_lines(2)
-                .dir(Direction::Auto),
-        )
-        .child(bottom)
-}
-
-fn triage_btn(
-    key: &'static str,
-    label: &'static str,
-    active: bool,
-    job_id: i64,
-    status: TriageStatus,
-    k: &Kit,
-) -> El {
-    Button::new(label)
-        .variant(if active {
-            ButtonVariant::Contrast
-        } else {
-            ButtonVariant::Neutral
+                .dir(Direction::Auto)
         })
-        .control_size(ControlSize::Regular)
-        .pressed(active)
+        .description(format!(
+            "{} · {budget} · {offers} · {posted}",
+            item.job.platform.display_name()
+        ))
         .on_press(move |s: &mut AppState| {
-            s.set_triage(job_id, status);
-        })
-        .build(k)
-        .key(key)
+            s.selected_job_id = Some(job_id);
+        });
+
+    if unread_matched {
+        row_builder = row_builder.trailing_accessory(status_dot(
+            rune_theme_opencode::scale("blue", k.dark, 9),
+            6.0,
+        ));
+    }
+    if let Some(badge) = status_badge {
+        row_builder = row_builder.trailing_accessory(badge);
+    }
+
+    row_builder.build(k)
 }
 
-pub fn view(s: &AppState, k: &Kit, _hair: f32, compact: bool) -> El {
+pub fn view(s: &AppState, k: &Kit, compact: bool) -> El {
     let visible = s.visible_jobs();
     let list_w = if compact { 286.0 } else { 408.0 };
+    let mono_meta = k.ty.caption().mono();
 
     let tabs = row()
         .key("inbox-tabs")
@@ -237,20 +182,15 @@ pub fn view(s: &AppState, k: &Kit, _hair: f32, compact: bool) -> El {
             .grow(1.0)
             .min_h(0.0)
             .px(24.0)
-            .gap(8.0)
             .center()
-            .child(icon(&ic::MAGNIFYING_GLASS, 20.0).color(k.c.icon_faint))
             .child(
-                text("No jobs match this view")
-                    .font(k.ty.ui_medium)
-                    .color(k.c.text_muted),
-            )
-            .child(
-                text("Switch tabs or choose another source from the sidebar.")
-                    .font(k.ty.small)
-                    .color(k.c.text_faint)
-                    .w_full()
-                    .wrap(),
+                el().w_full().max_w(300.0).child(
+                    Callout::neutral()
+                        .icon(&ic::MAGNIFYING_GLASS)
+                        .title("No jobs match this view")
+                        .description("Switch tabs or choose another source from the sidebar.")
+                        .build(k),
+                ),
             )
     } else {
         visible.iter().fold(
@@ -280,6 +220,7 @@ pub fn view(s: &AppState, k: &Kit, _hair: f32, compact: bool) -> El {
         .filter(|sel| visible.iter().any(|v| v.id == sel.id));
 
     let detail_pane = if let Some(item) = selected {
+        let item_id = item.id;
         let open_url = item.job.url.clone();
         let source_label = match item.source {
             JobSource::Server => "Server sync",
@@ -345,7 +286,7 @@ pub fn view(s: &AppState, k: &Kit, _hair: f32, compact: bool) -> El {
                     .child(text("/").font(k.ty.ui).color(k.c.text_faint))
                     .child(
                         text(format!("#{}", item.job.external_id))
-                            .font(MONO_XS)
+                            .font(mono_meta)
                             .color(k.c.text_faint),
                     )
                     .child(
@@ -358,7 +299,7 @@ pub fn view(s: &AppState, k: &Kit, _hair: f32, compact: bool) -> El {
                         Button::new("Open in Browser")
                             .icon(&ic::SQUARE_ARROW_TOP_RIGHT)
                             .variant(ButtonVariant::Contrast)
-                            .control_size(ControlSize::Regular)
+                            .control_size(ControlSize::Large)
                             .on_press(move |st: &mut AppState| {
                                 if !rune::is_headless() {
                                     let _ = open::that_detached(&open_url);
@@ -458,52 +399,44 @@ pub fn view(s: &AppState, k: &Kit, _hair: f32, compact: bool) -> El {
                     .child(desc_body),
             );
 
+        let triage_idx = match item.triage_status {
+            TriageStatus::Unread => 0,
+            TriageStatus::Saved => 1,
+            TriageStatus::Applied => 2,
+            TriageStatus::Dismissed => 3,
+        };
+        let triage_control = SegmentedControl::new(
+            &["Unread", "Saved", "Applied", "Dismissed"],
+            Some(triage_idx),
+        )
+        .key("triage-segmented")
+        .label("Triage")
+        .segment_key(0, "triage-unread")
+        .segment_key(1, "triage-saved")
+        .segment_key(2, "triage-applied")
+        .segment_key(3, "triage-dismissed")
+        .fit()
+        .on_pick(move |st: &mut AppState, i: usize, _: &mut Tx| {
+            let status = match i {
+                0 => TriageStatus::Unread,
+                1 => TriageStatus::Saved,
+                2 => TriageStatus::Applied,
+                _ => TriageStatus::Dismissed,
+            };
+            st.set_triage(item_id, status);
+        })
+        .build(k);
+
         let triage_footer = row()
             .w_full()
             .min_w(0.0)
             .px(if compact { 16.0 } else { 24.0 })
             .py(12.0)
-            .gap(6.0)
+            .gap(8.0)
             .center_y()
             .flex_wrap()
-            .child(
-                text("Triage")
-                    .font(k.ty.small_medium)
-                    .color(k.c.text_faint)
-                    .pr(4.0),
-            )
-            .child(triage_btn(
-                "triage-unread",
-                "Unread",
-                item.triage_status == TriageStatus::Unread,
-                item.id,
-                TriageStatus::Unread,
-                k,
-            ))
-            .child(triage_btn(
-                "triage-saved",
-                "Saved",
-                item.triage_status == TriageStatus::Saved,
-                item.id,
-                TriageStatus::Saved,
-                k,
-            ))
-            .child(triage_btn(
-                "triage-applied",
-                "Applied",
-                item.triage_status == TriageStatus::Applied,
-                item.id,
-                TriageStatus::Applied,
-                k,
-            ))
-            .child(triage_btn(
-                "triage-dismissed",
-                "Dismissed",
-                item.triage_status == TriageStatus::Dismissed,
-                item.id,
-                TriageStatus::Dismissed,
-                k,
-            ))
+            .child(text("Triage").font(k.ty.small_medium).color(k.c.text_faint))
+            .child(triage_control)
             .child(spacer())
             .child(
                 Badge::new(notif_label)
@@ -544,26 +477,24 @@ pub fn view(s: &AppState, k: &Kit, _hair: f32, compact: bool) -> El {
                     .key("inbox-detail-empty")
                     .w_full()
                     .h_full()
-                    .gap(8.0)
+                    .px(24.0)
                     .center()
-                    .child(icon(&ic::FILE_DOCUMENT, 22.0).color(k.c.icon_faint))
                     .child(
-                        text(if visible.is_empty() {
-                            "Nothing to display"
-                        } else {
-                            "Select a job to inspect details"
-                        })
-                        .font(k.ty.ui_medium)
-                        .color(k.c.text_muted),
-                    )
-                    .child(
-                        text(if visible.is_empty() {
-                            "Jobs matching the active filter will appear here."
-                        } else {
-                            "Pick a listing from the list on the left."
-                        })
-                        .font(k.ty.small)
-                        .color(k.c.text_faint),
+                        el().w_full().max_w(300.0).child(
+                            Callout::neutral()
+                                .icon(&ic::FILE_DOCUMENT)
+                                .title(if visible.is_empty() {
+                                    "Nothing to display"
+                                } else {
+                                    "Select a job to inspect details"
+                                })
+                                .description(if visible.is_empty() {
+                                    "Jobs matching the active filter will appear here."
+                                } else {
+                                    "Pick a listing from the list on the left."
+                                })
+                                .build(k),
+                        ),
                     ),
             )
     };

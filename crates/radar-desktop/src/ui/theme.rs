@@ -1,15 +1,11 @@
 use radar_core::{HealthStatus, Platform, TriageStatus};
 use rune::{Color, El, GridTrack, TextStyle, TrayIcon, el, row, text};
-use rune_kit::{BadgeVariant, Kit};
+use rune_kit::{BadgeVariant, Divider, Kit};
 
 /// OpenCode page heading (`15 / 22` semibold, matching `examples/cursed-settings`).
 pub const PAGE_TITLE: TextStyle = TextStyle::new(15.0, 620.0).lh(22.0).tracking(-0.08);
 /// OpenCode detail pane title (`16 / 23` semibold).
 pub const DETAIL_TITLE: TextStyle = TextStyle::new(16.0, 600.0).lh(23.0).tracking(-0.10);
-/// OpenCode card/column section title (`13 / 16` medium).
-pub const SECTION_TITLE: TextStyle = TextStyle::new(13.0, 530.0).lh(16.0);
-/// Compact monospace metadata (`11 / 16` IBM Plex Mono).
-pub const MONO_XS: TextStyle = TextStyle::new(11.0, 450.0).mono().lh(16.0);
 
 /// Returns OpenCode's resolved `rune-kit` token bundle for dark or light appearance.
 pub fn kit(dark: bool) -> &'static Kit {
@@ -86,15 +82,8 @@ pub fn triage_badge_variant(status: TriageStatus) -> BadgeVariant {
 
 const SECTION_HEAD_HEIGHT: f32 = 24.0;
 
-/// OpenCode settings section: fixed-height header above a rounded `layer_01` grid card with hairline dividers.
-pub fn section_card(
-    k: &Kit,
-    hair: f32,
-    key: &str,
-    title: &str,
-    trailing: Option<El>,
-    rows: Vec<El>,
-) -> El {
+/// OpenCode settings section: fixed-height header above a rounded `layer_01` grid card with built-in dividers.
+pub fn section_card(k: &Kit, key: &str, title: &str, trailing: Option<El>, rows: Vec<El>) -> El {
     let mut row_tracks: Vec<GridTrack> = Vec::with_capacity(rows.len() * 2);
     let mut card_children: Vec<El> = Vec::with_capacity(rows.len() * 2);
     let count = rows.len();
@@ -106,13 +95,11 @@ pub fn section_card(
         });
         card_children.push(item);
         if idx + 1 < count {
-            row_tracks.push(GridTrack::fixed(hair));
+            row_tracks.push(GridTrack::auto());
             card_children.push(
-                el().key(format!("{key}-sep-{idx}"))
-                    .h(hair)
-                    .w_full()
-                    .fill(k.c.border_base)
-                    .a11y_hidden(),
+                Divider::horizontal()
+                    .build(k)
+                    .key(format!("{key}-sep-{idx}")),
             );
         }
     }
@@ -126,7 +113,7 @@ pub fn section_card(
         .gap(8.0)
         .child(
             text(title)
-                .font(SECTION_TITLE)
+                .font(k.ty.ui_medium)
                 .color(k.c.text_base)
                 .single_line(),
         );
@@ -141,7 +128,6 @@ pub fn section_card(
         .radius(k.radius.lg)
         .fill(k.c.layer_01)
         .border(0.5, k.c.border_muted)
-        .px(16.0)
         .grid_columns(&[GridTrack::new(0.0, 1.0)])
         .grid_rows(&row_tracks)
         .items_stretch();
