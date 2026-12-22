@@ -1,0 +1,54 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/radar-core",
+    "crates/radar-storage",
+    "crates/radar-server",
+    "crates/radar-desktop",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license-file = "LICENSE"
+rust-version = "1.100"
+
+[workspace.dependencies]
+# Core async & HTTP server/client stack (verified Dec 22, 2026)
+axum = "0.8.9"
+tokio = { version = "1.55.0", features = ["full"] }
+futures-util = "0.3.34"
+async-stream = "0.3.6"
+eventsource-stream = "0.2.3"
+
+# Scraping & TLS/HTTP2 browser impersonation
+wreq = { version = "0.16.5", features = ["cookies", "gzip", "brotli", "deflate", "zstd", "json", "stream", "prefix-symbols"] }
+wreq-util = { version = "0.2.1", features = ["emulation"] }
+scraper = "0.29.0"
+
+# Storage
+rusqlite = { version = "0.44.0", features = ["bundled"] }
+
+# Domain & utilities
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+chrono = { version = "0.4.46", features = ["serde"] }
+regex = "1.13.2"
+url = "2.5.9"
+rand = "0.10.5"
+thiserror = "2"
+tracing = "0.1.45"
+tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }
+clap = { version = "4.6.10", features = ["derive", "env"] }
+directories = "6.0.0"
+open = "5.4.5"
+tempfile = "3"
+
+# Internal workspace crates
+radar-core = { path = "crates/radar-core" }
+radar-storage = { path = "crates/radar-storage" }
+radar-server = { path = "crates/radar-server" }
+
+# Pinned Rune desktop stack (dev commit c0c6c65f1516458136389c8c93b66e73a67eea2a)
+rune = { git = "https://github.com/anomalyco/rune", rev = "c0c6c65f1516458136389c8c93b66e73a67eea2a", default-features = true }
+rune-notify = { git = "https://github.com/anomalyco/rune", rev = "c0c6c65f1516458136389c8c93b66e73a67eea2a" }
