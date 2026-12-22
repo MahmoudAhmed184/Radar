@@ -15,8 +15,12 @@ pub fn fold_digits(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     for ch in input.chars() {
         let mapped = match ch {
-            '\u{0660}'..='\u{0669}' => char::from_u32('0' as u32 + (ch as u32 - 0x0660)).unwrap_or(ch),
-            '\u{06F0}'..='\u{06F9}' => char::from_u32('0' as u32 + (ch as u32 - 0x06F0)).unwrap_or(ch),
+            '\u{0660}'..='\u{0669}' => {
+                char::from_u32('0' as u32 + (ch as u32 - 0x0660)).unwrap_or(ch)
+            }
+            '\u{06F0}'..='\u{06F9}' => {
+                char::from_u32('0' as u32 + (ch as u32 - 0x06F0)).unwrap_or(ch)
+            }
             '\u{066B}' => '.',
             '\u{066C}' => ',',
             other => other,
@@ -172,10 +176,12 @@ pub fn parse_offers_count(raw: &str) -> Option<u32> {
         return Some(n);
     }
 
-    if norm.contains("عرض واحد") || norm.contains("تعليق واحد") || norm.contains("متقدم واحد") {
+    if norm.contains("عرض واحد") || norm.contains("تعليق واحد") || norm.contains("متقدم واحد")
+    {
         return Some(1);
     }
-    if norm.contains("عرضان") || norm.contains("عرضين") || norm.contains("تعليقان") {
+    if norm.contains("عرضان") || norm.contains("عرضين") || norm.contains("تعليقان")
+    {
         return Some(2);
     }
 

@@ -14,7 +14,11 @@ fn labeled_input(
     col()
         .w_full()
         .gap(4.0)
-        .child(text(label).font(crate::ui::theme::MICRO).color(p.theme.text_secondary))
+        .child(
+            text(label)
+                .font(crate::ui::theme::MICRO)
+                .color(p.theme.text_secondary),
+        )
         .child(
             el().w_full()
                 .h(34.0)
@@ -54,55 +58,66 @@ fn toggle_pill(
         .fill(if active { p.accent } else { p.surface_alt })
         .border(1.0, if active { p.accent } else { p.border_subtle })
         .on_press(on_press)
-        .child(
-            text(label)
-                .font(type_::LABEL)
-                .color(if active { p.on_accent } else { p.theme.text }),
-        )
+        .child(text(label).font(type_::LABEL).color(if active {
+            p.on_accent
+        } else {
+            p.theme.text
+        }))
 }
 
 pub fn view(s: &AppState, p: Palette) -> El {
     // Left sidebar: saved profiles + New button
-    let profiles_list = s.profiles.iter().fold(
-        col().w_full().gap(8.0),
-        |c, prof| {
-            let pid = prof.id;
-            let selected = s.selected_profile_id == Some(pid);
-            let prof_clone = prof.clone();
-            c.child(
-                row()
-                    .key(format!("profile-row-{pid}"))
-                    .role("button")
-                    .label(prof.name.clone())
-                    .focusable(true)
-                    .w_full()
-                    .padding(12.0)
-                    .items_center()
-                    .gap(8.0)
-                    .radius(radius::MD)
-                    .fill(if selected { p.selected_bg } else { p.theme.card })
-                    .border(1.0, if selected { p.accent } else { p.border_subtle })
-                    .on_press(move |st: &mut AppState| {
-                        st.selected_profile_id = Some(pid);
-                        st.draft = ProfileDraft::from_profile(&prof_clone);
-                        st.recompute_dry_run();
-                    })
-                    .child(
-                        col().grow(1.0).gap(2.0)
-                            .child(text(prof.name.clone()).font(type_::BODY).color(p.theme.text))
-                            .child(
-                                text(format!(
-                                    "{} · {} keywords",
-                                    if prof.enabled { "Active" } else { "Disabled" },
-                                    prof.include_keywords.len()
-                                ))
-                                .font(crate::ui::theme::MICRO)
-                                .color(if prof.enabled { p.success } else { p.theme.text_secondary }),
-                            ),
-                    ),
-            )
-        },
-    );
+    let profiles_list = s.profiles.iter().fold(col().w_full().gap(8.0), |c, prof| {
+        let pid = prof.id;
+        let selected = s.selected_profile_id == Some(pid);
+        let prof_clone = prof.clone();
+        c.child(
+            row()
+                .key(format!("profile-row-{pid}"))
+                .role("button")
+                .label(prof.name.clone())
+                .focusable(true)
+                .w_full()
+                .padding(12.0)
+                .items_center()
+                .gap(8.0)
+                .radius(radius::MD)
+                .fill(if selected {
+                    p.selected_bg
+                } else {
+                    p.theme.card
+                })
+                .border(1.0, if selected { p.accent } else { p.border_subtle })
+                .on_press(move |st: &mut AppState| {
+                    st.selected_profile_id = Some(pid);
+                    st.draft = ProfileDraft::from_profile(&prof_clone);
+                    st.recompute_dry_run();
+                })
+                .child(
+                    col()
+                        .grow(1.0)
+                        .gap(2.0)
+                        .child(
+                            text(prof.name.clone())
+                                .font(type_::BODY)
+                                .color(p.theme.text),
+                        )
+                        .child(
+                            text(format!(
+                                "{} · {} keywords",
+                                if prof.enabled { "Active" } else { "Disabled" },
+                                prof.include_keywords.len()
+                            ))
+                            .font(crate::ui::theme::MICRO)
+                            .color(if prof.enabled {
+                                p.success
+                            } else {
+                                p.theme.text_secondary
+                            }),
+                        ),
+                ),
+        )
+    });
 
     let left_col = col()
         .w(280.0)
@@ -112,7 +127,11 @@ pub fn view(s: &AppState, p: Palette) -> El {
             row()
                 .w_full()
                 .items_center()
-                .child(text("Filter Profiles").font(type_::TITLE).color(p.theme.text))
+                .child(
+                    text("Filter Profiles")
+                        .font(type_::TITLE)
+                        .color(p.theme.text),
+                )
                 .child(el().grow(1.0))
                 .child(
                     row()
@@ -152,14 +171,20 @@ pub fn view(s: &AppState, p: Palette) -> El {
             Platform::Nafezly => "fp-nafezly",
             Platform::Kafiil => "fp-kafiil",
         };
-        r.child(toggle_pill(key, plat.display_name(), active, p, move |st: &mut AppState| {
-            if let Some(pos) = st.draft.platforms.iter().position(|x| *x == plat) {
-                st.draft.platforms.remove(pos);
-            } else {
-                st.draft.platforms.push(plat);
-            }
-            st.recompute_dry_run();
-        }))
+        r.child(toggle_pill(
+            key,
+            plat.display_name(),
+            active,
+            p,
+            move |st: &mut AppState| {
+                if let Some(pos) = st.draft.platforms.iter().position(|x| *x == plat) {
+                    st.draft.platforms.remove(pos);
+                } else {
+                    st.draft.platforms.push(plat);
+                }
+                st.recompute_dry_run();
+            },
+        ))
     });
 
     let editor = col()
@@ -180,16 +205,31 @@ pub fn view(s: &AppState, p: Palette) -> El {
                 .child(el().grow(1.0))
                 .child(toggle_pill(
                     "fp-enabled",
-                    if s.draft.enabled { "Enabled" } else { "Disabled" },
+                    if s.draft.enabled {
+                        "Enabled"
+                    } else {
+                        "Disabled"
+                    },
                     s.draft.enabled,
                     p,
                     |st: &mut AppState| st.draft.enabled = !st.draft.enabled,
                 )),
         )
-        .child(labeled_input("Profile Name", "fp-name", &s.draft.name, p, |st| &mut st.draft.name))
+        .child(labeled_input(
+            "Profile Name",
+            "fp-name",
+            &s.draft.name,
+            p,
+            |st| &mut st.draft.name,
+        ))
         .child(
-            col().gap(4.0)
-                .child(text("Platforms").font(crate::ui::theme::MICRO).color(p.theme.text_secondary))
+            col()
+                .gap(4.0)
+                .child(
+                    text("Platforms")
+                        .font(crate::ui::theme::MICRO)
+                        .color(p.theme.text_secondary),
+                )
                 .child(platform_toggles),
         )
         .child(labeled_input(
@@ -203,7 +243,11 @@ pub fn view(s: &AppState, p: Palette) -> El {
             row()
                 .gap(8.0)
                 .items_center()
-                .child(text("Include Mode:").font(crate::ui::theme::MICRO).color(p.theme.text_secondary))
+                .child(
+                    text("Include Mode:")
+                        .font(crate::ui::theme::MICRO)
+                        .color(p.theme.text_secondary),
+                )
                 .child(toggle_pill(
                     "fp-mode-any",
                     "Match ANY",
@@ -243,9 +287,27 @@ pub fn view(s: &AppState, p: Palette) -> El {
             row()
                 .w_full()
                 .gap(10.0)
-                .child(col().grow(1.0).child(labeled_input("Min Budget (USD)", "fp-min-budget", &s.draft.min_budget, p, |st| &mut st.draft.min_budget)))
-                .child(col().grow(1.0).child(labeled_input("Max Budget (USD)", "fp-max-budget", &s.draft.max_budget, p, |st| &mut st.draft.max_budget)))
-                .child(col().grow(1.0).child(labeled_input("Max Offers", "fp-max-offers", &s.draft.max_offers, p, |st| &mut st.draft.max_offers))),
+                .child(col().grow(1.0).child(labeled_input(
+                    "Min Budget (USD)",
+                    "fp-min-budget",
+                    &s.draft.min_budget,
+                    p,
+                    |st| &mut st.draft.min_budget,
+                )))
+                .child(col().grow(1.0).child(labeled_input(
+                    "Max Budget (USD)",
+                    "fp-max-budget",
+                    &s.draft.max_budget,
+                    p,
+                    |st| &mut st.draft.max_budget,
+                )))
+                .child(col().grow(1.0).child(labeled_input(
+                    "Max Offers",
+                    "fp-max-offers",
+                    &s.draft.max_offers,
+                    p,
+                    |st| &mut st.draft.max_offers,
+                ))),
         )
         .child(
             toggle_pill(
@@ -285,7 +347,11 @@ pub fn view(s: &AppState, p: Palette) -> El {
                                 st.dry_run.matched_count, st.dry_run.total_evaluated
                             );
                         })
-                        .child(text("Dry-Run Preview").font(type_::LABEL).color(p.theme.text)),
+                        .child(
+                            text("Dry-Run Preview")
+                                .font(type_::LABEL)
+                                .color(p.theme.text),
+                        ),
                 )
                 .child(
                     row()
@@ -322,9 +388,11 @@ pub fn view(s: &AppState, p: Palette) -> El {
         );
 
     // Right column: Live dry-run preview
-    let sample_rows = s.dry_run.samples.iter().fold(
-        col().w_full().gap(8.0),
-        |c, job| {
+    let sample_rows = s
+        .dry_run
+        .samples
+        .iter()
+        .fold(col().w_full().gap(8.0), |c, job| {
             let (fg, bg) = p.platform_colors(job.platform);
             c.child(
                 col()
@@ -342,7 +410,11 @@ pub fn view(s: &AppState, p: Palette) -> El {
                             .items_center()
                             .radius(radius::SM)
                             .fill(bg)
-                            .child(text(job.platform.display_name()).font(crate::ui::theme::MICRO).color(fg)),
+                            .child(
+                                text(job.platform.display_name())
+                                    .font(crate::ui::theme::MICRO)
+                                    .color(fg),
+                            ),
                     )
                     .child(
                         text(job.title.clone())
@@ -353,8 +425,7 @@ pub fn view(s: &AppState, p: Palette) -> El {
                             .max_lines(2),
                     ),
             )
-        },
-    );
+        });
 
     let preview_col = col()
         .key("filter-preview")
@@ -365,7 +436,11 @@ pub fn view(s: &AppState, p: Palette) -> El {
         .radius(radius::LG)
         .fill(p.theme.card)
         .border(1.0, p.border_subtle)
-        .child(text("Live Dry-Run Preview").font(type_::TITLE).color(p.theme.text))
+        .child(
+            text("Live Dry-Run Preview")
+                .font(type_::TITLE)
+                .color(p.theme.text),
+        )
         .child(
             row()
                 .w_full()
@@ -382,13 +457,13 @@ pub fn view(s: &AppState, p: Palette) -> El {
                     .color(p.accent),
                 ),
         )
-        .child(
-            if s.dry_run.samples.is_empty() {
-                text("No local jobs matched this draft profile.").font(type_::BODY).color(p.theme.text_secondary)
-            } else {
-                sample_rows
-            },
-        );
+        .child(if s.dry_run.samples.is_empty() {
+            text("No local jobs matched this draft profile.")
+                .font(type_::BODY)
+                .color(p.theme.text_secondary)
+        } else {
+            sample_rows
+        });
 
     row()
         .key("view-filters")

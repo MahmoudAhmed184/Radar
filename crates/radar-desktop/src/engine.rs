@@ -228,7 +228,10 @@ impl DesktopEngine {
                     }
                 }
                 Ok(r) => {
-                    warn!(status = r.status().as_u16(), "SSE endpoint returned non-200");
+                    warn!(
+                        status = r.status().as_u16(),
+                        "SSE endpoint returned non-200"
+                    );
                 }
                 Err(err) => {
                     warn!(error = %err, "SSE connect failed");
@@ -311,12 +314,18 @@ impl DesktopEngine {
         let adapter = LocalFallbackStoreAdapter {
             store: self.store.clone(),
         };
-        let scraper = ScraperEngine::for_local_fallback(
-            Arc::clone(&self.transport),
-            Arc::clone(&self.clock),
-        );
+        let scraper =
+            ScraperEngine::for_local_fallback(Arc::clone(&self.transport), Arc::clone(&self.clock));
         let result = scraper
-            .poll_platform(platform, entry.health, &adapter, true, false, "00:00", "00:00")
+            .poll_platform(
+                platform,
+                entry.health,
+                &adapter,
+                true,
+                false,
+                "00:00",
+                "00:00",
+            )
             .await;
 
         let mut inserted = 0usize;

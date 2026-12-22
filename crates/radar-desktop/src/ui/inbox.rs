@@ -35,11 +35,11 @@ fn filter_tab(
                 s.selected_job_id = Some(first.id);
             }
         })
-        .child(
-            text(label)
-                .font(type_::LABEL)
-                .color(if active { p.on_accent } else { p.theme.text }),
-        )
+        .child(text(label).font(type_::LABEL).color(if active {
+            p.on_accent
+        } else {
+            p.theme.text
+        }))
 }
 
 fn platform_chip(
@@ -69,11 +69,11 @@ fn platform_chip(
                 s.jobs = jobs;
             }
         })
-        .child(
-            text(label)
-                .font(crate::ui::theme::MICRO)
-                .color(if active { p.accent } else { p.theme.text_secondary }),
-        )
+        .child(text(label).font(crate::ui::theme::MICRO).color(if active {
+            p.accent
+        } else {
+            p.theme.text_secondary
+        }))
 }
 
 fn format_budget(job: &DesktopJob) -> String {
@@ -115,7 +115,11 @@ fn job_row_card(item: &DesktopJob, selected: bool, p: Palette) -> El {
         .padding(12.0)
         .gap(6.0)
         .radius(radius::MD)
-        .fill(if selected { p.selected_bg } else { p.theme.card })
+        .fill(if selected {
+            p.selected_bg
+        } else {
+            p.theme.card
+        })
         .border(1.0, if selected { p.accent } else { p.border_subtle })
         .on_press(move |s: &mut AppState| {
             s.selected_job_id = Some(job_id);
@@ -125,8 +129,16 @@ fn job_row_card(item: &DesktopJob, selected: bool, p: Palette) -> El {
                 .w_full()
                 .items_center()
                 .gap(6.0)
-                .child(badge(item.job.platform.display_name().to_string(), plat_fg, plat_bg))
-                .child(badge(item.triage_status.display_name().to_string(), tri_fg, tri_bg))
+                .child(badge(
+                    item.job.platform.display_name().to_string(),
+                    plat_fg,
+                    plat_bg,
+                ))
+                .child(badge(
+                    item.triage_status.display_name().to_string(),
+                    tri_fg,
+                    tri_bg,
+                ))
                 .child(el().grow(1.0))
                 .child(
                     text(item.job.posted_raw.as_deref().unwrap_or("recent"))
@@ -148,7 +160,11 @@ fn job_row_card(item: &DesktopJob, selected: bool, p: Palette) -> El {
                 .items_center()
                 .gap(12.0)
                 .child(text(budget).font(type_::LABEL).color(p.theme.text))
-                .child(text(offers).font(crate::ui::theme::MICRO).color(p.theme.text_secondary))
+                .child(
+                    text(offers)
+                        .font(crate::ui::theme::MICRO)
+                        .color(p.theme.text_secondary),
+                )
                 .child(el().grow(1.0))
                 .child(
                     text(if item.is_matched { "MATCHED" } else { "" })
@@ -181,21 +197,20 @@ fn triage_button(
         .on_press(move |s: &mut AppState| {
             s.set_triage(job_id, status);
         })
-        .child(
-            text(label)
-                .font(type_::LABEL)
-                .color(if active { p.on_accent } else { p.theme.text }),
-        )
+        .child(text(label).font(type_::LABEL).color(if active {
+            p.on_accent
+        } else {
+            p.theme.text
+        }))
 }
 
 pub fn view(s: &AppState, p: Palette) -> El {
     let visible = s.visible_jobs();
     let list_col = visible
         .iter()
-        .fold(
-            col().key("inbox-list").w_full().gap(8.0),
-            |c, item| c.child(job_row_card(item, s.selected_job_id == Some(item.id), p)),
-        );
+        .fold(col().key("inbox-list").w_full().gap(8.0), |c, item| {
+            c.child(job_row_card(item, s.selected_job_id == Some(item.id), p))
+        });
 
     let list_pane = col()
         .w(430.0)
@@ -205,38 +220,106 @@ pub fn view(s: &AppState, p: Palette) -> El {
             row()
                 .w_full()
                 .gap(6.0)
-                .child(filter_tab("tab-all", "All", s.inbox_filter == JobListFilter::All, p, JobListFilter::All))
-                .child(filter_tab("tab-matched", "Matched", s.inbox_filter == JobListFilter::Matched, p, JobListFilter::Matched))
-                .child(filter_tab("tab-unread", "Unread", s.inbox_filter == JobListFilter::Unread, p, JobListFilter::Unread))
-                .child(filter_tab("tab-saved", "Saved", s.inbox_filter == JobListFilter::Saved, p, JobListFilter::Saved))
-                .child(filter_tab("tab-applied", "Applied", s.inbox_filter == JobListFilter::Applied, p, JobListFilter::Applied))
-                .child(filter_tab("tab-dismissed", "Dismissed", s.inbox_filter == JobListFilter::Dismissed, p, JobListFilter::Dismissed)),
+                .child(filter_tab(
+                    "tab-all",
+                    "All",
+                    s.inbox_filter == JobListFilter::All,
+                    p,
+                    JobListFilter::All,
+                ))
+                .child(filter_tab(
+                    "tab-matched",
+                    "Matched",
+                    s.inbox_filter == JobListFilter::Matched,
+                    p,
+                    JobListFilter::Matched,
+                ))
+                .child(filter_tab(
+                    "tab-unread",
+                    "Unread",
+                    s.inbox_filter == JobListFilter::Unread,
+                    p,
+                    JobListFilter::Unread,
+                ))
+                .child(filter_tab(
+                    "tab-saved",
+                    "Saved",
+                    s.inbox_filter == JobListFilter::Saved,
+                    p,
+                    JobListFilter::Saved,
+                ))
+                .child(filter_tab(
+                    "tab-applied",
+                    "Applied",
+                    s.inbox_filter == JobListFilter::Applied,
+                    p,
+                    JobListFilter::Applied,
+                ))
+                .child(filter_tab(
+                    "tab-dismissed",
+                    "Dismissed",
+                    s.inbox_filter == JobListFilter::Dismissed,
+                    p,
+                    JobListFilter::Dismissed,
+                )),
         )
         .child(
             row()
                 .w_full()
                 .gap(6.0)
-                .child(platform_chip("plat-all", "All Sites", s.platform_filter.is_none(), p, None))
-                .child(platform_chip("plat-mostaql", "Mostaql", s.platform_filter == Some(Platform::Mostaql), p, Some(Platform::Mostaql)))
-                .child(platform_chip("plat-khamsat", "Khamsat", s.platform_filter == Some(Platform::Khamsat), p, Some(Platform::Khamsat)))
-                .child(platform_chip("plat-nafezly", "Nafezly", s.platform_filter == Some(Platform::Nafezly), p, Some(Platform::Nafezly)))
-                .child(platform_chip("plat-kafiil", "Kafiil", s.platform_filter == Some(Platform::Kafiil), p, Some(Platform::Kafiil))),
+                .child(platform_chip(
+                    "plat-all",
+                    "All Sites",
+                    s.platform_filter.is_none(),
+                    p,
+                    None,
+                ))
+                .child(platform_chip(
+                    "plat-mostaql",
+                    "Mostaql",
+                    s.platform_filter == Some(Platform::Mostaql),
+                    p,
+                    Some(Platform::Mostaql),
+                ))
+                .child(platform_chip(
+                    "plat-khamsat",
+                    "Khamsat",
+                    s.platform_filter == Some(Platform::Khamsat),
+                    p,
+                    Some(Platform::Khamsat),
+                ))
+                .child(platform_chip(
+                    "plat-nafezly",
+                    "Nafezly",
+                    s.platform_filter == Some(Platform::Nafezly),
+                    p,
+                    Some(Platform::Nafezly),
+                ))
+                .child(platform_chip(
+                    "plat-kafiil",
+                    "Kafiil",
+                    s.platform_filter == Some(Platform::Kafiil),
+                    p,
+                    Some(Platform::Kafiil),
+                )),
         )
-        .child(
-            if visible.is_empty() {
-                col()
-                    .w_full()
-                    .grow(1.0)
-                    .items_center()
-                    .justify_center()
-                    .radius(radius::MD)
-                    .fill(p.theme.card)
-                    .border(1.0, p.border_subtle)
-                    .child(text("No jobs match this view yet.").font(type_::BODY).color(p.theme.text_secondary))
-            } else {
-                list_col
-            },
-        );
+        .child(if visible.is_empty() {
+            col()
+                .w_full()
+                .grow(1.0)
+                .items_center()
+                .justify_center()
+                .radius(radius::MD)
+                .fill(p.theme.card)
+                .border(1.0, p.border_subtle)
+                .child(
+                    text("No jobs match this view yet.")
+                        .font(type_::BODY)
+                        .color(p.theme.text_secondary),
+                )
+        } else {
+            list_col
+        });
 
     let detail_pane = if let Some(item) = s.selected_job() {
         let (plat_fg, plat_bg) = p.platform_colors(item.job.platform);
@@ -276,9 +359,21 @@ pub fn view(s: &AppState, p: Palette) -> El {
                     .w_full()
                     .items_center()
                     .gap(8.0)
-                    .child(badge(item.job.platform.display_name().to_string(), plat_fg, plat_bg))
-                    .child(badge(item.triage_status.display_name().to_string(), tri_fg, tri_bg))
-                    .child(badge(notif_label.to_string(), p.theme.text_secondary, p.muted_soft))
+                    .child(badge(
+                        item.job.platform.display_name().to_string(),
+                        plat_fg,
+                        plat_bg,
+                    ))
+                    .child(badge(
+                        item.triage_status.display_name().to_string(),
+                        tri_fg,
+                        tri_bg,
+                    ))
+                    .child(badge(
+                        notif_label.to_string(),
+                        p.theme.text_secondary,
+                        p.muted_soft,
+                    ))
                     .child(el().grow(1.0))
                     .child(
                         row()
@@ -298,7 +393,11 @@ pub fn view(s: &AppState, p: Palette) -> El {
                                 }
                                 s.status_message = format!("Opened {open_url} in browser");
                             })
-                            .child(text("Open in Browser").font(type_::LABEL).color(p.on_accent)),
+                            .child(
+                                text("Open in Browser")
+                                    .font(type_::LABEL)
+                                    .color(p.on_accent),
+                            ),
                     ),
             )
             .child(
@@ -317,22 +416,46 @@ pub fn view(s: &AppState, p: Palette) -> El {
                     .fill(p.surface_alt)
                     .border(1.0, p.border_subtle)
                     .child(
-                        col().gap(2.0)
-                            .child(text("Budget").font(crate::ui::theme::MICRO).color(p.theme.text_secondary))
-                            .child(text(format_budget(item)).font(type_::BODY).color(p.theme.text)),
-                    )
-                    .child(
-                        col().gap(2.0)
-                            .child(text("Existing Offers").font(crate::ui::theme::MICRO).color(p.theme.text_secondary))
+                        col()
+                            .gap(2.0)
                             .child(
-                                text(item.job.offers_count.map(|n| n.to_string()).unwrap_or_else(|| "—".into()))
+                                text("Budget")
+                                    .font(crate::ui::theme::MICRO)
+                                    .color(p.theme.text_secondary),
+                            )
+                            .child(
+                                text(format_budget(item))
                                     .font(type_::BODY)
                                     .color(p.theme.text),
                             ),
                     )
                     .child(
-                        col().gap(2.0)
-                            .child(text("Category").font(crate::ui::theme::MICRO).color(p.theme.text_secondary))
+                        col()
+                            .gap(2.0)
+                            .child(
+                                text("Existing Offers")
+                                    .font(crate::ui::theme::MICRO)
+                                    .color(p.theme.text_secondary),
+                            )
+                            .child(
+                                text(
+                                    item.job
+                                        .offers_count
+                                        .map(|n| n.to_string())
+                                        .unwrap_or_else(|| "—".into()),
+                                )
+                                .font(type_::BODY)
+                                .color(p.theme.text),
+                            ),
+                    )
+                    .child(
+                        col()
+                            .gap(2.0)
+                            .child(
+                                text("Category")
+                                    .font(crate::ui::theme::MICRO)
+                                    .color(p.theme.text_secondary),
+                            )
                             .child(
                                 text(item.job.category.as_deref().unwrap_or("Uncategorized"))
                                     .font(type_::BODY)
@@ -340,21 +463,26 @@ pub fn view(s: &AppState, p: Palette) -> El {
                             ),
                     )
                     .child(
-                        col().gap(2.0)
-                            .child(text("Origin").font(crate::ui::theme::MICRO).color(p.theme.text_secondary))
+                        col()
+                            .gap(2.0)
+                            .child(
+                                text("Origin")
+                                    .font(crate::ui::theme::MICRO)
+                                    .color(p.theme.text_secondary),
+                            )
                             .child(text(source_label).font(type_::BODY).color(p.theme.text)),
                     ),
             )
             .child(tags_row)
-            .child(
-                if matched_names.is_empty() {
-                    text("Matched Profiles: None").font(crate::ui::theme::MICRO).color(p.theme.text_secondary)
-                } else {
-                    text(format!("Matched Profiles: {}", matched_names.join(", ")))
-                        .font(crate::ui::theme::MICRO)
-                        .color(p.success)
-                },
-            )
+            .child(if matched_names.is_empty() {
+                text("Matched Profiles: None")
+                    .font(crate::ui::theme::MICRO)
+                    .color(p.theme.text_secondary)
+            } else {
+                text(format!("Matched Profiles: {}", matched_names.join(", ")))
+                    .font(crate::ui::theme::MICRO)
+                    .color(p.success)
+            })
             .child(
                 col()
                     .w_full()
@@ -380,11 +508,43 @@ pub fn view(s: &AppState, p: Palette) -> El {
                     .w_full()
                     .items_center()
                     .gap(8.0)
-                    .child(text("Triage:").font(type_::LABEL).color(p.theme.text_secondary))
-                    .child(triage_button("triage-unread", "Unread", item.triage_status == TriageStatus::Unread, p, item.id, TriageStatus::Unread))
-                    .child(triage_button("triage-saved", "Saved", item.triage_status == TriageStatus::Saved, p, item.id, TriageStatus::Saved))
-                    .child(triage_button("triage-applied", "Applied", item.triage_status == TriageStatus::Applied, p, item.id, TriageStatus::Applied))
-                    .child(triage_button("triage-dismissed", "Dismissed", item.triage_status == TriageStatus::Dismissed, p, item.id, TriageStatus::Dismissed)),
+                    .child(
+                        text("Triage:")
+                            .font(type_::LABEL)
+                            .color(p.theme.text_secondary),
+                    )
+                    .child(triage_button(
+                        "triage-unread",
+                        "Unread",
+                        item.triage_status == TriageStatus::Unread,
+                        p,
+                        item.id,
+                        TriageStatus::Unread,
+                    ))
+                    .child(triage_button(
+                        "triage-saved",
+                        "Saved",
+                        item.triage_status == TriageStatus::Saved,
+                        p,
+                        item.id,
+                        TriageStatus::Saved,
+                    ))
+                    .child(triage_button(
+                        "triage-applied",
+                        "Applied",
+                        item.triage_status == TriageStatus::Applied,
+                        p,
+                        item.id,
+                        TriageStatus::Applied,
+                    ))
+                    .child(triage_button(
+                        "triage-dismissed",
+                        "Dismissed",
+                        item.triage_status == TriageStatus::Dismissed,
+                        p,
+                        item.id,
+                        TriageStatus::Dismissed,
+                    )),
             )
     } else {
         col()
@@ -395,8 +555,18 @@ pub fn view(s: &AppState, p: Palette) -> El {
             .radius(radius::LG)
             .fill(p.theme.card)
             .border(1.0, p.border_subtle)
-            .child(text("Select a job to inspect details.").font(type_::BODY).color(p.theme.text_secondary))
+            .child(
+                text("Select a job to inspect details.")
+                    .font(type_::BODY)
+                    .color(p.theme.text_secondary),
+            )
     };
 
-    row().key("view-inbox").w_full().h_full().gap(16.0).child(list_pane).child(detail_pane)
+    row()
+        .key("view-inbox")
+        .w_full()
+        .h_full()
+        .gap(16.0)
+        .child(list_pane)
+        .child(detail_pane)
 }

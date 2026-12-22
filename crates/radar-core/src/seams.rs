@@ -89,7 +89,10 @@ impl HttpResponse {
             return Some(secs);
         }
         if let Ok(dt) = DateTime::parse_from_rfc2822(raw) {
-            let delta = dt.with_timezone(&Utc).signed_duration_since(now).num_seconds();
+            let delta = dt
+                .with_timezone(&Utc)
+                .signed_duration_since(now)
+                .num_seconds();
             return Some(delta.max(0) as u64);
         }
         None

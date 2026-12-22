@@ -27,8 +27,19 @@ fn nav_button(
         .items_center()
         .gap(8.0)
         .radius(radius::MD)
-        .fill(if active { p.accent_soft } else { rune::Color::TRANSPARENT })
-        .border(1.0, if active { p.accent } else { rune::Color::TRANSPARENT })
+        .fill(if active {
+            p.accent_soft
+        } else {
+            rune::Color::TRANSPARENT
+        })
+        .border(
+            1.0,
+            if active {
+                p.accent
+            } else {
+                rune::Color::TRANSPARENT
+            },
+        )
         .on_press(move |s: &mut AppState| {
             s.active_view = target;
             if target == ActiveView::Filters {
@@ -52,7 +63,11 @@ fn nav_button(
                 .justify_center()
                 .radius(radius::SM)
                 .fill(p.accent)
-                .child(text(count.to_string()).font(crate::ui::theme::MICRO).color(p.on_accent)),
+                .child(
+                    text(count.to_string())
+                        .font(crate::ui::theme::MICRO)
+                        .color(p.on_accent),
+                ),
         );
     }
 
@@ -77,7 +92,11 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
                 .gap(8.0)
                 .child(el().size(10.0, 10.0).radius(5.0).fill(p.accent))
                 .child(text("Radar").font(type_::TITLE).color(p.theme.text))
-                .child(text("v1").font(crate::ui::theme::MICRO).color(p.theme.text_secondary)),
+                .child(
+                    text("v1")
+                        .font(crate::ui::theme::MICRO)
+                        .color(p.theme.text_secondary),
+                ),
         )
         .child(el().w(16.0))
         .child(nav_button(
@@ -109,15 +128,30 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
             row()
                 .key("alerts-pause-btn")
                 .role("button")
-                .label(if s.alerts_paused { "Resume Alerts" } else { "Pause Alerts" })
+                .label(if s.alerts_paused {
+                    "Resume Alerts"
+                } else {
+                    "Pause Alerts"
+                })
                 .focusable(true)
                 .h(30.0)
                 .px(12.0)
                 .items_center()
                 .justify_center()
                 .radius(radius::MD)
-                .fill(if s.alerts_paused { p.warning_soft } else { p.theme.card })
-                .border(1.0, if s.alerts_paused { p.warning } else { p.border_subtle })
+                .fill(if s.alerts_paused {
+                    p.warning_soft
+                } else {
+                    p.theme.card
+                })
+                .border(
+                    1.0,
+                    if s.alerts_paused {
+                        p.warning
+                    } else {
+                        p.border_subtle
+                    },
+                )
                 .on_press(|st: &mut AppState| {
                     st.alerts_paused = !st.alerts_paused;
                     if let Some(eng) = &st.engine {
@@ -130,9 +164,17 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
                     };
                 })
                 .child(
-                    text(if s.alerts_paused { "Alerts Paused" } else { "Alerts On" })
-                        .font(crate::ui::theme::MICRO)
-                        .color(if s.alerts_paused { p.warning } else { p.success }),
+                    text(if s.alerts_paused {
+                        "Alerts Paused"
+                    } else {
+                        "Alerts On"
+                    })
+                    .font(crate::ui::theme::MICRO)
+                    .color(if s.alerts_paused {
+                        p.warning
+                    } else {
+                        p.success
+                    }),
                 ),
         );
 
@@ -151,7 +193,11 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         .gap(12.0)
         .fill(p.sidebar_bg)
         .border(1.0, p.border_subtle)
-        .child(text(s.status_message.clone()).font(crate::ui::theme::MICRO).color(p.theme.text_secondary))
+        .child(
+            text(s.status_message.clone())
+                .font(crate::ui::theme::MICRO)
+                .color(p.theme.text_secondary),
+        )
         .child(el().grow(1.0))
         .child(
             text(format!(

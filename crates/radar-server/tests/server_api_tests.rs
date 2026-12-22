@@ -2,8 +2,8 @@ use chrono::{DateTime, TimeZone, Utc};
 use eventsource_stream::Eventsource;
 use futures_util::StreamExt;
 use radar_core::{
-    BoxFuture, Clock, HttpRequest, HttpResponse, HttpTransport, JobsPage, Platform,
-    ServerConfig, ServerEvent, ServerHealthSnapshot, TransportError,
+    BoxFuture, Clock, HttpRequest, HttpResponse, HttpTransport, JobsPage, Platform, ServerConfig,
+    ServerEvent, ServerHealthSnapshot, TransportError,
 };
 use radar_server::{AppState, build_router, validate_tailscale_ip};
 use radar_storage::ServerStore;
@@ -48,16 +48,36 @@ impl HttpTransport for FixtureTransport {
 
 #[test]
 fn tailscale_ip_validator_accepts_only_tailscale_ranges() {
-    let ok_ips = ["100.64.0.1", "100.100.100.100", "100.127.255.254", "fd7a:115c:a1e0::1"];
+    let ok_ips = [
+        "100.64.0.1",
+        "100.100.100.100",
+        "100.127.255.254",
+        "fd7a:115c:a1e0::1",
+    ];
     for s in ok_ips {
         let ip: IpAddr = s.parse().unwrap();
-        assert!(validate_tailscale_ip(ip).is_ok(), "expected {ip} to be accepted");
+        assert!(
+            validate_tailscale_ip(ip).is_ok(),
+            "expected {ip} to be accepted"
+        );
     }
 
-    let bad_ips = ["0.0.0.0", "::", "127.0.0.1", "192.168.1.5", "10.0.0.1", "8.8.8.8", "100.63.255.255", "100.128.0.1"];
+    let bad_ips = [
+        "0.0.0.0",
+        "::",
+        "127.0.0.1",
+        "192.168.1.5",
+        "10.0.0.1",
+        "8.8.8.8",
+        "100.63.255.255",
+        "100.128.0.1",
+    ];
     for s in bad_ips {
         let ip: IpAddr = s.parse().unwrap();
-        assert!(validate_tailscale_ip(ip).is_err(), "expected {ip} to be rejected");
+        assert!(
+            validate_tailscale_ip(ip).is_err(),
+            "expected {ip} to be rejected"
+        );
     }
 }
 
@@ -65,7 +85,9 @@ fn tailscale_ip_validator_accepts_only_tailscale_ranges() {
 async fn axum_server_exposes_catchup_sse_stream_and_control_endpoints() {
     let dir = tempdir().unwrap();
     let store = ServerStore::open(dir.path().join("server.db")).unwrap();
-    let clock = Arc::new(FixedClock(Utc.with_ymd_and_hms(2026, 12, 22, 10, 0, 0).unwrap())); // 12:00 EET
+    let clock = Arc::new(FixedClock(
+        Utc.with_ymd_and_hms(2026, 12, 22, 10, 0, 0).unwrap(),
+    )); // 12:00 EET
     let state = Arc::new(AppState::new(store, Arc::new(FixtureTransport), clock));
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

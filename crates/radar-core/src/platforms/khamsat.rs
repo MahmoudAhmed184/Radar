@@ -172,7 +172,8 @@ fn parse_modern_topics(doc: &Html) -> Vec<ListingStub> {
 fn parse_legacy_forum_rows(doc: &Html) -> Vec<ListingStub> {
     let row_sel = selector("tr.forum_post");
     let title_sel = selector(".details-head a[href*='/community/requests/']");
-    let time_sel = selector(".details-td li.d-lg-inline-block span[title], .details-td span[title]");
+    let time_sel =
+        selector(".details-td li.d-lg-inline-block span[title], .details-td span[title]");
 
     let mut jobs = Vec::new();
     let mut seen = HashSet::new();
@@ -196,13 +197,10 @@ fn parse_legacy_forum_rows(doc: &Html) -> Vec<ListingStub> {
 
         let time_el = row.select(&time_sel).next();
         let posted_raw = time_el.and_then(|el| {
-            el.value()
-                .attr("title")
-                .map(ToOwned::to_owned)
-                .or_else(|| {
-                    let t = element_text(el);
-                    (!t.is_empty()).then_some(t)
-                })
+            el.value().attr("title").map(ToOwned::to_owned).or_else(|| {
+                let t = element_text(el);
+                (!t.is_empty()).then_some(t)
+            })
         });
         let posted_at = time_el.and_then(|el| parse_datetime_opt(el.value().attr("title")));
 

@@ -2,9 +2,8 @@ use crate::engine::DesktopEngine;
 use chrono::{Duration, Utc};
 use radar_core::{
     DesktopJob, DryRunReport, FilterProfile, HealthStatus, JobSource, KeywordMode,
-    LocalFallbackEntry, NotificationState, Platform, PlatformHealth, QuietHoursConfig,
-    ScrapedJob, ServerConfig, ServerHealthSnapshot, TriageStatus, dry_run_profile,
-    validate_hhmm_pair,
+    LocalFallbackEntry, NotificationState, Platform, PlatformHealth, QuietHoursConfig, ScrapedJob,
+    ServerConfig, ServerHealthSnapshot, TriageStatus, dry_run_profile, validate_hhmm_pair,
 };
 use radar_storage::JobListFilter;
 use rune::TextEdit;
@@ -44,12 +43,8 @@ impl ProfileDraft {
             include_mode: p.include_mode,
             exclude_keywords: TextEdit::new(p.exclude_keywords.join(", ")),
             tags: TextEdit::new(p.tags.join(", ")),
-            min_budget: TextEdit::new(
-                p.min_budget.map(|v| format!("{v:.0}")).unwrap_or_default(),
-            ),
-            max_budget: TextEdit::new(
-                p.max_budget.map(|v| format!("{v:.0}")).unwrap_or_default(),
-            ),
+            min_budget: TextEdit::new(p.min_budget.map(|v| format!("{v:.0}")).unwrap_or_default()),
+            max_budget: TextEdit::new(p.max_budget.map(|v| format!("{v:.0}")).unwrap_or_default()),
             allow_missing_budget: p.allow_missing_budget,
             max_offers: TextEdit::new(p.max_offers.map(|v| v.to_string()).unwrap_or_default()),
         }
@@ -464,7 +459,9 @@ impl AppState {
         if let Ok(sync) = engine.store.get_sync_state() {
             self.last_synced_seq_id = sync.last_synced_seq_id;
             self.alerts_paused = sync.alerts_paused;
-            if self.server_url_input.text.is_empty() || self.server_url_input.text == "http://100.64.0.1:8787" {
+            if self.server_url_input.text.is_empty()
+                || self.server_url_input.text == "http://100.64.0.1:8787"
+            {
                 self.server_url_input = TextEdit::new(&sync.server_base_url);
             }
         }
@@ -504,9 +501,7 @@ impl AppState {
                     JobListFilter::Applied => j.triage_status == TriageStatus::Applied,
                     JobListFilter::Dismissed => j.triage_status == TriageStatus::Dismissed,
                 };
-                let plat_ok = self
-                    .platform_filter
-                    .is_none_or(|p| j.job.platform == p);
+                let plat_ok = self.platform_filter.is_none_or(|p| j.job.platform == p);
                 status_ok && plat_ok
             })
             .collect()
@@ -547,10 +542,7 @@ impl AppState {
         self.platform_filter = None;
         self.reload_from_store();
         if let Some(key) = job_key
-            && let Some(job) = self
-                .jobs
-                .iter()
-                .find(|j| j.job.composite_key() == key)
+            && let Some(job) = self.jobs.iter().find(|j| j.job.composite_key() == key)
         {
             self.selected_job_id = Some(job.id);
         }
@@ -572,7 +564,8 @@ impl AppState {
             } else {
                 match engine.store.update_filter_profile(&profile) {
                     Ok(()) => {
-                        self.status_message = format!("Updated filter profile \"{}\"", profile.name);
+                        self.status_message =
+                            format!("Updated filter profile \"{}\"", profile.name);
                         self.reload_from_store();
                     }
                     Err(err) => self.status_message = format!("Update failed: {err}"),
@@ -635,7 +628,12 @@ impl AppState {
     }
 
     pub fn save_server_url(&mut self) {
-        let url = self.server_url_input.text.trim().trim_end_matches('/').to_string();
+        let url = self
+            .server_url_input
+            .text
+            .trim()
+            .trim_end_matches('/')
+            .to_string();
         if url.is_empty() {
             self.status_message = "Server URL cannot be empty".to_string();
             return;
@@ -720,9 +718,15 @@ impl AppState {
             });
         }
         self.status_message = if next {
-            format!("{} switched to local residential-IP scraping", platform.display_name())
+            format!(
+                "{} switched to local residential-IP scraping",
+                platform.display_name()
+            )
         } else {
-            format!("{} restored to remote Azure server scraping", platform.display_name())
+            format!(
+                "{} restored to remote Azure server scraping",
+                platform.display_name()
+            )
         };
     }
 }

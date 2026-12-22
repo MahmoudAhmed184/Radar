@@ -77,7 +77,10 @@ impl HttpTransport for FakeTransport {
 
 fn html_resp(url: &str, status: u16, body: &str, headers: &[(&str, &str)]) -> HttpResponse {
     let mut map = BTreeMap::new();
-    map.insert("content-type".to_string(), "text/html; charset=UTF-8".to_string());
+    map.insert(
+        "content-type".to_string(),
+        "text/html; charset=UTF-8".to_string(),
+    );
     for (k, v) in headers {
         map.insert(k.to_ascii_lowercase(), (*v).to_string());
     }
@@ -112,7 +115,10 @@ impl ScraperStore for MemoryScraperStore {
         }
     }
     fn save_health(&self, health: &PlatformHealth) -> Result<(), String> {
-        self.health.lock().unwrap().insert(health.platform, health.clone());
+        self.health
+            .lock()
+            .unwrap()
+            .insert(health.platform, health.clone());
         Ok(())
     }
 }
@@ -121,7 +127,11 @@ impl ScraperStore for MemoryScraperStore {
 fn all_four_platform_parsers_extract_expected_fields_from_fixtures() {
     let mostaql = parser_for(Platform::Mostaql);
     let m_list = mostaql.parse_listing(MOSTAQL_LIST);
-    assert!(m_list.len() >= 2, "expected >=2 Mostaql listings, got {}", m_list.len());
+    assert!(
+        m_list.len() >= 2,
+        "expected >=2 Mostaql listings, got {}",
+        m_list.len()
+    );
     assert_eq!(m_list[0].external_id, "1293010");
     assert_eq!(m_list[0].offers_count, Some(3));
     let m_detail = mostaql.parse_detail(MOSTAQL_DETAIL);
@@ -131,14 +141,23 @@ fn all_four_platform_parsers_extract_expected_fields_from_fixtures() {
 
     let khamsat = parser_for(Platform::Khamsat);
     let kh_list = khamsat.parse_listing(KHAMSAT_LIST);
-    assert!(kh_list.len() >= 3, "expected >=3 Khamsat listings, got {}", kh_list.len());
+    assert!(
+        kh_list.len() >= 3,
+        "expected >=3 Khamsat listings, got {}",
+        kh_list.len()
+    );
     assert_eq!(kh_list[0].external_id, "801895");
     assert_eq!(kh_list[0].budget_min, None);
     assert_eq!(kh_list[0].offers_count, Some(100));
     assert!(kh_list[0].posted_at.is_some());
     let kh_detail = khamsat.parse_detail(KHAMSAT_DETAIL);
     assert_eq!(kh_detail.budget_min, None);
-    assert!(kh_detail.description.unwrap_or_default().contains("صفحة خدمة"));
+    assert!(
+        kh_detail
+            .description
+            .unwrap_or_default()
+            .contains("صفحة خدمة")
+    );
 
     let nafezly = parser_for(Platform::Nafezly);
     let n_list = nafezly.parse_listing(NAFEZLY_LIST);
@@ -154,16 +173,27 @@ fn all_four_platform_parsers_extract_expected_fields_from_fixtures() {
 
     let kafiil = parser_for(Platform::Kafiil);
     let k_list = kafiil.parse_listing(KAFIIL_LIST);
-    assert!(k_list.len() >= 3, "expected >=3 live Kafiil listings, got {}", k_list.len());
+    assert!(
+        k_list.len() >= 3,
+        "expected >=3 live Kafiil listings, got {}",
+        k_list.len()
+    );
     assert_eq!(k_list[0].external_id, "26920");
     assert_eq!(k_list[0].budget_min, Some(25.0));
     assert_eq!(k_list[0].budget_max, Some(50.0));
     assert_eq!(k_list[0].offers_count, Some(93));
-    assert!(!k_list[0].title.contains("مفتوح"), "status tag should be stripped from title");
+    assert!(
+        !k_list[0].title.contains("مفتوح"),
+        "status tag should be stripped from title"
+    );
     let k_detail = kafiil.parse_detail(KAFIIL_DETAIL);
     assert_eq!(k_detail.budget_min, Some(25.0));
     assert_eq!(k_detail.budget_max, Some(50.0));
-    assert_eq!(k_detail.offers_count, Some(93), "average bid row must not overwrite offers_count");
+    assert_eq!(
+        k_detail.offers_count,
+        Some(93),
+        "average bid row must not overwrite offers_count"
+    );
     assert!(k_detail.description.unwrap_or_default().contains("مترجم"));
     assert!(k_detail.category.is_some());
 }
@@ -185,13 +215,24 @@ async fn two_stage_fetch_uses_conditional_headers_and_skips_detail_for_seen_jobs
             list_url,
             200,
             NAFEZLY_LIST,
-            &[("etag", "\"v1\""), ("last-modified", "Tue, 22 Dec 2026 10:00:00 GMT")],
+            &[
+                ("etag", "\"v1\""),
+                ("last-modified", "Tue, 22 Dec 2026 10:00:00 GMT"),
+            ],
         ),
     );
     transport.set_default(detail_url, html_resp(detail_url, 200, NAFEZLY_DETAIL, &[]));
 
     let r1 = engine
-        .poll_platform(Platform::Nafezly, PlatformHealth::new(Platform::Nafezly), &store, true, false, "09:00", "21:00")
+        .poll_platform(
+            Platform::Nafezly,
+            PlatformHealth::new(Platform::Nafezly),
+            &store,
+            true,
+            false,
+            "09:00",
+            "21:00",
+        )
         .await;
     assert_eq!(r1.inserted_jobs.len(), 1);
     assert_eq!(r1.health.status, HealthStatus::Healthy);
@@ -200,7 +241,15 @@ async fn two_stage_fetch_uses_conditional_headers_and_skips_detail_for_seen_jobs
     // Cycle 2: 304 Not Modified sends conditional headers and fetches 0 details.
     transport.push_response(list_url, html_resp(list_url, 304, "", &[]));
     let r2 = engine
-        .poll_platform(Platform::Nafezly, r1.health.clone(), &store, true, false, "09:00", "21:00")
+        .poll_platform(
+            Platform::Nafezly,
+            r1.health.clone(),
+            &store,
+            true,
+            false,
+            "09:00",
+            "21:00",
+        )
         .await;
     assert!(r2.inserted_jobs.is_empty());
     assert_eq!(r2.health.status, HealthStatus::Healthy);
@@ -208,12 +257,23 @@ async fn two_stage_fetch_uses_conditional_headers_and_skips_detail_for_seen_jobs
     let reqs = transport.recorded_requests();
     assert_eq!(reqs.len(), 3); // 1 list + 1 detail + 1 conditional list
     assert_eq!(reqs[2].if_none_match.as_deref(), Some("\"v1\""));
-    assert_eq!(reqs[2].if_modified_since.as_deref(), Some("Tue, 22 Dec 2026 10:00:00 GMT"));
+    assert_eq!(
+        reqs[2].if_modified_since.as_deref(),
+        Some("Tue, 22 Dec 2026 10:00:00 GMT")
+    );
 
     // Cycle 3: 200 list with same ID 902 skips Stage 2 detail fetch entirely.
     transport.push_response(list_url, html_resp(list_url, 200, NAFEZLY_LIST, &[]));
     let r3 = engine
-        .poll_platform(Platform::Nafezly, r2.health, &store, true, false, "09:00", "21:00")
+        .poll_platform(
+            Platform::Nafezly,
+            r2.health,
+            &store,
+            true,
+            false,
+            "09:00",
+            "21:00",
+        )
         .await;
     assert!(r3.inserted_jobs.is_empty());
     assert_eq!(transport.recorded_requests().len(), 4); // No extra detail request.
@@ -228,9 +288,20 @@ async fn three_consecutive_http_blocks_back_off_exponentially_and_emit_warning()
     let url = Platform::Mostaql.listing_url();
 
     // 1st block: AWS WAF 202 challenge -> 60s backoff, no warning yet.
-    transport.push_response(url, html_resp(url, 202, "", &[("x-amzn-waf-action", "challenge")]));
+    transport.push_response(
+        url,
+        html_resp(url, 202, "", &[("x-amzn-waf-action", "challenge")]),
+    );
     let r1 = engine
-        .poll_platform(Platform::Mostaql, PlatformHealth::new(Platform::Mostaql), &store, true, false, "09:00", "21:00")
+        .poll_platform(
+            Platform::Mostaql,
+            PlatformHealth::new(Platform::Mostaql),
+            &store,
+            true,
+            false,
+            "09:00",
+            "21:00",
+        )
         .await;
     assert!(r1.warning.is_none());
     assert_eq!(r1.health.consecutive_http_failures, 1);
@@ -238,7 +309,15 @@ async fn three_consecutive_http_blocks_back_off_exponentially_and_emit_warning()
 
     // Calling before backoff expires skips HTTP completely.
     let skipped = engine
-        .poll_platform(Platform::Mostaql, r1.health.clone(), &store, true, false, "09:00", "21:00")
+        .poll_platform(
+            Platform::Mostaql,
+            r1.health.clone(),
+            &store,
+            true,
+            false,
+            "09:00",
+            "21:00",
+        )
         .await;
     assert_eq!(skipped.skipped_reason, Some("backoff"));
     assert_eq!(transport.recorded_requests().len(), 1);
@@ -247,7 +326,15 @@ async fn three_consecutive_http_blocks_back_off_exponentially_and_emit_warning()
     clock.advance(ChronoDuration::seconds(61));
     transport.push_response(url, html_resp(url, 429, "rate limited", &[]));
     let r2 = engine
-        .poll_platform(Platform::Mostaql, r1.health, &store, true, false, "09:00", "21:00")
+        .poll_platform(
+            Platform::Mostaql,
+            r1.health,
+            &store,
+            true,
+            false,
+            "09:00",
+            "21:00",
+        )
         .await;
     assert!(r2.warning.is_none());
     assert_eq!(r2.health.consecutive_http_failures, 2);
@@ -256,11 +343,21 @@ async fn three_consecutive_http_blocks_back_off_exponentially_and_emit_warning()
     clock.advance(ChronoDuration::seconds(121));
     transport.push_response(url, html_resp(url, 403, "forbidden", &[]));
     let r3 = engine
-        .poll_platform(Platform::Mostaql, r2.health, &store, true, false, "09:00", "21:00")
+        .poll_platform(
+            Platform::Mostaql,
+            r2.health,
+            &store,
+            true,
+            false,
+            "09:00",
+            "21:00",
+        )
         .await;
     assert_eq!(r3.health.consecutive_http_failures, 3);
     assert_eq!(r3.health.status, HealthStatus::Warning);
-    let warning = r3.warning.expect("expected warning on 3rd consecutive block");
+    let warning = r3
+        .warning
+        .expect("expected warning on 3rd consecutive block");
     assert_eq!(warning.kind, WarningKind::ConsecutiveHttpBlocks);
     assert_eq!(warning.platform, Platform::Mostaql);
 }
@@ -276,9 +373,20 @@ async fn three_consecutive_zero_parse_results_emit_health_warning() {
     let mut health = PlatformHealth::new(Platform::Khamsat);
     let mut last_warning = None;
     for attempt in 1..=3 {
-        transport.push_response(url, html_resp(url, 200, "<html><body>empty markup</body></html>", &[]));
+        transport.push_response(
+            url,
+            html_resp(url, 200, "<html><body>empty markup</body></html>", &[]),
+        );
         let res = engine
-            .poll_platform(Platform::Khamsat, health, &store, true, false, "09:00", "21:00")
+            .poll_platform(
+                Platform::Khamsat,
+                health,
+                &store,
+                true,
+                false,
+                "09:00",
+                "21:00",
+            )
             .await;
         health = res.health;
         last_warning = res.warning;
@@ -311,5 +419,8 @@ fn schedule_window_handles_daytime_overnight_and_jitter_bounds() {
         sum += secs;
     }
     let avg = sum / 500.0;
-    assert!((33.5..=37.5).contains(&avg), "expected ~35s average, got {avg}");
+    assert!(
+        (33.5..=37.5).contains(&avg),
+        "expected ~35s average, got {avg}"
+    );
 }

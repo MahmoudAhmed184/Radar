@@ -172,7 +172,10 @@ async fn end_to_end_scrape_sse_catchup_quiet_hours_and_local_fallback() {
     let kafiil_jobs = desktop_store
         .list_jobs(JobListFilter::All, Some(Platform::Kafiil), 50)
         .unwrap();
-    assert!(!kafiil_jobs.is_empty(), "expected Kafiil jobs over live SSE");
+    assert!(
+        !kafiil_jobs.is_empty(),
+        "expected Kafiil jobs over live SSE"
+    );
     assert!(
         kafiil_jobs
             .iter()
@@ -213,11 +216,18 @@ async fn end_to_end_scrape_sse_catchup_quiet_hours_and_local_fallback() {
         .poll_local_fallback_once(Platform::Khamsat)
         .await
         .unwrap();
-    assert!(local_inserted > 0, "expected local fallback jobs for Khamsat");
+    assert!(
+        local_inserted > 0,
+        "expected local fallback jobs for Khamsat"
+    );
     let khamsat_jobs = desktop_store
         .list_jobs(JobListFilter::All, Some(Platform::Khamsat), 50)
         .unwrap();
-    assert!(khamsat_jobs.iter().all(|j| j.source == JobSource::LocalFallback));
+    assert!(
+        khamsat_jobs
+            .iter()
+            .all(|j| j.source == JobSource::LocalFallback)
+    );
     assert!(khamsat_jobs.iter().any(|j| j.is_matched));
     assert!(sink.job_notifications.lock().unwrap().len() > notifs_before_local);
     assert!(desktop_store.unread_matched_count().unwrap() > badge_before_local);

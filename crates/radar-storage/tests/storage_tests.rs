@@ -53,7 +53,9 @@ fn server_store_uses_wal_monotonic_seq_id_dedup_and_persists_across_reopen() {
 
         store.update_schedule("10:00", "22:00").unwrap();
         store.set_global_paused(true).unwrap();
-        store.set_platform_enabled(Platform::Khamsat, false).unwrap();
+        store
+            .set_platform_enabled(Platform::Khamsat, false)
+            .unwrap();
     }
 
     let reopened = ServerStore::open(&db_path).unwrap();
@@ -123,11 +125,22 @@ fn desktop_store_uses_wal_creates_reserved_v2_tables_and_tracks_triage_and_curso
         .unwrap();
     assert!(dup.is_none());
     assert_eq!(store.get_sync_state().unwrap().last_synced_seq_id, 9);
-    assert_eq!(store.list_jobs(JobListFilter::All, None, 50).unwrap().len(), 1);
+    assert_eq!(
+        store.list_jobs(JobListFilter::All, None, 50).unwrap().len(),
+        1
+    );
 
-    store.set_triage_status(inserted.id, TriageStatus::Saved).unwrap();
+    store
+        .set_triage_status(inserted.id, TriageStatus::Saved)
+        .unwrap();
     assert_eq!(store.unread_matched_count().unwrap(), 0);
-    assert_eq!(store.list_jobs(JobListFilter::Saved, None, 50).unwrap().len(), 1);
+    assert_eq!(
+        store
+            .list_jobs(JobListFilter::Saved, None, 50)
+            .unwrap()
+            .len(),
+        1
+    );
 
     store
         .update_quiet_hours(&QuietHoursConfig {

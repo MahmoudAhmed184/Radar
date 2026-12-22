@@ -39,7 +39,8 @@ impl PlatformParser for NafezlyParser {
             let Some(link) = card.select(&title_sel).next() else {
                 continue;
             };
-            let Some(url) = resolve_platform_url(BASE_URL, "nafezly.com", link.value().attr("href"))
+            let Some(url) =
+                resolve_platform_url(BASE_URL, "nafezly.com", link.value().attr("href"))
             else {
                 continue;
             };
@@ -157,7 +158,8 @@ impl PlatformParser for NafezlyParser {
                             detail.budget_max = max;
                             detail.currency = cur;
                         }
-                    } else if label.contains("عدد المتقدمين") || label.contains("العروض") {
+                    } else if label.contains("عدد المتقدمين") || label.contains("العروض")
+                    {
                         detail.offers_count = parse_offers_count(&value);
                     } else if label.contains("تاريخ النشر") {
                         detail.posted_at = parse_datetime_opt(Some(&value));

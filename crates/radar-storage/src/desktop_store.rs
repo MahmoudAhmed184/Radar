@@ -543,7 +543,11 @@ impl DesktopStore {
         Ok(out)
     }
 
-    pub fn set_local_fallback(&self, platform: Platform, enabled: bool) -> Result<(), StorageError> {
+    pub fn set_local_fallback(
+        &self,
+        platform: Platform,
+        enabled: bool,
+    ) -> Result<(), StorageError> {
         let conn = self.conn.lock().expect("desktop db mutex poisoned");
         conn.execute(
             "UPDATE local_fallback_config SET enabled = ?1 WHERE platform = ?2",

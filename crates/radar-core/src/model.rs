@@ -127,7 +127,11 @@ impl ScrapedJob {
         format!("{}:{}", self.platform, self.external_id)
     }
 
-    pub fn merge(stub: ListingStub, detail: Option<JobDetailData>, scraped_at: DateTime<Utc>) -> Self {
+    pub fn merge(
+        stub: ListingStub,
+        detail: Option<JobDetailData>,
+        scraped_at: DateTime<Utc>,
+    ) -> Self {
         let detail = detail.unwrap_or_default();
         let description = detail
             .description
@@ -136,15 +140,23 @@ impl ScrapedJob {
             .unwrap_or_default();
         let mut skills = stub.skills;
         for skill in detail.skills {
-            if !skills.iter().any(|existing| existing.eq_ignore_ascii_case(&skill)) {
+            if !skills
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(&skill))
+            {
                 skills.push(skill);
             }
         }
-        let (budget_min, budget_max, currency) = if detail.budget_min.is_some() || detail.budget_max.is_some() {
-            (detail.budget_min, detail.budget_max, detail.currency.or(stub.currency))
-        } else {
-            (stub.budget_min, stub.budget_max, stub.currency)
-        };
+        let (budget_min, budget_max, currency) =
+            if detail.budget_min.is_some() || detail.budget_max.is_some() {
+                (
+                    detail.budget_min,
+                    detail.budget_max,
+                    detail.currency.or(stub.currency),
+                )
+            } else {
+                (stub.budget_min, stub.budget_max, stub.currency)
+            };
         Self {
             platform: stub.platform,
             external_id: stub.external_id,

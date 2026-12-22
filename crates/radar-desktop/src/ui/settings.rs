@@ -15,7 +15,11 @@ fn small_input(
     col()
         .w(width)
         .gap(4.0)
-        .child(text(label).font(crate::ui::theme::MICRO).color(p.theme.text_secondary))
+        .child(
+            text(label)
+                .font(crate::ui::theme::MICRO)
+                .color(p.theme.text_secondary),
+        )
         .child(
             el().w_full()
                 .h(34.0)
@@ -54,11 +58,11 @@ fn action_btn(
         .fill(if primary { p.accent } else { p.surface_alt })
         .border(1.0, if primary { p.accent } else { p.border_subtle })
         .on_press(on_press)
-        .child(
-            text(label)
-                .font(type_::LABEL)
-                .color(if primary { p.on_accent } else { p.theme.text }),
-        )
+        .child(text(label).font(type_::LABEL).color(if primary {
+            p.on_accent
+        } else {
+            p.theme.text
+        }))
 }
 
 pub fn view(s: &AppState, p: Palette) -> El {
@@ -132,11 +136,19 @@ pub fn view(s: &AppState, p: Palette) -> El {
             row()
                 .w_full()
                 .items_center()
-                .child(text("Remote Server Control (Tailscale)").font(type_::TITLE).color(p.theme.text))
+                .child(
+                    text("Remote Server Control (Tailscale)")
+                        .font(type_::TITLE)
+                        .color(p.theme.text),
+                )
                 .child(el().grow(1.0))
                 .child(action_btn(
                     "server-pause-toggle",
-                    if server_paused { "Resume Scraping" } else { "Pause Scraping" },
+                    if server_paused {
+                        "Resume Scraping"
+                    } else {
+                        "Pause Scraping"
+                    },
                     !server_paused,
                     p,
                     |st| st.toggle_server_pause(),
@@ -147,23 +159,52 @@ pub fn view(s: &AppState, p: Palette) -> El {
                 .w_full()
                 .items_end()
                 .gap(10.0)
-                .child(small_input("Tailscale Server URL", "server-url", 270.0, &s.server_url_input, p, |st| &mut st.server_url_input))
-                .child(action_btn("server-url-save", "Connect", false, p, |st| st.save_server_url())),
+                .child(small_input(
+                    "Tailscale Server URL",
+                    "server-url",
+                    270.0,
+                    &s.server_url_input,
+                    p,
+                    |st| &mut st.server_url_input,
+                ))
+                .child(action_btn("server-url-save", "Connect", false, p, |st| {
+                    st.save_server_url()
+                })),
         )
         .child(
             row()
                 .w_full()
                 .items_end()
                 .gap(10.0)
-                .child(small_input("Window Start (EET)", "server-start", 130.0, &s.server_start_input, p, |st| &mut st.server_start_input))
-                .child(small_input("Window End (EET)", "server-end", 130.0, &s.server_end_input, p, |st| &mut st.server_end_input))
-                .child(action_btn("server-schedule-save", "Update 12h Window", true, p, |st| st.save_server_schedule())),
+                .child(small_input(
+                    "Window Start (EET)",
+                    "server-start",
+                    130.0,
+                    &s.server_start_input,
+                    p,
+                    |st| &mut st.server_start_input,
+                ))
+                .child(small_input(
+                    "Window End (EET)",
+                    "server-end",
+                    130.0,
+                    &s.server_end_input,
+                    p,
+                    |st| &mut st.server_end_input,
+                ))
+                .child(action_btn(
+                    "server-schedule-save",
+                    "Update 12h Window",
+                    true,
+                    p,
+                    |st| st.save_server_schedule(),
+                )),
         );
 
     // Platform health & local residential-IP fallback table
-    let rows = Platform::ALL.into_iter().fold(
-        col().w_full().gap(8.0),
-        |c, plat| {
+    let rows = Platform::ALL
+        .into_iter()
+        .fold(col().w_full().gap(8.0), |c, plat| {
             let local_entry = s.local_fallbacks.iter().find(|e| e.platform == plat);
             let local_on = local_entry.is_some_and(|e| e.enabled);
             let health = if local_on {
@@ -209,9 +250,27 @@ pub fn view(s: &AppState, p: Palette) -> El {
                     .fill(p.surface_alt)
                     .border(1.0, p.border_subtle)
                     .child(
-                        col().w(140.0).gap(3.0)
-                            .child(text(plat.display_name()).font(type_::BODY).color(p.theme.text))
-                            .child(text(if local_on { "Mode: Local IP" } else { "Mode: Azure Server" }).font(crate::ui::theme::MICRO).color(if local_on { p.accent } else { p.theme.text_secondary })),
+                        col()
+                            .w(140.0)
+                            .gap(3.0)
+                            .child(
+                                text(plat.display_name())
+                                    .font(type_::BODY)
+                                    .color(p.theme.text),
+                            )
+                            .child(
+                                text(if local_on {
+                                    "Mode: Local IP"
+                                } else {
+                                    "Mode: Azure Server"
+                                })
+                                .font(crate::ui::theme::MICRO)
+                                .color(if local_on {
+                                    p.accent
+                                } else {
+                                    p.theme.text_secondary
+                                }),
+                            ),
                     )
                     .child(
                         row()
@@ -221,12 +280,28 @@ pub fn view(s: &AppState, p: Palette) -> El {
                             .justify_center()
                             .radius(radius::SM)
                             .fill(st_bg)
-                            .child(text(status.as_str().to_uppercase()).font(crate::ui::theme::MICRO).color(st_fg)),
+                            .child(
+                                text(status.as_str().to_uppercase())
+                                    .font(crate::ui::theme::MICRO)
+                                    .color(st_fg),
+                            ),
                     )
                     .child(
-                        col().grow(1.0).gap(2.0)
-                            .child(text(format!("{http_str} — {err_str}")).font(type_::LABEL).color(p.theme.text).w_full().wrap())
-                            .child(text(counts).font(crate::ui::theme::MICRO).color(p.theme.text_secondary)),
+                        col()
+                            .grow(1.0)
+                            .gap(2.0)
+                            .child(
+                                text(format!("{http_str} — {err_str}"))
+                                    .font(type_::LABEL)
+                                    .color(p.theme.text)
+                                    .w_full()
+                                    .wrap(),
+                            )
+                            .child(
+                                text(counts)
+                                    .font(crate::ui::theme::MICRO)
+                                    .color(p.theme.text_secondary),
+                            ),
                     )
                     .child(
                         row()
@@ -244,14 +319,21 @@ pub fn view(s: &AppState, p: Palette) -> El {
                             .border(1.0, if local_on { p.accent } else { p.border_subtle })
                             .on_press(move |st: &mut AppState| st.toggle_local_fallback(plat))
                             .child(
-                                text(if local_on { "Local Fallback ON" } else { "Use Local IP" })
-                                    .font(type_::LABEL)
-                                    .color(if local_on { p.on_accent } else { p.theme.text }),
+                                text(if local_on {
+                                    "Local Fallback ON"
+                                } else {
+                                    "Use Local IP"
+                                })
+                                .font(type_::LABEL)
+                                .color(if local_on {
+                                    p.on_accent
+                                } else {
+                                    p.theme.text
+                                }),
                             ),
                     ),
             )
-        },
-    );
+        });
 
     let health_card = col()
         .w_full()
@@ -264,7 +346,11 @@ pub fn view(s: &AppState, p: Palette) -> El {
             row()
                 .w_full()
                 .items_center()
-                .child(text("Platform Health & Local Residential-IP Fallback").font(type_::TITLE).color(p.theme.text))
+                .child(
+                    text("Platform Health & Local Residential-IP Fallback")
+                        .font(type_::TITLE)
+                        .color(p.theme.text),
+                )
                 .child(el().grow(1.0))
                 .child(
                     text(format!("Synced seq_id: {}", s.last_synced_seq_id))
@@ -318,7 +404,13 @@ pub fn view(s: &AppState, p: Palette) -> El {
         .w_full()
         .h_full()
         .gap(16.0)
-        .child(row().w_full().gap(16.0).child(quiet_card).child(remote_card))
+        .child(
+            row()
+                .w_full()
+                .gap(16.0)
+                .child(quiet_card)
+                .child(remote_card),
+        )
         .child(health_card)
         .child(storage_card)
 }

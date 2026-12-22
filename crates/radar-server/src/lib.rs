@@ -32,7 +32,9 @@ pub enum BindError {
         "refusing to bind to non-Tailscale IP {0}; Radar server must bind strictly to a Tailscale interface IP (100.64.0.0/10 or fd7a:115c:a1e0::/48)"
     )]
     NonTailscaleIp(IpAddr),
-    #[error("could not detect a valid Tailscale IP via `tailscale ip -4`; pass --bind-ip explicitly")]
+    #[error(
+        "could not detect a valid Tailscale IP via `tailscale ip -4`; pass --bind-ip explicitly"
+    )]
     DetectionFailed,
 }
 
@@ -208,10 +210,7 @@ struct JobsQuery {
     limit: Option<usize>,
 }
 
-async fn get_jobs(
-    State(state): State<Arc<AppState>>,
-    Query(query): Query<JobsQuery>,
-) -> Response {
+async fn get_jobs(State(state): State<Arc<AppState>>, Query(query): Query<JobsQuery>) -> Response {
     let since_seq = query.since_seq.unwrap_or(0).max(0);
     let limit = query
         .limit
@@ -368,7 +367,10 @@ async fn put_platform_toggle(
 }
 
 /// Helper used by tests to insert a job directly and broadcast it over SSE.
-pub fn insert_and_broadcast(state: &AppState, job: &radar_core::ScrapedJob) -> Result<Option<ServerJob>, String> {
+pub fn insert_and_broadcast(
+    state: &AppState,
+    job: &radar_core::ScrapedJob,
+) -> Result<Option<ServerJob>, String> {
     let inserted = state
         .store
         .insert_job_if_unseen(job)

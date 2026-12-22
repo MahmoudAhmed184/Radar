@@ -2,7 +2,9 @@ use crate::seams::{BoxFuture, HttpRequest, HttpResponse, HttpTransport, Transpor
 use std::collections::BTreeMap;
 use std::time::Duration;
 use wreq::Client;
-use wreq::header::{ACCEPT, ACCEPT_LANGUAGE, HeaderMap, HeaderName, HeaderValue, IF_MODIFIED_SINCE, IF_NONE_MATCH};
+use wreq::header::{
+    ACCEPT, ACCEPT_LANGUAGE, HeaderMap, HeaderName, HeaderValue, IF_MODIFIED_SINCE, IF_NONE_MATCH,
+};
 use wreq_util::{Emulation, Profile};
 
 const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;

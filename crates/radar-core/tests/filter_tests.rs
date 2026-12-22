@@ -37,17 +37,35 @@ fn arabic_and_english_text_normalization_unifies_variants() {
         normalize_text("  إِضَافَةُ   مُتَصَفِّحٍ لِمُتَابَعَةِ   المشروع  "),
         "اضافه متصفح لمتابعه المشروع"
     );
-    assert_eq!(normalize_text("أحمد  إبراهيم   آدم   على   مستشفى"), "احمد ابراهيم ادم علي مستشفي");
+    assert_eq!(
+        normalize_text("أحمد  إبراهيم   آدم   على   مستشفى"),
+        "احمد ابراهيم ادم علي مستشفي"
+    );
     assert_eq!(normalize_text("مسؤولُ هيئةِ"), "مسوول هييه");
-    assert_eq!(normalize_text("Rust   AND\tTypeScript\n١٢٣"), "rust and typescript 123");
+    assert_eq!(
+        normalize_text("Rust   AND\tTypeScript\n١٢٣"),
+        "rust and typescript 123"
+    );
 }
 
 #[test]
 fn budget_and_offers_parsers_handle_arabic_and_western_formats() {
-    assert_eq!(parse_budget("$25 - $50"), (Some(25.0), Some(50.0), Some("USD".into())));
-    assert_eq!(parse_budget("$50.00"), (Some(50.0), Some(50.0), Some("USD".into())));
-    assert_eq!(parse_budget("10 - 25 $"), (Some(10.0), Some(25.0), Some("USD".into())));
-    assert_eq!(parse_budget("٢٥٠ - ٥٠٠ دولار"), (Some(250.0), Some(500.0), Some("USD".into())));
+    assert_eq!(
+        parse_budget("$25 - $50"),
+        (Some(25.0), Some(50.0), Some("USD".into()))
+    );
+    assert_eq!(
+        parse_budget("$50.00"),
+        (Some(50.0), Some(50.0), Some("USD".into()))
+    );
+    assert_eq!(
+        parse_budget("10 - 25 $"),
+        (Some(10.0), Some(25.0), Some("USD".into()))
+    );
+    assert_eq!(
+        parse_budget("٢٥٠ - ٥٠٠ دولار"),
+        (Some(250.0), Some(500.0), Some("USD".into()))
+    );
     assert_eq!(parse_budget("غير محدد"), (None, None, None));
 
     assert_eq!(parse_offers_count("93 عروض"), Some(93));
@@ -138,9 +156,33 @@ fn budget_filter_respects_allow_missing_budget_for_khamsat() {
 
 #[test]
 fn multi_profile_or_composition_and_dry_run_ignore_disabled_draft() {
-    let j1 = sample_job(Platform::Mostaql, "1", "Rust CLI", "backend tool", Some((200.0, 400.0)), &["Rust"], Some(2));
-    let j2 = sample_job(Platform::Nafezly, "2", "Logo Design", "vector branding", Some((50.0, 100.0)), &["Design"], Some(12));
-    let j3 = sample_job(Platform::Kafiil, "3", "React Dashboard", "frontend analytics", Some((400.0, 800.0)), &["React"], Some(3));
+    let j1 = sample_job(
+        Platform::Mostaql,
+        "1",
+        "Rust CLI",
+        "backend tool",
+        Some((200.0, 400.0)),
+        &["Rust"],
+        Some(2),
+    );
+    let j2 = sample_job(
+        Platform::Nafezly,
+        "2",
+        "Logo Design",
+        "vector branding",
+        Some((50.0, 100.0)),
+        &["Design"],
+        Some(12),
+    );
+    let j3 = sample_job(
+        Platform::Kafiil,
+        "3",
+        "React Dashboard",
+        "frontend analytics",
+        Some((400.0, 800.0)),
+        &["React"],
+        Some(3),
+    );
 
     let p_rust = FilterProfile {
         id: 1,
@@ -157,7 +199,10 @@ fn multi_profile_or_composition_and_dry_run_ignore_disabled_draft() {
         ..FilterProfile::default()
     };
 
-    assert_eq!(evaluate_profiles(&j1, &[p_rust.clone(), p_disabled_react.clone()]), vec![1]);
+    assert_eq!(
+        evaluate_profiles(&j1, &[p_rust.clone(), p_disabled_react.clone()]),
+        vec![1]
+    );
     assert!(evaluate_profiles(&j2, &[p_rust.clone(), p_disabled_react.clone()]).is_empty());
     // Disabled profile does not match live evaluation...
     assert!(evaluate_profiles(&j3, &[p_rust, p_disabled_react.clone()]).is_empty());

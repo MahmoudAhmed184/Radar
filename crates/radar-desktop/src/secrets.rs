@@ -32,7 +32,12 @@ impl SecretStore {
     }
 
     /// Stores a secret string in KWallet / Secret Service (call off the UI thread).
-    pub fn store_secret(&self, slot: &str, account: &str, secret: &str) -> Result<(), CredentialError> {
+    pub fn store_secret(
+        &self,
+        slot: &str,
+        account: &str,
+        secret: &str,
+    ) -> Result<(), CredentialError> {
         self.creds
             .write(&Self::service_name(slot), account, secret.as_bytes())
     }

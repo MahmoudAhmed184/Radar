@@ -118,7 +118,8 @@ impl PlatformParser for MostaqlParser {
             let norm_label = normalize_text(&label);
             let norm_row = normalize_text(&element_text(row));
 
-            if norm_label.contains("الميزانيه") || norm_label.contains("budget")
+            if norm_label.contains("الميزانيه")
+                || norm_label.contains("budget")
                 || (norm_label.is_empty() && norm_row.contains("الميزانيه"))
             {
                 let (min, max, cur) = parse_budget(&value);
@@ -210,7 +211,11 @@ fn parse_row(
     for li in row.select(meta_li_sel) {
         let txt = element_text(li);
         let norm = normalize_text(&txt);
-        if norm.contains("عرض") || norm.contains("عروض") || norm.contains("offer") || norm.contains("bid") {
+        if norm.contains("عرض")
+            || norm.contains("عروض")
+            || norm.contains("offer")
+            || norm.contains("bid")
+        {
             offers_count = parse_offers_count(&txt);
             if offers_count.is_some() {
                 break;

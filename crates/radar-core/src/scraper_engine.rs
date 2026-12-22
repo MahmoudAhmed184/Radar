@@ -190,8 +190,8 @@ impl ScraperEngine {
             health.consecutive_http_failures = health.consecutive_http_failures.saturating_add(1);
             let retry_after = resp.retry_after_secs(now);
             let backoff = compute_backoff(health.consecutive_http_failures, retry_after);
-            let backoff_chrono = ChronoDuration::from_std(backoff)
-                .unwrap_or_else(|_| ChronoDuration::seconds(60));
+            let backoff_chrono =
+                ChronoDuration::from_std(backoff).unwrap_or_else(|_| ChronoDuration::seconds(60));
             health.backoff_until = Some(now + backoff_chrono);
             health.status = if health.consecutive_http_failures >= 3 {
                 HealthStatus::Warning
@@ -306,7 +306,10 @@ impl ScraperEngine {
             }
 
             let detail = match self.transport.get(HttpRequest::get(&stub.url)).await {
-                Ok(detail_resp) if (200..300).contains(&detail_resp.status) && !is_anti_bot_block(&detail_resp) => {
+                Ok(detail_resp)
+                    if (200..300).contains(&detail_resp.status)
+                        && !is_anti_bot_block(&detail_resp) =>
+                {
                     let parsed = parser.parse_detail(&detail_resp.body);
                     drop(detail_resp); // Raw detail HTML discarded immediately.
                     Some(parsed)

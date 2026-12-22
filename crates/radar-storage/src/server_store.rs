@@ -113,7 +113,10 @@ impl ServerStore {
     }
 
     /// Inserts a job iff `(platform, external_id)` is unseen; returns the assigned `ServerJob`.
-    pub fn insert_job_if_unseen(&self, job: &ScrapedJob) -> Result<Option<ServerJob>, StorageError> {
+    pub fn insert_job_if_unseen(
+        &self,
+        job: &ScrapedJob,
+    ) -> Result<Option<ServerJob>, StorageError> {
         let conn = self.conn.lock().expect("server db mutex poisoned");
         let skills_json = serde_json::to_string(&job.skills)?;
         let changed = conn.execute(
@@ -172,8 +175,9 @@ impl ServerStore {
 
     pub fn latest_seq_id(&self) -> Result<i64, StorageError> {
         let conn = self.conn.lock().expect("server db mutex poisoned");
-        let latest: i64 =
-            conn.query_row("SELECT COALESCE(MAX(seq_id), 0) FROM jobs", [], |r| r.get(0))?;
+        let latest: i64 = conn.query_row("SELECT COALESCE(MAX(seq_id), 0) FROM jobs", [], |r| {
+            r.get(0)
+        })?;
         Ok(latest)
     }
 

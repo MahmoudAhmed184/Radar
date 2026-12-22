@@ -45,7 +45,10 @@ impl NotificationTraySink for RuneNotificationTraySink {
     fn notify_health_warning(&self, warning: &HealthWarning) {
         let note = Notification::new(
             format!("health-{}", warning.platform.as_str()),
-            format!("Scraper Health Warning: {}", warning.platform.display_name()),
+            format!(
+                "Scraper Health Warning: {}",
+                warning.platform.display_name()
+            ),
         )
         .body(&warning.message)
         .info("view", "settings")

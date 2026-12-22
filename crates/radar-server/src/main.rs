@@ -12,7 +12,10 @@ use tokio::sync::watch;
 use tracing::{error, info};
 
 #[derive(Debug, Parser)]
-#[command(name = "radar-server", about = "Radar Tailscale-only freelance job scraper & sync server")]
+#[command(
+    name = "radar-server",
+    about = "Radar Tailscale-only freelance job scraper & sync server"
+)]
 struct Args {
     /// Tailscale IP address to bind strictly (auto-detected via `tailscale ip -4` if omitted).
     #[arg(long, env = "RADAR_BIND_IP")]
@@ -23,7 +26,11 @@ struct Args {
     port: u16,
 
     /// Path to the server SQLite database (WAL mode).
-    #[arg(long, env = "RADAR_DB_PATH", default_value = "/var/lib/radar/server.db")]
+    #[arg(
+        long,
+        env = "RADAR_DB_PATH",
+        default_value = "/var/lib/radar/server.db"
+    )]
     db: PathBuf,
 }
 
