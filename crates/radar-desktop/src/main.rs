@@ -1,0 +1,273 @@
+use directories::ProjectDirs;
+use radar_core::{SystemClock, WreqTransport};
+use radar_desktop::ui::state::{ActiveView, AppState};
+use radar_desktop::ui::theme::tray_icon_rgba;
+use radar_desktop::{DesktopEngine, RuneNotificationTraySink, SecretStore};
+use radar_storage::DesktopStore;
+use rune::{App, AppSpec, Key, KeyEvent, Tray, TrayEvent, TrayItem, TraySpec, Tx};
+use rune_notify::{Click, Identity};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, OnceLock};
+use tokio::sync::watch;
+
+const APP_ID: &str = "dev.radar.desktop";
+static INIT_STATE: OnceLock<Mutex<Option<AppState>>> = OnceLock::new();
+
+fn init_app_state() -> AppState {
+    if let Some(cell) = INIT_STATE.get()
+        && let Some(s) = cell.lock().expect("init state mutex").take()
+    {
+        return s;
+    }
+    let mut s = AppState::empty();
+    s.seed_demo_data();
+    s
+}
+
+fn on_key(_: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    match ev.key {
+        Key::Command('w') => tx.close_window(),
+        Key::Command('q') => tx.quit(),
+        _ => return false,
+    }
+    true
+}
+
+fn default_db_path() -> PathBuf {
+    ProjectDirs::from("dev", "radar", "Radar")
+        .map(|d| d.data_local_dir().join("desktop.db"))
+        .unwrap_or_else(|| PathBuf::from("desktop.db"))
+}
+
+fn tray_menu(alerts_paused: bool) -> Vec<TrayItem> {
+    let alerts_label = if alerts_paused {
+        "Resume Alerts"
+    } else {
+        "Pause Alerts"
+    };
+    vec![
+        TrayItem::action("open", "Open Inbox"),
+        TrayItem::action("toggle-alerts", alerts_label),
+        TrayItem::Separator,
+        TrayItem::action("quit", "Quit"),
+    ]
+}
+
+fn main() {
+    let headless = rune::is_headless();
+    let args: Vec<String> = std::env::args().collect();
+    let start_minimized = args.iter().any(|a| a == "--minimized");
+
+    if !headless {
+        tracing_subscriber::fmt()
+            .with_env_filter(
+                tracing_subscriber::EnvFilter::try_from_default_env()
+                    .unwrap_or_else(|_| "radar_desktop=info,radar_core=info".into()),
+            )
+            .init();
+        rune::set_app_id(APP_ID);
+        if !rune::single_instance(APP_ID) {
+            return;
+        }
+        let identity = Identity::new(APP_ID, "Radar").icon_name("network-radar");
+        if let Err(err) = rune_notify::register(&identity) {
+            eprintln!("radar-desktop: notification registration skipped: {err}");
+        }
+    }
+
+    let mut init_state_cell: Option<AppState> = None;
+    let mut rt_opt: Option<tokio::runtime::Runtime> = None;
+    let mut shutdown_tx_opt: Option<watch::Sender<bool>> = None;
+    let mut live_engine_opt: Option<DesktopEngine> = None;
+    let tray_slot: Arc<Mutex<Option<Tray>>> = Arc::new(Mutex::new(None));
+
+    if !headless {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("failed to start Tokio runtime");
+
+        let db_path = std::env::var("RADAR_DB_PATH")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| default_db_path());
+        let store = DesktopStore::open(&db_path).expect("failed to open local SQLite WAL database");
+        if let Ok(url) = std::env::var("RADAR_SERVER_URL")
+            && !url.trim().is_empty()
+        {
+            let _ = store.set_server_base_url(&url);
+        }
+
+        let transport =
+            Arc::new(WreqTransport::chrome_default().expect("failed to init wreq transport"));
+        let clock = Arc::new(SystemClock);
+        let sink = Arc::new(RuneNotificationTraySink::new(Arc::clone(&tray_slot)));
+        let engine = DesktopEngine::new(store, transport, clock, sink);
+
+        let secrets = SecretStore::open_default();
+        let (kwallet_ready, has_gemini) = match secrets.has_gemini_api_key() {
+            Ok(exists) => (true, exists),
+            Err(_) => (false, false),
+        };
+
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let sse_engine = engine.clone();
+        let sse_rx = shutdown_rx.clone();
+        rt.spawn(async move {
+            sse_engine.run_sse_loop(sse_rx).await;
+        });
+        engine.spawn_local_fallback_loops(shutdown_rx);
+
+        init_state_cell = Some(AppState::from_engine(
+            engine.clone(),
+            rt.handle().clone(),
+            kwallet_ready,
+            has_gemini,
+        ));
+        live_engine_opt = Some(engine);
+        shutdown_tx_opt = Some(shutdown_tx);
+        rt_opt = Some(rt);
+    }
+
+    let _ = INIT_STATE.set(Mutex::new(init_state_cell));
+
+    let spec = AppSpec::<AppState> {
+        min_size: Some((960.0, 620.0)),
+        on_key: Some(on_key),
+        scenes: &[
+            ("inbox", |s: &mut AppState| {
+                s.seed_demo_data();
+                s.active_view = ActiveView::Inbox;
+            }),
+            ("filters", |s: &mut AppState| {
+                s.seed_demo_data();
+                s.active_view = ActiveView::Filters;
+            }),
+            ("settings", |s: &mut AppState| {
+                s.seed_demo_data();
+                s.active_view = ActiveView::Settings;
+            }),
+        ],
+        ..AppSpec::new(
+            "Radar — Freelance Job Monitor",
+            (1280.0, 800.0),
+            init_app_state,
+            radar_desktop::ui::view,
+        )
+    };
+
+    let mut app = App::new(spec)
+        .keep_running()
+        .release_gpu_when_closed()
+        .on_close(|_, _| {
+            tracing::info!("window closed to tray; GPU context released");
+        });
+
+    if start_minimized && !headless {
+        app = app.windowless();
+    }
+
+    if !headless {
+        let handle = app.handle();
+        if let Some(engine) = &live_engine_opt {
+            let ui_handle = handle.clone();
+            engine.set_ui_wake(Arc::new(move || {
+                ui_handle.update(|s: &mut AppState, _: &mut Tx| {
+                    s.reload_from_store();
+                });
+            }));
+        }
+
+        // Notification click opens/recreates the window directly on the clicked job or Settings.
+        let click_handle = handle.clone();
+        rune_notify::on_click(move |click: Click| {
+            let job_key = click.get("job_key").map(str::to_owned);
+            let view = click.get("view").map(str::to_owned);
+            let token = click.activation_token().map(str::to_owned);
+            click_handle.update(move |s: &mut AppState, _: &mut Tx| {
+                s.open_from_notification(job_key.as_deref(), view.as_deref());
+            });
+            if let Some(tok) = token {
+                click_handle.activate(tok);
+            } else {
+                click_handle.open();
+            }
+        });
+
+        // StatusNotifierItem tray icon for KDE Plasma.
+        let tray_app = handle.clone();
+        let tray_engine = live_engine_opt.clone();
+        let tray_ref = Arc::clone(&tray_slot);
+        let initial_unread = live_engine_opt
+            .as_ref()
+            .and_then(|e| e.store.unread_matched_count().ok())
+            .unwrap_or(0);
+        let initial_paused = live_engine_opt
+            .as_ref()
+            .and_then(|e| e.store.get_sync_state().ok().map(|s| s.alerts_paused))
+            .unwrap_or(false);
+
+        let tray_spec = TraySpec::new(APP_ID, "Radar", tray_icon_rgba(initial_unread > 0))
+            .tooltip(if initial_unread > 0 {
+                format!("Radar — {initial_unread} unread matched job(s)")
+            } else {
+                "Radar — monitoring".to_string()
+            })
+            .menu(tray_menu(initial_paused));
+
+        match Tray::new(tray_spec, move |event| match event {
+            TrayEvent::Activate { token } => {
+                if let Some(tok) = token {
+                    tray_app.activate(tok);
+                } else {
+                    tray_app.open();
+                }
+            }
+            TrayEvent::Menu(id) => match id.as_str() {
+                "open" => tray_app.open(),
+                "toggle-alerts" => {
+                    if let Some(eng) = &tray_engine
+                        && let Ok(sync) = eng.store.get_sync_state()
+                    {
+                        let next = !sync.alerts_paused;
+                        let _ = eng.store.set_alerts_paused(next);
+                        if let Ok(guard) = tray_ref.lock()
+                            && let Some(tray) = guard.as_ref()
+                        {
+                            tray.set_menu(tray_menu(next));
+                        }
+                        tray_app.update(move |s: &mut AppState, _: &mut Tx| {
+                            s.alerts_paused = next;
+                            s.status_message = if next {
+                                "Desktop notifications paused from tray".to_string()
+                            } else {
+                                "Desktop notifications resumed from tray".to_string()
+                            };
+                        });
+                    }
+                }
+                "quit" => tray_app.quit(),
+                _ => {}
+            },
+            _ => {}
+        }) {
+            Ok(tray) => {
+                *tray_slot.lock().expect("tray slot mutex") = Some(tray);
+            }
+            Err(err) => {
+                eprintln!("radar-desktop: system tray unavailable: {err}");
+            }
+        }
+    }
+
+    app.run();
+
+    // Graceful teardown.
+    drop(tray_slot.lock().expect("tray slot mutex").take());
+    if let Some(tx) = shutdown_tx_opt {
+        let _ = tx.send(true);
+    }
+    if let Some(rt) = rt_opt {
+        rt.shutdown_timeout(std::time::Duration::from_secs(2));
+    }
+}

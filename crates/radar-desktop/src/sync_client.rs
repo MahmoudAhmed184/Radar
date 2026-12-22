@@ -1,0 +1,137 @@
+use radar_core::{
+    JobsPage, Platform, PlatformToggleRequest, ScheduleUpdateRequest, ServerConfig,
+    ServerHealthSnapshot,
+};
+use std::time::Duration;
+use thiserror::Error;
+use wreq::Client;
+
+#[derive(Debug, Error)]
+pub enum SyncClientError {
+    #[error("HTTP error contacting Radar server: {0}")]
+    Http(String),
+    #[error("server returned status {status}: {body}")]
+    ServerStatus { status: u16, body: String },
+    #[error("failed to decode server response: {0}")]
+    Decode(String),
+}
+
+/// Tailscale HTTP client talking to `radar-server` sync & control endpoints.
+#[derive(Clone)]
+pub struct ServerClient {
+    client: Client,
+    base_url: String,
+}
+
+impl ServerClient {
+    pub fn new(base_url: impl Into<String>) -> Result<Self, SyncClientError> {
+        let client = Client::builder()
+            .timeout(Duration::from_secs(15))
+            .build()
+            .map_err(|e| SyncClientError::Http(e.to_string()))?;
+        Ok(Self {
+            client,
+            base_url: base_url.into().trim_end_matches('/').to_string(),
+        })
+    }
+
+    pub fn base_url(&self) -> &str {
+        &self.base_url
+    }
+
+    pub fn raw_client(&self) -> &Client {
+        &self.client
+    }
+
+    pub async fn fetch_jobs_since(
+        &self,
+        since_seq: i64,
+        limit: usize,
+    ) -> Result<JobsPage, SyncClientError> {
+        let url = format!("{}/jobs?since_seq={since_seq}&limit={limit}", self.base_url);
+        let resp = self
+            .client
+            .get(&url)
+            .send()
+            .await
+            .map_err(|e| SyncClientError::Http(e.to_string()))?;
+        parse_json_response(resp).await
+    }
+
+    pub async fn fetch_health(&self) -> Result<ServerHealthSnapshot, SyncClientError> {
+        let url = format!("{}/health", self.base_url);
+        let resp = self
+            .client
+            .get(&url)
+            .send()
+            .await
+            .map_err(|e| SyncClientError::Http(e.to_string()))?;
+        parse_json_response(resp).await
+    }
+
+    pub async fn update_schedule(
+        &self,
+        window_start_eet: &str,
+        window_end_eet: &str,
+    ) -> Result<ServerConfig, SyncClientError> {
+        let url = format!("{}/config/schedule", self.base_url);
+        let body = ScheduleUpdateRequest {
+            window_start_eet: window_start_eet.to_string(),
+            window_end_eet: window_end_eet.to_string(),
+        };
+        let resp = self
+            .client
+            .put(&url)
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| SyncClientError::Http(e.to_string()))?;
+        parse_json_response(resp).await
+    }
+
+    pub async fn set_paused(&self, paused: bool) -> Result<ServerConfig, SyncClientError> {
+        let path = if paused {
+            "/control/pause"
+        } else {
+            "/control/resume"
+        };
+        let url = format!("{}{path}", self.base_url);
+        let resp = self
+            .client
+            .post(&url)
+            .send()
+            .await
+            .map_err(|e| SyncClientError::Http(e.to_string()))?;
+        parse_json_response(resp).await
+    }
+
+    pub async fn set_platform_enabled(
+        &self,
+        platform: Platform,
+        enabled: bool,
+    ) -> Result<ServerConfig, SyncClientError> {
+        let url = format!("{}/control/platforms/{}", self.base_url, platform.as_str());
+        let resp = self
+            .client
+            .put(&url)
+            .json(&PlatformToggleRequest { enabled })
+            .send()
+            .await
+            .map_err(|e| SyncClientError::Http(e.to_string()))?;
+        parse_json_response(resp).await
+    }
+}
+
+async fn parse_json_response<T: serde::de::DeserializeOwned>(
+    resp: wreq::Response,
+) -> Result<T, SyncClientError> {
+    let status = resp.status().as_u16();
+    let text = resp
+        .text()
+        .await
+        .map_err(|e| SyncClientError::Http(e.to_string()))?;
+    if !(200..300).contains(&status) {
+        return Err(SyncClientError::ServerStatus { status, body: text });
+    }
+    serde_json::from_str(&text).map_err(|e| SyncClientError::Decode(e.to_string()))
+}
