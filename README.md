@@ -4,11 +4,31 @@ Personal job monitor for four Arabic-region freelance marketplaces: Mostaql, Kha
 
 Manually checking four sites costs time and misses listings that fill up with bids within minutes. Existing desktop options tend to wrap Chromium and sit heavy in RAM and VRAM, while basic cloud scrapers get blocked on datacenter IPs or spam notifications all day. Radar splits the work into a small always-on Rust server over Tailscale and a native desktop client for CachyOS KDE Plasma that drops its GPU context whenever closed to the tray.
 
-**Status:** Specification stage. No application code exists in this repository yet; see [docs/specification.md](docs/specification.md) for the full v1 design.
+**Status:** V1 implemented (Rust 2024 edition). See [docs/specification.md](docs/specification.md) for the design spec and [fixtures/README.md](fixtures/README.md) for Dec 22, 2026 live WAF probe findings.
 
 ## Architecture
 
-Radar is planned as a single shared Cargo workspace so data types, platform parsers, Arabic/English text normalization, and filter rules stay in one place with no drift between server and client.
+Radar is a single shared Cargo workspace so data types, platform parsers, Arabic/English text normalization, and filter rules stay in one place with no drift between server and client:
+
+- `crates/radar-core`: shared domain models, the three boundary seams (`HttpTransport`, `Clock`, `NotificationTraySink`), `WreqTransport` (`wreq 0.16.5` + `wreq-util 0.2.1`), Arabic/English normalization, EET schedule & jitter/backoff helpers, deterministic filter engine, isolated marketplace parsers (`scraper 0.29.0`), and two-stage `ScraperEngine`.
+- `crates/radar-storage`: real SQLite WAL repositories (`rusqlite 0.44.0`, bundled) for server (`ServerStore`) and desktop (`DesktopStore`, including reserved v2 tables `past_proposals`, `default_templates`, `system_prompts`, and `drafts`).
+- `crates/radar-server`: headless Axum `0.8.9` sync/SSE/control server (zero Rune dependencies) enforcing strict Tailscale-only IP binding (`100.64.0.0/10` or `fd7a:115c:a1e0::/48`).
+- `crates/radar-desktop`: native CachyOS KDE Plasma client on pinned `anomalyco/rune` (`c0c6c65`), `StatusNotifierItem` tray + `org.freedesktop.Notifications` click routing, KWallet hook via `rune::credentials`, `App::keep_running()` + `App::release_gpu_when_closed()`, and the three v1 views (Inbox, Filters, Settings & Health).
+- `deploy/systemd/`: `radar-server.service` and `radar-desktop.service` (`--user` autostart with `--minimized`).
+- `.github/workflows/build-server.yml`: off-VM `x86_64-unknown-linux-gnu` release build for `radar-server`.
+
+```sh
+# Test entire workspace
+cargo test --workspace
+
+# Build lean release server binary (zero Rune dependencies)
+cargo build --release -p radar-server
+
+# Headless UI snapshots + accessibility element tree dumps
+cargo run -p radar-desktop -- --snap /tmp/radar_snaps/inbox.png --tree /tmp/radar_snaps/inbox.json --scene inbox --settle --size 1280x800
+cargo run -p radar-desktop -- --snap /tmp/radar_snaps/filters.png --tree /tmp/radar_snaps/filters.json --scene filters --settle --size 1280x800
+cargo run -p radar-desktop -- --snap /tmp/radar_snaps/settings.png --tree /tmp/radar_snaps/settings.json --scene settings --settle --size 1280x800
+```
 
 ### Scraper and sync server
 
