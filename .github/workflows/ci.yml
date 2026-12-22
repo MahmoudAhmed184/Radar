@@ -1,0 +1,274 @@
+name: CI
+
+# High-performance, high-coverage CI pipeline adapted from anomalyco/rune:
+# - Hygiene & dependency-boundary checks (fast, no heavy deps)
+# - Server suite: clippy + nextest with mold linker and per-job shared rust-cache
+# - Coverage: cargo-llvm-cov + nextest generating LCOV artifact & step summary
+# - Desktop suite: OOM-safe Rune compile settings, clippy, nextest, and headless
+#   PNG snapshot + JSON element-tree gate (zero warnings, zero OOB/zero-size controls)
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.head.ref || github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  CARGO_PROFILE_TEST_STRIP: debuginfo
+
+jobs:
+  hygiene:
+    name: Hygiene & Boundary Checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install pinned Rust toolchain
+        run: rustup toolchain install
+      - name: Check formatting
+        run: cargo fmt --all --check
+      - name: Verify fixtures contain no script tags
+        run: |
+          if grep -rnI -i '<script' fixtures/; then
+            echo "ERROR: unsanitized <script> tag found in fixtures/"
+            exit 1
+          fi
+          echo "OK: fixtures are free of <script> tags"
+      - name: Validate systemd units
+        run: |
+          for unit in deploy/systemd/radar-server.service deploy/systemd/radar-desktop.service; do
+            for section in '\[Unit\]' '\[Service\]' '\[Install\]'; do
+              grep -q "^${section}$" "$unit" || { echo "ERROR: missing ${section} in ${unit}"; exit 1; }
+            done
+          done
+          grep -q -- '--minimized' deploy/systemd/radar-desktop.service || {
+            echo "ERROR: radar-desktop.service must pass --minimized for zero-GPU autostart"
+            exit 1
+          }
+          echo "OK: systemd units validated"
+      - name: Verify radar-server has zero Rune dependencies
+        run: |
+          if cargo tree --locked -p radar-server | grep -qi 'rune'; then
+            echo "ERROR: radar-server must not depend on Rune crates"
+            exit 1
+          fi
+          echo "OK: radar-server dependency tree is Rune-free"
+
+  server-suite:
+    name: Server Suite (clippy + nextest)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install native build dependencies and mold
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake clang libclang-dev perl pkg-config mold
+      - name: Install pinned Rust toolchain
+        run: rustup toolchain install
+      - uses: taiki-e/install-action@nextest
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: radar-server-ci
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-on-failure: true
+      - name: Clippy core, storage, and server
+        run: cargo clippy --locked -p radar-core -p radar-storage -p radar-server --all-targets --no-deps -- -D warnings
+      - name: Run core, storage, and server tests via nextest
+        run: cargo nextest run --profile ci --locked -p radar-core -p radar-storage -p radar-server --no-fail-fast
+
+  coverage:
+    name: Coverage (llvm-cov + nextest)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install native build dependencies and mold
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake clang libclang-dev perl pkg-config mold
+      - name: Install pinned Rust toolchain and llvm-tools-preview
+        run: |
+          rustup toolchain install
+          rustup component add llvm-tools-preview
+      - uses: taiki-e/install-action@nextest
+      - uses: taiki-e/install-action@cargo-llvm-cov
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: radar-coverage
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-on-failure: true
+      - name: Run tests with LLVM coverage and export LCOV
+        run: |
+          cargo llvm-cov nextest --profile ci --locked \
+            -p radar-core -p radar-storage -p radar-server \
+            --lcov --output-path lcov.info
+      - name: Write coverage summary
+        run: |
+          {
+            echo "## Code Coverage (core / storage / server)"
+            echo '```'
+            cargo llvm-cov report --locked -p radar-core -p radar-storage -p radar-server
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload LCOV coverage artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: radar-coverage-lcov
+          path: lcov.info
+          retention-days: 14
+
+  desktop-suite:
+    name: Desktop Suite (Rune clippy, nextest & UI snapshots)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
+      CARGO_BUILD_JOBS: "2"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install native build deps, mold, and Linux desktop runtime libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake clang libclang-dev perl pkg-config mold \
+            mesa-vulkan-drivers libvulkan1 libxkbcommon0 libxkbcommon-x11-0 libwayland-client0
+      - name: Install pinned Rust toolchain
+        run: rustup toolchain install
+      - uses: taiki-e/install-action@nextest
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: radar-desktop-ci
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-on-failure: true
+      - name: Clippy desktop client
+        run: cargo clippy --locked -p radar-desktop --all-targets --no-deps -- -D warnings
+      - name: Run desktop tests via nextest (OOM-safe Rune codegen settings)
+        shell: bash
+        run: |
+          set -euo pipefail
+          CARGO_BUILD_JOBS=1 cargo nextest run --profile ci --locked --no-fail-fast \
+            --config 'profile.test.package.rune.opt-level="s"' \
+            --config 'profile.test.package.rune.codegen-units=32' \
+            --config 'profile.test.package.rune-runtime.opt-level="s"' \
+            --config 'profile.test.package.rune-runtime.codegen-units=32' \
+            --config 'profile.test.package.rune-runtime-a11y.opt-level="s"' \
+            --config 'profile.test.package.rune-runtime-a11y.codegen-units=32' \
+            --config 'profile.test.package.rune-runtime-paint.opt-level="s"' \
+            --config 'profile.test.package.rune-runtime-paint.codegen-units=32' \
+            --config 'profile.test.package.rune-host.opt-level="s"' \
+            --config 'profile.test.package.rune-host.codegen-units=32' \
+            --config 'profile.test.package.rune-shell.opt-level="s"' \
+            --config 'profile.test.package.rune-shell.codegen-units=32' \
+            --config 'profile.test.package.rune-devtools.opt-level="s"' \
+            --config 'profile.test.package.rune-devtools.codegen-units=32' \
+            -p radar-desktop
+      - name: Build radar-desktop for headless snapshot verification
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --locked -p radar-desktop \
+            --config 'profile.dev.package.rune.opt-level="s"' \
+            --config 'profile.dev.package.rune.codegen-units=32' \
+            --config 'profile.dev.package.rune-runtime.opt-level="s"' \
+            --config 'profile.dev.package.rune-runtime.codegen-units=32' \
+            --config 'profile.dev.package.rune-runtime-a11y.opt-level="s"' \
+            --config 'profile.dev.package.rune-runtime-a11y.codegen-units=32' \
+            --config 'profile.dev.package.rune-runtime-paint.opt-level="s"' \
+            --config 'profile.dev.package.rune-runtime-paint.codegen-units=32' \
+            --config 'profile.dev.package.rune-host.opt-level="s"' \
+            --config 'profile.dev.package.rune-host.codegen-units=32' \
+            --config 'profile.dev.package.rune-shell.opt-level="s"' \
+            --config 'profile.dev.package.rune-shell.codegen-units=32' \
+            --config 'profile.dev.package.rune-devtools.opt-level="s"' \
+            --config 'profile.dev.package.rune-devtools.codegen-units=32'
+      - name: Render and verify headless UI snapshots and element trees
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/ui-snapshots
+          for scene in inbox filters settings; do
+            ./target/debug/radar-desktop \
+              --snap "/tmp/ui-snapshots/${scene}.png" \
+              --tree "/tmp/ui-snapshots/${scene}.json" \
+              --scene "$scene" \
+              --settle \
+              --size 1280x800
+          done
+          python3 - <<'EOF'
+          import json
+          from pathlib import Path
+
+          failed = False
+          for scene in ("inbox", "filters", "settings"):
+              png = Path(f"/tmp/ui-snapshots/{scene}.png")
+              tree_path = Path(f"/tmp/ui-snapshots/{scene}.json")
+              assert png.exists() and png.stat().st_size > 0, f"{scene}.png missing or empty"
+              data = json.loads(tree_path.read_text(encoding="utf-8"))
+              warnings = data.get("warnings") or []
+              if warnings:
+                  print(f"ERROR [{scene}] layout/tree warnings: {warnings}")
+                  failed = True
+              oob = []
+              zero_interactive = []
+
+              def walk(node):
+                  if isinstance(node, dict):
+                      rect = node.get("rect") or node.get("bounds") or node.get("layout")
+                      key = node.get("key")
+                      role = node.get("role")
+                      label = node.get("label")
+                      if isinstance(rect, dict):
+                          x = rect.get("x", 0)
+                          y = rect.get("y", 0)
+                          w = rect.get("w", rect.get("width", 0))
+                          h = rect.get("h", rect.get("height", 0))
+                          if x < -0.5 or y < -0.5 or x + w > 1280.5 or y + h > 800.5:
+                              oob.append((key, role, label, (x, y, w, h)))
+                          if role in ("button", "tab", "switch", "checkbox") and (w <= 0 or h <= 0):
+                              zero_interactive.append((key, role, label))
+                      elif isinstance(rect, list) and len(rect) == 4:
+                          x, y, w, h = rect
+                          if x < -0.5 or y < -0.5 or x + w > 1280.5 or y + h > 800.5:
+                              oob.append((key, role, label, (x, y, w, h)))
+                          if role in ("button", "tab", "switch", "checkbox") and (w <= 0 or h <= 0):
+                              zero_interactive.append((key, role, label))
+                      for v in node.values():
+                          walk(v)
+                  elif isinstance(node, list):
+                      for item in node:
+                          walk(item)
+
+              walk(data)
+              if oob:
+                  print(f"ERROR [{scene}] out-of-bounds nodes: {oob[:8]}")
+                  failed = True
+              if zero_interactive:
+                  print(f"ERROR [{scene}] zero-size interactive controls: {zero_interactive[:8]}")
+                  failed = True
+              print(f"OK [{scene}]: png={png.stat().st_size}B warnings=0 oob=0 zero_interactive=0")
+
+          if failed:
+              raise SystemExit(1)
+          EOF
+      - name: Upload UI snapshots artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: radar-ui-snapshots
+          path: /tmp/ui-snapshots/
+          retention-days: 14
