@@ -16,6 +16,8 @@ permissions:
 
 env:
   CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_DEV_STRIP: debuginfo
   CARGO_PROFILE_TEST_DEBUG: "0"
   CARGO_PROFILE_TEST_STRIP: debuginfo
 
@@ -70,11 +72,12 @@ jobs:
   build-desktop:
     name: Build radar-desktop release (x86_64 Linux)
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 60
     env:
       CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
-      CARGO_BUILD_JOBS: "2"
-      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+      CARGO_BUILD_JOBS: "1"
+      CMAKE_BUILD_PARALLEL_LEVEL: "2"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "32"
     steps:
       - uses: actions/checkout@v4
         with:
@@ -96,28 +99,33 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          CARGO_BUILD_JOBS=1 cargo nextest run --profile ci --locked --no-fail-fast \
-            --config 'profile.test.package.rune.opt-level="s"' \
-            --config 'profile.test.package.rune.codegen-units=32' \
-            --config 'profile.test.package.rune-runtime.opt-level="s"' \
-            --config 'profile.test.package.rune-runtime.codegen-units=32' \
-            --config 'profile.test.package.rune-runtime-a11y.opt-level="s"' \
-            --config 'profile.test.package.rune-runtime-a11y.codegen-units=32' \
-            --config 'profile.test.package.rune-runtime-paint.opt-level="s"' \
-            --config 'profile.test.package.rune-runtime-paint.codegen-units=32' \
-            --config 'profile.test.package.rune-host.opt-level="s"' \
-            --config 'profile.test.package.rune-host.codegen-units=32' \
-            --config 'profile.test.package.rune-shell.opt-level="s"' \
-            --config 'profile.test.package.rune-shell.codegen-units=32' \
-            --config 'profile.test.package.rune-devtools.opt-level="s"' \
-            --config 'profile.test.package.rune-devtools.codegen-units=32' \
-            --config 'profile.test.package.rune-kit-core.opt-level="s"' \
-            --config 'profile.test.package.rune-kit-core.codegen-units=32' \
-            --config 'profile.test.package.rune-theme-opencode.opt-level="s"' \
-            --config 'profile.test.package.rune-theme-opencode.codegen-units=32' \
+          cargo nextest run --profile ci --locked --no-fail-fast \
+            --config 'profile.dev.package.rune.opt-level="s"' \
+            --config 'profile.dev.package.rune.codegen-units=32' \
+            --config 'profile.dev.package.rune-runtime.opt-level="s"' \
+            --config 'profile.dev.package.rune-runtime.codegen-units=32' \
+            --config 'profile.dev.package.rune-runtime-a11y.opt-level="s"' \
+            --config 'profile.dev.package.rune-runtime-a11y.codegen-units=32' \
+            --config 'profile.dev.package.rune-runtime-paint.opt-level="s"' \
+            --config 'profile.dev.package.rune-runtime-paint.codegen-units=32' \
+            --config 'profile.dev.package.rune-host.opt-level="s"' \
+            --config 'profile.dev.package.rune-host.codegen-units=32' \
+            --config 'profile.dev.package.rune-shell.opt-level="s"' \
+            --config 'profile.dev.package.rune-shell.codegen-units=32' \
+            --config 'profile.dev.package.rune-devtools.opt-level="s"' \
+            --config 'profile.dev.package.rune-devtools.codegen-units=32' \
+            --config 'profile.dev.package.rune-kit-core.opt-level="s"' \
+            --config 'profile.dev.package.rune-kit-core.codegen-units=32' \
+            --config 'profile.dev.package.rune-theme-opencode.opt-level="s"' \
+            --config 'profile.dev.package.rune-theme-opencode.codegen-units=32' \
             -p radar-desktop
       - name: Build release radar-desktop binary
-        run: cargo build --release --locked --target x86_64-unknown-linux-gnu -p radar-desktop
+        run: |
+          cargo build --release --locked --target x86_64-unknown-linux-gnu -p radar-desktop \
+            --config 'profile.release.package.rune-kit-core.opt-level="s"' \
+            --config 'profile.release.package.rune-kit-core.codegen-units=32' \
+            --config 'profile.release.package.rune-theme-opencode.opt-level="s"' \
+            --config 'profile.release.package.rune-theme-opencode.codegen-units=32'
       - name: Package desktop release tarball
         env:
           TAG: ${{ inputs.tag || github.ref_name }}
@@ -170,55 +178,70 @@ jobs:
           (cd assets && cat *.sha256 > SHA256SUMS.txt)
           ls -lh assets/
 
-          PRERELEASE_FLAG=""
           if [[ "$TAG" == *-* ]]; then
-            PRERELEASE_FLAG="--prerelease"
+            CREATE_FLAGS=(--prerelease)
+            EDIT_FLAGS=(--prerelease)
+          else
+            CREATE_FLAGS=(--latest)
+            EDIT_FLAGS=(--prerelease=false --latest)
           fi
 
-          cat > release-notes.md <<EOF
-          ## Radar ${TAG}
+          TAG="$TAG" python3 - <<'PY' > release-notes.md
+          import os
+          import re
+          import textwrap
+          from pathlib import Path
 
-          First V1 pre-release of **Radar** — a Tailscale-only freelance job monitor for Mostaql, Khamsat (\`community/requests\`), Nafezly, and Kafiil with a zero-GPU-idle native Rune desktop client for CachyOS KDE Plasma.
+          tag = os.environ["TAG"]
+          version = tag.removeprefix("v")
+          changelog = Path("CHANGELOG.md").read_text(encoding="utf-8") if Path("CHANGELOG.md").exists() else ""
+          pattern = re.compile(rf"^## \[{re.escape(version)}\].*?\n(.*?)(?=^## \[|\Z)", re.MULTILINE | re.DOTALL)
+          match = pattern.search(changelog)
+          if match:
+              body = match.group(1).strip()
+          else:
+              body = (
+                  "Release of **Radar** — a Tailscale-only freelance job monitor for Mostaql, "
+                  "Khamsat (`community/requests`), Nafezly, and Kafiil with a zero-GPU-idle native "
+                  "OpenCode-styled Rune desktop client for CachyOS KDE Plasma."
+              )
 
-          ### Included Archives
-          - \`radar-server-${TAG}-x86_64-unknown-linux-gnu.tar.gz\` — headless Axum \`0.8.9\` sync/SSE/control server (zero Rune dependencies) + \`radar-server.service\`
-          - \`radar-desktop-${TAG}-x86_64-unknown-linux-gnu.tar.gz\` — native \`anomalyco/rune\` (\`c0c6c65\`) desktop client + \`radar-desktop.service\` (\`--user --minimized\`)
-          - \`SHA256SUMS.txt\` — SHA-256 checksums for both archives
+          print(f"## Radar {tag}\n")
+          print(body)
+          print()
+          print(textwrap.dedent(f"""\
+              ### Included Archives
+              - `radar-server-{tag}-x86_64-unknown-linux-gnu.tar.gz` — headless Axum `0.8.9` sync/SSE/control server (zero Rune dependencies) + `radar-server.service`
+              - `radar-desktop-{tag}-x86_64-unknown-linux-gnu.tar.gz` — native `anomalyco/rune` (`c0c6c65`) desktop client + `radar-desktop.service` (`--user --minimized`)
+              - `SHA256SUMS.txt` — SHA-256 checksums for both archives
 
-          ### Quick Install
-          \`\`\`sh
-          # Verify downloads
-          sha256sum -c SHA256SUMS.txt
+              ### Quick Install
+              ```sh
+              # Verify downloads
+              sha256sum -c SHA256SUMS.txt
 
-          # Server (Azure Linux VM over Tailscale)
-          tar -xzf radar-server-${TAG}-x86_64-unknown-linux-gnu.tar.gz
-          sudo install -m 0755 radar-server-${TAG}-x86_64-unknown-linux-gnu/radar-server /usr/local/bin/radar-server
-          sudo install -m 0644 radar-server-${TAG}-x86_64-unknown-linux-gnu/radar-server.service /etc/systemd/system/radar-server.service
+              # Server (Azure Linux VM over Tailscale)
+              tar -xzf radar-server-{tag}-x86_64-unknown-linux-gnu.tar.gz
+              sudo install -m 0755 radar-server-{tag}-x86_64-unknown-linux-gnu/radar-server /usr/local/bin/radar-server
+              sudo install -m 0644 radar-server-{tag}-x86_64-unknown-linux-gnu/radar-server.service /etc/systemd/system/radar-server.service
 
-          # Desktop (CachyOS KDE Plasma)
-          tar -xzf radar-desktop-${TAG}-x86_64-unknown-linux-gnu.tar.gz
-          install -Dm0755 radar-desktop-${TAG}-x86_64-unknown-linux-gnu/radar-desktop ~/.local/bin/radar-desktop
-          install -Dm0644 radar-desktop-${TAG}-x86_64-unknown-linux-gnu/radar-desktop.service ~/.config/systemd/user/radar-desktop.service
-          systemctl --user daemon-reload && systemctl --user enable --now radar-desktop.service
-          \`\`\`
-
-          ### Known Alpha Notes (Dec 22, 2026 Live Probe)
-          - **Kafiil** (\`kafiil.com/projects\`): HTTP \`200\` over plain \`wreq 0.16.5\` (\`Profile::Chrome136\`).
-          - **Mostaql** (\`mostaql.com/projects\`) & **Khamsat** (\`khamsat.com/community/requests\`): returned AWS WAF \`HTTP 202 x-amzn-waf-action: challenge\` from the build/probe VM.
-          - **Nafezly** (\`nafezly.com/projects\`): returned Cloudflare \`HTTP 403 cf-mitigated: challenge\` from the build/probe VM.
-          - Radar strictly avoids headless browsers and challenge bypasses; challenged platforms back off exponentially and emit a Scraper Health Warning after 3 consecutive blocks so you can toggle local residential-IP fallback in **Settings & Health**.
-          - Manual verification still pending on CachyOS KDE Plasma: real GPU VRAM drop on close-to-tray, live KWallet Secret Service round-trip, \`systemd --user\` autostart, and KDE tray/notification click activation.
-          EOF
+              # Desktop (CachyOS KDE Plasma)
+              tar -xzf radar-desktop-{tag}-x86_64-unknown-linux-gnu.tar.gz
+              install -Dm0755 radar-desktop-{tag}-x86_64-unknown-linux-gnu/radar-desktop ~/.local/bin/radar-desktop
+              install -Dm0644 radar-desktop-{tag}-x86_64-unknown-linux-gnu/radar-desktop.service ~/.config/systemd/user/radar-desktop.service
+              systemctl --user daemon-reload && systemctl --user enable --now radar-desktop.service
+              ```"""))
+          PY
 
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" assets/*.tar.gz assets/SHA256SUMS.txt --clobber
-            gh release edit "$TAG" --title "Radar ${TAG}" --notes-file release-notes.md ${PRERELEASE_FLAG}
+            gh release edit "$TAG" --title "Radar ${TAG}" --notes-file release-notes.md "${EDIT_FLAGS[@]}"
           else
             gh release create "$TAG" assets/*.tar.gz assets/SHA256SUMS.txt \
               --title "Radar ${TAG}" \
               --notes-file release-notes.md \
               --verify-tag \
-              ${PRERELEASE_FLAG}
+              "${CREATE_FLAGS[@]}"
           fi
           rm -f release-notes.md
           echo "Published Radar ${TAG}"
