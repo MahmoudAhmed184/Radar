@@ -156,3 +156,59 @@ fn settings_top_cards_share_grid_row_header_height_card_height_and_bottom_baseli
         assert_settings_top_cards_aligned(&rt, &tag_paused);
     }
 }
+
+#[test]
+fn sidebar_trailing_indicators_align_on_one_vertical_axis() {
+    const ROWS: [&str; 9] = [
+        "sidebar-brand",
+        "nav-inbox",
+        "nav-filters",
+        "nav-settings",
+        "plat-all",
+        "plat-mostaql",
+        "plat-khamsat",
+        "plat-nafezly",
+        "plat-kafiil",
+    ];
+    let env = Env {
+        system_dark: true,
+        scale: 1.0,
+    };
+    for size in [(1280.0, 800.0), (960.0, 620.0)] {
+        let mut rt = Runtime::new(init_demo(), view, size, env);
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        tap(&mut rt, "nav-settings");
+        for _ in 0..3 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        let ctx = format!("{}x{}", size.0, size.1);
+        let first_slot = rect_of(&rt, &format!("{}-trailing", ROWS[0]));
+        let axis_x = first_slot[0] + first_slot[2] * 0.5;
+        assert_close(&format!("{ctx} first slot.w"), first_slot[2], 24.0);
+
+        for row_key in ROWS {
+            let row = rect_of(&rt, row_key);
+            let slot = rect_of(&rt, &format!("{row_key}-trailing"));
+            let ind = rect_of(&rt, &format!("{row_key}-indicator"));
+
+            assert_close(&format!("{ctx} {row_key} slot.x"), slot[0], first_slot[0]);
+            assert_close(&format!("{ctx} {row_key} slot.w"), slot[2], 24.0);
+            assert!(
+                slot[0] + slot[2] <= row[0] + row[2] + 0.01,
+                "{ctx} {row_key} slot overflows row: slot={slot:?}, row={row:?}"
+            );
+
+            let ind_cx = ind[0] + ind[2] * 0.5;
+            let ind_cy = ind[1] + ind[3] * 0.5;
+            let row_cy = row[1] + row[3] * 0.5;
+            assert_close(&format!("{ctx} {row_key} indicator.cx"), ind_cx, axis_x);
+            assert_close(&format!("{ctx} {row_key} indicator.cy"), ind_cy, row_cy);
+            assert!(
+                ind[0] >= slot[0] - 0.01 && ind[0] + ind[2] <= slot[0] + slot[2] + 0.01,
+                "{ctx} {row_key} indicator overflows slot: ind={ind:?}, slot={slot:?}"
+            );
+        }
+    }
+}

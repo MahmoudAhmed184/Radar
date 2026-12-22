@@ -37,6 +37,20 @@ fn any_health_issue(s: &AppState) -> Option<HealthStatus> {
     saw_backoff.then_some(HealthStatus::Backoff)
 }
 
+const SIDEBAR_INDICATOR_SLOT_W: f32 = 24.0;
+
+fn sidebar_indicator_slot(row_key: &str, child: Option<El>) -> El {
+    let mut slot = el()
+        .key(format!("{row_key}-trailing"))
+        .w(SIDEBAR_INDICATOR_SLOT_W)
+        .h_full()
+        .center();
+    if let Some(item) = child {
+        slot = slot.child(item.key(format!("{row_key}-indicator")));
+    }
+    slot
+}
+
 fn sidebar_nav_row(
     key: &'static str,
     label: &'static str,
@@ -46,16 +60,18 @@ fn sidebar_nav_row(
     trailing: Option<El>,
     k: &Kit,
 ) -> El {
-    let mut r = row()
+    row()
         .key(key)
         .role("tab")
         .label(label)
         .focusable(true)
         .w_full()
         .h(30.0)
-        .px(8.0)
-        .gap(8.0)
+        .pl(8.0)
+        .pr(6.0)
+        .gap(4.0)
         .center_y()
+        .justify_between()
         .radius(k.radius.md)
         .fill(if active {
             k.c.layer_02
@@ -74,29 +90,32 @@ fn sidebar_nav_row(
             }
         })
         .child(
-            icon(glyph, 15.0)
-                .color(if active {
-                    k.c.icon_base
-                } else {
-                    k.c.icon_muted
-                })
-                .a11y_hidden(),
+            row()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(8.0)
+                .center_y()
+                .child(
+                    icon(glyph, 15.0)
+                        .color(if active {
+                            k.c.icon_base
+                        } else {
+                            k.c.icon_muted
+                        })
+                        .a11y_hidden(),
+                )
+                .child(
+                    text(label)
+                        .font(TextStyle::new(13.0, if active { 560.0 } else { 440.0 }).lh(18.0))
+                        .color(if active {
+                            k.c.text_base
+                        } else {
+                            k.c.text_muted
+                        })
+                        .single_line(),
+                ),
         )
-        .child(
-            text(label)
-                .font(TextStyle::new(13.0, if active { 560.0 } else { 440.0 }).lh(18.0))
-                .color(if active {
-                    k.c.text_base
-                } else {
-                    k.c.text_muted
-                })
-                .single_line(),
-        );
-
-    if let Some(end) = trailing {
-        r = r.child(spacer()).child(end);
-    }
-    r
+        .child(sidebar_indicator_slot(key, trailing))
 }
 
 fn source_filter_row(
@@ -115,9 +134,11 @@ fn source_filter_row(
         .focusable(true)
         .w_full()
         .h(28.0)
-        .px(8.0)
-        .gap(8.0)
+        .pl(8.0)
+        .pr(6.0)
+        .gap(4.0)
         .center_y()
+        .justify_between()
         .radius(k.radius.md)
         .fill(if active {
             k.c.layer_02
@@ -144,19 +165,25 @@ fn source_filter_row(
                 s.selected_job_id = first_visible;
             }
         })
-        .child(leading)
         .child(
-            text(label)
-                .font(TextStyle::new(12.5, if active { 560.0 } else { 440.0 }).lh(18.0))
-                .color(if active {
-                    k.c.text_base
-                } else {
-                    k.c.text_muted
-                })
-                .single_line(),
+            row()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(8.0)
+                .center_y()
+                .child(leading)
+                .child(
+                    text(label)
+                        .font(TextStyle::new(12.5, if active { 560.0 } else { 440.0 }).lh(18.0))
+                        .color(if active {
+                            k.c.text_base
+                        } else {
+                            k.c.text_muted
+                        })
+                        .single_line(),
+                ),
         )
-        .child(spacer())
-        .child(trailing)
+        .child(sidebar_indicator_slot(key, Some(trailing)))
 }
 
 pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
@@ -164,7 +191,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     let hair = (1.0 / cx.env().scale).min(1.0);
     let width = cx.layout_size("radar-root").map_or(1280.0, |[w, _]| w);
     let compact = width < 1040.0;
-    let sidebar_w = if compact { 188.0 } else { 216.0 };
+    let sidebar_w = if compact { 196.0 } else { 216.0 };
 
     let active_profiles = s.profiles.iter().filter(|p| p.enabled).count();
     let health_dot = any_health_issue(s).map(|st| status_dot(health_dot_color(st, k), 6.0));
@@ -173,29 +200,40 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         .key("sidebar-brand")
         .w_full()
         .h(32.0)
-        .px(8.0)
-        .gap(8.0)
+        .pl(8.0)
+        .pr(6.0)
+        .gap(4.0)
         .center_y()
+        .justify_between()
         .child(
-            el().size(18.0, 18.0)
-                .radius(k.radius.sm)
-                .fill(rune_theme_opencode::brand(k.dark))
-                .center()
-                .a11y_hidden()
-                .child(el().size(6.0, 6.0).radius(3.0).fill(k.c.white)),
+            row()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(8.0)
+                .center_y()
+                .child(
+                    el().size(18.0, 18.0)
+                        .radius(k.radius.sm)
+                        .fill(rune_theme_opencode::brand(k.dark))
+                        .center()
+                        .a11y_hidden()
+                        .child(el().size(6.0, 6.0).radius(3.0).fill(k.c.white)),
+                )
+                .child(
+                    text("Radar")
+                        .font(TextStyle::new(14.0, 620.0).lh(20.0))
+                        .color(k.c.text_base),
+                ),
         )
-        .child(
-            text("Radar")
-                .font(TextStyle::new(14.0, 620.0).lh(20.0))
-                .color(k.c.text_base),
-        )
-        .child(spacer())
-        .child(
-            Badge::new("v1")
-                .variant(BadgeVariant::Subtle)
-                .mono()
-                .build(k),
-        );
+        .child(sidebar_indicator_slot(
+            "sidebar-brand",
+            Some(
+                Badge::new("v1")
+                    .variant(BadgeVariant::Subtle)
+                    .mono()
+                    .build(k),
+            ),
+        ));
 
     let nav_group = col()
         .key("sidebar-nav")
