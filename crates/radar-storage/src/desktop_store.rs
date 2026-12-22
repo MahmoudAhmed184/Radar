@@ -1,0 +1,674 @@
+use crate::{StorageError, fmt_dt, open_wal_connection, parse_dt};
+use chrono::Utc;
+use radar_core::{
+    DesktopJob, FilterProfile, HealthStatus, JobSource, KeywordMode, LocalFallbackEntry,
+    NotificationState, Platform, PlatformHealth, QuietHoursConfig, ScrapedJob, TriageStatus,
+};
+use rusqlite::{Connection, OptionalExtension, params};
+use std::path::Path;
+use std::str::FromStr;
+use std::sync::{Arc, Mutex};
+
+/// Persistent synchronization metadata on the desktop client.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SyncState {
+    pub server_base_url: String,
+    pub last_synced_seq_id: i64,
+    pub alerts_paused: bool,
+}
+
+/// Inbox query filter used by the desktop UI and tests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum JobListFilter {
+    #[default]
+    All,
+    Matched,
+    Unread,
+    Saved,
+    Applied,
+    Dismissed,
+}
+
+/// Local desktop SQLite (WAL mode) repository mirroring synced/fallback jobs,
+/// filter profiles, quiet hours, local fallback config, AND reserved v2 schema tables:
+/// `past_proposals`, `default_templates`, `system_prompts`, `drafts`.
+#[derive(Clone)]
+pub struct DesktopStore {
+    conn: Arc<Mutex<Connection>>,
+}
+
+impl DesktopStore {
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, StorageError> {
+        let conn = open_wal_connection(path.as_ref())?;
+        Self::init(conn)
+    }
+
+    fn init(conn: Connection) -> Result<Self, StorageError> {
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS jobs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                server_seq_id INTEGER,
+                source TEXT NOT NULL,
+                platform TEXT NOT NULL,
+                external_id TEXT NOT NULL,
+                title TEXT NOT NULL,
+                description TEXT NOT NULL,
+                url TEXT NOT NULL,
+                budget_min REAL,
+                budget_max REAL,
+                currency TEXT,
+                category TEXT,
+                skills_json TEXT NOT NULL,
+                offers_count INTEGER,
+                posted_at TEXT,
+                posted_raw TEXT,
+                scraped_at TEXT NOT NULL,
+                triage_status TEXT NOT NULL DEFAULT 'unread',
+                is_matched INTEGER NOT NULL DEFAULT 0,
+                matched_profile_ids_json TEXT NOT NULL DEFAULT '[]',
+                notification_state TEXT NOT NULL DEFAULT 'not_matched',
+                UNIQUE(platform, external_id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_desktop_jobs_triage
+                ON jobs(triage_status, is_matched, scraped_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_desktop_jobs_seq
+                ON jobs(server_seq_id);
+
+            CREATE TABLE IF NOT EXISTS sync_state (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                server_base_url TEXT NOT NULL DEFAULT 'http://100.64.0.1:8787',
+                last_synced_seq_id INTEGER NOT NULL DEFAULT 0,
+                alerts_paused INTEGER NOT NULL DEFAULT 0
+            );
+
+            CREATE TABLE IF NOT EXISTS filter_profiles (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                platforms_json TEXT NOT NULL,
+                include_keywords_json TEXT NOT NULL,
+                include_mode TEXT NOT NULL DEFAULT 'any',
+                exclude_keywords_json TEXT NOT NULL,
+                tags_json TEXT NOT NULL,
+                min_budget REAL,
+                max_budget REAL,
+                allow_missing_budget INTEGER NOT NULL DEFAULT 1,
+                max_offers INTEGER
+            );
+
+            CREATE TABLE IF NOT EXISTS quiet_hours_config (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                enabled INTEGER NOT NULL DEFAULT 1,
+                start_eet TEXT NOT NULL DEFAULT '23:00',
+                end_eet TEXT NOT NULL DEFAULT '07:00'
+            );
+
+            CREATE TABLE IF NOT EXISTS local_fallback_config (
+                platform TEXT PRIMARY KEY,
+                enabled INTEGER NOT NULL DEFAULT 0,
+                status TEXT NOT NULL DEFAULT 'idle',
+                last_check_at TEXT,
+                last_success_at TEXT,
+                last_http_status INTEGER,
+                consecutive_http_failures INTEGER NOT NULL DEFAULT 0,
+                consecutive_zero_parses INTEGER NOT NULL DEFAULT 0,
+                backoff_until TEXT,
+                last_etag TEXT,
+                last_modified TEXT,
+                last_error TEXT,
+                total_inserted INTEGER NOT NULL DEFAULT 0
+            );
+
+            -- Reserved v2 tables (created in v1 migrations; no v2 UI or Gemini calls yet)
+            CREATE TABLE IF NOT EXISTS past_proposals (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                platform TEXT NOT NULL,
+                external_job_id TEXT,
+                title TEXT NOT NULL,
+                body TEXT NOT NULL,
+                outcome TEXT,
+                bid_amount REAL,
+                currency TEXT,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS default_templates (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL UNIQUE,
+                category TEXT,
+                body TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS system_prompts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL UNIQUE,
+                prompt_text TEXT NOT NULL,
+                is_default INTEGER NOT NULL DEFAULT 0,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS drafts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                job_id INTEGER REFERENCES jobs(id) ON DELETE SET NULL,
+                platform TEXT NOT NULL,
+                external_job_id TEXT,
+                system_prompt_id INTEGER REFERENCES system_prompts(id) ON DELETE SET NULL,
+                template_id INTEGER REFERENCES default_templates(id) ON DELETE SET NULL,
+                draft_text TEXT NOT NULL,
+                model_name TEXT,
+                status TEXT NOT NULL DEFAULT 'draft',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );",
+        )?;
+
+        conn.execute(
+            "INSERT OR IGNORE INTO sync_state (id, server_base_url, last_synced_seq_id, alerts_paused)
+             VALUES (1, 'http://100.64.0.1:8787', 0, 0)",
+            [],
+        )?;
+        conn.execute(
+            "INSERT OR IGNORE INTO quiet_hours_config (id, enabled, start_eet, end_eet)
+             VALUES (1, 1, '23:00', '07:00')",
+            [],
+        )?;
+        for platform in Platform::ALL {
+            conn.execute(
+                "INSERT OR IGNORE INTO local_fallback_config (platform, enabled, status)
+                 VALUES (?1, 0, ?2)",
+                params![platform.as_str(), HealthStatus::Idle.as_str()],
+            )?;
+        }
+
+        Ok(Self {
+            conn: Arc::new(Mutex::new(conn)),
+        })
+    }
+
+    pub fn journal_mode(&self) -> Result<String, StorageError> {
+        let conn = self.conn.lock().expect("desktop db mutex poisoned");
+        let mode: String = conn.query_row("PRAGMA journal_mode;", [], |r| r.get(0))?;
+        Ok(mode)
+    }
+
+    pub fn table_names(&self) -> Result<Vec<String>, StorageError> {
+        let conn = self.conn.lock().expect("desktop db mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+        )?;
+        let rows = stmt.query_map([], |r| r.get(0))?;
+        let mut names = Vec::new();
+        for row in rows {
+            names.push(row?);
+        }
+        Ok(names)
+    }
+
+    pub fn has_job(&self, platform: Platform, external_id: &str) -> Result<bool, StorageError> {
+        let conn = self.conn.lock().expect("desktop db mutex poisoned");
+        let found: Option<i64> = conn
+            .query_row(
+                "SELECT 1 FROM jobs WHERE platform = ?1 AND external_id = ?2 LIMIT 1",
+                params![platform.as_str(), external_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(found.is_some())
+    }
+
+    /// Inserts an unseen incoming job and advances `last_synced_seq_id` when `server_seq_id` is present.
+    /// Returns `Ok(Some(DesktopJob))` if inserted, or `Ok(None)` if duplicate `(platform, external_id)`
+    /// (still advancing `last_synced_seq_id` so overlap from SSE reconnect is not re-fetched).
+    #[allow(clippy::too_many_arguments)]
+    pub fn insert_incoming_job(
+        &self,
+        job: &ScrapedJob,
+        source: JobSource,
+        server_seq_id: Option<i64>,
+        matched_profile_ids: &[i64],
+        notification_state: NotificationState,
+    ) -> Result<Option<DesktopJob>, StorageError> {
+        let mut conn = self.conn.lock().expect("desktop db mutex poisoned");
+        let tx = conn.transaction()?;
+
+        if let Some(seq_id) = server_seq_id {
+            tx.execute(
+                "UPDATE sync_state SET last_synced_seq_id = MAX(last_synced_seq_id, ?1) WHERE id = 1",
+                params![seq_id],
+            )?;
+        }
+
+        let skills_json = serde_json::to_string(&job.skills)?;
+        let matched_json = serde_json::to_string(matched_profile_ids)?;
+        let is_matched = !matched_profile_ids.is_empty();
+
+        let changed = tx.execute(
+            "INSERT OR IGNORE INTO jobs (
+                server_seq_id, source, platform, external_id, title, description, url,
+                budget_min, budget_max, currency, category, skills_json,
+                offers_count, posted_at, posted_raw, scraped_at,
+                triage_status, is_matched, matched_profile_ids_json, notification_state
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, 'unread', ?17, ?18, ?19)",
+            params![
+                server_seq_id,
+                source.as_str(),
+                job.platform.as_str(),
+                job.external_id,
+                job.title,
+                job.description,
+                job.url,
+                job.budget_min,
+                job.budget_max,
+                job.currency,
+                job.category,
+                skills_json,
+                job.offers_count.map(i64::from),
+                fmt_dt(job.posted_at),
+                job.posted_raw,
+                job.scraped_at.to_rfc3339(),
+                is_matched as i64,
+                matched_json,
+                notification_state.as_str(),
+            ],
+        )?;
+
+        if changed == 0 {
+            tx.commit()?;
+            return Ok(None);
+        }
+
+        let id = tx.last_insert_rowid();
+        tx.commit()?;
+
+        Ok(Some(DesktopJob {
+            id,
+            server_seq_id,
+            source,
+            job: job.clone(),
+            triage_status: TriageStatus::Unread,
+            is_matched,
+            matched_profile_ids: matched_profile_ids.to_vec(),
+            notification_state,
+        }))
+    }
+
+    pub fn list_jobs(
+        &self,
+        filter: JobListFilter,
+        platform_filter: Option<Platform>,
+        limit: usize,
+    ) -> Result<Vec<DesktopJob>, StorageError> {
+        let conn = self.conn.lock().expect("desktop db mutex poisoned");
+        let mut clauses = Vec::new();
+        let mut bind_params: Vec<rusqlite::types::Value> = Vec::new();
+
+        match filter {
+            JobListFilter::All => {}
+            JobListFilter::Matched => clauses.push("is_matched = 1".to_string()),
+            JobListFilter::Unread => clauses.push("triage_status = 'unread'".to_string()),
+            JobListFilter::Saved => clauses.push("triage_status = 'saved'".to_string()),
+            JobListFilter::Applied => clauses.push("triage_status = 'applied'".to_string()),
+            JobListFilter::Dismissed => clauses.push("triage_status = 'dismissed'".to_string()),
+        }
+        if let Some(p) = platform_filter {
+            clauses.push("platform = ?".to_string());
+            bind_params.push(rusqlite::types::Value::Text(p.as_str().to_string()));
+        }
+
+        let where_sql = if clauses.is_empty() {
+            String::new()
+        } else {
+            format!("WHERE {}", clauses.join(" AND "))
+        };
+        bind_params.push(rusqlite::types::Value::Integer(limit.clamp(1, 2000) as i64));
+
+        let sql = format!(
+            "SELECT id, server_seq_id, source, platform, external_id, title, description, url,
+                    budget_min, budget_max, currency, category, skills_json,
+                    offers_count, posted_at, posted_raw, scraped_at,
+                    triage_status, is_matched, matched_profile_ids_json, notification_state
+             FROM jobs
+             {where_sql}
+             ORDER BY id DESC
+             LIMIT ?"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(bind_params), row_to_desktop_job)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn get_job_by_composite_key(
+        &self,
+        platform: Platform,
+        external_id: &str,
+    ) -> Result<Option<DesktopJob>, StorageError> {
+        let conn = self.conn.lock().expect("desktop db mutex poisoned");
+        conn.query_row(
+            "SELECT id, server_seq_id, source, platform, external_id, title, description, url,
+                    budget_min, budget_max, currency, category, skills_json,
+                    offers_count, posted_at, posted_raw, scraped_at,
+                    triage_status, is_matched, matched_profile_ids_json, notification_state
+             FROM jobs WHERE platform = ?1 AND external_id = ?2",
+            params![platform.as_str(), external_id],
+            row_to_desktop_job,
+        )
+        .optional()
+        .map_err(StorageError::from)
+    }
+
+    pub fn all_jobs_for_dry_run(&self) -> Result<Vec<ScrapedJob>, StorageError> {
+        let jobs = self.list_jobs(JobListFilter::All, None, 2000)?;
+        Ok(jobs.into_iter().map(|d| d.job).collect())
+    }
+
+    pub fn set_triage_status(&self, job_id: i64, status: TriageStatus) -> Result<(), StorageError> {
+        let conn = self.conn.lock().expect("desktop db mutex poisoned");
+        conn.execute(
+            "UPDATE jobs SET triage_status = ?1 WHERE id = ?2",
+            params![status.as_str(), job_id],
+        )?;
+        Ok(())
+    }
+
+    /// Count of jobs that matched an active Filter Profile and are still `Unread`.
+    pub fn unread_matched_count(&self) -> Result<u32, StorageError> {
+        let conn = self.conn.lock().expect("desktop db mutex poisoned");
+        let count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM jobs WHERE is_matched = 1 AND triage_status = 'unread'",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok(u32::try_from(count.max(0)).unwrap_or(u32::MAX))
+    }
+
+    pub fn get_sync_state(&self) -> Result<SyncState, StorageError> {
+        let conn = self.conn.lock().expect("desktop db mutex poisoned");
+        conn.query_row(
+            "SELECT server_base_url, last_synced_seq_id, alerts_paused FROM sync_state WHERE id = 1",
+            [],
+            |r| {
+                Ok(SyncState {
+                    server_base_url: r.get(0)?,
+                    last_synced_seq_id: r.get(1)?,
+                    alerts_paused: r.get::<_, i64>(2)? != 0,
+                })
+            },
+        )
+        .map_err(StorageError::from)
+    }
+
+    pub fn set_server_base_url(&self, url: &str) -> Result<(), StorageError> {
+        let conn = self.conn.lock().expect("desktop db mutex poisoned");
+        conn.execute(
+            "UPDATE sync_state SET server_base_url = ?1 WHERE id = 1",
+            params![url.trim_end_matches('/')],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_alerts_paused(&self, paused: bool) -> Result<(), StorageError> {
+        let conn = self.conn.lock().expect("desktop db mutex poisoned");
+        conn.execute(
+            "UPDATE sync_state SET alerts_paused = ?1 WHERE id = 1",
+            params![paused as i64],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_filter_profiles(&self) -> Result<Vec<FilterProfile>, StorageError> {
+        let conn = self.conn.lock().expect("desktop db mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT id, name, enabled, platforms_json, include_keywords_json, include_mode,
+                    exclude_keywords_json, tags_json, min_budget, max_budget,
+                    allow_missing_budget, max_offers
+             FROM filter_profiles ORDER BY id ASC",
+        )?;
+        let rows = stmt.query_map([], row_to_filter_profile)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn create_filter_profile(&self, p: &FilterProfile) -> Result<FilterProfile, StorageError> {
+        let conn = self.conn.lock().expect("desktop db mutex poisoned");
+        conn.execute(
+            "INSERT INTO filter_profiles (
+                name, enabled, platforms_json, include_keywords_json, include_mode,
+                exclude_keywords_json, tags_json, min_budget, max_budget,
+                allow_missing_budget, max_offers
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            params![
+                p.name,
+                p.enabled as i64,
+                serde_json::to_string(&p.platforms)?,
+                serde_json::to_string(&p.include_keywords)?,
+                p.include_mode.as_str(),
+                serde_json::to_string(&p.exclude_keywords)?,
+                serde_json::to_string(&p.tags)?,
+                p.min_budget,
+                p.max_budget,
+                p.allow_missing_budget as i64,
+                p.max_offers.map(i64::from),
+            ],
+        )?;
+        let mut saved = p.clone();
+        saved.id = conn.last_insert_rowid();
+        Ok(saved)
+    }
+
+    pub fn update_filter_profile(&self, p: &FilterProfile) -> Result<(), StorageError> {
+        let conn = self.conn.lock().expect("desktop db mutex poisoned");
+        conn.execute(
+            "UPDATE filter_profiles SET
+                name = ?1, enabled = ?2, platforms_json = ?3, include_keywords_json = ?4,
+                include_mode = ?5, exclude_keywords_json = ?6, tags_json = ?7,
+                min_budget = ?8, max_budget = ?9, allow_missing_budget = ?10, max_offers = ?11
+             WHERE id = ?12",
+            params![
+                p.name,
+                p.enabled as i64,
+                serde_json::to_string(&p.platforms)?,
+                serde_json::to_string(&p.include_keywords)?,
+                p.include_mode.as_str(),
+                serde_json::to_string(&p.exclude_keywords)?,
+                serde_json::to_string(&p.tags)?,
+                p.min_budget,
+                p.max_budget,
+                p.allow_missing_budget as i64,
+                p.max_offers.map(i64::from),
+                p.id,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_filter_profile(&self, id: i64) -> Result<(), StorageError> {
+        let conn = self.conn.lock().expect("desktop db mutex poisoned");
+        conn.execute("DELETE FROM filter_profiles WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    pub fn get_quiet_hours(&self) -> Result<QuietHoursConfig, StorageError> {
+        let conn = self.conn.lock().expect("desktop db mutex poisoned");
+        conn.query_row(
+            "SELECT enabled, start_eet, end_eet FROM quiet_hours_config WHERE id = 1",
+            [],
+            |r| {
+                Ok(QuietHoursConfig {
+                    enabled: r.get::<_, i64>(0)? != 0,
+                    start_eet: r.get(1)?,
+                    end_eet: r.get(2)?,
+                })
+            },
+        )
+        .map_err(StorageError::from)
+    }
+
+    pub fn update_quiet_hours(&self, cfg: &QuietHoursConfig) -> Result<(), StorageError> {
+        let conn = self.conn.lock().expect("desktop db mutex poisoned");
+        conn.execute(
+            "UPDATE quiet_hours_config SET enabled = ?1, start_eet = ?2, end_eet = ?3 WHERE id = 1",
+            params![cfg.enabled as i64, cfg.start_eet, cfg.end_eet],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_local_fallback(&self) -> Result<Vec<LocalFallbackEntry>, StorageError> {
+        let conn = self.conn.lock().expect("desktop db mutex poisoned");
+        let mut out = Vec::with_capacity(Platform::ALL.len());
+        for platform in Platform::ALL {
+            let entry = conn
+                .query_row(
+                    "SELECT platform, enabled, status, last_check_at, last_success_at,
+                            last_http_status, consecutive_http_failures, consecutive_zero_parses,
+                            backoff_until, last_etag, last_modified, last_error, total_inserted
+                     FROM local_fallback_config WHERE platform = ?1",
+                    params![platform.as_str()],
+                    row_to_local_fallback,
+                )
+                .optional()?;
+            out.push(entry.unwrap_or_else(|| LocalFallbackEntry {
+                platform,
+                enabled: false,
+                health: PlatformHealth::new(platform),
+            }));
+        }
+        Ok(out)
+    }
+
+    pub fn set_local_fallback(&self, platform: Platform, enabled: bool) -> Result<(), StorageError> {
+        let conn = self.conn.lock().expect("desktop db mutex poisoned");
+        conn.execute(
+            "UPDATE local_fallback_config SET enabled = ?1 WHERE platform = ?2",
+            params![enabled as i64, platform.as_str()],
+        )?;
+        Ok(())
+    }
+
+    pub fn save_local_fallback_health(&self, h: &PlatformHealth) -> Result<(), StorageError> {
+        let conn = self.conn.lock().expect("desktop db mutex poisoned");
+        conn.execute(
+            "UPDATE local_fallback_config SET
+                status = ?1, last_check_at = ?2, last_success_at = ?3,
+                last_http_status = ?4, consecutive_http_failures = ?5,
+                consecutive_zero_parses = ?6, backoff_until = ?7,
+                last_etag = ?8, last_modified = ?9, last_error = ?10, total_inserted = ?11
+             WHERE platform = ?12",
+            params![
+                h.status.as_str(),
+                fmt_dt(h.last_check_at),
+                fmt_dt(h.last_success_at),
+                h.last_http_status.map(i64::from),
+                i64::from(h.consecutive_http_failures),
+                i64::from(h.consecutive_zero_parses),
+                fmt_dt(h.backoff_until),
+                h.last_etag,
+                h.last_modified,
+                h.last_error,
+                h.total_inserted as i64,
+                h.platform.as_str(),
+            ],
+        )?;
+        Ok(())
+    }
+}
+
+fn row_to_desktop_job(r: &rusqlite::Row<'_>) -> rusqlite::Result<DesktopJob> {
+    let source_str: String = r.get(2)?;
+    let platform_str: String = r.get(3)?;
+    let skills_json: String = r.get(12)?;
+    let offers: Option<i64> = r.get(13)?;
+    let scraped_raw: String = r.get(16)?;
+    let triage_str: String = r.get(17)?;
+    let is_matched: i64 = r.get(18)?;
+    let matched_json: String = r.get(19)?;
+    let notif_str: String = r.get(20)?;
+
+    Ok(DesktopJob {
+        id: r.get(0)?,
+        server_seq_id: r.get(1)?,
+        source: JobSource::from_str(&source_str).unwrap_or(JobSource::Server),
+        job: ScrapedJob {
+            platform: Platform::from_str(&platform_str).unwrap_or(Platform::Mostaql),
+            external_id: r.get(4)?,
+            title: r.get(5)?,
+            description: r.get(6)?,
+            url: r.get(7)?,
+            budget_min: r.get(8)?,
+            budget_max: r.get(9)?,
+            currency: r.get(10)?,
+            category: r.get(11)?,
+            skills: serde_json::from_str(&skills_json).unwrap_or_default(),
+            offers_count: offers.and_then(|n| u32::try_from(n).ok()),
+            posted_at: parse_dt(r.get(14)?),
+            posted_raw: r.get(15)?,
+            scraped_at: parse_dt(Some(scraped_raw)).unwrap_or_else(Utc::now),
+        },
+        triage_status: TriageStatus::from_str(&triage_str).unwrap_or(TriageStatus::Unread),
+        is_matched: is_matched != 0,
+        matched_profile_ids: serde_json::from_str(&matched_json).unwrap_or_default(),
+        notification_state: NotificationState::from_str(&notif_str)
+            .unwrap_or(NotificationState::NotMatched),
+    })
+}
+
+fn row_to_filter_profile(r: &rusqlite::Row<'_>) -> rusqlite::Result<FilterProfile> {
+    let platforms_json: String = r.get(3)?;
+    let include_json: String = r.get(4)?;
+    let mode_str: String = r.get(5)?;
+    let exclude_json: String = r.get(6)?;
+    let tags_json: String = r.get(7)?;
+    let max_offers: Option<i64> = r.get(11)?;
+
+    Ok(FilterProfile {
+        id: r.get(0)?,
+        name: r.get(1)?,
+        enabled: r.get::<_, i64>(2)? != 0,
+        platforms: serde_json::from_str(&platforms_json).unwrap_or_default(),
+        include_keywords: serde_json::from_str(&include_json).unwrap_or_default(),
+        include_mode: KeywordMode::from_str(&mode_str).unwrap_or(KeywordMode::Any),
+        exclude_keywords: serde_json::from_str(&exclude_json).unwrap_or_default(),
+        tags: serde_json::from_str(&tags_json).unwrap_or_default(),
+        min_budget: r.get(8)?,
+        max_budget: r.get(9)?,
+        allow_missing_budget: r.get::<_, i64>(10)? != 0,
+        max_offers: max_offers.and_then(|n| u32::try_from(n).ok()),
+    })
+}
+
+fn row_to_local_fallback(r: &rusqlite::Row<'_>) -> rusqlite::Result<LocalFallbackEntry> {
+    let platform_str: String = r.get(0)?;
+    let enabled: i64 = r.get(1)?;
+    let status_str: String = r.get(2)?;
+    let http_status: Option<i64> = r.get(5)?;
+    let failures: i64 = r.get(6)?;
+    let zeros: i64 = r.get(7)?;
+    let inserted: i64 = r.get(12)?;
+
+    let platform = Platform::from_str(&platform_str).unwrap_or(Platform::Mostaql);
+    Ok(LocalFallbackEntry {
+        platform,
+        enabled: enabled != 0,
+        health: PlatformHealth {
+            platform,
+            status: HealthStatus::from_str(&status_str).unwrap_or(HealthStatus::Idle),
+            last_check_at: parse_dt(r.get(3)?),
+            last_success_at: parse_dt(r.get(4)?),
+            last_http_status: http_status.and_then(|s| u16::try_from(s).ok()),
+            consecutive_http_failures: u32::try_from(failures.max(0)).unwrap_or(0),
+            consecutive_zero_parses: u32::try_from(zeros.max(0)).unwrap_or(0),
+            backoff_until: parse_dt(r.get(8)?),
+            last_etag: r.get(9)?,
+            last_modified: r.get(10)?,
+            last_error: r.get(11)?,
+            total_inserted: inserted.max(0) as u64,
+        },
+    })
+}
