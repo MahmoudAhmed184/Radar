@@ -1,0 +1,5 @@
+# Developer shortcut aliases adapted from anomalyco/rune.
+[alias]
+lint = "clippy --workspace --all-targets --no-deps -- -D warnings"
+lint-server = "clippy -p radar-core -p radar-storage -p radar-server --all-targets --no-deps -- -D warnings"
+test-server = "test -p radar-core -p radar-storage -p radar-server"

@@ -25,3 +25,6 @@ tracing-subscriber.workspace = true
 eventsource-stream.workspace = true
 tempfile.workspace = true
 wreq.workspace = true
+
+[lints]
+workspace = true

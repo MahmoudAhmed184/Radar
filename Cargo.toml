@@ -52,3 +52,18 @@ radar-server = { path = "crates/radar-server" }
 # Pinned Rune desktop stack (dev commit c0c6c65f1516458136389c8c93b66e73a67eea2a)
 rune = { git = "https://github.com/anomalyco/rune", rev = "c0c6c65f1516458136389c8c93b66e73a67eea2a", default-features = true }
 rune-notify = { git = "https://github.com/anomalyco/rune", rev = "c0c6c65f1516458136389c8c93b66e73a67eea2a" }
+
+[profile.release]
+lto = "thin"
+strip = "symbols"
+codegen-units = 4
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+unused_must_use = "deny"
+
+[workspace.lints.clippy]
+await_holding_lock = "deny"
+await_holding_refcell_ref = "deny"
+dbg_macro = "deny"
+todo = "warn"

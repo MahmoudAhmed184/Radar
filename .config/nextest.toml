@@ -1,0 +1,20 @@
+# Nextest configuration adapted from anomalyco/rune for local and CI runs.
+# Hung tests warn at 30 s and terminate at 60 s (2 periods).
+
+[profile.default]
+retries = 0
+fail-fast = false
+test-threads = "num-cpus"
+slow-timeout = { period = "30s", terminate-after = 2 }
+leak-timeout = "500ms"
+status-level = "pass"
+final-status-level = "flaky"
+
+[profile.ci]
+retries = 0
+fail-fast = false
+test-threads = "num-cpus"
+slow-timeout = { period = "30s", terminate-after = 2 }
+leak-timeout = "1s"
+status-level = "skip"
+final-status-level = "slow"

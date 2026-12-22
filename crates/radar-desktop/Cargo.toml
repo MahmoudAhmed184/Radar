@@ -28,3 +28,6 @@ wreq.workspace = true
 axum.workspace = true
 radar-server.workspace = true
 tempfile.workspace = true
+
+[lints]
+workspace = true
