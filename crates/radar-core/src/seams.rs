@@ -1,0 +1,124 @@
+use crate::model::{HealthWarning, ScrapedJob};
+use chrono::{DateTime, Utc};
+use std::collections::BTreeMap;
+use std::future::Future;
+use std::pin::Pin;
+use std::time::Duration;
+use thiserror::Error;
+
+pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// Errors raised across the outbound HTTP transport seam.
+#[derive(Debug, Error, Clone)]
+pub enum TransportError {
+    #[error("invalid URL: {0}")]
+    InvalidUrl(String),
+    #[error("request timed out after {0:?}")]
+    Timeout(Duration),
+    #[error("network failure: {0}")]
+    Network(String),
+    #[error("response body exceeded limit ({0} bytes)")]
+    BodyTooLarge(usize),
+}
+
+/// Outbound HTTP GET request carrying conditional caching headers.
+#[derive(Debug, Clone, Default)]
+pub struct HttpRequest {
+    pub url: String,
+    pub if_none_match: Option<String>,
+    pub if_modified_since: Option<String>,
+    pub extra_headers: BTreeMap<String, String>,
+    pub timeout: Duration,
+}
+
+impl HttpRequest {
+    pub fn get(url: impl Into<String>) -> Self {
+        Self {
+            url: url.into(),
+            if_none_match: None,
+            if_modified_since: None,
+            extra_headers: BTreeMap::new(),
+            timeout: Duration::from_secs(20),
+        }
+    }
+
+    pub fn with_etag(mut self, etag: Option<String>) -> Self {
+        self.if_none_match = etag;
+        self
+    }
+
+    pub fn with_last_modified(mut self, last_modified: Option<String>) -> Self {
+        self.if_modified_since = last_modified;
+        self
+    }
+
+    pub fn with_header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        self.extra_headers.insert(name.into(), value.into());
+        self
+    }
+}
+
+/// Raw HTTP response returned by the outbound HTTP transport seam.
+/// Header keys are lowercased ASCII.
+#[derive(Debug, Clone)]
+pub struct HttpResponse {
+    pub status: u16,
+    pub url: String,
+    pub headers: BTreeMap<String, String>,
+    pub body: String,
+}
+
+impl HttpResponse {
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .get(&name.to_ascii_lowercase())
+            .map(String::as_str)
+    }
+
+    pub fn etag(&self) -> Option<String> {
+        self.header("etag").map(ToOwned::to_owned)
+    }
+
+    pub fn last_modified(&self) -> Option<String> {
+        self.header("last-modified").map(ToOwned::to_owned)
+    }
+
+    pub fn retry_after_secs(&self, now: DateTime<Utc>) -> Option<u64> {
+        let raw = self.header("retry-after")?.trim();
+        if let Ok(secs) = raw.parse::<u64>() {
+            return Some(secs);
+        }
+        if let Ok(dt) = DateTime::parse_from_rfc2822(raw) {
+            let delta = dt.with_timezone(&Utc).signed_duration_since(now).num_seconds();
+            return Some(delta.max(0) as u64);
+        }
+        None
+    }
+}
+
+/// Seam 1: Outbound HTTP transport wrapping TLS/HTTP2 browser-impersonating `wreq`.
+pub trait HttpTransport: Send + Sync {
+    fn get(&self, req: HttpRequest) -> BoxFuture<'_, Result<HttpResponse, TransportError>>;
+}
+
+/// Seam 2: Injected clock driving scrape windows, jitter/backoff timing, and quiet hours.
+pub trait Clock: Send + Sync {
+    fn now_utc(&self) -> DateTime<Utc>;
+}
+
+/// Real wall-clock implementation for production binaries.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct SystemClock;
+
+impl Clock for SystemClock {
+    fn now_utc(&self) -> DateTime<Utc> {
+        Utc::now()
+    }
+}
+
+/// Seam 3: OS notification (`org.freedesktop.Notifications`) & tray badge (`StatusNotifierItem`) sink.
+pub trait NotificationTraySink: Send + Sync {
+    fn notify_job(&self, job: &ScrapedJob, matched_profile_names: &[String]);
+    fn notify_health_warning(&self, warning: &HealthWarning);
+    fn set_unread_badge(&self, count: u32);
+}

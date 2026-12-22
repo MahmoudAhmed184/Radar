@@ -1,0 +1,560 @@
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use std::fmt;
+use std::str::FromStr;
+
+/// The four freelance marketplaces monitored in Radar v1.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Platform {
+    Mostaql,
+    Khamsat,
+    Nafezly,
+    Kafiil,
+}
+
+impl Platform {
+    pub const ALL: [Platform; 4] = [
+        Platform::Mostaql,
+        Platform::Khamsat,
+        Platform::Nafezly,
+        Platform::Kafiil,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Platform::Mostaql => "mostaql",
+            Platform::Khamsat => "khamsat",
+            Platform::Nafezly => "nafezly",
+            Platform::Kafiil => "kafiil",
+        }
+    }
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Platform::Mostaql => "Mostaql",
+            Platform::Khamsat => "Khamsat",
+            Platform::Nafezly => "Nafezly",
+            Platform::Kafiil => "Kafiil",
+        }
+    }
+
+    pub fn listing_url(self) -> &'static str {
+        match self {
+            Platform::Mostaql => "https://mostaql.com/projects",
+            Platform::Khamsat => "https://khamsat.com/community/requests",
+            Platform::Nafezly => "https://nafezly.com/projects",
+            Platform::Kafiil => "https://kafiil.com/projects",
+        }
+    }
+}
+
+impl fmt::Display for Platform {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for Platform {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "mostaql" => Ok(Platform::Mostaql),
+            "khamsat" => Ok(Platform::Khamsat),
+            "nafezly" => Ok(Platform::Nafezly),
+            "kafiil" | "kaf" => Ok(Platform::Kafiil),
+            other => Err(format!("unknown platform: {other}")),
+        }
+    }
+}
+
+/// Lightweight entry extracted from a platform's listing page (Stage 1).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ListingStub {
+    pub platform: Platform,
+    pub external_id: String,
+    pub title: String,
+    pub url: String,
+    pub excerpt: Option<String>,
+    pub budget_min: Option<f64>,
+    pub budget_max: Option<f64>,
+    pub currency: Option<String>,
+    pub category: Option<String>,
+    pub skills: Vec<String>,
+    pub offers_count: Option<u32>,
+    pub posted_at: Option<DateTime<Utc>>,
+    pub posted_raw: Option<String>,
+}
+
+/// Full metadata extracted from a project's detail page (Stage 2).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct JobDetailData {
+    pub description: Option<String>,
+    pub budget_min: Option<f64>,
+    pub budget_max: Option<f64>,
+    pub currency: Option<String>,
+    pub category: Option<String>,
+    pub skills: Vec<String>,
+    pub offers_count: Option<u32>,
+    pub posted_at: Option<DateTime<Utc>>,
+    pub posted_raw: Option<String>,
+}
+
+/// Structured job record produced after Stage 1 + Stage 2 parsing.
+/// Raw HTML is never retained on this struct.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ScrapedJob {
+    pub platform: Platform,
+    pub external_id: String,
+    pub title: String,
+    pub description: String,
+    pub url: String,
+    pub budget_min: Option<f64>,
+    pub budget_max: Option<f64>,
+    pub currency: Option<String>,
+    pub category: Option<String>,
+    pub skills: Vec<String>,
+    pub offers_count: Option<u32>,
+    pub posted_at: Option<DateTime<Utc>>,
+    pub posted_raw: Option<String>,
+    pub scraped_at: DateTime<Utc>,
+}
+
+impl ScrapedJob {
+    /// Stable composite key used across storage, sync, and notification click routing.
+    pub fn composite_key(&self) -> String {
+        format!("{}:{}", self.platform, self.external_id)
+    }
+
+    pub fn merge(stub: ListingStub, detail: Option<JobDetailData>, scraped_at: DateTime<Utc>) -> Self {
+        let detail = detail.unwrap_or_default();
+        let description = detail
+            .description
+            .filter(|s| !s.trim().is_empty())
+            .or(stub.excerpt)
+            .unwrap_or_default();
+        let mut skills = stub.skills;
+        for skill in detail.skills {
+            if !skills.iter().any(|existing| existing.eq_ignore_ascii_case(&skill)) {
+                skills.push(skill);
+            }
+        }
+        let (budget_min, budget_max, currency) = if detail.budget_min.is_some() || detail.budget_max.is_some() {
+            (detail.budget_min, detail.budget_max, detail.currency.or(stub.currency))
+        } else {
+            (stub.budget_min, stub.budget_max, stub.currency)
+        };
+        Self {
+            platform: stub.platform,
+            external_id: stub.external_id,
+            title: stub.title,
+            description,
+            url: stub.url,
+            budget_min,
+            budget_max,
+            currency,
+            category: detail.category.or(stub.category),
+            skills,
+            offers_count: detail.offers_count.or(stub.offers_count),
+            posted_at: detail.posted_at.or(stub.posted_at),
+            posted_raw: detail.posted_raw.or(stub.posted_raw),
+            scraped_at,
+        }
+    }
+}
+
+/// Persisted server-side job carrying its monotonic `seq_id` cursor.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ServerJob {
+    pub seq_id: i64,
+    #[serde(flatten)]
+    pub job: ScrapedJob,
+}
+
+/// Where a desktop job record originated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JobSource {
+    Server,
+    LocalFallback,
+}
+
+impl JobSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            JobSource::Server => "server",
+            JobSource::LocalFallback => "local_fallback",
+        }
+    }
+}
+
+impl FromStr for JobSource {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "server" => Ok(JobSource::Server),
+            "local_fallback" => Ok(JobSource::LocalFallback),
+            other => Err(format!("unknown job source: {other}")),
+        }
+    }
+}
+
+/// User triage states for jobs in the desktop Inbox.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TriageStatus {
+    Unread,
+    Saved,
+    Applied,
+    Dismissed,
+}
+
+impl TriageStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TriageStatus::Unread => "unread",
+            TriageStatus::Saved => "saved",
+            TriageStatus::Applied => "applied",
+            TriageStatus::Dismissed => "dismissed",
+        }
+    }
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            TriageStatus::Unread => "Unread",
+            TriageStatus::Saved => "Saved",
+            TriageStatus::Applied => "Applied",
+            TriageStatus::Dismissed => "Dismissed",
+        }
+    }
+}
+
+impl FromStr for TriageStatus {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "unread" => Ok(TriageStatus::Unread),
+            "saved" => Ok(TriageStatus::Saved),
+            "applied" => Ok(TriageStatus::Applied),
+            "dismissed" => Ok(TriageStatus::Dismissed),
+            other => Err(format!("unknown triage status: {other}")),
+        }
+    }
+}
+
+/// Tracks whether a desktop popup was sent or permanently suppressed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NotificationState {
+    NotMatched,
+    Dispatched,
+    SuppressedQuietHours,
+    SuppressedPaused,
+}
+
+impl NotificationState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            NotificationState::NotMatched => "not_matched",
+            NotificationState::Dispatched => "dispatched",
+            NotificationState::SuppressedQuietHours => "suppressed_quiet_hours",
+            NotificationState::SuppressedPaused => "suppressed_paused",
+        }
+    }
+}
+
+impl FromStr for NotificationState {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "not_matched" => Ok(NotificationState::NotMatched),
+            "dispatched" => Ok(NotificationState::Dispatched),
+            "suppressed_quiet_hours" => Ok(NotificationState::SuppressedQuietHours),
+            "suppressed_paused" => Ok(NotificationState::SuppressedPaused),
+            other => Err(format!("unknown notification state: {other}")),
+        }
+    }
+}
+
+/// Full job record mirrored in the desktop SQLite database.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DesktopJob {
+    pub id: i64,
+    pub server_seq_id: Option<i64>,
+    pub source: JobSource,
+    pub job: ScrapedJob,
+    pub triage_status: TriageStatus,
+    pub is_matched: bool,
+    pub matched_profile_ids: Vec<i64>,
+    pub notification_state: NotificationState,
+}
+
+/// Include keyword matching mode inside a Filter Profile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum KeywordMode {
+    Any,
+    All,
+}
+
+impl KeywordMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            KeywordMode::Any => "any",
+            KeywordMode::All => "all",
+        }
+    }
+}
+
+impl FromStr for KeywordMode {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "any" => Ok(KeywordMode::Any),
+            "all" => Ok(KeywordMode::All),
+            other => Err(format!("unknown keyword mode: {other}")),
+        }
+    }
+}
+
+/// Named deterministic Filter Profile stored in local desktop SQLite.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FilterProfile {
+    pub id: i64,
+    pub name: String,
+    pub enabled: bool,
+    pub platforms: Vec<Platform>,
+    pub include_keywords: Vec<String>,
+    pub include_mode: KeywordMode,
+    pub exclude_keywords: Vec<String>,
+    pub tags: Vec<String>,
+    pub min_budget: Option<f64>,
+    pub max_budget: Option<f64>,
+    pub allow_missing_budget: bool,
+    pub max_offers: Option<u32>,
+}
+
+impl Default for FilterProfile {
+    fn default() -> Self {
+        Self {
+            id: 0,
+            name: "New Filter Profile".to_string(),
+            enabled: true,
+            platforms: Platform::ALL.to_vec(),
+            include_keywords: Vec::new(),
+            include_mode: KeywordMode::Any,
+            exclude_keywords: Vec::new(),
+            tags: Vec::new(),
+            min_budget: None,
+            max_budget: None,
+            allow_missing_budget: true,
+            max_offers: None,
+        }
+    }
+}
+
+/// Result returned when testing a draft Filter Profile against stored jobs.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DryRunReport {
+    pub total_evaluated: usize,
+    pub matched_count: usize,
+    pub samples: Vec<ScrapedJob>,
+}
+
+/// Desktop Quiet Hours schedule in EET (UTC+02:00).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuietHoursConfig {
+    pub enabled: bool,
+    pub start_eet: String,
+    pub end_eet: String,
+}
+
+impl Default for QuietHoursConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            start_eet: "23:00".to_string(),
+            end_eet: "07:00".to_string(),
+        }
+    }
+}
+
+/// Remote server scraping configuration persisted in server SQLite.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServerConfig {
+    pub window_start_eet: String,
+    pub window_end_eet: String,
+    pub global_paused: bool,
+    pub enabled_platforms: Vec<Platform>,
+}
+
+impl Default for ServerConfig {
+    fn default() -> Self {
+        Self {
+            window_start_eet: "09:00".to_string(),
+            window_end_eet: "21:00".to_string(),
+            global_paused: false,
+            enabled_platforms: Platform::ALL.to_vec(),
+        }
+    }
+}
+
+impl ServerConfig {
+    pub fn is_platform_enabled(&self, platform: Platform) -> bool {
+        self.enabled_platforms.contains(&platform)
+    }
+}
+
+/// High-level scraper health state for a platform.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HealthStatus {
+    Idle,
+    Healthy,
+    Backoff,
+    Warning,
+    Disabled,
+}
+
+impl HealthStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            HealthStatus::Idle => "idle",
+            HealthStatus::Healthy => "healthy",
+            HealthStatus::Backoff => "backoff",
+            HealthStatus::Warning => "warning",
+            HealthStatus::Disabled => "disabled",
+        }
+    }
+}
+
+impl FromStr for HealthStatus {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "idle" => Ok(HealthStatus::Idle),
+            "healthy" => Ok(HealthStatus::Healthy),
+            "backoff" => Ok(HealthStatus::Backoff),
+            "warning" => Ok(HealthStatus::Warning),
+            "disabled" => Ok(HealthStatus::Disabled),
+            other => Err(format!("unknown health status: {other}")),
+        }
+    }
+}
+
+/// Per-platform scraper telemetry and conditional-fetch state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlatformHealth {
+    pub platform: Platform,
+    pub status: HealthStatus,
+    pub last_check_at: Option<DateTime<Utc>>,
+    pub last_success_at: Option<DateTime<Utc>>,
+    pub last_http_status: Option<u16>,
+    pub consecutive_http_failures: u32,
+    pub consecutive_zero_parses: u32,
+    pub backoff_until: Option<DateTime<Utc>>,
+    pub last_etag: Option<String>,
+    pub last_modified: Option<String>,
+    pub last_error: Option<String>,
+    pub total_inserted: u64,
+}
+
+impl PlatformHealth {
+    pub fn new(platform: Platform) -> Self {
+        Self {
+            platform,
+            status: HealthStatus::Idle,
+            last_check_at: None,
+            last_success_at: None,
+            last_http_status: None,
+            consecutive_http_failures: 0,
+            consecutive_zero_parses: 0,
+            backoff_until: None,
+            last_etag: None,
+            last_modified: None,
+            last_error: None,
+            total_inserted: 0,
+        }
+    }
+}
+
+/// Reason a Scraper Health Warning notification was emitted.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WarningKind {
+    ConsecutiveHttpBlocks,
+    ConsecutiveZeroParses,
+}
+
+/// Structured warning emitted on 3 consecutive 403/429 blocks or 3 consecutive zero-result parses.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HealthWarning {
+    pub platform: Platform,
+    pub kind: WarningKind,
+    pub consecutive_count: u32,
+    pub last_http_status: Option<u16>,
+    pub message: String,
+    pub occurred_at: DateTime<Utc>,
+    pub from_local_fallback: bool,
+}
+
+/// Response payload for `GET /jobs?since_seq={N}`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct JobsPage {
+    pub jobs: Vec<ServerJob>,
+    pub latest_seq_id: i64,
+    pub has_more: bool,
+}
+
+/// Response payload for `GET /health`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServerHealthSnapshot {
+    pub config: ServerConfig,
+    pub platforms: Vec<PlatformHealth>,
+    pub latest_seq_id: i64,
+    pub total_jobs: u64,
+    pub server_time: DateTime<Utc>,
+}
+
+/// Events streamed over `GET /events` (SSE).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ServerEvent {
+    Job {
+        job: Box<ServerJob>,
+    },
+    Health {
+        health: PlatformHealth,
+        warning: Option<HealthWarning>,
+    },
+    Config {
+        config: ServerConfig,
+    },
+}
+
+/// Local fallback toggle persisted in desktop SQLite.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalFallbackEntry {
+    pub platform: Platform,
+    pub enabled: bool,
+    pub health: PlatformHealth,
+}
+
+/// Request payload for `PUT /config/schedule`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScheduleUpdateRequest {
+    pub window_start_eet: String,
+    pub window_end_eet: String,
+}
+
+/// Request payload for `PUT /control/platforms/{platform}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlatformToggleRequest {
+    pub enabled: bool,
+}
