@@ -15,6 +15,7 @@ pub struct SyncState {
     pub server_base_url: String,
     pub last_synced_seq_id: i64,
     pub alerts_paused: bool,
+    pub sidebar_collapsed: bool,
 }
 
 /// Inbox query filter used by the desktop UI and tests.
@@ -78,7 +79,8 @@ impl DesktopStore {
                 id INTEGER PRIMARY KEY CHECK (id = 1),
                 server_base_url TEXT NOT NULL DEFAULT 'http://100.64.0.1:8787',
                 last_synced_seq_id INTEGER NOT NULL DEFAULT 0,
-                alerts_paused INTEGER NOT NULL DEFAULT 0
+                alerts_paused INTEGER NOT NULL DEFAULT 0,
+                sidebar_collapsed INTEGER NOT NULL DEFAULT 0
             );
 
             CREATE TABLE IF NOT EXISTS filter_profiles (
@@ -163,9 +165,23 @@ impl DesktopStore {
             );",
         )?;
 
+        let has_sidebar_collapsed = {
+            let mut stmt = conn.prepare("PRAGMA table_info(sync_state)")?;
+            let cols = stmt
+                .query_map([], |r| r.get::<_, String>(1))?
+                .collect::<Result<Vec<_>, _>>()?;
+            cols.iter().any(|name| name == "sidebar_collapsed")
+        };
+        if !has_sidebar_collapsed {
+            conn.execute(
+                "ALTER TABLE sync_state ADD COLUMN sidebar_collapsed INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+        }
+
         conn.execute(
-            "INSERT OR IGNORE INTO sync_state (id, server_base_url, last_synced_seq_id, alerts_paused)
-             VALUES (1, 'http://100.64.0.1:8787', 0, 0)",
+            "INSERT OR IGNORE INTO sync_state (id, server_base_url, last_synced_seq_id, alerts_paused, sidebar_collapsed)
+             VALUES (1, 'http://100.64.0.1:8787', 0, 0, 0)",
             [],
         )?;
         conn.execute(
@@ -389,13 +405,14 @@ impl DesktopStore {
     pub fn get_sync_state(&self) -> Result<SyncState, StorageError> {
         let conn = self.conn.lock().expect("desktop db mutex poisoned");
         conn.query_row(
-            "SELECT server_base_url, last_synced_seq_id, alerts_paused FROM sync_state WHERE id = 1",
+            "SELECT server_base_url, last_synced_seq_id, alerts_paused, sidebar_collapsed FROM sync_state WHERE id = 1",
             [],
             |r| {
                 Ok(SyncState {
                     server_base_url: r.get(0)?,
                     last_synced_seq_id: r.get(1)?,
                     alerts_paused: r.get::<_, i64>(2)? != 0,
+                    sidebar_collapsed: r.get::<_, i64>(3)? != 0,
                 })
             },
         )
@@ -416,6 +433,15 @@ impl DesktopStore {
         conn.execute(
             "UPDATE sync_state SET alerts_paused = ?1 WHERE id = 1",
             params![paused as i64],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_sidebar_collapsed(&self, collapsed: bool) -> Result<(), StorageError> {
+        let conn = self.conn.lock().expect("desktop db mutex poisoned");
+        conn.execute(
+            "UPDATE sync_state SET sidebar_collapsed = ?1 WHERE id = 1",
+            params![collapsed as i64],
         )?;
         Ok(())
     }

@@ -161,3 +161,43 @@ fn desktop_store_uses_wal_creates_reserved_v2_tables_and_tracks_triage_and_curso
             .enabled
     );
 }
+
+#[test]
+fn desktop_store_persists_sidebar_collapsed_across_reopen_and_migrates_legacy_db() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("desktop.db");
+    {
+        let store = DesktopStore::open(&db_path).unwrap();
+        assert!(!store.get_sync_state().unwrap().sidebar_collapsed);
+        store.set_sidebar_collapsed(true).unwrap();
+        assert!(store.get_sync_state().unwrap().sidebar_collapsed);
+    }
+    let reopened = DesktopStore::open(&db_path).unwrap();
+    assert!(reopened.get_sync_state().unwrap().sidebar_collapsed);
+    reopened.set_sidebar_collapsed(false).unwrap();
+    assert!(!reopened.get_sync_state().unwrap().sidebar_collapsed);
+
+    let legacy_path = dir.path().join("legacy.db");
+    {
+        let conn = rusqlite::Connection::open(&legacy_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE sync_state (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                server_base_url TEXT NOT NULL DEFAULT 'http://100.64.0.1:8787',
+                last_synced_seq_id INTEGER NOT NULL DEFAULT 0,
+                alerts_paused INTEGER NOT NULL DEFAULT 0
+            );
+            INSERT INTO sync_state (id, server_base_url, last_synced_seq_id, alerts_paused)
+            VALUES (1, 'http://100.64.0.2:8787', 12, 1);",
+        )
+        .unwrap();
+    }
+    let migrated = DesktopStore::open(&legacy_path).unwrap();
+    let sync = migrated.get_sync_state().unwrap();
+    assert_eq!(sync.server_base_url, "http://100.64.0.2:8787");
+    assert_eq!(sync.last_synced_seq_id, 12);
+    assert!(sync.alerts_paused);
+    assert!(!sync.sidebar_collapsed);
+    migrated.set_sidebar_collapsed(true).unwrap();
+    assert!(migrated.get_sync_state().unwrap().sidebar_collapsed);
+}

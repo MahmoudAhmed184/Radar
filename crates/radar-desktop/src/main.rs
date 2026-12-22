@@ -4,7 +4,7 @@ use radar_desktop::ui::state::{ActiveView, AppState};
 use radar_desktop::ui::theme::tray_icon_rgba;
 use radar_desktop::{DesktopEngine, RuneNotificationTraySink, SecretStore};
 use radar_storage::DesktopStore;
-use rune::{App, AppSpec, Key, KeyEvent, Tray, TrayEvent, TrayItem, TraySpec, Tx};
+use rune::{App, AppSpec, Chrome, Key, KeyEvent, Tray, TrayEvent, TrayItem, TraySpec, Tx};
 use rune_notify::{Click, Identity};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -24,7 +24,11 @@ fn init_app_state() -> AppState {
     s
 }
 
-fn on_key(_: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
+fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if rune_kit::shell::is_sidebar_toggle(ev) {
+        s.toggle_sidebar();
+        return true;
+    }
     match ev.key {
         Key::Command('w') => tx.close_window(),
         Key::Command('q') => tx.quit(),
@@ -159,6 +163,11 @@ fn main() {
     };
 
     let mut app = App::new(spec)
+        .chrome(Chrome {
+            full_size_content: false,
+            traffic_lights: None,
+            drag_regions: false,
+        })
         .keep_running()
         .release_gpu_when_closed()
         .on_close(|_, _| {

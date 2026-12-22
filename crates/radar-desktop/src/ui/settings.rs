@@ -43,7 +43,7 @@ pub fn view(s: &AppState, k: &Kit, hair: f32, compact: bool) -> El {
                 .wrap(),
         );
 
-    let time_w = if compact { 66.0 } else { 74.0 };
+    let time_w = if compact { 62.0 } else { 74.0 };
     let field_gap = if compact { 6.0 } else { 8.0 };
     let label_pr = if compact { 2.0 } else { 4.0 };
 

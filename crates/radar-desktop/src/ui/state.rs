@@ -7,6 +7,8 @@ use radar_core::{
 };
 use radar_storage::JobListFilter;
 use rune::TextEdit;
+use rune_kit::shell::PaneState;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Exactly the 3 views defined in Radar v1 spec.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -84,6 +86,8 @@ impl ProfileDraft {
 
 pub struct AppState {
     pub active_view: ActiveView,
+    pub sidebar: PaneState,
+    last_persisted_sidebar_collapsed: AtomicBool,
     pub inbox_filter: JobListFilter,
     pub platform_filter: Option<Platform>,
     pub jobs: Vec<DesktopJob>,
@@ -135,6 +139,8 @@ impl AppState {
 
         Self {
             active_view: ActiveView::Inbox,
+            sidebar: PaneState::new(216.0).range(188.0, 320.0),
+            last_persisted_sidebar_collapsed: AtomicBool::new(false),
             inbox_filter: JobListFilter::All,
             platform_filter: None,
             jobs: Vec::new(),
@@ -459,6 +465,9 @@ impl AppState {
         if let Ok(sync) = engine.store.get_sync_state() {
             self.last_synced_seq_id = sync.last_synced_seq_id;
             self.alerts_paused = sync.alerts_paused;
+            self.sidebar.set_open(!sync.sidebar_collapsed);
+            self.last_persisted_sidebar_collapsed
+                .store(sync.sidebar_collapsed, Ordering::Relaxed);
             if self.server_url_input.text.is_empty()
                 || self.server_url_input.text == "http://100.64.0.1:8787"
             {
@@ -482,6 +491,23 @@ impl AppState {
         }
         self.server_health = engine.cached_server_health();
         self.recompute_dry_run();
+    }
+
+    pub fn sync_sidebar_persistence(&self) {
+        let collapsed = !self.sidebar.is_open();
+        if self
+            .last_persisted_sidebar_collapsed
+            .swap(collapsed, Ordering::Relaxed)
+            != collapsed
+            && let Some(eng) = &self.engine
+        {
+            let _ = eng.store.set_sidebar_collapsed(collapsed);
+        }
+    }
+
+    pub fn toggle_sidebar(&mut self) {
+        self.sidebar.toggle();
+        self.sync_sidebar_persistence();
     }
 
     pub fn recompute_dry_run(&mut self) {

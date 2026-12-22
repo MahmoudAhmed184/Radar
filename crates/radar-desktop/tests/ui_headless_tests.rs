@@ -159,8 +159,7 @@ fn settings_top_cards_share_grid_row_header_height_card_height_and_bottom_baseli
 
 #[test]
 fn sidebar_trailing_indicators_align_on_one_vertical_axis() {
-    const ROWS: [&str; 9] = [
-        "sidebar-brand",
+    const ROWS: [&str; 8] = [
         "nav-inbox",
         "nav-filters",
         "nav-settings",
@@ -184,9 +183,11 @@ fn sidebar_trailing_indicators_align_on_one_vertical_axis() {
         }
 
         let ctx = format!("{}x{}", size.0, size.1);
+        let toggle = rect_of(&rt, "sidebar-toggle");
+        let axis_x = toggle[0] + toggle[2] * 0.5;
         let first_slot = rect_of(&rt, &format!("{}-trailing", ROWS[0]));
-        let axis_x = first_slot[0] + first_slot[2] * 0.5;
         assert_close(&format!("{ctx} first slot.w"), first_slot[2], 24.0);
+        assert_close(&format!("{ctx} toggle.cx"), axis_x, 192.0);
 
         for row_key in ROWS {
             let row = rect_of(&rt, row_key);
@@ -210,5 +211,171 @@ fn sidebar_trailing_indicators_align_on_one_vertical_axis() {
                 "{ctx} {row_key} indicator overflows slot: ind={ind:?}, slot={slot:?}"
             );
         }
+    }
+}
+
+struct StubTransport;
+impl radar_core::HttpTransport for StubTransport {
+    fn get(
+        &self,
+        req: radar_core::HttpRequest,
+    ) -> radar_core::BoxFuture<'_, Result<radar_core::HttpResponse, radar_core::TransportError>>
+    {
+        Box::pin(async move {
+            Ok(radar_core::HttpResponse {
+                status: 404,
+                url: req.url,
+                headers: std::collections::BTreeMap::new(),
+                body: String::new(),
+            })
+        })
+    }
+}
+
+struct StubSink;
+impl radar_core::NotificationTraySink for StubSink {
+    fn notify_job(&self, _: &radar_core::ScrapedJob, _: &[String]) {}
+    fn notify_health_warning(&self, _: &radar_core::HealthWarning) {}
+    fn set_unread_badge(&self, _: u32) {}
+}
+
+fn state_from_db(db_path: &std::path::Path, handle: tokio::runtime::Handle) -> AppState {
+    let store = radar_storage::DesktopStore::open(db_path).unwrap();
+    let engine = radar_desktop::DesktopEngine::new(
+        store,
+        std::sync::Arc::new(StubTransport),
+        std::sync::Arc::new(radar_core::SystemClock),
+        std::sync::Arc::new(StubSink),
+    );
+    let mut s = AppState::from_engine(engine, handle, true, false);
+    s.seed_demo_data();
+    // Re-sync sidebar from persisted store because seed_demo_data leaves sidebar untouched.
+    s
+}
+
+fn assert_near(label: &str, a: f32, b: f32, tol: f32) {
+    assert!(
+        (a - b).abs() <= tol,
+        "{label} mismatch: actual={a:.3}, expected={b:.3} (diff={:.3}, tol={tol})",
+        (a - b).abs()
+    );
+}
+
+#[test]
+fn sidebar_collapses_to_zero_animates_reopens_and_persists_across_reload() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("desktop.db");
+    let tokio_rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let env = Env {
+        system_dark: true,
+        scale: 1.0,
+    };
+
+    // Session 1: starts open, animates smoothly to 0px, expands main-pane, persists collapsed=true.
+    {
+        let mut rt = Runtime::new(
+            state_from_db(&db_path, tokio_rt.handle().clone()),
+            view,
+            (1280.0, 800.0),
+            env,
+        );
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+
+        let sb = rect_of(&rt, "sidebar-pane");
+        let main = rect_of(&rt, "main-pane");
+        let toggle = rect_of(&rt, "sidebar-toggle");
+        assert_near("open sidebar.w", sb[2], 216.0, 0.5);
+        assert_near("open main.x", main[0], 216.0, 0.5);
+        assert_near("open main.w", main[2], 1056.0, 0.5);
+        assert_near("open toggle.x", toggle[0], 178.0, 0.5);
+        assert_near("open toggle.y", toggle[1], 18.0, 0.5);
+        assert_near("open toggle.w", toggle[2], 28.0, 0.5);
+        assert_near("open toggle.h", toggle[3], 28.0, 0.5);
+
+        let (tx, ty) = rt.find("sidebar-toggle").unwrap();
+        rt.pointer_down(tx, ty);
+        rt.pointer_up(tx, ty);
+        for _ in 0..4 {
+            rt.frame(1.0 / 60.0);
+        }
+        let mid_sb = rect_of(&rt, "sidebar-pane");
+        assert!(
+            mid_sb[2] > 1.0 && mid_sb[2] < 215.0,
+            "sidebar should animate mid-collapse, got width={}",
+            mid_sb[2]
+        );
+
+        for _ in 0..60 {
+            rt.frame(1.0 / 60.0);
+        }
+        let closed_sb = rect_of(&rt, "sidebar-pane");
+        let closed_main = rect_of(&rt, "main-pane");
+        let closed_toggle = rect_of(&rt, "sidebar-toggle");
+        assert!(
+            closed_sb[2] <= 0.5,
+            "sidebar should collapse to 0px, got {}",
+            closed_sb[2]
+        );
+        assert_near("closed main.x", closed_main[0], 8.0, 0.5);
+        assert_near("closed main.w", closed_main[2], 1264.0, 0.5);
+        assert_near("closed toggle.x", closed_toggle[0], 18.0, 0.5);
+        assert_near("closed toggle.y", closed_toggle[1], 18.0, 0.5);
+        assert_near("closed toggle.w", closed_toggle[2], 28.0, 0.5);
+        assert_near("closed toggle.h", closed_toggle[3], 28.0, 0.5);
+
+        assert!(
+            radar_storage::DesktopStore::open(&db_path)
+                .unwrap()
+                .get_sync_state()
+                .unwrap()
+                .sidebar_collapsed
+        );
+    }
+
+    // Session 2: reload from SQLite restores collapsed state; clicking reopen restores 216px & persists false.
+    {
+        let mut rt = Runtime::new(
+            state_from_db(&db_path, tokio_rt.handle().clone()),
+            view,
+            (1280.0, 800.0),
+            env,
+        );
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+
+        assert!(!rt.state.sidebar.is_open());
+        let sb = rect_of(&rt, "sidebar-pane");
+        let main = rect_of(&rt, "main-pane");
+        let toggle = rect_of(&rt, "sidebar-toggle");
+        assert!(
+            sb[2] <= 0.5,
+            "reloaded sidebar should stay collapsed at 0px, got {}",
+            sb[2]
+        );
+        assert_near("reloaded main.w", main[2], 1264.0, 0.5);
+        assert_near("reloaded toggle.x", toggle[0], 18.0, 0.5);
+
+        let (tx, ty) = rt.find("sidebar-toggle").unwrap();
+        rt.pointer_down(tx, ty);
+        rt.pointer_up(tx, ty);
+        for _ in 0..60 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(rt.state.sidebar.is_open());
+        let reopened_sb = rect_of(&rt, "sidebar-pane");
+        let reopened_main = rect_of(&rt, "main-pane");
+        assert_near("reopened sidebar.w", reopened_sb[2], 216.0, 0.5);
+        assert_near("reopened main.w", reopened_main[2], 1056.0, 0.5);
+        assert!(
+            !radar_storage::DesktopStore::open(&db_path)
+                .unwrap()
+                .get_sync_state()
+                .unwrap()
+                .sidebar_collapsed
+        );
     }
 }
