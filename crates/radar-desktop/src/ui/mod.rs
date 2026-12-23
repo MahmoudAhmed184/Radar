@@ -504,20 +504,20 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
 
     let footer_actions = row()
         .w_full()
+        .px(4.0)
         .gap(4.0)
         .center_y()
         .child(
-            el().grow(1.0).min_w(0.0).child(
-                Button::new("Settings")
-                    .icon(&ic::SETTINGS_GEAR)
-                    .variant(ButtonVariant::GhostMuted)
-                    .control_size(ControlSize::Regular)
-                    .on_press(|st: &mut AppState| st.open_settings(SettingsTab::Appearance))
-                    .build(k)
-                    .w_full()
-                    .key("btn-settings"),
-            ),
+            IconButton::new(&ic::SETTINGS_GEAR)
+                .variant(IconButtonVariant::Ghost)
+                .control_size(ControlSize::Regular)
+                .label("Settings")
+                .help("Settings")
+                .on_press(|st: &mut AppState| st.open_settings(SettingsTab::Appearance))
+                .build(k)
+                .key("btn-settings"),
         )
+        .child(spacer())
         .child(
             IconButton::new(if s.alerts_paused {
                 &ic::CIRCLE_BAN_SIGN
