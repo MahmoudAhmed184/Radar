@@ -301,10 +301,10 @@ pub fn view(s: &AppState, k: &Kit, compact: bool) -> El {
                         .control_size(ControlSize::Large)
                         .on_press(|st: &mut AppState| {
                             st.recompute_dry_run();
-                            st.status_message = format!(
+                            st.set_transient_status(format!(
                                 "Dry-run matched {}/{} stored jobs",
                                 st.dry_run.matched_count, st.dry_run.total_evaluated
-                            );
+                            ));
                         })
                         .build(k)
                         .key("fp-dry-run-btn"),

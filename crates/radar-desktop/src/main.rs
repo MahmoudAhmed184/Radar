@@ -151,6 +151,7 @@ fn main() {
     let spec = AppSpec::<AppState> {
         min_size: Some((960.0, 620.0)),
         on_key: Some(on_key),
+        poll: Some(radar_desktop::ui::poll),
         fonts: rune_theme_opencode::FONTS,
         families: rune_theme_opencode::FAMILIES,
         scenes: &[
@@ -263,13 +264,16 @@ fn main() {
                         {
                             tray.set_menu(tray_menu(next));
                         }
-                        tray_app.update(move |s: &mut AppState, _: &mut Tx| {
+                        tray_app.update(move |s: &mut AppState, tx: &mut Tx| {
                             s.alerts_paused = next;
-                            s.status_message = if next {
-                                "Desktop notifications paused from tray".to_string()
-                            } else {
-                                "Desktop notifications resumed from tray".to_string()
-                            };
+                            s.set_transient_status_tx(
+                                if next {
+                                    "Desktop notifications paused from tray"
+                                } else {
+                                    "Desktop notifications resumed from tray"
+                                },
+                                tx,
+                            );
                         });
                     }
                 }

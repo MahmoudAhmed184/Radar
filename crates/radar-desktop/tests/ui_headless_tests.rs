@@ -4,8 +4,8 @@ use radar_core::{
     parser_for,
 };
 use radar_desktop::ServerConnectionState;
-use radar_desktop::ui::state::{ActiveView, AppState};
-use radar_desktop::ui::view;
+use radar_desktop::ui::state::{ActiveView, AppState, STATUS_MESSAGE_TIMEOUT_SECS};
+use radar_desktop::ui::{poll, view};
 use radar_storage::JobListFilter;
 use rune::{ClockChangeKind, Env, Runtime, TextEdit};
 use std::time::{Duration, UNIX_EPOCH};
@@ -657,19 +657,51 @@ fn inbox_job_list_scrolls_inside_pane_with_full_row_visibility() {
         }
 
         let tabs = elem_of(&rt, "inbox-tabs").rect;
+        let content = elem_of(&rt, "workspace-content").rect;
         let viewport = elem_of(&rt, "inbox-list-scroll").rect;
         let list = elem_of(&rt, "inbox-list").rect;
-        let status_bar = elem_of(&rt, "status-bar").rect;
+        let divider = elem_of(&rt, "status-bar-divider").rect;
+        let status_bar_el = elem_of(&rt, "status-bar");
+        let status_bar = status_bar_el.rect;
         let first_initial = elem_of(&rt, &first_key).rect;
         let last_initial = elem_of(&rt, &last_key).rect;
+        let expected_fill = rune_theme_opencode::kit(env.system_dark).c.layer_01;
 
+        assert!(
+            status_bar_el.fill.a >= 0.999,
+            "{ctx} status-bar fill must be opaque: fill={:?}",
+            status_bar_el.fill
+        );
+        assert_close(
+            &format!("{ctx} status-bar fill.r"),
+            status_bar_el.fill.r,
+            expected_fill.r,
+        );
+        assert_close(
+            &format!("{ctx} status-bar fill.g"),
+            status_bar_el.fill.g,
+            expected_fill.g,
+        );
+        assert_close(
+            &format!("{ctx} status-bar fill.b"),
+            status_bar_el.fill.b,
+            expected_fill.b,
+        );
+        assert!(
+            content[1] + content[3] <= divider[1] + 0.01,
+            "{ctx} workspace-content overlaps status-bar-divider: content={content:?}, divider={divider:?}"
+        );
+        assert!(
+            divider[1] + divider[3] <= status_bar[1] + 0.01,
+            "{ctx} status-bar-divider overlaps status-bar: divider={divider:?}, status={status_bar:?}"
+        );
         assert!(
             viewport[1] >= tabs[1] + tabs[3] - 0.5,
             "{ctx} inbox-list-scroll overlaps tabs: viewport={viewport:?}, tabs={tabs:?}"
         );
         assert!(
-            viewport[1] + viewport[3] <= status_bar[1] + 0.5,
-            "{ctx} inbox-list-scroll overlaps status-bar: viewport={viewport:?}, status={status_bar:?}"
+            viewport[1] + viewport[3] <= divider[1] + 0.01,
+            "{ctx} inbox-list-scroll overlaps status-bar-divider: viewport={viewport:?}, divider={divider:?}"
         );
         assert!(
             list[3] > viewport[3],
@@ -740,6 +772,162 @@ fn inbox_job_list_scrolls_inside_pane_with_full_row_visibility() {
             first_initial[1],
         );
     }
+}
+
+#[test]
+fn status_bar_is_opaque_in_light_and_dark_themes() {
+    for dark in [true, false] {
+        let env = Env {
+            system_dark: dark,
+            scale: 1.0,
+        };
+        let mut rt = Runtime::new(init_demo(), view, (1280.0, 800.0), env);
+        rt.poll = Some(poll);
+        for _ in 0..3 {
+            rt.frame(1.0 / 60.0);
+        }
+        let bar = elem_of(&rt, "status-bar");
+        let expected = rune_theme_opencode::kit(dark).c.layer_01;
+        assert!(
+            bar.fill.a >= 0.999,
+            "dark={dark} status-bar must be opaque: {:?}",
+            bar.fill
+        );
+        assert_close(&format!("dark={dark} fill.r"), bar.fill.r, expected.r);
+        assert_close(&format!("dark={dark} fill.g"), bar.fill.g, expected.g);
+        assert_close(&format!("dark={dark} fill.b"), bar.fill.b, expected.b);
+    }
+}
+
+#[test]
+fn status_bar_truncates_long_messages_without_pushing_meta_offscreen() {
+    let env = Env {
+        system_dark: true,
+        scale: 1.0,
+    };
+    let mut s = init_demo();
+    let long_msg = format!("Opened https://example.com/{}", "segment-".repeat(40));
+    s.set_persistent_status(long_msg);
+    let mut rt = Runtime::new(s, view, (960.0, 620.0), env);
+    rt.poll = Some(poll);
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+    let bar = elem_of(&rt, "status-bar").rect;
+    let msg = elem_of(&rt, "status-bar-message").rect;
+    let meta = elem_of(&rt, "status-bar-meta").rect;
+    assert!(
+        msg[0] + msg[2] <= meta[0] + 0.5,
+        "long status message overlaps status-bar-meta: msg={msg:?}, meta={meta:?}"
+    );
+    assert!(
+        meta[0] + meta[2] <= bar[0] + bar[2] + 0.5,
+        "status-bar-meta pushed outside status-bar: meta={meta:?}, bar={bar:?}"
+    );
+}
+
+#[test]
+fn transient_status_message_auto_clears_and_resets_on_new_action() {
+    let env = Env {
+        system_dark: true,
+        scale: 1.0,
+    };
+    let mut rt = Runtime::new(init_demo(), view, (1280.0, 800.0), env);
+    rt.poll = Some(poll);
+    rt.frame(0.0);
+
+    let base_msg = rt.state.base_status_message.clone();
+    assert_eq!(
+        elem_of(&rt, "status-bar-message").text.as_deref(),
+        Some(base_msg.as_str())
+    );
+    // Move to Settings (where Inbox's wall-clock timestamp wake is not armed) and verify no wake.
+    tap(&mut rt, "nav-settings");
+    assert_eq!(rt.wake_deadline(), None);
+
+    // Toggle Mostaql to local fallback, then restore it to remote Azure server scraping.
+    tap(&mut rt, "fb-mostaql");
+    assert_eq!(
+        elem_of(&rt, "status-bar-message").text.as_deref(),
+        Some("Mostaql switched to local residential-IP scraping")
+    );
+    tap(&mut rt, "fb-mostaql");
+    let restored_msg = "Mostaql restored to remote Azure server scraping";
+    assert_eq!(rt.state.status_message, restored_msg);
+    assert_eq!(
+        elem_of(&rt, "status-bar-message").text.as_deref(),
+        Some(restored_msg)
+    );
+    assert!(
+        rt.wake_deadline().is_some(),
+        "transient status message must arm a Rune wake deadline"
+    );
+
+    // Still visible just before the timeout elapses.
+    rt.frame(STATUS_MESSAGE_TIMEOUT_SECS - 0.5);
+    assert_eq!(
+        elem_of(&rt, "status-bar-message").text.as_deref(),
+        Some(restored_msg)
+    );
+
+    // Clears back to the persistent base status once the timeout elapses.
+    rt.frame(0.6);
+    assert_eq!(rt.state.status_message, base_msg);
+    assert_eq!(
+        elem_of(&rt, "status-bar-message").text.as_deref(),
+        Some(base_msg.as_str())
+    );
+    assert_eq!(
+        rt.wake_deadline(),
+        None,
+        "expired transient status message must leave no wake armed"
+    );
+
+    // A second action before expiry replaces the first wake so the new message gets a full timeout.
+    tap(&mut rt, "fb-mostaql");
+    assert_eq!(
+        elem_of(&rt, "status-bar-message").text.as_deref(),
+        Some("Mostaql switched to local residential-IP scraping")
+    );
+    rt.frame(STATUS_MESSAGE_TIMEOUT_SECS * 0.6);
+    tap(&mut rt, "server-pause-toggle");
+    assert_eq!(
+        elem_of(&rt, "status-bar-message").text.as_deref(),
+        Some("Paused remote server scraping")
+    );
+    // Past the first message's original expiry, the second message must still be visible.
+    rt.frame(STATUS_MESSAGE_TIMEOUT_SECS * 0.6);
+    assert_eq!(
+        elem_of(&rt, "status-bar-message").text.as_deref(),
+        Some("Paused remote server scraping")
+    );
+    // After the second message's remaining timeout, it clears back to base status.
+    rt.frame(STATUS_MESSAGE_TIMEOUT_SECS * 0.5);
+    assert_eq!(
+        elem_of(&rt, "status-bar-message").text.as_deref(),
+        Some(base_msg.as_str())
+    );
+    assert_eq!(rt.wake_deadline(), None);
+
+    // Inbox triage messages also auto-clear.
+    tap(&mut rt, "nav-inbox");
+    tap(&mut rt, "triage-saved");
+    assert_eq!(
+        elem_of(&rt, "status-bar-message").text.as_deref(),
+        Some("Marked job as Saved")
+    );
+    rt.frame(STATUS_MESSAGE_TIMEOUT_SECS + 0.1);
+    assert_eq!(
+        elem_of(&rt, "status-bar-message").text.as_deref(),
+        Some(base_msg.as_str())
+    );
+    assert!(
+        !rt.state.has_active_transient_status(),
+        "expired transient status message must clear timer state"
+    );
+    // Leaving Inbox clears its timestamp wall-clock wake too, leaving zero wakes armed.
+    tap(&mut rt, "nav-settings");
+    assert_eq!(rt.wake_deadline(), None);
 }
 
 #[test]

@@ -8,7 +8,7 @@ use crate::engine::ServerConnectionState;
 use crate::ui::state::{ActiveView, AppState};
 use crate::ui::theme::{health_dot_color, platform_tile, status_dot};
 use radar_core::{HealthStatus, Platform};
-use rune::{Cx, El, Spring, col, el, icon, row, spacer, text};
+use rune::{Cx, El, Spring, Tx, col, el, icon, row, spacer, text};
 use rune_kit::shell::{
     PaneMotion, RowStatus, Sidebar, SidebarPeek, SidebarRow, SidebarSection, SidebarToggle,
     SplitView, Toolbar, toolbar_height,
@@ -48,6 +48,10 @@ fn platform_row_status(st: HealthStatus, k: &Kit) -> RowStatus {
         HealthStatus::Backoff => RowStatus::Attention,
         other => RowStatus::Other(status_dot(health_dot_color(other, k), 7.0)),
     }
+}
+
+pub fn poll(s: &mut AppState, now: f64, tx: &mut Tx) -> bool {
+    s.sync_status_timer(now, tx)
 }
 
 pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
@@ -221,11 +225,11 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         if let Some(eng) = &st.engine {
             let _ = eng.store.set_alerts_paused(st.alerts_paused);
         }
-        st.status_message = if st.alerts_paused {
-            "Desktop notifications paused".to_string()
+        st.set_transient_status(if st.alerts_paused {
+            "Desktop notifications paused"
         } else {
-            "Desktop notifications resumed".to_string()
-        };
+            "Desktop notifications resumed"
+        });
     })
     .build(k)
     .key("alerts-pause-btn");
@@ -372,11 +376,16 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         .px(16.0)
         .gap(12.0)
         .center_y()
+        .fill(k.c.layer_01)
         .child(
             text(s.status_message.clone())
+                .key("status-bar-message")
                 .font(k.ty.small)
                 .color(k.c.text_faint)
-                .single_line(),
+                .min_w(0.0)
+                .shrink()
+                .nowrap()
+                .truncate(),
         )
         .child(spacer())
         .child(
@@ -384,8 +393,10 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
                 "{} unread · seq {}",
                 s.unread_matched_count, s.last_synced_seq_id
             ))
+            .key("status-bar-meta")
             .font(mono_meta)
-            .color(k.c.text_faint),
+            .color(k.c.text_faint)
+            .shrink_by(0.0),
         );
 
     let main_body = col()
@@ -395,8 +406,17 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         .min_w(0.0)
         .min_h(0.0)
         .child(Divider::horizontal().build(k))
-        .child(col().grow(1.0).w_full().min_w(0.0).min_h(0.0).child(body))
-        .child(Divider::horizontal().build(k))
+        .child(
+            col()
+                .key("workspace-content")
+                .grow(1.0)
+                .w_full()
+                .min_w(0.0)
+                .min_h(0.0)
+                .clip_y()
+                .child(body),
+        )
+        .child(Divider::horizontal().build(k).key("status-bar-divider"))
         .child(status_bar);
 
     SplitView::new(main_body)

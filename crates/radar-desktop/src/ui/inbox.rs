@@ -391,7 +391,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>, k: &Kit, compact: bool) -> El {
                                 if !rune::is_headless() {
                                     let _ = open::that_detached(&open_url);
                                 }
-                                st.status_message = format!("Opened {open_url} in browser");
+                                st.set_transient_status(format!("Opened {open_url} in browser"));
                             })
                             .build(k)
                             .key("open-in-browser"),

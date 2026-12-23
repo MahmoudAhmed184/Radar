@@ -7,9 +7,23 @@ use radar_core::{
     ServerConfig, ServerHealthSnapshot, TriageStatus, dry_run_profile, validate_hhmm_pair,
 };
 use radar_storage::JobListFilter;
-use rune::TextEdit;
+use rune::{TextEdit, Tx, WakeKey};
 use rune_kit::shell::PaneState;
 use std::sync::atomic::{AtomicBool, Ordering};
+
+/// How long transient action confirmations remain in the bottom status bar before clearing.
+pub const STATUS_MESSAGE_TIMEOUT_SECS: f64 = 4.0;
+const STATUS_WAKE_KEY: WakeKey = WakeKey::new(0x5241_4441_5200_0001);
+
+#[derive(Debug, Clone, Copy)]
+enum StatusTimer {
+    /// A new transient message awaits its deadline on the next `poll(now, tx)` pass.
+    Arm,
+    /// Active transient message expires at logical clock `due` (seconds).
+    Due(f64),
+    /// A persistent message cleared any active transient wake.
+    Cancel,
+}
 
 /// Exactly the 3 views defined in Radar v1 spec.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -123,8 +137,10 @@ pub struct AppState {
     last_synced_server_end: String,
     last_engine_status_seq: u64,
 
-    // Status message line
+    // Status message line (transient actions expire via Rune's replaceable WakeKey deadline)
     pub status_message: String,
+    pub base_status_message: String,
+    status_timer: Option<StatusTimer>,
 
     // Live background engine (None in headless/scene tests)
     pub engine: Option<DesktopEngine>,
@@ -183,6 +199,8 @@ impl AppState {
             last_synced_server_end: "21:00".to_string(),
             last_engine_status_seq: 0,
             status_message: "Not connected to a Radar server".to_string(),
+            base_status_message: "Not connected to a Radar server".to_string(),
+            status_timer: None,
             engine: None,
             tokio_handle: None,
         }
@@ -350,7 +368,7 @@ impl AppState {
             url: self.server_url_input.text.clone(),
             sse_live: true,
         };
-        self.status_message = format!("Connected to {}", self.server_url_input.text);
+        self.set_persistent_status(format!("Connected to {}", self.server_url_input.text));
         self.recompute_dry_run();
 
         self.server_health = Some(ServerHealthSnapshot {
@@ -516,7 +534,10 @@ impl AppState {
             && seq != self.last_engine_status_seq
         {
             self.last_engine_status_seq = seq;
-            self.status_message = msg;
+            self.base_status_message = msg.clone();
+            if !self.has_active_transient_status() {
+                self.status_message = msg;
+            }
         }
         if let (ServerConnectionState::Connected { url, .. }, Some(snap)) =
             (&self.connection_state, &self.server_health)
@@ -580,6 +601,63 @@ impl AppState {
         self.jobs.iter().find(|j| j.id == id)
     }
 
+    pub fn has_active_transient_status(&self) -> bool {
+        matches!(
+            self.status_timer,
+            Some(StatusTimer::Arm | StatusTimer::Due(_))
+        )
+    }
+
+    pub fn set_persistent_status(&mut self, msg: impl Into<String>) {
+        let msg = msg.into();
+        self.base_status_message = msg.clone();
+        self.status_message = msg;
+        self.status_timer = Some(StatusTimer::Cancel);
+    }
+
+    pub fn set_transient_status(&mut self, msg: impl Into<String>) {
+        self.status_message = msg.into();
+        self.status_timer = Some(StatusTimer::Arm);
+    }
+
+    pub fn set_transient_status_tx(&mut self, msg: impl Into<String>, tx: &mut Tx) {
+        self.set_transient_status(msg);
+        tx.request_poll();
+    }
+
+    /// Drives the auto-clear deadline for transient status-bar messages using Rune's replaceable
+    /// [`WakeKey`] API (zero polling between state changes and expiry, zero duplicate message
+    /// storage).
+    pub fn sync_status_timer(&mut self, now: f64, tx: &mut Tx) -> bool {
+        match self.status_timer {
+            Some(StatusTimer::Arm) => {
+                if now.is_finite() {
+                    let due = now + STATUS_MESSAGE_TIMEOUT_SECS;
+                    self.status_timer = Some(StatusTimer::Due(due));
+                    tx.wake_at_key(STATUS_WAKE_KEY, due);
+                }
+                false
+            }
+            Some(StatusTimer::Cancel) => {
+                self.status_timer = None;
+                tx.cancel_wake(STATUS_WAKE_KEY);
+                false
+            }
+            Some(StatusTimer::Due(due)) => {
+                if now.is_finite() && now + 1e-3 >= due {
+                    self.status_timer = None;
+                    tx.cancel_wake(STATUS_WAKE_KEY);
+                    if self.status_message != self.base_status_message {
+                        self.status_message = self.base_status_message.clone();
+                        return true;
+                    }
+                }
+                false
+            }
+            None => false,
+        }
+    }
+
     pub fn set_triage(&mut self, job_id: i64, status: TriageStatus) {
         if let Some(job) = self.jobs.iter_mut().find(|j| j.id == job_id) {
             job.triage_status = status;
@@ -597,7 +675,7 @@ impl AppState {
                 .filter(|j| j.is_matched && j.triage_status == TriageStatus::Unread)
                 .count() as u32;
         }
-        self.status_message = format!("Marked job as {}", status.display_name());
+        self.set_transient_status(format!("Marked job as {}", status.display_name()));
     }
 
     pub fn open_from_notification(&mut self, job_key: Option<&str>, view: Option<&str>) {
@@ -624,19 +702,24 @@ impl AppState {
                     Ok(saved) => {
                         self.selected_profile_id = Some(saved.id);
                         self.draft = ProfileDraft::from_profile(&saved);
-                        self.status_message = format!("Created filter profile \"{}\"", saved.name);
+                        self.set_transient_status(format!(
+                            "Created filter profile \"{}\"",
+                            saved.name
+                        ));
                         self.reload_from_store();
                     }
-                    Err(err) => self.status_message = format!("Save failed: {err}"),
+                    Err(err) => self.set_transient_status(format!("Save failed: {err}")),
                 }
             } else {
                 match engine.store.update_filter_profile(&profile) {
                     Ok(()) => {
-                        self.status_message =
-                            format!("Updated filter profile \"{}\"", profile.name);
+                        self.set_transient_status(format!(
+                            "Updated filter profile \"{}\"",
+                            profile.name
+                        ));
                         self.reload_from_store();
                     }
-                    Err(err) => self.status_message = format!("Update failed: {err}"),
+                    Err(err) => self.set_transient_status(format!("Update failed: {err}")),
                 }
             }
         } else {
@@ -647,10 +730,10 @@ impl AppState {
                 self.selected_profile_id = Some(next_id);
                 self.draft = ProfileDraft::from_profile(&saved);
                 self.profiles.push(saved);
-                self.status_message = "Created filter profile".to_string();
+                self.set_transient_status("Created filter profile");
             } else if let Some(slot) = self.profiles.iter_mut().find(|p| p.id == profile.id) {
                 *slot = profile;
-                self.status_message = "Updated filter profile".to_string();
+                self.set_transient_status("Updated filter profile");
             }
             self.recompute_dry_run();
         }
@@ -674,14 +757,14 @@ impl AppState {
             }
         }
         self.recompute_dry_run();
-        self.status_message = "Deleted filter profile".to_string();
+        self.set_transient_status("Deleted filter profile");
     }
 
     pub fn save_quiet_hours(&mut self) {
         let start = self.quiet_start_input.text.trim().to_string();
         let end = self.quiet_end_input.text.trim().to_string();
         if let Err(err) = validate_hhmm_pair(&start, &end) {
-            self.status_message = err.to_string();
+            self.set_transient_status(err.to_string());
             return;
         }
         self.quiet_hours.start_eet = start;
@@ -689,10 +772,10 @@ impl AppState {
         if let Some(engine) = &self.engine {
             let _ = engine.store.update_quiet_hours(&self.quiet_hours);
         }
-        self.status_message = format!(
+        self.set_transient_status(format!(
             "Saved Quiet Hours ({}–{} EET)",
             self.quiet_hours.start_eet, self.quiet_hours.end_eet
-        );
+        ));
     }
 
     pub fn save_server_url(&mut self) {
@@ -701,7 +784,7 @@ impl AppState {
             Ok(valid) => valid,
             Err(err) => {
                 self.server_url_error = Some(err.clone());
-                self.status_message = err;
+                self.set_transient_status(err);
                 return;
             }
         };
@@ -711,7 +794,7 @@ impl AppState {
         self.synced_schedule_url = None;
         self.server_health = None;
         self.connection_state = ServerConnectionState::Connecting { url: url.clone() };
-        self.status_message = format!("Connecting to {url}…");
+        self.set_persistent_status(format!("Connecting to {url}…"));
         if let Some(engine) = &self.engine {
             let (generation, validated_url) = match engine.set_server_url(&url) {
                 Ok(pair) => pair,
@@ -721,7 +804,7 @@ impl AppState {
                         url,
                         message: err.clone(),
                     };
-                    self.status_message = err;
+                    self.set_transient_status(err);
                     return;
                 }
             };
@@ -746,14 +829,14 @@ impl AppState {
             Ok(valid) => valid,
             Err(err) => {
                 self.server_url_error = Some(err.clone());
-                self.status_message = err;
+                self.set_transient_status(err);
                 return;
             }
         };
         self.synced_schedule_url = None;
         self.server_health = None;
         self.connection_state = ServerConnectionState::Connecting { url: url.clone() };
-        self.status_message = format!("Connecting to {url}…");
+        self.set_persistent_status(format!("Connecting to {url}…"));
         if let Some(engine) = &self.engine {
             match engine.set_server_url(&url) {
                 Ok((generation, validated_url)) => {
@@ -771,7 +854,7 @@ impl AppState {
                         url,
                         message: err.clone(),
                     };
-                    self.status_message = err;
+                    self.set_transient_status(err);
                 }
             }
         }
@@ -781,7 +864,7 @@ impl AppState {
         let start = self.server_start_input.text.trim().to_string();
         let end = self.server_end_input.text.trim().to_string();
         if let Err(err) = validate_hhmm_pair(&start, &end) {
-            self.status_message = err.to_string();
+            self.set_transient_status(err.to_string());
             return;
         }
         self.last_synced_server_start = start.clone();
@@ -798,7 +881,7 @@ impl AppState {
                 let _ = eng.update_server_schedule(&s, &e).await;
             });
         }
-        self.status_message = format!("Updated server scrape window to {start}–{end} EET");
+        self.set_transient_status(format!("Updated server scrape window to {start}–{end} EET"));
     }
 
     pub fn toggle_server_pause(&mut self) {
@@ -815,11 +898,11 @@ impl AppState {
                 let _ = eng.set_server_paused(next).await;
             });
         }
-        self.status_message = if next {
-            "Paused remote server scraping".to_string()
+        self.set_transient_status(if next {
+            "Paused remote server scraping"
         } else {
-            "Resumed remote server scraping".to_string()
-        };
+            "Resumed remote server scraping"
+        });
     }
 
     pub fn toggle_local_fallback(&mut self, platform: Platform) {
@@ -845,7 +928,7 @@ impl AppState {
                 }
             });
         }
-        self.status_message = if next {
+        self.set_transient_status(if next {
             format!(
                 "{} switched to local residential-IP scraping",
                 platform.display_name()
@@ -855,6 +938,6 @@ impl AppState {
                 "{} restored to remote Azure server scraping",
                 platform.display_name()
             )
-        };
+        });
     }
 }
