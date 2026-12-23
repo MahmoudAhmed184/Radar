@@ -2,10 +2,10 @@ use crate::ui::state::AppState;
 use crate::ui::theme::{DETAIL_TITLE, platform_tile, status_dot, triage_badge_variant};
 use radar_core::{DesktopJob, JobSource, NotificationState, TriageStatus};
 use radar_storage::JobListFilter;
-use rune::{Direction, El, Tx, col, el, row, spacer, text};
+use rune::{Direction, El, ScrollSpec, Tx, col, el, row, spacer, text};
 use rune_kit::{
     Badge, BadgeVariant, Button, ButtonVariant, Callout, ControlSize, Divider, Kit, ListRow,
-    SegmentedControl,
+    ScrollBar, SegmentedControl,
 };
 use rune_theme_opencode::icons as ic;
 
@@ -193,19 +193,30 @@ pub fn view(s: &AppState, k: &Kit, compact: bool) -> El {
                 ),
             )
     } else {
-        visible.iter().fold(
+        let rows = visible.iter().fold(
             col()
                 .key("inbox-list")
                 .w_full()
-                .grow(1.0)
-                .min_h(0.0)
+                .min_w(0.0)
                 .padding(8.0)
                 .gap(2.0),
             |c, item| c.child(job_row(item, s.selected_job_id == Some(item.id), k)),
-        )
+        );
+        col()
+            .key("inbox-list-scroll")
+            .w_full()
+            .grow(1.0)
+            .min_w(0.0)
+            .min_h(0.0)
+            .scroll(ScrollSpec {
+                stick_bottom: false,
+            })
+            .child(rows)
+            .scroll_bar(k)
     };
 
     let list_pane = col()
+        .key("inbox-list-pane")
         .w(list_w)
         .h_full()
         .min_w(0.0)
@@ -240,7 +251,12 @@ pub fn view(s: &AppState, k: &Kit, compact: bool) -> El {
             .collect();
 
         let mut tags_row = item.job.skills.iter().fold(
-            row().w_full().gap(6.0).center_y().flex_wrap(),
+            row()
+                .key("inbox-tags-row")
+                .w_full()
+                .gap(6.0)
+                .center_y()
+                .flex_wrap(),
             |r, skill| {
                 r.child(
                     Badge::new(skill.clone())
@@ -320,6 +336,7 @@ pub fn view(s: &AppState, k: &Kit, compact: bool) -> El {
             );
 
         let meta_strip = row()
+            .key("inbox-meta-strip")
             .w_full()
             .min_w(0.0)
             .px(if compact { 16.0 } else { 24.0 })
@@ -349,16 +366,26 @@ pub fn view(s: &AppState, k: &Kit, compact: bool) -> El {
             .child(meta_field("Origin", source_label.to_string(), false, k));
 
         let desc_body = if item.job.description.is_empty() {
-            col().w_full().child(
-                text("No full description available for this listing.")
-                    .font(k.ty.body)
-                    .color(k.c.text_muted)
-                    .w_full()
-                    .wrap(),
-            )
+            col()
+                .key("inbox-detail-desc")
+                .w_full()
+                .min_w(0.0)
+                .padding(16.0)
+                .child(
+                    text("No full description available for this listing.")
+                        .font(k.ty.body)
+                        .color(k.c.text_muted)
+                        .w_full()
+                        .wrap(),
+                )
         } else {
             item.job.description.split('\n').enumerate().fold(
-                col().w_full().gap(4.0),
+                col()
+                    .key("inbox-detail-desc")
+                    .w_full()
+                    .min_w(0.0)
+                    .padding(16.0)
+                    .gap(4.0),
                 |c, (idx, line)| {
                     if line.trim().is_empty() {
                         c.child(el().key(format!("desc-sp-{idx}")).h(6.0))
@@ -377,6 +404,30 @@ pub fn view(s: &AppState, k: &Kit, compact: bool) -> El {
             )
         };
 
+        let desc_scroll = col()
+            .key(format!("inbox-detail-scroll-{item_id}"))
+            .w_full()
+            .grow(1.0)
+            .min_w(0.0)
+            .min_h(0.0)
+            .scroll(ScrollSpec {
+                stick_bottom: false,
+            })
+            .child(desc_body)
+            .scroll_bar(k);
+
+        let desc_card = col()
+            .key("inbox-detail-card")
+            .w_full()
+            .grow(1.0)
+            .min_w(0.0)
+            .min_h(0.0)
+            .radius(k.radius.lg)
+            .fill(k.c.layer_01)
+            .border(0.5, k.c.border_muted)
+            .clip_soft(k.radius.lg)
+            .child(desc_scroll);
+
         let body = col()
             .grow(1.0)
             .w_full()
@@ -386,18 +437,7 @@ pub fn view(s: &AppState, k: &Kit, compact: bool) -> El {
             .py(16.0)
             .gap(12.0)
             .child(tags_row)
-            .child(
-                col()
-                    .w_full()
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .min_h(0.0)
-                    .padding(16.0)
-                    .radius(k.radius.lg)
-                    .fill(k.c.layer_01)
-                    .border(0.5, k.c.border_muted)
-                    .child(desc_body),
-            );
+            .child(desc_card);
 
         let triage_idx = match item.triage_status {
             TriageStatus::Unread => 0,
@@ -428,6 +468,7 @@ pub fn view(s: &AppState, k: &Kit, compact: bool) -> El {
         .build(k);
 
         let triage_footer = row()
+            .key("inbox-triage-footer")
             .w_full()
             .min_w(0.0)
             .px(if compact { 16.0 } else { 24.0 })

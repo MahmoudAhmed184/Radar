@@ -167,23 +167,36 @@ fn settings_top_cards_share_grid_row_header_height_card_height_and_bottom_baseli
     }
 }
 
+fn is_within(
+    all: &[rune::ElementInfo],
+    parent_idx: usize,
+    mut idx: usize,
+    include_self: bool,
+) -> bool {
+    if include_self && idx == parent_idx {
+        return true;
+    }
+    while let Some(up) = all[idx].parent {
+        if up == parent_idx {
+            return true;
+        }
+        idx = up;
+    }
+    false
+}
+
 fn child_rect(rt: &Runtime<AppState>, parent_key: &str, child_key: &str) -> [f32; 4] {
     let all = rt.elements();
     let p = all
         .iter()
         .position(|e| e.key.as_deref() == Some(parent_key) && !e.exiting)
         .unwrap_or_else(|| panic!("missing parent element '{parent_key}'"));
-    let within = |mut i: usize| {
-        while let Some(up) = all[i].parent {
-            if up == p {
-                return true;
-            }
-            i = up;
-        }
-        false
-    };
     let i = (0..all.len())
-        .find(|&i| !all[i].exiting && all[i].key.as_deref() == Some(child_key) && within(i))
+        .find(|&i| {
+            !all[i].exiting
+                && all[i].key.as_deref() == Some(child_key)
+                && is_within(&all, p, i, false)
+        })
         .unwrap_or_else(|| panic!("missing child '{child_key}' inside '{parent_key}'"));
     all[i].rect
 }
@@ -422,27 +435,28 @@ fn has_elem(rt: &Runtime<AppState>, key: &str) -> bool {
         .any(|e| !e.exiting && e.key.as_deref() == Some(key))
 }
 
+fn has_elem_inside(rt: &Runtime<AppState>, parent_key: &str, child_key: &str) -> bool {
+    let all = rt.elements();
+    let Some(p) = all
+        .iter()
+        .position(|e| e.key.as_deref() == Some(parent_key) && !e.exiting)
+    else {
+        return false;
+    };
+    all.iter().enumerate().any(|(i, e)| {
+        !e.exiting && e.key.as_deref() == Some(child_key) && is_within(&all, p, i, true)
+    })
+}
+
 fn text_inside(rt: &Runtime<AppState>, parent_key: &str) -> String {
     let all = rt.elements();
     let p = all
         .iter()
         .position(|e| e.key.as_deref() == Some(parent_key) && !e.exiting)
         .unwrap_or_else(|| panic!("missing parent element '{parent_key}'"));
-    let within = |mut i: usize| {
-        if i == p {
-            return true;
-        }
-        while let Some(up) = all[i].parent {
-            if up == p {
-                return true;
-            }
-            i = up;
-        }
-        false
-    };
     let mut parts = Vec::new();
     for (i, e) in all.iter().enumerate() {
-        if e.exiting || !within(i) {
+        if e.exiting || !is_within(&all, p, i, true) {
             continue;
         }
         if let Some(t) = &e.text {
@@ -609,4 +623,249 @@ fn settings_idle_window_callout_and_accurate_idle_reasons() {
     // Global scraping paused state.
     let rt = render_settings(base_idle_state(10, true));
     assert!(text_inside(&rt, "health-row-mostaql").contains("Global scraping paused"));
+}
+
+#[test]
+fn inbox_job_list_scrolls_inside_pane_with_full_row_visibility() {
+    let env = Env {
+        system_dark: true,
+        scale: 1.0,
+    };
+    for size in [(1280.0, 800.0), (960.0, 620.0)] {
+        let mut s = init_demo();
+        let template = s.jobs[0].clone();
+        for idx in 10..34_i64 {
+            let mut item = template.clone();
+            item.id = idx;
+            item.server_seq_id = Some(idx);
+            item.job.external_id = format!("scroll-{idx}");
+            item.job.title = format!("Job listing #{idx}: verify scrollable Rune Inbox pane");
+            s.jobs.push(item);
+        }
+        let first_key = format!("job-row-{}", s.jobs.first().unwrap().id);
+        let last_key = format!("job-row-{}", s.jobs.last().unwrap().id);
+        let ctx = format!("{}x{}", size.0, size.1);
+
+        let mut rt = Runtime::new(s, view, size, env);
+        rt.set_system_scroll_bars(rune::ScrollBars::Always);
+        for _ in 0..4 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        let tabs = elem_of(&rt, "inbox-tabs").rect;
+        let viewport = elem_of(&rt, "inbox-list-scroll").rect;
+        let list = elem_of(&rt, "inbox-list").rect;
+        let status_bar = elem_of(&rt, "status-bar").rect;
+        let first_initial = elem_of(&rt, &first_key).rect;
+        let last_initial = elem_of(&rt, &last_key).rect;
+
+        assert!(
+            viewport[1] >= tabs[1] + tabs[3] - 0.5,
+            "{ctx} inbox-list-scroll overlaps tabs: viewport={viewport:?}, tabs={tabs:?}"
+        );
+        assert!(
+            viewport[1] + viewport[3] <= status_bar[1] + 0.5,
+            "{ctx} inbox-list-scroll overlaps status-bar: viewport={viewport:?}, status={status_bar:?}"
+        );
+        assert!(
+            list[3] > viewport[3],
+            "{ctx} test list must overflow viewport: list={list:?}, viewport={viewport:?}"
+        );
+        assert!(
+            first_initial[1] >= viewport[1] - 0.01
+                && first_initial[1] + first_initial[3] <= viewport[1] + viewport[3] + 0.01,
+            "{ctx} first row should be fully visible initially: row={first_initial:?}, viewport={viewport:?}"
+        );
+        assert!(
+            last_initial[1] + last_initial[3] > viewport[1] + viewport[3],
+            "{ctx} last row should start below viewport: row={last_initial:?}, viewport={viewport:?}"
+        );
+
+        let wx = viewport[0] + viewport[2] * 0.5;
+        let wy = viewport[1] + viewport[3] * 0.5;
+        rt.wheel(wx, wy, -160.0);
+        for _ in 0..6 {
+            rt.frame(1.0 / 60.0);
+        }
+        let first_after_step = elem_of(&rt, &first_key).rect;
+        assert!(
+            first_after_step[1] < first_initial[1] - 1.0,
+            "{ctx} mouse wheel should scroll rows upward: before={first_initial:?}, after={first_after_step:?}"
+        );
+        assert_close(
+            &format!("{ctx} tabs stay pinned on scroll"),
+            elem_of(&rt, "inbox-tabs").rect[1],
+            tabs[1],
+        );
+        assert_close(
+            &format!("{ctx} status-bar stays pinned on scroll"),
+            elem_of(&rt, "status-bar").rect[1],
+            status_bar[1],
+        );
+
+        // Scroll all the way to the bottom and verify the last row is completely visible inside the pane.
+        let scroll_dist = list[3];
+        rt.wheel(wx, wy, -scroll_dist);
+        for _ in 0..20 {
+            rt.frame(1.0 / 60.0);
+        }
+        let last_bottom = elem_of(&rt, &last_key).rect;
+        assert!(
+            last_bottom[1] >= viewport[1] - 0.01
+                && last_bottom[1] + last_bottom[3] <= viewport[1] + viewport[3] + 0.01,
+            "{ctx} last row should be fully visible at scroll bottom: row={last_bottom:?}, viewport={viewport:?}"
+        );
+        assert!(
+            last_bottom[1] + last_bottom[3] <= status_bar[1] - 0.5,
+            "{ctx} last row must not be clipped by status-bar: row={last_bottom:?}, status={status_bar:?}"
+        );
+        assert!(
+            has_elem_inside(&rt, "inbox-list-scroll-scroll-area", "scroll-bar"),
+            "{ctx} ScrollBar track should mount for overflowing Inbox list"
+        );
+
+        // Scroll back to the top and verify the first row returns to full visibility.
+        rt.wheel(wx, wy, scroll_dist);
+        for _ in 0..20 {
+            rt.frame(1.0 / 60.0);
+        }
+        let first_top = elem_of(&rt, &first_key).rect;
+        assert_close(
+            &format!("{ctx} first row returns to top"),
+            first_top[1],
+            first_initial[1],
+        );
+    }
+}
+
+#[test]
+fn inbox_job_detail_scrolls_inside_card_without_overlapping_footer() {
+    let env = Env {
+        system_dark: true,
+        scale: 1.0,
+    };
+    let long_lines: Vec<String> = (0..40)
+        .map(|i| {
+            format!("المهمة رقم {i}: تصميم وتطوير واجهات احترافية للمنتج مع تسليم كامل الملفات.")
+        })
+        .collect();
+    let long_desc = long_lines.join("\n");
+    let last_line_key = format!("desc-ln-{}", long_lines.len() - 1);
+
+    for size in [(1280.0, 800.0), (960.0, 620.0)] {
+        let mut s = init_demo();
+        let first_id = s.jobs[0].id;
+        let second_id = s.jobs[1].id;
+        s.jobs[0].job.description = long_desc.clone();
+        s.jobs[1].job.description = long_desc.clone();
+        s.selected_job_id = Some(first_id);
+        let scroll_key = format!("inbox-detail-scroll-{first_id}");
+        let area_key = format!("{scroll_key}-scroll-area");
+        let ctx = format!("{}x{}", size.0, size.1);
+
+        let mut rt = Runtime::new(s, view, size, env);
+        rt.set_system_scroll_bars(rune::ScrollBars::Always);
+        for _ in 0..4 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        let meta = elem_of(&rt, "inbox-meta-strip").rect;
+        let tags = elem_of(&rt, "inbox-tags-row").rect;
+        let card = elem_of(&rt, "inbox-detail-card").rect;
+        let viewport = elem_of(&rt, &scroll_key).rect;
+        let desc = elem_of(&rt, "inbox-detail-desc").rect;
+        let footer = elem_of(&rt, "inbox-triage-footer").rect;
+        let status_bar = elem_of(&rt, "status-bar").rect;
+        let first_initial = elem_of(&rt, "desc-ln-0").rect;
+        let last_initial = elem_of(&rt, &last_line_key).rect;
+
+        assert!(
+            card[1] >= tags[1] + tags[3] - 0.5,
+            "{ctx} detail card overlaps tags row: card={card:?}, tags={tags:?}"
+        );
+        assert!(
+            card[1] + card[3] <= footer[1] + 0.5,
+            "{ctx} detail card overlaps triage footer: card={card:?}, footer={footer:?}"
+        );
+        assert!(
+            footer[1] + footer[3] <= status_bar[1] + 0.5,
+            "{ctx} triage footer overlaps status-bar: footer={footer:?}, status={status_bar:?}"
+        );
+        assert!(
+            desc[3] > viewport[3],
+            "{ctx} test description must overflow viewport: desc={desc:?}, viewport={viewport:?}"
+        );
+        assert!(
+            first_initial[1] >= viewport[1] - 0.01
+                && first_initial[1] + first_initial[3] <= viewport[1] + viewport[3] + 0.01,
+            "{ctx} first line should be fully visible initially: line={first_initial:?}, viewport={viewport:?}"
+        );
+        assert!(
+            last_initial[1] + last_initial[3] > viewport[1] + viewport[3],
+            "{ctx} last line should start below viewport: line={last_initial:?}, viewport={viewport:?}"
+        );
+
+        let wx = viewport[0] + viewport[2] * 0.5;
+        let wy = viewport[1] + viewport[3] * 0.5;
+        rt.wheel(wx, wy, -180.0);
+        for _ in 0..6 {
+            rt.frame(1.0 / 60.0);
+        }
+        let first_after_step = elem_of(&rt, "desc-ln-0").rect;
+        assert!(
+            first_after_step[1] < first_initial[1] - 1.0,
+            "{ctx} mouse wheel should scroll description upward: before={first_initial:?}, after={first_after_step:?}"
+        );
+        assert_close(
+            &format!("{ctx} meta strip stays pinned on detail scroll"),
+            elem_of(&rt, "inbox-meta-strip").rect[1],
+            meta[1],
+        );
+        assert_close(
+            &format!("{ctx} tags stay pinned on detail scroll"),
+            elem_of(&rt, "inbox-tags-row").rect[1],
+            tags[1],
+        );
+        assert_close(
+            &format!("{ctx} triage footer stays pinned on detail scroll"),
+            elem_of(&rt, "inbox-triage-footer").rect[1],
+            footer[1],
+        );
+        assert_close(
+            &format!("{ctx} status-bar stays pinned on detail scroll"),
+            elem_of(&rt, "status-bar").rect[1],
+            status_bar[1],
+        );
+
+        // Scroll to the bottom and verify the last description line sits cleanly inside the card.
+        let scroll_dist = desc[3];
+        rt.wheel(wx, wy, -scroll_dist);
+        for _ in 0..20 {
+            rt.frame(1.0 / 60.0);
+        }
+        let last_bottom = elem_of(&rt, &last_line_key).rect;
+        assert!(
+            last_bottom[1] >= viewport[1] - 0.01
+                && last_bottom[1] + last_bottom[3] <= viewport[1] + viewport[3] + 0.01,
+            "{ctx} last line should be fully visible at bottom: line={last_bottom:?}, viewport={viewport:?}"
+        );
+        assert!(
+            last_bottom[1] + last_bottom[3] <= footer[1] - 0.5,
+            "{ctx} last line must not bleed into triage footer: line={last_bottom:?}, footer={footer:?}"
+        );
+        assert!(
+            has_elem_inside(&rt, &area_key, "scroll-bar"),
+            "{ctx} ScrollBar track should mount inside detail scroll area '{area_key}'"
+        );
+
+        // Switching jobs resets the detail scroll viewport back to the top.
+        tap(&mut rt, &format!("job-row-{second_id}"));
+        let second_scroll = elem_of(&rt, &format!("inbox-detail-scroll-{second_id}")).rect;
+        let second_first = elem_of(&rt, "desc-ln-0").rect;
+        assert!(
+            second_first[1] >= second_scroll[1] - 0.01
+                && second_first[1] + second_first[3] <= second_scroll[1] + second_scroll[3] + 0.01,
+            "{ctx} switching jobs should reset detail scroll to top: line={second_first:?}, viewport={second_scroll:?}"
+        );
+    }
 }
