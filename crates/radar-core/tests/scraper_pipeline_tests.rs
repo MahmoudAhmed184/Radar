@@ -2,7 +2,8 @@ use chrono::{DateTime, Duration as ChronoDuration, TimeZone, Utc};
 use radar_core::{
     BoxFuture, Clock, HealthStatus, HttpRequest, HttpResponse, HttpTransport, Platform,
     PlatformHealth, ScrapedJob, ScraperEngine, ScraperStore, TransportError, WarningKind,
-    is_anti_bot_block, is_within_eet_window, next_jittered_poll_interval, parser_for,
+    is_anti_bot_block, is_within_eet_window, next_jittered_poll_interval, parse_relative_datetime,
+    parser_for,
 };
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
@@ -710,4 +711,183 @@ line two",
         Some(Utc.with_ymd_and_hms(2026, 12, 23, 0, 0, 0).unwrap())
     );
     assert_eq!(detail.posted_raw.as_deref(), Some("منذ 5 ساعات"));
+}
+
+#[test]
+fn parse_relative_datetime_supports_arabic_english_and_rejects_non_relative_strings() {
+    let reference = Utc.with_ymd_and_hms(2026, 12, 23, 15, 0, 0).unwrap();
+
+    let cases = [
+        ("منذ 24 ثانية", 24),
+        ("منذ ٢٤ ثانية", 24),
+        ("منذ ۲۴ ثانية", 24),
+        ("منذ ثانية", 1),
+        ("منذ ثانيتين", 2),
+        ("منذ 5 ثوانٍ", 5),
+        ("منذ دقيقة", 60),
+        ("منذ دقيقتين", 120),
+        ("منذ 12 دقيقة", 12 * 60),
+        ("منذ ربع ساعة", 15 * 60),
+        ("منذ ثلث ساعة", 20 * 60),
+        ("منذ نصف ساعة", 30 * 60),
+        ("منذ ساعة إلا ربع", 45 * 60),
+        ("منذ ساعة", 3_600),
+        ("منذ ساعتين", 2 * 3_600),
+        ("منذ ساعة ونصف", 5_400),
+        ("منذ 5 ساعات", 5 * 3_600),
+        ("منذ يوم", 86_400),
+        ("منذ يومين", 2 * 86_400),
+        ("منذ يومين و3 ساعات", 2 * 86_400 + 3 * 3_600),
+        ("منذ 3 أيام", 3 * 86_400),
+        ("منذ أسبوع", 7 * 86_400),
+        ("منذ أسبوعين", 14 * 86_400),
+        ("منذ 3 أسابيع", 21 * 86_400),
+        ("منذ شهر", 30 * 86_400),
+        ("منذ شهرين", 60 * 86_400),
+        ("منذ 4 أشهر", 120 * 86_400),
+        ("منذ سنة", 365 * 86_400),
+        ("منذ سنتين", 730 * 86_400),
+        ("منذ عام", 365 * 86_400),
+        ("منذ عامين", 730 * 86_400),
+        ("الآن", 0),
+        ("منذ قليل", 0),
+        ("منذ لحظات", 0),
+        ("أمس", 86_400),
+        ("just now", 0),
+        ("now", 0),
+        ("24s ago", 24),
+        ("18 min ago", 18 * 60),
+        ("a minute ago", 60),
+        ("an hour ago", 3_600),
+        ("1 hr ago", 3_600),
+        ("1 hr, 20 min ago", 4_800),
+        ("3 hrs ago", 3 * 3_600),
+        ("about 2 hours ago", 2 * 3_600),
+        ("2 days ago", 2 * 86_400),
+        ("yesterday", 86_400),
+        ("1 mo ago", 30 * 86_400),
+        ("2 months ago", 60 * 86_400),
+        ("1 yr ago", 365 * 86_400),
+    ];
+
+    for (input, expected_secs) in cases {
+        assert_eq!(
+            parse_relative_datetime(input, reference),
+            Some(reference - ChronoDuration::seconds(expected_secs)),
+            "failed parsing relative time '{input}'"
+        );
+    }
+
+    for invalid in [
+        "",
+        "   ",
+        "10 أيام",
+        "5 days",
+        "22 مايو 2026",
+        "2026-12-23",
+        "منذ 999999999999 سنة",
+        "منذ 5 دنانير",
+        "2 monthsx ago",
+        "منذ 5 ساعات عمل",
+        "منذ ",
+        "ago",
+    ] {
+        assert_eq!(
+            parse_relative_datetime(invalid, reference),
+            None,
+            "expected None for non-relative input '{invalid}'"
+        );
+    }
+}
+
+#[test]
+fn scraped_job_merge_resolves_relative_times_prefers_relative_over_date_only_and_falls_back() {
+    let scraped_at = Utc.with_ymd_and_hms(2026, 12, 23, 15, 0, 30).unwrap();
+
+    // 1. Nafezly listing-only relative string -> exact UTC offset from scrape time.
+    let nafezly_html = r#"<!doctype html><html lang="ar" dir="rtl"><body>
+      <section class="project-box">
+        <a class="text-truncate" href="/project/777-gmail">مشروع تجريبي</a>
+        <span class="kufi">10 - 25 $</span>
+        <span class="kufi">0 عروض</span>
+        <span class="kufi">منذ 24 ثانية</span>
+      </section>
+    </body></html>"#;
+    let stub = parser_for(Platform::Nafezly)
+        .parse_listing(nafezly_html)
+        .into_iter()
+        .next()
+        .unwrap();
+    let merged = ScrapedJob::merge(stub.clone(), None, scraped_at);
+    assert_eq!(
+        merged.posted_at,
+        Some(scraped_at - ChronoDuration::seconds(24))
+    );
+
+    // 2. Nafezly detail with JSON-LD date-only (00:00:00Z) + relative string prefers relative.
+    let nafezly_detail_html = r#"<!doctype html><html lang="ar" dir="rtl"><body>
+      <section class="main-nafez-box-styles">
+        <div class="mb-1">بطاقة المشروع</div>
+        <div class="col-12 row"><div>تاريخ النشر</div><div>منذ 5 ساعات</div></div>
+      </section>
+      <script type="application/ld+json">
+      {"@context":"https://schema.org","@type":"JobPosting","datePosted":"2026-12-23"}
+      </script>
+    </body></html>"#;
+    let detail = parser_for(Platform::Nafezly).parse_detail(nafezly_detail_html);
+    let merged_with_detail = ScrapedJob::merge(stub.clone(), Some(detail), scraped_at);
+    assert_eq!(
+        merged_with_detail.posted_at,
+        Some(scraped_at - ChronoDuration::hours(5))
+    );
+
+    // 3. Unparseable detail date with parseable stub relative time uses stub offset.
+    let bad_detail = radar_core::JobDetailData {
+        posted_raw: Some("22 مايو 2026".to_string()),
+        ..Default::default()
+    };
+    let merged_stub_rel = ScrapedJob::merge(stub, Some(bad_detail), scraped_at);
+    assert_eq!(
+        merged_stub_rel.posted_at,
+        Some(scraped_at - ChronoDuration::seconds(24))
+    );
+
+    // 4. Completely unparseable string falls back to scraped_at.
+    let unparseable_stub = radar_core::ListingStub {
+        platform: Platform::Nafezly,
+        external_id: "778".into(),
+        title: "Fallback test".into(),
+        url: "https://nafezly.com/project/778".into(),
+        excerpt: None,
+        budget_min: None,
+        budget_max: None,
+        currency: None,
+        category: None,
+        skills: Vec::new(),
+        offers_count: None,
+        posted_at: None,
+        posted_raw: Some("تاريخ غير معروف".into()),
+    };
+    assert_eq!(
+        ScrapedJob::merge(unparseable_stub, None, scraped_at).posted_at,
+        Some(scraped_at)
+    );
+
+    // 5. Mostaql full UTC timestamp is preserved verbatim.
+    let mostaql_html = r#"<table><tr class="project-row"><td>
+      <h2><a href="https://mostaql.com/project/555-inv">نظام مخزون</a></h2>
+      <ul class="list-meta-items">
+        <li><time datetime="2026-12-23 11:02:30">منذ 4 ساعات</time></li>
+      </ul>
+    </td></tr></table>"#;
+    let m_stub = parser_for(Platform::Mostaql)
+        .parse_listing(mostaql_html)
+        .into_iter()
+        .next()
+        .unwrap();
+    let m_job = ScrapedJob::merge(m_stub, None, scraped_at);
+    assert_eq!(
+        m_job.posted_at,
+        Some(Utc.with_ymd_and_hms(2026, 12, 23, 11, 2, 30).unwrap())
+    );
 }

@@ -360,7 +360,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     );
 
     let body = match s.active_view {
-        ActiveView::Inbox => inbox::view(s, k, compact),
+        ActiveView::Inbox => inbox::view(s, cx, k, compact),
         ActiveView::Filters => filters::view(s, k, compact),
         ActiveView::Settings => settings::view(s, k, compact),
     };

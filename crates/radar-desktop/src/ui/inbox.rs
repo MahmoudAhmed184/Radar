@@ -1,13 +1,67 @@
 use crate::ui::state::AppState;
 use crate::ui::theme::{DETAIL_TITLE, platform_tile, status_dot, triage_badge_variant};
+use chrono::{DateTime, Utc};
 use radar_core::{DesktopJob, JobSource, NotificationState, TriageStatus};
 use radar_storage::JobListFilter;
-use rune::{Direction, El, ScrollSpec, Tx, col, el, row, spacer, text};
+use rune::{Cx, Direction, El, ScrollSpec, Tx, col, el, row, spacer, text};
 use rune_kit::{
     Badge, BadgeVariant, Button, ButtonVariant, Callout, ControlSize, Divider, Kit, ListRow,
     ScrollBar, SegmentedControl,
 };
 use rune_theme_opencode::icons as ic;
+
+const SEC_MS: i64 = 1_000;
+const MIN_MS: i64 = 60 * SEC_MS;
+const HOUR_MS: i64 = 60 * MIN_MS;
+const DAY_MS: i64 = 24 * HOUR_MS;
+const ABSOLUTE_AFTER_DAYS: i64 = 30;
+
+/// Formats a stored UTC timestamp relative to `now_ms` (from `Cx::unix_ms`) and returns
+/// the next wall-clock boundary in Unix milliseconds for `Cx::wake_at_unix`.
+pub fn format_relative_time(timestamp: DateTime<Utc>, now_ms: i64) -> (String, Option<i64>) {
+    let posted_ms = timestamp.timestamp_millis();
+    let elapsed_ms = now_ms.saturating_sub(posted_ms);
+
+    if elapsed_ms < 0 {
+        // Future timestamp (clock skew): show "just now" and wake once wall clock catches up.
+        return (
+            "just now".to_string(),
+            Some(posted_ms.saturating_add(SEC_MS)),
+        );
+    }
+    if elapsed_ms < SEC_MS {
+        return (
+            "just now".to_string(),
+            Some(posted_ms.saturating_add(SEC_MS)),
+        );
+    }
+    if elapsed_ms < MIN_MS {
+        let secs = elapsed_ms / SEC_MS;
+        let next = posted_ms.saturating_add((secs + 1).saturating_mul(SEC_MS));
+        return (format!("{secs}s ago"), Some(next));
+    }
+    if elapsed_ms < HOUR_MS {
+        let mins = elapsed_ms / MIN_MS;
+        let next = posted_ms.saturating_add((mins + 1).saturating_mul(MIN_MS));
+        return (format!("{mins} min ago"), Some(next));
+    }
+    if elapsed_ms < DAY_MS {
+        let hours = elapsed_ms / HOUR_MS;
+        let next = posted_ms.saturating_add((hours + 1).saturating_mul(HOUR_MS));
+        return (format!("{hours} hr ago"), Some(next));
+    }
+    let days = elapsed_ms / DAY_MS;
+    if days < ABSOLUTE_AFTER_DAYS {
+        let label = if days == 1 {
+            "1 day ago".to_string()
+        } else {
+            format!("{days} days ago")
+        };
+        let next = posted_ms.saturating_add((days + 1).saturating_mul(DAY_MS));
+        return (label, Some(next));
+    }
+    (timestamp.format("%Y-%m-%d").to_string(), None)
+}
 
 fn filter_tab_btn(
     key: &'static str,
@@ -58,7 +112,7 @@ fn meta_field(label: &'static str, value: String, mono: bool, k: &Kit) -> El {
         )
 }
 
-fn job_row(item: &DesktopJob, selected: bool, k: &Kit) -> El {
+fn job_row(item: &DesktopJob, selected: bool, posted: &str, k: &Kit) -> El {
     let job_id = item.id;
     let budget = format_budget(item);
     let offers = item
@@ -66,7 +120,6 @@ fn job_row(item: &DesktopJob, selected: bool, k: &Kit) -> El {
         .offers_count
         .map(|n| format!("{n} offers"))
         .unwrap_or_else(|| "—".to_string());
-    let posted = item.job.posted_raw.as_deref().unwrap_or("recent");
     let unread_matched = item.triage_status == TriageStatus::Unread && item.is_matched;
 
     let status_badge = match item.triage_status {
@@ -119,10 +172,12 @@ fn job_row(item: &DesktopJob, selected: bool, k: &Kit) -> El {
     row_builder.build(k)
 }
 
-pub fn view(s: &AppState, k: &Kit, compact: bool) -> El {
+pub fn view(s: &AppState, cx: &mut Cx<AppState>, k: &Kit, compact: bool) -> El {
     let visible = s.visible_jobs();
     let list_w = if compact { 286.0 } else { 408.0 };
     let mono_meta = k.ty.caption().mono();
+    let now_ms = cx.unix_ms();
+    let mut next_wake_ms: Option<i64> = None;
 
     let tabs = row()
         .key("inbox-tabs")
@@ -200,7 +255,19 @@ pub fn view(s: &AppState, k: &Kit, compact: bool) -> El {
                 .min_w(0.0)
                 .padding(8.0)
                 .gap(2.0),
-            |c, item| c.child(job_row(item, s.selected_job_id == Some(item.id), k)),
+            |c, item| {
+                let ts = item.job.posted_at.unwrap_or(item.job.scraped_at);
+                let (posted, wake_at) = format_relative_time(ts, now_ms);
+                if let Some(deadline) = wake_at {
+                    next_wake_ms = Some(next_wake_ms.map_or(deadline, |cur| cur.min(deadline)));
+                }
+                c.child(job_row(
+                    item,
+                    s.selected_job_id == Some(item.id),
+                    &posted,
+                    k,
+                ))
+            },
         );
         col()
             .key("inbox-list-scroll")
@@ -214,6 +281,10 @@ pub fn view(s: &AppState, k: &Kit, compact: bool) -> El {
             .child(rows)
             .scroll_bar(k)
     };
+
+    if let Some(deadline_ms) = next_wake_ms {
+        cx.wake_at_unix(deadline_ms);
+    }
 
     let list_pane = col()
         .key("inbox-list-pane")

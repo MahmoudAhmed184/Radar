@@ -1,10 +1,14 @@
-use chrono::{TimeZone, Utc};
-use radar_core::{Platform, PlatformHealth};
+use chrono::{Duration as ChronoDuration, TimeZone, Utc};
+use radar_core::{
+    DesktopJob, JobSource, NotificationState, Platform, PlatformHealth, ScrapedJob, TriageStatus,
+    parser_for,
+};
 use radar_desktop::ServerConnectionState;
 use radar_desktop::ui::state::{ActiveView, AppState};
 use radar_desktop::ui::view;
 use radar_storage::JobListFilter;
-use rune::{Env, Runtime, TextEdit};
+use rune::{ClockChangeKind, Env, Runtime, TextEdit};
+use std::time::{Duration, UNIX_EPOCH};
 
 fn init_demo() -> AppState {
     let mut s = AppState::empty();
@@ -868,4 +872,207 @@ fn inbox_job_detail_scrolls_inside_card_without_overlapping_footer() {
             "{ctx} switching jobs should reset detail scroll to top: line={second_first:?}, viewport={second_scroll:?}"
         );
     }
+}
+
+#[test]
+fn inbox_rows_format_live_timestamps_for_nafezly_and_mostaql_and_refresh_on_wall_wake() {
+    let base = Utc.with_ymd_and_hms(2026, 12, 23, 15, 0, 0).unwrap();
+    let base_wall = UNIX_EPOCH + Duration::from_secs(base.timestamp() as u64);
+
+    // Build Nafezly job via real parser + ingest merge from a relative Arabic label.
+    let nafezly_html = r#"<!doctype html><html lang="ar" dir="rtl"><body>
+      <section class="project-box">
+        <a class="text-truncate" href="/project/910-gmail">مطلوب إنشاء 1000 حساب جيميل</a>
+        <span class="kufi">10 - 25 $</span>
+        <span class="kufi">0 عروض</span>
+        <span class="kufi">منذ 24 ثانية</span>
+      </section>
+    </body></html>"#;
+    let nafezly_stub = parser_for(Platform::Nafezly)
+        .parse_listing(nafezly_html)
+        .into_iter()
+        .next()
+        .unwrap();
+    let nafezly_job = ScrapedJob::merge(nafezly_stub, None, base);
+
+    // Legacy Nafezly row already in SQLite without posted_at falls back to scraped_at.
+    let legacy_nafezly = ScrapedJob {
+        platform: Platform::Nafezly,
+        external_id: "911".into(),
+        title: "مشروع نفذلي قديم بدون طابع زمني".into(),
+        description: String::new(),
+        url: "https://nafezly.com/project/911".into(),
+        budget_min: Some(25.0),
+        budget_max: Some(50.0),
+        currency: Some("USD".into()),
+        category: None,
+        skills: Vec::new(),
+        offers_count: Some(2),
+        posted_at: None,
+        posted_raw: Some("منذ 24 ثانية".into()),
+        scraped_at: base - ChronoDuration::seconds(10),
+    };
+
+    // Build Mostaql job via real parser + ingest merge from an absolute UTC datetime attribute.
+    let mostaql_html = r#"<table><tr class="project-row"><td>
+      <h2><a href="https://mostaql.com/project/912-inv">مستقل لانشاء برنامج ادارة مخزون</a></h2>
+      <ul class="list-meta-items">
+        <li><time datetime="2026-12-23 14:42:00">منذ 18 دقيقة</time></li>
+        <li>4 عروض</li>
+      </ul>
+    </td></tr></table>"#;
+    let mostaql_stub = parser_for(Platform::Mostaql)
+        .parse_listing(mostaql_html)
+        .into_iter()
+        .next()
+        .unwrap();
+    let mostaql_job = ScrapedJob::merge(mostaql_stub, None, base);
+
+    let mut state = AppState::empty();
+    state.active_view = ActiveView::Inbox;
+    state.jobs = vec![
+        DesktopJob {
+            id: 1,
+            server_seq_id: Some(1),
+            source: JobSource::Server,
+            job: nafezly_job,
+            triage_status: TriageStatus::Unread,
+            is_matched: false,
+            matched_profile_ids: Vec::new(),
+            notification_state: NotificationState::NotMatched,
+        },
+        DesktopJob {
+            id: 2,
+            server_seq_id: Some(2),
+            source: JobSource::Server,
+            job: legacy_nafezly,
+            triage_status: TriageStatus::Unread,
+            is_matched: false,
+            matched_profile_ids: Vec::new(),
+            notification_state: NotificationState::NotMatched,
+        },
+        DesktopJob {
+            id: 3,
+            server_seq_id: Some(3),
+            source: JobSource::Server,
+            job: mostaql_job,
+            triage_status: TriageStatus::Unread,
+            is_matched: false,
+            matched_profile_ids: Vec::new(),
+            notification_state: NotificationState::NotMatched,
+        },
+    ];
+    state.selected_job_id = Some(1);
+
+    let mut rt = Runtime::new(
+        state,
+        view,
+        (1280.0, 800.0),
+        Env {
+            system_dark: true,
+            scale: 1.0,
+        },
+    );
+    rt.set_wall_time(base_wall);
+    rt.frame(0.0);
+
+    // Initial labels render live relative times from stored UTC timestamps (never raw strings).
+    let nafezly_txt = text_inside(&rt, "job-row-1");
+    let legacy_txt = text_inside(&rt, "job-row-2");
+    let mostaql_txt = text_inside(&rt, "job-row-3");
+    assert!(nafezly_txt.contains("24s ago"), "got: {nafezly_txt}");
+    assert!(!nafezly_txt.contains("منذ 24 ثانية"), "got: {nafezly_txt}");
+    assert!(legacy_txt.contains("10s ago"), "got: {legacy_txt}");
+    assert!(!legacy_txt.contains("منذ 24 ثانية"), "got: {legacy_txt}");
+    assert!(mostaql_txt.contains("18 min ago"), "got: {mostaql_txt}");
+    assert!(
+        !mostaql_txt.contains("2026-12-23 14:42:00"),
+        "got: {mostaql_txt}"
+    );
+    assert_eq!(rt.wake_deadline(), Some(1.0));
+
+    // +1s advances second-level labels live.
+    rt.frame(1.0);
+    assert!(text_inside(&rt, "job-row-1").contains("25s ago"));
+    assert!(text_inside(&rt, "job-row-2").contains("11s ago"));
+    assert_eq!(rt.wake_deadline(), Some(2.0));
+
+    // +35s (total +36s): Nafezly reaches 60s -> "1 min ago".
+    rt.frame(35.0);
+    assert!(text_inside(&rt, "job-row-1").contains("1 min ago"));
+    assert!(text_inside(&rt, "job-row-2").contains("46s ago"));
+
+    // +14s (total +50s): Legacy Nafezly reaches 60s -> next wake is Mostaql crossing 19 min at +60s
+    // (no longer ticking every second).
+    rt.frame(14.0);
+    assert!(text_inside(&rt, "job-row-2").contains("1 min ago"));
+    assert_eq!(rt.wake_deadline(), Some(60.0));
+
+    // +10s (total +60s): Mostaql advances to "19 min ago"; next wake is Nafezly crossing 2 min at +96s.
+    rt.frame(10.0);
+    assert!(text_inside(&rt, "job-row-3").contains("19 min ago"));
+    assert_eq!(rt.wake_deadline(), Some(96.0));
+
+    // Forward wall-clock jump (sleep/wake or NTP) re-arms immediate wake and updates labels.
+    rt.advance_wall_time(Duration::from_secs(3_600));
+    rt.notify_clock_change(ClockChangeKind::SystemClockAdjusted);
+    assert_eq!(rt.next_wake(), Some(Duration::ZERO));
+    rt.frame(0.0);
+    assert!(text_inside(&rt, "job-row-1").contains("1 hr ago"));
+    assert!(text_inside(&rt, "job-row-2").contains("1 hr ago"));
+    assert!(text_inside(&rt, "job-row-3").contains("1 hr ago"));
+
+    // Leaving Inbox clears the view-owned wall-clock wake automatically.
+    tap(&mut rt, "nav-settings");
+    assert_eq!(rt.wake_deadline(), None);
+}
+
+#[test]
+fn inbox_old_job_shows_date_without_arming_wall_wake() {
+    let base = Utc.with_ymd_and_hms(2026, 12, 23, 15, 0, 0).unwrap();
+    let base_wall = UNIX_EPOCH + Duration::from_secs(base.timestamp() as u64);
+
+    let mut state = AppState::empty();
+    state.active_view = ActiveView::Inbox;
+    state.jobs = vec![DesktopJob {
+        id: 1,
+        server_seq_id: Some(1),
+        source: JobSource::Server,
+        job: ScrapedJob {
+            platform: Platform::Mostaql,
+            external_id: "500".into(),
+            title: "مشروع قديم".into(),
+            description: String::new(),
+            url: "https://mostaql.com/project/500".into(),
+            budget_min: Some(100.0),
+            budget_max: Some(100.0),
+            currency: Some("USD".into()),
+            category: None,
+            skills: Vec::new(),
+            offers_count: Some(5),
+            posted_at: Some(base - ChronoDuration::days(45)),
+            posted_raw: Some("2026-11-08 15:00:00".into()),
+            scraped_at: base - ChronoDuration::days(45),
+        },
+        triage_status: TriageStatus::Unread,
+        is_matched: false,
+        matched_profile_ids: Vec::new(),
+        notification_state: NotificationState::NotMatched,
+    }];
+
+    let mut rt = Runtime::new(
+        state,
+        view,
+        (1280.0, 800.0),
+        Env {
+            system_dark: true,
+            scale: 1.0,
+        },
+    );
+    rt.set_wall_time(base_wall);
+    rt.frame(0.0);
+
+    let txt = text_inside(&rt, "job-row-1");
+    assert!(txt.contains("2026-11-08"), "got: {txt}");
+    assert_eq!(rt.wake_deadline(), None);
 }

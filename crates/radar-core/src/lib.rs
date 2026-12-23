@@ -20,5 +20,8 @@ pub use schedule::{
 };
 pub use scraper_engine::{PollCycleResult, ScraperEngine, ScraperStore};
 pub use seams::*;
-pub use text::{clean_display_text, fold_digits, normalize_text, parse_budget, parse_offers_count};
+pub use text::{
+    clean_display_text, fold_digits, normalize_text, parse_budget, parse_offers_count,
+    parse_relative_datetime,
+};
 pub use transport::WreqTransport;

@@ -1,4 +1,5 @@
-use chrono::{DateTime, Utc};
+use crate::text::parse_relative_datetime;
+use chrono::{DateTime, NaiveTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::str::FromStr;
@@ -157,6 +158,13 @@ impl ScrapedJob {
             } else {
                 (stub.budget_min, stub.budget_max, stub.currency)
             };
+        let posted_at = resolve_posted_at(
+            stub.posted_at,
+            stub.posted_raw.as_deref(),
+            detail.posted_at,
+            detail.posted_raw.as_deref(),
+            scraped_at,
+        );
         Self {
             platform: stub.platform,
             external_id: stub.external_id,
@@ -169,10 +177,40 @@ impl ScrapedJob {
             category: detail.category.or(stub.category),
             skills,
             offers_count: detail.offers_count.or(stub.offers_count),
-            posted_at: detail.posted_at.or(stub.posted_at),
+            posted_at: Some(posted_at),
             posted_raw: detail.posted_raw.or(stub.posted_raw),
             scraped_at,
         }
+    }
+}
+
+/// Resolves a real UTC `posted_at` timestamp on ingest from parsed absolute timestamps,
+/// relative timestamp strings (Arabic/English) anchored to `scraped_at`, or `scraped_at`
+/// itself when parsing fails.
+fn resolve_posted_at(
+    stub_posted_at: Option<DateTime<Utc>>,
+    stub_posted_raw: Option<&str>,
+    detail_posted_at: Option<DateTime<Utc>>,
+    detail_posted_raw: Option<&str>,
+    scraped_at: DateTime<Utc>,
+) -> DateTime<Utc> {
+    let parsed_relative = detail_posted_raw
+        .and_then(|raw| parse_relative_datetime(raw, scraped_at))
+        .or_else(|| stub_posted_raw.and_then(|raw| parse_relative_datetime(raw, scraped_at)));
+
+    match detail_posted_at.or(stub_posted_at) {
+        // Date-only values (e.g. Nafezly JSON-LD `"datePosted": "2026-12-23"`) parse as
+        // midnight UTC. Prefer the relative timestamp when it falls within the same window
+        // (allowing 1 day for UTC midnight rollover).
+        Some(dt)
+            if dt.time() == NaiveTime::MIN
+                && let Some(rel) = parsed_relative
+                && (rel.date_naive() - dt.date_naive()).num_days().abs() <= 1 =>
+        {
+            rel
+        }
+        Some(dt) => dt,
+        None => parsed_relative.unwrap_or(scraped_at),
     }
 }
 
