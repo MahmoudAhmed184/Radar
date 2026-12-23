@@ -427,7 +427,7 @@ fn schedule_window_handles_daytime_overnight_and_jitter_bounds() {
 
 #[test]
 fn khamsat_parser_handles_current_requests_layout_and_detail() {
-    let listing_html = r#"<!doctype html>
+    let listing_html = r##"<!doctype html>
 <html lang="ar" dir="rtl"><body>
   <ol class="rows topic-list" id="requests">
     <li class="row-item" id="request-612713">
@@ -441,9 +441,9 @@ fn khamsat_parser_handles_current_requests_layout_and_detail() {
       </div>
     </li>
   </ol>
-</body></html>"#;
+</body></html>"##;
 
-    let detail_html = r#"<!doctype html>
+    let detail_html = r##"<!doctype html>
 <html lang="ar" dir="rtl"><body>
   <header class="intro topic-head">
     <p class="meta topic-facts">
@@ -463,7 +463,7 @@ fn khamsat_parser_handles_current_requests_layout_and_detail() {
       </li>
     </ol>
   </section>
-</body></html>"#;
+</body></html>"##;
 
     let list_resp = html_resp(Platform::Khamsat.listing_url(), 200, listing_html, &[]);
     assert!(!is_anti_bot_block(&list_resp));
