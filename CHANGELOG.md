@@ -3,6 +3,19 @@
 All notable changes to Radar are documented in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.3.0] - 2026-12-23
+
+Minor release shipping the finalized **Radar v5** desktop UI/UX redesign reusing `rune-kit` and `rune-theme-opencode` components, migrating local SQLite storage to independent job flags, and adding `Auto | Light | Dark` theme persistence.
+
+### Added
+- **Modal Settings & Filter Profile dialogs**: Replaced full-page Settings and 3-column Filters editor with a T3 Code–style 2-pane Settings `Dialog` (`Appearance`, `Notifications`, `Server & Sync`, `Sources`, `Storage`) and a compact Filter Profile `Dialog` with a pinned footer showing live `X/Y local jobs match`.
+- **Theme mode persistence & `⌘K` command palette**: Added `ThemeMode` (`auto` | `light` | `dark`, defaulting to `auto` following KDE Plasma) persisted in `sync_state`, plus a `⌘K` command palette and single-key reading shortcuts (`J`/`K`, `B`, `P`, `O`, `⌘,`, `⌘N`).
+- **Collapsible Filters & card-level actions**: Added collapsible **Filters** section (`+` new profile + per-row `⋯` `Menu` with **Disable/Enable**, **Edit…**, and **Delete** confirmed via `Dialog::alert`), `Inbox` / `Unread` / `Others` pills, **Bookmarked** and **Proposals** views, auto-read on selection, and single-home bottom-left job card actions with Undo `ToastStack`.
+
+### Changed
+- **Independent job flags & SQLite migration** (`radar-core`, `radar-storage`): Replaced `TriageStatus` / `Dismissed` with independent `is_read`, `is_bookmarked`, `is_applied`, and `is_hidden` columns on `jobs` (automatically migrating legacy `triage_status` rows while preventing SSE/catch-up sync from re-inserting soft-hidden items).
+- **Calmer chrome**: Removed duplicate toolbar/status-bar readouts, dev table-name dumps from Storage, and duplicate detail-header action buttons; reading pane header now keeps only source tile + **`Open`**; sidebar footer keeps `Live · seq N` with an icon-only Settings gear button on the left and Alerts mute bell on the right.
+
 ## [0.2.0] - 2026-12-23
 
 Minor release adding on-demand Moli headless fallback, Chrome 149 HTTP/TLS transport updates, server connection UX improvements, scrollable Inbox panes, live relative timestamps, and status bar polish.
