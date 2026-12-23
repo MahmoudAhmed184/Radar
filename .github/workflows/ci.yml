@@ -212,7 +212,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p /tmp/ui-snapshots
-          for scene in inbox filters settings; do
+          for scene in inbox inbox-light settings settings-light settings-sources filter-form filter-form-light cmd-palette; do
             ./target/debug/radar-desktop \
               --snap "/tmp/ui-snapshots/${scene}.png" \
               --tree "/tmp/ui-snapshots/${scene}.json" \
@@ -225,7 +225,7 @@ jobs:
           from pathlib import Path
 
           failed = False
-          for scene in ("inbox", "filters", "settings"):
+          for scene in ("inbox", "inbox-light", "settings", "settings-light", "settings-sources", "filter-form", "filter-form-light", "cmd-palette"):
               png = Path(f"/tmp/ui-snapshots/{scene}.png")
               tree_path = Path(f"/tmp/ui-snapshots/{scene}.json")
               assert png.exists() and png.stat().st_size > 0, f"{scene}.png missing or empty"
