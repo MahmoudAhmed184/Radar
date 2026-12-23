@@ -4,6 +4,7 @@ pub mod settings;
 pub mod state;
 pub mod theme;
 
+use crate::engine::ServerConnectionState;
 use crate::ui::state::{ActiveView, AppState};
 use crate::ui::theme::{health_dot_color, platform_tile, status_dot};
 use radar_core::{HealthStatus, Platform};
@@ -229,13 +230,22 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     .build(k)
     .key("alerts-pause-btn");
 
+    let conn_label = match &s.connection_state {
+        ServerConnectionState::Connected { sse_live: true, .. } => "Live SSE",
+        ServerConnectionState::Connected { sse_live: false, .. } => "Connected",
+        ServerConnectionState::Connecting { .. } => "Connecting…",
+        ServerConnectionState::Error { .. } => "Unreachable",
+        ServerConnectionState::Disconnected => "Disconnected",
+    };
+
     let sidebar_footer = col()
         .w_full()
         .gap(8.0)
         .child(Divider::horizontal().build(k))
         .child(alerts_btn)
         .child(
-            text(format!("seq {} · Tailscale", s.last_synced_seq_id))
+            text(format!("seq {} · {conn_label}", s.last_synced_seq_id))
+                .key("sidebar-conn-status")
                 .font(mono_meta)
                 .color(k.c.text_faint)
                 .px(8.0),

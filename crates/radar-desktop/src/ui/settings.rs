@@ -1,12 +1,125 @@
+use crate::engine::ServerConnectionState;
 use crate::ui::state::AppState;
 use crate::ui::theme::{PAGE_TITLE, health_badge_variant, platform_tile, section_card};
-use radar_core::{HealthStatus, Platform};
+use radar_core::{HealthStatus, Platform, PlatformHealth, is_within_eet_window};
 use rune::{El, GridTrack, ScrollSpec, TextEdit, Tx, col, el, icon, row, text};
 use rune_kit::{
-    Badge, BadgeVariant, Button, ButtonVariant, ControlSize, Kit, ListRow, ScrollBar, Switch,
-    TextInput,
+    Badge, BadgeVariant, Button, ButtonVariant, Callout, ControlSize, Kit, ListRow, ScrollBar,
+    Spinner, Switch, TextInput,
 };
 use rune_theme_opencode::icons as ic;
+
+fn format_health_description(
+    s: &AppState,
+    plat: Platform,
+    local_on: bool,
+    health: Option<&PlatformHealth>,
+    status: HealthStatus,
+) -> String {
+    let connected = matches!(s.connection_state, ServerConnectionState::Connected { .. });
+    let counts = if local_on || connected {
+        health
+            .map(|h| {
+                format!(
+                    "blocks: {} · zeros: {} · saved: {}",
+                    h.consecutive_http_failures, h.consecutive_zero_parses, h.total_inserted
+                )
+            })
+            .unwrap_or_else(|| "—".into())
+    } else {
+        "—".into()
+    };
+
+    let (prefix, detail) = if local_on {
+        match health {
+            Some(h) if h.last_http_status.is_some() || h.last_error.is_some() => (
+                h.last_http_status
+                    .map(|c| format!("HTTP {c}"))
+                    .unwrap_or_else(|| "No probe yet".into()),
+                h.last_error
+                    .clone()
+                    .unwrap_or_else(|| "Operating normally".into()),
+            ),
+            _ => ("Local IP".into(), "Queued — awaiting first local probe".into()),
+        }
+    } else {
+        match &s.connection_state {
+            ServerConnectionState::Disconnected => (
+                "Disconnected".into(),
+                "Not connected to a Radar server".into(),
+            ),
+            ServerConnectionState::Connecting { .. } => (
+                "Connecting…".into(),
+                "Waiting for server health snapshot".into(),
+            ),
+            ServerConnectionState::Error { .. } => (
+                "Unreachable".into(),
+                "Server unavailable — see error above".into(),
+            ),
+            ServerConnectionState::Connected { .. } => {
+                if let Some(snap) = &s.server_health {
+                    if !snap.config.is_platform_enabled(plat) || status == HealthStatus::Disabled {
+                        (
+                            health
+                                .and_then(|h| h.last_http_status)
+                                .map(|c| format!("HTTP {c}"))
+                                .unwrap_or_else(|| "Disabled".into()),
+                            health
+                                .and_then(|h| h.last_error.clone())
+                                .unwrap_or_else(|| "Disabled on server".into()),
+                        )
+                    } else if snap.config.global_paused {
+                        (
+                            health
+                                .and_then(|h| h.last_http_status)
+                                .map(|c| format!("HTTP {c}"))
+                                .unwrap_or_else(|| "Paused".into()),
+                            health
+                                .and_then(|h| h.last_error.clone())
+                                .unwrap_or_else(|| "Global scraping paused".into()),
+                        )
+                    } else if status == HealthStatus::Idle
+                        && !is_within_eet_window(
+                            snap.server_time,
+                            &snap.config.window_start_eet,
+                            &snap.config.window_end_eet,
+                        )
+                    {
+                        (
+                            "Idle".into(),
+                            format!(
+                                "Waiting for {}–{} EET window",
+                                snap.config.window_start_eet, snap.config.window_end_eet
+                            ),
+                        )
+                    } else if status == HealthStatus::Idle
+                        && health.and_then(|h| h.last_http_status).is_none()
+                        && health.and_then(|h| h.last_error.as_deref()).is_none()
+                    {
+                        ("Queued".into(), "Awaiting first probe".into())
+                    } else {
+                        let http = health
+                            .and_then(|h| h.last_http_status)
+                            .map(|c| format!("HTTP {c}"))
+                            .unwrap_or_else(|| "Queued".into());
+                        let err = health.and_then(|h| h.last_error.clone()).unwrap_or_else(|| {
+                            if health.and_then(|h| h.last_http_status).is_some() {
+                                "Operating normally".into()
+                            } else {
+                                "Awaiting first probe".into()
+                            }
+                        });
+                        (http, err)
+                    }
+                } else {
+                    ("Queued".into(), "Awaiting first probe".into())
+                }
+            }
+        }
+    };
+
+    format!("{prefix} — {detail}  ·  {counts}")
+}
 
 fn time_input(
     key: &'static str,
@@ -123,24 +236,60 @@ pub fn view(s: &AppState, k: &Kit, compact: bool) -> El {
         ],
     );
 
+    let is_connecting = matches!(s.connection_state, ServerConnectionState::Connecting { .. });
+    let conn_badge = match &s.connection_state {
+        ServerConnectionState::Connected { .. } => Badge::new("Connected")
+            .variant(BadgeVariant::Success)
+            .role(Some("status"))
+            .build(k)
+            .key("server-conn-badge"),
+        ServerConnectionState::Connecting { .. } => Badge::new("Connecting…")
+            .variant(BadgeVariant::Subtle)
+            .role(Some("status"))
+            .leading(Spinner::new().size(10.0).color(k.c.text_muted).build(k))
+            .a11y_children(false)
+            .build(k)
+            .key("server-conn-badge"),
+        ServerConnectionState::Disconnected | ServerConnectionState::Error { .. } => {
+            Badge::new("Disconnected")
+                .variant(BadgeVariant::Danger)
+                .role(Some("status"))
+                .build(k)
+                .key("server-conn-badge")
+        }
+    };
+    let remote_title = if compact {
+        "Remote Server"
+    } else {
+        "Remote Server (Tailscale)"
+    };
+    let pause_label = match (server_paused, compact) {
+        (true, true) => "Resume",
+        (true, false) => "Resume Scraping",
+        (false, true) => "Pause",
+        (false, false) => "Pause Scraping",
+    };
+
     let remote_card = section_card(
         k,
         "section-remote",
-        "Remote Server (Tailscale)",
+        remote_title,
         Some(
-            Button::new(if server_paused {
-                "Resume Scraping"
-            } else {
-                "Pause Scraping"
-            })
-            .variant(if server_paused {
-                ButtonVariant::Contrast
-            } else {
-                ButtonVariant::Neutral
-            })
-            .on_press(|st: &mut AppState| st.toggle_server_pause())
-            .build(k)
-            .key("server-pause-toggle"),
+            row()
+                .gap(6.0)
+                .center_y()
+                .child(conn_badge)
+                .child(
+                    Button::new(pause_label)
+                        .variant(if server_paused {
+                            ButtonVariant::Contrast
+                        } else {
+                            ButtonVariant::Neutral
+                        })
+                        .on_press(|st: &mut AppState| st.toggle_server_pause())
+                        .build(k)
+                        .key("server-pause-toggle"),
+                ),
         ),
         vec![
             el().key("server-url-row")
@@ -156,18 +305,27 @@ pub fn view(s: &AppState, k: &Kit, compact: bool) -> El {
                         .label("Tailscale Server URL")
                         .leading_icon(&ic::SERVER)
                         .width(None)
+                        .invalid(s.server_url_error.is_some())
                         .on_edit(|st: &mut AppState| &mut st.server_url_input)
+                        .on_change(|st: &mut AppState, _| {
+                            st.server_url_error = None;
+                        })
                         .on_submit(|st: &mut AppState, _| st.save_server_url())
                         .build(k)
                         .key("server-url"),
                 )
                 .child(
-                    Button::new("Connect")
-                        .variant(ButtonVariant::Neutral)
-                        .control_size(ControlSize::Large)
-                        .on_press(|st: &mut AppState| st.save_server_url())
-                        .build(k)
-                        .key("server-url-save"),
+                    Button::new(if is_connecting {
+                        "Connecting…"
+                    } else {
+                        "Connect"
+                    })
+                    .variant(ButtonVariant::Neutral)
+                    .control_size(ControlSize::Large)
+                    .disabled(is_connecting)
+                    .on_press(|st: &mut AppState| st.save_server_url())
+                    .build(k)
+                    .key("server-url-save"),
                 ),
             row()
                 .key("server-window-row")
@@ -232,22 +390,17 @@ pub fn view(s: &AppState, k: &Kit, compact: bool) -> El {
                     .as_ref()
                     .and_then(|snap| snap.platforms.iter().find(|h| h.platform == plat))
             };
-            let status = health.map(|h| h.status).unwrap_or(HealthStatus::Idle);
-            let http_str = health
-                .and_then(|h| h.last_http_status)
-                .map(|c| format!("HTTP {c}"))
-                .unwrap_or_else(|| "No probe yet".into());
-            let err_str = health
-                .and_then(|h| h.last_error.as_deref())
-                .unwrap_or("Operating normally");
-            let counts = health
-                .map(|h| {
-                    format!(
-                        "blocks: {} · zeros: {} · saved: {}",
-                        h.consecutive_http_failures, h.consecutive_zero_parses, h.total_inserted
-                    )
-                })
-                .unwrap_or_else(|| "—".into());
+            let status = if !local_on
+                && matches!(s.connection_state, ServerConnectionState::Connected { .. })
+                && s.server_health
+                    .as_ref()
+                    .is_some_and(|snap| !snap.config.is_platform_enabled(plat))
+            {
+                HealthStatus::Disabled
+            } else {
+                health.map(|h| h.status).unwrap_or(HealthStatus::Idle)
+            };
+            let description = format_health_description(s, plat, local_on, health, status);
 
             let toggle_key = match plat {
                 Platform::Mostaql => "fb-mostaql",
@@ -281,7 +434,7 @@ pub fn view(s: &AppState, k: &Kit, compact: bool) -> El {
                         .child(status_badge)
                         .child(origin_badge)
                 })
-                .description(format!("{http_str} — {err_str}  ·  {counts}"))
+                .description(description)
                 .trailing(
                     Switch::new(local_on)
                         .key(toggle_key)
@@ -346,7 +499,64 @@ pub fn view(s: &AppState, k: &Kit, compact: bool) -> El {
         ],
     );
 
-    let content = col()
+    let status_callout: Option<El> = if let Some(err) = &s.server_url_error {
+        Some(
+            Callout::danger()
+                .role("alert")
+                .title("Invalid server URL")
+                .description(err.clone())
+                .wrap_anywhere()
+                .build(k)
+                .key("server-url-error-callout"),
+        )
+    } else if let ServerConnectionState::Error { url, message } = &s.connection_state {
+        let title = if url.is_empty() {
+            "Cannot reach remote server".to_string()
+        } else {
+            format!("Cannot reach {url}")
+        };
+        Some(
+            Callout::danger()
+                .role("alert")
+                .title(title)
+                .description(message.clone())
+                .wrap_anywhere()
+                .trailing(
+                    Button::new("Retry")
+                        .icon(&ic::REFRESH)
+                        .variant(ButtonVariant::Neutral)
+                        .on_press(|st: &mut AppState| st.retry_server_connect())
+                        .build(k)
+                        .key("server-retry-btn"),
+                )
+                .build(k)
+                .key("server-error-callout"),
+        )
+    } else if let (ServerConnectionState::Connected { .. }, Some(snap)) =
+        (&s.connection_state, &s.server_health)
+        && !snap.config.global_paused
+        && !is_within_eet_window(
+            snap.server_time,
+            &snap.config.window_start_eet,
+            &snap.config.window_end_eet,
+        )
+    {
+        Some(
+            Callout::info()
+                .role("status")
+                .title("Outside server scrape window")
+                .description(format!(
+                    "Scheduled for {}–{} EET — probes resume when the window opens.",
+                    snap.config.window_start_eet, snap.config.window_end_eet
+                ))
+                .build(k)
+                .key("server-window-callout"),
+        )
+    } else {
+        None
+    };
+
+    let mut content = col()
         .w_full()
         .min_w(0.0)
         .px(if compact { 16.0 } else { 24.0 })
@@ -362,9 +572,11 @@ pub fn view(s: &AppState, k: &Kit, compact: bool) -> El {
                 .gap(16.0)
                 .child(quiet_card)
                 .child(remote_card),
-        )
-        .child(health_card)
-        .child(storage_card);
+        );
+    if let Some(callout) = status_callout {
+        content = content.child(callout);
+    }
+    content = content.child(health_card).child(storage_card);
 
     col()
         .key("view-settings")
