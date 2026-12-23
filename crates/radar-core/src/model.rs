@@ -251,46 +251,51 @@ impl FromStr for JobSource {
     }
 }
 
-/// User triage states for jobs in the desktop Inbox.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// Appearance mode preference persisted in desktop SQLite (`auto` follows KDE Plasma).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
-pub enum TriageStatus {
-    Unread,
-    Saved,
-    Applied,
-    Dismissed,
+pub enum ThemeMode {
+    #[default]
+    Auto,
+    Light,
+    Dark,
 }
 
-impl TriageStatus {
+impl ThemeMode {
     pub fn as_str(self) -> &'static str {
         match self {
-            TriageStatus::Unread => "unread",
-            TriageStatus::Saved => "saved",
-            TriageStatus::Applied => "applied",
-            TriageStatus::Dismissed => "dismissed",
+            ThemeMode::Auto => "auto",
+            ThemeMode::Light => "light",
+            ThemeMode::Dark => "dark",
         }
     }
 
-    pub fn display_name(self) -> &'static str {
+    pub fn index(self) -> usize {
         match self {
-            TriageStatus::Unread => "Unread",
-            TriageStatus::Saved => "Saved",
-            TriageStatus::Applied => "Applied",
-            TriageStatus::Dismissed => "Dismissed",
+            ThemeMode::Auto => 0,
+            ThemeMode::Light => 1,
+            ThemeMode::Dark => 2,
+        }
+    }
+
+    pub fn from_index(idx: usize) -> Self {
+        match idx {
+            1 => ThemeMode::Light,
+            2 => ThemeMode::Dark,
+            _ => ThemeMode::Auto,
         }
     }
 }
 
-impl FromStr for TriageStatus {
+impl FromStr for ThemeMode {
     type Err = String;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s.trim().to_ascii_lowercase().as_str() {
-            "unread" => Ok(TriageStatus::Unread),
-            "saved" => Ok(TriageStatus::Saved),
-            "applied" => Ok(TriageStatus::Applied),
-            "dismissed" => Ok(TriageStatus::Dismissed),
-            other => Err(format!("unknown triage status: {other}")),
+            "auto" | "system" => Ok(ThemeMode::Auto),
+            "light" => Ok(ThemeMode::Light),
+            "dark" => Ok(ThemeMode::Dark),
+            other => Err(format!("unknown theme mode: {other}")),
         }
     }
 }
@@ -337,7 +342,12 @@ pub struct DesktopJob {
     pub server_seq_id: Option<i64>,
     pub source: JobSource,
     pub job: ScrapedJob,
-    pub triage_status: TriageStatus,
+    pub is_read: bool,
+    pub is_bookmarked: bool,
+    /// Surfaced in the UI as **Proposals** (reserved for v2 tracking/analytics).
+    pub is_applied: bool,
+    /// Soft-hidden so Trash + Undo works and SSE/catch-up sync won't re-insert deleted jobs.
+    pub is_hidden: bool,
     pub is_matched: bool,
     pub matched_profile_ids: Vec<i64>,
     pub notification_state: NotificationState,

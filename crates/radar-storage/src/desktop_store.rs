@@ -2,7 +2,7 @@ use crate::{StorageError, fmt_dt, open_wal_connection, parse_dt};
 use chrono::Utc;
 use radar_core::{
     DesktopJob, FilterProfile, HealthStatus, JobSource, KeywordMode, LocalFallbackEntry,
-    NotificationState, Platform, PlatformHealth, QuietHoursConfig, ScrapedJob, TriageStatus,
+    NotificationState, Platform, PlatformHealth, QuietHoursConfig, ScrapedJob, ThemeMode,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use std::path::Path;
@@ -16,18 +16,22 @@ pub struct SyncState {
     pub last_synced_seq_id: i64,
     pub alerts_paused: bool,
     pub sidebar_collapsed: bool,
+    pub theme_mode: ThemeMode,
 }
 
 /// Inbox query filter used by the desktop UI and tests.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum JobListFilter {
     #[default]
-    All,
-    Matched,
+    Inbox,
     Unread,
-    Saved,
-    Applied,
-    Dismissed,
+    Others,
+    Bookmarked,
+    Proposals,
+    /// All non-hidden jobs (matched and unmatched).
+    AllVisible,
+    /// Every stored row including soft-hidden jobs (dry-run & storage checks).
+    All,
 }
 
 /// Local desktop SQLite (WAL mode) repository mirroring synced/fallback jobs,
@@ -64,14 +68,15 @@ impl DesktopStore {
                 posted_at TEXT,
                 posted_raw TEXT,
                 scraped_at TEXT NOT NULL,
-                triage_status TEXT NOT NULL DEFAULT 'unread',
+                is_read INTEGER NOT NULL DEFAULT 0,
+                is_bookmarked INTEGER NOT NULL DEFAULT 0,
+                is_applied INTEGER NOT NULL DEFAULT 0,
+                is_hidden INTEGER NOT NULL DEFAULT 0,
                 is_matched INTEGER NOT NULL DEFAULT 0,
                 matched_profile_ids_json TEXT NOT NULL DEFAULT '[]',
                 notification_state TEXT NOT NULL DEFAULT 'not_matched',
                 UNIQUE(platform, external_id)
             );
-            CREATE INDEX IF NOT EXISTS idx_desktop_jobs_triage
-                ON jobs(triage_status, is_matched, scraped_at DESC);
             CREATE INDEX IF NOT EXISTS idx_desktop_jobs_seq
                 ON jobs(server_seq_id);
 
@@ -80,7 +85,8 @@ impl DesktopStore {
                 server_base_url TEXT NOT NULL DEFAULT 'http://100.64.0.1:8787',
                 last_synced_seq_id INTEGER NOT NULL DEFAULT 0,
                 alerts_paused INTEGER NOT NULL DEFAULT 0,
-                sidebar_collapsed INTEGER NOT NULL DEFAULT 0
+                sidebar_collapsed INTEGER NOT NULL DEFAULT 0,
+                theme_mode TEXT NOT NULL DEFAULT 'auto'
             );
 
             CREATE TABLE IF NOT EXISTS filter_profiles (
@@ -165,23 +171,57 @@ impl DesktopStore {
             );",
         )?;
 
-        let has_sidebar_collapsed = {
-            let mut stmt = conn.prepare("PRAGMA table_info(sync_state)")?;
-            let cols = stmt
-                .query_map([], |r| r.get::<_, String>(1))?
-                .collect::<Result<Vec<_>, _>>()?;
-            cols.iter().any(|name| name == "sidebar_collapsed")
+        let job_cols = {
+            let mut stmt = conn.prepare("PRAGMA table_info(jobs)")?;
+            stmt.query_map([], |r| r.get::<_, String>(1))?
+                .collect::<Result<Vec<_>, _>>()?
         };
-        if !has_sidebar_collapsed {
+        let has_is_read = job_cols.iter().any(|name| name == "is_read");
+        let has_legacy_triage = job_cols.iter().any(|name| name == "triage_status");
+        if !has_is_read {
+            conn.execute_batch(
+                "ALTER TABLE jobs ADD COLUMN is_read INTEGER NOT NULL DEFAULT 0;
+                 ALTER TABLE jobs ADD COLUMN is_bookmarked INTEGER NOT NULL DEFAULT 0;
+                 ALTER TABLE jobs ADD COLUMN is_applied INTEGER NOT NULL DEFAULT 0;
+                 ALTER TABLE jobs ADD COLUMN is_hidden INTEGER NOT NULL DEFAULT 0;",
+            )?;
+            if has_legacy_triage {
+                conn.execute_batch(
+                    "UPDATE jobs SET
+                        is_read = CASE WHEN triage_status = 'unread' THEN 0 ELSE 1 END,
+                        is_bookmarked = CASE WHEN triage_status = 'saved' THEN 1 ELSE 0 END,
+                        is_applied = CASE WHEN triage_status = 'applied' THEN 1 ELSE 0 END,
+                        is_hidden = CASE WHEN triage_status = 'dismissed' THEN 1 ELSE 0 END;",
+                )?;
+            }
+        }
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_desktop_jobs_flags
+                ON jobs(is_hidden, is_matched, is_read, is_bookmarked, is_applied, scraped_at DESC)",
+            [],
+        )?;
+
+        let sync_cols = {
+            let mut stmt = conn.prepare("PRAGMA table_info(sync_state)")?;
+            stmt.query_map([], |r| r.get::<_, String>(1))?
+                .collect::<Result<Vec<_>, _>>()?
+        };
+        if !sync_cols.iter().any(|name| name == "sidebar_collapsed") {
             conn.execute(
                 "ALTER TABLE sync_state ADD COLUMN sidebar_collapsed INTEGER NOT NULL DEFAULT 0",
                 [],
             )?;
         }
+        if !sync_cols.iter().any(|name| name == "theme_mode") {
+            conn.execute(
+                "ALTER TABLE sync_state ADD COLUMN theme_mode TEXT NOT NULL DEFAULT 'auto'",
+                [],
+            )?;
+        }
 
         conn.execute(
-            "INSERT OR IGNORE INTO sync_state (id, server_base_url, last_synced_seq_id, alerts_paused, sidebar_collapsed)
-             VALUES (1, 'http://100.64.0.1:8787', 0, 0, 0)",
+            "INSERT OR IGNORE INTO sync_state (id, server_base_url, last_synced_seq_id, alerts_paused, sidebar_collapsed, theme_mode)
+             VALUES (1, 'http://100.64.0.1:8787', 0, 0, 0, 'auto')",
             [],
         )?;
         conn.execute(
@@ -264,8 +304,9 @@ impl DesktopStore {
                 server_seq_id, source, platform, external_id, title, description, url,
                 budget_min, budget_max, currency, category, skills_json,
                 offers_count, posted_at, posted_raw, scraped_at,
-                triage_status, is_matched, matched_profile_ids_json, notification_state
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, 'unread', ?17, ?18, ?19)",
+                is_read, is_bookmarked, is_applied, is_hidden,
+                is_matched, matched_profile_ids_json, notification_state
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, 0, 0, 0, 0, ?17, ?18, ?19)",
             params![
                 server_seq_id,
                 source.as_str(),
@@ -302,7 +343,10 @@ impl DesktopStore {
             server_seq_id,
             source,
             job: job.clone(),
-            triage_status: TriageStatus::Unread,
+            is_read: false,
+            is_bookmarked: false,
+            is_applied: false,
+            is_hidden: false,
             is_matched,
             matched_profile_ids: matched_profile_ids.to_vec(),
             notification_state,
@@ -320,12 +364,19 @@ impl DesktopStore {
         let mut bind_params: Vec<rusqlite::types::Value> = Vec::new();
 
         match filter {
+            JobListFilter::Inbox => clauses.push("is_hidden = 0 AND is_matched = 1".to_string()),
+            JobListFilter::Unread => {
+                clauses.push("is_hidden = 0 AND is_matched = 1 AND is_read = 0".to_string())
+            }
+            JobListFilter::Others => clauses.push("is_hidden = 0 AND is_matched = 0".to_string()),
+            JobListFilter::Bookmarked => {
+                clauses.push("is_hidden = 0 AND is_bookmarked = 1".to_string())
+            }
+            JobListFilter::Proposals => {
+                clauses.push("is_hidden = 0 AND is_applied = 1".to_string())
+            }
+            JobListFilter::AllVisible => clauses.push("is_hidden = 0".to_string()),
             JobListFilter::All => {}
-            JobListFilter::Matched => clauses.push("is_matched = 1".to_string()),
-            JobListFilter::Unread => clauses.push("triage_status = 'unread'".to_string()),
-            JobListFilter::Saved => clauses.push("triage_status = 'saved'".to_string()),
-            JobListFilter::Applied => clauses.push("triage_status = 'applied'".to_string()),
-            JobListFilter::Dismissed => clauses.push("triage_status = 'dismissed'".to_string()),
         }
         if let Some(p) = platform_filter {
             clauses.push("platform = ?".to_string());
@@ -343,7 +394,8 @@ impl DesktopStore {
             "SELECT id, server_seq_id, source, platform, external_id, title, description, url,
                     budget_min, budget_max, currency, category, skills_json,
                     offers_count, posted_at, posted_raw, scraped_at,
-                    triage_status, is_matched, matched_profile_ids_json, notification_state
+                    is_read, is_bookmarked, is_applied, is_hidden,
+                    is_matched, matched_profile_ids_json, notification_state
              FROM jobs
              {where_sql}
              ORDER BY id DESC
@@ -368,7 +420,8 @@ impl DesktopStore {
             "SELECT id, server_seq_id, source, platform, external_id, title, description, url,
                     budget_min, budget_max, currency, category, skills_json,
                     offers_count, posted_at, posted_raw, scraped_at,
-                    triage_status, is_matched, matched_profile_ids_json, notification_state
+                    is_read, is_bookmarked, is_applied, is_hidden,
+                    is_matched, matched_profile_ids_json, notification_state
              FROM jobs WHERE platform = ?1 AND external_id = ?2",
             params![platform.as_str(), external_id],
             row_to_desktop_job,
@@ -378,24 +431,51 @@ impl DesktopStore {
     }
 
     pub fn all_jobs_for_dry_run(&self) -> Result<Vec<ScrapedJob>, StorageError> {
-        let jobs = self.list_jobs(JobListFilter::All, None, 2000)?;
+        let jobs = self.list_jobs(JobListFilter::AllVisible, None, 2000)?;
         Ok(jobs.into_iter().map(|d| d.job).collect())
     }
 
-    pub fn set_triage_status(&self, job_id: i64, status: TriageStatus) -> Result<(), StorageError> {
+    pub fn set_job_read(&self, job_id: i64, read: bool) -> Result<(), StorageError> {
         let conn = self.conn.lock().expect("desktop db mutex poisoned");
         conn.execute(
-            "UPDATE jobs SET triage_status = ?1 WHERE id = ?2",
-            params![status.as_str(), job_id],
+            "UPDATE jobs SET is_read = ?1 WHERE id = ?2",
+            params![read as i64, job_id],
         )?;
         Ok(())
     }
 
-    /// Count of jobs that matched an active Filter Profile and are still `Unread`.
+    pub fn set_job_bookmarked(&self, job_id: i64, bookmarked: bool) -> Result<(), StorageError> {
+        let conn = self.conn.lock().expect("desktop db mutex poisoned");
+        conn.execute(
+            "UPDATE jobs SET is_bookmarked = ?1 WHERE id = ?2",
+            params![bookmarked as i64, job_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_job_applied(&self, job_id: i64, applied: bool) -> Result<(), StorageError> {
+        let conn = self.conn.lock().expect("desktop db mutex poisoned");
+        conn.execute(
+            "UPDATE jobs SET is_applied = ?1 WHERE id = ?2",
+            params![applied as i64, job_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_job_hidden(&self, job_id: i64, hidden: bool) -> Result<(), StorageError> {
+        let conn = self.conn.lock().expect("desktop db mutex poisoned");
+        conn.execute(
+            "UPDATE jobs SET is_hidden = ?1 WHERE id = ?2",
+            params![hidden as i64, job_id],
+        )?;
+        Ok(())
+    }
+
+    /// Count of visible jobs that matched an active Filter Profile and are still unread.
     pub fn unread_matched_count(&self) -> Result<u32, StorageError> {
         let conn = self.conn.lock().expect("desktop db mutex poisoned");
         let count: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM jobs WHERE is_matched = 1 AND triage_status = 'unread'",
+            "SELECT COUNT(*) FROM jobs WHERE is_hidden = 0 AND is_matched = 1 AND is_read = 0",
             [],
             |r| r.get(0),
         )?;
@@ -405,18 +485,29 @@ impl DesktopStore {
     pub fn get_sync_state(&self) -> Result<SyncState, StorageError> {
         let conn = self.conn.lock().expect("desktop db mutex poisoned");
         conn.query_row(
-            "SELECT server_base_url, last_synced_seq_id, alerts_paused, sidebar_collapsed FROM sync_state WHERE id = 1",
+            "SELECT server_base_url, last_synced_seq_id, alerts_paused, sidebar_collapsed, theme_mode FROM sync_state WHERE id = 1",
             [],
             |r| {
+                let theme_raw: String = r.get(4)?;
                 Ok(SyncState {
                     server_base_url: r.get(0)?,
                     last_synced_seq_id: r.get(1)?,
                     alerts_paused: r.get::<_, i64>(2)? != 0,
                     sidebar_collapsed: r.get::<_, i64>(3)? != 0,
+                    theme_mode: ThemeMode::from_str(&theme_raw).unwrap_or(ThemeMode::Auto),
                 })
             },
         )
         .map_err(StorageError::from)
+    }
+
+    pub fn set_theme_mode(&self, mode: ThemeMode) -> Result<(), StorageError> {
+        let conn = self.conn.lock().expect("desktop db mutex poisoned");
+        conn.execute(
+            "UPDATE sync_state SET theme_mode = ?1 WHERE id = 1",
+            params![mode.as_str()],
+        )?;
+        Ok(())
     }
 
     pub fn set_server_base_url(&self, url: &str) -> Result<(), StorageError> {
@@ -616,10 +707,13 @@ fn row_to_desktop_job(r: &rusqlite::Row<'_>) -> rusqlite::Result<DesktopJob> {
     let skills_json: String = r.get(12)?;
     let offers: Option<i64> = r.get(13)?;
     let scraped_raw: String = r.get(16)?;
-    let triage_str: String = r.get(17)?;
-    let is_matched: i64 = r.get(18)?;
-    let matched_json: String = r.get(19)?;
-    let notif_str: String = r.get(20)?;
+    let is_read: i64 = r.get(17)?;
+    let is_bookmarked: i64 = r.get(18)?;
+    let is_applied: i64 = r.get(19)?;
+    let is_hidden: i64 = r.get(20)?;
+    let is_matched: i64 = r.get(21)?;
+    let matched_json: String = r.get(22)?;
+    let notif_str: String = r.get(23)?;
 
     Ok(DesktopJob {
         id: r.get(0)?,
@@ -641,7 +735,10 @@ fn row_to_desktop_job(r: &rusqlite::Row<'_>) -> rusqlite::Result<DesktopJob> {
             posted_raw: r.get(15)?,
             scraped_at: parse_dt(Some(scraped_raw)).unwrap_or_else(Utc::now),
         },
-        triage_status: TriageStatus::from_str(&triage_str).unwrap_or(TriageStatus::Unread),
+        is_read: is_read != 0,
+        is_bookmarked: is_bookmarked != 0,
+        is_applied: is_applied != 0,
+        is_hidden: is_hidden != 0,
         is_matched: is_matched != 0,
         matched_profile_ids: serde_json::from_str(&matched_json).unwrap_or_default(),
         notification_state: NotificationState::from_str(&notif_str)
