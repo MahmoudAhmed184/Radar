@@ -65,6 +65,7 @@ pub struct DesktopEngine {
     clock: Arc<dyn Clock>,
     sink: Arc<dyn NotificationTraySink>,
     tracker: Arc<Mutex<ConnectionTracker>>,
+    url_changed_tx: Arc<watch::Sender<u64>>,
     ui_wake: Arc<Mutex<Option<UiWake>>>,
 }
 
@@ -75,14 +76,20 @@ impl DesktopEngine {
         clock: Arc<dyn Clock>,
         sink: Arc<dyn NotificationTraySink>,
     ) -> Self {
+        let (url_changed_tx, _) = watch::channel(0_u64);
         Self {
             store,
             transport,
             clock,
             sink,
             tracker: Arc::new(Mutex::new(ConnectionTracker::new())),
+            url_changed_tx: Arc::new(url_changed_tx),
             ui_wake: Arc::new(Mutex::new(None)),
         }
+    }
+
+    pub fn has_sse_subscriber(&self) -> bool {
+        self.url_changed_tx.receiver_count() > 0
     }
 
     pub fn set_ui_wake(&self, wake: UiWake) {
@@ -149,16 +156,78 @@ impl DesktopEngine {
             t.set_status(format!("Connecting to {url}…"));
             t.generation
         };
+        let _ = self.url_changed_tx.send(generation);
         self.notify_ui();
         Ok((generation, url))
     }
 
-    fn server_client(&self) -> Result<ServerClient, SyncClientError> {
-        let sync = self
-            .store
-            .get_sync_state()
-            .map_err(|e| SyncClientError::Http(e.to_string()))?;
-        ServerClient::new(sync.server_base_url)
+    fn mark_connecting(&self, generation: u64, url: &str) {
+        let changed = {
+            let mut t = self.tracker.lock().expect("connection tracker mutex");
+            if t.generation != generation
+                || !matches!(t.state, ServerConnectionState::Disconnected)
+            {
+                return;
+            }
+            t.state = ServerConnectionState::Connecting {
+                url: url.to_string(),
+            };
+            t.set_status(format!("Connecting to {url}…"));
+            true
+        };
+        if changed {
+            self.notify_ui();
+        }
+    }
+
+    fn set_sse_live(&self, generation: u64, url: &str, sse_live: bool) {
+        let changed = {
+            let mut t = self.tracker.lock().expect("connection tracker mutex");
+            if t.generation != generation {
+                return;
+            }
+            match &mut t.state {
+                ServerConnectionState::Connected {
+                    url: cur_url,
+                    sse_live: cur_live,
+                } if cur_url == url => {
+                    if *cur_live == sse_live {
+                        return;
+                    }
+                    *cur_live = sse_live;
+                }
+                _ if sse_live => {
+                    t.state = ServerConnectionState::Connected {
+                        url: url.to_string(),
+                        sse_live: true,
+                    };
+                }
+                _ => return,
+            }
+            if sse_live {
+                t.set_status(format!("Connected to {url} (live SSE)"));
+            } else {
+                t.set_status(format!("Connected to {url} (SSE reconnecting…)"));
+            }
+            true
+        };
+        if changed {
+            self.notify_ui();
+        }
+    }
+
+    fn record_sse_status_error(&self, generation: u64, url: &str, message: &str) {
+        let changed = {
+            let mut t = self.tracker.lock().expect("connection tracker mutex");
+            if t.generation != generation {
+                return;
+            }
+            t.set_status(format!("Connected to {url} (SSE unavailable: {message})"));
+            true
+        };
+        if changed {
+            self.notify_ui();
+        }
     }
 
     /// Runs the full evaluation + quiet-hours gate + persistence + notification/badge pipeline
@@ -296,86 +365,258 @@ impl DesktopEngine {
         }
     }
 
-    /// Connects to `GET /events` after performing a `since_seq` catch-up, deduplicating overlap
-    /// by `seq_id <= last_synced_seq_id` and `(platform, external_id)`. Reconnects on drop.
+    /// Connects to `GET /events` after fetching health and running a `since_seq` catch-up,
+    /// deduplicating overlap by `seq_id <= last_synced_seq_id` and `(platform, external_id)`.
+    /// Restarts immediately when the server URL generation changes and reconnects on stream drop.
     pub async fn run_sse_loop(&self, mut shutdown_rx: watch::Receiver<bool>) {
+        let mut url_changed = self.url_changed_tx.subscribe();
         let mut retry_secs = 2_u64;
-        loop {
+
+        'outer: loop {
             if *shutdown_rx.borrow() {
                 break;
             }
 
-            if let Err(err) = self.catch_up_once().await {
-                warn!(error = %err, "catch-up failed before SSE connect");
-            }
-            let _ = self.fetch_server_health().await;
-
-            let Ok(client) = self.server_client() else {
-                tokio::time::sleep(Duration::from_secs(retry_secs)).await;
-                retry_secs = (retry_secs * 2).min(30);
-                continue;
+            let generation = *url_changed.borrow_and_update();
+            let target_url = match self.store.get_sync_state() {
+                Ok(sync) => match validate_server_url(&sync.server_base_url) {
+                    Ok(url) => url,
+                    Err(err) => {
+                        self.record_connection_error(generation, sync.server_base_url, err);
+                        tokio::select! {
+                            res = url_changed.changed() => {
+                                if res.is_err() {
+                                    break 'outer;
+                                }
+                                retry_secs = 2;
+                                continue 'outer;
+                            }
+                            _ = shutdown_rx.changed() => {
+                                if *shutdown_rx.borrow() {
+                                    break 'outer;
+                                }
+                            }
+                        }
+                        continue 'outer;
+                    }
+                },
+                Err(err) => {
+                    self.record_connection_error(generation, String::new(), err.to_string());
+                    tokio::select! {
+                        _ = tokio::time::sleep(Duration::from_secs(retry_secs)) => {}
+                        res = url_changed.changed() => {
+                            if res.is_err() {
+                                break 'outer;
+                            }
+                            retry_secs = 2;
+                            continue 'outer;
+                        }
+                        _ = shutdown_rx.changed() => {
+                            if *shutdown_rx.borrow() {
+                                break 'outer;
+                            }
+                        }
+                    }
+                    retry_secs = (retry_secs * 2).min(30);
+                    continue 'outer;
+                }
             };
 
-            let events_url = format!("{}/events", client.base_url());
-            // Use a stream client without short total timeout for persistent SSE.
-            let sse_client = match wreq::Client::builder().build() {
+            self.mark_connecting(generation, &target_url);
+
+            let health_res = tokio::select! {
+                res = self.fetch_server_health_for_generation(generation, &target_url) => res,
+                res = url_changed.changed() => {
+                    if res.is_err() {
+                        break 'outer;
+                    }
+                    retry_secs = 2;
+                    continue 'outer;
+                }
+                _ = shutdown_rx.changed() => {
+                    if *shutdown_rx.borrow() {
+                        break 'outer;
+                    }
+                    continue 'outer;
+                }
+            };
+            if let Err(SyncClientError::Http(err)) = &health_res {
+                warn!(url = %target_url, error = %err, "server unreachable; backing off");
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(retry_secs)) => {}
+                    res = url_changed.changed() => {
+                        if res.is_err() {
+                            break 'outer;
+                        }
+                        retry_secs = 2;
+                        continue 'outer;
+                    }
+                    _ = shutdown_rx.changed() => {
+                        if *shutdown_rx.borrow() {
+                            break 'outer;
+                        }
+                    }
+                }
+                retry_secs = (retry_secs * 2).min(30);
+                continue 'outer;
+            }
+
+            let catch_up_res = tokio::select! {
+                res = self.catch_up_once_for_generation(generation, &target_url) => res,
+                res = url_changed.changed() => {
+                    if res.is_err() {
+                        break 'outer;
+                    }
+                    retry_secs = 2;
+                    continue 'outer;
+                }
+                _ = shutdown_rx.changed() => {
+                    if *shutdown_rx.borrow() {
+                        break 'outer;
+                    }
+                    continue 'outer;
+                }
+            };
+            if let Err(err) = catch_up_res {
+                warn!(url = %target_url, error = %err, "catch-up failed before SSE connect");
+                if health_res.is_ok() {
+                    self.record_catch_up_error(generation, &target_url, &err.to_string());
+                }
+            }
+
+            let events_url = format!("{target_url}/events");
+            // Bound TCP/DNS/TLS connect while keeping no total timeout for persistent SSE.
+            let sse_client = match wreq::Client::builder()
+                .connect_timeout(Duration::from_secs(10))
+                .build()
+            {
                 Ok(c) => c,
-                Err(_) => {
-                    tokio::time::sleep(Duration::from_secs(retry_secs)).await;
-                    continue;
+                Err(err) => {
+                    self.record_connection_error(
+                        generation,
+                        target_url.clone(),
+                        format!("SSE client error: {err}"),
+                    );
+                    tokio::select! {
+                        _ = tokio::time::sleep(Duration::from_secs(retry_secs)) => {}
+                        res = url_changed.changed() => {
+                            if res.is_err() {
+                                break 'outer;
+                            }
+                            retry_secs = 2;
+                            continue 'outer;
+                        }
+                        _ = shutdown_rx.changed() => {
+                            if *shutdown_rx.borrow() {
+                                break 'outer;
+                            }
+                        }
+                    }
+                    retry_secs = (retry_secs * 2).min(30);
+                    continue 'outer;
                 }
             };
             let resp = tokio::select! {
                 res = sse_client.get(&events_url).send() => res,
-                _ = shutdown_rx.changed() => break,
+                res = url_changed.changed() => {
+                    if res.is_err() {
+                        break 'outer;
+                    }
+                    retry_secs = 2;
+                    continue 'outer;
+                }
+                _ = shutdown_rx.changed() => {
+                    if *shutdown_rx.borrow() {
+                        break 'outer;
+                    }
+                    continue 'outer;
+                }
             };
 
             match resp {
                 Ok(r) if r.status().as_u16() == 200 => {
                     info!(url = %events_url, "connected to Radar server SSE stream");
                     retry_secs = 2;
+                    self.set_sse_live(generation, &target_url, true);
                     let mut stream = r.bytes_stream().eventsource();
                     loop {
                         tokio::select! {
                             next = stream.next() => {
                                 match next {
                                     Some(Ok(ev)) => {
+                                        if self.current_generation() != generation {
+                                            retry_secs = 2;
+                                            continue 'outer;
+                                        }
                                         self.handle_sse_data(&ev.data);
                                     }
                                     Some(Err(err)) => {
-                                        warn!(error = %err, "SSE stream error; reconnecting");
+                                        warn!(
+                                            url = %target_url,
+                                            error = %err,
+                                            "SSE stream error; reconnecting"
+                                        );
+                                        self.set_sse_live(generation, &target_url, false);
                                         break;
                                     }
                                     None => {
-                                        warn!("SSE stream closed by server; reconnecting");
+                                        warn!(
+                                            url = %target_url,
+                                            "SSE stream closed by server; reconnecting"
+                                        );
+                                        self.set_sse_live(generation, &target_url, false);
                                         break;
                                     }
                                 }
                             }
+                            res = url_changed.changed() => {
+                                if res.is_err() {
+                                    break 'outer;
+                                }
+                                retry_secs = 2;
+                                continue 'outer;
+                            }
                             _ = shutdown_rx.changed() => {
                                 if *shutdown_rx.borrow() {
-                                    return;
+                                    break 'outer;
                                 }
                             }
                         }
                     }
                 }
                 Ok(r) => {
-                    warn!(
-                        status = r.status().as_u16(),
-                        "SSE endpoint returned non-200"
-                    );
+                    let status = r.status().as_u16();
+                    warn!(url = %events_url, status, "SSE endpoint returned non-200");
+                    self.set_sse_live(generation, &target_url, false);
+                    if health_res.is_ok() {
+                        self.record_sse_status_error(
+                            generation,
+                            &target_url,
+                            &format!("HTTP {status}"),
+                        );
+                    }
                 }
                 Err(err) => {
-                    warn!(error = %err, "SSE connect failed");
+                    warn!(url = %events_url, error = %err, "SSE connect failed");
+                    self.set_sse_live(generation, &target_url, false);
+                    if health_res.is_ok() {
+                        self.record_sse_status_error(generation, &target_url, &err.to_string());
+                    }
                 }
             }
 
             tokio::select! {
                 _ = tokio::time::sleep(Duration::from_secs(retry_secs)) => {}
+                res = url_changed.changed() => {
+                    if res.is_err() {
+                        break 'outer;
+                    }
+                    retry_secs = 2;
+                    continue 'outer;
+                }
                 _ = shutdown_rx.changed() => {
                     if *shutdown_rx.borrow() {
-                        break;
+                        break 'outer;
                     }
                 }
             }

@@ -47,6 +47,7 @@ pub struct ServerClient {
 impl ServerClient {
     pub fn new(base_url: impl Into<String>) -> Result<Self, SyncClientError> {
         let client = Client::builder()
+            .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(15))
             .build()
             .map_err(|e| SyncClientError::Http(e.to_string()))?;

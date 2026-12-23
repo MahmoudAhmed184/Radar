@@ -725,7 +725,9 @@ impl AppState {
                     return;
                 }
             };
-            if let Some(rt) = &self.tokio_handle {
+            if !engine.has_sse_subscriber()
+                && let Some(rt) = &self.tokio_handle
+            {
                 let eng = engine.clone();
                 rt.spawn(async move {
                     eng.connect_for_generation(generation, validated_url).await;
@@ -755,7 +757,9 @@ impl AppState {
         if let Some(engine) = &self.engine {
             match engine.set_server_url(&url) {
                 Ok((generation, validated_url)) => {
-                    if let Some(rt) = &self.tokio_handle {
+                    if !engine.has_sse_subscriber()
+                        && let Some(rt) = &self.tokio_handle
+                    {
                         let eng = engine.clone();
                         rt.spawn(async move {
                             eng.connect_for_generation(generation, validated_url).await;
