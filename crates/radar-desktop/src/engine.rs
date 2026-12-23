@@ -272,7 +272,7 @@ impl DesktopEngine {
             if notif_state == NotificationState::Dispatched {
                 self.sink.notify_job(job, &matched_names);
             }
-            if let Ok(unread) = self.store.unread_matched_count() {
+            if let Ok(unread) = self.store.unread_inbox_count() {
                 self.sink.set_unread_badge(unread);
             }
             self.notify_ui();
@@ -281,9 +281,9 @@ impl DesktopEngine {
         Ok(inserted)
     }
 
-    /// Refreshes the system tray unread matched count badge immediately (e.g. after triage).
+    /// Refreshes the system tray unread Inbox count badge immediately (e.g. after read/hide/filter changes).
     pub fn refresh_unread_badge(&self) {
-        if let Ok(unread) = self.store.unread_matched_count() {
+        if let Ok(unread) = self.store.unread_inbox_count() {
             self.sink.set_unread_badge(unread);
         }
     }

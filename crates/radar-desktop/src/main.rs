@@ -304,7 +304,7 @@ fn main() {
         let tray_ref = Arc::clone(&tray_slot);
         let initial_unread = live_engine_opt
             .as_ref()
-            .and_then(|e| e.store.unread_matched_count().ok())
+            .and_then(|e| e.store.unread_inbox_count().ok())
             .unwrap_or(0);
         let initial_paused = live_engine_opt
             .as_ref()
@@ -312,10 +312,10 @@ fn main() {
             .unwrap_or(false);
 
         let tray_spec = TraySpec::new(APP_ID, "Radar", tray_icon_rgba(initial_unread > 0))
-            .tooltip(if initial_unread > 0 {
-                format!("Radar — {initial_unread} unread matched job(s)")
-            } else {
-                "Radar — monitoring".to_string()
+            .tooltip(match initial_unread {
+                0 => "Radar — monitoring".to_string(),
+                1 => "Radar — 1 unread job".to_string(),
+                n => format!("Radar — {n} unread jobs"),
             })
             .menu(tray_menu(initial_paused));
 

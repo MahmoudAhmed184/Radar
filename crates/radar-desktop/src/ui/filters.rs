@@ -1,5 +1,5 @@
 use crate::ui::state::AppState;
-use crate::ui::theme::{pill_kit, platform_tile, status_dot};
+use crate::ui::theme::{pill_kit, platform_tile, status_dot, success_color};
 use radar_core::{KeywordMode, Platform};
 use rune::{Direction, El, GridTrack, TextEdit, Tx, col, el, row, spacer, text};
 use rune_kit::{
@@ -36,13 +36,13 @@ pub fn build_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
 
     let is_new = s.draft.id == 0;
     let title = if is_new {
-        "New Filter Profile"
+        "New filter profile"
     } else {
-        "Edit Filter Profile"
+        "Edit filter profile"
     };
 
     let active_toggle = row()
-        .gap(6.0)
+        .gap(8.0)
         .center_y()
         .child(text("Active").font(k.ty.small).color(k.c.text_muted))
         .child(
@@ -57,17 +57,17 @@ pub fn build_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
     let platform_toggles =
         Platform::ALL
             .into_iter()
-            .fold(row().w_full().gap(5.0).center_y(), |r, plat| {
+            .fold(row().w_full().gap(8.0).center_y(), |r, plat| {
                 let active = s.draft.platforms.contains(&plat);
-                let (key, short) = match plat {
-                    Platform::Mostaql => ("ff-plat-mostaql", "M"),
-                    Platform::Khamsat => ("ff-plat-khamsat", "K"),
-                    Platform::Nafezly => ("ff-plat-nafezly", "N"),
-                    Platform::Kafiil => ("ff-plat-kafiil", "F"),
+                let key = match plat {
+                    Platform::Mostaql => "ff-plat-mostaql",
+                    Platform::Khamsat => "ff-plat-khamsat",
+                    Platform::Nafezly => "ff-plat-nafezly",
+                    Platform::Kafiil => "ff-plat-kafiil",
                 };
                 r.child(
                     el().grow(1.0).min_w(0.0).child(
-                        Button::new(short)
+                        Button::new(plat.display_name())
                             .leading(platform_tile(plat, 14.0, k))
                             .variant(if active {
                                 ButtonVariant::Neutral
@@ -95,9 +95,9 @@ pub fn build_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
                 )
             });
 
-    let kw_pill_k = pill_kit(k, 22.0, 9.0);
+    let kw_pill_k = pill_kit(k, 24.0, 10.0);
     let kw_mode_seg = SegmentedControl::new(
-        &["ANY", "ALL"],
+        &["Any", "All"],
         Some(match s.draft.include_mode {
             KeywordMode::Any => 0,
             KeywordMode::All => 1,
@@ -120,16 +120,21 @@ pub fn build_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
 
     let include_group = col()
         .w_full()
-        .gap(5.0)
+        .gap(6.0)
         .child(
             row()
                 .w_full()
                 .center_y()
                 .gap(8.0)
                 .child(
-                    text("Include keywords (CSV · Arabic normalized)")
+                    text("Include keywords")
                         .font(k.ty.small_medium)
                         .color(k.c.text_muted),
+                )
+                .child(
+                    text("Comma-separated")
+                        .font(k.ty.small)
+                        .color(k.c.text_faint),
                 )
                 .child(spacer())
                 .child(kw_mode_seg),
@@ -137,7 +142,7 @@ pub fn build_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
         .child(
             TextInput::new(&s.draft.include_keywords)
                 .label("Include keywords")
-                .placeholder("rust, اضافه, extension")
+                .placeholder("rust, إضافة, extension")
                 .dir(Direction::Auto)
                 .width(None)
                 .on_edit(|st: &mut AppState| &mut st.draft.include_keywords)
@@ -148,33 +153,27 @@ pub fn build_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
 
     let body = col()
         .w_full()
-        .gap(12.0)
+        .gap(16.0)
+        .child(field_input(
+            "ff-name",
+            "Profile name",
+            "Rust & Systems",
+            &s.draft.name,
+            k,
+            |st| &mut st.draft.name,
+        ))
         .child(
-            el().w_full()
-                .min_w(0.0)
-                .grid_columns(&[GridTrack::new(0.0, 1.0), GridTrack::new(0.0, 1.0)])
-                .gap(12.0)
-                .child(field_input(
-                    "ff-name",
-                    "Profile name",
-                    "e.g. Rust & Systems",
-                    &s.draft.name,
-                    k,
-                    |st| &mut st.draft.name,
-                ))
-                .child(
-                    Field::new()
-                        .label("Platforms")
-                        .control(platform_toggles)
-                        .build(k),
-                ),
+            Field::new()
+                .label("Platforms")
+                .control(platform_toggles)
+                .build(k),
         )
         .child(include_group)
         .child(
             el().w_full()
                 .min_w(0.0)
                 .grid_columns(&[GridTrack::new(0.0, 1.0), GridTrack::new(0.0, 1.0)])
-                .gap(12.0)
+                .gap(16.0)
                 .child(field_input(
                     "ff-exclude",
                     "Exclude keywords",
@@ -200,7 +199,7 @@ pub fn build_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
                     GridTrack::new(0.0, 1.0),
                     GridTrack::new(0.0, 1.0),
                 ])
-                .gap(10.0)
+                .gap(12.0)
                 .child(field_input(
                     "ff-min-budget",
                     "Min budget ($)",
@@ -229,12 +228,12 @@ pub fn build_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
         .child(
             row()
                 .w_full()
-                .pt(2.0)
-                .gap(12.0)
+                .pt(4.0)
+                .gap(16.0)
                 .center_y()
                 .child(
                     col()
-                        .gap(1.0)
+                        .gap(2.0)
                         .grow(1.0)
                         .min_w(0.0)
                         .child(
@@ -243,7 +242,7 @@ pub fn build_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
                                 .color(k.c.text_base),
                         )
                         .child(
-                            text("Recommended for Khamsat requests")
+                            text("Include listings without a stated budget")
                                 .font(k.ty.small)
                                 .color(k.c.text_faint),
                         ),
@@ -261,8 +260,8 @@ pub fn build_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
                 ),
         );
 
-    let match_dot_color = if s.dry_run.matched_count > 0 {
-        k.c.success.icon
+    let match_color = if s.dry_run.matched_count > 0 {
+        success_color(k)
     } else {
         k.c.icon_faint
     };
@@ -273,9 +272,9 @@ pub fn build_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
         .child(
             row()
                 .key("ff-match-indicator")
-                .gap(6.0)
+                .gap(8.0)
                 .center_y()
-                .child(status_dot(match_dot_color, 6.0))
+                .child(status_dot(match_color, 6.0))
                 .child(
                     text(format!(
                         "{}/{} local jobs match",
@@ -283,7 +282,7 @@ pub fn build_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
                     ))
                     .font(k.ty.caption().mono())
                     .color(if s.dry_run.matched_count > 0 {
-                        k.c.success.icon
+                        match_color
                     } else {
                         k.c.text_faint
                     }),
@@ -299,7 +298,7 @@ pub fn build_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
                 .key("ff-cancel-btn"),
         )
         .child(
-            Button::new("Save Profile")
+            Button::new("Save profile")
                 .variant(ButtonVariant::Contrast)
                 .control_size(ControlSize::Regular)
                 .on_press(|st: &mut AppState| st.save_draft_profile())
@@ -309,7 +308,7 @@ pub fn build_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
 
     Dialog::new("filter-form", title)
         .open(true)
-        .width(548.0)
+        .width(660.0)
         .fit()
         .body_padded(true)
         .body_scrollable(true)

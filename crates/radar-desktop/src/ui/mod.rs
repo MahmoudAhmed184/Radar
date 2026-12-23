@@ -6,7 +6,10 @@ pub mod theme;
 
 use crate::engine::ServerConnectionState;
 use crate::ui::state::{AppState, SettingsTab, SidebarView};
-use crate::ui::theme::{bookmark_icon, health_dot_color, platform_tile, resolve_dark, status_dot};
+use crate::ui::theme::{
+    bookmark_icon, danger_color, health_dot_color, platform_tile, resolve_dark, status_dot,
+    success_color, warning_color,
+};
 use radar_core::{HealthStatus, Platform};
 use rune::{Cx, El, Spring, Tx, col, el, row, spacer, text};
 use rune_kit::shell::{
@@ -96,25 +99,29 @@ fn build_command_palette(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
     struct CmdEntry {
         key: &'static str,
         label: &'static str,
+        glyph: &'static rune::Icon,
         keys: &'static [&'static str],
         action: fn(&mut AppState),
     }
     let entries = [
         CmdEntry {
             key: "cmd-new-filter",
-            label: "+ New filter profile…",
+            label: "New filter profile",
+            glyph: &ic::PLUS,
             keys: &["⌘N"],
             action: |st| st.open_new_filter(),
         },
         CmdEntry {
             key: "cmd-open-settings",
-            label: "Open Settings",
+            label: "Open settings",
+            glyph: &ic::SETTINGS_GEAR,
             keys: &["⌘,"],
             action: |st| st.open_settings(SettingsTab::Appearance),
         },
         CmdEntry {
             key: "cmd-go-inbox",
             label: "Go to Inbox",
+            glyph: &ic::BULLET_LIST,
             keys: &["G", "I"],
             action: |st| {
                 st.sidebar_view = SidebarView::Inbox;
@@ -125,6 +132,7 @@ fn build_command_palette(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
         CmdEntry {
             key: "cmd-go-bookmarked",
             label: "Go to Bookmarked",
+            glyph: bookmark_icon(false),
             keys: &["G", "B"],
             action: |st| {
                 st.sidebar_view = SidebarView::Bookmarked;
@@ -135,6 +143,7 @@ fn build_command_palette(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
         CmdEntry {
             key: "cmd-go-proposals",
             label: "Go to Proposals",
+            glyph: &ic::CIRCLE_CHECK,
             keys: &["G", "P"],
             action: |st| {
                 st.sidebar_view = SidebarView::Proposals;
@@ -144,7 +153,7 @@ fn build_command_palette(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
         },
     ];
 
-    let mut list = col().w_full().gap(2.0).padding(6.0);
+    let mut list = col().w_full().gap(2.0).padding(8.0);
     for entry in entries {
         if !q.is_empty() && !entry.label.to_lowercase().contains(&q) {
             continue;
@@ -164,6 +173,7 @@ fn build_command_palette(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
                     .radius(k.radius.md)
                     .cursor(rune::Cursor::Pointer)
                     .on_press(move |st: &mut AppState| act(st))
+                    .child(rune::icon(entry.glyph, 16.0).color(k.c.icon_muted))
                     .child(text(entry.label).font(k.ty.ui).color(k.c.text_base))
                     .child(spacer())
                     .child(Keybind::new(entry.keys).build(k)),
@@ -185,7 +195,7 @@ fn build_command_palette(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
             el().grow(1.0).min_w(0.0).child(
                 rune_kit::TextInput::new(&s.cmd_query)
                     .label("Command search")
-                    .placeholder("Jump to view or run action…")
+                    .placeholder("Type a command or view")
                     .leading_icon(&ic::MAGNIFYING_GLASS)
                     .plain()
                     .width(None)
@@ -196,9 +206,9 @@ fn build_command_palette(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
         )
         .child(Keybind::new(&["Esc"]).build(k));
 
-    Dialog::new("cmd-palette", "Command Palette")
+    Dialog::new("cmd-palette", "Command palette")
         .open(true)
-        .width(420.0)
+        .width(440.0)
         .fit()
         .header(false)
         .on_close(|st: &mut AppState| st.cmd_palette_open = false)
@@ -277,9 +287,9 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
             st.platform_filter = None;
             st.ensure_valid_selection();
         });
-    if s.unread_matched_count > 0 {
+    if s.unread_inbox_count > 0 {
         inbox_row = inbox_row.status(RowStatus::Other(
-            Badge::new(s.unread_matched_count.to_string())
+            Badge::new(s.unread_inbox_count.to_string())
                 .variant(BadgeVariant::Subtle)
                 .mono()
                 .build(k),
@@ -309,72 +319,17 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         .variant(IconButtonVariant::Ghost)
         .control_size(ControlSize::Mini)
         .side(20.0)
-        .label("New Filter Profile")
-        .help("New Filter Profile")
+        .label("New filter profile")
+        .help("New filter profile")
         .on_press(|st: &mut AppState| st.open_new_filter())
         .build(k)
         .key("btn-new-filter");
 
-    let mut filter_rows = Vec::with_capacity(s.profiles.len());
-    for prof in &s.profiles {
-        let pid = prof.id;
-        let enabled = prof.enabled;
-        let menu_open = s.filter_menu_id == Some(pid);
-        let menu_key = format!("filter-menu-{pid}");
-
-        let dots_btn = IconButton::new(&ic::OUTLINE_DOTS)
-            .variant(IconButtonVariant::Ghost)
-            .control_size(ControlSize::Mini)
-            .side(22.0)
-            .label(format!("{} options", prof.name))
-            .on_press(move |st: &mut AppState| {
-                st.filter_menu_id = if st.filter_menu_id == Some(pid) {
-                    None
-                } else {
-                    Some(pid)
-                };
-            })
-            .build(k)
-            .key(format!("filter-more-{pid}"))
-            .opacity(if menu_open { 1.0 } else { 0.6 });
-
-        let menu = Menu::new(menu_key)
-            .label(format!("{} actions", prof.name))
-            .trigger(dots_btn)
-            .open(menu_open)
-            .min_width(132.0)
-            .item(
-                MenuItem::new(if enabled { "Disable" } else { "Enable" })
-                    .key(format!("fm-toggle-{pid}"))
-                    .icon(if enabled {
-                        &ic::OUTLINE_EYE_SLASH
-                    } else {
-                        &ic::OUTLINE_EYE
-                    })
-                    .on_select(move |st: &mut AppState| st.toggle_filter_enabled(pid)),
-            )
-            .item(
-                MenuItem::new("Edit…")
-                    .key(format!("fm-edit-{pid}"))
-                    .icon(&ic::SLIDERS)
-                    .on_select(move |st: &mut AppState| st.open_edit_filter(pid)),
-            )
-            .separator()
-            .item(
-                MenuItem::new("Delete")
-                    .key(format!("fm-delete-{pid}"))
-                    .icon(&ic::TRASH)
-                    .danger(true)
-                    .on_select(move |st: &mut AppState| st.request_delete_filter(pid)),
-            )
-            .on_close(|st: &mut AppState| st.filter_menu_id = None);
-
-        let dots_trigger = menu.build_trigger(k);
-        // Build overlay onto root layer so sidebar scrolling never clips the Menu.
+    let make_filter_menu = |pid: i64, name: &str, enabled: bool, menu_open: bool| {
         Menu::new(format!("filter-menu-{pid}"))
-            .label(format!("{} actions", prof.name))
+            .label(format!("{name} actions"))
             .open(menu_open)
-            .min_width(132.0)
+            .min_width(136.0)
             .item(
                 MenuItem::new(if enabled { "Disable" } else { "Enable" })
                     .key(format!("fm-toggle-{pid}"))
@@ -386,7 +341,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
                     .on_select(move |st: &mut AppState| st.toggle_filter_enabled(pid)),
             )
             .item(
-                MenuItem::new("Edit…")
+                MenuItem::new("Edit")
                     .key(format!("fm-edit-{pid}"))
                     .icon(&ic::SLIDERS)
                     .on_select(move |st: &mut AppState| st.open_edit_filter(pid)),
@@ -400,8 +355,38 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
                     .on_select(move |st: &mut AppState| st.request_delete_filter(pid)),
             )
             .on_close(|st: &mut AppState| st.filter_menu_id = None)
-            .build_overlay(k, &mut layer);
+    };
 
+    let mut filter_rows = Vec::with_capacity(s.profiles.len());
+    for prof in &s.profiles {
+        let pid = prof.id;
+        let enabled = prof.enabled;
+        let menu_open = s.filter_menu_id == Some(pid);
+
+        let dots_btn = IconButton::new(&ic::OUTLINE_DOTS)
+            .variant(IconButtonVariant::Ghost)
+            .control_size(ControlSize::Mini)
+            .side(20.0)
+            .label(format!("{} options", prof.name))
+            .on_press(move |st: &mut AppState| {
+                st.filter_menu_id = if st.filter_menu_id == Some(pid) {
+                    None
+                } else {
+                    Some(pid)
+                };
+            })
+            .build(k)
+            .key(format!("filter-more-{pid}"))
+            .opacity(if menu_open { 1.0 } else { 0.6 });
+
+        let dots_trigger = make_filter_menu(pid, &prof.name, enabled, menu_open)
+            .trigger(dots_btn)
+            .build_trigger(k);
+        // Build overlay onto root layer so sidebar scrolling never clips the Menu.
+        make_filter_menu(pid, &prof.name, enabled, menu_open).build_overlay(k, &mut layer);
+
+        // Match SidebarRow's leading column (pl=8, 16px icon box, gap=6) and trailing 20px slot
+        // (pr=8 on row, side=20 dots button) so dots, counts, +, and health dots share one axis.
         let name_btn = k.hover_surface(
             row()
                 .key(format!("filter-row-edit-{pid}"))
@@ -409,22 +394,28 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
                 .label(prof.name.clone())
                 .grow(1.0)
                 .min_w(0.0)
-                .h(26.0)
-                .px(8.0)
-                .gap(7.0)
+                .h(28.0)
+                .pl(8.0)
+                .pr(4.0)
+                .gap(6.0)
                 .center_y()
                 .radius(k.radius.md)
                 .cursor(rune::Cursor::Pointer)
                 .opacity(if enabled { 1.0 } else { 0.55 })
                 .on_press(move |st: &mut AppState| st.open_edit_filter(pid))
-                .child(status_dot(
-                    if enabled {
-                        k.c.success.icon
-                    } else {
-                        k.c.icon_faint
-                    },
-                    6.0,
-                ))
+                .child(
+                    el().size(16.0, 16.0)
+                        .center()
+                        .a11y_hidden()
+                        .child(status_dot(
+                            if enabled {
+                                success_color(k)
+                            } else {
+                                k.c.icon_faint
+                            },
+                            6.0,
+                        )),
+                )
                 .child(
                     text(prof.name.clone())
                         .font(k.ty.ui)
@@ -444,7 +435,9 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
             row()
                 .key(format!("filter-row-{pid}"))
                 .w_full()
+                .h(28.0)
                 .min_w(0.0)
+                .pr(8.0)
                 .gap(2.0)
                 .center_y()
                 .child(name_btn)
@@ -495,16 +488,17 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
 
     // Single connection indicator + Settings button + Alerts mute bell in sidebar footer.
     let (conn_label, conn_color) = match &s.connection_state {
-        ServerConnectionState::Connected { sse_live: true, .. } => ("Live", k.c.success.icon),
-        ServerConnectionState::Connected { .. } => ("Connected", k.c.success.icon),
-        ServerConnectionState::Connecting { .. } => ("Connecting…", k.c.warning.icon),
-        ServerConnectionState::Error { .. } => ("Unreachable", k.c.danger.icon),
+        ServerConnectionState::Connected { sse_live: true, .. } => ("Live", success_color(k)),
+        ServerConnectionState::Connected { .. } => ("Connected", success_color(k)),
+        ServerConnectionState::Connecting { .. } => ("Connecting", warning_color(k)),
+        ServerConnectionState::Error { .. } => ("Unreachable", danger_color(k)),
         ServerConnectionState::Disconnected => ("Offline", k.c.icon_faint),
     };
 
     let footer_actions = row()
         .w_full()
-        .px(4.0)
+        .pl(4.0)
+        .pr(6.0)
         .gap(4.0)
         .center_y()
         .child(
@@ -575,9 +569,9 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         .child(inbox_row.build(k).key("nav-inbox"))
         .child(bookmarked_row.build(k).key("nav-bookmarked"))
         .child(proposals_row.build(k).key("nav-proposals"))
-        .child(el().h(8.0).a11y_hidden())
+        .child(el().h(12.0).a11y_hidden())
         .section(filters_section)
-        .child(el().h(8.0).a11y_hidden())
+        .child(el().h(12.0).a11y_hidden())
         .section(sources_section)
         .footer(sidebar_footer)
         .build(k);
@@ -603,7 +597,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
                 .edge(14.0)
                 .gap(6.0)
                 .in_header()
-                .unread(s.unread_matched_count > 0),
+                .unread(s.unread_inbox_count > 0),
         )
         .pane_motion(
             PaneMotion::new()

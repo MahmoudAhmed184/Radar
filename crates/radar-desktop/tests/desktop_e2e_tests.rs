@@ -187,7 +187,7 @@ async fn end_to_end_scrape_sse_catchup_quiet_hours_and_local_fallback() {
     );
     // Still only 1 popup dispatched (from Nafezly before quiet hours).
     assert_eq!(sink.job_notifications.lock().unwrap().len(), 1);
-    let badge_during_quiet = desktop_store.unread_matched_count().unwrap();
+    let badge_during_quiet = desktop_store.unread_inbox_count().unwrap();
     assert!(badge_during_quiet > 1);
 
     // 3. Advance clock PAST quiet hours (08:00 EET == 06:00 UTC): no suppressed popups replay!
@@ -199,12 +199,12 @@ async fn end_to_end_scrape_sse_catchup_quiet_hours_and_local_fallback() {
     let first_id = kafiil_jobs[0].id;
     desktop_store.set_job_read(first_id, true).unwrap();
     engine.refresh_unread_badge();
-    assert!(desktop_store.unread_matched_count().unwrap() < badge_during_quiet);
+    assert!(desktop_store.unread_inbox_count().unwrap() < badge_during_quiet);
 
     // 4. Switch Khamsat to local residential-IP fallback -> pauses Khamsat on server,
     //    runs local scraper directly, matches active "sql" filter, persists as LocalFallback,
     //    dispatches notification (now outside quiet hours), and increments unread badge.
-    let badge_before_local = desktop_store.unread_matched_count().unwrap();
+    let badge_before_local = desktop_store.unread_inbox_count().unwrap();
     let notifs_before_local = sink.job_notifications.lock().unwrap().len();
     engine
         .set_platform_local_fallback(Platform::Khamsat, true)
@@ -231,7 +231,7 @@ async fn end_to_end_scrape_sse_catchup_quiet_hours_and_local_fallback() {
     );
     assert!(khamsat_jobs.iter().any(|j| j.is_matched));
     assert!(sink.job_notifications.lock().unwrap().len() > notifs_before_local);
-    assert!(desktop_store.unread_matched_count().unwrap() > badge_before_local);
+    assert!(desktop_store.unread_inbox_count().unwrap() > badge_before_local);
 
     let _ = stop_tx.send(true);
     let _ = sse_task.await;

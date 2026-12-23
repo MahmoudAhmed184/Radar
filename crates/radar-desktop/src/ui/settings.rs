@@ -1,6 +1,9 @@
 use crate::engine::ServerConnectionState;
 use crate::ui::state::{AppState, SettingsTab};
-use crate::ui::theme::{health_dot_color, pill_kit, platform_tile, status_dot};
+use crate::ui::theme::{
+    danger_color, health_dot_color, pill_kit, platform_tile, status_dot, success_color,
+    warning_color,
+};
 use radar_core::{HealthStatus, Platform, PlatformHealth, ThemeMode, is_within_eet_window};
 use rune::{El, ScrollSpec, TextEdit, Tx, col, el, icon, row, spacer, text};
 use rune_kit::{
@@ -43,9 +46,9 @@ fn setting_row(label: impl Into<String>, desc: Option<&str>, trailing: El, k: &K
     row()
         .w_full()
         .min_w(0.0)
-        .px(14.0)
-        .py(11.0)
-        .gap(12.0)
+        .px(16.0)
+        .py(14.0)
+        .gap(16.0)
         .center_y()
         .child(left)
         .child(trailing)
@@ -61,7 +64,7 @@ fn time_input(
 ) -> El {
     TextInput::new(edit)
         .label(label)
-        .width(Some(66.0))
+        .width(Some(76.0))
         .on_edit(accessor)
         .on_submit(on_submit)
         .build(k)
@@ -138,7 +141,9 @@ fn format_source_line(
                     })
                     .unwrap_or_else(|| "Queued".into()),
             };
-            let detail = if blocks > 0 {
+            let detail = if blocks == 1 {
+                format!("1 block · {saved} saved")
+            } else if blocks > 1 {
                 format!("{blocks} blocks · {saved} saved")
             } else {
                 format!("Azure server · {saved} saved")
@@ -297,7 +302,7 @@ fn server_pane(s: &AppState, k: &Kit) -> El {
         ServerConnectionState::Connected { .. } => {
             format!("Connected · seq {}", s.last_synced_seq_id)
         }
-        ServerConnectionState::Connecting { .. } => "Connecting…".into(),
+        ServerConnectionState::Connecting { .. } => "Connecting".into(),
         ServerConnectionState::Error { .. } => "Unreachable".into(),
         ServerConnectionState::Disconnected => "Disconnected".into(),
     };
@@ -308,7 +313,7 @@ fn server_pane(s: &AppState, k: &Kit) -> El {
         .child(
             TextInput::new(&s.server_url_input)
                 .label("Tailscale server URL")
-                .width(Some(196.0))
+                .width(Some(240.0))
                 .invalid(s.server_url_error.is_some())
                 .on_edit(|st: &mut AppState| &mut st.server_url_input)
                 .on_change(|st: &mut AppState, _| st.server_url_error = None)
@@ -411,7 +416,7 @@ fn server_pane(s: &AppState, k: &Kit) -> El {
                 .role("status")
                 .title("Outside server scrape window")
                 .description(format!(
-                    "Scheduled for {}–{} EET.",
+                    "Scheduled for {}–{} EET",
                     snap.config.window_start_eet, snap.config.window_end_eet
                 ))
                 .build(k)
@@ -487,9 +492,9 @@ fn sources_pane(s: &AppState, k: &Kit) -> El {
                 .key(format!("health-row-{}", plat.as_str()))
                 .w_full()
                 .min_w(0.0)
-                .px(14.0)
-                .py(11.0)
-                .gap(10.0)
+                .px(16.0)
+                .py(14.0)
+                .gap(12.0)
                 .center_y()
                 .child(platform_tile(plat, 18.0, k))
                 .child(
@@ -549,7 +554,7 @@ fn storage_pane(s: &AppState, k: &Kit) -> El {
                 Some("Local offline archive"),
                 text("Active")
                     .font(k.ty.caption().mono())
-                    .color(k.c.success.icon),
+                    .color(success_color(k)),
                 k,
             ),
             setting_row(
@@ -562,9 +567,9 @@ fn storage_pane(s: &AppState, k: &Kit) -> El {
                 })
                 .font(k.ty.caption().mono())
                 .color(if s.kwallet_ready {
-                    k.c.success.icon
+                    success_color(k)
                 } else {
-                    k.c.warning.icon
+                    warning_color(k)
                 }),
                 k,
             ),
@@ -579,29 +584,29 @@ pub fn build_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
     }
 
     let conn_dot = match &s.connection_state {
-        ServerConnectionState::Connected { .. } => k.c.success.icon,
-        ServerConnectionState::Connecting { .. } => k.c.warning.icon,
+        ServerConnectionState::Connected { .. } => success_color(k),
+        ServerConnectionState::Connecting { .. } => warning_color(k),
         ServerConnectionState::Error { .. } | ServerConnectionState::Disconnected => {
-            k.c.danger.icon
+            danger_color(k)
         }
     };
     let source_issue = any_source_issue(s).map(|st| health_dot_color(st, k));
 
     let mut nav = col()
         .key("settings-nav")
-        .w(172.0)
+        .w(196.0)
         .h_full()
         .fill(k.c.layer_01)
-        .px(8.0)
-        .py(12.0)
-        .gap(2.0)
+        .px(12.0)
+        .py(16.0)
+        .gap(4.0)
         .child(
             row()
                 .w_full()
                 .px(8.0)
-                .pb(10.0)
+                .pb(12.0)
                 .center_y()
-                .child(text("Settings").font(k.ty.ui_medium).color(k.c.text_base))
+                .child(text("Settings").font(k.ty.body_medium).color(k.c.text_base))
                 .child(spacer())
                 .child(Keybind::new(&["Esc"]).build(k)),
         );
@@ -682,14 +687,14 @@ pub fn build_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
                 .child(
                     row()
                         .w_full()
-                        .px(18.0)
-                        .pt(14.0)
-                        .pb(12.0)
-                        .gap(10.0)
+                        .px(24.0)
+                        .pt(20.0)
+                        .pb(16.0)
+                        .gap(12.0)
                         .center_y()
                         .child(
                             col()
-                                .gap(1.0)
+                                .gap(2.0)
                                 .grow(1.0)
                                 .min_w(0.0)
                                 .child(
@@ -724,15 +729,15 @@ pub fn build_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
                         .scroll(ScrollSpec {
                             stick_bottom: false,
                         })
-                        .child(col().w_full().padding(16.0).child(pane))
+                        .child(col().w_full().padding(20.0).child(pane))
                         .scroll_bar(k),
                 ),
         );
 
     Dialog::new("settings", "Settings")
         .open(true)
-        .width(650.0)
-        .height(424.0)
+        .width(780.0)
+        .height(540.0)
         .header(false)
         .on_close(|st: &mut AppState| st.settings_open = false)
         .child(body)
