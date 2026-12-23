@@ -1,7 +1,10 @@
+use chrono::{TimeZone, Utc};
+use radar_core::{Platform, PlatformHealth};
+use radar_desktop::ServerConnectionState;
 use radar_desktop::ui::state::{ActiveView, AppState};
 use radar_desktop::ui::view;
 use radar_storage::JobListFilter;
-use rune::{Env, Runtime};
+use rune::{Env, Runtime, TextEdit};
 
 fn init_demo() -> AppState {
     let mut s = AppState::empty();
@@ -404,4 +407,216 @@ fn sidebar_collapses_to_zero_animates_reopens_and_persists_across_reload() {
                 .sidebar_collapsed
         );
     }
+}
+
+fn elem_of(rt: &Runtime<AppState>, key: &str) -> rune::ElementInfo {
+    rt.elements()
+        .into_iter()
+        .find(|e| !e.exiting && e.key.as_deref() == Some(key))
+        .unwrap_or_else(|| panic!("missing element with key '{key}'"))
+}
+
+fn has_elem(rt: &Runtime<AppState>, key: &str) -> bool {
+    rt.elements()
+        .iter()
+        .any(|e| !e.exiting && e.key.as_deref() == Some(key))
+}
+
+fn text_inside(rt: &Runtime<AppState>, parent_key: &str) -> String {
+    let all = rt.elements();
+    let p = all
+        .iter()
+        .position(|e| e.key.as_deref() == Some(parent_key) && !e.exiting)
+        .unwrap_or_else(|| panic!("missing parent element '{parent_key}'"));
+    let within = |mut i: usize| {
+        if i == p {
+            return true;
+        }
+        while let Some(up) = all[i].parent {
+            if up == p {
+                return true;
+            }
+            i = up;
+        }
+        false
+    };
+    let mut parts = Vec::new();
+    for (i, e) in all.iter().enumerate() {
+        if e.exiting || !within(i) {
+            continue;
+        }
+        if let Some(t) = &e.text {
+            parts.push(t.as_str());
+        }
+        if let Some(l) = &e.label {
+            parts.push(l.as_str());
+        }
+    }
+    parts.join(" ")
+}
+
+#[test]
+fn settings_connection_badge_states_callout_and_invalid_url_rejection() {
+    let env = Env {
+        system_dark: true,
+        scale: 1.0,
+    };
+    let mut rt = Runtime::new(init_demo(), view, (1280.0, 800.0), env);
+    rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
+    tap(&mut rt, "nav-settings");
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+
+    // Connected state from demo seed.
+    let badge = elem_of(&rt, "server-conn-badge");
+    assert_eq!(badge.role, "status");
+    assert_eq!(badge.label.as_deref(), Some("Connected"));
+    assert!(
+        elem_of(&rt, "sidebar-conn-status")
+            .text
+            .as_deref()
+            .is_some_and(|t| t.contains("Live SSE"))
+    );
+    assert!(!elem_of(&rt, "server-url-save").disabled);
+
+    // Invalid URL rejection surfaces alert callout and keeps status error.
+    rt.state.server_url_input = TextEdit::new("ftp://bad.example");
+    tap(&mut rt, "server-url-save");
+    assert!(rt.state.server_url_error.is_some());
+    assert_eq!(elem_of(&rt, "server-url-error-callout").role, "alert");
+    assert!(rt.state.status_message.contains("http:// or https://"));
+
+    // Connecting state shows subtle badge, disables Connect button, and keeps cards aligned.
+    rt.state.server_url_error = None;
+    rt.state.server_health = None;
+    rt.state.connection_state = ServerConnectionState::Connecting {
+        url: "http://100.64.0.1:8787".into(),
+    };
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+    let connecting_badge = elem_of(&rt, "server-conn-badge");
+    assert_eq!(connecting_badge.role, "status");
+    assert_eq!(connecting_badge.label.as_deref(), Some("Connecting…"));
+    assert!(elem_of(&rt, "server-url-save").disabled);
+    assert!(
+        elem_of(&rt, "sidebar-conn-status")
+            .text
+            .as_deref()
+            .is_some_and(|t| t.contains("Connecting…"))
+    );
+    assert_settings_top_cards_aligned(&rt, "1280x800 connecting");
+
+    // Error state shows Disconnected badge, alert callout with Retry button, and unreachable copy.
+    rt.state.connection_state = ServerConnectionState::Error {
+        url: "http://100.64.0.1:8787".into(),
+        message: "connection refused".into(),
+    };
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+    let err_badge = elem_of(&rt, "server-conn-badge");
+    assert_eq!(err_badge.role, "status");
+    assert_eq!(err_badge.label.as_deref(), Some("Disconnected"));
+    assert_eq!(elem_of(&rt, "server-error-callout").role, "alert");
+    assert!(has_elem(&rt, "server-retry-btn"));
+    assert!(
+        elem_of(&rt, "sidebar-conn-status")
+            .text
+            .as_deref()
+            .is_some_and(|t| t.contains("Unreachable"))
+    );
+    let err_row = text_inside(&rt, "health-row-mostaql");
+    assert!(err_row.contains("Unreachable"));
+    assert!(!err_row.contains("Operating normally"));
+    assert_settings_top_cards_aligned(&rt, "1280x800 error");
+
+    // Disconnected state avoids claiming "Operating normally".
+    rt.state.connection_state = ServerConnectionState::Disconnected;
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert_eq!(
+        elem_of(&rt, "server-conn-badge").label.as_deref(),
+        Some("Disconnected")
+    );
+    assert!(
+        elem_of(&rt, "sidebar-conn-status")
+            .text
+            .as_deref()
+            .is_some_and(|t| t.contains("Disconnected"))
+    );
+    let disc_row = text_inside(&rt, "health-row-mostaql");
+    assert!(disc_row.contains("Not connected to a Radar server"));
+    assert!(!disc_row.contains("Operating normally"));
+}
+
+#[test]
+fn settings_idle_window_callout_and_accurate_idle_reasons() {
+    let env = Env {
+        system_dark: true,
+        scale: 1.0,
+    };
+    let mut s = init_demo();
+    s.active_view = ActiveView::Settings;
+    s.connection_state = ServerConnectionState::Connected {
+        url: "http://127.0.0.1:8787".into(),
+        sse_live: true,
+    };
+    // 01:00 UTC == 03:00 EET (outside 09:00–21:00 EET).
+    let outside_window = Utc.with_ymd_and_hms(2026, 12, 23, 1, 0, 0).unwrap();
+    let snap = s.server_health.as_mut().unwrap();
+    snap.config.window_start_eet = "09:00".into();
+    snap.config.window_end_eet = "21:00".into();
+    snap.config.global_paused = false;
+    snap.config.enabled_platforms = vec![Platform::Mostaql, Platform::Kafiil];
+    snap.server_time = outside_window;
+    snap.platforms = Platform::ALL.into_iter().map(PlatformHealth::new).collect();
+    for entry in &mut s.local_fallbacks {
+        entry.enabled = entry.platform == Platform::Nafezly;
+        entry.health = PlatformHealth::new(entry.platform);
+    }
+
+    let mut rt = Runtime::new(s, view, (1280.0, 800.0), env);
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+
+    assert_eq!(elem_of(&rt, "server-window-callout").role, "status");
+    assert!(text_inside(&rt, "server-window-callout").contains("09:00–21:00 EET"));
+
+    let mostaql_text = text_inside(&rt, "health-row-mostaql");
+    let khamsat_text = text_inside(&rt, "health-row-khamsat");
+    let nafezly_text = text_inside(&rt, "health-row-nafezly");
+    assert!(mostaql_text.contains("Waiting for 09:00–21:00 EET window"));
+    assert!(khamsat_text.contains("Disabled on server"));
+    assert!(nafezly_text.contains("Queued — awaiting first local probe"));
+    for txt in [&mostaql_text, &khamsat_text, &nafezly_text] {
+        assert!(!txt.contains("Operating normally"));
+    }
+
+    // 10:00 UTC == 12:00 EET (inside 09:00–21:00 EET).
+    rt.state.server_health.as_mut().unwrap().server_time =
+        Utc.with_ymd_and_hms(2026, 12, 23, 10, 0, 0).unwrap();
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(!has_elem(&rt, "server-window-callout"));
+    let queued_text = text_inside(&rt, "health-row-mostaql");
+    assert!(queued_text.contains("Awaiting first probe"));
+    assert!(!queued_text.contains("Operating normally"));
+
+    // Global scraping paused state.
+    rt.state
+        .server_health
+        .as_mut()
+        .unwrap()
+        .config
+        .global_paused = true;
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(text_inside(&rt, "health-row-mostaql").contains("Global scraping paused"));
 }

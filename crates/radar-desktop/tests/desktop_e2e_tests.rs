@@ -4,7 +4,8 @@ use radar_core::{
     JobSource, KeywordMode, NotificationState, NotificationTraySink, Platform, QuietHoursConfig,
     ScrapedJob, ServerHealthSnapshot, TransportError, TriageStatus,
 };
-use radar_desktop::{DesktopEngine, SecretStore};
+use radar_desktop::ui::state::AppState as DesktopUiState;
+use radar_desktop::{DesktopEngine, SecretStore, ServerConnectionState, validate_server_url};
 use radar_server::{AppState, build_router};
 use radar_storage::{DesktopStore, JobListFilter, ServerStore};
 use std::collections::BTreeMap;
@@ -279,4 +280,253 @@ fn spawn_local_fallback_loops_works_without_ambient_tokio_runtime() {
 
     let _ = stop_tx.send(true);
     rt.shutdown_timeout(std::time::Duration::from_secs(2));
+}
+
+#[test]
+fn validate_server_url_rejects_bad_urls_and_normalizes_valid_ones() {
+    for bad in [
+        "",
+        "   ",
+        "ftp://100.64.0.1:8787",
+        "100.64.0.1:8787",
+        "http://",
+        "http://100.64.0.1:8787?a=1",
+        "http://100.64.0.1:8787#frag",
+    ] {
+        assert!(
+            validate_server_url(bad).is_err(),
+            "expected invalid URL: {bad:?}"
+        );
+    }
+
+    assert_eq!(
+        validate_server_url("http://100.64.0.1:8787/").unwrap(),
+        "http://100.64.0.1:8787"
+    );
+    assert_eq!(
+        validate_server_url("  https://radar.ts.net///  ").unwrap(),
+        "https://radar.ts.net"
+    );
+}
+
+#[tokio::test]
+async fn failed_connect_clears_stale_health_and_ignores_stale_generation() {
+    let dir = tempdir().unwrap();
+    let server_store = ServerStore::open(dir.path().join("server.db")).unwrap();
+    let desktop_store = DesktopStore::open(dir.path().join("desktop.db")).unwrap();
+    let clock = FakeClock::new(Utc.with_ymd_and_hms(2026, 12, 23, 10, 0, 0).unwrap());
+    let transport: Arc<dyn HttpTransport> = Arc::new(FixtureTransport);
+    let sink = Arc::new(RecordingSink::default());
+
+    let server_state = Arc::new(AppState::new(
+        server_store,
+        Arc::clone(&transport),
+        clock.clone(),
+    ));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let live_url = format!("http://{}", listener.local_addr().unwrap());
+    let router = build_router(Arc::clone(&server_state));
+    let server_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+
+    // Reserve and release an ephemeral port so connects immediately fail with refused.
+    let dead_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dead_url = format!("http://{}", dead_listener.local_addr().unwrap());
+    drop(dead_listener);
+
+    let engine = DesktopEngine::new(desktop_store.clone(), transport, clock, sink);
+    let _ = engine.set_server_url(&live_url).unwrap();
+    engine.fetch_server_health().await.unwrap();
+    assert!(engine.cached_server_health().is_some());
+    assert_eq!(
+        engine.connection_state(),
+        ServerConnectionState::Connected {
+            url: live_url.clone(),
+            sse_live: false,
+        }
+    );
+
+    // Invalid URL via AppState leaves persisted URL intact.
+    let mut ui = DesktopUiState::from_engine(
+        engine.clone(),
+        tokio::runtime::Handle::current(),
+        true,
+        false,
+    );
+    ui.server_url_input = rune::TextEdit::new("not-a-url");
+    ui.save_server_url();
+    assert!(ui.server_url_error.is_some());
+    assert_eq!(
+        desktop_store.get_sync_state().unwrap().server_base_url,
+        live_url
+    );
+
+    // Switching to dead URL clears stale health immediately and records Error on fetch.
+    let (stale_gen, _) = engine.set_server_url(&dead_url).unwrap();
+    assert!(engine.cached_server_health().is_none());
+    assert_eq!(
+        engine.connection_state(),
+        ServerConnectionState::Connecting {
+            url: dead_url.clone()
+        }
+    );
+    assert!(engine.fetch_server_health().await.is_err());
+    assert!(engine.cached_server_health().is_none());
+    assert!(matches!(
+        engine.connection_state(),
+        ServerConnectionState::Error { url, .. } if url == dead_url
+    ));
+
+    // Reconnecting to live server ignores a late failure from the stale generation.
+    let _ = engine.set_server_url(&live_url).unwrap();
+    engine.fetch_server_health().await.unwrap();
+    let live_status = engine.latest_status_message().unwrap();
+    assert!(
+        engine
+            .fetch_server_health_for_generation(stale_gen, &dead_url)
+            .await
+            .is_err()
+    );
+    assert!(engine.cached_server_health().is_some());
+    assert_eq!(
+        engine.connection_state(),
+        ServerConnectionState::Connected {
+            url: live_url,
+            sse_live: false,
+        }
+    );
+    assert_eq!(engine.latest_status_message().unwrap(), live_status);
+
+    server_task.abort();
+}
+
+#[tokio::test]
+async fn sse_loop_restarts_immediately_when_switching_from_dead_or_hanging_url() {
+    let dir = tempdir().unwrap();
+    let server_store = ServerStore::open(dir.path().join("server.db")).unwrap();
+    let desktop_store = DesktopStore::open(dir.path().join("desktop.db")).unwrap();
+    let clock = FakeClock::new(Utc.with_ymd_and_hms(2026, 12, 23, 10, 0, 0).unwrap());
+    let transport: Arc<dyn HttpTransport> = Arc::new(FixtureTransport);
+    let sink = Arc::new(RecordingSink::default());
+
+    let server_state = Arc::new(AppState::new(
+        server_store,
+        Arc::clone(&transport),
+        clock.clone(),
+    ));
+    server_state
+        .store
+        .update_schedule("00:00", "00:00")
+        .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let live_url = format!("http://{}", listener.local_addr().unwrap());
+    let router = build_router(Arc::clone(&server_state));
+    let server_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+
+    // Hanging TCP listener keeps sockets open without sending HTTP headers.
+    let hang_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let hang_url = format!("http://{}", hang_listener.local_addr().unwrap());
+    let hang_task = tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((stream, _)) = hang_listener.accept().await {
+            held.push(stream);
+        }
+    });
+
+    // Immediately refused port triggers the 2s backoff sleep path.
+    let dead_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dead_url = format!("http://{}", dead_listener.local_addr().unwrap());
+    drop(dead_listener);
+
+    desktop_store.set_server_base_url(&dead_url).unwrap();
+    let engine = DesktopEngine::new(desktop_store.clone(), transport, clock, sink);
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let sse_engine = engine.clone();
+    let sse_task = tokio::spawn(async move {
+        sse_engine.run_sse_loop(stop_rx).await;
+    });
+
+    // Wait until the refused dead port puts run_sse_loop into its 2s backoff sleep.
+    let wait_err = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+    while !matches!(engine.connection_state(), ServerConnectionState::Error { .. }) {
+        assert!(
+            tokio::time::Instant::now() < wait_err,
+            "expected Error state for dead server URL"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+
+    // Switching from refused URL (backoff sleep) to live server connects in well under 2s.
+    let switch_start = tokio::time::Instant::now();
+    engine.set_server_url(&live_url).unwrap();
+    loop {
+        if let ServerConnectionState::Connected {
+            url,
+            sse_live: true,
+        } = engine.connection_state()
+            && url == live_url
+        {
+            break;
+        }
+        assert!(
+            switch_start.elapsed() < std::time::Duration::from_millis(1200),
+            "expected immediate SSE reconnect from backoff, got {:?}",
+            engine.connection_state()
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+
+    // Switching to a hanging server and immediately back to live server cancels the hung request.
+    engine.set_server_url(&hang_url).unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert_eq!(
+        engine.connection_state(),
+        ServerConnectionState::Connecting {
+            url: hang_url.clone()
+        }
+    );
+
+    let hang_switch_start = tokio::time::Instant::now();
+    engine.set_server_url(&live_url).unwrap();
+    loop {
+        if let ServerConnectionState::Connected {
+            url,
+            sse_live: true,
+        } = engine.connection_state()
+            && url == live_url
+        {
+            break;
+        }
+        assert!(
+            hang_switch_start.elapsed() < std::time::Duration::from_secs(3),
+            "expected immediate SSE reconnect from hung server, got {:?}",
+            engine.connection_state()
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+
+    // Confirm live SSE stream actually delivers new jobs after reconnect.
+    server_state.run_poll_once(Platform::Nafezly).await.unwrap();
+    let wait_job = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        let jobs = desktop_store
+            .list_jobs(JobListFilter::All, Some(Platform::Nafezly), 50)
+            .unwrap();
+        if !jobs.is_empty() {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < wait_job,
+            "expected Nafezly job over reconnected SSE stream"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+
+    let _ = stop_tx.send(true);
+    let _ = sse_task.await;
+    hang_task.abort();
+    server_task.abort();
 }
