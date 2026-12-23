@@ -455,19 +455,25 @@ fn text_inside(rt: &Runtime<AppState>, parent_key: &str) -> String {
     parts.join(" ")
 }
 
-#[test]
-fn settings_connection_badge_states_callout_and_invalid_url_rejection() {
+fn render_settings(s: AppState) -> Runtime<AppState> {
     let env = Env {
         system_dark: true,
         scale: 1.0,
     };
-    let mut rt = Runtime::new(init_demo(), view, (1280.0, 800.0), env);
-    rt.frame(0.0);
-    rt.frame(1.0 / 60.0);
-    tap(&mut rt, "nav-settings");
+    let mut rt = Runtime::new(s, view, (1280.0, 800.0), env);
     for _ in 0..3 {
         rt.frame(1.0 / 60.0);
     }
+    rt
+}
+
+#[test]
+fn settings_connection_badge_states_callout_and_invalid_url_rejection() {
+    let mut rt = render_settings({
+        let mut s = init_demo();
+        s.active_view = ActiveView::Settings;
+        s
+    });
 
     // Connected state from demo seed.
     let badge = elem_of(&rt, "server-conn-badge");
@@ -489,14 +495,14 @@ fn settings_connection_badge_states_callout_and_invalid_url_rejection() {
     assert!(rt.state.status_message.contains("http:// or https://"));
 
     // Connecting state shows subtle badge, disables Connect button, and keeps cards aligned.
-    rt.state.server_url_error = None;
-    rt.state.server_health = None;
-    rt.state.connection_state = ServerConnectionState::Connecting {
+    let mut connecting_state = init_demo();
+    connecting_state.active_view = ActiveView::Settings;
+    connecting_state.server_url_error = None;
+    connecting_state.server_health = None;
+    connecting_state.connection_state = ServerConnectionState::Connecting {
         url: "http://100.64.0.1:8787".into(),
     };
-    for _ in 0..3 {
-        rt.frame(1.0 / 60.0);
-    }
+    let rt = render_settings(connecting_state);
     let connecting_badge = elem_of(&rt, "server-conn-badge");
     assert_eq!(connecting_badge.role, "status");
     assert_eq!(connecting_badge.label.as_deref(), Some("Connecting…"));
@@ -510,13 +516,14 @@ fn settings_connection_badge_states_callout_and_invalid_url_rejection() {
     assert_settings_top_cards_aligned(&rt, "1280x800 connecting");
 
     // Error state shows Disconnected badge, alert callout with Retry button, and unreachable copy.
-    rt.state.connection_state = ServerConnectionState::Error {
+    let mut error_state = init_demo();
+    error_state.active_view = ActiveView::Settings;
+    error_state.server_health = None;
+    error_state.connection_state = ServerConnectionState::Error {
         url: "http://100.64.0.1:8787".into(),
         message: "connection refused".into(),
     };
-    for _ in 0..3 {
-        rt.frame(1.0 / 60.0);
-    }
+    let rt = render_settings(error_state);
     let err_badge = elem_of(&rt, "server-conn-badge");
     assert_eq!(err_badge.role, "status");
     assert_eq!(err_badge.label.as_deref(), Some("Disconnected"));
@@ -534,10 +541,11 @@ fn settings_connection_badge_states_callout_and_invalid_url_rejection() {
     assert_settings_top_cards_aligned(&rt, "1280x800 error");
 
     // Disconnected state avoids claiming "Operating normally".
-    rt.state.connection_state = ServerConnectionState::Disconnected;
-    for _ in 0..3 {
-        rt.frame(1.0 / 60.0);
-    }
+    let mut disc_state = init_demo();
+    disc_state.active_view = ActiveView::Settings;
+    disc_state.server_health = None;
+    disc_state.connection_state = ServerConnectionState::Disconnected;
+    let rt = render_settings(disc_state);
     assert_eq!(
         elem_of(&rt, "server-conn-badge").label.as_deref(),
         Some("Disconnected")
@@ -555,35 +563,29 @@ fn settings_connection_badge_states_callout_and_invalid_url_rejection() {
 
 #[test]
 fn settings_idle_window_callout_and_accurate_idle_reasons() {
-    let env = Env {
-        system_dark: true,
-        scale: 1.0,
+    let base_idle_state = |hour_utc: u32, global_paused: bool| {
+        let mut s = init_demo();
+        s.active_view = ActiveView::Settings;
+        s.connection_state = ServerConnectionState::Connected {
+            url: "http://127.0.0.1:8787".into(),
+            sse_live: true,
+        };
+        let snap = s.server_health.as_mut().unwrap();
+        snap.config.window_start_eet = "09:00".into();
+        snap.config.window_end_eet = "21:00".into();
+        snap.config.global_paused = global_paused;
+        snap.config.enabled_platforms = vec![Platform::Mostaql, Platform::Kafiil];
+        snap.server_time = Utc.with_ymd_and_hms(2026, 12, 23, hour_utc, 0, 0).unwrap();
+        snap.platforms = Platform::ALL.into_iter().map(PlatformHealth::new).collect();
+        for entry in &mut s.local_fallbacks {
+            entry.enabled = entry.platform == Platform::Nafezly;
+            entry.health = PlatformHealth::new(entry.platform);
+        }
+        s
     };
-    let mut s = init_demo();
-    s.active_view = ActiveView::Settings;
-    s.connection_state = ServerConnectionState::Connected {
-        url: "http://127.0.0.1:8787".into(),
-        sse_live: true,
-    };
+
     // 01:00 UTC == 03:00 EET (outside 09:00–21:00 EET).
-    let outside_window = Utc.with_ymd_and_hms(2026, 12, 23, 1, 0, 0).unwrap();
-    let snap = s.server_health.as_mut().unwrap();
-    snap.config.window_start_eet = "09:00".into();
-    snap.config.window_end_eet = "21:00".into();
-    snap.config.global_paused = false;
-    snap.config.enabled_platforms = vec![Platform::Mostaql, Platform::Kafiil];
-    snap.server_time = outside_window;
-    snap.platforms = Platform::ALL.into_iter().map(PlatformHealth::new).collect();
-    for entry in &mut s.local_fallbacks {
-        entry.enabled = entry.platform == Platform::Nafezly;
-        entry.health = PlatformHealth::new(entry.platform);
-    }
-
-    let mut rt = Runtime::new(s, view, (1280.0, 800.0), env);
-    for _ in 0..3 {
-        rt.frame(1.0 / 60.0);
-    }
-
+    let rt = render_settings(base_idle_state(1, false));
     assert_eq!(elem_of(&rt, "server-window-callout").role, "status");
     assert!(text_inside(&rt, "server-window-callout").contains("09:00–21:00 EET"));
 
@@ -598,25 +600,13 @@ fn settings_idle_window_callout_and_accurate_idle_reasons() {
     }
 
     // 10:00 UTC == 12:00 EET (inside 09:00–21:00 EET).
-    rt.state.server_health.as_mut().unwrap().server_time =
-        Utc.with_ymd_and_hms(2026, 12, 23, 10, 0, 0).unwrap();
-    for _ in 0..3 {
-        rt.frame(1.0 / 60.0);
-    }
+    let rt = render_settings(base_idle_state(10, false));
     assert!(!has_elem(&rt, "server-window-callout"));
     let queued_text = text_inside(&rt, "health-row-mostaql");
     assert!(queued_text.contains("Awaiting first probe"));
     assert!(!queued_text.contains("Operating normally"));
 
     // Global scraping paused state.
-    rt.state
-        .server_health
-        .as_mut()
-        .unwrap()
-        .config
-        .global_paused = true;
-    for _ in 0..3 {
-        rt.frame(1.0 / 60.0);
-    }
+    let rt = render_settings(base_idle_state(10, true));
     assert!(text_inside(&rt, "health-row-mostaql").contains("Global scraping paused"));
 }

@@ -40,7 +40,10 @@ fn format_health_description(
                     .clone()
                     .unwrap_or_else(|| "Operating normally".into()),
             ),
-            _ => ("Local IP".into(), "Queued — awaiting first local probe".into()),
+            _ => (
+                "Local IP".into(),
+                "Queued — awaiting first local probe".into(),
+            ),
         }
     } else {
         match &s.connection_state {
@@ -102,13 +105,15 @@ fn format_health_description(
                             .and_then(|h| h.last_http_status)
                             .map(|c| format!("HTTP {c}"))
                             .unwrap_or_else(|| "Queued".into());
-                        let err = health.and_then(|h| h.last_error.clone()).unwrap_or_else(|| {
-                            if health.and_then(|h| h.last_http_status).is_some() {
-                                "Operating normally".into()
-                            } else {
-                                "Awaiting first probe".into()
-                            }
-                        });
+                        let err = health
+                            .and_then(|h| h.last_error.clone())
+                            .unwrap_or_else(|| {
+                                if health.and_then(|h| h.last_http_status).is_some() {
+                                    "Operating normally".into()
+                                } else {
+                                    "Awaiting first probe".into()
+                                }
+                            });
                         (http, err)
                     }
                 } else {
@@ -275,21 +280,17 @@ pub fn view(s: &AppState, k: &Kit, compact: bool) -> El {
         "section-remote",
         remote_title,
         Some(
-            row()
-                .gap(6.0)
-                .center_y()
-                .child(conn_badge)
-                .child(
-                    Button::new(pause_label)
-                        .variant(if server_paused {
-                            ButtonVariant::Contrast
-                        } else {
-                            ButtonVariant::Neutral
-                        })
-                        .on_press(|st: &mut AppState| st.toggle_server_pause())
-                        .build(k)
-                        .key("server-pause-toggle"),
-                ),
+            row().gap(6.0).center_y().child(conn_badge).child(
+                Button::new(pause_label)
+                    .variant(if server_paused {
+                        ButtonVariant::Contrast
+                    } else {
+                        ButtonVariant::Neutral
+                    })
+                    .on_press(|st: &mut AppState| st.toggle_server_pause())
+                    .build(k)
+                    .key("server-pause-toggle"),
+            ),
         ),
         vec![
             el().key("server-url-row")

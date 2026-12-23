@@ -451,7 +451,10 @@ async fn sse_loop_restarts_immediately_when_switching_from_dead_or_hanging_url()
 
     // Wait until the refused dead port puts run_sse_loop into its 2s backoff sleep.
     let wait_err = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
-    while !matches!(engine.connection_state(), ServerConnectionState::Error { .. }) {
+    while !matches!(
+        engine.connection_state(),
+        ServerConnectionState::Error { .. }
+    ) {
         assert!(
             tokio::time::Instant::now() < wait_err,
             "expected Error state for dead server URL"

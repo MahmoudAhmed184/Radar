@@ -232,7 +232,9 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
 
     let conn_label = match &s.connection_state {
         ServerConnectionState::Connected { sse_live: true, .. } => "Live SSE",
-        ServerConnectionState::Connected { sse_live: false, .. } => "Connected",
+        ServerConnectionState::Connected {
+            sse_live: false, ..
+        } => "Connected",
         ServerConnectionState::Connecting { .. } => "Connecting…",
         ServerConnectionState::Error { .. } => "Unreachable",
         ServerConnectionState::Disconnected => "Disconnected",

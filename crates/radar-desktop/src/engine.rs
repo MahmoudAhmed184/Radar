@@ -164,8 +164,7 @@ impl DesktopEngine {
     fn mark_connecting(&self, generation: u64, url: &str) {
         let changed = {
             let mut t = self.tracker.lock().expect("connection tracker mutex");
-            if t.generation != generation
-                || !matches!(t.state, ServerConnectionState::Disconnected)
+            if t.generation != generation || !matches!(t.state, ServerConnectionState::Disconnected)
             {
                 return;
             }
@@ -344,7 +343,9 @@ impl DesktopEngine {
             if t.generation != generation {
                 return;
             }
-            t.set_status(format!("Connected to {url}, but catch-up failed: {message}"));
+            t.set_status(format!(
+                "Connected to {url}, but catch-up failed: {message}"
+            ));
             true
         };
         if changed {
@@ -355,7 +356,10 @@ impl DesktopEngine {
     /// Runs a health check first (fast-fail when unreachable) followed by job catch-up
     /// for a specific URL generation, surfacing any failure in connection state and status.
     pub async fn connect_for_generation(&self, generation: u64, url: String) {
-        if let Err(err) = self.fetch_server_health_for_generation(generation, &url).await {
+        if let Err(err) = self
+            .fetch_server_health_for_generation(generation, &url)
+            .await
+        {
             warn!(url = %url, error = %err, "server health check failed");
             return;
         }
@@ -793,7 +797,8 @@ impl DesktopEngine {
                 return Err(err);
             }
         };
-        self.fetch_server_health_for_generation(generation, &url).await
+        self.fetch_server_health_for_generation(generation, &url)
+            .await
     }
 
     /// Fetches `/health` for a specific URL generation. Updates cached health, connection state,
