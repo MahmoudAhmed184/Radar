@@ -3,6 +3,20 @@
 All notable changes to Radar are documented in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.3.1] - 2026-12-23
+
+Patch release fixing `Inbox` / `Unread` / `All` filtering and live `is_matched` re-evaluation, enlarging the Settings and Filter Profile dialogs, aligning the sidebar right axis, and completing an `unslop` visual polish pass across Radar v5 desktop (#8).
+
+### Fixed
+- **`Inbox` / `Unread` / `All` rules & live match re-evaluation** (`radar-storage`, `radar-desktop`): Renamed `Others` → `All` and `unread_matched_count` → `unread_inbox_count`. `Inbox`, `Unread`, sidebar badge, and KDE tray badge now filter by `is_matched = 1` when at least one active filter profile exists, and show all non-hidden (or all non-hidden unread) jobs when zero active profiles exist. Creating, editing, toggling, or deleting a filter profile now atomically re-evaluates `is_matched` and `matched_profile_ids_json` across stored jobs without modifying `notification_state` or re-dispatching notifications.
+- **Sidebar alignment & search spacing**: Increased vertical spacing under `Filter jobs` from `7px` to `12px` (`12px` outer padding, `4px` pill gap) and aligned filter rows (`28px` height, `16×16` leading dot box, `.pr(8.0)`, `20×20` `⋯` button) so `+`, `⋯`, primary nav counts, and source health dots share one exact vertical axis.
+- **Grammar & copy polish**: Fixed `"1 blocks"` pluralization, tray tooltip singular/plural phrasing, and removed trailing periods/ellipses on short UI strings.
+
+### Changed
+- **Roomier dialogs**: Enlarged **Settings** dialog (`780×540`, `196px` rail, `240px` server URL field) and **Filter profile** dialog (`660px` wide, full-width platform buttons showing full marketplace names instead of `M M`/`K K`/`N N`/`F F`); both fit unclamped inside `960×620` and `1280×800`.
+- **Calm semantic tokens & typography**: Switched success dots/text from neon `k.c.success.icon` (`#25ff18` dark) to OpenCode's `k.c.success.fg` (`#6bd586` dark / `#198b43` light), added `warning_color`/`danger_color` helpers, switched `DETAIL_TITLE` to `16/24` weight `560` with zero negative tracking, sentence-cased `meta_cell` labels, and added leading OpenCode icons to command palette entries.
+- **Cleanup**: Removed unused `StorageError::InvalidValue` and `JobListFilter::Others`, and deduplicated the filter row `Menu` builder.
+
 ## [0.3.0] - 2026-12-23
 
 Minor release shipping the finalized **Radar v5** desktop UI/UX redesign reusing `rune-kit` and `rune-theme-opencode` components, migrating local SQLite storage to independent job flags, and adding `Auto | Light | Dark` theme persistence.
