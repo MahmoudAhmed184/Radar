@@ -479,13 +479,19 @@ fn khamsat_parser_handles_current_requests_layout_and_detail() {
     let stubs = parser.parse_listing(listing_html);
     assert_eq!(stubs.len(), 1);
     assert_eq!(stubs[0].external_id, "612713");
-    assert_eq!(stubs[0].url, "https://khamsat.com/requests/612713-html-deploy");
+    assert_eq!(
+        stubs[0].url,
+        "https://khamsat.com/requests/612713-html-deploy"
+    );
     assert_eq!(stubs[0].category.as_deref(), Some("برمجة وتطوير"));
     assert_eq!(stubs[0].offers_count, Some(15));
     assert!(stubs[0].posted_at.is_some());
 
     let detail = parser.parse_detail(detail_html);
-    assert_eq!(detail.description.as_deref(), Some("Short request body for HTML deployment."));
+    assert_eq!(
+        detail.description.as_deref(),
+        Some("Short request body for HTML deployment.")
+    );
     assert_eq!(detail.category.as_deref(), Some("برمجة وتطوير"));
     assert_eq!(detail.offers_count, Some(15));
     assert_eq!(detail.posted_raw.as_deref(), Some("2026-12-23T13:17:34Z"));
