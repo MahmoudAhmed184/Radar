@@ -3,6 +3,7 @@ use chrono::Utc;
 use radar_core::{
     DesktopJob, FilterProfile, HealthStatus, JobSource, KeywordMode, LocalFallbackEntry,
     NotificationState, Platform, PlatformHealth, QuietHoursConfig, ScrapedJob, ThemeMode,
+    evaluate_profiles,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use std::path::Path;
@@ -25,7 +26,6 @@ pub enum JobListFilter {
     #[default]
     Inbox,
     Unread,
-    Others,
     Bookmarked,
     Proposals,
     /// All non-hidden jobs (matched and unmatched).
@@ -363,12 +363,22 @@ impl DesktopStore {
         let mut clauses = Vec::new();
         let mut bind_params: Vec<rusqlite::types::Value> = Vec::new();
 
+        let has_active_filters = has_active_filter_profiles_conn(&conn)?;
         match filter {
-            JobListFilter::Inbox => clauses.push("is_hidden = 0 AND is_matched = 1".to_string()),
-            JobListFilter::Unread => {
-                clauses.push("is_hidden = 0 AND is_matched = 1 AND is_read = 0".to_string())
+            JobListFilter::Inbox => {
+                if has_active_filters {
+                    clauses.push("is_hidden = 0 AND is_matched = 1".to_string());
+                } else {
+                    clauses.push("is_hidden = 0".to_string());
+                }
             }
-            JobListFilter::Others => clauses.push("is_hidden = 0 AND is_matched = 0".to_string()),
+            JobListFilter::Unread => {
+                if has_active_filters {
+                    clauses.push("is_hidden = 0 AND is_matched = 1 AND is_read = 0".to_string());
+                } else {
+                    clauses.push("is_hidden = 0 AND is_read = 0".to_string());
+                }
+            }
             JobListFilter::Bookmarked => {
                 clauses.push("is_hidden = 0 AND is_bookmarked = 1".to_string())
             }
@@ -471,14 +481,32 @@ impl DesktopStore {
         Ok(())
     }
 
-    /// Count of visible jobs that matched an active Filter Profile and are still unread.
-    pub fn unread_matched_count(&self) -> Result<u32, StorageError> {
+    /// Returns `true` when at least one enabled Filter Profile exists locally.
+    pub fn has_active_filter_profiles(&self) -> Result<bool, StorageError> {
         let conn = self.conn.lock().expect("desktop db mutex poisoned");
-        let count: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM jobs WHERE is_hidden = 0 AND is_matched = 1 AND is_read = 0",
-            [],
-            |r| r.get(0),
-        )?;
+        has_active_filter_profiles_conn(&conn)
+    }
+
+    /// Re-evaluates `is_matched` and `matched_profile_ids_json` for every stored job against
+    /// currently enabled Filter Profiles without mutating `notification_state` or user flags.
+    pub fn reevaluate_all_jobs(&self) -> Result<usize, StorageError> {
+        let mut conn = self.conn.lock().expect("desktop db mutex poisoned");
+        let tx = conn.transaction()?;
+        let updated = reevaluate_all_jobs_conn(&tx)?;
+        tx.commit()?;
+        Ok(updated)
+    }
+
+    /// Count of visible unread jobs using Inbox rules: matched unread jobs when at least one
+    /// active Filter Profile exists, otherwise all visible unread jobs.
+    pub fn unread_inbox_count(&self) -> Result<u32, StorageError> {
+        let conn = self.conn.lock().expect("desktop db mutex poisoned");
+        let sql = if has_active_filter_profiles_conn(&conn)? {
+            "SELECT COUNT(*) FROM jobs WHERE is_hidden = 0 AND is_matched = 1 AND is_read = 0"
+        } else {
+            "SELECT COUNT(*) FROM jobs WHERE is_hidden = 0 AND is_read = 0"
+        };
+        let count: i64 = conn.query_row(sql, [], |r| r.get(0))?;
         Ok(u32::try_from(count.max(0)).unwrap_or(u32::MAX))
     }
 
@@ -554,8 +582,9 @@ impl DesktopStore {
     }
 
     pub fn create_filter_profile(&self, p: &FilterProfile) -> Result<FilterProfile, StorageError> {
-        let conn = self.conn.lock().expect("desktop db mutex poisoned");
-        conn.execute(
+        let mut conn = self.conn.lock().expect("desktop db mutex poisoned");
+        let tx = conn.transaction()?;
+        tx.execute(
             "INSERT INTO filter_profiles (
                 name, enabled, platforms_json, include_keywords_json, include_mode,
                 exclude_keywords_json, tags_json, min_budget, max_budget,
@@ -576,13 +605,16 @@ impl DesktopStore {
             ],
         )?;
         let mut saved = p.clone();
-        saved.id = conn.last_insert_rowid();
+        saved.id = tx.last_insert_rowid();
+        reevaluate_all_jobs_conn(&tx)?;
+        tx.commit()?;
         Ok(saved)
     }
 
     pub fn update_filter_profile(&self, p: &FilterProfile) -> Result<(), StorageError> {
-        let conn = self.conn.lock().expect("desktop db mutex poisoned");
-        conn.execute(
+        let mut conn = self.conn.lock().expect("desktop db mutex poisoned");
+        let tx = conn.transaction()?;
+        tx.execute(
             "UPDATE filter_profiles SET
                 name = ?1, enabled = ?2, platforms_json = ?3, include_keywords_json = ?4,
                 include_mode = ?5, exclude_keywords_json = ?6, tags_json = ?7,
@@ -603,12 +635,17 @@ impl DesktopStore {
                 p.id,
             ],
         )?;
+        reevaluate_all_jobs_conn(&tx)?;
+        tx.commit()?;
         Ok(())
     }
 
     pub fn delete_filter_profile(&self, id: i64) -> Result<(), StorageError> {
-        let conn = self.conn.lock().expect("desktop db mutex poisoned");
-        conn.execute("DELETE FROM filter_profiles WHERE id = ?1", params![id])?;
+        let mut conn = self.conn.lock().expect("desktop db mutex poisoned");
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM filter_profiles WHERE id = ?1", params![id])?;
+        reevaluate_all_jobs_conn(&tx)?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -699,6 +736,55 @@ impl DesktopStore {
         )?;
         Ok(())
     }
+}
+
+fn has_active_filter_profiles_conn(conn: &Connection) -> Result<bool, StorageError> {
+    let exists: i64 = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM filter_profiles WHERE enabled = 1)",
+        [],
+        |r| r.get(0),
+    )?;
+    Ok(exists != 0)
+}
+
+fn reevaluate_all_jobs_conn(conn: &Connection) -> Result<usize, StorageError> {
+    let profiles = {
+        let mut stmt = conn.prepare(
+            "SELECT id, name, enabled, platforms_json, include_keywords_json, include_mode,
+                    exclude_keywords_json, tags_json, min_budget, max_budget,
+                    allow_missing_budget, max_offers
+             FROM filter_profiles WHERE enabled = 1 ORDER BY id ASC",
+        )?;
+        stmt.query_map([], row_to_filter_profile)?
+            .collect::<Result<Vec<_>, _>>()?
+    };
+
+    let rows = {
+        let mut stmt = conn.prepare(
+            "SELECT id, server_seq_id, source, platform, external_id, title, description, url,
+                    budget_min, budget_max, currency, category, skills_json,
+                    offers_count, posted_at, posted_raw, scraped_at,
+                    is_read, is_bookmarked, is_applied, is_hidden,
+                    is_matched, matched_profile_ids_json, notification_state
+             FROM jobs",
+        )?;
+        stmt.query_map([], row_to_desktop_job)?
+            .collect::<Result<Vec<_>, _>>()?
+    };
+
+    let mut update_stmt = conn
+        .prepare("UPDATE jobs SET is_matched = ?1, matched_profile_ids_json = ?2 WHERE id = ?3")?;
+    let mut updated = 0usize;
+    for row in rows {
+        let matched_ids = evaluate_profiles(&row.job, &profiles);
+        let is_matched = !matched_ids.is_empty();
+        if is_matched != row.is_matched || matched_ids != row.matched_profile_ids {
+            let matched_json = serde_json::to_string(&matched_ids)?;
+            update_stmt.execute(params![is_matched as i64, matched_json, row.id])?;
+            updated += 1;
+        }
+    }
+    Ok(updated)
 }
 
 fn row_to_desktop_job(r: &rusqlite::Row<'_>) -> rusqlite::Result<DesktopJob> {
