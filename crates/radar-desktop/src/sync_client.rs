@@ -4,7 +4,28 @@ use radar_core::{
 };
 use std::time::Duration;
 use thiserror::Error;
+use url::Url;
 use wreq::Client;
+
+/// Validates that a server base URL is an `http://` or `https://` URL with a host
+/// and no query string or fragment, returning the normalized string without a trailing slash.
+pub fn validate_server_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Server URL cannot be empty".to_string());
+    }
+    let parsed = Url::parse(trimmed).map_err(|e| format!("Invalid server URL: {e}"))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err("Server URL must start with http:// or https://".to_string());
+    }
+    if parsed.host_str().is_none_or(str::is_empty) {
+        return Err("Server URL must include a host".to_string());
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err("Server URL cannot include a query string or fragment".to_string());
+    }
+    Ok(parsed.as_str().trim_end_matches('/').to_string())
+}
 
 #[derive(Debug, Error)]
 pub enum SyncClientError {

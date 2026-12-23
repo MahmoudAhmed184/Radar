@@ -1,4 +1,4 @@
-use crate::sync_client::{ServerClient, SyncClientError};
+use crate::sync_client::{ServerClient, SyncClientError, validate_server_url};
 use eventsource_stream::Eventsource;
 use futures_util::StreamExt;
 use radar_core::{
@@ -16,6 +16,41 @@ use tracing::{info, warn};
 /// Optional UI wake callback notified whenever background sync or local fallback changes state.
 pub type UiWake = Arc<dyn Fn() + Send + Sync>;
 
+/// Explicit remote-server connection lifecycle (mirroring `anomalyco/rune` fetch `Status`
+/// paired with a monotonic generation guard so stale responses are ignored).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ServerConnectionState {
+    Disconnected,
+    Connecting { url: String },
+    Connected { url: String, sse_live: bool },
+    Error { url: String, message: String },
+}
+
+struct ConnectionTracker {
+    generation: u64,
+    state: ServerConnectionState,
+    last_health: Option<ServerHealthSnapshot>,
+    status_seq: u64,
+    status_message: Option<String>,
+}
+
+impl ConnectionTracker {
+    fn new() -> Self {
+        Self {
+            generation: 0,
+            state: ServerConnectionState::Disconnected,
+            last_health: None,
+            status_seq: 0,
+            status_message: None,
+        }
+    }
+
+    fn set_status(&mut self, msg: String) {
+        self.status_seq = self.status_seq.wrapping_add(1);
+        self.status_message = Some(msg);
+    }
+}
+
 /// Desktop background engine coordinating:
 /// - Catch-up via `GET /jobs?since_seq={N}`
 /// - Live SSE streaming via `GET /events` with `seq_id` overlap deduplication
@@ -29,7 +64,7 @@ pub struct DesktopEngine {
     transport: Arc<dyn HttpTransport>,
     clock: Arc<dyn Clock>,
     sink: Arc<dyn NotificationTraySink>,
-    last_server_health: Arc<Mutex<Option<ServerHealthSnapshot>>>,
+    tracker: Arc<Mutex<ConnectionTracker>>,
     ui_wake: Arc<Mutex<Option<UiWake>>>,
 }
 
@@ -45,7 +80,7 @@ impl DesktopEngine {
             transport,
             clock,
             sink,
-            last_server_health: Arc::new(Mutex::new(None)),
+            tracker: Arc::new(Mutex::new(ConnectionTracker::new())),
             ui_wake: Arc::new(Mutex::new(None)),
         }
     }
@@ -55,16 +90,67 @@ impl DesktopEngine {
     }
 
     fn notify_ui(&self) {
-        if let Some(cb) = self.ui_wake.lock().expect("ui_wake mutex").as_ref() {
+        let cb = self.ui_wake.lock().expect("ui_wake mutex").clone();
+        if let Some(cb) = cb {
             cb();
         }
     }
 
     pub fn cached_server_health(&self) -> Option<ServerHealthSnapshot> {
-        self.last_server_health
+        self.tracker
             .lock()
-            .expect("server_health mutex")
+            .expect("connection tracker mutex")
+            .last_health
             .clone()
+    }
+
+    pub fn connection_state(&self) -> ServerConnectionState {
+        self.tracker
+            .lock()
+            .expect("connection tracker mutex")
+            .state
+            .clone()
+    }
+
+    pub fn latest_status_message(&self) -> Option<(u64, String)> {
+        let t = self.tracker.lock().expect("connection tracker mutex");
+        t.status_message.as_ref().map(|m| (t.status_seq, m.clone()))
+    }
+
+    fn current_generation(&self) -> u64 {
+        self.tracker
+            .lock()
+            .expect("connection tracker mutex")
+            .generation
+    }
+
+    fn capture_target(&self) -> Result<(u64, String), SyncClientError> {
+        let generation = self.current_generation();
+        let sync = self
+            .store
+            .get_sync_state()
+            .map_err(|e| SyncClientError::Http(e.to_string()))?;
+        let url = validate_server_url(&sync.server_base_url).map_err(SyncClientError::Http)?;
+        Ok((generation, url))
+    }
+
+    /// Validates and persists a new server URL, advances the monotonic URL generation,
+    /// clears stale cached server health, sets state to `Connecting`, and notifies the UI.
+    pub fn set_server_url(&self, raw_url: &str) -> Result<(u64, String), String> {
+        let url = validate_server_url(raw_url)?;
+        self.store
+            .set_server_base_url(&url)
+            .map_err(|e| e.to_string())?;
+        let generation = {
+            let mut t = self.tracker.lock().expect("connection tracker mutex");
+            t.generation = t.generation.wrapping_add(1);
+            t.last_health = None;
+            t.state = ServerConnectionState::Connecting { url: url.clone() };
+            t.set_status(format!("Connecting to {url}…"));
+            t.generation
+        };
+        self.notify_ui();
+        Ok((generation, url))
     }
 
     fn server_client(&self) -> Result<ServerClient, SyncClientError> {
@@ -136,7 +222,17 @@ impl DesktopEngine {
 
     /// Catches up all missed server jobs starting from `last_synced_seq_id`.
     pub async fn catch_up_once(&self) -> Result<usize, SyncClientError> {
-        let client = self.server_client()?;
+        let (generation, url) = self.capture_target()?;
+        self.catch_up_once_for_generation(generation, &url).await
+    }
+
+    /// Catches up missed server jobs for a specific URL generation, stopping early if superseded.
+    pub async fn catch_up_once_for_generation(
+        &self,
+        generation: u64,
+        url: &str,
+    ) -> Result<usize, SyncClientError> {
+        let client = ServerClient::new(url)?;
         let mut cursor = self
             .store
             .get_sync_state()
@@ -145,11 +241,20 @@ impl DesktopEngine {
         let mut total_inserted = 0usize;
 
         loop {
+            if self.current_generation() != generation {
+                return Ok(total_inserted);
+            }
             let page = client.fetch_jobs_since(cursor, 200).await?;
+            if self.current_generation() != generation {
+                return Ok(total_inserted);
+            }
             if page.jobs.is_empty() {
                 break;
             }
             for sj in &page.jobs {
+                if self.current_generation() != generation {
+                    return Ok(total_inserted);
+                }
                 cursor = cursor.max(sj.seq_id);
                 if let Ok(Some(_)) = self.ingest_job(&sj.job, JobSource::Server, Some(sj.seq_id)) {
                     total_inserted += 1;
@@ -161,6 +266,34 @@ impl DesktopEngine {
         }
 
         Ok(total_inserted)
+    }
+
+    /// Records a catch-up failure that occurred after a successful health check.
+    pub fn record_catch_up_error(&self, generation: u64, url: &str, message: &str) {
+        let changed = {
+            let mut t = self.tracker.lock().expect("connection tracker mutex");
+            if t.generation != generation {
+                return;
+            }
+            t.set_status(format!("Connected to {url}, but catch-up failed: {message}"));
+            true
+        };
+        if changed {
+            self.notify_ui();
+        }
+    }
+
+    /// Runs a health check first (fast-fail when unreachable) followed by job catch-up
+    /// for a specific URL generation, surfacing any failure in connection state and status.
+    pub async fn connect_for_generation(&self, generation: u64, url: String) {
+        if let Err(err) = self.fetch_server_health_for_generation(generation, &url).await {
+            warn!(url = %url, error = %err, "server health check failed");
+            return;
+        }
+        if let Err(err) = self.catch_up_once_for_generation(generation, &url).await {
+            warn!(url = %url, error = %err, "catch-up failed after connecting");
+            self.record_catch_up_error(generation, &url, &err.to_string());
+        }
     }
 
     /// Connects to `GET /events` after performing a `since_seq` catch-up, deduplicating overlap
@@ -267,17 +400,16 @@ impl DesktopEngine {
                 let _ = self.ingest_job(&job.job, JobSource::Server, Some(job.seq_id));
             }
             ServerEvent::Health { health, warning } => {
-                if let Some(snapshot) = self
-                    .last_server_health
-                    .lock()
-                    .expect("server_health mutex")
-                    .as_mut()
-                    && let Some(slot) = snapshot
-                        .platforms
-                        .iter_mut()
-                        .find(|p| p.platform == health.platform)
                 {
-                    *slot = health;
+                    let mut t = self.tracker.lock().expect("connection tracker mutex");
+                    if let Some(snapshot) = t.last_health.as_mut()
+                        && let Some(slot) = snapshot
+                            .platforms
+                            .iter_mut()
+                            .find(|p| p.platform == health.platform)
+                    {
+                        *slot = health;
+                    }
                 }
                 if let Some(w) = warning {
                     self.sink.notify_health_warning(&w);
@@ -285,13 +417,11 @@ impl DesktopEngine {
                 self.notify_ui();
             }
             ServerEvent::Config { config } => {
-                if let Some(snapshot) = self
-                    .last_server_health
-                    .lock()
-                    .expect("server_health mutex")
-                    .as_mut()
                 {
-                    snapshot.config = config;
+                    let mut t = self.tracker.lock().expect("connection tracker mutex");
+                    if let Some(snapshot) = t.last_health.as_mut() {
+                        snapshot.config = config;
+                    }
                 }
                 self.notify_ui();
             }
@@ -386,28 +516,116 @@ impl DesktopEngine {
             .set_local_fallback(platform, local_enabled)
             .map_err(|e| SyncClientError::Http(e.to_string()))?;
 
-        let client = self.server_client()?;
+        let (generation, url) = self.capture_target()?;
+        let client = ServerClient::new(url)?;
         let cfg = client
             .set_platform_enabled(platform, !local_enabled)
             .await?;
-        if let Some(snapshot) = self
-            .last_server_health
-            .lock()
-            .expect("server_health mutex")
-            .as_mut()
-        {
-            snapshot.config = cfg.clone();
-        }
-        self.notify_ui();
+        self.apply_config_if_current(generation, cfg.clone());
         Ok(Some(cfg))
     }
 
+    fn apply_config_if_current(&self, generation: u64, cfg: ServerConfig) {
+        let updated = {
+            let mut t = self.tracker.lock().expect("connection tracker mutex");
+            if t.generation != generation {
+                return;
+            }
+            if let Some(snapshot) = t.last_health.as_mut() {
+                snapshot.config = cfg;
+                true
+            } else {
+                false
+            }
+        };
+        if updated {
+            self.notify_ui();
+        }
+    }
+
     pub async fn fetch_server_health(&self) -> Result<ServerHealthSnapshot, SyncClientError> {
-        let client = self.server_client()?;
-        let snapshot = client.fetch_health().await?;
-        *self.last_server_health.lock().expect("server_health mutex") = Some(snapshot.clone());
-        self.notify_ui();
-        Ok(snapshot)
+        let (generation, url) = match self.capture_target() {
+            Ok(pair) => pair,
+            Err(err) => {
+                let generation = self.current_generation();
+                self.record_connection_error(generation, String::new(), err.to_string());
+                return Err(err);
+            }
+        };
+        self.fetch_server_health_for_generation(generation, &url).await
+    }
+
+    /// Fetches `/health` for a specific URL generation. Updates cached health, connection state,
+    /// and status message only if the URL generation still matches; clears stale health on error.
+    pub async fn fetch_server_health_for_generation(
+        &self,
+        generation: u64,
+        url: &str,
+    ) -> Result<ServerHealthSnapshot, SyncClientError> {
+        let client = match ServerClient::new(url) {
+            Ok(c) => c,
+            Err(err) => {
+                self.record_connection_error(generation, url.to_string(), err.to_string());
+                return Err(err);
+            }
+        };
+        match client.fetch_health().await {
+            Ok(snapshot) => {
+                let updated = {
+                    let mut t = self.tracker.lock().expect("connection tracker mutex");
+                    if t.generation != generation {
+                        return Ok(snapshot);
+                    }
+                    let sse_live = matches!(
+                        &t.state,
+                        ServerConnectionState::Connected {
+                            url: cur_url,
+                            sse_live: true,
+                        } if cur_url == url
+                    );
+                    t.last_health = Some(snapshot.clone());
+                    t.state = ServerConnectionState::Connected {
+                        url: url.to_string(),
+                        sse_live,
+                    };
+                    if sse_live {
+                        t.set_status(format!("Connected to {url} (live SSE)"));
+                    } else {
+                        t.set_status(format!("Connected to {url}"));
+                    }
+                    true
+                };
+                if updated {
+                    self.notify_ui();
+                }
+                Ok(snapshot)
+            }
+            Err(err) => {
+                self.record_connection_error(generation, url.to_string(), err.to_string());
+                Err(err)
+            }
+        }
+    }
+
+    fn record_connection_error(&self, generation: u64, url: String, message: String) {
+        let updated = {
+            let mut t = self.tracker.lock().expect("connection tracker mutex");
+            if t.generation != generation {
+                return;
+            }
+            t.last_health = None;
+            let status = if url.is_empty() {
+                format!("Server connection error: {message}")
+            } else {
+                format!("Failed to connect to {url}: {message}")
+            };
+            t.state = ServerConnectionState::Error { url, message };
+            t.set_status(status);
+            true
+        };
+        if updated {
+            self.notify_ui();
+        }
     }
 
     pub async fn update_server_schedule(
@@ -415,32 +633,18 @@ impl DesktopEngine {
         start_eet: &str,
         end_eet: &str,
     ) -> Result<ServerConfig, SyncClientError> {
-        let client = self.server_client()?;
+        let (generation, url) = self.capture_target()?;
+        let client = ServerClient::new(url)?;
         let cfg = client.update_schedule(start_eet, end_eet).await?;
-        if let Some(snapshot) = self
-            .last_server_health
-            .lock()
-            .expect("server_health mutex")
-            .as_mut()
-        {
-            snapshot.config = cfg.clone();
-        }
-        self.notify_ui();
+        self.apply_config_if_current(generation, cfg.clone());
         Ok(cfg)
     }
 
     pub async fn set_server_paused(&self, paused: bool) -> Result<ServerConfig, SyncClientError> {
-        let client = self.server_client()?;
+        let (generation, url) = self.capture_target()?;
+        let client = ServerClient::new(url)?;
         let cfg = client.set_paused(paused).await?;
-        if let Some(snapshot) = self
-            .last_server_health
-            .lock()
-            .expect("server_health mutex")
-            .as_mut()
-        {
-            snapshot.config = cfg.clone();
-        }
-        self.notify_ui();
+        self.apply_config_if_current(generation, cfg.clone());
         Ok(cfg)
     }
 

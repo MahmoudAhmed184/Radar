@@ -1,4 +1,5 @@
-use crate::engine::DesktopEngine;
+use crate::engine::{DesktopEngine, ServerConnectionState};
+use crate::sync_client::validate_server_url;
 use chrono::{Duration, Utc};
 use radar_core::{
     DesktopJob, DryRunReport, FilterProfile, HealthStatus, JobSource, KeywordMode,
@@ -107,13 +108,20 @@ pub struct AppState {
     pub quiet_start_input: TextEdit,
     pub quiet_end_input: TextEdit,
     pub server_url_input: TextEdit,
+    pub server_url_error: Option<String>,
     pub server_start_input: TextEdit,
     pub server_end_input: TextEdit,
     pub server_health: Option<ServerHealthSnapshot>,
+    pub connection_state: ServerConnectionState,
     pub local_fallbacks: Vec<LocalFallbackEntry>,
     pub kwallet_ready: bool,
     pub kwallet_has_gemini_key: bool,
     pub last_synced_seq_id: i64,
+    synced_server_url: String,
+    synced_schedule_url: Option<String>,
+    last_synced_server_start: String,
+    last_synced_server_end: String,
+    last_engine_status_seq: u64,
 
     // Status message line
     pub status_message: String,
@@ -160,14 +168,21 @@ impl AppState {
             quiet_start_input: TextEdit::new(&quiet.start_eet),
             quiet_end_input: TextEdit::new(&quiet.end_eet),
             server_url_input: TextEdit::new("http://100.64.0.1:8787"),
+            server_url_error: None,
             server_start_input: TextEdit::new("09:00"),
             server_end_input: TextEdit::new("21:00"),
             server_health: None,
+            connection_state: ServerConnectionState::Disconnected,
             local_fallbacks,
             kwallet_ready: true,
             kwallet_has_gemini_key: false,
             last_synced_seq_id: 0,
-            status_message: "Ready — monitoring over Tailscale".to_string(),
+            synced_server_url: "http://100.64.0.1:8787".to_string(),
+            synced_schedule_url: None,
+            last_synced_server_start: "09:00".to_string(),
+            last_synced_server_end: "21:00".to_string(),
+            last_engine_status_seq: 0,
+            status_message: "Not connected to a Radar server".to_string(),
             engine: None,
             tokio_handle: None,
         }
@@ -331,6 +346,11 @@ impl AppState {
         self.selected_job_id = Some(1);
         self.unread_matched_count = 2;
         self.last_synced_seq_id = 42;
+        self.connection_state = ServerConnectionState::Connected {
+            url: self.server_url_input.text.clone(),
+            sse_live: true,
+        };
+        self.status_message = format!("Connected to {}", self.server_url_input.text);
         self.recompute_dry_run();
 
         self.server_health = Some(ServerHealthSnapshot {
@@ -468,10 +488,11 @@ impl AppState {
             self.sidebar.set_open(!sync.sidebar_collapsed);
             self.last_persisted_sidebar_collapsed
                 .store(sync.sidebar_collapsed, Ordering::Relaxed);
-            if self.server_url_input.text.is_empty()
-                || self.server_url_input.text == "http://100.64.0.1:8787"
+            if sync.server_base_url != self.synced_server_url
+                && self.server_url_input.text == self.synced_server_url
             {
                 self.server_url_input = TextEdit::new(&sync.server_base_url);
+                self.synced_server_url = sync.server_base_url;
             }
         }
         if let Ok(profiles) = engine.store.list_filter_profiles() {
@@ -490,6 +511,27 @@ impl AppState {
             self.local_fallbacks = fallbacks;
         }
         self.server_health = engine.cached_server_health();
+        self.connection_state = engine.connection_state();
+        if let Some((seq, msg)) = engine.latest_status_message()
+            && seq != self.last_engine_status_seq
+        {
+            self.last_engine_status_seq = seq;
+            self.status_message = msg;
+        }
+        if let (ServerConnectionState::Connected { url, .. }, Some(snap)) =
+            (&self.connection_state, &self.server_health)
+            && self.synced_schedule_url.as_deref() != Some(url.as_str())
+        {
+            if self.server_start_input.text == self.last_synced_server_start {
+                self.server_start_input = TextEdit::new(&snap.config.window_start_eet);
+                self.last_synced_server_start = snap.config.window_start_eet.clone();
+            }
+            if self.server_end_input.text == self.last_synced_server_end {
+                self.server_end_input = TextEdit::new(&snap.config.window_end_eet);
+                self.last_synced_server_end = snap.config.window_end_eet.clone();
+            }
+            self.synced_schedule_url = Some(url.clone());
+        }
         self.recompute_dry_run();
     }
 
@@ -654,27 +696,81 @@ impl AppState {
     }
 
     pub fn save_server_url(&mut self) {
-        let url = self
-            .server_url_input
-            .text
-            .trim()
-            .trim_end_matches('/')
-            .to_string();
-        if url.is_empty() {
-            self.status_message = "Server URL cannot be empty".to_string();
-            return;
-        }
+        let raw = self.server_url_input.text.clone();
+        let url = match validate_server_url(&raw) {
+            Ok(valid) => valid,
+            Err(err) => {
+                self.server_url_error = Some(err.clone());
+                self.status_message = err;
+                return;
+            }
+        };
+        self.server_url_error = None;
+        self.server_url_input = TextEdit::new(&url);
+        self.synced_server_url = url.clone();
+        self.synced_schedule_url = None;
+        self.server_health = None;
+        self.connection_state = ServerConnectionState::Connecting { url: url.clone() };
+        self.status_message = format!("Connecting to {url}…");
         if let Some(engine) = &self.engine {
-            let _ = engine.store.set_server_base_url(&url);
+            let (generation, validated_url) = match engine.set_server_url(&url) {
+                Ok(pair) => pair,
+                Err(err) => {
+                    self.server_url_error = Some(err.clone());
+                    self.connection_state = ServerConnectionState::Error {
+                        url,
+                        message: err.clone(),
+                    };
+                    self.status_message = err;
+                    return;
+                }
+            };
             if let Some(rt) = &self.tokio_handle {
                 let eng = engine.clone();
                 rt.spawn(async move {
-                    let _ = eng.catch_up_once().await;
-                    let _ = eng.fetch_server_health().await;
+                    eng.connect_for_generation(generation, validated_url).await;
                 });
             }
         }
-        self.status_message = format!("Server URL set to {url}");
+    }
+
+    pub fn retry_server_connect(&mut self) {
+        self.server_url_error = None;
+        let target = match &self.connection_state {
+            ServerConnectionState::Error { url, .. } if !url.is_empty() => url.clone(),
+            _ => self.server_url_input.text.clone(),
+        };
+        let url = match validate_server_url(&target) {
+            Ok(valid) => valid,
+            Err(err) => {
+                self.server_url_error = Some(err.clone());
+                self.status_message = err;
+                return;
+            }
+        };
+        self.synced_schedule_url = None;
+        self.server_health = None;
+        self.connection_state = ServerConnectionState::Connecting { url: url.clone() };
+        self.status_message = format!("Connecting to {url}…");
+        if let Some(engine) = &self.engine {
+            match engine.set_server_url(&url) {
+                Ok((generation, validated_url)) => {
+                    if let Some(rt) = &self.tokio_handle {
+                        let eng = engine.clone();
+                        rt.spawn(async move {
+                            eng.connect_for_generation(generation, validated_url).await;
+                        });
+                    }
+                }
+                Err(err) => {
+                    self.connection_state = ServerConnectionState::Error {
+                        url,
+                        message: err.clone(),
+                    };
+                    self.status_message = err;
+                }
+            }
+        }
     }
 
     pub fn save_server_schedule(&mut self) {
@@ -684,6 +780,8 @@ impl AppState {
             self.status_message = err.to_string();
             return;
         }
+        self.last_synced_server_start = start.clone();
+        self.last_synced_server_end = end.clone();
         if let Some(snap) = self.server_health.as_mut() {
             snap.config.window_start_eet = start.clone();
             snap.config.window_end_eet = end.clone();

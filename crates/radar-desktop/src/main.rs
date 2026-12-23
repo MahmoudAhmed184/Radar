@@ -99,7 +99,20 @@ fn main() {
         if let Ok(url) = std::env::var("RADAR_SERVER_URL")
             && !url.trim().is_empty()
         {
-            let _ = store.set_server_base_url(&url);
+            match radar_desktop::validate_server_url(&url) {
+                Ok(valid) => {
+                    if let Err(err) = store.set_server_base_url(&valid) {
+                        tracing::warn!(
+                            url = %valid,
+                            error = %err,
+                            "failed to persist RADAR_SERVER_URL"
+                        );
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(url = %url, error = %err, "ignoring invalid RADAR_SERVER_URL");
+                }
+            }
         }
 
         let transport =
@@ -187,6 +200,9 @@ fn main() {
                     s.reload_from_store();
                 });
             }));
+            handle.update(|s: &mut AppState, _: &mut Tx| {
+                s.reload_from_store();
+            });
         }
 
         // Notification click opens/recreates the window directly on the clicked job or Settings.
