@@ -3,8 +3,9 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 use wreq::Client;
 use wreq::header::{
-    ACCEPT, ACCEPT_LANGUAGE, HeaderMap, HeaderName, HeaderValue, IF_MODIFIED_SINCE, IF_NONE_MATCH,
+    ACCEPT_LANGUAGE, HeaderMap, HeaderName, HeaderValue, IF_MODIFIED_SINCE, IF_NONE_MATCH,
 };
+use wreq::redirect::Policy;
 use wreq_util::{Emulation, Profile};
 
 const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
@@ -17,12 +18,24 @@ pub struct WreqTransport {
 }
 
 impl WreqTransport {
-    /// Builds a browser-emulating HTTP transport with automatic compression and cookie jar.
+    /// Builds a browser-emulating HTTP transport with automatic compression, redirects, and shared cookie jar.
     pub fn new(profile: Profile) -> Result<Self, TransportError> {
         let emulation = Emulation::builder().profile(profile).build();
+        let mut default_headers = HeaderMap::new();
+        default_headers.insert(
+            ACCEPT_LANGUAGE,
+            HeaderValue::from_static("ar,en-US;q=0.9,en;q=0.8"),
+        );
+
         let client = Client::builder()
             .emulation(emulation)
+            .default_headers(default_headers)
             .cookie_store(true)
+            .gzip(true)
+            .brotli(true)
+            .deflate(true)
+            .zstd(true)
+            .redirect(Policy::limited(10))
             .timeout(Duration::from_secs(20))
             .build()
             .map_err(|err| TransportError::Network(err.to_string()))?;
@@ -30,7 +43,7 @@ impl WreqTransport {
     }
 
     pub fn chrome_default() -> Result<Self, TransportError> {
-        Self::new(Profile::Chrome136)
+        Self::new(Profile::Chrome149)
     }
 
     /// Plain non-emulated client suitable for talking to our own Tailscale-bound Axum server.
@@ -48,16 +61,6 @@ impl HttpTransport for WreqTransport {
         let client = self.client.clone();
         Box::pin(async move {
             let mut headers = HeaderMap::new();
-            headers.insert(
-                ACCEPT,
-                HeaderValue::from_static(
-                    "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-                ),
-            );
-            headers.insert(
-                ACCEPT_LANGUAGE,
-                HeaderValue::from_static("ar,en-US;q=0.9,en;q=0.8"),
-            );
 
             if let Some(etag) = req.if_none_match
                 && let Ok(val) = HeaderValue::from_str(&etag)

@@ -23,7 +23,7 @@ eventsource-stream = "0.2.3"
 
 # Scraping & TLS/HTTP2 browser impersonation
 wreq = { version = "0.16.5", features = ["cookies", "gzip", "brotli", "deflate", "zstd", "json", "stream", "prefix-symbols"] }
-wreq-util = { version = "0.2.1", features = ["emulation"] }
+wreq-util = { version = "0.2.1", features = ["emulation", "emulation-compression"] }
 scraper = "0.29.0"
 
 # Storage
