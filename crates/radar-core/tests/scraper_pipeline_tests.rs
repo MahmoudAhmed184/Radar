@@ -440,6 +440,16 @@ fn khamsat_parser_handles_current_requests_layout_and_detail() {
         </p>
       </div>
     </li>
+    <li class="row-item" id="request-612707">
+      <div class="row-body">
+        <h3 class="row-name topic-title"><a href="/requests/612707-summary">تلخيص كتب</a></h3>
+        <p class="meta">
+          <time datetime="2026-12-23T10:45:06Z">منذ ساعتين</time>
+          <a class="keep" href="/requests?category=writing">كتابة وترجمة</a>
+          <a class="keep" href="/requests/612707-summary#proposals">لا عروض بعد</a>
+        </p>
+      </div>
+    </li>
   </ol>
 </body></html>"##;
 
@@ -465,6 +475,20 @@ fn khamsat_parser_handles_current_requests_layout_and_detail() {
   </section>
 </body></html>"##;
 
+    let zero_offers_detail_html = r##"<!doctype html>
+<html lang="ar" dir="rtl"><body>
+  <header class="intro topic-head">
+    <p class="meta topic-facts">
+      <time datetime="2026-12-23T10:45:06Z">منذ ساعتين</time>
+      <a href="/requests?category=writing">كتابة وترجمة</a>
+      <a href="#proposals">لا عروض بعد</a>
+    </p>
+  </header>
+  <section class="widget topic-main" aria-label="الطلب">
+    <div class="post-text"><p>Book summary request.</p></div>
+  </section>
+</body></html>"##;
+
     let list_resp = html_resp(Platform::Khamsat.listing_url(), 200, listing_html, &[]);
     assert!(!is_anti_bot_block(&list_resp));
     let detail_resp = html_resp(
@@ -477,7 +501,7 @@ fn khamsat_parser_handles_current_requests_layout_and_detail() {
 
     let parser = parser_for(Platform::Khamsat);
     let stubs = parser.parse_listing(listing_html);
-    assert_eq!(stubs.len(), 1);
+    assert_eq!(stubs.len(), 2);
     assert_eq!(stubs[0].external_id, "612713");
     assert_eq!(
         stubs[0].url,
@@ -486,6 +510,8 @@ fn khamsat_parser_handles_current_requests_layout_and_detail() {
     assert_eq!(stubs[0].category.as_deref(), Some("برمجة وتطوير"));
     assert_eq!(stubs[0].offers_count, Some(15));
     assert!(stubs[0].posted_at.is_some());
+    assert_eq!(stubs[1].external_id, "612707");
+    assert_eq!(stubs[1].offers_count, Some(0));
 
     let detail = parser.parse_detail(detail_html);
     assert_eq!(
@@ -495,4 +521,193 @@ fn khamsat_parser_handles_current_requests_layout_and_detail() {
     assert_eq!(detail.category.as_deref(), Some("برمجة وتطوير"));
     assert_eq!(detail.offers_count, Some(15));
     assert_eq!(detail.posted_raw.as_deref(), Some("2026-12-23T13:17:34Z"));
+
+    let zero_detail = parser.parse_detail(zero_offers_detail_html);
+    assert_eq!(zero_detail.offers_count, Some(0));
+    assert_eq!(zero_detail.category.as_deref(), Some("كتابة وترجمة"));
+}
+
+#[test]
+fn mostaql_parser_extracts_breadcrumb_category_and_handles_live_detail_markers() {
+    let detail_html = r#"<!doctype html>
+<html lang="ar" dir="rtl"><body>
+  <ol class="breadcrumb">
+    <li class="breadcrumb-item"><a href="https://mostaql.com">الرئيسية</a></li>
+    <li class="breadcrumb-item" data-index="1"><a href="https://mostaql.com/projects"><bdi>المشاريع</bdi></a></li>
+    <li class="breadcrumb-item" data-index="2"><a href="https://mostaql.com/projects/training"><bdi>تدريب وتعليم عن بعد</bdi></a></li>
+  </ol>
+  <div id="projectDetailsTab">
+    <p>نحتاج إلى معلم لغة إنجليزية لإنشاء نظام تعليمي متكامل.</p>
+    <p>يشمل شرح القواعد والمحادثة.</p>
+  </div>
+  <div id="project-meta-panel">
+    <div class="meta-rows">
+      <div class="meta-row">
+        <div class="meta-label">تاريخ النشر</div>
+        <div class="meta-value"><time datetime="2026-12-23 12:12:26" itemprop="datePublished">منذ ساعتين</time></div>
+      </div>
+      <div class="meta-row">
+        <div class="meta-label">الميزانية</div>
+        <div class="meta-value"><span data-type="project-budget_range"><span dir="rtl">$500.00</span></span></div>
+      </div>
+    </div>
+    <ul class="skills text-zeta list-tags">
+      <li class="skills__item"><a href="https://mostaql.com/projects/skill/english" class="tag"><bdi>اللغة الإنجليزية</bdi></a></li>
+      <li class="skills__item"><a href="https://mostaql.com/projects/skill/training" class="tag"><bdi>تدريب عن بعد</bdi></a></li>
+    </ul>
+  </div>
+  <!-- /cdn-cgi/challenge-platform/passive-marker -->
+</body></html>"#;
+
+    let detail_resp = html_resp(
+        "https://mostaql.com/project/1300491-english-teacher",
+        200,
+        detail_html,
+        &[],
+    );
+    assert!(!is_anti_bot_block(&detail_resp));
+
+    let detail = parser_for(Platform::Mostaql).parse_detail(detail_html);
+    assert_eq!(
+        detail.description.as_deref(),
+        Some(
+            "نحتاج إلى معلم لغة إنجليزية لإنشاء نظام تعليمي متكامل.\n\nيشمل شرح القواعد والمحادثة."
+        )
+    );
+    assert_eq!(detail.budget_min, Some(500.0));
+    assert_eq!(detail.budget_max, Some(500.0));
+    assert_eq!(detail.currency.as_deref(), Some("USD"));
+    assert_eq!(detail.category.as_deref(), Some("تدريب وتعليم عن بعد"));
+    assert_eq!(
+        detail.skills,
+        vec!["اللغة الإنجليزية".to_string(), "تدريب عن بعد".to_string()]
+    );
+    assert!(detail.posted_at.is_some());
+}
+
+#[test]
+fn kafiil_detail_ignores_passive_cloudflare_script_and_extracts_all_fields() {
+    let detail_html = r#"<!doctype html>
+<html lang="ar" dir="rtl"><body>
+  <div class="down">
+    <span class="text"><a href="https://kafiil.com/projects?category_id=200" class="black-anchor">برمجة, تطوير المواقع و التطبيقات</a></span>
+    <span class="text" title="2026-12-22 19:42:28"><i class="fas fa-clock"></i> منذ 18 ساعة</span>
+  </div>
+  <div class="block">
+    <div class="block-head"><p class="title">تفاصيل المشروع</p></div>
+    <div class="has-padding"><p>مطلوب شراء وتركيب كود جاهز لتطبيق أندرويد دردشة فيديو عشوائية.</p></div>
+  </div>
+  <div class="block">
+    <div class="block-head"><p class="title">عروض</p></div>
+    <div class="has-padding"><p>قرأت تفاصيل المشروع بعناية وأنا جاهز للتنفيذ.</p></div>
+  </div>
+  <div class="block collapse-block">
+    <div class="block-head"><p class="title">معلومات المشروع</p></div>
+    <div class="block-body">
+      <table class="info-table">
+        <tr><td>تاريخ النشر</td><td>2026-12-22</td></tr>
+        <tr><td>الميزانية</td><td>$50 - $100</td></tr>
+        <tr><td>عدد العروض</td><td>15</td></tr>
+        <tr><td>متوسط العروض</td><td>$90.27</td></tr>
+      </table>
+    </div>
+  </div>
+  <div class="hashtags">
+    <a href="https://kafiil.com/projects?tags=1" class="hashtag">Android</a>
+    <a href="https://kafiil.com/projects?tags=2" class="hashtag">Flutter</a>
+  </div>
+  <!-- /cdn-cgi/challenge-platform/scripts/jsd/main.js -->
+</body></html>"#;
+
+    let detail_resp = html_resp(
+        "https://kafiil.com/project/26971-android-video-chat",
+        200,
+        detail_html,
+        &[],
+    );
+    assert!(!is_anti_bot_block(&detail_resp));
+
+    let detail = parser_for(Platform::Kafiil).parse_detail(detail_html);
+    assert_eq!(
+        detail.description.as_deref(),
+        Some("مطلوب شراء وتركيب كود جاهز لتطبيق أندرويد دردشة فيديو عشوائية.")
+    );
+    assert_eq!(detail.budget_min, Some(50.0));
+    assert_eq!(detail.budget_max, Some(100.0));
+    assert_eq!(detail.currency.as_deref(), Some("USD"));
+    assert_eq!(detail.offers_count, Some(15));
+    assert_eq!(
+        detail.category.as_deref(),
+        Some("برمجة, تطوير المواقع و التطبيقات")
+    );
+    assert_eq!(
+        detail.skills,
+        vec!["Android".to_string(), "Flutter".to_string()]
+    );
+    assert!(detail.posted_at.is_some());
+    assert_eq!(detail.posted_raw.as_deref(), Some("2026-12-22 19:42:28"));
+}
+
+#[test]
+fn nafezly_detail_extracts_category_and_date_from_json_ld() {
+    let detail_html = r#"<!doctype html>
+<html lang="ar" dir="rtl"><body>
+  <section class="main-nafez-box-styles">
+    <div class="mb-1">تفاصيل المشروع</div>
+    <h2 class="naskh">تنظيف ومعالجة بيانات Excel مع تقرير جودة البيانات.</h2>
+  </section>
+  <section class="main-nafez-box-styles">
+    <div class="mb-1">بطاقة المشروع</div>
+    <div class="col-12 row"><div>تاريخ النشر</div><div>منذ 5 ساعات</div></div>
+    <div class="col-12 row"><div>الميزانية</div><div>10 - 25 $</div></div>
+    <div class="col-12 row"><div>عدد المتقدمين</div><div>198</div></div>
+  </section>
+  <a class="tag-class" href="/projects/skill/excel">Microsoft Excel</a>
+  <a class="tag-class" href="/projects/skill/python">بايثون</a>
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "JobPosting",
+    "datePosted": "
+    2026 - 12 - 23 ",
+    "description": "line one
+line two",
+    "industry": "أعمال وخدمات استشارية وإدارية"
+  }
+  </script>
+  <script type="application/ld+json">
+  {
+    "@context": "http://schema.org/",
+    "@type": "BreadcrumbList",
+    "itemListElement": [
+      {"@type": "ListItem", "position": 1, "name": "الرئيسية", "item": "https://nafezly.com"},
+      {"@type": "ListItem", "position": 2, "name": "المشاريع", "item": "https://nafezly.com/projects"},
+      {"@type": "ListItem", "position": 3, "name": "أعمال وخدمات استشارية وإدارية", "item": "https://nafezly.com/projects?specialize=business"}
+    ]
+  }
+  </script>
+</body></html>"#;
+
+    let detail = parser_for(Platform::Nafezly).parse_detail(detail_html);
+    assert_eq!(
+        detail.description.as_deref(),
+        Some("تنظيف ومعالجة بيانات Excel مع تقرير جودة البيانات.")
+    );
+    assert_eq!(detail.budget_min, Some(10.0));
+    assert_eq!(detail.budget_max, Some(25.0));
+    assert_eq!(detail.currency.as_deref(), Some("USD"));
+    assert_eq!(detail.offers_count, Some(198));
+    assert_eq!(
+        detail.category.as_deref(),
+        Some("أعمال وخدمات استشارية وإدارية")
+    );
+    assert_eq!(
+        detail.skills,
+        vec!["Microsoft Excel".to_string(), "بايثون".to_string()]
+    );
+    assert_eq!(
+        detail.posted_at,
+        Some(Utc.with_ymd_and_hms(2026, 12, 23, 0, 0, 0).unwrap())
+    );
+    assert_eq!(detail.posted_raw.as_deref(), Some("منذ 5 ساعات"));
 }

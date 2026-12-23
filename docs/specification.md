@@ -6,14 +6,14 @@ As an independent freelancer targeting Arabic-region freelance marketplaces (Mos
 
 Build a personal, two-part Rust system in a single shared Cargo workspace:
 
-1. **Always-On Scraper & Sync Server:** A single compiled Rust binary hosted on a free Azure for Students Linux VM that scrapes `mostaql.com/projects`, `khamsat.com/community/requests`, `nafezly.com/projects`, and `kafiil.com/projects` over plain TLS-fingerprinted HTTP every ~35 seconds (with randomized jitter) during a configurable 12-hour daily window. It stores every unseen job raw in SQLite (WAL mode) with a monotonic sequence ID and streams new jobs instantly to the desktop over a private Tailscale network via Server-Sent Events (SSE) with reconnect catch-up.
+1. **Always-On Scraper & Sync Server:** A single compiled Rust binary hosted on a free Azure for Students Linux VM that scrapes `mostaql.com/projects`, `khamsat.com/requests`, `nafezly.com/projects`, and `kafiil.com/projects` over plain TLS-fingerprinted HTTP every ~35 seconds (with randomized jitter) during a configurable 12-hour daily window. It stores every unseen job raw in SQLite (WAL mode) with a monotonic sequence ID and streams new jobs instantly to the desktop over a private Tailscale network via Server-Sent Events (SSE) with reconnect catch-up.
 2. **Ultra-Lean Native Desktop Client (CachyOS / KDE Plasma):** A native desktop app built on a pinned commit of `anomalyco/rune` that starts silently in the KDE Plasma system tray and releases its GPU device and window surfaces whenever closed to tray. It maintains a local SQLite copy for offline browsing, evaluates incoming jobs against named multi-profile deterministic filters (with Arabic/English normalization), respects independent quiet hours without post-quiet popup storms, alerts on scraper blocks with a one-click per-platform fallback to local residential-IP scraping, lets the user manage the server's schedule remotely over Tailscale, and reserves the local database tables needed for v2 analytics and `gemini-helium` assisted applying.
 
 ## User Stories
 
 ### Job Monitoring & Real-Time Ingestion
 
-1. As a freelancer, I want the server to monitor `mostaql.com/projects`, `khamsat.com/community/requests`, `nafezly.com/projects`, and `kafiil.com/projects` automatically, so that I do not have to manually refresh four websites to discover new work.
+1. As a freelancer, I want the server to monitor `mostaql.com/projects`, `khamsat.com/requests`, `nafezly.com/projects`, and `kafiil.com/projects` automatically, so that I do not have to manually refresh four websites to discover new work.
 2. As a freelancer, I want the server to check job listing pages every 30 to 45 seconds with randomized jitter, so that I receive near real-time alerts while avoiding fixed-interval bot detection patterns.
 3. As a freelancer, I want the scraper to send conditional HTTP headers (`ETag` and `If-Modified-Since`) on list requests, so that unchanged pages consume minimal bandwidth and reduce server load on target sites.
 4. As a freelancer, I want the scraper to perform two-stage fetching (fetching full project detail pages only for unseen platform and external ID pairs), so that it minimizes outbound requests and avoids triggering rate limits.
@@ -81,7 +81,7 @@ Build a personal, two-part Rust system in a single shared Cargo workspace:
 
 - **Target Endpoints:**
   - Mostaql: `mostaql.com/projects`
-  - Khamsat: `khamsat.com/community/requests` (community requests feed only, not the service catalog)
+  - Khamsat: `khamsat.com/requests` (service requests page only, not the service catalog)
   - Nafezly: `nafezly.com/projects`
   - Kafiil: `kafiil.com/projects`
 - **Per-Platform Isolation:** Each target platform implements a common parser interface isolated into its own module, mapping platform-specific markup into a unified job schema with optional structured fields (budget, currency, skills/tags, category, offers count) so platforms without structured budgets (such as Khamsat) normalize cleanly.

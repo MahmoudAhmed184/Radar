@@ -127,13 +127,19 @@ impl PlatformParser for KafiilParser {
         // Bound project description to the block headed by "تفاصيل المشروع"
         // so competing bids/comments never leak into the description.
         let block_sel = selector("div.block");
+        let block_head_sel = selector(".block-head");
         let pad_p_sel = selector("div.has-padding p");
         let table_row_sel = selector("table.info-table tr");
         let td_sel = selector("td");
+        let mut table_date: Option<String> = None;
 
         for block in doc.select(&block_sel) {
-            let block_text = normalize_text(&element_text(block));
-            if detail.description.is_none() && block_text.contains("تفاصيل المشروع") {
+            let heading = block
+                .select(&block_head_sel)
+                .next()
+                .map(|el| normalize_text(&element_text(el)))
+                .unwrap_or_else(|| normalize_text(&element_text(block)));
+            if detail.description.is_none() && heading.contains("تفاصيل المشروع") {
                 let paras: Vec<String> = block
                     .select(&pad_p_sel)
                     .map(element_text)
@@ -144,7 +150,7 @@ impl PlatformParser for KafiilParser {
                 }
             }
 
-            if block_text.contains("معلومات المشروع") {
+            if heading.contains("معلومات المشروع") {
                 for tr in block.select(&table_row_sel) {
                     let cells: Vec<_> = tr.select(&td_sel).take(2).collect();
                     if cells.len() < 2 {
@@ -161,6 +167,8 @@ impl PlatformParser for KafiilParser {
                         }
                     } else if label.contains("عدد العروض") {
                         detail.offers_count = parse_offers_count(&value);
+                    } else if label.contains("تاريخ النشر") && !value.is_empty() {
+                        table_date = Some(value);
                     }
                 }
             }
@@ -195,6 +203,15 @@ impl PlatformParser for KafiilParser {
                     detail.posted_at = parse_datetime_opt(Some(trimmed));
                     break;
                 }
+            }
+        }
+
+        if let Some(raw) = table_date {
+            if detail.posted_at.is_none() {
+                detail.posted_at = parse_datetime_opt(Some(&raw));
+            }
+            if detail.posted_raw.is_none() {
+                detail.posted_raw = Some(raw);
             }
         }
 

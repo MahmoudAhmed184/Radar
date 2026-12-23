@@ -151,6 +151,32 @@ impl PlatformParser for MostaqlParser {
             }
         }
 
+        // Breadcrumb category fallback (e.g. `ol.breadcrumb li[data-index='2'] a`).
+        if detail.category.is_none() {
+            let breadcrumb_cat_sel =
+                selector("ol.breadcrumb li[data-index='2'] a, .breadcrumb li[data-index='2'] a");
+            detail.category = doc
+                .select(&breadcrumb_cat_sel)
+                .next()
+                .map(element_text)
+                .filter(|t| !t.is_empty());
+        }
+        if detail.category.is_none() {
+            let breadcrumb_link_sel =
+                selector("ol.breadcrumb a[href*='/projects/'], .breadcrumb a[href*='/projects/']");
+            for el in doc.select(&breadcrumb_link_sel) {
+                let href = el.value().attr("href").unwrap_or_default();
+                if href.contains("/projects/skill/") {
+                    continue;
+                }
+                let text = element_text(el);
+                if !text.is_empty() {
+                    detail.category = Some(text);
+                    break;
+                }
+            }
+        }
+
         // Skills / tags.
         let skill_sel = selector("a.skill, a.tag, .tags .tag, .skills .tag, .skills a");
         let mut seen_skills = HashSet::new();

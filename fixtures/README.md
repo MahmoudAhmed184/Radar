@@ -11,11 +11,9 @@ cargo run -p radar-core --example probe_live
 | Platform | Endpoint | Status | Server / WAF Header | Bytes | Result |
 | --- | --- | --- | --- | --- | --- |
 | **Mostaql** | `https://mostaql.com/projects` | `202` | `server: awselb/2.0`, `x-amzn-waf-action: challenge` | 2,387 | **Blocked** (AWS WAF JS challenge) |
-| **Khamsat** | `https://khamsat.com/community/requests` | `202` | `server: awselb/2.0`, `x-amzn-waf-action: challenge` | 2,387 | **Blocked** (AWS WAF JS challenge) |
+| **Khamsat** | `https://khamsat.com/requests` (moved from `/community/requests`) | `202` | `server: awselb/2.0`, `x-amzn-waf-action: challenge` | 2,387 | **Blocked** (AWS WAF JS challenge) |
 | **Nafezly** | `https://nafezly.com/projects` | `403` | `server: cloudflare`, `cf-mitigated: challenge` | 5,854 | **Blocked** (Cloudflare "Just a moment..." challenge) |
 | **Kafiil** | `https://kafiil.com/projects` | `200` | `server: cloudflare` (no challenge) | 190,736 | **Live HTML captured** |
-
-> Note: Alternative RSS/AJAX endpoints tested with `curl` showed the same WAF gates on `mostaql.com/rss` (202 AWS WAF), `mostaql.com/projects/rss` (202 AWS WAF), `khamsat.com/community/requests.rss` (202 AWS WAF), and `nafezly.com/feed` (403 Cloudflare). Kafiil returned HTTP 200 on both full HTML and `X-Requested-With: XMLHttpRequest` fragment requests. No challenge solving or headless browser bypass was attempted.
 
 ## Fixture Provenance
 

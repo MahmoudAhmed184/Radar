@@ -53,7 +53,7 @@ cargo run -p radar-desktop -- --snap /tmp/radar_snaps/settings.png --tree /tmp/r
 | Platform | Endpoint |
 | --- | --- |
 | Mostaql | `mostaql.com/projects` |
-| Khamsat | `khamsat.com/community/requests` |
+| Khamsat | `khamsat.com/requests` |
 | Nafezly | `nafezly.com/projects` |
 | Kafiil | `kafiil.com/projects` |
 

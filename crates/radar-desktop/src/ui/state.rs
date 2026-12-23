@@ -273,7 +273,7 @@ impl AppState {
                     external_id: "801895".into(),
                     title: "مطلوب متخصص في قواعد البيانات لتنفيذ مشروع SQL".into(),
                     description: "Need an experienced database specialist to design normalized tables, write analytical SQL queries, and optimize indexing latency.".into(),
-                    url: "https://khamsat.com/community/requests/801895".into(),
+                    url: "https://khamsat.com/requests/801895".into(),
                     budget_min: None,
                     budget_max: None,
                     currency: None,

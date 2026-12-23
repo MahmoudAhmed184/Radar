@@ -62,6 +62,12 @@ pub fn is_anti_bot_block(resp: &HttpResponse) -> bool {
         "replace_urls",
         "id=\"projects\"",
         "id='projects'",
+        "class=\"info-table\"",
+        "class='info-table'",
+        "id=\"projectdetailstab\"",
+        "id='projectdetailstab'",
+        "id=\"project-meta-panel\"",
+        "id='project-meta-panel'",
     ]
     .iter()
     .any(|m| lower.contains(m));
@@ -137,6 +143,11 @@ pub(crate) fn parse_datetime_opt(raw: Option<&str>) -> Option<chrono::DateTime<c
         return Some(naive.and_utc());
     }
     if let Ok(naive) = chrono::NaiveDateTime::parse_from_str(s, "%d/%m/%Y %H:%M:%S GMT") {
+        return Some(naive.and_utc());
+    }
+    if let Ok(date) = chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d")
+        && let Some(naive) = date.and_hms_opt(0, 0, 0)
+    {
         return Some(naive.and_utc());
     }
     None

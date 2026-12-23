@@ -2,15 +2,22 @@ use crate::model::{JobDetailData, ListingStub, Platform};
 use crate::platforms::{
     PlatformParser, element_text, parse_datetime_opt, resolve_platform_url, selector,
 };
-use crate::text::{normalize_text, parse_budget, parse_offers_count};
+use crate::text::{clean_display_text, normalize_text, parse_budget, parse_offers_count};
 use regex::Regex;
 use scraper::Html;
+use serde_json::Value;
 use std::collections::HashSet;
 use std::sync::LazyLock;
 
 const BASE_URL: &str = "https://nafezly.com";
 static PROJECT_ID_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"/project/(\d+)").expect("valid nafezly id regex"));
+static JSON_LD_INDUSTRY_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#""industry"\s*:\s*"([^"]+)""#).expect("valid industry regex"));
+static JSON_LD_DATE_POSTED_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#""datePosted"\s*:\s*"\s*(\d{4})\s*-\s*(\d{2})\s*-\s*(\d{2})\s*""#)
+        .expect("valid datePosted regex")
+});
 
 pub struct NafezlyParser;
 
@@ -193,6 +200,82 @@ impl PlatformParser for NafezlyParser {
             let tag = element_text(el);
             if !tag.is_empty() && seen.insert(tag.to_lowercase()) {
                 detail.skills.push(tag);
+            }
+        }
+
+        // Extract category and ISO date from JSON-LD (BreadcrumbList / JobPosting),
+        // with regex fallback for live JobPosting blocks containing unescaped newlines.
+        let ld_json_sel = selector("script[type='application/ld+json']");
+        for script_el in doc.select(&ld_json_sel) {
+            let raw: String = script_el.text().collect();
+            if let Ok(value) = serde_json::from_str::<Value>(&raw) {
+                match value.get("@type").and_then(Value::as_str) {
+                    Some("BreadcrumbList") if detail.category.is_none() => {
+                        if let Some(items) = value.get("itemListElement").and_then(Value::as_array)
+                        {
+                            for item in items {
+                                let is_specialize = item
+                                    .get("item")
+                                    .and_then(Value::as_str)
+                                    .is_some_and(|u| u.contains("/projects?specialize="));
+                                let is_pos_3 =
+                                    item.get("position").and_then(Value::as_u64) == Some(3);
+                                if (is_specialize || is_pos_3)
+                                    && let Some(name) = item.get("name").and_then(Value::as_str)
+                                {
+                                    let cleaned = clean_display_text(name);
+                                    if !cleaned.is_empty() {
+                                        detail.category = Some(cleaned);
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Some("JobPosting") => {
+                        if detail.category.is_none()
+                            && let Some(industry) = value.get("industry").and_then(Value::as_str)
+                        {
+                            let cleaned = clean_display_text(industry);
+                            if !cleaned.is_empty() {
+                                detail.category = Some(cleaned);
+                            }
+                        }
+                        if detail.posted_at.is_none()
+                            && let Some(date_raw) = value.get("datePosted").and_then(Value::as_str)
+                        {
+                            let normalized_date: String =
+                                date_raw.chars().filter(|c| !c.is_whitespace()).collect();
+                            if let Some(dt) = parse_datetime_opt(Some(&normalized_date)) {
+                                detail.posted_at = Some(dt);
+                                if detail.posted_raw.is_none() {
+                                    detail.posted_raw = Some(normalized_date);
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            } else {
+                if detail.category.is_none()
+                    && let Some(caps) = JSON_LD_INDUSTRY_RE.captures(&raw)
+                {
+                    let cleaned = clean_display_text(&caps[1]);
+                    if !cleaned.is_empty() {
+                        detail.category = Some(cleaned);
+                    }
+                }
+                if detail.posted_at.is_none()
+                    && let Some(caps) = JSON_LD_DATE_POSTED_RE.captures(&raw)
+                {
+                    let date_str = format!("{}-{}-{}", &caps[1], &caps[2], &caps[3]);
+                    if let Some(dt) = parse_datetime_opt(Some(&date_str)) {
+                        detail.posted_at = Some(dt);
+                        if detail.posted_raw.is_none() {
+                            detail.posted_raw = Some(date_str);
+                        }
+                    }
+                }
             }
         }
 

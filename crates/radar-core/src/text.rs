@@ -163,6 +163,7 @@ pub fn parse_offers_count(raw: &str) -> Option<u32> {
     if norm.contains("اضف اول عرض")
         || norm.contains("لا توجد عروض")
         || norm.contains("لا يوجد عروض")
+        || norm.contains("لا عروض")
         || norm.contains("بدون عروض")
         || norm.contains("no offers")
         || norm.contains("no bids")

@@ -1,4 +1,4 @@
-//! One-shot live probe using `wreq 0.16.5` + `wreq-util 0.2.1` (Chrome136 emulation).
+//! One-shot live probe using `wreq 0.16.5` + `wreq-util 0.2.1` (Chrome149 emulation).
 //! Sends a single plain HTTP GET per marketplace—no challenge solving, no retries, no browsers.
 //! Saves HTTP 200 HTML responses into `/tmp/radar_probe/` for inspection and sanitization.
 
