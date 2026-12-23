@@ -118,7 +118,7 @@ fn inbox_pills_auto_read_card_actions_undo_and_views() {
     // Default Inbox tab shows only matched jobs (3 of 4 demo jobs); job 2 is unread.
     assert_eq!(rt.state.sidebar_view, SidebarView::Inbox);
     assert_eq!(rt.state.inbox_tab, InboxTab::Inbox);
-    assert_eq!(rt.state.unread_matched_count, 1);
+    assert_eq!(rt.state.unread_inbox_count, 1);
     assert!(has_elem(&rt, "job-row-1"));
     assert!(has_elem(&rt, "job-row-2"));
     assert!(has_elem(&rt, "job-row-3"));
@@ -129,21 +129,23 @@ fn inbox_pills_auto_read_card_actions_undo_and_views() {
     assert!(has_elem(&rt, "job-row-2"));
     assert!(!has_elem(&rt, "job-row-1"));
 
-    // Others pill shows only unmatched job 4.
-    tap(&mut rt, "tab-others");
+    // All pill shows all 4 non-hidden jobs regardless of match/read state.
+    tap(&mut rt, "tab-all");
+    assert!(has_elem(&rt, "job-row-1"));
+    assert!(has_elem(&rt, "job-row-2"));
+    assert!(has_elem(&rt, "job-row-3"));
     assert!(has_elem(&rt, "job-row-4"));
-    assert!(!has_elem(&rt, "job-row-1"));
 
     // Back to Inbox: clicking unread job 2 automatically marks it read and decrements badge.
     tap(&mut rt, "tab-inbox");
     tap(&mut rt, "job-row-2");
     assert_eq!(rt.state.selected_job_id, Some(2));
-    assert_eq!(rt.state.unread_matched_count, 0);
+    assert_eq!(rt.state.unread_inbox_count, 0);
     assert!(!has_elem(&rt, "job-unread-dot-2"));
 
     // Card eye toggle marks job 2 unread again.
     tap(&mut rt, "job-read-2");
-    assert_eq!(rt.state.unread_matched_count, 1);
+    assert_eq!(rt.state.unread_inbox_count, 1);
 
     // Detail header stays clean (only Open button, no duplicate action buttons inside detail-top-bar).
     assert!(has_elem_inside(&rt, "detail-top-bar", "open-in-browser"));
@@ -606,4 +608,208 @@ fn settings_sources_idle_window_callout_and_accurate_status() {
         rt.frame(1.0 / 60.0);
     }
     assert!(!has_elem(&rt, "server-window-callout"));
+}
+
+#[test]
+fn sidebar_right_axis_alignment_search_spacing_and_dialog_sizing() {
+    let env = Env {
+        system_dark: true,
+        scale: 1.0,
+    };
+    let mut rt = Runtime::new(init_demo(), view, (1280.0, 800.0), env);
+    rt.poll = Some(poll);
+    rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
+
+    // Search bar -> pills gap is at least 12px.
+    let search_rect = rect_of(&rt, "job-search-input");
+    let pills_rect = rect_of(&rt, "inbox-pills");
+    let gap = pills_rect[1] - (search_rect[1] + search_rect[3]);
+    assert!(
+        gap >= 12.0,
+        "expected >=12px gap under search bar, got {gap:.2}px"
+    );
+
+    // Trailing +, filter ⋯, primary nav counts, and source health dots share one exact vertical axis.
+    let center_x = |r: [f32; 4]| r[0] + r[2] * 0.5;
+    let right_x = |r: [f32; 4]| r[0] + r[2];
+    let add_btn = rect_of(&rt, "btn-new-filter");
+    let dots1 = rect_of(&rt, "filter-more-1");
+    let dots2 = rect_of(&rt, "filter-more-2");
+    assert_near(
+        "filter-more-1 center_x",
+        center_x(dots1),
+        center_x(add_btn),
+        0.5,
+    );
+    assert_near(
+        "filter-more-1 right_x",
+        right_x(dots1),
+        right_x(add_btn),
+        0.5,
+    );
+    assert_near(
+        "filter-more-2 center_x",
+        center_x(dots2),
+        center_x(add_btn),
+        0.5,
+    );
+    assert_near(
+        "filter-more-2 right_x",
+        right_x(dots2),
+        right_x(add_btn),
+        0.5,
+    );
+
+    let all = rt.elements();
+    for row_key in [
+        "nav-inbox",
+        "nav-bookmarked",
+        "nav-proposals",
+        "plat-mostaql",
+        "plat-khamsat",
+        "plat-nafezly",
+        "plat-kafiil",
+    ] {
+        let p_idx = all
+            .iter()
+            .position(|e| !e.exiting && e.key.as_deref() == Some(row_key))
+            .unwrap_or_else(|| panic!("missing {row_key}"));
+        let status_el = all
+            .iter()
+            .enumerate()
+            .find(|(i, e)| {
+                !e.exiting
+                    && e.key.as_deref() == Some("status")
+                    && is_within(&all, p_idx, *i, false)
+            })
+            .map(|(_, e)| e)
+            .unwrap_or_else(|| panic!("missing status slot in {row_key}"));
+        assert_near(
+            &format!("{row_key} status center_x"),
+            center_x(status_el.rect),
+            center_x(add_btn),
+            0.5,
+        );
+        assert_near(
+            &format!("{row_key} status right_x"),
+            right_x(status_el.rect),
+            right_x(add_btn),
+            0.5,
+        );
+    }
+
+    // Settings and Filter Profile dialogs fit comfortably at 960x620 without clipping.
+    let mut s_settings = init_demo();
+    s_settings.open_settings(SettingsTab::Appearance);
+    let mut rt_settings = Runtime::new(s_settings, view, (960.0, 620.0), env);
+    rt_settings.frame(0.0);
+    let sd = rect_of(&rt_settings, "settings-dialog");
+    assert_near("settings width", sd[2], 780.0, 1.0);
+    assert_near("settings height", sd[3], 540.0, 1.0);
+    assert!(sd[0] >= 16.0 && sd[0] + sd[2] <= 944.5);
+    assert!(sd[1] >= 16.0 && sd[1] + sd[3] <= 604.5);
+
+    let mut s_filter = init_demo();
+    s_filter.open_edit_filter(1);
+    let mut rt_filter = Runtime::new(s_filter, view, (960.0, 620.0), env);
+    rt_filter.frame(0.0);
+    let fd = rect_of(&rt_filter, "filter-form-dialog");
+    assert_near("filter-form width", fd[2], 660.0, 1.0);
+    assert!(fd[0] >= 16.0 && fd[0] + fd[2] <= 944.5);
+    assert!(fd[1] >= 16.0 && fd[1] + fd[3] <= 604.5);
+}
+
+#[test]
+fn zero_active_filters_shows_all_jobs_and_unread_and_updates_tray_badge() {
+    use std::sync::{Arc, Mutex};
+    struct BadgeSink(Arc<Mutex<Vec<u32>>>);
+    impl radar_core::NotificationTraySink for BadgeSink {
+        fn notify_job(&self, _: &ScrapedJob, _: &[String]) {}
+        fn notify_health_warning(&self, _: &radar_core::HealthWarning) {}
+        fn set_unread_badge(&self, c: u32) {
+            self.0.lock().unwrap().push(c);
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("desktop.db");
+    let tokio_rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let badges = Arc::new(Mutex::new(Vec::new()));
+    let store = radar_storage::DesktopStore::open(&db_path).unwrap();
+    let engine = radar_desktop::DesktopEngine::new(
+        store.clone(),
+        Arc::new(StubTransport),
+        Arc::new(radar_core::SystemClock),
+        Arc::new(BadgeSink(Arc::clone(&badges))),
+    );
+
+    // Seed 2 unread jobs with NO filter profiles in DB.
+    let now = Utc::now();
+    for (id, title) in [("101", "Rust backend"), ("102", "Arabic copywriting")] {
+        store
+            .insert_incoming_job(
+                &ScrapedJob {
+                    platform: Platform::Mostaql,
+                    external_id: id.into(),
+                    title: title.into(),
+                    description: String::new(),
+                    url: format!("https://mostaql.com/project/{id}"),
+                    budget_min: Some(100.0),
+                    budget_max: Some(200.0),
+                    currency: Some("USD".into()),
+                    category: None,
+                    skills: Vec::new(),
+                    offers_count: Some(1),
+                    posted_at: Some(now),
+                    posted_raw: None,
+                    scraped_at: now,
+                },
+                JobSource::Server,
+                None,
+                &[],
+                NotificationState::NotMatched,
+            )
+            .unwrap();
+    }
+
+    let s = AppState::from_engine(engine.clone(), tokio_rt.handle().clone(), true);
+    let mut rt = Runtime::new(
+        s,
+        view,
+        (1280.0, 800.0),
+        Env {
+            system_dark: true,
+            scale: 1.0,
+        },
+    );
+    rt.poll = Some(poll);
+    rt.frame(0.0);
+
+    // Zero active filters -> Inbox & Unread show BOTH unread jobs and badge is 2.
+    assert_eq!(rt.state.visible_jobs().len(), 2);
+    assert_eq!(rt.state.unread_inbox_count, 2);
+    tap(&mut rt, "tab-unread");
+    assert_eq!(rt.state.visible_jobs().len(), 2);
+
+    // Create an active filter matching only "Rust" -> existing jobs re-evaluate, Unread & badge drop to 1!
+    rt.state.open_new_filter();
+    rt.state.draft.name = TextEdit::new("Rust");
+    rt.state.draft.include_keywords = TextEdit::new("rust");
+    rt.state.save_draft_profile();
+    rt.frame(0.0);
+    assert_eq!(rt.state.unread_inbox_count, 1);
+    assert_eq!(rt.state.visible_jobs().len(), 1);
+    assert_eq!(badges.lock().unwrap().last().copied(), Some(1));
+
+    // Disable the only active profile -> Inbox/Unread/tray badge immediately return to 2!
+    let pid = rt.state.profiles[0].id;
+    rt.state.toggle_filter_enabled(pid);
+    rt.frame(0.0);
+    assert_eq!(rt.state.unread_inbox_count, 2);
+    assert_eq!(rt.state.visible_jobs().len(), 2);
+    assert_eq!(badges.lock().unwrap().last().copied(), Some(2));
 }

@@ -2,8 +2,8 @@ use radar_core::{HealthStatus, Platform, ThemeMode};
 use rune::{Color, El, Icon, TextStyle, TrayIcon, el, text};
 use rune_kit::{Kit, SegmentedLook, SegmentedMetrics};
 
-/// Reading pane title (`16 / 23` semibold).
-pub const DETAIL_TITLE: TextStyle = TextStyle::new(16.0, 620.0).lh(23.0).tracking(-0.15);
+/// Reading pane title (`16 / 24` medium-semibold, comfortable for mixed Arabic/English lines).
+pub const DETAIL_TITLE: TextStyle = TextStyle::new(16.0, 560.0).lh(24.0);
 
 /// Single 16×16 bookmark ribbon outline icon matching OpenCode's stroke style.
 pub static BOOKMARK: Icon = Icon {
@@ -106,11 +106,25 @@ pub fn status_dot(color: Color, size: f32) -> El {
         .a11y_hidden()
 }
 
+/// Calm semantic success ink from OpenCode's `v2-state-fg-success` token (`#6bd586` dark / `#198b43` light),
+/// avoiding the neon `#25ff18` `icon-success-active` dot color.
+pub fn success_color(k: &Kit) -> Color {
+    k.c.success.fg
+}
+
+pub fn warning_color(k: &Kit) -> Color {
+    k.c.warning.fg
+}
+
+pub fn danger_color(k: &Kit) -> Color {
+    k.c.danger.fg
+}
+
 pub fn health_dot_color(status: HealthStatus, k: &Kit) -> Color {
     match status {
-        HealthStatus::Healthy => k.c.success.icon,
-        HealthStatus::Backoff => k.c.warning.icon,
-        HealthStatus::Warning => k.c.danger.icon,
+        HealthStatus::Healthy => success_color(k),
+        HealthStatus::Backoff => warning_color(k),
+        HealthStatus::Warning => danger_color(k),
         HealthStatus::Idle | HealthStatus::Disabled => k.c.icon_faint,
     }
 }

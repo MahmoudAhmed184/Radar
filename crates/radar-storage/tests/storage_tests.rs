@@ -111,7 +111,7 @@ fn desktop_store_uses_wal_creates_reserved_v2_tables_and_tracks_triage_and_curso
         .unwrap()
         .unwrap();
     assert_eq!(store.get_sync_state().unwrap().last_synced_seq_id, 7);
-    assert_eq!(store.unread_matched_count().unwrap(), 1);
+    assert_eq!(store.unread_inbox_count().unwrap(), 1);
 
     // Duplicate insert with higher seq_id does not create a second row, still advances cursor.
     let dup = store
@@ -132,7 +132,7 @@ fn desktop_store_uses_wal_creates_reserved_v2_tables_and_tracks_triage_and_curso
 
     store.set_job_read(inserted.id, true).unwrap();
     store.set_job_bookmarked(inserted.id, true).unwrap();
-    assert_eq!(store.unread_matched_count().unwrap(), 0);
+    assert_eq!(store.unread_inbox_count().unwrap(), 0);
     assert_eq!(
         store
             .list_jobs(JobListFilter::Bookmarked, None, 50)
@@ -308,4 +308,180 @@ fn desktop_store_persists_sidebar_collapsed_theme_mode_and_migrates_legacy_triag
     assert!(j2.is_read && j2.is_bookmarked && !j2.is_applied && !j2.is_hidden);
     assert!(j3.is_read && !j3.is_bookmarked && j3.is_applied && !j3.is_hidden);
     assert!(j4.is_read && !j4.is_bookmarked && !j4.is_applied && j4.is_hidden);
+}
+
+#[test]
+fn desktop_store_inbox_unread_all_and_live_reevaluation_on_profile_mutations() {
+    let dir = tempdir().unwrap();
+    let store = DesktopStore::open(dir.path().join("desktop.db")).unwrap();
+
+    // Insert 3 jobs before any filter profiles exist (all start is_matched = 0, unread).
+    let mut j1 = make_job(Platform::Mostaql, "1", "Rust desktop tool");
+    j1.skills = vec!["Rust".to_string()];
+    let mut j2 = make_job(Platform::Kafiil, "2", "Brand identity design");
+    j2.skills = vec!["Design".to_string()];
+    let mut j3 = make_job(Platform::Khamsat, "3", "SQLite optimization");
+    j3.skills = vec!["SQLite".to_string()];
+
+    let rust_job = store
+        .insert_incoming_job(
+            &j1,
+            JobSource::Server,
+            Some(1),
+            &[],
+            NotificationState::NotMatched,
+        )
+        .unwrap()
+        .unwrap();
+    let design_job = store
+        .insert_incoming_job(
+            &j2,
+            JobSource::Server,
+            Some(2),
+            &[],
+            NotificationState::NotMatched,
+        )
+        .unwrap()
+        .unwrap();
+    let sql_job = store
+        .insert_incoming_job(
+            &j3,
+            JobSource::Server,
+            Some(3),
+            &[],
+            NotificationState::NotMatched,
+        )
+        .unwrap()
+        .unwrap();
+
+    // Mark sql_job read and hide nothing yet.
+    store.set_job_read(sql_job.id, true).unwrap();
+
+    // With ZERO active filter profiles, Inbox & Unread show all visible / all visible unread.
+    assert!(!store.has_active_filter_profiles().unwrap());
+    assert_eq!(
+        store
+            .list_jobs(JobListFilter::Inbox, None, 50)
+            .unwrap()
+            .len(),
+        3
+    );
+    assert_eq!(
+        store
+            .list_jobs(JobListFilter::Unread, None, 50)
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(store.unread_inbox_count().unwrap(), 2);
+
+    // 1. Create an enabled profile matching only "Rust" -> existing jobs re-evaluate immediately,
+    //    notification_state stays untouched.
+    let mut profile = store
+        .create_filter_profile(&FilterProfile {
+            name: "Rust only".into(),
+            enabled: true,
+            include_keywords: vec!["rust".into()],
+            include_mode: KeywordMode::Any,
+            ..FilterProfile::default()
+        })
+        .unwrap();
+    assert!(store.has_active_filter_profiles().unwrap());
+
+    let rust_after = store
+        .get_job_by_composite_key(Platform::Mostaql, "1")
+        .unwrap()
+        .unwrap();
+    let design_after = store
+        .get_job_by_composite_key(Platform::Kafiil, "2")
+        .unwrap()
+        .unwrap();
+    assert!(rust_after.is_matched);
+    assert_eq!(rust_after.matched_profile_ids, vec![profile.id]);
+    assert_eq!(rust_after.notification_state, NotificationState::NotMatched);
+    assert!(!design_after.is_matched);
+
+    let inbox = store.list_jobs(JobListFilter::Inbox, None, 50).unwrap();
+    assert_eq!(inbox.len(), 1);
+    assert_eq!(inbox[0].id, rust_job.id);
+    assert_eq!(store.unread_inbox_count().unwrap(), 1);
+    assert_eq!(
+        store
+            .list_jobs(JobListFilter::AllVisible, None, 50)
+            .unwrap()
+            .len(),
+        3
+    );
+
+    // 2. Edit profile to also include "design" -> design_job matches immediately.
+    profile.include_keywords = vec!["rust".into(), "design".into()];
+    store.update_filter_profile(&profile).unwrap();
+    assert_eq!(
+        store
+            .list_jobs(JobListFilter::Inbox, None, 50)
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(store.unread_inbox_count().unwrap(), 2);
+
+    // 3. Disable the only profile -> zero active filters -> Inbox shows all 3 visible jobs again,
+    //    and stored is_matched is reset to false.
+    profile.enabled = false;
+    store.update_filter_profile(&profile).unwrap();
+    assert!(!store.has_active_filter_profiles().unwrap());
+    assert!(
+        !store
+            .get_job_by_composite_key(Platform::Mostaql, "1")
+            .unwrap()
+            .unwrap()
+            .is_matched
+    );
+    assert_eq!(
+        store
+            .list_jobs(JobListFilter::Inbox, None, 50)
+            .unwrap()
+            .len(),
+        3
+    );
+    assert_eq!(store.unread_inbox_count().unwrap(), 2);
+
+    // 4. Re-enable and then delete -> re-evaluates back to unmatched, Inbox still shows all 3 visible.
+    profile.enabled = true;
+    store.update_filter_profile(&profile).unwrap();
+    assert_eq!(
+        store
+            .list_jobs(JobListFilter::Inbox, None, 50)
+            .unwrap()
+            .len(),
+        2
+    );
+    store.delete_filter_profile(profile.id).unwrap();
+    assert!(!store.has_active_filter_profiles().unwrap());
+    assert!(
+        !store
+            .get_job_by_composite_key(Platform::Kafiil, "2")
+            .unwrap()
+            .unwrap()
+            .is_matched
+    );
+    assert_eq!(
+        store
+            .list_jobs(JobListFilter::Inbox, None, 50)
+            .unwrap()
+            .len(),
+        3
+    );
+    assert_eq!(store.unread_inbox_count().unwrap(), 2);
+
+    // Soft-hidden job is excluded from Inbox, Unread, AllVisible, and badge count.
+    store.set_job_hidden(design_job.id, true).unwrap();
+    assert_eq!(
+        store
+            .list_jobs(JobListFilter::Inbox, None, 50)
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(store.unread_inbox_count().unwrap(), 1);
 }

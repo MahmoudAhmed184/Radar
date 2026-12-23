@@ -1,6 +1,7 @@
 use crate::ui::state::{AppState, InboxTab, SidebarView};
 use crate::ui::theme::{
     DETAIL_TITLE, accent_amber, accent_blue, bookmark_icon, platform_tile, status_dot,
+    success_color,
 };
 use chrono::{DateTime, Utc};
 use radar_core::{DesktopJob, JobSource};
@@ -142,8 +143,8 @@ fn meta_cell(label: &'static str, value: String, mono: bool, k: &Kit) -> El {
         .gap(2.0)
         .min_w(0.0)
         .child(
-            text(label.to_uppercase())
-                .font(k.ty.small)
+            text(label)
+                .font(k.ty.small_medium)
                 .color(k.c.text_faint)
                 .single_line(),
         )
@@ -198,7 +199,7 @@ fn job_card(item: &DesktopJob, selected: bool, posted: &str, k: &Kit) -> El {
     let applied = item.is_applied;
     let blue = accent_blue(k);
     let amber = accent_amber(k);
-    let green = k.c.success.icon;
+    let green = success_color(k);
 
     let offers_short = item
         .job
@@ -334,10 +335,10 @@ fn job_card(item: &DesktopJob, selected: bool, posted: &str, k: &Kit) -> El {
         .key(format!("job-row-{job_id}"))
         .w_full()
         .min_w(0.0)
-        .px(10.0)
-        .pt(9.0)
-        .pb(7.0)
-        .gap(5.0)
+        .px(12.0)
+        .pt(10.0)
+        .pb(8.0)
+        .gap(6.0)
         .radius(k.radius.lg)
         .fill(bg)
         .border(0.5, border_color)
@@ -373,7 +374,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>, k: &Kit, compact: bool) -> El {
 
     let search_input = TextInput::new(&s.search_query)
         .label("Filter jobs")
-        .placeholder("Filter jobs…")
+        .placeholder("Filter jobs")
         .leading_icon(&ic::MAGNIFYING_GLASS)
         .width(None)
         .trailing(
@@ -406,17 +407,17 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>, k: &Kit, compact: bool) -> El {
     let mut list_top = col()
         .key("inbox-list-top")
         .w_full()
-        .px(10.0)
-        .pt(10.0)
-        .pb(9.0)
-        .gap(7.0)
+        .px(12.0)
+        .pt(12.0)
+        .pb(12.0)
+        .gap(12.0)
         .child(search_row);
 
     if s.sidebar_view == SidebarView::Inbox {
         let pills = row()
             .key("inbox-pills")
             .w_full()
-            .gap(3.0)
+            .gap(4.0)
             .center_y()
             .child(inbox_pill_btn(
                 "tab-inbox",
@@ -433,10 +434,10 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>, k: &Kit, compact: bool) -> El {
                 k,
             ))
             .child(inbox_pill_btn(
-                "tab-others",
-                "Others",
-                s.inbox_tab == InboxTab::Others,
-                InboxTab::Others,
+                "tab-all",
+                "All",
+                s.inbox_tab == InboxTab::All,
+                InboxTab::All,
                 k,
             ));
         list_top = list_top.child(pills);
@@ -444,20 +445,16 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>, k: &Kit, compact: bool) -> El {
 
     let list_body = if visible.is_empty() {
         let (title, desc) = match s.sidebar_view {
-            SidebarView::Bookmarked => (
-                "No bookmarked jobs",
-                "Click the bookmark icon on any card to save it here.",
-            ),
-            SidebarView::Proposals => (
-                "No proposals sent yet",
-                "Mark proposals sent on a card to track them here.",
-            ),
+            SidebarView::Bookmarked => ("No bookmarked jobs", "Bookmark a listing to save it here"),
+            SidebarView::Proposals => {
+                ("No proposals sent", "Mark a proposal sent to track it here")
+            }
             SidebarView::Inbox => match s.inbox_tab {
-                InboxTab::Unread => ("All caught up", "No unread matched jobs right now."),
-                InboxTab::Others => ("No unmatched jobs", "Every scraped job matched a profile."),
+                InboxTab::Unread => ("All caught up", "No unread jobs right now"),
+                InboxTab::All => ("No jobs yet", "Scraped listings will appear here"),
                 InboxTab::Inbox => (
                     "No jobs match this view",
-                    "Adjust your search, source filter, or filter profiles.",
+                    "Adjust search, source, or filter profiles",
                 ),
             },
         };
@@ -466,7 +463,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>, k: &Kit, compact: bool) -> El {
             .w_full()
             .grow(1.0)
             .min_h(0.0)
-            .px(18.0)
+            .px(16.0)
             .center()
             .child(
                 Callout::neutral()
@@ -481,8 +478,8 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>, k: &Kit, compact: bool) -> El {
                 .key("inbox-list")
                 .w_full()
                 .min_w(0.0)
-                .padding(6.0)
-                .gap(3.0),
+                .padding(8.0)
+                .gap(4.0),
             |c, item| {
                 let ts = item.job.posted_at.unwrap_or(item.job.scraped_at);
                 let (posted, wake_at) = format_relative_time(ts, now_ms);
@@ -546,7 +543,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>, k: &Kit, compact: bool) -> El {
         let detail_top = row()
             .key("detail-top-bar")
             .w_full()
-            .h(46.0)
+            .h(48.0)
             .px(if compact { 16.0 } else { 24.0 })
             .gap(8.0)
             .center_y()
@@ -607,8 +604,8 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>, k: &Kit, compact: bool) -> El {
             .key("inbox-meta-strip")
             .w_full()
             .min_w(0.0)
-            .py(11.0)
-            .gap(22.0)
+            .py(12.0)
+            .gap(24.0)
             .flex_wrap()
             .child(meta_cell("Budget", format_budget_full(item), true, k))
             .child(meta_cell(
@@ -642,7 +639,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>, k: &Kit, compact: bool) -> El {
             )
         } else {
             item.job.description.split('\n').enumerate().fold(
-                col().key("inbox-detail-desc").w_full().min_w(0.0).gap(5.0),
+                col().key("inbox-detail-desc").w_full().min_w(0.0).gap(6.0),
                 |c, (idx, line)| {
                     if line.trim().is_empty() {
                         c.child(el().key(format!("desc-sp-{idx}")).h(6.0))
@@ -717,16 +714,36 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>, k: &Kit, compact: bool) -> El {
             .scroll_bar(k);
 
         let shortcut_hint = row()
-            .gap(6.0)
+            .gap(12.0)
             .center_y()
-            .child(Keybind::new(&["J", "K"]).build(k))
-            .child(text("move ·").font(k.ty.small).color(k.c.text_faint))
-            .child(Keybind::new(&["B"]).build(k))
-            .child(text("bookmark ·").font(k.ty.small).color(k.c.text_faint))
-            .child(Keybind::new(&["P"]).build(k))
-            .child(text("proposal ·").font(k.ty.small).color(k.c.text_faint))
-            .child(Keybind::new(&["O"]).build(k))
-            .child(text("open").font(k.ty.small).color(k.c.text_faint));
+            .child(
+                row()
+                    .gap(6.0)
+                    .center_y()
+                    .child(Keybind::new(&["J", "K"]).build(k))
+                    .child(text("move").font(k.ty.small).color(k.c.text_faint)),
+            )
+            .child(
+                row()
+                    .gap(6.0)
+                    .center_y()
+                    .child(Keybind::new(&["B"]).build(k))
+                    .child(text("bookmark").font(k.ty.small).color(k.c.text_faint)),
+            )
+            .child(
+                row()
+                    .gap(6.0)
+                    .center_y()
+                    .child(Keybind::new(&["P"]).build(k))
+                    .child(text("proposal").font(k.ty.small).color(k.c.text_faint)),
+            )
+            .child(
+                row()
+                    .gap(6.0)
+                    .center_y()
+                    .child(Keybind::new(&["O"]).build(k))
+                    .child(text("open").font(k.ty.small).color(k.c.text_faint)),
+            );
 
         let detail_foot = row()
             .key("detail-footer")
@@ -773,7 +790,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>, k: &Kit, compact: bool) -> El {
                         } else {
                             "Select a job to read details"
                         })
-                        .description("Pick a listing from the list on the left.")
+                        .description("Pick a listing from the list")
                         .build(k),
                 ),
             )

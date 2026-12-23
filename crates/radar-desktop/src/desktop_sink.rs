@@ -67,10 +67,10 @@ impl NotificationTraySink for RuneNotificationTraySink {
                 String::new()
             };
             tray.set_title(title);
-            let tip = if count > 0 {
-                format!("Radar — {count} unread matched job(s)")
-            } else {
-                "Radar — no unread matched jobs".to_string()
+            let tip = match count {
+                0 => "Radar — no unread jobs".to_string(),
+                1 => "Radar — 1 unread job".to_string(),
+                n => format!("Radar — {n} unread jobs"),
             };
             tray.set_tooltip(tip);
             let _ = tray.set_icon(tray_icon_rgba(count > 0));

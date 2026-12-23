@@ -4,7 +4,8 @@ use chrono::{Duration, Utc};
 use radar_core::{
     DesktopJob, DryRunReport, FilterProfile, HealthStatus, JobSource, KeywordMode,
     LocalFallbackEntry, NotificationState, Platform, PlatformHealth, QuietHoursConfig, ScrapedJob,
-    ServerConfig, ServerHealthSnapshot, ThemeMode, dry_run_profile, validate_hhmm_pair,
+    ServerConfig, ServerHealthSnapshot, ThemeMode, dry_run_profile, evaluate_profiles,
+    validate_hhmm_pair,
 };
 use radar_storage::JobListFilter;
 use rune::{TextEdit, Tx, WakeKey};
@@ -29,7 +30,7 @@ pub enum SidebarView {
 pub enum InboxTab {
     Inbox,
     Unread,
-    Others,
+    All,
 }
 
 /// Left-rail sections inside the modal Settings dialog.
@@ -64,20 +65,20 @@ impl SettingsTab {
     pub fn title(self) -> &'static str {
         match self {
             SettingsTab::Appearance => "Appearance",
-            SettingsTab::Notifications => "Notifications & Quiet Hours",
-            SettingsTab::Server => "Server & Sync",
-            SettingsTab::Sources => "Sources & Fallback",
+            SettingsTab::Notifications => "Notifications & quiet hours",
+            SettingsTab::Server => "Server & sync",
+            SettingsTab::Sources => "Sources & fallback",
             SettingsTab::Storage => "Storage",
         }
     }
 
     pub fn description(self) -> &'static str {
         match self {
-            SettingsTab::Appearance => "Theme follows your KDE Plasma preference by default.",
-            SettingsTab::Notifications => "Desktop popups and EET silent window.",
-            SettingsTab::Server => "Tailscale endpoint, pause toggle, and 12h scrape window.",
-            SettingsTab::Sources => "Per-marketplace status and local residential IP.",
-            SettingsTab::Storage => "Offline SQLite WAL cache and KWallet status.",
+            SettingsTab::Appearance => "Theme follows your KDE Plasma preference by default",
+            SettingsTab::Notifications => "Desktop popups and EET silent window",
+            SettingsTab::Server => "Tailscale endpoint, pause toggle, and 12h scrape window",
+            SettingsTab::Sources => "Per-marketplace status and local residential IP",
+            SettingsTab::Storage => "Offline SQLite WAL cache and KWallet status",
         }
     }
 }
@@ -168,7 +169,7 @@ pub struct AppState {
     pub jobs: Vec<DesktopJob>,
     pub all_jobs_archive: Vec<ScrapedJob>,
     pub selected_job_id: Option<i64>,
-    pub unread_matched_count: u32,
+    pub unread_inbox_count: u32,
     pub alerts_paused: bool,
 
     // Appearance
@@ -243,7 +244,7 @@ impl AppState {
             jobs: Vec::new(),
             all_jobs_archive: Vec::new(),
             selected_job_id: None,
-            unread_matched_count: 0,
+            unread_inbox_count: 0,
             alerts_paused: false,
             theme_mode: ThemeMode::Auto,
             reduce_motion: false,
@@ -568,6 +569,9 @@ impl AppState {
         let Some(engine) = self.engine.clone() else {
             return;
         };
+        if let Ok(profiles) = engine.store.list_filter_profiles() {
+            self.profiles = profiles;
+        }
         if let Ok(jobs) = engine.store.list_jobs(JobListFilter::AllVisible, None, 500) {
             self.jobs = jobs;
             self.ensure_valid_selection();
@@ -575,8 +579,8 @@ impl AppState {
         if let Ok(archive) = engine.store.all_jobs_for_dry_run() {
             self.all_jobs_archive = archive;
         }
-        if let Ok(count) = engine.store.unread_matched_count() {
-            self.unread_matched_count = count;
+        if let Ok(count) = engine.store.unread_inbox_count() {
+            self.unread_inbox_count = count;
         }
         if let Ok(sync) = engine.store.get_sync_state() {
             self.last_synced_seq_id = sync.last_synced_seq_id;
@@ -591,9 +595,6 @@ impl AppState {
                 self.server_url_input = TextEdit::new(&sync.server_base_url);
                 self.synced_server_url = sync.server_base_url;
             }
-        }
-        if let Ok(profiles) = engine.store.list_filter_profiles() {
-            self.profiles = profiles;
         }
         if let Ok(quiet) = engine.store.get_quiet_hours() {
             self.quiet_hours = quiet;
@@ -671,23 +672,39 @@ impl AppState {
             .count()
     }
 
+    pub fn has_active_filters(&self) -> bool {
+        self.profiles.iter().any(|p| p.enabled)
+    }
+
+    /// Re-evaluates `is_matched` and `matched_profile_ids` for in-memory jobs against currently
+    /// enabled profiles without touching `notification_state` or user read/bookmark/hidden flags.
+    pub fn reevaluate_local_jobs(&mut self) {
+        for job in &mut self.jobs {
+            let matched = evaluate_profiles(&job.job, &self.profiles);
+            job.is_matched = !matched.is_empty();
+            job.matched_profile_ids = matched;
+        }
+    }
+
     pub fn refresh_unread_count(&mut self) {
         if let Some(engine) = &self.engine {
             engine.refresh_unread_badge();
-            if let Ok(c) = engine.store.unread_matched_count() {
-                self.unread_matched_count = c;
+            if let Ok(c) = engine.store.unread_inbox_count() {
+                self.unread_inbox_count = c;
                 return;
             }
         }
-        self.unread_matched_count = self
+        let has_active_filters = self.has_active_filters();
+        self.unread_inbox_count = self
             .jobs
             .iter()
-            .filter(|j| !j.is_hidden && j.is_matched && !j.is_read)
+            .filter(|j| !j.is_hidden && !j.is_read && (!has_active_filters || j.is_matched))
             .count() as u32;
     }
 
     pub fn visible_jobs(&self) -> Vec<&DesktopJob> {
         let q = self.search_query.text.trim().to_lowercase();
+        let has_active_filters = self.has_active_filters();
         self.jobs
             .iter()
             .filter(|j| {
@@ -698,9 +715,9 @@ impl AppState {
                     SidebarView::Bookmarked => j.is_bookmarked,
                     SidebarView::Proposals => j.is_applied,
                     SidebarView::Inbox => match self.inbox_tab {
-                        InboxTab::Inbox => j.is_matched,
-                        InboxTab::Unread => j.is_matched && !j.is_read,
-                        InboxTab::Others => !j.is_matched,
+                        InboxTab::Inbox => !has_active_filters || j.is_matched,
+                        InboxTab::Unread => !j.is_read && (!has_active_filters || j.is_matched),
+                        InboxTab::All => true,
                     },
                 };
                 if !view_ok {
@@ -994,8 +1011,15 @@ impl AppState {
         let name = profile.name.clone();
         let enabled = profile.enabled;
         let updated = profile.clone();
-        if let Some(engine) = &self.engine {
+        if let Some(engine) = self.engine.clone() {
             let _ = engine.store.update_filter_profile(&updated);
+            self.reload_from_store();
+            engine.refresh_unread_badge();
+        } else {
+            self.reevaluate_local_jobs();
+            self.refresh_unread_count();
+            self.ensure_valid_selection();
+            self.recompute_dry_run();
         }
         self.push_toast(
             format!("{name} {}", if enabled { "enabled" } else { "disabled" }),
@@ -1014,24 +1038,30 @@ impl AppState {
         let Some((id, name)) = self.confirm_delete_filter.take() else {
             return;
         };
-        if let Some(engine) = &self.engine {
+        if let Some(engine) = self.engine.clone() {
             let _ = engine.store.delete_filter_profile(id);
             self.reload_from_store();
+            engine.refresh_unread_badge();
         } else {
             self.profiles.retain(|p| p.id != id);
+            self.reevaluate_local_jobs();
+            self.refresh_unread_count();
+            self.ensure_valid_selection();
+            self.recompute_dry_run();
         }
         self.push_toast(format!("Deleted \"{name}\""), None);
     }
 
     pub fn save_draft_profile(&mut self) {
         let profile = self.draft.to_profile();
-        if let Some(engine) = &self.engine {
+        if let Some(engine) = self.engine.clone() {
             if profile.id == 0 {
                 match engine.store.create_filter_profile(&profile) {
                     Ok(saved) => {
                         self.filter_form_open = false;
                         self.push_toast(format!("Created \"{}\"", saved.name), None);
                         self.reload_from_store();
+                        engine.refresh_unread_badge();
                     }
                     Err(err) => self.push_toast(format!("Save failed: {err}"), None),
                 }
@@ -1041,6 +1071,7 @@ impl AppState {
                         self.filter_form_open = false;
                         self.push_toast(format!("Saved \"{}\"", profile.name), None);
                         self.reload_from_store();
+                        engine.refresh_unread_badge();
                     }
                     Err(err) => self.push_toast(format!("Update failed: {err}"), None),
                 }
@@ -1059,6 +1090,9 @@ impl AppState {
                 self.push_toast(format!("Saved \"{name}\""), None);
             }
             self.filter_form_open = false;
+            self.reevaluate_local_jobs();
+            self.refresh_unread_count();
+            self.ensure_valid_selection();
             self.recompute_dry_run();
         }
     }
