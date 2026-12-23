@@ -110,14 +110,25 @@ async fn chrome_default_sends_consistent_chrome149_headers() {
 
     let headers = captured.lock().unwrap().take().expect("captured headers");
     let ua = headers.get("user-agent").map(String::as_str).unwrap_or("");
-    assert!(
-        ua.contains("Chrome/149.0.0.0"),
-        "expected Chrome/149.0.0.0 user-agent, got {ua:?}"
+    assert_eq!(
+        ua,
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/149.0.0.0 Safari/537.36",
+        "expected Windows Chrome/149 user-agent aligned with Moli"
     );
     let sec_ch_ua = headers.get("sec-ch-ua").map(String::as_str).unwrap_or("");
     assert!(
         sec_ch_ua.contains("v=\"149\""),
         "expected v=\"149\" in sec-ch-ua, got {sec_ch_ua:?}"
+    );
+    assert_eq!(
+        headers.get("sec-ch-ua-platform").map(String::as_str),
+        Some("\"Windows\""),
+        "expected Windows platform client hint aligned with Moli"
+    );
+    assert!(
+        !headers.contains_key("priority"),
+        "wreq's priority header must be removed to match Moli, got {:?}",
+        headers.get("priority")
     );
     let accept = headers.get("accept").map(String::as_str).unwrap_or("");
     assert!(
@@ -135,9 +146,9 @@ async fn chrome_default_sends_consistent_chrome149_headers() {
         .get("accept-encoding")
         .map(String::as_str)
         .unwrap_or("");
-    assert!(
-        accept_enc.contains("gzip") && accept_enc.contains("br"),
-        "expected gzip and br in accept-encoding, got {accept_enc:?}"
+    assert_eq!(
+        accept_enc, "deflate, gzip, br",
+        "expected Accept-Encoding identical to Moli's"
     );
 }
 

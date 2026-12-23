@@ -1,5 +1,5 @@
 use clap::Parser;
-use radar_core::{SystemClock, WreqTransport};
+use radar_core::{BrowserFallback, SystemClock, WreqTransport};
 use radar_server::{
     AppState, build_router, detect_tailscale_ip, spawn_scraper_loops, validate_tailscale_ip,
 };
@@ -51,7 +51,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     validate_tailscale_ip(bind_ip).inspect_err(|err| error!("{err}"))?;
 
     let store = ServerStore::open(&args.db)?;
-    let transport = Arc::new(WreqTransport::chrome_default()?);
+    let browser_fallback = BrowserFallback::from_env();
+    if let Some(fallback) = &browser_fallback {
+        info!(
+            moli = %fallback.moli_path().display(),
+            "on-demand headless browser fallback enabled"
+        );
+    } else {
+        info!("on-demand headless browser fallback disabled");
+    }
+    let transport =
+        Arc::new(WreqTransport::chrome_default()?.with_browser_fallback(browser_fallback));
     let clock = Arc::new(SystemClock);
     let state = Arc::new(AppState::new(store, transport, clock));
 

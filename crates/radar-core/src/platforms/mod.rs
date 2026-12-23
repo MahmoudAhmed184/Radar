@@ -80,6 +80,9 @@ pub fn is_anti_bot_block(resp: &HttpResponse) -> bool {
         "challenges.cloudflare.com/turnstile",
         "cf-turnstile",
         "ddos-guard",
+        "window.gokuprops",
+        "awswafcookiedomainlist",
+        "awswafintegration",
     ]
     .iter()
     .any(|m| lower.contains(m))
