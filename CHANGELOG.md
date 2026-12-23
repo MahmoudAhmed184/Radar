@@ -3,6 +3,20 @@
 All notable changes to Radar are documented in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.2.0] - 2026-12-23
+
+Minor release adding on-demand Moli headless fallback, Chrome 149 HTTP/TLS transport updates, server connection UX improvements, scrollable Inbox panes, live relative timestamps, and status bar polish.
+
+### Added
+- **On-demand Moli headless fallback for WAF challenges** (`radar-core`): Recovers AWS WAF/Cloudflare challenges via on-demand Moli browser fallback waiting for complete listing markup, importing verified cookies back into `wreq` while rejecting HTTP 200 challenge HTML and HTTP 202 responses, guarded by single-flight locking and process timeout (`0d6991b`, `dbb120b`).
+
+### Fixed
+- **Inbox scrolling & Rune `ScrollBar` (#4)** (`586fb0e`): Wrapped the Inbox job list and per-job detail description in native `ScrollSpec` + `rune_kit::ScrollBar` viewports with `.clip_soft(k.radius.lg)` on `inbox-detail-card` so long Arabic/English descriptions and lists scroll cleanly without overlapping tabs, triage footer, or status bar.
+- **Live Inbox relative timestamps (#5)** (`cae98b4`): Added Arabic/English `parse_relative_datetime` on ingest anchored to `scraped_at` (preferring relative times over date-only midnight UTC values and falling back to `scraped_at`), and switched Inbox rows to format stored UTC timestamps live via Rune's `Cx::unix_ms()` + `Cx::wake_at_unix()`.
+- **Opaque bottom status bar & auto-clearing transient messages (#6)** (`e387fa5`): Added opaque `k.c.layer_01` fill, `.clip_y()` on `workspace-content` above a keyed `status-bar-divider`, proper `.min_w(0.0).shrink().nowrap().truncate()` truncation on `status-bar-message`, and a minimal `StatusTimer` + replaceable `WakeKey` (`Tx::wake_at_key` / `Tx::cancel_wake`) auto-clear after 4 seconds.
+- **Four-platform transport & parser hardening**: Updated `WreqTransport` to Chrome 149 with full headers, compression, and redirects (`9a6147b`), updated Khamsat listing URL/parser for `/requests` (`7957d75`), and removed RSS/URL remnants while hardening all four HTML parsers (`24a8e57`).
+- **Desktop server connection UX**: Added server URL validation, connection state tracking, stale health clearing, immediate SSE loop restart on URL change, connection badges, error/window callouts, and accurate idle reasons (`f28a84b`, `0b17537`, `52ea488`).
+
 ## [0.1.1] - 2026-12-23
 
 Patch release fixing an immediate startup panic in the non-headless `radar-desktop` binary.
