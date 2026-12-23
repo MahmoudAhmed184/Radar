@@ -1,6 +1,6 @@
 use directories::ProjectDirs;
-use radar_core::{SystemClock, WreqTransport};
-use radar_desktop::ui::state::{ActiveView, AppState};
+use radar_core::{SystemClock, ThemeMode, WreqTransport};
+use radar_desktop::ui::state::{AppState, SettingsTab};
 use radar_desktop::ui::theme::tray_icon_rgba;
 use radar_desktop::{DesktopEngine, RuneNotificationTraySink, SecretStore};
 use radar_storage::DesktopStore;
@@ -30,11 +30,68 @@ fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
     match ev.key {
-        Key::Command('w') => tx.close_window(),
-        Key::Command('q') => tx.quit(),
-        _ => return false,
+        Key::Command('w') => {
+            tx.close_window();
+            return true;
+        }
+        Key::Command('q') => {
+            tx.quit();
+            return true;
+        }
+        Key::Command('k') => {
+            s.cmd_query = rune::TextEdit::new("");
+            s.cmd_palette_open = !s.cmd_palette_open;
+            return true;
+        }
+        Key::Command(',') => {
+            s.open_settings(SettingsTab::Appearance);
+            return true;
+        }
+        Key::Command('n') => {
+            s.open_new_filter();
+            return true;
+        }
+        _ => {}
     }
-    true
+
+    // Single-key reading shortcuts apply only when no modal/input is capturing typing.
+    if s.settings_open
+        || s.filter_form_open
+        || s.cmd_palette_open
+        || s.confirm_delete_filter.is_some()
+        || s.search_query.focused
+    {
+        return false;
+    }
+    match &ev.key {
+        Key::Text(ch) if ch.eq_ignore_ascii_case("j") => {
+            s.move_selection(1);
+            true
+        }
+        Key::Text(ch) if ch.eq_ignore_ascii_case("k") => {
+            s.move_selection(-1);
+            true
+        }
+        Key::Text(ch) if ch.eq_ignore_ascii_case("b") => {
+            if let Some(id) = s.selected_job_id {
+                s.toggle_job_bookmarked(id);
+                return true;
+            }
+            false
+        }
+        Key::Text(ch) if ch.eq_ignore_ascii_case("p") => {
+            if let Some(id) = s.selected_job_id {
+                s.toggle_job_applied(id);
+                return true;
+            }
+            false
+        }
+        Key::Text(ch) if ch.eq_ignore_ascii_case("o") => {
+            s.open_selected_job();
+            true
+        }
+        _ => false,
+    }
 }
 
 fn default_db_path() -> PathBuf {
@@ -121,11 +178,7 @@ fn main() {
         let sink = Arc::new(RuneNotificationTraySink::new(Arc::clone(&tray_slot)));
         let engine = DesktopEngine::new(store, transport, clock, sink);
 
-        let secrets = SecretStore::open_default();
-        let (kwallet_ready, has_gemini) = match secrets.has_gemini_api_key() {
-            Ok(exists) => (true, exists),
-            Err(_) => (false, false),
-        };
+        let kwallet_ready = SecretStore::open_default().has_gemini_api_key().is_ok();
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let sse_engine = engine.clone();
@@ -139,7 +192,6 @@ fn main() {
             engine.clone(),
             rt.handle().clone(),
             kwallet_ready,
-            has_gemini,
         ));
         live_engine_opt = Some(engine);
         shutdown_tx_opt = Some(shutdown_tx);
@@ -149,7 +201,7 @@ fn main() {
     let _ = INIT_STATE.set(Mutex::new(init_state_cell));
 
     let spec = AppSpec::<AppState> {
-        min_size: Some((960.0, 620.0)),
+        min_size: Some((920.0, 580.0)),
         on_key: Some(on_key),
         poll: Some(radar_desktop::ui::poll),
         fonts: rune_theme_opencode::FONTS,
@@ -157,20 +209,46 @@ fn main() {
         scenes: &[
             ("inbox", |s: &mut AppState| {
                 s.seed_demo_data();
-                s.active_view = ActiveView::Inbox;
+                s.settings_open = false;
+                s.filter_form_open = false;
+                s.cmd_palette_open = false;
             }),
-            ("filters", |s: &mut AppState| {
+            ("inbox-light", |s: &mut AppState| {
                 s.seed_demo_data();
-                s.active_view = ActiveView::Filters;
+                s.theme_mode = ThemeMode::Light;
+                s.settings_open = false;
+                s.filter_form_open = false;
             }),
             ("settings", |s: &mut AppState| {
                 s.seed_demo_data();
-                s.active_view = ActiveView::Settings;
+                s.open_settings(SettingsTab::Appearance);
+            }),
+            ("settings-light", |s: &mut AppState| {
+                s.seed_demo_data();
+                s.theme_mode = ThemeMode::Light;
+                s.open_settings(SettingsTab::Appearance);
+            }),
+            ("settings-sources", |s: &mut AppState| {
+                s.seed_demo_data();
+                s.open_settings(SettingsTab::Sources);
+            }),
+            ("filter-form", |s: &mut AppState| {
+                s.seed_demo_data();
+                s.open_edit_filter(1);
+            }),
+            ("filter-form-light", |s: &mut AppState| {
+                s.seed_demo_data();
+                s.theme_mode = ThemeMode::Light;
+                s.open_edit_filter(1);
+            }),
+            ("cmd-palette", |s: &mut AppState| {
+                s.seed_demo_data();
+                s.cmd_palette_open = true;
             }),
         ],
         ..AppSpec::new(
             "Radar — Freelance Job Monitor",
-            (1280.0, 800.0),
+            (1220.0, 760.0),
             init_app_state,
             radar_desktop::ui::view,
         )
@@ -206,7 +284,6 @@ fn main() {
             });
         }
 
-        // Notification click opens/recreates the window directly on the clicked job or Settings.
         let click_handle = handle.clone();
         rune_notify::on_click(move |click: Click| {
             let job_key = click.get("job_key").map(str::to_owned);
@@ -222,7 +299,6 @@ fn main() {
             }
         });
 
-        // StatusNotifierItem tray icon for KDE Plasma.
         let tray_app = handle.clone();
         let tray_engine = live_engine_opt.clone();
         let tray_ref = Arc::clone(&tray_slot);
@@ -266,14 +342,15 @@ fn main() {
                         }
                         tray_app.update(move |s: &mut AppState, tx: &mut Tx| {
                             s.alerts_paused = next;
-                            s.set_transient_status_tx(
+                            s.push_toast(
                                 if next {
-                                    "Desktop notifications paused from tray"
+                                    "Alerts muted from tray"
                                 } else {
-                                    "Desktop notifications resumed from tray"
+                                    "Alerts enabled from tray"
                                 },
-                                tx,
+                                None,
                             );
+                            tx.request_poll();
                         });
                     }
                 }
@@ -293,7 +370,6 @@ fn main() {
 
     app.run();
 
-    // Graceful teardown.
     drop(tray_slot.lock().expect("tray slot mutex").take());
     if let Some(tx) = shutdown_tx_opt {
         let _ = tx.send(true);

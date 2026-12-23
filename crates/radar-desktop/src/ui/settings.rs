@@ -1,135 +1,59 @@
 use crate::engine::ServerConnectionState;
-use crate::ui::state::AppState;
-use crate::ui::theme::{PAGE_TITLE, health_badge_variant, platform_tile, section_card};
-use radar_core::{HealthStatus, Platform, PlatformHealth, is_within_eet_window};
-use rune::{El, GridTrack, ScrollSpec, TextEdit, Tx, col, el, icon, row, text};
+use crate::ui::state::{AppState, SettingsTab};
+use crate::ui::theme::{health_dot_color, pill_kit, platform_tile, status_dot};
+use radar_core::{HealthStatus, Platform, PlatformHealth, ThemeMode, is_within_eet_window};
+use rune::{El, ScrollSpec, TextEdit, Tx, col, el, icon, row, spacer, text};
 use rune_kit::{
-    Badge, BadgeVariant, Button, ButtonVariant, Callout, ControlSize, Kit, ListRow, ScrollBar,
-    Spinner, Switch, TextInput,
+    Button, ButtonVariant, Callout, ControlSize, Dialog, Divider, IconButton, IconButtonVariant,
+    Keybind, Kit, ScrollBar, SegmentedControl, Spinner, Switch, TextInput,
 };
 use rune_theme_opencode::icons as ic;
 
-fn format_health_description(
-    s: &AppState,
-    plat: Platform,
-    local_on: bool,
-    health: Option<&PlatformHealth>,
-    status: HealthStatus,
-) -> String {
-    let connected = matches!(s.connection_state, ServerConnectionState::Connected { .. });
-    let counts = if local_on || connected {
-        health
-            .map(|h| {
-                format!(
-                    "blocks: {} · zeros: {} · saved: {}",
-                    h.consecutive_http_failures, h.consecutive_zero_parses, h.total_inserted
-                )
-            })
-            .unwrap_or_else(|| "—".into())
-    } else {
-        "—".into()
-    };
-
-    let (prefix, detail) = if local_on {
-        match health {
-            Some(h) if h.last_http_status.is_some() || h.last_error.is_some() => (
-                h.last_http_status
-                    .map(|c| format!("HTTP {c}"))
-                    .unwrap_or_else(|| "No probe yet".into()),
-                h.last_error
-                    .clone()
-                    .unwrap_or_else(|| "Operating normally".into()),
-            ),
-            _ => (
-                "Local IP".into(),
-                "Queued — awaiting first local probe".into(),
-            ),
+fn group_card(k: &Kit, rows: Vec<El>) -> El {
+    let mut card = col()
+        .w_full()
+        .min_w(0.0)
+        .radius(k.radius.lg)
+        .fill(k.c.bg_base)
+        .border(0.5, k.c.border_muted);
+    let len = rows.len();
+    for (idx, item) in rows.into_iter().enumerate() {
+        card = card.child(item);
+        if idx + 1 < len {
+            card = card.child(Divider::horizontal().build(k));
         }
-    } else {
-        match &s.connection_state {
-            ServerConnectionState::Disconnected => (
-                "Disconnected".into(),
-                "Not connected to a Radar server".into(),
-            ),
-            ServerConnectionState::Connecting { .. } => (
-                "Connecting…".into(),
-                "Waiting for server health snapshot".into(),
-            ),
-            ServerConnectionState::Error { .. } => (
-                "Unreachable".into(),
-                "Server unavailable — see error above".into(),
-            ),
-            ServerConnectionState::Connected { .. } => {
-                if let Some(snap) = &s.server_health {
-                    if !snap.config.is_platform_enabled(plat) || status == HealthStatus::Disabled {
-                        (
-                            health
-                                .and_then(|h| h.last_http_status)
-                                .map(|c| format!("HTTP {c}"))
-                                .unwrap_or_else(|| "Disabled".into()),
-                            health
-                                .and_then(|h| h.last_error.clone())
-                                .unwrap_or_else(|| "Disabled on server".into()),
-                        )
-                    } else if snap.config.global_paused {
-                        (
-                            health
-                                .and_then(|h| h.last_http_status)
-                                .map(|c| format!("HTTP {c}"))
-                                .unwrap_or_else(|| "Paused".into()),
-                            health
-                                .and_then(|h| h.last_error.clone())
-                                .unwrap_or_else(|| "Global scraping paused".into()),
-                        )
-                    } else if status == HealthStatus::Idle
-                        && !is_within_eet_window(
-                            snap.server_time,
-                            &snap.config.window_start_eet,
-                            &snap.config.window_end_eet,
-                        )
-                    {
-                        (
-                            "Idle".into(),
-                            format!(
-                                "Waiting for {}–{} EET window",
-                                snap.config.window_start_eet, snap.config.window_end_eet
-                            ),
-                        )
-                    } else if status == HealthStatus::Idle
-                        && health.and_then(|h| h.last_http_status).is_none()
-                        && health.and_then(|h| h.last_error.as_deref()).is_none()
-                    {
-                        ("Queued".into(), "Awaiting first probe".into())
-                    } else {
-                        let http = health
-                            .and_then(|h| h.last_http_status)
-                            .map(|c| format!("HTTP {c}"))
-                            .unwrap_or_else(|| "Queued".into());
-                        let err = health
-                            .and_then(|h| h.last_error.clone())
-                            .unwrap_or_else(|| {
-                                if health.and_then(|h| h.last_http_status).is_some() {
-                                    "Operating normally".into()
-                                } else {
-                                    "Awaiting first probe".into()
-                                }
-                            });
-                        (http, err)
-                    }
-                } else {
-                    ("Queued".into(), "Awaiting first probe".into())
-                }
-            }
-        }
-    };
+    }
+    card
+}
 
-    format!("{prefix} — {detail}  ·  {counts}")
+fn setting_row(label: impl Into<String>, desc: Option<&str>, trailing: El, k: &Kit) -> El {
+    let mut left = col()
+        .gap(2.0)
+        .grow(1.0)
+        .min_w(0.0)
+        .child(text(label.into()).font(k.ty.ui_medium).color(k.c.text_base));
+    if let Some(d) = desc {
+        left = left.child(
+            text(d.to_string())
+                .font(k.ty.small)
+                .color(k.c.text_faint)
+                .wrap(),
+        );
+    }
+    row()
+        .w_full()
+        .min_w(0.0)
+        .px(14.0)
+        .py(11.0)
+        .gap(12.0)
+        .center_y()
+        .child(left)
+        .child(trailing)
 }
 
 fn time_input(
     key: &'static str,
     label: &'static str,
-    width: f32,
     edit: &TextEdit,
     k: &Kit,
     accessor: impl for<'a> Fn(&'a mut AppState) -> &'a mut TextEdit + 'static,
@@ -137,249 +61,398 @@ fn time_input(
 ) -> El {
     TextInput::new(edit)
         .label(label)
-        .width(Some(width))
+        .width(Some(66.0))
         .on_edit(accessor)
         .on_submit(on_submit)
         .build(k)
         .key(key)
 }
 
-pub fn view(s: &AppState, k: &Kit, compact: bool) -> El {
+fn format_source_line(
+    s: &AppState,
+    plat: Platform,
+    local_on: bool,
+    health: Option<&PlatformHealth>,
+    status: HealthStatus,
+) -> (String, String) {
+    if local_on {
+        let code = health
+            .and_then(|h| h.last_http_status)
+            .map(|c| format!("HTTP {c}"))
+            .unwrap_or_else(|| "Local IP".into());
+        let saved = health.map(|h| h.total_inserted).unwrap_or(0);
+        let detail = health
+            .and_then(|h| h.last_error.clone())
+            .unwrap_or_else(|| "Local residential IP".into());
+        return (code, format!("{detail} · {saved} saved"));
+    }
+    match &s.connection_state {
+        ServerConnectionState::Disconnected => {
+            ("Disconnected".into(), "Not connected to a server".into())
+        }
+        ServerConnectionState::Connecting { .. } => {
+            ("Connecting…".into(), "Awaiting health snapshot".into())
+        }
+        ServerConnectionState::Error { .. } => ("Unreachable".into(), "Server unavailable".into()),
+        ServerConnectionState::Connected { .. } => {
+            let saved = health.map(|h| h.total_inserted).unwrap_or(0);
+            let blocks = health.map(|h| h.consecutive_http_failures).unwrap_or(0);
+            if let Some(snap) = &s.server_health {
+                if !snap.config.is_platform_enabled(plat) || status == HealthStatus::Disabled {
+                    return (
+                        "Disabled".into(),
+                        health
+                            .and_then(|h| h.last_error.clone())
+                            .unwrap_or_else(|| "Disabled on server".into()),
+                    );
+                }
+                if snap.config.global_paused {
+                    return ("Paused".into(), "Global scraping paused".into());
+                }
+                if status == HealthStatus::Idle
+                    && !is_within_eet_window(
+                        snap.server_time,
+                        &snap.config.window_start_eet,
+                        &snap.config.window_end_eet,
+                    )
+                {
+                    return (
+                        "Idle".into(),
+                        format!(
+                            "Waiting for {}–{} EET",
+                            snap.config.window_start_eet, snap.config.window_end_eet
+                        ),
+                    );
+                }
+            }
+            let code = match status {
+                HealthStatus::Backoff => "Backoff".into(),
+                _ => health
+                    .and_then(|h| h.last_http_status)
+                    .map(|c| {
+                        if c == 200 {
+                            "200 OK".into()
+                        } else {
+                            format!("HTTP {c}")
+                        }
+                    })
+                    .unwrap_or_else(|| "Queued".into()),
+            };
+            let detail = if blocks > 0 {
+                format!("{blocks} blocks · {saved} saved")
+            } else {
+                format!("Azure server · {saved} saved")
+            };
+            (code, detail)
+        }
+    }
+}
+
+fn any_source_issue(s: &AppState) -> Option<HealthStatus> {
+    let mut backoff = false;
+    for plat in Platform::ALL {
+        let local_entry = s.local_fallbacks.iter().find(|e| e.platform == plat);
+        let st = if local_entry.is_some_and(|e| e.enabled) {
+            local_entry
+                .map(|e| e.health.status)
+                .unwrap_or(HealthStatus::Idle)
+        } else {
+            s.server_health
+                .as_ref()
+                .and_then(|snap| snap.platforms.iter().find(|h| h.platform == plat))
+                .map(|h| h.status)
+                .unwrap_or(HealthStatus::Idle)
+        };
+        match st {
+            HealthStatus::Warning => return Some(HealthStatus::Warning),
+            HealthStatus::Backoff => backoff = true,
+            _ => {}
+        }
+    }
+    backoff.then_some(HealthStatus::Backoff)
+}
+
+fn tab_icon(tab: SettingsTab) -> &'static rune::Icon {
+    match tab {
+        SettingsTab::Appearance => &ic::APPEARANCE,
+        SettingsTab::Notifications => &ic::NOTIFICATIONS,
+        SettingsTab::Server => &ic::SERVER,
+        SettingsTab::Sources => &ic::GLOBE,
+        SettingsTab::Storage => &ic::LOCK,
+    }
+}
+
+fn appearance_pane(s: &AppState, k: &Kit) -> El {
+    let theme_pill_k = pill_kit(k, 28.0, 14.0);
+    let theme_seg = SegmentedControl::new(&["Auto", "Light", "Dark"], Some(s.theme_mode.index()))
+        .key("settings-theme-seg")
+        .label("Theme mode")
+        .segment_key(0, "theme-auto")
+        .segment_key(1, "theme-light")
+        .segment_key(2, "theme-dark")
+        .fit()
+        .on_pick(|st: &mut AppState, i: usize, _: &mut Tx| {
+            st.set_theme_mode(ThemeMode::from_index(i));
+        })
+        .build(&theme_pill_k);
+
+    group_card(
+        k,
+        vec![
+            setting_row(
+                "Theme",
+                Some("Defaults to Auto following KDE Plasma"),
+                theme_seg,
+                k,
+            ),
+            setting_row(
+                "Reduce motion",
+                Some("Disable sidebar and modal spring animations"),
+                Switch::new(s.reduce_motion)
+                    .key("settings-reduce-motion")
+                    .label("Reduce motion")
+                    .hide_label()
+                    .on_toggle(|st: &mut AppState| st.reduce_motion = !st.reduce_motion)
+                    .build(k),
+                k,
+            ),
+        ],
+    )
+}
+
+fn notifications_pane(s: &AppState, k: &Kit) -> El {
+    let window_controls = row()
+        .gap(6.0)
+        .center_y()
+        .child(time_input(
+            "quiet-start",
+            "Quiet Hours Start",
+            &s.quiet_start_input,
+            k,
+            |st| &mut st.quiet_start_input,
+            |st, _| st.save_quiet_hours(),
+        ))
+        .child(text("–").font(k.ty.ui).color(k.c.text_faint))
+        .child(time_input(
+            "quiet-end",
+            "Quiet Hours End",
+            &s.quiet_end_input,
+            k,
+            |st| &mut st.quiet_end_input,
+            |st, _| st.save_quiet_hours(),
+        ))
+        .child(
+            Button::new("Save")
+                .variant(ButtonVariant::Contrast)
+                .control_size(ControlSize::Regular)
+                .on_press(|st: &mut AppState| st.save_quiet_hours())
+                .build(k)
+                .key("quiet-save"),
+        );
+
+    group_card(
+        k,
+        vec![
+            setting_row(
+                "Desktop alerts",
+                Some("KDE popups for newly matched jobs"),
+                Switch::new(!s.alerts_paused)
+                    .key("settings-alerts-toggle")
+                    .label("Desktop alerts")
+                    .hide_label()
+                    .on_toggle(|st: &mut AppState| st.toggle_alerts_paused())
+                    .build(k),
+                k,
+            ),
+            setting_row(
+                "Quiet hours (EET)",
+                Some("Mute popups overnight; never replay"),
+                Switch::new(s.quiet_hours.enabled)
+                    .key("quiet-toggle")
+                    .label("Quiet hours enabled")
+                    .hide_label()
+                    .on_toggle(|st: &mut AppState| {
+                        st.quiet_hours.enabled = !st.quiet_hours.enabled;
+                        st.save_quiet_hours();
+                    })
+                    .build(k),
+                k,
+            ),
+            setting_row("Silent window", None, window_controls, k),
+        ],
+    )
+}
+
+fn server_pane(s: &AppState, k: &Kit) -> El {
+    let is_connecting = matches!(s.connection_state, ServerConnectionState::Connecting { .. });
     let server_paused = s
         .server_health
         .as_ref()
         .is_some_and(|h| h.config.global_paused);
 
-    let header = col()
-        .w_full()
-        .gap(2.0)
-        .child(text("Settings").font(PAGE_TITLE).color(k.c.text_base))
+    let url_desc = match &s.connection_state {
+        ServerConnectionState::Connected { sse_live: true, .. } => {
+            format!("Direct SSE · seq {}", s.last_synced_seq_id)
+        }
+        ServerConnectionState::Connected { .. } => {
+            format!("Connected · seq {}", s.last_synced_seq_id)
+        }
+        ServerConnectionState::Connecting { .. } => "Connecting…".into(),
+        ServerConnectionState::Error { .. } => "Unreachable".into(),
+        ServerConnectionState::Disconnected => "Disconnected".into(),
+    };
+
+    let url_controls = row()
+        .gap(6.0)
+        .center_y()
         .child(
-            text("Quiet hours, Tailscale server controls, platform scraper health, and local storage.")
-                .font(k.ty.ui)
-                .color(k.c.text_muted)
-                .w_full()
-                .wrap(),
+            TextInput::new(&s.server_url_input)
+                .label("Tailscale server URL")
+                .width(Some(196.0))
+                .invalid(s.server_url_error.is_some())
+                .on_edit(|st: &mut AppState| &mut st.server_url_input)
+                .on_change(|st: &mut AppState, _| st.server_url_error = None)
+                .on_submit(|st: &mut AppState, _| st.save_server_url())
+                .build(k)
+                .key("server-url"),
+        )
+        .child(
+            Button::new(if is_connecting {
+                "Connecting"
+            } else {
+                "Connect"
+            })
+            .variant(ButtonVariant::Neutral)
+            .control_size(ControlSize::Regular)
+            .disabled(is_connecting)
+            .leading(if is_connecting {
+                Spinner::new().size(11.0).color(k.c.text_muted).build(k)
+            } else {
+                el().size(0.0, 0.0).a11y_hidden()
+            })
+            .on_press(|st: &mut AppState| st.save_server_url())
+            .build(k)
+            .key("server-url-save"),
         );
 
-    let time_w = if compact { 58.0 } else { 72.0 };
-    let field_gap = if compact { 6.0 } else { 8.0 };
-    let label_pr = if compact { 2.0 } else { 4.0 };
-
-    let quiet_card = section_card(
-        k,
-        "section-quiet",
-        "Desktop Quiet Hours (EET)",
-        None,
-        vec![
-            ListRow::new("Suppress popups")
-                .key("quiet-toggle-row")
-                .control_size(ControlSize::Large)
-                .description(
-                    "Matched jobs still save to Unread and update the tray badge without replay.",
-                )
-                .trailing(
-                    Switch::new(s.quiet_hours.enabled)
-                        .key("quiet-toggle")
-                        .label("Quiet Hours Enabled")
-                        .hide_label()
-                        .on_toggle(|st: &mut AppState| {
-                            st.quiet_hours.enabled = !st.quiet_hours.enabled;
-                            st.save_quiet_hours();
-                        })
-                        .build(k),
-                )
-                .build(k),
-            row()
-                .key("quiet-window-row")
-                .w_full()
-                .px(12.0)
-                .py(10.0)
-                .gap(8.0)
-                .center_y()
-                .justify_between()
-                .child(
-                    row()
-                        .gap(field_gap)
-                        .center_y()
-                        .child(
-                            text("Window")
-                                .key("quiet-window-label")
-                                .font(k.ty.ui_medium)
-                                .color(k.c.text_muted)
-                                .single_line()
-                                .pr(label_pr),
-                        )
-                        .child(time_input(
-                            "quiet-start",
-                            "Quiet Hours Start",
-                            time_w,
-                            &s.quiet_start_input,
-                            k,
-                            |st| &mut st.quiet_start_input,
-                            |st, _| st.save_quiet_hours(),
-                        ))
-                        .child(text("–").font(k.ty.ui).color(k.c.text_faint))
-                        .child(time_input(
-                            "quiet-end",
-                            "Quiet Hours End",
-                            time_w,
-                            &s.quiet_end_input,
-                            k,
-                            |st| &mut st.quiet_end_input,
-                            |st, _| st.save_quiet_hours(),
-                        )),
-                )
-                .child(
-                    Button::new("Save")
-                        .variant(ButtonVariant::Contrast)
-                        .control_size(ControlSize::Large)
-                        .on_press(|st: &mut AppState| st.save_quiet_hours())
-                        .build(k)
-                        .key("quiet-save"),
-                ),
-        ],
-    );
-
-    let is_connecting = matches!(s.connection_state, ServerConnectionState::Connecting { .. });
-    let conn_badge = match &s.connection_state {
-        ServerConnectionState::Connected { .. } => Badge::new("Connected")
-            .variant(BadgeVariant::Success)
-            .role(Some("status"))
-            .build(k)
-            .key("server-conn-badge"),
-        ServerConnectionState::Connecting { .. } => Badge::new("Connecting…")
-            .variant(BadgeVariant::Subtle)
-            .role(Some("status"))
-            .leading(Spinner::new().size(10.0).color(k.c.text_muted).build(k))
-            .a11y_children(false)
-            .build(k)
-            .key("server-conn-badge"),
-        ServerConnectionState::Disconnected | ServerConnectionState::Error { .. } => {
-            Badge::new("Disconnected")
-                .variant(BadgeVariant::Danger)
-                .role(Some("status"))
+    let schedule_controls = row()
+        .gap(6.0)
+        .center_y()
+        .child(time_input(
+            "server-start",
+            "Window start (EET)",
+            &s.server_start_input,
+            k,
+            |st| &mut st.server_start_input,
+            |st, _| st.save_server_schedule(),
+        ))
+        .child(text("–").font(k.ty.ui).color(k.c.text_faint))
+        .child(time_input(
+            "server-end",
+            "Window end (EET)",
+            &s.server_end_input,
+            k,
+            |st| &mut st.server_end_input,
+            |st, _| st.save_server_schedule(),
+        ))
+        .child(
+            Button::new("Update")
+                .variant(ButtonVariant::Contrast)
+                .control_size(ControlSize::Regular)
+                .on_press(|st: &mut AppState| st.save_server_schedule())
                 .build(k)
-                .key("server-conn-badge")
-        }
-    };
-    let remote_title = if compact {
-        "Remote Server"
-    } else {
-        "Remote Server (Tailscale)"
-    };
-    let pause_label = match (server_paused, compact) {
-        (true, true) => "Resume",
-        (true, false) => "Resume Scraping",
-        (false, true) => "Pause",
-        (false, false) => "Pause Scraping",
-    };
+                .key("server-schedule-save"),
+        );
 
-    let remote_card = section_card(
+    let mut stack = col().w_full().gap(12.0);
+    if let Some(err) = &s.server_url_error {
+        stack = stack.child(
+            Callout::danger()
+                .role("alert")
+                .title("Invalid server URL")
+                .description(err.clone())
+                .wrap_anywhere()
+                .build(k)
+                .key("server-url-error-callout"),
+        );
+    } else if let ServerConnectionState::Error { url, message } = &s.connection_state {
+        stack = stack.child(
+            Callout::danger()
+                .role("alert")
+                .title(if url.is_empty() {
+                    "Cannot reach remote server".to_string()
+                } else {
+                    format!("Cannot reach {url}")
+                })
+                .description(message.clone())
+                .wrap_anywhere()
+                .trailing(
+                    Button::new("Retry")
+                        .icon(&ic::REFRESH)
+                        .variant(ButtonVariant::Neutral)
+                        .on_press(|st: &mut AppState| st.retry_server_connect())
+                        .build(k)
+                        .key("server-retry-btn"),
+                )
+                .build(k)
+                .key("server-error-callout"),
+        );
+    } else if let (ServerConnectionState::Connected { .. }, Some(snap)) =
+        (&s.connection_state, &s.server_health)
+        && !snap.config.global_paused
+        && !is_within_eet_window(
+            snap.server_time,
+            &snap.config.window_start_eet,
+            &snap.config.window_end_eet,
+        )
+    {
+        stack = stack.child(
+            Callout::info()
+                .role("status")
+                .title("Outside server scrape window")
+                .description(format!(
+                    "Scheduled for {}–{} EET.",
+                    snap.config.window_start_eet, snap.config.window_end_eet
+                ))
+                .build(k)
+                .key("server-window-callout"),
+        );
+    }
+
+    stack.child(group_card(
         k,
-        "section-remote",
-        remote_title,
-        Some(
-            row().gap(6.0).center_y().child(conn_badge).child(
-                Button::new(pause_label)
-                    .variant(if server_paused {
-                        ButtonVariant::Contrast
-                    } else {
-                        ButtonVariant::Neutral
-                    })
-                    .on_press(|st: &mut AppState| st.toggle_server_pause())
-                    .build(k)
-                    .key("server-pause-toggle"),
-            ),
-        ),
         vec![
-            el().key("server-url-row")
-                .w_full()
-                .px(12.0)
-                .py(10.0)
-                .grid_columns(&[GridTrack::new(0.0, 1.0), GridTrack::auto()])
-                .grid_rows(&[GridTrack::fr(1.0)])
-                .gaps(0.0, 8.0)
-                .items_center()
-                .child(
-                    TextInput::new(&s.server_url_input)
-                        .label("Tailscale Server URL")
-                        .leading_icon(&ic::SERVER)
-                        .width(None)
-                        .invalid(s.server_url_error.is_some())
-                        .on_edit(|st: &mut AppState| &mut st.server_url_input)
-                        .on_change(|st: &mut AppState, _| {
-                            st.server_url_error = None;
-                        })
-                        .on_submit(|st: &mut AppState, _| st.save_server_url())
-                        .build(k)
-                        .key("server-url"),
-                )
-                .child(
-                    Button::new(if is_connecting {
-                        "Connecting…"
-                    } else {
-                        "Connect"
-                    })
-                    .variant(ButtonVariant::Neutral)
-                    .control_size(ControlSize::Large)
-                    .disabled(is_connecting)
-                    .on_press(|st: &mut AppState| st.save_server_url())
-                    .build(k)
-                    .key("server-url-save"),
-                ),
-            row()
-                .key("server-window-row")
-                .w_full()
-                .px(12.0)
-                .py(10.0)
-                .gap(8.0)
-                .center_y()
-                .justify_between()
-                .child(
-                    row()
-                        .gap(field_gap)
-                        .center_y()
-                        .child(
-                            text("12h Window")
-                                .key("server-window-label")
-                                .font(k.ty.ui_medium)
-                                .color(k.c.text_muted)
-                                .single_line()
-                                .pr(label_pr),
-                        )
-                        .child(time_input(
-                            "server-start",
-                            "Window Start (EET)",
-                            time_w,
-                            &s.server_start_input,
-                            k,
-                            |st| &mut st.server_start_input,
-                            |st, _| st.save_server_schedule(),
-                        ))
-                        .child(text("–").font(k.ty.ui).color(k.c.text_faint))
-                        .child(time_input(
-                            "server-end",
-                            "Window End (EET)",
-                            time_w,
-                            &s.server_end_input,
-                            k,
-                            |st| &mut st.server_end_input,
-                            |st, _| st.save_server_schedule(),
-                        )),
-                )
-                .child(
-                    Button::new("Update")
-                        .variant(ButtonVariant::Contrast)
-                        .control_size(ControlSize::Large)
-                        .on_press(|st: &mut AppState| st.save_server_schedule())
-                        .build(k)
-                        .key("server-schedule-save"),
-                ),
+            setting_row("Tailscale endpoint", Some(&url_desc), url_controls, k),
+            setting_row(
+                "Remote scraping",
+                Some(if server_paused {
+                    "Scraping is currently paused"
+                } else {
+                    "Pause all server polling"
+                }),
+                Button::new(if server_paused {
+                    "Resume server"
+                } else {
+                    "Pause server"
+                })
+                .variant(if server_paused {
+                    ButtonVariant::Contrast
+                } else {
+                    ButtonVariant::Neutral
+                })
+                .control_size(ControlSize::Regular)
+                .on_press(|st: &mut AppState| st.toggle_server_pause())
+                .build(k)
+                .key("server-pause-toggle"),
+                k,
+            ),
+            setting_row("12h EET window", None, schedule_controls, k),
         ],
-    );
+    ))
+}
 
-    let health_rows: Vec<El> = Platform::ALL
+fn sources_pane(s: &AppState, k: &Kit) -> El {
+    let rows = Platform::ALL
         .into_iter()
         .map(|plat| {
             let local_entry = s.local_fallbacks.iter().find(|e| e.platform == plat);
@@ -401,8 +474,8 @@ pub fn view(s: &AppState, k: &Kit, compact: bool) -> El {
             } else {
                 health.map(|h| h.status).unwrap_or(HealthStatus::Idle)
             };
-            let description = format_health_description(s, plat, local_on, health, status);
-
+            let (code, detail) = format_source_line(s, plat, local_on, health, status);
+            let dot_color = health_dot_color(status, k);
             let toggle_key = match plat {
                 Platform::Mostaql => "fb-mostaql",
                 Platform::Khamsat => "fb-khamsat",
@@ -410,184 +483,258 @@ pub fn view(s: &AppState, k: &Kit, compact: bool) -> El {
                 Platform::Kafiil => "fb-kafiil",
             };
 
-            let status_badge = Badge::new(status.as_str().to_uppercase())
-                .variant(health_badge_variant(status))
-                .mono()
-                .build(k);
-            let origin_badge = Badge::new(if local_on { "Local IP" } else { "Azure Server" })
-                .variant(if local_on {
-                    BadgeVariant::Accent
-                } else {
-                    BadgeVariant::Subtle
-                })
-                .build(k);
-
-            ListRow::new(plat.display_name())
+            row()
                 .key(format!("health-row-{}", plat.as_str()))
-                .control_size(ControlSize::Large)
-                .leading(platform_tile(plat, 20.0, k))
-                .title_with(move |font, ink| {
-                    row()
-                        .center_y()
-                        .gap(8.0)
-                        .flex_wrap()
-                        .child(text(plat.display_name()).font(font).color(ink))
-                        .child(status_badge)
-                        .child(origin_badge)
-                })
-                .description(description)
-                .trailing(
-                    Switch::new(local_on)
-                        .key(toggle_key)
-                        .label("Local IP")
-                        .on_toggle(move |st: &mut AppState| st.toggle_local_fallback(plat))
-                        .build(k),
+                .w_full()
+                .min_w(0.0)
+                .px(14.0)
+                .py(11.0)
+                .gap(10.0)
+                .center_y()
+                .child(platform_tile(plat, 18.0, k))
+                .child(
+                    col()
+                        .gap(1.0)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .child(
+                            row()
+                                .gap(6.0)
+                                .center_y()
+                                .child(
+                                    text(plat.display_name())
+                                        .font(k.ty.ui_medium)
+                                        .color(k.c.text_base),
+                                )
+                                .child(status_dot(dot_color, 6.0))
+                                .child(text(code).font(k.ty.small.mono()).color(dot_color)),
+                        )
+                        .child(
+                            text(detail)
+                                .font(k.ty.small)
+                                .color(k.c.text_faint)
+                                .truncate(),
+                        ),
                 )
-                .build(k)
+                .child(
+                    row()
+                        .gap(6.0)
+                        .center_y()
+                        .child(text("Local IP").font(k.ty.small).color(if local_on {
+                            k.c.text_muted
+                        } else {
+                            k.c.text_faint
+                        }))
+                        .child(
+                            Switch::new(local_on)
+                                .key(toggle_key)
+                                .label(format!("{} local IP fallback", plat.display_name()))
+                                .hide_label()
+                                .on_toggle(move |st: &mut AppState| st.toggle_local_fallback(plat))
+                                .build(k),
+                        ),
+                )
         })
         .collect();
 
-    let health_card = section_card(
+    group_card(k, rows)
+}
+
+fn storage_pane(s: &AppState, k: &Kit) -> El {
+    group_card(
         k,
-        "section-health",
-        "Platform Health & Local Residential-IP Fallback",
-        Some(
-            Badge::new(format!("seq {}", s.last_synced_seq_id))
-                .variant(BadgeVariant::Subtle)
-                .mono()
-                .build(k),
-        ),
-        health_rows,
-    );
-
-    let kwallet_badge = Badge::new(if s.kwallet_ready {
-        "KWallet Ready"
-    } else {
-        "KWallet Unavailable"
-    })
-    .icon(&ic::SHIELD)
-    .variant(if s.kwallet_ready {
-        BadgeVariant::Success
-    } else {
-        BadgeVariant::Warning
-    })
-    .build(k);
-
-    let scope_badge = Badge::new(if s.kwallet_has_gemini_key {
-        "v2 key stored"
-    } else {
-        "v1 scope"
-    })
-    .variant(BadgeVariant::Subtle)
-    .build(k);
-
-    let storage_card = section_card(
-        k,
-        "section-storage",
-        "Local Storage & V2 Readiness",
-        None,
         vec![
-            ListRow::new("SQLite WAL active")
-                .key("storage-wal-row")
-                .control_size(ControlSize::Large)
-                .leading(icon(&ic::LOCK, 16.0).color(k.c.icon_muted))
-                .description(
-                    "Reserved v2 tables: past_proposals, default_templates, system_prompts, drafts",
-                )
-                .trailing_accessory(kwallet_badge)
-                .trailing_accessory(scope_badge)
-                .build(k),
+            setting_row(
+                "SQLite WAL",
+                Some("Local offline archive"),
+                text("Active")
+                    .font(k.ty.caption().mono())
+                    .color(k.c.success.icon),
+                k,
+            ),
+            setting_row(
+                "KWallet",
+                Some("Secret Service keyring"),
+                text(if s.kwallet_ready {
+                    "Ready"
+                } else {
+                    "Unavailable"
+                })
+                .font(k.ty.caption().mono())
+                .color(if s.kwallet_ready {
+                    k.c.success.icon
+                } else {
+                    k.c.warning.icon
+                }),
+                k,
+            ),
         ],
-    );
+    )
+}
 
-    let status_callout: Option<El> = if let Some(err) = &s.server_url_error {
-        Some(
-            Callout::danger()
-                .role("alert")
-                .title("Invalid server URL")
-                .description(err.clone())
-                .wrap_anywhere()
-                .build(k)
-                .key("server-url-error-callout"),
-        )
-    } else if let ServerConnectionState::Error { url, message } = &s.connection_state {
-        let title = if url.is_empty() {
-            "Cannot reach remote server".to_string()
-        } else {
-            format!("Cannot reach {url}")
+/// Builds the T3 Code–style 2-pane modal Settings dialog (`rune_kit::Dialog`).
+pub fn build_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
+    if !s.settings_open {
+        return;
+    }
+
+    let conn_dot = match &s.connection_state {
+        ServerConnectionState::Connected { .. } => k.c.success.icon,
+        ServerConnectionState::Connecting { .. } => k.c.warning.icon,
+        ServerConnectionState::Error { .. } | ServerConnectionState::Disconnected => {
+            k.c.danger.icon
+        }
+    };
+    let source_issue = any_source_issue(s).map(|st| health_dot_color(st, k));
+
+    let mut nav = col()
+        .key("settings-nav")
+        .w(172.0)
+        .h_full()
+        .fill(k.c.layer_01)
+        .px(8.0)
+        .py(12.0)
+        .gap(2.0)
+        .child(
+            row()
+                .w_full()
+                .px(8.0)
+                .pb(10.0)
+                .center_y()
+                .child(text("Settings").font(k.ty.ui_medium).color(k.c.text_base))
+                .child(spacer())
+                .child(Keybind::new(&["Esc"]).build(k)),
+        );
+
+    for tab in SettingsTab::ALL {
+        let selected = s.settings_tab == tab;
+        let key = match tab {
+            SettingsTab::Appearance => "settings-tab-appearance",
+            SettingsTab::Notifications => "settings-tab-notifications",
+            SettingsTab::Server => "settings-tab-server",
+            SettingsTab::Sources => "settings-tab-sources",
+            SettingsTab::Storage => "settings-tab-storage",
         };
-        Some(
-            Callout::danger()
-                .role("alert")
-                .title(title)
-                .description(message.clone())
-                .wrap_anywhere()
-                .trailing(
-                    Button::new("Retry")
-                        .icon(&ic::REFRESH)
-                        .variant(ButtonVariant::Neutral)
-                        .on_press(|st: &mut AppState| st.retry_server_connect())
-                        .build(k)
-                        .key("server-retry-btn"),
-                )
-                .build(k)
-                .key("server-error-callout"),
-        )
-    } else if let (ServerConnectionState::Connected { .. }, Some(snap)) =
-        (&s.connection_state, &s.server_health)
-        && !snap.config.global_paused
-        && !is_within_eet_window(
-            snap.server_time,
-            &snap.config.window_start_eet,
-            &snap.config.window_end_eet,
-        )
-    {
-        Some(
-            Callout::info()
-                .role("status")
-                .title("Outside server scrape window")
-                .description(format!(
-                    "Scheduled for {}–{} EET — probes resume when the window opens.",
-                    snap.config.window_start_eet, snap.config.window_end_eet
-                ))
-                .build(k)
-                .key("server-window-callout"),
-        )
-    } else {
-        None
+        let mut r = row()
+            .key(key)
+            .role("tab")
+            .label(tab.label())
+            .w_full()
+            .h(30.0)
+            .px(8.0)
+            .gap(8.0)
+            .center_y()
+            .radius(k.radius.md)
+            .cursor(rune::Cursor::Pointer)
+            .on_press(move |st: &mut AppState| st.settings_tab = tab)
+            .child(icon(tab_icon(tab), 14.0).color(if selected {
+                k.c.icon_base
+            } else {
+                k.c.icon_muted
+            }))
+            .child(
+                text(tab.label())
+                    .font(if selected { k.ty.ui_medium } else { k.ty.ui })
+                    .color(if selected {
+                        k.c.text_base
+                    } else {
+                        k.c.text_muted
+                    })
+                    .single_line(),
+            );
+        if tab == SettingsTab::Server {
+            r = r.child(spacer()).child(status_dot(conn_dot, 6.0));
+        } else if tab == SettingsTab::Sources
+            && let Some(c) = source_issue
+        {
+            r = r.child(spacer()).child(status_dot(c, 6.0));
+        }
+        let item = if selected {
+            r.fill(k.c.layer_03)
+        } else {
+            k.hover_surface(r, rune::Color::TRANSPARENT, k.c.hover, false, true)
+        };
+        nav = nav.child(item);
+    }
+
+    let pane = match s.settings_tab {
+        SettingsTab::Appearance => appearance_pane(s, k).key("settings-pane-appearance"),
+        SettingsTab::Notifications => notifications_pane(s, k).key("settings-pane-notifications"),
+        SettingsTab::Server => server_pane(s, k).key("settings-pane-server"),
+        SettingsTab::Sources => sources_pane(s, k).key("settings-pane-sources"),
+        SettingsTab::Storage => storage_pane(s, k).key("settings-pane-storage"),
     };
 
-    let mut content = col()
+    let body = row()
+        .key("settings-modal-body")
         .w_full()
-        .min_w(0.0)
-        .px(if compact { 16.0 } else { 24.0 })
-        .py(18.0)
-        .gap(16.0)
-        .child(header)
-        .child(
-            el().key("settings-top-grid")
-                .w_full()
-                .min_w(0.0)
-                .grid_columns(&[GridTrack::new(0.0, 1.0), GridTrack::new(0.0, 1.0)])
-                .items_stretch()
-                .gap(16.0)
-                .child(quiet_card)
-                .child(remote_card),
-        );
-    if let Some(callout) = status_callout {
-        content = content.child(callout);
-    }
-    content = content.child(health_card).child(storage_card);
-
-    col()
-        .key("view-settings")
-        .w_full()
-        .grow(1.0)
+        .h_full()
         .min_w(0.0)
         .min_h(0.0)
-        .scroll(ScrollSpec {
-            stick_bottom: false,
-        })
-        .child(content)
-        .scroll_bar(k)
+        .child(nav)
+        .child(Divider::vertical().build(k))
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .h_full()
+                .min_h(0.0)
+                .child(
+                    row()
+                        .w_full()
+                        .px(18.0)
+                        .pt(14.0)
+                        .pb(12.0)
+                        .gap(10.0)
+                        .center_y()
+                        .child(
+                            col()
+                                .gap(1.0)
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .child(
+                                    text(s.settings_tab.title())
+                                        .font(k.ty.body_medium)
+                                        .color(k.c.text_base),
+                                )
+                                .child(
+                                    text(s.settings_tab.description())
+                                        .font(k.ty.small)
+                                        .color(k.c.text_faint),
+                                ),
+                        )
+                        .child(
+                            IconButton::new(&ic::CLOSE)
+                                .variant(IconButtonVariant::Ghost)
+                                .control_size(ControlSize::Regular)
+                                .label("Close settings")
+                                .on_press(|st: &mut AppState| st.settings_open = false)
+                                .build(k)
+                                .key("settings-close-btn"),
+                        ),
+                )
+                .child(Divider::horizontal().build(k))
+                .child(
+                    col()
+                        .key("settings-pane-scroll")
+                        .w_full()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .min_h(0.0)
+                        .scroll(ScrollSpec {
+                            stick_bottom: false,
+                        })
+                        .child(col().w_full().padding(16.0).child(pane))
+                        .scroll_bar(k),
+                ),
+        );
+
+    Dialog::new("settings", "Settings")
+        .open(true)
+        .width(650.0)
+        .height(424.0)
+        .header(false)
+        .on_close(|st: &mut AppState| st.settings_open = false)
+        .child(body)
+        .build(k, layer);
 }
