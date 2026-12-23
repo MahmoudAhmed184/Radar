@@ -14,8 +14,6 @@ pub enum StorageError {
     Sqlite(#[from] rusqlite::Error),
     #[error("JSON serialization error: {0}")]
     Json(#[from] serde_json::Error),
-    #[error("invalid stored value for {field}: {value}")]
-    InvalidValue { field: &'static str, value: String },
     #[error("IO error creating database directory: {0}")]
     Io(#[from] std::io::Error),
 }
