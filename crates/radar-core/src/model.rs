@@ -42,7 +42,7 @@ impl Platform {
     pub fn listing_url(self) -> &'static str {
         match self {
             Platform::Mostaql => "https://mostaql.com/projects",
-            Platform::Khamsat => "https://khamsat.com/community/requests",
+            Platform::Khamsat => "https://khamsat.com/requests",
             Platform::Nafezly => "https://nafezly.com/projects",
             Platform::Kafiil => "https://kafiil.com/projects",
         }

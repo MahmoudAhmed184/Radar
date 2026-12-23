@@ -52,7 +52,9 @@ impl HttpTransport for FixtureTransport {
             (200, KAFIIL_DETAIL)
         } else if req.url == Platform::Khamsat.listing_url() {
             (200, KHAMSAT_LIST)
-        } else if req.url.contains("khamsat.com/community/requests/") {
+        } else if req.url.contains("khamsat.com/community/requests/")
+            || req.url.contains("khamsat.com/requests/")
+        {
             (200, KHAMSAT_DETAIL)
         } else {
             (404, "")

@@ -2,7 +2,7 @@ use chrono::{DateTime, Duration as ChronoDuration, TimeZone, Utc};
 use radar_core::{
     BoxFuture, Clock, HealthStatus, HttpRequest, HttpResponse, HttpTransport, Platform,
     PlatformHealth, ScrapedJob, ScraperEngine, ScraperStore, TransportError, WarningKind,
-    is_within_eet_window, next_jittered_poll_interval, parser_for,
+    is_anti_bot_block, is_within_eet_window, next_jittered_poll_interval, parser_for,
 };
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
@@ -423,4 +423,70 @@ fn schedule_window_handles_daytime_overnight_and_jitter_bounds() {
         (33.5..=37.5).contains(&avg),
         "expected ~35s average, got {avg}"
     );
+}
+
+#[test]
+fn khamsat_parser_handles_current_requests_layout_and_detail() {
+    let listing_html = r#"<!doctype html>
+<html lang="ar" dir="rtl"><body>
+  <ol class="rows topic-list" id="requests">
+    <li class="row-item" id="request-612713">
+      <div class="row-body">
+        <h3 class="row-name topic-title"><a href="/requests/612713-html-deploy">نشر موقع HTML</a></h3>
+        <p class="meta">
+          <time datetime="2026-12-23T13:17:34Z">منذ 12 دقيقة</time>
+          <a class="keep" href="/requests?category=programming">برمجة وتطوير</a>
+          <a class="keep" href="/requests/612713-html-deploy#proposals"><b class="num">15</b> عرضًا</a>
+        </p>
+      </div>
+    </li>
+  </ol>
+</body></html>"#;
+
+    let detail_html = r#"<!doctype html>
+<html lang="ar" dir="rtl"><body>
+  <header class="intro topic-head">
+    <p class="meta topic-facts">
+      <time datetime="2026-12-23T13:17:34Z">منذ 13 دقيقة</time>
+      <a href="/requests?category=programming">برمجة وتطوير</a>
+      <a href="#proposals"><b class="num">15</b> عرضًا</a>
+    </p>
+  </header>
+  <section class="widget topic-main" aria-label="الطلب">
+    <div class="post-text"><p>Short request body for HTML deployment.</p></div>
+  </section>
+  <section class="widget replies" id="proposals">
+    <ol class="notes">
+      <li class="note" id="proposal-1">
+        <time datetime="2026-12-23T13:19:16Z">منذ 11 دقيقة</time>
+        <div class="post-text"><p>Very long freelancer proposal text that must not replace the actual client request body in parsed details.</p></div>
+      </li>
+    </ol>
+  </section>
+</body></html>"#;
+
+    let list_resp = html_resp(Platform::Khamsat.listing_url(), 200, listing_html, &[]);
+    assert!(!is_anti_bot_block(&list_resp));
+    let detail_resp = html_resp(
+        "https://khamsat.com/requests/612713-html-deploy",
+        200,
+        detail_html,
+        &[],
+    );
+    assert!(!is_anti_bot_block(&detail_resp));
+
+    let parser = parser_for(Platform::Khamsat);
+    let stubs = parser.parse_listing(listing_html);
+    assert_eq!(stubs.len(), 1);
+    assert_eq!(stubs[0].external_id, "612713");
+    assert_eq!(stubs[0].url, "https://khamsat.com/requests/612713-html-deploy");
+    assert_eq!(stubs[0].category.as_deref(), Some("برمجة وتطوير"));
+    assert_eq!(stubs[0].offers_count, Some(15));
+    assert!(stubs[0].posted_at.is_some());
+
+    let detail = parser.parse_detail(detail_html);
+    assert_eq!(detail.description.as_deref(), Some("Short request body for HTML deployment."));
+    assert_eq!(detail.category.as_deref(), Some("برمجة وتطوير"));
+    assert_eq!(detail.offers_count, Some(15));
+    assert_eq!(detail.posted_raw.as_deref(), Some("2026-12-23T13:17:34Z"));
 }
