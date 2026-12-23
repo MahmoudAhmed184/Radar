@@ -4,36 +4,92 @@ use chrono::{Duration, Utc};
 use radar_core::{
     DesktopJob, DryRunReport, FilterProfile, HealthStatus, JobSource, KeywordMode,
     LocalFallbackEntry, NotificationState, Platform, PlatformHealth, QuietHoursConfig, ScrapedJob,
-    ServerConfig, ServerHealthSnapshot, TriageStatus, dry_run_profile, validate_hhmm_pair,
+    ServerConfig, ServerHealthSnapshot, ThemeMode, dry_run_profile, validate_hhmm_pair,
 };
 use radar_storage::JobListFilter;
 use rune::{TextEdit, Tx, WakeKey};
 use rune_kit::shell::PaneState;
+use rune_kit::{ToastEffect, ToastEvent, ToastStack};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-/// How long transient action confirmations remain in the bottom status bar before clearing.
-pub const STATUS_MESSAGE_TIMEOUT_SECS: f64 = 4.0;
-const STATUS_WAKE_KEY: WakeKey = WakeKey::new(0x5241_4441_5200_0001);
+/// Auto-dismiss duration for transient action toasts.
+pub const TOAST_TIMEOUT_SECS: f64 = 3.2;
+const TOAST_WAKE_KEY: WakeKey = WakeKey::new(0x5241_4441_5200_0001);
 
-#[derive(Debug, Clone, Copy)]
-enum StatusTimer {
-    /// A new transient message awaits its deadline on the next `poll(now, tx)` pass.
-    Arm,
-    /// Active transient message expires at logical clock `due` (seconds).
-    Due(f64),
-    /// A persistent message cleared any active transient wake.
-    Cancel,
-}
-
-/// Exactly the 3 views defined in Radar v1 spec.
+/// Primary sidebar navigation items.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ActiveView {
+pub enum SidebarView {
     Inbox,
-    Filters,
-    Settings,
+    Bookmarked,
+    Proposals,
 }
 
-/// Editable draft form state backing the Filters view.
+/// Filter pills displayed directly under search on the Inbox view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InboxTab {
+    Inbox,
+    Unread,
+    Others,
+}
+
+/// Left-rail sections inside the modal Settings dialog.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsTab {
+    Appearance,
+    Notifications,
+    Server,
+    Sources,
+    Storage,
+}
+
+impl SettingsTab {
+    pub const ALL: [SettingsTab; 5] = [
+        SettingsTab::Appearance,
+        SettingsTab::Notifications,
+        SettingsTab::Server,
+        SettingsTab::Sources,
+        SettingsTab::Storage,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            SettingsTab::Appearance => "Appearance",
+            SettingsTab::Notifications => "Notifications",
+            SettingsTab::Server => "Server & Sync",
+            SettingsTab::Sources => "Sources",
+            SettingsTab::Storage => "Storage",
+        }
+    }
+
+    pub fn title(self) -> &'static str {
+        match self {
+            SettingsTab::Appearance => "Appearance",
+            SettingsTab::Notifications => "Notifications & Quiet Hours",
+            SettingsTab::Server => "Server & Sync",
+            SettingsTab::Sources => "Sources & Fallback",
+            SettingsTab::Storage => "Storage",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            SettingsTab::Appearance => "Theme follows your KDE Plasma preference by default.",
+            SettingsTab::Notifications => "Desktop popups and EET silent window.",
+            SettingsTab::Server => "Tailscale endpoint, pause toggle, and 12h scrape window.",
+            SettingsTab::Sources => "Per-marketplace status and local residential IP.",
+            SettingsTab::Storage => "Offline SQLite WAL cache and KWallet status.",
+        }
+    }
+}
+
+/// Payload rendered by `rune_kit::Toast`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToastItem {
+    pub message: String,
+    pub undo_job_id: Option<i64>,
+}
+
+/// Editable draft form state backing the Filter Profile modal dialog.
 pub struct ProfileDraft {
     pub id: i64,
     pub name: TextEdit,
@@ -100,24 +156,38 @@ impl ProfileDraft {
 }
 
 pub struct AppState {
-    pub active_view: ActiveView,
+    pub sidebar_view: SidebarView,
+    pub inbox_tab: InboxTab,
     pub sidebar: PaneState,
     last_persisted_sidebar_collapsed: AtomicBool,
-    pub inbox_filter: JobListFilter,
+    pub filters_expanded: bool,
+    pub filter_menu_id: Option<i64>,
+    pub confirm_delete_filter: Option<(i64, String)>,
     pub platform_filter: Option<Platform>,
+    pub search_query: TextEdit,
     pub jobs: Vec<DesktopJob>,
     pub all_jobs_archive: Vec<ScrapedJob>,
     pub selected_job_id: Option<i64>,
     pub unread_matched_count: u32,
     pub alerts_paused: bool,
 
-    // Filters view state
+    // Appearance
+    pub theme_mode: ThemeMode,
+    pub reduce_motion: bool,
+
+    // Modals
+    pub settings_open: bool,
+    pub settings_tab: SettingsTab,
+    pub filter_form_open: bool,
+    pub cmd_palette_open: bool,
+    pub cmd_query: TextEdit,
+
+    // Filter profile form state
     pub profiles: Vec<FilterProfile>,
-    pub selected_profile_id: Option<i64>,
     pub draft: ProfileDraft,
     pub dry_run: DryRunReport,
 
-    // Settings & Health view state
+    // Settings & Health state
     pub quiet_hours: QuietHoursConfig,
     pub quiet_start_input: TextEdit,
     pub quiet_end_input: TextEdit,
@@ -129,7 +199,6 @@ pub struct AppState {
     pub connection_state: ServerConnectionState,
     pub local_fallbacks: Vec<LocalFallbackEntry>,
     pub kwallet_ready: bool,
-    pub kwallet_has_gemini_key: bool,
     pub last_synced_seq_id: i64,
     synced_server_url: String,
     synced_schedule_url: Option<String>,
@@ -137,10 +206,10 @@ pub struct AppState {
     last_synced_server_end: String,
     last_engine_status_seq: u64,
 
-    // Status message line (transient actions expire via Rune's replaceable WakeKey deadline)
-    pub status_message: String,
-    pub base_status_message: String,
-    status_timer: Option<StatusTimer>,
+    // Toast stack state
+    pub toasts: ToastStack<ToastItem>,
+    last_clock: f64,
+    pending_toasts: Vec<ToastItem>,
 
     // Live background engine (None in headless/scene tests)
     pub engine: Option<DesktopEngine>,
@@ -162,18 +231,28 @@ impl AppState {
         let quiet = QuietHoursConfig::default();
 
         Self {
-            active_view: ActiveView::Inbox,
-            sidebar: PaneState::new(216.0).range(188.0, 320.0),
+            sidebar_view: SidebarView::Inbox,
+            inbox_tab: InboxTab::Inbox,
+            sidebar: PaneState::new(204.0).range(176.0, 290.0),
             last_persisted_sidebar_collapsed: AtomicBool::new(false),
-            inbox_filter: JobListFilter::All,
+            filters_expanded: true,
+            filter_menu_id: None,
+            confirm_delete_filter: None,
             platform_filter: None,
+            search_query: TextEdit::new(""),
             jobs: Vec::new(),
             all_jobs_archive: Vec::new(),
             selected_job_id: None,
             unread_matched_count: 0,
             alerts_paused: false,
+            theme_mode: ThemeMode::Auto,
+            reduce_motion: false,
+            settings_open: false,
+            settings_tab: SettingsTab::Appearance,
+            filter_form_open: false,
+            cmd_palette_open: false,
+            cmd_query: TextEdit::new(""),
             profiles: Vec::new(),
-            selected_profile_id: None,
             draft,
             dry_run: DryRunReport {
                 total_evaluated: 0,
@@ -191,16 +270,15 @@ impl AppState {
             connection_state: ServerConnectionState::Disconnected,
             local_fallbacks,
             kwallet_ready: true,
-            kwallet_has_gemini_key: false,
             last_synced_seq_id: 0,
             synced_server_url: "http://100.64.0.1:8787".to_string(),
             synced_schedule_url: None,
             last_synced_server_start: "09:00".to_string(),
             last_synced_server_end: "21:00".to_string(),
             last_engine_status_seq: 0,
-            status_message: "Not connected to a Radar server".to_string(),
-            base_status_message: "Not connected to a Radar server".to_string(),
-            status_timer: None,
+            toasts: ToastStack::default(),
+            last_clock: 0.0,
+            pending_toasts: Vec::new(),
             engine: None,
             tokio_handle: None,
         }
@@ -210,13 +288,11 @@ impl AppState {
         engine: DesktopEngine,
         tokio_handle: tokio::runtime::Handle,
         kwallet_ready: bool,
-        kwallet_has_gemini_key: bool,
     ) -> Self {
         let mut s = Self::empty();
         s.engine = Some(engine);
         s.tokio_handle = Some(tokio_handle);
         s.kwallet_ready = kwallet_ready;
-        s.kwallet_has_gemini_key = kwallet_has_gemini_key;
         s.reload_from_store();
         s
     }
@@ -240,7 +316,7 @@ impl AppState {
         };
         let p2 = FilterProfile {
             id: 2,
-            name: "SQL & Databases".to_string(),
+            name: "SQL & DB".to_string(),
             enabled: true,
             platforms: vec![Platform::Khamsat, Platform::Mostaql],
             include_keywords: vec!["sql".into(), "database".into(), "قواعد البيانات".into()],
@@ -253,7 +329,6 @@ impl AppState {
             max_offers: None,
         };
         self.profiles = vec![p1.clone(), p2];
-        self.selected_profile_id = Some(1);
         self.draft = ProfileDraft::from_profile(&p1);
 
         let demo_jobs = vec![
@@ -265,7 +340,7 @@ impl AppState {
                     platform: Platform::Mostaql,
                     external_id: "1293010".into(),
                     title: "Build Browser Extension with Rust & TypeScript (RTL Support)".into(),
-                    description: "نحتاج إلى بناء إضافة متصفح حديثة تدعم اتجاه النص العربي وحقول RTL بدون كسر التخطيط.\n\nالمتطلبات:\n- Rust + WASM core module or lightweight native host\n- Clean TypeScript popup UI\n- Deterministic Arabic/English keyword filtering".into(),
+                    description: "نحتاج إلى بناء إضافة متصفح حديثة تدعم اتجاه النص العربي وحقول RTL بدون كسر التخطيط.\n\n- Rust + WASM core module or lightweight native host\n- Clean TypeScript popup UI\n- Deterministic Arabic/English keyword filtering".into(),
                     url: "https://mostaql.com/project/1293010-design".into(),
                     budget_min: Some(500.0),
                     budget_max: Some(1000.0),
@@ -277,7 +352,10 @@ impl AppState {
                     posted_raw: Some("18 min ago".into()),
                     scraped_at: now - Duration::minutes(1),
                 },
-                triage_status: TriageStatus::Unread,
+                is_read: true,
+                is_bookmarked: false,
+                is_applied: false,
+                is_hidden: false,
                 is_matched: true,
                 matched_profile_ids: vec![1],
                 notification_state: NotificationState::Dispatched,
@@ -295,14 +373,17 @@ impl AppState {
                     budget_min: None,
                     budget_max: None,
                     currency: None,
-                    category: Some("community_requests".into()),
+                    category: Some("Community".into()),
                     skills: vec!["SQL".into(), "PostgreSQL".into()],
                     offers_count: Some(8),
                     posted_at: Some(now - Duration::hours(1)),
                     posted_raw: Some("1 hr ago".into()),
                     scraped_at: now - Duration::minutes(12),
                 },
-                triage_status: TriageStatus::Unread,
+                is_read: false,
+                is_bookmarked: false,
+                is_applied: false,
+                is_hidden: false,
                 is_matched: true,
                 matched_profile_ids: vec![2],
                 notification_state: NotificationState::SuppressedQuietHours,
@@ -320,14 +401,17 @@ impl AppState {
                     budget_min: Some(300.0),
                     budget_max: Some(600.0),
                     currency: Some("USD".into()),
-                    category: Some("Web Development".into()),
+                    category: Some("Web Dev".into()),
                     skills: vec!["TypeScript".into(), "REST API".into()],
                     offers_count: Some(5),
                     posted_at: Some(now - Duration::hours(3)),
                     posted_raw: Some("3 hr ago".into()),
                     scraped_at: now - Duration::minutes(35),
                 },
-                triage_status: TriageStatus::Saved,
+                is_read: true,
+                is_bookmarked: true,
+                is_applied: false,
+                is_hidden: false,
                 is_matched: true,
                 matched_profile_ids: vec![1],
                 notification_state: NotificationState::Dispatched,
@@ -352,7 +436,10 @@ impl AppState {
                     posted_raw: Some("2 days ago".into()),
                     scraped_at: now - Duration::hours(4),
                 },
-                triage_status: TriageStatus::Dismissed,
+                is_read: true,
+                is_bookmarked: false,
+                is_applied: false,
+                is_hidden: false,
                 is_matched: false,
                 matched_profile_ids: vec![],
                 notification_state: NotificationState::NotMatched,
@@ -362,13 +449,12 @@ impl AppState {
         self.all_jobs_archive = demo_jobs.iter().map(|d| d.job.clone()).collect();
         self.jobs = demo_jobs;
         self.selected_job_id = Some(1);
-        self.unread_matched_count = 2;
+        self.refresh_unread_count();
         self.last_synced_seq_id = 42;
         self.connection_state = ServerConnectionState::Connected {
             url: self.server_url_input.text.clone(),
             sse_live: true,
         };
-        self.set_persistent_status(format!("Connected to {}", self.server_url_input.text));
         self.recompute_dry_run();
 
         self.server_health = Some(ServerHealthSnapshot {
@@ -390,7 +476,7 @@ impl AppState {
                     backoff_until: Some(now + Duration::minutes(4)),
                     last_etag: None,
                     last_modified: None,
-                    last_error: Some("AWS WAF challenge (HTTP 202 x-amzn-waf-action)".into()),
+                    last_error: Some("AWS WAF challenge".into()),
                     total_inserted: 18,
                 },
                 PlatformHealth {
@@ -404,7 +490,7 @@ impl AppState {
                     backoff_until: Some(now + Duration::seconds(52)),
                     last_etag: None,
                     last_modified: None,
-                    last_error: Some("AWS WAF challenge — cooling down 60s".into()),
+                    last_error: Some("Backoff 60s".into()),
                     total_inserted: 14,
                 },
                 PlatformHealth {
@@ -418,7 +504,7 @@ impl AppState {
                     backoff_until: None,
                     last_etag: None,
                     last_modified: None,
-                    last_error: Some("Paused on server (running on local desktop fallback)".into()),
+                    last_error: Some("Local residential IP".into()),
                     total_inserted: 10,
                 },
                 PlatformHealth {
@@ -482,17 +568,9 @@ impl AppState {
         let Some(engine) = self.engine.clone() else {
             return;
         };
-        if let Ok(jobs) = engine
-            .store
-            .list_jobs(self.inbox_filter, self.platform_filter, 500)
-        {
+        if let Ok(jobs) = engine.store.list_jobs(JobListFilter::AllVisible, None, 500) {
             self.jobs = jobs;
-            if self
-                .selected_job_id
-                .is_none_or(|id| !self.jobs.iter().any(|j| j.id == id))
-            {
-                self.selected_job_id = self.jobs.first().map(|j| j.id);
-            }
+            self.ensure_valid_selection();
         }
         if let Ok(archive) = engine.store.all_jobs_for_dry_run() {
             self.all_jobs_archive = archive;
@@ -503,6 +581,7 @@ impl AppState {
         if let Ok(sync) = engine.store.get_sync_state() {
             self.last_synced_seq_id = sync.last_synced_seq_id;
             self.alerts_paused = sync.alerts_paused;
+            self.theme_mode = sync.theme_mode;
             self.sidebar.set_open(!sync.sidebar_collapsed);
             self.last_persisted_sidebar_collapsed
                 .store(sync.sidebar_collapsed, Ordering::Relaxed);
@@ -515,12 +594,6 @@ impl AppState {
         }
         if let Ok(profiles) = engine.store.list_filter_profiles() {
             self.profiles = profiles;
-            if self.selected_profile_id.is_none()
-                && let Some(first) = self.profiles.first()
-            {
-                self.selected_profile_id = Some(first.id);
-                self.draft = ProfileDraft::from_profile(first);
-            }
         }
         if let Ok(quiet) = engine.store.get_quiet_hours() {
             self.quiet_hours = quiet;
@@ -534,9 +607,8 @@ impl AppState {
             && seq != self.last_engine_status_seq
         {
             self.last_engine_status_seq = seq;
-            self.base_status_message = msg.clone();
-            if !self.has_active_transient_status() {
-                self.status_message = msg;
+            if matches!(self.connection_state, ServerConnectionState::Error { .. }) {
+                self.push_toast(msg, None);
             }
         }
         if let (ServerConnectionState::Connected { url, .. }, Some(snap)) =
@@ -573,119 +645,316 @@ impl AppState {
         self.sync_sidebar_persistence();
     }
 
+    pub fn set_theme_mode(&mut self, mode: ThemeMode) {
+        self.theme_mode = mode;
+        if let Some(eng) = &self.engine {
+            let _ = eng.store.set_theme_mode(mode);
+        }
+    }
+
     pub fn recompute_dry_run(&mut self) {
         let profile = self.draft.to_profile();
         self.dry_run = dry_run_profile(&profile, &self.all_jobs_archive, 8);
     }
 
+    pub fn bookmarked_count(&self) -> usize {
+        self.jobs
+            .iter()
+            .filter(|j| !j.is_hidden && j.is_bookmarked)
+            .count()
+    }
+
+    pub fn proposals_count(&self) -> usize {
+        self.jobs
+            .iter()
+            .filter(|j| !j.is_hidden && j.is_applied)
+            .count()
+    }
+
+    pub fn refresh_unread_count(&mut self) {
+        if let Some(engine) = &self.engine {
+            engine.refresh_unread_badge();
+            if let Ok(c) = engine.store.unread_matched_count() {
+                self.unread_matched_count = c;
+                return;
+            }
+        }
+        self.unread_matched_count = self
+            .jobs
+            .iter()
+            .filter(|j| !j.is_hidden && j.is_matched && !j.is_read)
+            .count() as u32;
+    }
+
     pub fn visible_jobs(&self) -> Vec<&DesktopJob> {
+        let q = self.search_query.text.trim().to_lowercase();
         self.jobs
             .iter()
             .filter(|j| {
-                let status_ok = match self.inbox_filter {
-                    JobListFilter::All => true,
-                    JobListFilter::Matched => j.is_matched,
-                    JobListFilter::Unread => j.triage_status == TriageStatus::Unread,
-                    JobListFilter::Saved => j.triage_status == TriageStatus::Saved,
-                    JobListFilter::Applied => j.triage_status == TriageStatus::Applied,
-                    JobListFilter::Dismissed => j.triage_status == TriageStatus::Dismissed,
+                if j.is_hidden {
+                    return false;
+                }
+                let view_ok = match self.sidebar_view {
+                    SidebarView::Bookmarked => j.is_bookmarked,
+                    SidebarView::Proposals => j.is_applied,
+                    SidebarView::Inbox => match self.inbox_tab {
+                        InboxTab::Inbox => j.is_matched,
+                        InboxTab::Unread => j.is_matched && !j.is_read,
+                        InboxTab::Others => !j.is_matched,
+                    },
                 };
-                let plat_ok = self.platform_filter.is_none_or(|p| j.job.platform == p);
-                status_ok && plat_ok
+                if !view_ok {
+                    return false;
+                }
+                if let Some(p) = self.platform_filter
+                    && j.job.platform != p
+                {
+                    return false;
+                }
+                if !q.is_empty() {
+                    let hay_title = j.job.title.to_lowercase();
+                    let hay_desc = j.job.description.to_lowercase();
+                    let hay_plat = j.job.platform.display_name().to_lowercase();
+                    let hay_skills = j.job.skills.iter().any(|s| s.to_lowercase().contains(&q));
+                    if !hay_title.contains(&q)
+                        && !hay_desc.contains(&q)
+                        && !hay_plat.contains(&q)
+                        && !hay_skills
+                    {
+                        return false;
+                    }
+                }
+                true
             })
             .collect()
     }
 
+    pub fn ensure_valid_selection(&mut self) {
+        let first_id = self.visible_jobs().first().map(|j| j.id);
+        let valid = self
+            .selected_job_id
+            .is_some_and(|id| self.visible_jobs().iter().any(|j| j.id == id));
+        if !valid {
+            self.selected_job_id = first_id;
+        }
+    }
+
     pub fn selected_job(&self) -> Option<&DesktopJob> {
         let id = self.selected_job_id?;
-        self.jobs.iter().find(|j| j.id == id)
+        self.visible_jobs().into_iter().find(|j| j.id == id)
     }
 
-    pub fn has_active_transient_status(&self) -> bool {
-        matches!(
-            self.status_timer,
-            Some(StatusTimer::Arm | StatusTimer::Due(_))
-        )
-    }
-
-    pub fn set_persistent_status(&mut self, msg: impl Into<String>) {
-        let msg = msg.into();
-        self.base_status_message = msg.clone();
-        self.status_message = msg;
-        self.status_timer = Some(StatusTimer::Cancel);
-    }
-
-    pub fn set_transient_status(&mut self, msg: impl Into<String>) {
-        self.status_message = msg.into();
-        self.status_timer = Some(StatusTimer::Arm);
-    }
-
-    pub fn set_transient_status_tx(&mut self, msg: impl Into<String>, tx: &mut Tx) {
-        self.set_transient_status(msg);
-        tx.request_poll();
-    }
-
-    /// Drives the auto-clear deadline for transient status-bar messages using Rune's replaceable
-    /// [`WakeKey`] API (zero polling between state changes and expiry, zero duplicate message
-    /// storage).
-    pub fn sync_status_timer(&mut self, now: f64, tx: &mut Tx) -> bool {
-        match self.status_timer {
-            Some(StatusTimer::Arm) => {
-                if now.is_finite() {
-                    let due = now + STATUS_MESSAGE_TIMEOUT_SECS;
-                    self.status_timer = Some(StatusTimer::Due(due));
-                    tx.wake_at_key(STATUS_WAKE_KEY, due);
-                }
-                false
-            }
-            Some(StatusTimer::Cancel) => {
-                self.status_timer = None;
-                tx.cancel_wake(STATUS_WAKE_KEY);
-                false
-            }
-            Some(StatusTimer::Due(due)) => {
-                if now.is_finite() && now + 1e-3 >= due {
-                    self.status_timer = None;
-                    tx.cancel_wake(STATUS_WAKE_KEY);
-                    if self.status_message != self.base_status_message {
-                        self.status_message = self.base_status_message.clone();
-                        return true;
-                    }
-                }
-                false
-            }
-            None => false,
+    /// Selects a job card and automatically marks it Read if unread.
+    pub fn select_job(&mut self, job_id: i64) {
+        self.selected_job_id = Some(job_id);
+        let was_unread = self
+            .jobs
+            .iter()
+            .find(|j| j.id == job_id)
+            .is_some_and(|j| !j.is_read);
+        if was_unread {
+            self.set_job_read(job_id, true, false);
+            self.push_toast("Marked as read", None);
         }
     }
 
-    pub fn set_triage(&mut self, job_id: i64, status: TriageStatus) {
+    pub fn move_selection(&mut self, delta: isize) {
+        let ids: Vec<i64> = self.visible_jobs().iter().map(|j| j.id).collect();
+        if ids.is_empty() {
+            return;
+        }
+        let cur_idx = self
+            .selected_job_id
+            .and_then(|id| ids.iter().position(|x| *x == id))
+            .unwrap_or(0);
+        let next_idx = (cur_idx as isize + delta).clamp(0, ids.len() as isize - 1) as usize;
+        if let Some(&next_id) = ids.get(next_idx) {
+            self.select_job(next_id);
+        }
+    }
+
+    pub fn open_selected_job(&mut self) {
+        let Some(url) = self.selected_job().map(|j| j.job.url.clone()) else {
+            return;
+        };
+        if !rune::is_headless() {
+            let _ = open::that_detached(&url);
+        }
+        self.push_toast("Opened in browser", None);
+    }
+
+    pub fn set_job_read(&mut self, job_id: i64, read: bool, announce: bool) {
         if let Some(job) = self.jobs.iter_mut().find(|j| j.id == job_id) {
-            job.triage_status = status;
+            job.is_read = read;
         }
         if let Some(engine) = &self.engine {
-            let _ = engine.store.set_triage_status(job_id, status);
-            engine.refresh_unread_badge();
-            if let Ok(c) = engine.store.unread_matched_count() {
-                self.unread_matched_count = c;
-            }
-        } else {
-            self.unread_matched_count = self
-                .jobs
-                .iter()
-                .filter(|j| j.is_matched && j.triage_status == TriageStatus::Unread)
-                .count() as u32;
+            let _ = engine.store.set_job_read(job_id, read);
         }
-        self.set_transient_status(format!("Marked job as {}", status.display_name()));
+        self.refresh_unread_count();
+        if announce {
+            self.push_toast(if read { "Marked read" } else { "Marked unread" }, None);
+        }
+    }
+
+    pub fn toggle_job_read(&mut self, job_id: i64) {
+        let Some(cur) = self.jobs.iter().find(|j| j.id == job_id).map(|j| j.is_read) else {
+            return;
+        };
+        self.set_job_read(job_id, !cur, true);
+    }
+
+    pub fn toggle_job_bookmarked(&mut self, job_id: i64) {
+        let Some(next) = self.jobs.iter_mut().find(|j| j.id == job_id).map(|j| {
+            j.is_bookmarked = !j.is_bookmarked;
+            j.is_bookmarked
+        }) else {
+            return;
+        };
+        if let Some(engine) = &self.engine {
+            let _ = engine.store.set_job_bookmarked(job_id, next);
+        }
+        self.ensure_valid_selection();
+        self.push_toast(
+            if next {
+                "Bookmarked"
+            } else {
+                "Removed bookmark"
+            },
+            None,
+        );
+    }
+
+    pub fn toggle_job_applied(&mut self, job_id: i64) {
+        let Some(next) = self.jobs.iter_mut().find(|j| j.id == job_id).map(|j| {
+            j.is_applied = !j.is_applied;
+            j.is_applied
+        }) else {
+            return;
+        };
+        if let Some(engine) = &self.engine {
+            let _ = engine.store.set_job_applied(job_id, next);
+        }
+        self.ensure_valid_selection();
+        self.push_toast(
+            if next {
+                "Moved to Proposals"
+            } else {
+                "Removed from Proposals"
+            },
+            None,
+        );
+    }
+
+    pub fn hide_job(&mut self, job_id: i64) {
+        if let Some(job) = self.jobs.iter_mut().find(|j| j.id == job_id) {
+            job.is_hidden = true;
+        }
+        if let Some(engine) = &self.engine {
+            let _ = engine.store.set_job_hidden(job_id, true);
+        }
+        self.refresh_unread_count();
+        self.ensure_valid_selection();
+        self.push_toast("Removed from Inbox", Some(job_id));
+    }
+
+    pub fn undo_hide_job(&mut self, job_id: i64) {
+        if let Some(job) = self.jobs.iter_mut().find(|j| j.id == job_id) {
+            job.is_hidden = false;
+        }
+        if let Some(engine) = &self.engine {
+            let _ = engine.store.set_job_hidden(job_id, false);
+        }
+        self.refresh_unread_count();
+        self.selected_job_id = Some(job_id);
+        self.dismiss_all_toasts();
+    }
+
+    pub fn push_toast(&mut self, message: impl Into<String>, undo_job_id: Option<i64>) {
+        self.pending_toasts.push(ToastItem {
+            message: message.into(),
+            undo_job_id,
+        });
+    }
+
+    pub fn dismiss_toast(&mut self, id: u64) {
+        let _ = self.toasts.step(ToastEvent::Dismissed {
+            id: Some(id),
+            now: self.last_clock,
+        });
+    }
+
+    pub fn dismiss_all_toasts(&mut self) {
+        let _ = self.toasts.step(ToastEvent::Dismissed {
+            id: None,
+            now: self.last_clock,
+        });
+        self.pending_toasts.clear();
+    }
+
+    /// Drives pending toasts and auto-dismiss deadlines on Rune's clock.
+    pub fn poll_toasts(&mut self, now: f64, tx: &mut Tx) -> bool {
+        if now.is_finite() {
+            self.last_clock = now;
+        }
+        let mut dirty = false;
+        let mut wake_at: Option<f64> = None;
+
+        if !self.pending_toasts.is_empty() {
+            let batch = std::mem::take(&mut self.pending_toasts);
+            if let Some(latest) = batch.into_iter().last() {
+                let _ = self.toasts.step(ToastEvent::Dismissed {
+                    id: None,
+                    now: self.last_clock,
+                });
+                let key = format!("{}:{}", latest.message, latest.undo_job_id.unwrap_or(0));
+                let effects = self.toasts.step(ToastEvent::Shown {
+                    key,
+                    options: latest,
+                    secs: Some(TOAST_TIMEOUT_SECS),
+                    now: self.last_clock,
+                });
+                for eff in effects {
+                    if let ToastEffect::WakeAt(due) = eff {
+                        wake_at = Some(wake_at.map_or(due, |cur| cur.min(due)));
+                    }
+                }
+                dirty = true;
+            }
+        }
+
+        let tick_effects = self.toasts.step(ToastEvent::Tick {
+            now: self.last_clock,
+        });
+        for eff in tick_effects {
+            match eff {
+                ToastEffect::Closed(_) => dirty = true,
+                ToastEffect::WakeAt(due) => {
+                    wake_at = Some(wake_at.map_or(due, |cur| cur.min(due)));
+                }
+                ToastEffect::Pulse(_) => {}
+            }
+        }
+
+        if let Some(due) = wake_at.or_else(|| self.toasts.next_due()) {
+            tx.wake_at_key(TOAST_WAKE_KEY, due);
+        } else {
+            tx.cancel_wake(TOAST_WAKE_KEY);
+        }
+
+        dirty
     }
 
     pub fn open_from_notification(&mut self, job_key: Option<&str>, view: Option<&str>) {
         if view == Some("settings") {
-            self.active_view = ActiveView::Settings;
+            self.settings_open = true;
+            self.settings_tab = SettingsTab::Sources;
             return;
         }
-        self.active_view = ActiveView::Inbox;
-        self.inbox_filter = JobListFilter::All;
+        self.sidebar_view = SidebarView::Inbox;
+        self.inbox_tab = InboxTab::Inbox;
         self.platform_filter = None;
+        self.settings_open = false;
+        self.filter_form_open = false;
         self.reload_from_store();
         if let Some(key) = job_key
             && let Some(job) = self.jobs.iter().find(|j| j.job.composite_key() == key)
@@ -694,32 +963,86 @@ impl AppState {
         }
     }
 
+    // --- Filter Profile modal & sidebar ⋯ menu actions ---
+
+    pub fn open_new_filter(&mut self) {
+        self.filter_menu_id = None;
+        self.cmd_palette_open = false;
+        self.settings_open = false;
+        self.draft = ProfileDraft::from_profile(&FilterProfile::default());
+        self.recompute_dry_run();
+        self.filter_form_open = true;
+    }
+
+    pub fn open_edit_filter(&mut self, id: i64) {
+        self.filter_menu_id = None;
+        self.cmd_palette_open = false;
+        let Some(profile) = self.profiles.iter().find(|p| p.id == id).cloned() else {
+            return;
+        };
+        self.draft = ProfileDraft::from_profile(&profile);
+        self.recompute_dry_run();
+        self.filter_form_open = true;
+    }
+
+    pub fn toggle_filter_enabled(&mut self, id: i64) {
+        self.filter_menu_id = None;
+        let Some(profile) = self.profiles.iter_mut().find(|p| p.id == id) else {
+            return;
+        };
+        profile.enabled = !profile.enabled;
+        let name = profile.name.clone();
+        let enabled = profile.enabled;
+        let updated = profile.clone();
+        if let Some(engine) = &self.engine {
+            let _ = engine.store.update_filter_profile(&updated);
+        }
+        self.push_toast(
+            format!("{name} {}", if enabled { "enabled" } else { "disabled" }),
+            None,
+        );
+    }
+
+    pub fn request_delete_filter(&mut self, id: i64) {
+        self.filter_menu_id = None;
+        if let Some(profile) = self.profiles.iter().find(|p| p.id == id) {
+            self.confirm_delete_filter = Some((profile.id, profile.name.clone()));
+        }
+    }
+
+    pub fn confirm_delete_filter_now(&mut self) {
+        let Some((id, name)) = self.confirm_delete_filter.take() else {
+            return;
+        };
+        if let Some(engine) = &self.engine {
+            let _ = engine.store.delete_filter_profile(id);
+            self.reload_from_store();
+        } else {
+            self.profiles.retain(|p| p.id != id);
+        }
+        self.push_toast(format!("Deleted \"{name}\""), None);
+    }
+
     pub fn save_draft_profile(&mut self) {
         let profile = self.draft.to_profile();
         if let Some(engine) = &self.engine {
             if profile.id == 0 {
                 match engine.store.create_filter_profile(&profile) {
                     Ok(saved) => {
-                        self.selected_profile_id = Some(saved.id);
-                        self.draft = ProfileDraft::from_profile(&saved);
-                        self.set_transient_status(format!(
-                            "Created filter profile \"{}\"",
-                            saved.name
-                        ));
+                        self.filter_form_open = false;
+                        self.push_toast(format!("Created \"{}\"", saved.name), None);
                         self.reload_from_store();
                     }
-                    Err(err) => self.set_transient_status(format!("Save failed: {err}")),
+                    Err(err) => self.push_toast(format!("Save failed: {err}"), None),
                 }
             } else {
                 match engine.store.update_filter_profile(&profile) {
                     Ok(()) => {
-                        self.set_transient_status(format!(
-                            "Updated filter profile \"{}\"",
-                            profile.name
-                        ));
+                        self.filter_form_open = false;
+                        self.push_toast(format!("Saved \"{}\"", profile.name), None);
                         self.reload_from_store();
                     }
-                    Err(err) => self.set_transient_status(format!("Update failed: {err}")),
+                    Err(err) => self.push_toast(format!("Update failed: {err}"), None),
                 }
             }
         } else {
@@ -727,44 +1050,34 @@ impl AppState {
                 let next_id = self.profiles.iter().map(|p| p.id).max().unwrap_or(0) + 1;
                 let mut saved = profile;
                 saved.id = next_id;
-                self.selected_profile_id = Some(next_id);
-                self.draft = ProfileDraft::from_profile(&saved);
+                let name = saved.name.clone();
                 self.profiles.push(saved);
-                self.set_transient_status("Created filter profile");
+                self.push_toast(format!("Created \"{name}\""), None);
             } else if let Some(slot) = self.profiles.iter_mut().find(|p| p.id == profile.id) {
+                let name = profile.name.clone();
                 *slot = profile;
-                self.set_transient_status("Updated filter profile");
+                self.push_toast(format!("Saved \"{name}\""), None);
             }
+            self.filter_form_open = false;
             self.recompute_dry_run();
         }
     }
 
-    pub fn delete_selected_profile(&mut self) {
-        let Some(id) = self.selected_profile_id else {
-            return;
-        };
-        if let Some(engine) = &self.engine {
-            let _ = engine.store.delete_filter_profile(id);
-            self.selected_profile_id = None;
-            self.reload_from_store();
-        } else {
-            self.profiles.retain(|p| p.id != id);
-            self.selected_profile_id = self.profiles.first().map(|p| p.id);
-            if let Some(first) = self.profiles.first() {
-                self.draft = ProfileDraft::from_profile(first);
-            } else {
-                self.draft = ProfileDraft::from_profile(&FilterProfile::default());
-            }
-        }
-        self.recompute_dry_run();
-        self.set_transient_status("Deleted filter profile");
+    // --- Settings modal actions ---
+
+    pub fn open_settings(&mut self, tab: SettingsTab) {
+        self.filter_menu_id = None;
+        self.cmd_palette_open = false;
+        self.filter_form_open = false;
+        self.settings_tab = tab;
+        self.settings_open = true;
     }
 
     pub fn save_quiet_hours(&mut self) {
         let start = self.quiet_start_input.text.trim().to_string();
         let end = self.quiet_end_input.text.trim().to_string();
         if let Err(err) = validate_hhmm_pair(&start, &end) {
-            self.set_transient_status(err.to_string());
+            self.push_toast(err.to_string(), None);
             return;
         }
         self.quiet_hours.start_eet = start;
@@ -772,10 +1085,28 @@ impl AppState {
         if let Some(engine) = &self.engine {
             let _ = engine.store.update_quiet_hours(&self.quiet_hours);
         }
-        self.set_transient_status(format!(
-            "Saved Quiet Hours ({}–{} EET)",
-            self.quiet_hours.start_eet, self.quiet_hours.end_eet
-        ));
+        self.push_toast(
+            format!(
+                "Quiet Hours saved ({}–{} EET)",
+                self.quiet_hours.start_eet, self.quiet_hours.end_eet
+            ),
+            None,
+        );
+    }
+
+    pub fn toggle_alerts_paused(&mut self) {
+        self.alerts_paused = !self.alerts_paused;
+        if let Some(eng) = &self.engine {
+            let _ = eng.store.set_alerts_paused(self.alerts_paused);
+        }
+        self.push_toast(
+            if self.alerts_paused {
+                "Alerts muted"
+            } else {
+                "Alerts enabled"
+            },
+            None,
+        );
     }
 
     pub fn save_server_url(&mut self) {
@@ -784,7 +1115,7 @@ impl AppState {
             Ok(valid) => valid,
             Err(err) => {
                 self.server_url_error = Some(err.clone());
-                self.set_transient_status(err);
+                self.push_toast(err, None);
                 return;
             }
         };
@@ -794,7 +1125,6 @@ impl AppState {
         self.synced_schedule_url = None;
         self.server_health = None;
         self.connection_state = ServerConnectionState::Connecting { url: url.clone() };
-        self.set_persistent_status(format!("Connecting to {url}…"));
         if let Some(engine) = &self.engine {
             let (generation, validated_url) = match engine.set_server_url(&url) {
                 Ok(pair) => pair,
@@ -804,7 +1134,7 @@ impl AppState {
                         url,
                         message: err.clone(),
                     };
-                    self.set_transient_status(err);
+                    self.push_toast(err, None);
                     return;
                 }
             };
@@ -829,14 +1159,13 @@ impl AppState {
             Ok(valid) => valid,
             Err(err) => {
                 self.server_url_error = Some(err.clone());
-                self.set_transient_status(err);
+                self.push_toast(err, None);
                 return;
             }
         };
         self.synced_schedule_url = None;
         self.server_health = None;
         self.connection_state = ServerConnectionState::Connecting { url: url.clone() };
-        self.set_persistent_status(format!("Connecting to {url}…"));
         if let Some(engine) = &self.engine {
             match engine.set_server_url(&url) {
                 Ok((generation, validated_url)) => {
@@ -854,7 +1183,7 @@ impl AppState {
                         url,
                         message: err.clone(),
                     };
-                    self.set_transient_status(err);
+                    self.push_toast(err, None);
                 }
             }
         }
@@ -864,7 +1193,7 @@ impl AppState {
         let start = self.server_start_input.text.trim().to_string();
         let end = self.server_end_input.text.trim().to_string();
         if let Err(err) = validate_hhmm_pair(&start, &end) {
-            self.set_transient_status(err.to_string());
+            self.push_toast(err.to_string(), None);
             return;
         }
         self.last_synced_server_start = start.clone();
@@ -881,7 +1210,7 @@ impl AppState {
                 let _ = eng.update_server_schedule(&s, &e).await;
             });
         }
-        self.set_transient_status(format!("Updated server scrape window to {start}–{end} EET"));
+        self.push_toast(format!("Scrape window updated ({start}–{end} EET)"), None);
     }
 
     pub fn toggle_server_pause(&mut self) {
@@ -898,11 +1227,14 @@ impl AppState {
                 let _ = eng.set_server_paused(next).await;
             });
         }
-        self.set_transient_status(if next {
-            "Paused remote server scraping"
-        } else {
-            "Resumed remote server scraping"
-        });
+        self.push_toast(
+            if next {
+                "Server scraping paused"
+            } else {
+                "Server scraping resumed"
+            },
+            None,
+        );
     }
 
     pub fn toggle_local_fallback(&mut self, platform: Platform) {
@@ -928,16 +1260,13 @@ impl AppState {
                 }
             });
         }
-        self.set_transient_status(if next {
-            format!(
-                "{} switched to local residential-IP scraping",
-                platform.display_name()
-            )
-        } else {
-            format!(
-                "{} restored to remote Azure server scraping",
-                platform.display_name()
-            )
-        });
+        self.push_toast(
+            if next {
+                format!("{} switched to local IP", platform.display_name())
+            } else {
+                format!("{} restored to server", platform.display_name())
+            },
+            None,
+        );
     }
 }

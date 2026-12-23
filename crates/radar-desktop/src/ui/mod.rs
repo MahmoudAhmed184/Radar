@@ -5,15 +5,18 @@ pub mod state;
 pub mod theme;
 
 use crate::engine::ServerConnectionState;
-use crate::ui::state::{ActiveView, AppState};
-use crate::ui::theme::{health_dot_color, platform_tile, status_dot};
+use crate::ui::state::{AppState, SettingsTab, SidebarView};
+use crate::ui::theme::{bookmark_icon, health_dot_color, platform_tile, resolve_dark, status_dot};
 use radar_core::{HealthStatus, Platform};
-use rune::{Cx, El, Spring, Tx, col, el, icon, row, spacer, text};
+use rune::{Cx, El, Spring, Tx, col, el, row, spacer, text};
 use rune_kit::shell::{
     PaneMotion, RowStatus, Sidebar, SidebarPeek, SidebarRow, SidebarSection, SidebarToggle,
-    SplitView, Toolbar, toolbar_height,
+    SplitView,
 };
-use rune_kit::{Badge, BadgeVariant, Button, ButtonVariant, ControlSize, Divider, Kit};
+use rune_kit::{
+    Badge, BadgeVariant, Button, ButtonVariant, ControlSize, Dialog, Divider, IconButton,
+    IconButtonVariant, Keybind, Kit, Menu, MenuItem, Toast, ToastRegion, root,
+};
 use rune_theme_opencode::icons as ic;
 use std::time::Duration;
 
@@ -31,18 +34,6 @@ fn platform_effective_health(s: &AppState, plat: Platform) -> HealthStatus {
         .unwrap_or(HealthStatus::Idle)
 }
 
-fn any_health_issue(s: &AppState) -> Option<HealthStatus> {
-    let mut saw_backoff = false;
-    for plat in Platform::ALL {
-        match platform_effective_health(s, plat) {
-            HealthStatus::Warning => return Some(HealthStatus::Warning),
-            HealthStatus::Backoff => saw_backoff = true,
-            _ => {}
-        }
-    }
-    saw_backoff.then_some(HealthStatus::Backoff)
-}
-
 fn platform_row_status(st: HealthStatus, k: &Kit) -> RowStatus {
     match st {
         HealthStatus::Backoff => RowStatus::Attention,
@@ -51,25 +42,212 @@ fn platform_row_status(st: HealthStatus, k: &Kit) -> RowStatus {
 }
 
 pub fn poll(s: &mut AppState, now: f64, tx: &mut Tx) -> bool {
-    s.sync_status_timer(now, tx)
+    s.poll_toasts(now, tx)
+}
+
+fn build_delete_confirm_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
+    let Some((_, ref name)) = s.confirm_delete_filter else {
+        return;
+    };
+    let body = text(format!(
+        "This permanently removes the filter profile \"{name}\". Existing jobs remain in your local archive."
+    ))
+    .font(k.ty.ui)
+    .color(k.c.text_muted)
+    .w_full()
+    .wrap();
+
+    let footer = row()
+        .w_full()
+        .gap(8.0)
+        .child(spacer())
+        .child(
+            Button::new("Cancel")
+                .variant(ButtonVariant::Neutral)
+                .on_press(|st: &mut AppState| st.confirm_delete_filter = None)
+                .build(k)
+                .key("confirm-delete-cancel"),
+        )
+        .child(
+            Button::new("Delete")
+                .icon(&ic::TRASH)
+                .variant(ButtonVariant::Danger)
+                .on_press(|st: &mut AppState| st.confirm_delete_filter_now())
+                .build(k)
+                .key("confirm-delete-ok"),
+        );
+
+    Dialog::alert("confirm-delete-filter", format!("Delete \"{name}\"?"))
+        .open(true)
+        .width(400.0)
+        .fit()
+        .body_padded(true)
+        .on_close(|st: &mut AppState| st.confirm_delete_filter = None)
+        .child(body)
+        .footer(footer)
+        .build(k, layer);
+}
+
+fn build_command_palette(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
+    if !s.cmd_palette_open {
+        return;
+    }
+    let q = s.cmd_query.text.trim().to_lowercase();
+    struct CmdEntry {
+        key: &'static str,
+        label: &'static str,
+        keys: &'static [&'static str],
+        action: fn(&mut AppState),
+    }
+    let entries = [
+        CmdEntry {
+            key: "cmd-new-filter",
+            label: "+ New filter profile…",
+            keys: &["⌘N"],
+            action: |st| st.open_new_filter(),
+        },
+        CmdEntry {
+            key: "cmd-open-settings",
+            label: "Open Settings",
+            keys: &["⌘,"],
+            action: |st| st.open_settings(SettingsTab::Appearance),
+        },
+        CmdEntry {
+            key: "cmd-go-inbox",
+            label: "Go to Inbox",
+            keys: &["G", "I"],
+            action: |st| {
+                st.sidebar_view = SidebarView::Inbox;
+                st.cmd_palette_open = false;
+                st.ensure_valid_selection();
+            },
+        },
+        CmdEntry {
+            key: "cmd-go-bookmarked",
+            label: "Go to Bookmarked",
+            keys: &["G", "B"],
+            action: |st| {
+                st.sidebar_view = SidebarView::Bookmarked;
+                st.cmd_palette_open = false;
+                st.ensure_valid_selection();
+            },
+        },
+        CmdEntry {
+            key: "cmd-go-proposals",
+            label: "Go to Proposals",
+            keys: &["G", "P"],
+            action: |st| {
+                st.sidebar_view = SidebarView::Proposals;
+                st.cmd_palette_open = false;
+                st.ensure_valid_selection();
+            },
+        },
+    ];
+
+    let mut list = col().w_full().gap(2.0).padding(6.0);
+    for entry in entries {
+        if !q.is_empty() && !entry.label.to_lowercase().contains(&q) {
+            continue;
+        }
+        let act = entry.action;
+        list = list.child(
+            k.hover_surface(
+                row()
+                    .key(entry.key)
+                    .role("menuitem")
+                    .label(entry.label)
+                    .w_full()
+                    .h(32.0)
+                    .px(10.0)
+                    .gap(8.0)
+                    .center_y()
+                    .radius(k.radius.md)
+                    .cursor(rune::Cursor::Pointer)
+                    .on_press(move |st: &mut AppState| act(st))
+                    .child(text(entry.label).font(k.ty.ui).color(k.c.text_base))
+                    .child(spacer())
+                    .child(Keybind::new(entry.keys).build(k)),
+                rune::Color::TRANSPARENT,
+                k.c.layer_03,
+                false,
+                true,
+            ),
+        );
+    }
+
+    let search = row()
+        .w_full()
+        .px(12.0)
+        .py(10.0)
+        .gap(8.0)
+        .center_y()
+        .child(
+            el().grow(1.0).min_w(0.0).child(
+                rune_kit::TextInput::new(&s.cmd_query)
+                    .label("Command search")
+                    .placeholder("Jump to view or run action…")
+                    .leading_icon(&ic::MAGNIFYING_GLASS)
+                    .plain()
+                    .width(None)
+                    .on_edit(|st: &mut AppState| &mut st.cmd_query)
+                    .build(k)
+                    .key("cmd-search-input"),
+            ),
+        )
+        .child(Keybind::new(&["Esc"]).build(k));
+
+    Dialog::new("cmd-palette", "Command Palette")
+        .open(true)
+        .width(420.0)
+        .fit()
+        .header(false)
+        .on_close(|st: &mut AppState| st.cmd_palette_open = false)
+        .child(
+            col()
+                .w_full()
+                .child(search)
+                .child(Divider::horizontal().build(k))
+                .child(list),
+        )
+        .build(k, layer);
+}
+
+fn build_toasts(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
+    if s.toasts.entries().is_empty() {
+        return;
+    }
+    let mut region = ToastRegion::new().pin(None, None, Some(16.0), Some(42.0));
+    for entry in s.toasts.entries() {
+        let tid = entry.id;
+        let mut toast = Toast::new(format!("toast-{tid}"), entry.options.message.clone())
+            .width(260.0)
+            .on_close(move |st: &mut AppState| st.dismiss_toast(tid));
+        if let Some(undo_id) = entry.options.undo_job_id {
+            toast = toast.action(k, "Undo", true, move |st: &mut AppState, _| {
+                st.undo_hide_job(undo_id);
+            });
+        }
+        region = region.toast(toast.build(k));
+    }
+    layer.push(region.build(k));
 }
 
 pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     s.sync_sidebar_persistence();
-    let k = theme::kit(cx.system_dark());
-    let main_w = cx.layout_size("main-pane").map_or(1056.0, |[w, _]| w);
+    let dark = resolve_dark(s.theme_mode, cx.system_dark());
+    let k = theme::kit(dark);
+    let main_w = cx.layout_size("main-pane").map_or(1068.0, |[w, _]| w);
     let compact = main_w < 840.0;
-    let header_h = toolbar_height(k);
     let mono_meta = k.ty.caption().mono();
+    let mut layer: Vec<El> = Vec::new();
 
-    let active_profiles = s.profiles.iter().filter(|p| p.enabled).count();
-
+    // Brand row (right side reserved for SplitView's in_header SidebarToggle).
     let brand_row = row()
         .key("sidebar-brand")
         .w_full()
-        .h(header_h)
+        .h(38.0)
         .pl(8.0)
-        .pr(36.0)
+        .pr(34.0)
         .gap(8.0)
         .center_y()
         .child(
@@ -85,19 +263,19 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
                 .font(k.ty.body_medium)
                 .color(k.c.text_base)
                 .single_line(),
-        )
-        .child(
-            Badge::new("v1")
-                .variant(BadgeVariant::Subtle)
-                .mono()
-                .build(k),
         );
+
+    let count_badge = |n: usize| -> RowStatus {
+        RowStatus::Other(text(n.to_string()).font(mono_meta).color(k.c.text_faint))
+    };
 
     let mut inbox_row = SidebarRow::new("Inbox")
         .icon(&ic::BULLET_LIST)
-        .selected(s.active_view == ActiveView::Inbox)
+        .selected(s.sidebar_view == SidebarView::Inbox && s.platform_filter.is_none())
         .on_select(|st: &mut AppState, _| {
-            st.active_view = ActiveView::Inbox;
+            st.sidebar_view = SidebarView::Inbox;
+            st.platform_filter = None;
+            st.ensure_valid_selection();
         });
     if s.unread_matched_count > 0 {
         inbox_row = inbox_row.status(RowStatus::Other(
@@ -108,59 +286,183 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         ));
     }
 
-    let filters_row = SidebarRow::new("Filters")
-        .icon(&ic::SLIDERS)
-        .selected(s.active_view == ActiveView::Filters)
-        .status(RowStatus::Other(
-            text(active_profiles.to_string())
-                .font(mono_meta)
-                .color(k.c.text_faint),
-        ))
+    let bookmarked_row = SidebarRow::new("Bookmarked")
+        .icon(bookmark_icon(false))
+        .selected(s.sidebar_view == SidebarView::Bookmarked)
+        .status(count_badge(s.bookmarked_count()))
         .on_select(|st: &mut AppState, _| {
-            st.active_view = ActiveView::Filters;
-            st.recompute_dry_run();
+            st.sidebar_view = SidebarView::Bookmarked;
+            st.ensure_valid_selection();
         });
 
-    let mut settings_row = SidebarRow::new("Settings")
-        .icon(&ic::SETTINGS_GEAR)
-        .selected(s.active_view == ActiveView::Settings)
+    let proposals_row = SidebarRow::new("Proposals")
+        .icon(&ic::CIRCLE_CHECK)
+        .selected(s.sidebar_view == SidebarView::Proposals)
+        .status(count_badge(s.proposals_count()))
         .on_select(|st: &mut AppState, _| {
-            st.active_view = ActiveView::Settings;
+            st.sidebar_view = SidebarView::Proposals;
+            st.ensure_valid_selection();
         });
-    if let Some(st) = any_health_issue(s) {
-        settings_row = settings_row.status(platform_row_status(st, k));
-    }
 
-    let mut source_rows = Vec::with_capacity(Platform::ALL.len() + 1);
-    source_rows.push(
-        SidebarRow::new("All sources")
-            .icon(&ic::GLOBE)
-            .selected(s.active_view == ActiveView::Inbox && s.platform_filter.is_none())
-            .status(RowStatus::Other(
-                text(s.jobs.len().to_string())
-                    .font(mono_meta)
-                    .color(k.c.text_faint),
-            ))
-            .on_select(|st: &mut AppState, _| {
-                st.active_view = ActiveView::Inbox;
-                st.platform_filter = None;
-                if let Some(eng) = &st.engine
-                    && let Ok(jobs) = eng.store.list_jobs(st.inbox_filter, None, 500)
-                {
-                    st.jobs = jobs;
-                }
-                let first_visible = st.visible_jobs().first().map(|j| j.id);
-                if st
-                    .selected_job_id
-                    .is_none_or(|id| !st.visible_jobs().iter().any(|j| j.id == id))
-                {
-                    st.selected_job_id = first_visible;
-                }
+    // Collapsible Filters section with + button and per-row ⋯ native Menu.
+    let add_filter_btn = IconButton::new(&ic::PLUS)
+        .variant(IconButtonVariant::Ghost)
+        .control_size(ControlSize::Mini)
+        .side(20.0)
+        .label("New Filter Profile")
+        .help("New Filter Profile")
+        .on_press(|st: &mut AppState| st.open_new_filter())
+        .build(k)
+        .key("btn-new-filter");
+
+    let mut filter_rows = Vec::with_capacity(s.profiles.len());
+    for prof in &s.profiles {
+        let pid = prof.id;
+        let enabled = prof.enabled;
+        let menu_open = s.filter_menu_id == Some(pid);
+        let menu_key = format!("filter-menu-{pid}");
+
+        let dots_btn = IconButton::new(&ic::OUTLINE_DOTS)
+            .variant(IconButtonVariant::Ghost)
+            .control_size(ControlSize::Mini)
+            .side(22.0)
+            .label(format!("{} options", prof.name))
+            .on_press(move |st: &mut AppState| {
+                st.filter_menu_id = if st.filter_menu_id == Some(pid) {
+                    None
+                } else {
+                    Some(pid)
+                };
             })
             .build(k)
-            .key("plat-all"),
-    );
+            .key(format!("filter-more-{pid}"))
+            .opacity(if menu_open { 1.0 } else { 0.6 });
 
+        let menu = Menu::new(menu_key)
+            .label(format!("{} actions", prof.name))
+            .trigger(dots_btn)
+            .open(menu_open)
+            .min_width(132.0)
+            .item(
+                MenuItem::new(if enabled { "Disable" } else { "Enable" })
+                    .key(format!("fm-toggle-{pid}"))
+                    .icon(if enabled {
+                        &ic::OUTLINE_EYE_SLASH
+                    } else {
+                        &ic::OUTLINE_EYE
+                    })
+                    .on_select(move |st: &mut AppState| st.toggle_filter_enabled(pid)),
+            )
+            .item(
+                MenuItem::new("Edit…")
+                    .key(format!("fm-edit-{pid}"))
+                    .icon(&ic::SLIDERS)
+                    .on_select(move |st: &mut AppState| st.open_edit_filter(pid)),
+            )
+            .separator()
+            .item(
+                MenuItem::new("Delete")
+                    .key(format!("fm-delete-{pid}"))
+                    .icon(&ic::TRASH)
+                    .danger(true)
+                    .on_select(move |st: &mut AppState| st.request_delete_filter(pid)),
+            )
+            .on_close(|st: &mut AppState| st.filter_menu_id = None);
+
+        let dots_trigger = menu.build_trigger(k);
+        // Build overlay onto root layer so sidebar scrolling never clips the Menu.
+        Menu::new(format!("filter-menu-{pid}"))
+            .label(format!("{} actions", prof.name))
+            .open(menu_open)
+            .min_width(132.0)
+            .item(
+                MenuItem::new(if enabled { "Disable" } else { "Enable" })
+                    .key(format!("fm-toggle-{pid}"))
+                    .icon(if enabled {
+                        &ic::OUTLINE_EYE_SLASH
+                    } else {
+                        &ic::OUTLINE_EYE
+                    })
+                    .on_select(move |st: &mut AppState| st.toggle_filter_enabled(pid)),
+            )
+            .item(
+                MenuItem::new("Edit…")
+                    .key(format!("fm-edit-{pid}"))
+                    .icon(&ic::SLIDERS)
+                    .on_select(move |st: &mut AppState| st.open_edit_filter(pid)),
+            )
+            .separator()
+            .item(
+                MenuItem::new("Delete")
+                    .key(format!("fm-delete-{pid}"))
+                    .icon(&ic::TRASH)
+                    .danger(true)
+                    .on_select(move |st: &mut AppState| st.request_delete_filter(pid)),
+            )
+            .on_close(|st: &mut AppState| st.filter_menu_id = None)
+            .build_overlay(k, &mut layer);
+
+        let name_btn = k.hover_surface(
+            row()
+                .key(format!("filter-row-edit-{pid}"))
+                .role("button")
+                .label(prof.name.clone())
+                .grow(1.0)
+                .min_w(0.0)
+                .h(26.0)
+                .px(8.0)
+                .gap(7.0)
+                .center_y()
+                .radius(k.radius.md)
+                .cursor(rune::Cursor::Pointer)
+                .opacity(if enabled { 1.0 } else { 0.55 })
+                .on_press(move |st: &mut AppState| st.open_edit_filter(pid))
+                .child(status_dot(
+                    if enabled {
+                        k.c.success.icon
+                    } else {
+                        k.c.icon_faint
+                    },
+                    6.0,
+                ))
+                .child(
+                    text(prof.name.clone())
+                        .font(k.ty.ui)
+                        .color(k.c.text_muted)
+                        .min_w(0.0)
+                        .shrink()
+                        .nowrap()
+                        .truncate(),
+                ),
+            rune::Color::TRANSPARENT,
+            k.c.hover,
+            false,
+            true,
+        );
+
+        filter_rows.push(
+            row()
+                .key(format!("filter-row-{pid}"))
+                .w_full()
+                .min_w(0.0)
+                .gap(2.0)
+                .center_y()
+                .child(name_btn)
+                .child(dots_trigger),
+        );
+    }
+
+    let filters_section = SidebarSection::new("Filters")
+        .key("sidebar-filters")
+        .collapsed(!s.filters_expanded)
+        .action(add_filter_btn)
+        .on_toggle(|st: &mut AppState, _| {
+            st.filter_menu_id = None;
+            st.filters_expanded = !st.filters_expanded;
+        })
+        .rows(filter_rows);
+
+    let mut source_rows = Vec::with_capacity(Platform::ALL.len());
     for plat in Platform::ALL {
         let key = match plat {
             Platform::Mostaql => "plat-mostaql",
@@ -172,23 +474,15 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         source_rows.push(
             SidebarRow::new(plat.display_name())
                 .avatar(platform_tile(plat, 16.0, k))
-                .selected(s.active_view == ActiveView::Inbox && s.platform_filter == Some(plat))
+                .selected(s.platform_filter == Some(plat))
                 .status(platform_row_status(st, k))
                 .on_select(move |app: &mut AppState, _| {
-                    app.active_view = ActiveView::Inbox;
-                    app.platform_filter = Some(plat);
-                    if let Some(eng) = &app.engine
-                        && let Ok(jobs) = eng.store.list_jobs(app.inbox_filter, Some(plat), 500)
-                    {
-                        app.jobs = jobs;
-                    }
-                    let first_visible = app.visible_jobs().first().map(|j| j.id);
-                    if app
-                        .selected_job_id
-                        .is_none_or(|id| !app.visible_jobs().iter().any(|j| j.id == id))
-                    {
-                        app.selected_job_id = first_visible;
-                    }
+                    app.platform_filter = if app.platform_filter == Some(plat) {
+                        None
+                    } else {
+                        Some(plat)
+                    };
+                    app.ensure_valid_selection();
                 })
                 .build(k)
                 .key(key),
@@ -199,230 +493,100 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         .key("sidebar-sources")
         .rows(source_rows);
 
-    let alerts_btn = Button::new(if s.alerts_paused {
-        "Alerts Paused"
-    } else {
-        "Alerts On"
-    })
-    .icon(if s.alerts_paused {
-        &ic::CIRCLE_BAN_SIGN
-    } else {
-        &ic::NOTIFICATIONS
-    })
-    .variant(if s.alerts_paused {
-        ButtonVariant::Warning
-    } else {
-        ButtonVariant::Neutral
-    })
-    .control_size(ControlSize::Large)
-    .help(if s.alerts_paused {
-        "Resume desktop popups"
-    } else {
-        "Pause desktop popups"
-    })
-    .on_press(|st: &mut AppState| {
-        st.alerts_paused = !st.alerts_paused;
-        if let Some(eng) = &st.engine {
-            let _ = eng.store.set_alerts_paused(st.alerts_paused);
-        }
-        st.set_transient_status(if st.alerts_paused {
-            "Desktop notifications paused"
-        } else {
-            "Desktop notifications resumed"
-        });
-    })
-    .build(k)
-    .key("alerts-pause-btn");
-
-    let conn_label = match &s.connection_state {
-        ServerConnectionState::Connected { sse_live: true, .. } => "Live SSE",
-        ServerConnectionState::Connected {
-            sse_live: false, ..
-        } => "Connected",
-        ServerConnectionState::Connecting { .. } => "Connecting…",
-        ServerConnectionState::Error { .. } => "Unreachable",
-        ServerConnectionState::Disconnected => "Disconnected",
+    // Single connection indicator + Settings button + Alerts mute bell in sidebar footer.
+    let (conn_label, conn_color) = match &s.connection_state {
+        ServerConnectionState::Connected { sse_live: true, .. } => ("Live", k.c.success.icon),
+        ServerConnectionState::Connected { .. } => ("Connected", k.c.success.icon),
+        ServerConnectionState::Connecting { .. } => ("Connecting…", k.c.warning.icon),
+        ServerConnectionState::Error { .. } => ("Unreachable", k.c.danger.icon),
+        ServerConnectionState::Disconnected => ("Offline", k.c.icon_faint),
     };
+
+    let footer_actions = row()
+        .w_full()
+        .px(4.0)
+        .gap(4.0)
+        .center_y()
+        .child(
+            IconButton::new(&ic::SETTINGS_GEAR)
+                .variant(IconButtonVariant::Ghost)
+                .control_size(ControlSize::Regular)
+                .label("Settings")
+                .help("Settings")
+                .on_press(|st: &mut AppState| st.open_settings(SettingsTab::Appearance))
+                .build(k)
+                .key("btn-settings"),
+        )
+        .child(spacer())
+        .child(
+            IconButton::new(if s.alerts_paused {
+                &ic::CIRCLE_BAN_SIGN
+            } else {
+                &ic::NOTIFICATIONS
+            })
+            .variant(if s.alerts_paused {
+                IconButtonVariant::Neutral
+            } else {
+                IconButtonVariant::Ghost
+            })
+            .control_size(ControlSize::Regular)
+            .label(if s.alerts_paused {
+                "Enable alerts"
+            } else {
+                "Mute alerts"
+            })
+            .help(if s.alerts_paused {
+                "Enable desktop alerts"
+            } else {
+                "Mute desktop alerts"
+            })
+            .on_press(|st: &mut AppState| st.toggle_alerts_paused())
+            .build(k)
+            .key("alerts-mute-btn"),
+        );
 
     let sidebar_footer = col()
         .w_full()
-        .gap(8.0)
+        .gap(6.0)
         .child(Divider::horizontal().build(k))
-        .child(alerts_btn)
         .child(
-            text(format!("seq {} · {conn_label}", s.last_synced_seq_id))
+            row()
                 .key("sidebar-conn-status")
-                .font(mono_meta)
-                .color(k.c.text_faint)
-                .px(8.0),
-        );
+                .px(8.0)
+                .gap(6.0)
+                .center_y()
+                .child(status_dot(conn_color, 6.0))
+                .child(
+                    text(format!("{conn_label} · seq {}", s.last_synced_seq_id))
+                        .font(mono_meta)
+                        .color(k.c.text_faint)
+                        .single_line(),
+                ),
+        )
+        .child(footer_actions);
 
     let sidebar = Sidebar::new()
         .label("Navigation")
         .inset(0.0)
         .header_gap(0.0)
-        .header_padding(8.0, 4.0)
+        .header_padding(6.0, 6.0)
         .row_gap(2.0)
         .header(brand_row)
         .child(inbox_row.build(k).key("nav-inbox"))
-        .child(filters_row.build(k).key("nav-filters"))
-        .child(settings_row.build(k).key("nav-settings"))
+        .child(bookmarked_row.build(k).key("nav-bookmarked"))
+        .child(proposals_row.build(k).key("nav-proposals"))
+        .child(el().h(8.0).a11y_hidden())
+        .section(filters_section)
         .child(el().h(8.0).a11y_hidden())
         .section(sources_section)
         .footer(sidebar_footer)
         .build(k);
 
-    let breadcrumb = match s.active_view {
-        ActiveView::Inbox => {
-            let (lead, scope) = match s.platform_filter {
-                Some(plat) => (platform_tile(plat, 18.0, k), plat.display_name()),
-                None => (
-                    icon(&ic::BULLET_LIST, 15.0)
-                        .color(k.c.icon_muted)
-                        .a11y_hidden(),
-                    "All sources",
-                ),
-            };
-            row()
-                .center_y()
-                .gap(6.0)
-                .child(lead)
-                .child(
-                    text("Inbox")
-                        .font(k.ty.ui_medium)
-                        .color(k.c.text_base)
-                        .single_line(),
-                )
-                .child(text("/").font(k.ty.ui).color(k.c.text_faint))
-                .child(
-                    text(scope)
-                        .font(k.ty.ui)
-                        .color(k.c.text_muted)
-                        .single_line(),
-                )
-        }
-        ActiveView::Filters => {
-            let profile_name = s
-                .selected_profile_id
-                .and_then(|id| s.profiles.iter().find(|p| p.id == id))
-                .map(|p| p.name.as_str())
-                .unwrap_or("New Profile");
-            row()
-                .center_y()
-                .gap(6.0)
-                .child(icon(&ic::SLIDERS, 15.0).color(k.c.icon_muted).a11y_hidden())
-                .child(
-                    text("Filters")
-                        .font(k.ty.ui_medium)
-                        .color(k.c.text_base)
-                        .single_line(),
-                )
-                .child(text("/").font(k.ty.ui).color(k.c.text_faint))
-                .child(
-                    text(profile_name)
-                        .font(k.ty.ui)
-                        .color(k.c.text_muted)
-                        .single_line(),
-                )
-        }
-        ActiveView::Settings => row()
-            .center_y()
-            .gap(6.0)
-            .child(
-                icon(&ic::SETTINGS_GEAR, 15.0)
-                    .color(k.c.icon_muted)
-                    .a11y_hidden(),
-            )
-            .child(
-                text("Settings")
-                    .font(k.ty.ui_medium)
-                    .color(k.c.text_base)
-                    .single_line(),
-            ),
-    };
+    let workspace = inbox::view(s, cx, k, compact);
 
-    let mut toolbar = Toolbar::new().label("Main toolbar").leading(breadcrumb);
-    if s.alerts_paused {
-        toolbar = toolbar.trailing(
-            Badge::new("Alerts Paused")
-                .variant(BadgeVariant::Warning)
-                .build(k),
-        );
-    }
-    if s.unread_matched_count > 0 {
-        toolbar = toolbar.trailing(
-            Badge::new(format!("{} unread", s.unread_matched_count))
-                .variant(BadgeVariant::Subtle)
-                .mono()
-                .build(k),
-        );
-    }
-    toolbar = toolbar.trailing(
-        text(format!("seq {}", s.last_synced_seq_id))
-            .font(mono_meta)
-            .color(k.c.text_faint),
-    );
-
-    let body = match s.active_view {
-        ActiveView::Inbox => inbox::view(s, cx, k, compact),
-        ActiveView::Filters => filters::view(s, k, compact),
-        ActiveView::Settings => settings::view(s, k, compact),
-    };
-
-    let status_bar = row()
-        .key("status-bar")
-        .w_full()
-        .h(28.0)
-        .px(16.0)
-        .gap(12.0)
-        .center_y()
-        .fill(k.c.layer_01)
-        .child(
-            text(s.status_message.clone())
-                .key("status-bar-message")
-                .font(k.ty.small)
-                .color(k.c.text_faint)
-                .min_w(0.0)
-                .shrink()
-                .nowrap()
-                .truncate(),
-        )
-        .child(spacer())
-        .child(
-            text(format!(
-                "{} unread · seq {}",
-                s.unread_matched_count, s.last_synced_seq_id
-            ))
-            .key("status-bar-meta")
-            .font(mono_meta)
-            .color(k.c.text_faint)
-            .shrink_by(0.0),
-        );
-
-    let main_body = col()
-        .key("workspace-body")
-        .w_full()
-        .h_full()
-        .min_w(0.0)
-        .min_h(0.0)
-        .child(Divider::horizontal().build(k))
-        .child(
-            col()
-                .key("workspace-content")
-                .grow(1.0)
-                .w_full()
-                .min_w(0.0)
-                .min_h(0.0)
-                .clip_y()
-                .child(body),
-        )
-        .child(Divider::horizontal().build(k).key("status-bar-divider"))
-        .child(status_bar);
-
-    SplitView::new(main_body)
+    let split = SplitView::new(workspace)
         .key("radar-root")
         .sidebar(&s.sidebar, |s: &mut AppState| &mut s.sidebar, sidebar)
-        .toolbar(toolbar)
         .titlebar(false)
         .titlebar_inset(if cfg!(target_os = "macos") {
             cx.titlebar_inset()
@@ -430,21 +594,20 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
             0.0
         })
         .frame_inset(8.0)
-        .toolbar_in_panel()
-        .sidebar_padding(10.0, 10.0)
+        .sidebar_padding(8.0, 8.0)
         .background(Some(k.c.page))
         .sidebar_toggle(
             SidebarToggle::new()
-                .size(ControlSize::Large)
-                .past_lights(16.0)
-                .edge(18.0)
-                .gap(8.0)
+                .size(ControlSize::Regular)
+                .past_lights(12.0)
+                .edge(14.0)
+                .gap(6.0)
                 .in_header()
                 .unread(s.unread_matched_count > 0),
         )
         .pane_motion(
             PaneMotion::new()
-                .spring(Spring::new(0.3, 0.0))
+                .spring(Spring::new(0.28, 0.0))
                 .scale_with_width(480.0, 0.15, 0.3)
                 .fade_tail(0.15),
         )
@@ -456,6 +619,15 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
                 .hold(15.0, Duration::from_millis(100))
                 .spring(Spring::new(0.18, 0.0)),
         )
-        .reduced_motion(cx.is_reduced_motion())
-        .build(k)
+        .reduced_motion(s.reduce_motion || cx.is_reduced_motion())
+        .build(k);
+
+    // Mount modal dialogs, confirm alert, command palette, and toast stack at the window root.
+    settings::build_dialog(s, k, &mut layer);
+    filters::build_dialog(s, k, &mut layer);
+    build_delete_confirm_dialog(s, k, &mut layer);
+    build_command_palette(s, k, &mut layer);
+    build_toasts(s, k, &mut layer);
+
+    root(split, layer)
 }

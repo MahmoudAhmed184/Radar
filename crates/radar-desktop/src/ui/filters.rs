@@ -1,17 +1,14 @@
-use crate::ui::state::{AppState, ProfileDraft};
-use crate::ui::theme::{PAGE_TITLE, platform_tile, status_dot};
-use radar_core::{FilterProfile, KeywordMode, Platform};
-use rune::{Direction, El, GridTrack, TextEdit, Tx, col, el, icon, row, spacer, text};
+use crate::ui::state::AppState;
+use crate::ui::theme::{pill_kit, platform_tile, status_dot};
+use radar_core::{KeywordMode, Platform};
+use rune::{Direction, El, GridTrack, TextEdit, Tx, col, el, row, spacer, text};
 use rune_kit::{
-    Badge, BadgeVariant, Button, ButtonVariant, Callout, Checkbox, ControlSize, Divider, Field,
-    Kit, ListRow, SegmentedControl, Switch, TextInput,
+    Button, ButtonVariant, ControlSize, Dialog, Field, Kit, SegmentedControl, Switch, TextInput,
 };
-use rune_theme_opencode::icons as ic;
 
 fn field_input(
     key: &'static str,
     label: &'static str,
-    prefix: Option<&'static str>,
     placeholder: &'static str,
     edit: &TextEdit,
     k: &Kit,
@@ -22,129 +19,94 @@ fn field_input(
         .placeholder(placeholder)
         .dir(Direction::Auto)
         .width(None)
-        .on_edit(accessor);
-    let mut f = Field::new().label(label).control(input.build(k).key(key));
-    if let Some(p) = prefix {
-        f = f.prefix(p);
-    }
-    f.build(k)
+        .on_edit(accessor)
+        .on_change(|st: &mut AppState, _| st.recompute_dry_run());
+    Field::new()
+        .label(label)
+        .control(input.build(k).key(key))
+        .build(k)
 }
 
-pub fn view(s: &AppState, k: &Kit, compact: bool) -> El {
-    let left_w = if compact { 196.0 } else { 228.0 };
-    let preview_w = if compact { 216.0 } else { 276.0 };
+/// Builds the modal Filter Profile popup form (`rune_kit::Dialog` with pinned footer).
+/// NO Delete button inside the form — Delete lives in the sidebar `⋯` menu.
+pub fn build_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
+    if !s.filter_form_open {
+        return;
+    }
 
-    // Left sidebar: saved profiles
-    let profiles_list = s.profiles.iter().fold(col().w_full().gap(2.0), |c, prof| {
-        let pid = prof.id;
-        let selected = s.selected_profile_id == Some(pid);
-        let prof_clone = prof.clone();
-        c.child(
-            ListRow::new(prof.name.clone())
-                .key(format!("profile-row-{pid}"))
-                .leading(status_dot(
-                    if prof.enabled {
-                        k.c.success.icon
-                    } else {
-                        k.c.icon_faint
-                    },
-                    6.0,
-                ))
-                .description(format!(
-                    "{} · {} keywords",
-                    if prof.enabled { "Active" } else { "Off" },
-                    prof.include_keywords.len()
-                ))
-                .selected(selected)
-                .on_press(move |st: &mut AppState| {
-                    st.selected_profile_id = Some(pid);
-                    st.draft = ProfileDraft::from_profile(&prof_clone);
-                    st.recompute_dry_run();
-                })
+    let is_new = s.draft.id == 0;
+    let title = if is_new {
+        "New Filter Profile"
+    } else {
+        "Edit Filter Profile"
+    };
+
+    let active_toggle = row()
+        .gap(6.0)
+        .center_y()
+        .child(text("Active").font(k.ty.small).color(k.c.text_muted))
+        .child(
+            Switch::new(s.draft.enabled)
+                .key("ff-enabled")
+                .label("Active")
+                .hide_label()
+                .on_toggle(|st: &mut AppState| st.draft.enabled = !st.draft.enabled)
                 .build(k),
-        )
-    });
+        );
 
-    let left_col = col()
-        .w(left_w)
-        .h_full()
-        .min_w(0.0)
-        .px(12.0)
-        .py(16.0)
-        .gap(10.0)
-        .child(
-            row()
-                .w_full()
-                .center_y()
-                .gap(8.0)
-                .child(text("Profiles").font(k.ty.ui_medium).color(k.c.text_base))
-                .child(spacer())
-                .child(
-                    Button::new("New")
-                        .icon(&ic::PLUS)
-                        .variant(ButtonVariant::Neutral)
-                        .on_press(|st: &mut AppState| {
-                            st.selected_profile_id = None;
-                            st.draft = ProfileDraft::from_profile(&FilterProfile::default());
-                            st.recompute_dry_run();
-                        })
-                        .build(k)
-                        .key("new-profile-btn"),
-                ),
-        )
-        .child(
-            text("Active profiles combine with logical OR.")
-                .font(k.ty.small)
-                .color(k.c.text_faint)
-                .w_full()
-                .wrap(),
-        )
-        .child(profiles_list);
-
-    // Middle column: Editor
     let platform_toggles =
         Platform::ALL
             .into_iter()
-            .fold(row().w_full().gap(6.0).flex_wrap(), |r, plat| {
+            .fold(row().w_full().gap(5.0).center_y(), |r, plat| {
                 let active = s.draft.platforms.contains(&plat);
-                let key = match plat {
-                    Platform::Mostaql => "fp-mostaql",
-                    Platform::Khamsat => "fp-khamsat",
-                    Platform::Nafezly => "fp-nafezly",
-                    Platform::Kafiil => "fp-kafiil",
+                let (key, short) = match plat {
+                    Platform::Mostaql => ("ff-plat-mostaql", "M"),
+                    Platform::Khamsat => ("ff-plat-khamsat", "K"),
+                    Platform::Nafezly => ("ff-plat-nafezly", "N"),
+                    Platform::Kafiil => ("ff-plat-kafiil", "F"),
                 };
-                let mut btn = Button::new(plat.display_name())
-                    .leading(platform_tile(plat, 14.0, k))
-                    .variant(if active {
-                        ButtonVariant::Neutral
-                    } else {
-                        ButtonVariant::Outline
-                    })
-                    .pressed(active)
-                    .on_press(move |st: &mut AppState| {
-                        if let Some(pos) = st.draft.platforms.iter().position(|x| *x == plat) {
-                            st.draft.platforms.remove(pos);
-                        } else {
-                            st.draft.platforms.push(plat);
-                        }
-                        st.recompute_dry_run();
-                    });
-                if active {
-                    btn = btn.trailing(icon(&ic::CHECK_SMALL, 13.0).color(k.c.success.icon));
-                }
-                r.child(btn.build(k).key(key))
+                r.child(
+                    el().grow(1.0).min_w(0.0).child(
+                        Button::new(short)
+                            .leading(platform_tile(plat, 14.0, k))
+                            .variant(if active {
+                                ButtonVariant::Neutral
+                            } else {
+                                ButtonVariant::Outline
+                            })
+                            .control_size(ControlSize::Regular)
+                            .pressed(active)
+                            .help(plat.display_name())
+                            .on_press(move |st: &mut AppState| {
+                                if let Some(pos) =
+                                    st.draft.platforms.iter().position(|x| *x == plat)
+                                {
+                                    st.draft.platforms.remove(pos);
+                                } else {
+                                    st.draft.platforms.push(plat);
+                                }
+                                st.recompute_dry_run();
+                            })
+                            .build(k)
+                            .w_full()
+                            .opacity(if active { 1.0 } else { 0.48 })
+                            .key(key),
+                    ),
+                )
             });
 
-    let mode_segmented = SegmentedControl::new(
-        &["Match ANY", "Match ALL"],
+    let kw_pill_k = pill_kit(k, 22.0, 9.0);
+    let kw_mode_seg = SegmentedControl::new(
+        &["ANY", "ALL"],
         Some(match s.draft.include_mode {
             KeywordMode::Any => 0,
             KeywordMode::All => 1,
         }),
     )
-    .label("Include Mode")
-    .segment_key(0, "fp-mode-any")
-    .segment_key(1, "fp-mode-all")
+    .key("ff-kw-mode")
+    .label("Include keyword mode")
+    .segment_key(0, "ff-mode-any")
+    .segment_key(1, "ff-mode-all")
     .fit()
     .on_pick(|st: &mut AppState, i: usize, _: &mut Tx| {
         st.draft.include_mode = if i == 0 {
@@ -154,84 +116,76 @@ pub fn view(s: &AppState, k: &Kit, compact: bool) -> El {
         };
         st.recompute_dry_run();
     })
-    .build(k);
+    .build(&kw_pill_k);
 
-    let editor = col()
-        .key("filter-editor")
-        .grow(1.0)
-        .min_w(0.0)
-        .h_full()
-        .min_h(0.0)
-        .px(if compact { 16.0 } else { 24.0 })
-        .py(18.0)
-        .gap(12.0)
+    let include_group = col()
+        .w_full()
+        .gap(5.0)
         .child(
             row()
                 .w_full()
                 .center_y()
-                .gap(10.0)
-                .child(text("Edit Profile").font(PAGE_TITLE).color(k.c.text_base))
-                .child(spacer())
+                .gap(8.0)
                 .child(
-                    Switch::new(s.draft.enabled)
-                        .key("fp-enabled")
-                        .label(if s.draft.enabled {
-                            "Enabled"
-                        } else {
-                            "Disabled"
-                        })
-                        .on_toggle(|st: &mut AppState| st.draft.enabled = !st.draft.enabled)
-                        .build(k),
-                ),
+                    text("Include keywords (CSV · Arabic normalized)")
+                        .font(k.ty.small_medium)
+                        .color(k.c.text_muted),
+                )
+                .child(spacer())
+                .child(kw_mode_seg),
         )
-        .child(field_input(
-            "fp-name",
-            "Profile Name",
-            None,
-            "e.g. Rust & Systems",
-            &s.draft.name,
-            k,
-            |st| &mut st.draft.name,
-        ))
         .child(
-            Field::new()
-                .label("Platforms")
-                .control(platform_toggles)
-                .build(k),
-        )
-        .child(field_input(
-            "fp-include",
-            "Include Keywords",
-            Some("Comma-separated · Arabic and English normalized"),
-            "rust, اضافه, extension",
-            &s.draft.include_keywords,
-            k,
-            |st| &mut st.draft.include_keywords,
-        ))
-        .child(
-            Field::new()
-                .label("Include Mode")
-                .control(mode_segmented)
-                .build(k),
-        )
+            TextInput::new(&s.draft.include_keywords)
+                .label("Include keywords")
+                .placeholder("rust, اضافه, extension")
+                .dir(Direction::Auto)
+                .width(None)
+                .on_edit(|st: &mut AppState| &mut st.draft.include_keywords)
+                .on_change(|st: &mut AppState, _| st.recompute_dry_run())
+                .build(k)
+                .key("ff-include"),
+        );
+
+    let body = col()
+        .w_full()
+        .gap(12.0)
         .child(
             el().w_full()
                 .min_w(0.0)
                 .grid_columns(&[GridTrack::new(0.0, 1.0), GridTrack::new(0.0, 1.0)])
                 .gap(12.0)
                 .child(field_input(
-                    "fp-exclude",
-                    "Exclude Keywords",
-                    None,
+                    "ff-name",
+                    "Profile name",
+                    "e.g. Rust & Systems",
+                    &s.draft.name,
+                    k,
+                    |st| &mut st.draft.name,
+                ))
+                .child(
+                    Field::new()
+                        .label("Platforms")
+                        .control(platform_toggles)
+                        .build(k),
+                ),
+        )
+        .child(include_group)
+        .child(
+            el().w_full()
+                .min_w(0.0)
+                .grid_columns(&[GridTrack::new(0.0, 1.0), GridTrack::new(0.0, 1.0)])
+                .gap(12.0)
+                .child(field_input(
+                    "ff-exclude",
+                    "Exclude keywords",
                     "wordpress, unpaid",
                     &s.draft.exclude_keywords,
                     k,
                     |st| &mut st.draft.exclude_keywords,
                 ))
                 .child(field_input(
-                    "fp-tags",
-                    "Category / Skill Tags",
-                    None,
+                    "ff-tags",
+                    "Skills / tags",
                     "Rust, TypeScript",
                     &s.draft.tags,
                     k,
@@ -246,29 +200,26 @@ pub fn view(s: &AppState, k: &Kit, compact: bool) -> El {
                     GridTrack::new(0.0, 1.0),
                     GridTrack::new(0.0, 1.0),
                 ])
-                .gap(12.0)
+                .gap(10.0)
                 .child(field_input(
-                    "fp-min-budget",
-                    "Min Budget (USD)",
-                    None,
+                    "ff-min-budget",
+                    "Min budget ($)",
                     "Any",
                     &s.draft.min_budget,
                     k,
                     |st| &mut st.draft.min_budget,
                 ))
                 .child(field_input(
-                    "fp-max-budget",
-                    "Max Budget (USD)",
-                    None,
+                    "ff-max-budget",
+                    "Max budget ($)",
                     "Any",
                     &s.draft.max_budget,
                     k,
                     |st| &mut st.draft.max_budget,
                 ))
                 .child(field_input(
-                    "fp-max-offers",
-                    "Max Offers",
-                    None,
+                    "ff-max-offers",
+                    "Max offers",
                     "Any",
                     &s.draft.max_offers,
                     k,
@@ -276,145 +227,96 @@ pub fn view(s: &AppState, k: &Kit, compact: bool) -> El {
                 )),
         )
         .child(
-            Checkbox::new(s.draft.allow_missing_budget)
-                .label("Allow missing budget")
-                .description("Recommended for Khamsat community requests")
-                .wrap()
-                .on_toggle(|st: &mut AppState| {
-                    st.draft.allow_missing_budget = !st.draft.allow_missing_budget;
-                    st.recompute_dry_run();
-                })
-                .build(k)
-                .key("fp-allow-missing-budget"),
-        )
-        .child(spacer())
-        .child(Divider::horizontal().build(k))
-        .child(
             row()
                 .w_full()
-                .gap(8.0)
+                .pt(2.0)
+                .gap(12.0)
                 .center_y()
                 .child(
-                    Button::new("Dry-Run Preview")
-                        .icon(&ic::FLASK)
-                        .variant(ButtonVariant::Neutral)
-                        .control_size(ControlSize::Large)
-                        .on_press(|st: &mut AppState| {
+                    col()
+                        .gap(1.0)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .child(
+                            text("Allow missing budget")
+                                .font(k.ty.ui_medium)
+                                .color(k.c.text_base),
+                        )
+                        .child(
+                            text("Recommended for Khamsat requests")
+                                .font(k.ty.small)
+                                .color(k.c.text_faint),
+                        ),
+                )
+                .child(
+                    Switch::new(s.draft.allow_missing_budget)
+                        .key("ff-allow-missing-budget")
+                        .label("Allow missing budget")
+                        .hide_label()
+                        .on_toggle(|st: &mut AppState| {
+                            st.draft.allow_missing_budget = !st.draft.allow_missing_budget;
                             st.recompute_dry_run();
-                            st.set_transient_status(format!(
-                                "Dry-run matched {}/{} stored jobs",
-                                st.dry_run.matched_count, st.dry_run.total_evaluated
-                            ));
                         })
-                        .build(k)
-                        .key("fp-dry-run-btn"),
-                )
-                .child(
-                    Button::new("Save Profile")
-                        .icon(&ic::CHECK)
-                        .variant(ButtonVariant::Contrast)
-                        .control_size(ControlSize::Large)
-                        .on_press(|st: &mut AppState| st.save_draft_profile())
-                        .build(k)
-                        .key("fp-save-btn"),
-                )
-                .child(spacer())
-                .child(
-                    Button::new("Delete")
-                        .icon(&ic::TRASH)
-                        .variant(ButtonVariant::Danger)
-                        .control_size(ControlSize::Large)
-                        .on_press(|st: &mut AppState| st.delete_selected_profile())
-                        .build(k)
-                        .key("fp-delete-btn"),
+                        .build(k),
                 ),
         );
 
-    // Right column: Live Dry-Run Preview
-    let preview_body = if s.dry_run.samples.is_empty() {
-        Callout::neutral()
-            .title("No local matches")
-            .description("No stored jobs satisfy this draft profile.")
-            .build(k)
+    let match_dot_color = if s.dry_run.matched_count > 0 {
+        k.c.success.icon
     } else {
-        let mut inner = col().w_full().min_w(0.0);
-        let total = s.dry_run.samples.len();
-        for (idx, job) in s.dry_run.samples.iter().enumerate() {
-            let title = job.title.clone();
-            inner = inner.child(
-                ListRow::new(job.title.clone())
-                    .control_size(ControlSize::Large)
-                    .leading(platform_tile(job.platform, 16.0, k))
-                    .title_with(move |font, ink| {
-                        text(title)
-                            .font(font)
-                            .color(ink)
-                            .w_full()
-                            .wrap()
-                            .max_lines(2)
-                            .dir(Direction::Auto)
-                    })
-                    .description(job.platform.display_name())
-                    .build(k),
-            );
-            if idx + 1 < total {
-                inner = inner.child(Divider::horizontal().build(k));
-            }
-        }
-        col()
-            .w_full()
-            .min_w(0.0)
-            .py(4.0)
-            .radius(k.radius.lg)
-            .fill(k.c.layer_01)
-            .border(0.5, k.c.border_muted)
-            .child(inner)
+        k.c.icon_faint
     };
-
-    let preview_col = col()
-        .key("filter-preview")
-        .w(preview_w)
-        .h_full()
-        .min_w(0.0)
-        .px(16.0)
-        .py(18.0)
-        .gap(12.0)
+    let footer = row()
+        .w_full()
+        .gap(8.0)
+        .center_y()
         .child(
             row()
-                .w_full()
+                .key("ff-match-indicator")
+                .gap(6.0)
                 .center_y()
-                .gap(8.0)
+                .child(status_dot(match_dot_color, 6.0))
                 .child(
-                    text("Dry-Run Preview")
-                        .font(k.ty.ui_medium)
-                        .color(k.c.text_base),
-                )
-                .child(spacer())
-                .child(
-                    Badge::new(format!(
-                        "{}/{}",
+                    text(format!(
+                        "{}/{} local jobs match",
                         s.dry_run.matched_count, s.dry_run.total_evaluated
                     ))
-                    .variant(if s.dry_run.matched_count > 0 {
-                        BadgeVariant::Success
+                    .font(k.ty.caption().mono())
+                    .color(if s.dry_run.matched_count > 0 {
+                        k.c.success.icon
                     } else {
-                        BadgeVariant::Neutral
-                    })
-                    .mono()
-                    .build(k),
+                        k.c.text_faint
+                    }),
                 ),
         )
-        .child(preview_body);
+        .child(spacer())
+        .child(
+            Button::new("Cancel")
+                .variant(ButtonVariant::Neutral)
+                .control_size(ControlSize::Regular)
+                .on_press(|st: &mut AppState| st.filter_form_open = false)
+                .build(k)
+                .key("ff-cancel-btn"),
+        )
+        .child(
+            Button::new("Save Profile")
+                .variant(ButtonVariant::Contrast)
+                .control_size(ControlSize::Regular)
+                .on_press(|st: &mut AppState| st.save_draft_profile())
+                .build(k)
+                .key("ff-save-btn"),
+        );
 
-    row()
-        .key("view-filters")
-        .w_full()
-        .h_full()
-        .min_w(0.0)
-        .min_h(0.0)
-        .child(left_col)
-        .child(Divider::vertical().build(k))
-        .child(editor)
-        .child(Divider::vertical().build(k))
-        .child(preview_col)
+    Dialog::new("filter-form", title)
+        .open(true)
+        .width(548.0)
+        .fit()
+        .body_padded(true)
+        .body_scrollable(true)
+        .header_action(active_toggle)
+        .on_close(|st: &mut AppState| st.filter_form_open = false)
+        .child(body)
+        .footer(footer)
+        .footer_fill(k.c.layer_01)
+        .build(k, layer);
 }

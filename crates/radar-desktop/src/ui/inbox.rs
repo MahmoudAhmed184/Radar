@@ -1,12 +1,13 @@
-use crate::ui::state::AppState;
-use crate::ui::theme::{DETAIL_TITLE, platform_tile, status_dot, triage_badge_variant};
+use crate::ui::state::{AppState, InboxTab, SidebarView};
+use crate::ui::theme::{
+    DETAIL_TITLE, accent_amber, accent_blue, bookmark_icon, platform_tile, status_dot,
+};
 use chrono::{DateTime, Utc};
-use radar_core::{DesktopJob, JobSource, NotificationState, TriageStatus};
-use radar_storage::JobListFilter;
-use rune::{Cx, Direction, El, ScrollSpec, Tx, col, el, row, spacer, text};
+use radar_core::{DesktopJob, JobSource};
+use rune::{Cx, Direction, El, ScrollSpec, col, el, icon, row, spacer, text};
 use rune_kit::{
-    Badge, BadgeVariant, Button, ButtonVariant, Callout, ControlSize, Divider, Kit, ListRow,
-    ScrollBar, SegmentedControl,
+    Badge, BadgeVariant, Button, ButtonVariant, Callout, ControlSize, Divider, IconButton,
+    IconButtonVariant, Keybind, Kit, ScrollBar, TextInput,
 };
 use rune_theme_opencode::icons as ic;
 
@@ -23,7 +24,6 @@ pub fn format_relative_time(timestamp: DateTime<Utc>, now_ms: i64) -> (String, O
     let elapsed_ms = now_ms.saturating_sub(posted_ms);
 
     if elapsed_ms < 0 {
-        // Future timestamp (clock skew): show "just now" and wake once wall clock catches up.
         return (
             "just now".to_string(),
             Some(posted_ms.saturating_add(SEC_MS)),
@@ -63,11 +63,62 @@ pub fn format_relative_time(timestamp: DateTime<Utc>, now_ms: i64) -> (String, O
     (timestamp.format("%Y-%m-%d").to_string(), None)
 }
 
-fn filter_tab_btn(
+fn format_money_full(val: f64) -> String {
+    let rounded = val.round() as i64;
+    if rounded.abs() >= 1000 {
+        let s = rounded.abs().to_string();
+        let mut out = String::new();
+        for (i, ch) in s.chars().rev().enumerate() {
+            if i > 0 && i % 3 == 0 {
+                out.push(',');
+            }
+            out.push(ch);
+        }
+        let formatted: String = out.chars().rev().collect();
+        if rounded < 0 {
+            format!("-${formatted}")
+        } else {
+            format!("${formatted}")
+        }
+    } else {
+        format!("${rounded}")
+    }
+}
+
+fn format_money_short(val: f64) -> String {
+    if val >= 1000.0 {
+        let k_val = val / 1000.0;
+        if (k_val - k_val.round()).abs() < 0.05 {
+            format!("${:.0}k", k_val.round())
+        } else {
+            format!("${k_val:.1}k")
+        }
+    } else {
+        format!("${val:.0}")
+    }
+}
+
+fn format_budget_full(job: &DesktopJob) -> String {
+    match (job.job.budget_min, job.job.budget_max) {
+        (Some(lo), Some(hi)) if (lo - hi).abs() < 0.01 => format_money_full(lo),
+        (Some(lo), Some(hi)) => format!("{}–{}", format_money_full(lo), format_money_full(hi)),
+        _ => "Unlisted".to_string(),
+    }
+}
+
+fn format_budget_short(job: &DesktopJob) -> String {
+    match (job.job.budget_min, job.job.budget_max) {
+        (Some(lo), Some(hi)) if (lo - hi).abs() < 0.01 => format_money_short(lo),
+        (Some(lo), Some(hi)) => format!("{}–{}", format_money_short(lo), format_money_short(hi)),
+        _ => "Unlisted".to_string(),
+    }
+}
+
+fn inbox_pill_btn(
     key: &'static str,
     label: &'static str,
     active: bool,
-    target: JobListFilter,
+    target: InboxTab,
     k: &Kit,
 ) -> El {
     Button::new(label)
@@ -79,173 +130,350 @@ fn filter_tab_btn(
         .control_size(ControlSize::Small)
         .pressed(active)
         .on_press(move |s: &mut AppState| {
-            s.inbox_filter = target;
-            if let Some(eng) = &s.engine
-                && let Ok(jobs) = eng.store.list_jobs(target, s.platform_filter, 500)
-            {
-                s.jobs = jobs;
-            }
-            s.selected_job_id = s.visible_jobs().first().map(|j| j.id);
+            s.inbox_tab = target;
+            s.ensure_valid_selection();
         })
         .build(k)
         .key(key)
 }
 
-fn format_budget(job: &DesktopJob) -> String {
-    match (job.job.budget_min, job.job.budget_max) {
-        (Some(lo), Some(hi)) if (lo - hi).abs() < 0.01 => format!("${lo:.0}"),
-        (Some(lo), Some(hi)) => format!("${lo:.0}–${hi:.0}"),
-        _ => "Unlisted".to_string(),
-    }
-}
-
-fn meta_field(label: &'static str, value: String, mono: bool, k: &Kit) -> El {
+fn meta_cell(label: &'static str, value: String, mono: bool, k: &Kit) -> El {
     col()
         .gap(2.0)
         .min_w(0.0)
-        .child(text(label).font(k.ty.small).color(k.c.text_faint))
+        .child(
+            text(label.to_uppercase())
+                .font(k.ty.small)
+                .color(k.c.text_faint)
+                .single_line(),
+        )
         .child(
             text(value)
-                .font(if mono { k.ty.mono } else { k.ty.ui_medium })
+                .font(if mono {
+                    k.ty.caption().mono()
+                } else {
+                    k.ty.text_xsmall_medium
+                })
                 .color(k.c.text_base)
                 .single_line(),
         )
 }
 
-fn job_row(item: &DesktopJob, selected: bool, posted: &str, k: &Kit) -> El {
+struct CardActionSpec {
+    key: String,
+    glyph: &'static rune::Icon,
+    label: &'static str,
+    tint: Option<rune::Color>,
+    bright: bool,
+    danger: bool,
+}
+
+fn card_action_btn(
+    spec: CardActionSpec,
+    k: &Kit,
+    on_press: impl Fn(&mut AppState) + 'static,
+) -> El {
+    let variant = if spec.danger {
+        IconButtonVariant::GhostDanger
+    } else {
+        IconButtonVariant::Ghost
+    };
+    let color = spec.tint.unwrap_or(k.c.icon_muted);
+    IconButton::from_el(icon(spec.glyph, 13.0).color(color))
+        .variant(variant)
+        .control_size(ControlSize::Small)
+        .side(22.0)
+        .label(spec.label)
+        .help(spec.label)
+        .on_press(on_press)
+        .build(k)
+        .key(spec.key)
+        .opacity(if spec.bright { 1.0 } else { 0.56 })
+}
+
+fn job_card(item: &DesktopJob, selected: bool, posted: &str, k: &Kit) -> El {
     let job_id = item.id;
-    let budget = format_budget(item);
-    let offers = item
+    let unread = !item.is_read;
+    let bookmarked = item.is_bookmarked;
+    let applied = item.is_applied;
+    let blue = accent_blue(k);
+    let amber = accent_amber(k);
+    let green = k.c.success.icon;
+
+    let offers_short = item
         .job
         .offers_count
-        .map(|n| format!("{n} offers"))
-        .unwrap_or_else(|| "—".to_string());
-    let unread_matched = item.triage_status == TriageStatus::Unread && item.is_matched;
+        .map(|n| format!(" · {n}"))
+        .unwrap_or_default();
+    let meta_right = format!("{}{offers_short}", format_budget_short(item));
 
-    let status_badge = match item.triage_status {
-        TriageStatus::Unread if item.is_matched => Some(
-            Badge::new("Matched")
-                .variant(BadgeVariant::Success)
-                .build(k),
-        ),
-        TriageStatus::Unread => None,
-        other => Some(
-            Badge::new(other.display_name())
-                .variant(triage_badge_variant(other))
-                .build(k),
-        ),
+    let title_style = if unread {
+        k.ty.text_xsmall_medium
+    } else {
+        k.ty.text_xsmall
+    };
+    let title_color = if unread || selected {
+        k.c.text_base
+    } else {
+        k.c.text_muted
     };
 
-    let title = item.job.title.clone();
-    let mut row_builder = ListRow::new(item.job.title.clone())
+    let bg = if selected {
+        k.c.layer_03
+    } else {
+        rune::Color::TRANSPARENT
+    };
+    let border_color = if selected {
+        k.c.border_muted
+    } else {
+        rune::Color::TRANSPARENT
+    };
+
+    let mut top = row()
+        .w_full()
+        .min_w(0.0)
+        .gap(6.0)
+        .center_y()
+        .child(platform_tile(item.job.platform, 15.0, k))
+        .child(
+            text(item.job.platform.display_name())
+                .font(k.ty.small)
+                .color(k.c.text_faint)
+                .single_line(),
+        );
+    if unread {
+        top = top.child(status_dot(blue, 6.0).key(format!("job-unread-dot-{job_id}")));
+    }
+    top = top.child(spacer()).child(
+        text(posted.to_string())
+            .font(k.ty.small.mono())
+            .color(k.c.text_faint)
+            .single_line(),
+    );
+
+    let acts = row()
+        .gap(2.0)
+        .center_y()
+        .child(card_action_btn(
+            CardActionSpec {
+                key: format!("job-read-{job_id}"),
+                glyph: if unread {
+                    &ic::OUTLINE_EYE
+                } else {
+                    &ic::OUTLINE_EYE_SLASH
+                },
+                label: if unread { "Mark read" } else { "Mark unread" },
+                tint: unread.then_some(blue),
+                bright: unread || selected,
+                danger: false,
+            },
+            k,
+            move |st: &mut AppState| st.toggle_job_read(job_id),
+        ))
+        .child(card_action_btn(
+            CardActionSpec {
+                key: format!("job-bookmark-{job_id}"),
+                glyph: bookmark_icon(bookmarked),
+                label: if bookmarked {
+                    "Remove bookmark"
+                } else {
+                    "Bookmark"
+                },
+                tint: bookmarked.then_some(amber),
+                bright: bookmarked || selected,
+                danger: false,
+            },
+            k,
+            move |st: &mut AppState| st.toggle_job_bookmarked(job_id),
+        ))
+        .child(card_action_btn(
+            CardActionSpec {
+                key: format!("job-proposal-{job_id}"),
+                glyph: &ic::CIRCLE_CHECK,
+                label: if applied {
+                    "Remove from Proposals"
+                } else {
+                    "Mark proposal sent"
+                },
+                tint: applied.then_some(green),
+                bright: applied || selected,
+                danger: false,
+            },
+            k,
+            move |st: &mut AppState| st.toggle_job_applied(job_id),
+        ))
+        .child(card_action_btn(
+            CardActionSpec {
+                key: format!("job-trash-{job_id}"),
+                glyph: &ic::TRASH,
+                label: "Delete",
+                tint: None,
+                bright: selected,
+                danger: true,
+            },
+            k,
+            move |st: &mut AppState| st.hide_job(job_id),
+        ));
+
+    let foot = row()
+        .w_full()
+        .min_w(0.0)
+        .gap(6.0)
+        .center_y()
+        .child(acts)
+        .child(spacer())
+        .child(
+            text(meta_right)
+                .font(k.ty.small.mono())
+                .color(k.c.text_faint)
+                .single_line()
+                .shrink_by(0.0),
+        );
+
+    let card = col()
         .key(format!("job-row-{job_id}"))
-        .control_size(ControlSize::Large)
-        .selected(selected)
-        .leading(platform_tile(item.job.platform, 20.0, k))
-        .title_with(move |font, ink| {
-            text(title)
-                .font(font)
-                .color(ink)
+        .w_full()
+        .min_w(0.0)
+        .px(10.0)
+        .pt(9.0)
+        .pb(7.0)
+        .gap(5.0)
+        .radius(k.radius.lg)
+        .fill(bg)
+        .border(0.5, border_color)
+        .hover_group()
+        .cursor(rune::Cursor::Pointer)
+        .on_press(move |s: &mut AppState| {
+            s.select_job(job_id);
+        })
+        .child(top)
+        .child(
+            text(item.job.title.clone())
+                .font(title_style)
+                .color(title_color)
                 .w_full()
                 .wrap()
                 .max_lines(2)
-                .dir(Direction::Auto)
-        })
-        .description(format!(
-            "{} · {budget} · {offers} · {posted}",
-            item.job.platform.display_name()
-        ))
-        .on_press(move |s: &mut AppState| {
-            s.selected_job_id = Some(job_id);
-        });
+                .dir(Direction::Auto),
+        )
+        .child(foot);
 
-    if unread_matched {
-        row_builder = row_builder.trailing_accessory(status_dot(
-            rune_theme_opencode::scale("blue", k.dark, 9),
-            6.0,
-        ));
+    if selected {
+        card
+    } else {
+        k.hover_surface(card, bg, k.c.hover, false, true)
     }
-    if let Some(badge) = status_badge {
-        row_builder = row_builder.trailing_accessory(badge);
-    }
-
-    row_builder.build(k)
 }
 
 pub fn view(s: &AppState, cx: &mut Cx<AppState>, k: &Kit, compact: bool) -> El {
     let visible = s.visible_jobs();
-    let list_w = if compact { 286.0 } else { 408.0 };
-    let mono_meta = k.ty.caption().mono();
+    let list_w = if compact { 280.0 } else { 324.0 };
     let now_ms = cx.unix_ms();
     let mut next_wake_ms: Option<i64> = None;
 
-    let tabs = row()
-        .key("inbox-tabs")
+    let search_input = TextInput::new(&s.search_query)
+        .label("Filter jobs")
+        .placeholder("Filter jobs…")
+        .leading_icon(&ic::MAGNIFYING_GLASS)
+        .width(None)
+        .trailing(
+            el().key("cmd-palette-trigger")
+                .role("button")
+                .label("Command palette")
+                .cursor(rune::Cursor::Pointer)
+                .on_press(|st: &mut AppState| {
+                    st.cmd_query = rune::TextEdit::new("");
+                    st.cmd_palette_open = true;
+                })
+                .child(Keybind::new(&["⌘K"]).build(k)),
+        )
+        .on_edit(|st: &mut AppState| &mut st.search_query)
+        .on_change(|st: &mut AppState, _| {
+            st.ensure_valid_selection();
+        })
+        .build(k)
+        .key("job-search-input");
+
+    let search_row = row()
+        .w_full()
+        .min_w(0.0)
+        .gap(6.0)
+        .center_y()
+        // Reserve room for SplitView's floating reopen toggle when the sidebar is collapsed.
+        .pl(if s.sidebar.is_open() { 0.0 } else { 36.0 })
+        .child(el().grow(1.0).min_w(0.0).child(search_input));
+
+    let mut list_top = col()
+        .key("inbox-list-top")
         .w_full()
         .px(10.0)
-        .py(10.0)
-        .gap(2.0)
-        .center_y()
-        .flex_wrap()
-        .child(filter_tab_btn(
-            "tab-all",
-            "All",
-            s.inbox_filter == JobListFilter::All,
-            JobListFilter::All,
-            k,
-        ))
-        .child(filter_tab_btn(
-            "tab-matched",
-            "Matched",
-            s.inbox_filter == JobListFilter::Matched,
-            JobListFilter::Matched,
-            k,
-        ))
-        .child(filter_tab_btn(
-            "tab-unread",
-            "Unread",
-            s.inbox_filter == JobListFilter::Unread,
-            JobListFilter::Unread,
-            k,
-        ))
-        .child(filter_tab_btn(
-            "tab-saved",
-            "Saved",
-            s.inbox_filter == JobListFilter::Saved,
-            JobListFilter::Saved,
-            k,
-        ))
-        .child(filter_tab_btn(
-            "tab-applied",
-            "Applied",
-            s.inbox_filter == JobListFilter::Applied,
-            JobListFilter::Applied,
-            k,
-        ))
-        .child(filter_tab_btn(
-            "tab-dismissed",
-            "Dismissed",
-            s.inbox_filter == JobListFilter::Dismissed,
-            JobListFilter::Dismissed,
-            k,
-        ));
+        .pt(10.0)
+        .pb(9.0)
+        .gap(7.0)
+        .child(search_row);
+
+    if s.sidebar_view == SidebarView::Inbox {
+        let pills = row()
+            .key("inbox-pills")
+            .w_full()
+            .gap(3.0)
+            .center_y()
+            .child(inbox_pill_btn(
+                "tab-inbox",
+                "Inbox",
+                s.inbox_tab == InboxTab::Inbox,
+                InboxTab::Inbox,
+                k,
+            ))
+            .child(inbox_pill_btn(
+                "tab-unread",
+                "Unread",
+                s.inbox_tab == InboxTab::Unread,
+                InboxTab::Unread,
+                k,
+            ))
+            .child(inbox_pill_btn(
+                "tab-others",
+                "Others",
+                s.inbox_tab == InboxTab::Others,
+                InboxTab::Others,
+                k,
+            ));
+        list_top = list_top.child(pills);
+    }
 
     let list_body = if visible.is_empty() {
+        let (title, desc) = match s.sidebar_view {
+            SidebarView::Bookmarked => (
+                "No bookmarked jobs",
+                "Click the bookmark icon on any card to save it here.",
+            ),
+            SidebarView::Proposals => (
+                "No proposals sent yet",
+                "Mark proposals sent on a card to track them here.",
+            ),
+            SidebarView::Inbox => match s.inbox_tab {
+                InboxTab::Unread => ("All caught up", "No unread matched jobs right now."),
+                InboxTab::Others => ("No unmatched jobs", "Every scraped job matched a profile."),
+                InboxTab::Inbox => (
+                    "No jobs match this view",
+                    "Adjust your search, source filter, or filter profiles.",
+                ),
+            },
+        };
         col()
             .key("inbox-empty")
             .w_full()
             .grow(1.0)
             .min_h(0.0)
-            .px(24.0)
+            .px(18.0)
             .center()
             .child(
-                el().w_full().max_w(300.0).child(
-                    Callout::neutral()
-                        .icon(&ic::MAGNIFYING_GLASS)
-                        .title("No jobs match this view")
-                        .description("Switch tabs or choose another source from the sidebar.")
-                        .build(k),
-                ),
+                Callout::neutral()
+                    .icon(&ic::MAGNIFYING_GLASS)
+                    .title(title)
+                    .description(desc)
+                    .build(k),
             )
     } else {
         let rows = visible.iter().fold(
@@ -253,15 +481,15 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>, k: &Kit, compact: bool) -> El {
                 .key("inbox-list")
                 .w_full()
                 .min_w(0.0)
-                .padding(8.0)
-                .gap(2.0),
+                .padding(6.0)
+                .gap(3.0),
             |c, item| {
                 let ts = item.job.posted_at.unwrap_or(item.job.scraped_at);
                 let (posted, wake_at) = format_relative_time(ts, now_ms);
                 if let Some(deadline) = wake_at {
                     next_wake_ms = Some(next_wake_ms.map_or(deadline, |cur| cur.min(deadline)));
                 }
-                c.child(job_row(
+                c.child(job_card(
                     item,
                     s.selected_job_id == Some(item.id),
                     &posted,
@@ -292,11 +520,10 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>, k: &Kit, compact: bool) -> El {
         .h_full()
         .min_w(0.0)
         .min_h(0.0)
-        .child(tabs)
+        .child(list_top)
         .child(Divider::horizontal().build(k))
         .child(list_body);
 
-    // Only display a detail record when it belongs to the currently visible list.
     let selected = s
         .selected_job()
         .filter(|sel| visible.iter().any(|v| v.id == sel.id));
@@ -304,118 +531,87 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>, k: &Kit, compact: bool) -> El {
     let detail_pane = if let Some(item) = selected {
         let item_id = item.id;
         let open_url = item.job.url.clone();
+        let ts = item.job.posted_at.unwrap_or(item.job.scraped_at);
+        let (posted, _) = format_relative_time(ts, now_ms);
         let source_label = match item.source {
             JobSource::Server => "Server sync",
-            JobSource::LocalFallback => "Local IP fallback",
+            JobSource::LocalFallback => "Local IP",
         };
-        let notif_label = match item.notification_state {
-            NotificationState::Dispatched => "Alert sent",
-            NotificationState::SuppressedQuietHours => "Silent · Quiet Hours",
-            NotificationState::SuppressedPaused => "Silent · Alerts Paused",
-            NotificationState::NotMatched => "No active match",
-        };
-        let matched_names: Vec<String> = s
+        let matched_profile = s
             .profiles
             .iter()
-            .filter(|pr| item.matched_profile_ids.contains(&pr.id))
-            .map(|pr| pr.name.clone())
-            .collect();
+            .find(|pr| item.matched_profile_ids.contains(&pr.id));
 
-        let mut tags_row = item.job.skills.iter().fold(
-            row()
-                .key("inbox-tags-row")
-                .w_full()
-                .gap(6.0)
-                .center_y()
-                .flex_wrap(),
-            |r, skill| {
-                r.child(
-                    Badge::new(skill.clone())
-                        .variant(BadgeVariant::Neutral)
-                        .build(k),
-                )
-            },
-        );
-        if matched_names.is_empty() {
-            tags_row = tags_row.child(
-                Badge::new("No profile match")
-                    .variant(BadgeVariant::Subtle)
-                    .build(k),
+        // Reading pane top bar: ONLY [tile] Platform on left + Open ↗ on right.
+        let detail_top = row()
+            .key("detail-top-bar")
+            .w_full()
+            .h(46.0)
+            .px(if compact { 16.0 } else { 24.0 })
+            .gap(8.0)
+            .center_y()
+            .child(platform_tile(item.job.platform, 16.0, k))
+            .child(
+                text(item.job.platform.display_name())
+                    .font(k.ty.ui_medium)
+                    .color(k.c.text_muted)
+                    .single_line(),
+            )
+            .child(spacer())
+            .child(
+                Button::new("Open")
+                    .icon(&ic::SQUARE_ARROW_TOP_RIGHT)
+                    .variant(ButtonVariant::Contrast)
+                    .control_size(ControlSize::Regular)
+                    .on_press(move |st: &mut AppState| {
+                        if !rune::is_headless() {
+                            let _ = open::that_detached(&open_url);
+                        }
+                        st.push_toast("Opened in browser", None);
+                    })
+                    .build(k)
+                    .key("open-in-browser"),
             );
-        } else {
-            tags_row = tags_row.child(
-                Badge::new(format!("Matched: {}", matched_names.join(", ")))
-                    .icon(&ic::CHECK)
-                    .variant(BadgeVariant::Success)
-                    .build(k),
-            );
-        }
 
-        let header = col()
+        let mut sub_row = row()
             .w_full()
             .min_w(0.0)
-            .px(if compact { 16.0 } else { 24.0 })
-            .pt(16.0)
-            .pb(14.0)
-            .gap(10.0)
+            .gap(8.0)
+            .center_y()
+            .flex_wrap()
             .child(
-                row()
-                    .w_full()
-                    .min_w(0.0)
-                    .center_y()
-                    .gap(8.0)
-                    .child(platform_tile(item.job.platform, 18.0, k))
-                    .child(
-                        text(item.job.platform.display_name())
-                            .font(k.ty.ui_medium)
-                            .color(k.c.text_muted),
-                    )
-                    .child(text("/").font(k.ty.ui).color(k.c.text_faint))
-                    .child(
-                        text(format!("#{}", item.job.external_id))
-                            .font(mono_meta)
-                            .color(k.c.text_faint),
-                    )
-                    .child(
-                        Badge::new(item.triage_status.display_name())
-                            .variant(triage_badge_variant(item.triage_status))
-                            .build(k),
-                    )
-                    .child(spacer())
-                    .child(
-                        Button::new("Open in Browser")
-                            .icon(&ic::SQUARE_ARROW_TOP_RIGHT)
-                            .variant(ButtonVariant::Contrast)
-                            .control_size(ControlSize::Large)
-                            .on_press(move |st: &mut AppState| {
-                                if !rune::is_headless() {
-                                    let _ = open::that_detached(&open_url);
-                                }
-                                st.set_transient_status(format!("Opened {open_url} in browser"));
-                            })
-                            .build(k)
-                            .key("open-in-browser"),
-                    ),
-            )
-            .child(
-                text(item.job.title.clone())
-                    .font(DETAIL_TITLE)
-                    .color(k.c.text_base)
-                    .w_full()
-                    .wrap()
-                    .dir(Direction::Auto),
+                text(format!("#{} · {posted}", item.job.external_id))
+                    .font(k.ty.small.mono())
+                    .color(k.c.text_faint)
+                    .single_line(),
             );
+        if let Some(prof) = matched_profile {
+            let pid = prof.id;
+            let pname = prof.name.clone();
+            sub_row = sub_row.child(
+                el().key(format!("detail-match-badge-{pid}"))
+                    .role("button")
+                    .label(format!("Edit filter profile {pname}"))
+                    .cursor(rune::Cursor::Pointer)
+                    .on_press(move |st: &mut AppState| st.open_edit_filter(pid))
+                    .child(
+                        Badge::new(pname)
+                            .icon(&ic::CHECK)
+                            .variant(BadgeVariant::Success)
+                            .build(k),
+                    ),
+            );
+        }
 
         let meta_strip = row()
             .key("inbox-meta-strip")
             .w_full()
             .min_w(0.0)
-            .px(if compact { 16.0 } else { 24.0 })
-            .py(12.0)
-            .gap(20.0)
+            .py(11.0)
+            .gap(22.0)
             .flex_wrap()
-            .child(meta_field("Budget", format_budget(item), true, k))
-            .child(meta_field(
+            .child(meta_cell("Budget", format_budget_full(item), true, k))
+            .child(meta_cell(
                 "Offers",
                 item.job
                     .offers_count
@@ -424,7 +620,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>, k: &Kit, compact: bool) -> El {
                 true,
                 k,
             ))
-            .child(meta_field(
+            .child(meta_cell(
                 "Category",
                 item.job
                     .category
@@ -434,29 +630,19 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>, k: &Kit, compact: bool) -> El {
                 false,
                 k,
             ))
-            .child(meta_field("Origin", source_label.to_string(), false, k));
+            .child(meta_cell("Origin", source_label.to_string(), false, k));
 
         let desc_body = if item.job.description.is_empty() {
-            col()
-                .key("inbox-detail-desc")
-                .w_full()
-                .min_w(0.0)
-                .padding(16.0)
-                .child(
-                    text("No full description available for this listing.")
-                        .font(k.ty.body)
-                        .color(k.c.text_muted)
-                        .w_full()
-                        .wrap(),
-                )
+            col().key("inbox-detail-desc").w_full().min_w(0.0).child(
+                text("No full description available for this listing.")
+                    .font(k.ty.body)
+                    .color(k.c.text_muted)
+                    .w_full()
+                    .wrap(),
+            )
         } else {
             item.job.description.split('\n').enumerate().fold(
-                col()
-                    .key("inbox-detail-desc")
-                    .w_full()
-                    .min_w(0.0)
-                    .padding(16.0)
-                    .gap(4.0),
+                col().key("inbox-detail-desc").w_full().min_w(0.0).gap(5.0),
                 |c, (idx, line)| {
                     if line.trim().is_empty() {
                         c.child(el().key(format!("desc-sp-{idx}")).h(6.0))
@@ -475,7 +661,23 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>, k: &Kit, compact: bool) -> El {
             )
         };
 
-        let desc_scroll = col()
+        let skills_row = item.job.skills.iter().fold(
+            row()
+                .key("inbox-tags-row")
+                .w_full()
+                .gap(6.0)
+                .center_y()
+                .flex_wrap(),
+            |r, skill| {
+                r.child(
+                    Badge::new(skill.clone())
+                        .variant(BadgeVariant::Subtle)
+                        .build(k),
+                )
+            },
+        );
+
+        let body_scroll = col()
             .key(format!("inbox-detail-scroll-{item_id}"))
             .w_full()
             .grow(1.0)
@@ -484,76 +686,63 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>, k: &Kit, compact: bool) -> El {
             .scroll(ScrollSpec {
                 stick_bottom: false,
             })
-            .child(desc_body)
+            .child(
+                col()
+                    .w_full()
+                    .min_w(0.0)
+                    .px(if compact { 18.0 } else { 28.0 })
+                    .py(20.0)
+                    .gap(16.0)
+                    .child(
+                        col().w_full().min_w(0.0).gap(6.0).child(sub_row).child(
+                            text(item.job.title.clone())
+                                .font(DETAIL_TITLE)
+                                .color(k.c.text_base)
+                                .w_full()
+                                .wrap()
+                                .dir(Direction::Auto),
+                        ),
+                    )
+                    .child(
+                        col()
+                            .w_full()
+                            .min_w(0.0)
+                            .child(Divider::horizontal().build(k))
+                            .child(meta_strip)
+                            .child(Divider::horizontal().build(k)),
+                    )
+                    .child(desc_body)
+                    .child(skills_row),
+            )
             .scroll_bar(k);
 
-        let desc_card = col()
-            .key("inbox-detail-card")
-            .w_full()
-            .grow(1.0)
-            .min_w(0.0)
-            .min_h(0.0)
-            .radius(k.radius.lg)
-            .fill(k.c.layer_01)
-            .border(0.5, k.c.border_muted)
-            .clip_soft(k.radius.lg)
-            .child(desc_scroll);
-
-        let body = col()
-            .grow(1.0)
-            .w_full()
-            .min_w(0.0)
-            .min_h(0.0)
-            .px(if compact { 16.0 } else { 24.0 })
-            .py(16.0)
-            .gap(12.0)
-            .child(tags_row)
-            .child(desc_card);
-
-        let triage_idx = match item.triage_status {
-            TriageStatus::Unread => 0,
-            TriageStatus::Saved => 1,
-            TriageStatus::Applied => 2,
-            TriageStatus::Dismissed => 3,
-        };
-        let triage_control = SegmentedControl::new(
-            &["Unread", "Saved", "Applied", "Dismissed"],
-            Some(triage_idx),
-        )
-        .key("triage-segmented")
-        .label("Triage")
-        .segment_key(0, "triage-unread")
-        .segment_key(1, "triage-saved")
-        .segment_key(2, "triage-applied")
-        .segment_key(3, "triage-dismissed")
-        .fit()
-        .on_pick(move |st: &mut AppState, i: usize, _: &mut Tx| {
-            let status = match i {
-                0 => TriageStatus::Unread,
-                1 => TriageStatus::Saved,
-                2 => TriageStatus::Applied,
-                _ => TriageStatus::Dismissed,
-            };
-            st.set_triage(item_id, status);
-        })
-        .build(k);
-
-        let triage_footer = row()
-            .key("inbox-triage-footer")
-            .w_full()
-            .min_w(0.0)
-            .px(if compact { 16.0 } else { 24.0 })
-            .py(12.0)
-            .gap(8.0)
+        let shortcut_hint = row()
+            .gap(6.0)
             .center_y()
-            .flex_wrap()
-            .child(text("Triage").font(k.ty.small_medium).color(k.c.text_faint))
-            .child(triage_control)
+            .child(Keybind::new(&["J", "K"]).build(k))
+            .child(text("move ·").font(k.ty.small).color(k.c.text_faint))
+            .child(Keybind::new(&["B"]).build(k))
+            .child(text("bookmark ·").font(k.ty.small).color(k.c.text_faint))
+            .child(Keybind::new(&["P"]).build(k))
+            .child(text("proposal ·").font(k.ty.small).color(k.c.text_faint))
+            .child(Keybind::new(&["O"]).build(k))
+            .child(text("open").font(k.ty.small).color(k.c.text_faint));
+
+        let detail_foot = row()
+            .key("detail-footer")
+            .w_full()
+            .h(32.0)
+            .px(if compact { 16.0 } else { 24.0 })
+            .fill(k.c.layer_01)
+            .gap(12.0)
+            .center_y()
+            .child(shortcut_hint)
             .child(spacer())
             .child(
-                Badge::new(notif_label)
-                    .variant(BadgeVariant::Subtle)
-                    .build(k),
+                text(if item.is_read { "Read" } else { "Unread" })
+                    .key("detail-read-state")
+                    .font(k.ty.small)
+                    .color(k.c.text_faint),
             );
 
         col()
@@ -562,21 +751,11 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>, k: &Kit, compact: bool) -> El {
             .min_w(0.0)
             .h_full()
             .min_h(0.0)
-            .child(
-                col()
-                    .key("inbox-detail-filled")
-                    .w_full()
-                    .h_full()
-                    .min_w(0.0)
-                    .min_h(0.0)
-                    .child(header)
-                    .child(Divider::horizontal().build(k))
-                    .child(meta_strip)
-                    .child(Divider::horizontal().build(k))
-                    .child(body)
-                    .child(Divider::horizontal().build(k))
-                    .child(triage_footer),
-            )
+            .child(detail_top)
+            .child(Divider::horizontal().build(k))
+            .child(body_scroll)
+            .child(Divider::horizontal().build(k))
+            .child(detail_foot)
     } else {
         col()
             .key("inbox-detail")
@@ -584,30 +763,19 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>, k: &Kit, compact: bool) -> El {
             .min_w(0.0)
             .h_full()
             .min_h(0.0)
+            .center()
             .child(
-                col()
-                    .key("inbox-detail-empty")
-                    .w_full()
-                    .h_full()
-                    .px(24.0)
-                    .center()
-                    .child(
-                        el().w_full().max_w(300.0).child(
-                            Callout::neutral()
-                                .icon(&ic::FILE_DOCUMENT)
-                                .title(if visible.is_empty() {
-                                    "Nothing to display"
-                                } else {
-                                    "Select a job to inspect details"
-                                })
-                                .description(if visible.is_empty() {
-                                    "Jobs matching the active filter will appear here."
-                                } else {
-                                    "Pick a listing from the list on the left."
-                                })
-                                .build(k),
-                        ),
-                    ),
+                el().w_full().max_w(280.0).child(
+                    Callout::neutral()
+                        .icon(&ic::MAGNIFYING_GLASS)
+                        .title(if visible.is_empty() {
+                            "No job selected"
+                        } else {
+                            "Select a job to read details"
+                        })
+                        .description("Pick a listing from the list on the left.")
+                        .build(k),
+                ),
             )
     };
 

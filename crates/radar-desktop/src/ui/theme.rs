@@ -1,15 +1,68 @@
-use radar_core::{HealthStatus, Platform, TriageStatus};
-use rune::{Color, El, GridTrack, TextStyle, TrayIcon, el, row, text};
-use rune_kit::{BadgeVariant, Divider, Kit};
+use radar_core::{HealthStatus, Platform, ThemeMode};
+use rune::{Color, El, Icon, TextStyle, TrayIcon, el, text};
+use rune_kit::{Kit, SegmentedLook, SegmentedMetrics};
 
-/// OpenCode page heading (`15 / 22` semibold, matching `examples/cursed-settings`).
-pub const PAGE_TITLE: TextStyle = TextStyle::new(15.0, 620.0).lh(22.0).tracking(-0.08);
-/// OpenCode detail pane title (`16 / 23` semibold).
-pub const DETAIL_TITLE: TextStyle = TextStyle::new(16.0, 600.0).lh(23.0).tracking(-0.10);
+/// Reading pane title (`16 / 23` semibold).
+pub const DETAIL_TITLE: TextStyle = TextStyle::new(16.0, 620.0).lh(23.0).tracking(-0.15);
+
+/// Single 16×16 bookmark ribbon outline icon matching OpenCode's stroke style.
+pub static BOOKMARK: Icon = Icon {
+    name: "bookmark",
+    view: 16.0,
+    body: r#"<path d="M4 2.5H12V13.5L8 10.75L4 13.5V2.5Z" stroke-linecap="round" stroke-linejoin="round" stroke="currentColor"/>"#,
+};
+
+/// Single 16×16 bookmark ribbon filled icon matching OpenCode's stroke style.
+pub static BOOKMARK_FILLED: Icon = Icon {
+    name: "bookmark-filled",
+    view: 16.0,
+    body: r#"<path d="M4 2.5H12V13.5L8 10.75L4 13.5V2.5Z" fill="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke="currentColor"/>"#,
+};
+
+pub fn bookmark_icon(filled: bool) -> &'static Icon {
+    if filled { &BOOKMARK_FILLED } else { &BOOKMARK }
+}
+
+/// Resolves effective dark/light polarity from persisted `ThemeMode` and OS appearance.
+pub fn resolve_dark(mode: ThemeMode, system_dark: bool) -> bool {
+    match mode {
+        ThemeMode::Auto => system_dark,
+        ThemeMode::Light => false,
+        ThemeMode::Dark => true,
+    }
+}
 
 /// Returns OpenCode's resolved `rune-kit` token bundle for dark or light appearance.
 pub fn kit(dark: bool) -> &'static Kit {
     rune_theme_opencode::kit(dark)
+}
+
+/// Returns a cloned `Kit` configured with native pill `SegmentedControl` metrics.
+pub fn pill_kit(base: &Kit, height: f32, padding_x: f32) -> Kit {
+    let mut k = base.clone();
+    k.metrics.segmented = Some(SegmentedMetrics {
+        height,
+        padding_x,
+        radius: height * 0.5,
+        inset: 2.0,
+        gap: 1.0,
+    });
+    k.metrics.segmented_look = Some(SegmentedLook {
+        track_fill: base.c.layer_03,
+        track_border_width: 0.5,
+        track_border_color: base.c.border_muted,
+        indicator_fill: if base.dark {
+            base.c.layer_04
+        } else {
+            base.c.bg_base
+        },
+        indicator_border_width: 0.5,
+        indicator_border_color: base.c.border_base,
+        active_ink: base.c.text_base,
+        inactive_ink: base.c.text_muted,
+        flat: false,
+    });
+    k
 }
 
 /// Platform monogram initial and OpenCode scale colors (`(initial, bg, fg)`).
@@ -29,10 +82,10 @@ pub fn platform_meta(platform: Platform, k: &Kit) -> (&'static str, Color, Color
     (initial, bg, fg)
 }
 
-/// Iconic OpenCode square monogram tile (as seen in `demo/opencode/home.png`).
+/// Iconic OpenCode square monogram tile.
 pub fn platform_tile(platform: Platform, size: f32, k: &Kit) -> El {
     let (initial, bg, fg) = platform_meta(platform, k);
-    let radius = (size * 0.22).max(3.0);
+    let radius = (size * 0.24).max(3.0);
     el().size(size, size)
         .radius(radius)
         .fill(bg)
@@ -53,15 +106,6 @@ pub fn status_dot(color: Color, size: f32) -> El {
         .a11y_hidden()
 }
 
-pub fn health_badge_variant(status: HealthStatus) -> BadgeVariant {
-    match status {
-        HealthStatus::Healthy => BadgeVariant::Success,
-        HealthStatus::Backoff => BadgeVariant::Warning,
-        HealthStatus::Warning => BadgeVariant::Danger,
-        HealthStatus::Idle | HealthStatus::Disabled => BadgeVariant::Neutral,
-    }
-}
-
 pub fn health_dot_color(status: HealthStatus, k: &Kit) -> Color {
     match status {
         HealthStatus::Healthy => k.c.success.icon,
@@ -71,84 +115,15 @@ pub fn health_dot_color(status: HealthStatus, k: &Kit) -> Color {
     }
 }
 
-pub fn triage_badge_variant(status: TriageStatus) -> BadgeVariant {
-    match status {
-        TriageStatus::Unread => BadgeVariant::Subtle,
-        TriageStatus::Saved => BadgeVariant::Warning,
-        TriageStatus::Applied => BadgeVariant::Success,
-        TriageStatus::Dismissed => BadgeVariant::Neutral,
-    }
+pub fn accent_blue(k: &Kit) -> Color {
+    rune_theme_opencode::scale("blue", k.dark, 9)
 }
 
-const SECTION_HEAD_HEIGHT: f32 = 24.0;
-
-/// OpenCode settings section: fixed-height header above a rounded `layer_01` grid card with built-in dividers.
-pub fn section_card(k: &Kit, key: &str, title: &str, trailing: Option<El>, rows: Vec<El>) -> El {
-    let mut row_tracks: Vec<GridTrack> = Vec::with_capacity(rows.len() * 2);
-    let mut card_children: Vec<El> = Vec::with_capacity(rows.len() * 2);
-    let count = rows.len();
-    for (idx, item) in rows.into_iter().enumerate() {
-        row_tracks.push(if idx == 0 {
-            GridTrack::fr(1.0)
-        } else {
-            GridTrack::auto()
-        });
-        card_children.push(item);
-        if idx + 1 < count {
-            row_tracks.push(GridTrack::auto());
-            card_children.push(
-                Divider::horizontal()
-                    .build(k)
-                    .key(format!("{key}-sep-{idx}")),
-            );
-        }
-    }
-
-    let mut head = row()
-        .key(format!("{key}-head"))
-        .w_full()
-        .h(SECTION_HEAD_HEIGHT)
-        .center_y()
-        .justify_between()
-        .gap(8.0)
-        .child(
-            text(title)
-                .font(k.ty.ui_medium)
-                .color(k.c.text_base)
-                .single_line(),
-        );
-    if let Some(right) = trailing {
-        head = head.child(right);
-    }
-
-    let mut card = el()
-        .key(format!("{key}-card"))
-        .w_full()
-        .min_w(0.0)
-        .radius(k.radius.lg)
-        .fill(k.c.layer_01)
-        .border(0.5, k.c.border_muted)
-        .grid_columns(&[GridTrack::new(0.0, 1.0)])
-        .grid_rows(&row_tracks)
-        .items_stretch();
-    for child in card_children {
-        card = card.child(child);
-    }
-
-    el().key(key)
-        .w_full()
-        .min_w(0.0)
-        .grid_columns(&[GridTrack::new(0.0, 1.0)])
-        .grid_rows(&[GridTrack::fixed(SECTION_HEAD_HEIGHT), GridTrack::fr(1.0)])
-        .gaps(8.0, 0.0)
-        .items_stretch()
-        .child(head)
-        .child(card)
+pub fn accent_amber(k: &Kit) -> Color {
+    rune_theme_opencode::scale("amber", k.dark, 9)
 }
 
 /// Generates a 44×44 RGBA radar ring-and-dot tray icon tuned for both dark and light KDE panels.
-/// Outer neutral metal rings carry a subtle dark halo so they stay legible on light panels too;
-/// unread matched alerts add an OpenCode ember (`#fc533a`) notification dot.
 pub fn tray_icon_rgba(has_unread: bool) -> TrayIcon {
     const SIZE: u32 = 44;
     let center = (SIZE as f32 - 1.0) * 0.5;

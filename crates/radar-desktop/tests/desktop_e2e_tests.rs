@@ -2,7 +2,7 @@ use chrono::{DateTime, Duration as ChronoDuration, TimeZone, Utc};
 use radar_core::{
     BoxFuture, Clock, FilterProfile, HealthWarning, HttpRequest, HttpResponse, HttpTransport,
     JobSource, KeywordMode, NotificationState, NotificationTraySink, Platform, QuietHoursConfig,
-    ScrapedJob, ServerHealthSnapshot, TransportError, TriageStatus,
+    ScrapedJob, ServerHealthSnapshot, TransportError,
 };
 use radar_desktop::ui::state::AppState as DesktopUiState;
 use radar_desktop::{DesktopEngine, SecretStore, ServerConnectionState, validate_server_url};
@@ -195,11 +195,9 @@ async fn end_to_end_scrape_sse_catchup_quiet_hours_and_local_fallback() {
     assert_eq!(engine.catch_up_once().await.unwrap(), 0);
     assert_eq!(sink.job_notifications.lock().unwrap().len(), 1);
 
-    // Triage one matched job to Saved and confirm badge decrements.
+    // Mark one matched job as Read and confirm badge decrements.
     let first_id = kafiil_jobs[0].id;
-    desktop_store
-        .set_triage_status(first_id, TriageStatus::Saved)
-        .unwrap();
+    desktop_store.set_job_read(first_id, true).unwrap();
     engine.refresh_unread_badge();
     assert!(desktop_store.unread_matched_count().unwrap() < badge_during_quiet);
 
@@ -350,12 +348,8 @@ async fn failed_connect_clears_stale_health_and_ignores_stale_generation() {
     );
 
     // Invalid URL via AppState leaves persisted URL intact.
-    let mut ui = DesktopUiState::from_engine(
-        engine.clone(),
-        tokio::runtime::Handle::current(),
-        true,
-        false,
-    );
+    let mut ui =
+        DesktopUiState::from_engine(engine.clone(), tokio::runtime::Handle::current(), true);
     ui.server_url_input = rune::TextEdit::new("not-a-url");
     ui.save_server_url();
     assert!(ui.server_url_error.is_some());
