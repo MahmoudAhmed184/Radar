@@ -15,8 +15,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
 const WINDOWS_CHROME149_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/149.0.0.0 Safari/537.36";
-const MOSTAQL_WAIT: &str = r#"document.querySelectorAll("tr.project-row, div.project-row, li.project-row, a[href*=\"/project/\"]").length > 0"#;
-const KHAMSAT_WAIT: &str = r#"document.querySelectorAll("ol#requests li[id^=\"request-\"], ol#topics li[id^=\"topic-\"]").length > 0"#;
+const MOSTAQL_WAIT: &str = r#"document.readyState === "complete" && document.querySelectorAll("tr.project-row a[href*='/project/'], div.project-row a[href*='/project/'], li.project-row a[href*='/project/']").length > 0"#;
+const KHAMSAT_WAIT: &str = r#"document.readyState === "complete" && document.querySelectorAll("ol#requests li[id^='request-'], ol#topics li[id^='topic-']").length > 0"#;
 
 struct CapturedRequest {
     headers: BTreeMap<String, String>,

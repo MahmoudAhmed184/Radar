@@ -18,12 +18,15 @@ const DEFAULT_READINESS_TIMEOUT: Duration = Duration::from_secs(30);
 const DEFAULT_PROCESS_TIMEOUT: Duration = Duration::from_secs(40);
 const STDERR_SNIPPET_BYTES: usize = 500;
 
-/// Tested on AWS WAF's HTTP 202 challenge: wait until the reloaded marketplace markup is present.
-const MOSTAQL_LISTING_WAIT_SCRIPT: &str = r#"document.querySelectorAll("tr.project-row, div.project-row, li.project-row, a[href*=\"/project/\"]").length > 0"#;
-/// Tested on AWS WAF's HTTP 202 challenge: wait until the reloaded marketplace markup is present.
-const KHAMSAT_LISTING_WAIT_SCRIPT: &str = r#"document.querySelectorAll("ol#requests li[id^=\"request-\"], ol#topics li[id^=\"topic-\"]").length > 0"#;
-const MOSTAQL_DETAIL_WAIT_SCRIPT: &str = r##"document.querySelectorAll("#projectDetailsTab, .project-post__body, .carda__content, .text-wrapper-div, .project__brief").length > 0"##;
-const KHAMSAT_DETAIL_WAIT_SCRIPT: &str = r#"document.querySelectorAll("section.topic-main .post-text, .topic-main, article.replace_urls").length > 0"#;
+/// Tested on AWS WAF's HTTP 202 challenge: wait until navigation completes and resolved project
+/// links are present (the page renders rows progressively, so a bare row/link check can return
+/// partial HTML with zero parsable listings).
+const MOSTAQL_LISTING_WAIT_SCRIPT: &str = r#"document.readyState === "complete" && document.querySelectorAll("tr.project-row a[href*='/project/'], div.project-row a[href*='/project/'], li.project-row a[href*='/project/']").length > 0"#;
+/// Tested on AWS WAF's HTTP 202 challenge: wait until navigation completes and the request list
+/// rows are present in the reloaded marketplace markup.
+const KHAMSAT_LISTING_WAIT_SCRIPT: &str = r#"document.readyState === "complete" && document.querySelectorAll("ol#requests li[id^='request-'], ol#topics li[id^='topic-']").length > 0"#;
+const MOSTAQL_DETAIL_WAIT_SCRIPT: &str = r##"document.readyState === "complete" && document.querySelectorAll("#projectDetailsTab, .project-post__body, .carda__content, .text-wrapper-div, .project__brief").length > 0"##;
+const KHAMSAT_DETAIL_WAIT_SCRIPT: &str = r#"document.readyState === "complete" && document.querySelectorAll("section.topic-main .post-text, .topic-main, article.replace_urls").length > 0"#;
 const GENERIC_WAIT_SCRIPT: &str = r#"document.readyState === "complete" && !window.gokuProps && document.title.trim().length > 0"#;
 
 /// Errors raised while running the on-demand headless browser fallback.
@@ -335,11 +338,11 @@ mod tests {
     fn selects_tested_wait_scripts_for_mostaql_and_khamsat_listings() {
         assert_eq!(
             wait_script_for_url("https://mostaql.com/projects"),
-            r#"document.querySelectorAll("tr.project-row, div.project-row, li.project-row, a[href*=\"/project/\"]").length > 0"#
+            r#"document.readyState === "complete" && document.querySelectorAll("tr.project-row a[href*='/project/'], div.project-row a[href*='/project/'], li.project-row a[href*='/project/']").length > 0"#
         );
         assert_eq!(
             wait_script_for_url("https://khamsat.com/requests"),
-            r#"document.querySelectorAll("ol#requests li[id^=\"request-\"], ol#topics li[id^=\"topic-\"]").length > 0"#
+            r#"document.readyState === "complete" && document.querySelectorAll("ol#requests li[id^='request-'], ol#topics li[id^='topic-']").length > 0"#
         );
         assert_eq!(
             wait_script_for_url("https://khamsat.com/community/requests"),
