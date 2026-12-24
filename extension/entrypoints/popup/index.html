@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Radar Companion</title>
+    <link rel="stylesheet" href="./popup.css" />
+  </head>
+  <body>
+    <main class="shell">
+      <header class="header">
+        <div class="brand">
+          <span class="brand-dot" aria-hidden="true"></span>
+          <span class="brand-name">Radar Companion</span>
+        </div>
+        <div class="status-pill" id="status-pill">
+          <span class="status-dot" id="status-dot"></span>
+          <span id="status-label">Disconnected</span>
+        </div>
+      </header>
+
+      <section class="card">
+        <div class="row between">
+          <span class="label">Pending tasks</span>
+          <span class="mono" id="pending-count">0</span>
+        </div>
+        <div class="divider"></div>
+        <div class="field-grid">
+          <label class="field">
+            <span class="label">Port</span>
+            <input id="port-input" type="number" min="1" max="65535" value="8788" />
+          </label>
+          <label class="field grow">
+            <span class="label">Pairing token</span>
+            <input id="token-input" type="password" placeholder="Paste from Settings → Drafting" />
+          </label>
+        </div>
+        <div class="row gap">
+          <button class="btn primary grow" id="save-btn" type="button">Save &amp; Connect</button>
+          <button class="btn" id="retry-btn" type="button">Retry</button>
+        </div>
+      </section>
+
+      <section class="card">
+        <div class="row between">
+          <span class="section-title">Site Permissions</span>
+          <div class="row gap-sm">
+            <button class="btn xs" id="grant-chats-btn" type="button">Grant chats</button>
+            <button class="btn xs" id="grant-all-btn" type="button">Grant all</button>
+          </div>
+        </div>
+        <ul class="perm-list" id="perm-list"></ul>
+      </section>
+
+      <section class="card error-card" id="error-card" hidden>
+        <div class="row between">
+          <span class="section-title">Last error</span>
+          <button class="btn xs" id="copy-error-btn" type="button">Copy</button>
+        </div>
+        <p class="error-text" id="error-text"></p>
+      </section>
+    </main>
+    <script type="module" src="./main.ts"></script>
+  </body>
+</html>

@@ -1,0 +1,994 @@
+use crate::{DesktopStore, StorageError, fmt_dt, parse_dt};
+use chrono::{DateTime, Utc};
+use radar_core::{
+    AiSettings, BridgeTarget, DEFAULT_CLARIFYING_TEMPLATE_BODY, DEFAULT_CLARIFYING_TEMPLATE_NAME,
+    DEFAULT_GEMINI_MODEL_ID, DEFAULT_SHORT_TEMPLATE_BODY, DEFAULT_SHORT_TEMPLATE_NAME,
+    DEFAULT_SYSTEM_PROMPT_NAME, DEFAULT_SYSTEM_PROMPT_TEXT, DEFAULT_TEMPLATE_BODY,
+    DEFAULT_TEMPLATE_NAME, DraftStatus, ExecutionMode, GEMINI_DEFAULT_MAX_OUTPUT_TOKENS, Platform,
+    PromptTemplate, ProposalDraft, ProposalOrigin, ProposalOutcome, ProposalRecord, ProposalStatus,
+    SystemPrompt, ThinkingLevel,
+};
+use rusqlite::{Connection, OptionalExtension, params};
+use std::str::FromStr;
+
+fn now_utc_str() -> String {
+    Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+}
+
+fn fmt_dt_secs(dt: Option<DateTime<Utc>>) -> Option<String> {
+    dt.map(|d| d.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+}
+
+fn ensure_column(
+    conn: &Connection,
+    table: &str,
+    col: &str,
+    alter_sql: &str,
+) -> Result<(), StorageError> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let cols = stmt
+        .query_map([], |r| r.get::<_, String>(1))?
+        .collect::<Result<Vec<_>, _>>()?;
+    if !cols.iter().any(|c| c == col) {
+        conn.execute(alter_sql, [])?;
+    }
+    Ok(())
+}
+
+fn table_exists(conn: &Connection, table: &str) -> Result<bool, StorageError> {
+    let found: Option<i64> = conn
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1 LIMIT 1",
+            params![table],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(found.is_some())
+}
+
+/// Runs additive `PRAGMA user_version` migrations for `#12`, `#13`, `#21`, and ADR 0001.
+pub(crate) fn migrate_proposals_and_ai(conn: &mut Connection) -> Result<(), StorageError> {
+    let version: i64 = conn.query_row("PRAGMA user_version;", [], |r| r.get(0))?;
+    if version < 2 {
+        migrate_v1_to_v2(conn)?;
+    }
+    let version: i64 = conn.query_row("PRAGMA user_version;", [], |r| r.get(0))?;
+    if version < 3 {
+        migrate_v2_to_v3(conn)?;
+    }
+    Ok(())
+}
+
+fn migrate_v2_to_v3(conn: &mut Connection) -> Result<(), StorageError> {
+    let tx = conn.transaction()?;
+    ensure_column(
+        &tx,
+        "ai_settings",
+        "gemini_thinking_level",
+        "ALTER TABLE ai_settings ADD COLUMN gemini_thinking_level TEXT NOT NULL DEFAULT 'low'",
+    )?;
+    ensure_column(
+        &tx,
+        "ai_settings",
+        "gemini_temperature_enabled",
+        "ALTER TABLE ai_settings ADD COLUMN gemini_temperature_enabled INTEGER NOT NULL DEFAULT 0",
+    )?;
+    ensure_column(
+        &tx,
+        "ai_settings",
+        "gemini_max_tokens_enabled",
+        "ALTER TABLE ai_settings ADD COLUMN gemini_max_tokens_enabled INTEGER NOT NULL DEFAULT 1",
+    )?;
+    // Upgrade untouched v2 defaults to December 2026 Gemini Helium defaults.
+    tx.execute(
+        "UPDATE ai_settings SET gemini_model_id = ?1 WHERE gemini_model_id = 'gemini-2.5-flash'",
+        params![DEFAULT_GEMINI_MODEL_ID],
+    )?;
+    tx.execute(
+        "UPDATE ai_settings SET gemini_max_output_tokens = ?1 WHERE gemini_max_output_tokens = 2048",
+        params![i64::from(GEMINI_DEFAULT_MAX_OUTPUT_TOKENS)],
+    )?;
+    tx.pragma_update(None, "user_version", 3_i64)?;
+    tx.commit()?;
+    Ok(())
+}
+
+fn migrate_v1_to_v2(conn: &mut Connection) -> Result<(), StorageError> {
+    let tx = conn.transaction()?;
+
+    // 1. `#13` proposals table (+ `#12` style-example columns from ADR 0001 C4)
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS proposals (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            job_id INTEGER REFERENCES jobs(id) ON DELETE SET NULL,
+            platform TEXT NOT NULL,
+            external_job_id TEXT,
+            external_bid_id TEXT,
+            source TEXT NOT NULL DEFAULT 'manual',
+            project_title TEXT NOT NULL,
+            project_url TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'pending',
+            raw_status TEXT,
+            bid_amount REAL,
+            currency TEXT,
+            duration_days INTEGER,
+            body TEXT,
+            notes TEXT,
+            submitted_at TEXT,
+            last_seen_at TEXT,
+            is_hidden INTEGER NOT NULL DEFAULT 0,
+            is_pinned INTEGER NOT NULL DEFAULT 0,
+            language TEXT,
+            skills_json TEXT NOT NULL DEFAULT '[]',
+            category TEXT,
+            outcome TEXT CHECK (outcome IS NULL OR outcome IN ('won', 'lost', 'withdrawn')),
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_proposals_platform_bid
+            ON proposals(platform, external_bid_id) WHERE external_bid_id IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS idx_proposals_platform_job
+            ON proposals(platform, external_job_id);
+        CREATE INDEX IF NOT EXISTS idx_proposals_platform_submitted
+            ON proposals(platform, submitted_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_proposals_hidden_status
+            ON proposals(is_hidden, status);
+
+        CREATE TABLE IF NOT EXISTS proposal_sync_state (
+            platform TEXT PRIMARY KEY,
+            auth_status TEXT NOT NULL DEFAULT 'not_connected',
+            last_attempted_at TEXT,
+            last_synced_at TEXT,
+            last_error TEXT,
+            available_bids INTEGER,
+            active_projects_count INTEGER,
+            quota_fetched_at TEXT,
+            quota_warning TEXT
+        );",
+    )?;
+
+    for platform in Platform::ALL {
+        tx.execute(
+            "INSERT OR IGNORE INTO proposal_sync_state (platform, auth_status) VALUES (?1, 'not_connected')",
+            params![platform.as_str()],
+        )?;
+    }
+
+    // 2. Migrate any rows from legacy `past_proposals` into `proposals` and drop `past_proposals`.
+    if table_exists(&tx, "past_proposals")? {
+        let now = now_utc_str();
+        tx.execute(
+            "INSERT INTO proposals (
+                platform, external_job_id, source, project_title, project_url,
+                status, bid_amount, currency, body, outcome, created_at, updated_at
+             )
+             SELECT
+                platform,
+                external_job_id,
+                'manual',
+                title,
+                '',
+                CASE WHEN outcome = 'won' THEN 'completed'
+                     WHEN outcome = 'withdrawn' THEN 'withdrawn'
+                     ELSE 'unknown' END,
+                bid_amount,
+                currency,
+                body,
+                CASE WHEN outcome IN ('won', 'lost', 'withdrawn') THEN outcome ELSE NULL END,
+                created_at,
+                ?1
+             FROM past_proposals",
+            params![now],
+        )?;
+        tx.execute("DROP TABLE past_proposals", [])?;
+    }
+
+    // 3. Backfill any `jobs.is_applied = 1` rows that do not yet have a `proposals` row.
+    let now = now_utc_str();
+    tx.execute(
+        "INSERT INTO proposals (
+            job_id, platform, external_job_id, source, project_title, project_url,
+            status, submitted_at, created_at, updated_at
+         )
+         SELECT
+            j.id, j.platform, j.external_id, 'manual', j.title, j.url,
+            'pending', COALESCE(j.posted_at, j.scraped_at), ?1, ?1
+         FROM jobs j
+         WHERE j.is_applied = 1
+           AND NOT EXISTS (SELECT 1 FROM proposals p WHERE p.job_id = j.id)",
+        params![now],
+    )?;
+
+    // 4. `#21` prompt_templates table (kept strictly separate from `#19` static `default_templates`).
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS prompt_templates (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL,
+            category TEXT,
+            body TEXT NOT NULL,
+            system_prompt_id INTEGER REFERENCES system_prompts(id) ON DELETE SET NULL,
+            updated_at TEXT NOT NULL
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_prompt_templates_name_nocase
+            ON prompt_templates(name COLLATE NOCASE);",
+    )?;
+
+    // 5. `sync_state` prompt seeding gate & last used template pointer.
+    ensure_column(
+        &tx,
+        "sync_state",
+        "prompts_seeded",
+        "ALTER TABLE sync_state ADD COLUMN prompts_seeded INTEGER NOT NULL DEFAULT 0",
+    )?;
+    ensure_column(
+        &tx,
+        "sync_state",
+        "last_used_template_id",
+        "ALTER TABLE sync_state ADD COLUMN last_used_template_id INTEGER REFERENCES prompt_templates(id) ON DELETE SET NULL",
+    )?;
+
+    // 6. Additive extensions on `drafts` matching ADR 0001 unified schema.
+    for (col, sql) in [
+        (
+            "prompt_template_id",
+            "ALTER TABLE drafts ADD COLUMN prompt_template_id INTEGER REFERENCES prompt_templates(id) ON DELETE SET NULL",
+        ),
+        (
+            "execution_mode",
+            "ALTER TABLE drafts ADD COLUMN execution_mode TEXT",
+        ),
+        ("provider", "ALTER TABLE drafts ADD COLUMN provider TEXT"),
+        (
+            "prompt_snapshot",
+            "ALTER TABLE drafts ADD COLUMN prompt_snapshot TEXT",
+        ),
+        (
+            "suggested_bid",
+            "ALTER TABLE drafts ADD COLUMN suggested_bid REAL",
+        ),
+        (
+            "suggested_days",
+            "ALTER TABLE drafts ADD COLUMN suggested_days INTEGER",
+        ),
+        ("currency", "ALTER TABLE drafts ADD COLUMN currency TEXT"),
+        (
+            "request_id",
+            "ALTER TABLE drafts ADD COLUMN request_id TEXT",
+        ),
+        (
+            "error_reason",
+            "ALTER TABLE drafts ADD COLUMN error_reason TEXT",
+        ),
+        (
+            "expires_at",
+            "ALTER TABLE drafts ADD COLUMN expires_at TEXT",
+        ),
+        (
+            "user_edited",
+            "ALTER TABLE drafts ADD COLUMN user_edited INTEGER NOT NULL DEFAULT 0",
+        ),
+        (
+            "past_proposal_ids_json",
+            "ALTER TABLE drafts ADD COLUMN past_proposal_ids_json TEXT NOT NULL DEFAULT '[]'",
+        ),
+        (
+            "linter_flags_json",
+            "ALTER TABLE drafts ADD COLUMN linter_flags_json TEXT NOT NULL DEFAULT '[]'",
+        ),
+        (
+            "persona_id",
+            "ALTER TABLE drafts ADD COLUMN persona_id TEXT",
+        ),
+        (
+            "persona_name",
+            "ALTER TABLE drafts ADD COLUMN persona_name TEXT",
+        ),
+    ] {
+        ensure_column(&tx, "drafts", col, sql)?;
+    }
+    tx.execute_batch(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_drafts_request_id
+            ON drafts(request_id) WHERE request_id IS NOT NULL;
+         CREATE UNIQUE INDEX IF NOT EXISTS idx_drafts_queued_job
+            ON drafts(job_id) WHERE status = 'queued' AND job_id IS NOT NULL;",
+    )?;
+
+    // 7. Singleton `ai_settings` table (zero secrets; keys live in SecretStore).
+    tx.execute(
+        "CREATE TABLE IF NOT EXISTS ai_settings (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            default_execution_mode TEXT NOT NULL DEFAULT 'web_bridge',
+            default_bridge_target TEXT NOT NULL DEFAULT 'claude',
+            auto_click_generate INTEGER NOT NULL DEFAULT 1,
+            gemini_model_id TEXT NOT NULL DEFAULT 'gemini-helium',
+            gemini_thinking_level TEXT NOT NULL DEFAULT 'low',
+            gemini_temperature REAL NOT NULL DEFAULT 0.4,
+            gemini_temperature_enabled INTEGER NOT NULL DEFAULT 0,
+            gemini_max_output_tokens INTEGER NOT NULL DEFAULT 8192,
+            gemini_max_tokens_enabled INTEGER NOT NULL DEFAULT 1,
+            gemini_privacy_confirmed INTEGER NOT NULL DEFAULT 0,
+            bridge_enabled INTEGER NOT NULL DEFAULT 1,
+            bridge_port INTEGER NOT NULL DEFAULT 8788,
+            bridge_pinned_origin TEXT
+        )",
+        [],
+    )?;
+    tx.execute(
+        "INSERT OR IGNORE INTO ai_settings (
+            id, default_execution_mode, default_bridge_target, auto_click_generate,
+            gemini_model_id, gemini_thinking_level, gemini_temperature, gemini_temperature_enabled,
+            gemini_max_output_tokens, gemini_max_tokens_enabled, gemini_privacy_confirmed,
+            bridge_enabled, bridge_port, bridge_pinned_origin
+         ) VALUES (1, 'web_bridge', 'claude', 1, ?1, 'low', 0.4, 0, ?2, 1, 0, 1, 8788, NULL)",
+        params![
+            DEFAULT_GEMINI_MODEL_ID,
+            i64::from(GEMINI_DEFAULT_MAX_OUTPUT_TOKENS)
+        ],
+    )?;
+
+    // 8. One-time starter seeding gated strictly by `sync_state.prompts_seeded`.
+    let seeded: i64 = tx.query_row(
+        "SELECT prompts_seeded FROM sync_state WHERE id = 1",
+        [],
+        |r| r.get(0),
+    )?;
+    if seeded == 0 {
+        seed_default_prompts_conn(&tx)?;
+        tx.execute("UPDATE sync_state SET prompts_seeded = 1 WHERE id = 1", [])?;
+    }
+
+    tx.pragma_update(None, "user_version", 2_i64)?;
+    tx.commit()?;
+    Ok(())
+}
+
+fn seed_default_prompts_conn(conn: &Connection) -> Result<usize, StorageError> {
+    let now = now_utc_str();
+    let mut inserted = 0usize;
+
+    inserted += conn.execute(
+        "INSERT OR IGNORE INTO system_prompts (name, prompt_text, is_default, updated_at)
+         VALUES (?1, ?2, 1, ?3)",
+        params![DEFAULT_SYSTEM_PROMPT_NAME, DEFAULT_SYSTEM_PROMPT_TEXT, now],
+    )?;
+    let sys_id: Option<i64> = conn
+        .query_row(
+            "SELECT id FROM system_prompts WHERE name = ?1 LIMIT 1",
+            params![DEFAULT_SYSTEM_PROMPT_NAME],
+            |r| r.get(0),
+        )
+        .optional()?;
+
+    for (name, body) in [
+        (DEFAULT_TEMPLATE_NAME, DEFAULT_TEMPLATE_BODY),
+        (DEFAULT_SHORT_TEMPLATE_NAME, DEFAULT_SHORT_TEMPLATE_BODY),
+        (
+            DEFAULT_CLARIFYING_TEMPLATE_NAME,
+            DEFAULT_CLARIFYING_TEMPLATE_BODY,
+        ),
+    ] {
+        inserted += conn.execute(
+            "INSERT OR IGNORE INTO prompt_templates (name, category, body, system_prompt_id, updated_at)
+             VALUES (?1, NULL, ?2, ?3, ?4)",
+            params![name, body, sys_id, now],
+        )?;
+    }
+    Ok(inserted)
+}
+
+fn recompute_job_is_applied(conn: &Connection, job_id: i64) -> Result<(), StorageError> {
+    conn.execute(
+        "UPDATE jobs SET is_applied = EXISTS(SELECT 1 FROM proposals WHERE job_id = ?1) WHERE id = ?1",
+        params![job_id],
+    )?;
+    Ok(())
+}
+
+impl DesktopStore {
+    // --- Drafting and bridge settings (zero secrets in SQLite) ---
+
+    pub fn get_ai_settings(&self) -> Result<AiSettings, StorageError> {
+        let conn = self.conn.lock().expect("desktop db mutex poisoned");
+        conn.query_row(
+            "SELECT default_execution_mode, default_bridge_target, auto_click_generate,
+                    gemini_model_id, gemini_thinking_level, gemini_temperature,
+                    gemini_temperature_enabled, gemini_max_output_tokens, gemini_max_tokens_enabled,
+                    gemini_privacy_confirmed, bridge_enabled, bridge_port, bridge_pinned_origin
+             FROM ai_settings WHERE id = 1",
+            [],
+            |r| {
+                let mode_raw: String = r.get(0)?;
+                let target_raw: String = r.get(1)?;
+                let model_raw: String = r.get(3)?;
+                let thinking_raw: String = r.get(4)?;
+                let temp_val: f64 = r.get(5)?;
+                let temp_enabled: bool = r.get::<_, i64>(6)? != 0;
+                let max_tok: i64 = r.get(7)?;
+                let max_tok_enabled: bool = r.get::<_, i64>(8)? != 0;
+                let port: i64 = r.get(11)?;
+                Ok(AiSettings {
+                    default_execution_mode: ExecutionMode::from_str(&mode_raw)
+                        .unwrap_or(ExecutionMode::WebBridge),
+                    default_bridge_target: BridgeTarget::from_str(&target_raw)
+                        .unwrap_or(BridgeTarget::Claude),
+                    auto_click_generate: r.get::<_, i64>(2)? != 0,
+                    gemini_model_id: if model_raw.trim().is_empty() {
+                        DEFAULT_GEMINI_MODEL_ID.to_string()
+                    } else {
+                        model_raw
+                    },
+                    gemini_thinking_level: ThinkingLevel::from_str(&thinking_raw)
+                        .unwrap_or(ThinkingLevel::Low),
+                    gemini_temperature: temp_enabled.then(|| temp_val.clamp(0.0, 2.0)),
+                    gemini_max_output_tokens: max_tok_enabled.then(|| {
+                        u32::try_from(max_tok.clamp(16, 65_536))
+                            .unwrap_or(GEMINI_DEFAULT_MAX_OUTPUT_TOKENS)
+                    }),
+                    gemini_privacy_confirmed: r.get::<_, i64>(9)? != 0,
+                    bridge_enabled: r.get::<_, i64>(10)? != 0,
+                    bridge_port: u16::try_from(port.clamp(1, 65535)).unwrap_or(8788),
+                    bridge_pinned_origin: r.get(12)?,
+                })
+            },
+        )
+        .map_err(StorageError::from)
+    }
+
+    pub fn update_ai_settings(&self, s: &AiSettings) -> Result<(), StorageError> {
+        let model_id = if s.gemini_model_id.trim().is_empty() {
+            DEFAULT_GEMINI_MODEL_ID
+        } else {
+            s.gemini_model_id.trim()
+        };
+        let (temp_enabled, temp_val) = match s.gemini_temperature {
+            Some(t) => (1_i64, t.clamp(0.0, 2.0)),
+            None => (0_i64, 0.4),
+        };
+        let (max_tok_enabled, max_tok_val) = match s.gemini_max_output_tokens {
+            Some(m) => (1_i64, i64::from(m.clamp(16, 65_536))),
+            None => (0_i64, i64::from(GEMINI_DEFAULT_MAX_OUTPUT_TOKENS)),
+        };
+        let conn = self.conn.lock().expect("desktop db mutex poisoned");
+        conn.execute(
+            "UPDATE ai_settings SET
+                default_execution_mode = ?1,
+                default_bridge_target = ?2,
+                auto_click_generate = ?3,
+                gemini_model_id = ?4,
+                gemini_thinking_level = ?5,
+                gemini_temperature = ?6,
+                gemini_temperature_enabled = ?7,
+                gemini_max_output_tokens = ?8,
+                gemini_max_tokens_enabled = ?9,
+                gemini_privacy_confirmed = ?10,
+                bridge_enabled = ?11,
+                bridge_port = ?12,
+                bridge_pinned_origin = ?13
+             WHERE id = 1",
+            params![
+                s.default_execution_mode.as_str(),
+                s.default_bridge_target.as_str(),
+                s.auto_click_generate as i64,
+                model_id,
+                s.gemini_thinking_level.as_str(),
+                temp_val,
+                temp_enabled,
+                max_tok_val,
+                max_tok_enabled,
+                s.gemini_privacy_confirmed as i64,
+                s.bridge_enabled as i64,
+                i64::from(s.bridge_port.max(1)),
+                s.bridge_pinned_origin,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_last_used_template_id(&self) -> Result<Option<i64>, StorageError> {
+        let conn = self.conn.lock().expect("desktop db mutex poisoned");
+        conn.query_row(
+            "SELECT last_used_template_id FROM sync_state WHERE id = 1",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(StorageError::from)
+    }
+
+    pub fn set_last_used_template_id(&self, template_id: Option<i64>) -> Result<(), StorageError> {
+        let conn = self.conn.lock().expect("desktop db mutex poisoned");
+        conn.execute(
+            "UPDATE sync_state SET last_used_template_id = ?1 WHERE id = 1",
+            params![template_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_bridge_pinned_origin(&self, origin: Option<&str>) -> Result<(), StorageError> {
+        let conn = self.conn.lock().expect("desktop db mutex poisoned");
+        conn.execute(
+            "UPDATE ai_settings SET bridge_pinned_origin = ?1 WHERE id = 1",
+            params![origin],
+        )?;
+        Ok(())
+    }
+
+    // --- System Prompts CRUD ---
+
+    pub fn list_system_prompts(&self) -> Result<Vec<SystemPrompt>, StorageError> {
+        let conn = self.conn.lock().expect("desktop db mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT id, name, prompt_text, is_default, updated_at
+             FROM system_prompts ORDER BY is_default DESC, id ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            let updated_raw: String = r.get(4)?;
+            Ok(SystemPrompt {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                prompt_text: r.get(2)?,
+                is_default: r.get::<_, i64>(3)? != 0,
+                updated_at: parse_dt(Some(updated_raw)).unwrap_or_else(Utc::now),
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(StorageError::from)
+    }
+
+    pub fn create_system_prompt(
+        &self,
+        name: &str,
+        prompt_text: &str,
+        is_default: bool,
+    ) -> Result<SystemPrompt, StorageError> {
+        let mut conn = self.conn.lock().expect("desktop db mutex poisoned");
+        let tx = conn.transaction()?;
+        if is_default {
+            tx.execute("UPDATE system_prompts SET is_default = 0", [])?;
+        }
+        let now = now_utc_str();
+        tx.execute(
+            "INSERT INTO system_prompts (name, prompt_text, is_default, updated_at)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![name.trim(), prompt_text.trim(), is_default as i64, now],
+        )?;
+        let id = tx.last_insert_rowid();
+        tx.commit()?;
+        Ok(SystemPrompt {
+            id,
+            name: name.trim().to_string(),
+            prompt_text: prompt_text.trim().to_string(),
+            is_default,
+            updated_at: parse_dt(Some(now)).unwrap_or_else(Utc::now),
+        })
+    }
+
+    pub fn update_system_prompt(
+        &self,
+        id: i64,
+        name: &str,
+        prompt_text: &str,
+        is_default: bool,
+    ) -> Result<(), StorageError> {
+        let mut conn = self.conn.lock().expect("desktop db mutex poisoned");
+        let tx = conn.transaction()?;
+        if is_default {
+            tx.execute("UPDATE system_prompts SET is_default = 0", [])?;
+        }
+        let now = now_utc_str();
+        tx.execute(
+            "UPDATE system_prompts SET name = ?1, prompt_text = ?2, is_default = ?3, updated_at = ?4 WHERE id = ?5",
+            params![name.trim(), prompt_text.trim(), is_default as i64, now, id],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn set_default_system_prompt(&self, id: i64) -> Result<(), StorageError> {
+        let mut conn = self.conn.lock().expect("desktop db mutex poisoned");
+        let tx = conn.transaction()?;
+        tx.execute("UPDATE system_prompts SET is_default = 0", [])?;
+        tx.execute(
+            "UPDATE system_prompts SET is_default = 1, updated_at = ?1 WHERE id = ?2",
+            params![now_utc_str(), id],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn delete_system_prompt(&self, id: i64) -> Result<(), StorageError> {
+        let conn = self.conn.lock().expect("desktop db mutex poisoned");
+        conn.execute("DELETE FROM system_prompts WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    // --- `#21` Prompt Templates CRUD ---
+
+    pub fn list_prompt_templates(&self) -> Result<Vec<PromptTemplate>, StorageError> {
+        let conn = self.conn.lock().expect("desktop db mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT id, name, category, body, system_prompt_id, updated_at
+             FROM prompt_templates ORDER BY id ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            let updated_raw: String = r.get(5)?;
+            Ok(PromptTemplate {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                category: r.get(2)?,
+                body: r.get(3)?,
+                system_prompt_id: r.get(4)?,
+                updated_at: parse_dt(Some(updated_raw)).unwrap_or_else(Utc::now),
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(StorageError::from)
+    }
+
+    pub fn create_prompt_template(
+        &self,
+        name: &str,
+        category: Option<&str>,
+        body: &str,
+        system_prompt_id: Option<i64>,
+    ) -> Result<PromptTemplate, StorageError> {
+        let conn = self.conn.lock().expect("desktop db mutex poisoned");
+        let norm_cat = category.map(str::trim).filter(|c| !c.is_empty());
+        let now = now_utc_str();
+        conn.execute(
+            "INSERT INTO prompt_templates (name, category, body, system_prompt_id, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![name.trim(), norm_cat, body, system_prompt_id, now],
+        )?;
+        let id = conn.last_insert_rowid();
+        Ok(PromptTemplate {
+            id,
+            name: name.trim().to_string(),
+            category: norm_cat.map(ToOwned::to_owned),
+            body: body.to_string(),
+            system_prompt_id,
+            updated_at: parse_dt(Some(now)).unwrap_or_else(Utc::now),
+        })
+    }
+
+    pub fn update_prompt_template(
+        &self,
+        id: i64,
+        name: &str,
+        category: Option<&str>,
+        body: &str,
+        system_prompt_id: Option<i64>,
+    ) -> Result<(), StorageError> {
+        let conn = self.conn.lock().expect("desktop db mutex poisoned");
+        let norm_cat = category.map(str::trim).filter(|c| !c.is_empty());
+        conn.execute(
+            "UPDATE prompt_templates
+             SET name = ?1, category = ?2, body = ?3, system_prompt_id = ?4, updated_at = ?5
+             WHERE id = ?6",
+            params![
+                name.trim(),
+                norm_cat,
+                body,
+                system_prompt_id,
+                now_utc_str(),
+                id
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_prompt_template(&self, id: i64) -> Result<(), StorageError> {
+        let conn = self.conn.lock().expect("desktop db mutex poisoned");
+        conn.execute("DELETE FROM prompt_templates WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    pub fn restore_default_prompts(&self) -> Result<usize, StorageError> {
+        let mut conn = self.conn.lock().expect("desktop db mutex poisoned");
+        let tx = conn.transaction()?;
+        let count = seed_default_prompts_conn(&tx)?;
+        tx.execute("UPDATE sync_state SET prompts_seeded = 1 WHERE id = 1", [])?;
+        tx.commit()?;
+        Ok(count)
+    }
+
+    // --- `#13` Proposals CRUD (single submitted-proposals table) ---
+
+    pub fn list_proposals(
+        &self,
+        include_hidden: bool,
+    ) -> Result<Vec<ProposalRecord>, StorageError> {
+        let conn = self.conn.lock().expect("desktop db mutex poisoned");
+        let sql = if include_hidden {
+            "SELECT id, job_id, platform, external_job_id, external_bid_id, source,
+                    project_title, project_url, status, raw_status, bid_amount, currency,
+                    duration_days, body, notes, submitted_at, last_seen_at, is_hidden,
+                    is_pinned, language, skills_json, category, outcome, created_at, updated_at
+             FROM proposals ORDER BY COALESCE(submitted_at, created_at) DESC, id DESC"
+        } else {
+            "SELECT id, job_id, platform, external_job_id, external_bid_id, source,
+                    project_title, project_url, status, raw_status, bid_amount, currency,
+                    duration_days, body, notes, submitted_at, last_seen_at, is_hidden,
+                    is_pinned, language, skills_json, category, outcome, created_at, updated_at
+             FROM proposals WHERE is_hidden = 0 ORDER BY COALESCE(submitted_at, created_at) DESC, id DESC"
+        };
+        let mut stmt = conn.prepare(sql)?;
+        let rows = stmt.query_map([], row_to_proposal)?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(StorageError::from)
+    }
+
+    pub fn create_proposal(&self, rec: &ProposalRecord) -> Result<ProposalRecord, StorageError> {
+        let mut conn = self.conn.lock().expect("desktop db mutex poisoned");
+        let tx = conn.transaction()?;
+        let now = now_utc_str();
+        let skills_json = serde_json::to_string(&rec.skills)?;
+        let submitted = fmt_dt_secs(rec.submitted_at).unwrap_or_else(|| now.clone());
+        tx.execute(
+            "INSERT INTO proposals (
+                job_id, platform, external_job_id, external_bid_id, source,
+                project_title, project_url, status, raw_status, bid_amount, currency,
+                duration_days, body, notes, submitted_at, last_seen_at, is_hidden,
+                is_pinned, language, skills_json, category, outcome, created_at, updated_at
+             ) VALUES (
+                ?1, ?2, ?3, ?4, ?5,
+                ?6, ?7, ?8, ?9, ?10, ?11,
+                ?12, ?13, ?14, ?15, ?16, ?17,
+                ?18, ?19, ?20, ?21, ?22, ?23, ?23
+             )",
+            params![
+                rec.job_id,
+                rec.platform.as_str(),
+                rec.external_job_id,
+                rec.external_bid_id,
+                rec.source.as_str(),
+                rec.project_title.trim(),
+                rec.project_url.trim(),
+                rec.status.as_str(),
+                rec.raw_status,
+                rec.bid_amount,
+                rec.currency,
+                rec.duration_days.map(i64::from),
+                rec.body,
+                rec.notes,
+                submitted,
+                fmt_dt(rec.last_seen_at),
+                rec.is_hidden as i64,
+                rec.is_pinned as i64,
+                rec.language,
+                skills_json,
+                rec.category,
+                rec.outcome.map(|o| o.as_str()),
+                now,
+            ],
+        )?;
+        let id = tx.last_insert_rowid();
+        if let Some(job_id) = rec.job_id {
+            recompute_job_is_applied(&tx, job_id)?;
+        }
+        tx.commit()?;
+        let mut saved = rec.clone();
+        saved.id = id;
+        saved.submitted_at = parse_dt(Some(submitted));
+        saved.created_at = parse_dt(Some(now.clone())).unwrap_or_else(Utc::now);
+        saved.updated_at = parse_dt(Some(now)).unwrap_or_else(Utc::now);
+        Ok(saved)
+    }
+
+    pub fn delete_proposal(&self, id: i64) -> Result<(), StorageError> {
+        let mut conn = self.conn.lock().expect("desktop db mutex poisoned");
+        let tx = conn.transaction()?;
+        let job_id: Option<i64> = tx
+            .query_row(
+                "SELECT job_id FROM proposals WHERE id = ?1",
+                params![id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
+        tx.execute("DELETE FROM proposals WHERE id = ?1", params![id])?;
+        if let Some(jid) = job_id {
+            recompute_job_is_applied(&tx, jid)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    // --- Unified `drafts` CRUD (ADR 0001) ---
+
+    pub fn list_drafts(&self) -> Result<Vec<ProposalDraft>, StorageError> {
+        let conn = self.conn.lock().expect("desktop db mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT id, job_id, platform, external_job_id, system_prompt_id, template_id,
+                    prompt_template_id, draft_text, model_name, execution_mode, provider,
+                    prompt_snapshot, suggested_bid, suggested_days, currency, request_id,
+                    error_reason, expires_at, user_edited, past_proposal_ids_json,
+                    linter_flags_json, persona_id, persona_name, status, created_at, updated_at
+             FROM drafts ORDER BY updated_at DESC, id DESC",
+        )?;
+        let rows = stmt.query_map([], row_to_draft)?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(StorageError::from)
+    }
+
+    pub fn list_drafts_for_job(&self, job_id: i64) -> Result<Vec<ProposalDraft>, StorageError> {
+        let conn = self.conn.lock().expect("desktop db mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT id, job_id, platform, external_job_id, system_prompt_id, template_id,
+                    prompt_template_id, draft_text, model_name, execution_mode, provider,
+                    prompt_snapshot, suggested_bid, suggested_days, currency, request_id,
+                    error_reason, expires_at, user_edited, past_proposal_ids_json,
+                    linter_flags_json, persona_id, persona_name, status, created_at, updated_at
+             FROM drafts WHERE job_id = ?1 ORDER BY updated_at DESC, id DESC",
+        )?;
+        let rows = stmt.query_map(params![job_id], row_to_draft)?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(StorageError::from)
+    }
+
+    pub fn create_draft(&self, d: &ProposalDraft) -> Result<ProposalDraft, StorageError> {
+        let conn = self.conn.lock().expect("desktop db mutex poisoned");
+        let now = now_utc_str();
+        let past_json = serde_json::to_string(&d.past_proposal_ids)?;
+        let flags_json = serde_json::to_string(&d.linter_flags)?;
+        conn.execute(
+            "INSERT INTO drafts (
+                job_id, platform, external_job_id, system_prompt_id, template_id,
+                prompt_template_id, draft_text, model_name, execution_mode, provider,
+                prompt_snapshot, suggested_bid, suggested_days, currency, request_id,
+                error_reason, expires_at, user_edited, past_proposal_ids_json,
+                linter_flags_json, persona_id, persona_name, status, created_at, updated_at
+             ) VALUES (
+                ?1, ?2, ?3, ?4, ?5,
+                ?6, ?7, ?8, ?9, ?10,
+                ?11, ?12, ?13, ?14, ?15,
+                ?16, ?17, ?18, ?19,
+                ?20, ?21, ?22, ?23, ?24, ?24
+             )",
+            params![
+                d.job_id,
+                d.platform.as_str(),
+                d.external_job_id,
+                d.system_prompt_id,
+                d.template_id,
+                d.prompt_template_id,
+                d.draft_text,
+                d.model_name,
+                d.execution_mode.map(|m| m.as_str()),
+                d.provider,
+                d.prompt_snapshot,
+                d.suggested_bid,
+                d.suggested_days.map(i64::from),
+                d.currency,
+                d.request_id,
+                d.error_reason,
+                fmt_dt_secs(d.expires_at),
+                d.user_edited as i64,
+                past_json,
+                flags_json,
+                d.persona_id,
+                d.persona_name,
+                d.status.as_str(),
+                now,
+            ],
+        )?;
+        let id = conn.last_insert_rowid();
+        let mut saved = d.clone();
+        saved.id = id;
+        saved.created_at = parse_dt(Some(now.clone())).unwrap_or_else(Utc::now);
+        saved.updated_at = parse_dt(Some(now)).unwrap_or_else(Utc::now);
+        Ok(saved)
+    }
+
+    pub fn update_draft(&self, d: &ProposalDraft) -> Result<(), StorageError> {
+        let conn = self.conn.lock().expect("desktop db mutex poisoned");
+        let past_json = serde_json::to_string(&d.past_proposal_ids)?;
+        let flags_json = serde_json::to_string(&d.linter_flags)?;
+        conn.execute(
+            "UPDATE drafts SET
+                draft_text = ?1, status = ?2, user_edited = ?3,
+                error_reason = ?4, suggested_bid = ?5, suggested_days = ?6,
+                currency = ?7, past_proposal_ids_json = ?8, linter_flags_json = ?9,
+                updated_at = ?10
+             WHERE id = ?11",
+            params![
+                d.draft_text,
+                d.status.as_str(),
+                d.user_edited as i64,
+                d.error_reason,
+                d.suggested_bid,
+                d.suggested_days.map(i64::from),
+                d.currency,
+                past_json,
+                flags_json,
+                now_utc_str(),
+                d.id,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_draft(&self, id: i64) -> Result<(), StorageError> {
+        let conn = self.conn.lock().expect("desktop db mutex poisoned");
+        conn.execute("DELETE FROM drafts WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+}
+
+fn row_to_proposal(r: &rusqlite::Row<'_>) -> rusqlite::Result<ProposalRecord> {
+    let platform_raw: String = r.get(2)?;
+    let source_raw: String = r.get(5)?;
+    let status_raw: String = r.get(8)?;
+    let duration: Option<i64> = r.get(12)?;
+    let skills_json: String = r.get(20)?;
+    let outcome_raw: Option<String> = r.get(22)?;
+    let created_raw: String = r.get(23)?;
+    let updated_raw: String = r.get(24)?;
+
+    Ok(ProposalRecord {
+        id: r.get(0)?,
+        job_id: r.get(1)?,
+        platform: Platform::from_str(&platform_raw).unwrap_or(Platform::Mostaql),
+        external_job_id: r.get(3)?,
+        external_bid_id: r.get(4)?,
+        source: ProposalOrigin::from_str(&source_raw).unwrap_or(ProposalOrigin::Manual),
+        project_title: r.get(6)?,
+        project_url: r.get(7)?,
+        status: ProposalStatus::from_str(&status_raw).unwrap_or(ProposalStatus::Unknown),
+        raw_status: r.get(9)?,
+        bid_amount: r.get(10)?,
+        currency: r.get(11)?,
+        duration_days: duration.and_then(|d| u32::try_from(d).ok()),
+        body: r.get(13)?,
+        notes: r.get(14)?,
+        submitted_at: parse_dt(r.get(15)?),
+        last_seen_at: parse_dt(r.get(16)?),
+        is_hidden: r.get::<_, i64>(17)? != 0,
+        is_pinned: r.get::<_, i64>(18)? != 0,
+        language: r.get(19)?,
+        skills: serde_json::from_str(&skills_json).unwrap_or_default(),
+        category: r.get(21)?,
+        outcome: outcome_raw.and_then(|o| ProposalOutcome::from_str(&o).ok()),
+        created_at: parse_dt(Some(created_raw)).unwrap_or_else(Utc::now),
+        updated_at: parse_dt(Some(updated_raw)).unwrap_or_else(Utc::now),
+    })
+}
+
+fn row_to_draft(r: &rusqlite::Row<'_>) -> rusqlite::Result<ProposalDraft> {
+    let platform_raw: String = r.get(2)?;
+    let exec_raw: Option<String> = r.get(9)?;
+    let suggested_days: Option<i64> = r.get(13)?;
+    let past_json: String = r.get(19)?;
+    let flags_json: String = r.get(20)?;
+    let status_raw: String = r.get(23)?;
+    let created_raw: String = r.get(24)?;
+    let updated_raw: String = r.get(25)?;
+
+    Ok(ProposalDraft {
+        id: r.get(0)?,
+        job_id: r.get(1)?,
+        platform: Platform::from_str(&platform_raw).unwrap_or(Platform::Mostaql),
+        external_job_id: r.get(3)?,
+        system_prompt_id: r.get(4)?,
+        template_id: r.get(5)?,
+        prompt_template_id: r.get(6)?,
+        draft_text: r.get(7)?,
+        model_name: r.get(8)?,
+        execution_mode: exec_raw.and_then(|m| ExecutionMode::from_str(&m).ok()),
+        provider: r.get(10)?,
+        prompt_snapshot: r.get(11)?,
+        suggested_bid: r.get(12)?,
+        suggested_days: suggested_days.and_then(|d| u32::try_from(d).ok()),
+        currency: r.get(14)?,
+        request_id: r.get(15)?,
+        error_reason: r.get(16)?,
+        expires_at: parse_dt(r.get(17)?),
+        user_edited: r.get::<_, i64>(18)? != 0,
+        past_proposal_ids: serde_json::from_str(&past_json).unwrap_or_default(),
+        linter_flags: serde_json::from_str(&flags_json).unwrap_or_default(),
+        persona_id: r.get(21)?,
+        persona_name: r.get(22)?,
+        status: DraftStatus::from_str(&status_raw).unwrap_or(DraftStatus::Draft),
+        created_at: parse_dt(Some(created_raw)).unwrap_or_else(Utc::now),
+        updated_at: parse_dt(Some(updated_raw)).unwrap_or_else(Utc::now),
+    })
+}

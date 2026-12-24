@@ -77,16 +77,23 @@ fn desktop_store_uses_wal_creates_reserved_v2_tables_and_tracks_triage_and_curso
 
     let tables = store.table_names().unwrap();
     for reserved in [
-        "past_proposals",
+        "proposals",
+        "proposal_sync_state",
         "default_templates",
+        "prompt_templates",
         "system_prompts",
         "drafts",
+        "ai_settings",
     ] {
         assert!(
             tables.iter().any(|t| t == reserved),
             "missing reserved v2 table {reserved} in {tables:?}"
         );
     }
+    assert!(
+        !tables.iter().any(|t| t == "past_proposals"),
+        "past_proposals must be replaced by proposals"
+    );
 
     let profile = store
         .create_filter_profile(&FilterProfile {

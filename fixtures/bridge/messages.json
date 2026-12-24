@@ -1,0 +1,61 @@
+[
+  {
+    "kind": "auth",
+    "protocol_version": 1,
+    "token": "00112233445566778899aabbccddeeff"
+  },
+  {
+    "kind": "auth_ok",
+    "protocol_version": 1
+  },
+  {
+    "kind": "auth_error",
+    "protocol_version": 1,
+    "code": 4002,
+    "message": "Invalid pairing token"
+  },
+  {
+    "kind": "ping",
+    "protocol_version": 1,
+    "ts_ms": 1766592000000
+  },
+  {
+    "kind": "pong",
+    "protocol_version": 1,
+    "ts_ms": 1766592000000
+  },
+  {
+    "kind": "command",
+    "id": "cmd-001",
+    "protocol_version": 1,
+    "command": "ai_generate",
+    "timeout_ms": 120000,
+    "ai_generate": {
+      "provider": "claude",
+      "chat_url": "https://claude.ai/new",
+      "prompt": "Draft a concise proposal.",
+      "auto_click": true
+    }
+  },
+  {
+    "kind": "cancel",
+    "id": "cmd-001",
+    "protocol_version": 1
+  },
+  {
+    "kind": "ai_generate_result",
+    "id": "cmd-001",
+    "protocol_version": 1,
+    "status": "completed",
+    "output": "Here is a focused proposal.",
+    "tab_url": "https://claude.ai/chat/abc"
+  },
+  {
+    "kind": "ai_generate_result",
+    "id": "cmd-002",
+    "protocol_version": 1,
+    "status": "selector_failed",
+    "tab_url": "https://chatgpt.com/",
+    "error": "Could not locate prompt editor"
+  }
+]

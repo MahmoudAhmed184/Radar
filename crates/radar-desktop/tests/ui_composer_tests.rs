@@ -1,0 +1,278 @@
+use chrono::Utc;
+use radar_core::{DEFAULT_GEMINI_MODEL_ID, DraftStatus, ExecutionMode, Platform, ProposalDraft};
+use radar_desktop::ui::state::{AppState, ProposalsTab, SettingsTab, SidebarView};
+use radar_desktop::ui::{poll, view};
+use rune::{Env, Runtime, TextEdit};
+
+fn init_demo() -> AppState {
+    let mut s = AppState::empty();
+    s.seed_demo_data();
+    s
+}
+
+fn tap(rt: &mut Runtime<AppState>, key: &str) {
+    let (x, y) = rt
+        .find(key)
+        .unwrap_or_else(|| panic!("missing element with key '{key}'"));
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    for _ in 0..4 {
+        rt.frame(1.0 / 60.0);
+    }
+}
+
+fn has_elem(rt: &Runtime<AppState>, key: &str) -> bool {
+    rt.elements()
+        .iter()
+        .any(|e| !e.exiting && e.key.as_deref() == Some(key))
+}
+
+fn is_within(all: &[rune::ElementInfo], parent_idx: usize, mut idx: usize) -> bool {
+    if idx == parent_idx {
+        return true;
+    }
+    while let Some(up) = all[idx].parent {
+        if up == parent_idx {
+            return true;
+        }
+        idx = up;
+    }
+    false
+}
+
+fn text_inside(rt: &Runtime<AppState>, parent_key: &str) -> String {
+    let all = rt.elements();
+    let p = all
+        .iter()
+        .position(|e| e.key.as_deref() == Some(parent_key) && !e.exiting)
+        .unwrap_or_else(|| panic!("missing parent '{parent_key}'"));
+    all.iter()
+        .enumerate()
+        .filter(|(i, e)| !e.exiting && is_within(&all, p, *i))
+        .flat_map(|(_, e)| {
+            [e.text.as_deref(), e.label.as_deref()]
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+#[test]
+fn inbox_draft_button_composer_switcher_examples_and_save_to_submitted_dialog() {
+    let env = Env {
+        system_dark: true,
+        scale: 1.0,
+    };
+    let mut state = init_demo();
+    let now = Utc::now();
+    // Add a second draft on job 1 so the draft switcher renders.
+    state.all_drafts.push(ProposalDraft {
+        id: 2,
+        job_id: Some(1),
+        platform: Platform::Mostaql,
+        external_job_id: Some("1293010".into()),
+        system_prompt_id: Some(1),
+        template_id: None,
+        prompt_template_id: Some(2),
+        draft_text: "Second draft body.".into(),
+        model_name: Some(DEFAULT_GEMINI_MODEL_ID.into()),
+        execution_mode: Some(ExecutionMode::WebBridge),
+        provider: Some("claude".into()),
+        prompt_snapshot: None,
+        suggested_bid: None,
+        suggested_days: None,
+        currency: Some("USD".into()),
+        request_id: None,
+        error_reason: None,
+        expires_at: None,
+        user_edited: false,
+        past_proposal_ids: vec![],
+        linter_flags: vec![],
+        persona_id: None,
+        persona_name: None,
+        status: DraftStatus::Final,
+        created_at: now,
+        updated_at: now,
+    });
+
+    let mut rt = Runtime::new(state, view, (1220.0, 760.0), env);
+    rt.poll = Some(poll);
+    rt.frame(0.0);
+
+    // Subtle draft indicator + Propose button appear in Inbox detail bar.
+    assert!(has_elem(&rt, "detail-draft-indicator"));
+    assert!(has_elem(&rt, "draft-proposal-btn"));
+
+    // Clicking Propose opens modal with latest draft first (#2) and switcher.
+    tap(&mut rt, "draft-proposal-btn");
+    assert!(rt.state.composer.is_some());
+    assert_eq!(rt.state.composer.as_ref().unwrap().draft_id, Some(2));
+    assert!(has_elem(&rt, "composer-draft-switcher"));
+    assert!(has_elem(&rt, "composer-draft-tab-1"));
+    assert!(has_elem(&rt, "composer-draft-tab-2"));
+
+    // Switching mode to Direct Gemini API surfaces muted Free Tier privacy reminder.
+    tap(&mut rt, "composer-mode-direct");
+    assert!(has_elem(&rt, "composer-gemini-privacy-note"));
+
+    // Include past proposals toggle defaults to OFF; enabling pre-selects style example #1.
+    assert!(!rt.state.composer.as_ref().unwrap().include_past_proposals);
+    tap(&mut rt, "composer-include-examples");
+    assert!(rt.state.composer.as_ref().unwrap().include_past_proposals);
+    assert_eq!(
+        rt.state.composer.as_ref().unwrap().selected_example_ids,
+        vec![1]
+    );
+
+    // Starting generation with an empty textbox must not toast "Draft saved"
+    // or create an empty draft row before a reply arrives.
+    let draft_count_before = rt.state.all_drafts.len();
+    let saved_toasts_before = rt
+        .state
+        .toasts
+        .entries()
+        .iter()
+        .filter(|e| e.options.message == "Draft saved")
+        .count();
+    rt.state.composer.as_mut().unwrap().draft_id = None;
+    rt.state.composer.as_mut().unwrap().body = rune::TextEdit::new("");
+    rt.state.run_composer_generate();
+    let saved_toasts_after = rt
+        .state
+        .toasts
+        .entries()
+        .iter()
+        .filter(|e| e.options.message == "Draft saved")
+        .count();
+    assert_eq!(
+        saved_toasts_after, saved_toasts_before,
+        "must not emit 'Draft saved' toast before text exists in the textbox"
+    );
+    assert_eq!(rt.state.all_drafts.len(), draft_count_before);
+
+    // Save draft button is removed: closing with non-empty text auto-saves the draft.
+    assert!(!has_elem(&rt, "composer-save-draft-btn"));
+    assert!(!has_elem(&rt, "composer-save-submitted-btn"));
+    rt.state.composer.as_mut().unwrap().body = rune::TextEdit::new("Auto-saved proposal body");
+    tap(&mut rt, "composer-close-btn");
+    assert!(rt.state.composer.is_none());
+    assert!(
+        rt.state
+            .all_drafts
+            .iter()
+            .any(|d| d.draft_text == "Auto-saved proposal body")
+    );
+
+    // Applications view defaults to Sent tab (no manual CRUD modal) and switches smoothly to Drafts.
+    tap(&mut rt, "nav-proposals");
+    assert_eq!(rt.state.sidebar_view, SidebarView::Proposals);
+    assert_eq!(rt.state.proposals_tab, ProposalsTab::Submitted);
+    assert!(has_elem(&rt, "applications-list-pane"));
+    assert!(has_elem(&rt, "applications-detail"));
+    assert!(has_elem(&rt, "submitted-row-1"));
+    assert!(!has_elem(&rt, "submitted-new-btn"));
+    tap(&mut rt, "proposals-tab-drafts");
+    assert_eq!(rt.state.proposals_tab, ProposalsTab::Drafts);
+    assert!(has_elem(&rt, "applications-list-pane"));
+    assert!(has_elem(&rt, "applications-detail"));
+    assert!(has_elem(&rt, "draft-row-1"));
+}
+
+#[test]
+fn settings_drafting_privacy_dialog_key_controls_and_storage_tab_clean() {
+    let env = Env {
+        system_dark: true,
+        scale: 1.0,
+    };
+    let mut state = init_demo();
+    state.open_settings(SettingsTab::Drafting);
+    let mut rt = Runtime::new(state, view, (1220.0, 760.0), env);
+    rt.poll = Some(poll);
+    rt.frame(0.0);
+
+    assert!(has_elem(&rt, "settings-default-mode-select-trigger"));
+    assert!(has_elem(&rt, "settings-gemini-privacy-notice"));
+    assert!(has_elem(&rt, "gemini-key-input"));
+    assert!(has_elem(&rt, "gemini-key-save-btn"));
+    assert!(has_elem(&rt, "gemini-model-input"));
+    assert!(has_elem(&rt, "gemini-thinking-select-trigger"));
+    assert!(has_elem(&rt, "gemini-temp-enable"));
+    assert!(has_elem(&rt, "gemini-max-tokens-input"));
+    assert!(has_elem(&rt, "gemini-test-btn"));
+    assert!(has_elem(&rt, "bridge-enabled-toggle"));
+    assert!(has_elem(&rt, "bridge-port-input"));
+    assert!(has_elem(&rt, "bridge-autoclick-toggle"));
+    assert!(has_elem(&rt, "bridge-copy-token-btn"));
+    assert!(has_elem(&rt, "bridge-rotate-token-btn"));
+    assert!(has_elem(&rt, "bridge-reset-origin-btn"));
+    assert_eq!(SettingsTab::Drafting.label(), "Drafting");
+    assert!(!SettingsTab::Drafting.label().contains('&'));
+    assert!(!SettingsTab::Drafting.label().contains("AI"));
+
+    // Editable system prompts & prompt templates open focused editor modals.
+    assert!(has_elem(&rt, "sp-edit-1"));
+    assert!(has_elem(&rt, "tpl-edit-1"));
+
+    let mut sp_state = init_demo();
+    sp_state.open_settings(SettingsTab::Drafting);
+    sp_state.open_edit_system_prompt_editor(1);
+    let mut rt_sp = Runtime::new(sp_state, view, (1220.0, 760.0), env);
+    rt_sp.frame(0.0);
+    assert!(has_elem(&rt_sp, "sp-editor-name"));
+    assert!(has_elem(&rt_sp, "sp-editor-save"));
+    rt_sp.state.sys_prompt_editor.as_mut().unwrap().name = TextEdit::new("Updated Writer");
+    tap(&mut rt_sp, "sp-editor-save");
+    assert!(rt_sp.state.sys_prompt_editor.is_none());
+    assert_eq!(rt_sp.state.system_prompts[0].name, "Updated Writer");
+
+    let mut tpl_state = init_demo();
+    tpl_state.open_settings(SettingsTab::Drafting);
+    tpl_state.open_edit_template_editor(1);
+    let mut rt_tpl = Runtime::new(tpl_state, view, (1220.0, 760.0), env);
+    rt_tpl.frame(0.0);
+    assert!(has_elem(&rt_tpl, "tpl-editor-name"));
+    assert!(has_elem(&rt_tpl, "tpl-chip-budget"));
+    tap(&mut rt_tpl, "tpl-chip-budget");
+    assert!(
+        rt_tpl
+            .state
+            .tpl_editor
+            .as_ref()
+            .unwrap()
+            .body
+            .text
+            .contains("{budget}")
+    );
+    tap(&mut rt_tpl, "tpl-editor-save");
+    assert!(rt_tpl.state.tpl_editor.is_none());
+
+    // First Gemini key save triggers one-time privacy confirmation dialog.
+    rt.state.gemini_key_input = TextEdit::new("AIza-fake-test-key");
+    tap(&mut rt, "gemini-key-save-btn");
+    assert!(rt.state.gemini_privacy_dialog_open);
+    assert!(!rt.state.gemini_key_configured);
+
+    tap(&mut rt, "gemini-privacy-confirm");
+    assert!(!rt.state.gemini_privacy_dialog_open);
+    assert!(rt.state.ai_settings.gemini_privacy_confirmed);
+    assert!(rt.state.gemini_key_configured);
+    assert!(has_elem(&rt, "gemini-key-delete-btn"));
+
+    // Storage tab keeps human-friendly labels and omits raw SQLite table names.
+    tap(&mut rt, "settings-tab-storage");
+    let storage_txt = text_inside(&rt, "settings-modal-body");
+    for forbidden in [
+        "past_proposals",
+        "system_prompts",
+        "prompt_templates",
+        "ai_settings",
+        "proposal_sync_state",
+    ] {
+        assert!(
+            !storage_txt.contains(forbidden),
+            "raw table name '{forbidden}' leaked into Storage tab"
+        );
+    }
+}

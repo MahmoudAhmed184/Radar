@@ -1,13 +1,12 @@
 use crate::ui::state::{AppState, InboxTab, SidebarView};
 use crate::ui::theme::{
-    DETAIL_TITLE, accent_amber, accent_blue, bookmark_icon, platform_tile, status_dot,
-    success_color,
+    DETAIL_TITLE, accent_amber, accent_blue, bookmark_icon, empty_state, platform_tile, status_dot,
 };
 use chrono::{DateTime, Utc};
 use radar_core::{DesktopJob, JobSource};
 use rune::{Cx, Direction, El, ScrollSpec, col, el, icon, row, spacer, text};
 use rune_kit::{
-    Badge, BadgeVariant, Button, ButtonVariant, Callout, ControlSize, Divider, IconButton,
+    Badge, BadgeVariant, Button, ButtonVariant, ControlSize, Divider, IconButton,
     IconButtonVariant, Keybind, Kit, ScrollBar, TextInput,
 };
 use rune_theme_opencode::icons as ic;
@@ -204,10 +203,8 @@ fn job_card(item: &DesktopJob, selected: bool, posted: &str, k: &Kit) -> El {
     let job_id = item.id;
     let unread = !item.is_read;
     let bookmarked = item.is_bookmarked;
-    let applied = item.is_applied;
     let blue = accent_blue(k);
     let amber = accent_amber(k);
-    let green = success_color(k);
 
     let offers_short = item
         .job
@@ -294,22 +291,6 @@ fn job_card(item: &DesktopJob, selected: bool, posted: &str, k: &Kit) -> El {
             },
             k,
             move |st: &mut AppState| st.toggle_job_bookmarked(job_id),
-        ))
-        .child(card_action_btn(
-            CardActionSpec {
-                key: format!("job-proposal-{job_id}"),
-                glyph: &ic::CIRCLE_CHECK,
-                label: if applied {
-                    "Remove from Proposals"
-                } else {
-                    "Mark proposal sent"
-                },
-                tint: applied.then_some(green),
-                bright: applied || selected,
-                danger: false,
-            },
-            k,
-            move |st: &mut AppState| st.toggle_job_applied(job_id),
         ))
         .child(card_action_btn(
             CardActionSpec {
@@ -456,34 +437,36 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>, k: &Kit, compact: bool, integra
     }
 
     let list_body = if visible.is_empty() {
-        let (title, desc) = match s.sidebar_view {
-            SidebarView::Bookmarked => ("No bookmarked jobs", "Bookmark a listing to save it here"),
-            SidebarView::Proposals => {
-                ("No proposals sent", "Mark a proposal sent to track it here")
-            }
+        let (glyph, title, desc) = match s.sidebar_view {
+            SidebarView::Bookmarked => (
+                bookmark_icon(false),
+                "No bookmarked jobs",
+                "Bookmark a listing to save it here.",
+            ),
+            SidebarView::Proposals => unreachable!("Proposals routed to proposals::view"),
             SidebarView::Inbox => match s.inbox_tab {
-                InboxTab::Unread => ("All caught up", "No unread jobs right now"),
-                InboxTab::All => ("No jobs yet", "Scraped listings will appear here"),
+                InboxTab::Unread => (
+                    &ic::CIRCLE_CHECK,
+                    "All caught up",
+                    "No unread jobs right now.",
+                ),
+                InboxTab::All => (
+                    &ic::MAGNIFYING_GLASS,
+                    "No jobs yet",
+                    "Scraped listings will appear here.",
+                ),
                 InboxTab::Inbox => (
+                    &ic::MAGNIFYING_GLASS,
                     "No jobs match this view",
-                    "Adjust search, source, or filter profiles",
+                    "Adjust search, source, or filter profiles.",
                 ),
             },
         };
         col()
-            .key("inbox-empty")
             .w_full()
             .grow(1.0)
             .min_h(0.0)
-            .px(16.0)
-            .center()
-            .child(
-                Callout::neutral()
-                    .icon(&ic::MAGNIFYING_GLASS)
-                    .title(title)
-                    .description(desc)
-                    .build(k),
-            )
+            .child(empty_state("inbox-empty", glyph, title, desc, k))
     } else {
         let rows = visible.iter().fold(
             col()
@@ -551,8 +534,10 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>, k: &Kit, compact: bool, integra
             .iter()
             .find(|pr| item.matched_profile_ids.contains(&pr.id));
 
-        // Reading pane top bar: ONLY [tile] Platform on left + Open ↗ on right.
-        let detail_top = row()
+        let draft_count = s.draft_count_for_job(item_id);
+
+        // Reading pane top bar: [tile] Platform on left + optional draft badge + Propose + Open on right.
+        let mut detail_top = row()
             .key("detail-top-bar")
             .w_full()
             .h(48.0)
@@ -566,7 +551,32 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>, k: &Kit, compact: bool, integra
                     .color(k.c.text_muted)
                     .single_line(),
             )
-            .child(spacer())
+            .child(spacer());
+        if draft_count > 0 {
+            let label = if draft_count == 1 {
+                "1 draft".to_string()
+            } else {
+                format!("{draft_count} drafts")
+            };
+            detail_top = detail_top.child(
+                el().key("detail-draft-indicator")
+                    .role("button")
+                    .label(format!("Open latest draft ({draft_count})"))
+                    .cursor(rune::Cursor::Pointer)
+                    .on_press(move |st: &mut AppState| st.open_composer_for_job(item_id))
+                    .child(Badge::new(label).variant(BadgeVariant::Subtle).build(k)),
+            );
+        }
+        let detail_top = detail_top
+            .child(
+                Button::new("Propose")
+                    .icon(&ic::PENCIL_LINE)
+                    .variant(ButtonVariant::Neutral)
+                    .control_size(ControlSize::Regular)
+                    .on_press(move |st: &mut AppState| st.open_composer_for_job(item_id))
+                    .build(k)
+                    .key("draft-proposal-btn"),
+            )
             .child(
                 Button::new("Open")
                     .icon(&ic::SQUARE_ARROW_TOP_RIGHT)
@@ -625,7 +635,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>, k: &Kit, compact: bool, integra
                 item.job
                     .offers_count
                     .map(|n| n.to_string())
-                    .unwrap_or_else(|| "—".into()),
+                    .unwrap_or_else(|| "-".into()),
                 true,
                 k,
             ))
@@ -742,13 +752,6 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>, k: &Kit, compact: bool, integra
                 row()
                     .gap(6.0)
                     .center_y()
-                    .child(Keybind::new(&["P"]).build(k))
-                    .child(text("proposal").font(k.ty.small).color(k.c.text_faint)),
-            )
-            .child(
-                row()
-                    .gap(6.0)
-                    .center_y()
                     .child(Keybind::new(&["O"]).build(k))
                     .child(text("open").font(k.ty.small).color(k.c.text_faint)),
             );
@@ -788,20 +791,21 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>, k: &Kit, compact: bool, integra
             .min_w(0.0)
             .h_full()
             .min_h(0.0)
-            .center()
-            .child(
-                el().w_full().max_w(280.0).child(
-                    Callout::neutral()
-                        .icon(&ic::MAGNIFYING_GLASS)
-                        .title(if visible.is_empty() {
-                            "No job selected"
-                        } else {
-                            "Select a job to read details"
-                        })
-                        .description("Pick a listing from the list")
-                        .build(k),
-                ),
-            )
+            .child(empty_state(
+                "inbox-detail-empty",
+                &ic::MAGNIFYING_GLASS,
+                if visible.is_empty() {
+                    "No job selected"
+                } else {
+                    "Select a job to read details"
+                },
+                if visible.is_empty() {
+                    "There are no matching listings in this view."
+                } else {
+                    "Pick a listing from the list to read its full description."
+                },
+                k,
+            ))
     };
 
     row()

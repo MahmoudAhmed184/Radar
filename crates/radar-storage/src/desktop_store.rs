@@ -43,11 +43,11 @@ pub enum JobListFilter {
 }
 
 /// Local desktop SQLite (WAL mode) repository mirroring synced/fallback jobs,
-/// filter profiles, quiet hours, local fallback config, AND reserved v2 schema tables:
-/// `past_proposals`, `default_templates`, `system_prompts`, `drafts`.
+/// filter profiles, quiet hours, local fallback config, and v2 drafting tables:
+/// `proposals`, `prompt_templates`, `system_prompts`, `drafts`, and `ai_settings`.
 #[derive(Clone)]
 pub struct DesktopStore {
-    conn: Arc<Mutex<Connection>>,
+    pub(crate) conn: Arc<Mutex<Connection>>,
 }
 
 impl DesktopStore {
@@ -143,19 +143,7 @@ impl DesktopStore {
                 alerts_muted INTEGER NOT NULL DEFAULT 0
             );
 
-            -- Reserved v2 tables (created in v1 migrations; no v2 UI or Gemini calls yet)
-            CREATE TABLE IF NOT EXISTS past_proposals (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                platform TEXT NOT NULL,
-                external_job_id TEXT,
-                title TEXT NOT NULL,
-                body TEXT NOT NULL,
-                outcome TEXT,
-                bid_amount REAL,
-                currency TEXT,
-                created_at TEXT NOT NULL
-            );
-
+            -- Reserved v2 tables (ADR 0001: `past_proposals` replaced by `proposals`)
             CREATE TABLE IF NOT EXISTS default_templates (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 name TEXT NOT NULL UNIQUE,
@@ -280,6 +268,9 @@ impl DesktopStore {
                 params![platform.as_str()],
             )?;
         }
+
+        let mut conn = conn;
+        crate::proposal_store::migrate_proposals_and_ai(&mut conn)?;
 
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),

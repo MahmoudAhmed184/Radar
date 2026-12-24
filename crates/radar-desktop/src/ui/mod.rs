@@ -1,6 +1,10 @@
+pub mod ai_actions;
+pub mod composer;
 pub mod filters;
 pub mod inbox;
+pub mod proposals;
 pub mod settings;
+pub mod settings_ai;
 pub mod state;
 pub mod theme;
 
@@ -57,8 +61,11 @@ fn platform_row_status(plat: Platform, st: HealthStatus, k: &Kit) -> RowStatus {
 
 pub fn poll(s: &mut AppState, now: f64, tx: &mut Tx) -> bool {
     let drained = s.drain_test_notification_result();
+    let ai_drained = s.drain_ai_async_result();
+    let bridge_drained = s.drain_bridge_async_result();
+    let test_drained = s.drain_gemini_test_async_result();
     let toasts_dirty = s.poll_toasts(now, tx);
-    drained || toasts_dirty
+    drained || ai_drained || bridge_drained || test_drained || toasts_dirty
 }
 
 fn build_delete_confirm_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
@@ -155,9 +162,9 @@ fn build_command_palette(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
         },
         CmdEntry {
             key: "cmd-go-proposals",
-            label: "Go to Proposals",
+            label: "Go to Applications",
             glyph: &ic::CIRCLE_CHECK,
-            keys: &["G", "P"],
+            keys: &["G", "A"],
             action: |st| {
                 st.sidebar_view = SidebarView::Proposals;
                 st.cmd_palette_open = false;
@@ -243,7 +250,7 @@ fn build_toasts(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
     for entry in s.toasts.entries() {
         let tid = entry.id;
         let mut toast = Toast::new(format!("toast-{tid}"), entry.options.message.clone())
-            .width(260.0)
+            .width(380.0)
             .on_close(move |st: &mut AppState| st.dismiss_toast(tid));
         if let Some(undo_id) = entry.options.undo_job_id {
             toast = toast.action(k, "Undo", true, move |st: &mut AppState, _| {
@@ -359,7 +366,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
             st.ensure_valid_selection();
         });
 
-    let proposals_row = SidebarRow::new("Proposals")
+    let proposals_row = SidebarRow::new("Applications")
         .icon(&ic::CIRCLE_CHECK)
         .selected(s.sidebar_view == SidebarView::Proposals)
         .status(count_badge(proposals_count))
@@ -560,25 +567,25 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
             &ic::NOTIFICATIONS,
             IconButtonVariant::Ghost,
             "Mute alerts",
-            "Desktop alerts on — click to pause".to_string(),
+            "Desktop alerts on. Click to pause".to_string(),
         ),
         AlertDeliveryStatus::Paused => (
             &ic::CIRCLE_BAN_SIGN,
             IconButtonVariant::Neutral,
             "Enable alerts",
-            "Desktop alerts paused — click to resume".to_string(),
+            "Desktop alerts paused. Click to resume".to_string(),
         ),
         AlertDeliveryStatus::QuietHours => (
             &ic::NOTIFICATIONS,
             IconButtonVariant::Outline,
             "Mute alerts (quiet hours active)",
-            format!("Quiet hours active ({quiet_window}) — click to pause alerts"),
+            format!("Quiet hours active ({quiet_window}). Click to pause alerts"),
         ),
         AlertDeliveryStatus::PausedAndQuietHours => (
             &ic::CIRCLE_BAN_SIGN,
             IconButtonVariant::Danger,
             "Enable alerts (quiet hours active)",
-            format!("Alerts paused and quiet hours active ({quiet_window}) — click to resume"),
+            format!("Alerts paused and quiet hours active ({quiet_window}). Click to resume"),
         ),
     };
 
@@ -655,7 +662,11 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         sidebar
     };
 
-    let workspace = inbox::view(s, cx, k, compact, integrated);
+    let workspace = if s.sidebar_view == SidebarView::Proposals {
+        proposals::view(s, k, compact)
+    } else {
+        inbox::view(s, cx, k, compact, integrated)
+    };
 
     let mut split_builder = SplitView::new(workspace)
         .key("radar-root")
@@ -743,8 +754,13 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     };
 
     // Mount modal dialogs, confirm alert, command palette, and toast stack at the window root.
-    settings::build_dialog(s, k, &mut layer);
+    let (win_w, win_h) = cx.window_size();
+    settings::build_dialog(s, k, win_w, win_h, &mut layer);
+    settings_ai::build_system_prompt_editor(s, k, &mut layer);
+    settings_ai::build_template_editor(s, k, &mut layer);
     filters::build_dialog(s, k, &mut layer);
+    composer::build_dialog(s, k, &mut layer);
+    composer::build_privacy_dialog(s, k, &mut layer);
     build_delete_confirm_dialog(s, k, &mut layer);
     build_command_palette(s, k, &mut layer);
     build_toasts(s, k, &mut layer);

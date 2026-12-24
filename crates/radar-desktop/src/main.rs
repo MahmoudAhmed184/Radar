@@ -58,6 +58,10 @@ fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if s.settings_open
         || s.filter_form_open
         || s.cmd_palette_open
+        || s.composer.is_some()
+        || s.gemini_privacy_dialog_open
+        || s.sys_prompt_editor.is_some()
+        || s.tpl_editor.is_some()
         || s.confirm_delete_filter.is_some()
         || s.search_query.focused
     {
@@ -75,13 +79,6 @@ fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         Key::Text(ch) if ch.eq_ignore_ascii_case("b") => {
             if let Some(id) = s.selected_job_id {
                 s.toggle_job_bookmarked(id);
-                return true;
-            }
-            false
-        }
-        Key::Text(ch) if ch.eq_ignore_ascii_case("p") => {
-            if let Some(id) = s.selected_job_id {
-                s.toggle_job_applied(id);
                 return true;
             }
             false
@@ -177,11 +174,35 @@ fn main() {
             Arc::new(WreqTransport::chrome_default().expect("failed to init wreq transport"));
         let clock = Arc::new(SystemClock);
         let sink = Arc::new(RuneNotificationTraySink::new(Arc::clone(&tray_slot)));
-        let engine = DesktopEngine::new(store, transport, clock, sink);
+        let engine = DesktopEngine::new(store.clone(), transport.clone(), clock, sink);
 
-        let kwallet_ready = SecretStore::open_default().has_gemini_api_key().is_ok();
-
+        let secrets = SecretStore::open_default();
+        let kwallet_ready = secrets.has_gemini_api_key().is_ok();
+        let bridge_server = radar_desktop::BridgeServer::new(store.clone(), secrets.clone());
+        let bridge_cfg = store.get_ai_settings().unwrap_or_default();
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        if bridge_cfg.bridge_enabled {
+            let bs = bridge_server.clone();
+            let brx = shutdown_rx.clone();
+            let port = bridge_cfg.bridge_port;
+            rt.spawn(async move {
+                match radar_desktop::BridgeServer::bind_loopback(
+                    std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+                    port,
+                )
+                .await
+                {
+                    Ok(listener) => {
+                        if let Err(err) = bs.serve(listener, brx).await {
+                            tracing::warn!(error = %err, "loopback bridge stopped with error");
+                        }
+                    }
+                    Err(err) => {
+                        tracing::warn!(port, error = %err, "failed to bind loopback bridge");
+                    }
+                }
+            });
+        }
         let sse_engine = engine.clone();
         let sse_rx = shutdown_rx.clone();
         rt.spawn(async move {
@@ -189,11 +210,16 @@ fn main() {
         });
         engine.spawn_local_fallback_loops(rt.handle(), shutdown_rx);
 
-        init_state_cell = Some(AppState::from_engine(
-            engine.clone(),
-            rt.handle().clone(),
-            kwallet_ready,
-        ));
+        let mut app_state =
+            AppState::from_engine(engine.clone(), rt.handle().clone(), kwallet_ready);
+        app_state.secrets = secrets;
+        app_state.clipboard = Arc::new(radar_desktop::SystemClipboard);
+        app_state.url_launcher = Arc::new(radar_desktop::SystemUrlLauncher);
+        app_state.bridge_dispatch = Some(Arc::new(bridge_server.clone()));
+        app_state.bridge_server = Some(bridge_server);
+        app_state.ai_http_transport = Some(transport);
+        app_state.reload_ai_from_store();
+        init_state_cell = Some(app_state);
         live_engine_opt = Some(engine);
         shutdown_tx_opt = Some(shutdown_tx);
         rt_opt = Some(rt);
@@ -312,9 +338,71 @@ fn main() {
                 s.seed_demo_data();
                 s.cmd_palette_open = true;
             }),
+            ("composer", |s: &mut AppState| {
+                s.seed_demo_data();
+                s.open_composer_for_job(1);
+                s.set_composer_mode(radar_core::ExecutionMode::WebBridge);
+            }),
+            ("composer-light", |s: &mut AppState| {
+                s.seed_demo_data();
+                s.theme_mode = ThemeMode::Light;
+                s.open_composer_for_job(1);
+                s.set_composer_mode(radar_core::ExecutionMode::WebBridge);
+            }),
+            ("composer-direct", |s: &mut AppState| {
+                s.seed_demo_data();
+                s.open_composer_for_job(1);
+                s.set_composer_mode(radar_core::ExecutionMode::DirectApi);
+            }),
+            ("proposals", |s: &mut AppState| {
+                s.seed_demo_data();
+                s.sidebar_view = radar_desktop::ui::state::SidebarView::Proposals;
+                s.proposals_tab = radar_desktop::ui::state::ProposalsTab::Submitted;
+            }),
+            ("proposals-drafts", |s: &mut AppState| {
+                s.seed_demo_data();
+                s.sidebar_view = radar_desktop::ui::state::SidebarView::Proposals;
+                s.proposals_tab = radar_desktop::ui::state::ProposalsTab::Drafts;
+            }),
+            ("proposals-empty", |s: &mut AppState| {
+                s.seed_demo_data();
+                s.submitted_proposals.clear();
+                s.all_drafts.clear();
+                s.sidebar_view = radar_desktop::ui::state::SidebarView::Proposals;
+                s.proposals_tab = radar_desktop::ui::state::ProposalsTab::Submitted;
+            }),
+            ("bookmarked-empty", |s: &mut AppState| {
+                s.seed_demo_data();
+                for j in &mut s.jobs {
+                    j.is_bookmarked = false;
+                }
+                s.sidebar_view = radar_desktop::ui::state::SidebarView::Bookmarked;
+                s.selected_job_id = None;
+            }),
+            ("composer-empty", |s: &mut AppState| {
+                s.seed_demo_data();
+                s.submitted_proposals.clear();
+                s.all_drafts.clear();
+                s.open_composer_for_job(1);
+                s.set_composer_mode(radar_core::ExecutionMode::WebBridge);
+            }),
+            ("settings-drafting", |s: &mut AppState| {
+                s.seed_demo_data();
+                s.open_settings(SettingsTab::Drafting);
+            }),
+            ("settings-drafting-light", |s: &mut AppState| {
+                s.seed_demo_data();
+                s.theme_mode = ThemeMode::Light;
+                s.open_settings(SettingsTab::Drafting);
+            }),
+            ("template-editor", |s: &mut AppState| {
+                s.seed_demo_data();
+                s.open_settings(SettingsTab::Drafting);
+                s.open_edit_template_editor(1);
+            }),
         ],
         ..AppSpec::new(
-            "Radar — Freelance Job Monitor",
+            "Radar: Freelance Job Monitor",
             (1220.0, 760.0),
             init_app_state,
             radar_desktop::ui::view,
@@ -376,9 +464,9 @@ fn main() {
 
         let tray_spec = TraySpec::new(APP_ID, "Radar", tray_icon_rgba(initial_unread > 0))
             .tooltip(match initial_unread {
-                0 => "Radar — monitoring".to_string(),
-                1 => "Radar — 1 unread job".to_string(),
-                n => format!("Radar — {n} unread jobs"),
+                0 => "Radar: monitoring".to_string(),
+                1 => "Radar: 1 unread job".to_string(),
+                n => format!("Radar: {n} unread jobs"),
             })
             .menu(tray_menu(initial_paused));
 

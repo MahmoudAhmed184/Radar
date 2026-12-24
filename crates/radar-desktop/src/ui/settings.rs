@@ -12,7 +12,7 @@ use rune_kit::{
 };
 use rune_theme_opencode::icons as ic;
 
-fn group_card(k: &Kit, rows: Vec<El>) -> El {
+pub(crate) fn group_card(k: &Kit, rows: Vec<El>) -> El {
     let mut card = col()
         .w_full()
         .min_w(0.0)
@@ -29,7 +29,12 @@ fn group_card(k: &Kit, rows: Vec<El>) -> El {
     card
 }
 
-fn setting_row(label: impl Into<String>, desc: Option<&str>, trailing: El, k: &Kit) -> El {
+pub(crate) fn setting_row(
+    label: impl Into<String>,
+    desc: Option<&str>,
+    trailing: El,
+    k: &Kit,
+) -> El {
     let mut left = col()
         .gap(2.0)
         .grow(1.0)
@@ -52,6 +57,19 @@ fn setting_row(label: impl Into<String>, desc: Option<&str>, trailing: El, k: &K
         .center_y()
         .child(left)
         .child(trailing)
+}
+
+pub(crate) fn section_header(title: &'static str, actions: Option<El>, k: &Kit) -> El {
+    let mut r = row().w_full().center_y().child(
+        text(title)
+            .font(k.ty.small_medium)
+            .color(k.c.text_muted)
+            .single_line(),
+    );
+    if let Some(act) = actions {
+        r = r.child(spacer()).child(act);
+    }
+    r
 }
 
 fn time_input(
@@ -196,6 +214,7 @@ fn tab_icon(tab: SettingsTab) -> &'static rune::Icon {
         SettingsTab::Server => &ic::SERVER,
         SettingsTab::Sources => &ic::GLOBE,
         SettingsTab::Storage => &ic::LOCK,
+        SettingsTab::Drafting => &ic::SLIDERS,
     }
 }
 
@@ -674,10 +693,12 @@ fn storage_pane(s: &AppState, k: &Kit) -> El {
 }
 
 /// Builds the T3 Code–style 2-pane modal Settings dialog (`rune_kit::Dialog`).
-pub fn build_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
+pub fn build_dialog(s: &AppState, k: &Kit, win_w: f32, win_h: f32, layer: &mut Vec<El>) {
     if !s.settings_open {
         return;
     }
+    let modal_w = (win_w - 48.0).clamp(780.0, 960.0);
+    let modal_h = (win_h - 48.0).clamp(540.0, 680.0);
 
     let conn_dot = match &s.connection_state {
         ServerConnectionState::Connected { .. } => success_color(k),
@@ -692,7 +713,7 @@ pub fn build_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
         .key("settings-nav")
         .w(196.0)
         .h_full()
-        .fill(k.c.layer_01)
+        .fill(k.c.page)
         .px(12.0)
         .py(16.0)
         .gap(4.0)
@@ -715,6 +736,7 @@ pub fn build_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
             SettingsTab::Server => "settings-tab-server",
             SettingsTab::Sources => "settings-tab-sources",
             SettingsTab::Storage => "settings-tab-storage",
+            SettingsTab::Drafting => "settings-tab-drafting",
         };
         let mut r = row()
             .key(key)
@@ -766,6 +788,9 @@ pub fn build_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
         SettingsTab::Server => server_pane(s, k).key("settings-pane-server"),
         SettingsTab::Sources => sources_pane(s, k).key("settings-pane-sources"),
         SettingsTab::Storage => storage_pane(s, k).key("settings-pane-storage"),
+        SettingsTab::Drafting => {
+            crate::ui::settings_ai::pane(s, k, layer).key("settings-pane-drafting")
+        }
     };
 
     let body = row()
@@ -834,8 +859,8 @@ pub fn build_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
 
     Dialog::new("settings", "Settings")
         .open(true)
-        .width(780.0)
-        .height(540.0)
+        .width(modal_w)
+        .height(modal_h)
         .header(false)
         .on_close(|st: &mut AppState| st.settings_open = false)
         .child(body)

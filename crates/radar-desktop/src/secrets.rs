@@ -1,10 +1,26 @@
+use rand::Rng;
 use rune::credentials::{CredentialError, Credentials};
 
 const SERVICE_PREFIX: &str = "dev.radar.desktop";
+/// `SecretStore` slot for Direct Gemini API key (`dev.radar.desktop.gemini-helium`).
+pub const GEMINI_API_KEY_SLOT: &str = "gemini-helium";
+/// Canonical `#14` `SecretStore` slot for the loopback bridge bearer token (`dev.radar.desktop.radar-bridge-token`).
+pub const BRIDGE_TOKEN_SLOT: &str = "radar-bridge-token";
+
+/// Generates a 256-bit random hex bearer token for the loopback WebSocket bridge.
+pub fn generate_bridge_token() -> String {
+    let mut bytes = [0u8; 32];
+    let mut rng = rand::rng();
+    rng.fill_bytes(&mut bytes);
+    let mut out = String::with_capacity(64);
+    for b in bytes {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
+}
 
 /// KWallet / Linux Secret Service wrapper backed by Rune's native credentials bridge.
-/// In v1 this provides the secure secret-storage hook so v2 (`gemini-helium` API keys, etc.)
-/// never touches plaintext SQLite or config files.
+/// Keeps `gemini-helium` API keys and `radar-bridge-token` strictly out of SQLite.
 #[derive(Clone)]
 pub struct SecretStore {
     creds: Credentials,
@@ -53,8 +69,39 @@ impl SecretStore {
         self.creds.delete(&Self::service_name(slot))
     }
 
-    /// Checks whether the reserved v2 Gemini API key slot currently exists (without exposing it).
+    /// Checks whether the Gemini API key slot currently exists (without exposing it).
     pub fn has_gemini_api_key(&self) -> Result<bool, CredentialError> {
-        Ok(self.read_secret("gemini-helium")?.is_some())
+        Ok(self.read_secret(GEMINI_API_KEY_SLOT)?.is_some())
+    }
+
+    pub fn read_gemini_api_key(&self) -> Result<Option<String>, CredentialError> {
+        self.read_secret(GEMINI_API_KEY_SLOT)
+    }
+
+    pub fn store_gemini_api_key(&self, key: &str) -> Result<(), CredentialError> {
+        self.store_secret(GEMINI_API_KEY_SLOT, "gemini", key.trim())
+    }
+
+    pub fn delete_gemini_api_key(&self) -> Result<bool, CredentialError> {
+        self.delete_secret(GEMINI_API_KEY_SLOT)
+    }
+
+    /// Returns the existing bridge pairing token or creates and stores a new one.
+    pub fn get_or_create_bridge_token(&self) -> Result<String, CredentialError> {
+        if let Some(existing) = self.read_secret(BRIDGE_TOKEN_SLOT)?
+            && !existing.trim().is_empty()
+        {
+            return Ok(existing);
+        }
+        let token = generate_bridge_token();
+        self.store_secret(BRIDGE_TOKEN_SLOT, "bridge", &token)?;
+        Ok(token)
+    }
+
+    /// Replaces the bridge pairing token in KWallet with a freshly generated token.
+    pub fn rotate_bridge_token(&self) -> Result<String, CredentialError> {
+        let token = generate_bridge_token();
+        self.store_secret(BRIDGE_TOKEN_SLOT, "bridge", &token)?;
+        Ok(token)
     }
 }

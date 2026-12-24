@@ -151,14 +151,11 @@ fn inbox_pills_auto_read_card_actions_undo_and_views() {
     // Detail header stays clean (only Open button, no duplicate action buttons inside detail-top-bar).
     assert!(has_elem_inside(&rt, "detail-top-bar", "open-in-browser"));
     assert!(!has_elem_inside(&rt, "detail-top-bar", "job-bookmark-2"));
-    assert!(!has_elem_inside(&rt, "detail-top-bar", "job-proposal-2"));
     assert!(!has_elem_inside(&rt, "detail-top-bar", "job-trash-2"));
 
-    // Bookmark & Proposal toggles update sidebar views.
+    // Bookmark toggle updates sidebar views.
     tap(&mut rt, "job-bookmark-1");
-    tap(&mut rt, "job-proposal-1");
     assert_eq!(rt.state.bookmarked_count(), 2);
-    assert_eq!(rt.state.proposals_count(), 1);
 
     tap(&mut rt, "nav-bookmarked");
     assert!(!has_elem(&rt, "inbox-pills"));
@@ -167,7 +164,12 @@ fn inbox_pills_auto_read_card_actions_undo_and_views() {
 
     tap(&mut rt, "nav-proposals");
     assert!(!has_elem(&rt, "inbox-pills"));
-    assert!(has_elem(&rt, "job-row-1"));
+    assert!(has_elem(&rt, "view-proposals"));
+    assert!(has_elem(&rt, "proposals-tab-submitted"));
+    assert!(has_elem(&rt, "proposals-tab-drafts"));
+    assert!(has_elem(&rt, "submitted-row-1"));
+    tap(&mut rt, "proposals-tab-drafts");
+    assert!(has_elem(&rt, "draft-row-1"));
 
     // Trash soft-hides job 1 and shows Undo toast; clicking Undo restores it.
     tap(&mut rt, "nav-inbox");
@@ -716,8 +718,8 @@ fn sidebar_right_axis_alignment_search_spacing_and_dialog_sizing() {
     let mut rt_settings = Runtime::new(s_settings, view, (960.0, 620.0), env);
     rt_settings.frame(0.0);
     let sd = rect_of(&rt_settings, "settings-dialog");
-    assert_near("settings width", sd[2], 780.0, 1.0);
-    assert_near("settings height", sd[3], 540.0, 1.0);
+    assert_near("settings width", sd[2], 912.0, 1.0);
+    assert_near("settings height", sd[3], 572.0, 1.0);
     assert!(sd[0] >= 16.0 && sd[0] + sd[2] <= 944.5);
     assert!(sd[1] >= 16.0 && sd[1] + sd[3] <= 604.5);
 

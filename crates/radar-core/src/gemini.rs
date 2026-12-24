@@ -1,0 +1,545 @@
+use crate::proposal::{
+    GEMINI_DEFAULT_MAX_OUTPUT_TOKENS, GEMINI_DEFAULT_TEMPERATURE, GEMINI_TIMEOUT_SECS,
+    ThinkingLevel,
+};
+use crate::seams::{HttpRequest, HttpTransport, TransportError};
+use serde::{Deserialize, Serialize};
+use std::time::Duration;
+use thiserror::Error;
+
+/// Error categories for Direct Gemini API requests (no automatic retry).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GeminiErrorCategory {
+    Authentication,
+    RateLimit,
+    Timeout,
+    Network,
+    Server,
+    Safety,
+    MaxTokens,
+    EmptyOutput,
+    Provider,
+}
+
+#[derive(Debug, Clone, Error, PartialEq, Eq)]
+#[error("{message}")]
+pub struct GeminiError {
+    pub category: GeminiErrorCategory,
+    pub status: Option<u16>,
+    pub reason: Option<String>,
+    pub message: String,
+}
+
+impl GeminiError {
+    pub fn new(
+        category: GeminiErrorCategory,
+        status: Option<u16>,
+        reason: Option<String>,
+        message: impl Into<String>,
+    ) -> Self {
+        Self {
+            category,
+            status,
+            reason,
+            message: message.into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct GeminiRequest {
+    pub api_key: String,
+    pub model_id: String,
+    pub system_prompt: String,
+    pub user_prompt: String,
+    pub thinking_level: Option<ThinkingLevel>,
+    pub temperature: Option<f64>,
+    pub max_output_tokens: Option<u32>,
+    pub timeout: Duration,
+}
+
+impl GeminiRequest {
+    pub fn new(
+        api_key: impl Into<String>,
+        model_id: impl Into<String>,
+        system_prompt: impl Into<String>,
+        user_prompt: impl Into<String>,
+    ) -> Self {
+        Self {
+            api_key: api_key.into(),
+            model_id: model_id.into(),
+            system_prompt: system_prompt.into(),
+            user_prompt: user_prompt.into(),
+            thinking_level: Some(ThinkingLevel::Low),
+            temperature: GEMINI_DEFAULT_TEMPERATURE,
+            max_output_tokens: Some(GEMINI_DEFAULT_MAX_OUTPUT_TOKENS),
+            timeout: Duration::from_secs(GEMINI_TIMEOUT_SECS),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GeminiResponse {
+    pub output: String,
+    pub finish_reason: Option<String>,
+}
+
+/// Builds the Gemini `generateContent` endpoint URL for the given model ID.
+pub fn gemini_endpoint_url(model_id: &str) -> String {
+    let trimmed = model_id.trim();
+    let trimmed = trimmed.strip_prefix("models/").unwrap_or(trimmed);
+    let encoded: String = url::form_urlencoded::byte_serialize(trimmed.as_bytes()).collect();
+    format!("https://generativelanguage.googleapis.com/v1beta/models/{encoded}:generateContent")
+}
+
+/// Serializes a `GeminiRequest` into the official `generateContent` JSON body.
+/// Only sends `temperature` and `maxOutputTokens` when configured. Uses
+/// `generationConfig.thinkingConfig.thinkingLevel` (never legacy `thinking_budget`).
+pub fn build_gemini_body(req: &GeminiRequest) -> serde_json::Value {
+    let mut gen_cfg = serde_json::Map::new();
+    if let Some(level) = req.thinking_level {
+        gen_cfg.insert(
+            "thinkingConfig".to_string(),
+            serde_json::json!({ "thinkingLevel": level.as_str() }),
+        );
+    }
+    if let Some(temp) = req.temperature {
+        gen_cfg.insert("temperature".to_string(), serde_json::json!(temp));
+    }
+    if let Some(max_tok) = req.max_output_tokens {
+        gen_cfg.insert("maxOutputTokens".to_string(), serde_json::json!(max_tok));
+    }
+
+    let mut body = serde_json::json!({
+        "contents": [
+            {
+                "role": "user",
+                "parts": [{ "text": req.user_prompt }]
+            }
+        ],
+        "generationConfig": serde_json::Value::Object(gen_cfg)
+    });
+    if !req.system_prompt.trim().is_empty() {
+        body["systemInstruction"] = serde_json::json!({
+            "parts": [{ "text": req.system_prompt.trim() }]
+        });
+    }
+    body
+}
+
+fn build_http_request(req: &GeminiRequest) -> HttpRequest {
+    let url = gemini_endpoint_url(&req.model_id);
+    let body = build_gemini_body(req).to_string();
+    HttpRequest::post(url, body)
+        .with_header("content-type", "application/json")
+        .with_header("x-goog-api-key", req.api_key.trim())
+        .with_timeout(if req.timeout.is_zero() {
+            Duration::from_secs(GEMINI_TIMEOUT_SECS)
+        } else {
+            req.timeout
+        })
+}
+
+fn classify_http_error(status: u16, body: &str) -> GeminiError {
+    let parsed_err = serde_json::from_str::<serde_json::Value>(body)
+        .ok()
+        .and_then(|v| v.get("error").cloned());
+    let parsed_msg = parsed_err
+        .as_ref()
+        .and_then(|e| e.get("message"))
+        .and_then(|m| m.as_str())
+        .map(ToOwned::to_owned);
+    let parsed_reason = parsed_err
+        .as_ref()
+        .and_then(|e| e.get("status"))
+        .and_then(|s| s.as_str())
+        .map(ToOwned::to_owned);
+    let category = match status {
+        401 | 403 => GeminiErrorCategory::Authentication,
+        429 => GeminiErrorCategory::RateLimit,
+        500..=599 => GeminiErrorCategory::Server,
+        _ => GeminiErrorCategory::Provider,
+    };
+    let msg = parsed_msg.unwrap_or_else(|| format!("Gemini API returned HTTP {status}"));
+    GeminiError::new(category, Some(status), parsed_reason, msg)
+}
+
+fn map_transport_error(err: TransportError) -> GeminiError {
+    match err {
+        TransportError::Timeout(dur) => GeminiError::new(
+            GeminiErrorCategory::Timeout,
+            None,
+            Some("TIMEOUT".into()),
+            format!("Gemini request timed out after {}s", dur.as_secs()),
+        ),
+        other => GeminiError::new(
+            GeminiErrorCategory::Network,
+            None,
+            None,
+            format!("Gemini network error: {other}"),
+        ),
+    }
+}
+
+const SAFETY_FINISH_REASONS: &[&str] = &["BLOCKLIST", "PROHIBITED_CONTENT", "SAFETY", "SPII"];
+
+/// Parses a Gemini `generateContent` JSON body, skipping `thought: true` parts and
+/// reporting `promptFeedback.blockReason` plus safety / `MAX_TOKENS` finish reasons.
+pub fn parse_gemini_response(body: &str) -> Result<GeminiResponse, GeminiError> {
+    let payload: serde_json::Value = serde_json::from_str(body).map_err(|err| {
+        GeminiError::new(
+            GeminiErrorCategory::Provider,
+            Some(200),
+            None,
+            format!("Invalid Gemini JSON response: {err}"),
+        )
+    })?;
+
+    let candidates = payload
+        .get("candidates")
+        .and_then(|c| c.as_array())
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+
+    if candidates.is_empty() {
+        if let Some(block_reason) = payload
+            .get("promptFeedback")
+            .and_then(|pf| pf.get("blockReason"))
+            .and_then(|br| br.as_str())
+            .filter(|s| !s.trim().is_empty())
+        {
+            return Err(GeminiError::new(
+                GeminiErrorCategory::Safety,
+                Some(200),
+                Some(block_reason.to_string()),
+                format!("Prompt blocked by Gemini safety filter ({block_reason})"),
+            ));
+        }
+        return Err(GeminiError::new(
+            GeminiErrorCategory::EmptyOutput,
+            Some(200),
+            None,
+            "Gemini returned no candidates.",
+        ));
+    }
+
+    let first = &candidates[0];
+    let finish_reason = first
+        .get("finishReason")
+        .and_then(|r| r.as_str())
+        .map(ToOwned::to_owned);
+
+    let mut texts = Vec::new();
+    if let Some(parts) = first
+        .get("content")
+        .and_then(|c| c.get("parts"))
+        .and_then(|p| p.as_array())
+    {
+        for part in parts {
+            // Skip reasoning/thinking tokens emitted by thinking-enabled Gemini models.
+            if part.get("thought").and_then(|t| t.as_bool()) == Some(true) {
+                continue;
+            }
+            if let Some(t) = part.get("text").and_then(|t| t.as_str()) {
+                let trimmed = t.trim();
+                if !trimmed.is_empty() {
+                    texts.push(trimmed);
+                }
+            }
+        }
+    }
+
+    let output = texts.join("\n").trim().to_string();
+
+    if let Some(ref reason) = finish_reason {
+        let upper = reason.to_ascii_uppercase();
+        if SAFETY_FINISH_REASONS.contains(&upper.as_str()) {
+            return Err(GeminiError::new(
+                GeminiErrorCategory::Safety,
+                Some(200),
+                Some(upper.clone()),
+                format!("Generation stopped by Gemini safety filter ({upper})."),
+            ));
+        }
+        if upper == "MAX_TOKENS" && output.is_empty() {
+            return Err(GeminiError::new(
+                GeminiErrorCategory::MaxTokens,
+                Some(200),
+                Some(upper),
+                "Gemini hit maxOutputTokens before producing proposal text. Increase maxOutputTokens in Settings -> Drafting.",
+            ));
+        }
+        if upper == "MAX_TOKENS" && !output.is_empty() {
+            return Err(GeminiError::new(
+                GeminiErrorCategory::MaxTokens,
+                Some(200),
+                Some(upper),
+                "Gemini hit maxOutputTokens and stopped early. Increase maxOutputTokens in Settings -> Drafting.",
+            ));
+        }
+    }
+
+    if output.is_empty() {
+        return Err(GeminiError::new(
+            GeminiErrorCategory::EmptyOutput,
+            Some(200),
+            finish_reason,
+            "Gemini returned an empty proposal.",
+        ));
+    }
+
+    Ok(GeminiResponse {
+        output,
+        finish_reason,
+    })
+}
+
+/// Executes a single Direct Gemini API call with zero automatic retries.
+pub async fn generate_with_gemini(
+    transport: &dyn HttpTransport,
+    req: &GeminiRequest,
+) -> Result<GeminiResponse, GeminiError> {
+    if req.api_key.trim().is_empty() {
+        return Err(GeminiError::new(
+            GeminiErrorCategory::Authentication,
+            None,
+            None,
+            "Gemini API key is missing. Add it in Settings -> Drafting.",
+        ));
+    }
+    if req.model_id.trim().is_empty() {
+        return Err(GeminiError::new(
+            GeminiErrorCategory::Provider,
+            None,
+            None,
+            "Gemini model ID cannot be empty.",
+        ));
+    }
+
+    let http_req = build_http_request(req);
+    let resp = transport
+        .post(http_req)
+        .await
+        .map_err(map_transport_error)?;
+    if !(200..300).contains(&resp.status) {
+        return Err(classify_http_error(resp.status, &resp.body));
+    }
+    parse_gemini_response(&resp.body)
+}
+
+/// Sends a minimal `generateContent` ping using the configured model ID.
+/// HTTP 200 is treated as verified even if thinking consumes all output tokens.
+pub async fn test_gemini_connection(
+    transport: &dyn HttpTransport,
+    api_key: &str,
+    model_id: &str,
+) -> Result<(), GeminiError> {
+    if api_key.trim().is_empty() {
+        return Err(GeminiError::new(
+            GeminiErrorCategory::Authentication,
+            None,
+            None,
+            "Gemini API key is missing.",
+        ));
+    }
+    if model_id.trim().is_empty() {
+        return Err(GeminiError::new(
+            GeminiErrorCategory::Provider,
+            None,
+            None,
+            "Gemini model ID cannot be empty.",
+        ));
+    }
+    let mut req = GeminiRequest::new(api_key, model_id, "", "Reply with OK.");
+    req.thinking_level = Some(ThinkingLevel::Minimal);
+    req.temperature = None;
+    req.max_output_tokens = Some(16);
+    req.timeout = Duration::from_secs(GEMINI_TIMEOUT_SECS);
+    let resp = transport
+        .post(build_http_request(&req))
+        .await
+        .map_err(map_transport_error)?;
+    if resp.status == 200 {
+        return Ok(());
+    }
+    Err(classify_http_error(resp.status, &resp.body))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::seams::{BoxFuture, HttpResponse};
+    use std::collections::BTreeMap;
+    use std::sync::Mutex;
+
+    struct RecordingTransport {
+        response: Mutex<Option<Result<HttpResponse, TransportError>>>,
+        captured: Mutex<Option<HttpRequest>>,
+    }
+
+    impl RecordingTransport {
+        fn with_http(status: u16, body: &str) -> Self {
+            Self {
+                response: Mutex::new(Some(Ok(HttpResponse {
+                    status,
+                    url: "https://generativelanguage.googleapis.com".into(),
+                    headers: BTreeMap::new(),
+                    body: body.to_string(),
+                }))),
+                captured: Mutex::new(None),
+            }
+        }
+
+        fn with_err(err: TransportError) -> Self {
+            Self {
+                response: Mutex::new(Some(Err(err))),
+                captured: Mutex::new(None),
+            }
+        }
+    }
+
+    impl HttpTransport for RecordingTransport {
+        fn get(&self, _: HttpRequest) -> BoxFuture<'_, Result<HttpResponse, TransportError>> {
+            unreachable!()
+        }
+
+        fn post(&self, req: HttpRequest) -> BoxFuture<'_, Result<HttpResponse, TransportError>> {
+            *self.captured.lock().unwrap() = Some(req);
+            let res = self.response.lock().unwrap().take().unwrap();
+            Box::pin(async move { res })
+        }
+    }
+
+    #[tokio::test]
+    async fn sends_expected_headers_body_timeout_and_skips_thought_parts() {
+        let transport = RecordingTransport::with_http(
+            200,
+            r#"{"candidates":[{"finishReason":"STOP","content":{"parts":[{"thought":true,"text":"secret reasoning"},{"text":"Final proposal text."}]}}]}"#,
+        );
+        let req = GeminiRequest::new("test-key-123", "gemini-helium", "Sys prompt", "User prompt");
+        let resp = generate_with_gemini(&transport, &req).await.unwrap();
+        assert_eq!(resp.output, "Final proposal text.");
+
+        let captured = transport.captured.lock().unwrap().take().unwrap();
+        assert!(
+            captured
+                .url
+                .contains("/v1beta/models/gemini-helium:generateContent")
+        );
+        assert_eq!(
+            captured
+                .extra_headers
+                .get("x-goog-api-key")
+                .map(String::as_str),
+            Some("test-key-123")
+        );
+        assert_eq!(
+            captured
+                .extra_headers
+                .get("content-type")
+                .map(String::as_str),
+            Some("application/json")
+        );
+        assert_eq!(captured.timeout, Duration::from_secs(45));
+        let json: serde_json::Value =
+            serde_json::from_str(captured.body.as_deref().unwrap()).unwrap();
+        assert_eq!(json["systemInstruction"]["parts"][0]["text"], "Sys prompt");
+        assert_eq!(json["contents"][0]["parts"][0]["text"], "User prompt");
+        assert_eq!(
+            json["generationConfig"]["thinkingConfig"]["thinkingLevel"],
+            "low"
+        );
+        assert!(json["generationConfig"].get("thinking_budget").is_none());
+        assert!(json["generationConfig"].get("temperature").is_none());
+        assert_eq!(json["generationConfig"]["maxOutputTokens"], 8192);
+    }
+
+    #[test]
+    fn includes_temperature_only_when_set_and_omits_blank_max_tokens() {
+        let mut req = GeminiRequest::new("k", "gemini-helium", "", "hi");
+        req.thinking_level = Some(ThinkingLevel::High);
+        req.temperature = Some(0.7);
+        req.max_output_tokens = None;
+        let json = build_gemini_body(&req);
+        assert_eq!(
+            json["generationConfig"]["thinkingConfig"]["thinkingLevel"],
+            "high"
+        );
+        assert_eq!(json["generationConfig"]["temperature"], 0.7);
+        assert!(json["generationConfig"].get("maxOutputTokens").is_none());
+    }
+
+    #[tokio::test]
+    async fn classifies_safety_block_finish_reasons_max_tokens_and_http_errors() {
+        let blocked = r#"{"promptFeedback":{"blockReason":"SAFETY"},"candidates":[]}"#;
+        let err = parse_gemini_response(blocked).unwrap_err();
+        assert_eq!(err.category, GeminiErrorCategory::Safety);
+        assert_eq!(err.reason.as_deref(), Some("SAFETY"));
+
+        for reason in ["BLOCKLIST", "PROHIBITED_CONTENT", "SAFETY", "SPII"] {
+            let body = format!(
+                r#"{{"candidates":[{{"finishReason":"{reason}","content":{{"parts":[]}}}}]}}"#
+            );
+            let err = parse_gemini_response(&body).unwrap_err();
+            assert_eq!(err.category, GeminiErrorCategory::Safety);
+            assert_eq!(err.reason.as_deref(), Some(reason));
+        }
+
+        let max_tok = r#"{"candidates":[{"finishReason":"MAX_TOKENS","content":{"parts":[{"thought":true,"text":"thinking"}]}}]}"#;
+        assert_eq!(
+            parse_gemini_response(max_tok).unwrap_err().category,
+            GeminiErrorCategory::MaxTokens
+        );
+
+        let t401 = RecordingTransport::with_http(401, r#"{"error":{"message":"Invalid key"}}"#);
+        let req = GeminiRequest::new("bad", "gemini-helium", "", "hi");
+        assert_eq!(
+            generate_with_gemini(&t401, &req)
+                .await
+                .unwrap_err()
+                .category,
+            GeminiErrorCategory::Authentication
+        );
+
+        let t429 = RecordingTransport::with_http(429, r#"{"error":{"message":"Quota exceeded"}}"#);
+        assert_eq!(
+            generate_with_gemini(&t429, &req)
+                .await
+                .unwrap_err()
+                .category,
+            GeminiErrorCategory::RateLimit
+        );
+
+        let t500 = RecordingTransport::with_http(500, r#"{"error":{"message":"Server error"}}"#);
+        assert_eq!(
+            generate_with_gemini(&t500, &req)
+                .await
+                .unwrap_err()
+                .category,
+            GeminiErrorCategory::Server
+        );
+
+        let t_to = RecordingTransport::with_err(TransportError::Timeout(Duration::from_secs(45)));
+        assert_eq!(
+            generate_with_gemini(&t_to, &req)
+                .await
+                .unwrap_err()
+                .category,
+            GeminiErrorCategory::Timeout
+        );
+    }
+
+    #[tokio::test]
+    async fn test_connection_accepts_http_200_with_empty_output() {
+        let transport = RecordingTransport::with_http(
+            200,
+            r#"{"candidates":[{"finishReason":"MAX_TOKENS","content":{"parts":[{"thought":true,"text":"thinking"}]}}]}"#,
+        );
+        assert!(
+            test_gemini_connection(&transport, "ok-key", "gemini-helium")
+                .await
+                .is_ok()
+        );
+    }
+}

@@ -191,6 +191,69 @@ impl HttpTransport for WreqTransport {
             Ok(response)
         })
     }
+
+    fn post(&self, req: HttpRequest) -> BoxFuture<'_, Result<HttpResponse, TransportError>> {
+        let client = self.client.clone();
+        Box::pin(async move {
+            let mut headers = HeaderMap::new();
+            for (k, v) in req.extra_headers {
+                if let (Ok(name), Ok(val)) = (
+                    HeaderName::from_bytes(k.as_bytes()),
+                    HeaderValue::from_str(&v),
+                ) {
+                    headers.insert(name, val);
+                }
+            }
+
+            let timeout = if req.timeout.is_zero() {
+                Duration::from_secs(45)
+            } else {
+                req.timeout
+            };
+            let request_url = req.url;
+            let body = req.body.unwrap_or_default();
+
+            let resp = client
+                .post(&request_url)
+                .headers(headers)
+                .body(body)
+                .timeout(timeout)
+                .send()
+                .await
+                .map_err(|err| {
+                    if err.is_timeout() {
+                        TransportError::Timeout(timeout)
+                    } else {
+                        TransportError::Network(err.to_string())
+                    }
+                })?;
+
+            let status = resp.status().as_u16();
+            let final_url = resp.uri().to_string();
+            let mut out_headers = BTreeMap::new();
+            for (name, value) in resp.headers() {
+                if let Ok(text) = value.to_str() {
+                    out_headers.insert(name.as_str().to_ascii_lowercase(), text.to_string());
+                }
+            }
+
+            let bytes = resp
+                .bytes()
+                .await
+                .map_err(|err| TransportError::Network(err.to_string()))?;
+            if bytes.len() > crate::MAX_BODY_BYTES {
+                return Err(TransportError::BodyTooLarge(bytes.len()));
+            }
+            let body = String::from_utf8_lossy(&bytes).into_owned();
+
+            Ok(HttpResponse {
+                status,
+                url: final_url,
+                headers: out_headers,
+                body,
+            })
+        })
+    }
 }
 
 fn import_netscape_cookies_into(jar: &Jar, contents: &str) -> usize {

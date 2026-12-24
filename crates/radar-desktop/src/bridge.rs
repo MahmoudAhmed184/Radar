@@ -1,0 +1,903 @@
+use crate::actions::{BridgeDispatchPort, BridgeDispatchResult};
+use crate::secrets::SecretStore;
+use chrono::Utc;
+use radar_core::{
+    AiGeneratePayload, AiGenerateStatus, BRIDGE_AUTH_TIMEOUT_SECS, BRIDGE_CLOSE_AUTH_FAILED,
+    BRIDGE_CLOSE_DISPLACED, BRIDGE_KEEPALIVE_SECS, BRIDGE_PROTOCOL_VERSION, BridgeCommandKind,
+    BridgeMessage, BridgeTarget, constant_time_eq, is_allowed_extension_origin, is_loopback_bind,
+};
+use radar_storage::DesktopStore;
+use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{Notify, mpsc, oneshot, watch};
+use tracing::{info, warn};
+
+const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+const MAX_WS_FRAME_BYTES: usize = 2 * 1024 * 1024;
+
+/// Live status snapshot of the loopback WebSocket bridge exposed to Settings -> Drafting.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BridgeServerStatus {
+    pub running: bool,
+    pub connected: bool,
+    pub pinned_origin: Option<String>,
+    pub last_error: Option<String>,
+}
+
+struct ActiveClient {
+    conn_id: u64,
+    outbound: mpsc::UnboundedSender<OutboundFrame>,
+}
+
+enum OutboundFrame {
+    Text(String),
+    Ping(Vec<u8>),
+    Pong(Vec<u8>),
+    Close(u16, String),
+}
+
+struct PendingBridgeJob {
+    tx: oneshot::Sender<BridgeDispatchResult>,
+    target: BridgeTarget,
+    auto_click: bool,
+}
+
+struct BridgeInner {
+    status: BridgeServerStatus,
+    next_conn_id: u64,
+    active: Option<ActiveClient>,
+    pending: HashMap<String, PendingBridgeJob>,
+    auth_timeout: Duration,
+    keepalive_interval: Duration,
+    job_ttl: Duration,
+}
+
+/// Canonical `#14` loopback WebSocket bridge server hosted inside `radar-desktop`.
+#[derive(Clone)]
+pub struct BridgeServer {
+    inner: Arc<Mutex<BridgeInner>>,
+    store: DesktopStore,
+    secrets: SecretStore,
+    connected_notify: Arc<Notify>,
+}
+
+impl BridgeServer {
+    pub fn new(store: DesktopStore, secrets: SecretStore) -> Self {
+        let pinned = store
+            .get_ai_settings()
+            .ok()
+            .and_then(|s| s.bridge_pinned_origin);
+        Self {
+            inner: Arc::new(Mutex::new(BridgeInner {
+                status: BridgeServerStatus {
+                    pinned_origin: pinned,
+                    ..BridgeServerStatus::default()
+                },
+                next_conn_id: 1,
+                active: None,
+                pending: HashMap::new(),
+                auth_timeout: Duration::from_secs(BRIDGE_AUTH_TIMEOUT_SECS),
+                keepalive_interval: Duration::from_secs(BRIDGE_KEEPALIVE_SECS),
+                job_ttl: Duration::from_secs(125),
+            })),
+            store,
+            secrets,
+            connected_notify: Arc::new(Notify::new()),
+        }
+    }
+
+    pub fn with_timeouts(
+        self,
+        auth_timeout: Duration,
+        keepalive_interval: Duration,
+        job_ttl: Duration,
+    ) -> Self {
+        {
+            let mut inner = self.inner.lock().expect("bridge mutex");
+            inner.auth_timeout = auth_timeout;
+            inner.keepalive_interval = keepalive_interval;
+            inner.job_ttl = job_ttl;
+        }
+        self
+    }
+
+    pub fn status(&self) -> BridgeServerStatus {
+        self.inner.lock().expect("bridge mutex").status.clone()
+    }
+
+    pub fn is_connected(&self) -> bool {
+        self.inner.lock().expect("bridge mutex").active.is_some()
+    }
+
+    /// Waits reactively until a companion extension completes `auth_ok` or `timeout` elapses.
+    pub async fn wait_connected(&self, timeout: Duration) -> bool {
+        if self.is_connected() {
+            return true;
+        }
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let notified = self.connected_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.is_connected() {
+                return true;
+            }
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return self.is_connected();
+            }
+            if tokio::time::timeout(remaining, notified).await.is_err() {
+                return self.is_connected();
+            }
+        }
+    }
+
+    /// Binds a TCP listener strictly on a loopback address. Non-loopback IPs are refused,
+    /// and occupied ports return an explicit error (no random fallback port).
+    pub async fn bind_loopback(ip: IpAddr, port: u16) -> Result<TcpListener, String> {
+        if !is_loopback_bind(ip) {
+            return Err(format!(
+                "Refusing non-loopback bridge bind address {ip}; only 127.0.0.1 or ::1 is permitted."
+            ));
+        }
+        let addr = SocketAddr::new(ip, port);
+        TcpListener::bind(addr)
+            .await
+            .map_err(|e| format!("Failed to bind bridge on {addr}: {e}"))
+    }
+
+    /// Rotates the KWallet pairing token, clears the pinned extension origin, and immediately
+    /// disconnects any active client with WebSocket close code `4002`.
+    pub fn rotate_token(&self) -> Result<String, String> {
+        let token = self
+            .secrets
+            .rotate_bridge_token()
+            .map_err(|e| format!("Failed to rotate bridge token: {e}"))?;
+        let _ = self.store.set_bridge_pinned_origin(None);
+        let displaced = {
+            let mut inner = self.inner.lock().expect("bridge mutex");
+            inner.status.pinned_origin = None;
+            inner.status.connected = false;
+            inner.active.take()
+        };
+        if let Some(client) = displaced {
+            let _ = client.outbound.send(OutboundFrame::Close(
+                BRIDGE_CLOSE_AUTH_FAILED,
+                "Token rotated".into(),
+            ));
+        }
+        Ok(token)
+    }
+
+    /// Clears the pinned extension origin so a newly paired extension can bind on next handshake.
+    pub fn reset_paired_origin(&self) -> Result<(), String> {
+        self.store
+            .set_bridge_pinned_origin(None)
+            .map_err(|e| e.to_string())?;
+        let mut inner = self.inner.lock().expect("bridge mutex");
+        inner.status.pinned_origin = None;
+        Ok(())
+    }
+
+    /// Runs the accept loop on an already-bound loopback `TcpListener` until `shutdown_rx` fires.
+    pub async fn serve(
+        &self,
+        listener: TcpListener,
+        mut shutdown_rx: watch::Receiver<bool>,
+    ) -> Result<(), String> {
+        let local_addr = listener
+            .local_addr()
+            .map_err(|e| format!("Failed to read bound address: {e}"))?;
+        if !is_loopback_bind(local_addr.ip()) {
+            return Err("Refusing to serve bridge on non-loopback listener".into());
+        }
+
+        {
+            let mut inner = self.inner.lock().expect("bridge mutex");
+            inner.status.running = true;
+            inner.status.last_error = None;
+        }
+        info!(addr = %local_addr, "loopback WebSocket bridge listening");
+
+        loop {
+            tokio::select! {
+                accepted = listener.accept() => {
+                    match accepted {
+                        Ok((stream, _peer)) => {
+                            let server = self.clone();
+                            tokio::spawn(async move {
+                                server.handle_connection(stream).await;
+                            });
+                        }
+                        Err(err) => {
+                            warn!(error = %err, "bridge accept error");
+                        }
+                    }
+                }
+                _ = shutdown_rx.changed() => {
+                    if *shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+            }
+        }
+
+        let active = {
+            let mut inner = self.inner.lock().expect("bridge mutex");
+            inner.status.running = false;
+            inner.status.connected = false;
+            inner.active.take()
+        };
+        if let Some(client) = active {
+            let _ = client
+                .outbound
+                .send(OutboundFrame::Close(1001, "Server shutting down".into()));
+        }
+        Ok(())
+    }
+
+    pub async fn dispatch_ai_generate_async(
+        &self,
+        request_id: &str,
+        target: BridgeTarget,
+        prompt: &str,
+        auto_click: bool,
+        launched_tab: bool,
+    ) -> BridgeDispatchResult {
+        let (outbound, rx, ttl) = {
+            let mut inner = self.inner.lock().expect("bridge mutex");
+            let Some(outbound) = inner.active.as_ref().map(|a| a.outbound.clone()) else {
+                return BridgeDispatchResult::Offline;
+            };
+            let (tx, rx) = oneshot::channel();
+            inner.pending.insert(
+                request_id.to_string(),
+                PendingBridgeJob {
+                    tx,
+                    target,
+                    auto_click,
+                },
+            );
+            (outbound, rx, inner.job_ttl)
+        };
+
+        let msg = BridgeMessage::Command {
+            id: request_id.to_string(),
+            protocol_version: BRIDGE_PROTOCOL_VERSION,
+            command: BridgeCommandKind::AiGenerate,
+            timeout_ms: ttl.as_millis() as u64,
+            ai_generate: Some(AiGeneratePayload {
+                provider: target,
+                chat_url: target.fresh_chat_url().to_string(),
+                prompt: prompt.to_string(),
+                auto_click,
+                launched_tab,
+            }),
+        };
+        let Ok(json) = serde_json::to_string(&msg) else {
+            self.inner
+                .lock()
+                .expect("bridge mutex")
+                .pending
+                .remove(request_id);
+            return BridgeDispatchResult::Failed {
+                status: AiGenerateStatus::ExtractionFailed,
+                reason: "Failed to encode command".into(),
+                tab_url: None,
+            };
+        };
+
+        if outbound.send(OutboundFrame::Text(json)).is_err() {
+            self.inner
+                .lock()
+                .expect("bridge mutex")
+                .pending
+                .remove(request_id);
+            return BridgeDispatchResult::Offline;
+        }
+
+        match tokio::time::timeout(ttl, rx).await {
+            Ok(Ok(result)) => result,
+            _ => {
+                self.inner
+                    .lock()
+                    .expect("bridge mutex")
+                    .pending
+                    .remove(request_id);
+                BridgeDispatchResult::Expired
+            }
+        }
+    }
+
+    async fn handle_connection(&self, stream: TcpStream) {
+        let (read_half, mut write_half) = stream.into_split();
+        let mut reader = BufReader::new(read_half);
+
+        let (origin, ws_key) = match perform_http_upgrade_read(&mut reader).await {
+            Ok(pair) => pair,
+            Err((status_code, reason)) => {
+                let resp = format!(
+                    "HTTP/1.1 {status_code} {reason}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reason}",
+                    reason.len()
+                );
+                let _ = write_half.write_all(resp.as_bytes()).await;
+                let _ = write_half.shutdown().await;
+                return;
+            }
+        };
+
+        let accept = compute_ws_accept(&ws_key);
+        let upgrade_resp = format!(
+            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+        );
+        if write_half.write_all(upgrade_resp.as_bytes()).await.is_err() {
+            return;
+        }
+
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel::<OutboundFrame>();
+        let writer_task = tokio::spawn(async move {
+            while let Some(frame) = out_rx.recv().await {
+                let ok = match frame {
+                    OutboundFrame::Text(txt) => {
+                        write_ws_frame(&mut write_half, 0x1, txt.as_bytes()).await
+                    }
+                    OutboundFrame::Ping(data) => write_ws_frame(&mut write_half, 0x9, &data).await,
+                    OutboundFrame::Pong(data) => write_ws_frame(&mut write_half, 0xA, &data).await,
+                    OutboundFrame::Close(code, reason) => {
+                        let mut payload = Vec::with_capacity(2 + reason.len());
+                        payload.extend_from_slice(&code.to_be_bytes());
+                        payload.extend_from_slice(reason.as_bytes());
+                        let _ = write_ws_frame(&mut write_half, 0x8, &payload).await;
+                        false
+                    }
+                };
+                if !ok {
+                    break;
+                }
+            }
+            let _ = write_half.shutdown().await;
+        });
+
+        let (auth_timeout, keepalive_interval) = {
+            let inner = self.inner.lock().expect("bridge mutex");
+            (inner.auth_timeout, inner.keepalive_interval)
+        };
+
+        // First frame must be a valid `auth` message within `auth_timeout` (2s).
+        let first_frame = tokio::time::timeout(auth_timeout, read_ws_frame(&mut reader)).await;
+        let Ok(Ok(Some((0x1, payload)))) = first_frame else {
+            send_auth_error_and_close(
+                &out_tx,
+                BRIDGE_CLOSE_AUTH_FAILED,
+                "Authentication frame required within timeout",
+            );
+            let _ = writer_task.await;
+            return;
+        };
+        let Ok(text) = String::from_utf8(payload) else {
+            send_auth_error_and_close(&out_tx, BRIDGE_CLOSE_AUTH_FAILED, "Invalid UTF-8 frame");
+            let _ = writer_task.await;
+            return;
+        };
+        let Ok(BridgeMessage::Auth {
+            protocol_version,
+            token,
+        }) = serde_json::from_str::<BridgeMessage>(&text)
+        else {
+            // Never log raw auth payload or token.
+            send_auth_error_and_close(
+                &out_tx,
+                BRIDGE_CLOSE_AUTH_FAILED,
+                "First message must be auth",
+            );
+            let _ = writer_task.await;
+            return;
+        };
+
+        if protocol_version != BRIDGE_PROTOCOL_VERSION {
+            let msg = format!(
+                "Protocol version mismatch (expected {BRIDGE_PROTOCOL_VERSION}, got {protocol_version})"
+            );
+            self.set_last_error(&msg);
+            send_auth_error_and_close(&out_tx, BRIDGE_CLOSE_AUTH_FAILED, &msg);
+            let _ = writer_task.await;
+            return;
+        }
+
+        let expected_token = match self.secrets.read_secret(crate::secrets::BRIDGE_TOKEN_SLOT) {
+            Ok(Some(t)) if !t.trim().is_empty() => t,
+            _ => {
+                send_auth_error_and_close(
+                    &out_tx,
+                    BRIDGE_CLOSE_AUTH_FAILED,
+                    "Bridge token not configured",
+                );
+                let _ = writer_task.await;
+                return;
+            }
+        };
+        if !constant_time_eq(token.trim(), expected_token.trim()) {
+            self.set_last_error("Rejected extension connection: invalid pairing token");
+            send_auth_error_and_close(&out_tx, BRIDGE_CLOSE_AUTH_FAILED, "Invalid pairing token");
+            let _ = writer_task.await;
+            return;
+        }
+
+        // Enforce exact origin pinning.
+        let pinned_ok = {
+            let mut inner = self.inner.lock().expect("bridge mutex");
+            match &inner.status.pinned_origin {
+                None => {
+                    inner.status.pinned_origin = Some(origin.clone());
+                    true
+                }
+                Some(pinned) => pinned == &origin,
+            }
+        };
+        if !pinned_ok {
+            self.set_last_error(
+                "Rejected extension connection: origin does not match paired extension",
+            );
+            send_auth_error_and_close(
+                &out_tx,
+                BRIDGE_CLOSE_AUTH_FAILED,
+                "Origin does not match paired extension",
+            );
+            let _ = writer_task.await;
+            return;
+        }
+        let _ = self.store.set_bridge_pinned_origin(Some(&origin));
+
+        // Register as sole active client; displace any previous socket with code 4001.
+        let (conn_id, displaced) = {
+            let mut inner = self.inner.lock().expect("bridge mutex");
+            let conn_id = inner.next_conn_id;
+            inner.next_conn_id = inner.next_conn_id.wrapping_add(1);
+            let old = inner.active.replace(ActiveClient {
+                conn_id,
+                outbound: out_tx.clone(),
+            });
+            inner.status.connected = true;
+            inner.status.last_error = None;
+            (conn_id, old)
+        };
+        if let Some(old) = displaced {
+            let _ = old.outbound.send(OutboundFrame::Close(
+                BRIDGE_CLOSE_DISPLACED,
+                "Displaced by newer extension connection".into(),
+            ));
+        }
+
+        let auth_ok = BridgeMessage::AuthOk {
+            protocol_version: BRIDGE_PROTOCOL_VERSION,
+        };
+        if let Ok(json) = serde_json::to_string(&auth_ok) {
+            let _ = out_tx.send(OutboundFrame::Text(json));
+        }
+        self.connected_notify.notify_waiters();
+        info!(origin = %origin, "companion extension authenticated");
+
+        let mut keepalive = tokio::time::interval(keepalive_interval);
+        keepalive.tick().await;
+
+        loop {
+            tokio::select! {
+                _ = keepalive.tick() => {
+                    let ping = BridgeMessage::Ping {
+                        protocol_version: BRIDGE_PROTOCOL_VERSION,
+                        ts_ms: Utc::now().timestamp_millis(),
+                    };
+                    if let Ok(json) = serde_json::to_string(&ping)
+                        && out_tx.send(OutboundFrame::Text(json)).is_err()
+                    {
+                        break;
+                    }
+                    let _ = out_tx.send(OutboundFrame::Ping(Vec::new()));
+                }
+                frame = read_ws_frame(&mut reader) => {
+                    match frame {
+                        Ok(Some((0x1, data))) => {
+                            if let Ok(txt) = String::from_utf8(data)
+                                && let Ok(msg) = serde_json::from_str::<BridgeMessage>(&txt)
+                            {
+                                self.handle_client_message(msg, &out_tx);
+                            }
+                        }
+                        Ok(Some((0x9, data))) => {
+                            // Protocol ping -> respond with pong frame (RFC 6455 opcode 0xA).
+                            let _ = out_tx.send(OutboundFrame::Pong(data));
+                        }
+                        Ok(Some((0xA, _))) => {}
+                        Ok(Some((0x8, _))) | Ok(None) | Err(_) => break,
+                        Ok(Some(_)) => {}
+                    }
+                }
+            }
+        }
+
+        {
+            let mut inner = self.inner.lock().expect("bridge mutex");
+            if inner.active.as_ref().is_some_and(|c| c.conn_id == conn_id) {
+                inner.active = None;
+                inner.status.connected = false;
+            }
+        }
+        let _ = writer_task.await;
+    }
+
+    fn set_last_error(&self, msg: &str) {
+        self.inner.lock().expect("bridge mutex").status.last_error = Some(msg.to_string());
+    }
+
+    fn handle_client_message(
+        &self,
+        msg: BridgeMessage,
+        out_tx: &mpsc::UnboundedSender<OutboundFrame>,
+    ) {
+        match msg {
+            BridgeMessage::Ping { ts_ms, .. } => {
+                let pong = BridgeMessage::Pong {
+                    protocol_version: BRIDGE_PROTOCOL_VERSION,
+                    ts_ms,
+                };
+                if let Ok(json) = serde_json::to_string(&pong) {
+                    let _ = out_tx.send(OutboundFrame::Text(json));
+                }
+            }
+            BridgeMessage::AiGenerateResult {
+                id,
+                status,
+                output,
+                tab_url,
+                error,
+                ..
+            } => {
+                let (requested_provider, is_terminal) = {
+                    let inner = self.inner.lock().expect("bridge mutex");
+                    if let Some(job) = inner.pending.get(&id) {
+                        let terminal = match status {
+                            AiGenerateStatus::Injected => !job.auto_click,
+                            AiGenerateStatus::Clicked => false,
+                            _ => true,
+                        };
+                        (job.target, terminal)
+                    } else {
+                        (BridgeTarget::Claude, true)
+                    }
+                };
+                let mapped = match status {
+                    AiGenerateStatus::Injected => BridgeDispatchResult::Injected {
+                        request_id: id.clone(),
+                        tab_url,
+                    },
+                    AiGenerateStatus::Clicked => BridgeDispatchResult::Clicked {
+                        request_id: id.clone(),
+                        tab_url,
+                    },
+                    AiGenerateStatus::Completed => BridgeDispatchResult::Completed {
+                        request_id: id.clone(),
+                        output: output.unwrap_or_default(),
+                        tab_url,
+                    },
+                    AiGenerateStatus::SelectorFailed => BridgeDispatchResult::SelectorFailed {
+                        reason: error.unwrap_or_else(|| "Selector not found".into()),
+                        tab_url,
+                    },
+                    AiGenerateStatus::PermissionRequired => {
+                        BridgeDispatchResult::PermissionRequired {
+                            provider: requested_provider,
+                        }
+                    }
+                    other => BridgeDispatchResult::Failed {
+                        status: other,
+                        reason: error.unwrap_or_else(|| format!("{other:?}")),
+                        tab_url,
+                    },
+                };
+                // Only resolve the waiting oneshot on terminal status so `injected`/`clicked`
+                // progress frames do not abort waiting for the final `completed` reply.
+                if is_terminal
+                    && let Some(job) = self.inner.lock().expect("bridge mutex").pending.remove(&id)
+                {
+                    let _ = job.tx.send(mapped);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+impl BridgeDispatchPort for BridgeServer {
+    fn is_connected(&self) -> bool {
+        BridgeServer::is_connected(self)
+    }
+
+    fn dispatch_ai_generate(
+        &self,
+        request_id: &str,
+        target: BridgeTarget,
+        prompt: &str,
+        auto_click: bool,
+    ) -> BridgeDispatchResult {
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let server = self.clone();
+            let req_id = request_id.to_string();
+            let prompt = prompt.to_string();
+            return std::thread::scope(|s| {
+                s.spawn(move || {
+                    handle.block_on(
+                        server.dispatch_ai_generate_async(
+                            &req_id, target, &prompt, auto_click, false,
+                        ),
+                    )
+                })
+                .join()
+                .unwrap_or(BridgeDispatchResult::Offline)
+            });
+        }
+        BridgeDispatchResult::Offline
+    }
+}
+
+fn send_auth_error_and_close(out_tx: &mpsc::UnboundedSender<OutboundFrame>, code: u16, msg: &str) {
+    let err = BridgeMessage::AuthError {
+        protocol_version: BRIDGE_PROTOCOL_VERSION,
+        code,
+        message: msg.to_string(),
+    };
+    if let Ok(json) = serde_json::to_string(&err) {
+        let _ = out_tx.send(OutboundFrame::Text(json));
+    }
+    let _ = out_tx.send(OutboundFrame::Close(code, msg.to_string()));
+}
+
+async fn perform_http_upgrade_read<R: AsyncBufReadExt + Unpin>(
+    reader: &mut R,
+) -> Result<(String, String), (u16, &'static str)> {
+    let mut request_line = String::new();
+    let n = tokio::time::timeout(Duration::from_secs(5), reader.read_line(&mut request_line))
+        .await
+        .map_err(|_| (408, "Request Timeout"))?
+        .map_err(|_| (400, "Bad Request"))?;
+    if n == 0 || !request_line.starts_with("GET ") {
+        return Err((405, "Method Not Allowed"));
+    }
+
+    let mut origin: Option<String> = None;
+    let mut ws_key: Option<String> = None;
+    let mut upgrade_ws = false;
+    let mut header_count = 0usize;
+
+    loop {
+        let mut line = String::new();
+        let n = tokio::time::timeout(Duration::from_secs(5), reader.read_line(&mut line))
+            .await
+            .map_err(|_| (408, "Request Timeout"))?
+            .map_err(|_| (400, "Bad Request"))?;
+        if n == 0 {
+            return Err((400, "Bad Request"));
+        }
+        let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
+        if trimmed.is_empty() {
+            break;
+        }
+        header_count += 1;
+        if header_count > 64 {
+            return Err((431, "Headers Too Large"));
+        }
+        if let Some((name, val)) = trimmed.split_once(':') {
+            let lower = name.trim().to_ascii_lowercase();
+            let v = val.trim();
+            match lower.as_str() {
+                "origin" => origin = Some(v.to_string()),
+                "sec-websocket-key" => ws_key = Some(v.to_string()),
+                "upgrade" => upgrade_ws = v.eq_ignore_ascii_case("websocket"),
+                _ => {}
+            }
+        }
+    }
+
+    if !upgrade_ws {
+        // No unauthenticated HTTP discovery endpoint.
+        return Err((404, "Not Found"));
+    }
+    let Some(origin) = origin else {
+        return Err((403, "Missing Extension Origin"));
+    };
+    if !is_allowed_extension_origin(&origin) {
+        return Err((403, "Forbidden Origin"));
+    }
+    let Some(ws_key) = ws_key.filter(|k| !k.is_empty()) else {
+        return Err((400, "Missing Sec-WebSocket-Key"));
+    };
+    Ok((origin, ws_key))
+}
+
+async fn read_ws_frame<R: AsyncReadExt + Unpin>(
+    reader: &mut R,
+) -> Result<Option<(u8, Vec<u8>)>, std::io::Error> {
+    let mut header = [0u8; 2];
+    if let Err(err) = reader.read_exact(&mut header).await {
+        if err.kind() == std::io::ErrorKind::UnexpectedEof {
+            return Ok(None);
+        }
+        return Err(err);
+    }
+    let opcode = header[0] & 0x0F;
+    let masked = (header[1] & 0x80) != 0;
+    let mut len = (header[1] & 0x7F) as usize;
+    if len == 126 {
+        let mut ext = [0u8; 2];
+        reader.read_exact(&mut ext).await?;
+        len = u16::from_be_bytes(ext) as usize;
+    } else if len == 127 {
+        let mut ext = [0u8; 8];
+        reader.read_exact(&mut ext).await?;
+        let raw = u64::from_be_bytes(ext);
+        if raw > MAX_WS_FRAME_BYTES as u64 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "WebSocket frame too large",
+            ));
+        }
+        len = raw as usize;
+    }
+    if len > MAX_WS_FRAME_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "WebSocket frame too large",
+        ));
+    }
+    let mask_key = if masked {
+        let mut m = [0u8; 4];
+        reader.read_exact(&mut m).await?;
+        Some(m)
+    } else {
+        None
+    };
+    let mut payload = vec![0u8; len];
+    if len > 0 {
+        reader.read_exact(&mut payload).await?;
+    }
+    if let Some(mask) = mask_key {
+        for (i, b) in payload.iter_mut().enumerate() {
+            *b ^= mask[i % 4];
+        }
+    }
+    Ok(Some((opcode, payload)))
+}
+
+async fn write_ws_frame<W: AsyncWriteExt + Unpin>(
+    writer: &mut W,
+    opcode: u8,
+    payload: &[u8],
+) -> bool {
+    let mut frame = Vec::with_capacity(10 + payload.len());
+    frame.push(0x80 | (opcode & 0x0F));
+    if payload.len() <= 125 {
+        frame.push(payload.len() as u8);
+    } else if payload.len() <= 65_535 {
+        frame.push(126);
+        frame.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+    } else {
+        frame.push(127);
+        frame.extend_from_slice(&(payload.len() as u64).to_be_bytes());
+    }
+    frame.extend_from_slice(payload);
+    writer.write_all(&frame).await.is_ok() && writer.flush().await.is_ok()
+}
+
+fn compute_ws_accept(client_key: &str) -> String {
+    let mut input = Vec::with_capacity(client_key.len() + WS_GUID.len());
+    input.extend_from_slice(client_key.trim().as_bytes());
+    input.extend_from_slice(WS_GUID.as_bytes());
+    base64_encode(&sha1_digest(&input))
+}
+
+/// Pure-Rust SHA-1 (RFC 3174) used solely for RFC 6455 `Sec-WebSocket-Accept`.
+fn sha1_digest(data: &[u8]) -> [u8; 20] {
+    let mut h0: u32 = 0x6745_2301;
+    let mut h1: u32 = 0xEFCD_AB89;
+    let mut h2: u32 = 0x98BA_DCFE;
+    let mut h3: u32 = 0x1032_5476;
+    let mut h4: u32 = 0xC3D2_E1F0;
+
+    let bit_len = (data.len() as u64) * 8;
+    let mut msg = data.to_vec();
+    msg.push(0x80);
+    while (msg.len() % 64) != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+
+    for chunk in msg.as_chunks::<64>().0 {
+        let mut w = [0u32; 80];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                chunk[i * 4],
+                chunk[i * 4 + 1],
+                chunk[i * 4 + 2],
+                chunk[i * 4 + 3],
+            ]);
+        }
+        for i in 16..80 {
+            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+        }
+
+        let (mut a, mut b, mut c, mut d, mut e) = (h0, h1, h2, h3, h4);
+        for (i, &word) in w.iter().enumerate() {
+            let (f, k) = match i {
+                0..=19 => ((b & c) | ((!b) & d), 0x5A82_7999),
+                20..=39 => (b ^ c ^ d, 0x6ED9_EBA1),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1B_BCDC),
+                _ => (b ^ c ^ d, 0xCA62_C1D6),
+            };
+            let temp = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(k)
+                .wrapping_add(word);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = temp;
+        }
+        h0 = h0.wrapping_add(a);
+        h1 = h1.wrapping_add(b);
+        h2 = h2.wrapping_add(c);
+        h3 = h3.wrapping_add(d);
+        h4 = h4.wrapping_add(e);
+    }
+
+    let mut out = [0u8; 20];
+    out[0..4].copy_from_slice(&h0.to_be_bytes());
+    out[4..8].copy_from_slice(&h1.to_be_bytes());
+    out[8..12].copy_from_slice(&h2.to_be_bytes());
+    out[12..16].copy_from_slice(&h3.to_be_bytes());
+    out[16..20].copy_from_slice(&h4.to_be_bytes());
+    out
+}
+
+/// Pure-Rust Base64 encoder (RFC 4648).
+fn base64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3F) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((triple >> 6) & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(triple & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rfc6455_websocket_accept_matches_spec_vector() {
+        assert_eq!(
+            compute_ws_accept("dGhlIHNhbXBsZSBub25jZQ=="),
+            "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+        );
+    }
+}

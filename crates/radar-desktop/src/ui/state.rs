@@ -1,16 +1,27 @@
+use crate::actions::{
+    BridgeDispatchPort, BridgeDispatchResult, ClipboardPort, MemoryClipboard, RecordingUrlLauncher,
+    UrlLauncher,
+};
+use crate::bridge::{BridgeServer, BridgeServerStatus};
 use crate::engine::{DesktopEngine, ServerConnectionState};
+use crate::secrets::SecretStore;
 use crate::sync_client::validate_server_url;
 use chrono::{DateTime, Duration, Utc};
 use radar_core::{
-    DesktopJob, DryRunReport, FilterProfile, HealthStatus, JobCategory, JobSource, KeywordMode,
-    LocalFallbackEntry, NotificationState, Platform, PlatformHealth, QuietHoursConfig, ScrapedJob,
-    ServerConfig, ServerHealthSnapshot, ThemeMode, dry_run_profile, evaluate_profiles,
-    is_within_eet_window, validate_hhmm_pair,
+    AiSettings, BridgeTarget, DEFAULT_CLARIFYING_TEMPLATE_BODY, DEFAULT_CLARIFYING_TEMPLATE_NAME,
+    DEFAULT_GEMINI_MODEL_ID, DEFAULT_SHORT_TEMPLATE_BODY, DEFAULT_SHORT_TEMPLATE_NAME,
+    DEFAULT_SYSTEM_PROMPT_NAME, DEFAULT_SYSTEM_PROMPT_TEXT, DEFAULT_TEMPLATE_BODY,
+    DEFAULT_TEMPLATE_NAME, DesktopJob, DraftStatus, DryRunReport, ExecutionMode, FilterProfile,
+    GEMINI_DEFAULT_MAX_OUTPUT_TOKENS, HealthStatus, HttpTransport, JobCategory, JobSource,
+    KeywordMode, LocalFallbackEntry, NotificationState, Platform, PlatformHealth, PromptTemplate,
+    ProposalDraft, ProposalOrigin, ProposalOutcome, ProposalRecord, ProposalStatus,
+    QuietHoursConfig, ScrapedJob, ServerConfig, ServerHealthSnapshot, SystemPrompt, ThemeMode,
+    dry_run_profile, evaluate_profiles, is_within_eet_window, validate_hhmm_pair,
 };
 use radar_storage::{JobListFilter, PlatformPreference};
 use rune::{TextEdit, Tx, WakeKey};
 use rune_kit::shell::PaneState;
-use rune_kit::{ToastEffect, ToastEvent, ToastStack};
+use rune_kit::{SelectState, ToastEffect, ToastEvent, ToastStack};
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, Ordering},
@@ -36,6 +47,54 @@ pub enum InboxTab {
     All,
 }
 
+/// Two tabs inside the unified Applications sidebar view (`ADR 0001` C9).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ProposalsTab {
+    #[default]
+    Submitted,
+    Drafts,
+}
+
+/// Editable state backing the Propose modal.
+/// Every saved item auto-saves as a Draft on close when non-empty.
+pub struct ProposalComposerState {
+    pub job_id: i64,
+    pub platform: Platform,
+    pub external_job_id: String,
+    pub job_title: String,
+    pub draft_id: Option<i64>,
+    pub mode: ExecutionMode,
+    pub bridge_target: BridgeTarget,
+    pub system_prompt_id: Option<i64>,
+    pub template_id: Option<i64>,
+    pub include_past_proposals: bool,
+    pub selected_example_ids: Vec<i64>,
+    pub body: TextEdit,
+    pub user_edited: bool,
+    pub generating: bool,
+    pub preview_prompt: String,
+    pub preview_original_chars: usize,
+    pub preview_was_truncated: bool,
+}
+
+/// Focused editor modal state for creating or editing a `SystemPrompt`.
+pub struct SystemPromptEditorState {
+    pub id: Option<i64>,
+    pub name: TextEdit,
+    pub body: TextEdit,
+    pub is_default: bool,
+    pub error: Option<String>,
+}
+
+/// Focused editor modal state for creating or editing a `PromptTemplate`.
+pub struct PromptTemplateEditorState {
+    pub id: Option<i64>,
+    pub name: TextEdit,
+    pub category: TextEdit,
+    pub body: TextEdit,
+    pub error: Option<String>,
+}
+
 /// Left-rail sections inside the modal Settings dialog.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsTab {
@@ -44,15 +103,17 @@ pub enum SettingsTab {
     Server,
     Sources,
     Storage,
+    Drafting,
 }
 
 impl SettingsTab {
-    pub const ALL: [SettingsTab; 5] = [
+    pub const ALL: [SettingsTab; 6] = [
         SettingsTab::Appearance,
         SettingsTab::Notifications,
         SettingsTab::Server,
         SettingsTab::Sources,
         SettingsTab::Storage,
+        SettingsTab::Drafting,
     ];
 
     pub fn label(self) -> &'static str {
@@ -62,6 +123,7 @@ impl SettingsTab {
             SettingsTab::Server => "Server & Sync",
             SettingsTab::Sources => "Sources",
             SettingsTab::Storage => "Storage",
+            SettingsTab::Drafting => "Drafting",
         }
     }
 
@@ -72,6 +134,7 @@ impl SettingsTab {
             SettingsTab::Server => "Server & sync",
             SettingsTab::Sources => "Sources & fallback",
             SettingsTab::Storage => "Storage",
+            SettingsTab::Drafting => "Drafting",
         }
     }
 
@@ -82,6 +145,7 @@ impl SettingsTab {
             SettingsTab::Server => "Tailscale endpoint, pause toggle, and 12h scrape window",
             SettingsTab::Sources => "Per-marketplace status and local residential IP",
             SettingsTab::Storage => "Offline SQLite WAL cache and KWallet status",
+            SettingsTab::Drafting => "Gemini API, browser bridge, templates, and system prompts",
         }
     }
 }
@@ -174,6 +238,11 @@ impl ProfileDraft {
     }
 }
 
+pub(crate) type AiAsyncResultSlot = Arc<Mutex<Option<(i64, Result<String, String>)>>>;
+pub(crate) type GeminiTestAsyncResultSlot = Arc<Mutex<Option<Result<(), String>>>>;
+pub(crate) type BridgeAsyncResultSlot =
+    Arc<Mutex<Option<(Option<i64>, BridgeTarget, String, BridgeDispatchResult)>>>;
+
 pub struct AppState {
     pub sidebar_view: SidebarView,
     pub inbox_tab: InboxTab,
@@ -238,6 +307,45 @@ pub struct AppState {
     // Live background engine (None in headless/scene tests)
     pub engine: Option<DesktopEngine>,
     pub tokio_handle: Option<tokio::runtime::Handle>,
+
+    // V2 Applications (Sent bids & Drafts) and Drafting state (#12, #13, #14, #21)
+    pub proposals_tab: ProposalsTab,
+    pub submitted_proposals: Vec<ProposalRecord>,
+    pub selected_submitted_id: Option<i64>,
+    pub all_drafts: Vec<ProposalDraft>,
+    pub selected_draft_id: Option<i64>,
+    pub system_prompts: Vec<SystemPrompt>,
+    pub prompt_templates: Vec<PromptTemplate>,
+    pub last_used_template_id: Option<i64>,
+    pub ai_settings: AiSettings,
+    pub composer: Option<ProposalComposerState>,
+    pub composer_sys_select: SelectState,
+    pub composer_tpl_select: SelectState,
+    pub gemini_privacy_dialog_open: bool,
+    pub pending_gemini_key_save: Option<String>,
+    pub gemini_key_configured: bool,
+    pub gemini_key_input: TextEdit,
+    pub gemini_model_input: TextEdit,
+    pub gemini_temperature_enabled: bool,
+    pub gemini_temp_input: TextEdit,
+    pub gemini_max_tokens_input: TextEdit,
+    pub gemini_test_status: Option<String>,
+    pub gemini_testing: bool,
+    pub settings_default_mode_select: SelectState,
+    pub settings_thinking_select: SelectState,
+    pub bridge_port_input: TextEdit,
+    pub bridge_status: BridgeServerStatus,
+    pub sys_prompt_editor: Option<SystemPromptEditorState>,
+    pub tpl_editor: Option<PromptTemplateEditorState>,
+    pub secrets: SecretStore,
+    pub clipboard: Arc<dyn ClipboardPort>,
+    pub url_launcher: Arc<dyn UrlLauncher>,
+    pub bridge_dispatch: Option<Arc<dyn BridgeDispatchPort>>,
+    pub bridge_server: Option<BridgeServer>,
+    pub ai_http_transport: Option<Arc<dyn HttpTransport>>,
+    pub(crate) ai_async_result: AiAsyncResultSlot,
+    pub(crate) gemini_test_async_result: GeminiTestAsyncResultSlot,
+    pub(crate) bridge_async_result: BridgeAsyncResultSlot,
 }
 
 impl AppState {
@@ -316,6 +424,43 @@ impl AppState {
             pending_toasts: Vec::new(),
             engine: None,
             tokio_handle: None,
+            proposals_tab: ProposalsTab::Submitted,
+            submitted_proposals: Vec::new(),
+            selected_submitted_id: None,
+            all_drafts: Vec::new(),
+            selected_draft_id: None,
+            system_prompts: Vec::new(),
+            prompt_templates: Vec::new(),
+            last_used_template_id: None,
+            ai_settings: AiSettings::default(),
+            composer: None,
+            composer_sys_select: SelectState::default(),
+            composer_tpl_select: SelectState::default(),
+            gemini_privacy_dialog_open: false,
+            pending_gemini_key_save: None,
+            gemini_key_configured: false,
+            gemini_key_input: TextEdit::new("").secure(),
+            gemini_model_input: TextEdit::new(DEFAULT_GEMINI_MODEL_ID),
+            gemini_temperature_enabled: false,
+            gemini_temp_input: TextEdit::new(""),
+            gemini_max_tokens_input: TextEdit::new(GEMINI_DEFAULT_MAX_OUTPUT_TOKENS.to_string()),
+            gemini_test_status: None,
+            gemini_testing: false,
+            settings_default_mode_select: SelectState::default(),
+            settings_thinking_select: SelectState::default(),
+            bridge_port_input: TextEdit::new("8788"),
+            bridge_status: BridgeServerStatus::default(),
+            sys_prompt_editor: None,
+            tpl_editor: None,
+            secrets: SecretStore::in_memory(),
+            clipboard: Arc::new(MemoryClipboard::new("")),
+            url_launcher: Arc::new(RecordingUrlLauncher::default()),
+            bridge_dispatch: None,
+            bridge_server: None,
+            ai_http_transport: None,
+            ai_async_result: Arc::new(Mutex::new(None)),
+            gemini_test_async_result: Arc::new(Mutex::new(None)),
+            bridge_async_result: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -495,6 +640,102 @@ impl AppState {
             sse_live: true,
         };
         self.recompute_dry_run();
+        if self.system_prompts.is_empty() {
+            self.system_prompts.push(SystemPrompt {
+                id: 1,
+                name: DEFAULT_SYSTEM_PROMPT_NAME.into(),
+                prompt_text: DEFAULT_SYSTEM_PROMPT_TEXT.into(),
+                is_default: true,
+                updated_at: now,
+            });
+        }
+        if self.prompt_templates.is_empty() {
+            self.prompt_templates = vec![
+                PromptTemplate {
+                    id: 1,
+                    name: DEFAULT_TEMPLATE_NAME.into(),
+                    category: None,
+                    body: DEFAULT_TEMPLATE_BODY.into(),
+                    system_prompt_id: Some(1),
+                    updated_at: now,
+                },
+                PromptTemplate {
+                    id: 2,
+                    name: DEFAULT_SHORT_TEMPLATE_NAME.into(),
+                    category: None,
+                    body: DEFAULT_SHORT_TEMPLATE_BODY.into(),
+                    system_prompt_id: Some(1),
+                    updated_at: now,
+                },
+                PromptTemplate {
+                    id: 3,
+                    name: DEFAULT_CLARIFYING_TEMPLATE_NAME.into(),
+                    category: None,
+                    body: DEFAULT_CLARIFYING_TEMPLATE_BODY.into(),
+                    system_prompt_id: Some(1),
+                    updated_at: now,
+                },
+            ];
+        }
+        if self.submitted_proposals.is_empty() {
+            self.submitted_proposals.push(ProposalRecord {
+                id: 1,
+                job_id: Some(3),
+                platform: Platform::Mostaql,
+                external_job_id: Some("120001".into()),
+                external_bid_id: None,
+                source: ProposalOrigin::Manual,
+                project_title: "Rust CLI & SQLite Automation".into(),
+                project_url: "https://mostaql.com/project/120001".into(),
+                status: ProposalStatus::Completed,
+                raw_status: None,
+                bid_amount: Some(450.0),
+                currency: Some("USD".into()),
+                duration_days: Some(7),
+                body: Some("Built a zero-dependency Rust CLI with WAL-backed SQLite sync and full integration tests. Happy to deliver a milestone plan today.".into()),
+                notes: None,
+                submitted_at: Some(now - Duration::days(3)),
+                last_seen_at: None,
+                is_hidden: false,
+                is_pinned: true,
+                language: Some("en".into()),
+                skills: vec!["Rust".into(), "SQLite".into()],
+                category: None,
+                outcome: Some(ProposalOutcome::Won),
+                created_at: now - Duration::days(3),
+                updated_at: now - Duration::days(3),
+            });
+        }
+        if self.all_drafts.is_empty() {
+            self.all_drafts.push(ProposalDraft {
+                id: 1,
+                job_id: Some(1),
+                platform: Platform::Mostaql,
+                external_job_id: Some("1293010".into()),
+                system_prompt_id: Some(1),
+                template_id: None,
+                prompt_template_id: Some(1),
+                draft_text: "I can build this RTL-safe Rust + TypeScript browser extension with clean MV3 isolation and automated tests. First milestone: core protocol and popup layout in 3 days.".into(),
+                model_name: Some(DEFAULT_GEMINI_MODEL_ID.into()),
+                execution_mode: Some(ExecutionMode::DirectApi),
+                provider: Some("gemini".into()),
+                prompt_snapshot: Some("Rendered prompt snapshot".into()),
+                suggested_bid: Some(700.0),
+                suggested_days: Some(7),
+                currency: Some("USD".into()),
+                request_id: None,
+                error_reason: None,
+                expires_at: None,
+                user_edited: false,
+                past_proposal_ids: vec![1],
+                linter_flags: vec![],
+                persona_id: None,
+                persona_name: None,
+                status: DraftStatus::Draft,
+                created_at: now - Duration::minutes(12),
+                updated_at: now - Duration::minutes(12),
+            });
+        }
 
         self.server_health = Some(ServerHealthSnapshot {
             config: ServerConfig {
@@ -677,6 +918,10 @@ impl AppState {
             self.synced_schedule_url = Some(url.clone());
         }
         self.drain_test_notification_result();
+        self.drain_ai_async_result();
+        self.drain_bridge_async_result();
+        self.drain_gemini_test_async_result();
+        self.reload_ai_from_store();
         if self.filter_form_open {
             self.recompute_dry_run();
         }
@@ -967,27 +1212,6 @@ impl AppState {
                 "Bookmarked"
             } else {
                 "Removed bookmark"
-            },
-            None,
-        );
-    }
-
-    pub fn toggle_job_applied(&mut self, job_id: i64) {
-        let Some(next) = self.jobs.iter_mut().find(|j| j.id == job_id).map(|j| {
-            j.is_applied = !j.is_applied;
-            j.is_applied
-        }) else {
-            return;
-        };
-        if let Some(engine) = &self.engine {
-            let _ = engine.store.set_job_applied(job_id, next);
-        }
-        self.ensure_valid_selection();
-        self.push_toast(
-            if next {
-                "Moved to Proposals"
-            } else {
-                "Removed from Proposals"
             },
             None,
         );

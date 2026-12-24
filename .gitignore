@@ -7,5 +7,9 @@
 *.sqlite-shm
 *.png
 !deploy/desktop/hicolor/**/*.png
+!extension/public/icons/*.png
+extension/node_modules/
+extension/dist/
+extension/.wxt/
 .env
 .DS_Store

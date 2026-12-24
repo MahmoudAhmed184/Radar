@@ -21,13 +21,14 @@ pub enum TransportError {
     BodyTooLarge(usize),
 }
 
-/// Outbound HTTP GET request carrying conditional caching headers.
+/// Outbound HTTP request carrying optional conditional caching headers, method, and body.
 #[derive(Debug, Clone, Default)]
 pub struct HttpRequest {
     pub url: String,
     pub if_none_match: Option<String>,
     pub if_modified_since: Option<String>,
     pub extra_headers: BTreeMap<String, String>,
+    pub body: Option<String>,
     pub timeout: Duration,
 }
 
@@ -38,8 +39,30 @@ impl HttpRequest {
             if_none_match: None,
             if_modified_since: None,
             extra_headers: BTreeMap::new(),
+            body: None,
             timeout: Duration::from_secs(20),
         }
+    }
+
+    pub fn post(url: impl Into<String>, body: impl Into<String>) -> Self {
+        Self {
+            url: url.into(),
+            if_none_match: None,
+            if_modified_since: None,
+            extra_headers: BTreeMap::new(),
+            body: Some(body.into()),
+            timeout: Duration::from_secs(45),
+        }
+    }
+
+    pub fn with_header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        self.extra_headers.insert(name.into(), value.into());
+        self
+    }
+
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
     }
 
     pub fn with_etag(mut self, etag: Option<String>) -> Self {
@@ -97,6 +120,15 @@ impl HttpResponse {
 /// Seam 1: Outbound HTTP transport wrapping TLS/HTTP2 browser-impersonating `wreq`.
 pub trait HttpTransport: Send + Sync {
     fn get(&self, req: HttpRequest) -> BoxFuture<'_, Result<HttpResponse, TransportError>>;
+
+    /// Performs an HTTP POST with optional custom headers, body, and per-request timeout.
+    fn post(&self, _req: HttpRequest) -> BoxFuture<'_, Result<HttpResponse, TransportError>> {
+        Box::pin(async {
+            Err(TransportError::Network(
+                "POST is not implemented on this transport".to_string(),
+            ))
+        })
+    }
 }
 
 /// Seam 2: Injected clock driving scrape windows, jitter/backoff timing, and quiet hours.

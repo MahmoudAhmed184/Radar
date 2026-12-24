@@ -1,0 +1,344 @@
+use radar_core::{
+    AiGenerateStatus, BRIDGE_CLOSE_AUTH_FAILED, BRIDGE_CLOSE_DISPLACED, BRIDGE_PROTOCOL_VERSION,
+    BridgeMessage, BridgeTarget,
+};
+use radar_desktop::{
+    BridgeDispatchPort, BridgeDispatchResult, BridgeServer, MemoryClipboard, RecordingUrlLauncher,
+    SecretStore, dispatch_bridge_with_fallback,
+};
+use radar_storage::DesktopStore;
+use std::net::{IpAddr, Ipv4Addr};
+use std::time::Duration;
+use tempfile::tempdir;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio::sync::watch;
+
+async fn raw_http_request(addr: std::net::SocketAddr, req: &str) -> String {
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    stream.write_all(req.as_bytes()).await.unwrap();
+    let mut buf = vec![0u8; 4096];
+    let n = stream.read(&mut buf).await.unwrap();
+    String::from_utf8_lossy(&buf[..n]).into_owned()
+}
+
+async fn ws_connect(addr: std::net::SocketAddr, origin: &str) -> (TcpStream, String) {
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    let req = format!(
+        "GET / HTTP/1.1\r\nHost: {addr}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nOrigin: {origin}\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+    );
+    stream.write_all(req.as_bytes()).await.unwrap();
+    let mut buf = vec![0u8; 4096];
+    let mut resp = Vec::new();
+    loop {
+        let n = stream.read(&mut buf).await.unwrap();
+        assert!(n > 0, "unexpected EOF waiting for HTTP 101");
+        resp.extend_from_slice(&buf[..n]);
+        if resp.windows(4).any(|w| w == b"\r\n\r\n") {
+            break;
+        }
+    }
+    (stream, String::from_utf8_lossy(&resp).into_owned())
+}
+
+async fn ws_send_text(stream: &mut TcpStream, text: &str) {
+    let bytes = text.as_bytes();
+    let mask = [0x37u8, 0xFA, 0x21, 0x3D];
+    let mut frame = Vec::with_capacity(14 + bytes.len());
+    frame.push(0x81);
+    if bytes.len() <= 125 {
+        frame.push(0x80 | bytes.len() as u8);
+    } else if bytes.len() <= 65_535 {
+        frame.push(0x80 | 126);
+        frame.extend_from_slice(&(bytes.len() as u16).to_be_bytes());
+    } else {
+        frame.push(0x80 | 127);
+        frame.extend_from_slice(&(bytes.len() as u64).to_be_bytes());
+    }
+    frame.extend_from_slice(&mask);
+    for (i, b) in bytes.iter().enumerate() {
+        frame.push(b ^ mask[i % 4]);
+    }
+    stream.write_all(&frame).await.unwrap();
+}
+
+async fn ws_read_frame(stream: &mut TcpStream) -> (u8, Vec<u8>) {
+    let mut hdr = [0u8; 2];
+    stream.read_exact(&mut hdr).await.unwrap();
+    let op = hdr[0] & 0x0F;
+    let mut len = (hdr[1] & 0x7F) as usize;
+    if len == 126 {
+        let mut ext = [0u8; 2];
+        stream.read_exact(&mut ext).await.unwrap();
+        len = u16::from_be_bytes(ext) as usize;
+    } else if len == 127 {
+        let mut ext = [0u8; 8];
+        stream.read_exact(&mut ext).await.unwrap();
+        len = u64::from_be_bytes(ext) as usize;
+    }
+    let mut data = vec![0u8; len];
+    if len > 0 {
+        stream.read_exact(&mut data).await.unwrap();
+    }
+    (op, data)
+}
+
+async fn read_close_code(stream: &mut TcpStream) -> u16 {
+    loop {
+        let (op, data) = ws_read_frame(stream).await;
+        if op == 0x8 && data.len() >= 2 {
+            return u16::from_be_bytes([data[0], data[1]]);
+        }
+    }
+}
+
+#[tokio::test]
+async fn bridge_enforces_loopback_origin_auth_pinning_displacement_rotation_and_ai_generate() {
+    // Non-loopback bind must be rejected.
+    assert!(
+        BridgeServer::bind_loopback(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)
+            .await
+            .is_err()
+    );
+
+    let dir = tempdir().unwrap();
+    let store = DesktopStore::open(dir.path().join("desktop.db")).unwrap();
+    let secrets = SecretStore::in_memory();
+    let token = secrets.get_or_create_bridge_token().unwrap();
+    let server = BridgeServer::new(store.clone(), secrets.clone()).with_timeouts(
+        Duration::from_millis(250),
+        Duration::from_secs(20),
+        Duration::from_secs(5),
+    );
+    let listener = BridgeServer::bind_loopback(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)
+        .await
+        .unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let serve_handle = {
+        let s = server.clone();
+        tokio::spawn(async move {
+            let _ = s.serve(listener, shutdown_rx).await;
+        })
+    };
+
+    // 1. No unauthenticated HTTP discovery endpoint.
+    let plain = raw_http_request(addr, "GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").await;
+    assert!(plain.starts_with("HTTP/1.1 404"));
+
+    // 2. Reject web/null origins.
+    for bad_origin in ["https://evil.example", "null", ""] {
+        let req = format!(
+            "GET / HTTP/1.1\r\nHost: {addr}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nOrigin: {bad_origin}\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+        );
+        let resp = raw_http_request(addr, &req).await;
+        assert!(
+            resp.starts_with("HTTP/1.1 403"),
+            "origin '{bad_origin}' should be 403, got: {resp}"
+        );
+    }
+
+    // 3. First frame must be auth; wrong token closes with 4002.
+    let (mut bad_ws, hdr) = ws_connect(addr, "chrome-extension://ext-a").await;
+    assert!(hdr.starts_with("HTTP/1.1 101"));
+    ws_send_text(
+        &mut bad_ws,
+        &serde_json::to_string(&BridgeMessage::Auth {
+            protocol_version: BRIDGE_PROTOCOL_VERSION,
+            token: "wrong-token".into(),
+        })
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(read_close_code(&mut bad_ws).await, BRIDGE_CLOSE_AUTH_FAILED);
+
+    // 4. Auth timeout closes with 4002.
+    let (mut silent_ws, _) = ws_connect(addr, "chrome-extension://ext-a").await;
+    assert_eq!(
+        read_close_code(&mut silent_ws).await,
+        BRIDGE_CLOSE_AUTH_FAILED
+    );
+
+    // 5. Valid handshake pins exact origin and returns auth_ok.
+    let (mut ws1, _) = ws_connect(addr, "chrome-extension://ext-a").await;
+    ws_send_text(
+        &mut ws1,
+        &serde_json::to_string(&BridgeMessage::Auth {
+            protocol_version: BRIDGE_PROTOCOL_VERSION,
+            token: token.clone(),
+        })
+        .unwrap(),
+    )
+    .await;
+    let (op, data) = ws_read_frame(&mut ws1).await;
+    assert_eq!(op, 0x1);
+    assert_eq!(
+        serde_json::from_slice::<BridgeMessage>(&data).unwrap(),
+        BridgeMessage::AuthOk {
+            protocol_version: BRIDGE_PROTOCOL_VERSION
+        }
+    );
+    assert_eq!(
+        store
+            .get_ai_settings()
+            .unwrap()
+            .bridge_pinned_origin
+            .as_deref(),
+        Some("chrome-extension://ext-a")
+    );
+
+    // 6. Different extension origin rejected while pinned.
+    let (mut imposter_ws, _) = ws_connect(addr, "moz-extension://ext-other").await;
+    ws_send_text(
+        &mut imposter_ws,
+        &serde_json::to_string(&BridgeMessage::Auth {
+            protocol_version: BRIDGE_PROTOCOL_VERSION,
+            token: token.clone(),
+        })
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(
+        read_close_code(&mut imposter_ws).await,
+        BRIDGE_CLOSE_AUTH_FAILED
+    );
+
+    // 7. Resetting paired origin lets a new connection displace ws1 with code 4001.
+    server.reset_paired_origin().unwrap();
+    let (mut ws2, _) = ws_connect(addr, "moz-extension://ext-new").await;
+    ws_send_text(
+        &mut ws2,
+        &serde_json::to_string(&BridgeMessage::Auth {
+            protocol_version: BRIDGE_PROTOCOL_VERSION,
+            token: token.clone(),
+        })
+        .unwrap(),
+    )
+    .await;
+    let (_, ok2) = ws_read_frame(&mut ws2).await;
+    assert!(matches!(
+        serde_json::from_slice::<BridgeMessage>(&ok2).unwrap(),
+        BridgeMessage::AuthOk { .. }
+    ));
+    assert_eq!(read_close_code(&mut ws1).await, BRIDGE_CLOSE_DISPLACED);
+
+    // 8. Round-trip ai_generate command: progress frames (injected/clicked) must NOT resolve early.
+    let dispatch_task = {
+        let s = server.clone();
+        tokio::spawn(async move {
+            s.dispatch_ai_generate_async("req-42", BridgeTarget::Claude, "Hello", true, true)
+                .await
+        })
+    };
+    let (op, cmd_bytes) = ws_read_frame(&mut ws2).await;
+    assert_eq!(op, 0x1);
+    let cmd: BridgeMessage = serde_json::from_slice(&cmd_bytes).unwrap();
+    assert!(matches!(
+        cmd,
+        BridgeMessage::Command {
+            ref id,
+            ai_generate: Some(ref payload),
+            ..
+        } if id == "req-42" && payload.launched_tab
+    ));
+    for progress in [AiGenerateStatus::Injected, AiGenerateStatus::Clicked] {
+        ws_send_text(
+            &mut ws2,
+            &serde_json::to_string(&BridgeMessage::AiGenerateResult {
+                id: "req-42".into(),
+                protocol_version: BRIDGE_PROTOCOL_VERSION,
+                status: progress,
+                output: None,
+                tab_url: Some("https://claude.ai/chat/1".into()),
+                error: None,
+            })
+            .unwrap(),
+        )
+        .await;
+    }
+    ws_send_text(
+        &mut ws2,
+        &serde_json::to_string(&BridgeMessage::AiGenerateResult {
+            id: "req-42".into(),
+            protocol_version: BRIDGE_PROTOCOL_VERSION,
+            status: AiGenerateStatus::Completed,
+            output: Some("Generated proposal draft".into()),
+            tab_url: Some("https://claude.ai/chat/1".into()),
+            error: None,
+        })
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(
+        dispatch_task.await.unwrap(),
+        BridgeDispatchResult::Completed {
+            request_id: "req-42".into(),
+            output: "Generated proposal draft".into(),
+            tab_url: Some("https://claude.ai/chat/1".into()),
+        }
+    );
+
+    // 9. Token rotation disconnects active client with 4002.
+    let new_token = server.rotate_token().unwrap();
+    assert_ne!(new_token, token);
+    assert_eq!(read_close_code(&mut ws2).await, BRIDGE_CLOSE_AUTH_FAILED);
+
+    let _ = shutdown_tx.send(true);
+    let _ = serve_handle.await;
+}
+
+#[test]
+fn fallback_rules_handle_offline_and_selector_failure_without_duplicate_tab() {
+    struct FakeBridge(BridgeDispatchResult);
+    impl BridgeDispatchPort for FakeBridge {
+        fn is_connected(&self) -> bool {
+            !matches!(self.0, BridgeDispatchResult::Offline)
+        }
+        fn dispatch_ai_generate(
+            &self,
+            _: &str,
+            _: BridgeTarget,
+            _: &str,
+            _: bool,
+        ) -> BridgeDispatchResult {
+            self.0.clone()
+        }
+    }
+
+    // Offline -> copy to clipboard AND open fresh chat URL.
+    let cb = MemoryClipboard::new("");
+    let launcher = RecordingUrlLauncher::default();
+    let offline = dispatch_bridge_with_fallback(
+        &FakeBridge(BridgeDispatchResult::Offline),
+        &cb,
+        &launcher,
+        "id-1",
+        BridgeTarget::Claude,
+        "Prompt text",
+        true,
+    );
+    assert!(offline.copied_to_clipboard);
+    assert!(offline.opened_browser_tab);
+    assert_eq!(cb.snapshot(), "Prompt text");
+    assert_eq!(launcher.opened(), vec!["https://claude.ai/new"]);
+
+    // Selector failed (extension IS connected) -> copy to clipboard WITHOUT opening a duplicate tab.
+    let cb2 = MemoryClipboard::new("");
+    let launcher2 = RecordingUrlLauncher::default();
+    let sel_fail = dispatch_bridge_with_fallback(
+        &FakeBridge(BridgeDispatchResult::SelectorFailed {
+            reason: "textarea missing".into(),
+            tab_url: Some("https://gemini.google.com/app".into()),
+        }),
+        &cb2,
+        &launcher2,
+        "id-2",
+        BridgeTarget::Gemini,
+        "Prompt text 2",
+        true,
+    );
+    assert!(sel_fail.copied_to_clipboard);
+    assert!(!sel_fail.opened_browser_tab);
+    assert_eq!(cb2.snapshot(), "Prompt text 2");
+    assert!(launcher2.opened().is_empty());
+}

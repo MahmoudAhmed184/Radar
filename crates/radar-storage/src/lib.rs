@@ -1,4 +1,5 @@
 pub mod desktop_store;
+mod proposal_store;
 pub mod server_store;
 
 pub use desktop_store::{DesktopStore, JobListFilter, PlatformPreference, SyncState};

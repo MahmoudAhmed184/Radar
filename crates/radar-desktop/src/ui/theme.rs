@@ -1,6 +1,7 @@
 use radar_core::{HealthStatus, Platform, ThemeMode};
-use rune::{Color, El, Icon, TextStyle, TrayIcon, el, text};
-use rune_kit::{Kit, SegmentedLook, SegmentedMetrics};
+use rune::{Align, Color, El, Icon, TextStyle, TrayIcon, col, el, icon, text};
+use rune_kit::{DialogMetrics, Kit, SegmentedLook, SegmentedMetrics};
+use std::sync::OnceLock;
 
 /// Reading pane title (`16 / 24` medium-semibold, comfortable for mixed Arabic/English lines).
 pub const DETAIL_TITLE: TextStyle = TextStyle::new(16.0, 560.0).lh(24.0);
@@ -32,9 +33,23 @@ pub fn resolve_dark(mode: ThemeMode, system_dark: bool) -> bool {
     }
 }
 
-/// Returns OpenCode's resolved `rune-kit` token bundle for dark or light appearance.
+/// Returns OpenCode's resolved `rune-kit` token bundle for dark or light appearance,
+/// keeping `Dialog` surfaces aligned with the app's own `k.c.page` background.
 pub fn kit(dark: bool) -> &'static Kit {
-    rune_theme_opencode::kit(dark)
+    static DARK: OnceLock<Kit> = OnceLock::new();
+    static LIGHT: OnceLock<Kit> = OnceLock::new();
+    let cell = if dark { &DARK } else { &LIGHT };
+    cell.get_or_init(|| {
+        let base = rune_theme_opencode::kit(dark);
+        let mut k = base.clone();
+        k.metrics.dialog = Some(DialogMetrics {
+            fill: Some(base.c.page),
+            border_width: 0.5,
+            border_color: Some(base.c.border_base),
+            ..DialogMetrics::kit(base)
+        });
+        k
+    })
 }
 
 /// Returns a cloned `Kit` configured with native pill `SegmentedControl` metrics.
@@ -80,6 +95,42 @@ pub fn platform_meta(platform: Platform, k: &Kit) -> (&'static str, Color, Color
         k.c.white
     };
     (initial, bg, fg)
+}
+
+/// Shared calm centered empty state used consistently across Inbox, Bookmarked, and Applications.
+pub fn empty_state(
+    key: &'static str,
+    glyph: &'static Icon,
+    title: &'static str,
+    description: &'static str,
+    k: &Kit,
+) -> El {
+    col()
+        .key(key)
+        .w_full()
+        .h_full()
+        .min_w(0.0)
+        .min_h(0.0)
+        .center()
+        .px(24.0)
+        .gap(8.0)
+        .child(icon(glyph, 24.0).color(k.c.icon_faint))
+        .child(
+            text(title)
+                .font(k.ty.body_medium)
+                .color(k.c.text_base)
+                .align(Align::Center),
+        )
+        .child(
+            el().max_w(380.0).child(
+                text(description)
+                    .font(k.ty.ui)
+                    .color(k.c.text_faint)
+                    .w_full()
+                    .wrap()
+                    .align(Align::Center),
+            ),
+        )
 }
 
 /// Iconic OpenCode square monogram tile.
