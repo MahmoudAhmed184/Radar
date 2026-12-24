@@ -1,9 +1,9 @@
 use crate::{StorageError, fmt_dt, open_wal_connection, parse_dt};
 use chrono::Utc;
 use radar_core::{
-    DesktopJob, FilterProfile, HealthStatus, JobSource, KeywordMode, LocalFallbackEntry,
-    NotificationState, Platform, PlatformHealth, QuietHoursConfig, ScrapedJob, ThemeMode,
-    evaluate_profiles,
+    CompiledProfile, DesktopJob, FilterProfile, HealthStatus, JobSource, KeywordMode,
+    LocalFallbackEntry, NotificationState, Platform, PlatformHealth, QuietHoursConfig, ScrapedJob,
+    ThemeMode, evaluate_compiled_profiles,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use std::path::Path;
@@ -195,10 +195,11 @@ impl DesktopStore {
                 )?;
             }
         }
-        conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_desktop_jobs_flags
-                ON jobs(is_hidden, is_matched, is_read, is_bookmarked, is_applied, scraped_at DESC)",
-            [],
+        // Match `list_jobs`'s `ORDER BY id DESC` so SQLite avoids a filesort on large archives.
+        conn.execute_batch(
+            "DROP INDEX IF EXISTS idx_desktop_jobs_flags;
+             CREATE INDEX IF NOT EXISTS idx_desktop_jobs_flags_id
+                ON jobs(is_hidden, is_matched, is_read, is_bookmarked, is_applied, id DESC);",
         )?;
 
         let sync_cols = {
@@ -263,12 +264,11 @@ impl DesktopStore {
 
     pub fn has_job(&self, platform: Platform, external_id: &str) -> Result<bool, StorageError> {
         let conn = self.conn.lock().expect("desktop db mutex poisoned");
-        let found: Option<i64> = conn
-            .query_row(
-                "SELECT 1 FROM jobs WHERE platform = ?1 AND external_id = ?2 LIMIT 1",
-                params![platform.as_str(), external_id],
-                |r| r.get(0),
-            )
+        let mut stmt = conn.prepare_cached(
+            "SELECT 1 FROM jobs WHERE platform = ?1 AND external_id = ?2 LIMIT 1",
+        )?;
+        let found: Option<i64> = stmt
+            .query_row(params![platform.as_str(), external_id], |r| r.get(0))
             .optional()?;
         Ok(found.is_some())
     }
@@ -538,6 +538,17 @@ impl DesktopStore {
 
     /// Count of visible unread jobs using Inbox rules: matched unread jobs when at least one
     /// active Filter Profile exists, otherwise all visible unread jobs.
+    /// Fetches filter profiles, sync state, and quiet hours under a single DB lock for job ingestion.
+    pub fn get_ingestion_context(
+        &self,
+    ) -> Result<(Vec<FilterProfile>, SyncState, QuietHoursConfig), StorageError> {
+        let conn = self.conn.lock().expect("desktop db mutex poisoned");
+        let profiles = list_filter_profiles_conn(&conn)?;
+        let sync = get_sync_state_conn(&conn)?;
+        let quiet = get_quiet_hours_conn(&conn)?;
+        Ok((profiles, sync, quiet))
+    }
+
     pub fn unread_inbox_count(&self) -> Result<u32, StorageError> {
         let conn = self.conn.lock().expect("desktop db mutex poisoned");
         let sql = if has_active_filter_profiles_conn(&conn)? {
@@ -545,27 +556,14 @@ impl DesktopStore {
         } else {
             "SELECT COUNT(*) FROM jobs WHERE is_hidden = 0 AND is_read = 0"
         };
-        let count: i64 = conn.query_row(sql, [], |r| r.get(0))?;
+        let mut stmt = conn.prepare_cached(sql)?;
+        let count: i64 = stmt.query_row([], |r| r.get(0))?;
         Ok(u32::try_from(count.max(0)).unwrap_or(u32::MAX))
     }
 
     pub fn get_sync_state(&self) -> Result<SyncState, StorageError> {
         let conn = self.conn.lock().expect("desktop db mutex poisoned");
-        conn.query_row(
-            "SELECT server_base_url, last_synced_seq_id, alerts_paused, sidebar_collapsed, theme_mode FROM sync_state WHERE id = 1",
-            [],
-            |r| {
-                let theme_raw: String = r.get(4)?;
-                Ok(SyncState {
-                    server_base_url: r.get(0)?,
-                    last_synced_seq_id: r.get(1)?,
-                    alerts_paused: r.get::<_, i64>(2)? != 0,
-                    sidebar_collapsed: r.get::<_, i64>(3)? != 0,
-                    theme_mode: ThemeMode::from_str(&theme_raw).unwrap_or(ThemeMode::Auto),
-                })
-            },
-        )
-        .map_err(StorageError::from)
+        get_sync_state_conn(&conn)
     }
 
     pub fn set_theme_mode(&self, mode: ThemeMode) -> Result<(), StorageError> {
@@ -606,18 +604,7 @@ impl DesktopStore {
 
     pub fn list_filter_profiles(&self) -> Result<Vec<FilterProfile>, StorageError> {
         let conn = self.conn.lock().expect("desktop db mutex poisoned");
-        let mut stmt = conn.prepare(
-            "SELECT id, name, enabled, platforms_json, include_keywords_json, include_mode,
-                    exclude_keywords_json, tags_json, min_budget, max_budget,
-                    allow_missing_budget, max_offers
-             FROM filter_profiles ORDER BY id ASC",
-        )?;
-        let rows = stmt.query_map([], row_to_filter_profile)?;
-        let mut out = Vec::new();
-        for row in rows {
-            out.push(row?);
-        }
-        Ok(out)
+        list_filter_profiles_conn(&conn)
     }
 
     pub fn create_filter_profile(&self, p: &FilterProfile) -> Result<FilterProfile, StorageError> {
@@ -690,18 +677,7 @@ impl DesktopStore {
 
     pub fn get_quiet_hours(&self) -> Result<QuietHoursConfig, StorageError> {
         let conn = self.conn.lock().expect("desktop db mutex poisoned");
-        conn.query_row(
-            "SELECT enabled, start_eet, end_eet FROM quiet_hours_config WHERE id = 1",
-            [],
-            |r| {
-                Ok(QuietHoursConfig {
-                    enabled: r.get::<_, i64>(0)? != 0,
-                    start_eet: r.get(1)?,
-                    end_eet: r.get(2)?,
-                })
-            },
-        )
-        .map_err(StorageError::from)
+        get_quiet_hours_conn(&conn)
     }
 
     pub fn update_quiet_hours(&self, cfg: &QuietHoursConfig) -> Result<(), StorageError> {
@@ -715,23 +691,26 @@ impl DesktopStore {
 
     pub fn list_local_fallback(&self) -> Result<Vec<LocalFallbackEntry>, StorageError> {
         let conn = self.conn.lock().expect("desktop db mutex poisoned");
+        let mut stmt = conn.prepare_cached(
+            "SELECT platform, enabled, status, last_check_at, last_success_at,
+                    last_http_status, consecutive_http_failures, consecutive_zero_parses,
+                    backoff_until, last_etag, last_modified, last_error, total_inserted
+             FROM local_fallback_config",
+        )?;
+        let stored = stmt
+            .query_map([], row_to_local_fallback)?
+            .collect::<Result<Vec<_>, _>>()?;
         let mut out = Vec::with_capacity(Platform::ALL.len());
         for platform in Platform::ALL {
-            let entry = conn
-                .query_row(
-                    "SELECT platform, enabled, status, last_check_at, last_success_at,
-                            last_http_status, consecutive_http_failures, consecutive_zero_parses,
-                            backoff_until, last_etag, last_modified, last_error, total_inserted
-                     FROM local_fallback_config WHERE platform = ?1",
-                    params![platform.as_str()],
-                    row_to_local_fallback,
-                )
-                .optional()?;
-            out.push(entry.unwrap_or_else(|| LocalFallbackEntry {
-                platform,
-                enabled: false,
-                health: PlatformHealth::new(platform),
-            }));
+            if let Some(entry) = stored.iter().find(|e| e.platform == platform).cloned() {
+                out.push(entry);
+            } else {
+                out.push(LocalFallbackEntry {
+                    platform,
+                    enabled: false,
+                    health: PlatformHealth::new(platform),
+                });
+            }
         }
         Ok(out)
     }
@@ -777,53 +756,127 @@ impl DesktopStore {
     }
 }
 
-fn has_active_filter_profiles_conn(conn: &Connection) -> Result<bool, StorageError> {
-    let exists: i64 = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM filter_profiles WHERE enabled = 1)",
-        [],
-        |r| r.get(0),
+fn get_sync_state_conn(conn: &Connection) -> Result<SyncState, StorageError> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT server_base_url, last_synced_seq_id, alerts_paused, sidebar_collapsed, theme_mode FROM sync_state WHERE id = 1",
     )?;
+    stmt.query_row([], |r| {
+        let theme_raw: String = r.get(4)?;
+        Ok(SyncState {
+            server_base_url: r.get(0)?,
+            last_synced_seq_id: r.get(1)?,
+            alerts_paused: r.get::<_, i64>(2)? != 0,
+            sidebar_collapsed: r.get::<_, i64>(3)? != 0,
+            theme_mode: ThemeMode::from_str(&theme_raw).unwrap_or(ThemeMode::Auto),
+        })
+    })
+    .map_err(StorageError::from)
+}
+
+fn get_quiet_hours_conn(conn: &Connection) -> Result<QuietHoursConfig, StorageError> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT enabled, start_eet, end_eet FROM quiet_hours_config WHERE id = 1",
+    )?;
+    stmt.query_row([], |r| {
+        Ok(QuietHoursConfig {
+            enabled: r.get::<_, i64>(0)? != 0,
+            start_eet: r.get(1)?,
+            end_eet: r.get(2)?,
+        })
+    })
+    .map_err(StorageError::from)
+}
+
+fn list_filter_profiles_conn(conn: &Connection) -> Result<Vec<FilterProfile>, StorageError> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT id, name, enabled, platforms_json, include_keywords_json, include_mode,
+                exclude_keywords_json, tags_json, min_budget, max_budget,
+                allow_missing_budget, max_offers
+         FROM filter_profiles ORDER BY id ASC",
+    )?;
+    let rows = stmt.query_map([], row_to_filter_profile)?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row?);
+    }
+    Ok(out)
+}
+
+fn has_active_filter_profiles_conn(conn: &Connection) -> Result<bool, StorageError> {
+    let mut stmt =
+        conn.prepare_cached("SELECT EXISTS(SELECT 1 FROM filter_profiles WHERE enabled = 1)")?;
+    let exists: i64 = stmt.query_row([], |r| r.get(0))?;
     Ok(exists != 0)
 }
 
 fn reevaluate_all_jobs_conn(conn: &Connection) -> Result<usize, StorageError> {
-    let profiles = {
-        let mut stmt = conn.prepare(
+    let compiled_profiles: Vec<CompiledProfile> = {
+        let mut stmt = conn.prepare_cached(
             "SELECT id, name, enabled, platforms_json, include_keywords_json, include_mode,
                     exclude_keywords_json, tags_json, min_budget, max_budget,
                     allow_missing_budget, max_offers
              FROM filter_profiles WHERE enabled = 1 ORDER BY id ASC",
         )?;
         stmt.query_map([], row_to_filter_profile)?
+            .map(|res| res.map(|p| CompiledProfile::compile(&p)))
             .collect::<Result<Vec<_>, _>>()?
     };
 
-    let rows = {
-        let mut stmt = conn.prepare(
-            "SELECT id, server_seq_id, source, platform, external_id, title, description, url,
-                    budget_min, budget_max, currency, category, skills_json,
-                    offers_count, posted_at, posted_raw, scraped_at,
-                    is_read, is_bookmarked, is_applied, is_hidden,
-                    is_matched, matched_profile_ids_json, notification_state
+    // Collect only changed `(id, is_matched, matched_ids)` diffs while streaming rows so
+    // full historical descriptions are never held simultaneously in RAM.
+    let mut pending_updates: Vec<(i64, bool, Vec<i64>)> = Vec::new();
+    {
+        let mut stmt = conn.prepare_cached(
+            "SELECT id, platform, title, description, budget_min, budget_max, currency, category,
+                    skills_json, offers_count, is_matched, matched_profile_ids_json
              FROM jobs",
         )?;
-        stmt.query_map([], row_to_desktop_job)?
-            .collect::<Result<Vec<_>, _>>()?
-    };
+        let mut rows = stmt.query([])?;
+        while let Some(r) = rows.next()? {
+            let id: i64 = r.get(0)?;
+            let platform_str: String = r.get(1)?;
+            let skills_json: String = r.get(8)?;
+            let offers: Option<i64> = r.get(9)?;
+            let was_matched = r.get::<_, i64>(10)? != 0;
+            let matched_json: String = r.get(11)?;
+            let prev_ids: Vec<i64> = serde_json::from_str(&matched_json).unwrap_or_default();
 
-    let mut update_stmt = conn
-        .prepare("UPDATE jobs SET is_matched = ?1, matched_profile_ids_json = ?2 WHERE id = ?3")?;
-    let mut updated = 0usize;
-    for row in rows {
-        let matched_ids = evaluate_profiles(&row.job, &profiles);
-        let is_matched = !matched_ids.is_empty();
-        if is_matched != row.is_matched || matched_ids != row.matched_profile_ids {
-            let matched_json = serde_json::to_string(&matched_ids)?;
-            update_stmt.execute(params![is_matched as i64, matched_json, row.id])?;
-            updated += 1;
+            let job = ScrapedJob {
+                platform: Platform::from_str(&platform_str).unwrap_or(Platform::Mostaql),
+                external_id: String::new(),
+                title: r.get(2)?,
+                description: r.get(3)?,
+                url: String::new(),
+                budget_min: r.get(4)?,
+                budget_max: r.get(5)?,
+                currency: r.get(6)?,
+                category: r.get(7)?,
+                skills: serde_json::from_str(&skills_json).unwrap_or_default(),
+                offers_count: offers.and_then(|n| u32::try_from(n).ok()),
+                posted_at: None,
+                posted_raw: None,
+                scraped_at: Utc::now(),
+            };
+            let matched_ids = evaluate_compiled_profiles(&job, &compiled_profiles);
+            let is_matched = !matched_ids.is_empty();
+            if is_matched != was_matched || matched_ids != prev_ids {
+                pending_updates.push((id, is_matched, matched_ids));
+            }
         }
     }
-    Ok(updated)
+
+    if pending_updates.is_empty() {
+        return Ok(0);
+    }
+
+    let mut update_stmt = conn.prepare_cached(
+        "UPDATE jobs SET is_matched = ?1, matched_profile_ids_json = ?2 WHERE id = ?3",
+    )?;
+    for (id, is_matched, matched_ids) in &pending_updates {
+        let matched_json = serde_json::to_string(matched_ids)?;
+        update_stmt.execute(params![*is_matched as i64, matched_json, id])?;
+    }
+    Ok(pending_updates.len())
 }
 
 fn row_to_desktop_job(r: &rusqlite::Row<'_>) -> rusqlite::Result<DesktopJob> {

@@ -8,8 +8,7 @@ use axum::{Json, Router};
 use futures_util::Stream;
 use radar_core::{
     Clock, HttpTransport, JobsPage, Platform, PlatformToggleRequest, ScheduleUpdateRequest,
-    ScraperEngine, ServerConfig, ServerEvent, ServerHealthSnapshot, ServerJob,
-    next_jittered_poll_interval, validate_hhmm_pair,
+    ScraperEngine, ServerConfig, ServerEvent, next_jittered_poll_interval, validate_hhmm_pair,
 };
 use radar_storage::ServerStore;
 use serde::Deserialize;
@@ -128,7 +127,9 @@ impl AppState {
             .await;
 
         if !result.inserted_jobs.is_empty()
-            && let Ok(newly_persisted) = self.store.jobs_since(before_seq, 500)
+            && let Ok(newly_persisted) = self
+                .store
+                .jobs_since(before_seq, (result.inserted_jobs.len() * 4).clamp(16, 500))
         {
             for sj in newly_persisted {
                 if sj.job.platform == platform {
@@ -217,12 +218,12 @@ async fn get_jobs(State(state): State<Arc<AppState>>, Query(query): Query<JobsQu
         .unwrap_or(DEFAULT_JOBS_LIMIT)
         .clamp(1, MAX_JOBS_LIMIT);
 
-    // Fetch `limit + 1` to compute `has_more` accurately.
-    match (
-        state.store.jobs_since(since_seq, limit.saturating_add(1)),
-        state.store.latest_seq_id(),
-    ) {
-        (Ok(mut rows), Ok(latest_seq_id)) => {
+    // Fetch `limit + 1` to compute `has_more` accurately under a single DB lock.
+    match state
+        .store
+        .jobs_page_since(since_seq, limit.saturating_add(1))
+    {
+        Ok((mut rows, latest_seq_id)) => {
             let has_more = rows.len() > limit;
             if has_more {
                 rows.truncate(limit);
@@ -237,9 +238,7 @@ async fn get_jobs(State(state): State<Arc<AppState>>, Query(query): Query<JobsQu
             )
                 .into_response()
         }
-        (Err(err), _) | (_, Err(err)) => {
-            api_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string())
-        }
+        Err(err) => api_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
     }
 }
 
@@ -284,26 +283,9 @@ async fn sse_events(
 }
 
 async fn get_health(State(state): State<Arc<AppState>>) -> Response {
-    match (
-        state.store.get_config(),
-        state.store.list_platform_health(),
-        state.store.latest_seq_id(),
-        state.store.total_jobs(),
-    ) {
-        (Ok(config), Ok(platforms), Ok(latest_seq_id), Ok(total_jobs)) => (
-            StatusCode::OK,
-            Json(ServerHealthSnapshot {
-                config,
-                platforms,
-                latest_seq_id,
-                total_jobs,
-                server_time: state.clock.now_utc(),
-            }),
-        )
-            .into_response(),
-        (Err(e), _, _, _) | (_, Err(e), _, _) | (_, _, Err(e), _) | (_, _, _, Err(e)) => {
-            api_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
-        }
+    match state.store.health_snapshot(state.clock.now_utc()) {
+        Ok(snapshot) => (StatusCode::OK, Json(snapshot)).into_response(),
+        Err(e) => api_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
 }
 
@@ -364,23 +346,6 @@ async fn put_platform_toggle(
         }
         Err(err) => api_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
     }
-}
-
-/// Helper used by tests to insert a job directly and broadcast it over SSE.
-pub fn insert_and_broadcast(
-    state: &AppState,
-    job: &radar_core::ScrapedJob,
-) -> Result<Option<ServerJob>, String> {
-    let inserted = state
-        .store
-        .insert_job_if_unseen(job)
-        .map_err(|e| e.to_string())?;
-    if let Some(sj) = &inserted {
-        let _ = state.events_tx.send(ServerEvent::Job {
-            job: Box::new(sj.clone()),
-        });
-    }
-    Ok(inserted)
 }
 
 fn api_error(status: StatusCode, message: String) -> Response {

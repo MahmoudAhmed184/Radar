@@ -1,7 +1,8 @@
 use crate::{StorageError, fmt_dt, open_wal_connection, parse_dt};
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use radar_core::{
-    HealthStatus, Platform, PlatformHealth, ScrapedJob, ScraperStore, ServerConfig, ServerJob,
+    HealthStatus, Platform, PlatformHealth, ScrapedJob, ScraperStore, ServerConfig,
+    ServerHealthSnapshot, ServerJob,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use std::path::Path;
@@ -102,12 +103,11 @@ impl ServerStore {
 
     pub fn exists(&self, platform: Platform, external_id: &str) -> Result<bool, StorageError> {
         let conn = self.conn.lock().expect("server db mutex poisoned");
-        let found: Option<i64> = conn
-            .query_row(
-                "SELECT 1 FROM jobs WHERE platform = ?1 AND external_id = ?2 LIMIT 1",
-                params![platform.as_str(), external_id],
-                |r| r.get(0),
-            )
+        let mut stmt = conn.prepare_cached(
+            "SELECT 1 FROM jobs WHERE platform = ?1 AND external_id = ?2 LIMIT 1",
+        )?;
+        let found: Option<i64> = stmt
+            .query_row(params![platform.as_str(), external_id], |r| r.get(0))
             .optional()?;
         Ok(found.is_some())
     }
@@ -156,7 +156,7 @@ impl ServerStore {
     pub fn jobs_since(&self, since_seq: i64, limit: usize) -> Result<Vec<ServerJob>, StorageError> {
         let conn = self.conn.lock().expect("server db mutex poisoned");
         let cap = limit.clamp(1, 500) as i64;
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "SELECT seq_id, platform, external_id, title, description, url,
                     budget_min, budget_max, currency, category, skills_json,
                     offers_count, posted_at, posted_raw, scraped_at
@@ -175,40 +175,56 @@ impl ServerStore {
 
     pub fn latest_seq_id(&self) -> Result<i64, StorageError> {
         let conn = self.conn.lock().expect("server db mutex poisoned");
-        let latest: i64 = conn.query_row("SELECT COALESCE(MAX(seq_id), 0) FROM jobs", [], |r| {
-            r.get(0)
-        })?;
-        Ok(latest)
+        latest_seq_id_conn(&conn)
     }
 
     pub fn total_jobs(&self) -> Result<u64, StorageError> {
         let conn = self.conn.lock().expect("server db mutex poisoned");
-        let count: i64 = conn.query_row("SELECT COUNT(*) FROM jobs", [], |r| r.get(0))?;
-        Ok(count.max(0) as u64)
+        total_jobs_conn(&conn)
+    }
+
+    /// Reads config, all platform health rows, latest seq_id, and total job count under a single lock.
+    pub fn health_snapshot(
+        &self,
+        server_time: DateTime<Utc>,
+    ) -> Result<ServerHealthSnapshot, StorageError> {
+        let conn = self.conn.lock().expect("server db mutex poisoned");
+        Ok(ServerHealthSnapshot {
+            config: get_config_conn(&conn)?,
+            platforms: list_platform_health_conn(&conn)?,
+            latest_seq_id: latest_seq_id_conn(&conn)?,
+            total_jobs: total_jobs_conn(&conn)?,
+            server_time,
+        })
+    }
+
+    /// Fetches `jobs_since` and `latest_seq_id` under a single mutex lock.
+    pub fn jobs_page_since(
+        &self,
+        since_seq: i64,
+        limit: usize,
+    ) -> Result<(Vec<ServerJob>, i64), StorageError> {
+        let conn = self.conn.lock().expect("server db mutex poisoned");
+        let cap = limit.clamp(1, 500) as i64;
+        let mut stmt = conn.prepare_cached(
+            "SELECT seq_id, platform, external_id, title, description, url,
+                    budget_min, budget_max, currency, category, skills_json,
+                    offers_count, posted_at, posted_raw, scraped_at
+             FROM jobs
+             WHERE seq_id > ?1
+             ORDER BY seq_id ASC
+             LIMIT ?2",
+        )?;
+        let rows = stmt
+            .query_map(params![since_seq, cap], row_to_server_job)?
+            .collect::<Result<Vec<_>, _>>()?;
+        let latest = latest_seq_id_conn(&conn)?;
+        Ok((rows, latest))
     }
 
     pub fn get_config(&self) -> Result<ServerConfig, StorageError> {
         let conn = self.conn.lock().expect("server db mutex poisoned");
-        conn.query_row(
-            "SELECT window_start_eet, window_end_eet, global_paused, enabled_platforms_json
-             FROM server_config WHERE id = 1",
-            [],
-            |r| {
-                let start: String = r.get(0)?;
-                let end: String = r.get(1)?;
-                let paused: i64 = r.get(2)?;
-                let enabled_json: String = r.get(3)?;
-                let enabled_platforms: Vec<Platform> =
-                    serde_json::from_str(&enabled_json).unwrap_or_else(|_| Platform::ALL.to_vec());
-                Ok(ServerConfig {
-                    window_start_eet: start,
-                    window_end_eet: end,
-                    global_paused: paused != 0,
-                    enabled_platforms,
-                })
-            },
-        )
-        .map_err(StorageError::from)
+        get_config_conn(&conn)
     }
 
     pub fn update_schedule(
@@ -216,25 +232,21 @@ impl ServerStore {
         window_start_eet: &str,
         window_end_eet: &str,
     ) -> Result<ServerConfig, StorageError> {
-        {
-            let conn = self.conn.lock().expect("server db mutex poisoned");
-            conn.execute(
-                "UPDATE server_config SET window_start_eet = ?1, window_end_eet = ?2 WHERE id = 1",
-                params![window_start_eet, window_end_eet],
-            )?;
-        }
-        self.get_config()
+        let conn = self.conn.lock().expect("server db mutex poisoned");
+        conn.execute(
+            "UPDATE server_config SET window_start_eet = ?1, window_end_eet = ?2 WHERE id = 1",
+            params![window_start_eet, window_end_eet],
+        )?;
+        get_config_conn(&conn)
     }
 
     pub fn set_global_paused(&self, paused: bool) -> Result<ServerConfig, StorageError> {
-        {
-            let conn = self.conn.lock().expect("server db mutex poisoned");
-            conn.execute(
-                "UPDATE server_config SET global_paused = ?1 WHERE id = 1",
-                params![paused as i64],
-            )?;
-        }
-        self.get_config()
+        let conn = self.conn.lock().expect("server db mutex poisoned");
+        conn.execute(
+            "UPDATE server_config SET global_paused = ?1 WHERE id = 1",
+            params![paused as i64],
+        )?;
+        get_config_conn(&conn)
     }
 
     pub fn set_platform_enabled(
@@ -242,7 +254,8 @@ impl ServerStore {
         platform: Platform,
         enabled: bool,
     ) -> Result<ServerConfig, StorageError> {
-        let mut cfg = self.get_config()?;
+        let conn = self.conn.lock().expect("server db mutex poisoned");
+        let mut cfg = get_config_conn(&conn)?;
         if enabled {
             if !cfg.enabled_platforms.contains(&platform) {
                 cfg.enabled_platforms.push(platform);
@@ -251,7 +264,6 @@ impl ServerStore {
             cfg.enabled_platforms.retain(|p| *p != platform);
         }
         let enabled_json = serde_json::to_string(&cfg.enabled_platforms)?;
-        let conn = self.conn.lock().expect("server db mutex poisoned");
         conn.execute(
             "UPDATE server_config SET enabled_platforms_json = ?1 WHERE id = 1",
             params![enabled_json],
@@ -261,25 +273,21 @@ impl ServerStore {
 
     pub fn get_platform_health(&self, platform: Platform) -> Result<PlatformHealth, StorageError> {
         let conn = self.conn.lock().expect("server db mutex poisoned");
-        let health = conn
-            .query_row(
-                "SELECT platform, status, last_check_at, last_success_at, last_http_status,
-                        consecutive_http_failures, consecutive_zero_parses, backoff_until,
-                        last_etag, last_modified, last_error, total_inserted
-                 FROM platform_health WHERE platform = ?1",
-                params![platform.as_str()],
-                row_to_health,
-            )
+        let mut stmt = conn.prepare_cached(
+            "SELECT platform, status, last_check_at, last_success_at, last_http_status,
+                    consecutive_http_failures, consecutive_zero_parses, backoff_until,
+                    last_etag, last_modified, last_error, total_inserted
+             FROM platform_health WHERE platform = ?1",
+        )?;
+        let health = stmt
+            .query_row(params![platform.as_str()], row_to_health)
             .optional()?;
         Ok(health.unwrap_or_else(|| PlatformHealth::new(platform)))
     }
 
     pub fn list_platform_health(&self) -> Result<Vec<PlatformHealth>, StorageError> {
-        let mut out = Vec::with_capacity(Platform::ALL.len());
-        for platform in Platform::ALL {
-            out.push(self.get_platform_health(platform)?);
-        }
-        Ok(out)
+        let conn = self.conn.lock().expect("server db mutex poisoned");
+        list_platform_health_conn(&conn)
     }
 
     pub fn save_platform_health(&self, h: &PlatformHealth) -> Result<(), StorageError> {
@@ -335,6 +343,61 @@ impl ScraperStore for ServerStore {
     fn save_health(&self, health: &PlatformHealth) -> Result<(), String> {
         self.save_platform_health(health).map_err(|e| e.to_string())
     }
+}
+
+fn latest_seq_id_conn(conn: &Connection) -> Result<i64, StorageError> {
+    let mut stmt = conn.prepare_cached("SELECT COALESCE(MAX(seq_id), 0) FROM jobs")?;
+    let latest: i64 = stmt.query_row([], |r| r.get(0))?;
+    Ok(latest)
+}
+
+fn total_jobs_conn(conn: &Connection) -> Result<u64, StorageError> {
+    let mut stmt = conn.prepare_cached("SELECT COUNT(*) FROM jobs")?;
+    let count: i64 = stmt.query_row([], |r| r.get(0))?;
+    Ok(count.max(0) as u64)
+}
+
+fn get_config_conn(conn: &Connection) -> Result<ServerConfig, StorageError> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT window_start_eet, window_end_eet, global_paused, enabled_platforms_json
+         FROM server_config WHERE id = 1",
+    )?;
+    stmt.query_row([], |r| {
+        let start: String = r.get(0)?;
+        let end: String = r.get(1)?;
+        let paused: i64 = r.get(2)?;
+        let enabled_json: String = r.get(3)?;
+        let enabled_platforms: Vec<Platform> =
+            serde_json::from_str(&enabled_json).unwrap_or_else(|_| Platform::ALL.to_vec());
+        Ok(ServerConfig {
+            window_start_eet: start,
+            window_end_eet: end,
+            global_paused: paused != 0,
+            enabled_platforms,
+        })
+    })
+    .map_err(StorageError::from)
+}
+
+fn list_platform_health_conn(conn: &Connection) -> Result<Vec<PlatformHealth>, StorageError> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT platform, status, last_check_at, last_success_at, last_http_status,
+                consecutive_http_failures, consecutive_zero_parses, backoff_until,
+                last_etag, last_modified, last_error, total_inserted
+         FROM platform_health",
+    )?;
+    let stored = stmt
+        .query_map([], row_to_health)?
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut out = Vec::with_capacity(Platform::ALL.len());
+    for platform in Platform::ALL {
+        if let Some(h) = stored.iter().find(|h| h.platform == platform).cloned() {
+            out.push(h);
+        } else {
+            out.push(PlatformHealth::new(platform));
+        }
+    }
+    Ok(out)
 }
 
 fn row_to_server_job(r: &rusqlite::Row<'_>) -> rusqlite::Result<ServerJob> {

@@ -34,7 +34,10 @@ struct Args {
     db: PathBuf,
 }
 
-#[tokio::main]
+// Limit Tokio worker threads to 2 instead of spawning one OS thread per host core
+// (20 threads on i7-12700H) for a 4-platform scraper + single-user Tailscale server.
+// Source: Tokio official docs (`tokio::runtime::Builder::worker_threads`).
+#[tokio::main(flavor = "multi_thread", worker_threads = 2)]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt()
         .with_env_filter(

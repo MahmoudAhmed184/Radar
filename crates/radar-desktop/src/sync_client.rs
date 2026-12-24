@@ -51,18 +51,19 @@ impl ServerClient {
             .timeout(Duration::from_secs(15))
             .build()
             .map_err(|e| SyncClientError::Http(e.to_string()))?;
-        Ok(Self {
+        Ok(Self::with_client(client, base_url))
+    }
+
+    /// Reuses an existing `wreq::Client` connection pool and TLS context (wreq/reqwest docs).
+    pub fn with_client(client: Client, base_url: impl Into<String>) -> Self {
+        Self {
             client,
             base_url: base_url.into().trim_end_matches('/').to_string(),
-        })
+        }
     }
 
     pub fn base_url(&self) -> &str {
         &self.base_url
-    }
-
-    pub fn raw_client(&self) -> &Client {
-        &self.client
     }
 
     pub async fn fetch_jobs_since(

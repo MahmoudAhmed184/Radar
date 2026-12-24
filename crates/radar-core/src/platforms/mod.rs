@@ -94,9 +94,9 @@ pub fn is_anti_bot_block(resp: &HttpResponse) -> bool {
     .any(|m| lower.contains(m))
 }
 
-/// Resolves a candidate href against `base_url` and enforces `https` and exact/subdomain host matching.
+/// Resolves a candidate href against a pre-parsed `base_url` and enforces `https` and exact/subdomain host matching.
 pub(crate) fn resolve_platform_url(
-    base_url: &str,
+    base_url: &Url,
     expected_host: &str,
     href: Option<&str>,
 ) -> Option<String> {
@@ -104,13 +104,16 @@ pub(crate) fn resolve_platform_url(
     if raw.is_empty() {
         return None;
     }
-    let base = Url::parse(base_url).ok()?;
-    let url = base.join(raw).ok()?;
+    let url = base_url.join(raw).ok()?;
     if url.scheme() != "https" {
         return None;
     }
-    let host = url.host_str()?.to_ascii_lowercase();
-    if host != expected_host && !host.ends_with(&format!(".{expected_host}")) {
+    let host = url.host_str()?;
+    let matches_host = host.eq_ignore_ascii_case(expected_host)
+        || (host.len() > expected_host.len() + 1
+            && host.as_bytes()[host.len() - expected_host.len() - 1] == b'.'
+            && host[host.len() - expected_host.len()..].eq_ignore_ascii_case(expected_host));
+    if !matches_host {
         return None;
     }
     if !url.username().is_empty() || url.password().is_some() {

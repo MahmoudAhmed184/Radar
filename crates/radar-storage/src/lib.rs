@@ -25,12 +25,17 @@ pub(crate) fn open_wal_connection(path: &Path) -> Result<Connection, StorageErro
         std::fs::create_dir_all(parent)?;
     }
     let conn = Connection::open(path)?;
+    // SQLite official PRAGMA docs: WAL + NORMAL durability, bounded ~2 MiB page cache,
+    // and in-memory temp tables/sorts.
     conn.execute_batch(
         "PRAGMA journal_mode = WAL;
          PRAGMA synchronous = NORMAL;
          PRAGMA foreign_keys = ON;
-         PRAGMA busy_timeout = 5000;",
+         PRAGMA busy_timeout = 5000;
+         PRAGMA temp_store = MEMORY;
+         PRAGMA cache_size = -2000;",
     )?;
+    conn.set_prepared_statement_cache_capacity(32);
     Ok(conn)
 }
 

@@ -56,7 +56,6 @@ impl WreqTransport {
             .gzip(true)
             .brotli(true)
             .deflate(true)
-            .zstd(true)
             .redirect(Policy::limited(10))
             .timeout(Duration::from_secs(20))
             .build()
@@ -70,19 +69,6 @@ impl WreqTransport {
 
     pub fn chrome_default() -> Result<Self, TransportError> {
         Self::new(Profile::Chrome149)
-    }
-
-    /// Plain non-emulated client suitable for talking to our own Tailscale-bound Axum server.
-    pub fn plain_local() -> Result<Self, TransportError> {
-        let client = Client::builder()
-            .timeout(Duration::from_secs(15))
-            .build()
-            .map_err(|err| TransportError::Network(err.to_string()))?;
-        Ok(Self {
-            client,
-            cookie_jar: Arc::new(Jar::default()),
-            browser_fallback: None,
-        })
     }
 
     /// Enables the on-demand headless browser fallback used only after plain HTTP hits a challenge.

@@ -15,31 +15,34 @@ rust-version = "1.100"
 
 [workspace.dependencies]
 # Core async & HTTP server/client stack (verified Dec 22, 2026)
-axum = "0.8.9"
-tokio = { version = "1.55.0", features = ["full"] }
+# Minimal features per crate instead of `tokio/full` (Tokio docs: feature flags).
+axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "query", "tokio"] }
+tokio = { version = "1.55.0", default-features = false }
 futures-util = "0.3.34"
 async-stream = "0.3.6"
 eventsource-stream = "0.2.3"
 
 # Scraping & TLS/HTTP2 browser impersonation
-wreq = { version = "0.16.5", features = ["cookies", "gzip", "brotli", "deflate", "zstd", "json", "stream", "prefix-symbols"] }
-wreq-util = { version = "0.2.1", features = ["emulation", "emulation-compression"] }
+# Drop unused `zstd` decompression (`ACCEPT_ENCODING_HEADER` is `deflate, gzip, br`).
+wreq = { version = "0.16.5", features = ["cookies", "gzip", "brotli", "deflate", "json", "stream", "prefix-symbols"] }
+# `emulation-compression` is an empty feature in `wreq-util 0.2.1`.
+wreq-util = { version = "0.2.1", features = ["emulation"] }
 scraper = "0.29.0"
 
-# Storage
-rusqlite = { version = "0.44.0", features = ["bundled"] }
+# Storage (`cache` required for `Connection::prepare_cached`, drops wasm-only default feature).
+rusqlite = { version = "0.44.0", default-features = false, features = ["bundled", "cache"] }
 
 # Domain & utilities
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
-chrono = { version = "0.4.46", features = ["serde"] }
+chrono = { version = "0.4.46", default-features = false, features = ["clock", "std", "serde"] }
 regex = "1.13.2"
 url = "2.5.9"
 rand = "0.10.5"
 thiserror = "2"
 tracing = "0.1.45"
-tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }
-clap = { version = "4.6.10", features = ["derive", "env"] }
+tracing-subscriber = { version = "0.3.24", default-features = false, features = ["fmt", "ansi", "env-filter", "std"] }
+clap = { version = "4.6.10", default-features = false, features = ["std", "help", "usage", "error-context", "derive", "env"] }
 directories = "6.0.0"
 open = "5.4.5"
 tempfile = "3"
@@ -50,15 +53,164 @@ radar-storage = { path = "crates/radar-storage" }
 radar-server = { path = "crates/radar-server" }
 
 # Pinned Rune desktop stack (dev commit c0c6c65f1516458136389c8c93b66e73a67eea2a)
-rune = { git = "https://github.com/anomalyco/rune", rev = "c0c6c65f1516458136389c8c93b66e73a67eea2a", default-features = true }
+# Explicit feature set omits unused media, hunspell/spellcheck, bitmap decoders,
+# non-Linux backends, wayland-csd (Radar uses SSD), web features, and runtime
+# wgsl-compiler (Linux Vulkan SPIR-V archives are precompiled in rune-gpu).
+rune = { git = "https://github.com/anomalyco/rune", rev = "c0c6c65f1516458136389c8c93b66e73a67eea2a", default-features = false, features = [
+    "a11y-tree",
+    "accessibility",
+    "autohint",
+    "cpu-boot",
+    "css-grid",
+    "dbus",
+    "desktop-shell",
+    "devtools",
+    "embedded-fonts",
+    "full-runtime",
+    "headless",
+    "icons",
+    "json",
+    "layer-effects",
+    "partial-damage",
+    "png",
+    "retained-paint",
+    "svg",
+    "text-edit",
+    "text-full",
+    "text-selection",
+    "tt-hinting",
+    "uber-shaders",
+    "virtual-list",
+    "x11",
+] }
 rune-kit = { git = "https://github.com/anomalyco/rune", rev = "c0c6c65f1516458136389c8c93b66e73a67eea2a", default-features = false, features = ["extra-widgets", "menu", "shell-layout"] }
-rune-theme-opencode = { git = "https://github.com/anomalyco/rune", rev = "c0c6c65f1516458136389c8c93b66e73a67eea2a" }
+# `slim-web-icons` omits unused extended provider marks and file-type icon catalogs.
+rune-theme-opencode = { git = "https://github.com/anomalyco/rune", rev = "c0c6c65f1516458136389c8c93b66e73a67eea2a", features = ["slim-web-icons"] }
 rune-notify = { git = "https://github.com/anomalyco/rune", rev = "c0c6c65f1516458136389c8c93b66e73a67eea2a" }
 
+# Dev/test/release profiles adapted from Cargo Book, Rust Performance Book, and
+# anomalyco/rune (c0c6c65) Cargo.toml.
+[profile.dev]
+debug = "line-tables-only"
+split-debuginfo = "unpacked"
+codegen-units = 32
+
+[profile.dev.package."*"]
+debug = false
+codegen-units = 16
+
+[profile.dev.build-override]
+opt-level = 0
+debug = 0
+
+# OOM-safe Rune codegen settings centralized here (previously repeated as 18 CI --config flags).
+[profile.dev.package.rune]
+opt-level = "s"
+codegen-units = 32
+[profile.dev.package.rune-runtime]
+opt-level = "s"
+codegen-units = 32
+[profile.dev.package.rune-runtime-a11y]
+opt-level = "s"
+codegen-units = 32
+[profile.dev.package.rune-runtime-paint]
+opt-level = "s"
+codegen-units = 32
+[profile.dev.package.rune-host]
+opt-level = "s"
+codegen-units = 32
+[profile.dev.package.rune-shell]
+opt-level = "s"
+codegen-units = 32
+[profile.dev.package.rune-devtools]
+opt-level = "s"
+codegen-units = 32
+[profile.dev.package.rune-kit-core]
+opt-level = "s"
+codegen-units = 32
+[profile.dev.package.rune-theme-opencode]
+opt-level = "s"
+codegen-units = 32
+
+# Keep tests at opt-level = 0 so cold CI/local test builds stay fast (Radar's suite
+# runs in <2s total), and inherit dev's Rune package settings so `cargo build` reuses
+# artifacts compiled by `cargo nextest run` instead of compiling Rune twice.
+[profile.test]
+opt-level = 0
+debug = 0
+strip = "debuginfo"
+codegen-units = 16
+
+[profile.test.build-override]
+opt-level = 0
+debug = 0
+
 [profile.release]
+opt-level = "s"
 lto = "thin"
 strip = "symbols"
 codegen-units = 4
+
+[profile.release.build-override]
+opt-level = 0
+debug = 0
+
+# Parallelize LLVM backend codegen on large Rune crates while keeping thin LTO.
+[profile.release.package.rune]
+codegen-units = 16
+[profile.release.package.rune-runtime]
+codegen-units = 16
+[profile.release.package.rune-runtime-a11y]
+codegen-units = 16
+[profile.release.package.rune-runtime-paint]
+codegen-units = 16
+[profile.release.package.rune-host]
+codegen-units = 16
+[profile.release.package.rune-shell]
+codegen-units = 16
+[profile.release.package.rune-devtools]
+codegen-units = 16
+[profile.release.package.rune-kit-core]
+codegen-units = 16
+[profile.release.package.rune-theme-opencode]
+codegen-units = 16
+[profile.release.package.rune-el]
+codegen-units = 8
+[profile.release.package.rune-text]
+codegen-units = 8
+[profile.release.package.rune-text-fonts]
+codegen-units = 8
+[profile.release.package.rune-text-raster]
+codegen-units = 8
+[profile.release.package.rune-render-core]
+codegen-units = 8
+[profile.release.package.rune-render-fx]
+codegen-units = 8
+[profile.release.package.rune-image]
+codegen-units = 8
+[profile.release.package.rune-core]
+codegen-units = 8
+[profile.release.package.rune-gpu]
+codegen-units = 8
+[profile.release.package.rune-window]
+codegen-units = 8
+[profile.release.package.rune-present]
+codegen-units = 4
+
+# Hot compute leaf crates stay at -O3 (matching anomalyco/rune Cargo.toml).
+[profile.release.package.rune-cpu-boot]
+opt-level = 3
+codegen-units = 4
+[profile.release.package.rune-motion]
+opt-level = 3
+[profile.release.package.rune-paint]
+opt-level = 3
+[profile.release.package.rune-layout]
+opt-level = 3
+[profile.release.package.rune-shape]
+opt-level = 3
+[profile.release.package.rune-svg]
+opt-level = 3
 
 [workspace.lints.rust]
 unsafe_code = "deny"

@@ -64,6 +64,8 @@ pub struct DesktopEngine {
     transport: Arc<dyn HttpTransport>,
     clock: Arc<dyn Clock>,
     sink: Arc<dyn NotificationTraySink>,
+    api_client: Option<wreq::Client>,
+    sse_client: Option<wreq::Client>,
     tracker: Arc<Mutex<ConnectionTracker>>,
     url_changed_tx: Arc<watch::Sender<u64>>,
     ui_wake: Arc<Mutex<Option<UiWake>>>,
@@ -77,14 +79,35 @@ impl DesktopEngine {
         sink: Arc<dyn NotificationTraySink>,
     ) -> Self {
         let (url_changed_tx, _) = watch::channel(0_u64);
+        // Build shared `wreq::Client` pools once instead of allocating a new BoringSSL
+        // context and connection pool per HTTP request or SSE reconnect.
+        let api_client = wreq::Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(15))
+            .build()
+            .ok();
+        let sse_client = wreq::Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .build()
+            .ok();
         Self {
             store,
             transport,
             clock,
             sink,
+            api_client,
+            sse_client,
             tracker: Arc::new(Mutex::new(ConnectionTracker::new())),
             url_changed_tx: Arc::new(url_changed_tx),
             ui_wake: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    fn server_client(&self, url: impl Into<String>) -> Result<ServerClient, SyncClientError> {
+        if let Some(client) = &self.api_client {
+            Ok(ServerClient::with_client(client.clone(), url))
+        } else {
+            ServerClient::new(url)
         }
     }
 
@@ -261,14 +284,28 @@ impl DesktopEngine {
         server_seq_id: Option<i64>,
         mode: NotificationDispatchMode,
     ) -> Result<Option<DesktopJob>, String> {
-        let has_active_profiles = self
+        self.ingest_job_inner(
+            job,
+            source,
+            server_seq_id,
+            mode,
+            mode != NotificationDispatchMode::BatchDeferred,
+        )
+    }
+
+    fn ingest_job_inner(
+        &self,
+        job: &ScrapedJob,
+        source: JobSource,
+        server_seq_id: Option<i64>,
+        mode: NotificationDispatchMode,
+        notify_immediately: bool,
+    ) -> Result<Option<DesktopJob>, String> {
+        let (profiles, sync, quiet) = self
             .store
-            .has_active_filter_profiles()
+            .get_ingestion_context()
             .map_err(|e| e.to_string())?;
-        let profiles = self
-            .store
-            .list_filter_profiles()
-            .map_err(|e| e.to_string())?;
+        let has_active_profiles = profiles.iter().any(|p| p.enabled);
         let matched_ids = evaluate_profiles(job, &profiles);
         let matched_names: Vec<String> = profiles
             .iter()
@@ -277,8 +314,8 @@ impl DesktopEngine {
             .collect();
         let alert_eligible = !has_active_profiles || !matched_ids.is_empty();
 
-        let sync = self.store.get_sync_state().map_err(|e| e.to_string())?;
-        let in_quiet = self.is_quiet_hours_active()?;
+        let now = self.clock.now_utc();
+        let in_quiet = quiet.enabled && is_within_eet_window(now, &quiet.start_eet, &quiet.end_eet);
 
         let notif_state = if !alert_eligible {
             NotificationState::NotMatched
@@ -313,7 +350,7 @@ impl DesktopEngine {
                     .set_notification_state(dj.id, NotificationState::Failed);
                 dj.notification_state = NotificationState::Failed;
             }
-            if mode != NotificationDispatchMode::BatchDeferred {
+            if notify_immediately {
                 if let Ok(unread) = self.store.unread_inbox_count() {
                     self.sink.set_unread_badge(unread);
                 }
@@ -344,7 +381,7 @@ impl DesktopEngine {
         generation: u64,
         url: &str,
     ) -> Result<usize, SyncClientError> {
-        let client = ServerClient::new(url)?;
+        let client = self.server_client(url)?;
         let mut cursor = self
             .store
             .get_sync_state()
@@ -363,19 +400,30 @@ impl DesktopEngine {
             if page.jobs.is_empty() {
                 break;
             }
+            let mut page_inserted = 0usize;
             for sj in &page.jobs {
                 if self.current_generation() != generation {
+                    if page_inserted > 0 {
+                        self.refresh_unread_badge();
+                        self.notify_ui();
+                    }
                     return Ok(total_inserted);
                 }
                 cursor = cursor.max(sj.seq_id);
-                if let Ok(Some(_)) = self.ingest_job_with_mode(
+                if let Ok(Some(_)) = self.ingest_job_inner(
                     &sj.job,
                     JobSource::Server,
                     Some(sj.seq_id),
                     NotificationDispatchMode::CatchUp,
+                    false,
                 ) {
                     total_inserted += 1;
+                    page_inserted += 1;
                 }
+            }
+            if page_inserted > 0 {
+                self.refresh_unread_badge();
+                self.notify_ui();
             }
             if !page.has_more {
                 break;
@@ -538,36 +586,39 @@ impl DesktopEngine {
             }
 
             let events_url = format!("{target_url}/events");
-            // Bound TCP/DNS/TLS connect while keeping no total timeout for persistent SSE.
-            let sse_client = match wreq::Client::builder()
-                .connect_timeout(Duration::from_secs(10))
-                .build()
-            {
-                Ok(c) => c,
-                Err(err) => {
-                    self.record_connection_error(
-                        generation,
-                        target_url.clone(),
-                        format!("SSE client error: {err}"),
-                    );
-                    tokio::select! {
-                        _ = tokio::time::sleep(Duration::from_secs(retry_secs)) => {}
-                        res = url_changed.changed() => {
-                            if res.is_err() {
-                                break 'outer;
+            // Reuse the persistent SSE client (10s connect timeout, no total timeout).
+            let sse_client = match &self.sse_client {
+                Some(c) => c.clone(),
+                None => match wreq::Client::builder()
+                    .connect_timeout(Duration::from_secs(10))
+                    .build()
+                {
+                    Ok(c) => c,
+                    Err(err) => {
+                        self.record_connection_error(
+                            generation,
+                            target_url.clone(),
+                            format!("SSE client error: {err}"),
+                        );
+                        tokio::select! {
+                            _ = tokio::time::sleep(Duration::from_secs(retry_secs)) => {}
+                            res = url_changed.changed() => {
+                                if res.is_err() {
+                                    break 'outer;
+                                }
+                                retry_secs = 2;
+                                continue 'outer;
                             }
-                            retry_secs = 2;
-                            continue 'outer;
-                        }
-                        _ = shutdown_rx.changed() => {
-                            if *shutdown_rx.borrow() {
-                                break 'outer;
+                            _ = shutdown_rx.changed() => {
+                                if *shutdown_rx.borrow() {
+                                    break 'outer;
+                                }
                             }
                         }
+                        retry_secs = (retry_secs * 2).min(30);
+                        continue 'outer;
                     }
-                    retry_secs = (retry_secs * 2).min(30);
-                    continue 'outer;
-                }
+                },
             };
             let resp = tokio::select! {
                 res = sse_client.get(&events_url).send() => res,
@@ -887,7 +938,7 @@ impl DesktopEngine {
             .map_err(|e| SyncClientError::Http(e.to_string()))?;
 
         let (generation, url) = self.capture_target()?;
-        let client = ServerClient::new(url)?;
+        let client = self.server_client(url)?;
         let cfg = client
             .set_platform_enabled(platform, !local_enabled)
             .await?;
@@ -933,7 +984,7 @@ impl DesktopEngine {
         generation: u64,
         url: &str,
     ) -> Result<ServerHealthSnapshot, SyncClientError> {
-        let client = match ServerClient::new(url) {
+        let client = match self.server_client(url) {
             Ok(c) => c,
             Err(err) => {
                 self.record_connection_error(generation, url.to_string(), err.to_string());
@@ -1005,7 +1056,7 @@ impl DesktopEngine {
         end_eet: &str,
     ) -> Result<ServerConfig, SyncClientError> {
         let (generation, url) = self.capture_target()?;
-        let client = ServerClient::new(url)?;
+        let client = self.server_client(url)?;
         let cfg = client.update_schedule(start_eet, end_eet).await?;
         self.apply_config_if_current(generation, cfg.clone());
         Ok(cfg)
@@ -1013,12 +1064,11 @@ impl DesktopEngine {
 
     pub async fn set_server_paused(&self, paused: bool) -> Result<ServerConfig, SyncClientError> {
         let (generation, url) = self.capture_target()?;
-        let client = ServerClient::new(url)?;
+        let client = self.server_client(url)?;
         let cfg = client.set_paused(paused).await?;
         self.apply_config_if_current(generation, cfg.clone());
         Ok(cfg)
     }
-
     pub fn emit_warning_direct(&self, warning: &HealthWarning) {
         let _ = self.sink.notify_health_warning(warning);
     }

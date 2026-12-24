@@ -299,10 +299,12 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         ));
     }
 
+    let (bookmarked_count, proposals_count) = s.sidebar_counts();
+
     let bookmarked_row = SidebarRow::new("Bookmarked")
         .icon(bookmark_icon(false))
         .selected(s.sidebar_view == SidebarView::Bookmarked)
-        .status(count_badge(s.bookmarked_count()))
+        .status(count_badge(bookmarked_count))
         .on_select(|st: &mut AppState, _| {
             st.sidebar_view = SidebarView::Bookmarked;
             st.ensure_valid_selection();
@@ -311,7 +313,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     let proposals_row = SidebarRow::new("Proposals")
         .icon(&ic::CIRCLE_CHECK)
         .selected(s.sidebar_view == SidebarView::Proposals)
-        .status(count_badge(s.proposals_count()))
+        .status(count_badge(proposals_count))
         .on_select(|st: &mut AppState, _| {
             st.sidebar_view = SidebarView::Proposals;
             st.ensure_valid_selection();
@@ -385,8 +387,10 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         let dots_trigger = make_filter_menu(pid, &prof.name, enabled, menu_open)
             .trigger(dots_btn)
             .build_trigger(k);
-        // Build overlay onto root layer so sidebar scrolling never clips the Menu.
-        make_filter_menu(pid, &prof.name, enabled, menu_open).build_overlay(k, &mut layer);
+        // Only build the overlay menu onto the root layer when this row's menu is actually open.
+        if menu_open {
+            make_filter_menu(pid, &prof.name, enabled, true).build_overlay(k, &mut layer);
+        }
 
         // Match SidebarRow's leading column (pl=8, 16px icon box, gap=6) and trailing 20px slot
         // (pr=8 on row, side=20 dots button) so dots, counts, +, and health dots share one axis.

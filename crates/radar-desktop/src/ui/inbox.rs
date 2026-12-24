@@ -522,8 +522,8 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>, k: &Kit, compact: bool) -> El {
         .child(list_body);
 
     let selected = s
-        .selected_job()
-        .filter(|sel| visible.iter().any(|v| v.id == sel.id));
+        .selected_job_id
+        .and_then(|id| visible.iter().copied().find(|v| v.id == id));
 
     let detail_pane = if let Some(item) = selected {
         let item_id = item.id;

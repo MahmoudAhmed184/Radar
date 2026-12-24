@@ -293,7 +293,7 @@ pub fn build_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
             Button::new("Cancel")
                 .variant(ButtonVariant::Neutral)
                 .control_size(ControlSize::Regular)
-                .on_press(|st: &mut AppState| st.filter_form_open = false)
+                .on_press(|st: &mut AppState| st.close_filter_form())
                 .build(k)
                 .key("ff-cancel-btn"),
         )
@@ -313,7 +313,7 @@ pub fn build_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
         .body_padded(true)
         .body_scrollable(true)
         .header_action(active_toggle)
-        .on_close(|st: &mut AppState| st.filter_form_open = false)
+        .on_close(|st: &mut AppState| st.close_filter_form())
         .child(body)
         .footer(footer)
         .footer_fill(k.c.layer_01)

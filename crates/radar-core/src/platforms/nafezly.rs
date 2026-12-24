@@ -4,12 +4,14 @@ use crate::platforms::{
 };
 use crate::text::{clean_display_text, normalize_text, parse_budget, parse_offers_count};
 use regex::Regex;
-use scraper::Html;
+use scraper::{Html, Selector};
 use serde_json::Value;
 use std::collections::HashSet;
 use std::sync::LazyLock;
+use url::Url;
 
-const BASE_URL: &str = "https://nafezly.com";
+static BASE_URL: LazyLock<Url> =
+    LazyLock::new(|| Url::parse("https://nafezly.com").expect("valid nafezly base url"));
 static PROJECT_ID_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"/project/(\d+)").expect("valid nafezly id regex"));
 static JSON_LD_INDUSTRY_RE: LazyLock<Regex> =
@@ -18,6 +20,23 @@ static JSON_LD_DATE_POSTED_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#""datePosted"\s*:\s*"\s*(\d{4})\s*-\s*(\d{2})\s*-\s*(\d{2})\s*""#)
         .expect("valid datePosted regex")
 });
+static CARD_SEL: LazyLock<Selector> =
+    LazyLock::new(|| selector("div.project-box, section.project-box"));
+static TITLE_SEL: LazyLock<Selector> = LazyLock::new(|| {
+    selector(
+        "a[href*='/project/'].text-truncate:not([href*='/project/create']), a[href*='/project/']:not([href*='/project/create'])",
+    )
+});
+static DESC_SEL: LazyLock<Selector> = LazyLock::new(|| selector("h3.naskh"));
+static SPAN_SEL: LazyLock<Selector> = LazyLock::new(|| selector("span"));
+static DETAIL_BOX_SEL: LazyLock<Selector> =
+    LazyLock::new(|| selector("div.main-nafez-box-styles, section.main-nafez-box-styles"));
+static H2_P_SEL: LazyLock<Selector> = LazyLock::new(|| selector("h2, p"));
+static DIV_ROW_SEL: LazyLock<Selector> = LazyLock::new(|| selector("div.row"));
+static DIV_SEL: LazyLock<Selector> = LazyLock::new(|| selector("div"));
+static TAG_SEL: LazyLock<Selector> = LazyLock::new(|| selector("a.tag-class"));
+static LD_JSON_SEL: LazyLock<Selector> =
+    LazyLock::new(|| selector("script[type='application/ld+json']"));
 
 pub struct NafezlyParser;
 
@@ -32,22 +51,15 @@ impl PlatformParser for NafezlyParser {
 
     fn parse_listing(&self, html: &str) -> Vec<ListingStub> {
         let doc = Html::parse_document(html);
-        let card_sel = selector("div.project-box, section.project-box");
-        let title_sel = selector(
-            "a[href*='/project/'].text-truncate:not([href*='/project/create']), a[href*='/project/']:not([href*='/project/create'])",
-        );
-        let desc_sel = selector("h3.naskh");
-        let span_sel = selector("span");
-
         let mut jobs = Vec::new();
         let mut seen = HashSet::new();
 
-        for card in doc.select(&card_sel) {
-            let Some(link) = card.select(&title_sel).next() else {
+        for card in doc.select(&CARD_SEL) {
+            let Some(link) = card.select(&TITLE_SEL).next() else {
                 continue;
             };
             let Some(url) =
-                resolve_platform_url(BASE_URL, "nafezly.com", link.value().attr("href"))
+                resolve_platform_url(&BASE_URL, "nafezly.com", link.value().attr("href"))
             else {
                 continue;
             };
@@ -61,7 +73,7 @@ impl PlatformParser for NafezlyParser {
             }
 
             let excerpt = card
-                .select(&desc_sel)
+                .select(&DESC_SEL)
                 .next()
                 .map(element_text)
                 .filter(|s| !s.is_empty());
@@ -72,7 +84,7 @@ impl PlatformParser for NafezlyParser {
             let mut offers_count = None;
             let mut posted_raw = None;
 
-            for span in card.select(&span_sel) {
+            for span in card.select(&SPAN_SEL) {
                 let text = element_text(span);
                 let norm = normalize_text(&text);
                 if (budget_min.is_none() && budget_max.is_none())
@@ -123,16 +135,11 @@ impl PlatformParser for NafezlyParser {
         let doc = Html::parse_document(html);
         let mut detail = JobDetailData::default();
 
-        let box_sel = selector("div.main-nafez-box-styles, section.main-nafez-box-styles");
-        let h2_sel = selector("h2, p");
-        let row_sel = selector("div.row");
-        let div_sel = selector("div");
-
-        for bx in doc.select(&box_sel) {
+        for bx in doc.select(&DETAIL_BOX_SEL) {
             let norm = normalize_text(&element_text(bx));
             if detail.description.is_none() && norm.contains("تفاصيل المشروع") {
                 let text = bx
-                    .select(&h2_sel)
+                    .select(&H2_P_SEL)
                     .map(element_text)
                     .filter(|t| !t.is_empty())
                     .collect::<Vec<_>>()
@@ -143,7 +150,7 @@ impl PlatformParser for NafezlyParser {
             }
 
             if norm.contains("بطاقه المشروع") {
-                for row in bx.select(&row_sel) {
+                for row in bx.select(&DIV_ROW_SEL) {
                     let cells: Vec<_> = row
                         .children()
                         .filter_map(scraper::ElementRef::wrap)
@@ -178,7 +185,7 @@ impl PlatformParser for NafezlyParser {
 
         // Also handle standalone card layout (e.g. col-6 label/value siblings).
         if detail.budget_min.is_none() && detail.budget_max.is_none() {
-            let divs: Vec<_> = doc.select(&div_sel).collect();
+            let divs: Vec<_> = doc.select(&DIV_SEL).collect();
             for pair in divs.windows(2) {
                 let label = normalize_text(&element_text(pair[0]));
                 let val = element_text(pair[1]);
@@ -194,9 +201,8 @@ impl PlatformParser for NafezlyParser {
             }
         }
 
-        let tag_sel = selector("a.tag-class");
         let mut seen = HashSet::new();
-        for el in doc.select(&tag_sel) {
+        for el in doc.select(&TAG_SEL) {
             let tag = element_text(el);
             if !tag.is_empty() && seen.insert(tag.to_lowercase()) {
                 detail.skills.push(tag);
@@ -205,8 +211,7 @@ impl PlatformParser for NafezlyParser {
 
         // Extract category and ISO date from JSON-LD (BreadcrumbList / JobPosting),
         // with regex fallback for live JobPosting blocks containing unescaped newlines.
-        let ld_json_sel = selector("script[type='application/ld+json']");
-        for script_el in doc.select(&ld_json_sel) {
+        for script_el in doc.select(&LD_JSON_SEL) {
             let raw: String = script_el.text().collect();
             if let Ok(value) = serde_json::from_str::<Value>(&raw) {
                 match value.get("@type").and_then(Value::as_str) {

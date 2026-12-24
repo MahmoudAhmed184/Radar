@@ -51,11 +51,6 @@ impl HttpRequest {
         self.if_modified_since = last_modified;
         self
     }
-
-    pub fn with_header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
-        self.extra_headers.insert(name.into(), value.into());
-        self
-    }
 }
 
 /// Raw HTTP response returned by the outbound HTTP transport seam.

@@ -11,7 +11,10 @@ pub mod transport;
 pub(crate) const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
 
 pub use browser_fallback::{BrowserFallback, BrowserFallbackError, BrowserPage};
-pub use filter::{dry_run_profile, evaluate_profile, evaluate_profiles};
+pub use filter::{
+    CompiledProfile, dry_run_profile, evaluate_compiled_profiles, evaluate_profile,
+    evaluate_profiles,
+};
 pub use model::*;
 pub use platforms::{PlatformParser, is_anti_bot_block, parser_for};
 pub use schedule::{

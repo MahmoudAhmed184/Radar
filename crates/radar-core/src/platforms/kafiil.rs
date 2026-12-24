@@ -4,13 +4,32 @@ use crate::platforms::{
 };
 use crate::text::{clean_display_text, normalize_text, parse_budget, parse_offers_count};
 use regex::Regex;
-use scraper::Html;
+use scraper::{Html, Selector};
 use std::collections::HashSet;
 use std::sync::LazyLock;
+use url::Url;
 
-const BASE_URL: &str = "https://kafiil.com";
+static BASE_URL: LazyLock<Url> =
+    LazyLock::new(|| Url::parse("https://kafiil.com").expect("valid kafiil base url"));
 static PROJECT_ID_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"/project/(\d+)").expect("valid kafiil id regex"));
+static CARD_SEL: LazyLock<Selector> =
+    LazyLock::new(|| selector("#projects div.project-box, div.project-box"));
+static LINK_SEL: LazyLock<Selector> =
+    LazyLock::new(|| selector("a.name[href*='/project/'], a[href*='/project/']"));
+static PRICE_SEL: LazyLock<Selector> = LazyLock::new(|| selector("p.price"));
+static EXCERPT_SEL: LazyLock<Selector> = LazyLock::new(|| selector("p.info-content"));
+static HASHTAG_SEL: LazyLock<Selector> = LazyLock::new(|| selector("a.hashtag"));
+static SPAN_SEL: LazyLock<Selector> = LazyLock::new(|| selector("span.text, span"));
+static CLOCK_SEL: LazyLock<Selector> = LazyLock::new(|| selector("i.fa-clock"));
+static OFFERS_ICON_SEL: LazyLock<Selector> = LazyLock::new(|| selector("i.fa-hand-holding-usd"));
+static BLOCK_SEL: LazyLock<Selector> = LazyLock::new(|| selector("div.block"));
+static BLOCK_HEAD_SEL: LazyLock<Selector> = LazyLock::new(|| selector(".block-head"));
+static PAD_P_SEL: LazyLock<Selector> = LazyLock::new(|| selector("div.has-padding p"));
+static TABLE_ROW_SEL: LazyLock<Selector> = LazyLock::new(|| selector("table.info-table tr"));
+static TD_SEL: LazyLock<Selector> = LazyLock::new(|| selector("td"));
+static CAT_SEL: LazyLock<Selector> = LazyLock::new(|| selector("a[href*='category_id=']"));
+static SPAN_TITLE_SEL: LazyLock<Selector> = LazyLock::new(|| selector("span[title]"));
 
 pub struct KafiilParser;
 
@@ -25,23 +44,15 @@ impl PlatformParser for KafiilParser {
 
     fn parse_listing(&self, html: &str) -> Vec<ListingStub> {
         let doc = Html::parse_document(html);
-        let card_sel = selector("#projects div.project-box, div.project-box");
-        let link_sel = selector("a.name[href*='/project/'], a[href*='/project/']");
-        let price_sel = selector("p.price");
-        let excerpt_sel = selector("p.info-content");
-        let hashtag_sel = selector("a.hashtag");
-        let span_sel = selector("span.text, span");
-        let clock_sel = selector("i.fa-clock");
-        let offers_icon_sel = selector("i.fa-hand-holding-usd");
-
         let mut jobs = Vec::new();
         let mut seen = HashSet::new();
 
-        for card in doc.select(&card_sel) {
-            let Some(link) = card.select(&link_sel).next() else {
+        for card in doc.select(&CARD_SEL) {
+            let Some(link) = card.select(&LINK_SEL).next() else {
                 continue;
             };
-            let Some(url) = resolve_platform_url(BASE_URL, "kafiil.com", link.value().attr("href"))
+            let Some(url) =
+                resolve_platform_url(&BASE_URL, "kafiil.com", link.value().attr("href"))
             else {
                 continue;
             };
@@ -66,20 +77,20 @@ impl PlatformParser for KafiilParser {
             }
 
             let (budget_min, budget_max, currency) = card
-                .select(&price_sel)
+                .select(&PRICE_SEL)
                 .next()
                 .map(|el| parse_budget(&element_text(el)))
                 .unwrap_or((None, None, None));
 
             let excerpt = card
-                .select(&excerpt_sel)
+                .select(&EXCERPT_SEL)
                 .next()
                 .map(element_text)
                 .filter(|s| !s.is_empty());
 
             let mut skills = Vec::new();
             let mut seen_skills = HashSet::new();
-            for tag_el in card.select(&hashtag_sel) {
+            for tag_el in card.select(&HASHTAG_SEL) {
                 let tag = element_text(tag_el);
                 if !tag.is_empty() && seen_skills.insert(tag.to_lowercase()) {
                     skills.push(tag);
@@ -88,14 +99,14 @@ impl PlatformParser for KafiilParser {
 
             let mut posted_raw = None;
             let mut offers_count = None;
-            for span in card.select(&span_sel) {
-                if posted_raw.is_none() && span.select(&clock_sel).next().is_some() {
+            for span in card.select(&SPAN_SEL) {
+                if posted_raw.is_none() && span.select(&CLOCK_SEL).next().is_some() {
                     let txt = element_text(span);
                     if !txt.is_empty() {
                         posted_raw = Some(txt);
                     }
                 }
-                if offers_count.is_none() && span.select(&offers_icon_sel).next().is_some() {
+                if offers_count.is_none() && span.select(&OFFERS_ICON_SEL).next().is_some() {
                     offers_count = parse_offers_count(&element_text(span));
                 }
             }
@@ -126,22 +137,17 @@ impl PlatformParser for KafiilParser {
 
         // Bound project description to the block headed by "تفاصيل المشروع"
         // so competing bids/comments never leak into the description.
-        let block_sel = selector("div.block");
-        let block_head_sel = selector(".block-head");
-        let pad_p_sel = selector("div.has-padding p");
-        let table_row_sel = selector("table.info-table tr");
-        let td_sel = selector("td");
         let mut table_date: Option<String> = None;
 
-        for block in doc.select(&block_sel) {
+        for block in doc.select(&BLOCK_SEL) {
             let heading = block
-                .select(&block_head_sel)
+                .select(&BLOCK_HEAD_SEL)
                 .next()
                 .map(|el| normalize_text(&element_text(el)))
                 .unwrap_or_else(|| normalize_text(&element_text(block)));
             if detail.description.is_none() && heading.contains("تفاصيل المشروع") {
                 let paras: Vec<String> = block
-                    .select(&pad_p_sel)
+                    .select(&PAD_P_SEL)
                     .map(element_text)
                     .filter(|p| !p.is_empty())
                     .collect();
@@ -151,8 +157,8 @@ impl PlatformParser for KafiilParser {
             }
 
             if heading.contains("معلومات المشروع") {
-                for tr in block.select(&table_row_sel) {
-                    let cells: Vec<_> = tr.select(&td_sel).take(2).collect();
+                for tr in block.select(&TABLE_ROW_SEL) {
+                    let cells: Vec<_> = tr.select(&TD_SEL).take(2).collect();
                     if cells.len() < 2 {
                         continue;
                     }
@@ -174,27 +180,23 @@ impl PlatformParser for KafiilParser {
             }
         }
 
-        let cat_sel = selector("a[href*='category_id=']");
-        if let Some(cat_el) = doc.select(&cat_sel).next() {
+        if let Some(cat_el) = doc.select(&CAT_SEL).next() {
             let cat = element_text(cat_el);
             if !cat.is_empty() {
                 detail.category = Some(cat);
             }
         }
 
-        let tag_sel = selector("a.hashtag");
         let mut seen = HashSet::new();
-        for el in doc.select(&tag_sel) {
+        for el in doc.select(&HASHTAG_SEL) {
             let tag = element_text(el);
             if !tag.is_empty() && seen.insert(tag.to_lowercase()) {
                 detail.skills.push(tag);
             }
         }
 
-        let span_title_sel = selector("span[title]");
-        let clock_sel = selector("i.fa-clock");
-        for span in doc.select(&span_title_sel) {
-            if span.select(&clock_sel).next().is_some()
+        for span in doc.select(&SPAN_TITLE_SEL) {
+            if span.select(&CLOCK_SEL).next().is_some()
                 && let Some(title) = span.value().attr("title")
             {
                 let trimmed = title.trim();

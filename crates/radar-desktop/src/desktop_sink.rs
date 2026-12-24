@@ -8,11 +8,15 @@ use std::sync::{Arc, Mutex};
 /// backed by `rune-notify` (`org.freedesktop.Notifications`) and `rune::Tray`.
 pub struct RuneNotificationTraySink {
     tray: Arc<Mutex<Option<Tray>>>,
+    last_badge: Mutex<Option<u32>>,
 }
 
 impl RuneNotificationTraySink {
     pub fn new(tray: Arc<Mutex<Option<Tray>>>) -> Self {
-        Self { tray }
+        Self {
+            tray,
+            last_badge: Mutex::new(None),
+        }
     }
 }
 
@@ -104,6 +108,15 @@ impl NotificationTraySink for RuneNotificationTraySink {
     }
 
     fn set_unread_badge(&self, count: u32) {
+        let prev = {
+            let mut last = self.last_badge.lock().expect("last_badge mutex");
+            if *last == Some(count) {
+                return;
+            }
+            let prev = *last;
+            *last = Some(count);
+            prev
+        };
         if let Ok(guard) = self.tray.lock()
             && let Some(tray) = guard.as_ref()
         {
@@ -119,7 +132,11 @@ impl NotificationTraySink for RuneNotificationTraySink {
                 n => format!("Radar — {n} unread jobs"),
             };
             tray.set_tooltip(tip);
-            let _ = tray.set_icon(tray_icon_rgba(count > 0));
+            // Regenerate the 44x44 RGBA icon only when the unread dot flips state.
+            let has_unread = count > 0;
+            if prev.is_none_or(|p| (p > 0) != has_unread) {
+                let _ = tray.set_icon(tray_icon_rgba(has_unread));
+            }
         }
     }
 }

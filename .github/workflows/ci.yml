@@ -161,53 +161,16 @@ jobs:
           cache-on-failure: true
       - name: Clippy desktop client
         run: cargo clippy --locked -p radar-desktop --all-targets --no-deps -- -D warnings
-      - name: Run desktop tests via nextest (OOM-safe Rune codegen settings)
+      - name: Run desktop tests via nextest (OOM-safe Rune codegen settings from Cargo.toml)
         shell: bash
         run: |
           set -euo pipefail
-          cargo nextest run --profile ci --locked --no-fail-fast \
-            --config 'profile.dev.package.rune.opt-level="s"' \
-            --config 'profile.dev.package.rune.codegen-units=32' \
-            --config 'profile.dev.package.rune-runtime.opt-level="s"' \
-            --config 'profile.dev.package.rune-runtime.codegen-units=32' \
-            --config 'profile.dev.package.rune-runtime-a11y.opt-level="s"' \
-            --config 'profile.dev.package.rune-runtime-a11y.codegen-units=32' \
-            --config 'profile.dev.package.rune-runtime-paint.opt-level="s"' \
-            --config 'profile.dev.package.rune-runtime-paint.codegen-units=32' \
-            --config 'profile.dev.package.rune-host.opt-level="s"' \
-            --config 'profile.dev.package.rune-host.codegen-units=32' \
-            --config 'profile.dev.package.rune-shell.opt-level="s"' \
-            --config 'profile.dev.package.rune-shell.codegen-units=32' \
-            --config 'profile.dev.package.rune-devtools.opt-level="s"' \
-            --config 'profile.dev.package.rune-devtools.codegen-units=32' \
-            --config 'profile.dev.package.rune-kit-core.opt-level="s"' \
-            --config 'profile.dev.package.rune-kit-core.codegen-units=32' \
-            --config 'profile.dev.package.rune-theme-opencode.opt-level="s"' \
-            --config 'profile.dev.package.rune-theme-opencode.codegen-units=32' \
-            -p radar-desktop
+          cargo nextest run --profile ci --locked --no-fail-fast -p radar-desktop
       - name: Build radar-desktop for headless snapshot verification
         shell: bash
         run: |
           set -euo pipefail
-          cargo build --locked -p radar-desktop \
-            --config 'profile.dev.package.rune.opt-level="s"' \
-            --config 'profile.dev.package.rune.codegen-units=32' \
-            --config 'profile.dev.package.rune-runtime.opt-level="s"' \
-            --config 'profile.dev.package.rune-runtime.codegen-units=32' \
-            --config 'profile.dev.package.rune-runtime-a11y.opt-level="s"' \
-            --config 'profile.dev.package.rune-runtime-a11y.codegen-units=32' \
-            --config 'profile.dev.package.rune-runtime-paint.opt-level="s"' \
-            --config 'profile.dev.package.rune-runtime-paint.codegen-units=32' \
-            --config 'profile.dev.package.rune-host.opt-level="s"' \
-            --config 'profile.dev.package.rune-host.codegen-units=32' \
-            --config 'profile.dev.package.rune-shell.opt-level="s"' \
-            --config 'profile.dev.package.rune-shell.codegen-units=32' \
-            --config 'profile.dev.package.rune-devtools.opt-level="s"' \
-            --config 'profile.dev.package.rune-devtools.codegen-units=32' \
-            --config 'profile.dev.package.rune-kit-core.opt-level="s"' \
-            --config 'profile.dev.package.rune-kit-core.codegen-units=32' \
-            --config 'profile.dev.package.rune-theme-opencode.opt-level="s"' \
-            --config 'profile.dev.package.rune-theme-opencode.codegen-units=32'
+          cargo build --locked -p radar-desktop
       - name: Render and verify headless UI snapshots and element trees
         run: |
           set -euo pipefail

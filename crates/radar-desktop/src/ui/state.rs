@@ -594,8 +594,14 @@ impl AppState {
             self.jobs = jobs;
             self.ensure_valid_selection();
         }
-        if let Ok(archive) = engine.store.all_jobs_for_dry_run() {
-            self.all_jobs_archive = archive;
+        // Only hold the full dry-run archive while the Filter Profile modal is open.
+        if self.filter_form_open {
+            if let Ok(archive) = engine.store.all_jobs_for_dry_run() {
+                self.all_jobs_archive = archive;
+            }
+        } else if !self.all_jobs_archive.is_empty() {
+            self.all_jobs_archive.clear();
+            self.all_jobs_archive.shrink_to_fit();
         }
         if let Ok(count) = engine.store.unread_inbox_count() {
             self.unread_inbox_count = count;
@@ -645,7 +651,9 @@ impl AppState {
             self.synced_schedule_url = Some(url.clone());
         }
         self.drain_test_notification_result();
-        self.recompute_dry_run();
+        if self.filter_form_open {
+            self.recompute_dry_run();
+        }
     }
 
     /// Returns whether quiet hours currently silence live job alerts and health popups.
@@ -742,18 +750,30 @@ impl AppState {
         self.dry_run = dry_run_profile(&profile, &self.all_jobs_archive, 8);
     }
 
+    /// Computes `(bookmarked, proposals)` sidebar counts in a single pass over `self.jobs`.
+    pub fn sidebar_counts(&self) -> (usize, usize) {
+        let mut bookmarked = 0usize;
+        let mut proposals = 0usize;
+        for j in &self.jobs {
+            if j.is_hidden {
+                continue;
+            }
+            if j.is_bookmarked {
+                bookmarked += 1;
+            }
+            if j.is_applied {
+                proposals += 1;
+            }
+        }
+        (bookmarked, proposals)
+    }
+
     pub fn bookmarked_count(&self) -> usize {
-        self.jobs
-            .iter()
-            .filter(|j| !j.is_hidden && j.is_bookmarked)
-            .count()
+        self.sidebar_counts().0
     }
 
     pub fn proposals_count(&self) -> usize {
-        self.jobs
-            .iter()
-            .filter(|j| !j.is_hidden && j.is_applied)
-            .count()
+        self.sidebar_counts().1
     }
 
     pub fn has_active_filters(&self) -> bool {
@@ -831,10 +851,11 @@ impl AppState {
     }
 
     pub fn ensure_valid_selection(&mut self) {
-        let first_id = self.visible_jobs().first().map(|j| j.id);
+        let visible = self.visible_jobs();
+        let first_id = visible.first().map(|j| j.id);
         let valid = self
             .selected_job_id
-            .is_some_and(|id| self.visible_jobs().iter().any(|j| j.id == id));
+            .is_some_and(|id| visible.iter().any(|j| j.id == id));
         if !valid {
             self.selected_job_id = first_id;
         }
@@ -1055,7 +1076,7 @@ impl AppState {
         self.inbox_tab = InboxTab::Inbox;
         self.platform_filter = None;
         self.settings_open = false;
-        self.filter_form_open = false;
+        self.close_filter_form();
         self.reload_from_store();
         if let Some(key) = job_key
             && let Some(job) = self.jobs.iter().find(|j| j.job.composite_key() == key)
@@ -1066,10 +1087,27 @@ impl AppState {
 
     // --- Filter Profile modal & sidebar ⋯ menu actions ---
 
+    fn ensure_dry_run_archive_loaded(&mut self) {
+        if let Some(engine) = &self.engine
+            && let Ok(archive) = engine.store.all_jobs_for_dry_run()
+        {
+            self.all_jobs_archive = archive;
+        }
+    }
+
+    pub fn close_filter_form(&mut self) {
+        self.filter_form_open = false;
+        if self.engine.is_some() && !self.all_jobs_archive.is_empty() {
+            self.all_jobs_archive.clear();
+            self.all_jobs_archive.shrink_to_fit();
+        }
+    }
+
     pub fn open_new_filter(&mut self) {
         self.filter_menu_id = None;
         self.cmd_palette_open = false;
         self.settings_open = false;
+        self.ensure_dry_run_archive_loaded();
         self.draft = ProfileDraft::from_profile(&FilterProfile::default());
         self.recompute_dry_run();
         self.filter_form_open = true;
@@ -1081,6 +1119,7 @@ impl AppState {
         let Some(profile) = self.profiles.iter().find(|p| p.id == id).cloned() else {
             return;
         };
+        self.ensure_dry_run_archive_loaded();
         self.draft = ProfileDraft::from_profile(&profile);
         self.recompute_dry_run();
         self.filter_form_open = true;
@@ -1142,7 +1181,7 @@ impl AppState {
             if profile.id == 0 {
                 match engine.store.create_filter_profile(&profile) {
                     Ok(saved) => {
-                        self.filter_form_open = false;
+                        self.close_filter_form();
                         self.push_toast(format!("Created \"{}\"", saved.name), None);
                         self.reload_from_store();
                         engine.refresh_unread_badge();
@@ -1152,7 +1191,7 @@ impl AppState {
             } else {
                 match engine.store.update_filter_profile(&profile) {
                     Ok(()) => {
-                        self.filter_form_open = false;
+                        self.close_filter_form();
                         self.push_toast(format!("Saved \"{}\"", profile.name), None);
                         self.reload_from_store();
                         engine.refresh_unread_badge();
@@ -1186,7 +1225,7 @@ impl AppState {
     pub fn open_settings(&mut self, tab: SettingsTab) {
         self.filter_menu_id = None;
         self.cmd_palette_open = false;
-        self.filter_form_open = false;
+        self.close_filter_form();
         self.settings_tab = tab;
         self.settings_open = true;
     }
