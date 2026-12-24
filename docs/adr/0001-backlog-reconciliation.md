@@ -129,7 +129,7 @@ Standardize on **`#14`**: a single loopback WebSocket bridge inside `radar-deskt
   5. **Storage** (existing + `#28` Data section; no raw table names)
   6. **Templates & Personas** *(planned)* — `#19` static Quick Apply templates, `#32` pricing/delivery defaults, `#31` freelancer personas.
   7. **Drafting** *(shipped in `v0.4.0`)* — `#12` Gemini settings, `#21` prompt templates & system prompts, `#33` Standing Consent, `#14` WS bridge settings, `#23` scoring & prefill rules.
-- **Internal naming alignment:** Keep SQLite table names `proposals` / `proposal_sync_state` and `proposal_store.rs` at the storage layer only. Track a small standalone refactor PR to rename UI symbols (`SidebarView::Proposals` → `SidebarView::Applications`, `ProposalsTab::Submitted` → `ApplicationsTab::Sent`, `nav-proposals` → `nav-applications`, `proposals.rs` → `applications.rs`) to match the shipped UI labels.
+- **Internal naming alignment:** Keep SQLite table names `proposals` / `proposal_sync_state` and `proposal_store.rs` at the storage layer only. Track a standalone refactor PR ([`#44`](https://github.com/MahmoudAhmed184/Radar/issues/44)) to rename the UI symbols (`SidebarView::Proposals` → `SidebarView::Applications`, `ProposalsTab::Submitted` → `ApplicationsTab::Sent`, `nav-proposals` → `nav-applications`, `cmd-go-proposals` → `cmd-go-applications`, `proposals.rs` → `applications.rs`, `proposals-*` widget keys, `proposals_tab` / `submitted_proposals` / `selected_submitted_id` / `proposals_count()`, `main.rs` snapshot scenes `proposals*` → `applications*`, associated tests, and `.github/workflows/ci.yml` snapshot scenes) to match the shipped UI labels.
 
 ### C10. Notification Icon Ordering (`#10`, `#20`)
 
@@ -277,14 +277,20 @@ CREATE TABLE IF NOT EXISTS local_scraper_state (
 
 ## Phased Implementation Order
 
-1. **Phase 0 — Foundation:** `#9`, `#20` (before `#10`), plus shared pre-work PR: `PRAGMA user_version` migration runner, `ClipboardPort`, `UrlLauncher`, and `#29`'s `.no_proxy()` on `WreqTransport::plain_local()`.
-2. **Phase 1 — Core Alerting, Modes, & Taxonomy:** `#10` (with `APP_ID` icon), `#15` (`platform_preferences` + `local_scraper_state` split), `#11` + `#26`, `#22`.
+- **Done in `v0.4.0`:** `#9`, `#20`, `#10`, `#11`, `#22`, `#12`, `DesktopStore`'s `PRAGMA user_version = 3` migration runner, and `#14`'s base WS bridge + MV3 extension + `ai_generate` (with `launched_tab`).
+
+Remaining work:
+
+1. **Phase 0 — Remaining Foundation:** `ServerStore`'s `PRAGMA user_version` migration runner, `ClipboardPort`/`UrlLauncher` consolidation as needed, and `#29`'s `.no_proxy()` on `WreqTransport::plain_local()`.
+2. **Phase 1 — Modes & Alerting:** `#15` (`platform_preferences` + `local_scraper_state` split) and `#26`.
 3. **Phase 2 — Metadata, Refresh, Search, Health, & Analytics:** `#18` (core parsing + `Africa/Cairo`) + `#24`, `#25`, `#29`, `#27`, `#17`, `#34`.
-4. **Phase 3 — Tracking, Proposals, Notes, & Backups:** `#18` (tracking loop & SSE sync), `#13` (extended `proposals` + `proposal_sync_state`), `#30` + `#35`, `#28`.
-5. **Phase 4 — Unified Bridge, Templates, Prompts, & Personas:** `#14` (canonical WS bridge + MV3 extension), `#19`, `#21`, `#31` (ahead of `#23` Stage 2b), `#32`, `#16`.
-6. **Phase 5 — AI Drafting, One-Click Assistant, & Scoring/Prefill:** `#12`, `#33`, `#23` (prefill-only).
+4. **Phase 3 — Tracking, Notes, & Backups:** `#18` (tracking loop & SSE sync), `#30` + `#35`, `#28` (exclude/reset `proposal_sync_state` on restore/import).
+5. **Phase 4 — Remaining Bridge, Templates, Prompts, & Personas:** `#14` remaining work (`auth_fetch`, `autofill_proposal`, `npm` → `pnpm` migration + CI), `#19`, `#21` remaining UI polish, `#31` (ahead of `#23` Stage 2b), `#32`, `#16`.
+6. **Phase 5 — Auto-Detected Applications, Assistant, & Scoring/Prefill:** `#13` (strictly blocked by `#14`'s `auth_fetch`), `#33`, `#23` (prefill-only).
+
+*(Standalone UI cleanup tracked separately in [`#44`](https://github.com/MahmoudAhmed184/Radar/issues/44).)*
 
 ## Verification Items Before Coding Starts
-- Confirm the concrete Google AI Studio model ID string to assign to `DEFAULT_GEMINI_MODEL_ID` in `#12` (`"gemini-helium"` is the existing `SecretStore` slot name).
+- ~~Confirm `DEFAULT_GEMINI_MODEL_ID`~~ — **Resolved in `v0.4.0`:** `DEFAULT_GEMINI_MODEL_ID = "gemini-helium"` (both the default model ID and the `SecretStore` slot name).
 - Verify the exact Cargo feature name for WebSocket client support on `wreq 0.16.5` (not cached offline in this container).
 - Verify exact authenticated read-only path prefixes per platform for `#14`'s `auth_fetch` allowlist against live sessions during `#14` implementation.
