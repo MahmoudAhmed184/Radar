@@ -835,7 +835,7 @@ fn zero_active_filters_shows_all_jobs_and_unread_and_updates_tray_badge() {
 }
 
 #[test]
-fn settings_notifications_callout_and_sidebar_button_cover_all_four_alert_states() {
+fn sidebar_alert_button_covers_all_four_alert_states_and_settings_has_no_status_callout() {
     let day_utc = Utc.with_ymd_and_hms(2026, 12, 23, 10, 0, 0).unwrap(); // 12:00 EET (active)
     let night_utc = Utc.with_ymd_and_hms(2026, 12, 23, 23, 0, 0).unwrap(); // 01:00 EET (quiet)
     let to_wall =
@@ -859,23 +859,17 @@ fn settings_notifications_callout_and_sidebar_button_cover_all_four_alert_states
     rt.set_wall_time(to_wall(day_utc));
     rt.frame(0.0);
 
+    // No status callout banner in Settings -> Notifications.
+    assert!(!has_elem(&rt, "notifications-status-callout"));
+
     // 1. Active
-    let active_callout = text_inside(&rt, "notifications-status-callout");
-    assert!(
-        active_callout.contains("Live job alerts active"),
-        "{active_callout}"
-    );
     let active_btn = elem_of(&rt, "alerts-mute-btn");
     assert_eq!(active_btn.label.as_deref(), Some("Mute alerts"));
 
     // 2. Paused (outside quiet hours)
     rt.state.toggle_alerts_paused();
     rt.frame(0.0);
-    let paused_callout = text_inside(&rt, "notifications-status-callout");
-    assert!(
-        paused_callout.contains("Live job alerts paused"),
-        "{paused_callout}"
-    );
+    assert!(!has_elem(&rt, "notifications-status-callout"));
     let paused_btn = elem_of(&rt, "alerts-mute-btn");
     assert_eq!(paused_btn.label.as_deref(), Some("Enable alerts"));
 
@@ -883,11 +877,7 @@ fn settings_notifications_callout_and_sidebar_button_cover_all_four_alert_states
     rt.set_wall_time(to_wall(night_utc));
     rt.notify_clock_change(ClockChangeKind::SystemClockAdjusted);
     rt.frame(0.0);
-    let both_callout = text_inside(&rt, "notifications-status-callout");
-    assert!(
-        both_callout.contains("Paused and inside quiet hours"),
-        "{both_callout}"
-    );
+    assert!(!has_elem(&rt, "notifications-status-callout"));
     let both_btn = elem_of(&rt, "alerts-mute-btn");
     assert_eq!(
         both_btn.label.as_deref(),
@@ -897,11 +887,7 @@ fn settings_notifications_callout_and_sidebar_button_cover_all_four_alert_states
     // 4. Toggling alerts_paused during quiet hours visibly switches to QuietHours state
     rt.state.toggle_alerts_paused();
     rt.frame(0.0);
-    let quiet_callout = text_inside(&rt, "notifications-status-callout");
-    assert!(
-        quiet_callout.contains("Silenced by quiet hours"),
-        "{quiet_callout}"
-    );
+    assert!(!has_elem(&rt, "notifications-status-callout"));
     let quiet_btn = elem_of(&rt, "alerts-mute-btn");
     assert_eq!(
         quiet_btn.label.as_deref(),

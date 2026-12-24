@@ -634,7 +634,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         .build(k);
 
     // Mount modal dialogs, confirm alert, command palette, and toast stack at the window root.
-    settings::build_dialog(s, k, now_utc, &mut layer);
+    settings::build_dialog(s, k, &mut layer);
     filters::build_dialog(s, k, &mut layer);
     build_delete_confirm_dialog(s, k, &mut layer);
     build_command_palette(s, k, &mut layer);

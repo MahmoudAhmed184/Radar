@@ -1,10 +1,9 @@
 use crate::engine::ServerConnectionState;
-use crate::ui::state::{AlertDeliveryStatus, AppState, SettingsTab, TestNotificationStatus};
+use crate::ui::state::{AppState, SettingsTab, TestNotificationStatus};
 use crate::ui::theme::{
     danger_color, health_dot_color, pill_kit, platform_tile, status_dot, success_color,
     warning_color,
 };
-use chrono::{DateTime, Utc};
 use radar_core::{HealthStatus, Platform, PlatformHealth, ThemeMode, is_within_eet_window};
 use rune::{El, ScrollSpec, TextEdit, Tx, col, el, icon, row, spacer, text};
 use rune_kit::{
@@ -226,44 +225,7 @@ fn appearance_pane(s: &AppState, k: &Kit) -> El {
     )
 }
 
-fn notifications_pane(s: &AppState, k: &Kit, now_utc: DateTime<Utc>) -> El {
-    let status = s.alert_delivery_status(now_utc);
-    let window_label = format!("{}–{} EET", s.quiet_hours.start_eet, s.quiet_hours.end_eet);
-    let status_callout = match status {
-        AlertDeliveryStatus::Active => Callout::success()
-            .role("status")
-            .title("Live job alerts active")
-            .description(
-                "New jobs trigger desktop notifications (filtered when active profiles exist).",
-            )
-            .build(k)
-            .key("notifications-status-callout"),
-        AlertDeliveryStatus::Paused => Callout::warning()
-            .role("status")
-            .title("Live job alerts paused")
-            .description(
-                "Desktop alerts is turned off. New jobs save silently to Inbox and still count in the tray badge.",
-            )
-            .build(k)
-            .key("notifications-status-callout"),
-        AlertDeliveryStatus::QuietHours => Callout::info()
-            .role("status")
-            .title("Silenced by quiet hours")
-            .description(format!(
-                "Quiet hours ({window_label}) are active. Live job alerts and health warning popups are silenced and will not replay."
-            ))
-            .build(k)
-            .key("notifications-status-callout"),
-        AlertDeliveryStatus::PausedAndQuietHours => Callout::warning()
-            .role("status")
-            .title("Paused and inside quiet hours")
-            .description(format!(
-                "Desktop alerts is turned off and quiet hours ({window_label}) are active. Live job alerts are blocked by both and will not replay."
-            ))
-            .build(k)
-            .key("notifications-status-callout"),
-    };
-
+fn notifications_pane(s: &AppState, k: &Kit) -> El {
     let window_controls = row()
         .gap(6.0)
         .center_y()
@@ -311,47 +273,43 @@ fn notifications_pane(s: &AppState, k: &Kit, now_utc: DateTime<Utc>) -> El {
     .build(k)
     .key("send-test-notification-btn");
 
-    let mut stack = col()
-        .w_full()
-        .gap(12.0)
-        .child(status_callout)
-        .child(group_card(
-            k,
-            vec![
-                setting_row(
-                    "Desktop alerts",
-                    Some("OS popups for new jobs (or matched jobs when filters are active)"),
-                    Switch::new(!s.alerts_paused)
-                        .key("settings-alerts-toggle")
-                        .label("Desktop alerts")
-                        .hide_label()
-                        .on_toggle(|st: &mut AppState| st.toggle_alerts_paused())
-                        .build(k),
-                    k,
-                ),
-                setting_row(
-                    "Quiet hours (EET)",
-                    Some("Mute popups overnight; never replay"),
-                    Switch::new(s.quiet_hours.enabled)
-                        .key("quiet-toggle")
-                        .label("Quiet hours enabled")
-                        .hide_label()
-                        .on_toggle(|st: &mut AppState| {
-                            st.quiet_hours.enabled = !st.quiet_hours.enabled;
-                            st.save_quiet_hours();
-                        })
-                        .build(k),
-                    k,
-                ),
-                setting_row("Silent window", None, window_controls, k),
-                setting_row(
-                    "Test delivery",
-                    Some("Bypasses pause, quiet hours, and filter profiles"),
-                    test_btn,
-                    k,
-                ),
-            ],
-        ));
+    let mut stack = col().w_full().gap(12.0).child(group_card(
+        k,
+        vec![
+            setting_row(
+                "Desktop alerts",
+                Some("OS popups for new jobs (or matched jobs when filters are active)"),
+                Switch::new(!s.alerts_paused)
+                    .key("settings-alerts-toggle")
+                    .label("Desktop alerts")
+                    .hide_label()
+                    .on_toggle(|st: &mut AppState| st.toggle_alerts_paused())
+                    .build(k),
+                k,
+            ),
+            setting_row(
+                "Quiet hours (EET)",
+                Some("Mute popups overnight; never replay"),
+                Switch::new(s.quiet_hours.enabled)
+                    .key("quiet-toggle")
+                    .label("Quiet hours enabled")
+                    .hide_label()
+                    .on_toggle(|st: &mut AppState| {
+                        st.quiet_hours.enabled = !st.quiet_hours.enabled;
+                        st.save_quiet_hours();
+                    })
+                    .build(k),
+                k,
+            ),
+            setting_row("Silent window", None, window_controls, k),
+            setting_row(
+                "Test delivery",
+                Some("Bypasses pause, quiet hours, and filter profiles"),
+                test_btn,
+                k,
+            ),
+        ],
+    ));
 
     match &s.test_notification_status {
         TestNotificationStatus::Succeeded => {
@@ -671,7 +629,7 @@ fn storage_pane(s: &AppState, k: &Kit) -> El {
 }
 
 /// Builds the T3 Code–style 2-pane modal Settings dialog (`rune_kit::Dialog`).
-pub fn build_dialog(s: &AppState, k: &Kit, now_utc: DateTime<Utc>, layer: &mut Vec<El>) {
+pub fn build_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
     if !s.settings_open {
         return;
     }
@@ -757,9 +715,7 @@ pub fn build_dialog(s: &AppState, k: &Kit, now_utc: DateTime<Utc>, layer: &mut V
 
     let pane = match s.settings_tab {
         SettingsTab::Appearance => appearance_pane(s, k).key("settings-pane-appearance"),
-        SettingsTab::Notifications => {
-            notifications_pane(s, k, now_utc).key("settings-pane-notifications")
-        }
+        SettingsTab::Notifications => notifications_pane(s, k).key("settings-pane-notifications"),
         SettingsTab::Server => server_pane(s, k).key("settings-pane-server"),
         SettingsTab::Sources => sources_pane(s, k).key("settings-pane-sources"),
         SettingsTab::Storage => storage_pane(s, k).key("settings-pane-storage"),
