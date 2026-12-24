@@ -1437,7 +1437,7 @@ checksum = "985ede7b27e96936c369ba18787c9178af0ef38d130792fc88e936242a7071c4"
 
 [[package]]
 name = "radar-core"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "chrono",
  "rand",
@@ -1456,7 +1456,7 @@ dependencies = [
 
 [[package]]
 name = "radar-desktop"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "axum",
  "chrono",
@@ -1485,7 +1485,7 @@ dependencies = [
 
 [[package]]
 name = "radar-server"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "async-stream",
  "axum",
@@ -1508,7 +1508,7 @@ dependencies = [
 
 [[package]]
 name = "radar-storage"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "chrono",
  "radar-core",

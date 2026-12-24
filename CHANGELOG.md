@@ -3,6 +3,16 @@
 All notable changes to Radar are documented in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.4.0] - 2026-12-25
+
+Minor release shipping V2 proposal drafting with Direct Gemini API and authenticated loopback WebSocket web bridge (#12 / #43), the MV3 **Radar Companion** browser extension, independent per-platform enable/disable toggles (#11), structured category filtering (#22), integrated client-side window frame (#39), and desktop app icon/installer packaging (#40).
+
+### Added
+- **V2 Proposal Drafting (`Propose` composer)** (`radar-core`, `radar-storage`, `radar-desktop`): 20-placeholder prompt rendering with untrusted-marker sanitization and UTF-8-safe 20,000-char truncation, style examples from past proposals (capped at 3), `Applications` view (`Sent` / `Drafts`), auto-save on close with non-empty text, and **Settings → Drafting**.
+- **Direct Gemini API mode**: KWallet-backed API key (`gemini-helium`), configurable model/temperature/max output tokens, 45s timeout with no auto-retry, thought-part skipping, block/finish reasons, Test Connection, and one-time privacy confirmation dialog.
+- **Loopback WebSocket Bridge & `Radar Companion` MV3 extension** (`extension/`): Authenticated `ws://127.0.0.1:8788` (`protocol_version: 1`, `SecretStore` token, origin pinning), auto-launch of companion browser when closed with explicit `launched_tab` tab reuse so finished chats close cleanly without leftover tabs, support for Claude, ChatGPT, and Gemini (with fast post-stream settle window), clipboard fallbacks, and Chrome + Firefox MV3 builds.
+- **Platform toggles, structured categories, CSD frame & installer**: Independent per-platform enable/disable toggles (#11), structured category filtering across all platforms (#22), integrated client-side titlebar (#39), and app icon, `.desktop` entry, and `install.sh` (#40).
+
 ## [0.3.1] - 2026-12-23
 
 Patch release fixing `Inbox` / `Unread` / `All` filtering and live `is_matched` re-evaluation, enlarging the Settings and Filter Profile dialogs, aligning the sidebar right axis, and completing an `unslop` visual polish pass across Radar v5 desktop (#8).
