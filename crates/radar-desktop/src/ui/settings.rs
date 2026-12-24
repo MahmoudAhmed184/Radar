@@ -1,5 +1,5 @@
 use crate::engine::ServerConnectionState;
-use crate::ui::state::{AppState, SettingsTab, TestNotificationStatus};
+use crate::ui::state::{AppState, SettingsTab};
 use crate::ui::theme::{
     danger_color, health_dot_color, pill_kit, platform_tile, status_dot, success_color,
     warning_color,
@@ -255,8 +255,8 @@ fn notifications_pane(s: &AppState, k: &Kit) -> El {
                 .key("quiet-save"),
         );
 
-    let sending_test = s.test_notification_status == TestNotificationStatus::Sending;
-    let test_btn = Button::new(if sending_test {
+    let sending_test = s.test_notification_sending;
+    let mut test_btn_builder = Button::new(if sending_test {
         "Sending…"
     } else {
         "Send test notification"
@@ -264,16 +264,14 @@ fn notifications_pane(s: &AppState, k: &Kit) -> El {
     .variant(ButtonVariant::Neutral)
     .control_size(ControlSize::Regular)
     .disabled(sending_test)
-    .leading(if sending_test {
-        Spinner::new().size(11.0).color(k.c.text_muted).build(k)
-    } else {
-        el().size(0.0, 0.0).a11y_hidden()
-    })
-    .on_press(|st: &mut AppState| st.send_test_notification())
-    .build(k)
-    .key("send-test-notification-btn");
+    .on_press(|st: &mut AppState| st.send_test_notification());
+    if sending_test {
+        test_btn_builder =
+            test_btn_builder.leading(Spinner::new().size(11.0).color(k.c.text_muted).build(k));
+    }
+    let test_btn = test_btn_builder.build(k).key("send-test-notification-btn");
 
-    let mut stack = col().w_full().gap(12.0).child(group_card(
+    group_card(
         k,
         vec![
             setting_row(
@@ -309,34 +307,7 @@ fn notifications_pane(s: &AppState, k: &Kit) -> El {
                 k,
             ),
         ],
-    ));
-
-    match &s.test_notification_status {
-        TestNotificationStatus::Succeeded => {
-            stack = stack.child(
-                Callout::success()
-                    .role("status")
-                    .title("Test notification sent")
-                    .description("Accepted by the desktop notification backend.")
-                    .build(k)
-                    .key("test-notification-feedback"),
-            );
-        }
-        TestNotificationStatus::Failed(err) => {
-            stack = stack.child(
-                Callout::danger()
-                    .role("alert")
-                    .title("Test notification failed")
-                    .description(err.clone())
-                    .wrap_anywhere()
-                    .build(k)
-                    .key("test-notification-feedback"),
-            );
-        }
-        TestNotificationStatus::Idle | TestNotificationStatus::Sending => {}
-    }
-
-    stack
+    )
 }
 
 fn server_pane(s: &AppState, k: &Kit) -> El {

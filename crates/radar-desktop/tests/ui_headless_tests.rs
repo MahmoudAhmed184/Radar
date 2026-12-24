@@ -910,8 +910,7 @@ fn sidebar_alert_button_covers_all_four_alert_states_and_settings_has_no_status_
 }
 
 #[test]
-fn send_test_notification_bypasses_pause_and_quiet_hours_and_reports_result_or_error() {
-    use radar_desktop::ui::state::TestNotificationStatus;
+fn send_test_notification_bypasses_pause_and_quiet_hours_and_reports_via_toast() {
     use std::sync::{Arc, Mutex};
 
     struct TestNotifySink {
@@ -981,7 +980,7 @@ fn send_test_notification_bypasses_pause_and_quiet_hours_and_reports_result_or_e
 
         tap(&mut rt, "send-test-notification-btn");
         for _ in 0..50 {
-            if rt.state.test_notification_status != TestNotificationStatus::Sending {
+            if !rt.state.test_notification_sending {
                 break;
             }
             std::thread::sleep(Duration::from_millis(5));
@@ -989,20 +988,15 @@ fn send_test_notification_bypasses_pause_and_quiet_hours_and_reports_result_or_e
         }
 
         assert_eq!(*calls.lock().unwrap(), 1);
-        let feedback = elem_of(&rt, "test-notification-feedback");
-        let feedback_txt = text_inside(&rt, "test-notification-feedback");
+        assert!(!has_elem(&rt, "test-notification-feedback"));
+        assert_eq!(rt.state.toasts.entries().len(), 1);
+        let msg = &rt.state.toasts.entries()[0].options.message;
         match expected {
-            Ok(()) => {
-                assert_eq!(feedback.role, "status");
-                assert!(
-                    feedback_txt.contains("Test notification sent"),
-                    "{feedback_txt}"
-                );
-            }
-            Err(err) => {
-                assert_eq!(feedback.role, "alert");
-                assert!(feedback_txt.contains(&err), "{feedback_txt}");
-            }
+            Ok(()) => assert_eq!(msg, "Test notification sent"),
+            Err(err) => assert!(
+                msg.contains("Test notification failed") && msg.contains(&err),
+                "unexpected toast: {msg}"
+            ),
         }
     }
 }

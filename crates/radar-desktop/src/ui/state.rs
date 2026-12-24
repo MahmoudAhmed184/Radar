@@ -95,15 +95,6 @@ pub enum AlertDeliveryStatus {
     PausedAndQuietHours,
 }
 
-/// Lifecycle state for the on-demand **Send test notification** button in Settings.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum TestNotificationStatus {
-    Idle,
-    Sending,
-    Succeeded,
-    Failed(String),
-}
-
 /// Payload rendered by `rune_kit::Toast`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToastItem {
@@ -229,7 +220,7 @@ pub struct AppState {
     last_engine_status_seq: u64,
 
     // Test notification diagnostic state
-    pub test_notification_status: TestNotificationStatus,
+    pub test_notification_sending: bool,
     test_notification_result: Arc<Mutex<Option<Result<(), String>>>>,
 
     // Toast stack state
@@ -302,7 +293,7 @@ impl AppState {
             last_synced_server_start: "09:00".to_string(),
             last_synced_server_end: "21:00".to_string(),
             last_engine_status_seq: 0,
-            test_notification_status: TestNotificationStatus::Idle,
+            test_notification_sending: false,
             test_notification_result: Arc::new(Mutex::new(None)),
             toasts: ToastStack::default(),
             last_clock: 0.0,
@@ -688,26 +679,25 @@ impl AppState {
         let Some(res) = result else {
             return false;
         };
-        self.test_notification_status = match res {
-            Ok(()) => TestNotificationStatus::Succeeded,
-            Err(err) => TestNotificationStatus::Failed(err),
-        };
+        self.test_notification_sending = false;
+        match res {
+            Ok(()) => self.push_toast("Test notification sent", None),
+            Err(err) => self.push_toast(format!("Test notification failed: {err}"), None),
+        }
         true
     }
 
     /// Dispatches a test notification off the UI thread through the real sink, bypassing
     /// `alerts_paused`, quiet hours, and filter profiles.
     pub fn send_test_notification(&mut self) {
-        if self.test_notification_status == TestNotificationStatus::Sending {
+        if self.test_notification_sending {
             return;
         }
         let Some(engine) = self.engine.clone() else {
-            self.test_notification_status = TestNotificationStatus::Failed(
-                "Notification backend unavailable in preview mode".to_string(),
-            );
+            self.push_toast("Notification backend unavailable in preview mode", None);
             return;
         };
-        self.test_notification_status = TestNotificationStatus::Sending;
+        self.test_notification_sending = true;
         *self
             .test_notification_result
             .lock()
