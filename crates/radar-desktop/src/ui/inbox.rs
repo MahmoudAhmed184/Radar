@@ -366,7 +366,7 @@ fn job_card(item: &DesktopJob, selected: bool, posted: &str, k: &Kit) -> El {
     }
 }
 
-pub fn view(s: &AppState, cx: &mut Cx<AppState>, k: &Kit, compact: bool) -> El {
+pub fn view(s: &AppState, cx: &mut Cx<AppState>, k: &Kit, compact: bool, integrated: bool) -> El {
     let visible = s.visible_jobs();
     let list_w = if compact { 280.0 } else { 324.0 };
     let now_ms = cx.unix_ms();
@@ -400,8 +400,12 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>, k: &Kit, compact: bool) -> El {
         .min_w(0.0)
         .gap(6.0)
         .center_y()
-        // Reserve room for SplitView's floating reopen toggle when the sidebar is collapsed.
-        .pl(if s.sidebar.is_open() { 0.0 } else { 36.0 })
+        // Reserve room for SplitView's floating reopen toggle when collapsed in fallback mode.
+        .pl(if !integrated && !s.sidebar.is_open() {
+            36.0
+        } else {
+            0.0
+        })
         .child(el().grow(1.0).min_w(0.0).child(search_input));
 
     let mut list_top = col()

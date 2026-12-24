@@ -4,7 +4,7 @@ use radar_desktop::ui::state::{AppState, SettingsTab};
 use radar_desktop::ui::theme::tray_icon_rgba;
 use radar_desktop::{DesktopEngine, RuneNotificationTraySink, SecretStore};
 use radar_storage::DesktopStore;
-use rune::{App, AppSpec, Chrome, Key, KeyEvent, Tray, TrayEvent, TrayItem, TraySpec, Tx};
+use rune::{App, AppSpec, Key, KeyEvent, Titlebar, Tray, TrayEvent, TrayItem, TraySpec, Tx};
 use rune_notify::{Click, Identity};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -260,11 +260,7 @@ fn main() {
     };
 
     let mut app = App::new(spec)
-        .chrome(Chrome {
-            full_size_content: false,
-            traffic_lights: None,
-            drag_regions: false,
-        })
+        .titlebar(Titlebar::new(38.0).own_frame(true))
         .keep_running()
         .release_gpu_when_closed()
         .on_close(|_, _| {

@@ -5,8 +5,9 @@ use radar_core::{
 };
 use radar_desktop::ServerConnectionState;
 use radar_desktop::ui::state::{AppState, InboxTab, SettingsTab, SidebarView, TOAST_TIMEOUT_SECS};
+use radar_desktop::ui::theme;
 use radar_desktop::ui::{poll, view};
-use rune::{ClockChangeKind, Env, Runtime, TextEdit};
+use rune::{ChromeInsets, ClockChangeKind, Env, Runtime, TextEdit};
 use std::time::{Duration, UNIX_EPOCH};
 
 fn init_demo() -> AppState {
@@ -999,4 +1000,253 @@ fn send_test_notification_bypasses_pause_and_quiet_hours_and_reports_via_toast()
             ),
         }
     }
+}
+
+fn color_near(label: &str, actual: rune::Color, expected: rune::Color) {
+    let eps = 0.002;
+    assert!(
+        (actual.r - expected.r).abs() <= eps
+            && (actual.g - expected.g).abs() <= eps
+            && (actual.b - expected.b).abs() <= eps
+            && (actual.a - expected.a).abs() <= eps,
+        "{label} color mismatch: actual={actual:?}, expected={expected:?}"
+    );
+}
+
+#[test]
+fn fallback_mode_hides_custom_titlebar_and_restores_sidebar_chrome() {
+    let env = Env {
+        system_dark: true,
+        scale: 1.0,
+    };
+    let mut rt = Runtime::new(init_demo(), view, (1220.0, 760.0), env);
+    rt.set_chrome_insets(ChromeInsets::default());
+    rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
+
+    // No custom titlebar or divider when chrome_insets().height == 0.0.
+    assert!(!has_elem(&rt, "titlebar"));
+    assert!(!has_elem(&rt, "titlebar-divider"));
+    assert!(!has_elem(&rt, "titlebar-brand"));
+
+    // Fallback restores the sidebar brand row and SplitView's built-in toggle.
+    assert!(has_elem(&rt, "sidebar-brand"));
+    assert!(has_elem(&rt, "sidebar-toggle"));
+
+    // Search row clears the floating reopen toggle by 36 pt when collapsed.
+    let list_open = rect_of(&rt, "inbox-list-top");
+    let search_open = rect_of(&rt, "job-search-input");
+    assert_near(
+        "fallback open search offset",
+        search_open[0] - list_open[0],
+        12.0,
+        0.5,
+    );
+
+    tap(&mut rt, "sidebar-toggle");
+    for _ in 0..60 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(!rt.state.sidebar.is_open());
+    let list_closed = rect_of(&rt, "inbox-list-top");
+    let search_closed = rect_of(&rt, "job-search-input");
+    assert_near(
+        "fallback collapsed search offset",
+        search_closed[0] - list_closed[0],
+        48.0,
+        0.5,
+    );
+}
+
+#[test]
+fn integrated_mode_right_insets_layout_and_sidebar_toggle() {
+    let env = Env {
+        system_dark: true,
+        scale: 1.0,
+    };
+    let mut rt = Runtime::new(init_demo(), view, (1220.0, 760.0), env);
+    rt.set_chrome_insets(ChromeInsets::new(0.0, 114.0, 38.0));
+    rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
+
+    let bar = rect_of(&rt, "titlebar");
+    let div = rect_of(&rt, "titlebar-divider");
+    let split = rect_of(&rt, "radar-root");
+
+    // 38 pt titlebar, divider strictly below it, SplitView fills remainder with zero overflow.
+    assert_near("titlebar.y", bar[1], 0.0, 0.5);
+    assert_near("titlebar.h", bar[3], 38.0, 0.5);
+    assert!(
+        div[1] >= bar[1] + bar[3] - 0.1,
+        "divider must sit outside 38 pt titlebar: bar={bar:?}, div={div:?}"
+    );
+    assert_near("split.y", split[1], div[1] + div[3], 0.5);
+    assert_near("split bottom", split[1] + split[3], 760.0, 0.5);
+
+    // No duplicate sidebar brand row; titlebar leading brand clears default 14 pt pad.
+    assert!(!has_elem(&rt, "sidebar-brand"));
+    assert!(has_elem_inside(&rt, "titlebar", "titlebar-brand"));
+    assert!(has_elem_inside(&rt, "titlebar", "sidebar-toggle"));
+    let brand = rect_of(&rt, "titlebar-brand");
+    assert_near("titlebar brand left pad", brand[0], 14.0, 0.5);
+    let nav_inbox = rect_of(&rt, "nav-inbox");
+    let search_open = rect_of(&rt, "job-search-input");
+    assert_near(
+        "nav-inbox aligns with search row",
+        nav_inbox[1],
+        search_open[1],
+        0.5,
+    );
+
+    // Toggle starts open with "Hide sidebar", collapses to "Show sidebar", and drops 36 pt search clearance.
+    let toggle_open = elem_of(&rt, "sidebar-toggle");
+    assert_eq!(toggle_open.label.as_deref(), Some("Hide sidebar"));
+    tap(&mut rt, "sidebar-toggle");
+    for _ in 0..60 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(!rt.state.sidebar.is_open());
+    let toggle_closed = elem_of(&rt, "sidebar-toggle");
+    assert_eq!(toggle_closed.label.as_deref(), Some("Show sidebar"));
+    let list_closed = rect_of(&rt, "inbox-list-top");
+    let search_closed = rect_of(&rt, "job-search-input");
+    assert_near(
+        "integrated collapsed search offset",
+        search_closed[0] - list_closed[0],
+        12.0,
+        0.5,
+    );
+}
+
+#[test]
+fn integrated_titlebar_unread_dot_only_when_collapsed_with_unread() {
+    let env = Env {
+        system_dark: true,
+        scale: 1.0,
+    };
+    let mut rt = Runtime::new(init_demo(), view, (1220.0, 760.0), env);
+    rt.set_chrome_insets(ChromeInsets::new(0.0, 114.0, 38.0));
+    rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
+
+    // Seeded demo data has 1 unread inbox job, but sidebar is open -> no dot.
+    assert!(rt.state.unread_inbox_count > 0);
+    assert!(rt.state.sidebar.is_open());
+    assert!(!has_elem(&rt, "sidebar-toggle-unread"));
+
+    // Collapse while unread > 0 -> dot appears inside the titlebar toggle.
+    tap(&mut rt, "sidebar-toggle");
+    for _ in 0..4 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(!rt.state.sidebar.is_open());
+    assert!(has_elem_inside(
+        &rt,
+        "sidebar-toggle",
+        "sidebar-toggle-unread"
+    ));
+
+    // Zero unread while collapsed -> dot disappears.
+    rt.update(|s, _| s.unread_inbox_count = 0);
+    rt.frame(1.0 / 60.0);
+    assert!(!has_elem(&rt, "sidebar-toggle-unread"));
+
+    // Unread > 0 again while collapsed -> dot returns.
+    rt.update(|s, _| s.unread_inbox_count = 2);
+    rt.frame(1.0 / 60.0);
+    assert!(has_elem_inside(
+        &rt,
+        "sidebar-toggle",
+        "sidebar-toggle-unread"
+    ));
+
+    // Reopen while unread > 0 -> dot disappears.
+    tap(&mut rt, "sidebar-toggle");
+    for _ in 0..4 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(rt.state.sidebar.is_open());
+    assert!(!has_elem(&rt, "sidebar-toggle-unread"));
+}
+
+#[test]
+fn integrated_mode_left_insets_clear_controls_at_min_size() {
+    let leading = 114.0;
+    let env = Env {
+        system_dark: true,
+        scale: 1.0,
+    };
+    let mut rt = Runtime::new(init_demo(), view, (920.0, 580.0), env);
+    rt.set_chrome_insets(ChromeInsets::new(leading, 0.0, 38.0));
+    rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
+
+    let bar = rect_of(&rt, "titlebar");
+    let brand = rect_of(&rt, "titlebar-brand");
+    let label = rect_of(&rt, "titlebar-brand-label");
+    let toggle = rect_of(&rt, "sidebar-toggle");
+
+    assert_near("min-size titlebar.h", bar[3], 38.0, 0.5);
+    assert!(
+        brand[0] >= leading + 13.5,
+        "brand must clear leading inset {leading}: brand={brand:?}"
+    );
+    assert!(
+        label[0] >= leading + 13.5 && label[0] + label[2] <= toggle[0] + 0.1,
+        "brand label overlaps toggle or inset: label={label:?}, toggle={toggle:?}"
+    );
+    assert!(
+        toggle[0] >= brand[0] + brand[2] - 0.1 && toggle[0] + toggle[2] <= 920.0,
+        "toggle overlaps brand or clips at 920px: brand={brand:?}, toggle={toggle:?}"
+    );
+    assert!(
+        brand[1] >= bar[1] && brand[1] + brand[3] <= bar[1] + bar[3] + 0.1,
+        "brand clipped vertically: bar={bar:?}, brand={brand:?}"
+    );
+    assert!(
+        toggle[1] >= bar[1] && toggle[1] + toggle[3] <= bar[1] + bar[3] + 0.1,
+        "toggle clipped vertically: bar={bar:?}, toggle={toggle:?}"
+    );
+}
+
+#[test]
+fn integrated_titlebar_fill_follows_dark_light_and_auto_theme_flips() {
+    let dark_page = theme::kit(true).c.page;
+    let light_page = theme::kit(false).c.page;
+
+    let mut s = init_demo();
+    s.theme_mode = ThemeMode::Dark;
+    let mut rt = Runtime::new(
+        s,
+        view,
+        (1220.0, 760.0),
+        Env {
+            system_dark: false,
+            scale: 1.0,
+        },
+    );
+    rt.set_chrome_insets(ChromeInsets::new(0.0, 114.0, 38.0));
+    rt.frame(0.0);
+    color_near("explicit dark", elem_of(&rt, "titlebar").fill, dark_page);
+
+    rt.set_system_dark(true);
+    rt.update(|s, _| s.theme_mode = ThemeMode::Light);
+    rt.frame(0.0);
+    color_near("explicit light", elem_of(&rt, "titlebar").fill, light_page);
+
+    rt.update(|s, _| s.theme_mode = ThemeMode::Auto);
+    rt.frame(0.0);
+    color_near(
+        "auto with system_dark=true",
+        elem_of(&rt, "titlebar").fill,
+        dark_page,
+    );
+
+    rt.set_system_dark(false);
+    rt.frame(0.0);
+    color_near(
+        "auto with system_dark=false",
+        elem_of(&rt, "titlebar").fill,
+        light_page,
+    );
 }

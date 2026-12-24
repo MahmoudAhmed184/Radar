@@ -14,8 +14,8 @@ use chrono::{DateTime, Utc};
 use radar_core::{HealthStatus, Platform};
 use rune::{Cx, El, Spring, Tx, col, el, row, spacer, text};
 use rune_kit::shell::{
-    PaneMotion, RowStatus, Sidebar, SidebarPeek, SidebarRow, SidebarSection, SidebarToggle,
-    SplitView,
+    PaneMotion, RowStatus, SIDEBAR, Sidebar, SidebarPeek, SidebarRow, SidebarSection,
+    SidebarToggle, SplitView, WindowTitlebar,
 };
 use rune_kit::{
     Badge, BadgeVariant, Button, ButtonVariant, ControlSize, Dialog, Divider, IconButton,
@@ -245,38 +245,77 @@ fn build_toasts(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
     layer.push(region.build(k));
 }
 
+fn brand_mark(k: &Kit) -> El {
+    el().size(18.0, 18.0)
+        .radius(k.radius.sm)
+        .fill(rune_theme_opencode::brand(k.dark))
+        .center()
+        .a11y_hidden()
+        .child(el().size(6.0, 6.0).radius(3.0).fill(k.c.white))
+}
+
+fn build_titlebar_sidebar_toggle(open: bool, unread: bool, k: &Kit) -> El {
+    let label = if open { "Hide sidebar" } else { "Show sidebar" };
+    let shortcut = if cfg!(target_os = "macos") {
+        "⇧⌘B"
+    } else {
+        "Ctrl+Shift+B"
+    };
+    let mut btn = IconButton::new(&SIDEBAR)
+        .variant(IconButtonVariant::GhostMuted)
+        .control_size(ControlSize::Regular)
+        .label(label)
+        .help(label)
+        .shortcut(shortcut)
+        .on_press(|st: &mut AppState| st.toggle_sidebar())
+        .build(k)
+        .key("sidebar-toggle")
+        .expanded(open);
+    if !open && unread {
+        let d = k.text_size(7.0);
+        let offset = 1.5 - d * 0.5;
+        btn = btn.child(
+            el().key("sidebar-toggle-unread")
+                .size(d, d)
+                .radius(d * 0.5)
+                .fill(k.c.bg_accent)
+                .pin(None, Some(offset), Some(offset), None)
+                .a11y_hidden(),
+        );
+    }
+    btn
+}
+
 pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     s.sync_sidebar_persistence();
     let dark = resolve_dark(s.theme_mode, cx.system_dark());
     let k = theme::kit(dark);
+    cx.caption_color(k.c.text_base);
+    let chrome_insets = cx.chrome_insets();
+    let integrated = chrome_insets.height > 0.0;
     let main_w = cx.layout_size("main-pane").map_or(1068.0, |[w, _]| w);
     let compact = main_w < 840.0;
     let mono_meta = k.ty.caption().mono();
     let mut layer: Vec<El> = Vec::new();
 
-    // Brand row (right side reserved for SplitView's in_header SidebarToggle).
-    let brand_row = row()
-        .key("sidebar-brand")
-        .w_full()
-        .h(38.0)
-        .pl(8.0)
-        .pr(34.0)
-        .gap(8.0)
-        .center_y()
-        .child(
-            el().size(18.0, 18.0)
-                .radius(k.radius.sm)
-                .fill(rune_theme_opencode::brand(k.dark))
-                .center()
-                .a11y_hidden()
-                .child(el().size(6.0, 6.0).radius(3.0).fill(k.c.white)),
-        )
-        .child(
-            text("Radar")
-                .font(k.ty.body_medium)
-                .color(k.c.text_base)
-                .single_line(),
-        );
+    // Brand row for fallback mode (right side reserved for SplitView's in_header SidebarToggle).
+    let brand_row = (!integrated).then(|| {
+        row()
+            .key("sidebar-brand")
+            .w_full()
+            .h(38.0)
+            .pl(8.0)
+            .pr(34.0)
+            .gap(8.0)
+            .center_y()
+            .child(brand_mark(k))
+            .child(
+                text("Radar")
+                    .font(k.ty.body_medium)
+                    .color(k.c.text_base)
+                    .single_line(),
+            )
+    });
 
     let count_badge = |n: usize| -> RowStatus {
         RowStatus::Other(text(n.to_string()).font(mono_meta).color(k.c.text_faint))
@@ -580,13 +619,16 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         )
         .child(footer_actions);
 
-    let sidebar = Sidebar::new()
+    let mut sidebar_builder = Sidebar::new()
         .label("Navigation")
         .inset(0.0)
         .header_gap(0.0)
         .header_padding(6.0, 6.0)
-        .row_gap(2.0)
-        .header(brand_row)
+        .row_gap(2.0);
+    if let Some(brand) = brand_row {
+        sidebar_builder = sidebar_builder.header(brand);
+    }
+    let sidebar = sidebar_builder
         .child(inbox_row.build(k).key("nav-inbox"))
         .child(bookmarked_row.build(k).key("nav-bookmarked"))
         .child(proposals_row.build(k).key("nav-proposals"))
@@ -596,10 +638,15 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         .section(sources_section)
         .footer(sidebar_footer)
         .build(k);
+    let sidebar = if integrated {
+        sidebar.pt(12.0)
+    } else {
+        sidebar
+    };
 
-    let workspace = inbox::view(s, cx, k, compact);
+    let workspace = inbox::view(s, cx, k, compact, integrated);
 
-    let split = SplitView::new(workspace)
+    let mut split_builder = SplitView::new(workspace)
         .key("radar-root")
         .sidebar(&s.sidebar, |s: &mut AppState| &mut s.sidebar, sidebar)
         .titlebar(false)
@@ -610,8 +657,11 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         })
         .frame_inset(8.0)
         .sidebar_padding(8.0, 8.0)
-        .background(Some(k.c.page))
-        .sidebar_toggle(
+        .background(Some(k.c.page));
+    split_builder = if integrated {
+        split_builder.hide_sidebar_toggle()
+    } else {
+        split_builder.sidebar_toggle(
             SidebarToggle::new()
                 .size(ControlSize::Regular)
                 .past_lights(12.0)
@@ -620,6 +670,8 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
                 .in_header()
                 .unread(s.unread_inbox_count > 0),
         )
+    };
+    let split = split_builder
         .pane_motion(
             PaneMotion::new()
                 .spring(Spring::new(0.28, 0.0))
@@ -637,6 +689,48 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         .reduced_motion(s.reduce_motion || cx.is_reduced_motion())
         .build(k);
 
+    let shell = if integrated {
+        let titlebar_brand = row()
+            .key("titlebar-brand")
+            .gap(8.0)
+            .center_y()
+            .child(brand_mark(k))
+            .child(
+                text("Radar")
+                    .key("titlebar-brand-label")
+                    .font(k.ty.body_medium)
+                    .color(k.c.text_base)
+                    .single_line(),
+            );
+        let titlebar = WindowTitlebar::from_insets(chrome_insets)
+            .fill(k.c.page)
+            .leading(titlebar_brand)
+            .leading(build_titlebar_sidebar_toggle(
+                s.sidebar.is_open(),
+                s.unread_inbox_count > 0,
+                k,
+            ))
+            .build(k)
+            .motion(Spring::NONE);
+        col()
+            .key("window-shell")
+            .w_full()
+            .h_full()
+            .min_h(0.0)
+            .fill(k.c.page)
+            .motion(Spring::NONE)
+            .child(titlebar)
+            .child(
+                Divider::horizontal()
+                    .build(k)
+                    .key("titlebar-divider")
+                    .motion(Spring::NONE),
+            )
+            .child(split.grow(1.0).min_h(0.0))
+    } else {
+        split
+    };
+
     // Mount modal dialogs, confirm alert, command palette, and toast stack at the window root.
     settings::build_dialog(s, k, &mut layer);
     filters::build_dialog(s, k, &mut layer);
@@ -644,5 +738,5 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     build_command_palette(s, k, &mut layer);
     build_toasts(s, k, &mut layer);
 
-    root(split, layer)
+    root(shell, layer)
 }
