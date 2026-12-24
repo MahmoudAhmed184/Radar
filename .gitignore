@@ -6,5 +6,6 @@
 *.sqlite-wal
 *.sqlite-shm
 *.png
+!deploy/desktop/hicolor/**/*.png
 .env
 .DS_Store

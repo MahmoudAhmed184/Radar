@@ -14,6 +14,7 @@ Radar is a single shared Cargo workspace so data types, platform parsers, Arabic
 - `crates/radar-storage`: real SQLite WAL repositories (`rusqlite 0.44.0`, bundled) for server (`ServerStore`) and desktop (`DesktopStore`, including reserved v2 tables `past_proposals`, `default_templates`, `system_prompts`, and `drafts`).
 - `crates/radar-server`: headless Axum `0.8.9` sync/SSE/control server (zero Rune dependencies) enforcing strict Tailscale-only IP binding (`100.64.0.0/10` or `fd7a:115c:a1e0::/48`).
 - `crates/radar-desktop`: native CachyOS KDE Plasma client on pinned `anomalyco/rune` (`c0c6c65`), `StatusNotifierItem` tray + `org.freedesktop.Notifications` click routing, KWallet hook via `rune::credentials`, `App::keep_running()` + `App::release_gpu_when_closed()`, and the three v1 views (Inbox, Filters, Settings & Health).
+- `deploy/desktop/`: KDE Plasma Wayland desktop integration (`dev.radar.desktop.desktop`, QtSvg-safe `hicolor/` SVG and PNG icon tree, `generate-icons.sh`, and user-level `install.sh`).
 - `deploy/systemd/`: `radar-server.service` and `radar-desktop.service` (`--user` autostart with `--minimized`).
 - `.github/workflows/build-server.yml`: off-VM `x86_64-unknown-linux-gnu` release build for `radar-server`.
 
@@ -45,6 +46,34 @@ cargo run -p radar-desktop -- --snap /tmp/radar_snaps/settings.png --tree /tmp/r
 - Uses `App::keep_running()` and `App::release_gpu_when_closed()` so closing the window tears down the GPU device and window surfaces while keeping sync, filtering, optional local scraping, tray updates, and `org.freedesktop.Notifications` active.
 - Mirrors synced jobs in a local SQLite database (WAL mode) for offline browsing and instant filter testing, with credentials stored in KWallet via Linux Secret Service.
 - Scoped to three views: **Inbox** (filterable job list, detail pane, status triage for `Unread`/`Saved`/`Applied`/`Dismissed`, open in browser), **Filters** (named profile CRUD with live dry-run preview), and **Settings & Health** (quiet hours, platform health, local fallback toggles, remote server schedule and pause controls).
+
+### Desktop integration (KDE Plasma Wayland)
+
+Install the `.desktop` entry, `hicolor` app icons (`dev.radar.desktop`), and `radar-desktop.service` user unit without root privileges (works from both a repository checkout and an extracted desktop release tarball):
+
+```sh
+# From an extracted desktop release tarball (also installs the adjacent radar-desktop binary)
+./radar-desktop-<tag>-x86_64-unknown-linux-gnu/install.sh
+
+# Or from a repository checkout
+./deploy/desktop/install.sh
+
+# Optional: use a custom binary path (updates both Exec= and ExecStart=)
+./deploy/desktop/install.sh --bin-path "$HOME/.local/bin/radar-desktop"
+
+# Enable and start the systemd user unit (printed by install.sh; never run automatically)
+systemctl --user daemon-reload
+systemctl --user enable --now radar-desktop.service
+
+# Remove only dev.radar.desktop.desktop and hicolor icons (preserves DB, config, binary, and unit)
+./deploy/desktop/install.sh --uninstall
+```
+
+To regenerate the pre-rendered PNG icons from `deploy/desktop/hicolor/scalable/apps/dev.radar.desktop.svg` (requires `rsvg-convert`):
+
+```sh
+./deploy/desktop/generate-icons.sh
+```
 
 ## Key Behaviors
 

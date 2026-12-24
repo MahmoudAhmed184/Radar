@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Version=1.5
+Name=Radar
+Comment=Freelance job monitor for Arabic marketplaces
+Exec=radar-desktop
+Icon=dev.radar.desktop
+Categories=Network;Utility;
+Keywords=freelance;jobs;mostaql;khamsat;nafezly;kafiil;
+StartupWMClass=dev.radar.desktop
+SingleMainWindow=true
+Terminal=false
+NoDisplay=false

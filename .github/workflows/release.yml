@@ -112,6 +112,9 @@ jobs:
           mkdir -p "dist/${PKG}" out
           cp target/x86_64-unknown-linux-gnu/release/radar-desktop "dist/${PKG}/"
           cp deploy/systemd/radar-desktop.service "dist/${PKG}/"
+          cp deploy/desktop/dev.radar.desktop.desktop "dist/${PKG}/"
+          cp deploy/desktop/install.sh "dist/${PKG}/"
+          cp -R deploy/desktop/hicolor "dist/${PKG}/hicolor"
           cp README.md "dist/${PKG}/"
           tar -C dist -czf "out/${PKG}.tar.gz" "${PKG}"
           (cd out && sha256sum "${PKG}.tar.gz" > "${PKG}.tar.gz.sha256")
@@ -189,7 +192,7 @@ jobs:
           print(textwrap.dedent(f"""\
               ### Included Archives
               - `radar-server-{tag}-x86_64-unknown-linux-gnu.tar.gz` — headless Axum `0.8.9` sync/SSE/control server (zero Rune dependencies) + `radar-server.service`
-              - `radar-desktop-{tag}-x86_64-unknown-linux-gnu.tar.gz` — native `anomalyco/rune` (`c0c6c65`) desktop client + `radar-desktop.service` (`--user --minimized`)
+              - `radar-desktop-{tag}-x86_64-unknown-linux-gnu.tar.gz` — native `anomalyco/rune` (`c0c6c65`) desktop client + `radar-desktop.service` (`--user --minimized`) + `dev.radar.desktop.desktop` + `hicolor/` icons + `install.sh`
               - `SHA256SUMS.txt` — SHA-256 checksums for both archives
 
               ### Quick Install
@@ -204,9 +207,13 @@ jobs:
 
               # Desktop (CachyOS KDE Plasma)
               tar -xzf radar-desktop-{tag}-x86_64-unknown-linux-gnu.tar.gz
-              install -Dm0755 radar-desktop-{tag}-x86_64-unknown-linux-gnu/radar-desktop ~/.local/bin/radar-desktop
-              install -Dm0644 radar-desktop-{tag}-x86_64-unknown-linux-gnu/radar-desktop.service ~/.config/systemd/user/radar-desktop.service
+              ./radar-desktop-{tag}-x86_64-unknown-linux-gnu/install.sh
+              # Optional custom binary location:
+              # ./radar-desktop-{tag}-x86_64-unknown-linux-gnu/install.sh --bin-path /path/to/radar-desktop
               systemctl --user daemon-reload && systemctl --user enable --now radar-desktop.service
+
+              # Uninstall desktop entry and icons (preserves DB, config, binary, and systemd unit)
+              ./radar-desktop-{tag}-x86_64-unknown-linux-gnu/install.sh --uninstall
               ```"""))
           PY
 

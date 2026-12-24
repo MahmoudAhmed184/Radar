@@ -64,6 +64,153 @@ jobs:
             exit 1
           fi
           echo "OK: radar-server dependency tree is Rune-free"
+      - name: Install desktop-file-utils
+        run: |
+          if ! command -v desktop-file-validate >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends desktop-file-utils
+          fi
+      - name: Validate desktop entry
+        run: |
+          desktop-file-validate deploy/desktop/dev.radar.desktop.desktop
+          echo "OK: dev.radar.desktop.desktop validated"
+      - name: Validate icon assets and identifier parity
+        run: |
+          python3 - <<'EOF'
+          import re
+          import struct
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+
+          EXPECTED_ID = "dev.radar.desktop"
+          SIZES = (16, 22, 24, 32, 48, 64, 128, 256, 512)
+          desktop_path = Path("deploy/desktop/dev.radar.desktop.desktop")
+          svg_path = Path(f"deploy/desktop/hicolor/scalable/apps/{EXPECTED_ID}.svg")
+          main_rs = Path("crates/radar-desktop/src/main.rs").read_text(encoding="utf-8")
+
+          # 1. SVG XML & QtSvg safety checks
+          root = ET.parse(svg_path).getroot()
+          view_box = root.attrib.get("viewBox", "").strip().split()
+          assert len(view_box) == 4 and all(re.fullmatch(r"-?\d+", v) for v in view_box), (
+              f"SVG viewBox must have 4 integers, got: {root.attrib.get('viewBox')!r}"
+          )
+          assert int(view_box[2]) > 0 and int(view_box[3]) > 0, "SVG viewBox dimensions must be positive"
+          forbidden_tags = {"clipPath", "filter", "style"}
+          for elem in root.iter():
+              tag = elem.tag.split("}", 1)[-1]
+              assert tag not in forbidden_tags and not tag.startswith("fe"), (
+                  f"Forbidden QtSvg-unsafe element <{tag}> in {svg_path}"
+              )
+          print(f"OK: {svg_path} is valid QtSvg-safe XML (viewBox={' '.join(view_box)})")
+
+          # 2. PNG existence and exact IHDR dimension checks
+          png_sig = b"\x89PNG\r\n\x1a\n"
+          for size in SIZES:
+              png_path = Path(f"deploy/desktop/hicolor/{size}x{size}/apps/{EXPECTED_ID}.png")
+              assert png_path.is_file(), f"Missing PNG icon: {png_path}"
+              data = png_path.read_bytes()
+              assert len(data) >= 24 and data[:8] == png_sig and data[12:16] == b"IHDR", (
+                  f"Invalid PNG header: {png_path}"
+              )
+              w, h = struct.unpack(">II", data[16:24])
+              assert (w, h) == (size, size), f"{png_path}: expected {size}x{size}, got {w}x{h}"
+          print(f"OK: all {len(SIZES)} PNG icons match exact pixel dimensions")
+
+          # 3. Identifier parity check
+          app_id_match = re.search(r'const\s+APP_ID:\s*&str\s*=\s*"([^"]+)"', main_rs)
+          assert app_id_match and app_id_match.group(1) == EXPECTED_ID, (
+              f"APP_ID mismatch in main.rs: {app_id_match.group(1) if app_id_match else None!r}"
+          )
+          icon_call_match = re.search(r'\.icon_name\(\s*([^)]+?)\s*\)', main_rs)
+          assert icon_call_match is not None, "Missing .icon_name(...) call in main.rs"
+          icon_arg = icon_call_match.group(1).strip()
+          assert icon_arg in ("APP_ID", f'"{EXPECTED_ID}"'), (
+              f".icon_name(...) must use APP_ID or {EXPECTED_ID!r}, got {icon_arg!r}"
+          )
+          assert desktop_path.stem == EXPECTED_ID, f"Desktop filename stem mismatch: {desktop_path.stem!r}"
+          kv = {}
+          for line in desktop_path.read_text(encoding="utf-8").splitlines():
+              if "=" in line and not line.startswith("#") and not line.startswith("["):
+                  k, v = line.split("=", 1)
+                  kv[k] = v
+          assert kv.get("Icon") == EXPECTED_ID, f"Icon= mismatch: {kv.get('Icon')!r}"
+          assert kv.get("StartupWMClass") == EXPECTED_ID, f"StartupWMClass= mismatch: {kv.get('StartupWMClass')!r}"
+          assert kv.get("Exec") == "radar-desktop", f"Committed Exec= must stay radar-desktop, got {kv.get('Exec')!r}"
+          print(f"OK: identifier parity verified ({EXPECTED_ID})")
+          EOF
+      - name: Smoke test install and uninstall script in isolated HOME
+        shell: bash
+        run: |
+          set -euo pipefail
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+
+          export HOME="$tmp/home"
+          export XDG_DATA_HOME="$tmp/data home"
+          export XDG_CONFIG_HOME="$tmp/config home"
+          export XDG_CACHE_HOME="$tmp/cache"
+          mkdir -p "$HOME" "$XDG_CACHE_HOME" "$XDG_DATA_HOME/radar" "$XDG_CONFIG_HOME/radar" "$XDG_DATA_HOME/applications" "$XDG_DATA_HOME/icons/hicolor/48x48/apps"
+
+          # Mock user data, config, and unrelated desktop assets that must be preserved.
+          echo "mock-sqlite" > "$XDG_DATA_HOME/radar/desktop.db"
+          echo "mock-config" > "$XDG_CONFIG_HOME/radar/config.toml"
+          echo "[Desktop Entry]" > "$XDG_DATA_HOME/applications/unrelated.desktop"
+          echo "keep" > "$XDG_DATA_HOME/icons/hicolor/48x48/apps/unrelated.png"
+
+          # Simulate an extracted release tarball containing a mock binary.
+          pkg="$tmp/tarball"
+          mkdir -p "$pkg"
+          cp deploy/desktop/dev.radar.desktop.desktop "$pkg/"
+          cp deploy/desktop/install.sh "$pkg/"
+          cp deploy/systemd/radar-desktop.service "$pkg/"
+          cp -R deploy/desktop/hicolor "$pkg/hicolor"
+          printf '#!/bin/sh\necho mock\n' > "$pkg/radar-desktop"
+          chmod +x "$pkg/radar-desktop"
+
+          # Install using a custom binary path containing spaces (and reserved Desktop Entry chars).
+          custom_bin="$tmp/my apps (v1)/radar-desktop"
+          "$pkg/install.sh" --bin-path "$custom_bin"
+          # Re-run to verify idempotency.
+          "$pkg/install.sh" --bin-path "$custom_bin"
+
+          desktop_dest="$XDG_DATA_HOME/applications/dev.radar.desktop.desktop"
+          service_dest="$XDG_CONFIG_HOME/systemd/user/radar-desktop.service"
+          [[ -x "$custom_bin" ]] || { echo "ERROR: binary not installed at $custom_bin"; exit 1; }
+          [[ -f "$desktop_dest" ]] || { echo "ERROR: desktop entry missing"; exit 1; }
+          [[ -f "$service_dest" ]] || { echo "ERROR: systemd unit missing"; exit 1; }
+          [[ -f "$XDG_DATA_HOME/icons/hicolor/scalable/apps/dev.radar.desktop.svg" ]] || { echo "ERROR: SVG icon missing"; exit 1; }
+          for size in 16 22 24 32 48 64 128 256 512; do
+            [[ -f "$XDG_DATA_HOME/icons/hicolor/${size}x${size}/apps/dev.radar.desktop.png" ]] || {
+              echo "ERROR: ${size}x${size} PNG missing"; exit 1;
+            }
+          done
+
+          desktop-file-validate "$desktop_dest"
+          grep -Fqx "Exec=\"${custom_bin}\"" "$desktop_dest" || {
+            echo "ERROR: Exec= mismatch in $desktop_dest:"; grep '^Exec=' "$desktop_dest"; exit 1;
+          }
+          grep -Fqx "ExecStart=\"${custom_bin}\" --minimized" "$service_dest" || {
+            echo "ERROR: ExecStart= mismatch in $service_dest:"; grep '^ExecStart=' "$service_dest"; exit 1;
+          }
+
+          # Double uninstall must succeed and remove only dev.radar.desktop assets.
+          "$pkg/install.sh" --uninstall
+          "$pkg/install.sh" --uninstall
+
+          [[ ! -e "$desktop_dest" ]] || { echo "ERROR: desktop entry not removed"; exit 1; }
+          [[ ! -e "$XDG_DATA_HOME/icons/hicolor/scalable/apps/dev.radar.desktop.svg" ]] || { echo "ERROR: SVG not removed"; exit 1; }
+          for size in 16 22 24 32 48 64 128 256 512; do
+            [[ ! -e "$XDG_DATA_HOME/icons/hicolor/${size}x${size}/apps/dev.radar.desktop.png" ]] || {
+              echo "ERROR: ${size}x${size} PNG not removed"; exit 1;
+            }
+          done
+          [[ -f "$XDG_DATA_HOME/radar/desktop.db" ]] || { echo "ERROR: mock DB deleted"; exit 1; }
+          [[ -f "$XDG_CONFIG_HOME/radar/config.toml" ]] || { echo "ERROR: mock config deleted"; exit 1; }
+          [[ -x "$custom_bin" ]] || { echo "ERROR: binary deleted by --uninstall"; exit 1; }
+          [[ -f "$service_dest" ]] || { echo "ERROR: systemd unit deleted by --uninstall"; exit 1; }
+          [[ -f "$XDG_DATA_HOME/applications/unrelated.desktop" ]] || { echo "ERROR: unrelated desktop entry deleted"; exit 1; }
+          [[ -f "$XDG_DATA_HOME/icons/hicolor/48x48/apps/unrelated.png" ]] || { echo "ERROR: unrelated icon deleted"; exit 1; }
+          echo "OK: install/uninstall smoke test passed"
 
   server-suite:
     name: Server Suite (clippy + nextest)
