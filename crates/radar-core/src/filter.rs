@@ -1,5 +1,105 @@
-use crate::model::{DryRunReport, FilterProfile, KeywordMode, Platform, ScrapedJob};
+use crate::model::{DryRunReport, FilterProfile, JobCategory, KeywordMode, Platform, ScrapedJob};
 use crate::text::normalize_text;
+
+const CAT_BUSINESS: &[JobCategory] = &[JobCategory::BusinessConsulting];
+const CAT_PROGRAMMING: &[JobCategory] = &[JobCategory::ProgrammingDevelopment];
+const CAT_AI: &[JobCategory] = &[JobCategory::AiMachineLearning];
+const CAT_ENGINEERING: &[JobCategory] = &[JobCategory::EngineeringArchitecture];
+const CAT_DESIGN: &[JobCategory] = &[JobCategory::DesignVideoAudio];
+const CAT_MARKETING: &[JobCategory] = &[JobCategory::MarketingSales];
+const CAT_WRITING: &[JobCategory] = &[JobCategory::WritingTranslation];
+const CAT_SUPPORT: &[JobCategory] = &[JobCategory::SupportDataEntry];
+const CAT_TRAINING: &[JobCategory] = &[JobCategory::TrainingEducation];
+const CAT_TRAINING_AND_SUPPORT: &[JobCategory] = &[
+    JobCategory::TrainingEducation,
+    JobCategory::SupportDataEntry,
+];
+
+fn normalize_category(raw: &str) -> String {
+    let norm = normalize_text(raw);
+    if norm.is_empty() {
+        return norm;
+    }
+    let mut out = String::with_capacity(norm.len());
+    let mut after_comma = false;
+    for ch in norm.chars() {
+        match ch {
+            '،' | ',' => {
+                if out.ends_with(' ') {
+                    out.pop();
+                }
+                out.push(',');
+                after_comma = true;
+            }
+            ' ' if after_comma => continue,
+            other => {
+                if after_comma {
+                    out.push(' ');
+                    after_comma = false;
+                }
+                out.push(other);
+            }
+        }
+    }
+    out
+}
+
+/// Deterministically maps a platform's raw scraped category label to zero, one, or more
+/// canonical [`JobCategory`] values using exact normalized alias matching.
+pub fn map_job_categories(
+    platform: Platform,
+    raw_category: Option<&str>,
+) -> &'static [JobCategory] {
+    let Some(raw) = raw_category else {
+        return &[];
+    };
+    let norm = normalize_category(raw);
+    if norm.is_empty() {
+        return &[];
+    }
+    match platform {
+        Platform::Mostaql => match norm.as_str() {
+            "اعمال وخدمات استشاريه" => CAT_BUSINESS,
+            "برمجه, تطوير المواقع والتطبيقات" => CAT_PROGRAMMING,
+            "ذكاء اصطناعي وتعلم الاله" => CAT_AI,
+            "هندسه, عماره وتصميم داخلي" => CAT_ENGINEERING,
+            "تصميم, فيديو وصوتيات" => CAT_DESIGN,
+            "تسويق الكتروني ومبيعات" => CAT_MARKETING,
+            "كتابه, تحرير, ترجمه ولغات" => CAT_WRITING,
+            "دعم, مساعده وادخال بيانات" => CAT_SUPPORT,
+            "تدريب وتعليم عن بعد" => CAT_TRAINING,
+            _ => &[],
+        },
+        Platform::Khamsat => match norm.as_str() {
+            "اعمال" => CAT_BUSINESS,
+            "برمجه وتطوير" => CAT_PROGRAMMING,
+            "ذكاء اصطناعي وتعلم الاله" => CAT_AI,
+            "هندسه وعماره" => CAT_ENGINEERING,
+            "تصميم" | "فيديو وانيميشن" | "صوتيات" => CAT_DESIGN,
+            "تسويق رقمي" => CAT_MARKETING,
+            "كتابه وترجمه" => CAT_WRITING,
+            _ => &[],
+        },
+        Platform::Nafezly => match norm.as_str() {
+            "اعمال وخدمات استشاريه واداريه" => CAT_BUSINESS,
+            "برمجه, تطوير المواقع والتطبيقات" => CAT_PROGRAMMING,
+            "تصميم واعمال فنيه وابداعيه" => CAT_DESIGN,
+            "تسويق الكتروني ومبيعات" => CAT_MARKETING,
+            "كتابه, صناعه محتوي, ترجمه ولغات" => CAT_WRITING,
+            "تدريب, تعليم ومساعده عن بعد" => CAT_TRAINING_AND_SUPPORT,
+            _ => &[],
+        },
+        Platform::Kafiil => match norm.as_str() {
+            "اعمال و خدمات استشاريه و اداريه" => CAT_BUSINESS,
+            "برمجه, تطوير المواقع و التطبيقات" => CAT_PROGRAMMING,
+            "تصميم, فيديو و صوتيات" => CAT_DESIGN,
+            "التسويق و المبيعات" => CAT_MARKETING,
+            "كتابه, صناعه محتوي, ترجمه و لغات" => CAT_WRITING,
+            "تدريب, تعليم و مساعده عن بعد" => CAT_TRAINING_AND_SUPPORT,
+            _ => &[],
+        },
+    }
+}
 
 /// Pre-normalized representation of a `FilterProfile` for repeated batch evaluation
 /// (avoids re-normalizing keyword/tag strings for every job in dry-run and re-evaluation loops).
@@ -7,6 +107,8 @@ pub struct CompiledProfile {
     pub id: i64,
     pub enabled: bool,
     platforms: Vec<Platform>,
+    categories: Vec<JobCategory>,
+    allow_missing_category: bool,
     include_keywords: Vec<String>,
     include_mode: KeywordMode,
     exclude_keywords: Vec<String>,
@@ -30,6 +132,8 @@ impl CompiledProfile {
             id: profile.id,
             enabled: profile.enabled,
             platforms: profile.platforms.clone(),
+            categories: profile.categories.clone(),
+            allow_missing_category: profile.allow_missing_category,
             include_keywords: norm_list(&profile.include_keywords),
             include_mode: profile.include_mode,
             exclude_keywords: norm_list(&profile.exclude_keywords),
@@ -45,6 +149,9 @@ impl CompiledProfile {
         if !self.platforms.is_empty() && !self.platforms.contains(&job.platform) {
             return false;
         }
+        if !self.matches_category(job) {
+            return false;
+        }
         if !self.matches_budget_and_offers(job) {
             return false;
         }
@@ -55,6 +162,17 @@ impl CompiledProfile {
             normalize_job_labels(job)
         };
         self.matches_text(&haystack, &labels)
+    }
+
+    fn matches_category(&self, job: &ScrapedJob) -> bool {
+        if self.categories.is_empty() {
+            return true;
+        }
+        let mapped = map_job_categories(job.platform, job.category.as_deref());
+        if mapped.is_empty() {
+            return self.allow_missing_category;
+        }
+        mapped.iter().any(|cat| self.categories.contains(cat))
     }
 
     fn matches_budget_and_offers(&self, job: &ScrapedJob) -> bool {
@@ -119,7 +237,7 @@ impl CompiledProfile {
             }
         }
 
-        // 3. Category/skill tag filter (OR across configured tags).
+        // 3. Skill tag filter (OR across configured tags; inspects job.skills only).
         if !self.tags.is_empty() {
             let has_tag = self.tags.iter().any(|target| {
                 job_labels
@@ -164,14 +282,7 @@ fn normalize_job_haystack(job: &ScrapedJob) -> String {
 }
 
 fn normalize_job_labels(job: &ScrapedJob) -> Vec<String> {
-    let mut labels: Vec<String> = job.skills.iter().map(|s| normalize_text(s)).collect();
-    if let Some(cat) = &job.category {
-        let norm_cat = normalize_text(cat);
-        if !norm_cat.is_empty() {
-            labels.push(norm_cat);
-        }
-    }
-    labels
+    job.skills.iter().map(|s| normalize_text(s)).collect()
 }
 
 /// Evaluates whether a single job satisfies a single Filter Profile.
@@ -188,6 +299,7 @@ pub fn evaluate_compiled_profiles(job: &ScrapedJob, profiles: &[CompiledProfile]
         .filter(|p| {
             p.enabled
                 && (p.platforms.is_empty() || p.platforms.contains(&job.platform))
+                && p.matches_category(job)
                 && p.matches_budget_and_offers(job)
         })
         .collect();

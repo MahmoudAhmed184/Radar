@@ -1,7 +1,7 @@
 use chrono::Utc;
 use radar_core::{
-    FilterProfile, JobSource, KeywordMode, NotificationState, Platform, QuietHoursConfig,
-    ScrapedJob, ThemeMode,
+    FilterProfile, JobCategory, JobSource, KeywordMode, NotificationState, Platform,
+    QuietHoursConfig, ScrapedJob, ThemeMode,
 };
 use radar_storage::{DesktopStore, JobListFilter, ServerStore};
 use tempfile::tempdir;
@@ -616,5 +616,189 @@ fn notification_state_round_trips_suppressed_catch_up_and_failed_and_preserves_f
             .unwrap()
             .notification_state,
         NotificationState::NotMatched
+    );
+}
+
+#[test]
+fn desktop_store_persists_categories_migrates_legacy_profiles_and_handles_bad_json() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("desktop.db");
+
+    // 1. Round-trip create, list, and update of categories and allow_missing_category.
+    {
+        let store = DesktopStore::open(&db_path).unwrap();
+        let mut created = store
+            .create_filter_profile(&FilterProfile {
+                name: "Dev & AI".into(),
+                enabled: true,
+                categories: vec![
+                    JobCategory::ProgrammingDevelopment,
+                    JobCategory::AiMachineLearning,
+                ],
+                allow_missing_category: true,
+                ..FilterProfile::default()
+            })
+            .unwrap();
+        let listed = store.list_filter_profiles().unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(
+            listed[0].categories,
+            vec![
+                JobCategory::ProgrammingDevelopment,
+                JobCategory::AiMachineLearning
+            ]
+        );
+        assert!(listed[0].allow_missing_category);
+
+        created.categories = vec![JobCategory::WritingTranslation];
+        created.allow_missing_category = false;
+        store.update_filter_profile(&created).unwrap();
+    }
+    let reopened = DesktopStore::open(&db_path).unwrap();
+    let listed = reopened.list_filter_profiles().unwrap();
+    assert_eq!(listed[0].categories, vec![JobCategory::WritingTranslation]);
+    assert!(!listed[0].allow_missing_category);
+
+    // 2. Unknown-key skipping, deduplication preserving first occurrence order, and malformed JSON fallback.
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute(
+            "UPDATE filter_profiles SET categories_json = ?1 WHERE id = ?2",
+            rusqlite::params![
+                r#"["programming_development","unknown_future_cat","ai_machine_learning","programming_development"]"#,
+                listed[0].id
+            ],
+        )
+        .unwrap();
+    }
+    let cleaned = reopened.list_filter_profiles().unwrap();
+    assert_eq!(
+        cleaned[0].categories,
+        vec![
+            JobCategory::ProgrammingDevelopment,
+            JobCategory::AiMachineLearning
+        ]
+    );
+
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute(
+            "UPDATE filter_profiles SET categories_json = '{not-valid-json' WHERE id = ?1",
+            rusqlite::params![listed[0].id],
+        )
+        .unwrap();
+    }
+    let fallback = reopened.list_filter_profiles().unwrap();
+    assert!(fallback[0].categories.is_empty());
+
+    // 3. Migrate a legacy filter_profiles table missing both new columns.
+    let legacy_path = dir.path().join("legacy_profiles.db");
+    {
+        let conn = rusqlite::Connection::open(&legacy_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE filter_profiles (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                platforms_json TEXT NOT NULL,
+                include_keywords_json TEXT NOT NULL,
+                include_mode TEXT NOT NULL DEFAULT 'any',
+                exclude_keywords_json TEXT NOT NULL,
+                tags_json TEXT NOT NULL,
+                min_budget REAL,
+                max_budget REAL,
+                allow_missing_budget INTEGER NOT NULL DEFAULT 1,
+                max_offers INTEGER
+            );
+            INSERT INTO filter_profiles (
+                name, enabled, platforms_json, include_keywords_json, include_mode,
+                exclude_keywords_json, tags_json, allow_missing_budget
+            ) VALUES (
+                'Legacy Profile', 1, '[\"mostaql\"]', '[\"rust\"]', 'any', '[]', '[]', 1
+            );",
+        )
+        .unwrap();
+    }
+    let migrated = DesktopStore::open(&legacy_path).unwrap();
+    let profiles = migrated.list_filter_profiles().unwrap();
+    assert_eq!(profiles.len(), 1);
+    assert_eq!(profiles[0].name, "Legacy Profile");
+    assert!(profiles[0].categories.is_empty());
+    assert!(!profiles[0].allow_missing_category);
+}
+
+#[test]
+fn desktop_store_reevaluates_jobs_on_category_profile_create_update_delete() {
+    let dir = tempdir().unwrap();
+    let store = DesktopStore::open(dir.path().join("desktop.db")).unwrap();
+
+    let mut prog = make_job(Platform::Mostaql, "1", "Build API");
+    prog.category = Some("برمجة، تطوير المواقع والتطبيقات".into());
+    let mut uncat = make_job(Platform::Khamsat, "2", "Legacy post");
+    uncat.category = Some("community_requests".into());
+    let mut merged = make_job(Platform::Nafezly, "3", "Tutor & Support");
+    merged.category = Some("تدريب، تعليم ومساعدة عن بعد".into());
+
+    for (idx, job) in [(1, &prog), (2, &uncat), (3, &merged)] {
+        store
+            .insert_incoming_job(
+                job,
+                JobSource::Server,
+                Some(idx),
+                &[],
+                NotificationState::NotMatched,
+            )
+            .unwrap();
+    }
+
+    // Create profile filtering ProgrammingDevelopment only -> matches only job 1.
+    let mut profile = store
+        .create_filter_profile(&FilterProfile {
+            name: "Dev".into(),
+            enabled: true,
+            categories: vec![JobCategory::ProgrammingDevelopment],
+            allow_missing_category: false,
+            ..FilterProfile::default()
+        })
+        .unwrap();
+    assert_eq!(
+        store
+            .list_jobs(JobListFilter::Inbox, None, 50)
+            .unwrap()
+            .into_iter()
+            .map(|j| j.job.external_id)
+            .collect::<Vec<_>>(),
+        vec!["1"]
+    );
+
+    // Update to allow uncategorized and add SupportDataEntry -> matches 1, 2, 3.
+    profile.categories.push(JobCategory::SupportDataEntry);
+    profile.allow_missing_category = true;
+    store.update_filter_profile(&profile).unwrap();
+    let mut matched_ids: Vec<String> = store
+        .list_jobs(JobListFilter::Inbox, None, 50)
+        .unwrap()
+        .into_iter()
+        .map(|j| j.job.external_id)
+        .collect();
+    matched_ids.sort();
+    assert_eq!(matched_ids, vec!["1", "2", "3"]);
+
+    // Delete profile -> zero active filters -> jobs re-evaluate to unmatched and Inbox shows all 3.
+    store.delete_filter_profile(profile.id).unwrap();
+    assert!(!store.has_active_filter_profiles().unwrap());
+    assert!(
+        !store
+            .get_job_by_composite_key(Platform::Mostaql, "1")
+            .unwrap()
+            .unwrap()
+            .is_matched
+    );
+    assert_eq!(
+        store
+            .list_jobs(JobListFilter::Inbox, None, 50)
+            .unwrap()
+            .len(),
+        3
     );
 }

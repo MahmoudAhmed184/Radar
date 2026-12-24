@@ -1,6 +1,6 @@
 use crate::ui::state::AppState;
 use crate::ui::theme::{pill_kit, platform_tile, status_dot, success_color};
-use radar_core::{KeywordMode, Platform};
+use radar_core::{JobCategory, KeywordMode, Platform};
 use rune::{Direction, El, GridTrack, TextEdit, Tx, col, el, row, spacer, text};
 use rune_kit::{
     Button, ButtonVariant, ControlSize, Dialog, Field, Kit, SegmentedControl, Switch, TextInput,
@@ -95,6 +95,122 @@ pub fn build_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
                 )
             });
 
+    let has_categories = !s.draft.categories.is_empty();
+    let mut categories_header = row().w_full().center_y().gap(8.0).child(
+        text("Categories")
+            .font(k.ty.small_medium)
+            .color(k.c.text_muted),
+    );
+    if !has_categories {
+        categories_header = categories_header.child(
+            text("All categories")
+                .font(k.ty.small)
+                .color(k.c.text_faint),
+        );
+    }
+    categories_header = categories_header.child(spacer());
+    if has_categories {
+        categories_header = categories_header.child(
+            Button::new("Clear")
+                .variant(ButtonVariant::GhostMuted)
+                .control_size(ControlSize::Small)
+                .on_press(|st: &mut AppState| {
+                    st.draft.categories.clear();
+                    st.recompute_dry_run();
+                })
+                .build(k)
+                .key("ff-cat-clear"),
+        );
+    }
+
+    let category_grid = JobCategory::ALL.into_iter().fold(
+        el().key("ff-categories-grid")
+            .w_full()
+            .min_w(0.0)
+            .grid_columns(&[
+                GridTrack::new(0.0, 1.0),
+                GridTrack::new(0.0, 1.0),
+                GridTrack::new(0.0, 1.0),
+            ])
+            .gap(8.0),
+        |grid, cat| {
+            let active = s.draft.categories.contains(&cat);
+            let key = format!("ff-cat-{}", cat.as_str());
+            grid.child(
+                el().min_w(0.0).child(
+                    Button::new(cat.display_name())
+                        .variant(if active {
+                            ButtonVariant::Neutral
+                        } else {
+                            ButtonVariant::Outline
+                        })
+                        .control_size(ControlSize::Regular)
+                        .pressed(active)
+                        .help(cat.display_name())
+                        .on_press(move |st: &mut AppState| {
+                            if let Some(pos) = st.draft.categories.iter().position(|x| *x == cat) {
+                                st.draft.categories.remove(pos);
+                            } else {
+                                st.draft.categories.push(cat);
+                            }
+                            st.recompute_dry_run();
+                        })
+                        .build(k)
+                        .w_full()
+                        .opacity(if active { 1.0 } else { 0.48 })
+                        .key(key),
+                ),
+            )
+        },
+    );
+
+    let mut categories_group = col()
+        .key("ff-categories-section")
+        .w_full()
+        .gap(6.0)
+        .child(categories_header)
+        .child(category_grid);
+    if has_categories {
+        categories_group = categories_group.child(
+            row()
+                .key("ff-uncategorized-row")
+                .w_full()
+                .pt(2.0)
+                .gap(16.0)
+                .center_y()
+                .child(
+                    col()
+                        .gap(2.0)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .child(
+                            text("Include uncategorized")
+                                .font(k.ty.ui_medium)
+                                .color(k.c.text_base),
+                        )
+                        .child(
+                            text("Jobs without a matched category (such as 'Other' or legacy uncategorized posts) are excluded unless enabled.")
+                                .key("ff-uncategorized-note")
+                                .font(k.ty.small)
+                                .color(k.c.text_faint)
+                                .w_full()
+                                .wrap(),
+                        ),
+                )
+                .child(
+                    Switch::new(s.draft.allow_missing_category)
+                        .key("ff-allow-missing-category")
+                        .label("Include uncategorized")
+                        .hide_label()
+                        .on_toggle(|st: &mut AppState| {
+                            st.draft.allow_missing_category = !st.draft.allow_missing_category;
+                            st.recompute_dry_run();
+                        })
+                        .build(k),
+                ),
+        );
+    }
+
     let kw_pill_k = pill_kit(k, 24.0, 10.0);
     let kw_mode_seg = SegmentedControl::new(
         &["Any", "All"],
@@ -168,6 +284,7 @@ pub fn build_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
                 .control(platform_toggles)
                 .build(k),
         )
+        .child(categories_group)
         .child(include_group)
         .child(
             el().w_full()

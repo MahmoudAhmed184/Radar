@@ -13,7 +13,7 @@ pub(crate) const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
 pub use browser_fallback::{BrowserFallback, BrowserFallbackError, BrowserPage};
 pub use filter::{
     CompiledProfile, dry_run_profile, evaluate_compiled_profiles, evaluate_profile,
-    evaluate_profiles,
+    evaluate_profiles, map_job_categories,
 };
 pub use model::*;
 pub use platforms::{PlatformParser, is_anti_bot_block, parser_for};

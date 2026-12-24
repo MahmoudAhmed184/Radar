@@ -99,6 +99,14 @@ fn format_money_short(val: f64) -> String {
     }
 }
 
+fn format_category_display(raw: Option<&str>) -> String {
+    match raw.map(str::trim) {
+        None | Some("") => "Uncategorized".to_string(),
+        Some(cat) if cat.eq_ignore_ascii_case("community_requests") => "Uncategorized".to_string(),
+        Some(cat) => cat.to_string(),
+    }
+}
+
 fn format_budget_full(job: &DesktopJob) -> String {
     match (job.job.budget_min, job.job.budget_max) {
         (Some(lo), Some(hi)) if (lo - hi).abs() < 0.01 => format_money_full(lo),
@@ -623,11 +631,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>, k: &Kit, compact: bool, integra
             ))
             .child(meta_cell(
                 "Category",
-                item.job
-                    .category
-                    .as_deref()
-                    .unwrap_or("Uncategorized")
-                    .to_string(),
+                format_category_display(item.job.category.as_deref()),
                 false,
                 k,
             ))

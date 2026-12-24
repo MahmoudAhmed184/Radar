@@ -399,6 +399,88 @@ impl FromStr for KeywordMode {
     }
 }
 
+/// Canonical job category taxonomy derived from Mostaql's `التصنيف` list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JobCategory {
+    BusinessConsulting,
+    ProgrammingDevelopment,
+    AiMachineLearning,
+    EngineeringArchitecture,
+    DesignVideoAudio,
+    MarketingSales,
+    WritingTranslation,
+    SupportDataEntry,
+    TrainingEducation,
+}
+
+impl JobCategory {
+    pub const ALL: [JobCategory; 9] = [
+        JobCategory::BusinessConsulting,
+        JobCategory::ProgrammingDevelopment,
+        JobCategory::AiMachineLearning,
+        JobCategory::EngineeringArchitecture,
+        JobCategory::DesignVideoAudio,
+        JobCategory::MarketingSales,
+        JobCategory::WritingTranslation,
+        JobCategory::SupportDataEntry,
+        JobCategory::TrainingEducation,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            JobCategory::BusinessConsulting => "business_consulting",
+            JobCategory::ProgrammingDevelopment => "programming_development",
+            JobCategory::AiMachineLearning => "ai_machine_learning",
+            JobCategory::EngineeringArchitecture => "engineering_architecture",
+            JobCategory::DesignVideoAudio => "design_video_audio",
+            JobCategory::MarketingSales => "marketing_sales",
+            JobCategory::WritingTranslation => "writing_translation",
+            JobCategory::SupportDataEntry => "support_data_entry",
+            JobCategory::TrainingEducation => "training_education",
+        }
+    }
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            JobCategory::BusinessConsulting => "Business & Consulting",
+            JobCategory::ProgrammingDevelopment => "Programming, Web & Apps",
+            JobCategory::AiMachineLearning => "AI & Machine Learning",
+            JobCategory::EngineeringArchitecture => "Engineering & Architecture",
+            JobCategory::DesignVideoAudio => "Design, Video & Audio",
+            JobCategory::MarketingSales => "Marketing & Sales",
+            JobCategory::WritingTranslation => "Writing & Translation",
+            JobCategory::SupportDataEntry => "Support & Data Entry",
+            JobCategory::TrainingEducation => "Training & Education",
+        }
+    }
+}
+
+impl fmt::Display for JobCategory {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for JobCategory {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "business_consulting" => Ok(JobCategory::BusinessConsulting),
+            "programming_development" => Ok(JobCategory::ProgrammingDevelopment),
+            "ai_machine_learning" => Ok(JobCategory::AiMachineLearning),
+            "engineering_architecture" => Ok(JobCategory::EngineeringArchitecture),
+            "design_video_audio" => Ok(JobCategory::DesignVideoAudio),
+            "marketing_sales" => Ok(JobCategory::MarketingSales),
+            "writing_translation" => Ok(JobCategory::WritingTranslation),
+            "support_data_entry" => Ok(JobCategory::SupportDataEntry),
+            "training_education" => Ok(JobCategory::TrainingEducation),
+            other => Err(format!("unknown job category: {other}")),
+        }
+    }
+}
+
 /// Named deterministic Filter Profile stored in local desktop SQLite.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FilterProfile {
@@ -406,6 +488,10 @@ pub struct FilterProfile {
     pub name: String,
     pub enabled: bool,
     pub platforms: Vec<Platform>,
+    #[serde(default)]
+    pub categories: Vec<JobCategory>,
+    #[serde(default)]
+    pub allow_missing_category: bool,
     pub include_keywords: Vec<String>,
     pub include_mode: KeywordMode,
     pub exclude_keywords: Vec<String>,
@@ -423,6 +509,8 @@ impl Default for FilterProfile {
             name: "New Filter Profile".to_string(),
             enabled: true,
             platforms: Platform::ALL.to_vec(),
+            categories: Vec::new(),
+            allow_missing_category: false,
             include_keywords: Vec::new(),
             include_mode: KeywordMode::Any,
             exclude_keywords: Vec::new(),

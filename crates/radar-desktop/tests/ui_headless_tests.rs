@@ -1,7 +1,7 @@
 use chrono::{Duration as ChronoDuration, TimeZone, Utc};
 use radar_core::{
-    DesktopJob, JobSource, NotificationState, Platform, PlatformHealth, ScrapedJob, ThemeMode,
-    parser_for,
+    DesktopJob, JobCategory, JobSource, NotificationState, Platform, PlatformHealth, ScrapedJob,
+    ThemeMode, parser_for,
 };
 use radar_desktop::ServerConnectionState;
 use radar_desktop::ui::state::{AppState, InboxTab, SettingsTab, SidebarView, TOAST_TIMEOUT_SECS};
@@ -1249,4 +1249,242 @@ fn integrated_titlebar_fill_follows_dark_light_and_auto_theme_flips() {
         elem_of(&rt, "titlebar").fill,
         light_page,
     );
+}
+
+#[test]
+fn filter_dialog_categories_grid_conditional_controls_and_live_dry_run() {
+    let env = Env {
+        system_dark: true,
+        scale: 1.0,
+    };
+    let mut s = init_demo();
+    s.open_edit_filter(1);
+    let mut rt = Runtime::new(s, view, (960.0, 620.0), env);
+    rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
+
+    // Dialog remains 660px wide and fits inside 960x620.
+    let dialog = rect_of(&rt, "filter-form-dialog");
+    assert_near("dialog width", dialog[2], 660.0, 1.0);
+    assert!(dialog[0] >= 16.0 && dialog[0] + dialog[2] <= 944.5);
+    assert!(dialog[1] >= 16.0 && dialog[1] + dialog[3] <= 604.5);
+
+    // With no categories selected, Clear, Include uncategorized, and helper note are hidden.
+    assert!(!has_elem(&rt, "ff-cat-clear"));
+    assert!(!has_elem(&rt, "ff-allow-missing-category"));
+    assert!(!has_elem(&rt, "ff-uncategorized-note"));
+
+    // All 9 category buttons form a 3x3 grid inside the grid container without overflow or clipping.
+    let grid = rect_of(&rt, "ff-categories-grid");
+    let mut rows = Vec::new();
+    let mut cols = Vec::new();
+    let all_elems = rt.elements();
+    for cat in JobCategory::ALL {
+        let key = format!("ff-cat-{}", cat.as_str());
+        let r = rect_of(&rt, &key);
+        assert!(r[2] > 100.0 && r[3] > 20.0, "{key} has bad size: {r:?}");
+        assert!(
+            r[0] >= grid[0] - 0.5 && r[0] + r[2] <= grid[0] + grid[2] + 0.5,
+            "{key} overflows horizontally: btn={r:?}, grid={grid:?}"
+        );
+        assert!(
+            r[1] >= grid[1] - 0.5 && r[1] + r[3] <= grid[1] + grid[3] + 0.5,
+            "{key} overflows vertically: btn={r:?}, grid={grid:?}"
+        );
+        let btn_idx = all_elems
+            .iter()
+            .position(|e| !e.exiting && e.key.as_deref() == Some(key.as_str()))
+            .unwrap();
+        for (i, child) in all_elems.iter().enumerate() {
+            if !child.exiting && is_within(&all_elems, btn_idx, i, false) && child.text.is_some() {
+                assert!(
+                    child.rect[0] >= r[0] - 0.5
+                        && child.rect[0] + child.rect[2] <= r[0] + r[2] + 0.5,
+                    "{key} label '{}' clips horizontally: label={:?}, btn={r:?}",
+                    child.text.as_deref().unwrap_or(""),
+                    child.rect
+                );
+            }
+        }
+        if !rows.iter().any(|y: &f32| (*y - r[1]).abs() < 2.0) {
+            rows.push(r[1]);
+        }
+        if !cols.iter().any(|x: &f32| (*x - r[0]).abs() < 2.0) {
+            cols.push(r[0]);
+        }
+    }
+    assert_eq!(rows.len(), 3, "expected 3 grid rows, got {rows:?}");
+    assert_eq!(cols.len(), 3, "expected 3 grid columns, got {cols:?}");
+
+    // Baseline dry-run for profile 1 (matches demo job 1 on Mostaql).
+    assert!(
+        text_inside(&rt, "ff-match-indicator").contains("1/4 local jobs match"),
+        "unexpected baseline indicator: {}",
+        text_inside(&rt, "ff-match-indicator")
+    );
+
+    // Selecting Writing & Translation reveals Clear, Include uncategorized, and helper note; drops match count to 0.
+    tap(&mut rt, "ff-cat-writing_translation");
+    assert!(has_elem(&rt, "ff-cat-clear"));
+    assert!(has_elem(&rt, "ff-allow-missing-category"));
+    assert!(has_elem(&rt, "ff-uncategorized-note"));
+    let note = text_inside(&rt, "ff-uncategorized-note");
+    assert_eq!(
+        note,
+        "Jobs without a matched category (such as 'Other' or legacy uncategorized posts) are excluded unless enabled."
+    );
+    assert!(!note.to_lowercase().contains("all khamsat"));
+    assert!(
+        text_inside(&rt, "ff-match-indicator").contains("0/4 local jobs match"),
+        "got: {}",
+        text_inside(&rt, "ff-match-indicator")
+    );
+
+    // Add an uncategorized Mostaql job so toggling Include uncategorized immediately bumps the counter.
+    rt.update(|st, _| {
+        let mut extra = st.jobs[0].job.clone();
+        extra.external_id = "uncat-999".into();
+        extra.category = None;
+        st.all_jobs_archive.push(extra);
+        st.recompute_dry_run();
+    });
+    rt.frame(0.0);
+    assert!(
+        text_inside(&rt, "ff-match-indicator").contains("0/5 local jobs match"),
+        "got: {}",
+        text_inside(&rt, "ff-match-indicator")
+    );
+
+    tap(&mut rt, "ff-allow-missing-category");
+    assert!(rt.state.draft.allow_missing_category);
+    assert!(
+        text_inside(&rt, "ff-match-indicator").contains("1/5 local jobs match"),
+        "got: {}",
+        text_inside(&rt, "ff-match-indicator")
+    );
+
+    // Clear resets categories, hides conditional controls, and updates match count immediately.
+    tap(&mut rt, "ff-cat-clear");
+    assert!(rt.state.draft.categories.is_empty());
+    assert!(!has_elem(&rt, "ff-cat-clear"));
+    assert!(!has_elem(&rt, "ff-allow-missing-category"));
+    assert!(!has_elem(&rt, "ff-uncategorized-note"));
+    assert!(
+        text_inside(&rt, "ff-match-indicator").contains("2/5 local jobs match"),
+        "got: {}",
+        text_inside(&rt, "ff-match-indicator")
+    );
+}
+
+#[test]
+fn filter_dialog_save_and_reopen_preserves_categories_and_allow_missing_category() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("desktop.db");
+    let tokio_rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let env = Env {
+        system_dark: true,
+        scale: 1.0,
+    };
+
+    let mut s = state_from_db(&db_path, tokio_rt.handle().clone());
+    s.profiles.clear();
+    s.open_new_filter();
+    let mut rt = Runtime::new(s, view, (1280.0, 800.0), env);
+    rt.frame(0.0);
+
+    rt.state.draft.name = TextEdit::new("Systems & AI");
+    tap(&mut rt, "ff-cat-programming_development");
+    tap(&mut rt, "ff-cat-ai_machine_learning");
+    tap(&mut rt, "ff-allow-missing-category");
+    tap(&mut rt, "ff-save-btn");
+
+    let saved = radar_storage::DesktopStore::open(&db_path)
+        .unwrap()
+        .list_filter_profiles()
+        .unwrap();
+    assert_eq!(saved.len(), 1);
+    assert_eq!(
+        saved[0].categories,
+        vec![
+            JobCategory::ProgrammingDevelopment,
+            JobCategory::AiMachineLearning
+        ]
+    );
+    assert!(saved[0].allow_missing_category);
+
+    // Reopen edit dialog and verify both fields are restored.
+    rt.update(|st, _| st.open_edit_filter(saved[0].id));
+    for _ in 0..4 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(rt.state.filter_form_open);
+    assert_eq!(
+        rt.state.draft.categories,
+        vec![
+            JobCategory::ProgrammingDevelopment,
+            JobCategory::AiMachineLearning
+        ]
+    );
+    assert!(rt.state.draft.allow_missing_category);
+    assert!(has_elem(&rt, "ff-cat-clear"));
+    assert!(has_elem(&rt, "ff-allow-missing-category"));
+    assert!(has_elem(&rt, "ff-uncategorized-note"));
+}
+
+#[test]
+fn detail_pane_displays_raw_category_or_uncategorized_for_missing_blank_and_legacy() {
+    let mut s = init_demo();
+    let mut blank_job = s.jobs[0].clone();
+    blank_job.id = 5;
+    blank_job.job.external_id = "blank-1".into();
+    blank_job.job.category = Some("   ".into());
+    blank_job.is_matched = true;
+
+    let mut none_job = s.jobs[0].clone();
+    none_job.id = 6;
+    none_job.job.external_id = "none-1".into();
+    none_job.job.category = None;
+    none_job.is_matched = true;
+
+    s.jobs.push(blank_job);
+    s.jobs.push(none_job);
+    s.selected_job_id = Some(1);
+
+    let mut rt = Runtime::new(
+        s,
+        view,
+        (1280.0, 800.0),
+        Env {
+            system_dark: true,
+            scale: 1.0,
+        },
+    );
+    rt.frame(0.0);
+
+    // Categorized job displays raw platform string.
+    assert!(
+        text_inside(&rt, "inbox-meta-strip").contains("برمجة، تطوير المواقع والتطبيقات"),
+        "got: {}",
+        text_inside(&rt, "inbox-meta-strip")
+    );
+
+    // Legacy community_requests sentinel displays Uncategorized.
+    rt.update(|st, _| st.select_job(2));
+    rt.frame(0.0);
+    let strip = text_inside(&rt, "inbox-meta-strip");
+    assert!(strip.contains("Uncategorized"), "got: {strip}");
+    assert!(!strip.contains("community_requests"), "got: {strip}");
+
+    // Blank category displays Uncategorized.
+    rt.update(|st, _| st.select_job(5));
+    rt.frame(0.0);
+    assert!(text_inside(&rt, "inbox-meta-strip").contains("Uncategorized"));
+
+    // None category displays Uncategorized.
+    rt.update(|st, _| st.select_job(6));
+    rt.frame(0.0);
+    assert!(text_inside(&rt, "inbox-meta-strip").contains("Uncategorized"));
 }

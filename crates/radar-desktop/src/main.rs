@@ -246,6 +246,25 @@ fn main() {
                 s.theme_mode = ThemeMode::Light;
                 s.open_edit_filter(1);
             }),
+            ("filter-form-categories", |s: &mut AppState| {
+                s.seed_demo_data();
+                s.open_edit_filter(1);
+                s.draft.categories = vec![
+                    radar_core::JobCategory::ProgrammingDevelopment,
+                    radar_core::JobCategory::AiMachineLearning,
+                ];
+                s.recompute_dry_run();
+            }),
+            ("filter-form-categories-light", |s: &mut AppState| {
+                s.seed_demo_data();
+                s.theme_mode = ThemeMode::Light;
+                s.open_edit_filter(1);
+                s.draft.categories = vec![
+                    radar_core::JobCategory::ProgrammingDevelopment,
+                    radar_core::JobCategory::AiMachineLearning,
+                ];
+                s.recompute_dry_run();
+            }),
             ("cmd-palette", |s: &mut AppState| {
                 s.seed_demo_data();
                 s.cmd_palette_open = true;

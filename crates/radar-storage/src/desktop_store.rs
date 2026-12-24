@@ -1,7 +1,7 @@
 use crate::{StorageError, fmt_dt, open_wal_connection, parse_dt};
 use chrono::Utc;
 use radar_core::{
-    CompiledProfile, DesktopJob, FilterProfile, HealthStatus, JobSource, KeywordMode,
+    CompiledProfile, DesktopJob, FilterProfile, HealthStatus, JobCategory, JobSource, KeywordMode,
     LocalFallbackEntry, NotificationState, Platform, PlatformHealth, QuietHoursConfig, ScrapedJob,
     ThemeMode, evaluate_compiled_profiles,
 };
@@ -94,6 +94,8 @@ impl DesktopStore {
                 name TEXT NOT NULL,
                 enabled INTEGER NOT NULL DEFAULT 1,
                 platforms_json TEXT NOT NULL,
+                categories_json TEXT NOT NULL DEFAULT '[]',
+                allow_missing_category INTEGER NOT NULL DEFAULT 0,
                 include_keywords_json TEXT NOT NULL,
                 include_mode TEXT NOT NULL DEFAULT 'any',
                 exclude_keywords_json TEXT NOT NULL,
@@ -216,6 +218,27 @@ impl DesktopStore {
         if !sync_cols.iter().any(|name| name == "theme_mode") {
             conn.execute(
                 "ALTER TABLE sync_state ADD COLUMN theme_mode TEXT NOT NULL DEFAULT 'auto'",
+                [],
+            )?;
+        }
+
+        let filter_cols = {
+            let mut stmt = conn.prepare("PRAGMA table_info(filter_profiles)")?;
+            stmt.query_map([], |r| r.get::<_, String>(1))?
+                .collect::<Result<Vec<_>, _>>()?
+        };
+        if !filter_cols.iter().any(|name| name == "categories_json") {
+            conn.execute(
+                "ALTER TABLE filter_profiles ADD COLUMN categories_json TEXT NOT NULL DEFAULT '[]'",
+                [],
+            )?;
+        }
+        if !filter_cols
+            .iter()
+            .any(|name| name == "allow_missing_category")
+        {
+            conn.execute(
+                "ALTER TABLE filter_profiles ADD COLUMN allow_missing_category INTEGER NOT NULL DEFAULT 0",
                 [],
             )?;
         }
@@ -612,14 +635,16 @@ impl DesktopStore {
         let tx = conn.transaction()?;
         tx.execute(
             "INSERT INTO filter_profiles (
-                name, enabled, platforms_json, include_keywords_json, include_mode,
-                exclude_keywords_json, tags_json, min_budget, max_budget,
-                allow_missing_budget, max_offers
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                name, enabled, platforms_json, categories_json, allow_missing_category,
+                include_keywords_json, include_mode, exclude_keywords_json, tags_json,
+                min_budget, max_budget, allow_missing_budget, max_offers
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
             params![
                 p.name,
                 p.enabled as i64,
                 serde_json::to_string(&p.platforms)?,
+                serde_json::to_string(&p.categories)?,
+                p.allow_missing_category as i64,
                 serde_json::to_string(&p.include_keywords)?,
                 p.include_mode.as_str(),
                 serde_json::to_string(&p.exclude_keywords)?,
@@ -642,14 +667,17 @@ impl DesktopStore {
         let tx = conn.transaction()?;
         tx.execute(
             "UPDATE filter_profiles SET
-                name = ?1, enabled = ?2, platforms_json = ?3, include_keywords_json = ?4,
-                include_mode = ?5, exclude_keywords_json = ?6, tags_json = ?7,
-                min_budget = ?8, max_budget = ?9, allow_missing_budget = ?10, max_offers = ?11
-             WHERE id = ?12",
+                name = ?1, enabled = ?2, platforms_json = ?3, categories_json = ?4,
+                allow_missing_category = ?5, include_keywords_json = ?6, include_mode = ?7,
+                exclude_keywords_json = ?8, tags_json = ?9, min_budget = ?10, max_budget = ?11,
+                allow_missing_budget = ?12, max_offers = ?13
+             WHERE id = ?14",
             params![
                 p.name,
                 p.enabled as i64,
                 serde_json::to_string(&p.platforms)?,
+                serde_json::to_string(&p.categories)?,
+                p.allow_missing_category as i64,
                 serde_json::to_string(&p.include_keywords)?,
                 p.include_mode.as_str(),
                 serde_json::to_string(&p.exclude_keywords)?,
@@ -789,9 +817,9 @@ fn get_quiet_hours_conn(conn: &Connection) -> Result<QuietHoursConfig, StorageEr
 
 fn list_filter_profiles_conn(conn: &Connection) -> Result<Vec<FilterProfile>, StorageError> {
     let mut stmt = conn.prepare_cached(
-        "SELECT id, name, enabled, platforms_json, include_keywords_json, include_mode,
-                exclude_keywords_json, tags_json, min_budget, max_budget,
-                allow_missing_budget, max_offers
+        "SELECT id, name, enabled, platforms_json, categories_json, allow_missing_category,
+                include_keywords_json, include_mode, exclude_keywords_json, tags_json,
+                min_budget, max_budget, allow_missing_budget, max_offers
          FROM filter_profiles ORDER BY id ASC",
     )?;
     let rows = stmt.query_map([], row_to_filter_profile)?;
@@ -812,9 +840,9 @@ fn has_active_filter_profiles_conn(conn: &Connection) -> Result<bool, StorageErr
 fn reevaluate_all_jobs_conn(conn: &Connection) -> Result<usize, StorageError> {
     let compiled_profiles: Vec<CompiledProfile> = {
         let mut stmt = conn.prepare_cached(
-            "SELECT id, name, enabled, platforms_json, include_keywords_json, include_mode,
-                    exclude_keywords_json, tags_json, min_budget, max_budget,
-                    allow_missing_budget, max_offers
+            "SELECT id, name, enabled, platforms_json, categories_json, allow_missing_category,
+                    include_keywords_json, include_mode, exclude_keywords_json, tags_json,
+                    min_budget, max_budget, allow_missing_budget, max_offers
              FROM filter_profiles WHERE enabled = 1 ORDER BY id ASC",
         )?;
         stmt.query_map([], row_to_filter_profile)?
@@ -924,26 +952,45 @@ fn row_to_desktop_job(r: &rusqlite::Row<'_>) -> rusqlite::Result<DesktopJob> {
     })
 }
 
+fn parse_categories_json(raw: &str) -> Vec<JobCategory> {
+    let Ok(keys) = serde_json::from_str::<Vec<String>>(raw) else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(keys.len());
+    for key in keys {
+        if let Ok(cat) = JobCategory::from_str(&key)
+            && !out.contains(&cat)
+        {
+            out.push(cat);
+        }
+    }
+    out
+}
+
 fn row_to_filter_profile(r: &rusqlite::Row<'_>) -> rusqlite::Result<FilterProfile> {
     let platforms_json: String = r.get(3)?;
-    let include_json: String = r.get(4)?;
-    let mode_str: String = r.get(5)?;
-    let exclude_json: String = r.get(6)?;
-    let tags_json: String = r.get(7)?;
-    let max_offers: Option<i64> = r.get(11)?;
+    let categories_json: String = r.get(4)?;
+    let allow_missing_category: i64 = r.get(5)?;
+    let include_json: String = r.get(6)?;
+    let mode_str: String = r.get(7)?;
+    let exclude_json: String = r.get(8)?;
+    let tags_json: String = r.get(9)?;
+    let max_offers: Option<i64> = r.get(13)?;
 
     Ok(FilterProfile {
         id: r.get(0)?,
         name: r.get(1)?,
         enabled: r.get::<_, i64>(2)? != 0,
         platforms: serde_json::from_str(&platforms_json).unwrap_or_default(),
+        categories: parse_categories_json(&categories_json),
+        allow_missing_category: allow_missing_category != 0,
         include_keywords: serde_json::from_str(&include_json).unwrap_or_default(),
         include_mode: KeywordMode::from_str(&mode_str).unwrap_or(KeywordMode::Any),
         exclude_keywords: serde_json::from_str(&exclude_json).unwrap_or_default(),
         tags: serde_json::from_str(&tags_json).unwrap_or_default(),
-        min_budget: r.get(8)?,
-        max_budget: r.get(9)?,
-        allow_missing_budget: r.get::<_, i64>(10)? != 0,
+        min_budget: r.get(10)?,
+        max_budget: r.get(11)?,
+        allow_missing_budget: r.get::<_, i64>(12)? != 0,
         max_offers: max_offers.and_then(|n| u32::try_from(n).ok()),
     })
 }
