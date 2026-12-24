@@ -71,6 +71,24 @@ impl WreqTransport {
         Self::new(Profile::Chrome149)
     }
 
+    /// Builds a plain local HTTP transport with `.no_proxy()` so loopback and Tailscale
+    /// requests never route through system HTTP proxies.
+    pub fn plain_local() -> Result<Self, TransportError> {
+        let cookie_jar = Arc::new(Jar::default());
+        let client = Client::builder()
+            .no_proxy()
+            .cookie_provider(Arc::clone(&cookie_jar))
+            .redirect(Policy::limited(10))
+            .timeout(Duration::from_secs(20))
+            .build()
+            .map_err(|err| TransportError::Network(err.to_string()))?;
+        Ok(Self {
+            client,
+            cookie_jar,
+            browser_fallback: None,
+        })
+    }
+
     /// Enables the on-demand headless browser fallback used only after plain HTTP hits a challenge.
     pub fn with_browser_fallback(mut self, fallback: Option<BrowserFallback>) -> Self {
         self.browser_fallback = fallback;

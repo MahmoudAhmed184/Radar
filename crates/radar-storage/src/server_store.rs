@@ -22,77 +22,17 @@ impl ServerStore {
         Self::init(conn)
     }
 
-    fn init(conn: Connection) -> Result<Self, StorageError> {
-        conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS jobs (
-                seq_id INTEGER PRIMARY KEY AUTOINCREMENT,
-                platform TEXT NOT NULL,
-                external_id TEXT NOT NULL,
-                title TEXT NOT NULL,
-                description TEXT NOT NULL,
-                url TEXT NOT NULL,
-                budget_min REAL,
-                budget_max REAL,
-                currency TEXT,
-                category TEXT,
-                skills_json TEXT NOT NULL,
-                offers_count INTEGER,
-                posted_at TEXT,
-                posted_raw TEXT,
-                scraped_at TEXT NOT NULL,
-                UNIQUE(platform, external_id)
-            );
-            CREATE INDEX IF NOT EXISTS idx_jobs_platform_scraped
-                ON jobs(platform, scraped_at DESC);
-
-            CREATE TABLE IF NOT EXISTS server_config (
-                id INTEGER PRIMARY KEY CHECK (id = 1),
-                window_start_eet TEXT NOT NULL,
-                window_end_eet TEXT NOT NULL,
-                global_paused INTEGER NOT NULL DEFAULT 0,
-                enabled_platforms_json TEXT NOT NULL
-            );
-
-            CREATE TABLE IF NOT EXISTS platform_health (
-                platform TEXT PRIMARY KEY,
-                status TEXT NOT NULL,
-                last_check_at TEXT,
-                last_success_at TEXT,
-                last_http_status INTEGER,
-                consecutive_http_failures INTEGER NOT NULL DEFAULT 0,
-                consecutive_zero_parses INTEGER NOT NULL DEFAULT 0,
-                backoff_until TEXT,
-                last_etag TEXT,
-                last_modified TEXT,
-                last_error TEXT,
-                total_inserted INTEGER NOT NULL DEFAULT 0
-            );",
-        )?;
-
-        let default_cfg = ServerConfig::default();
-        let enabled_json = serde_json::to_string(&default_cfg.enabled_platforms)?;
-        conn.execute(
-            "INSERT OR IGNORE INTO server_config
-                (id, window_start_eet, window_end_eet, global_paused, enabled_platforms_json)
-             VALUES (1, ?1, ?2, ?3, ?4)",
-            params![
-                default_cfg.window_start_eet,
-                default_cfg.window_end_eet,
-                default_cfg.global_paused as i64,
-                enabled_json
-            ],
-        )?;
-
-        for platform in Platform::ALL {
-            conn.execute(
-                "INSERT OR IGNORE INTO platform_health (platform, status) VALUES (?1, ?2)",
-                params![platform.as_str(), HealthStatus::Idle.as_str()],
-            )?;
-        }
-
+    fn init(mut conn: Connection) -> Result<Self, StorageError> {
+        migrate_server_store(&mut conn)?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
         })
+    }
+
+    pub fn user_version(&self) -> Result<i64, StorageError> {
+        let conn = self.conn.lock().expect("server db mutex poisoned");
+        let version: i64 = conn.query_row("PRAGMA user_version;", [], |r| r.get(0))?;
+        Ok(version)
     }
 
     pub fn journal_mode(&self) -> Result<String, StorageError> {
@@ -452,4 +392,88 @@ fn row_to_health(r: &rusqlite::Row<'_>) -> rusqlite::Result<PlatformHealth> {
         last_error: r.get(10)?,
         total_inserted: inserted.max(0) as u64,
     })
+}
+
+/// Runs additive transactional `PRAGMA user_version` migrations for `ServerStore`,
+/// matching `DesktopStore`'s migration runner pattern.
+fn migrate_server_store(conn: &mut Connection) -> Result<(), StorageError> {
+    let version: i64 = conn.query_row("PRAGMA user_version;", [], |r| r.get(0))?;
+    if version < 1 {
+        migrate_v0_to_v1(conn)?;
+    }
+    Ok(())
+}
+
+fn migrate_v0_to_v1(conn: &mut Connection) -> Result<(), StorageError> {
+    let tx = conn.transaction()?;
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS jobs (
+            seq_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            platform TEXT NOT NULL,
+            external_id TEXT NOT NULL,
+            title TEXT NOT NULL,
+            description TEXT NOT NULL,
+            url TEXT NOT NULL,
+            budget_min REAL,
+            budget_max REAL,
+            currency TEXT,
+            category TEXT,
+            skills_json TEXT NOT NULL,
+            offers_count INTEGER,
+            posted_at TEXT,
+            posted_raw TEXT,
+            scraped_at TEXT NOT NULL,
+            UNIQUE(platform, external_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_jobs_platform_scraped
+            ON jobs(platform, scraped_at DESC);
+
+        CREATE TABLE IF NOT EXISTS server_config (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            window_start_eet TEXT NOT NULL,
+            window_end_eet TEXT NOT NULL,
+            global_paused INTEGER NOT NULL DEFAULT 0,
+            enabled_platforms_json TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS platform_health (
+            platform TEXT PRIMARY KEY,
+            status TEXT NOT NULL,
+            last_check_at TEXT,
+            last_success_at TEXT,
+            last_http_status INTEGER,
+            consecutive_http_failures INTEGER NOT NULL DEFAULT 0,
+            consecutive_zero_parses INTEGER NOT NULL DEFAULT 0,
+            backoff_until TEXT,
+            last_etag TEXT,
+            last_modified TEXT,
+            last_error TEXT,
+            total_inserted INTEGER NOT NULL DEFAULT 0
+        );",
+    )?;
+
+    let default_cfg = ServerConfig::default();
+    let enabled_json = serde_json::to_string(&default_cfg.enabled_platforms)?;
+    tx.execute(
+        "INSERT OR IGNORE INTO server_config
+            (id, window_start_eet, window_end_eet, global_paused, enabled_platforms_json)
+         VALUES (1, ?1, ?2, ?3, ?4)",
+        params![
+            default_cfg.window_start_eet,
+            default_cfg.window_end_eet,
+            default_cfg.global_paused as i64,
+            enabled_json
+        ],
+    )?;
+
+    for platform in Platform::ALL {
+        tx.execute(
+            "INSERT OR IGNORE INTO platform_health (platform, status) VALUES (?1, ?2)",
+            params![platform.as_str(), HealthStatus::Idle.as_str()],
+        )?;
+    }
+
+    tx.pragma_update(None, "user_version", 1_i64)?;
+    tx.commit()?;
+    Ok(())
 }

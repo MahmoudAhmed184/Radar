@@ -203,7 +203,25 @@ impl UrlLauncher for SystemUrlLauncher {
         if rune::is_headless() {
             return Ok(());
         }
-        open::that_detached(&valid).map_err(|e| format!("Failed to open browser: {e}"))
+        let mut cmd = Command::new("xdg-open");
+        cmd.arg(&valid)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        if let Ok(token) = std::env::var("XDG_ACTIVATION_TOKEN")
+            && !token.is_empty()
+        {
+            cmd.env("XDG_ACTIVATION_TOKEN", token);
+        }
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("Failed to open browser: {e}"))?;
+        let _ = std::thread::Builder::new()
+            .name("url-reaper".into())
+            .spawn(move || {
+                let _ = child.wait();
+            });
+        Ok(())
     }
 }
 
