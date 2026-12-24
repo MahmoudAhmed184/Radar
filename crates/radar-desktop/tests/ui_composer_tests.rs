@@ -1,6 +1,6 @@
 use chrono::Utc;
 use radar_core::{DEFAULT_GEMINI_MODEL_ID, DraftStatus, ExecutionMode, Platform, ProposalDraft};
-use radar_desktop::ui::state::{AppState, ProposalsTab, SettingsTab, SidebarView};
+use radar_desktop::ui::state::{AppState, ApplicationsTab, SettingsTab, SidebarView};
 use radar_desktop::ui::{poll, view};
 use rune::{Env, Runtime, TextEdit};
 
@@ -166,15 +166,15 @@ fn inbox_draft_button_composer_switcher_examples_and_save_to_submitted_dialog() 
     );
 
     // Applications view defaults to Sent tab (no manual CRUD modal) and switches smoothly to Drafts.
-    tap(&mut rt, "nav-proposals");
-    assert_eq!(rt.state.sidebar_view, SidebarView::Proposals);
-    assert_eq!(rt.state.proposals_tab, ProposalsTab::Submitted);
+    tap(&mut rt, "nav-applications");
+    assert_eq!(rt.state.sidebar_view, SidebarView::Applications);
+    assert_eq!(rt.state.applications_tab, ApplicationsTab::Sent);
     assert!(has_elem(&rt, "applications-list-pane"));
     assert!(has_elem(&rt, "applications-detail"));
     assert!(has_elem(&rt, "submitted-row-1"));
     assert!(!has_elem(&rt, "submitted-new-btn"));
-    tap(&mut rt, "proposals-tab-drafts");
-    assert_eq!(rt.state.proposals_tab, ProposalsTab::Drafts);
+    tap(&mut rt, "applications-tab-drafts");
+    assert_eq!(rt.state.applications_tab, ApplicationsTab::Drafts);
     assert!(has_elem(&rt, "applications-list-pane"));
     assert!(has_elem(&rt, "applications-detail"));
     assert!(has_elem(&rt, "draft-row-1"));

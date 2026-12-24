@@ -43,7 +43,7 @@ impl AppState {
             self.last_used_template_id = last_tpl;
         }
         if let Ok(props) = engine.store.list_proposals(false) {
-            self.submitted_proposals = props;
+            self.sent_applications = props;
         }
         if let Ok(drafts) = engine.store.list_drafts() {
             self.all_drafts = drafts;
@@ -219,7 +219,7 @@ impl AppState {
             return;
         };
         let preselected = if turn_on {
-            select_style_examples(&self.submitted_proposals, platform, MAX_STYLE_EXAMPLES)
+            select_style_examples(&self.sent_applications, platform, MAX_STYLE_EXAMPLES)
         } else {
             Vec::new()
         };
@@ -265,7 +265,7 @@ impl AppState {
         let examples: Vec<&ProposalRecord> = if comp.include_past_proposals {
             comp.selected_example_ids
                 .iter()
-                .filter_map(|id| self.submitted_proposals.iter().find(|p| p.id == *id))
+                .filter_map(|id| self.sent_applications.iter().find(|p| p.id == *id))
                 .collect()
         } else {
             Vec::new()
@@ -295,7 +295,7 @@ impl AppState {
         let examples: Vec<&ProposalRecord> = if comp.include_past_proposals {
             comp.selected_example_ids
                 .iter()
-                .filter_map(|id| self.submitted_proposals.iter().find(|p| p.id == *id))
+                .filter_map(|id| self.sent_applications.iter().find(|p| p.id == *id))
                 .collect()
         } else {
             Vec::new()
@@ -701,7 +701,7 @@ impl AppState {
             let _ = engine.store.delete_proposal(id);
             self.reload_ai_from_store();
         } else {
-            self.submitted_proposals.retain(|p| p.id != id);
+            self.sent_applications.retain(|p| p.id != id);
         }
         self.push_toast("Application removed", None);
     }

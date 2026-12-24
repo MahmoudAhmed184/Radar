@@ -1,8 +1,8 @@
 pub mod ai_actions;
+pub mod applications;
 pub mod composer;
 pub mod filters;
 pub mod inbox;
-pub mod proposals;
 pub mod settings;
 pub mod settings_ai;
 pub mod state;
@@ -161,12 +161,12 @@ fn build_command_palette(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
             },
         },
         CmdEntry {
-            key: "cmd-go-proposals",
+            key: "cmd-go-applications",
             label: "Go to Applications",
             glyph: &ic::CIRCLE_CHECK,
             keys: &["G", "A"],
             action: |st| {
-                st.sidebar_view = SidebarView::Proposals;
+                st.sidebar_view = SidebarView::Applications;
                 st.cmd_palette_open = false;
                 st.ensure_valid_selection();
             },
@@ -355,7 +355,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         ));
     }
 
-    let (bookmarked_count, proposals_count) = s.sidebar_counts();
+    let (bookmarked_count, applications_count) = s.sidebar_counts();
 
     let bookmarked_row = SidebarRow::new("Bookmarked")
         .icon(bookmark_icon(false))
@@ -366,12 +366,12 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
             st.ensure_valid_selection();
         });
 
-    let proposals_row = SidebarRow::new("Applications")
+    let applications_row = SidebarRow::new("Applications")
         .icon(&ic::CIRCLE_CHECK)
-        .selected(s.sidebar_view == SidebarView::Proposals)
-        .status(count_badge(proposals_count))
+        .selected(s.sidebar_view == SidebarView::Applications)
+        .status(count_badge(applications_count))
         .on_select(|st: &mut AppState, _| {
-            st.sidebar_view = SidebarView::Proposals;
+            st.sidebar_view = SidebarView::Applications;
             st.ensure_valid_selection();
         });
 
@@ -649,7 +649,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     let sidebar = sidebar_builder
         .child(inbox_row.build(k).key("nav-inbox"))
         .child(bookmarked_row.build(k).key("nav-bookmarked"))
-        .child(proposals_row.build(k).key("nav-proposals"))
+        .child(applications_row.build(k).key("nav-applications"))
         .child(el().h(12.0).a11y_hidden())
         .section(filters_section)
         .child(el().h(12.0).a11y_hidden())
@@ -662,8 +662,8 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         sidebar
     };
 
-    let workspace = if s.sidebar_view == SidebarView::Proposals {
-        proposals::view(s, k, compact)
+    let workspace = if s.sidebar_view == SidebarView::Applications {
+        applications::view(s, k, compact)
     } else {
         inbox::view(s, cx, k, compact, integrated)
     };

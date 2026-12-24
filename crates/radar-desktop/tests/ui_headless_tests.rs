@@ -162,13 +162,13 @@ fn inbox_pills_auto_read_card_actions_undo_and_views() {
     assert!(has_elem(&rt, "job-row-1"));
     assert!(has_elem(&rt, "job-row-3"));
 
-    tap(&mut rt, "nav-proposals");
+    tap(&mut rt, "nav-applications");
     assert!(!has_elem(&rt, "inbox-pills"));
-    assert!(has_elem(&rt, "view-proposals"));
-    assert!(has_elem(&rt, "proposals-tab-submitted"));
-    assert!(has_elem(&rt, "proposals-tab-drafts"));
+    assert!(has_elem(&rt, "view-applications"));
+    assert!(has_elem(&rt, "applications-tab-sent"));
+    assert!(has_elem(&rt, "applications-tab-drafts"));
     assert!(has_elem(&rt, "submitted-row-1"));
-    tap(&mut rt, "proposals-tab-drafts");
+    tap(&mut rt, "applications-tab-drafts");
     assert!(has_elem(&rt, "draft-row-1"));
 
     // Trash soft-hides job 1 and shows Undo toast; clicking Undo restores it.
@@ -678,7 +678,7 @@ fn sidebar_right_axis_alignment_search_spacing_and_dialog_sizing() {
     for row_key in [
         "nav-inbox",
         "nav-bookmarked",
-        "nav-proposals",
+        "nav-applications",
         "plat-mostaql",
         "plat-khamsat",
         "plat-nafezly",

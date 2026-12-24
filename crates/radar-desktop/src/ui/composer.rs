@@ -326,7 +326,7 @@ pub fn build_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
 
     // Style examples: hidden completely when zero sent proposals have body text.
     let eligible_examples: Vec<_> = s
-        .submitted_proposals
+        .sent_applications
         .iter()
         .filter(|p| !p.is_hidden && p.body.as_deref().is_some_and(|b| !b.trim().is_empty()))
         .collect();

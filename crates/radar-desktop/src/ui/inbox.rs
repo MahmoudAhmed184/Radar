@@ -443,7 +443,9 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>, k: &Kit, compact: bool, integra
                 "No bookmarked jobs",
                 "Bookmark a listing to save it here.",
             ),
-            SidebarView::Proposals => unreachable!("Proposals routed to proposals::view"),
+            SidebarView::Applications => {
+                unreachable!("Applications routed to applications::view")
+            }
             SidebarView::Inbox => match s.inbox_tab {
                 InboxTab::Unread => (
                     &ic::CIRCLE_CHECK,
@@ -583,10 +585,11 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>, k: &Kit, compact: bool, integra
                     .variant(ButtonVariant::Contrast)
                     .control_size(ControlSize::Regular)
                     .on_press(move |st: &mut AppState| {
-                        if !rune::is_headless() {
-                            let _ = open::that_detached(&open_url);
+                        if let Err(err) = st.url_launcher.open_url(&open_url) {
+                            st.push_toast(err, None);
+                        } else {
+                            st.push_toast("Opened in browser", None);
                         }
-                        st.push_toast("Opened in browser", None);
                     })
                     .build(k)
                     .key("open-in-browser"),

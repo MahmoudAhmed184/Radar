@@ -36,7 +36,7 @@ const TOAST_WAKE_KEY: WakeKey = WakeKey::new(0x5241_4441_5200_0001);
 pub enum SidebarView {
     Inbox,
     Bookmarked,
-    Proposals,
+    Applications,
 }
 
 /// Filter pills displayed directly under search on the Inbox view.
@@ -49,9 +49,9 @@ pub enum InboxTab {
 
 /// Two tabs inside the unified Applications sidebar view (`ADR 0001` C9).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum ProposalsTab {
+pub enum ApplicationsTab {
     #[default]
-    Submitted,
+    Sent,
     Drafts,
 }
 
@@ -309,9 +309,9 @@ pub struct AppState {
     pub tokio_handle: Option<tokio::runtime::Handle>,
 
     // V2 Applications (Sent bids & Drafts) and Drafting state (#12, #13, #14, #21)
-    pub proposals_tab: ProposalsTab,
-    pub submitted_proposals: Vec<ProposalRecord>,
-    pub selected_submitted_id: Option<i64>,
+    pub applications_tab: ApplicationsTab,
+    pub sent_applications: Vec<ProposalRecord>,
+    pub selected_sent_id: Option<i64>,
     pub all_drafts: Vec<ProposalDraft>,
     pub selected_draft_id: Option<i64>,
     pub system_prompts: Vec<SystemPrompt>,
@@ -424,9 +424,9 @@ impl AppState {
             pending_toasts: Vec::new(),
             engine: None,
             tokio_handle: None,
-            proposals_tab: ProposalsTab::Submitted,
-            submitted_proposals: Vec::new(),
-            selected_submitted_id: None,
+            applications_tab: ApplicationsTab::Sent,
+            sent_applications: Vec::new(),
+            selected_sent_id: None,
             all_drafts: Vec::new(),
             selected_draft_id: None,
             system_prompts: Vec::new(),
@@ -677,8 +677,8 @@ impl AppState {
                 },
             ];
         }
-        if self.submitted_proposals.is_empty() {
-            self.submitted_proposals.push(ProposalRecord {
+        if self.sent_applications.is_empty() {
+            self.sent_applications.push(ProposalRecord {
                 id: 1,
                 job_id: Some(3),
                 platform: Platform::Mostaql,
@@ -1021,10 +1021,10 @@ impl AppState {
         self.dry_run = dry_run_profile(&profile, &self.all_jobs_archive, 8);
     }
 
-    /// Computes `(bookmarked, proposals)` sidebar counts in a single pass over `self.jobs`.
+    /// Computes `(bookmarked, applications)` sidebar counts in a single pass over `self.jobs`.
     pub fn sidebar_counts(&self) -> (usize, usize) {
         let mut bookmarked = 0usize;
-        let mut proposals = 0usize;
+        let mut applications = 0usize;
         for j in &self.jobs {
             if j.is_hidden {
                 continue;
@@ -1033,17 +1033,17 @@ impl AppState {
                 bookmarked += 1;
             }
             if j.is_applied {
-                proposals += 1;
+                applications += 1;
             }
         }
-        (bookmarked, proposals)
+        (bookmarked, applications)
     }
 
     pub fn bookmarked_count(&self) -> usize {
         self.sidebar_counts().0
     }
 
-    pub fn proposals_count(&self) -> usize {
+    pub fn applications_count(&self) -> usize {
         self.sidebar_counts().1
     }
 
@@ -1088,7 +1088,7 @@ impl AppState {
                 }
                 let view_ok = match self.sidebar_view {
                     SidebarView::Bookmarked => j.is_bookmarked,
-                    SidebarView::Proposals => j.is_applied,
+                    SidebarView::Applications => j.is_applied,
                     SidebarView::Inbox => match self.inbox_tab {
                         InboxTab::Inbox => !has_active_filters || j.is_matched,
                         InboxTab::Unread => !j.is_read && (!has_active_filters || j.is_matched),
@@ -1170,10 +1170,11 @@ impl AppState {
         let Some(url) = self.selected_job().map(|j| j.job.url.clone()) else {
             return;
         };
-        if !rune::is_headless() {
-            let _ = open::that_detached(&url);
+        if let Err(err) = self.url_launcher.open_url(&url) {
+            self.push_toast(err, None);
+        } else {
+            self.push_toast("Opened in browser", None);
         }
-        self.push_toast("Opened in browser", None);
     }
 
     pub fn set_job_read(&mut self, job_id: i64, read: bool, announce: bool) {

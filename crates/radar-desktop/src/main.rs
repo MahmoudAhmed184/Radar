@@ -354,22 +354,22 @@ fn main() {
                 s.open_composer_for_job(1);
                 s.set_composer_mode(radar_core::ExecutionMode::DirectApi);
             }),
-            ("proposals", |s: &mut AppState| {
+            ("applications", |s: &mut AppState| {
                 s.seed_demo_data();
-                s.sidebar_view = radar_desktop::ui::state::SidebarView::Proposals;
-                s.proposals_tab = radar_desktop::ui::state::ProposalsTab::Submitted;
+                s.sidebar_view = radar_desktop::ui::state::SidebarView::Applications;
+                s.applications_tab = radar_desktop::ui::state::ApplicationsTab::Sent;
             }),
-            ("proposals-drafts", |s: &mut AppState| {
+            ("applications-drafts", |s: &mut AppState| {
                 s.seed_demo_data();
-                s.sidebar_view = radar_desktop::ui::state::SidebarView::Proposals;
-                s.proposals_tab = radar_desktop::ui::state::ProposalsTab::Drafts;
+                s.sidebar_view = radar_desktop::ui::state::SidebarView::Applications;
+                s.applications_tab = radar_desktop::ui::state::ApplicationsTab::Drafts;
             }),
-            ("proposals-empty", |s: &mut AppState| {
+            ("applications-empty", |s: &mut AppState| {
                 s.seed_demo_data();
-                s.submitted_proposals.clear();
+                s.sent_applications.clear();
                 s.all_drafts.clear();
-                s.sidebar_view = radar_desktop::ui::state::SidebarView::Proposals;
-                s.proposals_tab = radar_desktop::ui::state::ProposalsTab::Submitted;
+                s.sidebar_view = radar_desktop::ui::state::SidebarView::Applications;
+                s.applications_tab = radar_desktop::ui::state::ApplicationsTab::Sent;
             }),
             ("bookmarked-empty", |s: &mut AppState| {
                 s.seed_demo_data();
@@ -381,7 +381,7 @@ fn main() {
             }),
             ("composer-empty", |s: &mut AppState| {
                 s.seed_demo_data();
-                s.submitted_proposals.clear();
+                s.sent_applications.clear();
                 s.all_drafts.clear();
                 s.open_composer_for_job(1);
                 s.set_composer_mode(radar_core::ExecutionMode::WebBridge);

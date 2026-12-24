@@ -1,4 +1,4 @@
-use crate::ui::state::{AppState, ProposalsTab};
+use crate::ui::state::{AppState, ApplicationsTab};
 use crate::ui::theme::{DETAIL_TITLE, empty_state, platform_tile};
 use radar_core::{ExecutionMode, ProposalOutcome};
 use rune::{Direction, El, ScrollSpec, col, row, spacer, text};
@@ -12,7 +12,7 @@ fn tab_pill(
     key: &'static str,
     label: &'static str,
     active: bool,
-    target: ProposalsTab,
+    target: ApplicationsTab,
     k: &Kit,
 ) -> El {
     Button::new(label)
@@ -23,7 +23,7 @@ fn tab_pill(
         })
         .control_size(ControlSize::Small)
         .pressed(active)
-        .on_press(move |s: &mut AppState| s.proposals_tab = target)
+        .on_press(move |s: &mut AppState| s.applications_tab = target)
         .build(k)
         .key(key)
 }
@@ -63,10 +63,10 @@ fn outcome_badge(outcome: Option<ProposalOutcome>, fallback_label: &str, k: &Kit
 /// switching pills swaps only rows and detail content inside the exact same split-pane tree.
 pub fn view(s: &AppState, k: &Kit, compact: bool) -> El {
     let list_w = if compact { 280.0 } else { 324.0 };
-    let is_sent = s.proposals_tab == ProposalsTab::Submitted;
+    let is_sent = s.applications_tab == ApplicationsTab::Sent;
 
     let visible_sent: Vec<_> = s
-        .submitted_proposals
+        .sent_applications
         .iter()
         .filter(|p| !p.is_hidden)
         .filter(|p| s.platform_filter.is_none_or(|pf| pf == p.platform))
@@ -111,24 +111,24 @@ pub fn view(s: &AppState, k: &Kit, compact: bool) -> El {
 
     // Match Inbox list header: simple filter pills in one persistent row, zero unmount flicker.
     let list_header = row()
-        .key("proposals-header")
+        .key("applications-header")
         .w_full()
         .h(48.0)
         .px(12.0)
         .gap(6.0)
         .center_y()
         .child(tab_pill(
-            "proposals-tab-submitted",
+            "applications-tab-sent",
             "Sent",
             is_sent,
-            ProposalsTab::Submitted,
+            ApplicationsTab::Sent,
             k,
         ))
         .child(tab_pill(
-            "proposals-tab-drafts",
+            "applications-tab-drafts",
             "Drafts",
             !is_sent,
-            ProposalsTab::Drafts,
+            ApplicationsTab::Drafts,
             k,
         ))
         .child(spacer())
@@ -142,9 +142,9 @@ pub fn view(s: &AppState, k: &Kit, compact: bool) -> El {
 
     let mut list_items = col()
         .key(if is_sent {
-            "proposals-submitted-list"
+            "applications-sent-list"
         } else {
-            "proposals-drafts-list"
+            "applications-drafts-list"
         })
         .w_full()
         .px(8.0)
@@ -153,13 +153,13 @@ pub fn view(s: &AppState, k: &Kit, compact: bool) -> El {
 
     let detail_pane = if is_sent {
         let selected = s
-            .selected_submitted_id
+            .selected_sent_id
             .and_then(|id| visible_sent.iter().copied().find(|p| p.id == id))
             .or_else(|| visible_sent.first().copied());
 
         if visible_sent.is_empty() {
             list_body = Some(col().w_full().grow(1.0).min_h(0.0).child(empty_state(
-                "proposals-submitted-list-empty",
+                "applications-sent-list-empty",
                 &ic::CIRCLE_CHECK,
                 "No sent applications",
                 "Synced from your logged-in browser.",
@@ -185,7 +185,7 @@ pub fn view(s: &AppState, k: &Kit, compact: bool) -> El {
                     .gap(5.0)
                     .radius(k.radius.md)
                     .cursor(rune::Cursor::Pointer)
-                    .on_press(move |st: &mut AppState| st.selected_submitted_id = Some(pid))
+                    .on_press(move |st: &mut AppState| st.selected_sent_id = Some(pid))
                     .child(
                         row()
                             .w_full()
@@ -274,10 +274,11 @@ pub fn view(s: &AppState, k: &Kit, compact: bool) -> El {
                         .variant(ButtonVariant::Contrast)
                         .control_size(ControlSize::Regular)
                         .on_press(move |st: &mut AppState| {
-                            if !rune::is_headless() {
-                                let _ = open::that_detached(&open_url);
+                            if let Err(err) = st.url_launcher.open_url(&open_url) {
+                                st.push_toast(err, None);
+                            } else {
+                                st.push_toast("Opened in browser", None);
                             }
-                            st.push_toast("Opened in browser", None);
                         })
                         .build(k)
                         .key("submitted-open-url"),
@@ -352,7 +353,7 @@ pub fn view(s: &AppState, k: &Kit, compact: bool) -> El {
                 )
         } else {
             empty_state(
-                "proposals-submitted-empty",
+                "applications-sent-empty",
                 &ic::CIRCLE_CHECK,
                 "No sent applications yet",
                 "Sent applications are detected automatically from your logged-in browser once extension account sync is enabled.",
@@ -367,7 +368,7 @@ pub fn view(s: &AppState, k: &Kit, compact: bool) -> El {
 
         if visible_drafts.is_empty() {
             list_body = Some(col().w_full().grow(1.0).min_h(0.0).child(empty_state(
-                "proposals-drafts-list-empty",
+                "applications-drafts-list-empty",
                 &ic::EDIT,
                 "No drafts yet",
                 "Draft a proposal from any job in Inbox.",
@@ -548,7 +549,7 @@ pub fn view(s: &AppState, k: &Kit, compact: bool) -> El {
                 )
         } else {
             empty_state(
-                "proposals-drafts-empty",
+                "applications-drafts-empty",
                 &ic::EDIT,
                 "No drafts yet",
                 "Open any job in the Inbox and click Propose to generate or write a reply.",
@@ -590,7 +591,7 @@ pub fn view(s: &AppState, k: &Kit, compact: bool) -> El {
         .child(detail_pane);
 
     row()
-        .key("view-proposals")
+        .key("view-applications")
         .w_full()
         .h_full()
         .min_w(0.0)
