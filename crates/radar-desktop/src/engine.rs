@@ -2,10 +2,10 @@ use crate::sync_client::{ServerClient, SyncClientError, validate_server_url};
 use eventsource_stream::Eventsource;
 use futures_util::StreamExt;
 use radar_core::{
-    Clock, DesktopJob, HealthWarning, HttpTransport, JobSource, NotificationState,
-    NotificationTraySink, Platform, PlatformHealth, ScrapedJob, ScraperEngine, ScraperStore,
-    ServerConfig, ServerEvent, ServerHealthSnapshot, evaluate_profiles, is_within_eet_window,
-    next_jittered_poll_interval,
+    Clock, DesktopJob, HealthWarning, HttpTransport, JobSource, NotificationDispatchMode,
+    NotificationState, NotificationTraySink, Platform, PlatformHealth, ScrapedJob, ScraperEngine,
+    ScraperStore, ServerConfig, ServerEvent, ServerHealthSnapshot, evaluate_profiles,
+    is_within_eet_window, next_jittered_poll_interval,
 };
 use radar_storage::DesktopStore;
 use std::sync::{Arc, Mutex};
@@ -96,11 +96,23 @@ impl DesktopEngine {
         *self.ui_wake.lock().expect("ui_wake mutex") = Some(wake);
     }
 
-    fn notify_ui(&self) {
+    pub fn notify_ui(&self) {
         let cb = self.ui_wake.lock().expect("ui_wake mutex").clone();
         if let Some(cb) = cb {
             cb();
         }
+    }
+
+    pub fn is_quiet_hours_active(&self) -> Result<bool, String> {
+        let quiet = self.store.get_quiet_hours().map_err(|e| e.to_string())?;
+        let now = self.clock.now_utc();
+        Ok(quiet.enabled && is_within_eet_window(now, &quiet.start_eet, &quiet.end_eet))
+    }
+
+    /// Dispatches a test notification through the real sink, bypassing `alerts_paused`,
+    /// quiet hours, and filter profiles.
+    pub fn send_test_notification(&self) -> Result<(), String> {
+        self.sink.notify_test()
     }
 
     pub fn cached_server_health(&self) -> Option<ServerHealthSnapshot> {
@@ -230,13 +242,29 @@ impl DesktopEngine {
     }
 
     /// Runs the full evaluation + quiet-hours gate + persistence + notification/badge pipeline
-    /// for a single incoming job (whether from SSE, catch-up, or local fallback).
+    /// for a single incoming job using live event dispatch semantics.
     pub fn ingest_job(
         &self,
         job: &ScrapedJob,
         source: JobSource,
         server_seq_id: Option<i64>,
     ) -> Result<Option<DesktopJob>, String> {
+        self.ingest_job_with_mode(job, source, server_seq_id, NotificationDispatchMode::Live)
+    }
+
+    /// Runs the full evaluation + quiet-hours gate + persistence + notification/badge pipeline
+    /// for a single incoming job with an explicit [`NotificationDispatchMode`].
+    pub fn ingest_job_with_mode(
+        &self,
+        job: &ScrapedJob,
+        source: JobSource,
+        server_seq_id: Option<i64>,
+        mode: NotificationDispatchMode,
+    ) -> Result<Option<DesktopJob>, String> {
+        let has_active_profiles = self
+            .store
+            .has_active_filter_profiles()
+            .map_err(|e| e.to_string())?;
         let profiles = self
             .store
             .list_filter_profiles()
@@ -247,14 +275,15 @@ impl DesktopEngine {
             .filter(|p| matched_ids.contains(&p.id))
             .map(|p| p.name.clone())
             .collect();
+        let alert_eligible = !has_active_profiles || !matched_ids.is_empty();
 
         let sync = self.store.get_sync_state().map_err(|e| e.to_string())?;
-        let quiet = self.store.get_quiet_hours().map_err(|e| e.to_string())?;
-        let now = self.clock.now_utc();
-        let in_quiet = quiet.enabled && is_within_eet_window(now, &quiet.start_eet, &quiet.end_eet);
+        let in_quiet = self.is_quiet_hours_active()?;
 
-        let notif_state = if matched_ids.is_empty() {
+        let notif_state = if !alert_eligible {
             NotificationState::NotMatched
+        } else if mode == NotificationDispatchMode::CatchUp {
+            NotificationState::SuppressedCatchUp
         } else if sync.alerts_paused {
             NotificationState::SuppressedPaused
         } else if in_quiet {
@@ -268,17 +297,32 @@ impl DesktopEngine {
             .insert_incoming_job(job, source, server_seq_id, &matched_ids, notif_state)
             .map_err(|e| e.to_string())?;
 
-        if inserted.is_some() {
-            if notif_state == NotificationState::Dispatched {
-                self.sink.notify_job(job, &matched_names);
+        if let Some(mut dj) = inserted {
+            if mode == NotificationDispatchMode::Live
+                && notif_state == NotificationState::Dispatched
+                && let Err(err) = self.sink.notify_job(job, &matched_names)
+            {
+                warn!(
+                    kind = "job",
+                    key = %job.composite_key(),
+                    error = %err,
+                    "recording failed notification state"
+                );
+                let _ = self
+                    .store
+                    .set_notification_state(dj.id, NotificationState::Failed);
+                dj.notification_state = NotificationState::Failed;
             }
-            if let Ok(unread) = self.store.unread_inbox_count() {
-                self.sink.set_unread_badge(unread);
+            if mode != NotificationDispatchMode::BatchDeferred {
+                if let Ok(unread) = self.store.unread_inbox_count() {
+                    self.sink.set_unread_badge(unread);
+                }
+                self.notify_ui();
             }
-            self.notify_ui();
+            return Ok(Some(dj));
         }
 
-        Ok(inserted)
+        Ok(None)
     }
 
     /// Refreshes the system tray unread Inbox count badge immediately (e.g. after read/hide/filter changes).
@@ -324,7 +368,12 @@ impl DesktopEngine {
                     return Ok(total_inserted);
                 }
                 cursor = cursor.max(sj.seq_id);
-                if let Ok(Some(_)) = self.ingest_job(&sj.job, JobSource::Server, Some(sj.seq_id)) {
+                if let Ok(Some(_)) = self.ingest_job_with_mode(
+                    &sj.job,
+                    JobSource::Server,
+                    Some(sj.seq_id),
+                    NotificationDispatchMode::CatchUp,
+                ) {
                     total_inserted += 1;
                 }
             }
@@ -642,7 +691,12 @@ impl DesktopEngine {
                 if job.seq_id <= last_seq {
                     return;
                 }
-                let _ = self.ingest_job(&job.job, JobSource::Server, Some(job.seq_id));
+                let _ = self.ingest_job_with_mode(
+                    &job.job,
+                    JobSource::Server,
+                    Some(job.seq_id),
+                    NotificationDispatchMode::Live,
+                );
             }
             ServerEvent::Health { health, warning } => {
                 {
@@ -657,7 +711,14 @@ impl DesktopEngine {
                     }
                 }
                 if let Some(w) = warning {
-                    self.sink.notify_health_warning(&w);
+                    if !self.is_quiet_hours_active().unwrap_or(false) {
+                        let _ = self.sink.notify_health_warning(&w);
+                    } else {
+                        info!(
+                            platform = %w.platform,
+                            "suppressing health warning popup during quiet hours"
+                        );
+                    }
                 }
                 self.notify_ui();
             }
@@ -703,14 +764,78 @@ impl DesktopEngine {
             )
             .await;
 
+        let profiles = self
+            .store
+            .list_filter_profiles()
+            .map_err(|e| e.to_string())?;
         let mut inserted = 0usize;
+        let mut dispatch_candidates: Vec<(i64, ScrapedJob, Vec<String>)> = Vec::new();
         for job in &result.inserted_jobs {
-            if let Ok(Some(_)) = self.ingest_job(job, JobSource::LocalFallback, None) {
+            if let Ok(Some(dj)) = self.ingest_job_with_mode(
+                job,
+                JobSource::LocalFallback,
+                None,
+                NotificationDispatchMode::BatchDeferred,
+            ) {
                 inserted += 1;
+                if dj.notification_state == NotificationState::Dispatched {
+                    let matched_names: Vec<String> = profiles
+                        .iter()
+                        .filter(|p| dj.matched_profile_ids.contains(&p.id))
+                        .map(|p| p.name.clone())
+                        .collect();
+                    dispatch_candidates.push((dj.id, job.clone(), matched_names));
+                }
             }
         }
+
+        if inserted > 0 {
+            self.refresh_unread_badge();
+        }
+
+        match dispatch_candidates.len() {
+            0 => {}
+            1..=3 => {
+                for (job_id, job, matched_names) in &dispatch_candidates {
+                    if let Err(err) = self.sink.notify_job(job, matched_names) {
+                        warn!(
+                            kind = "job",
+                            key = %job.composite_key(),
+                            error = %err,
+                            "recording failed notification state"
+                        );
+                        let _ = self
+                            .store
+                            .set_notification_state(*job_id, NotificationState::Failed);
+                    }
+                }
+            }
+            count => {
+                if let Err(err) = self.sink.notify_job_summary(platform, count) {
+                    warn!(
+                        kind = "job_summary",
+                        platform = %platform,
+                        count,
+                        error = %err,
+                        "recording failed summary notification state"
+                    );
+                    let ids: Vec<i64> = dispatch_candidates.iter().map(|(id, _, _)| *id).collect();
+                    let _ = self
+                        .store
+                        .set_notification_state_batch(&ids, NotificationState::Failed);
+                }
+            }
+        }
+
         if let Some(warning) = &result.warning {
-            self.sink.notify_health_warning(warning);
+            if !self.is_quiet_hours_active().unwrap_or(false) {
+                let _ = self.sink.notify_health_warning(warning);
+            } else {
+                info!(
+                    platform = %warning.platform,
+                    "suppressing health warning popup during quiet hours"
+                );
+            }
         }
         self.notify_ui();
         Ok(inserted)
@@ -895,7 +1020,7 @@ impl DesktopEngine {
     }
 
     pub fn emit_warning_direct(&self, warning: &HealthWarning) {
-        self.sink.notify_health_warning(warning);
+        let _ = self.sink.notify_health_warning(warning);
     }
 }
 

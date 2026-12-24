@@ -1,17 +1,20 @@
 use crate::engine::{DesktopEngine, ServerConnectionState};
 use crate::sync_client::validate_server_url;
-use chrono::{Duration, Utc};
+use chrono::{DateTime, Duration, Utc};
 use radar_core::{
     DesktopJob, DryRunReport, FilterProfile, HealthStatus, JobSource, KeywordMode,
     LocalFallbackEntry, NotificationState, Platform, PlatformHealth, QuietHoursConfig, ScrapedJob,
     ServerConfig, ServerHealthSnapshot, ThemeMode, dry_run_profile, evaluate_profiles,
-    validate_hhmm_pair,
+    is_within_eet_window, validate_hhmm_pair,
 };
 use radar_storage::JobListFilter;
 use rune::{TextEdit, Tx, WakeKey};
 use rune_kit::shell::PaneState;
 use rune_kit::{ToastEffect, ToastEvent, ToastStack};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+};
 
 /// Auto-dismiss duration for transient action toasts.
 pub const TOAST_TIMEOUT_SECS: f64 = 3.2;
@@ -75,12 +78,30 @@ impl SettingsTab {
     pub fn description(self) -> &'static str {
         match self {
             SettingsTab::Appearance => "Theme follows your KDE Plasma preference by default",
-            SettingsTab::Notifications => "Desktop popups and EET silent window",
+            SettingsTab::Notifications => "Desktop alerts, quiet hours, and delivery test",
             SettingsTab::Server => "Tailscale endpoint, pause toggle, and 12h scrape window",
             SettingsTab::Sources => "Per-marketplace status and local residential IP",
             SettingsTab::Storage => "Offline SQLite WAL cache and KWallet status",
         }
     }
+}
+
+/// Effective live job alert delivery state shown in Settings and the sidebar footer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AlertDeliveryStatus {
+    Active,
+    Paused,
+    QuietHours,
+    PausedAndQuietHours,
+}
+
+/// Lifecycle state for the on-demand **Send test notification** button in Settings.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TestNotificationStatus {
+    Idle,
+    Sending,
+    Succeeded,
+    Failed(String),
 }
 
 /// Payload rendered by `rune_kit::Toast`.
@@ -207,6 +228,10 @@ pub struct AppState {
     last_synced_server_end: String,
     last_engine_status_seq: u64,
 
+    // Test notification diagnostic state
+    pub test_notification_status: TestNotificationStatus,
+    test_notification_result: Arc<Mutex<Option<Result<(), String>>>>,
+
     // Toast stack state
     pub toasts: ToastStack<ToastItem>,
     last_clock: f64,
@@ -277,6 +302,8 @@ impl AppState {
             last_synced_server_start: "09:00".to_string(),
             last_synced_server_end: "21:00".to_string(),
             last_engine_status_seq: 0,
+            test_notification_status: TestNotificationStatus::Idle,
+            test_notification_result: Arc::new(Mutex::new(None)),
             toasts: ToastStack::default(),
             last_clock: 0.0,
             pending_toasts: Vec::new(),
@@ -626,7 +653,74 @@ impl AppState {
             }
             self.synced_schedule_url = Some(url.clone());
         }
+        self.drain_test_notification_result();
         self.recompute_dry_run();
+    }
+
+    /// Returns whether quiet hours currently silence live job alerts and health popups.
+    pub fn is_quiet_hours_active(&self, now_utc: DateTime<Utc>) -> bool {
+        self.quiet_hours.enabled
+            && is_within_eet_window(
+                now_utc,
+                &self.quiet_hours.start_eet,
+                &self.quiet_hours.end_eet,
+            )
+    }
+
+    /// Returns the combined four-state live job alert status for Settings and the sidebar footer.
+    pub fn alert_delivery_status(&self, now_utc: DateTime<Utc>) -> AlertDeliveryStatus {
+        let in_quiet = self.is_quiet_hours_active(now_utc);
+        match (self.alerts_paused, in_quiet) {
+            (false, false) => AlertDeliveryStatus::Active,
+            (true, false) => AlertDeliveryStatus::Paused,
+            (false, true) => AlertDeliveryStatus::QuietHours,
+            (true, true) => AlertDeliveryStatus::PausedAndQuietHours,
+        }
+    }
+
+    /// Drains any completed background test notification result into UI state.
+    pub fn drain_test_notification_result(&mut self) -> bool {
+        let result = self
+            .test_notification_result
+            .lock()
+            .expect("test notification result mutex")
+            .take();
+        let Some(res) = result else {
+            return false;
+        };
+        self.test_notification_status = match res {
+            Ok(()) => TestNotificationStatus::Succeeded,
+            Err(err) => TestNotificationStatus::Failed(err),
+        };
+        true
+    }
+
+    /// Dispatches a test notification off the UI thread through the real sink, bypassing
+    /// `alerts_paused`, quiet hours, and filter profiles.
+    pub fn send_test_notification(&mut self) {
+        if self.test_notification_status == TestNotificationStatus::Sending {
+            return;
+        }
+        let Some(engine) = self.engine.clone() else {
+            self.test_notification_status = TestNotificationStatus::Failed(
+                "Notification backend unavailable in preview mode".to_string(),
+            );
+            return;
+        };
+        self.test_notification_status = TestNotificationStatus::Sending;
+        *self
+            .test_notification_result
+            .lock()
+            .expect("test notification result mutex") = None;
+        let slot = Arc::clone(&self.test_notification_result);
+        std::thread::Builder::new()
+            .name("radar-test-notify".to_string())
+            .spawn(move || {
+                let res = engine.send_test_notification();
+                *slot.lock().expect("test notification result mutex") = Some(res);
+                engine.notify_ui();
+            })
+            .expect("failed to spawn test notification thread");
     }
 
     pub fn sync_sidebar_persistence(&self) {

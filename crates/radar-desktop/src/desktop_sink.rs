@@ -1,5 +1,5 @@
 use crate::ui::theme::tray_icon_rgba;
-use radar_core::{HealthWarning, NotificationTraySink, ScrapedJob};
+use radar_core::{HealthWarning, NotificationTraySink, Platform, ScrapedJob};
 use rune::Tray;
 use rune_notify::{Notification, Urgency};
 use std::sync::{Arc, Mutex};
@@ -16,10 +16,28 @@ impl RuneNotificationTraySink {
     }
 }
 
+fn post_notification(kind: &'static str, key: &str, note: &Notification) -> Result<(), String> {
+    if rune_notify::post(note) {
+        return Ok(());
+    }
+    let err = if !rune_notify::available() {
+        "notification backend unavailable (D-Bus daemon not ready or access denied)".to_string()
+    } else {
+        "notification daemon rejected post or queue is full".to_string()
+    };
+    tracing::warn!(
+        kind,
+        key = %key,
+        error = %err,
+        "desktop notification failed"
+    );
+    Err(err)
+}
+
 impl NotificationTraySink for RuneNotificationTraySink {
-    fn notify_job(&self, job: &ScrapedJob, matched_profile_names: &[String]) {
+    fn notify_job(&self, job: &ScrapedJob, matched_profile_names: &[String]) -> Result<(), String> {
         let profile_label = if matched_profile_names.is_empty() {
-            "Matched Job".to_string()
+            "New job".to_string()
         } else {
             matched_profile_names.join(", ")
         };
@@ -34,17 +52,35 @@ impl NotificationTraySink for RuneNotificationTraySink {
             budget,
             profile_label
         );
-        let note = Notification::new(format!("job-{}", job.composite_key()), &job.title)
+        let key = format!("job-{}", job.composite_key());
+        let note = Notification::new(&key, &job.title)
             .body(body)
             .info("job_key", job.composite_key())
             .urgency(Urgency::Normal)
             .sound(true);
-        let _ = rune_notify::post(&note);
+        post_notification("job", &key, &note)
     }
 
-    fn notify_health_warning(&self, warning: &HealthWarning) {
+    fn notify_job_summary(&self, platform: Platform, count: usize) -> Result<(), String> {
+        let key = format!("job-summary-{}", platform.as_str());
+        let noun = if count == 1 { "job" } else { "jobs" };
+        let title = format!("{count} new {noun} on {}", platform.display_name());
+        let body = format!(
+            "Open Radar to review {count} new {noun} from {}.",
+            platform.display_name()
+        );
+        let note = Notification::new(&key, title)
+            .body(body)
+            .info("view", "inbox")
+            .urgency(Urgency::Normal)
+            .sound(true);
+        post_notification("job_summary", &key, &note)
+    }
+
+    fn notify_health_warning(&self, warning: &HealthWarning) -> Result<(), String> {
+        let key = format!("health-{}", warning.platform.as_str());
         let note = Notification::new(
-            format!("health-{}", warning.platform.as_str()),
+            &key,
             format!(
                 "Scraper Health Warning: {}",
                 warning.platform.display_name()
@@ -54,7 +90,17 @@ impl NotificationTraySink for RuneNotificationTraySink {
         .info("view", "settings")
         .urgency(Urgency::TimeSensitive)
         .sound(true);
-        let _ = rune_notify::post(&note);
+        post_notification("health_warning", &key, &note)
+    }
+
+    fn notify_test(&self) -> Result<(), String> {
+        const KEY: &str = "radar-test-notification";
+        let note = Notification::new(KEY, "Radar test notification")
+            .body("Desktop notifications are working.")
+            .info("view", "inbox")
+            .urgency(Urgency::Normal)
+            .sound(true);
+        post_notification("test", KEY, &note)
     }
 
     fn set_unread_badge(&self, count: u32) {

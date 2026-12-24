@@ -75,18 +75,49 @@ impl HttpTransport for FixtureTransport {
 #[derive(Default)]
 struct RecordingSink {
     job_notifications: Mutex<Vec<(String, Vec<String>)>>,
+    summary_notifications: Mutex<Vec<(Platform, usize)>>,
     health_warnings: Mutex<Vec<HealthWarning>>,
     badge_updates: Mutex<Vec<u32>>,
+    test_calls: Mutex<usize>,
+    fail_job: Mutex<Option<String>>,
+    fail_summary: Mutex<Option<String>>,
+    fail_health: Mutex<Option<String>>,
+    fail_test: Mutex<Option<String>>,
 }
 impl NotificationTraySink for RecordingSink {
-    fn notify_job(&self, job: &ScrapedJob, matched_profile_names: &[String]) {
+    fn notify_job(&self, job: &ScrapedJob, matched_profile_names: &[String]) -> Result<(), String> {
         self.job_notifications
             .lock()
             .unwrap()
             .push((job.composite_key(), matched_profile_names.to_vec()));
+        if let Some(err) = self.fail_job.lock().unwrap().clone() {
+            return Err(err);
+        }
+        Ok(())
     }
-    fn notify_health_warning(&self, warning: &HealthWarning) {
+    fn notify_job_summary(&self, platform: Platform, count: usize) -> Result<(), String> {
+        self.summary_notifications
+            .lock()
+            .unwrap()
+            .push((platform, count));
+        if let Some(err) = self.fail_summary.lock().unwrap().clone() {
+            return Err(err);
+        }
+        Ok(())
+    }
+    fn notify_health_warning(&self, warning: &HealthWarning) -> Result<(), String> {
         self.health_warnings.lock().unwrap().push(warning.clone());
+        if let Some(err) = self.fail_health.lock().unwrap().clone() {
+            return Err(err);
+        }
+        Ok(())
+    }
+    fn notify_test(&self) -> Result<(), String> {
+        *self.test_calls.lock().unwrap() += 1;
+        if let Some(err) = self.fail_test.lock().unwrap().clone() {
+            return Err(err);
+        }
+        Ok(())
     }
     fn set_unread_badge(&self, count: u32) {
         self.badge_updates.lock().unwrap().push(count);
@@ -144,16 +175,24 @@ async fn end_to_end_scrape_sse_catchup_quiet_hours_and_local_fallback() {
         sink.clone(),
     );
 
-    // 1. Offline scrape happens before desktop connects -> catch-up fetches it.
+    // 1. Offline scrape happens before desktop connects -> catch-up saves silently,
+    //    records SuppressedCatchUp, updates badge, and sends ZERO popups.
     server_state.run_poll_once(Platform::Nafezly).await.unwrap();
     let caught_up = engine.catch_up_once().await.unwrap();
     assert_eq!(caught_up, 1);
-    assert_eq!(sink.job_notifications.lock().unwrap().len(), 1);
+    assert_eq!(sink.job_notifications.lock().unwrap().len(), 0);
     assert_eq!(sink.badge_updates.lock().unwrap().last().copied(), Some(1));
+    let nafezly_jobs = desktop_store
+        .list_jobs(JobListFilter::All, Some(Platform::Nafezly), 50)
+        .unwrap();
+    assert_eq!(
+        nafezly_jobs[0].notification_state,
+        NotificationState::SuppressedCatchUp
+    );
 
     // Re-running catch-up does not duplicate or re-notify.
     assert_eq!(engine.catch_up_once().await.unwrap(), 0);
-    assert_eq!(sink.job_notifications.lock().unwrap().len(), 1);
+    assert_eq!(sink.job_notifications.lock().unwrap().len(), 0);
 
     // 2. Start live SSE stream, move clock INTO overnight quiet hours (01:00 EET == 23:00 UTC),
     // and ensure matched jobs save silently to Unread & increment tray badge with NO popup.
@@ -185,15 +224,15 @@ async fn end_to_end_scrape_sse_catchup_quiet_hours_and_local_fallback() {
             .filter(|j| j.is_matched)
             .all(|j| j.notification_state == NotificationState::SuppressedQuietHours)
     );
-    // Still only 1 popup dispatched (from Nafezly before quiet hours).
-    assert_eq!(sink.job_notifications.lock().unwrap().len(), 1);
+    // Still ZERO popups dispatched (catch-up was silent, Kafiil arrived during quiet hours).
+    assert_eq!(sink.job_notifications.lock().unwrap().len(), 0);
     let badge_during_quiet = desktop_store.unread_inbox_count().unwrap();
     assert!(badge_during_quiet > 1);
 
     // 3. Advance clock PAST quiet hours (08:00 EET == 06:00 UTC): no suppressed popups replay!
     clock.advance(ChronoDuration::hours(7));
     assert_eq!(engine.catch_up_once().await.unwrap(), 0);
-    assert_eq!(sink.job_notifications.lock().unwrap().len(), 1);
+    assert_eq!(sink.job_notifications.lock().unwrap().len(), 0);
 
     // Mark one matched job as Read and confirm badge decrements.
     let first_id = kafiil_jobs[0].id;
@@ -528,4 +567,456 @@ async fn sse_loop_restarts_immediately_when_switching_from_dead_or_hanging_url()
     let _ = sse_task.await;
     hang_task.abort();
     server_task.abort();
+}
+
+fn make_sample_scraped_job(platform: Platform, id: &str, title: &str) -> ScrapedJob {
+    ScrapedJob {
+        platform,
+        external_id: id.to_string(),
+        title: title.to_string(),
+        description: "Sample description".to_string(),
+        url: format!("https://{}.com/project/{id}", platform.as_str()),
+        budget_min: Some(100.0),
+        budget_max: Some(300.0),
+        currency: Some("USD".to_string()),
+        category: Some("Programming".to_string()),
+        skills: vec!["Rust".to_string()],
+        offers_count: Some(2),
+        posted_at: Some(Utc.with_ymd_and_hms(2026, 12, 23, 9, 55, 0).unwrap()),
+        posted_raw: Some("5 min ago".to_string()),
+        scraped_at: Utc.with_ymd_and_hms(2026, 12, 23, 10, 0, 0).unwrap(),
+    }
+}
+
+fn nafezly_listing_html(count: usize, start_id: usize) -> String {
+    let mut html = String::from(r#"<!doctype html><html lang="ar" dir="rtl"><body>"#);
+    for i in 0..count {
+        let id = start_id + i;
+        html.push_str(&format!(
+            r#"<section class="project-box">
+                <a class="text-truncate" href="/project/{id}-sample">مشروع تجريبي رقم {id}</a>
+                <span class="kufi">100 - 200 $</span>
+                <span class="kufi">1 عرض</span>
+                <span class="kufi">منذ 5 دقائق</span>
+            </section>"#
+        ));
+    }
+    html.push_str("</body></html>");
+    html
+}
+
+struct NafezlyBatchTransport {
+    listing_html: Mutex<String>,
+    status: Mutex<u16>,
+}
+
+impl NafezlyBatchTransport {
+    fn new(count: usize, start_id: usize) -> Arc<Self> {
+        Arc::new(Self {
+            listing_html: Mutex::new(nafezly_listing_html(count, start_id)),
+            status: Mutex::new(200),
+        })
+    }
+
+    fn set_listing(&self, count: usize, start_id: usize) {
+        *self.listing_html.lock().unwrap() = nafezly_listing_html(count, start_id);
+        *self.status.lock().unwrap() = 200;
+    }
+
+    fn set_status(&self, status: u16) {
+        *self.status.lock().unwrap() = status;
+    }
+}
+
+impl HttpTransport for NafezlyBatchTransport {
+    fn get(&self, req: HttpRequest) -> BoxFuture<'_, Result<HttpResponse, TransportError>> {
+        let status = *self.status.lock().unwrap();
+        let body = if req.url == Platform::Nafezly.listing_url() {
+            self.listing_html.lock().unwrap().clone()
+        } else {
+            "<html><body><div class='project-details'>Details</div></body></html>".to_string()
+        };
+        let mut headers = BTreeMap::new();
+        headers.insert("content-type".into(), "text/html; charset=UTF-8".into());
+        Box::pin(async move {
+            Ok(HttpResponse {
+                status,
+                url: req.url,
+                headers,
+                body,
+            })
+        })
+    }
+}
+
+#[test]
+fn zero_active_profiles_notifies_live_sse_with_empty_names_and_truthful_is_matched() {
+    let dir = tempdir().unwrap();
+    let store = DesktopStore::open(dir.path().join("desktop.db")).unwrap();
+    let clock = FakeClock::new(Utc.with_ymd_and_hms(2026, 12, 23, 10, 0, 0).unwrap());
+    let sink = Arc::new(RecordingSink::default());
+    let engine = DesktopEngine::new(
+        store.clone(),
+        Arc::new(FixtureTransport),
+        clock,
+        sink.clone(),
+    );
+
+    // Live SSE job with zero filter profiles -> notifies with empty matched_profile_names
+    // while keeping is_matched = false and matched_profile_ids = [].
+    let job1 = make_sample_scraped_job(Platform::Mostaql, "1001", "New Rust job");
+    let event1 = serde_json::to_string(&radar_core::ServerEvent::Job {
+        job: Box::new(radar_core::ServerJob {
+            seq_id: 1,
+            job: job1.clone(),
+        }),
+    })
+    .unwrap();
+    engine.handle_sse_data(&event1);
+
+    let saved1 = store
+        .get_job_by_composite_key(Platform::Mostaql, "1001")
+        .unwrap()
+        .unwrap();
+    assert!(!saved1.is_matched);
+    assert!(saved1.matched_profile_ids.is_empty());
+    assert_eq!(saved1.notification_state, NotificationState::Dispatched);
+    let notifs = sink.job_notifications.lock().unwrap().clone();
+    assert_eq!(notifs, vec![("mostaql:1001".to_string(), vec![])]);
+
+    // Adding an active profile restricts subsequent live SSE jobs to matches only.
+    store
+        .create_filter_profile(&FilterProfile {
+            name: "Python only".into(),
+            enabled: true,
+            platforms: Platform::ALL.to_vec(),
+            include_keywords: vec!["python".into()],
+            include_mode: KeywordMode::Any,
+            allow_missing_budget: true,
+            ..FilterProfile::default()
+        })
+        .unwrap();
+
+    let job2 = make_sample_scraped_job(Platform::Mostaql, "1002", "Another Rust job");
+    let event2 = serde_json::to_string(&radar_core::ServerEvent::Job {
+        job: Box::new(radar_core::ServerJob {
+            seq_id: 2,
+            job: job2,
+        }),
+    })
+    .unwrap();
+    engine.handle_sse_data(&event2);
+    let saved2 = store
+        .get_job_by_composite_key(Platform::Mostaql, "1002")
+        .unwrap()
+        .unwrap();
+    assert!(!saved2.is_matched);
+    assert_eq!(saved2.notification_state, NotificationState::NotMatched);
+    assert_eq!(sink.job_notifications.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn catch_up_marks_suppressed_catch_up_for_eligible_and_not_matched_for_filtered() {
+    let dir = tempdir().unwrap();
+    let server_store = ServerStore::open(dir.path().join("server.db")).unwrap();
+    let desktop_store = DesktopStore::open(dir.path().join("desktop.db")).unwrap();
+    let clock = FakeClock::new(Utc.with_ymd_and_hms(2026, 12, 23, 10, 0, 0).unwrap());
+    let sink = Arc::new(RecordingSink::default());
+
+    server_store
+        .insert_job_if_unseen(&make_sample_scraped_job(
+            Platform::Mostaql,
+            "1",
+            "Rust backend service",
+        ))
+        .unwrap();
+    let mut wp_job = make_sample_scraped_job(Platform::Mostaql, "2", "WordPress brochure site");
+    wp_job.skills = vec!["WordPress".to_string()];
+    server_store.insert_job_if_unseen(&wp_job).unwrap();
+
+    let server_state = Arc::new(AppState::new(
+        server_store,
+        Arc::new(FixtureTransport),
+        clock.clone(),
+    ));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    let server_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, build_router(server_state)).await;
+    });
+
+    desktop_store.set_server_base_url(&base_url).unwrap();
+    desktop_store
+        .create_filter_profile(&FilterProfile {
+            name: "Rust".into(),
+            enabled: true,
+            platforms: Platform::ALL.to_vec(),
+            include_keywords: vec!["rust".into()],
+            include_mode: KeywordMode::Any,
+            allow_missing_budget: true,
+            ..FilterProfile::default()
+        })
+        .unwrap();
+
+    let engine = DesktopEngine::new(
+        desktop_store.clone(),
+        Arc::new(FixtureTransport),
+        clock,
+        sink.clone(),
+    );
+    let inserted = engine.catch_up_once().await.unwrap();
+    assert_eq!(inserted, 2);
+    assert!(sink.job_notifications.lock().unwrap().is_empty());
+    assert!(sink.summary_notifications.lock().unwrap().is_empty());
+    assert_eq!(desktop_store.unread_inbox_count().unwrap(), 1);
+    assert_eq!(sink.badge_updates.lock().unwrap().last().copied(), Some(1));
+
+    let j1 = desktop_store
+        .get_job_by_composite_key(Platform::Mostaql, "1")
+        .unwrap()
+        .unwrap();
+    let j2 = desktop_store
+        .get_job_by_composite_key(Platform::Mostaql, "2")
+        .unwrap()
+        .unwrap();
+    assert_eq!(j1.notification_state, NotificationState::SuppressedCatchUp);
+    assert_eq!(j2.notification_state, NotificationState::NotMatched);
+
+    server_task.abort();
+}
+
+#[tokio::test]
+async fn local_fallback_persists_batch_before_dispatch_and_summarizes_four_or_more() {
+    struct AssertPersistedSink {
+        store: DesktopStore,
+        expected_count: usize,
+        individuals: Mutex<usize>,
+        summaries: Mutex<Vec<(Platform, usize)>>,
+    }
+    impl NotificationTraySink for AssertPersistedSink {
+        fn notify_job(&self, _: &ScrapedJob, _: &[String]) -> Result<(), String> {
+            assert_eq!(
+                self.store
+                    .list_jobs(JobListFilter::All, Some(Platform::Nafezly), 100)
+                    .unwrap()
+                    .len(),
+                self.expected_count,
+                "entire batch must be persisted before any popup dispatches"
+            );
+            *self.individuals.lock().unwrap() += 1;
+            Ok(())
+        }
+        fn notify_job_summary(&self, platform: Platform, count: usize) -> Result<(), String> {
+            assert_eq!(
+                self.store
+                    .list_jobs(JobListFilter::All, Some(Platform::Nafezly), 100)
+                    .unwrap()
+                    .len(),
+                self.expected_count,
+                "entire batch must be persisted before summary dispatches"
+            );
+            self.summaries.lock().unwrap().push((platform, count));
+            Ok(())
+        }
+        fn notify_health_warning(&self, _: &HealthWarning) -> Result<(), String> {
+            Ok(())
+        }
+        fn notify_test(&self) -> Result<(), String> {
+            Ok(())
+        }
+        fn set_unread_badge(&self, _: u32) {}
+    }
+
+    // Batch of 3 -> 3 individual notifications, 0 summaries.
+    let dir1 = tempdir().unwrap();
+    let store1 = DesktopStore::open(dir1.path().join("desktop.db")).unwrap();
+    store1.set_local_fallback(Platform::Nafezly, true).unwrap();
+    let sink1 = Arc::new(AssertPersistedSink {
+        store: store1.clone(),
+        expected_count: 3,
+        individuals: Mutex::new(0),
+        summaries: Mutex::new(Vec::new()),
+    });
+    let transport1 = NafezlyBatchTransport::new(3, 100);
+    let clock = FakeClock::new(Utc.with_ymd_and_hms(2026, 12, 23, 10, 0, 0).unwrap());
+    let engine1 = DesktopEngine::new(store1.clone(), transport1, clock.clone(), sink1.clone());
+    assert_eq!(
+        engine1
+            .poll_local_fallback_once(Platform::Nafezly)
+            .await
+            .unwrap(),
+        3
+    );
+    assert_eq!(*sink1.individuals.lock().unwrap(), 3);
+    assert!(sink1.summaries.lock().unwrap().is_empty());
+
+    // Batch of 4 -> 0 individual notifications, 1 summary notification.
+    let dir2 = tempdir().unwrap();
+    let store2 = DesktopStore::open(dir2.path().join("desktop.db")).unwrap();
+    store2.set_local_fallback(Platform::Nafezly, true).unwrap();
+    let sink2 = Arc::new(AssertPersistedSink {
+        store: store2.clone(),
+        expected_count: 4,
+        individuals: Mutex::new(0),
+        summaries: Mutex::new(Vec::new()),
+    });
+    let transport2 = NafezlyBatchTransport::new(4, 200);
+    let engine2 = DesktopEngine::new(store2.clone(), transport2, clock, sink2.clone());
+    assert_eq!(
+        engine2
+            .poll_local_fallback_once(Platform::Nafezly)
+            .await
+            .unwrap(),
+        4
+    );
+    assert_eq!(*sink2.individuals.lock().unwrap(), 0);
+    assert_eq!(
+        *sink2.summaries.lock().unwrap(),
+        vec![(Platform::Nafezly, 4)]
+    );
+}
+
+#[tokio::test]
+async fn sink_errors_record_failed_without_mutating_is_read_or_badge() {
+    let dir = tempdir().unwrap();
+    let store = DesktopStore::open(dir.path().join("desktop.db")).unwrap();
+    store.set_local_fallback(Platform::Nafezly, true).unwrap();
+    let clock = FakeClock::new(Utc.with_ymd_and_hms(2026, 12, 23, 10, 0, 0).unwrap());
+    let transport = NafezlyBatchTransport::new(4, 500);
+    let sink = Arc::new(RecordingSink::default());
+    *sink.fail_job.lock().unwrap() = Some("daemon rejected job".to_string());
+    *sink.fail_summary.lock().unwrap() = Some("dbus timeout".to_string());
+
+    let engine = DesktopEngine::new(store.clone(), transport.clone(), clock, sink.clone());
+
+    // Live SSE job error -> Failed, is_read = false, unread badge = 1.
+    let ev = serde_json::to_string(&radar_core::ServerEvent::Job {
+        job: Box::new(radar_core::ServerJob {
+            seq_id: 1,
+            job: make_sample_scraped_job(Platform::Mostaql, "99", "SSE job"),
+        }),
+    })
+    .unwrap();
+    engine.handle_sse_data(&ev);
+    let sse_job = store
+        .get_job_by_composite_key(Platform::Mostaql, "99")
+        .unwrap()
+        .unwrap();
+    assert_eq!(sse_job.notification_state, NotificationState::Failed);
+    assert!(!sse_job.is_read);
+    assert_eq!(store.unread_inbox_count().unwrap(), 1);
+
+    // Summary error on 4 local fallback jobs -> all 4 Failed, is_read = false, unread badge = 5.
+    assert_eq!(
+        engine
+            .poll_local_fallback_once(Platform::Nafezly)
+            .await
+            .unwrap(),
+        4
+    );
+    let batch_jobs = store
+        .list_jobs(JobListFilter::All, Some(Platform::Nafezly), 20)
+        .unwrap();
+    assert_eq!(batch_jobs.len(), 4);
+    assert!(
+        batch_jobs
+            .iter()
+            .all(|j| j.notification_state == NotificationState::Failed && !j.is_read)
+    );
+    assert_eq!(store.unread_inbox_count().unwrap(), 5);
+    assert_eq!(sink.badge_updates.lock().unwrap().last().copied(), Some(5));
+
+    // Also verify single local fallback job failure updates only that row.
+    transport.set_listing(1, 600);
+    assert_eq!(
+        engine
+            .poll_local_fallback_once(Platform::Nafezly)
+            .await
+            .unwrap(),
+        1
+    );
+    let single = store
+        .get_job_by_composite_key(Platform::Nafezly, "600")
+        .unwrap()
+        .unwrap();
+    assert_eq!(single.notification_state, NotificationState::Failed);
+    assert!(!single.is_read);
+    assert_eq!(store.unread_inbox_count().unwrap(), 6);
+}
+
+#[tokio::test]
+async fn health_warnings_bypass_alerts_paused_outside_quiet_hours_and_suppress_during_quiet_hours()
+{
+    let dir = tempdir().unwrap();
+    let store = DesktopStore::open(dir.path().join("desktop.db")).unwrap();
+    store
+        .update_quiet_hours(&QuietHoursConfig {
+            enabled: true,
+            start_eet: "23:00".into(),
+            end_eet: "07:00".into(),
+        })
+        .unwrap();
+    store.set_local_fallback(Platform::Nafezly, true).unwrap();
+
+    // Outside quiet hours (12:00 EET), alerts_paused = true -> warning still notifies.
+    let clock = FakeClock::new(Utc.with_ymd_and_hms(2026, 12, 23, 10, 0, 0).unwrap());
+    let transport = NafezlyBatchTransport::new(0, 1);
+    transport.set_status(403);
+    let sink = Arc::new(RecordingSink::default());
+    let engine = DesktopEngine::new(store.clone(), transport, clock.clone(), sink.clone());
+    store.set_alerts_paused(true).unwrap();
+
+    let warning = HealthWarning {
+        platform: Platform::Mostaql,
+        kind: radar_core::WarningKind::ConsecutiveHttpBlocks,
+        consecutive_count: 3,
+        last_http_status: Some(403),
+        message: "3 consecutive 403 blocks".into(),
+        occurred_at: clock.now_utc(),
+        from_local_fallback: false,
+    };
+    let health_event = serde_json::to_string(&radar_core::ServerEvent::Health {
+        health: radar_core::PlatformHealth {
+            status: radar_core::HealthStatus::Warning,
+            ..radar_core::PlatformHealth::new(Platform::Mostaql)
+        },
+        warning: Some(warning.clone()),
+    })
+    .unwrap();
+    engine.handle_sse_data(&health_event);
+    assert_eq!(sink.health_warnings.lock().unwrap().len(), 1);
+
+    // Move INTO quiet hours (01:00 EET == 23:00 UTC), alerts_paused = false -> SSE warning suppressed.
+    store.set_alerts_paused(false).unwrap();
+    clock.set(Utc.with_ymd_and_hms(2026, 12, 23, 23, 0, 0).unwrap());
+    engine.handle_sse_data(&health_event);
+    assert_eq!(sink.health_warnings.lock().unwrap().len(), 1);
+
+    // Local fallback hitting 3 consecutive 403s during quiet hours updates health to Warning
+    // while suppressing the OS popup.
+    for _ in 0..3 {
+        let _ = engine
+            .poll_local_fallback_once(Platform::Nafezly)
+            .await
+            .unwrap();
+        clock.advance(ChronoDuration::minutes(35));
+        // Keep inside quiet hours (01:00 -> 01:35 -> 02:10 -> 02:45 EET).
+    }
+    let nf = store
+        .list_local_fallback()
+        .unwrap()
+        .into_iter()
+        .find(|e| e.platform == Platform::Nafezly)
+        .unwrap();
+    assert_eq!(nf.health.status, radar_core::HealthStatus::Warning);
+    assert_eq!(sink.health_warnings.lock().unwrap().len(), 1);
+
+    // Outside quiet hours with alerts_paused = true, a fresh local fallback warning notifies.
+    store.set_alerts_paused(true).unwrap();
+    clock.set(Utc.with_ymd_and_hms(2026, 12, 24, 10, 0, 0).unwrap());
+    let _ = engine
+        .poll_local_fallback_once(Platform::Nafezly)
+        .await
+        .unwrap();
+    assert_eq!(sink.health_warnings.lock().unwrap().len(), 2);
 }

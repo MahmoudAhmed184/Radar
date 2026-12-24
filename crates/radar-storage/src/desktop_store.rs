@@ -481,6 +481,45 @@ impl DesktopStore {
         Ok(())
     }
 
+    /// Updates `notification_state` for a single job row without touching `is_read`,
+    /// `is_matched`, or user triage flags.
+    pub fn set_notification_state(
+        &self,
+        job_id: i64,
+        state: NotificationState,
+    ) -> Result<(), StorageError> {
+        let conn = self.conn.lock().expect("desktop db mutex poisoned");
+        conn.execute(
+            "UPDATE jobs SET notification_state = ?1 WHERE id = ?2",
+            params![state.as_str(), job_id],
+        )?;
+        Ok(())
+    }
+
+    /// Updates `notification_state` for a batch of job rows atomically without touching
+    /// `is_read`, `is_matched`, or user triage flags.
+    pub fn set_notification_state_batch(
+        &self,
+        job_ids: &[i64],
+        state: NotificationState,
+    ) -> Result<usize, StorageError> {
+        if job_ids.is_empty() {
+            return Ok(0);
+        }
+        let mut conn = self.conn.lock().expect("desktop db mutex poisoned");
+        let tx = conn.transaction()?;
+        let mut updated = 0usize;
+        {
+            let mut stmt = tx.prepare("UPDATE jobs SET notification_state = ?1 WHERE id = ?2")?;
+            let state_str = state.as_str();
+            for id in job_ids {
+                updated += stmt.execute(params![state_str, id])?;
+            }
+        }
+        tx.commit()?;
+        Ok(updated)
+    }
+
     /// Returns `true` when at least one enabled Filter Profile exists locally.
     pub fn has_active_filter_profiles(&self) -> Result<bool, StorageError> {
         let conn = self.conn.lock().expect("desktop db mutex poisoned");

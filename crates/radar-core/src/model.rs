@@ -308,6 +308,8 @@ pub enum NotificationState {
     Dispatched,
     SuppressedQuietHours,
     SuppressedPaused,
+    SuppressedCatchUp,
+    Failed,
 }
 
 impl NotificationState {
@@ -317,6 +319,8 @@ impl NotificationState {
             NotificationState::Dispatched => "dispatched",
             NotificationState::SuppressedQuietHours => "suppressed_quiet_hours",
             NotificationState::SuppressedPaused => "suppressed_paused",
+            NotificationState::SuppressedCatchUp => "suppressed_catch_up",
+            NotificationState::Failed => "failed",
         }
     }
 }
@@ -330,9 +334,22 @@ impl FromStr for NotificationState {
             "dispatched" => Ok(NotificationState::Dispatched),
             "suppressed_quiet_hours" => Ok(NotificationState::SuppressedQuietHours),
             "suppressed_paused" => Ok(NotificationState::SuppressedPaused),
+            "suppressed_catch_up" => Ok(NotificationState::SuppressedCatchUp),
+            "failed" => Ok(NotificationState::Failed),
             other => Err(format!("unknown notification state: {other}")),
         }
     }
+}
+
+/// Controls how job ingestion handles OS notification dispatch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotificationDispatchMode {
+    /// Persist missed jobs silently and refresh unread badge; never call the notification sink.
+    CatchUp,
+    /// Dispatch per-job notifications immediately for alert-eligible live events.
+    Live,
+    /// Persist first and let the caller dispatch individual or summary notifications for a batch.
+    BatchDeferred,
 }
 
 /// Full job record mirrored in the desktop SQLite database.

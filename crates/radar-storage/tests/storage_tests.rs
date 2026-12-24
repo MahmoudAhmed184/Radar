@@ -485,3 +485,136 @@ fn desktop_store_inbox_unread_all_and_live_reevaluation_on_profile_mutations() {
     );
     assert_eq!(store.unread_inbox_count().unwrap(), 1);
 }
+
+#[test]
+fn notification_state_round_trips_suppressed_catch_up_and_failed_and_preserves_flags() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("desktop.db");
+    let store = DesktopStore::open(&db_path).unwrap();
+
+    let j1 = store
+        .insert_incoming_job(
+            &make_job(Platform::Mostaql, "201", "Job 1"),
+            JobSource::Server,
+            Some(1),
+            &[42],
+            NotificationState::SuppressedCatchUp,
+        )
+        .unwrap()
+        .unwrap();
+    let j2 = store
+        .insert_incoming_job(
+            &make_job(Platform::Khamsat, "202", "Job 2"),
+            JobSource::LocalFallback,
+            None,
+            &[],
+            NotificationState::Failed,
+        )
+        .unwrap()
+        .unwrap();
+    let j3 = store
+        .insert_incoming_job(
+            &make_job(Platform::Nafezly, "203", "Job 3"),
+            JobSource::LocalFallback,
+            None,
+            &[7],
+            NotificationState::Dispatched,
+        )
+        .unwrap()
+        .unwrap();
+
+    assert_eq!(
+        store
+            .get_job_by_composite_key(Platform::Mostaql, "201")
+            .unwrap()
+            .unwrap()
+            .notification_state,
+        NotificationState::SuppressedCatchUp
+    );
+    assert_eq!(
+        store
+            .get_job_by_composite_key(Platform::Khamsat, "202")
+            .unwrap()
+            .unwrap()
+            .notification_state,
+        NotificationState::Failed
+    );
+    assert_eq!(
+        store
+            .get_job_by_composite_key(Platform::Nafezly, "203")
+            .unwrap()
+            .unwrap()
+            .notification_state,
+        NotificationState::Dispatched
+    );
+
+    // Single-row update preserves is_read, is_matched, matched_profile_ids, and user flags.
+    store.set_job_read(j1.id, true).unwrap();
+    store.set_job_bookmarked(j1.id, true).unwrap();
+    store.set_job_applied(j1.id, true).unwrap();
+    store
+        .set_notification_state(j1.id, NotificationState::Failed)
+        .unwrap();
+    let after_j1 = store
+        .get_job_by_composite_key(Platform::Mostaql, "201")
+        .unwrap()
+        .unwrap();
+    assert_eq!(after_j1.notification_state, NotificationState::Failed);
+    assert!(after_j1.is_read);
+    assert!(after_j1.is_bookmarked);
+    assert!(after_j1.is_applied);
+    assert!(after_j1.is_matched);
+    assert_eq!(after_j1.matched_profile_ids, vec![42]);
+
+    // Batch update preserves user flags and match state.
+    store.set_job_bookmarked(j3.id, true).unwrap();
+    assert_eq!(
+        store
+            .set_notification_state_batch(&[], NotificationState::Dispatched)
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        store
+            .set_notification_state_batch(&[j2.id, j3.id], NotificationState::SuppressedCatchUp)
+            .unwrap(),
+        2
+    );
+    let after_j2 = store
+        .get_job_by_composite_key(Platform::Khamsat, "202")
+        .unwrap()
+        .unwrap();
+    let after_j3 = store
+        .get_job_by_composite_key(Platform::Nafezly, "203")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        after_j2.notification_state,
+        NotificationState::SuppressedCatchUp
+    );
+    assert!(!after_j2.is_read && !after_j2.is_matched);
+    assert_eq!(
+        after_j3.notification_state,
+        NotificationState::SuppressedCatchUp
+    );
+    assert!(!after_j3.is_read && after_j3.is_bookmarked && after_j3.is_matched);
+    assert_eq!(after_j3.matched_profile_ids, vec![7]);
+
+    // Unknown/legacy DB strings continue to decode safely to NotMatched.
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute(
+            "UPDATE jobs SET notification_state = 'legacy_unknown_state' WHERE id = ?1",
+            rusqlite::params![j2.id],
+        )
+        .unwrap();
+    }
+    assert_eq!(
+        store
+            .get_job_by_composite_key(Platform::Khamsat, "202")
+            .unwrap()
+            .unwrap()
+            .notification_state,
+        NotificationState::NotMatched
+    );
+}

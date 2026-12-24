@@ -358,8 +358,18 @@ impl radar_core::HttpTransport for StubTransport {
 
 struct StubSink;
 impl radar_core::NotificationTraySink for StubSink {
-    fn notify_job(&self, _: &radar_core::ScrapedJob, _: &[String]) {}
-    fn notify_health_warning(&self, _: &radar_core::HealthWarning) {}
+    fn notify_job(&self, _: &radar_core::ScrapedJob, _: &[String]) -> Result<(), String> {
+        Ok(())
+    }
+    fn notify_job_summary(&self, _: Platform, _: usize) -> Result<(), String> {
+        Ok(())
+    }
+    fn notify_health_warning(&self, _: &radar_core::HealthWarning) -> Result<(), String> {
+        Ok(())
+    }
+    fn notify_test(&self) -> Result<(), String> {
+        Ok(())
+    }
     fn set_unread_badge(&self, _: u32) {}
 }
 
@@ -725,8 +735,18 @@ fn zero_active_filters_shows_all_jobs_and_unread_and_updates_tray_badge() {
     use std::sync::{Arc, Mutex};
     struct BadgeSink(Arc<Mutex<Vec<u32>>>);
     impl radar_core::NotificationTraySink for BadgeSink {
-        fn notify_job(&self, _: &ScrapedJob, _: &[String]) {}
-        fn notify_health_warning(&self, _: &radar_core::HealthWarning) {}
+        fn notify_job(&self, _: &ScrapedJob, _: &[String]) -> Result<(), String> {
+            Ok(())
+        }
+        fn notify_job_summary(&self, _: Platform, _: usize) -> Result<(), String> {
+            Ok(())
+        }
+        fn notify_health_warning(&self, _: &radar_core::HealthWarning) -> Result<(), String> {
+            Ok(())
+        }
+        fn notify_test(&self) -> Result<(), String> {
+            Ok(())
+        }
         fn set_unread_badge(&self, c: u32) {
             self.0.lock().unwrap().push(c);
         }
@@ -812,4 +832,191 @@ fn zero_active_filters_shows_all_jobs_and_unread_and_updates_tray_badge() {
     assert_eq!(rt.state.unread_inbox_count, 2);
     assert_eq!(rt.state.visible_jobs().len(), 2);
     assert_eq!(badges.lock().unwrap().last().copied(), Some(2));
+}
+
+#[test]
+fn settings_notifications_callout_and_sidebar_button_cover_all_four_alert_states() {
+    let day_utc = Utc.with_ymd_and_hms(2026, 12, 23, 10, 0, 0).unwrap(); // 12:00 EET (active)
+    let night_utc = Utc.with_ymd_and_hms(2026, 12, 23, 23, 0, 0).unwrap(); // 01:00 EET (quiet)
+    let to_wall =
+        |dt: chrono::DateTime<Utc>| UNIX_EPOCH + Duration::from_secs(dt.timestamp() as u64);
+
+    let env = Env {
+        system_dark: true,
+        scale: 1.0,
+    };
+
+    let mut s = init_demo();
+    s.open_settings(SettingsTab::Notifications);
+    s.alerts_paused = false;
+    s.quiet_hours = radar_core::QuietHoursConfig {
+        enabled: true,
+        start_eet: "23:00".into(),
+        end_eet: "07:00".into(),
+    };
+    let mut rt = Runtime::new(s, view, (1220.0, 760.0), env);
+    rt.poll = Some(poll);
+    rt.set_wall_time(to_wall(day_utc));
+    rt.frame(0.0);
+
+    // 1. Active
+    let active_callout = text_inside(&rt, "notifications-status-callout");
+    assert!(
+        active_callout.contains("Live job alerts active"),
+        "{active_callout}"
+    );
+    let active_btn = elem_of(&rt, "alerts-mute-btn");
+    assert_eq!(active_btn.label.as_deref(), Some("Mute alerts"));
+
+    // 2. Paused (outside quiet hours)
+    rt.state.toggle_alerts_paused();
+    rt.frame(0.0);
+    let paused_callout = text_inside(&rt, "notifications-status-callout");
+    assert!(
+        paused_callout.contains("Live job alerts paused"),
+        "{paused_callout}"
+    );
+    let paused_btn = elem_of(&rt, "alerts-mute-btn");
+    assert_eq!(paused_btn.label.as_deref(), Some("Enable alerts"));
+
+    // 3. Both paused and quiet hours active
+    rt.set_wall_time(to_wall(night_utc));
+    rt.notify_clock_change(ClockChangeKind::SystemClockAdjusted);
+    rt.frame(0.0);
+    let both_callout = text_inside(&rt, "notifications-status-callout");
+    assert!(
+        both_callout.contains("Paused and inside quiet hours"),
+        "{both_callout}"
+    );
+    let both_btn = elem_of(&rt, "alerts-mute-btn");
+    assert_eq!(
+        both_btn.label.as_deref(),
+        Some("Enable alerts (quiet hours active)")
+    );
+
+    // 4. Toggling alerts_paused during quiet hours visibly switches to QuietHours state
+    rt.state.toggle_alerts_paused();
+    rt.frame(0.0);
+    let quiet_callout = text_inside(&rt, "notifications-status-callout");
+    assert!(
+        quiet_callout.contains("Silenced by quiet hours"),
+        "{quiet_callout}"
+    );
+    let quiet_btn = elem_of(&rt, "alerts-mute-btn");
+    assert_eq!(
+        quiet_btn.label.as_deref(),
+        Some("Mute alerts (quiet hours active)")
+    );
+
+    // Distinct labels across all four sidebar footer alert button states.
+    let labels = [
+        active_btn.label.as_deref().unwrap(),
+        paused_btn.label.as_deref().unwrap(),
+        quiet_btn.label.as_deref().unwrap(),
+        both_btn.label.as_deref().unwrap(),
+    ];
+    let unique: std::collections::BTreeSet<_> = labels.iter().collect();
+    assert_eq!(
+        unique.len(),
+        4,
+        "expected 4 distinct labels, got {labels:?}"
+    );
+}
+
+#[test]
+fn send_test_notification_bypasses_pause_and_quiet_hours_and_reports_result_or_error() {
+    use radar_desktop::ui::state::TestNotificationStatus;
+    use std::sync::{Arc, Mutex};
+
+    struct TestNotifySink {
+        calls: Arc<Mutex<usize>>,
+        result: Result<(), String>,
+    }
+    impl radar_core::NotificationTraySink for TestNotifySink {
+        fn notify_job(&self, _: &ScrapedJob, _: &[String]) -> Result<(), String> {
+            Ok(())
+        }
+        fn notify_job_summary(&self, _: Platform, _: usize) -> Result<(), String> {
+            Ok(())
+        }
+        fn notify_health_warning(&self, _: &radar_core::HealthWarning) -> Result<(), String> {
+            Ok(())
+        }
+        fn notify_test(&self) -> Result<(), String> {
+            *self.calls.lock().unwrap() += 1;
+            self.result.clone()
+        }
+        fn set_unread_badge(&self, _: u32) {}
+    }
+
+    let night_utc = Utc.with_ymd_and_hms(2026, 12, 23, 23, 0, 0).unwrap();
+    let night_wall = UNIX_EPOCH + Duration::from_secs(night_utc.timestamp() as u64);
+    let env = Env {
+        system_dark: true,
+        scale: 1.0,
+    };
+
+    for expected in [
+        Ok(()),
+        Err("org.freedesktop.DBus.Error.ServiceUnknown".to_string()),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("desktop.db");
+        let tokio_rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let calls = Arc::new(Mutex::new(0usize));
+        let store = radar_storage::DesktopStore::open(&db_path).unwrap();
+        store.set_alerts_paused(true).unwrap();
+        store
+            .update_quiet_hours(&radar_core::QuietHoursConfig {
+                enabled: true,
+                start_eet: "23:00".into(),
+                end_eet: "07:00".into(),
+            })
+            .unwrap();
+
+        let engine = radar_desktop::DesktopEngine::new(
+            store,
+            Arc::new(StubTransport),
+            Arc::new(radar_core::SystemClock),
+            Arc::new(TestNotifySink {
+                calls: Arc::clone(&calls),
+                result: expected.clone(),
+            }),
+        );
+        let mut s = AppState::from_engine(engine, tokio_rt.handle().clone(), true);
+        s.open_settings(SettingsTab::Notifications);
+        let mut rt = Runtime::new(s, view, (1220.0, 760.0), env);
+        rt.poll = Some(poll);
+        rt.set_wall_time(night_wall);
+        rt.frame(0.0);
+
+        tap(&mut rt, "send-test-notification-btn");
+        for _ in 0..50 {
+            if rt.state.test_notification_status != TestNotificationStatus::Sending {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+            rt.frame(1.0 / 60.0);
+        }
+
+        assert_eq!(*calls.lock().unwrap(), 1);
+        let feedback = elem_of(&rt, "test-notification-feedback");
+        let feedback_txt = text_inside(&rt, "test-notification-feedback");
+        match expected {
+            Ok(()) => {
+                assert_eq!(feedback.role, "status");
+                assert!(
+                    feedback_txt.contains("Test notification sent"),
+                    "{feedback_txt}"
+                );
+            }
+            Err(err) => {
+                assert_eq!(feedback.role, "alert");
+                assert!(feedback_txt.contains(&err), "{feedback_txt}");
+            }
+        }
+    }
 }

@@ -130,10 +130,11 @@ fn main() {
         if !rune::single_instance(APP_ID) {
             return;
         }
-        let identity = Identity::new(APP_ID, "Radar").icon_name("network-radar");
+        let identity = Identity::new(APP_ID, "Radar").icon_name(APP_ID);
         if let Err(err) = rune_notify::register(&identity) {
-            eprintln!("radar-desktop: notification registration skipped: {err}");
+            tracing::warn!(error = %err, "notification registration skipped");
         }
+        rune_notify::prepare();
     }
 
     let mut init_state_cell: Option<AppState> = None;
@@ -227,6 +228,10 @@ fn main() {
                 s.seed_demo_data();
                 s.theme_mode = ThemeMode::Light;
                 s.open_settings(SettingsTab::Appearance);
+            }),
+            ("settings-notifications", |s: &mut AppState| {
+                s.seed_demo_data();
+                s.open_settings(SettingsTab::Notifications);
             }),
             ("settings-sources", |s: &mut AppState| {
                 s.seed_demo_data();

@@ -5,11 +5,12 @@ pub mod state;
 pub mod theme;
 
 use crate::engine::ServerConnectionState;
-use crate::ui::state::{AppState, SettingsTab, SidebarView};
+use crate::ui::state::{AlertDeliveryStatus, AppState, SettingsTab, SidebarView};
 use crate::ui::theme::{
     bookmark_icon, danger_color, health_dot_color, platform_tile, resolve_dark, status_dot,
     success_color, warning_color,
 };
+use chrono::{DateTime, Utc};
 use radar_core::{HealthStatus, Platform};
 use rune::{Cx, El, Spring, Tx, col, el, row, spacer, text};
 use rune_kit::shell::{
@@ -45,7 +46,9 @@ fn platform_row_status(st: HealthStatus, k: &Kit) -> RowStatus {
 }
 
 pub fn poll(s: &mut AppState, now: f64, tx: &mut Tx) -> bool {
-    s.poll_toasts(now, tx)
+    let drained = s.drain_test_notification_result();
+    let toasts_dirty = s.poll_toasts(now, tx);
+    drained || toasts_dirty
 }
 
 fn build_delete_confirm_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
@@ -495,6 +498,36 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         ServerConnectionState::Disconnected => ("Offline", k.c.icon_faint),
     };
 
+    let now_utc = DateTime::from_timestamp_millis(cx.unix_ms()).unwrap_or_else(Utc::now);
+    let alert_status = s.alert_delivery_status(now_utc);
+    let quiet_window = format!("{}–{} EET", s.quiet_hours.start_eet, s.quiet_hours.end_eet);
+    let (alert_icon, alert_variant, alert_label, alert_help) = match alert_status {
+        AlertDeliveryStatus::Active => (
+            &ic::NOTIFICATIONS,
+            IconButtonVariant::Ghost,
+            "Mute alerts",
+            "Desktop alerts on — click to pause".to_string(),
+        ),
+        AlertDeliveryStatus::Paused => (
+            &ic::CIRCLE_BAN_SIGN,
+            IconButtonVariant::Neutral,
+            "Enable alerts",
+            "Desktop alerts paused — click to resume".to_string(),
+        ),
+        AlertDeliveryStatus::QuietHours => (
+            &ic::NOTIFICATIONS,
+            IconButtonVariant::Outline,
+            "Mute alerts (quiet hours active)",
+            format!("Quiet hours active ({quiet_window}) — click to pause alerts"),
+        ),
+        AlertDeliveryStatus::PausedAndQuietHours => (
+            &ic::CIRCLE_BAN_SIGN,
+            IconButtonVariant::Danger,
+            "Enable alerts (quiet hours active)",
+            format!("Alerts paused and quiet hours active ({quiet_window}) — click to resume"),
+        ),
+    };
+
     let footer_actions = row()
         .w_full()
         .pl(4.0)
@@ -513,30 +546,14 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         )
         .child(spacer())
         .child(
-            IconButton::new(if s.alerts_paused {
-                &ic::CIRCLE_BAN_SIGN
-            } else {
-                &ic::NOTIFICATIONS
-            })
-            .variant(if s.alerts_paused {
-                IconButtonVariant::Neutral
-            } else {
-                IconButtonVariant::Ghost
-            })
-            .control_size(ControlSize::Regular)
-            .label(if s.alerts_paused {
-                "Enable alerts"
-            } else {
-                "Mute alerts"
-            })
-            .help(if s.alerts_paused {
-                "Enable desktop alerts"
-            } else {
-                "Mute desktop alerts"
-            })
-            .on_press(|st: &mut AppState| st.toggle_alerts_paused())
-            .build(k)
-            .key("alerts-mute-btn"),
+            IconButton::new(alert_icon)
+                .variant(alert_variant)
+                .control_size(ControlSize::Regular)
+                .label(alert_label)
+                .help(alert_help)
+                .on_press(|st: &mut AppState| st.toggle_alerts_paused())
+                .build(k)
+                .key("alerts-mute-btn"),
         );
 
     let sidebar_footer = col()
@@ -617,7 +634,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         .build(k);
 
     // Mount modal dialogs, confirm alert, command palette, and toast stack at the window root.
-    settings::build_dialog(s, k, &mut layer);
+    settings::build_dialog(s, k, now_utc, &mut layer);
     filters::build_dialog(s, k, &mut layer);
     build_delete_confirm_dialog(s, k, &mut layer);
     build_command_palette(s, k, &mut layer);

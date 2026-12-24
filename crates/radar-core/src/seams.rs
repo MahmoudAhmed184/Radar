@@ -1,4 +1,4 @@
-use crate::model::{HealthWarning, ScrapedJob};
+use crate::model::{HealthWarning, Platform, ScrapedJob};
 use chrono::{DateTime, Utc};
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -121,7 +121,9 @@ impl Clock for SystemClock {
 
 /// Seam 3: OS notification (`org.freedesktop.Notifications`) & tray badge (`StatusNotifierItem`) sink.
 pub trait NotificationTraySink: Send + Sync {
-    fn notify_job(&self, job: &ScrapedJob, matched_profile_names: &[String]);
-    fn notify_health_warning(&self, warning: &HealthWarning);
+    fn notify_job(&self, job: &ScrapedJob, matched_profile_names: &[String]) -> Result<(), String>;
+    fn notify_job_summary(&self, platform: Platform, count: usize) -> Result<(), String>;
+    fn notify_health_warning(&self, warning: &HealthWarning) -> Result<(), String>;
+    fn notify_test(&self) -> Result<(), String>;
     fn set_unread_badge(&self, count: u32);
 }
