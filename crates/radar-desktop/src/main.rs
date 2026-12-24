@@ -237,6 +237,49 @@ fn main() {
                 s.seed_demo_data();
                 s.open_settings(SettingsTab::Sources);
             }),
+            ("settings-sources-light", |s: &mut AppState| {
+                s.seed_demo_data();
+                s.theme_mode = ThemeMode::Light;
+                s.open_settings(SettingsTab::Sources);
+            }),
+            ("settings-sources-disabled", |s: &mut AppState| {
+                s.seed_demo_data();
+                if let Some(snap) = s.server_health.as_mut() {
+                    snap.config.global_paused = true;
+                }
+                s.toggle_platform_enabled(radar_core::Platform::Mostaql);
+                s.toggle_platform_enabled(radar_core::Platform::Nafezly);
+                s.dismiss_all_toasts();
+                s.open_settings(SettingsTab::Sources);
+            }),
+            ("settings-sources-disabled-light", |s: &mut AppState| {
+                s.seed_demo_data();
+                s.theme_mode = ThemeMode::Light;
+                if let Some(snap) = s.server_health.as_mut() {
+                    snap.config.global_paused = true;
+                }
+                s.toggle_platform_enabled(radar_core::Platform::Mostaql);
+                s.toggle_platform_enabled(radar_core::Platform::Nafezly);
+                s.dismiss_all_toasts();
+                s.open_settings(SettingsTab::Sources);
+            }),
+            ("settings-sources-all-disabled", |s: &mut AppState| {
+                s.seed_demo_data();
+                for plat in radar_core::Platform::ALL {
+                    s.toggle_platform_enabled(plat);
+                }
+                s.dismiss_all_toasts();
+                s.open_settings(SettingsTab::Sources);
+            }),
+            ("settings-sources-all-disabled-light", |s: &mut AppState| {
+                s.seed_demo_data();
+                s.theme_mode = ThemeMode::Light;
+                for plat in radar_core::Platform::ALL {
+                    s.toggle_platform_enabled(plat);
+                }
+                s.dismiss_all_toasts();
+                s.open_settings(SettingsTab::Sources);
+            }),
             ("filter-form", |s: &mut AppState| {
                 s.seed_demo_data();
                 s.open_edit_filter(1);

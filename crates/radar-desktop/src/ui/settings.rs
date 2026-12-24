@@ -1,8 +1,8 @@
 use crate::engine::ServerConnectionState;
 use crate::ui::state::{AppState, SettingsTab};
 use crate::ui::theme::{
-    danger_color, health_dot_color, pill_kit, platform_tile, status_dot, success_color,
-    warning_color,
+    danger_color, health_dot_color, pill_kit, platform_status_indicator, platform_tile, status_dot,
+    success_color, warning_color,
 };
 use radar_core::{HealthStatus, Platform, PlatformHealth, ThemeMode, is_within_eet_window};
 use rune::{El, ScrollSpec, TextEdit, Tx, col, el, icon, row, spacer, text};
@@ -74,10 +74,19 @@ fn time_input(
 fn format_source_line(
     s: &AppState,
     plat: Platform,
+    platform_enabled: bool,
     local_on: bool,
     health: Option<&PlatformHealth>,
     status: HealthStatus,
 ) -> (String, String) {
+    if !platform_enabled {
+        let detail = if local_on {
+            "Disabled · Local IP saved"
+        } else {
+            "Disabled on desktop"
+        };
+        return ("Disabled".into(), detail.into());
+    }
     if local_on {
         let code = health
             .and_then(|h| h.last_http_status)
@@ -156,6 +165,9 @@ fn format_source_line(
 fn any_source_issue(s: &AppState) -> Option<HealthStatus> {
     let mut backoff = false;
     for plat in Platform::ALL {
+        if !s.is_platform_enabled(plat) {
+            continue;
+        }
         let local_entry = s.local_fallbacks.iter().find(|e| e.platform == plat);
         let st = if local_entry.is_some_and(|e| e.enabled) {
             local_entry
@@ -482,6 +494,7 @@ fn sources_pane(s: &AppState, k: &Kit) -> El {
     let rows = Platform::ALL
         .into_iter()
         .map(|plat| {
+            let platform_enabled = s.is_platform_enabled(plat);
             let local_entry = s.local_fallbacks.iter().find(|e| e.platform == plat);
             let local_on = local_entry.is_some_and(|e| e.enabled);
             let health = if local_on {
@@ -491,33 +504,38 @@ fn sources_pane(s: &AppState, k: &Kit) -> El {
                     .as_ref()
                     .and_then(|snap| snap.platforms.iter().find(|h| h.platform == plat))
             };
-            let status = if !local_on
-                && matches!(s.connection_state, ServerConnectionState::Connected { .. })
-                && s.server_health
-                    .as_ref()
-                    .is_some_and(|snap| !snap.config.is_platform_enabled(plat))
+            let status = if !platform_enabled
+                || (!local_on
+                    && matches!(s.connection_state, ServerConnectionState::Connected { .. })
+                    && s.server_health
+                        .as_ref()
+                        .is_some_and(|snap| !snap.config.is_platform_enabled(plat)))
             {
                 HealthStatus::Disabled
             } else {
                 health.map(|h| h.status).unwrap_or(HealthStatus::Idle)
             };
-            let (code, detail) = format_source_line(s, plat, local_on, health, status);
+            let (code, detail) =
+                format_source_line(s, plat, platform_enabled, local_on, health, status);
             let dot_color = health_dot_color(status, k);
-            let toggle_key = match plat {
-                Platform::Mostaql => "fb-mostaql",
-                Platform::Khamsat => "fb-khamsat",
-                Platform::Nafezly => "fb-nafezly",
-                Platform::Kafiil => "fb-kafiil",
+            let indicator_key = if status == HealthStatus::Disabled {
+                format!("status-ring-{}", plat.as_str())
+            } else {
+                format!("status-dot-{}", plat.as_str())
+            };
+            let (local_toggle_key, enabled_toggle_key) = match plat {
+                Platform::Mostaql => ("fb-mostaql", "src-enabled-mostaql"),
+                Platform::Khamsat => ("fb-khamsat", "src-enabled-khamsat"),
+                Platform::Nafezly => ("fb-nafezly", "src-enabled-nafezly"),
+                Platform::Kafiil => ("fb-kafiil", "src-enabled-kafiil"),
             };
 
-            row()
-                .key(format!("health-row-{}", plat.as_str()))
-                .w_full()
+            let info_cluster = row()
+                .grow(1.0)
                 .min_w(0.0)
-                .px(16.0)
-                .py(14.0)
                 .gap(12.0)
                 .center_y()
+                .opacity(if platform_enabled { 1.0 } else { 0.55 })
                 .child(platform_tile(plat, 18.0, k))
                 .child(
                     col()
@@ -531,10 +549,20 @@ fn sources_pane(s: &AppState, k: &Kit) -> El {
                                 .child(
                                     text(plat.display_name())
                                         .font(k.ty.ui_medium)
-                                        .color(k.c.text_base),
+                                        .color(if platform_enabled {
+                                            k.c.text_base
+                                        } else {
+                                            k.c.text_muted
+                                        })
+                                        .single_line(),
                                 )
-                                .child(status_dot(dot_color, 6.0))
-                                .child(text(code).font(k.ty.small.mono()).color(dot_color)),
+                                .child(platform_status_indicator(status, k, 7.0).key(indicator_key))
+                                .child(
+                                    text(code)
+                                        .font(k.ty.small.mono())
+                                        .color(dot_color)
+                                        .single_line(),
+                                ),
                         )
                         .child(
                             text(detail)
@@ -542,24 +570,70 @@ fn sources_pane(s: &AppState, k: &Kit) -> El {
                                 .color(k.c.text_faint)
                                 .truncate(),
                         ),
-                )
+                );
+
+            let local_ip_control = row()
+                .gap(6.0)
+                .center_y()
+                .opacity(if platform_enabled { 1.0 } else { 0.45 })
                 .child(
-                    row()
-                        .gap(6.0)
-                        .center_y()
-                        .child(text("Local IP").font(k.ty.small).color(if local_on {
+                    text("Local IP")
+                        .font(k.ty.small)
+                        .color(if platform_enabled && local_on {
                             k.c.text_muted
                         } else {
                             k.c.text_faint
-                        }))
-                        .child(
-                            Switch::new(local_on)
-                                .key(toggle_key)
-                                .label(format!("{} local IP fallback", plat.display_name()))
-                                .hide_label()
-                                .on_toggle(move |st: &mut AppState| st.toggle_local_fallback(plat))
-                                .build(k),
-                        ),
+                        })
+                        .single_line(),
+                )
+                .child(
+                    Switch::new(local_on)
+                        .key(local_toggle_key)
+                        .label(format!("{} local IP fallback", plat.display_name()))
+                        .hide_label()
+                        .disabled(!platform_enabled)
+                        .on_toggle(move |st: &mut AppState| st.toggle_local_fallback(plat))
+                        .build(k),
+                );
+
+            let enabled_control = row()
+                .gap(6.0)
+                .center_y()
+                .child(
+                    text("Enabled")
+                        .font(k.ty.small)
+                        .color(if platform_enabled {
+                            k.c.text_muted
+                        } else {
+                            k.c.text_faint
+                        })
+                        .single_line(),
+                )
+                .child(
+                    Switch::new(platform_enabled)
+                        .key(enabled_toggle_key)
+                        .label(format!("{} enabled", plat.display_name()))
+                        .hide_label()
+                        .on_toggle(move |st: &mut AppState| st.toggle_platform_enabled(plat))
+                        .build(k),
+                );
+
+            row()
+                .key(format!("health-row-{}", plat.as_str()))
+                .w_full()
+                .min_w(0.0)
+                .px(16.0)
+                .py(14.0)
+                .gap(12.0)
+                .center_y()
+                .child(info_cluster)
+                .child(
+                    row()
+                        .gap(12.0)
+                        .center_y()
+                        .child(local_ip_control)
+                        .child(el().w(1.0).h(16.0).fill(k.c.border_muted).a11y_hidden())
+                        .child(enabled_control),
                 )
         })
         .collect();
@@ -674,7 +748,9 @@ pub fn build_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
         } else if tab == SettingsTab::Sources
             && let Some(c) = source_issue
         {
-            r = r.child(spacer()).child(status_dot(c, 6.0));
+            r = r
+                .child(spacer())
+                .child(status_dot(c, 6.0).key("settings-tab-sources-dot"));
         }
         let item = if selected {
             r.fill(k.c.layer_03)

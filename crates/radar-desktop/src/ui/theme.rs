@@ -106,6 +106,25 @@ pub fn status_dot(color: Color, size: f32) -> El {
         .a11y_hidden()
 }
 
+/// Hollow circular ring indicator for desktop-disabled platforms, visually distinct from
+/// filled Idle, Healthy, Backoff, and Warning status dots.
+pub fn hollow_status_ring(color: Color, size: f32) -> El {
+    el().size(size, size)
+        .radius(size * 0.5)
+        .border(1.5, color)
+        .a11y_hidden()
+}
+
+/// Renders a hollow ring for `HealthStatus::Disabled` or a filled dot for all other statuses.
+pub fn platform_status_indicator(status: HealthStatus, k: &Kit, size: f32) -> El {
+    let color = health_dot_color(status, k);
+    if status == HealthStatus::Disabled {
+        hollow_status_ring(color, size)
+    } else {
+        status_dot(color, size)
+    }
+}
+
 /// Calm semantic success ink from OpenCode's `v2-state-fg-success` token (`#6bd586` dark / `#198b43` light),
 /// avoiding the neon `#25ff18` `icon-success-active` dot color.
 pub fn success_color(k: &Kit) -> Color {

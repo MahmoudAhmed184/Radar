@@ -1,7 +1,7 @@
 pub mod desktop_store;
 pub mod server_store;
 
-pub use desktop_store::{DesktopStore, JobListFilter, SyncState};
+pub use desktop_store::{DesktopStore, JobListFilter, PlatformPreference, SyncState};
 pub use server_store::ServerStore;
 
 use rusqlite::Connection;

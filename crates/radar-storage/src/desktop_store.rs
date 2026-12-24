@@ -10,6 +10,14 @@ use std::path::Path;
 use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 
+/// Desktop-owned per-platform preferences, kept separate from Local IP fallback and server config.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PlatformPreference {
+    pub platform: Platform,
+    pub enabled: bool,
+    pub alerts_muted: bool,
+}
+
 /// Persistent synchronization metadata on the desktop client.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SyncState {
@@ -127,6 +135,12 @@ impl DesktopStore {
                 last_modified TEXT,
                 last_error TEXT,
                 total_inserted INTEGER NOT NULL DEFAULT 0
+            );
+
+            CREATE TABLE IF NOT EXISTS platform_preferences (
+                platform TEXT PRIMARY KEY,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                alerts_muted INTEGER NOT NULL DEFAULT 0
             );
 
             -- Reserved v2 tables (created in v1 migrations; no v2 UI or Gemini calls yet)
@@ -258,6 +272,12 @@ impl DesktopStore {
                 "INSERT OR IGNORE INTO local_fallback_config (platform, enabled, status)
                  VALUES (?1, 0, ?2)",
                 params![platform.as_str(), HealthStatus::Idle.as_str()],
+            )?;
+            // Seed desktop-owned enabled flags strictly to 1 without reading server_config.
+            conn.execute(
+                "INSERT OR IGNORE INTO platform_preferences (platform, enabled, alerts_muted)
+                 VALUES (?1, 1, 0)",
+                params![platform.as_str()],
             )?;
         }
 
@@ -621,6 +641,82 @@ impl DesktopStore {
         conn.execute(
             "UPDATE sync_state SET sidebar_collapsed = ?1 WHERE id = 1",
             params![collapsed as i64],
+        )?;
+        Ok(())
+    }
+
+    /// Advances `last_synced_seq_id` monotonically without inserting a job row
+    /// (used when dropping incoming jobs for disabled platforms).
+    pub fn advance_last_synced_seq_id(&self, seq_id: i64) -> Result<(), StorageError> {
+        let conn = self.conn.lock().expect("desktop db mutex poisoned");
+        conn.execute(
+            "UPDATE sync_state SET last_synced_seq_id = MAX(last_synced_seq_id, ?1) WHERE id = 1",
+            params![seq_id],
+        )?;
+        Ok(())
+    }
+
+    /// Lists desktop-owned preferences for all four platforms in canonical order.
+    pub fn list_platform_preferences(&self) -> Result<Vec<PlatformPreference>, StorageError> {
+        let conn = self.conn.lock().expect("desktop db mutex poisoned");
+        let mut stmt = conn
+            .prepare_cached("SELECT platform, enabled, alerts_muted FROM platform_preferences")?;
+        let stored = stmt
+            .query_map([], |r| {
+                let raw: String = r.get(0)?;
+                let platform = Platform::from_str(&raw).map_err(|err| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        0,
+                        rusqlite::types::Type::Text,
+                        Box::new(std::io::Error::new(std::io::ErrorKind::InvalidData, err)),
+                    )
+                })?;
+                Ok(PlatformPreference {
+                    platform,
+                    enabled: r.get::<_, i64>(1)? != 0,
+                    alerts_muted: r.get::<_, i64>(2)? != 0,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut out = Vec::with_capacity(Platform::ALL.len());
+        for platform in Platform::ALL {
+            if let Some(pref) = stored.iter().find(|p| p.platform == platform).copied() {
+                out.push(pref);
+            } else {
+                out.push(PlatformPreference {
+                    platform,
+                    enabled: true,
+                    alerts_muted: false,
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    /// Returns whether `platform` is enabled on desktop (defaults to `true` if row is absent).
+    pub fn is_platform_enabled(&self, platform: Platform) -> Result<bool, StorageError> {
+        let conn = self.conn.lock().expect("desktop db mutex poisoned");
+        let mut stmt =
+            conn.prepare_cached("SELECT enabled FROM platform_preferences WHERE platform = ?1")?;
+        let val: Option<i64> = stmt
+            .query_row(params![platform.as_str()], |r| r.get(0))
+            .optional()?;
+        Ok(val.is_none_or(|v| v != 0))
+    }
+
+    /// Persists the desktop-owned `enabled` flag for `platform` without modifying Local IP,
+    /// `alerts_muted`, `jobs`, or `filter_profiles`.
+    pub fn set_platform_enabled(
+        &self,
+        platform: Platform,
+        enabled: bool,
+    ) -> Result<(), StorageError> {
+        let conn = self.conn.lock().expect("desktop db mutex poisoned");
+        conn.execute(
+            "INSERT INTO platform_preferences (platform, enabled, alerts_muted)
+             VALUES (?1, ?2, 0)
+             ON CONFLICT(platform) DO UPDATE SET enabled = excluded.enabled",
+            params![platform.as_str(), enabled as i64],
         )?;
         Ok(())
     }

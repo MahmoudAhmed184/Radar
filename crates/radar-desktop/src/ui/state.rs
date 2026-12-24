@@ -7,7 +7,7 @@ use radar_core::{
     ServerConfig, ServerHealthSnapshot, ThemeMode, dry_run_profile, evaluate_profiles,
     is_within_eet_window, validate_hhmm_pair,
 };
-use radar_storage::JobListFilter;
+use radar_storage::{JobListFilter, PlatformPreference};
 use rune::{TextEdit, Tx, WakeKey};
 use rune_kit::shell::PaneState;
 use rune_kit::{ToastEffect, ToastEvent, ToastStack};
@@ -217,6 +217,7 @@ pub struct AppState {
     pub server_health: Option<ServerHealthSnapshot>,
     pub connection_state: ServerConnectionState,
     pub local_fallbacks: Vec<LocalFallbackEntry>,
+    pub platform_preferences: Vec<PlatformPreference>,
     pub kwallet_ready: bool,
     pub last_synced_seq_id: i64,
     synced_server_url: String,
@@ -249,6 +250,14 @@ impl AppState {
                 platform,
                 enabled: false,
                 health: PlatformHealth::new(platform),
+            })
+            .collect();
+        let platform_preferences = Platform::ALL
+            .into_iter()
+            .map(|platform| PlatformPreference {
+                platform,
+                enabled: true,
+                alerts_muted: false,
             })
             .collect();
         let quiet = QuietHoursConfig::default();
@@ -292,6 +301,7 @@ impl AppState {
             server_health: None,
             connection_state: ServerConnectionState::Disconnected,
             local_fallbacks,
+            platform_preferences,
             kwallet_ready: true,
             last_synced_seq_id: 0,
             synced_server_url: "http://100.64.0.1:8787".to_string(),
@@ -635,6 +645,12 @@ impl AppState {
         }
         if let Ok(fallbacks) = engine.store.list_local_fallback() {
             self.local_fallbacks = fallbacks;
+        }
+        if let Ok(prefs) = engine.store.list_platform_preferences() {
+            self.platform_preferences = prefs;
+        }
+        for msg in engine.drain_pending_toasts() {
+            self.push_toast(msg, None);
         }
         self.server_health = engine.cached_server_health();
         self.connection_state = engine.connection_state();
@@ -1404,7 +1420,48 @@ impl AppState {
         );
     }
 
+    pub fn is_platform_enabled(&self, platform: Platform) -> bool {
+        self.platform_preferences
+            .iter()
+            .find(|p| p.platform == platform)
+            .is_none_or(|p| p.enabled)
+    }
+
+    pub fn toggle_platform_enabled(&mut self, platform: Platform) {
+        let next = !self.is_platform_enabled(platform);
+        if let Some(pref) = self
+            .platform_preferences
+            .iter_mut()
+            .find(|p| p.platform == platform)
+        {
+            pref.enabled = next;
+        } else {
+            self.platform_preferences.push(PlatformPreference {
+                platform,
+                enabled: next,
+                alerts_muted: false,
+            });
+        }
+        if let (Some(engine), Some(rt)) = (&self.engine, &self.tokio_handle) {
+            let eng = engine.clone();
+            rt.spawn(async move {
+                let _ = eng.set_platform_enabled(platform, next).await;
+            });
+        }
+        self.push_toast(
+            format!(
+                "{} {}",
+                platform.display_name(),
+                if next { "enabled" } else { "disabled" }
+            ),
+            None,
+        );
+    }
+
     pub fn toggle_local_fallback(&mut self, platform: Platform) {
+        if !self.is_platform_enabled(platform) {
+            return;
+        }
         let next = self
             .local_fallbacks
             .iter()

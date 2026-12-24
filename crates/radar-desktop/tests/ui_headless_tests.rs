@@ -1488,3 +1488,117 @@ fn detail_pane_displays_raw_category_or_uncategorized_for_missing_blank_and_lega
     rt.frame(0.0);
     assert!(text_inside(&rt, "inbox-meta-strip").contains("Uncategorized"));
 }
+
+#[test]
+fn sources_enabled_toggle_disabled_state_precedence_warnings_and_sidebar_hollow_ring() {
+    let env = Env {
+        system_dark: true,
+        scale: 1.0,
+    };
+    let mut s = init_demo();
+    // Demo data has:
+    // - Mostaql: Warning ("AWS WAF challenge"), Local IP off
+    // - Khamsat: Backoff ("Backoff 60s"), Local IP off
+    // - Nafezly: Local IP on (Healthy locally)
+    // - Kafiil: Healthy, Local IP off
+    s.open_settings(SettingsTab::Sources);
+    let mut rt = Runtime::new(s, view, (1280.0, 800.0), env);
+    rt.poll = Some(poll);
+    rt.frame(0.0);
+
+    // Sources tab initially shows warning dot because Mostaql is Warning and Khamsat is Backoff.
+    assert!(has_elem(&rt, "settings-tab-sources-dot"));
+    let initial_mostaql_txt = text_inside(&rt, "health-row-mostaql");
+    assert!(
+        initial_mostaql_txt.contains("HTTP 202") && initial_mostaql_txt.contains("3 blocks"),
+        "expected warning status line on Mostaql, got: {initial_mostaql_txt}"
+    );
+    assert!(has_elem(&rt, "status-dot-mostaql"));
+    assert!(has_elem(&rt, "sidebar-status-dot-mostaql"));
+
+    // Disable Mostaql: warning text clears immediately, hollow ring appears, toast shown.
+    tap(&mut rt, "src-enabled-mostaql");
+    assert!(!rt.state.is_platform_enabled(Platform::Mostaql));
+    assert!(has_elem(&rt, "status-ring-mostaql"));
+    assert!(!has_elem(&rt, "status-dot-mostaql"));
+    assert!(has_elem(&rt, "sidebar-status-ring-mostaql"));
+    assert!(!has_elem(&rt, "sidebar-status-dot-mostaql"));
+    let ring = elem_of(&rt, "status-ring-mostaql");
+    assert_eq!(ring.fill.a, 0.0, "disabled ring must be hollow");
+    let mostaql_txt = text_inside(&rt, "health-row-mostaql");
+    assert!(mostaql_txt.contains("Disabled"), "got: {mostaql_txt}");
+    assert!(!mostaql_txt.contains("HTTP 202") && !mostaql_txt.contains("3 blocks"));
+    assert_eq!(
+        rt.state.toasts.entries()[0].options.message,
+        "Mostaql disabled"
+    );
+
+    // Disable Nafezly (which has Local IP saved ON): Local IP switch becomes disabled and ignores clicks,
+    // while preserving its saved true value across disable and re-enable.
+    assert!(
+        rt.state
+            .local_fallbacks
+            .iter()
+            .find(|e| e.platform == Platform::Nafezly)
+            .unwrap()
+            .enabled
+    );
+    tap(&mut rt, "src-enabled-nafezly");
+    assert!(!rt.state.is_platform_enabled(Platform::Nafezly));
+    assert!(text_inside(&rt, "health-row-nafezly").contains("Local IP saved"));
+    assert!(elem_of(&rt, "fb-nafezly").disabled);
+    tap(&mut rt, "fb-nafezly");
+    assert!(
+        rt.state
+            .local_fallbacks
+            .iter()
+            .find(|e| e.platform == Platform::Nafezly)
+            .unwrap()
+            .enabled,
+        "clicking disabled Local IP switch must preserve saved value"
+    );
+
+    // Disabled takes precedence over Paused when global_paused is active.
+    rt.update(|st, _| {
+        st.server_health.as_mut().unwrap().config.global_paused = true;
+    });
+    rt.frame(0.0);
+    let mostaql_paused = text_inside(&rt, "health-row-mostaql");
+    let kafiil_paused = text_inside(&rt, "health-row-kafiil");
+    assert!(mostaql_paused.contains("Disabled"));
+    assert!(!mostaql_paused.contains("Paused"));
+    assert!(kafiil_paused.contains("Paused"));
+
+    // Disable remaining platforms -> all four Disabled, neutral state, NO Sources tab warning dot.
+    tap(&mut rt, "src-enabled-khamsat");
+    tap(&mut rt, "src-enabled-kafiil");
+    assert!(!has_elem(&rt, "settings-tab-sources-dot"));
+    for plat in Platform::ALL {
+        assert!(!rt.state.is_platform_enabled(plat));
+        assert!(has_elem(&rt, &format!("status-ring-{}", plat.as_str())));
+        assert!(has_elem(
+            &rt,
+            &format!("sidebar-status-ring-{}", plat.as_str())
+        ));
+    }
+
+    // Re-enable Nafezly -> Local IP switch is active again and still ON.
+    tap(&mut rt, "src-enabled-nafezly");
+    assert!(rt.state.is_platform_enabled(Platform::Nafezly));
+    assert!(!elem_of(&rt, "fb-nafezly").disabled);
+    assert!(
+        rt.state
+            .local_fallbacks
+            .iter()
+            .find(|e| e.platform == Platform::Nafezly)
+            .unwrap()
+            .enabled
+    );
+
+    // Close Settings and verify clicking a disabled sidebar source still filters existing stored jobs.
+    tap(&mut rt, "settings-close-btn");
+    tap(&mut rt, "plat-mostaql");
+    assert_eq!(rt.state.platform_filter, Some(Platform::Mostaql));
+    assert!(has_elem(&rt, "job-row-1"));
+    assert!(!has_elem(&rt, "job-row-2"));
+}

@@ -5,7 +5,10 @@ use radar_core::{
     ScrapedJob, ServerHealthSnapshot, TransportError,
 };
 use radar_desktop::ui::state::AppState as DesktopUiState;
-use radar_desktop::{DesktopEngine, SecretStore, ServerConnectionState, validate_server_url};
+use radar_desktop::{
+    DesktopEngine, PlatformSyncOutcome, SecretStore, ServerConnectionState,
+    desired_server_platform_enabled, validate_server_url,
+};
 use radar_server::{AppState, build_router};
 use radar_storage::{DesktopStore, JobListFilter, ServerStore};
 use std::collections::BTreeMap;
@@ -1019,4 +1022,488 @@ async fn health_warnings_bypass_alerts_paused_outside_quiet_hours_and_suppress_d
         .await
         .unwrap();
     assert_eq!(sink.health_warnings.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn disabled_platform_drops_sse_and_catchup_jobs_advances_cursor_and_suppresses_warnings() {
+    let dir = tempdir().unwrap();
+    let server_store = ServerStore::open(dir.path().join("server.db")).unwrap();
+    let desktop_store = DesktopStore::open(dir.path().join("desktop.db")).unwrap();
+    let clock = FakeClock::new(Utc.with_ymd_and_hms(2026, 12, 23, 10, 0, 0).unwrap());
+    let sink = Arc::new(RecordingSink::default());
+
+    desktop_store
+        .set_platform_enabled(Platform::Mostaql, false)
+        .unwrap();
+
+    // Catch-up: seq 1 (Mostaql, disabled), seq 2 (Kafiil, enabled), seq 3 (Mostaql, disabled).
+    server_store
+        .insert_job_if_unseen(&make_sample_scraped_job(
+            Platform::Mostaql,
+            "1",
+            "Dropped 1",
+        ))
+        .unwrap();
+    server_store
+        .insert_job_if_unseen(&make_sample_scraped_job(Platform::Kafiil, "2", "Kept 2"))
+        .unwrap();
+    server_store
+        .insert_job_if_unseen(&make_sample_scraped_job(
+            Platform::Mostaql,
+            "3",
+            "Dropped 3",
+        ))
+        .unwrap();
+
+    let server_state = Arc::new(AppState::new(
+        server_store,
+        Arc::new(FixtureTransport),
+        clock.clone(),
+    ));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    let server_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, build_router(server_state)).await;
+    });
+
+    desktop_store.set_server_base_url(&base_url).unwrap();
+    let engine = DesktopEngine::new(
+        desktop_store.clone(),
+        Arc::new(FixtureTransport),
+        clock.clone(),
+        sink.clone(),
+    );
+
+    let inserted = engine.catch_up_once().await.unwrap();
+    assert_eq!(inserted, 1);
+    assert_eq!(
+        desktop_store.get_sync_state().unwrap().last_synced_seq_id,
+        3
+    );
+    assert!(
+        desktop_store
+            .list_jobs(JobListFilter::All, Some(Platform::Mostaql), 50)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        desktop_store
+            .list_jobs(JobListFilter::All, Some(Platform::Kafiil), 50)
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // Live SSE job for disabled platform is dropped while cursor advances past seq 4.
+    let sse_job = serde_json::to_string(&radar_core::ServerEvent::Job {
+        job: Box::new(radar_core::ServerJob {
+            seq_id: 4,
+            job: make_sample_scraped_job(Platform::Mostaql, "4", "SSE dropped"),
+        }),
+    })
+    .unwrap();
+    engine.handle_sse_data(&sse_job);
+    assert_eq!(
+        desktop_store.get_sync_state().unwrap().last_synced_seq_id,
+        4
+    );
+    assert!(
+        desktop_store
+            .list_jobs(JobListFilter::All, Some(Platform::Mostaql), 50)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(sink.job_notifications.lock().unwrap().is_empty());
+
+    // In-flight HealthWarning for disabled platform is suppressed (SSE + direct).
+    let warning = HealthWarning {
+        platform: Platform::Mostaql,
+        kind: radar_core::WarningKind::ConsecutiveHttpBlocks,
+        consecutive_count: 3,
+        last_http_status: Some(403),
+        message: "blocked".into(),
+        occurred_at: clock.now_utc(),
+        from_local_fallback: false,
+    };
+    let health_event = serde_json::to_string(&radar_core::ServerEvent::Health {
+        health: radar_core::PlatformHealth {
+            status: radar_core::HealthStatus::Warning,
+            ..radar_core::PlatformHealth::new(Platform::Mostaql)
+        },
+        warning: Some(warning.clone()),
+    })
+    .unwrap();
+    engine.handle_sse_data(&health_event);
+    engine.emit_warning_direct(&warning);
+    assert!(sink.health_warnings.lock().unwrap().is_empty());
+
+    // ServerEvent::Config must NOT overwrite desktop enabled or Local IP flags.
+    desktop_store
+        .set_local_fallback(Platform::Nafezly, true)
+        .unwrap();
+    let cfg_event = serde_json::to_string(&radar_core::ServerEvent::Config {
+        config: radar_core::ServerConfig {
+            window_start_eet: "09:00".into(),
+            window_end_eet: "21:00".into(),
+            global_paused: false,
+            enabled_platforms: vec![Platform::Mostaql, Platform::Nafezly],
+        },
+    })
+    .unwrap();
+    engine.handle_sse_data(&cfg_event);
+    assert!(
+        !desktop_store
+            .is_platform_enabled(Platform::Mostaql)
+            .unwrap()
+    );
+    assert!(
+        desktop_store
+            .list_local_fallback()
+            .unwrap()
+            .into_iter()
+            .find(|e| e.platform == Platform::Nafezly)
+            .unwrap()
+            .enabled
+    );
+
+    server_task.abort();
+}
+
+#[tokio::test]
+async fn toggles_derive_server_state_skip_disabled_local_polling_and_handle_offline() {
+    let dir = tempdir().unwrap();
+    let server_store = ServerStore::open(dir.path().join("server.db")).unwrap();
+    let desktop_store = DesktopStore::open(dir.path().join("desktop.db")).unwrap();
+    let clock = FakeClock::new(Utc.with_ymd_and_hms(2026, 12, 23, 10, 0, 0).unwrap());
+    let sink = Arc::new(RecordingSink::default());
+
+    let req_count = Arc::new(Mutex::new(0usize));
+    struct CountingTransport {
+        hits: Arc<Mutex<usize>>,
+    }
+    impl HttpTransport for CountingTransport {
+        fn get(&self, req: HttpRequest) -> BoxFuture<'_, Result<HttpResponse, TransportError>> {
+            *self.hits.lock().unwrap() += 1;
+            Box::pin(async move {
+                Ok(HttpResponse {
+                    status: 200,
+                    url: req.url,
+                    headers: BTreeMap::new(),
+                    body: NAFEZLY_LIST.to_string(),
+                })
+            })
+        }
+    }
+    let transport = Arc::new(CountingTransport {
+        hits: Arc::clone(&req_count),
+    });
+
+    let server_state = Arc::new(AppState::new(
+        server_store.clone(),
+        transport.clone(),
+        clock.clone(),
+    ));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    let server_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, build_router(server_state)).await;
+    });
+
+    desktop_store.set_server_base_url(&base_url).unwrap();
+    let engine = DesktopEngine::new(desktop_store.clone(), transport, clock, sink);
+
+    // Check all 4 truth-table combinations via set_platform_enabled + set_platform_local_fallback.
+    assert!(desired_server_platform_enabled(true, false));
+    assert!(!desired_server_platform_enabled(true, true));
+    assert!(!desired_server_platform_enabled(false, false));
+    assert!(!desired_server_platform_enabled(false, true));
+
+    // enabled=true, local=true -> server=false
+    assert!(matches!(
+        engine
+            .set_platform_local_fallback(Platform::Nafezly, true)
+            .await
+            .unwrap(),
+        PlatformSyncOutcome::Synced(_)
+    ));
+    assert!(
+        !server_store
+            .get_config()
+            .unwrap()
+            .is_platform_enabled(Platform::Nafezly)
+    );
+
+    // enabled=false, local=true -> server=false, local poll MUST be skipped (0 HTTP hits).
+    engine
+        .set_platform_enabled(Platform::Nafezly, false)
+        .await
+        .unwrap();
+    assert!(
+        !server_store
+            .get_config()
+            .unwrap()
+            .is_platform_enabled(Platform::Nafezly)
+    );
+    let hits_before = *req_count.lock().unwrap();
+    assert_eq!(
+        engine
+            .poll_local_fallback_once(Platform::Nafezly)
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(*req_count.lock().unwrap(), hits_before);
+
+    // enabled=false, local=false -> server=false
+    engine
+        .set_platform_local_fallback(Platform::Nafezly, false)
+        .await
+        .unwrap();
+    assert!(
+        !server_store
+            .get_config()
+            .unwrap()
+            .is_platform_enabled(Platform::Nafezly)
+    );
+
+    // enabled=true, local=false -> server=true
+    engine
+        .set_platform_enabled(Platform::Nafezly, true)
+        .await
+        .unwrap();
+    assert!(
+        server_store
+            .get_config()
+            .unwrap()
+            .is_platform_enabled(Platform::Nafezly)
+    );
+
+    // Offline server: local state stays saved and neutral toast is queued.
+    let dead_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dead_url = format!("http://{}", dead_listener.local_addr().unwrap());
+    drop(dead_listener);
+    engine.set_server_url(&dead_url).unwrap();
+    let outcome = engine
+        .set_platform_enabled(Platform::Mostaql, false)
+        .await
+        .unwrap();
+    assert!(matches!(
+        outcome,
+        PlatformSyncOutcome::SavedLocallyOffline(_)
+    ));
+    assert!(
+        !desktop_store
+            .is_platform_enabled(Platform::Mostaql)
+            .unwrap()
+    );
+    let toasts = engine.drain_pending_toasts();
+    assert!(
+        toasts
+            .iter()
+            .any(|t| t.contains("saved locally") && t.contains("reconnect")),
+        "expected offline toast, got {toasts:?}"
+    );
+
+    server_task.abort();
+}
+
+#[tokio::test]
+async fn reenable_with_local_ip_quiet_seeds_across_failures_suppresses_summary_and_keeps_server_paused()
+ {
+    let dir = tempdir().unwrap();
+    let server_store = ServerStore::open(dir.path().join("server.db")).unwrap();
+    let desktop_store = DesktopStore::open(dir.path().join("desktop.db")).unwrap();
+    let clock = FakeClock::new(Utc.with_ymd_and_hms(2026, 12, 23, 10, 0, 0).unwrap());
+    let transport = NafezlyBatchTransport::new(4, 900);
+    let sink = Arc::new(RecordingSink::default());
+
+    let server_state = Arc::new(AppState::new(
+        server_store.clone(),
+        transport.clone(),
+        clock.clone(),
+    ));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    let server_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, build_router(server_state)).await;
+    });
+
+    desktop_store.set_server_base_url(&base_url).unwrap();
+    desktop_store
+        .set_local_fallback(Platform::Nafezly, true)
+        .unwrap();
+    desktop_store
+        .set_platform_enabled(Platform::Nafezly, false)
+        .unwrap();
+    // Server starts with Nafezly enabled so we verify re-enable sends enabled=false.
+    server_store
+        .set_platform_enabled(Platform::Nafezly, true)
+        .unwrap();
+
+    let engine = DesktopEngine::new(
+        desktop_store.clone(),
+        transport.clone(),
+        clock.clone(),
+        sink.clone(),
+    );
+
+    // 1. Re-enable while transport fails (HTTP 500):
+    //    - server is paused (enabled=false)
+    //    - immediate poll runs and fails
+    //    - quiet-seed stays armed!
+    transport.set_status(500);
+    engine
+        .set_platform_enabled(Platform::Nafezly, true)
+        .await
+        .unwrap();
+    assert!(
+        !server_store
+            .get_config()
+            .unwrap()
+            .is_platform_enabled(Platform::Nafezly)
+    );
+    assert!(engine.is_quiet_seed_armed(Platform::Nafezly));
+
+    // 2. First successful poll returns 4 unseen alert-eligible jobs (zero active profiles):
+    //    - all 4 are saved with NotificationState::SuppressedCatchUp and is_matched=false
+    //    - BOTH notify_job and notify_job_summary are skipped!
+    //    - quiet-seed clears after success!
+    transport.set_listing(4, 900);
+    let seeded = engine
+        .poll_local_fallback_once(Platform::Nafezly)
+        .await
+        .unwrap();
+    assert_eq!(seeded, 4);
+    assert!(!engine.is_quiet_seed_armed(Platform::Nafezly));
+    assert!(sink.job_notifications.lock().unwrap().is_empty());
+    assert!(sink.summary_notifications.lock().unwrap().is_empty());
+    let first_batch = desktop_store
+        .list_jobs(JobListFilter::All, Some(Platform::Nafezly), 20)
+        .unwrap();
+    assert_eq!(first_batch.len(), 4);
+    assert!(
+        first_batch
+            .iter()
+            .all(|j| j.notification_state == NotificationState::SuppressedCatchUp && !j.is_matched)
+    );
+
+    // 3. Subsequent poll returns 2 brand-new jobs -> notifies normally!
+    transport.set_listing(2, 950);
+    let live_count = engine
+        .poll_local_fallback_once(Platform::Nafezly)
+        .await
+        .unwrap();
+    assert_eq!(live_count, 2);
+    assert_eq!(sink.job_notifications.lock().unwrap().len(), 2);
+
+    server_task.abort();
+}
+
+#[tokio::test]
+async fn reconcile_fetches_fresh_snapshot_puts_only_mismatches_and_isolates_failures() {
+    use axum::extract::Path as AxumPath;
+    use axum::http::StatusCode;
+    use axum::routing::{get, put};
+    use axum::{Json, Router};
+
+    let put_calls: Arc<Mutex<Vec<(String, bool)>>> = Arc::new(Mutex::new(Vec::new()));
+    let health_hits = Arc::new(Mutex::new(0usize));
+
+    let puts_clone = Arc::clone(&put_calls);
+    let hits_clone = Arc::clone(&health_hits);
+
+    let app = Router::new()
+        .route(
+            "/health",
+            get(move || {
+                let hits = Arc::clone(&hits_clone);
+                async move {
+                    *hits.lock().unwrap() += 1;
+                    Json(ServerHealthSnapshot {
+                        config: radar_core::ServerConfig {
+                            window_start_eet: "09:00".into(),
+                            window_end_eet: "21:00".into(),
+                            global_paused: false,
+                            // Server thinks Mostaql=true (mismatch vs disabled),
+                            // Khamsat=false (mismatch vs enabled),
+                            // Nafezly=false (matches Local IP saved on!),
+                            // Kafiil=true (matches enabled!).
+                            enabled_platforms: vec![Platform::Mostaql, Platform::Kafiil],
+                        },
+                        platforms: Platform::ALL
+                            .into_iter()
+                            .map(radar_core::PlatformHealth::new)
+                            .collect(),
+                        latest_seq_id: 0,
+                        total_jobs: 0,
+                        server_time: Utc.with_ymd_and_hms(2026, 12, 23, 10, 0, 0).unwrap(),
+                    })
+                }
+            }),
+        )
+        .route(
+            "/control/platforms/{platform}",
+            put(
+                move |AxumPath(plat): AxumPath<String>,
+                      Json(body): Json<radar_core::PlatformToggleRequest>| {
+                    let puts = Arc::clone(&puts_clone);
+                    async move {
+                        puts.lock().unwrap().push((plat.clone(), body.enabled));
+                        // Fail the FIRST mismatched PUT (mostaql) to ensure khamsat still reconciles.
+                        if plat == "mostaql" {
+                            return (
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                "transient failure".to_string(),
+                            );
+                        }
+                        (
+                            StatusCode::OK,
+                            serde_json::to_string(&radar_core::ServerConfig {
+                                window_start_eet: "09:00".into(),
+                                window_end_eet: "21:00".into(),
+                                global_paused: false,
+                                enabled_platforms: vec![Platform::Khamsat, Platform::Kafiil],
+                            })
+                            .unwrap(),
+                        )
+                    }
+                },
+            ),
+        );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    let server_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let dir = tempdir().unwrap();
+    let store = DesktopStore::open(dir.path().join("desktop.db")).unwrap();
+    store.set_server_base_url(&base_url).unwrap();
+    store
+        .set_platform_enabled(Platform::Mostaql, false)
+        .unwrap();
+    store.set_platform_enabled(Platform::Khamsat, true).unwrap();
+    store.set_local_fallback(Platform::Nafezly, true).unwrap();
+
+    let clock = FakeClock::new(Utc.with_ymd_and_hms(2026, 12, 23, 10, 0, 0).unwrap());
+    let engine = DesktopEngine::new(
+        store,
+        Arc::new(FixtureTransport),
+        clock,
+        Arc::new(RecordingSink::default()),
+    );
+
+    let reconciled = engine.reconcile_platforms_with_server().await.unwrap();
+    assert_eq!(*health_hits.lock().unwrap(), 1);
+    assert_eq!(reconciled, 1);
+    assert_eq!(
+        *put_calls.lock().unwrap(),
+        vec![
+            ("mostaql".to_string(), false),
+            ("khamsat".to_string(), true)
+        ]
+    );
+
+    server_task.abort();
 }

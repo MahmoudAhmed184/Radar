@@ -7,8 +7,8 @@ pub mod theme;
 use crate::engine::ServerConnectionState;
 use crate::ui::state::{AlertDeliveryStatus, AppState, SettingsTab, SidebarView};
 use crate::ui::theme::{
-    bookmark_icon, danger_color, health_dot_color, platform_tile, resolve_dark, status_dot,
-    success_color, warning_color,
+    bookmark_icon, danger_color, health_dot_color, hollow_status_ring, platform_tile, resolve_dark,
+    status_dot, success_color, warning_color,
 };
 use chrono::{DateTime, Utc};
 use radar_core::{HealthStatus, Platform};
@@ -25,6 +25,9 @@ use rune_theme_opencode::icons as ic;
 use std::time::Duration;
 
 fn platform_effective_health(s: &AppState, plat: Platform) -> HealthStatus {
+    if !s.is_platform_enabled(plat) {
+        return HealthStatus::Disabled;
+    }
     let local_entry = s.local_fallbacks.iter().find(|e| e.platform == plat);
     if local_entry.is_some_and(|e| e.enabled) {
         return local_entry
@@ -38,10 +41,17 @@ fn platform_effective_health(s: &AppState, plat: Platform) -> HealthStatus {
         .unwrap_or(HealthStatus::Idle)
 }
 
-fn platform_row_status(st: HealthStatus, k: &Kit) -> RowStatus {
+fn platform_row_status(plat: Platform, st: HealthStatus, k: &Kit) -> RowStatus {
     match st {
         HealthStatus::Backoff => RowStatus::Attention,
-        other => RowStatus::Other(status_dot(health_dot_color(other, k), 7.0)),
+        HealthStatus::Disabled => RowStatus::Other(
+            hollow_status_ring(health_dot_color(st, k), 7.0)
+                .key(format!("sidebar-status-ring-{}", plat.as_str())),
+        ),
+        other => RowStatus::Other(
+            status_dot(health_dot_color(other, k), 7.0)
+                .key(format!("sidebar-status-dot-{}", plat.as_str())),
+        ),
     }
 }
 
@@ -509,23 +519,24 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
             Platform::Nafezly => "plat-nafezly",
             Platform::Kafiil => "plat-kafiil",
         };
+        let enabled = s.is_platform_enabled(plat);
         let st = platform_effective_health(s, plat);
-        source_rows.push(
-            SidebarRow::new(plat.display_name())
-                .avatar(platform_tile(plat, 16.0, k))
-                .selected(s.platform_filter == Some(plat))
-                .status(platform_row_status(st, k))
-                .on_select(move |app: &mut AppState, _| {
-                    app.platform_filter = if app.platform_filter == Some(plat) {
-                        None
-                    } else {
-                        Some(plat)
-                    };
-                    app.ensure_valid_selection();
-                })
-                .build(k)
-                .key(key),
-        );
+        let tile = platform_tile(plat, 16.0, k);
+        let row_el = SidebarRow::new(plat.display_name())
+            .avatar(if enabled { tile } else { tile.opacity(0.45) })
+            .selected(s.platform_filter == Some(plat))
+            .status(platform_row_status(plat, st, k))
+            .on_select(move |app: &mut AppState, _| {
+                app.platform_filter = if app.platform_filter == Some(plat) {
+                    None
+                } else {
+                    Some(plat)
+                };
+                app.ensure_valid_selection();
+            })
+            .build(k)
+            .key(key);
+        source_rows.push(if enabled { row_el } else { row_el.opacity(0.6) });
     }
 
     let sources_section = SidebarSection::new("Sources")

@@ -802,3 +802,148 @@ fn desktop_store_reevaluates_jobs_on_category_profile_create_update_delete() {
         3
     );
 }
+
+#[test]
+fn platform_preferences_migration_seeds_all_enabled_ignoring_server_config_and_persists_independently()
+ {
+    let dir = tempdir().unwrap();
+    let legacy_path = dir.path().join("legacy_prefs.db");
+
+    // Simulate an existing DB that has server_config.enabled_platforms omitting 3 platforms
+    // and local_fallback_config enabled on Mostaql/Nafezly.
+    {
+        let conn = rusqlite::Connection::open(&legacy_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE server_config (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                window_start_eet TEXT NOT NULL,
+                window_end_eet TEXT NOT NULL,
+                global_paused INTEGER NOT NULL DEFAULT 0,
+                enabled_platforms_json TEXT NOT NULL
+            );
+            INSERT INTO server_config (id, window_start_eet, window_end_eet, global_paused, enabled_platforms_json)
+            VALUES (1, '09:00', '21:00', 0, '[\"kafiil\"]');
+
+            CREATE TABLE local_fallback_config (
+                platform TEXT PRIMARY KEY,
+                enabled INTEGER NOT NULL DEFAULT 0,
+                status TEXT NOT NULL DEFAULT 'idle',
+                last_check_at TEXT,
+                last_success_at TEXT,
+                last_http_status INTEGER,
+                consecutive_http_failures INTEGER NOT NULL DEFAULT 0,
+                consecutive_zero_parses INTEGER NOT NULL DEFAULT 0,
+                backoff_until TEXT,
+                last_etag TEXT,
+                last_modified TEXT,
+                last_error TEXT,
+                total_inserted INTEGER NOT NULL DEFAULT 0
+            );
+            INSERT INTO local_fallback_config (platform, enabled, status) VALUES
+                ('mostaql', 1, 'healthy'),
+                ('khamsat', 0, 'idle'),
+                ('nafezly', 1, 'healthy'),
+                ('kafiil', 0, 'idle');",
+        )
+        .unwrap();
+    }
+
+    let store = DesktopStore::open(&legacy_path).unwrap();
+    let prefs = store.list_platform_preferences().unwrap();
+    assert_eq!(prefs.len(), 4);
+    for p in Platform::ALL {
+        assert!(
+            store.is_platform_enabled(p).unwrap(),
+            "migration must seed {p} enabled regardless of server_config.enabled_platforms"
+        );
+        let entry = prefs.iter().find(|x| x.platform == p).unwrap();
+        assert!(entry.enabled);
+        assert!(!entry.alerts_muted);
+    }
+
+    // Seed a job and a filter profile to verify disabling leaves both untouched.
+    let profile = store
+        .create_filter_profile(&FilterProfile {
+            name: "Mostaql Rust".into(),
+            enabled: true,
+            platforms: vec![Platform::Mostaql],
+            include_keywords: vec!["rust".into()],
+            ..FilterProfile::default()
+        })
+        .unwrap();
+    let saved_job = store
+        .insert_incoming_job(
+            &make_job(Platform::Mostaql, "777", "Rust migration task"),
+            JobSource::Server,
+            Some(5),
+            &[profile.id],
+            NotificationState::Dispatched,
+        )
+        .unwrap()
+        .unwrap();
+
+    // Disable Mostaql: Local IP stays enabled, jobs and filter_profiles stay intact.
+    store
+        .set_platform_enabled(Platform::Mostaql, false)
+        .unwrap();
+    assert!(!store.is_platform_enabled(Platform::Mostaql).unwrap());
+    assert!(
+        store
+            .list_local_fallback()
+            .unwrap()
+            .into_iter()
+            .find(|e| e.platform == Platform::Mostaql)
+            .unwrap()
+            .enabled
+    );
+    assert_eq!(
+        store
+            .list_jobs(JobListFilter::Inbox, Some(Platform::Mostaql), 10)
+            .unwrap(),
+        vec![saved_job.clone()]
+    );
+    assert_eq!(store.list_filter_profiles().unwrap(), vec![profile.clone()]);
+
+    // Toggle Local IP independently while Mostaql stays disabled.
+    store.set_local_fallback(Platform::Mostaql, false).unwrap();
+    assert!(!store.is_platform_enabled(Platform::Mostaql).unwrap());
+    store.set_local_fallback(Platform::Mostaql, true).unwrap();
+    assert!(!store.is_platform_enabled(Platform::Mostaql).unwrap());
+
+    // Monotonic cursor advancement works without inserting jobs.
+    store.advance_last_synced_seq_id(12).unwrap();
+    assert_eq!(store.get_sync_state().unwrap().last_synced_seq_id, 12);
+    store.advance_last_synced_seq_id(4).unwrap();
+    assert_eq!(store.get_sync_state().unwrap().last_synced_seq_id, 12);
+
+    // Reopen persists independent states and preserves alerts_muted.
+    {
+        let conn = rusqlite::Connection::open(&legacy_path).unwrap();
+        conn.execute(
+            "UPDATE platform_preferences SET alerts_muted = 1 WHERE platform = 'mostaql'",
+            [],
+        )
+        .unwrap();
+    }
+    let reopened = DesktopStore::open(&legacy_path).unwrap();
+    reopened
+        .set_platform_enabled(Platform::Mostaql, true)
+        .unwrap();
+    let mostaql_pref = reopened
+        .list_platform_preferences()
+        .unwrap()
+        .into_iter()
+        .find(|p| p.platform == Platform::Mostaql)
+        .unwrap();
+    assert!(mostaql_pref.enabled);
+    assert!(mostaql_pref.alerts_muted);
+    assert!(
+        reopened
+            .list_local_fallback()
+            .unwrap()
+            .into_iter()
+            .find(|e| e.platform == Platform::Mostaql)
+            .unwrap()
+            .enabled
+    );
+}

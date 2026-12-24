@@ -8,6 +8,7 @@ use radar_core::{
     is_within_eet_window, next_jittered_poll_interval,
 };
 use radar_storage::DesktopStore;
+use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::watch;
@@ -15,6 +16,18 @@ use tracing::{info, warn};
 
 /// Optional UI wake callback notified whenever background sync or local fallback changes state.
 pub type UiWake = Arc<dyn Fn() + Send + Sync>;
+
+/// Explicit outcome of syncing a desktop platform toggle to the Tailscale server.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PlatformSyncOutcome {
+    Synced(ServerConfig),
+    SavedLocallyOffline(String),
+}
+
+/// Single rule deriving desired remote server scraping state in Tailscale server mode.
+pub fn desired_server_platform_enabled(platform_enabled: bool, local_ip_enabled: bool) -> bool {
+    platform_enabled && !local_ip_enabled
+}
 
 /// Explicit remote-server connection lifecycle (mirroring `anomalyco/rune` fetch `Status`
 /// paired with a monotonic generation guard so stale responses are ignored).
@@ -67,6 +80,8 @@ pub struct DesktopEngine {
     api_client: Option<wreq::Client>,
     sse_client: Option<wreq::Client>,
     tracker: Arc<Mutex<ConnectionTracker>>,
+    quiet_seed: Arc<Mutex<BTreeSet<Platform>>>,
+    pending_toasts: Arc<Mutex<Vec<String>>>,
     url_changed_tx: Arc<watch::Sender<u64>>,
     ui_wake: Arc<Mutex<Option<UiWake>>>,
 }
@@ -98,6 +113,8 @@ impl DesktopEngine {
             api_client,
             sse_client,
             tracker: Arc::new(Mutex::new(ConnectionTracker::new())),
+            quiet_seed: Arc::new(Mutex::new(BTreeSet::new())),
+            pending_toasts: Arc::new(Mutex::new(Vec::new())),
             url_changed_tx: Arc::new(url_changed_tx),
             ui_wake: Arc::new(Mutex::new(None)),
         }
@@ -157,6 +174,51 @@ impl DesktopEngine {
     pub fn latest_status_message(&self) -> Option<(u64, String)> {
         let t = self.tracker.lock().expect("connection tracker mutex");
         t.status_message.as_ref().map(|m| (t.status_seq, m.clone()))
+    }
+
+    pub fn push_toast(&self, message: impl Into<String>) {
+        self.pending_toasts
+            .lock()
+            .expect("pending_toasts mutex")
+            .push(message.into());
+        self.notify_ui();
+    }
+
+    pub fn drain_pending_toasts(&self) -> Vec<String> {
+        std::mem::take(&mut *self.pending_toasts.lock().expect("pending_toasts mutex"))
+    }
+
+    pub fn is_platform_enabled(&self, platform: Platform) -> bool {
+        self.store.is_platform_enabled(platform).unwrap_or(true)
+    }
+
+    fn is_local_ip_enabled(&self, platform: Platform) -> bool {
+        self.store
+            .list_local_fallback()
+            .ok()
+            .and_then(|entries| entries.into_iter().find(|e| e.platform == platform))
+            .is_some_and(|e| e.enabled)
+    }
+
+    pub fn is_quiet_seed_armed(&self, platform: Platform) -> bool {
+        self.quiet_seed
+            .lock()
+            .expect("quiet_seed mutex")
+            .contains(&platform)
+    }
+
+    fn arm_quiet_seed(&self, platform: Platform) {
+        self.quiet_seed
+            .lock()
+            .expect("quiet_seed mutex")
+            .insert(platform);
+    }
+
+    fn clear_quiet_seed(&self, platform: Platform) {
+        self.quiet_seed
+            .lock()
+            .expect("quiet_seed mutex")
+            .remove(&platform);
     }
 
     fn current_generation(&self) -> u64 {
@@ -301,6 +363,20 @@ impl DesktopEngine {
         mode: NotificationDispatchMode,
         notify_immediately: bool,
     ) -> Result<Option<DesktopJob>, String> {
+        if !self
+            .store
+            .is_platform_enabled(job.platform)
+            .map_err(|e| e.to_string())?
+        {
+            // Drop disabled-platform jobs before inserting/notifying, while still advancing cursor.
+            if let Some(seq_id) = server_seq_id {
+                self.store
+                    .advance_last_synced_seq_id(seq_id)
+                    .map_err(|e| e.to_string())?;
+            }
+            return Ok(None);
+        }
+
         let (profiles, sync, quiet) = self
             .store
             .get_ingestion_context()
@@ -450,14 +526,14 @@ impl DesktopEngine {
         }
     }
 
-    /// Runs a health check first (fast-fail when unreachable) followed by job catch-up
-    /// for a specific URL generation, surfacing any failure in connection state and status.
+    /// Runs a fresh health check + platform state reconciliation first (fast-fail when
+    /// unreachable) followed by job catch-up for a specific URL generation.
     pub async fn connect_for_generation(&self, generation: u64, url: String) {
         if let Err(err) = self
-            .fetch_server_health_for_generation(generation, &url)
+            .reconcile_platforms_for_generation(generation, &url)
             .await
         {
-            warn!(url = %url, error = %err, "server health check failed");
+            warn!(url = %url, error = %err, "server health check/reconciliation failed");
             return;
         }
         if let Err(err) = self.catch_up_once_for_generation(generation, &url).await {
@@ -526,7 +602,7 @@ impl DesktopEngine {
             self.mark_connecting(generation, &target_url);
 
             let health_res = tokio::select! {
-                res = self.fetch_server_health_for_generation(generation, &target_url) => res,
+                res = self.reconcile_platforms_for_generation(generation, &target_url) => res,
                 res = url_changed.changed() => {
                     if res.is_err() {
                         break 'outer;
@@ -762,7 +838,12 @@ impl DesktopEngine {
                     }
                 }
                 if let Some(w) = warning {
-                    if !self.is_quiet_hours_active().unwrap_or(false) {
+                    if !self.is_platform_enabled(w.platform) {
+                        info!(
+                            platform = %w.platform,
+                            "suppressing health warning for disabled platform"
+                        );
+                    } else if !self.is_quiet_hours_active().unwrap_or(false) {
                         let _ = self.sink.notify_health_warning(&w);
                     } else {
                         info!(
@@ -787,6 +868,9 @@ impl DesktopEngine {
 
     /// Runs one local residential-IP fallback scrape cycle for a platform toggled to local mode.
     pub async fn poll_local_fallback_once(&self, platform: Platform) -> Result<usize, String> {
+        if !self.is_platform_enabled(platform) {
+            return Ok(0);
+        }
         let entries = self
             .store
             .list_local_fallback()
@@ -798,6 +882,7 @@ impl DesktopEngine {
             return Ok(0);
         }
 
+        let quiet_seed = self.is_quiet_seed_armed(platform);
         let adapter = LocalFallbackStoreAdapter {
             store: self.store.clone(),
         };
@@ -815,6 +900,20 @@ impl DesktopEngine {
             )
             .await;
 
+        let poll_succeeded = result.skipped_reason.is_none()
+            && result.health.last_error.is_none()
+            && result.health.status == radar_core::HealthStatus::Healthy;
+
+        // Re-check enabled flag after async poll in case the platform was disabled mid-flight.
+        if !self.is_platform_enabled(platform) {
+            return Ok(0);
+        }
+
+        let dispatch_mode = if quiet_seed {
+            NotificationDispatchMode::CatchUp
+        } else {
+            NotificationDispatchMode::BatchDeferred
+        };
         let profiles = self
             .store
             .list_filter_profiles()
@@ -822,14 +921,11 @@ impl DesktopEngine {
         let mut inserted = 0usize;
         let mut dispatch_candidates: Vec<(i64, ScrapedJob, Vec<String>)> = Vec::new();
         for job in &result.inserted_jobs {
-            if let Ok(Some(dj)) = self.ingest_job_with_mode(
-                job,
-                JobSource::LocalFallback,
-                None,
-                NotificationDispatchMode::BatchDeferred,
-            ) {
+            if let Ok(Some(dj)) =
+                self.ingest_job_inner(job, JobSource::LocalFallback, None, dispatch_mode, false)
+            {
                 inserted += 1;
-                if dj.notification_state == NotificationState::Dispatched {
+                if !quiet_seed && dj.notification_state == NotificationState::Dispatched {
                     let matched_names: Vec<String> = profiles
                         .iter()
                         .filter(|p| dj.matched_profile_ids.contains(&p.id))
@@ -838,6 +934,10 @@ impl DesktopEngine {
                     dispatch_candidates.push((dj.id, job.clone(), matched_names));
                 }
             }
+        }
+
+        if quiet_seed && poll_succeeded {
+            self.clear_quiet_seed(platform);
         }
 
         if inserted > 0 {
@@ -879,7 +979,12 @@ impl DesktopEngine {
         }
 
         if let Some(warning) = &result.warning {
-            if !self.is_quiet_hours_active().unwrap_or(false) {
+            if !self.is_platform_enabled(warning.platform) {
+                info!(
+                    platform = %warning.platform,
+                    "suppressing health warning for disabled platform"
+                );
+            } else if !self.is_quiet_hours_active().unwrap_or(false) {
                 let _ = self.sink.notify_health_warning(warning);
             } else {
                 info!(
@@ -906,7 +1011,9 @@ impl DesktopEngine {
                     if *stop.borrow() {
                         break;
                     }
-                    if let Err(err) = engine.poll_local_fallback_once(platform).await {
+                    if engine.is_platform_enabled(platform)
+                        && let Err(err) = engine.poll_local_fallback_once(platform).await
+                    {
                         warn!(platform = %platform, error = %err, "local fallback poll failed");
                     }
                     let wait = {
@@ -926,24 +1033,176 @@ impl DesktopEngine {
         }
     }
 
-    /// Switches a platform between Azure server scraping and local desktop fallback,
-    /// pausing server scraping for that platform when local mode is turned on.
+    async fn sync_platform_desired_state(
+        &self,
+        platform: Platform,
+        desired_server_enabled: bool,
+    ) -> PlatformSyncOutcome {
+        let (generation, url) = match self.capture_target() {
+            Ok(pair) => pair,
+            Err(err) => {
+                let msg = err.to_string();
+                self.push_toast(format!(
+                    "{} saved locally — server will update on reconnect",
+                    platform.display_name()
+                ));
+                return PlatformSyncOutcome::SavedLocallyOffline(msg);
+            }
+        };
+        let client = match self.server_client(url) {
+            Ok(c) => c,
+            Err(err) => {
+                let msg = err.to_string();
+                self.push_toast(format!(
+                    "{} saved locally — server will update on reconnect",
+                    platform.display_name()
+                ));
+                return PlatformSyncOutcome::SavedLocallyOffline(msg);
+            }
+        };
+        match client
+            .set_platform_enabled(platform, desired_server_enabled)
+            .await
+        {
+            Ok(cfg) => {
+                self.apply_config_if_current(generation, cfg.clone());
+                PlatformSyncOutcome::Synced(cfg)
+            }
+            Err(err) => {
+                let msg = err.to_string();
+                warn!(
+                    platform = %platform,
+                    desired_server_enabled,
+                    error = %msg,
+                    "failed to sync platform state to server; keeping local state"
+                );
+                self.push_toast(format!(
+                    "{} saved locally — server will update on reconnect",
+                    platform.display_name()
+                ));
+                PlatformSyncOutcome::SavedLocallyOffline(msg)
+            }
+        }
+    }
+
+    /// Toggles the desktop-owned `enabled` flag for `platform`.
+    /// Persists locally first, syncs `platform_enabled && !local_ip_enabled` to the remote server,
+    /// keeps local state on failure, and quiet-seeds an immediate local poll when re-enabling a
+    /// platform whose Local IP toggle is saved on.
+    pub async fn set_platform_enabled(
+        &self,
+        platform: Platform,
+        enabled: bool,
+    ) -> Result<PlatformSyncOutcome, String> {
+        let was_enabled = self
+            .store
+            .is_platform_enabled(platform)
+            .map_err(|e| e.to_string())?;
+        self.store
+            .set_platform_enabled(platform, enabled)
+            .map_err(|e| e.to_string())?;
+        let local_ip_enabled = self.is_local_ip_enabled(platform);
+
+        let reenabled_with_local_poll = !was_enabled && enabled && local_ip_enabled;
+        if !enabled {
+            self.clear_quiet_seed(platform);
+        } else if reenabled_with_local_poll {
+            self.arm_quiet_seed(platform);
+        }
+        self.notify_ui();
+
+        let desired = desired_server_platform_enabled(enabled, local_ip_enabled);
+        let outcome = self.sync_platform_desired_state(platform, desired).await;
+
+        if reenabled_with_local_poll {
+            let _ = self.poll_local_fallback_once(platform).await;
+        }
+        Ok(outcome)
+    }
+
+    /// Switches a platform's saved Local IP preference and syncs
+    /// `platform_enabled && !local_ip_enabled` to the Tailscale server, keeping local state
+    /// if the server is unreachable.
     pub async fn set_platform_local_fallback(
         &self,
         platform: Platform,
         local_enabled: bool,
-    ) -> Result<Option<ServerConfig>, SyncClientError> {
+    ) -> Result<PlatformSyncOutcome, String> {
+        let platform_enabled = self
+            .store
+            .is_platform_enabled(platform)
+            .map_err(|e| e.to_string())?;
         self.store
             .set_local_fallback(platform, local_enabled)
-            .map_err(|e| SyncClientError::Http(e.to_string()))?;
+            .map_err(|e| e.to_string())?;
+        self.notify_ui();
 
+        let desired = desired_server_platform_enabled(platform_enabled, local_enabled);
+        Ok(self.sync_platform_desired_state(platform, desired).await)
+    }
+
+    /// Fetches a fresh `ServerHealthSnapshot` and reconciles only mismatched platforms against
+    /// `platform_enabled && !local_ip_enabled`, isolating errors per platform.
+    pub async fn reconcile_platforms_with_server(&self) -> Result<usize, SyncClientError> {
         let (generation, url) = self.capture_target()?;
-        let client = self.server_client(url)?;
-        let cfg = client
-            .set_platform_enabled(platform, !local_enabled)
+        self.reconcile_platforms_for_generation(generation, &url)
+            .await
+    }
+
+    /// Fetches a fresh `ServerHealthSnapshot` for `generation` and reconciles only mismatched
+    /// platforms against `platform_enabled && !local_ip_enabled`.
+    pub async fn reconcile_platforms_for_generation(
+        &self,
+        generation: u64,
+        url: &str,
+    ) -> Result<usize, SyncClientError> {
+        let snapshot = self
+            .fetch_server_health_for_generation(generation, url)
             .await?;
-        self.apply_config_if_current(generation, cfg.clone());
-        Ok(Some(cfg))
+        let prefs = self
+            .store
+            .list_platform_preferences()
+            .map_err(|e| SyncClientError::Http(e.to_string()))?;
+        let fallbacks = self
+            .store
+            .list_local_fallback()
+            .map_err(|e| SyncClientError::Http(e.to_string()))?;
+        let client = self.server_client(url)?;
+
+        let mut reconciled = 0usize;
+        for platform in Platform::ALL {
+            if self.current_generation() != generation {
+                return Ok(reconciled);
+            }
+            let platform_enabled = prefs
+                .iter()
+                .find(|p| p.platform == platform)
+                .is_none_or(|p| p.enabled);
+            let local_ip_enabled = fallbacks
+                .iter()
+                .find(|e| e.platform == platform)
+                .is_some_and(|e| e.enabled);
+            let desired = desired_server_platform_enabled(platform_enabled, local_ip_enabled);
+            let actual = snapshot.config.is_platform_enabled(platform);
+            if actual == desired {
+                continue;
+            }
+            match client.set_platform_enabled(platform, desired).await {
+                Ok(cfg) => {
+                    self.apply_config_if_current(generation, cfg);
+                    reconciled += 1;
+                }
+                Err(err) => {
+                    warn!(
+                        platform = %platform,
+                        desired,
+                        error = %err,
+                        "failed to reconcile platform state on server; continuing"
+                    );
+                }
+            }
+        }
+        Ok(reconciled)
     }
 
     fn apply_config_if_current(&self, generation: u64, cfg: ServerConfig) {
@@ -1070,6 +1329,9 @@ impl DesktopEngine {
         Ok(cfg)
     }
     pub fn emit_warning_direct(&self, warning: &HealthWarning) {
+        if !self.is_platform_enabled(warning.platform) {
+            return;
+        }
         let _ = self.sink.notify_health_warning(warning);
     }
 }
