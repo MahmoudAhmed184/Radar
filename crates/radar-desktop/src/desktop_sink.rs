@@ -2,7 +2,19 @@ use crate::ui::theme::tray_icon_rgba;
 use radar_core::{HealthWarning, NotificationTraySink, Platform, ScrapedJob};
 use rune::Tray;
 use rune_notify::{Notification, Urgency};
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicU64, Ordering},
+};
+
+static TEST_NOTIFICATION_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Returns a unique notification key for each test delivery so `rune-notify` always sends
+/// `replaces_id = 0` and KDE Plasma shows a fresh popup instead of updating an older entry.
+fn next_test_notification_key() -> String {
+    let seq = TEST_NOTIFICATION_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("radar-test-notification-{seq}")
+}
 
 /// Production OS notification & KDE Plasma `StatusNotifierItem` tray sink
 /// backed by `rune-notify` (`org.freedesktop.Notifications`) and `rune::Tray`.
@@ -98,13 +110,13 @@ impl NotificationTraySink for RuneNotificationTraySink {
     }
 
     fn notify_test(&self) -> Result<(), String> {
-        const KEY: &str = "radar-test-notification";
-        let note = Notification::new(KEY, "Radar test notification")
+        let key = next_test_notification_key();
+        let note = Notification::new(&key, "Radar test notification")
             .body("Desktop notifications are working.")
             .info("view", "inbox")
             .urgency(Urgency::Normal)
             .sound(true);
-        post_notification("test", KEY, &note)
+        post_notification("test", &key, &note)
     }
 
     fn set_unread_badge(&self, count: u32) {
@@ -138,5 +150,19 @@ impl NotificationTraySink for RuneNotificationTraySink {
                 let _ = tray.set_icon(tray_icon_rgba(has_unread));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::next_test_notification_key;
+
+    #[test]
+    fn test_notification_keys_are_unique_across_calls() {
+        let k1 = next_test_notification_key();
+        let k2 = next_test_notification_key();
+        assert_ne!(k1, k2);
+        assert!(k1.starts_with("radar-test-notification-"));
+        assert!(k2.starts_with("radar-test-notification-"));
     }
 }
