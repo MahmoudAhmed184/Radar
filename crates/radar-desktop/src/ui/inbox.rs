@@ -1,13 +1,14 @@
 use crate::ui::state::{AppState, InboxTab, SidebarView};
 use crate::ui::theme::{
-    DETAIL_TITLE, accent_amber, accent_blue, bookmark_icon, empty_state, platform_tile, status_dot,
+    DETAIL_TITLE, accent_amber, accent_blue, bookmark_icon, empty_state, pill_kit, platform_tile,
+    status_dot,
 };
 use chrono::{DateTime, Utc};
-use radar_core::DesktopJob;
-use rune::{Cx, Direction, El, ScrollSpec, col, el, icon, row, spacer, text};
+use radar_core::{DesktopJob, ProjectType, ProjectTypeFilter, ScrapedJob};
+use rune::{Cx, Direction, El, ScrollSpec, Tx, col, el, icon, row, spacer, text};
 use rune_kit::{
     Badge, BadgeVariant, Button, ButtonVariant, ControlSize, Divider, IconButton,
-    IconButtonVariant, Keybind, Kit, ScrollBar, TextInput,
+    IconButtonVariant, Keybind, Kit, ScrollBar, SegmentedControl, TextInput,
 };
 use rune_theme_opencode::icons as ic;
 
@@ -63,6 +64,25 @@ pub fn format_relative_time(timestamp: DateTime<Utc>, now_ms: i64) -> (String, O
     (timestamp.format("%Y-%m-%d").to_string(), None)
 }
 
+/// Resolves the Inbox timestamp label for a job (#24, ADR 0001 C6):
+/// - If `posted_at` is present, format it as live relative time and return the next wake deadline.
+/// - Else if `posted_raw` is non-empty, display `posted_raw` verbatim with no fabricated age.
+/// - Only fall back to `scraped_at` when both `posted_at` and `posted_raw` are absent/empty.
+pub fn format_job_timestamp(job: &ScrapedJob, now_ms: i64) -> (String, Option<i64>) {
+    if let Some(dt) = job.posted_at {
+        format_relative_time(dt, now_ms)
+    } else if let Some(raw) = job
+        .posted_raw
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        (raw.to_string(), None)
+    } else {
+        format_relative_time(job.scraped_at, now_ms)
+    }
+}
+
 fn format_money_full(val: f64) -> String {
     let rounded = val.round() as i64;
     if rounded.abs() >= 1000 {
@@ -107,18 +127,60 @@ fn format_category_display(raw: Option<&str>) -> String {
 }
 
 fn format_budget_full(job: &DesktopJob) -> String {
+    let suffix = if job.job.project_type == Some(ProjectType::Recurring) {
+        job.job
+            .renew_every
+            .map(|p| format!(" {}", p.budget_suffix()))
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
     match (job.job.budget_min, job.job.budget_max) {
-        (Some(lo), Some(hi)) if (lo - hi).abs() < 0.01 => format_money_full(lo),
-        (Some(lo), Some(hi)) => format!("{}–{}", format_money_full(lo), format_money_full(hi)),
-        _ => "Unlisted".to_string(),
+        (Some(lo), Some(hi)) if (lo - hi).abs() < 0.01 => {
+            format!("{}{suffix}", format_money_full(lo))
+        }
+        (Some(lo), Some(hi)) => format!(
+            "{}–{}{suffix}",
+            format_money_full(lo),
+            format_money_full(hi)
+        ),
+        _ => job
+            .job
+            .budget_raw
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|raw| format!("{raw}{suffix}"))
+            .unwrap_or_else(|| "Unlisted".to_string()),
     }
 }
 
 fn format_budget_short(job: &DesktopJob) -> String {
+    let suffix = if job.job.project_type == Some(ProjectType::Recurring) {
+        job.job
+            .renew_every
+            .map(|p| format!(" {}", p.budget_suffix()))
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
     match (job.job.budget_min, job.job.budget_max) {
-        (Some(lo), Some(hi)) if (lo - hi).abs() < 0.01 => format_money_short(lo),
-        (Some(lo), Some(hi)) => format!("{}–{}", format_money_short(lo), format_money_short(hi)),
-        _ => "Unlisted".to_string(),
+        (Some(lo), Some(hi)) if (lo - hi).abs() < 0.01 => {
+            format!("{}{suffix}", format_money_short(lo))
+        }
+        (Some(lo), Some(hi)) => format!(
+            "{}–{}{suffix}",
+            format_money_short(lo),
+            format_money_short(hi)
+        ),
+        _ => job
+            .job
+            .budget_raw
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|raw| format!("{raw}{suffix}"))
+            .unwrap_or_else(|| "Unlisted".to_string()),
     }
 }
 
@@ -249,6 +311,14 @@ fn job_card(item: &DesktopJob, selected: bool, posted: &str, k: &Kit) -> El {
         );
     if unread {
         top = top.child(status_dot(blue, 6.0).key(format!("job-unread-dot-{job_id}")));
+    }
+    if item.job.project_type == Some(ProjectType::Recurring) {
+        top = top.child(
+            Badge::new("Recurring")
+                .variant(BadgeVariant::Subtle)
+                .build(k)
+                .key(format!("job-recurring-badge-{job_id}")),
+        );
     }
     top = top.child(spacer()).child(
         text(posted.to_string())
@@ -433,7 +503,23 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>, k: &Kit, compact: bool, integra
                 InboxTab::All,
                 k,
             ));
-        list_top = list_top.child(pills);
+        let pt_k = pill_kit(k, 24.0, 10.0);
+        let pt_seg = SegmentedControl::new(
+            &["All", "Fixed", "Recurring"],
+            Some(s.project_type_filter.index()),
+        )
+        .key("inbox-project-type")
+        .label("Filter by project type")
+        .segment_key(0, "inbox-pt-all")
+        .segment_key(1, "inbox-pt-fixed")
+        .segment_key(2, "inbox-pt-recurring")
+        .fit()
+        .on_pick(|st: &mut AppState, i: usize, _: &mut Tx| {
+            st.project_type_filter = ProjectTypeFilter::from_index(i);
+            st.ensure_valid_selection();
+        })
+        .build(&pt_k);
+        list_top = list_top.child(pills).child(pt_seg);
     }
 
     let list_body = if visible.is_empty() {
@@ -478,8 +564,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>, k: &Kit, compact: bool, integra
                 .padding(8.0)
                 .gap(4.0),
             |c, item| {
-                let ts = item.job.posted_at.unwrap_or(item.job.scraped_at);
-                let (posted, wake_at) = format_relative_time(ts, now_ms);
+                let (posted, wake_at) = format_job_timestamp(&item.job, now_ms);
                 if let Some(deadline) = wake_at {
                     next_wake_ms = Some(next_wake_ms.map_or(deadline, |cur| cur.min(deadline)));
                 }
@@ -525,8 +610,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>, k: &Kit, compact: bool, integra
     let detail_pane = if let Some(item) = selected {
         let item_id = item.id;
         let open_url = item.job.url.clone();
-        let ts = item.job.posted_at.unwrap_or(item.job.scraped_at);
-        let (posted, _) = format_relative_time(ts, now_ms);
+        let (posted, _) = format_job_timestamp(&item.job, now_ms);
         let source_label = item.source.display_name();
         let matched_profile = s
             .profiles
@@ -622,6 +706,25 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>, k: &Kit, compact: bool, integra
             );
         }
 
+        let (schedule_label, schedule_value) =
+            if item.job.project_type == Some(ProjectType::Recurring) {
+                let val = item
+                    .job
+                    .renew_every
+                    .map(|p| p.display_name().to_string())
+                    .or_else(|| item.job.renew_raw.clone())
+                    .unwrap_or_else(|| "-".into());
+                ("Renewal", val)
+            } else {
+                let val = item
+                    .job
+                    .duration_raw
+                    .clone()
+                    .or_else(|| item.job.duration_days.map(|d| format!("{d} days")))
+                    .unwrap_or_else(|| "-".into());
+                ("Duration", val)
+            };
+
         let meta_strip = row()
             .key("inbox-meta-strip")
             .w_full()
@@ -630,6 +733,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>, k: &Kit, compact: bool, integra
             .gap(24.0)
             .flex_wrap()
             .child(meta_cell("Budget", format_budget_full(item), true, k))
+            .child(meta_cell(schedule_label, schedule_value, false, k))
             .child(meta_cell(
                 "Offers",
                 item.job

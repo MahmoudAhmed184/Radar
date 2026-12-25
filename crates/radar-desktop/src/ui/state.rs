@@ -15,10 +15,10 @@ use radar_core::{
     DEFAULT_SYSTEM_PROMPT_TEXT, DEFAULT_TEMPLATE_BODY, DEFAULT_TEMPLATE_NAME, DesktopJob,
     DraftStatus, DryRunReport, ExecutionMode, FilterProfile, GEMINI_DEFAULT_MAX_OUTPUT_TOKENS,
     HealthStatus, HttpTransport, JobCategory, JobSource, KeywordMode, LocalScraperEntry,
-    MonitoringMode, NotificationState, Platform, PlatformHealth, PromptTemplate, ProposalDraft,
-    ProposalOrigin, ProposalOutcome, ProposalRecord, ProposalStatus, QuietHoursConfig, ScrapedJob,
-    ServerConfig, ServerHealthSnapshot, SystemPrompt, ThemeMode, dry_run_profile,
-    evaluate_profiles, is_within_cairo_window, validate_hhmm_pair,
+    MonitoringMode, NotificationState, Platform, PlatformHealth, ProjectType, ProjectTypeFilter,
+    PromptTemplate, ProposalDraft, ProposalOrigin, ProposalOutcome, ProposalRecord, ProposalStatus,
+    QuietHoursConfig, ScrapedJob, ServerConfig, ServerHealthSnapshot, SystemPrompt, ThemeMode,
+    dry_run_profile, evaluate_profiles, is_within_cairo_window, validate_hhmm_pair,
 };
 use radar_storage::{JobListFilter, PlatformPreference};
 use rune::{TextEdit, Tx, WakeKey};
@@ -177,6 +177,7 @@ pub struct ProfileDraft {
     pub platforms: Vec<Platform>,
     pub categories: Vec<JobCategory>,
     pub allow_missing_category: bool,
+    pub project_type_filter: ProjectTypeFilter,
     pub include_keywords: TextEdit,
     pub include_mode: KeywordMode,
     pub exclude_keywords: TextEdit,
@@ -196,6 +197,7 @@ impl ProfileDraft {
             platforms: p.platforms.clone(),
             categories: p.categories.clone(),
             allow_missing_category: p.allow_missing_category,
+            project_type_filter: p.project_type_filter,
             include_keywords: TextEdit::new(p.include_keywords.join(", ")),
             include_mode: p.include_mode,
             exclude_keywords: TextEdit::new(p.exclude_keywords.join(", ")),
@@ -229,6 +231,7 @@ impl ProfileDraft {
             platforms: self.platforms.clone(),
             categories: self.categories.clone(),
             allow_missing_category: self.allow_missing_category,
+            project_type_filter: self.project_type_filter,
             include_keywords: split_csv(&self.include_keywords.text),
             include_mode: self.include_mode,
             exclude_keywords: split_csv(&self.exclude_keywords.text),
@@ -255,6 +258,7 @@ pub struct AppState {
     pub filter_menu_id: Option<i64>,
     pub confirm_delete_filter: Option<(i64, String)>,
     pub platform_filter: Option<Platform>,
+    pub project_type_filter: ProjectTypeFilter,
     pub search_query: TextEdit,
     pub jobs: Vec<DesktopJob>,
     pub all_jobs_archive: Vec<ScrapedJob>,
@@ -395,6 +399,7 @@ impl AppState {
             filter_menu_id: None,
             confirm_delete_filter: None,
             platform_filter: None,
+            project_type_filter: ProjectTypeFilter::All,
             search_query: TextEdit::new(""),
             jobs: Vec::new(),
             all_jobs_archive: Vec::new(),
@@ -515,6 +520,7 @@ impl AppState {
             platforms: vec![Platform::Mostaql, Platform::Nafezly, Platform::Kafiil],
             categories: Vec::new(),
             allow_missing_category: false,
+            project_type_filter: ProjectTypeFilter::All,
             include_keywords: vec!["rust".into(), "اضافه".into(), "extension".into()],
             include_mode: KeywordMode::Any,
             exclude_keywords: vec!["wordpress".into()],
@@ -531,6 +537,7 @@ impl AppState {
             platforms: vec![Platform::Khamsat, Platform::Mostaql],
             categories: Vec::new(),
             allow_missing_category: false,
+            project_type_filter: ProjectTypeFilter::All,
             include_keywords: vec!["sql".into(), "database".into(), "قواعد البيانات".into()],
             include_mode: KeywordMode::Any,
             exclude_keywords: vec![],
@@ -557,9 +564,17 @@ impl AppState {
                     budget_min: Some(500.0),
                     budget_max: Some(1000.0),
                     currency: Some("USD".into()),
+                    budget_raw: Some("$500 - $1000".into()),
                     category: Some("برمجة، تطوير المواقع والتطبيقات".into()),
                     skills: vec!["Rust".into(), "TypeScript".into(), "Browser Extension".into()],
                     offers_count: Some(3),
+                    project_type: Some(ProjectType::Fixed),
+                    renew_every: None,
+                    renew_raw: None,
+                    duration_raw: Some("15 يوم".into()),
+                    duration_days: Some(15),
+                    project_status: None,
+                    client_metrics_json: None,
                     posted_at: Some(now - Duration::minutes(18)),
                     posted_raw: Some("18 min ago".into()),
                     scraped_at: now - Duration::minutes(1),
@@ -585,9 +600,17 @@ impl AppState {
                     budget_min: None,
                     budget_max: None,
                     currency: None,
+                    budget_raw: None,
                     category: Some("community_requests".into()),
                     skills: vec!["SQL".into(), "PostgreSQL".into()],
                     offers_count: Some(8),
+                    project_type: None,
+                    renew_every: None,
+                    renew_raw: None,
+                    duration_raw: None,
+                    duration_days: None,
+                    project_status: None,
+                    client_metrics_json: None,
                     posted_at: Some(now - Duration::hours(1)),
                     posted_raw: Some("1 hr ago".into()),
                     scraped_at: now - Duration::minutes(12),
@@ -613,9 +636,17 @@ impl AppState {
                     budget_min: Some(300.0),
                     budget_max: Some(600.0),
                     currency: Some("USD".into()),
+                    budget_raw: Some("$300 - $600".into()),
                     category: Some("برمجة، تطوير المواقع والتطبيقات".into()),
                     skills: vec!["TypeScript".into(), "REST API".into()],
                     offers_count: Some(5),
+                    project_type: None,
+                    renew_every: None,
+                    renew_raw: None,
+                    duration_raw: None,
+                    duration_days: None,
+                    project_status: None,
+                    client_metrics_json: None,
                     posted_at: Some(now - Duration::hours(3)),
                     posted_raw: Some("3 hr ago".into()),
                     scraped_at: now - Duration::minutes(35),
@@ -641,9 +672,17 @@ impl AppState {
                     budget_min: Some(25.0),
                     budget_max: Some(50.0),
                     currency: Some("USD".into()),
+                    budget_raw: Some("$25 - $50".into()),
                     category: Some("كتابة, صناعة محتوي, ترجمة و لغات".into()),
                     skills: vec!["Translation".into(), "German".into()],
                     offers_count: Some(22),
+                    project_type: None,
+                    renew_every: None,
+                    renew_raw: None,
+                    duration_raw: None,
+                    duration_days: None,
+                    project_status: None,
+                    client_metrics_json: None,
                     posted_at: Some(now - Duration::days(2)),
                     posted_raw: Some("2 days ago".into()),
                     scraped_at: now - Duration::hours(4),
@@ -1163,6 +1202,18 @@ impl AppState {
                     && j.job.platform != p
                 {
                     return false;
+                }
+                match self.project_type_filter {
+                    ProjectTypeFilter::All => {}
+                    ProjectTypeFilter::Fixed if j.job.project_type != Some(ProjectType::Fixed) => {
+                        return false;
+                    }
+                    ProjectTypeFilter::Recurring
+                        if j.job.project_type != Some(ProjectType::Recurring) =>
+                    {
+                        return false;
+                    }
+                    _ => {}
                 }
                 if !q.is_empty() {
                     let hay_title = j.job.title.to_lowercase();

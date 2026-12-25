@@ -1,6 +1,6 @@
 use crate::ui::state::AppState;
 use crate::ui::theme::{pill_kit, platform_tile, status_dot, success_color};
-use radar_core::{JobCategory, KeywordMode, Platform};
+use radar_core::{JobCategory, KeywordMode, Platform, ProjectTypeFilter};
 use rune::{Direction, El, GridTrack, TextEdit, Tx, col, el, row, spacer, text};
 use rune_kit::{
     Button, ButtonVariant, ControlSize, Dialog, Field, Kit, SegmentedControl, Switch, TextInput,
@@ -267,6 +267,49 @@ pub fn build_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
                 .key("ff-include"),
         );
 
+    let pt_pill_k = pill_kit(k, 26.0, 11.0);
+    let project_type_seg = SegmentedControl::new(
+        &["All", "Fixed", "Recurring"],
+        Some(s.draft.project_type_filter.index()),
+    )
+    .key("ff-project-type")
+    .label("Project type")
+    .segment_key(0, "ff-pt-all")
+    .segment_key(1, "ff-pt-fixed")
+    .segment_key(2, "ff-pt-recurring")
+    .fit()
+    .on_pick(|st: &mut AppState, i: usize, _: &mut Tx| {
+        st.draft.project_type_filter = ProjectTypeFilter::from_index(i);
+        st.recompute_dry_run();
+    })
+    .build(&pt_pill_k);
+
+    let project_type_group = col()
+        .key("ff-project-type-section")
+        .w_full()
+        .gap(6.0)
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .gap(12.0)
+                .child(
+                    text("Project type")
+                        .font(k.ty.small_medium)
+                        .color(k.c.text_muted),
+                )
+                .child(spacer())
+                .child(project_type_seg),
+        )
+        .child(
+            text("Fixed and Recurring match only Mostaql listings with a confirmed contract type.")
+                .key("ff-project-type-hint")
+                .font(k.ty.small)
+                .color(k.c.text_faint)
+                .w_full()
+                .wrap(),
+        );
+
     let body = col()
         .w_full()
         .gap(16.0)
@@ -284,6 +327,7 @@ pub fn build_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
                 .control(platform_toggles)
                 .build(k),
         )
+        .child(project_type_group)
         .child(categories_group)
         .child(include_group)
         .child(

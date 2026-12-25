@@ -1,7 +1,7 @@
 use crate::actions::validate_external_url;
 use chrono::{DateTime, Utc};
 use radar_core::{
-    Platform, ScrapedJob, parse_budget, parse_offers_count, resolve_nullable_posted_at,
+    Platform, ScrapedJob, parse_budget_details, parse_offers_count, resolve_nullable_posted_at,
 };
 use rand::RngExt;
 use serde::Deserialize;
@@ -408,11 +408,11 @@ pub fn map_signalr_job(
         return None;
     };
 
-    let (budget_min, budget_max, currency) = payload
+    let budget = payload
         .budget
         .as_deref()
-        .map(parse_budget)
-        .unwrap_or((None, None, None));
+        .map(parse_budget_details)
+        .unwrap_or_default();
     let offers_count = payload.bids_text.as_deref().and_then(parse_offers_count);
     let posted_raw = payload
         .posted_at
@@ -428,9 +428,10 @@ pub fn map_signalr_job(
         title: title.to_string(),
         description: payload.description.clone().unwrap_or_default(),
         url,
-        budget_min,
-        budget_max,
-        currency,
+        budget_min: budget.min,
+        budget_max: budget.max,
+        currency: budget.currency,
+        budget_raw: budget.raw,
         category: payload.category.clone().filter(|c| !c.trim().is_empty()),
         skills: payload
             .tags
@@ -439,6 +440,13 @@ pub fn map_signalr_job(
             .filter(|t| !t.is_empty())
             .collect(),
         offers_count,
+        project_type: None,
+        renew_every: None,
+        renew_raw: None,
+        duration_raw: None,
+        duration_days: None,
+        project_status: None,
+        client_metrics_json: None,
         posted_at,
         posted_raw,
         scraped_at: batch_scraped_at,

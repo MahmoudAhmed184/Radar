@@ -490,9 +490,17 @@ fn inbox_rows_format_live_timestamps_for_nafezly_and_mostaql_and_refresh_on_wall
         budget_min: Some(25.0),
         budget_max: Some(50.0),
         currency: Some("USD".into()),
+        budget_raw: Some("$25 - $50".into()),
         category: None,
         skills: Vec::new(),
         offers_count: Some(2),
+        project_type: None,
+        renew_every: None,
+        renew_raw: None,
+        duration_raw: None,
+        duration_days: None,
+        project_status: None,
+        client_metrics_json: None,
         posted_at: None,
         posted_raw: Some("منذ 24 ثانية".into()),
         scraped_at: base - ChronoDuration::seconds(10),
@@ -572,20 +580,22 @@ fn inbox_rows_format_live_timestamps_for_nafezly_and_mostaql_and_refresh_on_wall
     let legacy_txt = text_inside(&rt, "job-row-2");
     let mostaql_txt = text_inside(&rt, "job-row-3");
     assert!(nafezly_txt.contains("24s ago"), "got: {nafezly_txt}");
-    assert!(legacy_txt.contains("10s ago"), "got: {legacy_txt}");
+    // #24 / ADR 0001 C6: when posted_at is None and posted_raw is non-empty, display
+    // posted_raw verbatim with no fabricated relative age from scraped_at.
+    assert!(legacy_txt.contains("منذ 24 ثانية"), "got: {legacy_txt}");
     assert!(mostaql_txt.contains("18 min ago"), "got: {mostaql_txt}");
     assert_eq!(rt.wake_deadline(), Some(1.0));
 
     rt.frame(1.0);
     assert!(text_inside(&rt, "job-row-1").contains("25s ago"));
-    assert!(text_inside(&rt, "job-row-2").contains("11s ago"));
+    assert!(text_inside(&rt, "job-row-2").contains("منذ 24 ثانية"));
 
     rt.advance_wall_time(Duration::from_secs(3_600));
     rt.notify_clock_change(ClockChangeKind::SystemClockAdjusted);
     assert_eq!(rt.next_wake(), Some(Duration::ZERO));
     rt.frame(0.0);
     assert!(text_inside(&rt, "job-row-1").contains("1 hr ago"));
-    assert!(text_inside(&rt, "job-row-2").contains("1 hr ago"));
+    assert!(text_inside(&rt, "job-row-2").contains("منذ 24 ثانية"));
     assert!(text_inside(&rt, "job-row-3").contains("1 hr ago"));
 }
 
@@ -790,9 +800,17 @@ fn zero_active_filters_shows_all_jobs_and_unread_and_updates_tray_badge() {
                     budget_min: Some(100.0),
                     budget_max: Some(200.0),
                     currency: Some("USD".into()),
+                    budget_raw: Some("$100 - $200".into()),
                     category: None,
                     skills: Vec::new(),
                     offers_count: Some(1),
+                    project_type: None,
+                    renew_every: None,
+                    renew_raw: None,
+                    duration_raw: None,
+                    duration_days: None,
+                    project_status: None,
+                    client_metrics_json: None,
                     posted_at: Some(now),
                     posted_raw: None,
                     scraped_at: now,
@@ -1786,5 +1804,137 @@ fn settings_sources_alert_mute_switches_fit_at_960x620_and_1280x800_and_update_n
             .entries()
             .iter()
             .any(|t| t.options.message == "Khamsat alerts unmuted")
+    );
+}
+
+#[test]
+fn inbox_and_filter_dialog_render_recurring_badge_budget_raw_raw_timestamp_and_hint() {
+    use radar_core::{ProjectType, RenewalPeriod};
+
+    let now = Utc::now();
+    let mut state = AppState::empty();
+    state.jobs = vec![
+        DesktopJob {
+            id: 10,
+            server_seq_id: Some(10),
+            source: JobSource::Server,
+            job: ScrapedJob {
+                platform: Platform::Mostaql,
+                external_id: "rec-10".into(),
+                title: "Monthly Retainer Dev".into(),
+                description: "Ongoing engineering support.".into(),
+                url: "https://mostaql.com/project/rec-10".into(),
+                budget_min: Some(100.0),
+                budget_max: Some(100.0),
+                currency: Some("USD".into()),
+                budget_raw: Some("$100".into()),
+                category: None,
+                skills: vec!["Rust".into()],
+                offers_count: Some(4),
+                project_type: Some(ProjectType::Recurring),
+                renew_every: Some(RenewalPeriod::Month),
+                renew_raw: Some("شهرياً".into()),
+                duration_raw: None,
+                duration_days: None,
+                project_status: None,
+                client_metrics_json: None,
+                posted_at: None,
+                posted_raw: Some("تاريخ غير معروف".into()),
+                scraped_at: now - ChronoDuration::hours(5),
+            },
+            is_read: false,
+            is_bookmarked: false,
+            is_applied: false,
+            is_hidden: false,
+            is_matched: true,
+            matched_profile_ids: Vec::new(),
+            notification_state: NotificationState::NotMatched,
+        },
+        DesktopJob {
+            id: 11,
+            server_seq_id: Some(11),
+            source: JobSource::Server,
+            job: ScrapedJob {
+                platform: Platform::Mostaql,
+                external_id: "sar-11".into(),
+                title: "SAR Fixed Project".into(),
+                description: "Fixed scope project.".into(),
+                url: "https://mostaql.com/project/sar-11".into(),
+                budget_min: None,
+                budget_max: None,
+                currency: Some("SAR".into()),
+                budget_raw: Some("1500 ريال".into()),
+                category: None,
+                skills: vec![],
+                offers_count: Some(2),
+                project_type: Some(ProjectType::Fixed),
+                renew_every: None,
+                renew_raw: None,
+                duration_raw: Some("10 أيام".into()),
+                duration_days: Some(10),
+                project_status: None,
+                client_metrics_json: None,
+                posted_at: Some(now - ChronoDuration::minutes(10)),
+                posted_raw: Some("10 min ago".into()),
+                scraped_at: now,
+            },
+            is_read: true,
+            is_bookmarked: false,
+            is_applied: false,
+            is_hidden: false,
+            is_matched: true,
+            matched_profile_ids: Vec::new(),
+            notification_state: NotificationState::NotMatched,
+        },
+    ];
+    state.selected_job_id = Some(10);
+
+    let mut rt = Runtime::new(
+        state,
+        view,
+        (1280.0, 800.0),
+        Env {
+            system_dark: true,
+            scale: 1.0,
+        },
+    );
+    let _ = rt.frame(0.016);
+
+    // Recurring badge, per-period budget suffix, Renewal label, and verbatim posted_raw.
+    assert!(has_elem(&rt, "job-recurring-badge-10"));
+    assert!(!has_elem(&rt, "job-recurring-badge-11"));
+    assert!(text_inside(&rt, "job-row-10").contains("$100 / month"));
+    assert!(text_inside(&rt, "job-row-10").contains("تاريخ غير معروف"));
+    assert!(text_inside(&rt, "job-row-11").contains("1500 ريال"));
+    assert!(text_inside(&rt, "inbox-meta-strip").contains("Renewal"));
+    assert!(text_inside(&rt, "inbox-meta-strip").contains("Monthly"));
+
+    // Selecting fixed job shows Duration label & budget_raw.
+    tap(&mut rt, "job-row-11");
+    assert!(text_inside(&rt, "inbox-meta-strip").contains("Duration"));
+    assert!(text_inside(&rt, "inbox-meta-strip").contains("10 أيام"));
+    assert!(text_inside(&rt, "inbox-meta-strip").contains("1500 ريال"));
+
+    // Inbox project-type filter bar filters strictly.
+    assert!(has_elem(&rt, "inbox-pt-all"));
+    assert!(has_elem(&rt, "inbox-pt-fixed"));
+    assert!(has_elem(&rt, "inbox-pt-recurring"));
+    tap(&mut rt, "inbox-pt-recurring");
+    assert!(has_elem(&rt, "job-row-10"));
+    assert!(!has_elem(&rt, "job-row-11"));
+    tap(&mut rt, "inbox-pt-fixed");
+    assert!(!has_elem(&rt, "job-row-10"));
+    assert!(has_elem(&rt, "job-row-11"));
+    tap(&mut rt, "inbox-pt-all");
+
+    // Filter profile dialog displays Project type selector and hint.
+    tap(&mut rt, "btn-new-filter");
+    assert!(has_elem(&rt, "ff-project-type-section"));
+    assert!(has_elem(&rt, "ff-pt-all"));
+    assert!(has_elem(&rt, "ff-pt-fixed"));
+    assert!(has_elem(&rt, "ff-pt-recurring"));
+    assert!(
+        text_inside(&rt, "ff-project-type-hint")
+            .contains("Fixed and Recurring match only Mostaql listings")
     );
 }
