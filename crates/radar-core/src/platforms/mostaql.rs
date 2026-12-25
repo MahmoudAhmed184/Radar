@@ -54,7 +54,7 @@ static RENEW_MARKER_SEL: LazyLock<Selector> =
     LazyLock::new(|| selector("[data-type='project-renew_every'], [data-type='project-renew']"));
 static STATUS_BADGE_SEL: LazyLock<Selector> = LazyLock::new(|| {
     selector(
-        "[data-type='project-status'], .label-prj-open, .label-prj-closed, .label-prj-completed, .label-prj-executing, .label-prj-canceled, span[class*='label-prj-']",
+        "[data-type='project-status'], .label-prj-open, .label-prj-processing, .label-prj-closed, .label-prj-completed, .label-prj-canceled, .label-prj-private, [class*='label-prj-']",
     )
 });
 static CLIENT_LINK_SEL: LazyLock<Selector> =

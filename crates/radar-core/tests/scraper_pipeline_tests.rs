@@ -23,6 +23,8 @@ const KAFIIL_DETAIL_COMPLETED: &str =
     include_str!("../../../fixtures/kafiil/detail_completed.html");
 const KAFIIL_DETAIL_IN_PROGRESS: &str =
     include_str!("../../../fixtures/kafiil/detail_in_progress.html");
+const KAFIIL_DETAIL_CANCELLED: &str =
+    include_str!("../../../fixtures/kafiil/detail_cancelled.html");
 
 struct FakeClock(Mutex<DateTime<Utc>>);
 impl FakeClock {
@@ -1131,6 +1133,45 @@ fn parsers_extract_contract_types_status_duration_and_client_metrics() {
         ("3 أشهر", RenewalPeriod::Quarter),
     ] {
         assert_eq!(radar_core::parse_renewal_period(label), Some(expected));
+    }
+
+    // Live-captured sanitized Kafiil cancelled detail page (`.steps .step.current.closed` = `تم الإلغاء`,
+    // and `صاحب المشروع` block owner link ignoring user dropdown and bidder rows).
+    let k_cancel = parser_for(Platform::Kafiil).parse_detail(KAFIIL_DETAIL_CANCELLED);
+    assert_eq!(k_cancel.project_status, Some(ProjectStatus::Closed));
+    assert_eq!(k_cancel.duration_days, Some(2));
+    assert_eq!(k_cancel.offers_count, Some(10));
+    let k_cancel_metrics =
+        ClientMetrics::from_json_str(k_cancel.client_metrics_json.as_deref().unwrap())
+            .expect("kafiil cancelled metrics");
+    assert_eq!(
+        k_cancel_metrics.client_name.as_deref(),
+        Some("عميل كفيل التجريبي")
+    );
+    assert_eq!(
+        k_cancel_metrics.project_status_raw.as_deref(),
+        Some("تم الإلغاء")
+    );
+
+    // Mostaql CSS `.label-prj-processing`, `.label-prj-canceled`, `.label-prj-private` `<bdi>` badges.
+    for (cls, label, want) in [
+        (
+            "label label-prj-processing",
+            "قيد التنفيذ",
+            ProjectStatus::InProgress,
+        ),
+        ("label label-prj-canceled", "ملغي", ProjectStatus::Closed),
+        ("label label-prj-private", "خاص", ProjectStatus::Unknown),
+    ] {
+        let html =
+            format!(r#"<div id="project-meta-panel"><bdi class="{cls}">{label}</bdi></div>"#);
+        assert_eq!(
+            parser_for(Platform::Mostaql)
+                .parse_detail(&html)
+                .project_status,
+            Some(want),
+            "mostaql badge {cls} / {label}"
+        );
     }
 }
 

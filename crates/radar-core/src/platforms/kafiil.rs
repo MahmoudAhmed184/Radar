@@ -36,6 +36,10 @@ static TD_SEL: LazyLock<Selector> = LazyLock::new(|| selector("td"));
 static CAT_SEL: LazyLock<Selector> = LazyLock::new(|| selector("a[href*='category_id=']"));
 static SPAN_TITLE_SEL: LazyLock<Selector> = LazyLock::new(|| selector("span[title]"));
 static STATUS_TAG_SEL: LazyLock<Selector> = LazyLock::new(|| selector("span.tag"));
+static CURRENT_STEP_TITLE_SEL: LazyLock<Selector> =
+    LazyLock::new(|| selector(".steps .step.current .title, .steps .step.closed .title"));
+static OWNER_NAME_SEL: LazyLock<Selector> =
+    LazyLock::new(|| selector(".user-info-row .info a.name"));
 
 pub struct KafiilParser;
 
@@ -189,6 +193,16 @@ impl PlatformParser for KafiilParser {
                 }
             }
 
+            if metrics.client_name.is_none()
+                && heading.contains("صاحب المشروع")
+                && let Some(name) = block
+                    .select(&OWNER_NAME_SEL)
+                    .map(element_text)
+                    .find(|t| !t.is_empty())
+            {
+                metrics.client_name = Some(name);
+            }
+
             if heading.contains("معلومات المشروع") {
                 for tr in block.select(&TABLE_ROW_SEL) {
                     let cells: Vec<_> = tr.select(&TD_SEL).take(2).collect();
@@ -236,14 +250,26 @@ impl PlatformParser for KafiilParser {
             }
         }
 
-        // Opportunistic status badge extraction on Kafiil detail pages, falling back to
-        // live `table.info-table` lifecycle timestamps (`إكتمل فى` > `تم بدأ العمل`).
+        // Opportunistic status extraction on Kafiil detail pages:
+        // 1. `<span class="tag">` badge (present on open pages),
+        // 2. `.steps .step.current` / `.step.closed` stepper (e.g. `تم الإلغاء`, `مرحلة الإستلام`),
+        // 3. `table.info-table` lifecycle timestamps (`إكتمل فى` > `تم بدأ العمل`).
         if detail.project_status.is_none()
             && let Some(el) = doc.select(&STATUS_TAG_SEL).next()
         {
             let raw = element_text(el);
             if !raw.is_empty() {
                 detail.project_status = Some(parse_project_status(&raw));
+                metrics.project_status_raw = Some(raw);
+            }
+        }
+        if detail.project_status.is_none()
+            && let Some(el) = doc.select(&CURRENT_STEP_TITLE_SEL).next()
+        {
+            let raw = element_text(el);
+            let mapped = parse_project_status(&raw);
+            if mapped != ProjectStatus::Unknown {
+                detail.project_status = Some(mapped);
                 metrics.project_status_raw = Some(raw);
             }
         }

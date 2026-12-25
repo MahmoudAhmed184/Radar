@@ -411,15 +411,23 @@ pub fn parse_project_status(raw: &str) -> ProjectStatus {
     if norm.is_empty() {
         return ProjectStatus::Unknown;
     }
-    if norm.contains("مفتوح") || norm == "open" {
+    if norm.contains("مفتوح") || norm.contains("تلقي العروض") || norm == "open" {
         ProjectStatus::Open
-    } else if norm.contains("قيد التنفيذ") || norm == "in progress" || norm == "in_progress"
+    } else if norm.contains("قيد التنفيذ")
+        || norm.contains("مرحله التنفيذ")
+        || norm == "in progress"
+        || norm == "in_progress"
     {
         ProjectStatus::InProgress
-    } else if norm.contains("مكتمل") || norm.contains("منجز") || norm == "completed" {
+    } else if norm.contains("مكتمل")
+        || norm.contains("منجز")
+        || norm.contains("الاستلام")
+        || norm == "completed"
+    {
         ProjectStatus::Completed
     } else if norm.contains("مغلق")
         || norm.contains("ملغي")
+        || norm.contains("الغاء")
         || norm.contains("منتهي")
         || norm == "closed"
         || norm == "cancelled"
