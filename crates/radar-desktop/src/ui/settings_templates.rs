@@ -11,7 +11,7 @@ use radar_core::{
     compute_prefill_numbers, generate_uuid_v4, normalize_template_category,
     validate_persona_fields,
 };
-use rune::{Direction, El, TextEdit, Tx, col, row, spacer, text};
+use rune::{Direction, El, TextEdit, Tx, col, el, row, spacer, text};
 use rune_kit::{
     Badge, BadgeVariant, Button, ButtonVariant, ControlSize, Dialog, Field, IconButton,
     IconButtonVariant, Kit, SegmentedControl, Switch, TextArea, TextInput,
@@ -57,17 +57,6 @@ impl PersonaEditorState {
     pub fn is_dirty(&self) -> bool {
         self.normalized_snapshot() != *self.dirty.saved()
     }
-
-    pub fn discard_to_snapshot(&mut self) {
-        let saved = self.dirty.saved().clone();
-        self.name = TextEdit::new(&saved.name);
-        self.experience = TextEdit::new(&saved.experience);
-        self.portfolio = TextEdit::new(&saved.portfolio);
-        self.tone = TextEdit::new(&saved.tone);
-        self.language = saved.language;
-        self.is_default = saved.is_default;
-        self.dirty.discard();
-    }
 }
 
 /// Normalized snapshot of a static Prefill `DefaultTemplate` editor for `#35` dirty tracking.
@@ -102,34 +91,18 @@ impl DefaultTemplateEditorState {
     pub fn is_dirty(&self) -> bool {
         self.normalized_snapshot() != *self.dirty.saved()
     }
-
-    pub fn discard_to_snapshot(&mut self) {
-        let saved = self.dirty.saved().clone();
-        self.name = TextEdit::new(&saved.name);
-        self.category = TextEdit::new(&saved.category);
-        self.body = TextEdit::new(&saved.body);
-        self.is_default = saved.is_default;
-        self.dirty.discard();
-    }
 }
 
 /// Settings -> Prefill pane (`#19`, ADR 0001 C3/C9).
-/// Aggregates static Prefill templates, pricing defaults, scoring & prefill policy,
-/// freelancer hard gates, account quota, and decision audit log.
+/// Aggregates static Prefill templates, bid defaults, scoring policy, client screening,
+/// safety limits, job preferences, Mostaql bid quota, and decision history.
 pub fn pane(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
     let rows: Vec<El> = if s.default_templates.is_empty() {
-        vec![setting_row(
+        vec![empty_state(
+            "default-tpl-empty-state",
+            &ic::FILE_DOCUMENT,
             "No saved templates yet",
-            Some(
-                "Create your first static template — it will be set as your global default automatically.",
-            ),
-            Button::new("New template")
-                .icon(&ic::PLUS)
-                .variant(ButtonVariant::Contrast)
-                .control_size(ControlSize::Small)
-                .on_press(|st: &mut AppState| st.open_new_default_template_editor())
-                .build(k)
-                .key("default-tpl-empty-new-btn"),
+            "Create a plain-text proposal template to reuse with Prefill. The first one becomes your default.",
             k,
         )]
     } else {
@@ -236,26 +209,23 @@ pub fn pane(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
         &s.prefill_price_pct_input.text,
         &s.prefill_extra_days_input.text,
     );
-    let pricing_trailing = text("Saves automatically")
-        .font(k.ty.small)
-        .color(k.c.text_faint);
 
     let pricing_card = group_card(
         k,
         vec![
             setting_row(
-                "Price position (%)",
+                "Price position",
                 Some(
-                    "Where the prefilled USD bid lands between minimum and maximum budget (0–100%).",
+                    "Where the prefilled USD bid lands between the job's minimum and maximum budget (0–100%).",
                 ),
                 row()
-                    .gap(6.0)
+                    .gap(8.0)
                     .center_y()
                     .child(
                         TextInput::new(&s.prefill_price_pct_input)
                             .label("Price position percent")
                             .placeholder("0")
-                            .width(Some(72.0))
+                            .width(Some(88.0))
                             .on_edit(|st: &mut AppState| &mut st.prefill_price_pct_input)
                             .on_change(|st: &mut AppState, _| {
                                 st.save_prefill_settings_instant(false)
@@ -270,21 +240,23 @@ pub fn pane(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
                         text("%")
                             .font(k.ty.small.mono())
                             .color(k.c.text_faint)
-                            .w(28.0),
+                            .w(56.0),
                     ),
                 k,
             ),
             setting_row(
                 "Extra delivery days",
-                Some("Buffer days added to parsed project duration on non-recurring jobs (0–90)."),
+                Some(
+                    "Buffer days added to the parsed project duration on non-recurring jobs (0–90).",
+                ),
                 row()
-                    .gap(6.0)
+                    .gap(8.0)
                     .center_y()
                     .child(
                         TextInput::new(&s.prefill_extra_days_input)
                             .label("Extra delivery days")
                             .placeholder("0")
-                            .width(Some(72.0))
+                            .width(Some(88.0))
                             .on_edit(|st: &mut AppState| &mut st.prefill_extra_days_input)
                             .on_change(|st: &mut AppState, _| {
                                 st.save_prefill_settings_instant(false)
@@ -295,17 +267,25 @@ pub fn pane(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
                             .build(k)
                             .key("prefill-extra-days-input"),
                     )
-                    .child(text("days").font(k.ty.small).color(k.c.text_faint).w(28.0)),
+                    .child(text("days").font(k.ty.small).color(k.c.text_faint).w(56.0)),
                 k,
             ),
-            setting_row("Example prefill", Some(&live_example), pricing_trailing, k),
+            setting_row("Example bid", Some(&live_example), el().size(0.0, 0.0), k),
         ],
     );
 
     let pricing_section = col()
         .w_full()
         .gap(8.0)
-        .child(section_header("Pricing & delivery defaults", None, k))
+        .child(section_header(
+            "Bid defaults",
+            Some(
+                text("Saves automatically")
+                    .font(k.ty.small)
+                    .color(k.c.text_faint),
+            ),
+            k,
+        ))
         .child(pricing_card);
 
     let mut stack = col()
@@ -316,7 +296,7 @@ pub fn pane(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
                 .w_full()
                 .gap(8.0)
                 .child(section_header(
-                    "Prefill templates",
+                    "Templates",
                     Some(
                         Button::new("New template")
                             .icon(&ic::PLUS)
@@ -768,10 +748,6 @@ impl AppState {
         {
             self.push_toast(err, None);
         }
-        self.open_new_default_template_editor_force();
-    }
-
-    pub(crate) fn open_new_default_template_editor_force(&mut self) {
         let auto_default = self.default_templates.is_empty();
         let snap = DefaultTemplateSnapshot {
             name: String::new(),
@@ -798,10 +774,6 @@ impl AppState {
         {
             self.push_toast(err, None);
         }
-        self.open_edit_default_template_editor_force(id);
-    }
-
-    pub(crate) fn open_edit_default_template_editor_force(&mut self, id: i64) {
         let Some(tpl) = self.default_templates.iter().find(|t| t.id == id).cloned() else {
             return;
         };
@@ -1093,12 +1065,11 @@ impl AppState {
         {
             self.push_toast(err, None);
         }
-        self.open_new_persona_editor_force();
-    }
-
-    pub(crate) fn open_new_persona_editor_force(&mut self) {
         if self.personas.len() >= PERSONA_MAX_COUNT {
-            self.push_toast(format!("Maximum of {PERSONA_MAX_COUNT} personas reached."), None);
+            self.push_toast(
+                format!("Maximum of {PERSONA_MAX_COUNT} personas reached."),
+                None,
+            );
             return;
         }
         let auto_default = self.personas.is_empty();
@@ -1132,10 +1103,6 @@ impl AppState {
         {
             self.push_toast(err, None);
         }
-        self.open_edit_persona_editor_force(id);
-    }
-
-    pub(crate) fn open_edit_persona_editor_force(&mut self, id: &str) {
         let Some(p) = self.personas.iter().find(|p| p.id == id).cloned() else {
             return;
         };

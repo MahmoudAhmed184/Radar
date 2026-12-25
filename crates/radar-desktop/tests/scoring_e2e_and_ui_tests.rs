@@ -301,10 +301,18 @@ fn headless_ui_settings_prefill_instant_save_and_applications_drafts_review_queu
         state
             .pending_toasts_snapshot()
             .iter()
-            .any(|t| t.message.contains("Min LLM score"))
+            .any(|t| t.message.contains("Minimum score to apply"))
     );
 
-    // Render Settings -> Prefill headless and verify key controls exist.
+    // Single unified active projects limit updates both policy and profile caps.
+    state.apply_policy.active_project_limit = 5;
+    state.freelancer_profile.active_project_cap = 2;
+    state.pol_active_limit_input = rune::TextEdit::new("4");
+    state.save_scoring_policy_instant(true);
+    assert_eq!(state.apply_policy.active_project_limit, 4);
+    assert_eq!(state.freelancer_profile.active_project_cap, 4);
+
+    // Render Settings -> Prefill headless and verify key controls exist with clean copy.
     state.open_settings(SettingsTab::Prefill);
     let mut rt = Runtime::new(
         state,
@@ -316,11 +324,31 @@ fn headless_ui_settings_prefill_instant_save_and_applications_drafts_review_queu
         rt.frame(1.0 / 60.0);
     }
     assert!(rt.find("settings-scoring-policy-section").is_some());
+    assert!(rt.find("settings-client-screening-section").is_some());
+    assert!(rt.find("settings-client-workload-section").is_some());
+    assert!(rt.find("settings-safety-limits-section").is_some());
     assert!(rt.find("settings-freelancer-profile-section").is_some());
     assert!(rt.find("settings-quota-readout-section").is_some());
     assert!(rt.find("scoring-audit-log-list").is_some());
     assert!(rt.find("pol-allow-new-client-toggle").is_some());
     assert!(rt.find("pol-allow-missing-client-toggle").is_some());
+    assert!(rt.find("fp-active-cap-input").is_none());
+    assert!(rt.find("default-tpl-empty-new-btn").is_none());
+    let rendered = rt
+        .elements()
+        .iter()
+        .filter(|e| !e.exiting)
+        .filter_map(|e| e.text.as_deref().or(e.label.as_deref()))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let settings_body = rendered
+        .split_once("\nBid defaults\n")
+        .map(|(_, rest)| rest)
+        .expect("Bid defaults section should render in Settings -> Prefill");
+    assert!(
+        !settings_body.contains(" & "),
+        "Settings -> Prefill copy should not contain ' & ': {settings_body}"
+    );
 
     // 2. Applications -> Drafts: ranked queue, linter flags, inline edit blocks shortcuts, regenerate confirm.
     let mut drafts_state = AppState::empty();

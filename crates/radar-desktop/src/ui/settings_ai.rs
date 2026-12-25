@@ -866,10 +866,25 @@ pub fn pane(s: &AppState, k: &Kit, _layer: &mut Vec<El>) -> El {
         .child(crate::ui::settings_templates::personas_section(s, k))
 }
 
-/// Scoring policy, freelancer hard gates, account quota, and decision audit log sections
-/// aggregated into Settings -> Prefill.
+/// Builds the prefill-only `#23` scoring, client screening, safety limits, job preferences,
+/// Mostaql bid quota, and decision history sections aggregated into Settings -> Prefill.
 pub(crate) fn prefill_policy_sections(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> Vec<El> {
-    // --- Scoring & prefill policy (#23, prefill-only per ADR 0001 C2; instant-save) ---
+    let unit_text = |label: &'static str| {
+        text(label)
+            .font(k.ty.small)
+            .color(k.c.text_faint)
+            .w(56.0)
+            .single_line()
+    };
+    let num_row = |input: El, unit: &'static str| {
+        row()
+            .gap(8.0)
+            .center_y()
+            .child(input)
+            .child(unit_text(unit))
+    };
+
+    // --- Scoring policy ---
     let mut sp_select_opts = vec![SelectOption::new("default", "Active default prompt")];
     for sp in &s.system_prompts {
         sp_select_opts.push(SelectOption::new(sp.id.to_string(), sp.name.clone()));
@@ -879,10 +894,10 @@ pub(crate) fn prefill_policy_sections(s: &AppState, k: &Kit, layer: &mut Vec<El>
         .map(|id| id.to_string())
         .unwrap_or_else(|| "default".to_string());
     let policy_sys_select = Select::options("scoring-sys-prompt-select", sp_select_opts)
-        .label("Scoring system prompt")
+        .label("Drafting system prompt")
         .appearance(SelectAppearance::Field)
         .control_size(ControlSize::Regular)
-        .width(200.0)
+        .width(220.0)
         .current(Some(cur_sp_val.as_str()))
         .open_state(&s.pol_system_prompt_select, |st: &mut AppState| {
             &mut st.pol_system_prompt_select
@@ -901,229 +916,135 @@ pub(crate) fn prefill_policy_sections(s: &AppState, k: &Kit, layer: &mut Vec<El>
         s.apply_policy
             .pause_reason
             .as_deref()
-            .unwrap_or("Paused — scoring and prefill guardrails halted")
+            .unwrap_or("Paused — scoring, draft regeneration, and prefill handoff are stopped.")
     } else {
-        "Prefill-only mode active; manual form submission stays required on all platforms"
+        "Stops job scoring, draft regeneration, and automatic prefill handoff. Manual form submission is always required."
     };
 
     let policy_card = group_card(
         k,
         vec![
             setting_row(
-                "Pause scoring & prefill",
+                "Pause automatic scoring",
                 Some(pause_desc),
-                row()
-                    .gap(8.0)
-                    .center_y()
-                    .child(status_dot(
-                        if s.apply_policy.global_paused {
-                            warning_color(k)
-                        } else {
-                            success_color(k)
-                        },
-                        7.0,
-                    ))
-                    .child(
-                        Switch::new(s.apply_policy.global_paused)
-                            .key("scoring-global-pause-toggle")
-                            .label("Pause scoring & prefill")
-                            .hide_label()
-                            .on_toggle(|st: &mut AppState| st.toggle_scoring_global_pause())
-                            .build(k),
-                    ),
+                Switch::new(s.apply_policy.global_paused)
+                    .key("scoring-global-pause-toggle")
+                    .label("Pause automatic scoring")
+                    .hide_label()
+                    .on_toggle(|st: &mut AppState| st.toggle_scoring_global_pause())
+                    .build(k),
                 k,
             ),
             setting_row(
-                "Score & draft thresholds",
-                Some("Minimum Stage 2a score (default 80) and review draft floor (default 65)"),
-                row()
-                    .gap(6.0)
-                    .center_y()
-                    .child(
-                        TextInput::new(&s.pol_min_score_input)
-                            .label("Min LLM score")
-                            .placeholder("80")
-                            .width(Some(62.0))
-                            .on_edit(|st: &mut AppState| &mut st.pol_min_score_input)
-                            .on_change(|st: &mut AppState, _| st.save_scoring_policy_instant(false))
-                            .on_submit(|st: &mut AppState, _| st.save_scoring_policy_instant(true))
-                            .build(k)
-                            .key("pol-min-score-input"),
-                    )
-                    .child(text("/").font(k.ty.small).color(k.c.text_faint))
-                    .child(
-                        TextInput::new(&s.pol_draft_threshold_input)
-                            .label("Draft threshold")
-                            .placeholder("65")
-                            .width(Some(62.0))
-                            .on_edit(|st: &mut AppState| &mut st.pol_draft_threshold_input)
-                            .on_change(|st: &mut AppState, _| st.save_scoring_policy_instant(false))
-                            .on_submit(|st: &mut AppState, _| st.save_scoring_policy_instant(true))
-                            .build(k)
-                            .key("pol-draft-threshold-input"),
-                    ),
-                k,
-            ),
-            setting_row(
-                "Client hiring rate & account age",
-                Some("Minimum hiring rate (%) and minimum registration age in days (40% / 30d)"),
-                row()
-                    .gap(6.0)
-                    .center_y()
-                    .child(
-                        TextInput::new(&s.pol_min_hiring_rate_input)
-                            .label("Min hiring rate")
-                            .placeholder("40")
-                            .width(Some(62.0))
-                            .on_edit(|st: &mut AppState| &mut st.pol_min_hiring_rate_input)
-                            .on_change(|st: &mut AppState, _| st.save_scoring_policy_instant(false))
-                            .on_submit(|st: &mut AppState, _| st.save_scoring_policy_instant(true))
-                            .build(k)
-                            .key("pol-min-hiring-rate-input"),
-                    )
-                    .child(text("%").font(k.ty.small).color(k.c.text_faint))
-                    .child(
-                        TextInput::new(&s.pol_min_age_days_input)
-                            .label("Min account age days")
-                            .placeholder("30")
-                            .width(Some(62.0))
-                            .on_edit(|st: &mut AppState| &mut st.pol_min_age_days_input)
-                            .on_change(|st: &mut AppState, _| st.save_scoring_policy_instant(false))
-                            .on_submit(|st: &mut AppState, _| st.save_scoring_policy_instant(true))
-                            .build(k)
-                            .key("pol-min-age-days-input"),
-                    )
-                    .child(text("d").font(k.ty.small).color(k.c.text_faint)),
-                k,
-            ),
-            setting_row(
-                "Cairo daily cap & cooldown",
-                Some(
-                    "Per-platform actions per Africa/Cairo calendar day (3) and base cooldown in seconds (180s)",
+                "Minimum score to apply",
+                Some("Jobs scoring at or above this (default 80) are recommended as Apply."),
+                num_row(
+                    TextInput::new(&s.pol_min_score_input)
+                        .label("Minimum score to apply")
+                        .placeholder("80")
+                        .width(Some(88.0))
+                        .on_edit(|st: &mut AppState| &mut st.pol_min_score_input)
+                        .on_change(|st: &mut AppState, _| st.save_scoring_policy_instant(false))
+                        .on_submit(|st: &mut AppState, _| st.save_scoring_policy_instant(true))
+                        .build(k)
+                        .key("pol-min-score-input"),
+                    "/ 100",
                 ),
-                row()
-                    .gap(6.0)
-                    .center_y()
-                    .child(
-                        TextInput::new(&s.pol_daily_cap_input)
-                            .label("Cairo daily cap")
-                            .placeholder("3")
-                            .width(Some(58.0))
-                            .on_edit(|st: &mut AppState| &mut st.pol_daily_cap_input)
-                            .on_change(|st: &mut AppState, _| st.save_scoring_policy_instant(false))
-                            .on_submit(|st: &mut AppState, _| st.save_scoring_policy_instant(true))
-                            .build(k)
-                            .key("pol-daily-cap-input"),
-                    )
-                    .child(text("/day").font(k.ty.small).color(k.c.text_faint))
-                    .child(
-                        TextInput::new(&s.pol_cooldown_secs_input)
-                            .label("Cooldown seconds")
-                            .placeholder("180")
-                            .width(Some(66.0))
-                            .on_edit(|st: &mut AppState| &mut st.pol_cooldown_secs_input)
-                            .on_change(|st: &mut AppState, _| st.save_scoring_policy_instant(false))
-                            .on_submit(|st: &mut AppState, _| st.save_scoring_policy_instant(true))
-                            .build(k)
-                            .key("pol-cooldown-secs-input"),
-                    )
-                    .child(text("s").font(k.ty.small).color(k.c.text_faint)),
                 k,
             ),
             setting_row(
-                "Credit floor & active project cap",
+                "Minimum score to draft",
                 Some(
-                    "Fail closed when available bids <= floor (5) or active projects >= limit (3)",
+                    "Jobs between this (default 65) and the apply score are marked Review and get a draft. Lower scores are skipped.",
                 ),
-                row()
-                    .gap(6.0)
-                    .center_y()
-                    .child(
-                        TextInput::new(&s.pol_credit_floor_input)
-                            .label("Credit floor")
-                            .placeholder("5")
-                            .width(Some(58.0))
-                            .on_edit(|st: &mut AppState| &mut st.pol_credit_floor_input)
-                            .on_change(|st: &mut AppState, _| st.save_scoring_policy_instant(false))
-                            .on_submit(|st: &mut AppState, _| st.save_scoring_policy_instant(true))
-                            .build(k)
-                            .key("pol-credit-floor-input"),
-                    )
-                    .child(text("bids").font(k.ty.small).color(k.c.text_faint))
-                    .child(
-                        TextInput::new(&s.pol_active_limit_input)
-                            .label("Active project limit")
-                            .placeholder("3")
-                            .width(Some(58.0))
-                            .on_edit(|st: &mut AppState| &mut st.pol_active_limit_input)
-                            .on_change(|st: &mut AppState, _| st.save_scoring_policy_instant(false))
-                            .on_submit(|st: &mut AppState, _| st.save_scoring_policy_instant(true))
-                            .build(k)
-                            .key("pol-active-limit-input"),
-                    )
-                    .child(text("active").font(k.ty.small).color(k.c.text_faint)),
+                num_row(
+                    TextInput::new(&s.pol_draft_threshold_input)
+                        .label("Minimum score to draft")
+                        .placeholder("65")
+                        .width(Some(88.0))
+                        .on_edit(|st: &mut AppState| &mut st.pol_draft_threshold_input)
+                        .on_change(|st: &mut AppState, _| st.save_scoring_policy_instant(false))
+                        .on_submit(|st: &mut AppState, _| st.save_scoring_policy_instant(true))
+                        .build(k)
+                        .key("pol-draft-threshold-input"),
+                    "/ 100",
+                ),
                 k,
             ),
             setting_row(
-                "Optional project & offers caps",
-                Some("Blank = unlimited (open / in-progress / ongoing comms / offers)"),
-                row()
-                    .gap(4.0)
-                    .center_y()
-                    .child(
-                        TextInput::new(&s.pol_max_open_input)
-                            .label("Max open projects")
-                            .placeholder("open")
-                            .width(Some(54.0))
-                            .on_edit(|st: &mut AppState| &mut st.pol_max_open_input)
-                            .on_change(|st: &mut AppState, _| st.save_scoring_policy_instant(false))
-                            .on_submit(|st: &mut AppState, _| st.save_scoring_policy_instant(true))
-                            .build(k)
-                            .key("pol-max-open-input"),
-                    )
-                    .child(
-                        TextInput::new(&s.pol_max_in_progress_input)
-                            .label("Max in-progress projects")
-                            .placeholder("prog")
-                            .width(Some(54.0))
-                            .on_edit(|st: &mut AppState| &mut st.pol_max_in_progress_input)
-                            .on_change(|st: &mut AppState, _| st.save_scoring_policy_instant(false))
-                            .on_submit(|st: &mut AppState, _| st.save_scoring_policy_instant(true))
-                            .build(k)
-                            .key("pol-max-in-progress-input"),
-                    )
-                    .child(
-                        TextInput::new(&s.pol_max_comms_input)
-                            .label("Max ongoing comms")
-                            .placeholder("comm")
-                            .width(Some(54.0))
-                            .on_edit(|st: &mut AppState| &mut st.pol_max_comms_input)
-                            .on_change(|st: &mut AppState, _| st.save_scoring_policy_instant(false))
-                            .on_submit(|st: &mut AppState, _| st.save_scoring_policy_instant(true))
-                            .build(k)
-                            .key("pol-max-comms-input"),
-                    )
-                    .child(
-                        TextInput::new(&s.pol_max_offers_input)
-                            .label("Max offers")
-                            .placeholder("bids")
-                            .width(Some(54.0))
-                            .on_edit(|st: &mut AppState| &mut st.pol_max_offers_input)
-                            .on_change(|st: &mut AppState, _| st.save_scoring_policy_instant(false))
-                            .on_submit(|st: &mut AppState, _| st.save_scoring_policy_instant(true))
-                            .build(k)
-                            .key("pol-max-offers-input"),
-                    ),
+                "Drafting system prompt",
+                Some("System prompt used when generating drafts from scored jobs."),
+                policy_sys_select,
                 k,
             ),
             setting_row(
-                "Allow new clients (\"Not calculated\")",
+                "Past proposal examples",
                 Some(
-                    "Permits brand-new clients whose hiring rate is not yet calculated into review",
+                    "Number of past sent proposals used to match your writing style (1–10; falls back to static templates).",
                 ),
+                num_row(
+                    TextInput::new(&s.pol_style_limit_input)
+                        .label("Past proposal examples")
+                        .placeholder("3")
+                        .width(Some(88.0))
+                        .on_edit(|st: &mut AppState| &mut st.pol_style_limit_input)
+                        .on_change(|st: &mut AppState, _| st.save_scoring_policy_instant(false))
+                        .on_submit(|st: &mut AppState, _| st.save_scoring_policy_instant(true))
+                        .build(k)
+                        .key("pol-style-limit-input"),
+                    "examples",
+                ),
+                k,
+            ),
+        ],
+    );
+
+    // --- Client screening ---
+    let screening_card = group_card(
+        k,
+        vec![
+            setting_row(
+                "Minimum hiring rate",
+                Some(
+                    "Skip clients who hire fewer than this percentage of their posted projects (default 40%).",
+                ),
+                num_row(
+                    TextInput::new(&s.pol_min_hiring_rate_input)
+                        .label("Minimum hiring rate")
+                        .placeholder("40")
+                        .width(Some(88.0))
+                        .on_edit(|st: &mut AppState| &mut st.pol_min_hiring_rate_input)
+                        .on_change(|st: &mut AppState, _| st.save_scoring_policy_instant(false))
+                        .on_submit(|st: &mut AppState, _| st.save_scoring_policy_instant(true))
+                        .build(k)
+                        .key("pol-min-hiring-rate-input"),
+                    "%",
+                ),
+                k,
+            ),
+            setting_row(
+                "Minimum account age",
+                Some("Skip clients whose account is newer than this many days (default 30)."),
+                num_row(
+                    TextInput::new(&s.pol_min_age_days_input)
+                        .label("Minimum account age")
+                        .placeholder("30")
+                        .width(Some(88.0))
+                        .on_edit(|st: &mut AppState| &mut st.pol_min_age_days_input)
+                        .on_change(|st: &mut AppState, _| st.save_scoring_policy_instant(false))
+                        .on_submit(|st: &mut AppState, _| st.save_scoring_policy_instant(true))
+                        .build(k)
+                        .key("pol-min-age-days-input"),
+                    "days",
+                ),
+                k,
+            ),
+            setting_row(
+                "Allow new clients",
+                Some("Include brand-new clients whose hiring rate is not calculated yet."),
                 Switch::new(s.pol_allow_new_client)
                     .key("pol-allow-new-client-toggle")
-                    .label("Allow new client metrics")
+                    .label("Allow new clients")
                     .hide_label()
                     .on_toggle(|st: &mut AppState| {
                         st.pol_allow_new_client = !st.pol_allow_new_client;
@@ -1133,11 +1054,11 @@ pub(crate) fn prefill_policy_sections(s: &AppState, k: &Kit, layer: &mut Vec<El>
                 k,
             ),
             setting_row(
-                "Allow missing client metrics",
-                Some("Permits listings on platforms where client metrics are unavailable (N/A)"),
+                "Allow missing client stats",
+                Some("Include jobs on platforms that do not show client hiring history."),
                 Switch::new(s.pol_allow_missing_client)
                     .key("pol-allow-missing-client-toggle")
-                    .label("Allow missing client metrics")
+                    .label("Allow missing client stats")
                     .hide_label()
                     .on_toggle(|st: &mut AppState| {
                         st.pol_allow_missing_client = !st.pol_allow_missing_client;
@@ -1148,7 +1069,7 @@ pub(crate) fn prefill_policy_sections(s: &AppState, k: &Kit, layer: &mut Vec<El>
             ),
             setting_row(
                 "Allow missing budget",
-                Some("Permits listings without a parsed USD budget range"),
+                Some("Include jobs that do not list a USD budget range."),
                 Switch::new(s.pol_allow_missing_budget)
                     .key("pol-allow-missing-budget-toggle")
                     .label("Allow missing budget")
@@ -1160,35 +1081,181 @@ pub(crate) fn prefill_policy_sections(s: &AppState, k: &Kit, layer: &mut Vec<El>
                     .build(k),
                 k,
             ),
+        ],
+    );
+
+    // --- Client workload limits ---
+    let workload_card = group_card(
+        k,
+        vec![
             setting_row(
-                "Active system prompt & style examples",
+                "Max open projects",
                 Some(
-                    "System prompt and K style examples (from sent applications; static template fallback)",
+                    "Skip clients who already have more than this many open projects. Leave blank for no limit.",
                 ),
-                row().gap(6.0).center_y().child(policy_sys_select).child(
-                    TextInput::new(&s.pol_style_limit_input)
-                        .label("Style example count")
-                        .placeholder("3")
-                        .width(Some(48.0))
-                        .on_edit(|st: &mut AppState| &mut st.pol_style_limit_input)
+                num_row(
+                    TextInput::new(&s.pol_max_open_input)
+                        .label("Max open projects")
+                        .placeholder("No limit")
+                        .width(Some(88.0))
+                        .on_edit(|st: &mut AppState| &mut st.pol_max_open_input)
                         .on_change(|st: &mut AppState, _| st.save_scoring_policy_instant(false))
                         .on_submit(|st: &mut AppState, _| st.save_scoring_policy_instant(true))
                         .build(k)
-                        .key("pol-style-limit-input"),
+                        .key("pol-max-open-input"),
+                    "projects",
+                ),
+                k,
+            ),
+            setting_row(
+                "Max in-progress projects",
+                Some(
+                    "Skip clients with more than this many projects underway. Leave blank for no limit.",
+                ),
+                num_row(
+                    TextInput::new(&s.pol_max_in_progress_input)
+                        .label("Max in-progress projects")
+                        .placeholder("No limit")
+                        .width(Some(88.0))
+                        .on_edit(|st: &mut AppState| &mut st.pol_max_in_progress_input)
+                        .on_change(|st: &mut AppState, _| st.save_scoring_policy_instant(false))
+                        .on_submit(|st: &mut AppState, _| st.save_scoring_policy_instant(true))
+                        .build(k)
+                        .key("pol-max-in-progress-input"),
+                    "projects",
+                ),
+                k,
+            ),
+            setting_row(
+                "Max ongoing conversations",
+                Some(
+                    "Skip clients talking to more than this many freelancers right now. Leave blank for no limit.",
+                ),
+                num_row(
+                    TextInput::new(&s.pol_max_comms_input)
+                        .label("Max ongoing conversations")
+                        .placeholder("No limit")
+                        .width(Some(88.0))
+                        .on_edit(|st: &mut AppState| &mut st.pol_max_comms_input)
+                        .on_change(|st: &mut AppState, _| st.save_scoring_policy_instant(false))
+                        .on_submit(|st: &mut AppState, _| st.save_scoring_policy_instant(true))
+                        .build(k)
+                        .key("pol-max-comms-input"),
+                    "chats",
+                ),
+                k,
+            ),
+            setting_row(
+                "Max existing offers",
+                Some(
+                    "Skip jobs that already have more than this many bids. Leave blank for no limit.",
+                ),
+                num_row(
+                    TextInput::new(&s.pol_max_offers_input)
+                        .label("Max existing offers")
+                        .placeholder("No limit")
+                        .width(Some(88.0))
+                        .on_edit(|st: &mut AppState| &mut st.pol_max_offers_input)
+                        .on_change(|st: &mut AppState, _| st.save_scoring_policy_instant(false))
+                        .on_submit(|st: &mut AppState, _| st.save_scoring_policy_instant(true))
+                        .build(k)
+                        .key("pol-max-offers-input"),
+                    "offers",
                 ),
                 k,
             ),
         ],
     );
 
-    // --- Freelancer hard gates (`freelancer_profile` — global hard-gate fields ONLY, zero bio) ---
+    // --- Safety limits ---
+    let safety_card = group_card(
+        k,
+        vec![
+            setting_row(
+                "Daily action limit",
+                Some(
+                    "Maximum automated scoring or prefill actions per platform each day. Resets at midnight Cairo time (0 = no limit).",
+                ),
+                num_row(
+                    TextInput::new(&s.pol_daily_cap_input)
+                        .label("Daily action limit")
+                        .placeholder("3")
+                        .width(Some(88.0))
+                        .on_edit(|st: &mut AppState| &mut st.pol_daily_cap_input)
+                        .on_change(|st: &mut AppState, _| st.save_scoring_policy_instant(false))
+                        .on_submit(|st: &mut AppState, _| st.save_scoring_policy_instant(true))
+                        .build(k)
+                        .key("pol-daily-cap-input"),
+                    "per day",
+                ),
+                k,
+            ),
+            setting_row(
+                "Cooldown between actions",
+                Some(
+                    "Minimum wait between actions on the same platform (default 180 seconds; 0 = no wait).",
+                ),
+                num_row(
+                    TextInput::new(&s.pol_cooldown_secs_input)
+                        .label("Cooldown between actions")
+                        .placeholder("180")
+                        .width(Some(88.0))
+                        .on_edit(|st: &mut AppState| &mut st.pol_cooldown_secs_input)
+                        .on_change(|st: &mut AppState, _| st.save_scoring_policy_instant(false))
+                        .on_submit(|st: &mut AppState, _| st.save_scoring_policy_instant(true))
+                        .build(k)
+                        .key("pol-cooldown-secs-input"),
+                    "seconds",
+                ),
+                k,
+            ),
+            setting_row(
+                "Minimum bids remaining",
+                Some(
+                    "Stops actions when your available Mostaql bids drop to or below this reserve (default 5).",
+                ),
+                num_row(
+                    TextInput::new(&s.pol_credit_floor_input)
+                        .label("Minimum bids remaining")
+                        .placeholder("5")
+                        .width(Some(88.0))
+                        .on_edit(|st: &mut AppState| &mut st.pol_credit_floor_input)
+                        .on_change(|st: &mut AppState, _| st.save_scoring_policy_instant(false))
+                        .on_submit(|st: &mut AppState, _| st.save_scoring_policy_instant(true))
+                        .build(k)
+                        .key("pol-credit-floor-input"),
+                    "bids",
+                ),
+                k,
+            ),
+            setting_row(
+                "Maximum active projects",
+                Some("Stops actions when you already have this many active projects (default 3)."),
+                num_row(
+                    TextInput::new(&s.pol_active_limit_input)
+                        .label("Maximum active projects")
+                        .placeholder("3")
+                        .width(Some(88.0))
+                        .on_edit(|st: &mut AppState| &mut st.pol_active_limit_input)
+                        .on_change(|st: &mut AppState, _| st.save_scoring_policy_instant(false))
+                        .on_submit(|st: &mut AppState, _| st.save_scoring_policy_instant(true))
+                        .build(k)
+                        .key("pol-active-limit-input"),
+                    "active",
+                ),
+                k,
+            ),
+        ],
+    );
+
+    // --- Job preferences (`freelancer_profile` — global screening fields only, zero bio) ---
     let profile_card = group_card(
         k,
         vec![
             setting_row(
                 "Available for new projects",
                 Some(
-                    "Stage 1 rejects all jobs locally when turned off (personas live in Settings -> Prompts)",
+                    "Turn off to skip all jobs during screening. Writing personas stay in Settings → Prompts.",
                 ),
                 Switch::new(s.fp_available)
                     .key("fp-available-toggle")
@@ -1202,82 +1269,76 @@ pub(crate) fn prefill_policy_sections(s: &AppState, k: &Kit, layer: &mut Vec<El>
                 k,
             ),
             setting_row(
-                "Budget bounds (USD)",
-                Some("Minimum and optional maximum project budget (Mostaql enforces $25 floor)"),
-                row()
-                    .gap(6.0)
-                    .center_y()
-                    .child(
-                        TextInput::new(&s.fp_min_budget_input)
-                            .label("Min budget USD")
-                            .placeholder("25")
-                            .width(Some(76.0))
-                            .on_edit(|st: &mut AppState| &mut st.fp_min_budget_input)
-                            .on_change(|st: &mut AppState, _| st.save_scoring_policy_instant(false))
-                            .on_submit(|st: &mut AppState, _| st.save_scoring_policy_instant(true))
-                            .build(k)
-                            .key("fp-min-budget-input"),
-                    )
-                    .child(text("–").font(k.ty.small).color(k.c.text_faint))
-                    .child(
-                        TextInput::new(&s.fp_max_budget_input)
-                            .label("Max budget USD")
-                            .placeholder("optional")
-                            .width(Some(76.0))
-                            .on_edit(|st: &mut AppState| &mut st.fp_max_budget_input)
-                            .on_change(|st: &mut AppState, _| st.save_scoring_policy_instant(false))
-                            .on_submit(|st: &mut AppState, _| st.save_scoring_policy_instant(true))
-                            .build(k)
-                            .key("fp-max-budget-input"),
-                    ),
+                "Minimum budget",
+                Some("Lowest USD project budget to consider (Mostaql enforces a $25 floor)."),
+                num_row(
+                    TextInput::new(&s.fp_min_budget_input)
+                        .label("Minimum budget USD")
+                        .placeholder("25")
+                        .width(Some(88.0))
+                        .on_edit(|st: &mut AppState| &mut st.fp_min_budget_input)
+                        .on_change(|st: &mut AppState, _| st.save_scoring_policy_instant(false))
+                        .on_submit(|st: &mut AppState, _| st.save_scoring_policy_instant(true))
+                        .build(k)
+                        .key("fp-min-budget-input"),
+                    "USD",
+                ),
                 k,
             ),
             setting_row(
-                "Delivery bounds (days) & cap",
-                Some("Min/max delivery days and active project cap"),
-                row()
-                    .gap(6.0)
-                    .center_y()
-                    .child(
-                        TextInput::new(&s.fp_min_days_input)
-                            .label("Min delivery days")
-                            .placeholder("1")
-                            .width(Some(54.0))
-                            .on_edit(|st: &mut AppState| &mut st.fp_min_days_input)
-                            .on_change(|st: &mut AppState, _| st.save_scoring_policy_instant(false))
-                            .on_submit(|st: &mut AppState, _| st.save_scoring_policy_instant(true))
-                            .build(k)
-                            .key("fp-min-days-input"),
-                    )
-                    .child(text("–").font(k.ty.small).color(k.c.text_faint))
-                    .child(
-                        TextInput::new(&s.fp_max_days_input)
-                            .label("Max delivery days")
-                            .placeholder("90")
-                            .width(Some(54.0))
-                            .on_edit(|st: &mut AppState| &mut st.fp_max_days_input)
-                            .on_change(|st: &mut AppState, _| st.save_scoring_policy_instant(false))
-                            .on_submit(|st: &mut AppState, _| st.save_scoring_policy_instant(true))
-                            .build(k)
-                            .key("fp-max-days-input"),
-                    )
-                    .child(text("cap").font(k.ty.small).color(k.c.text_faint))
-                    .child(
-                        TextInput::new(&s.fp_active_cap_input)
-                            .label("Active project cap")
-                            .placeholder("3")
-                            .width(Some(48.0))
-                            .on_edit(|st: &mut AppState| &mut st.fp_active_cap_input)
-                            .on_change(|st: &mut AppState, _| st.save_scoring_policy_instant(false))
-                            .on_submit(|st: &mut AppState, _| st.save_scoring_policy_instant(true))
-                            .build(k)
-                            .key("fp-active-cap-input"),
-                    ),
+                "Maximum budget",
+                Some("Highest USD project budget to consider. Leave blank for no limit."),
+                num_row(
+                    TextInput::new(&s.fp_max_budget_input)
+                        .label("Maximum budget USD")
+                        .placeholder("No limit")
+                        .width(Some(88.0))
+                        .on_edit(|st: &mut AppState| &mut st.fp_max_budget_input)
+                        .on_change(|st: &mut AppState, _| st.save_scoring_policy_instant(false))
+                        .on_submit(|st: &mut AppState, _| st.save_scoring_policy_instant(true))
+                        .build(k)
+                        .key("fp-max-budget-input"),
+                    "USD",
+                ),
+                k,
+            ),
+            setting_row(
+                "Minimum delivery days",
+                Some("Shortest project duration to consider. Leave blank for no limit."),
+                num_row(
+                    TextInput::new(&s.fp_min_days_input)
+                        .label("Minimum delivery days")
+                        .placeholder("1")
+                        .width(Some(88.0))
+                        .on_edit(|st: &mut AppState| &mut st.fp_min_days_input)
+                        .on_change(|st: &mut AppState, _| st.save_scoring_policy_instant(false))
+                        .on_submit(|st: &mut AppState, _| st.save_scoring_policy_instant(true))
+                        .build(k)
+                        .key("fp-min-days-input"),
+                    "days",
+                ),
+                k,
+            ),
+            setting_row(
+                "Maximum delivery days",
+                Some("Longest project duration to consider. Leave blank for no limit."),
+                num_row(
+                    TextInput::new(&s.fp_max_days_input)
+                        .label("Maximum delivery days")
+                        .placeholder("90")
+                        .width(Some(88.0))
+                        .on_edit(|st: &mut AppState| &mut st.fp_max_days_input)
+                        .on_change(|st: &mut AppState, _| st.save_scoring_policy_instant(false))
+                        .on_submit(|st: &mut AppState, _| st.save_scoring_policy_instant(true))
+                        .build(k)
+                        .key("fp-max-days-input"),
+                    "days",
+                ),
                 k,
             ),
             setting_row(
                 "Target skills",
-                Some("Comma-separated skills sent to Stage 2a suitability scoring"),
+                Some("Comma-separated skills used when scoring job fit."),
                 TextInput::new(&s.fp_target_skills_input)
                     .label("Target skills")
                     .placeholder("Rust, TypeScript, SQLite")
@@ -1291,7 +1352,7 @@ pub(crate) fn prefill_policy_sections(s: &AppState, k: &Kit, layer: &mut Vec<El>
             ),
             setting_row(
                 "Preferred languages",
-                Some("Comma-separated ISO codes (e.g. ar, en)"),
+                Some("Comma-separated language codes, such as ar, en."),
                 TextInput::new(&s.fp_preferred_langs_input)
                     .label("Preferred languages")
                     .placeholder("ar, en")
@@ -1304,10 +1365,10 @@ pub(crate) fn prefill_policy_sections(s: &AppState, k: &Kit, layer: &mut Vec<El>
                 k,
             ),
             setting_row(
-                "Hard exclusions",
-                Some("Comma-separated keywords rejected locally at Stage 1"),
+                "Excluded keywords",
+                Some("Comma-separated words; matching jobs are skipped right away."),
                 TextInput::new(&s.fp_hard_exclusions_input)
-                    .label("Hard exclusions")
+                    .label("Excluded keywords")
                     .placeholder("wordpress, wix")
                     .width(Some(240.0))
                     .on_edit(|st: &mut AppState| &mut st.fp_hard_exclusions_input)
@@ -1318,10 +1379,10 @@ pub(crate) fn prefill_policy_sections(s: &AppState, k: &Kit, layer: &mut Vec<El>
                 k,
             ),
             setting_row(
-                "Published Khamsat categories",
-                Some("Optional allowlist for Khamsat requests (blank allows all)"),
+                "Khamsat categories",
+                Some("Optional allowlist for Khamsat requests. Leave blank to allow all."),
                 TextInput::new(&s.fp_khamsat_cats_input)
-                    .label("Published Khamsat categories")
+                    .label("Khamsat categories")
                     .placeholder("برمجة وتطوير")
                     .width(Some(240.0))
                     .on_edit(|st: &mut AppState| &mut st.fp_khamsat_cats_input)
@@ -1334,7 +1395,7 @@ pub(crate) fn prefill_policy_sections(s: &AppState, k: &Kit, layer: &mut Vec<El>
         ],
     );
 
-    // --- Account quota & staleness readout (reusing #13 `proposal_sync_state` + `proposals`) ---
+    // --- Mostaql bid quota (reusing #13 `proposal_sync_state` + `proposals`) ---
     let now_utc = Utc::now();
     let (used_30d, _) = rolling_30d_bid_usage(&s.sent_applications, Platform::Mostaql, now_utc);
     let mostaql_sync = s.proposal_sync_states.get(&Platform::Mostaql);
@@ -1348,67 +1409,73 @@ pub(crate) fn prefill_policy_sections(s: &AppState, k: &Kit, layer: &mut Vec<El>
         mostaql_sync.and_then(|st| st.active_projects_count),
     ) {
         (Some(avail), Some(active)) => {
-            format!("Available: {avail} bids · Active projects: {active} · Used (30d): {used_30d}")
+            format!(
+                "Available bids: {avail} · Active projects: {active} · Used in last 30 days: {used_30d}"
+            )
         }
         (Some(avail), None) => {
-            format!("Available: {avail} bids · Active projects: unset · Used (30d): {used_30d}")
+            format!(
+                "Available bids: {avail} · Active projects: not set · Used in last 30 days: {used_30d}"
+            )
         }
-        _ => format!("Quota unset (fail-closed) · Used (30d): {used_30d}"),
+        _ => format!(
+            "Quota not synced yet (actions paused until known) · Used in last 30 days: {used_30d}"
+        ),
     };
     let quota_card = group_card(
         k,
         vec![
             setting_row(
-                "Mostaql quota status",
+                "Current quota",
                 Some(&quota_readout),
-                Badge::new(if quota_is_stale { "Stale" } else { "Fresh" })
-                    .variant(if quota_is_stale {
-                        BadgeVariant::Warning
-                    } else {
-                        BadgeVariant::Success
-                    })
-                    .build(k)
-                    .key("quota-staleness-badge"),
+                Badge::new(if quota_is_stale {
+                    "Out of date"
+                } else {
+                    "Up to date"
+                })
+                .variant(if quota_is_stale {
+                    BadgeVariant::Warning
+                } else {
+                    BadgeVariant::Success
+                })
+                .build(k)
+                .key("quota-staleness-badge"),
                 k,
             ),
             setting_row(
-                "Manual quota override",
-                Some("Updates local sync state for available bids and active project count"),
-                row()
-                    .gap(6.0)
-                    .center_y()
-                    .child(
-                        TextInput::new(&s.quota_available_bids_input)
-                            .label("Available bids")
-                            .placeholder("bids")
-                            .width(Some(66.0))
-                            .on_edit(|st: &mut AppState| &mut st.quota_available_bids_input)
-                            .build(k)
-                            .key("quota-available-bids-input"),
-                    )
-                    .child(
-                        TextInput::new(&s.quota_active_projects_input)
-                            .label("Active projects")
-                            .placeholder("active")
-                            .width(Some(66.0))
-                            .on_edit(|st: &mut AppState| &mut st.quota_active_projects_input)
-                            .build(k)
-                            .key("quota-active-projects-input"),
-                    )
-                    .child(
-                        Button::new("Update")
-                            .variant(ButtonVariant::Neutral)
-                            .control_size(ControlSize::Regular)
-                            .on_press(|st: &mut AppState| st.save_manual_quota_override())
-                            .build(k)
-                            .key("quota-manual-save-btn"),
-                    ),
+                "Available bids",
+                Some("Manually override your saved Mostaql available bid count."),
+                num_row(
+                    TextInput::new(&s.quota_available_bids_input)
+                        .label("Available bids")
+                        .placeholder("Not set")
+                        .width(Some(88.0))
+                        .on_edit(|st: &mut AppState| &mut st.quota_available_bids_input)
+                        .build(k)
+                        .key("quota-available-bids-input"),
+                    "bids",
+                ),
+                k,
+            ),
+            setting_row(
+                "Active projects",
+                Some("Manually override your saved Mostaql active project count."),
+                num_row(
+                    TextInput::new(&s.quota_active_projects_input)
+                        .label("Active projects")
+                        .placeholder("Not set")
+                        .width(Some(88.0))
+                        .on_edit(|st: &mut AppState| &mut st.quota_active_projects_input)
+                        .build(k)
+                        .key("quota-active-projects-input"),
+                    "active",
+                ),
                 k,
             ),
         ],
     );
 
-    // --- Append-only decision audit log viewer ---
+    // --- Recent decision history ---
     let audit_section = if s.apply_audit_log.is_empty() {
         col()
             .key("scoring-audit-log-empty")
@@ -1420,8 +1487,8 @@ pub(crate) fn prefill_policy_sections(s: &AppState, k: &Kit, layer: &mut Vec<El>
             .child(empty_state(
                 "audit-log-empty-state",
                 &ic::FILE_DOCUMENT,
-                "No scoring decisions logged yet",
-                "Evaluated jobs, gate failures, and prefill handoffs appear here.",
+                "No decisions yet",
+                "Scored jobs, skipped checks, and prefill handoffs appear here.",
                 k,
             ))
     } else {
@@ -1431,18 +1498,21 @@ pub(crate) fn prefill_policy_sections(s: &AppState, k: &Kit, layer: &mut Vec<El>
             .take(15)
             .map(|entry| {
                 let title = format!("{} · {}", entry.job_key, entry.stage_reached);
-                let mut desc_parts = vec![format!(
-                    "v{}/r{} · {}",
-                    entry.profile_version, entry.rules_version, entry.action_taken
-                )];
+                let mut desc_parts = vec![entry.action_taken.clone()];
                 if let Some(sc) = entry.score {
                     desc_parts.push(format!("score {sc}"));
                 }
                 if let Some(code) = &entry.error_code {
-                    desc_parts.push(format!("err: {code}"));
+                    desc_parts.push(format!("error: {code}"));
                 }
                 if !entry.linter_flags.is_empty() {
-                    desc_parts.push(format!("{} lint flag(s)", entry.linter_flags.len()));
+                    let count = entry.linter_flags.len();
+                    let label = if count == 1 {
+                        "1 style warning".to_string()
+                    } else {
+                        format!("{count} style warnings")
+                    };
+                    desc_parts.push(label);
                 }
                 let desc = desc_parts.join(" · ");
                 let ts_label = entry.occurred_at.format("%m-%d %H:%M").to_string();
@@ -1460,40 +1530,66 @@ pub(crate) fn prefill_policy_sections(s: &AppState, k: &Kit, layer: &mut Vec<El>
         group_card(k, audit_rows).key("scoring-audit-log-list")
     };
 
-
-    let scoring_section = col()
-        .key("settings-scoring-policy-section")
-        .w_full()
-        .gap(8.0)
-        .child(section_header(
-            "Scoring & prefill policy",
-            Some(
-                text("Saves automatically")
-                    .font(k.ty.small)
-                    .color(k.c.text_faint),
-            ),
-            k,
-        ))
-        .child(policy_card);
-
     vec![
-        scoring_section,
+        col()
+            .key("settings-scoring-policy-section")
+            .w_full()
+            .gap(8.0)
+            .child(section_header(
+                "Scoring policy",
+                Some(
+                    text("Saves automatically")
+                        .font(k.ty.small)
+                        .color(k.c.text_faint),
+                ),
+                k,
+            ))
+            .child(policy_card),
+        col()
+            .key("settings-client-screening-section")
+            .w_full()
+            .gap(8.0)
+            .child(section_header("Client screening", None, k))
+            .child(screening_card),
+        col()
+            .key("settings-client-workload-section")
+            .w_full()
+            .gap(8.0)
+            .child(section_header("Client workload limits", None, k))
+            .child(workload_card),
+        col()
+            .key("settings-safety-limits-section")
+            .w_full()
+            .gap(8.0)
+            .child(section_header("Safety limits", None, k))
+            .child(safety_card),
         col()
             .key("settings-freelancer-profile-section")
             .w_full()
             .gap(8.0)
-            .child(section_header("Freelancer hard gates", None, k))
+            .child(section_header("Job preferences", None, k))
             .child(profile_card),
         col()
             .key("settings-quota-readout-section")
             .w_full()
             .gap(8.0)
-            .child(section_header("Account quota & staleness", None, k))
+            .child(section_header(
+                "Mostaql bid quota",
+                Some(
+                    Button::new("Update")
+                        .variant(ButtonVariant::Neutral)
+                        .control_size(ControlSize::Small)
+                        .on_press(|st: &mut AppState| st.save_manual_quota_override())
+                        .build(k)
+                        .key("quota-manual-save-btn"),
+                ),
+                k,
+            ))
             .child(quota_card),
         col()
             .w_full()
             .gap(8.0)
-            .child(section_header("Decision audit log", None, k))
+            .child(section_header("Decision history", None, k))
             .child(audit_section),
     ]
 }

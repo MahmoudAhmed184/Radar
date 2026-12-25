@@ -119,7 +119,6 @@ impl AppState {
             || self.fp_max_budget_input.focused
             || self.fp_min_days_input.focused
             || self.fp_max_days_input.focused
-            || self.fp_active_cap_input.focused
             || self.fp_target_skills_input.focused
             || self.fp_preferred_langs_input.focused
             || self.fp_hard_exclusions_input.focused
@@ -146,7 +145,6 @@ impl AppState {
         self.fp_max_budget_input = TextEdit::new(format_opt_f64(fp.max_budget));
         self.fp_min_days_input = TextEdit::new(format_opt_u32(fp.min_delivery_days));
         self.fp_max_days_input = TextEdit::new(format_opt_u32(fp.max_delivery_days));
-        self.fp_active_cap_input = TextEdit::new(fp.active_project_cap.to_string());
         self.fp_target_skills_input = TextEdit::new(fp.target_skills.join(", "));
         self.fp_preferred_langs_input = TextEdit::new(fp.preferred_languages.join(", "));
         self.fp_hard_exclusions_input = TextEdit::new(fp.hard_exclusions.join(", "));
@@ -159,9 +157,14 @@ impl AppState {
         self.pol_daily_cap_input = TextEdit::new(pol.daily_cap_cairo.to_string());
         self.pol_cooldown_secs_input = TextEdit::new(pol.cooldown_base_secs.to_string());
         self.pol_credit_floor_input = TextEdit::new(pol.credit_floor.to_string());
-        self.pol_active_limit_input = TextEdit::new(pol.active_project_limit.to_string());
+        self.pol_active_limit_input = TextEdit::new(
+            pol.active_project_limit
+                .min(fp.active_project_cap)
+                .to_string(),
+        );
         self.pol_max_open_input = TextEdit::new(format_opt_u32(pol.max_open_projects));
-        self.pol_max_in_progress_input = TextEdit::new(format_opt_u32(pol.max_in_progress_projects));
+        self.pol_max_in_progress_input =
+            TextEdit::new(format_opt_u32(pol.max_in_progress_projects));
         self.pol_max_comms_input = TextEdit::new(format_opt_u32(pol.max_ongoing_communications));
         self.pol_max_offers_input = TextEdit::new(format_opt_u32(pol.max_offers));
         self.pol_style_limit_input = TextEdit::new(pol.style_example_limit.to_string());
@@ -178,7 +181,6 @@ impl AppState {
             && self.fp_max_budget_input.text.trim() == format_opt_f64(fp.max_budget)
             && self.fp_min_days_input.text.trim() == format_opt_u32(fp.min_delivery_days)
             && self.fp_max_days_input.text.trim() == format_opt_u32(fp.max_delivery_days)
-            && self.fp_active_cap_input.text.trim() == fp.active_project_cap.to_string()
             && self.fp_target_skills_input.text.trim() == fp.target_skills.join(", ")
             && self.fp_preferred_langs_input.text.trim() == fp.preferred_languages.join(", ")
             && self.fp_hard_exclusions_input.text.trim() == fp.hard_exclusions.join(", ")
@@ -192,7 +194,11 @@ impl AppState {
             && self.pol_daily_cap_input.text.trim() == pol.daily_cap_cairo.to_string()
             && self.pol_cooldown_secs_input.text.trim() == pol.cooldown_base_secs.to_string()
             && self.pol_credit_floor_input.text.trim() == pol.credit_floor.to_string()
-            && self.pol_active_limit_input.text.trim() == pol.active_project_limit.to_string()
+            && self.pol_active_limit_input.text.trim()
+                == pol
+                    .active_project_limit
+                    .min(fp.active_project_cap)
+                    .to_string()
             && self.pol_max_open_input.text.trim() == format_opt_u32(pol.max_open_projects)
             && self.pol_max_in_progress_input.text.trim()
                 == format_opt_u32(pol.max_in_progress_projects)
@@ -219,61 +225,66 @@ impl AppState {
     }
 
     fn build_next_scoring_models(&self) -> Result<(FreelancerProfile, ApplyPolicy), String> {
-        let min_budget = parse_opt_f64(&self.fp_min_budget_input.text, "Min budget")?;
-        let max_budget = parse_opt_f64(&self.fp_max_budget_input.text, "Max budget")?;
+        let min_budget = parse_opt_f64(&self.fp_min_budget_input.text, "Minimum budget")?;
+        let max_budget = parse_opt_f64(&self.fp_max_budget_input.text, "Maximum budget")?;
         if let (Some(lo), Some(hi)) = (min_budget, max_budget)
             && lo > hi
         {
             return Err("Minimum budget cannot exceed maximum budget.".into());
         }
-        let min_delivery_days = parse_opt_u32(&self.fp_min_days_input.text, "Min delivery days")?;
-        let max_delivery_days = parse_opt_u32(&self.fp_max_days_input.text, "Max delivery days")?;
+        let min_delivery_days =
+            parse_opt_u32(&self.fp_min_days_input.text, "Minimum delivery days")?;
+        let max_delivery_days =
+            parse_opt_u32(&self.fp_max_days_input.text, "Maximum delivery days")?;
         if let (Some(lo), Some(hi)) = (min_delivery_days, max_delivery_days)
             && lo > hi
         {
             return Err("Minimum delivery days cannot exceed maximum delivery days.".into());
         }
-        let active_project_cap =
-            parse_req_u32(&self.fp_active_cap_input.text, "Active project cap")?.max(1);
 
-        let min_llm_score = parse_req_u8_pct(&self.pol_min_score_input.text, "Min LLM score")?;
-        let draft_threshold =
-            parse_req_u8_pct(&self.pol_draft_threshold_input.text, "Draft threshold")?;
+        let min_llm_score =
+            parse_req_u8_pct(&self.pol_min_score_input.text, "Minimum score to apply")?;
+        let draft_threshold = parse_req_u8_pct(
+            &self.pol_draft_threshold_input.text,
+            "Minimum score to draft",
+        )?;
         let min_hiring_rate = self
             .pol_min_hiring_rate_input
             .text
             .trim()
             .parse::<f64>()
-            .map_err(|_| "Min hiring rate must be between 0 and 100.".to_string())?;
+            .map_err(|_| "Minimum hiring rate must be between 0 and 100.".to_string())?;
         if !min_hiring_rate.is_finite() || !(0.0..=100.0).contains(&min_hiring_rate) {
-            return Err("Min hiring rate must be between 0 and 100.".into());
+            return Err("Minimum hiring rate must be between 0 and 100.".into());
         }
         let min_account_age_days =
-            parse_req_u32(&self.pol_min_age_days_input.text, "Min account age (days)")?;
-        let daily_cap_cairo =
-            parse_req_u32(&self.pol_daily_cap_input.text, "Daily cap (Cairo time)")?;
-        let cooldown_base_secs =
-            parse_req_u32(&self.pol_cooldown_secs_input.text, "Cooldown (seconds)")?;
-        let credit_floor = parse_req_u32(&self.pol_credit_floor_input.text, "Credit floor")?;
+            parse_req_u32(&self.pol_min_age_days_input.text, "Minimum account age")?;
+        let daily_cap_cairo = parse_req_u32(&self.pol_daily_cap_input.text, "Daily action limit")?;
+        let cooldown_base_secs = parse_req_u32(
+            &self.pol_cooldown_secs_input.text,
+            "Cooldown between actions",
+        )?;
+        let credit_floor =
+            parse_req_u32(&self.pol_credit_floor_input.text, "Minimum bids remaining")?;
         let active_project_limit =
-            parse_req_u32(&self.pol_active_limit_input.text, "Active project limit")?.max(1);
+            parse_req_u32(&self.pol_active_limit_input.text, "Maximum active projects")?.max(1);
         let max_open_projects = parse_opt_u32(&self.pol_max_open_input.text, "Max open projects")?;
         let max_in_progress_projects = parse_opt_u32(
             &self.pol_max_in_progress_input.text,
             "Max in-progress projects",
         )?;
         let max_ongoing_communications =
-            parse_opt_u32(&self.pol_max_comms_input.text, "Max ongoing communications")?;
-        let max_offers = parse_opt_u32(&self.pol_max_offers_input.text, "Max offers")?;
+            parse_opt_u32(&self.pol_max_comms_input.text, "Max ongoing conversations")?;
+        let max_offers = parse_opt_u32(&self.pol_max_offers_input.text, "Max existing offers")?;
         let style_example_limit =
-            parse_req_u32(&self.pol_style_limit_input.text, "Style examples (K)")?.clamp(1, 10);
+            parse_req_u32(&self.pol_style_limit_input.text, "Past proposal examples")?.clamp(1, 10);
 
         let mut next_fp = self.freelancer_profile.clone();
         next_fp.min_budget = min_budget;
         next_fp.max_budget = max_budget;
         next_fp.min_delivery_days = min_delivery_days;
         next_fp.max_delivery_days = max_delivery_days;
-        next_fp.active_project_cap = active_project_cap;
+        next_fp.active_project_cap = active_project_limit;
         next_fp.target_skills = parse_csv_list(&self.fp_target_skills_input.text);
         next_fp.preferred_languages = parse_csv_list(&self.fp_preferred_langs_input.text);
         next_fp.hard_exclusions = parse_csv_list(&self.fp_hard_exclusions_input.text);
@@ -346,10 +357,7 @@ impl AppState {
                     Err(err) => {
                         if self.scoring_save_seq == seq {
                             self.sync_scoring_inputs_from_models();
-                            self.push_toast(
-                                format!("Failed to save freelancer hard gates: {err}"),
-                                None,
-                            );
+                            self.push_toast(format!("Failed to save job preferences: {err}"), None);
                         }
                         return;
                     }
@@ -365,10 +373,7 @@ impl AppState {
                     Err(err) => {
                         if self.scoring_save_seq == seq {
                             self.sync_scoring_inputs_from_models();
-                            self.push_toast(
-                                format!("Failed to save scoring policy: {err}"),
-                                None,
-                            );
+                            self.push_toast(format!("Failed to save scoring policy: {err}"), None);
                         }
                         return;
                     }
@@ -423,9 +428,9 @@ impl AppState {
         }
         self.push_toast(
             if next_paused {
-                "Scoring & prefill actions paused"
+                "Automatic scoring and prefill paused"
             } else {
-                "Scoring & prefill actions resumed"
+                "Automatic scoring and prefill resumed"
             },
             None,
         );
@@ -778,7 +783,7 @@ impl AppState {
                 .apply_policy
                 .pause_reason
                 .as_deref()
-                .unwrap_or("Scoring & prefill actions are paused in Settings -> Prefill.");
+                .unwrap_or("Automatic scoring and prefill are paused in Settings -> Prefill.");
             self.push_toast(format!("Prefill paused: {reason}"), None);
             return;
         }

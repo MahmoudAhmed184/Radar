@@ -433,7 +433,7 @@ impl SettingsTab {
                 "prompts prompt templates system prompts personas writing language tone experience portfolio restore defaults"
             }
             SettingsTab::Prefill => {
-                "prefill static templates pricing delivery extra days price position scoring policy pause threshold hiring rate account age daily cap cooldown credit floor active project offers client budget style examples freelancer hard gates skills languages exclusions khamsat quota staleness decision audit log"
+                "prefill templates bid defaults price position extra delivery days scoring policy pause minimum score apply draft system prompt past proposal examples client screening hiring rate account age new clients missing stats budget workload limits open in-progress conversations offers safety limits daily action limit cairo cooldown minimum bids remaining maximum active projects job preferences skills languages excluded keywords khamsat mostaql bid quota decision history"
             }
         };
         haystack.contains(&q)
@@ -819,7 +819,6 @@ pub struct AppState {
     pub fp_max_budget_input: TextEdit,
     pub fp_min_days_input: TextEdit,
     pub fp_max_days_input: TextEdit,
-    pub fp_active_cap_input: TextEdit,
     pub fp_target_skills_input: TextEdit,
     pub fp_preferred_langs_input: TextEdit,
     pub fp_hard_exclusions_input: TextEdit,
@@ -1103,7 +1102,6 @@ impl AppState {
                     .map(|v| v.to_string())
                     .unwrap_or_default(),
             ),
-            fp_active_cap_input: TextEdit::new(default_fp.active_project_cap.to_string()),
             fp_target_skills_input: TextEdit::new(default_fp.target_skills.join(", ")),
             fp_preferred_langs_input: TextEdit::new(default_fp.preferred_languages.join(", ")),
             fp_hard_exclusions_input: TextEdit::new(default_fp.hard_exclusions.join(", ")),
