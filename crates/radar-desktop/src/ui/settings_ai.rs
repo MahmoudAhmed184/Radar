@@ -11,8 +11,8 @@ use radar_core::{
 };
 use rune::{Direction, El, Tx, col, el, icon, row, spacer, text};
 use rune_kit::{
-    Badge, BadgeVariant, Button, ButtonVariant, Checkbox, ControlSize, Dialog, Divider,
-    Field, IconButton, IconButtonVariant, Kit, Placement, Popover, SegmentedControl, Select,
+    Badge, BadgeVariant, Button, ButtonVariant, Checkbox, ControlSize, Dialog, Divider, Field,
+    IconButton, IconButtonVariant, Kit, Placement, Popover, SegmentedControl, Select,
     SelectAppearance, SelectOption, Switch, TextArea, TextInput,
 };
 use rune_theme_opencode::icons as ic;
@@ -648,7 +648,6 @@ pub fn connections_pane(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
         ],
     );
 
-
     col()
         .w_full()
         .gap(18.0)
@@ -807,7 +806,6 @@ pub fn pane(s: &AppState, k: &Kit, _layer: &mut Vec<El>) -> El {
             })
             .collect()
     };
-
 
     col()
         .w_full()

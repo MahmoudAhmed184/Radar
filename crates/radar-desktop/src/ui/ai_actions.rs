@@ -7,9 +7,7 @@ use crate::ui::state::{
     PromptTemplateEditorState, ProposalComposerState, ProposalSyncAsyncEvent,
     SystemPromptEditorState, ToastItem,
 };
-use crate::ui::unsaved::{
-    DirtyEditor, PromptTemplateSnapshot, SystemPromptSnapshot,
-};
+use crate::ui::unsaved::{DirtyEditor, PromptTemplateSnapshot, SystemPromptSnapshot};
 use chrono::Utc;
 use radar_core::{
     BridgeTarget, DEFAULT_GEMINI_MODEL_ID, DraftStatus, ExecutionMode, GeminiRequest,

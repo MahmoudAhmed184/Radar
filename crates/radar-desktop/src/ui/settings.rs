@@ -321,10 +321,7 @@ fn notifications_pane(s: &AppState, k: &Kit) -> El {
                                         .single_line(),
                                 )
                                 .child(
-                                    text(desc)
-                                        .font(k.ty.small)
-                                        .color(k.c.text_faint)
-                                        .truncate(),
+                                    text(desc).font(k.ty.small).color(k.c.text_faint).truncate(),
                                 ),
                         ),
                 )
@@ -455,19 +452,16 @@ fn notifications_pane(s: &AppState, k: &Kit) -> El {
 
 fn server_pane(s: &AppState, k: &Kit) -> El {
     let mode_pill_k = pill_kit(k, 28.0, 12.0);
-    let mode_seg = SegmentedControl::new(
-        &["Remote", "Local"],
-        Some(s.monitoring_mode.index()),
-    )
-    .key("monitoring-mode-seg")
-    .label("Monitoring mode")
-    .segment_key(0, "mode-radar")
-    .segment_key(1, "mode-local")
-    .fit()
-    .on_pick(|st: &mut AppState, i: usize, _: &mut Tx| {
-        st.set_monitoring_mode(MonitoringMode::from_index(i));
-    })
-    .build(&mode_pill_k);
+    let mode_seg = SegmentedControl::new(&["Remote", "Local"], Some(s.monitoring_mode.index()))
+        .key("monitoring-mode-seg")
+        .label("Monitoring mode")
+        .segment_key(0, "mode-radar")
+        .segment_key(1, "mode-local")
+        .fit()
+        .on_pick(|st: &mut AppState, i: usize, _: &mut Tx| {
+            st.set_monitoring_mode(MonitoringMode::from_index(i));
+        })
+        .build(&mode_pill_k);
 
     let mut stack = col().w_full().gap(12.0).child(group_card(
         k,
@@ -630,10 +624,7 @@ fn radar_server_section(s: &AppState, k: &Kit) -> El {
                                         .single_line(),
                                 )
                                 .child(
-                                    text(desc)
-                                        .font(k.ty.small)
-                                        .color(k.c.text_faint)
-                                        .truncate(),
+                                    text(desc).font(k.ty.small).color(k.c.text_faint).truncate(),
                                 ),
                         ),
                 )

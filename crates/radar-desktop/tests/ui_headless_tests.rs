@@ -752,7 +752,10 @@ fn sidebar_right_axis_alignment_search_spacing_and_dialog_sizing() {
     assert_near("settings width", sd[2], 912.0, 1.0);
     assert_near("settings height", sd[3], 508.0, 1.0);
     assert!(sd[0] >= 12.0 && sd[0] + sd[2] <= 948.5);
-    assert!(sd[1] >= 48.0 && sd[1] + sd[3] <= 572.5, "Settings dialog must clear titlebar: {sd:?}");
+    assert!(
+        sd[1] >= 48.0 && sd[1] + sd[3] <= 572.5,
+        "Settings dialog must clear titlebar: {sd:?}"
+    );
     assert!(has_elem(&rt_settings, "settings-search-input"));
 
     let mut s_filter = init_demo();
@@ -2593,11 +2596,18 @@ fn inbox_new_jobs_live_store_notifications_decoupled() {
         .unwrap();
     let notified = Arc::new(Mutex::new(Vec::new()));
     let badges = Arc::new(Mutex::new(Vec::new()));
+    struct DaytimeClock;
+    impl radar_core::Clock for DaytimeClock {
+        fn now_utc(&self) -> chrono::DateTime<Utc> {
+            chrono::TimeZone::with_ymd_and_hms(&Utc, 2026, 12, 25, 10, 0, 0).unwrap()
+        }
+    }
+
     let store = radar_storage::DesktopStore::open(&db_path).unwrap();
     let engine = radar_desktop::DesktopEngine::new(
         store.clone(),
         Arc::new(StubTransport),
-        Arc::new(radar_core::SystemClock),
+        Arc::new(DaytimeClock),
         Arc::new(DecoupledSink {
             notified: Arc::clone(&notified),
             badges: Arc::clone(&badges),

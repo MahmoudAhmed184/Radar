@@ -3,8 +3,7 @@ use crate::ui::theme::{pill_kit, platform_tile, status_dot, success_color};
 use radar_core::{JobCategory, KeywordMode, Platform, ProjectTypeFilter};
 use rune::{Direction, El, GridTrack, TextEdit, Tx, col, el, row, spacer, text};
 use rune_kit::{
-    Button, ButtonVariant, ControlSize, Dialog, Field, Kit, SegmentedControl, Switch,
-    TextInput,
+    Button, ButtonVariant, ControlSize, Dialog, Field, Kit, SegmentedControl, Switch, TextInput,
 };
 
 fn field_input(

@@ -13,8 +13,8 @@ use radar_core::{
 use radar_storage::{QueuePrefillDraftParams, QueuePrefillResult};
 use rune::{Direction, El, ScrollSpec, col, el, icon, row, spacer, text};
 use rune_kit::{
-    Badge, BadgeVariant, Button, ButtonVariant, ControlSize, Dialog, Divider, Kit,
-    Placement, Popover, ScrollBar,
+    Badge, BadgeVariant, Button, ButtonVariant, ControlSize, Dialog, Divider, Kit, Placement,
+    Popover, ScrollBar,
 };
 use rune_theme_opencode::icons as ic;
 

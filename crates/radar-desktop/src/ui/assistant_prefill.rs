@@ -12,9 +12,7 @@ use radar_core::{
     truncate_utc_secs, validate_prefill_url,
 };
 use rune::{Direction, El, col, icon, row, spacer, text};
-use rune_kit::{
-    Badge, BadgeVariant, Button, ButtonVariant, ControlSize, Dialog, Kit, Spinner,
-};
+use rune_kit::{Badge, BadgeVariant, Button, ButtonVariant, ControlSize, Dialog, Kit, Spinner};
 use rune_theme_opencode::icons as ic;
 
 /// Per-job in-flight lock state for `#33` **Prefill with Assistant**.

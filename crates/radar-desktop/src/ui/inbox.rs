@@ -12,9 +12,8 @@ use radar_core::{
 };
 use rune::{Cx, Direction, El, ScrollPos, ScrollSpec, Tx, col, el, icon, row, spacer, text};
 use rune_kit::{
-    Badge, BadgeVariant, Button, ButtonVariant, Collapsible, ControlSize, Divider,
-    IconButton, IconButtonVariant, Keybind, Kit, ScrollBar, SegmentedControl, Spinner, TextArea,
-    TextInput,
+    Badge, BadgeVariant, Button, ButtonVariant, Collapsible, ControlSize, Divider, IconButton,
+    IconButtonVariant, Keybind, Kit, ScrollBar, SegmentedControl, Spinner, TextArea, TextInput,
 };
 use rune_theme_opencode::icons as ic;
 

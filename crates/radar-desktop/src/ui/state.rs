@@ -413,7 +413,9 @@ impl SettingsTab {
             return true;
         }
         let haystack = match self {
-            SettingsTab::Appearance => "appearance theme auto light dark kde plasma reduce motion animation",
+            SettingsTab::Appearance => {
+                "appearance theme auto light dark kde plasma reduce motion animation"
+            }
             SettingsTab::Notifications => {
                 "notifications platform alerts mute mostaql khamsat nafezly kafiil desktop quiet hours silent window cairo test delivery"
             }
@@ -2464,7 +2466,10 @@ impl AppState {
     pub fn set_sidebar_view(&mut self, view: SidebarView) {
         self.auto_save_settings_on_leave();
         if self.is_filter_draft_dirty() {
-            self.open_unsaved_dialog(UnsavedEditorKind::FilterProfile, PendingAction::SwitchSidebarView(view));
+            self.open_unsaved_dialog(
+                UnsavedEditorKind::FilterProfile,
+                PendingAction::SwitchSidebarView(view),
+            );
             return;
         }
         self.set_sidebar_view_force(view);
@@ -4113,10 +4118,7 @@ impl AppState {
             return;
         }
         let (Some(engine), Some(handle)) = (self.engine.clone(), self.tokio_handle.clone()) else {
-            self.push_toast(
-                "Server backup requires a live Remote connection.",
-                None,
-            );
+            self.push_toast("Server backup requires a live Remote connection.", None);
             return;
         };
         let dialog = Arc::clone(&self.file_dialog);

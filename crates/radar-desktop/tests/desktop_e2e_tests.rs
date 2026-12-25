@@ -2074,8 +2074,7 @@ async fn detail_refresh_source_mode_matrix_and_sse_upsert_preserve_state() {
 }
 
 #[tokio::test]
-async fn local_mode_restart_suppresses_outage_gap_while_in_session_stall_warns()
- {
+async fn local_mode_restart_suppresses_outage_gap_while_in_session_stall_warns() {
     struct Repeat304Transport;
     impl HttpTransport for Repeat304Transport {
         fn get(
