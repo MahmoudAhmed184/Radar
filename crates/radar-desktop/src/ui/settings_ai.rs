@@ -2,7 +2,7 @@ use crate::ui::settings::{group_card, section_header, setting_row};
 use crate::ui::state::{AppState, SettingsTab};
 use crate::ui::theme::{pill_kit, status_dot, success_color, warning_color};
 use radar_core::{
-    ACTIVE_PROMPT_PLACEHOLDERS, BridgeTarget, COMPAT_PROMPT_PLACEHOLDERS, DEFAULT_GEMINI_MODEL_ID,
+    ACTIVE_PROMPT_PLACEHOLDERS, BridgeTarget, DEFAULT_GEMINI_MODEL_ID, DETAIL_PROMPT_PLACEHOLDERS,
     ExecutionMode, ThinkingLevel,
 };
 use rune::{Direction, El, Tx, col, el, icon, row, spacer, text};
@@ -919,7 +919,7 @@ pub fn build_system_prompt_editor(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
 }
 
 /// Focused modal dialog for creating or editing a `PromptTemplate` with system prompt override
-/// and clickable placeholder chips split into Active (10) and Compatibility (10) groups (#21).
+/// and clickable placeholder chips split into Active (10) and Client & detail (10) groups (#21).
 pub fn build_template_editor(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
     let Some(ref ed) = s.tpl_editor else {
         return;
@@ -979,9 +979,9 @@ pub fn build_template_editor(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
         );
     }
 
-    let mut compat_chips = row().w_full().gap(4.0).flex_wrap();
-    for ph in COMPAT_PROMPT_PLACEHOLDERS {
-        compat_chips = compat_chips.child(
+    let mut detail_chips = row().w_full().gap(4.0).flex_wrap();
+    for ph in DETAIL_PROMPT_PLACEHOLDERS {
+        detail_chips = detail_chips.child(
             Button::new(format!("{{{ph}}}"))
                 .variant(ButtonVariant::GhostMuted)
                 .control_size(ControlSize::Small)
@@ -1060,12 +1060,12 @@ pub fn build_template_editor(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
                 )
                 .child(active_chips)
                 .child(
-                    text("Compatibility / Stage 2 fields (10)")
+                    text("Client & detail fields (10)")
                         .font(k.ty.small_medium)
                         .color(k.c.text_faint)
                         .pt(2.0),
                 )
-                .child(compat_chips),
+                .child(detail_chips),
         )
         .child(
             Field::new()
