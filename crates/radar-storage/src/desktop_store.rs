@@ -1,24 +1,17 @@
-use crate::proposal_store::{ensure_column, table_exists};
-use crate::{StorageError, open_wal_connection, parse_dt};
-use chrono::{DateTime, SecondsFormat, Utc};
+use crate::proposal_store::table_exists;
+use crate::{StorageError, ensure_column, fmt_dt, open_wal_connection, parse_dt};
+use chrono::Utc;
 use radar_core::{
     CompiledProfile, DesktopJob, FilterProfile, HealthStatus, JobCategory, JobSource, KeywordMode,
-    LocalScraperEntry, MonitoringMode, NotificationState, Platform, PlatformHealth,
-    QuietHoursConfig, ScrapedJob, ThemeMode, evaluate_compiled_profiles,
+    LocalScraperEntry, MonitoringMode, NotificationState, Platform, PlatformHealth, ProjectStatus,
+    ProjectType, ProjectTypeFilter, QuietHoursConfig, RenewalPeriod, ScrapedJob, ThemeMode,
+    evaluate_compiled_profiles, format_utc_secs, truncate_utc_secs,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::str::FromStr;
 use std::sync::{Arc, Mutex};
-
-fn fmt_dt_utc_secs(dt: Option<DateTime<Utc>>) -> Option<String> {
-    dt.map(|d| d.to_rfc3339_opts(SecondsFormat::Secs, true))
-}
-
-fn truncate_utc_secs(dt: DateTime<Utc>) -> DateTime<Utc> {
-    DateTime::from_timestamp(dt.timestamp(), 0).unwrap_or(dt)
-}
 
 /// Desktop-owned per-platform preferences, kept separate from Local IP fallback and server config.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -290,6 +283,7 @@ impl DesktopStore {
         let mut conn = conn;
         crate::proposal_store::migrate_proposals_and_ai(&mut conn)?;
         migrate_v3_to_v4(&mut conn)?;
+        migrate_v4_to_v5(&mut conn)?;
 
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
@@ -362,11 +356,21 @@ impl DesktopStore {
         let changed = tx.execute(
             "INSERT OR IGNORE INTO jobs (
                 server_seq_id, source, platform, external_id, title, description, url,
-                budget_min, budget_max, currency, category, skills_json,
-                offers_count, posted_at, posted_raw, scraped_at,
+                budget_min, budget_max, currency, budget_raw, category, skills_json,
+                offers_count, project_type, renew_every, renew_raw,
+                duration_raw, duration_days, project_status, client_metrics_json,
+                posted_at, posted_raw, scraped_at,
                 is_read, is_bookmarked, is_applied, is_hidden,
                 is_matched, matched_profile_ids_json, notification_state
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, 0, 0, 0, 0, ?17, ?18, ?19)",
+             ) VALUES (
+                ?1, ?2, ?3, ?4, ?5, ?6, ?7,
+                ?8, ?9, ?10, ?11, ?12, ?13,
+                ?14, ?15, ?16, ?17,
+                ?18, ?19, ?20, ?21,
+                ?22, ?23, ?24,
+                0, 0, 0, 0,
+                ?25, ?26, ?27
+             )",
             params![
                 server_seq_id,
                 source.as_str(),
@@ -378,12 +382,20 @@ impl DesktopStore {
                 persisted_job.budget_min,
                 persisted_job.budget_max,
                 persisted_job.currency,
+                persisted_job.budget_raw,
                 persisted_job.category,
                 skills_json,
                 persisted_job.offers_count.map(i64::from),
-                fmt_dt_utc_secs(persisted_job.posted_at),
+                persisted_job.project_type.map(ProjectType::as_str),
+                persisted_job.renew_every.map(RenewalPeriod::as_str),
+                persisted_job.renew_raw,
+                persisted_job.duration_raw,
+                persisted_job.duration_days.map(i64::from),
+                persisted_job.project_status.map(ProjectStatus::as_str),
+                persisted_job.client_metrics_json,
+                fmt_dt(persisted_job.posted_at),
                 persisted_job.posted_raw,
-                persisted_job.scraped_at.to_rfc3339_opts(SecondsFormat::Secs, true),
+                format_utc_secs(persisted_job.scraped_at),
                 is_matched as i64,
                 matched_json,
                 notification_state.as_str(),
@@ -462,13 +474,15 @@ impl DesktopStore {
 
         let sql = format!(
             "SELECT id, server_seq_id, source, platform, external_id, title, description, url,
-                    budget_min, budget_max, currency, category, skills_json,
-                    offers_count, posted_at, posted_raw, scraped_at,
+                    budget_min, budget_max, currency, budget_raw, category, skills_json,
+                    offers_count, project_type, renew_every, renew_raw,
+                    duration_raw, duration_days, project_status, client_metrics_json,
+                    posted_at, posted_raw, scraped_at,
                     is_read, is_bookmarked, is_applied, is_hidden,
                     is_matched, matched_profile_ids_json, notification_state
              FROM jobs
              {where_sql}
-             ORDER BY id DESC
+             ORDER BY COALESCE(posted_at, scraped_at) DESC, id DESC
              LIMIT ?"
         );
         let mut stmt = conn.prepare(&sql)?;
@@ -488,8 +502,10 @@ impl DesktopStore {
         let conn = self.conn.lock().expect("desktop db mutex poisoned");
         conn.query_row(
             "SELECT id, server_seq_id, source, platform, external_id, title, description, url,
-                    budget_min, budget_max, currency, category, skills_json,
-                    offers_count, posted_at, posted_raw, scraped_at,
+                    budget_min, budget_max, currency, budget_raw, category, skills_json,
+                    offers_count, project_type, renew_every, renew_raw,
+                    duration_raw, duration_days, project_status, client_metrics_json,
+                    posted_at, posted_raw, scraped_at,
                     is_read, is_bookmarked, is_applied, is_hidden,
                     is_matched, matched_profile_ids_json, notification_state
              FROM jobs WHERE platform = ?1 AND external_id = ?2",
@@ -831,15 +847,16 @@ impl DesktopStore {
         tx.execute(
             "INSERT INTO filter_profiles (
                 name, enabled, platforms_json, categories_json, allow_missing_category,
-                include_keywords_json, include_mode, exclude_keywords_json, tags_json,
-                min_budget, max_budget, allow_missing_budget, max_offers
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                project_type_filter, include_keywords_json, include_mode, exclude_keywords_json,
+                tags_json, min_budget, max_budget, allow_missing_budget, max_offers
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
             params![
                 p.name,
                 p.enabled as i64,
                 serde_json::to_string(&p.platforms)?,
                 serde_json::to_string(&p.categories)?,
                 p.allow_missing_category as i64,
+                p.project_type_filter.as_str(),
                 serde_json::to_string(&p.include_keywords)?,
                 p.include_mode.as_str(),
                 serde_json::to_string(&p.exclude_keywords)?,
@@ -863,16 +880,18 @@ impl DesktopStore {
         tx.execute(
             "UPDATE filter_profiles SET
                 name = ?1, enabled = ?2, platforms_json = ?3, categories_json = ?4,
-                allow_missing_category = ?5, include_keywords_json = ?6, include_mode = ?7,
-                exclude_keywords_json = ?8, tags_json = ?9, min_budget = ?10, max_budget = ?11,
-                allow_missing_budget = ?12, max_offers = ?13
-             WHERE id = ?14",
+                allow_missing_category = ?5, project_type_filter = ?6,
+                include_keywords_json = ?7, include_mode = ?8, exclude_keywords_json = ?9,
+                tags_json = ?10, min_budget = ?11, max_budget = ?12,
+                allow_missing_budget = ?13, max_offers = ?14
+             WHERE id = ?15",
             params![
                 p.name,
                 p.enabled as i64,
                 serde_json::to_string(&p.platforms)?,
                 serde_json::to_string(&p.categories)?,
                 p.allow_missing_category as i64,
+                p.project_type_filter.as_str(),
                 serde_json::to_string(&p.include_keywords)?,
                 p.include_mode.as_str(),
                 serde_json::to_string(&p.exclude_keywords)?,
@@ -980,12 +999,12 @@ impl DesktopStore {
              WHERE mode = ?12 AND platform = ?13",
             params![
                 h.status.as_str(),
-                fmt_dt_utc_secs(h.last_check_at),
-                fmt_dt_utc_secs(h.last_success_at),
+                fmt_dt(h.last_check_at),
+                fmt_dt(h.last_success_at),
                 h.last_http_status.map(i64::from),
                 i64::from(h.consecutive_http_failures),
                 i64::from(h.consecutive_zero_parses),
-                fmt_dt_utc_secs(h.backoff_until),
+                fmt_dt(h.backoff_until),
                 h.last_etag,
                 h.last_modified,
                 h.last_error,
@@ -1149,6 +1168,66 @@ fn migrate_v3_to_v4(conn: &mut Connection) -> Result<(), StorageError> {
     Ok(())
 }
 
+/// Additive transactional migration `v4 -> v5` (#24, #18 Part 1, ADR 0001 C6 & Shared Contract #3):
+/// - Adds `budget_raw`, `project_type`, `renew_every`, `renew_raw`, `duration_raw`,
+///   `duration_days`, `project_status`, and `client_metrics_json` to `jobs`.
+/// - Adds `project_type_filter` (default `'all'`) to `filter_profiles`.
+/// - Creates `idx_desktop_jobs_effective_posted_platform` on `COALESCE(posted_at, scraped_at), platform`.
+fn migrate_v4_to_v5(conn: &mut Connection) -> Result<(), StorageError> {
+    let version: i64 = conn.query_row("PRAGMA user_version;", [], |r| r.get(0))?;
+    if version >= 5 {
+        return Ok(());
+    }
+
+    let tx = conn.transaction()?;
+    for (col, sql) in [
+        ("budget_raw", "ALTER TABLE jobs ADD COLUMN budget_raw TEXT"),
+        (
+            "project_type",
+            "ALTER TABLE jobs ADD COLUMN project_type TEXT",
+        ),
+        (
+            "renew_every",
+            "ALTER TABLE jobs ADD COLUMN renew_every TEXT",
+        ),
+        ("renew_raw", "ALTER TABLE jobs ADD COLUMN renew_raw TEXT"),
+        (
+            "duration_raw",
+            "ALTER TABLE jobs ADD COLUMN duration_raw TEXT",
+        ),
+        (
+            "duration_days",
+            "ALTER TABLE jobs ADD COLUMN duration_days INTEGER",
+        ),
+        (
+            "project_status",
+            "ALTER TABLE jobs ADD COLUMN project_status TEXT",
+        ),
+        (
+            "client_metrics_json",
+            "ALTER TABLE jobs ADD COLUMN client_metrics_json TEXT",
+        ),
+    ] {
+        ensure_column(&tx, "jobs", col, sql)?;
+    }
+
+    ensure_column(
+        &tx,
+        "filter_profiles",
+        "project_type_filter",
+        "ALTER TABLE filter_profiles ADD COLUMN project_type_filter TEXT NOT NULL DEFAULT 'all'",
+    )?;
+
+    tx.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_desktop_jobs_effective_posted_platform
+            ON jobs(COALESCE(posted_at, scraped_at), platform);",
+    )?;
+
+    tx.pragma_update(None, "user_version", 5_i64)?;
+    tx.commit()?;
+    Ok(())
+}
+
 fn get_sync_state_conn(conn: &Connection) -> Result<SyncState, StorageError> {
     let mut stmt = conn.prepare_cached(
         "SELECT server_base_url, signalr_server_url, monitoring_mode, local_paused,
@@ -1193,8 +1272,8 @@ fn get_quiet_hours_conn(conn: &Connection) -> Result<QuietHoursConfig, StorageEr
 fn list_filter_profiles_conn(conn: &Connection) -> Result<Vec<FilterProfile>, StorageError> {
     let mut stmt = conn.prepare_cached(
         "SELECT id, name, enabled, platforms_json, categories_json, allow_missing_category,
-                include_keywords_json, include_mode, exclude_keywords_json, tags_json,
-                min_budget, max_budget, allow_missing_budget, max_offers
+                project_type_filter, include_keywords_json, include_mode, exclude_keywords_json,
+                tags_json, min_budget, max_budget, allow_missing_budget, max_offers
          FROM filter_profiles ORDER BY id ASC",
     )?;
     let rows = stmt.query_map([], row_to_filter_profile)?;
@@ -1216,8 +1295,8 @@ fn reevaluate_all_jobs_conn(conn: &Connection) -> Result<usize, StorageError> {
     let compiled_profiles: Vec<CompiledProfile> = {
         let mut stmt = conn.prepare_cached(
             "SELECT id, name, enabled, platforms_json, categories_json, allow_missing_category,
-                    include_keywords_json, include_mode, exclude_keywords_json, tags_json,
-                    min_budget, max_budget, allow_missing_budget, max_offers
+                    project_type_filter, include_keywords_json, include_mode, exclude_keywords_json,
+                    tags_json, min_budget, max_budget, allow_missing_budget, max_offers
              FROM filter_profiles WHERE enabled = 1 ORDER BY id ASC",
         )?;
         stmt.query_map([], row_to_filter_profile)?
@@ -1230,18 +1309,20 @@ fn reevaluate_all_jobs_conn(conn: &Connection) -> Result<usize, StorageError> {
     let mut pending_updates: Vec<(i64, bool, Vec<i64>)> = Vec::new();
     {
         let mut stmt = conn.prepare_cached(
-            "SELECT id, platform, title, description, budget_min, budget_max, currency, category,
-                    skills_json, offers_count, is_matched, matched_profile_ids_json
+            "SELECT id, platform, title, description, budget_min, budget_max, currency, budget_raw,
+                    category, skills_json, offers_count, project_type, is_matched,
+                    matched_profile_ids_json
              FROM jobs",
         )?;
         let mut rows = stmt.query([])?;
         while let Some(r) = rows.next()? {
             let id: i64 = r.get(0)?;
             let platform_str: String = r.get(1)?;
-            let skills_json: String = r.get(8)?;
-            let offers: Option<i64> = r.get(9)?;
-            let was_matched = r.get::<_, i64>(10)? != 0;
-            let matched_json: String = r.get(11)?;
+            let skills_json: String = r.get(9)?;
+            let offers: Option<i64> = r.get(10)?;
+            let project_type_raw: Option<String> = r.get(11)?;
+            let was_matched = r.get::<_, i64>(12)? != 0;
+            let matched_json: String = r.get(13)?;
             let prev_ids: Vec<i64> = serde_json::from_str(&matched_json).unwrap_or_default();
 
             let job = ScrapedJob {
@@ -1253,9 +1334,17 @@ fn reevaluate_all_jobs_conn(conn: &Connection) -> Result<usize, StorageError> {
                 budget_min: r.get(4)?,
                 budget_max: r.get(5)?,
                 currency: r.get(6)?,
-                category: r.get(7)?,
+                budget_raw: r.get(7)?,
+                category: r.get(8)?,
                 skills: serde_json::from_str(&skills_json).unwrap_or_default(),
                 offers_count: offers.and_then(|n| u32::try_from(n).ok()),
+                project_type: project_type_raw.and_then(|s| ProjectType::from_str(&s).ok()),
+                renew_every: None,
+                renew_raw: None,
+                duration_raw: None,
+                duration_days: None,
+                project_status: None,
+                client_metrics_json: None,
                 posted_at: None,
                 posted_raw: None,
                 scraped_at: Utc::now(),
@@ -1285,16 +1374,20 @@ fn reevaluate_all_jobs_conn(conn: &Connection) -> Result<usize, StorageError> {
 fn row_to_desktop_job(r: &rusqlite::Row<'_>) -> rusqlite::Result<DesktopJob> {
     let source_str: String = r.get(2)?;
     let platform_str: String = r.get(3)?;
-    let skills_json: String = r.get(12)?;
-    let offers: Option<i64> = r.get(13)?;
-    let scraped_raw: String = r.get(16)?;
-    let is_read: i64 = r.get(17)?;
-    let is_bookmarked: i64 = r.get(18)?;
-    let is_applied: i64 = r.get(19)?;
-    let is_hidden: i64 = r.get(20)?;
-    let is_matched: i64 = r.get(21)?;
-    let matched_json: String = r.get(22)?;
-    let notif_str: String = r.get(23)?;
+    let skills_json: String = r.get(13)?;
+    let offers: Option<i64> = r.get(14)?;
+    let project_type_raw: Option<String> = r.get(15)?;
+    let renew_every_raw: Option<String> = r.get(16)?;
+    let duration_days_raw: Option<i64> = r.get(19)?;
+    let project_status_raw: Option<String> = r.get(20)?;
+    let scraped_raw: String = r.get(24)?;
+    let is_read: i64 = r.get(25)?;
+    let is_bookmarked: i64 = r.get(26)?;
+    let is_applied: i64 = r.get(27)?;
+    let is_hidden: i64 = r.get(28)?;
+    let is_matched: i64 = r.get(29)?;
+    let matched_json: String = r.get(30)?;
+    let notif_str: String = r.get(31)?;
 
     Ok(DesktopJob {
         id: r.get(0)?,
@@ -1309,11 +1402,19 @@ fn row_to_desktop_job(r: &rusqlite::Row<'_>) -> rusqlite::Result<DesktopJob> {
             budget_min: r.get(8)?,
             budget_max: r.get(9)?,
             currency: r.get(10)?,
-            category: r.get(11)?,
+            budget_raw: r.get(11)?,
+            category: r.get(12)?,
             skills: serde_json::from_str(&skills_json).unwrap_or_default(),
             offers_count: offers.and_then(|n| u32::try_from(n).ok()),
-            posted_at: parse_dt(r.get(14)?),
-            posted_raw: r.get(15)?,
+            project_type: project_type_raw.and_then(|s| ProjectType::from_str(&s).ok()),
+            renew_every: renew_every_raw.and_then(|s| RenewalPeriod::from_str(&s).ok()),
+            renew_raw: r.get(17)?,
+            duration_raw: r.get(18)?,
+            duration_days: duration_days_raw.and_then(|n| u32::try_from(n).ok()),
+            project_status: project_status_raw.and_then(|s| ProjectStatus::from_str(&s).ok()),
+            client_metrics_json: r.get(21)?,
+            posted_at: parse_dt(r.get(22)?),
+            posted_raw: r.get(23)?,
             scraped_at: parse_dt(Some(scraped_raw)).unwrap_or_else(Utc::now),
         },
         is_read: is_read != 0,
@@ -1346,11 +1447,12 @@ fn row_to_filter_profile(r: &rusqlite::Row<'_>) -> rusqlite::Result<FilterProfil
     let platforms_json: String = r.get(3)?;
     let categories_json: String = r.get(4)?;
     let allow_missing_category: i64 = r.get(5)?;
-    let include_json: String = r.get(6)?;
-    let mode_str: String = r.get(7)?;
-    let exclude_json: String = r.get(8)?;
-    let tags_json: String = r.get(9)?;
-    let max_offers: Option<i64> = r.get(13)?;
+    let project_type_raw: String = r.get(6)?;
+    let include_json: String = r.get(7)?;
+    let mode_str: String = r.get(8)?;
+    let exclude_json: String = r.get(9)?;
+    let tags_json: String = r.get(10)?;
+    let max_offers: Option<i64> = r.get(14)?;
 
     Ok(FilterProfile {
         id: r.get(0)?,
@@ -1359,13 +1461,15 @@ fn row_to_filter_profile(r: &rusqlite::Row<'_>) -> rusqlite::Result<FilterProfil
         platforms: serde_json::from_str(&platforms_json).unwrap_or_default(),
         categories: parse_categories_json(&categories_json),
         allow_missing_category: allow_missing_category != 0,
+        project_type_filter: ProjectTypeFilter::from_str(&project_type_raw)
+            .unwrap_or(ProjectTypeFilter::All),
         include_keywords: serde_json::from_str(&include_json).unwrap_or_default(),
         include_mode: KeywordMode::from_str(&mode_str).unwrap_or(KeywordMode::Any),
         exclude_keywords: serde_json::from_str(&exclude_json).unwrap_or_default(),
         tags: serde_json::from_str(&tags_json).unwrap_or_default(),
-        min_budget: r.get(10)?,
-        max_budget: r.get(11)?,
-        allow_missing_budget: r.get::<_, i64>(12)? != 0,
+        min_budget: r.get(11)?,
+        max_budget: r.get(12)?,
+        allow_missing_budget: r.get::<_, i64>(13)? != 0,
         max_offers: max_offers.and_then(|n| u32::try_from(n).ok()),
     })
 }

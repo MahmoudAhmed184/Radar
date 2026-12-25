@@ -1,8 +1,9 @@
-use crate::{StorageError, fmt_dt, open_wal_connection, parse_dt};
+use crate::{StorageError, ensure_column, fmt_dt, open_wal_connection, parse_dt};
 use chrono::{DateTime, Utc};
 use radar_core::{
-    HealthStatus, Platform, PlatformHealth, ScrapedJob, ScraperStore, ServerConfig,
-    ServerHealthSnapshot, ServerJob,
+    HealthStatus, Platform, PlatformHealth, ProjectStatus, ProjectType, RenewalPeriod, ScrapedJob,
+    ScraperStore, ServerConfig, ServerHealthSnapshot, ServerJob, format_utc_secs,
+    truncate_utc_secs,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use std::path::Path;
@@ -59,27 +60,46 @@ impl ServerStore {
     ) -> Result<Option<ServerJob>, StorageError> {
         let conn = self.conn.lock().expect("server db mutex poisoned");
         let skills_json = serde_json::to_string(&job.skills)?;
+        let mut persisted_job = job.clone();
+        persisted_job.posted_at = job.posted_at.map(truncate_utc_secs);
+        persisted_job.scraped_at = truncate_utc_secs(job.scraped_at);
         let changed = conn.execute(
             "INSERT OR IGNORE INTO jobs (
                 platform, external_id, title, description, url,
-                budget_min, budget_max, currency, category, skills_json,
-                offers_count, posted_at, posted_raw, scraped_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                budget_min, budget_max, currency, budget_raw, category, skills_json,
+                offers_count, project_type, renew_every, renew_raw,
+                duration_raw, duration_days, project_status, client_metrics_json,
+                posted_at, posted_raw, scraped_at
+             ) VALUES (
+                ?1, ?2, ?3, ?4, ?5,
+                ?6, ?7, ?8, ?9, ?10, ?11,
+                ?12, ?13, ?14, ?15,
+                ?16, ?17, ?18, ?19,
+                ?20, ?21, ?22
+             )",
             params![
-                job.platform.as_str(),
-                job.external_id,
-                job.title,
-                job.description,
-                job.url,
-                job.budget_min,
-                job.budget_max,
-                job.currency,
-                job.category,
+                persisted_job.platform.as_str(),
+                persisted_job.external_id,
+                persisted_job.title,
+                persisted_job.description,
+                persisted_job.url,
+                persisted_job.budget_min,
+                persisted_job.budget_max,
+                persisted_job.currency,
+                persisted_job.budget_raw,
+                persisted_job.category,
                 skills_json,
-                job.offers_count.map(i64::from),
-                fmt_dt(job.posted_at),
-                job.posted_raw,
-                job.scraped_at.to_rfc3339(),
+                persisted_job.offers_count.map(i64::from),
+                persisted_job.project_type.map(ProjectType::as_str),
+                persisted_job.renew_every.map(RenewalPeriod::as_str),
+                persisted_job.renew_raw,
+                persisted_job.duration_raw,
+                persisted_job.duration_days.map(i64::from),
+                persisted_job.project_status.map(ProjectStatus::as_str),
+                persisted_job.client_metrics_json,
+                fmt_dt(persisted_job.posted_at),
+                persisted_job.posted_raw,
+                format_utc_secs(persisted_job.scraped_at),
             ],
         )?;
         if changed == 0 {
@@ -88,7 +108,7 @@ impl ServerStore {
         let seq_id = conn.last_insert_rowid();
         Ok(Some(ServerJob {
             seq_id,
-            job: job.clone(),
+            job: persisted_job,
         }))
     }
 
@@ -98,8 +118,10 @@ impl ServerStore {
         let cap = limit.clamp(1, 500) as i64;
         let mut stmt = conn.prepare_cached(
             "SELECT seq_id, platform, external_id, title, description, url,
-                    budget_min, budget_max, currency, category, skills_json,
-                    offers_count, posted_at, posted_raw, scraped_at
+                    budget_min, budget_max, currency, budget_raw, category, skills_json,
+                    offers_count, project_type, renew_every, renew_raw,
+                    duration_raw, duration_days, project_status, client_metrics_json,
+                    posted_at, posted_raw, scraped_at
              FROM jobs
              WHERE seq_id > ?1
              ORDER BY seq_id ASC
@@ -148,8 +170,10 @@ impl ServerStore {
         let cap = limit.clamp(1, 500) as i64;
         let mut stmt = conn.prepare_cached(
             "SELECT seq_id, platform, external_id, title, description, url,
-                    budget_min, budget_max, currency, category, skills_json,
-                    offers_count, posted_at, posted_raw, scraped_at
+                    budget_min, budget_max, currency, budget_raw, category, skills_json,
+                    offers_count, project_type, renew_every, renew_raw,
+                    duration_raw, duration_days, project_status, client_metrics_json,
+                    posted_at, posted_raw, scraped_at
              FROM jobs
              WHERE seq_id > ?1
              ORDER BY seq_id ASC
@@ -343,10 +367,14 @@ fn list_platform_health_conn(conn: &Connection) -> Result<Vec<PlatformHealth>, S
 fn row_to_server_job(r: &rusqlite::Row<'_>) -> rusqlite::Result<ServerJob> {
     let platform_str: String = r.get(1)?;
     let platform = Platform::from_str(&platform_str).unwrap_or(Platform::Mostaql);
-    let skills_json: String = r.get(10)?;
+    let skills_json: String = r.get(11)?;
     let skills: Vec<String> = serde_json::from_str(&skills_json).unwrap_or_default();
-    let offers: Option<i64> = r.get(11)?;
-    let scraped_raw: String = r.get(14)?;
+    let offers: Option<i64> = r.get(12)?;
+    let project_type_raw: Option<String> = r.get(13)?;
+    let renew_every_raw: Option<String> = r.get(14)?;
+    let duration_days_raw: Option<i64> = r.get(17)?;
+    let project_status_raw: Option<String> = r.get(18)?;
+    let scraped_raw: String = r.get(22)?;
     let scraped_at = parse_dt(Some(scraped_raw)).unwrap_or_else(Utc::now);
 
     Ok(ServerJob {
@@ -360,11 +388,19 @@ fn row_to_server_job(r: &rusqlite::Row<'_>) -> rusqlite::Result<ServerJob> {
             budget_min: r.get(6)?,
             budget_max: r.get(7)?,
             currency: r.get(8)?,
-            category: r.get(9)?,
+            budget_raw: r.get(9)?,
+            category: r.get(10)?,
             skills,
             offers_count: offers.and_then(|n| u32::try_from(n).ok()),
-            posted_at: parse_dt(r.get(12)?),
-            posted_raw: r.get(13)?,
+            project_type: project_type_raw.and_then(|s| ProjectType::from_str(&s).ok()),
+            renew_every: renew_every_raw.and_then(|s| RenewalPeriod::from_str(&s).ok()),
+            renew_raw: r.get(15)?,
+            duration_raw: r.get(16)?,
+            duration_days: duration_days_raw.and_then(|n| u32::try_from(n).ok()),
+            project_status: project_status_raw.and_then(|s| ProjectStatus::from_str(&s).ok()),
+            client_metrics_json: r.get(19)?,
+            posted_at: parse_dt(r.get(20)?),
+            posted_raw: r.get(21)?,
             scraped_at,
         },
     })
@@ -401,6 +437,52 @@ fn migrate_server_store(conn: &mut Connection) -> Result<(), StorageError> {
     if version < 1 {
         migrate_v0_to_v1(conn)?;
     }
+    let version: i64 = conn.query_row("PRAGMA user_version;", [], |r| r.get(0))?;
+    if version < 2 {
+        migrate_v1_to_v2(conn)?;
+    }
+    Ok(())
+}
+
+/// Additive transactional migration `v1 -> v2` (#24, #18 Part 1, ADR 0001 Shared Contract #3).
+fn migrate_v1_to_v2(conn: &mut Connection) -> Result<(), StorageError> {
+    let tx = conn.transaction()?;
+    for (col, sql) in [
+        ("budget_raw", "ALTER TABLE jobs ADD COLUMN budget_raw TEXT"),
+        (
+            "project_type",
+            "ALTER TABLE jobs ADD COLUMN project_type TEXT",
+        ),
+        (
+            "renew_every",
+            "ALTER TABLE jobs ADD COLUMN renew_every TEXT",
+        ),
+        ("renew_raw", "ALTER TABLE jobs ADD COLUMN renew_raw TEXT"),
+        (
+            "duration_raw",
+            "ALTER TABLE jobs ADD COLUMN duration_raw TEXT",
+        ),
+        (
+            "duration_days",
+            "ALTER TABLE jobs ADD COLUMN duration_days INTEGER",
+        ),
+        (
+            "project_status",
+            "ALTER TABLE jobs ADD COLUMN project_status TEXT",
+        ),
+        (
+            "client_metrics_json",
+            "ALTER TABLE jobs ADD COLUMN client_metrics_json TEXT",
+        ),
+    ] {
+        ensure_column(&tx, "jobs", col, sql)?;
+    }
+    tx.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_server_jobs_effective_posted_platform
+            ON jobs(COALESCE(posted_at, scraped_at), platform);",
+    )?;
+    tx.pragma_update(None, "user_version", 2_i64)?;
+    tx.commit()?;
     Ok(())
 }
 

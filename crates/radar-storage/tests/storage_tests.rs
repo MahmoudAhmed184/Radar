@@ -16,9 +16,17 @@ fn make_job(platform: Platform, id: &str, title: &str) -> ScrapedJob {
         budget_min: Some(100.0),
         budget_max: Some(250.0),
         currency: Some("USD".to_string()),
+        budget_raw: Some("$100 - $250".to_string()),
         category: Some("Development".to_string()),
         skills: vec!["Rust".to_string(), "SQLite".to_string()],
         offers_count: Some(2),
+        project_type: None,
+        renew_every: None,
+        renew_raw: None,
+        duration_raw: None,
+        duration_days: None,
+        project_status: None,
+        client_metrics_json: None,
         posted_at: None,
         posted_raw: Some("now".to_string()),
         scraped_at: Utc::now(),
@@ -812,6 +820,199 @@ fn desktop_store_reevaluates_jobs_on_category_profile_create_update_delete() {
             .len(),
         3
     );
+}
+
+#[test]
+fn server_and_desktop_migrations_preserve_rows_roundtrip_metadata_and_sort_nullable_posted_at() {
+    use chrono::TimeZone;
+    use radar_core::{
+        ClientMetrics, MetricValue, ProjectStatus, ProjectType, ProjectTypeFilter, RenewalPeriod,
+    };
+
+    let dir = tempdir().unwrap();
+
+    // 1. ServerStore v1 -> v2 additive migration preserves legacy row and bumps user_version.
+    let srv_path = dir.path().join("server_v1.db");
+    {
+        let conn = rusqlite::Connection::open(&srv_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE jobs (
+                seq_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                platform TEXT NOT NULL,
+                external_id TEXT NOT NULL,
+                title TEXT NOT NULL,
+                description TEXT NOT NULL,
+                url TEXT NOT NULL,
+                budget_min REAL,
+                budget_max REAL,
+                currency TEXT,
+                category TEXT,
+                skills_json TEXT NOT NULL,
+                offers_count INTEGER,
+                posted_at TEXT,
+                posted_raw TEXT,
+                scraped_at TEXT NOT NULL,
+                UNIQUE(platform, external_id)
+            );
+            INSERT INTO jobs (platform, external_id, title, description, url, skills_json, scraped_at)
+            VALUES ('mostaql', 'old-1', 'Old Job', 'desc', 'https://mostaql.com/old-1', '[]', '2026-12-20T10:00:00Z');
+            CREATE TABLE server_config (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                window_start_eet TEXT NOT NULL,
+                window_end_eet TEXT NOT NULL,
+                global_paused INTEGER NOT NULL DEFAULT 0,
+                enabled_platforms_json TEXT NOT NULL
+            );
+            INSERT INTO server_config VALUES (1, '09:00', '21:00', 0, '[\"mostaql\"]');
+            CREATE TABLE platform_health (
+                platform TEXT PRIMARY KEY,
+                status TEXT NOT NULL,
+                last_check_at TEXT,
+                last_success_at TEXT,
+                last_http_status INTEGER,
+                consecutive_http_failures INTEGER NOT NULL DEFAULT 0,
+                consecutive_zero_parses INTEGER NOT NULL DEFAULT 0,
+                backoff_until TEXT,
+                last_etag TEXT,
+                last_modified TEXT,
+                last_error TEXT,
+                total_inserted INTEGER NOT NULL DEFAULT 0
+            );
+            PRAGMA user_version = 1;",
+        )
+        .unwrap();
+    }
+    let srv = ServerStore::open(&srv_path).unwrap();
+    assert_eq!(srv.user_version().unwrap(), 2);
+    let legacy_srv = srv.jobs_since(0, 10).unwrap();
+    assert_eq!(legacy_srv.len(), 1);
+    assert_eq!(legacy_srv[0].job.external_id, "old-1");
+    assert_eq!(legacy_srv[0].job.project_type, None);
+
+    let mut rich = make_job(Platform::Mostaql, "rec-1", "Monthly retainer");
+    rich.budget_min = Some(300.0);
+    rich.budget_max = Some(300.0);
+    rich.budget_raw = Some("$300".into());
+    rich.project_type = Some(ProjectType::Recurring);
+    rich.renew_every = Some(RenewalPeriod::Month);
+    rich.renew_raw = Some("شهرياً".into());
+    rich.duration_raw = Some("شهر".into());
+    rich.duration_days = Some(30);
+    rich.project_status = Some(ProjectStatus::Open);
+    rich.client_metrics_json = ClientMetrics {
+        client_name: Some("Client A".into()),
+        hiring_rate: MetricValue::NotCalculated,
+        ongoing_communications: MetricValue::Value(2),
+        ..Default::default()
+    }
+    .to_json_if_non_empty();
+    rich.posted_at = None;
+    rich.posted_raw = Some("تاريخ غير معروف".into());
+    rich.scraped_at = Utc.with_ymd_and_hms(2026, 12, 24, 12, 0, 0).unwrap();
+
+    let inserted_srv = srv.insert_job_if_unseen(&rich).unwrap().unwrap();
+    assert_eq!(inserted_srv.job.posted_at, None);
+    let fetched = srv
+        .jobs_since(legacy_srv[0].seq_id, 10)
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert_eq!(fetched.job.budget_raw.as_deref(), Some("$300"));
+    assert_eq!(fetched.job.project_type, Some(ProjectType::Recurring));
+    assert_eq!(fetched.job.renew_every, Some(RenewalPeriod::Month));
+    assert_eq!(fetched.job.renew_raw.as_deref(), Some("شهرياً"));
+    assert_eq!(fetched.job.duration_raw.as_deref(), Some("شهر"));
+    assert_eq!(fetched.job.duration_days, Some(30));
+    assert_eq!(fetched.job.project_status, Some(ProjectStatus::Open));
+    assert_eq!(fetched.job.posted_at, None);
+    assert_eq!(fetched.job.posted_raw.as_deref(), Some("تاريخ غير معروف"));
+
+    // Verify stored scraped_at uses fixed-width UTC YYYY-MM-DDTHH:MM:SSZ.
+    {
+        let conn = rusqlite::Connection::open(&srv_path).unwrap();
+        let scraped_str: String = conn
+            .query_row(
+                "SELECT scraped_at FROM jobs WHERE external_id = 'rec-1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(scraped_str, "2026-12-24T12:00:00Z");
+    }
+
+    // 2. DesktopStore v5 persists all metadata, sorts posted_at IS NULL by scraped_at,
+    //    and re-evaluates FilterProfile.project_type_filter.
+    let desk_path = dir.path().join("desktop_v5.db");
+    let desk = DesktopStore::open(&desk_path).unwrap();
+    {
+        let conn = rusqlite::Connection::open(&desk_path).unwrap();
+        let ver: i64 = conn
+            .query_row("PRAGMA user_version;", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ver, 5);
+        let idx_exists: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_desktop_jobs_effective_posted_platform'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(idx_exists, 1);
+    }
+
+    let mut older_posted = make_job(Platform::Mostaql, "older", "Older");
+    older_posted.posted_at = Some(Utc.with_ymd_and_hms(2026, 12, 20, 10, 0, 0).unwrap());
+    older_posted.scraped_at = Utc.with_ymd_and_hms(2026, 12, 25, 10, 0, 0).unwrap();
+    older_posted.project_type = Some(ProjectType::Fixed);
+
+    let mut newer_scraped_null_posted = make_job(Platform::Mostaql, "null-new", "NullNew");
+    newer_scraped_null_posted.posted_at = None;
+    newer_scraped_null_posted.posted_raw = Some("raw time".into());
+    newer_scraped_null_posted.scraped_at = Utc.with_ymd_and_hms(2026, 12, 24, 10, 0, 0).unwrap();
+    newer_scraped_null_posted.project_type = Some(ProjectType::Recurring);
+    newer_scraped_null_posted.renew_every = Some(RenewalPeriod::Week);
+
+    desk.insert_incoming_job(
+        &older_posted,
+        JobSource::Server,
+        Some(1),
+        &[],
+        NotificationState::NotMatched,
+    )
+    .unwrap();
+    desk.insert_incoming_job(
+        &newer_scraped_null_posted,
+        JobSource::Server,
+        Some(2),
+        &[],
+        NotificationState::NotMatched,
+    )
+    .unwrap();
+
+    let ordered: Vec<String> = desk
+        .list_jobs(JobListFilter::AllVisible, None, 10)
+        .unwrap()
+        .into_iter()
+        .map(|j| j.job.external_id)
+        .collect();
+    assert_eq!(ordered, vec!["null-new", "older"]);
+
+    let profile = desk
+        .create_filter_profile(&FilterProfile {
+            name: "Recurring only".into(),
+            enabled: true,
+            project_type_filter: ProjectTypeFilter::Recurring,
+            ..FilterProfile::default()
+        })
+        .unwrap();
+    assert_eq!(profile.project_type_filter, ProjectTypeFilter::Recurring);
+    let inbox_ids: Vec<String> = desk
+        .list_jobs(JobListFilter::Inbox, None, 10)
+        .unwrap()
+        .into_iter()
+        .map(|j| j.job.external_id)
+        .collect();
+    assert_eq!(inbox_ids, vec!["null-new"]);
 }
 
 #[test]

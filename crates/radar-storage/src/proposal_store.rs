@@ -1,3 +1,4 @@
+pub(crate) use crate::ensure_column;
 use crate::{DesktopStore, StorageError, fmt_dt, parse_dt};
 use chrono::{DateTime, Utc};
 use radar_core::{
@@ -12,27 +13,11 @@ use rusqlite::{Connection, OptionalExtension, params};
 use std::str::FromStr;
 
 fn now_utc_str() -> String {
-    Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+    radar_core::format_utc_secs(Utc::now())
 }
 
 fn fmt_dt_secs(dt: Option<DateTime<Utc>>) -> Option<String> {
-    dt.map(|d| d.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
-}
-
-pub(crate) fn ensure_column(
-    conn: &Connection,
-    table: &str,
-    col: &str,
-    alter_sql: &str,
-) -> Result<(), StorageError> {
-    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
-    let cols = stmt
-        .query_map([], |r| r.get::<_, String>(1))?
-        .collect::<Result<Vec<_>, _>>()?;
-    if !cols.iter().any(|c| c == col) {
-        conn.execute(alter_sql, [])?;
-    }
-    Ok(())
+    fmt_dt(dt)
 }
 
 pub(crate) fn table_exists(conn: &Connection, table: &str) -> Result<bool, StorageError> {

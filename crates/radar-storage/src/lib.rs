@@ -49,5 +49,22 @@ pub(crate) fn parse_dt(raw: Option<String>) -> Option<chrono::DateTime<chrono::U
 }
 
 pub(crate) fn fmt_dt(dt: Option<chrono::DateTime<chrono::Utc>>) -> Option<String> {
-    dt.map(|d| d.to_rfc3339())
+    dt.map(radar_core::format_utc_secs)
+}
+
+pub(crate) fn ensure_column(
+    conn: &Connection,
+    table: &str,
+    col: &str,
+    alter_sql: &str,
+) -> Result<(), StorageError> {
+    use rusqlite::Result as SqlResult;
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let cols = stmt
+        .query_map([], |r| r.get::<_, String>(1))?
+        .collect::<SqlResult<Vec<_>>>()?;
+    if !cols.iter().any(|c| c == col) {
+        conn.execute(alter_sql, [])?;
+    }
+    Ok(())
 }
