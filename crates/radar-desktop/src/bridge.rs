@@ -182,6 +182,25 @@ impl BridgeServer {
         }
     }
 
+    /// Ensures the companion extension is connected, launching the browser straight onto
+    /// `initial_url` when closed (or after a short 2s reconnect grace period when already open).
+    /// Returns `(connected, launched_tab)`.
+    pub async fn ensure_connected_or_launch(&self, initial_url: &str) -> (bool, bool) {
+        if self.is_connected() {
+            return (true, false);
+        }
+        if crate::actions::is_browser_running() {
+            if self.wait_connected(Duration::from_secs(2)).await {
+                return (true, false);
+            }
+            let _ = crate::actions::launch_browser_window(Some(initial_url));
+            (self.wait_connected(Duration::from_secs(20)).await, true)
+        } else {
+            let _ = crate::actions::launch_browser_window(Some(initial_url));
+            (self.wait_connected(Duration::from_secs(25)).await, true)
+        }
+    }
+
     /// Binds a TCP listener strictly on a loopback address. Non-loopback IPs are refused,
     /// and occupied ports return an explicit error (no random fallback port).
     pub async fn bind_loopback(ip: IpAddr, port: u16) -> Result<TcpListener, String> {
@@ -1005,7 +1024,17 @@ impl QuickApplyTransportPort for BridgeServer {
             let req_id_fallback = req_id.clone();
             let res = std::thread::scope(|s| {
                 s.spawn(move || {
-                    handle.block_on(server.dispatch_autofill_proposal_async(&req_id, payload))
+                    handle.block_on(async move {
+                        let (connected, _) = server
+                            .ensure_connected_or_launch(&payload.project_url)
+                            .await;
+                        if !connected {
+                            return AutofillDispatchResult::Offline;
+                        }
+                        server
+                            .dispatch_autofill_proposal_async(&req_id, payload)
+                            .await
+                    })
                 })
                 .join()
                 .unwrap_or(AutofillDispatchResult::Offline)

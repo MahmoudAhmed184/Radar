@@ -702,6 +702,18 @@ impl AppState {
         self.refresh_unread_count();
 
         // 5. Dispatch via the `#14` prefill transport seam.
+        if self.bridge_server.is_some() && !self.ai_settings.bridge_enabled {
+            self.handle_quick_apply_outcome(
+                &req.request_id,
+                &req.job_url,
+                &req.proposal_text,
+                AutofillDispatchOutcome::Disconnected {
+                    request_id: req.request_id.clone(),
+                    reason: "Browser bridge is disabled in Settings → Drafting.".to_string(),
+                },
+            );
+            return;
+        }
         let Some(transport) = self.quick_apply_transport.clone() else {
             self.handle_quick_apply_outcome(
                 &req.request_id,
@@ -717,10 +729,16 @@ impl AppState {
 
         if let Some(handle) = self.tokio_handle.clone() {
             let slot = self.quick_apply_async_results.clone();
+            let engine_opt = self.engine.clone();
             let job_url = req.job_url.clone();
             let proposal_text = req.proposal_text.clone();
             let req_id = req.request_id.clone();
-            self.push_toast("Sending Quick Apply prefill to browser…", None);
+            let toast_msg = if transport.is_connected() {
+                "Sending Quick Apply prefill to browser…"
+            } else {
+                "Waiting for Radar Companion…"
+            };
+            self.push_toast(toast_msg, None);
             handle.spawn_blocking(move || {
                 let outcome = transport.dispatch_autofill(&req);
                 if let Ok(mut q) = slot.lock() {
@@ -731,6 +749,9 @@ impl AppState {
                         proposal_text,
                         outcome,
                     });
+                }
+                if let Some(eng) = engine_opt {
+                    eng.notify_ui();
                 }
             });
         } else {

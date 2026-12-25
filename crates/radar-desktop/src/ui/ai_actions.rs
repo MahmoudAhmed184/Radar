@@ -620,29 +620,11 @@ impl AppState {
                         )
                         .await
                     } else {
-                        // If the browser is already running, give its MV3 worker a brief window
-                        // to reconnect before launching a new window straight to the chat URL.
-                        let (connected, launched_tab) = if crate::actions::is_browser_running() {
-                            if srv.wait_connected(std::time::Duration::from_secs(2)).await {
-                                (true, false)
-                            } else {
-                                let _ = crate::actions::launch_browser_window(Some(
-                                    target.fresh_chat_url(),
-                                ));
-                                (
-                                    srv.wait_connected(std::time::Duration::from_secs(20)).await,
-                                    true,
-                                )
-                            }
-                        } else {
-                            let _ = crate::actions::launch_browser_window(Some(
-                                target.fresh_chat_url(),
-                            ));
-                            (
-                                srv.wait_connected(std::time::Duration::from_secs(25)).await,
-                                true,
-                            )
-                        };
+                        // Reuse shared browser-launch + reconnect-grace helper so ChatBridge and
+                        // Quick Apply behave identically when the browser is closed.
+                        let (connected, launched_tab) = srv
+                            .ensure_connected_or_launch(target.fresh_chat_url())
+                            .await;
                         if connected {
                             srv.dispatch_ai_generate_async(
                                 &req_id,
