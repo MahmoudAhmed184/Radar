@@ -32,10 +32,10 @@ export const AUTH_FETCH_ALLOWED_PREFIXES: Record<
   MarketplacePlatform,
   readonly string[]
 > = {
-  mostaql: ['/', '/dashboard/bids', '/project/', '/projects/'],
-  khamsat: ['/user/', '/requests/'],
-  nafezly: ['/project/', '/projects/'],
-  kafiil: ['/u/', '/project/', '/projects/'],
+  mostaql: ['/', '/dashboard/bids', '/project/', '/projects', '/u/'],
+  khamsat: ['/user/', '/requests'],
+  nafezly: ['/project/', '/projects', '/u/', '/my/', '/deals/'],
+  kafiil: ['/u/', '/user/', '/project/', '/projects'],
 };
 
 /**

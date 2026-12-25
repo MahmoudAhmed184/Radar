@@ -26,10 +26,19 @@ describe('auth_fetch allowlist and URL guards', () => {
       validateAuthFetchUrl('mostaql', 'https://mostaql.com/project/123-app').ok
     ).toBe(true);
     expect(
+      validateAuthFetchUrl('mostaql', 'https://mostaql.com/projects').ok
+    ).toBe(true);
+    expect(
       validateAuthFetchUrl('mostaql', 'https://mostaql.com/projects/web').ok
     ).toBe(true);
     expect(
+      validateAuthFetchUrl('mostaql', 'https://mostaql.com/u/alice').ok
+    ).toBe(true);
+    expect(
       validateAuthFetchUrl('khamsat', 'https://khamsat.com/user/alice').ok
+    ).toBe(true);
+    expect(
+      validateAuthFetchUrl('khamsat', 'https://khamsat.com/requests').ok
     ).toBe(true);
     expect(
       validateAuthFetchUrl('khamsat', 'https://khamsat.com/requests/55').ok
@@ -37,14 +46,53 @@ describe('auth_fetch allowlist and URL guards', () => {
     expect(
       validateAuthFetchUrl('nafezly', 'https://nafezly.com/project/77').ok
     ).toBe(true);
+    expect(
+      validateAuthFetchUrl('nafezly', 'https://nafezly.com/projects').ok
+    ).toBe(true);
+    expect(
+      validateAuthFetchUrl('nafezly', 'https://nafezly.com/u/alice').ok
+    ).toBe(true);
+    expect(
+      validateAuthFetchUrl('nafezly', 'https://nafezly.com/my/projects/all').ok
+    ).toBe(true);
+    expect(
+      validateAuthFetchUrl(
+        'nafezly',
+        'https://nafezly.com/deals/list?self=2&type=all'
+      ).ok
+    ).toBe(true);
     expect(validateAuthFetchUrl('kafiil', 'https://kafiil.com/u/bob').ok).toBe(true);
+    expect(
+      validateAuthFetchUrl('kafiil', 'https://kafiil.com/user/bob').ok
+    ).toBe(true);
+    expect(
+      validateAuthFetchUrl('kafiil', 'https://kafiil.com/projects').ok
+    ).toBe(true);
 
-    // Exact "/" must NOT act as an open-ended wildcard.
+    // Exact "/" must NOT act as an open-ended wildcard, and sibling prefixes are rejected.
     expect(validateAuthFetchUrl('mostaql', 'https://mostaql.com/settings').ok).toBe(
       false
     );
     expect(
       validateAuthFetchUrl('mostaql', 'https://mostaql.com/dashboard/bids-extra').ok
+    ).toBe(false);
+    expect(
+      validateAuthFetchUrl('mostaql', 'https://mostaql.com/projects-evil').ok
+    ).toBe(false);
+    expect(
+      validateAuthFetchUrl('khamsat', 'https://khamsat.com/requests-evil').ok
+    ).toBe(false);
+    expect(
+      validateAuthFetchUrl('nafezly', 'https://nafezly.com/projects-evil').ok
+    ).toBe(false);
+    expect(
+      validateAuthFetchUrl('nafezly', 'https://nafezly.com/my-evil').ok
+    ).toBe(false);
+    expect(
+      validateAuthFetchUrl('nafezly', 'https://nafezly.com/deals-evil').ok
+    ).toBe(false);
+    expect(
+      validateAuthFetchUrl('kafiil', 'https://kafiil.com/projects-evil').ok
     ).toBe(false);
     // Reject non-GET, non-HTTPS, credentials, fragments (including bare #), explicit ports, traversal.
     expect(

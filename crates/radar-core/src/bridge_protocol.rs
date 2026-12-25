@@ -28,10 +28,10 @@ pub fn auth_fetch_host(platform: Platform) -> &'static str {
 
 pub fn auth_fetch_allowed_prefixes(platform: Platform) -> &'static [&'static str] {
     match platform {
-        Platform::Mostaql => &["/", "/dashboard/bids", "/project/", "/projects/"],
-        Platform::Khamsat => &["/user/", "/requests/"],
-        Platform::Nafezly => &["/project/", "/projects/"],
-        Platform::Kafiil => &["/u/", "/project/", "/projects/"],
+        Platform::Mostaql => &["/", "/dashboard/bids", "/project/", "/projects", "/u/"],
+        Platform::Khamsat => &["/user/", "/requests"],
+        Platform::Nafezly => &["/project/", "/projects", "/u/", "/my/", "/deals/"],
+        Platform::Kafiil => &["/u/", "/user/", "/project/", "/projects"],
     }
 }
 
@@ -433,8 +433,28 @@ mod tests {
             "GET"
         ));
         assert!(is_allowed_auth_fetch(
+            Platform::Mostaql,
+            "https://mostaql.com/projects",
+            "GET"
+        ));
+        assert!(is_allowed_auth_fetch(
+            Platform::Mostaql,
+            "https://mostaql.com/u/alice",
+            "GET"
+        ));
+        assert!(is_allowed_auth_fetch(
             Platform::Khamsat,
             "https://khamsat.com/user/alice",
+            "GET"
+        ));
+        assert!(is_allowed_auth_fetch(
+            Platform::Khamsat,
+            "https://khamsat.com/requests",
+            "GET"
+        ));
+        assert!(is_allowed_auth_fetch(
+            Platform::Nafezly,
+            "https://nafezly.com/projects",
             "GET"
         ));
         assert!(is_allowed_auth_fetch(
@@ -443,12 +463,37 @@ mod tests {
             "GET"
         ));
         assert!(is_allowed_auth_fetch(
+            Platform::Nafezly,
+            "https://nafezly.com/u/alice",
+            "GET"
+        ));
+        assert!(is_allowed_auth_fetch(
+            Platform::Nafezly,
+            "https://nafezly.com/my/projects/all",
+            "GET"
+        ));
+        assert!(is_allowed_auth_fetch(
+            Platform::Nafezly,
+            "https://nafezly.com/deals/list?self=2&type=all",
+            "GET"
+        ));
+        assert!(is_allowed_auth_fetch(
             Platform::Kafiil,
             "https://kafiil.com/u/bob",
             "GET"
         ));
+        assert!(is_allowed_auth_fetch(
+            Platform::Kafiil,
+            "https://kafiil.com/user/bob",
+            "GET"
+        ));
+        assert!(is_allowed_auth_fetch(
+            Platform::Kafiil,
+            "https://kafiil.com/projects",
+            "GET"
+        ));
 
-        // Reject root prefix acting as wildcard on non-allowlisted paths.
+        // Reject root prefix acting as wildcard on non-allowlisted paths and sibling prefixes.
         assert!(!is_allowed_auth_fetch(
             Platform::Mostaql,
             "https://mostaql.com/settings",
@@ -457,6 +502,36 @@ mod tests {
         assert!(!is_allowed_auth_fetch(
             Platform::Mostaql,
             "https://mostaql.com/dashboard/bids-evil",
+            "GET"
+        ));
+        assert!(!is_allowed_auth_fetch(
+            Platform::Mostaql,
+            "https://mostaql.com/projects-evil",
+            "GET"
+        ));
+        assert!(!is_allowed_auth_fetch(
+            Platform::Khamsat,
+            "https://khamsat.com/requests-evil",
+            "GET"
+        ));
+        assert!(!is_allowed_auth_fetch(
+            Platform::Nafezly,
+            "https://nafezly.com/projects-evil",
+            "GET"
+        ));
+        assert!(!is_allowed_auth_fetch(
+            Platform::Nafezly,
+            "https://nafezly.com/my-evil",
+            "GET"
+        ));
+        assert!(!is_allowed_auth_fetch(
+            Platform::Nafezly,
+            "https://nafezly.com/deals-evil",
+            "GET"
+        ));
+        assert!(!is_allowed_auth_fetch(
+            Platform::Kafiil,
+            "https://kafiil.com/projects-evil",
             "GET"
         ));
         // Reject non-GET, non-HTTPS, credentials, fragments (including bare #), port, wrong host, traversal.
