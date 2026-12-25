@@ -1,8 +1,12 @@
-use crate::model::{JobDetailData, ListingStub, Platform};
+use crate::model::{ClientMetrics, JobDetailData, ListingStub, Platform, ProjectType};
 use crate::platforms::{
     PlatformParser, element_text, parse_datetime_opt, resolve_platform_url, selector,
 };
-use crate::text::{normalize_text, parse_budget, parse_offers_count};
+use crate::text::{
+    normalize_text, parse_budget_details, parse_duration_days, parse_metric_percent,
+    parse_metric_u32, parse_offers_count, parse_project_status, parse_project_type_label,
+    parse_renewal_period,
+};
 use regex::Regex;
 use scraper::{ElementRef, Html, Selector};
 use std::collections::HashSet;
@@ -44,6 +48,17 @@ static META_VALUE_SEL: LazyLock<Selector> =
     LazyLock::new(|| selector(".meta-value, .meta-item-value, td.meta-value, td:last-child"));
 static BUDGET_MARKER_SEL: LazyLock<Selector> =
     LazyLock::new(|| selector("[data-type='project-budget_range']"));
+static PROJECT_TYPE_MARKER_SEL: LazyLock<Selector> =
+    LazyLock::new(|| selector("[data-type='project-type'], [data-type='project-contract_type']"));
+static RENEW_MARKER_SEL: LazyLock<Selector> =
+    LazyLock::new(|| selector("[data-type='project-renew_every'], [data-type='project-renew']"));
+static STATUS_BADGE_SEL: LazyLock<Selector> = LazyLock::new(|| {
+    selector(
+        "[data-type='project-status'], .label-prj-open, .label-prj-closed, .label-prj-completed, .label-prj-executing, .label-prj-canceled, span[class*='label-prj-']",
+    )
+});
+static CLIENT_LINK_SEL: LazyLock<Selector> =
+    LazyLock::new(|| selector("h5.profile__name, .carda__body a[href*='/u/']"));
 static BREADCRUMB_CAT_SEL: LazyLock<Selector> = LazyLock::new(|| {
     selector("ol.breadcrumb li[data-index='2'] a, .breadcrumb li[data-index='2'] a")
 });
@@ -91,6 +106,7 @@ impl PlatformParser for MostaqlParser {
     fn parse_detail(&self, html: &str) -> JobDetailData {
         let doc = Html::parse_document(html);
         let mut detail = JobDetailData::default();
+        let mut metrics = ClientMetrics::default();
 
         // Description inside #projectDetailsTab paragraphs first, then fallbacks.
         let paras: Vec<String> = doc
@@ -127,11 +143,15 @@ impl PlatformParser for MostaqlParser {
                 || norm_label.contains("budget")
                 || (norm_label.is_empty() && norm_row.contains("الميزانيه"))
             {
-                let (min, max, cur) = parse_budget(&value);
-                if min.is_some() || max.is_some() {
-                    detail.budget_min = min;
-                    detail.budget_max = max;
-                    detail.currency = cur;
+                let budget = parse_budget_details(&value);
+                if budget.min.is_some() || budget.max.is_some() {
+                    detail.budget_min = budget.min;
+                    detail.budget_max = budget.max;
+                    detail.currency = budget.currency;
+                    detail.budget_raw = budget.raw;
+                } else if budget.raw.is_some() {
+                    detail.currency = budget.currency;
+                    detail.budget_raw = budget.raw;
                 }
             } else if norm_label.contains("عدد العروض")
                 || norm_label.contains("offers")
@@ -142,19 +162,132 @@ impl PlatformParser for MostaqlParser {
                 && !value.is_empty()
             {
                 detail.category = Some(value);
+            } else if (norm_label.contains("نوع المشروع")
+                || norm_label.contains("نوع العقد")
+                || norm_label.contains("project type")
+                || norm_label.contains("contract type"))
+                && !value.is_empty()
+            {
+                if let Some(pt) = parse_project_type_label(&value) {
+                    detail.project_type = Some(pt);
+                    if pt == ProjectType::Recurring
+                        && let Some(period) = parse_renewal_period(&value)
+                    {
+                        detail.renew_every = Some(period);
+                        detail.renew_raw = Some(value);
+                    }
+                }
+            } else if (norm_label.contains("يتجدد كل")
+                || norm_label.contains("فتره التجديد")
+                || norm_label.contains("التجديد")
+                || norm_label.contains("renew"))
+                && !value.is_empty()
+            {
+                detail.renew_every = parse_renewal_period(&value);
+                detail.renew_raw = Some(value);
+                if detail.project_type.is_none() {
+                    detail.project_type = Some(ProjectType::Recurring);
+                }
+            } else if (norm_label.contains("مده التنفيذ") || norm_label.contains("duration"))
+                && !value.is_empty()
+            {
+                detail.duration_days = parse_duration_days(&value);
+                detail.duration_raw = Some(value);
+            } else if (norm_label.contains("حاله المشروع") || norm_label == "status")
+                && !value.is_empty()
+            {
+                detail.project_status = Some(parse_project_status(&value));
+                metrics.project_status_raw = Some(value);
+            } else if (norm_label.contains("صاحب المشروع") || norm_label == "client")
+                && !value.is_empty()
+            {
+                metrics.client_name = Some(value);
+            } else if (norm_label.contains("تاريخ التسجيل") || norm_label.contains("joined"))
+                && !value.is_empty()
+            {
+                metrics.client_joined = Some(value);
+            } else if norm_label.contains("معدل التوظيف") || norm_label.contains("hiring rate")
+            {
+                metrics.hiring_rate = parse_metric_percent(&value);
+            } else if norm_label.contains("المشاريع المفتوحه")
+                || norm_label.contains("open projects")
+            {
+                metrics.open_projects = parse_metric_u32(&value);
+            } else if norm_label.contains("مشاريع قيد التنفيذ")
+                || norm_label.contains("in progress projects")
+            {
+                metrics.in_progress_projects = parse_metric_u32(&value);
+            } else if norm_label.contains("التواصلات الجاريه")
+                || norm_label.contains("ongoing communications")
+            {
+                metrics.ongoing_communications = parse_metric_u32(&value);
             }
         }
 
         // Explicit legacy budget marker fallback inside #project-meta-panel.
         if detail.budget_min.is_none()
             && detail.budget_max.is_none()
+            && detail.budget_raw.is_none()
             && let Some(el) = doc.select(&BUDGET_MARKER_SEL).next()
         {
-            let (min, max, cur) = parse_budget(&element_text(el));
-            detail.budget_min = min;
-            detail.budget_max = max;
-            detail.currency = cur;
+            let budget = parse_budget_details(&element_text(el));
+            detail.budget_min = budget.min;
+            detail.budget_max = budget.max;
+            detail.currency = budget.currency;
+            detail.budget_raw = budget.raw;
         }
+
+        // Dedicated data-type markers for Mostaql contract type & renewal cadence.
+        if detail.project_type.is_none()
+            && let Some(el) = doc.select(&PROJECT_TYPE_MARKER_SEL).next()
+        {
+            let txt = element_text(el);
+            detail.project_type = parse_project_type_label(&txt);
+            if detail.project_type == Some(ProjectType::Recurring)
+                && detail.renew_every.is_none()
+                && let Some(period) = parse_renewal_period(&txt)
+            {
+                detail.renew_every = Some(period);
+                detail.renew_raw = Some(txt);
+            }
+        }
+        if detail.renew_raw.is_none()
+            && let Some(el) = doc.select(&RENEW_MARKER_SEL).next()
+        {
+            let txt = element_text(el);
+            if !txt.is_empty() {
+                detail.renew_every = parse_renewal_period(&txt);
+                detail.renew_raw = Some(txt);
+                if detail.project_type.is_none() {
+                    detail.project_type = Some(ProjectType::Recurring);
+                }
+            }
+        }
+
+        // Status badge fallback (e.g. `<span class="label-prj-open">مفتوح</span>`).
+        if detail.project_status.is_none()
+            && let Some(el) = doc.select(&STATUS_BADGE_SEL).next()
+        {
+            let txt = element_text(el);
+            if !txt.is_empty() {
+                detail.project_status = Some(parse_project_status(&txt));
+                if metrics.project_status_raw.is_none() {
+                    metrics.project_status_raw = Some(txt);
+                }
+            }
+        }
+
+        // Client name fallback from profile card link.
+        if metrics.client_name.is_none()
+            && let Some(el) = doc.select(&CLIENT_LINK_SEL).next()
+        {
+            let txt = element_text(el);
+            if !txt.is_empty() {
+                metrics.client_name = Some(txt);
+            }
+        }
+
+        detail.client_metrics_json = metrics.to_json_if_non_empty();
 
         // Breadcrumb category fallback (e.g. `ol.breadcrumb li[data-index='2'] a`).
         if detail.category.is_none() {
@@ -238,11 +371,11 @@ fn parse_row(row: ElementRef<'_>, seen: &mut HashSet<String>) -> Option<ListingS
         }
     }
 
-    let (budget_min, budget_max, currency) = row
+    let budget = row
         .select(&BUDGET_SEL)
         .next()
-        .map(|el| parse_budget(&element_text(el)))
-        .unwrap_or((None, None, None));
+        .map(|el| parse_budget_details(&element_text(el)))
+        .unwrap_or_default();
 
     let time_el = row.select(&LIST_TIME_SEL).next();
     let posted_raw = time_el.and_then(|el| {
@@ -278,12 +411,20 @@ fn parse_row(row: ElementRef<'_>, seen: &mut HashSet<String>) -> Option<ListingS
         title,
         url,
         excerpt,
-        budget_min,
-        budget_max,
-        currency,
+        budget_min: budget.min,
+        budget_max: budget.max,
+        currency: budget.currency,
+        budget_raw: budget.raw,
         category: None,
         skills,
         offers_count,
+        project_type: None,
+        renew_every: None,
+        renew_raw: None,
+        duration_raw: None,
+        duration_days: None,
+        project_status: None,
+        client_metrics_json: None,
         posted_at,
         posted_raw,
     })

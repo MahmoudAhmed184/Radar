@@ -887,7 +887,7 @@ fn scraped_job_merge_resolves_relative_times_prefers_relative_over_date_only_and
         Some(scraped_at - ChronoDuration::seconds(24))
     );
 
-    // 4. Completely unparseable string falls back to scraped_at.
+    // 4. Completely unparseable string leaves posted_at as None (never substitutes scraped_at, C6).
     let unparseable_stub = radar_core::ListingStub {
         platform: Platform::Nafezly,
         external_id: "778".into(),
@@ -897,15 +897,25 @@ fn scraped_job_merge_resolves_relative_times_prefers_relative_over_date_only_and
         budget_min: None,
         budget_max: None,
         currency: None,
+        budget_raw: None,
         category: None,
         skills: Vec::new(),
         offers_count: None,
+        project_type: None,
+        renew_every: None,
+        renew_raw: None,
+        duration_raw: None,
+        duration_days: None,
+        project_status: None,
+        client_metrics_json: None,
         posted_at: None,
         posted_raw: Some("تاريخ غير معروف".into()),
     };
+    let merged_unparseable = ScrapedJob::merge(unparseable_stub, None, scraped_at);
+    assert_eq!(merged_unparseable.posted_at, None);
     assert_eq!(
-        ScrapedJob::merge(unparseable_stub, None, scraped_at).posted_at,
-        Some(scraped_at)
+        merged_unparseable.posted_raw.as_deref(),
+        Some("تاريخ غير معروف")
     );
 
     // 5. Mostaql full UTC timestamp is preserved verbatim.
@@ -924,5 +934,146 @@ fn scraped_job_merge_resolves_relative_times_prefers_relative_over_date_only_and
     assert_eq!(
         m_job.posted_at,
         Some(Utc.with_ymd_and_hms(2026, 12, 23, 11, 2, 30).unwrap())
+    );
+}
+
+#[test]
+fn parsers_extract_contract_types_status_duration_and_client_metrics() {
+    use radar_core::{ClientMetrics, MetricValue, ProjectStatus, ProjectType, RenewalPeriod};
+
+    // Mostaql base fixture: duration, status, and client metrics.
+    let m_detail = parser_for(Platform::Mostaql).parse_detail(MOSTAQL_DETAIL);
+    assert_eq!(m_detail.duration_raw.as_deref(), Some("15 يوم"));
+    assert_eq!(m_detail.duration_days, Some(15));
+    assert_eq!(m_detail.project_status, Some(ProjectStatus::Open));
+    assert_eq!(m_detail.project_type, None); // unrecognized markup stays None
+    let m_metrics = ClientMetrics::from_json_str(m_detail.client_metrics_json.as_deref().unwrap())
+        .expect("valid client_metrics_json");
+    assert_eq!(m_metrics.hiring_rate, MetricValue::Value(87.0));
+    assert_eq!(m_metrics.ongoing_communications, MetricValue::Value(3));
+    assert_eq!(m_metrics.client_joined.as_deref(), Some("1 يناير 2025"));
+    assert_eq!(m_metrics.open_projects, MetricValue::Missing);
+
+    // Mostaql recurring contract variants (week, month, quarter) & fixed.
+    for (type_label, renew_label, want_type, want_period) in [
+        ("مبلغ ثابت", "", ProjectType::Fixed, None),
+        (
+            "عقد متكرر",
+            "كل أسبوع",
+            ProjectType::Recurring,
+            Some(RenewalPeriod::Week),
+        ),
+        (
+            "عقد متكرر",
+            "شهرياً",
+            ProjectType::Recurring,
+            Some(RenewalPeriod::Month),
+        ),
+        (
+            "عقد متكرر",
+            "كل 3 أشهر",
+            ProjectType::Recurring,
+            Some(RenewalPeriod::Quarter),
+        ),
+    ] {
+        let renew_row = if renew_label.is_empty() {
+            String::new()
+        } else {
+            format!(
+                r#"<div class="meta-row"><span class="meta-label">يتجدد كل</span><span class="meta-value">{renew_label}</span></div>"#
+            )
+        };
+        let html = format!(
+            r#"<!doctype html><html lang="ar" dir="rtl"><body>
+              <div id="project-meta-panel">
+                <div class="meta-row"><span class="meta-label">نوع المشروع</span><span class="meta-value">{type_label}</span></div>
+                {renew_row}
+                <div class="meta-row"><span class="meta-label">الميزانية</span><span class="meta-value">$250</span></div>
+                <div class="meta-row"><span class="meta-label">معدل التوظيف</span><span class="meta-value">لم يحسب بعد</span></div>
+              </div>
+            </body></html>"#
+        );
+        let d = parser_for(Platform::Mostaql).parse_detail(&html);
+        assert_eq!(d.project_type, Some(want_type));
+        assert_eq!(d.renew_every, want_period);
+        let metrics = ClientMetrics::from_json_str(d.client_metrics_json.as_deref().unwrap())
+            .expect("client metrics");
+        assert_eq!(metrics.hiring_rate, MetricValue::NotCalculated);
+    }
+
+    // Kafiil Stage 1 status tags & Stage 2 duration + avg_offer_amount; project_type stays None.
+    let k_list = parser_for(Platform::Kafiil).parse_listing(KAFIIL_LIST);
+    assert_eq!(k_list[0].project_status, Some(ProjectStatus::Open));
+    assert!(
+        k_list
+            .iter()
+            .any(|s| s.project_status == Some(ProjectStatus::Completed))
+    );
+    assert!(k_list.iter().all(|s| s.project_type.is_none()));
+    let k_detail = parser_for(Platform::Kafiil).parse_detail(KAFIIL_DETAIL);
+    assert_eq!(k_detail.duration_raw.as_deref(), Some("يوم"));
+    assert_eq!(k_detail.duration_days, Some(1));
+    assert_eq!(k_detail.project_type, None);
+    let k_metrics = ClientMetrics::from_json_str(k_detail.client_metrics_json.as_deref().unwrap())
+        .expect("kafiil metrics");
+    assert_eq!(k_metrics.avg_offer_amount, MetricValue::Value(37.85));
+
+    // Nafezly Stage 2 status, duration, and client_name; project_type stays None.
+    let n_detail = parser_for(Platform::Nafezly).parse_detail(NAFEZLY_DETAIL);
+    assert_eq!(n_detail.project_status, Some(ProjectStatus::Open));
+    assert_eq!(n_detail.duration_raw.as_deref(), Some("7 أيام"));
+    assert_eq!(n_detail.duration_days, Some(7));
+    assert_eq!(n_detail.project_type, None);
+    let n_metrics = ClientMetrics::from_json_str(n_detail.client_metrics_json.as_deref().unwrap())
+        .expect("nafezly metrics");
+    assert_eq!(n_metrics.client_name.as_deref(), Some("عميل نفذلي"));
+
+    // Khamsat Stage 2 client_name; project_type stays None.
+    let kh_detail = parser_for(Platform::Khamsat).parse_detail(KHAMSAT_DETAIL);
+    assert_eq!(kh_detail.project_type, None);
+    let kh_metrics =
+        ClientMetrics::from_json_str(kh_detail.client_metrics_json.as_deref().unwrap())
+            .expect("khamsat metrics");
+    assert_eq!(kh_metrics.client_name.as_deref(), Some("عميل خمسات"));
+}
+
+#[test]
+fn cairo_dst_gap_and_fold_resolve_safely_without_panic() {
+    use chrono::{NaiveDate, NaiveTime};
+    use radar_core::{next_cairo_window_start_utc, resolve_cairo_local_datetime};
+
+    // Egypt spring-forward DST gap (last Friday of April 2026: 2026-04-24 00:00 -> 01:00 EEST).
+    let gap_date = NaiveDate::from_ymd_opt(2026, 4, 24).unwrap();
+    let midnight = NaiveTime::from_hms_opt(0, 0, 0).unwrap();
+    let gap_utc = resolve_cairo_local_datetime(gap_date, midnight)
+        .expect("gap should resolve to first valid instant");
+    // 01:00 EEST (UTC+3) == 2026-04-23T22:00:00Z
+    assert_eq!(
+        gap_utc,
+        Utc.with_ymd_and_hms(2026, 4, 23, 22, 0, 0).unwrap()
+    );
+
+    // Egypt fall-back DST fold (last Thursday of October 2026: 2026-10-29 23:30 happens twice).
+    let fold_date = NaiveDate::from_ymd_opt(2026, 10, 29).unwrap();
+    let fold_time = NaiveTime::from_hms_opt(23, 30, 0).unwrap();
+    let fold_utc = resolve_cairo_local_datetime(fold_date, fold_time)
+        .expect("fold should resolve to earliest instant");
+    // Earliest 23:30 is EEST (UTC+3) == 20:30 UTC
+    assert_eq!(
+        fold_utc,
+        Utc.with_ymd_and_hms(2026, 10, 29, 20, 30, 0).unwrap()
+    );
+
+    // next_cairo_window_start_utc from outside 09:00-21:00 winter Cairo time.
+    let before_open = Utc.with_ymd_and_hms(2026, 12, 22, 5, 0, 0).unwrap(); // 07:00 EET
+    assert_eq!(
+        next_cairo_window_start_utc(before_open, "09:00", "21:00"),
+        Some(Utc.with_ymd_and_hms(2026, 12, 22, 7, 0, 0).unwrap())
+    );
+    // Already inside returns now_utc.
+    let inside = Utc.with_ymd_and_hms(2026, 12, 22, 10, 0, 0).unwrap(); // 12:00 EET
+    assert_eq!(
+        next_cairo_window_start_utc(inside, "09:00", "21:00"),
+        Some(inside)
     );
 }

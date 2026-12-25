@@ -1,4 +1,7 @@
-use chrono::{DateTime, Timelike, Utc};
+use chrono::{
+    DateTime, Duration as ChronoDuration, MappedLocalTime, NaiveDate, NaiveTime, TimeZone,
+    Timelike, Utc,
+};
 use chrono_tz::Africa::Cairo;
 use rand::RngExt;
 use std::time::Duration;
@@ -52,6 +55,57 @@ pub fn is_within_cairo_window(now_utc: DateTime<Utc>, start_hhmm: &str, end_hhmm
     } else {
         current >= start || current < end
     }
+}
+
+/// Resolves a local `Africa/Cairo` wall-clock date/time into UTC without `.unwrap()` or `.single()`.
+/// - `Single(dt)`: returns `dt.to_utc()`.
+/// - `Ambiguous(earliest, _)`: returns the earliest instant on fall-back DST folds.
+/// - `None`: advances minute-by-minute (up to 180 minutes) across spring-forward DST gaps.
+pub fn resolve_cairo_local_datetime(date: NaiveDate, time: NaiveTime) -> Option<DateTime<Utc>> {
+    let naive = date.and_time(time);
+    match Cairo.from_local_datetime(&naive) {
+        MappedLocalTime::Single(dt) => Some(dt.to_utc()),
+        MappedLocalTime::Ambiguous(earliest, _) => Some(earliest.to_utc()),
+        MappedLocalTime::None => {
+            for extra_mins in 1..=180_i64 {
+                let candidate = naive.checked_add_signed(ChronoDuration::minutes(extra_mins))?;
+                match Cairo.from_local_datetime(&candidate) {
+                    MappedLocalTime::Single(dt) => return Some(dt.to_utc()),
+                    MappedLocalTime::Ambiguous(earliest, _) => return Some(earliest.to_utc()),
+                    MappedLocalTime::None => continue,
+                }
+            }
+            None
+        }
+    }
+}
+
+/// Computes the next UTC instant when the `[start_hhmm, end_hhmm)` `Africa/Cairo` window opens,
+/// safely handling Egypt EET/EEST DST gaps and folds. Returns `Some(now_utc)` if already inside
+/// the window (including `start == end` full 24h windows).
+pub fn next_cairo_window_start_utc(
+    now_utc: DateTime<Utc>,
+    start_hhmm: &str,
+    end_hhmm: &str,
+) -> Option<DateTime<Utc>> {
+    let start_mins = parse_hhmm_minutes(start_hhmm).ok()?;
+    let end_mins = parse_hhmm_minutes(end_hhmm).ok()?;
+    if start_mins == end_mins || is_within_cairo_window(now_utc, start_hhmm, end_hhmm) {
+        return Some(now_utc);
+    }
+
+    let local_today = now_utc.with_timezone(&Cairo).date_naive();
+    let start_time = NaiveTime::from_hms_opt(start_mins / 60, start_mins % 60, 0)?;
+
+    for day_offset in 0..=2_i64 {
+        let date = local_today.checked_add_signed(ChronoDuration::days(day_offset))?;
+        if let Some(candidate) = resolve_cairo_local_datetime(date, start_time)
+            && candidate > now_utc
+        {
+            return Some(candidate);
+        }
+    }
+    None
 }
 
 /// Randomized jittered poll interval between 30 and 45 seconds (~35s average)

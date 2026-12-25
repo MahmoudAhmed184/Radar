@@ -1,4 +1,4 @@
-use crate::model::{Platform, ScrapedJob};
+use crate::model::{ClientMetrics, MetricValue, Platform, ScrapedJob};
 use chrono::{DateTime, Utc};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -719,14 +719,20 @@ pub fn job_to_prompt_variables(job: &ScrapedJob) -> BTreeMap<String, String> {
         .or_else(|| job.posted_raw.clone())
         .unwrap_or_default();
 
+    let budget_str = format_job_budget(job.budget_min, job.budget_max, job.currency.as_deref());
+    let budget_display = if budget_str.is_empty() {
+        job.budget_raw.clone().unwrap_or_default()
+    } else if let Some(period) = job.renew_every {
+        format!("{budget_str} {}", period.budget_suffix())
+    } else {
+        budget_str
+    };
+
     vars.insert("title".into(), job.title.clone());
     vars.insert("description".into(), job.description.clone());
     vars.insert("url".into(), job.url.clone());
     vars.insert("tags".into(), job.skills.join(", "));
-    vars.insert(
-        "budget".into(),
-        format_job_budget(job.budget_min, job.budget_max, job.currency.as_deref()),
-    );
+    vars.insert("budget".into(), budget_display);
     vars.insert("publish_date".into(), publish_date);
     vars.insert("project_id".into(), job.external_id.clone());
     vars.insert("category".into(), job.category.clone().unwrap_or_default());
@@ -735,6 +741,72 @@ pub fn job_to_prompt_variables(job: &ScrapedJob) -> BTreeMap<String, String> {
         "offers_count".into(),
         job.offers_count.map(|n| n.to_string()).unwrap_or_default(),
     );
+    vars.insert(
+        "duration".into(),
+        job.duration_raw.clone().unwrap_or_default(),
+    );
+    let metrics = job
+        .client_metrics_json
+        .as_deref()
+        .and_then(ClientMetrics::from_json_str);
+    let status_text = metrics
+        .as_ref()
+        .and_then(|m| m.project_status_raw.clone())
+        .or_else(|| job.project_status.map(|s| s.display_name().to_string()))
+        .unwrap_or_default();
+    vars.insert("project_status".into(), status_text);
+    if let Some(m) = metrics {
+        if let Some(name) = m.client_name {
+            vars.insert("client_name".into(), name);
+        }
+        if let Some(ct) = m.client_type {
+            vars.insert("client_type".into(), ct);
+        }
+        if let Some(joined) = m.client_joined {
+            vars.insert("client_joined".into(), joined);
+        }
+        match m.hiring_rate {
+            MetricValue::Value(v) => {
+                let text = if (v - v.round()).abs() < 0.01 {
+                    format!("{:.0}%", v.round())
+                } else {
+                    format!("{v:.1}%")
+                };
+                vars.insert("hiring_rate".into(), text);
+            }
+            MetricValue::NotCalculated => {
+                vars.insert("hiring_rate".into(), "Not calculated".into());
+            }
+            MetricValue::Missing => {}
+        }
+        match m.open_projects {
+            MetricValue::Value(v) => {
+                vars.insert("open_projects".into(), v.to_string());
+            }
+            MetricValue::NotCalculated => {
+                vars.insert("open_projects".into(), "Not calculated".into());
+            }
+            MetricValue::Missing => {}
+        }
+        match m.in_progress_projects {
+            MetricValue::Value(v) => {
+                vars.insert("underway_projects".into(), v.to_string());
+            }
+            MetricValue::NotCalculated => {
+                vars.insert("underway_projects".into(), "Not calculated".into());
+            }
+            MetricValue::Missing => {}
+        }
+        match m.ongoing_communications {
+            MetricValue::Value(v) => {
+                vars.insert("communications".into(), v.to_string());
+            }
+            MetricValue::NotCalculated => {
+                vars.insert("communications".into(), "Not calculated".into());
+            }
+            MetricValue::Missing => {}
+        }
+    }
     vars
 }
 
@@ -959,9 +1031,17 @@ mod tests {
             budget_min: Some(250.0),
             budget_max: Some(500.0),
             currency: Some("USD".into()),
+            budget_raw: Some("$250 - $500".into()),
             category: Some("Programming".into()),
             skills: vec!["Rust".into(), "SQLite".into()],
             offers_count: Some(4),
+            project_type: None,
+            renew_every: None,
+            renew_raw: None,
+            duration_raw: None,
+            duration_days: None,
+            project_status: None,
+            client_metrics_json: None,
             posted_at: Some(Utc.with_ymd_and_hms(2026, 12, 20, 14, 30, 0).unwrap()),
             posted_raw: Some("2 days ago".into()),
             scraped_at: Utc.with_ymd_and_hms(2026, 12, 22, 14, 30, 0).unwrap(),
@@ -1008,6 +1088,40 @@ mod tests {
         assert!(!rendered.user.contains("BEGIN_UNTRUSTED_CLIENT_NAME"));
         assert!(rendered.user.contains("\nattachments="));
         assert!(!rendered.user.contains("BEGIN_UNTRUSTED_ATTACHMENTS"));
+    }
+
+    #[test]
+    fn job_to_prompt_variables_maps_shared_contract_3_metadata() {
+        let mut job = sample_job();
+        job.budget_min = None;
+        job.budget_max = None;
+        job.currency = Some("SAR".into());
+        job.budget_raw = Some("1500 ريال".into());
+        job.duration_raw = Some("15 يوم".into());
+        job.duration_days = Some(15);
+        job.project_status = Some(crate::model::ProjectStatus::Open);
+        let metrics = ClientMetrics {
+            client_name: Some("أحمد م.".into()),
+            client_joined: Some("1 يناير 2025".into()),
+            project_status_raw: Some("مفتوح".into()),
+            hiring_rate: MetricValue::NotCalculated,
+            open_projects: MetricValue::Value(2),
+            in_progress_projects: MetricValue::Value(1),
+            ongoing_communications: MetricValue::Value(3),
+            ..Default::default()
+        };
+        job.client_metrics_json = metrics.to_json_if_non_empty();
+
+        let vars = job_to_prompt_variables(&job);
+        assert_eq!(vars["budget"], "1500 ريال");
+        assert_eq!(vars["duration"], "15 يوم");
+        assert_eq!(vars["project_status"], "مفتوح");
+        assert_eq!(vars["client_name"], "أحمد م.");
+        assert_eq!(vars["client_joined"], "1 يناير 2025");
+        assert_eq!(vars["hiring_rate"], "Not calculated");
+        assert_eq!(vars["open_projects"], "2");
+        assert_eq!(vars["underway_projects"], "1");
+        assert_eq!(vars["communications"], "3");
     }
 
     #[test]

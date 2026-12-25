@@ -1,8 +1,8 @@
-use crate::model::{JobDetailData, ListingStub, Platform};
+use crate::model::{ClientMetrics, JobDetailData, ListingStub, Platform};
 use crate::platforms::{
     PlatformParser, element_text, parse_datetime_opt, resolve_platform_url, selector,
 };
-use crate::text::{normalize_text, parse_offers_count};
+use crate::text::{normalize_text, parse_offers_count, parse_project_status};
 use regex::Regex;
 use scraper::{Html, Selector};
 use std::collections::HashSet;
@@ -32,6 +32,10 @@ static SPAN_TITLE_SEL: LazyLock<Selector> = LazyLock::new(|| selector("span[titl
 static DETAIL_TIME_SEL: LazyLock<Selector> = LazyLock::new(|| {
     selector("p.topic-facts time[datetime], time[datetime], time, .meta time, .comment-time")
 });
+static CLIENT_LINK_SEL: LazyLock<Selector> =
+    LazyLock::new(|| selector("a.username, a[href*='/user/']"));
+static STATUS_BADGE_SEL: LazyLock<Selector> =
+    LazyLock::new(|| selector("span.badge, span.label, .topic-status"));
 static MODERN_ROW_SEL: LazyLock<Selector> =
     LazyLock::new(|| selector("ol#requests li[id^='request-'], ol#topics li[id^='topic-']"));
 static MODERN_TITLE_SEL: LazyLock<Selector> = LazyLock::new(|| {
@@ -110,6 +114,24 @@ impl PlatformParser for KhamsatParser {
         detail.budget_min = None;
         detail.budget_max = None;
         detail.currency = None;
+
+        let mut metrics = ClientMetrics::default();
+        if let Some(el) = doc.select(&CLIENT_LINK_SEL).next() {
+            let name = element_text(el);
+            if !name.is_empty() {
+                metrics.client_name = Some(name);
+            }
+        }
+        for el in doc.select(&STATUS_BADGE_SEL) {
+            let raw = element_text(el);
+            let norm = normalize_text(&raw);
+            if norm.contains("مغلق") || norm.contains("مفتوح") {
+                detail.project_status = Some(parse_project_status(&raw));
+                metrics.project_status_raw = Some(raw);
+                break;
+            }
+        }
+        detail.client_metrics_json = metrics.to_json_if_non_empty();
 
         // Sidebar publish date preferred; fall back to <time datetime="...">.
         let mut sidebar_date = None;
@@ -215,9 +237,17 @@ fn parse_modern_topics(doc: &Html) -> Vec<ListingStub> {
             budget_min: None,
             budget_max: None,
             currency: None,
+            budget_raw: None,
             category,
             skills: Vec::new(),
             offers_count,
+            project_type: None,
+            renew_every: None,
+            renew_raw: None,
+            duration_raw: None,
+            duration_days: None,
+            project_status: None,
+            client_metrics_json: None,
             posted_at,
             posted_raw,
         });
@@ -266,9 +296,17 @@ fn parse_legacy_forum_rows(doc: &Html) -> Vec<ListingStub> {
             budget_min: None,
             budget_max: None,
             currency: None,
+            budget_raw: None,
             category: Some("community_requests".to_string()),
             skills: Vec::new(),
             offers_count: None,
+            project_type: None,
+            renew_every: None,
+            renew_raw: None,
+            duration_raw: None,
+            duration_days: None,
+            project_status: None,
+            client_metrics_json: None,
             posted_at,
             posted_raw,
         });

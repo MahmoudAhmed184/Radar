@@ -1,8 +1,331 @@
-use crate::text::parse_relative_datetime;
-use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, Utc};
+use crate::text::{parse_budget_details, parse_duration_days, parse_relative_datetime};
+use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::str::FromStr;
+
+/// Schema version for `jobs.client_metrics_json` (ADR 0001 Shared Contract #3).
+pub const CLIENT_METRICS_SCHEMA_VERSION: u32 = 1;
+
+/// Formats a UTC timestamp to fixed-width `YYYY-MM-DDTHH:MM:SSZ` (ADR 0001 C6).
+pub fn format_utc_secs(dt: DateTime<Utc>) -> String {
+    dt.to_rfc3339_opts(SecondsFormat::Secs, true)
+}
+
+/// Truncates a UTC timestamp to whole seconds (matching `YYYY-MM-DDTHH:MM:SSZ`).
+pub fn truncate_utc_secs(dt: DateTime<Utc>) -> DateTime<Utc> {
+    DateTime::from_timestamp(dt.timestamp(), 0).unwrap_or(dt)
+}
+
+/// Mostaql contract type extracted strictly from Stage 2 detail pages (#24).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ProjectType {
+    Fixed,
+    Recurring,
+}
+
+impl ProjectType {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ProjectType::Fixed => "fixed",
+            ProjectType::Recurring => "recurring",
+        }
+    }
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            ProjectType::Fixed => "Fixed",
+            ProjectType::Recurring => "Recurring",
+        }
+    }
+}
+
+impl fmt::Display for ProjectType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for ProjectType {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "fixed" => Ok(ProjectType::Fixed),
+            "recurring" => Ok(ProjectType::Recurring),
+            other => Err(format!("unknown project type: {other}")),
+        }
+    }
+}
+
+/// Renewal cadence for recurring Mostaql contracts (#24).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RenewalPeriod {
+    Week,
+    Month,
+    Quarter,
+}
+
+impl RenewalPeriod {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RenewalPeriod::Week => "week",
+            RenewalPeriod::Month => "month",
+            RenewalPeriod::Quarter => "quarter",
+        }
+    }
+
+    pub fn budget_suffix(self) -> &'static str {
+        match self {
+            RenewalPeriod::Week => "/ week",
+            RenewalPeriod::Month => "/ month",
+            RenewalPeriod::Quarter => "/ 3 months",
+        }
+    }
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            RenewalPeriod::Week => "Weekly",
+            RenewalPeriod::Month => "Monthly",
+            RenewalPeriod::Quarter => "Every 3 months",
+        }
+    }
+}
+
+impl fmt::Display for RenewalPeriod {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for RenewalPeriod {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "week" => Ok(RenewalPeriod::Week),
+            "month" => Ok(RenewalPeriod::Month),
+            "quarter" => Ok(RenewalPeriod::Quarter),
+            other => Err(format!("unknown renewal period: {other}")),
+        }
+    }
+}
+
+/// Filter selector for Mostaql contract types inside `FilterProfile` and the Inbox filter bar (#24).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ProjectTypeFilter {
+    #[default]
+    All,
+    Fixed,
+    Recurring,
+}
+
+impl ProjectTypeFilter {
+    pub const ALL: [ProjectTypeFilter; 3] = [
+        ProjectTypeFilter::All,
+        ProjectTypeFilter::Fixed,
+        ProjectTypeFilter::Recurring,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ProjectTypeFilter::All => "all",
+            ProjectTypeFilter::Fixed => "fixed",
+            ProjectTypeFilter::Recurring => "recurring",
+        }
+    }
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            ProjectTypeFilter::All => "All",
+            ProjectTypeFilter::Fixed => "Fixed",
+            ProjectTypeFilter::Recurring => "Recurring",
+        }
+    }
+
+    pub fn index(self) -> usize {
+        match self {
+            ProjectTypeFilter::All => 0,
+            ProjectTypeFilter::Fixed => 1,
+            ProjectTypeFilter::Recurring => 2,
+        }
+    }
+
+    pub fn from_index(idx: usize) -> Self {
+        match idx {
+            1 => ProjectTypeFilter::Fixed,
+            2 => ProjectTypeFilter::Recurring,
+            _ => ProjectTypeFilter::All,
+        }
+    }
+}
+
+impl fmt::Display for ProjectTypeFilter {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for ProjectTypeFilter {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "all" => Ok(ProjectTypeFilter::All),
+            "fixed" => Ok(ProjectTypeFilter::Fixed),
+            "recurring" => Ok(ProjectTypeFilter::Recurring),
+            other => Err(format!("unknown project type filter: {other}")),
+        }
+    }
+}
+
+/// Normalized project lifecycle status across marketplaces (#18, ADR 0001 Shared Contract #3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProjectStatus {
+    Open,
+    InProgress,
+    Completed,
+    Closed,
+    Unknown,
+}
+
+impl ProjectStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ProjectStatus::Open => "open",
+            ProjectStatus::InProgress => "in_progress",
+            ProjectStatus::Completed => "completed",
+            ProjectStatus::Closed => "closed",
+            ProjectStatus::Unknown => "unknown",
+        }
+    }
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            ProjectStatus::Open => "Open",
+            ProjectStatus::InProgress => "In progress",
+            ProjectStatus::Completed => "Completed",
+            ProjectStatus::Closed => "Closed",
+            ProjectStatus::Unknown => "Unknown",
+        }
+    }
+}
+
+impl fmt::Display for ProjectStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for ProjectStatus {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "open" => Ok(ProjectStatus::Open),
+            "in_progress" => Ok(ProjectStatus::InProgress),
+            "completed" => Ok(ProjectStatus::Completed),
+            "closed" => Ok(ProjectStatus::Closed),
+            "unknown" => Ok(ProjectStatus::Unknown),
+            other => Err(format!("unknown project status: {other}")),
+        }
+    }
+}
+
+/// Three-state wrapper for client and project metadata metrics (ADR 0001 Shared Contract #3).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", content = "value", rename_all = "snake_case")]
+pub enum MetricValue<T> {
+    Value(T),
+    NotCalculated,
+    #[default]
+    Missing,
+}
+
+impl<T> MetricValue<T> {
+    pub fn is_missing(&self) -> bool {
+        matches!(self, MetricValue::Missing)
+    }
+
+    pub fn as_value(&self) -> Option<&T> {
+        match self {
+            MetricValue::Value(v) => Some(v),
+            MetricValue::NotCalculated | MetricValue::Missing => None,
+        }
+    }
+}
+
+/// Versioned Stage 2 client/project metadata persisted in `jobs.client_metrics_json`
+/// (ADR 0001 Shared Contract #3, shared by #18, #21, #23, and #29).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ClientMetrics {
+    pub schema_version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_joined: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_status_raw: Option<String>,
+    #[serde(default, skip_serializing_if = "MetricValue::is_missing")]
+    pub hiring_rate: MetricValue<f64>,
+    #[serde(default, skip_serializing_if = "MetricValue::is_missing")]
+    pub open_projects: MetricValue<u32>,
+    #[serde(default, skip_serializing_if = "MetricValue::is_missing")]
+    pub in_progress_projects: MetricValue<u32>,
+    #[serde(default, skip_serializing_if = "MetricValue::is_missing")]
+    pub ongoing_communications: MetricValue<u32>,
+    #[serde(default, skip_serializing_if = "MetricValue::is_missing")]
+    pub avg_offer_amount: MetricValue<f64>,
+}
+
+impl Default for ClientMetrics {
+    fn default() -> Self {
+        Self {
+            schema_version: CLIENT_METRICS_SCHEMA_VERSION,
+            client_name: None,
+            client_type: None,
+            client_joined: None,
+            project_status_raw: None,
+            hiring_rate: MetricValue::Missing,
+            open_projects: MetricValue::Missing,
+            in_progress_projects: MetricValue::Missing,
+            ongoing_communications: MetricValue::Missing,
+            avg_offer_amount: MetricValue::Missing,
+        }
+    }
+}
+
+impl ClientMetrics {
+    pub fn is_empty(&self) -> bool {
+        self.client_name.is_none()
+            && self.client_type.is_none()
+            && self.client_joined.is_none()
+            && self.project_status_raw.is_none()
+            && self.hiring_rate.is_missing()
+            && self.open_projects.is_missing()
+            && self.in_progress_projects.is_missing()
+            && self.ongoing_communications.is_missing()
+            && self.avg_offer_amount.is_missing()
+    }
+
+    pub fn to_json_if_non_empty(&self) -> Option<String> {
+        if self.is_empty() {
+            None
+        } else {
+            serde_json::to_string(self).ok()
+        }
+    }
+
+    pub fn from_json_str(raw: &str) -> Option<Self> {
+        serde_json::from_str(raw).ok()
+    }
+}
 
 /// The four freelance marketplaces monitored in Radar v1.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -81,9 +404,25 @@ pub struct ListingStub {
     pub budget_min: Option<f64>,
     pub budget_max: Option<f64>,
     pub currency: Option<String>,
+    #[serde(default)]
+    pub budget_raw: Option<String>,
     pub category: Option<String>,
     pub skills: Vec<String>,
     pub offers_count: Option<u32>,
+    #[serde(default)]
+    pub project_type: Option<ProjectType>,
+    #[serde(default)]
+    pub renew_every: Option<RenewalPeriod>,
+    #[serde(default)]
+    pub renew_raw: Option<String>,
+    #[serde(default)]
+    pub duration_raw: Option<String>,
+    #[serde(default)]
+    pub duration_days: Option<u32>,
+    #[serde(default)]
+    pub project_status: Option<ProjectStatus>,
+    #[serde(default)]
+    pub client_metrics_json: Option<String>,
     pub posted_at: Option<DateTime<Utc>>,
     pub posted_raw: Option<String>,
 }
@@ -95,9 +434,25 @@ pub struct JobDetailData {
     pub budget_min: Option<f64>,
     pub budget_max: Option<f64>,
     pub currency: Option<String>,
+    #[serde(default)]
+    pub budget_raw: Option<String>,
     pub category: Option<String>,
     pub skills: Vec<String>,
     pub offers_count: Option<u32>,
+    #[serde(default)]
+    pub project_type: Option<ProjectType>,
+    #[serde(default)]
+    pub renew_every: Option<RenewalPeriod>,
+    #[serde(default)]
+    pub renew_raw: Option<String>,
+    #[serde(default)]
+    pub duration_raw: Option<String>,
+    #[serde(default)]
+    pub duration_days: Option<u32>,
+    #[serde(default)]
+    pub project_status: Option<ProjectStatus>,
+    #[serde(default)]
+    pub client_metrics_json: Option<String>,
     pub posted_at: Option<DateTime<Utc>>,
     pub posted_raw: Option<String>,
 }
@@ -114,9 +469,25 @@ pub struct ScrapedJob {
     pub budget_min: Option<f64>,
     pub budget_max: Option<f64>,
     pub currency: Option<String>,
+    #[serde(default)]
+    pub budget_raw: Option<String>,
     pub category: Option<String>,
     pub skills: Vec<String>,
     pub offers_count: Option<u32>,
+    #[serde(default)]
+    pub project_type: Option<ProjectType>,
+    #[serde(default)]
+    pub renew_every: Option<RenewalPeriod>,
+    #[serde(default)]
+    pub renew_raw: Option<String>,
+    #[serde(default)]
+    pub duration_raw: Option<String>,
+    #[serde(default)]
+    pub duration_days: Option<u32>,
+    #[serde(default)]
+    pub project_status: Option<ProjectStatus>,
+    #[serde(default)]
+    pub client_metrics_json: Option<String>,
     pub posted_at: Option<DateTime<Utc>>,
     pub posted_raw: Option<String>,
     pub scraped_at: DateTime<Utc>,
@@ -133,6 +504,7 @@ impl ScrapedJob {
         detail: Option<JobDetailData>,
         scraped_at: DateTime<Utc>,
     ) -> Self {
+        let scraped_at = truncate_utc_secs(scraped_at);
         let detail = detail.unwrap_or_default();
         let description = detail
             .description
@@ -148,23 +520,42 @@ impl ScrapedJob {
                 skills.push(skill);
             }
         }
-        let (budget_min, budget_max, currency) =
+        let (budget_min, budget_max, currency, budget_raw) =
             if detail.budget_min.is_some() || detail.budget_max.is_some() {
                 (
                     detail.budget_min,
                     detail.budget_max,
                     detail.currency.or(stub.currency),
+                    detail.budget_raw.or(stub.budget_raw),
+                )
+            } else if stub.budget_min.is_some() || stub.budget_max.is_some() {
+                (
+                    stub.budget_min,
+                    stub.budget_max,
+                    stub.currency,
+                    stub.budget_raw,
                 )
             } else {
-                (stub.budget_min, stub.budget_max, stub.currency)
+                let raw = detail.budget_raw.or(stub.budget_raw);
+                let cur = detail.currency.or(stub.currency).or_else(|| {
+                    raw.as_deref()
+                        .and_then(|r| parse_budget_details(r).currency)
+                });
+                (None, None, cur, raw)
             };
+        let duration_raw = detail.duration_raw.or(stub.duration_raw);
+        let duration_days = detail
+            .duration_days
+            .or(stub.duration_days)
+            .or_else(|| duration_raw.as_deref().and_then(parse_duration_days));
         let posted_at = resolve_posted_at(
             stub.posted_at,
             stub.posted_raw.as_deref(),
             detail.posted_at,
             detail.posted_raw.as_deref(),
             scraped_at,
-        );
+        )
+        .map(truncate_utc_secs);
         Self {
             platform: stub.platform,
             external_id: stub.external_id,
@@ -174,26 +565,34 @@ impl ScrapedJob {
             budget_min,
             budget_max,
             currency,
+            budget_raw,
             category: detail.category.or(stub.category),
             skills,
             offers_count: detail.offers_count.or(stub.offers_count),
-            posted_at: Some(posted_at),
+            project_type: detail.project_type.or(stub.project_type),
+            renew_every: detail.renew_every.or(stub.renew_every),
+            renew_raw: detail.renew_raw.or(stub.renew_raw),
+            duration_raw,
+            duration_days,
+            project_status: detail.project_status.or(stub.project_status),
+            client_metrics_json: detail.client_metrics_json.or(stub.client_metrics_json),
+            posted_at,
             posted_raw: detail.posted_raw.or(stub.posted_raw),
             scraped_at,
         }
     }
 }
 
-/// Resolves a real UTC `posted_at` timestamp on ingest from parsed absolute timestamps,
-/// relative timestamp strings (Arabic/English) anchored to `scraped_at`, or `scraped_at`
-/// itself when parsing fails.
-fn resolve_posted_at(
+/// Resolves a real UTC `posted_at` timestamp on ingest from parsed absolute timestamps or
+/// relative timestamp strings (Arabic/English) anchored to `scraped_at`.
+/// Returns `None` when neither parses — never substitutes `scraped_at` (ADR 0001 C6).
+pub fn resolve_posted_at(
     stub_posted_at: Option<DateTime<Utc>>,
     stub_posted_raw: Option<&str>,
     detail_posted_at: Option<DateTime<Utc>>,
     detail_posted_raw: Option<&str>,
     scraped_at: DateTime<Utc>,
-) -> DateTime<Utc> {
+) -> Option<DateTime<Utc>> {
     let parsed_relative = detail_posted_raw
         .and_then(|raw| parse_relative_datetime(raw, scraped_at))
         .or_else(|| stub_posted_raw.and_then(|raw| parse_relative_datetime(raw, scraped_at)));
@@ -207,10 +606,10 @@ fn resolve_posted_at(
                 && let Some(rel) = parsed_relative
                 && (rel.date_naive() - dt.date_naive()).num_days().abs() <= 1 =>
         {
-            rel
+            Some(rel)
         }
-        Some(dt) => dt,
-        None => parsed_relative.unwrap_or(scraped_at),
+        Some(dt) => Some(dt),
+        None => parsed_relative,
     }
 }
 
@@ -631,6 +1030,8 @@ pub struct FilterProfile {
     pub categories: Vec<JobCategory>,
     #[serde(default)]
     pub allow_missing_category: bool,
+    #[serde(default)]
+    pub project_type_filter: ProjectTypeFilter,
     pub include_keywords: Vec<String>,
     pub include_mode: KeywordMode,
     pub exclude_keywords: Vec<String>,
@@ -650,6 +1051,7 @@ impl Default for FilterProfile {
             platforms: Platform::ALL.to_vec(),
             categories: Vec::new(),
             allow_missing_category: false,
+            project_type_filter: ProjectTypeFilter::All,
             include_keywords: Vec::new(),
             include_mode: KeywordMode::Any,
             exclude_keywords: Vec::new(),

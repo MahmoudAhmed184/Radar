@@ -1,8 +1,11 @@
-use crate::model::{JobDetailData, ListingStub, Platform};
+use crate::model::{ClientMetrics, JobDetailData, ListingStub, MetricValue, Platform};
 use crate::platforms::{
     PlatformParser, element_text, parse_datetime_opt, resolve_platform_url, selector,
 };
-use crate::text::{clean_display_text, normalize_text, parse_budget, parse_offers_count};
+use crate::text::{
+    clean_display_text, normalize_text, parse_budget_details, parse_duration_days,
+    parse_offers_count, parse_project_status,
+};
 use regex::Regex;
 use scraper::{Html, Selector};
 use std::collections::HashSet;
@@ -30,6 +33,8 @@ static TABLE_ROW_SEL: LazyLock<Selector> = LazyLock::new(|| selector("table.info
 static TD_SEL: LazyLock<Selector> = LazyLock::new(|| selector("td"));
 static CAT_SEL: LazyLock<Selector> = LazyLock::new(|| selector("a[href*='category_id=']"));
 static SPAN_TITLE_SEL: LazyLock<Selector> = LazyLock::new(|| selector("span[title]"));
+static STATUS_TAG_SEL: LazyLock<Selector> = LazyLock::new(|| selector("span.tag"));
+static CLIENT_LINK_SEL: LazyLock<Selector> = LazyLock::new(|| selector("a.user, a[href*='/u/']"));
 
 pub struct KafiilParser;
 
@@ -76,11 +81,27 @@ impl PlatformParser for KafiilParser {
                 continue;
             }
 
-            let (budget_min, budget_max, currency) = card
+            let budget = card
                 .select(&PRICE_SEL)
                 .next()
-                .map(|el| parse_budget(&element_text(el)))
-                .unwrap_or((None, None, None));
+                .map(|el| parse_budget_details(&element_text(el)))
+                .unwrap_or_default();
+
+            let mut metrics = ClientMetrics::default();
+            let project_status = link
+                .select(&STATUS_TAG_SEL)
+                .next()
+                .or_else(|| card.select(&STATUS_TAG_SEL).next())
+                .and_then(|el| {
+                    let raw = element_text(el);
+                    if raw.is_empty() {
+                        None
+                    } else {
+                        let status = parse_project_status(&raw);
+                        metrics.project_status_raw = Some(raw);
+                        Some(status)
+                    }
+                });
 
             let excerpt = card
                 .select(&EXCERPT_SEL)
@@ -117,12 +138,20 @@ impl PlatformParser for KafiilParser {
                 title,
                 url,
                 excerpt,
-                budget_min,
-                budget_max,
-                currency,
+                budget_min: budget.min,
+                budget_max: budget.max,
+                currency: budget.currency,
+                budget_raw: budget.raw,
                 category: None,
                 skills,
                 offers_count,
+                project_type: None,
+                renew_every: None,
+                renew_raw: None,
+                duration_raw: None,
+                duration_days: None,
+                project_status,
+                client_metrics_json: metrics.to_json_if_non_empty(),
                 posted_at: None,
                 posted_raw,
             });
@@ -134,6 +163,7 @@ impl PlatformParser for KafiilParser {
     fn parse_detail(&self, html: &str) -> JobDetailData {
         let doc = Html::parse_document(html);
         let mut detail = JobDetailData::default();
+        let mut metrics = ClientMetrics::default();
 
         // Bound project description to the block headed by "تفاصيل المشروع"
         // so competing bids/comments never leak into the description.
@@ -165,20 +195,55 @@ impl PlatformParser for KafiilParser {
                     let label = normalize_text(&element_text(cells[0]));
                     let value = element_text(cells[1]);
                     if label.contains("الميزانيه") {
-                        let (min, max, cur) = parse_budget(&value);
-                        if min.is_some() || max.is_some() {
-                            detail.budget_min = min;
-                            detail.budget_max = max;
-                            detail.currency = cur;
+                        let budget = parse_budget_details(&value);
+                        if budget.min.is_some() || budget.max.is_some() {
+                            detail.budget_min = budget.min;
+                            detail.budget_max = budget.max;
+                            detail.currency = budget.currency;
+                            detail.budget_raw = budget.raw;
+                        } else if budget.raw.is_some() {
+                            detail.currency = budget.currency;
+                            detail.budget_raw = budget.raw;
+                        }
+                    } else if label.contains("متوسط العروض") {
+                        let avg = parse_budget_details(&value);
+                        if let Some(amount) = avg.min.or(avg.max) {
+                            metrics.avg_offer_amount = MetricValue::Value(amount);
                         }
                     } else if label.contains("عدد العروض") {
                         detail.offers_count = parse_offers_count(&value);
+                    } else if label.contains("مده المشروع") && !value.is_empty() {
+                        detail.duration_days = parse_duration_days(&value);
+                        detail.duration_raw = Some(value);
+                    } else if label.contains("حاله المشروع") && !value.is_empty() {
+                        detail.project_status = Some(parse_project_status(&value));
+                        metrics.project_status_raw = Some(value);
                     } else if label.contains("تاريخ النشر") && !value.is_empty() {
                         table_date = Some(value);
                     }
                 }
             }
         }
+
+        // Opportunistic status badge extraction on Kafiil detail pages.
+        if detail.project_status.is_none()
+            && let Some(el) = doc.select(&STATUS_TAG_SEL).next()
+        {
+            let raw = element_text(el);
+            if !raw.is_empty() {
+                detail.project_status = Some(parse_project_status(&raw));
+                metrics.project_status_raw = Some(raw);
+            }
+        }
+
+        if let Some(el) = doc.select(&CLIENT_LINK_SEL).next() {
+            let name = element_text(el);
+            if !name.is_empty() {
+                metrics.client_name = Some(name);
+            }
+        }
+
+        detail.client_metrics_json = metrics.to_json_if_non_empty();
 
         if let Some(cat_el) = doc.select(&CAT_SEL).next() {
             let cat = element_text(cat_el);

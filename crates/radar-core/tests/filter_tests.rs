@@ -1,8 +1,8 @@
 use chrono::Utc;
 use radar_core::{
-    FilterProfile, JobCategory, KeywordMode, Platform, ScrapedJob, dry_run_profile,
-    evaluate_profile, evaluate_profiles, map_job_categories, normalize_text, parse_budget,
-    parse_offers_count,
+    FilterProfile, JobCategory, KeywordMode, Platform, ProjectType, ProjectTypeFilter, ScrapedJob,
+    dry_run_profile, evaluate_profile, evaluate_profiles, map_job_categories, normalize_text,
+    parse_budget, parse_budget_details, parse_duration_days, parse_offers_count,
 };
 
 fn sample_job(
@@ -23,9 +23,17 @@ fn sample_job(
         budget_min: budget.map(|b| b.0),
         budget_max: budget.map(|b| b.1),
         currency: budget.map(|_| "USD".to_string()),
+        budget_raw: budget.map(|(lo, hi)| format!("${lo} - ${hi}")),
         category: Some("برمجة وتطوير".to_string()),
         skills: skills.iter().map(|s| s.to_string()).collect(),
         offers_count,
+        project_type: None,
+        renew_every: None,
+        renew_raw: None,
+        duration_raw: None,
+        duration_days: None,
+        project_status: None,
+        client_metrics_json: None,
         posted_at: None,
         posted_raw: None,
         scraped_at: Utc::now(),
@@ -96,6 +104,7 @@ fn filter_profile_supports_any_all_excludes_arabic_variants_and_tags() {
         platforms: vec![Platform::Mostaql, Platform::Nafezly],
         categories: Vec::new(),
         allow_missing_category: false,
+        project_type_filter: ProjectTypeFilter::All,
         // Uses normalized-variant spelling ("اضافه" vs "إضافة") and different casing ("rust").
         include_keywords: vec!["اضافه".into(), "rust".into()],
         include_mode: KeywordMode::All,
@@ -144,6 +153,7 @@ fn budget_filter_respects_allow_missing_budget_for_khamsat() {
         platforms: vec![Platform::Khamsat],
         categories: Vec::new(),
         allow_missing_category: false,
+        project_type_filter: ProjectTypeFilter::All,
         include_keywords: vec!["sql".into()],
         include_mode: KeywordMode::Any,
         exclude_keywords: vec![],
@@ -593,4 +603,155 @@ fn evaluate_and_dry_run_enforce_category_rules_and_decouple_tags_from_category()
     };
     assert!(!evaluate_profile(&ai_job, &exclude_from_cat));
     assert!(evaluate_profile(&prog_job, &exclude_from_cat));
+}
+
+#[test]
+fn non_usd_budgets_preserve_raw_and_iso_currency_and_follow_allow_missing_budget() {
+    let cases = [
+        ("1000 ريال", "SAR"),
+        ("٥٠٠ ريال سعودي", "SAR"),
+        ("5000 ج.م", "EGP"),
+        ("2000 EGP", "EGP"),
+        ("€150 - €300", "EUR"),
+        ("£400", "GBP"),
+        ("1500 د.إ", "AED"),
+        ("100 د.أ", "JOD"),
+    ];
+    for (raw, expected_iso) in cases {
+        let parsed = parse_budget_details(raw);
+        assert_eq!(parsed.min, None, "non-USD min must be None for {raw}");
+        assert_eq!(parsed.max, None, "non-USD max must be None for {raw}");
+        assert_eq!(
+            parsed.currency.as_deref(),
+            Some(expected_iso),
+            "wrong currency for {raw}"
+        );
+        assert_eq!(parsed.raw.as_deref(), Some(raw), "raw lost for {raw}");
+    }
+
+    let usd = parse_budget_details("$250 - $500");
+    assert_eq!(usd.min, Some(250.0));
+    assert_eq!(usd.max, Some(500.0));
+    assert_eq!(usd.currency.as_deref(), Some("USD"));
+    assert_eq!(usd.raw.as_deref(), Some("$250 - $500"));
+
+    // Non-USD row follows allow_missing_budget (never compared directly to USD thresholds).
+    let mut sar_job = sample_job(
+        Platform::Mostaql,
+        "sar-1",
+        "API",
+        "Backend",
+        None,
+        &[],
+        Some(1),
+    );
+    sar_job.currency = Some("SAR".into());
+    sar_job.budget_raw = Some("1000 ريال".into());
+    let mut profile = FilterProfile {
+        min_budget: Some(100.0),
+        allow_missing_budget: true,
+        ..FilterProfile::default()
+    };
+    assert!(evaluate_profile(&sar_job, &profile));
+    profile.allow_missing_budget = false;
+    assert!(!evaluate_profile(&sar_job, &profile));
+}
+
+#[test]
+fn parse_duration_days_handles_arabic_duals_digits_and_rejects_ranges_and_open_ended() {
+    let valid = [
+        ("يوم", 1),
+        ("يوم واحد", 1),
+        ("يومين", 2),
+        ("يومان", 2),
+        ("3 أيام", 3),
+        ("١٥ يوم", 15),
+        ("۱۵ يوم", 15),
+        ("أسبوع", 7),
+        ("أسبوعين", 14),
+        ("أسبوعان", 14),
+        ("2 أسابيع", 14),
+        ("شهر", 30),
+        ("شهرين", 60),
+        ("شهران", 60),
+        ("3 أشهر", 90),
+        ("15 days", 15),
+        ("1 week", 7),
+        ("2 months", 60),
+    ];
+    for (input, days) in valid {
+        assert_eq!(
+            parse_duration_days(input),
+            Some(days),
+            "expected {days} for '{input}'"
+        );
+    }
+
+    for invalid in [
+        "",
+        "   ",
+        "1-3 أشهر",
+        "5 - 10 أيام",
+        "أكثر من 3 أشهر",
+        "أقل من أسبوع",
+        "حوالي شهر",
+        "more than 3 months",
+        "1 to 2 weeks",
+        "0 days",
+        "غير محدد",
+    ] {
+        assert_eq!(
+            parse_duration_days(invalid),
+            None,
+            "expected None for '{invalid}'"
+        );
+    }
+}
+
+#[test]
+fn project_type_filter_matches_strictly_and_legacy_json_defaults_to_all() {
+    let mut fixed = sample_job(Platform::Mostaql, "1", "Fixed", "desc", None, &[], None);
+    fixed.project_type = Some(ProjectType::Fixed);
+    let mut recurring = sample_job(Platform::Mostaql, "2", "Retainer", "desc", None, &[], None);
+    recurring.project_type = Some(ProjectType::Recurring);
+    let unknown = sample_job(Platform::Khamsat, "3", "Khamsat", "desc", None, &[], None);
+
+    let all_p = FilterProfile::default();
+    assert!(evaluate_profile(&fixed, &all_p));
+    assert!(evaluate_profile(&recurring, &all_p));
+    assert!(evaluate_profile(&unknown, &all_p));
+
+    let fixed_p = FilterProfile {
+        project_type_filter: ProjectTypeFilter::Fixed,
+        ..FilterProfile::default()
+    };
+    assert!(evaluate_profile(&fixed, &fixed_p));
+    assert!(!evaluate_profile(&recurring, &fixed_p));
+    assert!(!evaluate_profile(&unknown, &fixed_p));
+
+    let rec_p = FilterProfile {
+        project_type_filter: ProjectTypeFilter::Recurring,
+        ..FilterProfile::default()
+    };
+    assert!(!evaluate_profile(&fixed, &rec_p));
+    assert!(evaluate_profile(&recurring, &rec_p));
+    assert!(!evaluate_profile(&unknown, &rec_p));
+
+    // Legacy JSON without `project_type_filter` deserializes cleanly to `all`.
+    let legacy_json = r#"{
+        "id": 9,
+        "name": "Legacy",
+        "enabled": true,
+        "platforms": ["mostaql"],
+        "include_keywords": [],
+        "include_mode": "any",
+        "exclude_keywords": [],
+        "tags": [],
+        "min_budget": null,
+        "max_budget": null,
+        "allow_missing_budget": true,
+        "max_offers": null
+    }"#;
+    let parsed: FilterProfile = serde_json::from_str(legacy_json).unwrap();
+    assert_eq!(parsed.project_type_filter, ProjectTypeFilter::All);
 }

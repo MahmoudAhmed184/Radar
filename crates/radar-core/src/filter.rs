@@ -1,4 +1,7 @@
-use crate::model::{DryRunReport, FilterProfile, JobCategory, KeywordMode, Platform, ScrapedJob};
+use crate::model::{
+    DryRunReport, FilterProfile, JobCategory, KeywordMode, Platform, ProjectType,
+    ProjectTypeFilter, ScrapedJob,
+};
 use crate::text::normalize_text;
 
 const CAT_BUSINESS: &[JobCategory] = &[JobCategory::BusinessConsulting];
@@ -109,6 +112,7 @@ pub struct CompiledProfile {
     platforms: Vec<Platform>,
     categories: Vec<JobCategory>,
     allow_missing_category: bool,
+    project_type_filter: ProjectTypeFilter,
     include_keywords: Vec<String>,
     include_mode: KeywordMode,
     exclude_keywords: Vec<String>,
@@ -134,6 +138,7 @@ impl CompiledProfile {
             platforms: profile.platforms.clone(),
             categories: profile.categories.clone(),
             allow_missing_category: profile.allow_missing_category,
+            project_type_filter: profile.project_type_filter,
             include_keywords: norm_list(&profile.include_keywords),
             include_mode: profile.include_mode,
             exclude_keywords: norm_list(&profile.exclude_keywords),
@@ -149,6 +154,9 @@ impl CompiledProfile {
         if !self.platforms.is_empty() && !self.platforms.contains(&job.platform) {
             return false;
         }
+        if !self.matches_project_type(job) {
+            return false;
+        }
         if !self.matches_category(job) {
             return false;
         }
@@ -162,6 +170,14 @@ impl CompiledProfile {
             normalize_job_labels(job)
         };
         self.matches_text(&haystack, &labels)
+    }
+
+    fn matches_project_type(&self, job: &ScrapedJob) -> bool {
+        match self.project_type_filter {
+            ProjectTypeFilter::All => true,
+            ProjectTypeFilter::Fixed => job.project_type == Some(ProjectType::Fixed),
+            ProjectTypeFilter::Recurring => job.project_type == Some(ProjectType::Recurring),
+        }
     }
 
     fn matches_category(&self, job: &ScrapedJob) -> bool {
@@ -299,6 +315,7 @@ pub fn evaluate_compiled_profiles(job: &ScrapedJob, profiles: &[CompiledProfile]
         .filter(|p| {
             p.enabled
                 && (p.platforms.is_empty() || p.platforms.contains(&job.platform))
+                && p.matches_project_type(job)
                 && p.matches_category(job)
                 && p.matches_budget_and_offers(job)
         })

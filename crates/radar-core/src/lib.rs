@@ -29,13 +29,16 @@ pub use model::*;
 pub use platforms::{PlatformParser, is_anti_bot_block, parser_for};
 pub use proposal::*;
 pub use schedule::{
-    compute_backoff, is_within_cairo_window, next_jittered_poll_interval, parse_hhmm_minutes,
+    compute_backoff, is_within_cairo_window, next_cairo_window_start_utc,
+    next_jittered_poll_interval, parse_hhmm_minutes, resolve_cairo_local_datetime,
     validate_hhmm_pair,
 };
 pub use scraper_engine::{PollCycleResult, ScraperEngine, ScraperStore};
 pub use seams::*;
 pub use text::{
-    clean_display_text, fold_digits, normalize_text, parse_budget, parse_offers_count,
-    parse_relative_datetime,
+    ParsedBudget, clean_display_text, fold_digits, normalize_text, parse_budget,
+    parse_budget_details, parse_duration_days, parse_metric_percent, parse_metric_u32,
+    parse_offers_count, parse_project_status, parse_project_type_label, parse_relative_datetime,
+    parse_renewal_period,
 };
 pub use transport::WreqTransport;

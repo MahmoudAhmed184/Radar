@@ -1,3 +1,4 @@
+use crate::model::{MetricValue, ProjectStatus, ProjectType, RenewalPeriod};
 use chrono::{DateTime, Duration, Utc};
 use regex::Regex;
 use std::sync::LazyLock;
@@ -132,45 +133,383 @@ pub fn clean_display_text(input: &str) -> String {
     out.trim().to_string()
 }
 
+static DURATION_NUM_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"^(\d+)\s*(يوم|يوما|ايام|اسبوع|اسبوعا|اسابيع|شهر|شهرا|اشهر|شهور|days?|d|weeks?|wks?|w|months?|mos?)$",
+    )
+    .expect("valid duration regex")
+});
+static PERCENT_NUM_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(\d+(?:\.\d+)?)").expect("valid percent regex"));
+
+/// Structured result of parsing a raw marketplace budget string (#24).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ParsedBudget {
+    pub min: Option<f64>,
+    pub max: Option<f64>,
+    pub currency: Option<String>,
+    pub raw: Option<String>,
+}
+
+fn is_unlisted_budget_placeholder(norm: &str) -> bool {
+    matches!(
+        norm,
+        "" | "-"
+            | "—"
+            | "–"
+            | "n/a"
+            | "na"
+            | "none"
+            | "unlisted"
+            | "not specified"
+            | "tbd"
+            | "غير محدد"
+            | "غير محدده"
+            | "غير معروف"
+            | "بالاتفاق"
+            | "حسب الاتفاق"
+    )
+}
+
+fn has_word_token(haystack: &str, token: &str) -> bool {
+    haystack
+        .split(|c: char| !c.is_alphanumeric() && c != '.')
+        .any(|part| part == token)
+}
+
+fn detect_currency(raw_folded: &str, norm: &str) -> Option<&'static str> {
+    // Check explicit non-USD currencies first so compound symbols like `A$`/`C$` never
+    // accidentally misclassify as USD.
+    if raw_folded.contains('€') || norm.contains("يورو") || has_word_token(norm, "eur") {
+        return Some("EUR");
+    }
+    if raw_folded.contains('£')
+        || norm.contains("جنيه استرليني")
+        || norm.contains("استرليني")
+        || has_word_token(norm, "gbp")
+    {
+        return Some("GBP");
+    }
+    if norm.contains("ريال سعودي")
+        || norm.contains("ر.س")
+        || has_word_token(norm, "sar")
+        || has_word_token(norm, "sr")
+        || has_word_token(norm, "رس")
+    {
+        return Some("SAR");
+    }
+    if norm.contains("ريال قطري") || norm.contains("ر.ق") || has_word_token(norm, "qar") {
+        return Some("QAR");
+    }
+    if norm.contains("ريال عماني") || norm.contains("ر.ع") || has_word_token(norm, "omr")
+    {
+        return Some("OMR");
+    }
+    if norm.contains("جنيه مصري") || norm.contains("ج.م") || has_word_token(norm, "egp") {
+        return Some("EGP");
+    }
+    if norm.contains("درهم اماراتي") || raw_folded.contains("د.إ") || has_word_token(norm, "aed")
+    {
+        return Some("AED");
+    }
+    if norm.contains("درهم مغربي") || norm.contains("د.م") || has_word_token(norm, "mad")
+    {
+        return Some("MAD");
+    }
+    if norm.contains("دينار كويتي") || norm.contains("د.ك") || has_word_token(norm, "kwd")
+    {
+        return Some("KWD");
+    }
+    if norm.contains("دينار اردني") || raw_folded.contains("د.أ") || has_word_token(norm, "jod")
+    {
+        return Some("JOD");
+    }
+    if norm.contains("دينار بحريني") || norm.contains("د.ب") || has_word_token(norm, "bhd")
+    {
+        return Some("BHD");
+    }
+    if norm.contains("دينار تونسي") || norm.contains("د.ت") || has_word_token(norm, "tnd")
+    {
+        return Some("TND");
+    }
+    if norm.contains("دينار جزائري") || norm.contains("د.ج") || has_word_token(norm, "dzd")
+    {
+        return Some("DZD");
+    }
+    if raw_folded.contains('₺') || norm.contains("ليره تركيه") || has_word_token(norm, "try")
+    {
+        return Some("TRY");
+    }
+    if has_word_token(norm, "جنيه") {
+        return Some("EGP");
+    }
+    if has_word_token(norm, "ريال") {
+        return Some("SAR");
+    }
+    if has_word_token(norm, "درهم") {
+        return Some("AED");
+    }
+    if raw_folded.contains("ca$") || raw_folded.contains("c$") || has_word_token(norm, "cad") {
+        return Some("CAD");
+    }
+    if raw_folded.contains("au$") || raw_folded.contains("a$") || has_word_token(norm, "aud") {
+        return Some("AUD");
+    }
+    if raw_folded.contains('$') || has_word_token(norm, "usd") || norm.contains("دولار") {
+        return Some("USD");
+    }
+    None
+}
+
+/// Parses structured budget bounds and preserves `budget_raw` + recognized ISO currency code
+/// for non-USD budgets without ever inventing exchange rates (#24).
+pub fn parse_budget_details(raw: &str) -> ParsedBudget {
+    let cleaned_raw = clean_display_text(raw);
+    let norm = normalize_text(&cleaned_raw);
+    if is_unlisted_budget_placeholder(&norm) {
+        return ParsedBudget::default();
+    }
+
+    let folded = fold_digits(&cleaned_raw).replace(',', "");
+    let lower = folded.to_lowercase();
+    let currency = detect_currency(&lower, &norm);
+
+    if currency == Some("USD") {
+        let cleaned = lower
+            .replace("us$", " ")
+            .replace('$', " ")
+            .replace("usd", " ")
+            .replace("دولارات", " ")
+            .replace("دولار", " ");
+
+        if let Some(caps) = BUDGET_RANGE_RE.captures(&cleaned)
+            && let (Ok(a), Ok(b)) = (caps[1].parse::<f64>(), caps[2].parse::<f64>())
+            && a.is_finite()
+            && b.is_finite()
+            && a > 0.0
+            && b > 0.0
+            && a < 1e9
+            && b < 1e9
+        {
+            let (min_val, max_val) = if a <= b { (a, b) } else { (b, a) };
+            return ParsedBudget {
+                min: Some(min_val),
+                max: Some(max_val),
+                currency: Some("USD".to_string()),
+                raw: Some(cleaned_raw),
+            };
+        }
+
+        if let Some(caps) = BUDGET_SINGLE_RE.captures(&cleaned)
+            && let Ok(val) = caps[1].parse::<f64>()
+            && val.is_finite()
+            && val > 0.0
+            && val < 1e9
+        {
+            return ParsedBudget {
+                min: Some(val),
+                max: Some(val),
+                currency: Some("USD".to_string()),
+                raw: Some(cleaned_raw),
+            };
+        }
+    }
+
+    ParsedBudget {
+        min: None,
+        max: None,
+        currency: currency.map(ToOwned::to_owned),
+        raw: Some(cleaned_raw),
+    }
+}
+
 /// Parses structured budget bounds from marketplace strings such as:
 /// `$25 - $50`, `$50.00`, `10 - 25 $`, `$100`, `500 دولار`, `٢٥٠ - ٥٠٠ دولار`.
+/// Non-USD budgets return `(None, None, Some(ISO))` so callers never compare them to USD thresholds.
 pub fn parse_budget(raw: &str) -> (Option<f64>, Option<f64>, Option<String>) {
-    let folded = fold_digits(raw).replace(',', "");
-    let lower = folded.to_lowercase();
-    let has_usd = lower.contains('$') || lower.contains("usd") || lower.contains("دولار");
-    if !has_usd {
-        return (None, None, None);
+    let parsed = parse_budget_details(raw);
+    (parsed.min, parsed.max, parsed.currency)
+}
+
+/// Deterministically parses fixed project durations into integer days (#24).
+/// Folds Eastern Arabic and Persian digits, supports singular and Arabic dual forms
+/// (`يومين`, `أسبوعين`, `شهرين`), and returns `None` for ranges (e.g. `1-3 أشهر`),
+/// open-ended phrases (e.g. `أكثر من 3 أشهر`), or unrecognized text.
+pub fn parse_duration_days(raw: &str) -> Option<u32> {
+    let norm = normalize_text(raw);
+    if norm.is_empty() {
+        return None;
     }
 
-    let cleaned = lower
-        .replace('$', " ")
-        .replace("usd", " ")
-        .replace("دولارات", " ")
-        .replace("دولار", " ");
-
-    if let Some(caps) = BUDGET_RANGE_RE.captures(&cleaned)
-        && let (Ok(a), Ok(b)) = (caps[1].parse::<f64>(), caps[2].parse::<f64>())
-        && a.is_finite()
-        && b.is_finite()
-        && a > 0.0
-        && b > 0.0
-        && a < 1e9
-        && b < 1e9
+    // Reject ranges and open-ended qualifiers.
+    if norm.contains('-')
+        || norm.contains('–')
+        || norm.contains('—')
+        || norm.contains('+')
+        || norm.contains('>')
+        || norm.contains('<')
+        || norm.contains("اكثر من")
+        || norm.contains("اقل من")
+        || norm.contains("علي الاقل")
+        || norm.contains("حوالي")
+        || norm.contains("تقريبا")
+        || norm.contains("الي ")
+        || norm.contains(" الي")
+        || norm.contains("to ")
+        || norm.contains("more than")
+        || norm.contains("less than")
+        || norm.contains("at least")
+        || norm.contains("up to")
+        || norm.contains("over ")
+        || norm.contains("under ")
+        || norm.contains("about ")
+        || norm.contains("around ")
+        || norm.contains("approx")
+        || norm.contains("او اكثر")
+        || norm.contains("او اقل")
     {
-        let (min_val, max_val) = if a <= b { (a, b) } else { (b, a) };
-        return (Some(min_val), Some(max_val), Some("USD".to_string()));
+        return None;
     }
 
-    if let Some(caps) = BUDGET_SINGLE_RE.captures(&cleaned)
-        && let Ok(val) = caps[1].parse::<f64>()
-        && val.is_finite()
-        && val > 0.0
-        && val < 1e9
+    match norm.as_str() {
+        "يوم" | "يوم واحد" | "a day" | "one day" | "day" => return Some(1),
+        "يومين" | "يومان" => return Some(2),
+        "اسبوع" | "اسبوع واحد" | "a week" | "one week" | "week" => return Some(7),
+        "اسبوعين" | "اسبوعان" => return Some(14),
+        "شهر" | "شهر واحد" | "a month" | "one month" | "month" => return Some(30),
+        "شهرين" | "شهران" => return Some(60),
+        _ => {}
+    }
+
+    if let Some(caps) = DURATION_NUM_RE.captures(&norm) {
+        let count: u32 = caps[1].parse().ok()?;
+        if count == 0 {
+            return None;
+        }
+        let unit_days: u32 = match &caps[2] {
+            "يوم" | "يوما" | "ايام" | "d" | "day" | "days" => 1,
+            "اسبوع" | "اسبوعا" | "اسابيع" | "w" | "wk" | "wks" | "week" | "weeks" => {
+                7
+            }
+            "شهر" | "شهرا" | "اشهر" | "شهور" | "mo" | "mos" | "month" | "months" => {
+                30
+            }
+            _ => return None,
+        };
+        return count.checked_mul(unit_days);
+    }
+
+    None
+}
+
+/// Maps marketplace status labels (Arabic or English) to [`ProjectStatus`] (#18).
+pub fn parse_project_status(raw: &str) -> ProjectStatus {
+    let norm = normalize_text(raw);
+    if norm.is_empty() {
+        return ProjectStatus::Unknown;
+    }
+    if norm.contains("مفتوح") || norm == "open" {
+        ProjectStatus::Open
+    } else if norm.contains("قيد التنفيذ") || norm == "in progress" || norm == "in_progress"
     {
-        return (Some(val), Some(val), Some("USD".to_string()));
+        ProjectStatus::InProgress
+    } else if norm.contains("مكتمل") || norm.contains("منجز") || norm == "completed" {
+        ProjectStatus::Completed
+    } else if norm.contains("مغلق")
+        || norm.contains("ملغي")
+        || norm.contains("منتهي")
+        || norm == "closed"
+        || norm == "cancelled"
+        || norm == "canceled"
+        || norm == "expired"
+    {
+        ProjectStatus::Closed
+    } else {
+        ProjectStatus::Unknown
     }
+}
 
-    (None, None, None)
+/// Parses Mostaql contract type labels into [`ProjectType`] (#24).
+pub fn parse_project_type_label(raw: &str) -> Option<ProjectType> {
+    let norm = normalize_text(raw);
+    if norm.is_empty() {
+        return None;
+    }
+    if norm.contains("متكرر")
+        || norm.contains("عقد دوري")
+        || norm.contains("recurring")
+        || norm.contains("retainer")
+    {
+        Some(ProjectType::Recurring)
+    } else if norm.contains("ثابت") || norm.contains("مبلغ ثابت") || norm.contains("fixed")
+    {
+        Some(ProjectType::Fixed)
+    } else {
+        None
+    }
+}
+
+/// Parses Mostaql recurring renewal cadence into [`RenewalPeriod`] (#24).
+pub fn parse_renewal_period(raw: &str) -> Option<RenewalPeriod> {
+    let norm = normalize_text(raw);
+    if norm.is_empty() {
+        return None;
+    }
+    // Match quarter first so "3 أشهر" is never misclassified as monthly.
+    if norm.contains("3 اشهر")
+        || norm.contains("3 شهور")
+        || norm.contains("ثلاثه اشهر")
+        || norm.contains("ثلاثه شهور")
+        || norm.contains("ربع سنو")
+        || norm.contains("quarter")
+        || norm.contains("3 months")
+    {
+        Some(RenewalPeriod::Quarter)
+    } else if norm.contains("اسبوع") || norm.contains("week") {
+        Some(RenewalPeriod::Week)
+    } else if norm.contains("شهر") || norm.contains("month") {
+        Some(RenewalPeriod::Month)
+    } else {
+        None
+    }
+}
+
+/// Parses an integer client metric with three-state semantics (`Value | NotCalculated | Missing`).
+pub fn parse_metric_u32(raw: &str) -> MetricValue<u32> {
+    let norm = normalize_text(raw);
+    if norm.is_empty() {
+        return MetricValue::Missing;
+    }
+    if norm.contains("لم يحسب") || norm.contains("غير محسوب") || norm.contains("not calculated")
+    {
+        return MetricValue::NotCalculated;
+    }
+    if let Some(caps) = OFFERS_NUM_RE.captures(&norm)
+        && let Ok(n) = caps[1].parse::<u32>()
+    {
+        return MetricValue::Value(n);
+    }
+    MetricValue::Missing
+}
+
+/// Parses a percentage client metric (e.g. `"87%"` -> `Value(87.0)`) with three-state semantics.
+pub fn parse_metric_percent(raw: &str) -> MetricValue<f64> {
+    let norm = normalize_text(raw);
+    if norm.is_empty() {
+        return MetricValue::Missing;
+    }
+    if norm.contains("لم يحسب") || norm.contains("غير محسوب") || norm.contains("not calculated")
+    {
+        return MetricValue::NotCalculated;
+    }
+    if let Some(caps) = PERCENT_NUM_RE.captures(&norm)
+        && let Ok(v) = caps[1].parse::<f64>()
+        && v.is_finite()
+        && (0.0..=100.0).contains(&v)
+    {
+        return MetricValue::Value(v);
+    }
+    MetricValue::Missing
 }
 
 /// Parses existing bid/offer/comment counts from Arabic or English labels such as:
