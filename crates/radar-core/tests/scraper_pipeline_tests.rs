@@ -427,6 +427,41 @@ fn schedule_window_handles_daytime_overnight_and_jitter_bounds() {
 }
 
 #[test]
+fn cairo_window_handles_dst_winter_summer_and_24h_range() {
+    use radar_core::{MonitoringMode, is_within_cairo_window, resolve_nullable_posted_at};
+
+    // Winter (EET = UTC+2): 20:30 UTC == 22:30 Cairo (outside 23:00-07:00)
+    let winter_utc = Utc.with_ymd_and_hms(2026, 12, 22, 20, 30, 0).unwrap();
+    assert!(!is_within_cairo_window(winter_utc, "23:00", "07:00"));
+
+    // Summer (EEST = UTC+3): 20:30 UTC == 23:30 Cairo (inside 23:00-07:00)
+    let summer_utc = Utc.with_ymd_and_hms(2026, 7, 15, 20, 30, 0).unwrap();
+    assert!(is_within_cairo_window(summer_utc, "23:00", "07:00"));
+
+    // 00:00–00:00 always spans full 24 hours.
+    assert!(is_within_cairo_window(winter_utc, "00:00", "00:00"));
+    assert!(is_within_cairo_window(summer_utc, "00:00", "00:00"));
+
+    // C6: unparseable posted_at returns None instead of scraped_at.
+    assert_eq!(resolve_nullable_posted_at(None, winter_utc), None);
+    assert_eq!(resolve_nullable_posted_at(Some("   "), winter_utc), None);
+    assert_eq!(
+        resolve_nullable_posted_at(Some("unparseable-junk"), winter_utc),
+        None
+    );
+    assert!(resolve_nullable_posted_at(Some("2026-12-22T18:00:00Z"), winter_utc).is_some());
+    assert!(resolve_nullable_posted_at(Some("2026-12-22 18:00:00"), winter_utc).is_some());
+    assert!(resolve_nullable_posted_at(Some("2026-12-22"), winter_utc).is_some());
+    assert!(resolve_nullable_posted_at(Some("2 hours ago"), winter_utc).is_some());
+
+    // MonitoringMode round-trip.
+    for mode in MonitoringMode::ALL {
+        assert_eq!(mode.as_str().parse::<MonitoringMode>().unwrap(), mode);
+        assert_eq!(MonitoringMode::from_index(mode.index()), mode);
+    }
+}
+
+#[test]
 fn khamsat_parser_handles_current_requests_layout_and_detail() {
     let listing_html = r##"<!doctype html>
 <html lang="ar" dir="rtl"><body>

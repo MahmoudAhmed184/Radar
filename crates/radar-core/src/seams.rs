@@ -151,6 +151,12 @@ pub trait NotificationTraySink: Send + Sync {
     fn notify_job(&self, job: &ScrapedJob, matched_profile_names: &[String]) -> Result<(), String>;
     fn notify_job_summary(&self, platform: Platform, count: usize) -> Result<(), String>;
     fn notify_health_warning(&self, warning: &HealthWarning) -> Result<(), String>;
+    fn notify_admin_message(
+        &self,
+        title: &str,
+        body: &str,
+        url: Option<&str>,
+    ) -> Result<(), String>;
     fn notify_test(&self) -> Result<(), String>;
     fn set_unread_badge(&self, count: u32);
 }

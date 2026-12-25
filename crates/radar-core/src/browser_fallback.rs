@@ -63,6 +63,34 @@ pub struct BrowserPage {
     pub cookie_jar: String,
 }
 
+/// Availability status of the optional `moli` headless browser fallback.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BrowserFallbackStatus {
+    Available(PathBuf),
+    DisabledByEnv,
+    BinaryMissing(PathBuf),
+}
+
+impl BrowserFallbackStatus {
+    pub fn is_available(&self) -> bool {
+        matches!(self, BrowserFallbackStatus::Available(_))
+    }
+
+    pub fn summary(&self) -> String {
+        match self {
+            BrowserFallbackStatus::Available(path) => {
+                format!("Available ({})", path.display())
+            }
+            BrowserFallbackStatus::DisabledByEnv => {
+                "Disabled via RADAR_BROWSER_FALLBACK".to_string()
+            }
+            BrowserFallbackStatus::BinaryMissing(path) => {
+                format!("Unavailable ({} not found)", path.display())
+            }
+        }
+    }
+}
+
 /// On-demand headless browser fallback backed by the lightweight `moli` binary.
 ///
 /// Launches are serialized by a single shared lock so a 1 GiB server never runs more than one
@@ -116,6 +144,32 @@ impl BrowserFallback {
     /// Path to the configured Moli executable.
     pub fn moli_path(&self) -> &std::path::Path {
         &self.moli_path
+    }
+
+    /// Resolves whether `moli` is present on disk or `PATH` without spawning a subprocess.
+    pub fn resolve_binary(&self) -> Option<PathBuf> {
+        if self.moli_path.components().count() > 1 {
+            return self.moli_path.is_file().then(|| self.moli_path.clone());
+        }
+        let path_env = std::env::var_os("PATH")?;
+        for dir in std::env::split_paths(&path_env) {
+            let candidate = dir.join(&self.moli_path);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+        None
+    }
+
+    /// Inspects environment configuration and `PATH` to report headless fallback availability.
+    pub fn env_status() -> BrowserFallbackStatus {
+        match Self::from_env() {
+            None => BrowserFallbackStatus::DisabledByEnv,
+            Some(fb) => match fb.resolve_binary() {
+                Some(path) => BrowserFallbackStatus::Available(path),
+                None => BrowserFallbackStatus::BinaryMissing(fb.moli_path),
+            },
+        }
     }
 
     /// Fetches `url` with Moli, serialized behind the shared single-flight launch lock.

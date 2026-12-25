@@ -1,9 +1,11 @@
 use chrono::{DateTime, FixedOffset, Timelike, Utc};
+use chrono_tz::Africa::Cairo;
 use rand::RngExt;
 use std::time::Duration;
 use thiserror::Error;
 
-/// Fixed EET offset (UTC+02:00) used by the server scrape window and desktop Quiet Hours.
+/// Fixed EET offset (UTC+02:00) retained for non-DST callers.
+/// Scrape windows and desktop Quiet Hours use [`is_within_cairo_window`] (`Africa/Cairo`).
 pub fn eet_offset() -> FixedOffset {
     FixedOffset::east_opt(2 * 3600).expect("valid UTC+02:00 offset")
 }
@@ -33,10 +35,11 @@ pub fn parse_hhmm_minutes(raw: &str) -> Result<u32, TimeParseError> {
     Ok(hour * 60 + minute)
 }
 
-/// Returns whether `now_utc` falls inside `[start_hhmm, end_hhmm)` in EET (UTC+02:00).
+/// Returns whether `now_utc` falls inside `[start_hhmm, end_hhmm)` in `Africa/Cairo` local time
+/// (handling EET/EEST DST transitions without `.unwrap()` or `.single()`).
 /// Supports overnight ranges (e.g. `23:00` to `07:00`).
 /// If `start == end`, the window is treated as spanning the full 24 hours.
-pub fn is_within_eet_window(now_utc: DateTime<Utc>, start_hhmm: &str, end_hhmm: &str) -> bool {
+pub fn is_within_cairo_window(now_utc: DateTime<Utc>, start_hhmm: &str, end_hhmm: &str) -> bool {
     let Ok(start) = parse_hhmm_minutes(start_hhmm) else {
         return false;
     };
@@ -47,7 +50,7 @@ pub fn is_within_eet_window(now_utc: DateTime<Utc>, start_hhmm: &str, end_hhmm: 
         return true;
     }
 
-    let local = now_utc.with_timezone(&eet_offset());
+    let local = now_utc.with_timezone(&Cairo);
     let current = local.hour() * 60 + local.minute();
 
     if start < end {
@@ -55,6 +58,12 @@ pub fn is_within_eet_window(now_utc: DateTime<Utc>, start_hhmm: &str, end_hhmm: 
     } else {
         current >= start || current < end
     }
+}
+
+/// Alias delegating to [`is_within_cairo_window`] so all active scrape windows and quiet hours
+/// use DST-aware `Africa/Cairo` wall-clock time (ADR 0001 C7).
+pub fn is_within_eet_window(now_utc: DateTime<Utc>, start_hhmm: &str, end_hhmm: &str) -> bool {
+    is_within_cairo_window(now_utc, start_hhmm, end_hhmm)
 }
 
 /// Randomized jittered poll interval between 30 and 45 seconds (~35s average)

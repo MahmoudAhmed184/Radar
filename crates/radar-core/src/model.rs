@@ -1,5 +1,5 @@
 use crate::text::parse_relative_datetime;
-use chrono::{DateTime, NaiveTime, Utc};
+use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::str::FromStr;
@@ -214,6 +214,107 @@ fn resolve_posted_at(
     }
 }
 
+/// Parses a raw `posted_at` string (absolute RFC3339, naive ISO datetime, date-only `YYYY-MM-DD`,
+/// or Arabic/English relative timestamp anchored to `scraped_at`).
+/// Returns `None` when absent or unparseable instead of substituting `scraped_at` (ADR 0001 C6).
+pub fn resolve_nullable_posted_at(
+    raw_posted_at: Option<&str>,
+    scraped_at: DateTime<Utc>,
+) -> Option<DateTime<Utc>> {
+    let trimmed = raw_posted_at?.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(dt) = DateTime::parse_from_rfc3339(trimmed) {
+        return Some(dt.with_timezone(&Utc));
+    }
+    for fmt in [
+        "%Y-%m-%dT%H:%M:%S%.f",
+        "%Y-%m-%d %H:%M:%S%.f",
+        "%Y-%m-%dT%H:%M:%S",
+        "%Y-%m-%d %H:%M:%S",
+        "%Y-%m-%dT%H:%M",
+        "%Y-%m-%d %H:%M",
+    ] {
+        if let Ok(naive) = NaiveDateTime::parse_from_str(trimmed, fmt) {
+            return Some(naive.and_utc());
+        }
+    }
+    if let Ok(date) = NaiveDate::parse_from_str(trimmed, "%Y-%m-%d") {
+        return Some(date.and_hms_opt(0, 0, 0)?.and_utc());
+    }
+    parse_relative_datetime(trimmed, scraped_at)
+}
+
+/// Active desktop monitoring source mode (mutually exclusive).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MonitoringMode {
+    #[default]
+    Radar,
+    Rasid,
+    Local,
+}
+
+impl MonitoringMode {
+    pub const ALL: [MonitoringMode; 3] = [
+        MonitoringMode::Radar,
+        MonitoringMode::Rasid,
+        MonitoringMode::Local,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            MonitoringMode::Radar => "radar",
+            MonitoringMode::Rasid => "rasid",
+            MonitoringMode::Local => "local",
+        }
+    }
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            MonitoringMode::Radar => "Radar server",
+            MonitoringMode::Rasid => "Rasid server",
+            MonitoringMode::Local => "Local only",
+        }
+    }
+
+    pub fn index(self) -> usize {
+        match self {
+            MonitoringMode::Radar => 0,
+            MonitoringMode::Rasid => 1,
+            MonitoringMode::Local => 2,
+        }
+    }
+
+    pub fn from_index(idx: usize) -> Self {
+        match idx {
+            1 => MonitoringMode::Rasid,
+            2 => MonitoringMode::Local,
+            _ => MonitoringMode::Radar,
+        }
+    }
+}
+
+impl fmt::Display for MonitoringMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for MonitoringMode {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "radar" => Ok(MonitoringMode::Radar),
+            "rasid" => Ok(MonitoringMode::Rasid),
+            "local" => Ok(MonitoringMode::Local),
+            other => Err(format!("unknown monitoring mode: {other}")),
+        }
+    }
+}
+
 /// Persisted server-side job carrying its monotonic `seq_id` cursor.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ServerJob {
@@ -223,10 +324,12 @@ pub struct ServerJob {
 }
 
 /// Where a desktop job record originated.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum JobSource {
     Server,
+    Rasid,
+    Local,
     LocalFallback,
 }
 
@@ -234,7 +337,18 @@ impl JobSource {
     pub fn as_str(self) -> &'static str {
         match self {
             JobSource::Server => "server",
+            JobSource::Rasid => "rasid",
+            JobSource::Local => "local",
             JobSource::LocalFallback => "local_fallback",
+        }
+    }
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            JobSource::Server => "Server sync",
+            JobSource::Rasid => "Rasid server",
+            JobSource::Local => "Local only",
+            JobSource::LocalFallback => "Local IP",
         }
     }
 }
@@ -245,6 +359,8 @@ impl FromStr for JobSource {
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s {
             "server" => Ok(JobSource::Server),
+            "rasid" => Ok(JobSource::Rasid),
+            "local" => Ok(JobSource::Local),
             "local_fallback" => Ok(JobSource::LocalFallback),
             other => Err(format!("unknown job source: {other}")),
         }
@@ -531,7 +647,7 @@ pub struct DryRunReport {
     pub samples: Vec<ScrapedJob>,
 }
 
-/// Desktop Quiet Hours schedule in EET (UTC+02:00).
+/// Desktop Quiet Hours schedule in Cairo time (`Africa/Cairo`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QuietHoursConfig {
     pub enabled: bool,
@@ -703,9 +819,10 @@ pub enum ServerEvent {
     },
 }
 
-/// Local fallback toggle persisted in desktop SQLite.
+/// Mode-scoped local scraper toggle and telemetry persisted in `local_scraper_state` (ADR 0001).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LocalFallbackEntry {
+pub struct LocalScraperEntry {
+    pub mode: MonitoringMode,
     pub platform: Platform,
     pub enabled: bool,
     pub health: PlatformHealth,
