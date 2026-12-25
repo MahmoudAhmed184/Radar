@@ -1,4 +1,5 @@
 use async_stream::stream;
+use axum::body::Body;
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -18,21 +19,24 @@ use radar_core::{
     is_within_cairo_window, next_jittered_poll_interval, next_tracked_poll_interval,
     validate_hhmm_pair,
 };
-use radar_storage::{ServerStore, StorageError};
+use radar_storage::{BACKUP_TEMP_PREFIX, BACKUP_TEMP_SUFFIX, ServerStore, StorageError};
 use serde::Deserialize;
 use std::collections::HashSet;
 use std::convert::Infallible;
+use std::io::Read;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::path::PathBuf;
 use std::process::Command;
 use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use thiserror::Error;
-use tokio::sync::{broadcast, watch};
+use tokio::sync::{OwnedMutexGuard, broadcast, watch};
 use tracing::{info, warn};
 
 const DEFAULT_JOBS_LIMIT: usize = 200;
 const MAX_JOBS_LIMIT: usize = 500;
+const BACKUP_STREAM_CHUNK_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum BindError {
@@ -100,6 +104,8 @@ pub struct AppState {
     /// Platforms that should skip outage-gap detection on their next successful poll
     /// (set after global resume or re-enabling a platform).
     outage_grace: Mutex<HashSet<Platform>>,
+    /// Single-flight lock protecting `POST /backup/export` until temp snapshot cleanup finishes (#28).
+    pub backup_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl AppState {
@@ -117,6 +123,7 @@ impl AppState {
             moli_gate: PriorityGate::new(),
             browser_fallback: None,
             outage_grace: Mutex::new(HashSet::new()),
+            backup_lock: Arc::new(tokio::sync::Mutex::new(())),
         }
     }
 
@@ -505,6 +512,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/control/pause", post(post_pause))
         .route("/control/resume", post(post_resume))
         .route("/control/platforms/{platform}", put(put_platform_toggle))
+        .route("/backup/export", post(post_backup_export))
         .with_state(state)
 }
 
@@ -1098,6 +1106,123 @@ async fn post_refresh_job_detail(
             api_error(StatusCode::BAD_GATEWAY, error)
         }
     }
+}
+
+/// Drop guard deleting the temporary backup snapshot file before releasing the single-flight lock (#28).
+struct TempBackupGuard {
+    path: PathBuf,
+    _permit: Option<OwnedMutexGuard<()>>,
+}
+
+impl Drop for TempBackupGuard {
+    fn drop(&mut self) {
+        if let Err(err) = std::fs::remove_file(&self.path)
+            && err.kind() != std::io::ErrorKind::NotFound
+        {
+            warn!(path = %self.path.display(), error = %err, "failed to remove temp backup file");
+        }
+        // Drop the single-flight permit strictly after deleting the temp snapshot.
+        self._permit.take();
+    }
+}
+
+async fn post_backup_export(State(state): State<Arc<AppState>>) -> Response {
+    let Ok(permit) = Arc::clone(&state.backup_lock).try_lock_owned() else {
+        return api_error(
+            StatusCode::CONFLICT,
+            "a server backup export is already in progress".to_string(),
+        );
+    };
+
+    let data_dir = match state.store.db_path().parent() {
+        Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+        _ => PathBuf::from("."),
+    };
+    let temp_name = format!(
+        "{BACKUP_TEMP_PREFIX}{:032x}{BACKUP_TEMP_SUFFIX}",
+        rand::random::<u128>()
+    );
+    let temp_path = data_dir.join(temp_name);
+    let guard = TempBackupGuard {
+        path: temp_path.clone(),
+        _permit: Some(permit),
+    };
+
+    let store = state.store.clone();
+    let backup_path = temp_path.clone();
+    let backup_res = tokio::task::spawn_blocking(move || store.backup_to(&backup_path)).await;
+    let backup = match backup_res {
+        Ok(Ok(info)) => info,
+        Ok(Err(err @ StorageError::InsufficientDiskSpace { .. })) => {
+            return api_error(StatusCode::INSUFFICIENT_STORAGE, err.to_string());
+        }
+        Ok(Err(err)) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+        Err(err) => {
+            return api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("backup task failed: {err}"),
+            );
+        }
+    };
+
+    let file = match std::fs::File::open(&temp_path) {
+        Ok(f) => f,
+        Err(err) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+    };
+    let size_bytes = backup.size_bytes;
+
+    let body_stream = stream! {
+        let _guard = guard;
+        let mut file_opt = Some(file);
+        loop {
+            let Some(mut f) = file_opt.take() else {
+                break;
+            };
+            let read_res = tokio::task::spawn_blocking(move || {
+                let mut buf = vec![0u8; BACKUP_STREAM_CHUNK_BYTES];
+                match f.read(&mut buf) {
+                    Ok(n) => {
+                        buf.truncate(n);
+                        Ok((f, buf))
+                    }
+                    Err(e) => Err(e),
+                }
+            })
+            .await;
+            match read_res {
+                Ok(Ok((f, chunk))) => {
+                    if chunk.is_empty() {
+                        break;
+                    }
+                    file_opt = Some(f);
+                    yield Ok::<Vec<u8>, std::io::Error>(chunk);
+                }
+                Ok(Err(err)) => {
+                    yield Err(err);
+                    break;
+                }
+                Err(err) => {
+                    yield Err(std::io::Error::other(err.to_string()));
+                    break;
+                }
+            }
+        }
+    };
+
+    let mut resp = Response::new(Body::from_stream(body_stream));
+    *resp.status_mut() = StatusCode::OK;
+    resp.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/octet-stream"),
+    );
+    resp.headers_mut().insert(
+        header::CONTENT_DISPOSITION,
+        HeaderValue::from_static("attachment; filename=\"radar-server-backup.db\""),
+    );
+    if let Ok(len) = HeaderValue::from_str(&size_bytes.to_string()) {
+        resp.headers_mut().insert(header::CONTENT_LENGTH, len);
+    }
+    resp
 }
 
 fn throttled_response(message: String, reason: &str, retry_after_secs: u64) -> Response {
