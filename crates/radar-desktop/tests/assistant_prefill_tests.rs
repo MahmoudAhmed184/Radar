@@ -86,7 +86,7 @@ impl HttpTransport for MockGeminiTransport {
         let gate = self.gate.clone();
         Box::pin(async move {
             if let Some((entered, release)) = gate {
-                entered.notify_waiters();
+                entered.notify_one();
                 release.notified().await;
             }
             Ok(HttpResponse {
@@ -772,7 +772,7 @@ fn concurrency_lock_blocks_double_click_and_releases_on_completion() {
             .unwrap();
     });
     assert_eq!(llm.call_count(), 1);
-    release.notify_waiters();
+    release.notify_one();
     pump_until_drained(&mut h);
     assert_eq!(llm.call_count(), 1);
     assert!(h.state.assistant_in_flight.is_empty());
