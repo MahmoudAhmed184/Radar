@@ -4,6 +4,8 @@ use rune::credentials::{CredentialError, Credentials};
 const SERVICE_PREFIX: &str = "dev.radar.desktop";
 /// `SecretStore` slot for Direct Gemini API key (`dev.radar.desktop.gemini-helium`).
 pub const GEMINI_API_KEY_SLOT: &str = "gemini-helium";
+/// `SecretStore` slot storing the monotonic key revision counter for Direct Gemini API.
+pub const GEMINI_KEY_REVISION_SLOT: &str = "gemini-helium-revision";
 /// Canonical `#14` `SecretStore` slot for the loopback bridge bearer token (`dev.radar.desktop.radar-bridge-token`).
 pub const BRIDGE_TOKEN_SLOT: &str = "radar-bridge-token";
 
@@ -79,11 +81,43 @@ impl SecretStore {
     }
 
     pub fn store_gemini_api_key(&self, key: &str) -> Result<(), CredentialError> {
-        self.store_secret(GEMINI_API_KEY_SLOT, "gemini", key.trim())
+        self.store_secret(GEMINI_API_KEY_SLOT, "gemini", key.trim())?;
+        let _ = self.bump_gemini_key_revision()?;
+        Ok(())
     }
 
     pub fn delete_gemini_api_key(&self) -> Result<bool, CredentialError> {
-        self.delete_secret(GEMINI_API_KEY_SLOT)
+        let deleted = self.delete_secret(GEMINI_API_KEY_SLOT)?;
+        if deleted {
+            let _ = self.bump_gemini_key_revision()?;
+        }
+        Ok(deleted)
+    }
+
+    /// Reads the monotonic revision counter tracked in `SecretStore` for the Gemini API key.
+    /// Returns `0` when no revision has been recorded yet.
+    pub fn read_gemini_key_revision(&self) -> u64 {
+        self.read_secret(GEMINI_KEY_REVISION_SLOT)
+            .ok()
+            .flatten()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(0)
+    }
+
+    /// Increments the Gemini API key revision stored in `SecretStore` and returns the new value.
+    pub fn bump_gemini_key_revision(&self) -> Result<u64, CredentialError> {
+        let next = self.read_gemini_key_revision().saturating_add(1);
+        self.store_secret(GEMINI_KEY_REVISION_SLOT, "gemini-rev", &next.to_string())?;
+        Ok(next)
+    }
+
+    /// Returns the `SecretStore` key revision bound by `#33` standing consent for `provider_id`.
+    pub fn provider_key_revision(&self, provider_id: &str) -> u64 {
+        if provider_id == radar_core::STANDING_CONSENT_GEMINI_PROVIDER {
+            self.read_gemini_key_revision()
+        } else {
+            0
+        }
     }
 
     /// Returns the existing bridge pairing token or creates and stores a new one.

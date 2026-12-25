@@ -48,6 +48,9 @@ pub(crate) struct PrefillAsyncResult {
     pub request_id: String,
     pub job_url: String,
     pub proposal_text: String,
+    pub assistant_job_id: Option<i64>,
+    pub draft_id: Option<i64>,
+    pub preserve_draft_on_failure: bool,
     pub outcome: AutofillDispatchOutcome,
 }
 
@@ -137,7 +140,21 @@ pub fn split_button(
 
     let mut menu_body = col().key("prefill-menu-list").w_full().gap(2.0);
     if enabled {
+        let assistant_busy = s.assistant_in_flight.get(&job_id).copied();
+        let assistant_label = assistant_busy
+            .map(|stage| stage.busy_label())
+            .unwrap_or("Prefill with Assistant");
         menu_body = menu_body
+            .child(split_menu_item(
+                "prefill-menu-assistant",
+                assistant_label,
+                &ic::PROMPT,
+                k,
+                move |st: &mut AppState| {
+                    st.prefill_menu_open = false;
+                    st.trigger_prefill_with_assistant(job_id, false);
+                },
+            ))
             .child(split_menu_item(
                 "prefill-menu-preview",
                 "Preview template…",
@@ -160,14 +177,25 @@ pub fn split_button(
             ))
             .child(el().py(2.0).child(Divider::horizontal().build(k)));
     } else if let Some(reason) = disabled_reason {
-        menu_body = menu_body.child(
-            text(reason)
-                .key("prefill-menu-disabled-reason")
-                .font(k.ty.small)
-                .color(k.c.text_faint)
-                .px(8.0)
-                .py(6.0),
-        );
+        menu_body = menu_body
+            .child(
+                text(reason)
+                    .key("prefill-menu-disabled-reason")
+                    .font(k.ty.small)
+                    .color(k.c.text_faint)
+                    .px(8.0)
+                    .py(6.0),
+            )
+            .child(split_menu_item(
+                "prefill-menu-assistant",
+                "Prefill with Assistant",
+                &ic::PROMPT,
+                k,
+                move |st: &mut AppState| {
+                    st.prefill_menu_open = false;
+                    st.trigger_prefill_with_assistant(job_id, false);
+                },
+            ));
     }
     menu_body = menu_body.child(split_menu_item(
         "prefill-menu-manage",
@@ -713,9 +741,31 @@ impl AppState {
         }
         self.refresh_unread_count();
 
-        // 5. Dispatch via the `#14` prefill transport seam.
+        // 5. Dispatch via the shared `#14` prefill transport helper.
+        let pending_toast = if self
+            .prefill_transport
+            .as_ref()
+            .is_some_and(|t| t.is_connected())
+        {
+            "Sending Prefill to browser…"
+        } else {
+            "Waiting for Radar Companion…"
+        };
+        self.dispatch_prefill_request(req, None, None, false, pending_toast);
+    }
+
+    /// Single shared `#14`/`#19` prefill dispatch helper reused by `#19` template Prefill,
+    /// `#23` Drafts handoff, and `#33` Prefill with Assistant.
+    pub(crate) fn dispatch_prefill_request(
+        &mut self,
+        req: PrefillRequest,
+        assistant_job_id: Option<i64>,
+        draft_id: Option<i64>,
+        preserve_draft_on_failure: bool,
+        pending_toast: &str,
+    ) {
         if self.bridge_server.is_some() && !self.ai_settings.bridge_enabled {
-            self.handle_prefill_outcome(
+            self.handle_prefill_outcome_ctx(
                 &req.request_id,
                 &req.job_url,
                 &req.proposal_text,
@@ -723,11 +773,14 @@ impl AppState {
                     request_id: req.request_id.clone(),
                     reason: "Browser bridge is disabled in Settings → Drafting.".to_string(),
                 },
+                assistant_job_id,
+                draft_id,
+                preserve_draft_on_failure,
             );
             return;
         }
         let Some(transport) = self.prefill_transport.clone() else {
-            self.handle_prefill_outcome(
+            self.handle_prefill_outcome_ctx(
                 &req.request_id,
                 &req.job_url,
                 &req.proposal_text,
@@ -735,6 +788,9 @@ impl AppState {
                     request_id: req.request_id.clone(),
                     reason: "Companion extension is not connected.".to_string(),
                 },
+                assistant_job_id,
+                draft_id,
+                preserve_draft_on_failure,
             );
             return;
         };
@@ -745,12 +801,7 @@ impl AppState {
             let job_url = req.job_url.clone();
             let proposal_text = req.proposal_text.clone();
             let req_id = req.request_id.clone();
-            let toast_msg = if transport.is_connected() {
-                "Sending Prefill to browser…"
-            } else {
-                "Waiting for Radar Companion…"
-            };
-            self.push_toast(toast_msg, None);
+            self.push_toast(pending_toast, None);
             handle.spawn_blocking(move || {
                 let outcome = transport.dispatch_autofill(&req);
                 if let Ok(mut q) = slot.lock() {
@@ -758,6 +809,9 @@ impl AppState {
                         request_id: req_id,
                         job_url,
                         proposal_text,
+                        assistant_job_id,
+                        draft_id,
+                        preserve_draft_on_failure,
                         outcome,
                     });
                 }
@@ -767,7 +821,15 @@ impl AppState {
             });
         } else {
             let outcome = transport.dispatch_autofill(&req);
-            self.handle_prefill_outcome(&req.request_id, &req.job_url, &req.proposal_text, outcome);
+            self.handle_prefill_outcome_ctx(
+                &req.request_id,
+                &req.job_url,
+                &req.proposal_text,
+                outcome,
+                assistant_job_id,
+                draft_id,
+                preserve_draft_on_failure,
+            );
         }
     }
 
@@ -782,11 +844,14 @@ impl AppState {
             return false;
         }
         for item in batch {
-            self.handle_prefill_outcome(
+            self.handle_prefill_outcome_ctx(
                 &item.request_id,
                 &item.job_url,
                 &item.proposal_text,
                 item.outcome,
+                item.assistant_job_id,
+                item.draft_id,
+                item.preserve_draft_on_failure,
             );
         }
         true
@@ -801,11 +866,42 @@ impl AppState {
         proposal_text: &str,
         outcome: AutofillDispatchOutcome,
     ) {
+        self.handle_prefill_outcome_ctx(
+            request_id,
+            job_url,
+            proposal_text,
+            outcome,
+            None,
+            None,
+            false,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn handle_prefill_outcome_ctx(
+        &mut self,
+        request_id: &str,
+        job_url: &str,
+        proposal_text: &str,
+        outcome: AutofillDispatchOutcome,
+        assistant_job_id: Option<i64>,
+        draft_id: Option<i64>,
+        preserve_draft_on_failure: bool,
+    ) {
+        // Release per-job `#33` lock on all exit paths.
+        if let Some(jid) = assistant_job_id {
+            self.assistant_in_flight.remove(&jid);
+        }
+
         let now = self
             .engine
             .as_ref()
             .map(|e| e.now_utc())
             .unwrap_or_else(Utc::now);
+        let is_success = matches!(
+            &outcome,
+            AutofillDispatchOutcome::Prefilled { .. } | AutofillDispatchOutcome::Partial { .. }
+        );
         let (target_status, err_reason) = match &outcome {
             AutofillDispatchOutcome::Prefilled { .. } | AutofillDispatchOutcome::Partial { .. } => {
                 (DraftStatus::Prefilled, None)
@@ -821,7 +917,55 @@ impl AppState {
             }
         };
 
-        let applied = if let Some(engine) = &self.engine {
+        let applied = if preserve_draft_on_failure {
+            // `#33`: keep saved drafts in `Draft` status on prefill failure so Retry prefill and
+            // subsequent Prefill with Assistant clicks reuse them with zero LLM calls.
+            let next_status = if is_success {
+                DraftStatus::Prefilled
+            } else {
+                DraftStatus::Draft
+            };
+            if let Some(did) = draft_id {
+                let mut updated = None;
+                if let Some(d) = self.all_drafts.iter_mut().find(|d| d.id == did) {
+                    d.status = next_status;
+                    d.request_id = Some(request_id.to_string());
+                    d.error_reason = err_reason.map(ToOwned::to_owned);
+                    d.updated_at = now;
+                    updated = Some(d.clone());
+                }
+                if let Some(engine) = &self.engine {
+                    if let Some(ref d) = updated {
+                        let _ = engine.store.update_draft(d);
+                    }
+                    if let Ok(drafts) = engine.store.list_drafts() {
+                        self.all_drafts = drafts;
+                    }
+                }
+                if is_success {
+                    if let Some(jid) = assistant_job_id
+                        && self
+                            .assistant_prefill_error
+                            .as_ref()
+                            .is_some_and(|e| e.job_id == jid)
+                    {
+                        self.assistant_prefill_error = None;
+                    }
+                } else if let Some(jid) = assistant_job_id {
+                    self.assistant_prefill_error =
+                        Some(crate::ui::assistant_prefill::AssistantPrefillFailure {
+                            job_id: jid,
+                            draft_id: did,
+                            proposal_text: proposal_text.to_string(),
+                            job_url: job_url.to_string(),
+                            reason: err_reason.unwrap_or("Browser prefill failed.").to_string(),
+                        });
+                }
+                updated.is_some()
+            } else {
+                false
+            }
+        } else if let Some(engine) = &self.engine {
             let ok = engine
                 .store
                 .apply_prefill_outcome(request_id, target_status, err_reason, now)

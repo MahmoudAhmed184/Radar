@@ -449,6 +449,15 @@ pub fn build_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
         .py(14.0)
         .gap(12.0)
         .child(delivery_strip);
+    if let Some(ref reason) = comp.preview_required_reason {
+        content = content.child(
+            Callout::info()
+                .title("Preview required")
+                .description(reason.clone())
+                .build(k)
+                .key("composer-preview-required-notice"),
+        );
+    }
     if comp.mode == ExecutionMode::DirectApi {
         content = content.child(
             text(GEMINI_PRIVACY_SHORT)

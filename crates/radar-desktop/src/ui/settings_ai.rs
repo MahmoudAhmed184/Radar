@@ -6,8 +6,8 @@ use crate::ui::theme::{
 };
 use chrono::Utc;
 use radar_core::{
-    ACTIVE_PROMPT_PLACEHOLDERS, BridgeTarget, DEFAULT_GEMINI_MODEL_ID, DETAIL_PROMPT_PLACEHOLDERS,
-    ExecutionMode, Platform, ThinkingLevel, rolling_30d_bid_usage,
+    ACTIVE_PROMPT_PLACEHOLDERS, BridgeTarget, DEFAULT_GEMINI_BASE_URL, DEFAULT_GEMINI_MODEL_ID,
+    DETAIL_PROMPT_PLACEHOLDERS, ExecutionMode, Platform, ThinkingLevel, rolling_30d_bid_usage,
 };
 use rune::{Direction, El, Tx, col, el, icon, row, spacer, text};
 use rune_kit::{
@@ -362,6 +362,33 @@ pub fn pane(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
                             .on_press(|st: &mut AppState| st.save_ai_settings_inputs())
                             .build(k)
                             .key("ai-settings-save-btn"),
+                    ),
+                k,
+            ),
+            setting_row(
+                "Custom base URL",
+                Some(s.gemini_base_url_error.as_deref().unwrap_or(
+                    "Optional Gemini-compatible HTTPS endpoint (blank = default Google AI Studio)",
+                )),
+                row()
+                    .gap(6.0)
+                    .center_y()
+                    .child(
+                        TextInput::new(&s.gemini_base_url_input)
+                            .label("Custom Gemini base URL")
+                            .placeholder(DEFAULT_GEMINI_BASE_URL)
+                            .width(Some(210.0))
+                            .on_edit(|st: &mut AppState| &mut st.gemini_base_url_input)
+                            .build(k)
+                            .key("gemini-base-url-input"),
+                    )
+                    .child(
+                        Button::new("Save")
+                            .variant(ButtonVariant::Neutral)
+                            .control_size(ControlSize::Regular)
+                            .on_press(|st: &mut AppState| st.save_ai_settings_inputs())
+                            .build(k)
+                            .key("gemini-base-url-save-btn"),
                     ),
                 k,
             ),
@@ -1245,6 +1272,81 @@ pub fn pane(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
         group_card(k, audit_rows).key("scoring-audit-log-list")
     };
 
+    // --- Standing consent (#33, local-only opt-in) ---
+    let (consent_provider_id, consent_model, consent_key_rev, consent_base_url) =
+        s.active_standing_consent_binding();
+    let consent_provider_label = s.active_standing_consent_provider_label();
+    let consent_valid = s.is_active_standing_consent_valid();
+    let consent_base_display = consent_base_url
+        .as_deref()
+        .unwrap_or(DEFAULT_GEMINI_BASE_URL);
+    let consent_endpoint_label = if consent_provider_id == "gemini" {
+        if consent_base_url.is_some() {
+            format!("Custom base URL: {consent_base_display}")
+        } else {
+            format!("Base URL: Default ({DEFAULT_GEMINI_BASE_URL})")
+        }
+    } else {
+        "Base URL: Browser session (no API endpoint)".to_string()
+    };
+    let binding_prefix = if consent_valid {
+        "Bound to"
+    } else {
+        "Will bind to"
+    };
+    let consent_desc = format!(
+        "{binding_prefix}: {consent_provider_label} · model {consent_model} · {consent_endpoint_label} · key rev {consent_key_rev}. \
+         When enabled, qualifying jobs without a saved draft send public project text and your selected persona without a preview step and may incur provider charges. Manual submission stays required."
+    );
+    let mut consent_controls = row().gap(8.0).center_y();
+    if consent_valid {
+        consent_controls = consent_controls.child(
+            Button::new("Withdraw consent")
+                .variant(ButtonVariant::Danger)
+                .control_size(ControlSize::Small)
+                .on_press(|st: &mut AppState| st.withdraw_standing_consent_now())
+                .build(k)
+                .key("standing-consent-withdraw-btn"),
+        );
+    }
+    consent_controls = consent_controls.child(
+        Switch::new(consent_valid)
+            .key("standing-consent-toggle")
+            .label("Standing consent")
+            .hide_label()
+            .on_toggle(|st: &mut AppState| st.toggle_standing_consent())
+            .build(k),
+    );
+    let consent_status_note = if consent_valid {
+        "Active for this exact provider, model, key revision, and base URL. Cleared automatically on any change or settings import."
+    } else {
+        "Off by default. Cleared automatically if provider, model, key revision, or custom base URL changes, and never enabled by settings import."
+    };
+    let consent_card = group_card(
+        k,
+        vec![
+            setting_row(
+                "One-click generation without preview",
+                Some(consent_status_note),
+                consent_controls,
+                k,
+            ),
+            setting_row(
+                "Bound provider disclosure",
+                Some(&consent_desc),
+                Badge::new(if consent_valid { "Active" } else { "Off" })
+                    .variant(if consent_valid {
+                        BadgeVariant::Warning
+                    } else {
+                        BadgeVariant::Subtle
+                    })
+                    .build(k)
+                    .key("standing-consent-status-badge"),
+                k,
+            ),
+        ],
+    );
+
     let mut scoring_section = col()
         .key("settings-scoring-policy-section")
         .w_full()
@@ -1275,6 +1377,14 @@ pub fn pane(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
                 .gap(8.0)
                 .child(section_header("Defaults", None, k))
                 .child(defaults_card),
+        )
+        .child(
+            col()
+                .key("settings-standing-consent-section")
+                .w_full()
+                .gap(8.0)
+                .child(section_header("Standing consent", None, k))
+                .child(consent_card),
         )
         .child(
             col()

@@ -1,6 +1,4 @@
-use crate::actions::AutofillDispatchOutcome;
 use crate::scoring::{draft_proposal_for_job, evaluate_and_draft_job};
-use crate::ui::prefill::PrefillAsyncResult;
 use crate::ui::state::{AppState, ToastItem};
 use crate::ui::unsaved::{DirtyEditor, ScoringPolicySnapshot};
 use chrono::{Duration, Utc};
@@ -805,44 +803,13 @@ impl AppState {
             }
         }
 
-        let Some(transport) = self.prefill_transport.clone() else {
-            self.handle_prefill_outcome(
-                &req.request_id,
-                &req.job_url,
-                &req.proposal_text,
-                AutofillDispatchOutcome::Disconnected {
-                    request_id: req.request_id.clone(),
-                    reason: "Companion extension is not connected.".into(),
-                },
-            );
-            return;
-        };
-
-        if let Some(handle) = self.tokio_handle.clone() {
-            let slot = self.prefill_async_results.clone();
-            let engine_opt = self.engine.clone();
-            let job_url = req.job_url.clone();
-            let proposal_text = req.proposal_text.clone();
-            let req_id = req.request_id.clone();
-            self.push_toast("Sending draft to browser for prefill…", None);
-            handle.spawn_blocking(move || {
-                let outcome = transport.dispatch_autofill(&req);
-                if let Ok(mut q) = slot.lock() {
-                    q.push(PrefillAsyncResult {
-                        request_id: req_id,
-                        job_url,
-                        proposal_text,
-                        outcome,
-                    });
-                }
-                if let Some(eng) = engine_opt {
-                    eng.notify_ui();
-                }
-            });
-        } else {
-            let outcome = transport.dispatch_autofill(&req);
-            self.handle_prefill_outcome(&req.request_id, &req.job_url, &req.proposal_text, outcome);
-        }
+        self.dispatch_prefill_request(
+            req,
+            None,
+            Some(draft_id),
+            false,
+            "Sending draft to browser for prefill…",
+        );
     }
 
     pub fn drain_scoring_async_results(&mut self) -> bool {

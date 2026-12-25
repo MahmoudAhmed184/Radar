@@ -1454,6 +1454,9 @@ impl AppState {
     /// Resets any open composer or in-flight selector referencing a deleted persona ID
     /// back to the active default persona (#31).
     pub(crate) fn reset_deleted_persona_selectors(&mut self, deleted_id: &str) {
+        if self.active_persona_override_id.as_deref() == Some(deleted_id) {
+            self.active_persona_override_id = None;
+        }
         let fallback_id = self.default_persona().map(|p| p.id.clone());
         if let Some(c) = self.composer.as_mut()
             && c.persona_id.as_deref() == Some(deleted_id)
@@ -1475,6 +1478,7 @@ impl AppState {
 
     /// Ensures an open composer's selected persona still exists after reload/import.
     pub(crate) fn reconcile_composer_persona_selection(&mut self) {
+        self.reconcile_active_persona_override();
         let fallback_id = self.default_persona().map(|p| p.id.clone());
         let valid = self
             .composer

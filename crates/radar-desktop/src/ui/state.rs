@@ -11,6 +11,10 @@ use crate::proposal_sync::{AuthFetchPort, ProposalSyncRunResult};
 use crate::secrets::SecretStore;
 use crate::signalr_client::SignalRConnectionState;
 use crate::sync_client::validate_server_url;
+use crate::ui::assistant_prefill::{
+    AssistantGenAsyncResult, AssistantHardGateDialog, AssistantPrefillFailure,
+    AssistantPrefillStage,
+};
 use crate::ui::prefill::{
     PrefillAlreadyAppliedDialog, PrefillAsyncResult, PrefillOverwriteDialog, PrefillPreviewState,
 };
@@ -270,6 +274,7 @@ pub struct ProposalComposerState {
     pub preview_prompt: String,
     pub preview_original_chars: usize,
     pub preview_was_truncated: bool,
+    pub preview_required_reason: Option<String>,
 }
 
 /// Captured metadata for an active `Propose` generation (#35, ADR 0001).
@@ -728,6 +733,14 @@ pub struct AppState {
     pub gemini_key_configured: bool,
     pub gemini_key_input: TextEdit,
     pub gemini_model_input: TextEdit,
+    pub gemini_base_url_input: TextEdit,
+    pub gemini_base_url_error: Option<String>,
+    pub standing_consent: radar_core::AiStandingConsent,
+    pub active_persona_override_id: Option<String>,
+    pub assistant_in_flight: BTreeMap<i64, AssistantPrefillStage>,
+    pub assistant_hard_gate_dialog: Option<AssistantHardGateDialog>,
+    pub assistant_prefill_error: Option<AssistantPrefillFailure>,
+    pub(crate) assistant_async_results: Arc<Mutex<Vec<AssistantGenAsyncResult>>>,
     pub gemini_temperature_enabled: bool,
     pub gemini_temp_input: TextEdit,
     pub gemini_max_tokens_input: TextEdit,
@@ -1007,6 +1020,14 @@ impl AppState {
             gemini_key_configured: false,
             gemini_key_input: TextEdit::new("").secure(),
             gemini_model_input: TextEdit::new(DEFAULT_GEMINI_MODEL_ID),
+            gemini_base_url_input: TextEdit::new(""),
+            gemini_base_url_error: None,
+            standing_consent: radar_core::AiStandingConsent::default(),
+            active_persona_override_id: None,
+            assistant_in_flight: BTreeMap::new(),
+            assistant_hard_gate_dialog: None,
+            assistant_prefill_error: None,
+            assistant_async_results: Arc::new(Mutex::new(Vec::new())),
             gemini_temperature_enabled: false,
             gemini_temp_input: TextEdit::new(""),
             gemini_max_tokens_input: TextEdit::new(GEMINI_DEFAULT_MAX_OUTPUT_TOKENS.to_string()),
@@ -1987,6 +2008,7 @@ impl AppState {
             || self.prefill_preview.is_some()
             || self.prefill_already_applied.is_some()
             || self.prefill_overwrite_confirm.is_some()
+            || self.assistant_hard_gate_dialog.is_some()
             || self.draft_regenerate_confirm.is_some()
             || self.confirm_delete_filter.is_some()
             || self.unsaved_dialog.is_some()
@@ -2029,6 +2051,7 @@ impl AppState {
             return true;
         }
         if self.prefill_overwrite_confirm.take().is_some()
+            || self.assistant_hard_gate_dialog.take().is_some()
             || self.draft_regenerate_confirm.take().is_some()
             || self.prefill_already_applied.take().is_some()
             || self.prefill_preview.take().is_some()

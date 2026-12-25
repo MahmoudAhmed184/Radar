@@ -16,7 +16,8 @@ use radar_core::{
     MAX_STYLE_EXAMPLES, Platform, PromptTemplate, ProposalDraft, ProposalOutcome, ProposalRecord,
     ProposalStatus, ProposalSyncOutcome, ProposalSyncState, build_bridge_prompt,
     generate_with_gemini, render_prompt, render_prompt_with_examples_and_persona,
-    select_style_examples, test_gemini_connection,
+    select_style_examples, standing_consent_base_url, standing_consent_model,
+    standing_consent_provider_id, test_gemini_connection_with_base, validate_custom_base_url,
 };
 use radar_storage::normalize_note;
 use rune::TextEdit;
@@ -28,6 +29,9 @@ impl AppState {
         };
         if let Ok(settings) = engine.store.get_ai_settings() {
             self.gemini_model_input = TextEdit::new(&settings.gemini_model_id);
+            self.gemini_base_url_input =
+                TextEdit::new(settings.gemini_base_url.as_deref().unwrap_or(""));
+            self.gemini_base_url_error = None;
             self.gemini_temperature_enabled = settings.gemini_temperature.is_some();
             self.gemini_temp_input = TextEdit::new(
                 settings
@@ -44,6 +48,9 @@ impl AppState {
             self.bridge_port_input = TextEdit::new(settings.bridge_port.to_string());
             self.ai_settings = settings;
         }
+        if let Ok(consent) = engine.store.get_ai_standing_consent() {
+            self.standing_consent = consent;
+        }
         if let Ok(sps) = engine.store.list_system_prompts() {
             self.system_prompts = sps;
         }
@@ -57,6 +64,7 @@ impl AppState {
             self.personas = personas;
         }
         self.reconcile_composer_persona_selection();
+        self.reconcile_active_persona_override();
         if let Ok(last_tpl) = engine.store.get_last_used_template_id() {
             self.last_used_template_id = last_tpl;
         }
@@ -86,6 +94,7 @@ impl AppState {
             self.bridge_status = srv.status();
         }
         self.gemini_key_configured = self.secrets.has_gemini_api_key().unwrap_or(false);
+        self.invalidate_standing_consent_if_stale();
         self.reload_scoring_from_store();
     }
 
@@ -199,6 +208,7 @@ impl AppState {
             preview_prompt: String::new(),
             preview_original_chars: 0,
             preview_was_truncated: false,
+            preview_required_reason: None,
         });
         self.recompute_composer_preview();
     }
@@ -214,11 +224,13 @@ impl AppState {
         self.recompute_composer_preview();
     }
 
-    /// Selects a persona for the current draft only without mutating the global default (#31).
+    /// Selects a persona for the current draft and in-session `#33` assistant override without
+    /// mutating the global default (#31, #33).
     pub fn set_composer_persona(&mut self, persona_id: String) {
         if !self.personas.iter().any(|p| p.id == persona_id) {
             return;
         }
+        self.active_persona_override_id = Some(persona_id.clone());
         if let Some(c) = self.composer.as_mut() {
             c.persona_id = Some(persona_id);
         }
@@ -826,6 +838,8 @@ impl AppState {
             system_prompt,
             user_prompt,
         );
+        req.base_url =
+            radar_core::normalize_custom_base_url(self.ai_settings.gemini_base_url.as_deref());
         req.thinking_level = Some(self.ai_settings.gemini_thinking_level);
         req.temperature = self.ai_settings.gemini_temperature;
         req.max_output_tokens = self.ai_settings.gemini_max_output_tokens;
@@ -1562,7 +1576,15 @@ impl AppState {
             Ok(()) => {
                 self.gemini_key_configured = true;
                 self.gemini_key_input = TextEdit::new("").secure();
-                self.push_toast("Gemini API key saved to KWallet", None);
+                let cleared = self.clear_standing_consent_internal();
+                self.push_toast(
+                    if cleared {
+                        "Gemini API key saved — standing consent cleared"
+                    } else {
+                        "Gemini API key saved to KWallet"
+                    },
+                    None,
+                );
             }
             Err(err) => self.push_toast(format!("Failed to save key: {err}"), None),
         }
@@ -1572,10 +1594,34 @@ impl AppState {
         let _ = self.secrets.delete_gemini_api_key();
         self.gemini_key_configured = false;
         self.gemini_test_status = None;
-        self.push_toast("Gemini API key removed from KWallet", None);
+        let cleared = self.clear_standing_consent_internal();
+        self.push_toast(
+            if cleared {
+                "Gemini API key removed — standing consent cleared"
+            } else {
+                "Gemini API key removed from KWallet"
+            },
+            None,
+        );
     }
 
     pub fn save_ai_settings_inputs(&mut self) {
+        let prev_binding = (
+            standing_consent_provider_id(&self.ai_settings),
+            standing_consent_model(&self.ai_settings),
+            standing_consent_base_url(&self.ai_settings),
+        );
+        match validate_custom_base_url(&self.gemini_base_url_input.text) {
+            Ok(normalized) => {
+                self.gemini_base_url_error = None;
+                self.ai_settings.gemini_base_url = normalized;
+            }
+            Err(err) => {
+                self.gemini_base_url_error = Some(err.clone());
+                self.push_toast(err, None);
+                return;
+            }
+        }
         let model = self.gemini_model_input.text.trim();
         self.ai_settings.gemini_model_id = if model.is_empty() {
             DEFAULT_GEMINI_MODEL_ID.to_string()
@@ -1602,10 +1648,42 @@ impl AppState {
         {
             self.ai_settings.bridge_port = p;
         }
-        if let Some(engine) = &self.engine {
-            let _ = engine.store.update_ai_settings(&self.ai_settings);
-        }
-        self.push_toast("Drafting settings saved", None);
+        let next_provider = standing_consent_provider_id(&self.ai_settings);
+        let next_model = standing_consent_model(&self.ai_settings);
+        let next_base = standing_consent_base_url(&self.ai_settings);
+        let next_binding = (next_provider.clone(), next_model, next_base);
+        let key_rev = self.secrets.provider_key_revision(&next_provider);
+
+        let consent_cleared = if let Some(engine) = &self.engine {
+            match engine
+                .store
+                .update_ai_settings_and_invalidate_consent(&self.ai_settings, key_rev)
+            {
+                Ok(cleared) => {
+                    if cleared || !self.is_active_standing_consent_valid() {
+                        self.standing_consent = radar_core::AiStandingConsent::cleared();
+                    }
+                    cleared
+                }
+                Err(err) => {
+                    self.push_toast(format!("Failed to save drafting settings: {err}"), None);
+                    return;
+                }
+            }
+        } else if prev_binding != next_binding {
+            self.clear_standing_consent_internal()
+        } else {
+            self.invalidate_standing_consent_if_stale()
+        };
+
+        self.push_toast(
+            if consent_cleared {
+                "Drafting settings saved — standing consent cleared"
+            } else {
+                "Drafting settings saved"
+            },
+            None,
+        );
     }
 
     pub fn test_gemini_connection_now(&mut self) {
@@ -1633,14 +1711,27 @@ impl AppState {
         } else {
             self.gemini_model_input.text.trim().to_string()
         };
+        let base_url = match validate_custom_base_url(&self.gemini_base_url_input.text) {
+            Ok(url) => url,
+            Err(err) => {
+                self.gemini_base_url_error = Some(err.clone());
+                self.gemini_test_status = Some(err);
+                return;
+            }
+        };
         self.gemini_testing = true;
         self.gemini_test_status = Some("Testing...".into());
         let slot = std::sync::Arc::clone(&self.gemini_test_async_result);
         let engine_opt = self.engine.clone();
         rt.spawn(async move {
-            let res = test_gemini_connection(transport.as_ref(), &key, &model_id)
-                .await
-                .map_err(|e| e.to_string());
+            let res = test_gemini_connection_with_base(
+                transport.as_ref(),
+                &key,
+                &model_id,
+                base_url.as_deref(),
+            )
+            .await
+            .map_err(|e| e.to_string());
             *slot.lock().expect("gemini test async result mutex") = Some(res);
             if let Some(eng) = engine_opt {
                 eng.notify_ui();

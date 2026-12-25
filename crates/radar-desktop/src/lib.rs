@@ -43,7 +43,10 @@ pub use scoring::{
     EvaluateJobOutcome, SubmissionBridge, apply_account_readback, draft_proposal_for_job,
     evaluate_and_draft_job, handoff_draft_to_prefill, trigger_fail_fast_pause,
 };
-pub use secrets::{BRIDGE_TOKEN_SLOT, GEMINI_API_KEY_SLOT, SecretStore, generate_bridge_token};
+pub use secrets::{
+    BRIDGE_TOKEN_SLOT, GEMINI_API_KEY_SLOT, GEMINI_KEY_REVISION_SLOT, SecretStore,
+    generate_bridge_token,
+};
 pub use signalr_client::{
     DEFAULT_SIGNALR_HUB_PATH, DEFAULT_SIGNALR_PROVIDERS, SIGNALR_RS, SignalRClientConfig,
     SignalRConnectionState, SignalRError, SignalREvent, SignalRJobPayload, SignalRRecord,

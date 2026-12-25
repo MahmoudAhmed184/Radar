@@ -1,6 +1,7 @@
 pub mod ai_actions;
 pub mod analytics;
 pub mod applications;
+pub mod assistant_prefill;
 pub mod composer;
 pub mod filters;
 pub mod inbox;
@@ -160,6 +161,7 @@ pub fn poll(s: &mut AppState, now: f64, tx: &mut Tx) -> bool {
     let analytics_drained = s.drain_analytics_async_result();
     let bridge_drained = s.drain_bridge_async_result();
     let prefill_drained = s.drain_prefill_async_results();
+    let assistant_drained = s.drain_assistant_async_results();
     let test_drained = s.drain_gemini_test_async_result();
     let storage_drained = s.drain_storage_async_results();
     let proposals_synced = s.drain_proposal_sync_results();
@@ -176,6 +178,7 @@ pub fn poll(s: &mut AppState, now: f64, tx: &mut Tx) -> bool {
         || analytics_drained
         || bridge_drained
         || prefill_drained
+        || assistant_drained
         || test_drained
         || storage_drained
         || proposals_synced
@@ -251,6 +254,20 @@ fn build_command_palette(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
                     st.trigger_prefill(id);
                 } else {
                     st.push_toast("Select a job to run Prefill.", None);
+                }
+            },
+        },
+        CmdEntry {
+            key: "cmd-prefill-assistant",
+            label: "Prefill with Assistant",
+            glyph: &ic::PROMPT,
+            keys: &[],
+            action: |st| {
+                st.cmd_palette_open = false;
+                if let Some(id) = st.selected_job_id {
+                    st.trigger_prefill_with_assistant(id, false);
+                } else {
+                    st.push_toast("Select a job to run Prefill with Assistant.", None);
                 }
             },
         },
@@ -1000,6 +1017,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     prefill::build_preview_dialog(s, k, &mut layer);
     prefill::build_already_applied_dialog(s, k, &mut layer);
     prefill::build_overwrite_user_edited_dialog(s, k, &mut layer);
+    assistant_prefill::build_hard_gate_dialog(s, k, &mut layer);
     applications::build_draft_regenerate_confirm_dialog(s, k, &mut layer);
     filters::build_dialog(s, k, &mut layer);
     composer::build_dialog(s, k, &mut layer);
