@@ -1,3 +1,4 @@
+use crate::actions::validate_external_url;
 use crate::ui::theme::tray_icon_rgba;
 use radar_core::{HealthWarning, NotificationTraySink, Platform, ScrapedJob};
 use rune::Tray;
@@ -107,6 +108,34 @@ impl NotificationTraySink for RuneNotificationTraySink {
         .urgency(Urgency::TimeSensitive)
         .sound(true);
         post_notification("health_warning", &key, &note)
+    }
+
+    fn notify_admin_message(
+        &self,
+        title: &str,
+        body: &str,
+        url: Option<&str>,
+    ) -> Result<(), String> {
+        let key = format!(
+            "admin-msg-{}",
+            TEST_NOTIFICATION_SEQ.fetch_add(1, Ordering::Relaxed)
+        );
+        let heading = if title.trim().is_empty() {
+            "Rasid announcement"
+        } else {
+            title.trim()
+        };
+        let mut note = Notification::new(&key, heading)
+            .body(body.trim())
+            .info("view", "inbox")
+            .urgency(Urgency::Normal)
+            .sound(true);
+        if let Some(raw_url) = url
+            && let Ok(valid) = validate_external_url(raw_url)
+        {
+            note = note.info("external_url", valid);
+        }
+        post_notification("admin_message", &key, &note)
     }
 
     fn notify_test(&self) -> Result<(), String> {

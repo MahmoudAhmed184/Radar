@@ -25,10 +25,10 @@ tokio = { workspace = true, features = ["io-util", "net", "rt-multi-thread", "sy
 tracing.workspace = true
 tracing-subscriber.workspace = true
 url.workspace = true
-wreq.workspace = true
+wreq = { workspace = true, features = ["ws"] }
 
 [dev-dependencies]
-axum.workspace = true
+axum = { workspace = true, features = ["ws"] }
 radar-server.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "net"] }

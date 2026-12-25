@@ -1,8 +1,8 @@
 use chrono::{DateTime, Duration as ChronoDuration, TimeZone, Utc};
 use radar_core::{
     BoxFuture, Clock, FilterProfile, HealthWarning, HttpRequest, HttpResponse, HttpTransport,
-    JobSource, KeywordMode, NotificationState, NotificationTraySink, Platform, QuietHoursConfig,
-    ScrapedJob, ServerHealthSnapshot, TransportError,
+    JobSource, KeywordMode, MonitoringMode, NotificationState, NotificationTraySink, Platform,
+    QuietHoursConfig, ScrapedJob, ServerHealthSnapshot, TransportError,
 };
 use radar_desktop::ui::state::AppState as DesktopUiState;
 use radar_desktop::{
@@ -113,6 +113,14 @@ impl NotificationTraySink for RecordingSink {
         if let Some(err) = self.fail_health.lock().unwrap().clone() {
             return Err(err);
         }
+        Ok(())
+    }
+    fn notify_admin_message(
+        &self,
+        _title: &str,
+        _body: &str,
+        _url: Option<&str>,
+    ) -> Result<(), String> {
         Ok(())
     }
     fn notify_test(&self) -> Result<(), String> {
@@ -824,6 +832,9 @@ async fn local_fallback_persists_batch_before_dispatch_and_summarizes_four_or_mo
         fn notify_health_warning(&self, _: &HealthWarning) -> Result<(), String> {
             Ok(())
         }
+        fn notify_admin_message(&self, _: &str, _: &str, _: Option<&str>) -> Result<(), String> {
+            Ok(())
+        }
         fn notify_test(&self) -> Result<(), String> {
             Ok(())
         }
@@ -833,7 +844,9 @@ async fn local_fallback_persists_batch_before_dispatch_and_summarizes_four_or_mo
     // Batch of 3 -> 3 individual notifications, 0 summaries.
     let dir1 = tempdir().unwrap();
     let store1 = DesktopStore::open(dir1.path().join("desktop.db")).unwrap();
-    store1.set_local_fallback(Platform::Nafezly, true).unwrap();
+    store1
+        .set_local_scraper_enabled(MonitoringMode::Radar, Platform::Nafezly, true)
+        .unwrap();
     let sink1 = Arc::new(AssertPersistedSink {
         store: store1.clone(),
         expected_count: 3,
@@ -856,7 +869,9 @@ async fn local_fallback_persists_batch_before_dispatch_and_summarizes_four_or_mo
     // Batch of 4 -> 0 individual notifications, 1 summary notification.
     let dir2 = tempdir().unwrap();
     let store2 = DesktopStore::open(dir2.path().join("desktop.db")).unwrap();
-    store2.set_local_fallback(Platform::Nafezly, true).unwrap();
+    store2
+        .set_local_scraper_enabled(MonitoringMode::Radar, Platform::Nafezly, true)
+        .unwrap();
     let sink2 = Arc::new(AssertPersistedSink {
         store: store2.clone(),
         expected_count: 4,
@@ -883,7 +898,9 @@ async fn local_fallback_persists_batch_before_dispatch_and_summarizes_four_or_mo
 async fn sink_errors_record_failed_without_mutating_is_read_or_badge() {
     let dir = tempdir().unwrap();
     let store = DesktopStore::open(dir.path().join("desktop.db")).unwrap();
-    store.set_local_fallback(Platform::Nafezly, true).unwrap();
+    store
+        .set_local_scraper_enabled(MonitoringMode::Radar, Platform::Nafezly, true)
+        .unwrap();
     let clock = FakeClock::new(Utc.with_ymd_and_hms(2026, 12, 23, 10, 0, 0).unwrap());
     let transport = NafezlyBatchTransport::new(4, 500);
     let sink = Arc::new(RecordingSink::default());
@@ -959,7 +976,9 @@ async fn health_warnings_bypass_alerts_paused_outside_quiet_hours_and_suppress_d
             end_eet: "07:00".into(),
         })
         .unwrap();
-    store.set_local_fallback(Platform::Nafezly, true).unwrap();
+    store
+        .set_local_scraper_enabled(MonitoringMode::Radar, Platform::Nafezly, true)
+        .unwrap();
 
     // Outside quiet hours (12:00 EET), alerts_paused = true -> warning still notifies.
     let clock = FakeClock::new(Utc.with_ymd_and_hms(2026, 12, 23, 10, 0, 0).unwrap());
@@ -1006,7 +1025,7 @@ async fn health_warnings_bypass_alerts_paused_outside_quiet_hours_and_suppress_d
         // Keep inside quiet hours (01:00 -> 01:35 -> 02:10 -> 02:45 EET).
     }
     let nf = store
-        .list_local_fallback()
+        .list_local_scraper_state(MonitoringMode::Radar)
         .unwrap()
         .into_iter()
         .find(|e| e.platform == Platform::Nafezly)
@@ -1139,7 +1158,7 @@ async fn disabled_platform_drops_sse_and_catchup_jobs_advances_cursor_and_suppre
 
     // ServerEvent::Config must NOT overwrite desktop enabled or Local IP flags.
     desktop_store
-        .set_local_fallback(Platform::Nafezly, true)
+        .set_local_scraper_enabled(MonitoringMode::Radar, Platform::Nafezly, true)
         .unwrap();
     let cfg_event = serde_json::to_string(&radar_core::ServerEvent::Config {
         config: radar_core::ServerConfig {
@@ -1158,7 +1177,7 @@ async fn disabled_platform_drops_sse_and_catchup_jobs_advances_cursor_and_suppre
     );
     assert!(
         desktop_store
-            .list_local_fallback()
+            .list_local_scraper_state(MonitoringMode::Radar)
             .unwrap()
             .into_iter()
             .find(|e| e.platform == Platform::Nafezly)
@@ -1330,7 +1349,7 @@ async fn reenable_with_local_ip_quiet_seeds_across_failures_suppresses_summary_a
 
     desktop_store.set_server_base_url(&base_url).unwrap();
     desktop_store
-        .set_local_fallback(Platform::Nafezly, true)
+        .set_local_scraper_enabled(MonitoringMode::Radar, Platform::Nafezly, true)
         .unwrap();
     desktop_store
         .set_platform_enabled(Platform::Nafezly, false)
@@ -1484,7 +1503,9 @@ async fn reconcile_fetches_fresh_snapshot_puts_only_mismatches_and_isolates_fail
         .set_platform_enabled(Platform::Mostaql, false)
         .unwrap();
     store.set_platform_enabled(Platform::Khamsat, true).unwrap();
-    store.set_local_fallback(Platform::Nafezly, true).unwrap();
+    store
+        .set_local_scraper_enabled(MonitoringMode::Radar, Platform::Nafezly, true)
+        .unwrap();
 
     let clock = FakeClock::new(Utc.with_ymd_and_hms(2026, 12, 23, 10, 0, 0).unwrap());
     let engine = DesktopEngine::new(

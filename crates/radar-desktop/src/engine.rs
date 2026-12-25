@@ -1,18 +1,27 @@
+use crate::actions::validate_external_url;
+use crate::rasid_client::{
+    RasidClientConfig, RasidConnectionState, RasidError, RasidEvent, SignalRRecord,
+    connect_and_handshake, fetch_health_hub_path, fetch_providers, jittered_backoff_duration,
+    map_rasid_job_value, negotiate_signalr, parse_signalr_record, split_signalr_records,
+};
 use crate::sync_client::{ServerClient, SyncClientError, validate_server_url};
+use chrono::{DateTime, Utc};
 use eventsource_stream::Eventsource;
 use futures_util::StreamExt;
 use radar_core::{
-    Clock, DesktopJob, HealthWarning, HttpTransport, JobSource, NotificationDispatchMode,
-    NotificationState, NotificationTraySink, Platform, PlatformHealth, ScrapedJob, ScraperEngine,
-    ScraperStore, ServerConfig, ServerEvent, ServerHealthSnapshot, evaluate_profiles,
-    is_within_eet_window, next_jittered_poll_interval,
+    Clock, DesktopJob, HealthWarning, HttpTransport, JobSource, MonitoringMode,
+    NotificationDispatchMode, NotificationState, NotificationTraySink, Platform, PlatformHealth,
+    ScrapedJob, ScraperEngine, ScraperStore, ServerConfig, ServerEvent, ServerHealthSnapshot,
+    evaluate_profiles, is_within_cairo_window, next_jittered_poll_interval,
 };
 use radar_storage::DesktopStore;
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::watch;
+use tokio::task::JoinSet;
 use tracing::{info, warn};
+use wreq::ws::message::Message as WsMessage;
 
 /// Optional UI wake callback notified whenever background sync or local fallback changes state.
 pub type UiWake = Arc<dyn Fn() + Send + Sync>;
@@ -41,17 +50,26 @@ pub enum ServerConnectionState {
 
 struct ConnectionTracker {
     generation: u64,
+    monitoring_mode: MonitoringMode,
     state: ServerConnectionState,
+    rasid_state: RasidConnectionState,
     last_health: Option<ServerHealthSnapshot>,
     status_seq: u64,
     status_message: Option<String>,
 }
 
 impl ConnectionTracker {
-    fn new() -> Self {
+    fn new(monitoring_mode: MonitoringMode, rasid_url: &str) -> Self {
+        let rasid_state = if rasid_url.trim().is_empty() {
+            RasidConnectionState::NotConfigured
+        } else {
+            RasidConnectionState::Disconnected
+        };
         Self {
             generation: 0,
+            monitoring_mode,
             state: ServerConnectionState::Disconnected,
+            rasid_state,
             last_health: None,
             status_seq: 0,
             status_message: None,
@@ -65,12 +83,10 @@ impl ConnectionTracker {
 }
 
 /// Desktop background engine coordinating:
-/// - Catch-up via `GET /jobs?since_seq={N}`
-/// - Live SSE streaming via `GET /events` with `seq_id` overlap deduplication
-/// - Deterministic multi-profile filtering
-/// - Quiet Hours suppression with zero post-quiet popup replay
-/// - Local residential-IP fallback scraping using the shared `ScraperEngine`
-/// - Remote server schedule/pause/platform control calls over Tailscale
+/// - A single active [`MonitoringMode`] (`radar`, `rasid`, or `local`) at any time
+/// - `radar`: Catch-up sync, live SSE, remote controls, and optional Local IP fallback
+/// - `rasid`: ASP.NET Core SignalR JSON-v1 over WebSocket and optional Local IP fallback
+/// - `local`: Direct scraping for all four platforms with local pause & Cairo time window
 #[derive(Clone)]
 pub struct DesktopEngine {
     pub store: DesktopStore,
@@ -79,6 +95,8 @@ pub struct DesktopEngine {
     sink: Arc<dyn NotificationTraySink>,
     api_client: Option<wreq::Client>,
     sse_client: Option<wreq::Client>,
+    rasid_config: Arc<Mutex<RasidClientConfig>>,
+    local_stagger_step: Arc<Mutex<Duration>>,
     tracker: Arc<Mutex<ConnectionTracker>>,
     quiet_seed: Arc<Mutex<BTreeSet<Platform>>>,
     pending_toasts: Arc<Mutex<Vec<String>>>,
@@ -94,8 +112,17 @@ impl DesktopEngine {
         sink: Arc<dyn NotificationTraySink>,
     ) -> Self {
         let (url_changed_tx, _) = watch::channel(0_u64);
+        let sync = store.get_sync_state().ok();
+        let initial_mode = sync
+            .as_ref()
+            .map(|s| s.monitoring_mode)
+            .unwrap_or(MonitoringMode::Radar);
+        let initial_rasid_url = sync
+            .as_ref()
+            .map(|s| s.rasid_server_url.as_str())
+            .unwrap_or("");
         // Build shared `wreq::Client` pools once instead of allocating a new BoringSSL
-        // context and connection pool per HTTP request or SSE reconnect.
+        // context and connection pool per HTTP request, SSE reconnect, or SignalR WS.
         let api_client = wreq::Client::builder()
             .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(15))
@@ -112,12 +139,47 @@ impl DesktopEngine {
             sink,
             api_client,
             sse_client,
-            tracker: Arc::new(Mutex::new(ConnectionTracker::new())),
+            rasid_config: Arc::new(Mutex::new(RasidClientConfig::default())),
+            local_stagger_step: Arc::new(Mutex::new(Duration::from_secs(3))),
+            tracker: Arc::new(Mutex::new(ConnectionTracker::new(
+                initial_mode,
+                initial_rasid_url,
+            ))),
             quiet_seed: Arc::new(Mutex::new(BTreeSet::new())),
             pending_toasts: Arc::new(Mutex::new(Vec::new())),
             url_changed_tx: Arc::new(url_changed_tx),
             ui_wake: Arc::new(Mutex::new(None)),
         }
+    }
+
+    pub fn set_rasid_client_config(&self, cfg: RasidClientConfig) {
+        *self.rasid_config.lock().expect("rasid_config mutex") = cfg;
+    }
+
+    pub fn rasid_client_config(&self) -> RasidClientConfig {
+        self.rasid_config
+            .lock()
+            .expect("rasid_config mutex")
+            .clone()
+    }
+
+    pub fn set_local_stagger_step(&self, step: Duration) {
+        *self.local_stagger_step.lock().expect("stagger mutex") = step;
+    }
+
+    pub fn monitoring_mode(&self) -> MonitoringMode {
+        self.tracker
+            .lock()
+            .expect("connection tracker mutex")
+            .monitoring_mode
+    }
+
+    pub fn rasid_state(&self) -> RasidConnectionState {
+        self.tracker
+            .lock()
+            .expect("connection tracker mutex")
+            .rasid_state
+            .clone()
     }
 
     fn server_client(&self, url: impl Into<String>) -> Result<ServerClient, SyncClientError> {
@@ -146,7 +208,7 @@ impl DesktopEngine {
     pub fn is_quiet_hours_active(&self) -> Result<bool, String> {
         let quiet = self.store.get_quiet_hours().map_err(|e| e.to_string())?;
         let now = self.clock.now_utc();
-        Ok(quiet.enabled && is_within_eet_window(now, &quiet.start_eet, &quiet.end_eet))
+        Ok(quiet.enabled && is_within_cairo_window(now, &quiet.start_eet, &quiet.end_eet))
     }
 
     /// Dispatches a test notification through the real sink, bypassing `alerts_paused`,
@@ -192,9 +254,9 @@ impl DesktopEngine {
         self.store.is_platform_enabled(platform).unwrap_or(true)
     }
 
-    fn is_local_ip_enabled(&self, platform: Platform) -> bool {
+    fn is_local_ip_enabled(&self, mode: MonitoringMode, platform: Platform) -> bool {
         self.store
-            .list_local_fallback()
+            .list_local_scraper_state(mode)
             .ok()
             .and_then(|entries| entries.into_iter().find(|e| e.platform == platform))
             .is_some_and(|e| e.enabled)
@@ -256,6 +318,100 @@ impl DesktopEngine {
         let _ = self.url_changed_tx.send(generation);
         self.notify_ui();
         Ok((generation, url))
+    }
+
+    /// Switches the active monitoring mode, resets `last_listing_ids_json` (ADR 0001 #27),
+    /// bumps the monotonic generation so in-flight work from the previous mode is ignored,
+    /// and notifies the mode coordinator to tear down the previous mode before starting the next.
+    pub fn set_monitoring_mode(&self, mode: MonitoringMode) -> Result<u64, String> {
+        let prev_mode = self.monitoring_mode();
+        self.store
+            .set_monitoring_mode(mode)
+            .map_err(|e| e.to_string())?;
+        let _ = self.store.reset_last_listing_ids(prev_mode);
+        let _ = self.store.reset_last_listing_ids(mode);
+        let rasid_url = self
+            .store
+            .get_sync_state()
+            .map(|s| s.rasid_server_url)
+            .unwrap_or_default();
+
+        let generation = {
+            let mut t = self.tracker.lock().expect("connection tracker mutex");
+            t.generation = t.generation.wrapping_add(1);
+            t.monitoring_mode = mode;
+            t.last_health = None;
+            t.state = ServerConnectionState::Disconnected;
+            t.rasid_state = if rasid_url.trim().is_empty() {
+                RasidConnectionState::NotConfigured
+            } else if mode == MonitoringMode::Rasid {
+                RasidConnectionState::Connecting { url: rasid_url }
+            } else {
+                RasidConnectionState::Disconnected
+            };
+            t.set_status(format!("Switched mode to {}", mode.display_name()));
+            t.generation
+        };
+        let _ = self.url_changed_tx.send(generation);
+        self.notify_ui();
+        Ok(generation)
+    }
+
+    /// Validates and persists the Rasid server base URL. An empty URL transitions cleanly to
+    /// `RasidConnectionState::NotConfigured` with no error callout or reconnect loop.
+    pub fn set_rasid_server_url(&self, raw_url: &str) -> Result<(u64, String), String> {
+        let trimmed = raw_url.trim();
+        if trimmed.is_empty() {
+            self.store
+                .set_rasid_server_url("")
+                .map_err(|e| e.to_string())?;
+            let generation = {
+                let mut t = self.tracker.lock().expect("connection tracker mutex");
+                t.generation = t.generation.wrapping_add(1);
+                t.rasid_state = RasidConnectionState::NotConfigured;
+                t.set_status("Rasid server not configured".to_string());
+                t.generation
+            };
+            let _ = self.url_changed_tx.send(generation);
+            self.notify_ui();
+            return Ok((generation, String::new()));
+        }
+
+        let url = validate_server_url(trimmed)?;
+        self.store
+            .set_rasid_server_url(&url)
+            .map_err(|e| e.to_string())?;
+        let generation = {
+            let mut t = self.tracker.lock().expect("connection tracker mutex");
+            t.generation = t.generation.wrapping_add(1);
+            t.rasid_state = if t.monitoring_mode == MonitoringMode::Rasid {
+                RasidConnectionState::Connecting { url: url.clone() }
+            } else {
+                RasidConnectionState::Disconnected
+            };
+            t.set_status(format!("Connecting to Rasid {url}…"));
+            t.generation
+        };
+        let _ = self.url_changed_tx.send(generation);
+        self.notify_ui();
+        Ok((generation, url))
+    }
+
+    pub fn set_local_paused(&self, paused: bool) -> Result<(), String> {
+        self.store
+            .set_local_paused(paused)
+            .map_err(|e| e.to_string())?;
+        self.notify_ui();
+        Ok(())
+    }
+
+    pub fn set_local_window(&self, start_eet: &str, end_eet: &str) -> Result<(), String> {
+        radar_core::validate_hhmm_pair(start_eet, end_eet).map_err(|e| e.to_string())?;
+        self.store
+            .set_local_window(start_eet, end_eet)
+            .map_err(|e| e.to_string())?;
+        self.notify_ui();
+        Ok(())
     }
 
     fn mark_connecting(&self, generation: u64, url: &str) {
@@ -391,7 +547,8 @@ impl DesktopEngine {
         let alert_eligible = !has_active_profiles || !matched_ids.is_empty();
 
         let now = self.clock.now_utc();
-        let in_quiet = quiet.enabled && is_within_eet_window(now, &quiet.start_eet, &quiet.end_eet);
+        let in_quiet =
+            quiet.enabled && is_within_cairo_window(now, &quiet.start_eet, &quiet.end_eet);
 
         let notif_state = if !alert_eligible {
             NotificationState::NotMatched
@@ -866,14 +1023,21 @@ impl DesktopEngine {
         }
     }
 
-    /// Runs one local residential-IP fallback scrape cycle for a platform toggled to local mode.
-    pub async fn poll_local_fallback_once(&self, platform: Platform) -> Result<usize, String> {
+    /// Runs one local scrape cycle for `(mode, platform)`.
+    /// In `MonitoringMode::Local`, respects `local_paused` and the local Cairo time window and
+    /// tags inserted jobs as `JobSource::Local`. In `Radar` and `Rasid` modes, scrapes 24/7
+    /// when Local IP is toggled on and tags inserted jobs as `JobSource::LocalFallback`.
+    pub async fn poll_local_scraper_once(
+        &self,
+        mode: MonitoringMode,
+        platform: Platform,
+    ) -> Result<usize, String> {
         if !self.is_platform_enabled(platform) {
             return Ok(0);
         }
         let entries = self
             .store
-            .list_local_fallback()
+            .list_local_scraper_state(mode)
             .map_err(|e| e.to_string())?;
         let Some(entry) = entries.into_iter().find(|e| e.platform == platform) else {
             return Ok(0);
@@ -882,9 +1046,27 @@ impl DesktopEngine {
             return Ok(0);
         }
 
+        let (paused, window_start, window_end, job_source) = if mode == MonitoringMode::Local {
+            let sync = self.store.get_sync_state().map_err(|e| e.to_string())?;
+            (
+                sync.local_paused,
+                sync.local_window_start_eet,
+                sync.local_window_end_eet,
+                JobSource::Local,
+            )
+        } else {
+            (
+                false,
+                "00:00".to_string(),
+                "00:00".to_string(),
+                JobSource::LocalFallback,
+            )
+        };
+
         let quiet_seed = self.is_quiet_seed_armed(platform);
-        let adapter = LocalFallbackStoreAdapter {
+        let adapter = LocalScraperStoreAdapter {
             store: self.store.clone(),
+            mode,
         };
         let scraper =
             ScraperEngine::for_local_fallback(Arc::clone(&self.transport), Arc::clone(&self.clock));
@@ -894,9 +1076,9 @@ impl DesktopEngine {
                 entry.health,
                 &adapter,
                 true,
-                false,
-                "00:00",
-                "00:00",
+                paused,
+                &window_start,
+                &window_end,
             )
             .await;
 
@@ -921,8 +1103,7 @@ impl DesktopEngine {
         let mut inserted = 0usize;
         let mut dispatch_candidates: Vec<(i64, ScrapedJob, Vec<String>)> = Vec::new();
         for job in &result.inserted_jobs {
-            if let Ok(Some(dj)) =
-                self.ingest_job_inner(job, JobSource::LocalFallback, None, dispatch_mode, false)
+            if let Ok(Some(dj)) = self.ingest_job_inner(job, job_source, None, dispatch_mode, false)
             {
                 inserted += 1;
                 if !quiet_seed && dj.notification_state == NotificationState::Dispatched {
@@ -997,7 +1178,526 @@ impl DesktopEngine {
         Ok(inserted)
     }
 
-    /// Spawns local residential-IP fallback scraping loops on the given Tokio handle.
+    /// Backwards-compatible wrapper running one local IP fallback cycle in `MonitoringMode::Radar`.
+    pub async fn poll_local_fallback_once(&self, platform: Platform) -> Result<usize, String> {
+        self.poll_local_scraper_once(MonitoringMode::Radar, platform)
+            .await
+    }
+
+    /// Runs the single active monitoring mode coordinator.
+    /// Switching modes cancels all running tasks, closes SSE/SignalR sockets, stops poll timers,
+    /// and awaits teardown (dropping any active `moli` child with `kill_on_drop(true)`) before
+    /// starting the next mode.
+    pub async fn run_mode_coordinator(&self, mut shutdown_rx: watch::Receiver<bool>) {
+        let mut gen_rx = self.url_changed_tx.subscribe();
+        loop {
+            if *shutdown_rx.borrow() {
+                break;
+            }
+            let _ = gen_rx.borrow_and_update();
+            let active_mode = self.monitoring_mode();
+            let (mode_stop_tx, mode_stop_rx) = watch::channel(false);
+            let mut tasks = JoinSet::new();
+
+            match active_mode {
+                MonitoringMode::Radar => {
+                    let eng = self.clone();
+                    let rx = mode_stop_rx.clone();
+                    tasks.spawn(async move {
+                        eng.run_sse_loop(rx).await;
+                    });
+                }
+                MonitoringMode::Rasid => {
+                    let eng = self.clone();
+                    let rx = mode_stop_rx.clone();
+                    tasks.spawn(async move {
+                        eng.run_rasid_loop(rx).await;
+                    });
+                }
+                MonitoringMode::Local => {}
+            }
+
+            let stagger_step = *self.local_stagger_step.lock().expect("stagger mutex");
+            for (idx, platform) in Platform::ALL.into_iter().enumerate() {
+                let engine = self.clone();
+                let mut stop = mode_stop_rx.clone();
+                let initial_delay = if active_mode == MonitoringMode::Local {
+                    stagger_step.saturating_mul(idx as u32)
+                } else {
+                    Duration::ZERO
+                };
+                tasks.spawn(async move {
+                    if !initial_delay.is_zero() {
+                        tokio::select! {
+                            _ = tokio::time::sleep(initial_delay) => {}
+                            _ = stop.changed() => {
+                                if *stop.borrow() {
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                    loop {
+                        if *stop.borrow() {
+                            break;
+                        }
+                        if engine.is_platform_enabled(platform)
+                            && let Err(err) =
+                                engine.poll_local_scraper_once(active_mode, platform).await
+                        {
+                            warn!(
+                                mode = %active_mode,
+                                platform = %platform,
+                                error = %err,
+                                "local scraper poll failed"
+                            );
+                        }
+                        let wait = {
+                            let mut rng = rand::rng();
+                            next_jittered_poll_interval(&mut rng)
+                        };
+                        tokio::select! {
+                            _ = tokio::time::sleep(wait) => {}
+                            _ = stop.changed() => {
+                                if *stop.borrow() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+
+            // Wait until either the app shuts down OR the active mode changes.
+            let should_exit = loop {
+                tokio::select! {
+                    _ = shutdown_rx.changed() => {
+                        if *shutdown_rx.borrow() {
+                            break true;
+                        }
+                    }
+                    res = gen_rx.changed() => {
+                        if res.is_err() {
+                            break true;
+                        }
+                        if self.monitoring_mode() != active_mode {
+                            break false;
+                        }
+                    }
+                }
+            };
+
+            let _ = mode_stop_tx.send(true);
+            tasks.abort_all();
+            while tasks.join_next().await.is_some() {}
+
+            if should_exit {
+                break;
+            }
+        }
+    }
+
+    /// Connects to a Rasid ASP.NET Core SignalR hub over WebSocket JSON-v1, checking `/health`
+    /// and `/api/providers` first, enforcing inactivity timeout, and reconnecting with jittered
+    /// exponential backoff (2s..30s) reset only after a valid `{}` handshake succeeds.
+    pub async fn run_rasid_loop(&self, mut shutdown_rx: watch::Receiver<bool>) {
+        let mut url_changed = self.url_changed_tx.subscribe();
+        let mut backoff_attempt = 0_u32;
+
+        'outer: loop {
+            if *shutdown_rx.borrow() || self.monitoring_mode() != MonitoringMode::Rasid {
+                break;
+            }
+            let generation = *url_changed.borrow_and_update();
+            let cfg = self.rasid_client_config();
+
+            let target_url = match self.store.get_sync_state() {
+                Ok(sync) => {
+                    let raw = sync.rasid_server_url.trim().to_string();
+                    if raw.is_empty() {
+                        self.set_rasid_state(generation, RasidConnectionState::NotConfigured);
+                        tokio::select! {
+                            res = url_changed.changed() => {
+                                if res.is_err() {
+                                    break 'outer;
+                                }
+                                backoff_attempt = 0;
+                                continue 'outer;
+                            }
+                            _ = shutdown_rx.changed() => {
+                                if *shutdown_rx.borrow() {
+                                    break 'outer;
+                                }
+                            }
+                        }
+                        continue 'outer;
+                    }
+                    match validate_server_url(&raw) {
+                        Ok(valid) => valid,
+                        Err(err) => {
+                            self.set_rasid_state(
+                                generation,
+                                RasidConnectionState::Error {
+                                    url: raw,
+                                    message: err,
+                                },
+                            );
+                            tokio::select! {
+                                res = url_changed.changed() => {
+                                    if res.is_err() {
+                                        break 'outer;
+                                    }
+                                    backoff_attempt = 0;
+                                    continue 'outer;
+                                }
+                                _ = shutdown_rx.changed() => {
+                                    if *shutdown_rx.borrow() {
+                                        break 'outer;
+                                    }
+                                }
+                            }
+                            continue 'outer;
+                        }
+                    }
+                }
+                Err(err) => {
+                    self.set_rasid_state(
+                        generation,
+                        RasidConnectionState::Error {
+                            url: String::new(),
+                            message: err.to_string(),
+                        },
+                    );
+                    if self
+                        .wait_rasid_backoff(
+                            &cfg,
+                            &mut backoff_attempt,
+                            &mut url_changed,
+                            &mut shutdown_rx,
+                        )
+                        .await
+                    {
+                        break 'outer;
+                    }
+                    continue 'outer;
+                }
+            };
+
+            self.set_rasid_state(
+                generation,
+                RasidConnectionState::Connecting {
+                    url: target_url.clone(),
+                },
+            );
+
+            let client = match &self.sse_client {
+                Some(c) => c.clone(),
+                None => match wreq::Client::builder()
+                    .connect_timeout(cfg.connect_timeout)
+                    .build()
+                {
+                    Ok(c) => c,
+                    Err(err) => {
+                        self.set_rasid_state(
+                            generation,
+                            RasidConnectionState::Error {
+                                url: target_url,
+                                message: format!("HTTP client error: {err}"),
+                            },
+                        );
+                        if self
+                            .wait_rasid_backoff(
+                                &cfg,
+                                &mut backoff_attempt,
+                                &mut url_changed,
+                                &mut shutdown_rx,
+                            )
+                            .await
+                        {
+                            break 'outer;
+                        }
+                        continue 'outer;
+                    }
+                },
+            };
+
+            let connect_res: Result<
+                (wreq::ws::WebSocket, Vec<RasidEvent>, BTreeSet<Platform>),
+                RasidError,
+            > = tokio::select! {
+                res = async {
+                    let hub_path = fetch_health_hub_path(&client, &target_url, cfg.request_timeout).await?;
+                    let providers = fetch_providers(&client, &target_url, cfg.request_timeout).await;
+                    let ws_url = negotiate_signalr(&client, &target_url, &hub_path, cfg.request_timeout).await?;
+                    let (ws, trailing) = connect_and_handshake(&client, &ws_url, cfg.inactivity_timeout).await?;
+                    Ok((ws, trailing, providers))
+                } => res,
+                res = url_changed.changed() => {
+                    if res.is_err() {
+                        break 'outer;
+                    }
+                    backoff_attempt = 0;
+                    continue 'outer;
+                }
+                _ = shutdown_rx.changed() => {
+                    if *shutdown_rx.borrow() {
+                        break 'outer;
+                    }
+                    continue 'outer;
+                }
+            };
+
+            let (mut ws, trailing, providers) = match connect_res {
+                Ok(tuple) => tuple,
+                Err(err) => {
+                    warn!(url = %target_url, error = %err, "Rasid SignalR connect failed");
+                    self.set_rasid_state(
+                        generation,
+                        RasidConnectionState::Error {
+                            url: target_url,
+                            message: err.to_string(),
+                        },
+                    );
+                    if self
+                        .wait_rasid_backoff(
+                            &cfg,
+                            &mut backoff_attempt,
+                            &mut url_changed,
+                            &mut shutdown_rx,
+                        )
+                        .await
+                    {
+                        break 'outer;
+                    }
+                    continue 'outer;
+                }
+            };
+
+            // Reset exponential backoff strictly after a valid `{}` handshake succeeds.
+            backoff_attempt = 0;
+            self.set_rasid_state(
+                generation,
+                RasidConnectionState::Connected {
+                    url: target_url.clone(),
+                    providers,
+                },
+            );
+
+            let mut should_reconnect = false;
+            for ev in trailing {
+                if self.handle_rasid_event(generation, ev) {
+                    should_reconnect = true;
+                    break;
+                }
+            }
+
+            while !should_reconnect {
+                let next = tokio::select! {
+                    res = tokio::time::timeout(cfg.inactivity_timeout, ws.recv()) => res,
+                    res = url_changed.changed() => {
+                        if res.is_err() {
+                            break 'outer;
+                        }
+                        backoff_attempt = 0;
+                        continue 'outer;
+                    }
+                    _ = shutdown_rx.changed() => {
+                        if *shutdown_rx.borrow() {
+                            break 'outer;
+                        }
+                        continue;
+                    }
+                };
+
+                match next {
+                    Err(_) => {
+                        warn!(
+                            url = %target_url,
+                            timeout = ?cfg.inactivity_timeout,
+                            "Rasid SignalR inactivity timeout; reconnecting"
+                        );
+                        self.set_rasid_state(
+                            generation,
+                            RasidConnectionState::Error {
+                                url: target_url.clone(),
+                                message: format!(
+                                    "Inactivity timeout after {:?}",
+                                    cfg.inactivity_timeout
+                                ),
+                            },
+                        );
+                        break;
+                    }
+                    Ok(None) => {
+                        warn!(url = %target_url, "Rasid SignalR socket closed; reconnecting");
+                        break;
+                    }
+                    Ok(Some(Err(err))) => {
+                        warn!(url = %target_url, error = %err, "Rasid SignalR read error; reconnecting");
+                        self.set_rasid_state(
+                            generation,
+                            RasidConnectionState::Error {
+                                url: target_url.clone(),
+                                message: err.to_string(),
+                            },
+                        );
+                        break;
+                    }
+                    Ok(Some(Ok(msg))) => match msg {
+                        WsMessage::Text(text) => {
+                            for rec in split_signalr_records(&text) {
+                                if let SignalRRecord::Event(ev) = parse_signalr_record(rec, false)
+                                    && self.handle_rasid_event(generation, ev)
+                                {
+                                    should_reconnect = true;
+                                    break;
+                                }
+                            }
+                        }
+                        WsMessage::Ping(data) => {
+                            let _ = ws.send(WsMessage::Pong(data)).await;
+                        }
+                        WsMessage::Pong(_) | WsMessage::Binary(_) => {}
+                        WsMessage::Close(_) => {
+                            warn!(url = %target_url, "Rasid SignalR received close frame; reconnecting");
+                            break;
+                        }
+                    },
+                }
+            }
+
+            if self
+                .wait_rasid_backoff(
+                    &cfg,
+                    &mut backoff_attempt,
+                    &mut url_changed,
+                    &mut shutdown_rx,
+                )
+                .await
+            {
+                break 'outer;
+            }
+        }
+    }
+
+    async fn wait_rasid_backoff(
+        &self,
+        cfg: &RasidClientConfig,
+        attempt: &mut u32,
+        url_changed: &mut watch::Receiver<u64>,
+        shutdown_rx: &mut watch::Receiver<bool>,
+    ) -> bool {
+        let wait = jittered_backoff_duration(*attempt, cfg.min_backoff, cfg.max_backoff);
+        *attempt = attempt.saturating_add(1);
+        tokio::select! {
+            _ = tokio::time::sleep(wait) => false,
+            res = url_changed.changed() => {
+                if res.is_err() {
+                    true
+                } else {
+                    *attempt = 0;
+                    false
+                }
+            }
+            _ = shutdown_rx.changed() => *shutdown_rx.borrow(),
+        }
+    }
+
+    fn set_rasid_state(&self, generation: u64, state: RasidConnectionState) {
+        let changed = {
+            let mut t = self.tracker.lock().expect("connection tracker mutex");
+            if t.generation != generation {
+                return;
+            }
+            if t.rasid_state == state {
+                return;
+            }
+            match &state {
+                RasidConnectionState::NotConfigured => {
+                    t.set_status("Rasid server not configured".to_string());
+                }
+                RasidConnectionState::Connecting { url } => {
+                    t.set_status(format!("Connecting to Rasid {url}…"));
+                }
+                RasidConnectionState::Connected { url, .. } => {
+                    t.set_status(format!("Connected to Rasid {url}"));
+                }
+                RasidConnectionState::Error { url, message } => {
+                    t.set_status(format!("Rasid error ({url}): {message}"));
+                }
+                RasidConnectionState::Disconnected => {}
+            }
+            t.rasid_state = state;
+            true
+        };
+        if changed {
+            self.notify_ui();
+        }
+    }
+
+    /// Handles a decoded SignalR event. Returns `true` when the hub requested close (type 7).
+    pub fn handle_rasid_event(&self, generation: u64, event: RasidEvent) -> bool {
+        if self.current_generation() != generation
+            || self.monitoring_mode() != MonitoringMode::Rasid
+        {
+            return true;
+        }
+        match event {
+            RasidEvent::Connected | RasidEvent::Ping | RasidEvent::Other => false,
+            RasidEvent::Close { error, .. } => {
+                if let Some(err) = error {
+                    warn!(error = %err, "Rasid SignalR close frame carried error");
+                }
+                true
+            }
+            RasidEvent::NewJobsDetected { timestamp, jobs } => {
+                let batch_scraped_at = timestamp
+                    .as_deref()
+                    .and_then(|ts| DateTime::parse_from_rfc3339(ts).ok())
+                    .map(|dt| dt.with_timezone(&Utc))
+                    .unwrap_or_else(|| self.clock.now_utc());
+                for raw_job in &jobs {
+                    let Some(job) = map_rasid_job_value(raw_job, batch_scraped_at) else {
+                        continue;
+                    };
+                    let _ = self.ingest_job_with_mode(
+                        &job,
+                        JobSource::Rasid,
+                        None,
+                        NotificationDispatchMode::Live,
+                    );
+                }
+                false
+            }
+            RasidEvent::AdminMessageReceived { title, body, url } => {
+                if title.trim().is_empty() && body.trim().is_empty() {
+                    warn!("ignoring blank Rasid AdminMessageReceived notification");
+                    return false;
+                }
+                let alerts_paused = self
+                    .store
+                    .get_sync_state()
+                    .map(|s| s.alerts_paused)
+                    .unwrap_or(false);
+                if alerts_paused || self.is_quiet_hours_active().unwrap_or(false) {
+                    info!("suppressing Rasid AdminMessageReceived (paused or quiet hours)");
+                    return false;
+                }
+                let safe_url = url
+                    .as_deref()
+                    .and_then(|raw| validate_external_url(raw).ok());
+                if let Err(err) =
+                    self.sink
+                        .notify_admin_message(title.trim(), body.trim(), safe_url.as_deref())
+                {
+                    warn!(error = %err, "failed to dispatch Rasid admin notification");
+                }
+                false
+            }
+        }
+    }
+
+    /// Spawns local residential-IP fallback scraping loops for `MonitoringMode::Radar`.
     pub fn spawn_local_fallback_loops(
         &self,
         handle: &tokio::runtime::Handle,
@@ -1012,7 +1712,9 @@ impl DesktopEngine {
                         break;
                     }
                     if engine.is_platform_enabled(platform)
-                        && let Err(err) = engine.poll_local_fallback_once(platform).await
+                        && let Err(err) = engine
+                            .poll_local_scraper_once(MonitoringMode::Radar, platform)
+                            .await
                     {
                         warn!(platform = %platform, error = %err, "local fallback poll failed");
                     }
@@ -1085,15 +1787,16 @@ impl DesktopEngine {
         }
     }
 
-    /// Toggles the desktop-owned `enabled` flag for `platform`.
-    /// Persists locally first, syncs `platform_enabled && !local_ip_enabled` to the remote server,
-    /// keeps local state on failure, and quiet-seeds an immediate local poll when re-enabling a
-    /// platform whose Local IP toggle is saved on.
+    /// Toggles the global desktop-owned `enabled` flag for `platform`.
+    /// Persists locally first, syncs `platform_enabled && !local_ip_enabled` to the remote server
+    /// ONLY in `MonitoringMode::Radar`, keeps local state on failure, and quiet-seeds an immediate
+    /// local poll when re-enabling a platform whose local scraper toggle is saved on.
     pub async fn set_platform_enabled(
         &self,
         platform: Platform,
         enabled: bool,
     ) -> Result<PlatformSyncOutcome, String> {
+        let mode = self.monitoring_mode();
         let was_enabled = self
             .store
             .is_platform_enabled(platform)
@@ -1101,7 +1804,7 @@ impl DesktopEngine {
         self.store
             .set_platform_enabled(platform, enabled)
             .map_err(|e| e.to_string())?;
-        let local_ip_enabled = self.is_local_ip_enabled(platform);
+        let local_ip_enabled = self.is_local_ip_enabled(mode, platform);
 
         let reenabled_with_local_poll = !was_enabled && enabled && local_ip_enabled;
         if !enabled {
@@ -1111,20 +1814,25 @@ impl DesktopEngine {
         }
         self.notify_ui();
 
-        let desired = desired_server_platform_enabled(enabled, local_ip_enabled);
-        let outcome = self.sync_platform_desired_state(platform, desired).await;
+        let outcome = if mode == MonitoringMode::Radar {
+            let desired = desired_server_platform_enabled(enabled, local_ip_enabled);
+            self.sync_platform_desired_state(platform, desired).await
+        } else {
+            PlatformSyncOutcome::SavedLocallyOffline("non-radar mode".to_string())
+        };
 
         if reenabled_with_local_poll {
-            let _ = self.poll_local_fallback_once(platform).await;
+            let _ = self.poll_local_scraper_once(mode, platform).await;
         }
         Ok(outcome)
     }
 
-    /// Switches a platform's saved Local IP preference and syncs
-    /// `platform_enabled && !local_ip_enabled` to the Tailscale server, keeping local state
-    /// if the server is unreachable.
-    pub async fn set_platform_local_fallback(
+    /// Switches a platform's saved local scraper toggle for `mode`.
+    /// Only syncs `platform_enabled && !local_ip_enabled` to the Tailscale server in `Radar` mode;
+    /// never sends control requests to Rasid and never mutates another mode's toggles.
+    pub async fn set_platform_local_scraper(
         &self,
+        mode: MonitoringMode,
         platform: Platform,
         local_enabled: bool,
     ) -> Result<PlatformSyncOutcome, String> {
@@ -1133,12 +1841,28 @@ impl DesktopEngine {
             .is_platform_enabled(platform)
             .map_err(|e| e.to_string())?;
         self.store
-            .set_local_fallback(platform, local_enabled)
+            .set_local_scraper_enabled(mode, platform, local_enabled)
             .map_err(|e| e.to_string())?;
         self.notify_ui();
 
-        let desired = desired_server_platform_enabled(platform_enabled, local_enabled);
-        Ok(self.sync_platform_desired_state(platform, desired).await)
+        if mode == MonitoringMode::Radar {
+            let desired = desired_server_platform_enabled(platform_enabled, local_enabled);
+            Ok(self.sync_platform_desired_state(platform, desired).await)
+        } else {
+            Ok(PlatformSyncOutcome::SavedLocallyOffline(
+                "non-radar mode".to_string(),
+            ))
+        }
+    }
+
+    /// Switches a platform's saved Local IP preference in `MonitoringMode::Radar`.
+    pub async fn set_platform_local_fallback(
+        &self,
+        platform: Platform,
+        local_enabled: bool,
+    ) -> Result<PlatformSyncOutcome, String> {
+        self.set_platform_local_scraper(MonitoringMode::Radar, platform, local_enabled)
+            .await
     }
 
     /// Fetches a fresh `ServerHealthSnapshot` and reconciles only mismatched platforms against
@@ -1165,7 +1889,7 @@ impl DesktopEngine {
             .map_err(|e| SyncClientError::Http(e.to_string()))?;
         let fallbacks = self
             .store
-            .list_local_fallback()
+            .list_local_scraper_state(MonitoringMode::Radar)
             .map_err(|e| SyncClientError::Http(e.to_string()))?;
         let client = self.server_client(url)?;
 
@@ -1336,13 +2060,14 @@ impl DesktopEngine {
     }
 }
 
-/// Minimal adapter so `ScraperEngine` checks local dedup and saves local fallback health,
+/// Minimal adapter so `ScraperEngine` checks local dedup and saves mode-scoped local health,
 /// while actual job insertion (with filter evaluation & quiet hours) goes through `ingest_job`.
-struct LocalFallbackStoreAdapter {
+struct LocalScraperStoreAdapter {
     store: DesktopStore,
+    mode: MonitoringMode,
 }
 
-impl ScraperStore for LocalFallbackStoreAdapter {
+impl ScraperStore for LocalScraperStoreAdapter {
     fn has_job(&self, platform: Platform, external_id: &str) -> bool {
         self.store.has_job(platform, external_id).unwrap_or(false)
     }
@@ -1355,7 +2080,7 @@ impl ScraperStore for LocalFallbackStoreAdapter {
 
     fn save_health(&self, health: &PlatformHealth) -> Result<(), String> {
         self.store
-            .save_local_fallback_health(health)
+            .save_local_scraper_health(self.mode, health)
             .map_err(|e| e.to_string())
     }
 }
