@@ -2223,3 +2223,504 @@ fn inbox_detail_renders_refresh_button_and_status_chips_without_clipping() {
     assert!(has_elem(&rt, "detail-fetched-age"));
     assert!(has_elem_inside(&rt, "detail-top-bar", "refresh-detail-btn"));
 }
+
+fn make_live_job(
+    id: i64,
+    platform: Platform,
+    title: &str,
+    matched_profile_ids: Vec<i64>,
+) -> DesktopJob {
+    let now = Utc::now();
+    DesktopJob {
+        id,
+        server_seq_id: Some(100 + id),
+        source: JobSource::Server,
+        job: ScrapedJob {
+            platform,
+            external_id: format!("ext-{id}"),
+            title: title.to_string(),
+            description: format!("Description for {title}"),
+            url: format!("https://example.com/jobs/{id}"),
+            budget_min: Some(250.0),
+            budget_max: Some(500.0),
+            currency: Some("USD".into()),
+            budget_raw: Some("$250 - $500".into()),
+            category: Some("برمجة، تطوير المواقع والتطبيقات".into()),
+            skills: vec!["Rust".into()],
+            offers_count: Some(2),
+            project_type: Some(radar_core::ProjectType::Fixed),
+            renew_every: None,
+            renew_raw: None,
+            duration_raw: Some("7 days".into()),
+            duration_days: Some(7),
+            project_status: None,
+            client_metrics_json: None,
+            posted_at: Some(now),
+            posted_raw: Some("just now".into()),
+            scraped_at: now,
+        },
+        is_read: false,
+        is_bookmarked: false,
+        is_applied: false,
+        is_hidden: false,
+        is_matched: !matched_profile_ids.is_empty(),
+        matched_profile_ids,
+        notification_state: NotificationState::Dispatched,
+        detail_status: radar_core::DetailFetchStatus::Ready,
+        detail_fetched_at: Some(now),
+        detail_last_attempt_at: Some(now),
+        detail_error: None,
+    }
+}
+
+#[test]
+fn inbox_new_jobs_auto_insert_vs_defer_and_post_blur_note_states() {
+    use radar_desktop::ui::state::{NoteSaveState, should_defer_new_arrivals};
+
+    // At top and idle: auto-inserts immediately without raising banner.
+    let mut s = init_demo();
+    assert!(s.list_at_top);
+    assert!(!should_defer_new_arrivals(&s));
+    let inserted = s.ingest_ui_job(make_live_job(
+        50,
+        Platform::Mostaql,
+        "Idle Rust job",
+        vec![1],
+    ));
+    assert!(inserted);
+    assert!(s.pending_new_job_ids.is_empty());
+    assert_eq!(s.visible_jobs()[0].id, 50);
+
+    // Scrolled down: defers behind pending_new_job_ids.
+    s.list_at_top = false;
+    assert!(should_defer_new_arrivals(&s));
+    let deferred = s.ingest_ui_job(make_live_job(
+        51,
+        Platform::Mostaql,
+        "Scrolled job",
+        vec![1],
+    ));
+    assert!(!deferred);
+    assert_eq!(s.pending_new_job_ids.len(), 1);
+    assert!(s.pending_new_job_ids.contains(&51));
+    assert_eq!(s.visible_jobs()[0].id, 50);
+    s.flush_pending_new_jobs();
+    s.list_at_top = true;
+
+    // Open modals defer arrivals.
+    s.settings_open = true;
+    assert!(should_defer_new_arrivals(&s));
+    s.settings_open = false;
+
+    s.filter_form_open = true;
+    assert!(should_defer_new_arrivals(&s));
+    s.filter_form_open = false;
+
+    s.cmd_palette_open = true;
+    assert!(should_defer_new_arrivals(&s));
+    s.cmd_palette_open = false;
+
+    s.open_composer_for_job(50);
+    assert!(should_defer_new_arrivals(&s));
+    s.composer = None;
+
+    // Focused inline editor defers arrivals.
+    s.inline_editor_focused = true;
+    assert!(should_defer_new_arrivals(&s));
+    s.inline_editor_focused = false;
+
+    // #35 post-blur note states keep arrivals deferred even after focus leaves the note field.
+    for state in [
+        NoteSaveState::Unsaved,
+        NoteSaveState::Saving,
+        NoteSaveState::SaveFailed,
+    ] {
+        s.note_save_state = state;
+        assert!(
+            should_defer_new_arrivals(&s),
+            "expected deferral during post-blur state {state:?}"
+        );
+    }
+
+    // Returning to Clean or Saved resumes live auto-insertion.
+    for state in [NoteSaveState::Clean, NoteSaveState::Saved] {
+        s.note_save_state = state;
+        assert!(
+            !should_defer_new_arrivals(&s),
+            "expected no deferral during state {state:?}"
+        );
+    }
+}
+
+#[test]
+fn inbox_new_jobs_filtering_dedup_and_in_place_update() {
+    let mut s = init_demo();
+    s.list_at_top = false;
+    s.platform_filter = Some(Platform::Mostaql);
+
+    // Non-matching platform must not raise banner count.
+    assert!(!s.ingest_ui_job(make_live_job(
+        60,
+        Platform::Khamsat,
+        "Khamsat Rust",
+        vec![1]
+    )));
+    assert!(s.pending_new_job_ids.is_empty());
+
+    // Unmatched job (active profiles exist) must not raise banner count on Inbox tab.
+    assert!(!s.ingest_ui_job(make_live_job(61, Platform::Mostaql, "Unmatched", vec![])));
+    assert!(s.pending_new_job_ids.is_empty());
+
+    // Matching Mostaql job raises count to 1.
+    let mut j62 = make_live_job(62, Platform::Mostaql, "First title", vec![1]);
+    assert!(!s.ingest_ui_job(j62.clone()));
+    assert_eq!(s.pending_new_job_ids.len(), 1);
+
+    // Repeated Stage 2 event for same job.id deduplicates and keeps count at 1.
+    j62.job.title = "Updated Stage 2 title".into();
+    j62.job.offers_count = Some(9);
+    assert!(!s.ingest_ui_job(j62));
+    assert_eq!(s.pending_new_job_ids.len(), 1);
+
+    // Stage 2 update to already-visible job updates in place without raising banner or reordering.
+    let order_before: Vec<i64> = s.jobs.iter().map(|j| j.id).collect();
+    let mut vis_update = s.jobs.iter().find(|j| j.id == 1).unwrap().clone();
+    vis_update.job.description = "Stage 2 refreshed description".into();
+    assert!(s.ingest_ui_job(vis_update));
+    assert_eq!(s.pending_new_job_ids.len(), 1);
+    assert_eq!(
+        s.jobs.iter().map(|j| j.id).collect::<Vec<_>>(),
+        order_before
+    );
+    assert_eq!(
+        s.jobs.iter().find(|j| j.id == 1).unwrap().job.description,
+        "Stage 2 refreshed description"
+    );
+
+    // Flushed payload reflects the latest Stage 2 update for job 62.
+    s.flush_pending_new_jobs();
+    let revealed = s.jobs.iter().find(|j| j.id == 62).unwrap();
+    assert_eq!(revealed.job.title, "Updated Stage 2 title");
+    assert_eq!(revealed.job.offers_count, Some(9));
+
+    // Active search query excludes non-matching arrivals from the banner count.
+    s.search_query = TextEdit::new("rust");
+    s.refresh_search();
+    let mut non_match = make_live_job(63, Platform::Mostaql, "Design brochure", vec![1]);
+    non_match.job.skills = vec!["Figma".into()];
+    assert!(!s.ingest_ui_job(non_match));
+    assert!(s.pending_new_job_ids.is_empty());
+
+    assert!(!s.ingest_ui_job(make_live_job(
+        64,
+        Platform::Mostaql,
+        "Rust async CLI",
+        vec![1]
+    )));
+    assert_eq!(s.pending_new_job_ids.len(), 1);
+}
+
+#[test]
+fn inbox_new_jobs_reveal_preserves_selection_and_view_changes_flush() {
+    use radar_desktop::ui::state::NoteSaveState;
+
+    let env = Env {
+        system_dark: true,
+        scale: 1.0,
+    };
+    let mut s = init_demo();
+    s.selected_job_id = Some(2);
+    // Defer arrivals via #35 post-blur Unsaved state since the 3 demo jobs do not overflow vertically.
+    s.note_save_state = NoteSaveState::Unsaved;
+
+    let mut rt = Runtime::new(s, view, (1280.0, 800.0), env);
+    rt.poll = Some(poll);
+    rt.frame(0.0);
+    assert!(!has_elem(&rt, "inbox-new-jobs-banner"));
+
+    // Singular label for 1 pending job.
+    rt.update(|s, _| {
+        s.ingest_ui_job(make_live_job(70, Platform::Mostaql, "New Rust 70", vec![1]));
+    });
+    for _ in 0..4 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(has_elem(&rt, "inbox-new-jobs-banner"));
+    assert!(text_inside(&rt, "inbox-new-jobs-banner").contains("1 new job"));
+    assert!(!text_inside(&rt, "inbox-new-jobs-banner").contains("1 new jobs"));
+
+    // Plural label for 2 pending jobs.
+    rt.update(|s, _| {
+        s.ingest_ui_job(make_live_job(71, Platform::Mostaql, "New Rust 71", vec![1]));
+    });
+    for _ in 0..4 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(text_inside(&rt, "inbox-new-jobs-banner").contains("2 new jobs"));
+
+    // Clicking the banner reveals rows at the top while keeping selected_job_id locked to 2.
+    tap(&mut rt, "inbox-new-jobs-banner");
+    assert!(rt.state.pending_new_job_ids.is_empty());
+    assert!(!has_elem(&rt, "inbox-new-jobs-banner"));
+    assert_eq!(rt.state.selected_job_id, Some(2));
+    assert_eq!(rt.state.visible_jobs()[0].id, 71);
+    assert_eq!(rt.state.visible_jobs()[1].id, 70);
+
+    // Changing inbox tab, platform filter, project type filter, search, and sidebar view all flush.
+    rt.state.list_at_top = false;
+    rt.state
+        .ingest_ui_job(make_live_job(72, Platform::Mostaql, "New Rust 72", vec![1]));
+    assert_eq!(rt.state.pending_new_job_ids.len(), 1);
+    rt.state.set_inbox_tab(InboxTab::All);
+    assert!(rt.state.pending_new_job_ids.is_empty());
+
+    rt.state
+        .ingest_ui_job(make_live_job(73, Platform::Mostaql, "New Rust 73", vec![1]));
+    assert_eq!(rt.state.pending_new_job_ids.len(), 1);
+    rt.state.toggle_platform_filter(Platform::Mostaql);
+    assert!(rt.state.pending_new_job_ids.is_empty());
+
+    rt.state
+        .ingest_ui_job(make_live_job(74, Platform::Mostaql, "New Rust 74", vec![1]));
+    assert_eq!(rt.state.pending_new_job_ids.len(), 1);
+    rt.state
+        .set_project_type_filter(radar_core::ProjectTypeFilter::Fixed);
+    assert!(rt.state.pending_new_job_ids.is_empty());
+
+    rt.state
+        .ingest_ui_job(make_live_job(75, Platform::Mostaql, "New Rust 75", vec![1]));
+    assert_eq!(rt.state.pending_new_job_ids.len(), 1);
+    rt.state.clear_search();
+    assert!(rt.state.pending_new_job_ids.is_empty());
+
+    rt.state
+        .ingest_ui_job(make_live_job(76, Platform::Mostaql, "New Rust 76", vec![1]));
+    assert_eq!(rt.state.pending_new_job_ids.len(), 1);
+    rt.state.set_sidebar_view(SidebarView::Bookmarked);
+    assert!(rt.state.pending_new_job_ids.is_empty());
+
+    // Saving/deleting a filter profile flushes pending arrivals.
+    rt.state.set_sidebar_view(SidebarView::Inbox);
+    rt.state.platform_filter = None;
+    rt.state
+        .ingest_ui_job(make_live_job(77, Platform::Mostaql, "New Rust 77", vec![1]));
+    assert_eq!(rt.state.pending_new_job_ids.len(), 1);
+    rt.state.open_edit_filter(1);
+    rt.state.save_draft_profile();
+    assert!(rt.state.pending_new_job_ids.is_empty());
+    assert!(rt.state.jobs.iter().any(|j| j.id == 77));
+}
+
+#[test]
+fn inbox_new_jobs_live_store_notifications_decoupled() {
+    use radar_core::NotificationDispatchMode;
+    use radar_desktop::ui::state::NoteSaveState;
+    use std::sync::{Arc, Mutex};
+
+    struct DecoupledSink {
+        notified: Arc<Mutex<Vec<String>>>,
+        badges: Arc<Mutex<Vec<u32>>>,
+    }
+    impl radar_core::NotificationTraySink for DecoupledSink {
+        fn notify_job(&self, job: &ScrapedJob, _: &[String]) -> Result<(), String> {
+            self.notified.lock().unwrap().push(job.external_id.clone());
+            Ok(())
+        }
+        fn notify_job_summary(&self, _: Platform, _: usize) -> Result<(), String> {
+            Ok(())
+        }
+        fn notify_health_warning(&self, _: &radar_core::HealthWarning) -> Result<(), String> {
+            Ok(())
+        }
+        fn notify_admin_message(&self, _: &str, _: &str, _: Option<&str>) -> Result<(), String> {
+            Ok(())
+        }
+        fn notify_test(&self) -> Result<(), String> {
+            Ok(())
+        }
+        fn set_unread_badge(&self, c: u32) {
+            self.badges.lock().unwrap().push(c);
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("desktop.db");
+    let tokio_rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let notified = Arc::new(Mutex::new(Vec::new()));
+    let badges = Arc::new(Mutex::new(Vec::new()));
+    let store = radar_storage::DesktopStore::open(&db_path).unwrap();
+    let engine = radar_desktop::DesktopEngine::new(
+        store.clone(),
+        Arc::new(StubTransport),
+        Arc::new(radar_core::SystemClock),
+        Arc::new(DecoupledSink {
+            notified: Arc::clone(&notified),
+            badges: Arc::clone(&badges),
+        }),
+    );
+
+    let seed = make_live_job(1, Platform::Mostaql, "Initial Rust job", vec![]).job;
+    let first = engine
+        .ingest_job_with_mode(
+            &seed,
+            JobSource::Server,
+            Some(1),
+            NotificationDispatchMode::Live,
+        )
+        .unwrap()
+        .unwrap();
+
+    let mut state = AppState::from_engine(engine.clone(), tokio_rt.handle().clone(), true);
+    assert_eq!(state.jobs.len(), 1);
+    assert_eq!(state.selected_job_id, Some(first.id));
+    assert_eq!(state.unread_inbox_count, 1);
+
+    // Put UI into #35 post-blur Unsaved state so incoming live job must defer in the list.
+    state.inline_editor_focused = false;
+    state.note_save_state = NoteSaveState::Unsaved;
+
+    let mut incoming_scraped =
+        make_live_job(2, Platform::Mostaql, "Urgent live Rust job", vec![]).job;
+    incoming_scraped.external_id = "ext-live-2".into();
+    let second = engine
+        .ingest_job_with_mode(
+            &incoming_scraped,
+            JobSource::Server,
+            Some(2),
+            NotificationDispatchMode::Live,
+        )
+        .unwrap()
+        .unwrap();
+    state.reload_from_store();
+
+    // Notifications and tray badge fired immediately while the UI list held back reflow.
+    assert!(notified.lock().unwrap().contains(&"ext-live-2".to_string()));
+    assert_eq!(badges.lock().unwrap().last().copied(), Some(2));
+    assert_eq!(state.unread_inbox_count, 2);
+    assert_eq!(state.jobs.len(), 1);
+    assert_eq!(state.pending_new_job_ids.len(), 1);
+    assert!(state.pending_new_job_ids.contains(&second.id));
+    assert_eq!(state.selected_job_id, Some(first.id));
+
+    // Stage 2 update to the already-visible first job updates in place without raising count.
+    let mut updated_first = seed.clone();
+    updated_first.description = "Updated from Stage 2".into();
+    let server_job = radar_core::ServerJob {
+        seq_id: 1,
+        job: updated_first,
+        detail_status: radar_core::DetailFetchStatus::Ready,
+        detail_fetched_at: Some(Utc::now()),
+        detail_last_attempt_at: Some(Utc::now()),
+        detail_error: None,
+    };
+    store
+        .upsert_server_job(
+            &server_job,
+            JobSource::Server,
+            &[],
+            NotificationState::NotMatched,
+        )
+        .unwrap();
+    state.reload_from_store();
+    assert_eq!(state.pending_new_job_ids.len(), 1);
+    assert_eq!(state.jobs[0].job.description, "Updated from Stage 2");
+
+    // Flushing reveals the deferred job and preserves selected_job_id.
+    state.flush_pending_new_jobs();
+    assert!(state.pending_new_job_ids.is_empty());
+    assert_eq!(state.jobs.len(), 2);
+    assert_eq!(state.selected_job_id, Some(first.id));
+}
+
+#[test]
+fn inbox_new_jobs_banner_layout_and_scroll_tracking_at_960x620_and_1280x800() {
+    let env = Env {
+        system_dark: true,
+        scale: 1.0,
+    };
+
+    for (w, h) in [(960.0_f32, 620.0_f32), (1280.0_f32, 800.0_f32)] {
+        let mut s = init_demo();
+        s.list_at_top = false;
+        for id in [80_i64, 81, 82] {
+            s.ingest_ui_job(make_live_job(
+                id,
+                Platform::Mostaql,
+                &format!("Rust listing {id}"),
+                vec![1],
+            ));
+        }
+
+        let mut rt = Runtime::new(s, view, (w, h), env);
+        rt.poll = Some(poll);
+        rt.frame(0.0);
+
+        let top_rect = rect_of(&rt, "inbox-list-top");
+        let strip_rect = rect_of(&rt, "inbox-new-jobs-strip");
+        let banner_rect = rect_of(&rt, "inbox-new-jobs-banner");
+        let scroll_rect = rect_of(&rt, "inbox-list-scroll");
+        let pane_rect = rect_of(&rt, "inbox-list-pane");
+
+        assert!(banner_rect[2] > 0.0 && banner_rect[3] > 0.0);
+        assert!(
+            strip_rect[1] >= top_rect[1] + top_rect[3] - 0.5,
+            "banner strip overlapped header at {w}x{h}: strip={strip_rect:?} top={top_rect:?}"
+        );
+        assert!(
+            scroll_rect[1] >= strip_rect[1] + strip_rect[3] - 0.5,
+            "banner strip overlapped list scroll viewport at {w}x{h}: strip={strip_rect:?} scroll={scroll_rect:?}"
+        );
+        assert!(
+            banner_rect[0] >= pane_rect[0] - 0.5
+                && banner_rect[0] + banner_rect[2] <= pane_rect[0] + pane_rect[2] + 0.5,
+            "banner overflowed list pane horizontally at {w}x{h}: banner={banner_rect:?} pane={pane_rect:?}"
+        );
+        assert!(text_inside(&rt, "inbox-new-jobs-banner").contains("3 new jobs"));
+    }
+
+    // Real scroll viewport offset tracking toggles `list_at_top` around LIST_AT_TOP_THRESHOLD_PX.
+    let mut s = init_demo();
+    for id in 200_i64..220 {
+        s.jobs.push(make_live_job(
+            id,
+            Platform::Mostaql,
+            &format!("Scrollable job {id}"),
+            vec![1],
+        ));
+    }
+    let mut rt = Runtime::new(s, view, (1280.0, 800.0), env);
+    rt.poll = Some(poll);
+    rt.frame(0.0);
+    assert!(rt.state.list_at_top);
+
+    rt.update(|_, tx| tx.scroll_to_y("inbox-list-scroll", 120.0));
+    for _ in 0..4 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(!rt.state.list_at_top);
+
+    rt.update(|s, _| {
+        s.ingest_ui_job(make_live_job(
+            999,
+            Platform::Mostaql,
+            "Deferred while scrolled",
+            vec![1],
+        ));
+    });
+    for _ in 0..4 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(has_elem(&rt, "inbox-new-jobs-banner"));
+
+    tap(&mut rt, "inbox-new-jobs-banner");
+    for _ in 0..25 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(rt.state.pending_new_job_ids.is_empty());
+    assert!(!has_elem(&rt, "inbox-new-jobs-banner"));
+    assert!(rt.state.list_at_top);
+    assert_eq!(rt.state.visible_jobs()[0].id, 999);
+}
