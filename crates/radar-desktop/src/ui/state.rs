@@ -42,7 +42,34 @@ use std::sync::{
 pub const TOAST_TIMEOUT_SECS: f64 = 3.2;
 /// Maximum matching rows loaded per full-archive SQLite FTS5 search query.
 pub const SEARCH_RESULT_LIMIT: usize = 500;
+/// Scroll-top tolerance in logical pixels for treating the Inbox list as idle at the top (#34).
+pub const LIST_AT_TOP_THRESHOLD_PX: f32 = 4.0;
 const TOAST_WAKE_KEY: WakeKey = WakeKey::new(0x5241_4441_5200_0001);
+
+/// Inline private-note auto-save state (#30 / #35, ADR 0001).
+/// Deferred Inbox arrivals stay paused during `Unsaved`, `Saving`, and `SaveFailed` even after blur.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum NoteSaveState {
+    #[default]
+    Clean,
+    Unsaved,
+    Saving,
+    Saved,
+    SaveFailed,
+}
+
+/// Returns `true` when live incoming jobs must be buffered behind the Inbox "N new jobs" banner
+/// instead of immediately reflowing the visible list (#34, ADR 0001).
+pub fn should_defer_new_arrivals(s: &AppState) -> bool {
+    !s.list_at_top
+        || s.has_open_modal()
+        || s.inline_editor_focused
+        || s.search_query.focused
+        || matches!(
+            s.note_save_state,
+            NoteSaveState::Unsaved | NoteSaveState::Saving | NoteSaveState::SaveFailed
+        )
+}
 
 /// Primary sidebar navigation items.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -394,6 +421,14 @@ pub struct AppState {
     pub unread_inbox_count: u32,
     pub alerts_paused: bool,
 
+    // Deferred live Inbox arrivals state (#34)
+    pub pending_new_job_ids: BTreeSet<i64>,
+    deferred_jobs: BTreeMap<i64, DesktopJob>,
+    pub list_at_top: bool,
+    pub inline_editor_focused: bool,
+    pub note_save_state: NoteSaveState,
+    has_loaded_initial_jobs: bool,
+
     // Appearance
     pub theme_mode: ThemeMode,
     pub reduce_motion: bool,
@@ -548,6 +583,12 @@ impl AppState {
             selected_job_id: None,
             unread_inbox_count: 0,
             alerts_paused: false,
+            pending_new_job_ids: BTreeSet::new(),
+            deferred_jobs: BTreeMap::new(),
+            list_at_top: true,
+            inline_editor_focused: false,
+            note_save_state: NoteSaveState::Clean,
+            has_loaded_initial_jobs: false,
             theme_mode: ThemeMode::Auto,
             reduce_motion: false,
             settings_open: false,
@@ -652,7 +693,7 @@ impl AppState {
         s.engine = Some(engine);
         s.tokio_handle = Some(tokio_handle);
         s.kwallet_ready = kwallet_ready;
-        s.reload_from_store();
+        s.reload_from_store_immediate();
         s
     }
 
@@ -1093,6 +1134,14 @@ impl AppState {
     }
 
     pub fn reload_from_store(&mut self) {
+        self.reload_from_store_inner(false);
+    }
+
+    pub fn reload_from_store_immediate(&mut self) {
+        self.reload_from_store_inner(true);
+    }
+
+    fn reload_from_store_inner(&mut self, flush_pending: bool) {
         let Some(engine) = self.engine.clone() else {
             return;
         };
@@ -1100,13 +1149,20 @@ impl AppState {
             self.profiles = profiles;
         }
         if let Ok(jobs) = engine.store.list_jobs(JobListFilter::AllVisible, None, 500) {
-            self.jobs = jobs;
-            if self.search_query.text.trim().is_empty() {
-                self.search_results = None;
-                self.search_error = None;
-                self.ensure_valid_selection();
+            if flush_pending {
+                self.has_loaded_initial_jobs = true;
+                self.pending_new_job_ids.clear();
+                self.deferred_jobs.clear();
+                self.jobs = jobs;
+                if self.search_query.text.trim().is_empty() {
+                    self.search_results = None;
+                    self.search_error = None;
+                    self.ensure_valid_selection();
+                } else {
+                    self.refresh_search();
+                }
             } else {
-                self.refresh_search();
+                self.apply_store_jobs(jobs);
             }
         }
         // Only hold the full dry-run archive while the Filter Profile modal is open.
@@ -1270,6 +1326,20 @@ impl AppState {
         resolve_detail_refresh_route(self.monitoring_mode, local_ip)
     }
 
+    /// Returns `true` when any modal dialog or palette overlay is currently open.
+    pub fn has_open_modal(&self) -> bool {
+        self.settings_open
+            || self.filter_form_open
+            || self.cmd_palette_open
+            || self.composer.is_some()
+            || self.gemini_privacy_dialog_open
+            || self.sys_prompt_editor.is_some()
+            || self.tpl_editor.is_some()
+            || self.confirm_delete_filter.is_some()
+    }
+
+    /// Updates an already-loaded job in place without reordering the list or raising the
+    /// deferred-arrivals banner. When #30 adds an in-memory note draft buffer, preserve it here.
     fn apply_refreshed_job(&mut self, updated: DesktopJob) {
         if let Some(slot) = self.jobs.iter_mut().find(|j| j.id == updated.id) {
             *slot = updated.clone();
@@ -1277,8 +1347,168 @@ impl AppState {
         if let Some(results) = &mut self.search_results
             && let Some(slot) = results.iter_mut().find(|j| j.id == updated.id)
         {
+            *slot = updated.clone();
+        }
+        if let Some(slot) = self.deferred_jobs.get_mut(&updated.id) {
             *slot = updated;
         }
+    }
+
+    fn merge_deferred_jobs_into_list(&mut self) {
+        self.pending_new_job_ids.clear();
+        if self.deferred_jobs.is_empty() {
+            return;
+        }
+        let existing_ids: BTreeSet<i64> = self.jobs.iter().map(|j| j.id).collect();
+        let buffered = std::mem::take(&mut self.deferred_jobs);
+        let mut added = false;
+        for (id, job) in buffered {
+            if existing_ids.contains(&id) {
+                self.apply_refreshed_job(job);
+            } else {
+                self.jobs.push(job);
+                added = true;
+            }
+        }
+        if added {
+            // Match `DesktopStore::list_jobs` ordering: `COALESCE(posted_at, scraped_at) DESC, id DESC`.
+            self.jobs.sort_by(|a, b| {
+                let ta = a.job.posted_at.unwrap_or(a.job.scraped_at);
+                let tb = b.job.posted_at.unwrap_or(b.job.scraped_at);
+                tb.cmp(&ta).then_with(|| b.id.cmp(&a.id))
+            });
+        }
+    }
+
+    /// Merges a single incoming or updated job into UI state, deferring new rows behind
+    /// `pending_new_job_ids` when [`should_defer_new_arrivals`] is `true` (#34).
+    ///
+    /// Returns `true` if the row was inserted immediately or updated in place without raising the banner.
+    pub fn ingest_ui_job(&mut self, incoming: DesktopJob) -> bool {
+        let id = incoming.id;
+        // Stage 2 / detail updates to an already-loaded job update in place without raising the banner.
+        if self.jobs.iter().any(|j| j.id == id) {
+            self.apply_refreshed_job(incoming);
+            self.refresh_unread_count();
+            return true;
+        }
+
+        if should_defer_new_arrivals(self) {
+            let matches = self.job_matches_active_view_and_search(&incoming);
+            self.deferred_jobs.insert(id, incoming);
+            if matches {
+                self.pending_new_job_ids.insert(id);
+            }
+            self.refresh_unread_count();
+            return false;
+        }
+
+        if !self.deferred_jobs.is_empty() || !self.pending_new_job_ids.is_empty() {
+            self.merge_deferred_jobs_into_list();
+        }
+        self.pending_new_job_ids.remove(&id);
+        self.deferred_jobs.remove(&id);
+        self.jobs.insert(0, incoming);
+        if !self.search_query.text.trim().is_empty() {
+            self.refresh_search();
+        } else {
+            self.ensure_valid_selection();
+        }
+        self.refresh_unread_count();
+        true
+    }
+
+    fn apply_store_jobs(&mut self, store_jobs: Vec<DesktopJob>) {
+        if !self.has_loaded_initial_jobs || !should_defer_new_arrivals(self) {
+            self.has_loaded_initial_jobs = true;
+            self.pending_new_job_ids.clear();
+            self.deferred_jobs.clear();
+            self.jobs = store_jobs;
+            if self.search_query.text.trim().is_empty() {
+                self.search_results = None;
+                self.search_error = None;
+                self.ensure_valid_selection();
+            } else {
+                self.refresh_search();
+            }
+            return;
+        }
+
+        let existing_ids: BTreeSet<i64> = self.jobs.iter().map(|j| j.id).collect();
+        // Guard against older rows sliding into the 500-row window when a visible row is hidden.
+        let min_loaded_id = (self.jobs.len() >= 500)
+            .then(|| self.jobs.iter().map(|j| j.id).min())
+            .flatten();
+
+        for incoming in store_jobs {
+            if existing_ids.contains(&incoming.id) {
+                self.apply_refreshed_job(incoming);
+            } else if min_loaded_id.is_none_or(|min_id| incoming.id > min_id) {
+                let matches = self.job_matches_active_view_and_search(&incoming);
+                let id = incoming.id;
+                self.deferred_jobs.insert(id, incoming);
+                if matches {
+                    self.pending_new_job_ids.insert(id);
+                }
+            }
+        }
+    }
+
+    /// Clears deferred arrival counts and immediately reveals all buffered jobs, keeping
+    /// `selected_job_id` locked to the same job when it remains visible (#34).
+    pub fn flush_pending_new_jobs(&mut self) {
+        self.pending_new_job_ids.clear();
+        if let Some(engine) = self.engine.clone() {
+            self.deferred_jobs.clear();
+            if let Ok(jobs) = engine.store.list_jobs(JobListFilter::AllVisible, None, 500) {
+                self.jobs = jobs;
+                self.has_loaded_initial_jobs = true;
+            }
+            if let Ok(count) = engine.store.unread_inbox_count() {
+                self.unread_inbox_count = count;
+            }
+        } else {
+            self.merge_deferred_jobs_into_list();
+        }
+        if self.search_query.text.trim().is_empty() {
+            self.search_results = None;
+            self.search_error = None;
+            self.ensure_valid_selection();
+        } else {
+            self.refresh_search();
+        }
+    }
+
+    /// Switches the primary sidebar view and flushes any deferred arrivals cleanly (#34).
+    pub fn set_sidebar_view(&mut self, view: SidebarView) {
+        self.sidebar_view = view;
+        self.flush_pending_new_jobs();
+        if view == SidebarView::Applications {
+            self.refresh_applications_search();
+        }
+    }
+
+    /// Switches the active Inbox tab and flushes any deferred arrivals cleanly (#34).
+    pub fn set_inbox_tab(&mut self, tab: InboxTab) {
+        self.inbox_tab = tab;
+        self.flush_pending_new_jobs();
+    }
+
+    /// Toggles the sidebar platform filter and flushes any deferred arrivals cleanly (#34).
+    pub fn toggle_platform_filter(&mut self, platform: Platform) {
+        self.platform_filter = if self.platform_filter == Some(platform) {
+            None
+        } else {
+            Some(platform)
+        };
+        self.flush_pending_new_jobs();
+        self.refresh_applications_search();
+    }
+
+    /// Updates the Inbox project type filter and flushes any deferred arrivals cleanly (#34).
+    pub fn set_project_type_filter(&mut self, filter: ProjectTypeFilter) {
+        self.project_type_filter = filter;
+        self.flush_pending_new_jobs();
     }
 
     /// Drains completed background Stage 2 detail refresh outcomes into UI state (#29).
@@ -1521,6 +1751,18 @@ impl AppState {
         }
     }
 
+    fn job_matches_active_view_and_search(&self, j: &DesktopJob) -> bool {
+        if !self.job_matches_current_view(j, self.has_active_filters()) {
+            return false;
+        }
+        let parsed = parse_search_query(&self.search_query.text);
+        if parsed.is_empty() {
+            return true;
+        }
+        let hay = build_search_text_norm(&j.job.title, &j.job.description, &j.job.skills);
+        parsed.matches_normalized(&hay, j.job.platform)
+    }
+
     /// Executes normalized full-archive search via `DesktopStore` (FTS5 trigram + escaped `LIKE`).
     /// When running without a live `DesktopEngine` (headless demo/snapshot mode), uses the exact
     /// same `radar_storage::search` tokenizer and normalization helper.
@@ -1574,7 +1816,7 @@ impl AppState {
         self.search_query = TextEdit::new("");
         self.search_results = None;
         self.search_error = None;
-        self.ensure_valid_selection();
+        self.flush_pending_new_jobs();
     }
 
     /// Executes normalized search across `Applications` (`Sent` and `Drafts`) using the shared
@@ -1918,7 +2160,7 @@ impl AppState {
         self.platform_filter = None;
         self.settings_open = false;
         self.close_filter_form();
-        self.reload_from_store();
+        self.reload_from_store_immediate();
         if let Some(key) = job_key
             && let Some(job) = self.jobs.iter().find(|j| j.job.composite_key() == key)
         {
@@ -1977,9 +2219,10 @@ impl AppState {
         let updated = profile.clone();
         if let Some(engine) = self.engine.clone() {
             let _ = engine.store.update_filter_profile(&updated);
-            self.reload_from_store();
+            self.reload_from_store_immediate();
             engine.refresh_unread_badge();
         } else {
+            self.merge_deferred_jobs_into_list();
             self.reevaluate_local_jobs();
             self.refresh_unread_count();
             self.ensure_valid_selection();
@@ -2008,10 +2251,11 @@ impl AppState {
         };
         if let Some(engine) = self.engine.clone() {
             let _ = engine.store.delete_filter_profile(id);
-            self.reload_from_store();
+            self.reload_from_store_immediate();
             engine.refresh_unread_badge();
         } else {
             self.profiles.retain(|p| p.id != id);
+            self.merge_deferred_jobs_into_list();
             self.reevaluate_local_jobs();
             self.refresh_unread_count();
             self.ensure_valid_selection();
@@ -2032,7 +2276,7 @@ impl AppState {
                     Ok(saved) => {
                         self.close_filter_form();
                         self.push_toast(format!("Created \"{}\"", saved.name), None);
-                        self.reload_from_store();
+                        self.reload_from_store_immediate();
                         engine.refresh_unread_badge();
                     }
                     Err(err) => self.push_toast(format!("Save failed: {err}"), None),
@@ -2042,7 +2286,7 @@ impl AppState {
                     Ok(()) => {
                         self.close_filter_form();
                         self.push_toast(format!("Saved \"{}\"", profile.name), None);
-                        self.reload_from_store();
+                        self.reload_from_store_immediate();
                         engine.refresh_unread_badge();
                     }
                     Err(err) => self.push_toast(format!("Update failed: {err}"), None),
@@ -2062,6 +2306,7 @@ impl AppState {
                 self.push_toast(format!("Saved \"{name}\""), None);
             }
             self.filter_form_open = false;
+            self.merge_deferred_jobs_into_list();
             self.reevaluate_local_jobs();
             self.refresh_unread_count();
             self.ensure_valid_selection();

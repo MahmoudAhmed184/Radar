@@ -1,12 +1,12 @@
 use crate::engine::DetailRefreshRoute;
-use crate::ui::state::{AppState, InboxTab, SidebarView};
+use crate::ui::state::{AppState, InboxTab, LIST_AT_TOP_THRESHOLD_PX, SidebarView};
 use crate::ui::theme::{
     DETAIL_TITLE, accent_amber, accent_blue, bookmark_icon, empty_state, pill_kit, platform_tile,
     status_dot,
 };
 use chrono::{DateTime, Utc};
 use radar_core::{DesktopJob, DetailFetchStatus, ProjectType, ProjectTypeFilter, ScrapedJob};
-use rune::{Cx, Direction, El, ScrollSpec, Tx, col, el, icon, row, spacer, text};
+use rune::{Cx, Direction, El, ScrollPos, ScrollSpec, Tx, col, el, icon, row, spacer, text};
 use rune_kit::{
     Badge, BadgeVariant, Button, ButtonVariant, Callout, ControlSize, Divider, IconButton,
     IconButtonVariant, Keybind, Kit, ScrollBar, SegmentedControl, Spinner, TextInput,
@@ -185,6 +185,54 @@ fn format_budget_short(job: &DesktopJob) -> String {
     }
 }
 
+fn format_new_jobs_label(count: usize) -> String {
+    if count == 1 {
+        "1 new job".to_string()
+    } else {
+        format!("{count} new jobs")
+    }
+}
+
+/// Compact inline OpenCode-styled reveal pill shown above the Inbox list when live arrivals are
+/// deferred behind reading, modal, or inline-editor/note-save states (#34, ADR 0001).
+fn new_jobs_banner(count: usize, k: &Kit) -> El {
+    let label = format_new_jobs_label(count);
+    let fill = k.c.info.bg;
+    let ring = k.c.info.border;
+    let fg = k.c.info.fg;
+    let ic_color = k.c.info.icon;
+    let hover = k.alpha(fg, if k.dark { 0.14 } else { 0.08 });
+    let pressed = k.alpha(fg, if k.dark { 0.22 } else { 0.14 });
+    let btn = Button::new(label)
+        .icon(&ic::ARROW_UP)
+        .variant(ButtonVariant::Outline)
+        .control_size(ControlSize::Small)
+        .skin_with(move |mut skin| {
+            skin.fill = fill;
+            skin.ring = Some((0.75, ring));
+            skin.hover = hover;
+            skin.pressed = pressed;
+            skin.ink = fg;
+            skin.icon = ic_color;
+            skin
+        })
+        .on_press(|st: &mut AppState, tx: &mut Tx| {
+            st.flush_pending_new_jobs();
+            tx.scroll_to("inbox-list-scroll", 0.0, 0.0);
+        })
+        .build(k)
+        .key("inbox-new-jobs-banner")
+        .w_full()
+        .radius(k.radius.lg);
+    col()
+        .key("inbox-new-jobs-strip")
+        .w_full()
+        .min_w(0.0)
+        .px(8.0)
+        .pt(8.0)
+        .child(btn)
+}
+
 fn inbox_pill_btn(
     key: &'static str,
     label: &'static str,
@@ -201,8 +249,7 @@ fn inbox_pill_btn(
         .control_size(ControlSize::Small)
         .pressed(active)
         .on_press(move |s: &mut AppState| {
-            s.inbox_tab = target;
-            s.refresh_search();
+            s.set_inbox_tab(target);
         })
         .build(k)
         .key(key)
@@ -462,7 +509,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>, k: &Kit, compact: bool, integra
         .trailing(search_trailing)
         .on_edit(|st: &mut AppState| &mut st.search_query)
         .on_change(|st: &mut AppState, _| {
-            st.refresh_search();
+            st.flush_pending_new_jobs();
         })
         .build(k)
         .key("job-search-input");
@@ -528,8 +575,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>, k: &Kit, compact: bool, integra
         .segment_key(2, "inbox-pt-recurring")
         .fit()
         .on_pick(|st: &mut AppState, i: usize, _: &mut Tx| {
-            st.project_type_filter = ProjectTypeFilter::from_index(i);
-            st.ensure_valid_selection();
+            st.set_project_type_filter(ProjectTypeFilter::from_index(i));
         })
         .build(&pt_k);
         list_top = list_top.child(pills).child(pt_seg);
@@ -712,19 +758,26 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>, k: &Kit, compact: bool, integra
             .scroll(ScrollSpec {
                 stick_bottom: false,
             })
+            .on_scroll_offset_state(|st: &mut AppState, pos: ScrollPos, tx: &mut Tx| {
+                st.list_at_top = pos.offset[1] <= LIST_AT_TOP_THRESHOLD_PX;
+                tx.live_only();
+            })
             .child(rows)
             .scroll_bar(k)
     };
 
-    let list_pane = col()
+    let mut list_pane = col()
         .key("inbox-list-pane")
         .w(list_w)
         .h_full()
         .min_w(0.0)
         .min_h(0.0)
         .child(list_top)
-        .child(Divider::horizontal().build(k))
-        .child(list_body);
+        .child(Divider::horizontal().build(k));
+    if !s.pending_new_job_ids.is_empty() {
+        list_pane = list_pane.child(new_jobs_banner(s.pending_new_job_ids.len(), k));
+    }
+    list_pane = list_pane.child(list_body);
 
     let selected = s
         .selected_job_id

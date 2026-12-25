@@ -56,17 +56,7 @@ fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
 
     // Single-key reading shortcuts apply only when no modal/input is capturing typing.
-    if s.settings_open
-        || s.filter_form_open
-        || s.cmd_palette_open
-        || s.composer.is_some()
-        || s.gemini_privacy_dialog_open
-        || s.sys_prompt_editor.is_some()
-        || s.tpl_editor.is_some()
-        || s.confirm_delete_filter.is_some()
-        || s.search_query.focused
-        || s.applications_search_query.focused
-    {
+    if s.has_open_modal() || s.search_query.focused || s.applications_search_query.focused {
         return false;
     }
     match &ev.key {
@@ -297,6 +287,31 @@ fn main() {
                 if let Some(j) = s.jobs.iter_mut().find(|j| j.id == 1) {
                     j.detail_status = radar_core::DetailFetchStatus::Deferred;
                     j.detail_error = Some("Deferred during quiet hours".to_string());
+                }
+            }),
+            ("inbox-new-jobs", |s: &mut AppState| {
+                s.seed_demo_data();
+                s.list_at_top = false;
+                for id in [101_i64, 102, 103] {
+                    let mut dj = s.jobs[0].clone();
+                    dj.id = id;
+                    dj.is_read = false;
+                    dj.job.external_id = format!("99{id}");
+                    dj.job.title = format!("Live deferred Rust job #{id}");
+                    s.ingest_ui_job(dj);
+                }
+            }),
+            ("inbox-new-jobs-light", |s: &mut AppState| {
+                s.seed_demo_data();
+                s.theme_mode = ThemeMode::Light;
+                s.list_at_top = false;
+                for id in [101_i64, 102, 103] {
+                    let mut dj = s.jobs[0].clone();
+                    dj.id = id;
+                    dj.is_read = false;
+                    dj.job.external_id = format!("99{id}");
+                    dj.job.title = format!("Live deferred Rust job #{id}");
+                    s.ingest_ui_job(dj);
                 }
             }),
             ("settings", |s: &mut AppState| {
