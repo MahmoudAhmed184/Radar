@@ -94,6 +94,7 @@ fn tracked_top_bar_controls_fit_at_960x620_compact_layout() {
         "prefill-btn",
         "prefill-split-divider",
         "prefill-menu-btn",
+        "propose-btn",
         "prompt-split",
         "prompt-split-btn",
         "prompt-split-divider",

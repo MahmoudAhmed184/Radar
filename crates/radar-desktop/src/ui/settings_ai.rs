@@ -16,14 +16,20 @@ use rune_kit::{
 };
 use rune_theme_opencode::icons as ic;
 
-/// Secondary **Prompt** split button in the Inbox reading pane top bar next to **Open** (#21, ADR 0001).
+/// Secondary **Prompt** split button in the Inbox reading pane top bar (#21).
 ///
 /// - Main segment runs the active prompt template (copying rendered prompt via `PromptActionSink`),
-///   or opens Add template when zero templates exist.
+///   or opens Add template when zero templates exist. Collapses to icon-only when `compact`.
 /// - Permanent vertical divider separates main action and chevron menu toggle.
 /// - Dropdown lists saved prompt templates (checkmark on active, inline edit icon without running),
-///   followed by **Open Propose…**, **Add template**, and **Manage prompts…**.
-pub fn prompt_split_button(s: &AppState, job_id: i64, k: &Kit, layer: &mut Vec<El>) -> El {
+///   followed by **Add template** and **Manage prompts…**.
+pub fn prompt_split_button(
+    s: &AppState,
+    job_id: i64,
+    compact: bool,
+    k: &Kit,
+    layer: &mut Vec<El>,
+) -> El {
     let active_tpl = s.active_prompt_template();
     let active_id = active_tpl.map(|t| t.id);
     let main_help = match active_tpl {
@@ -33,7 +39,7 @@ pub fn prompt_split_button(s: &AppState, job_id: i64, k: &Kit, layer: &mut Vec<E
     let menu_open = s.prompt_menu_open;
 
     let palette = SplitButtonPalette::neutral(k);
-    let main_btn = Button::new("Prompt")
+    let mut main_btn = Button::new(if compact { "" } else { "Prompt" })
         .icon(&ic::PROMPT)
         .variant(ButtonVariant::Ghost)
         .control_size(ControlSize::Regular)
@@ -44,6 +50,9 @@ pub fn prompt_split_button(s: &AppState, job_id: i64, k: &Kit, layer: &mut Vec<E
         .key("prompt-split-btn")
         .label(main_help)
         .radius(0.0);
+    if compact {
+        main_btn = main_btn.w(28.0).px(0.0);
+    }
 
     let chev_btn = Button::new("")
         .icon(&ic::CHEVRON_DOWN)
@@ -159,16 +168,6 @@ pub fn prompt_split_button(s: &AppState, job_id: i64, k: &Kit, layer: &mut Vec<E
 
     menu_body = menu_body
         .child(el().py(2.0).child(Divider::horizontal().build(k)))
-        .child(split_menu_item(
-            "prompt-menu-propose",
-            "Open Propose…",
-            &ic::PENCIL_LINE,
-            k,
-            move |st: &mut AppState| {
-                st.prompt_menu_open = false;
-                st.open_composer_for_job(job_id);
-            },
-        ))
         .child(split_menu_item(
             "prompt-menu-add-template",
             "Add template",

@@ -924,7 +924,7 @@ pub fn view(
                 .key("track-job-btn")
         };
 
-        // Reading pane top bar: [tile] Platform on left + optional draft badge + Track + Refresh details + Prefill + Prompt + Open on right.
+        // Reading pane top bar: [tile] Platform on left + optional draft badge + Track + Refresh + Prefill + Propose + Prompt + Open on right.
         let mut detail_top = row()
             .key("detail-top-bar")
             .w_full()
@@ -932,14 +932,18 @@ pub fn view(
             .px(if compact { 12.0 } else { 24.0 })
             .gap(if compact { 4.0 } else { 8.0 })
             .center_y()
-            .child(platform_tile(item.job.platform, 16.0, k))
             .child(
+                platform_tile(item.job.platform, 16.0, k).label(item.job.platform.display_name()),
+            );
+        if !compact {
+            detail_top = detail_top.child(
                 text(item.job.platform.display_name())
                     .font(k.ty.ui_medium)
                     .color(k.c.text_muted)
                     .single_line(),
-            )
-            .child(spacer());
+            );
+        }
+        detail_top = detail_top.child(spacer());
         if draft_count > 0 {
             let label = if draft_count == 1 {
                 "1 draft".to_string()
@@ -983,6 +987,7 @@ pub fn view(
                 .build(k)
                 .key("refresh-detail-btn")
         };
+        let neutral_btn = crate::ui::theme::SplitButtonPalette::neutral(k);
         let detail_top = detail_top
             .child(track_btn)
             .child(refresh_btn)
@@ -993,8 +998,28 @@ pub fn view(
                 k,
                 layer,
             ))
+            .child(
+                Button::new("Propose")
+                    .icon(&ic::PENCIL_LINE)
+                    .variant(ButtonVariant::Ghost)
+                    .control_size(ControlSize::Regular)
+                    .help("Open proposal composer")
+                    .skin_with(move |mut skin| {
+                        skin.fill = neutral_btn.fill;
+                        skin.hover = neutral_btn.hover;
+                        skin.pressed = neutral_btn.pressed;
+                        skin.ink = neutral_btn.ink;
+                        skin.icon = neutral_btn.icon;
+                        skin.ring = Some((neutral_btn.border_width, neutral_btn.border));
+                        skin
+                    })
+                    .on_press(move |st: &mut AppState| st.open_composer_for_job(item_id))
+                    .build(k)
+                    .key("propose-btn")
+                    .label("Propose"),
+            )
             .child(crate::ui::settings_ai::prompt_split_button(
-                s, item_id, k, layer,
+                s, item_id, compact, k, layer,
             ))
             .child(
                 IconButton::new(&ic::SQUARE_ARROW_TOP_RIGHT)
