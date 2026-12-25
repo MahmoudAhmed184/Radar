@@ -33,7 +33,6 @@ pub struct QuickApplyPreviewState {
 pub struct QuickApplyAlreadyAppliedDialog {
     pub job_id: i64,
     pub job_title: String,
-    pub from_preview: bool,
 }
 
 /// Pending confirmation when an active `queued` draft has `user_edited = 1`.
@@ -41,7 +40,6 @@ pub struct QuickApplyAlreadyAppliedDialog {
 pub struct QuickApplyOverwriteDialog {
     pub job_id: i64,
     pub job_title: String,
-    pub existing_draft_id: i64,
 }
 
 /// Background completion event delivered from the `#14` bridge transport.
@@ -601,7 +599,6 @@ impl AppState {
             self.quick_apply_already_applied = Some(QuickApplyAlreadyAppliedDialog {
                 job_id: job.id,
                 job_title: job.job.title,
-                from_preview: false,
             });
             return;
         }
@@ -657,11 +654,10 @@ impl AppState {
                     mark_job_read: true,
                 });
             match queued {
-                Ok(QueueQuickApplyResult::BlockedByUserEdit(existing)) => {
+                Ok(QueueQuickApplyResult::BlockedByUserEdit(_)) => {
                     self.quick_apply_overwrite_confirm = Some(QuickApplyOverwriteDialog {
                         job_id: job.id,
                         job_title: job.job.title,
-                        existing_draft_id: existing.id,
                     });
                     return;
                 }
@@ -687,7 +683,6 @@ impl AppState {
                     self.quick_apply_overwrite_confirm = Some(QuickApplyOverwriteDialog {
                         job_id: job.id,
                         job_title: job.job.title,
-                        existing_draft_id: prev.id,
                     });
                     return;
                 }

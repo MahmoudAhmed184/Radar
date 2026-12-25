@@ -338,7 +338,7 @@ pub fn pane(s: &AppState, k: &Kit) -> El {
             col()
                 .w_full()
                 .gap(8.0)
-                .child(section_header("Planned defaults", None, k))
+                .child(section_header("Personas", None, k))
                 .child(personas_card),
         )
 }

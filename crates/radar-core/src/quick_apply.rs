@@ -47,8 +47,8 @@ impl QuickApplyPricingConfig {
 /// Optional platform bid-form and duration bounds used to clamp computed prefill values (`#32`).
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct QuickApplyFormLimits {
-    pub form_min: Option<f64>,
-    pub form_max: Option<f64>,
+    pub bid_min: Option<f64>,
+    pub bid_max: Option<f64>,
     pub days_min: Option<u32>,
     pub days_max: Option<u32>,
 }
@@ -190,10 +190,10 @@ fn compute_bid_usd(
         return (None, Some(BidSkipReason::InvertedBounds));
     }
 
-    let form_min = form_limits.form_min.filter(|v| v.is_finite());
-    let form_max = form_limits.form_max.filter(|v| v.is_finite());
-    if let (Some(fmin), Some(fmax)) = (form_min, form_max)
-        && fmin > fmax
+    let bid_min_limit = form_limits.bid_min.filter(|v| v.is_finite());
+    let bid_max_limit = form_limits.bid_max.filter(|v| v.is_finite());
+    if let (Some(bmin), Some(bmax)) = (bid_min_limit, bid_max_limit)
+        && bmin > bmax
     {
         return (None, Some(BidSkipReason::InvalidFormBudgetRange));
     }
@@ -216,10 +216,10 @@ fn compute_bid_usd(
         return (None, Some(BidSkipReason::MissingBudget));
     };
 
-    if let Some(fmin) = form_min {
-        let min_int = fmin.ceil() as i64;
-        if let Some(fmax) = form_max {
-            let max_int = fmax.floor() as i64;
+    if let Some(bmin) = bid_min_limit {
+        let min_int = bmin.ceil() as i64;
+        if let Some(bmax) = bid_max_limit {
+            let max_int = bmax.floor() as i64;
             if min_int > max_int {
                 return (None, Some(BidSkipReason::InvalidFormBudgetRange));
             }
@@ -227,8 +227,8 @@ fn compute_bid_usd(
         } else if bid < min_int {
             bid = min_int;
         }
-    } else if let Some(fmax) = form_max {
-        let max_int = fmax.floor() as i64;
+    } else if let Some(bmax) = bid_max_limit {
+        let max_int = bmax.floor() as i64;
         if bid > max_int {
             bid = max_int;
         }
@@ -875,8 +875,8 @@ mod tests {
                     extra_days: 0
                 },
                 QuickApplyFormLimits {
-                    form_min: Some(150.0),
-                    form_max: Some(400.0),
+                    bid_min: Some(150.0),
+                    bid_max: Some(400.0),
                     ..Default::default()
                 }
             )
@@ -891,8 +891,8 @@ mod tests {
                     extra_days: 0
                 },
                 QuickApplyFormLimits {
-                    form_min: Some(150.0),
-                    form_max: Some(400.0),
+                    bid_min: Some(150.0),
+                    bid_max: Some(400.0),
                     ..Default::default()
                 }
             )
@@ -906,8 +906,8 @@ mod tests {
                 extra_days: 0,
             },
             QuickApplyFormLimits {
-                form_min: Some(250.0),
-                form_max: Some(150.0),
+                bid_min: Some(250.0),
+                bid_max: Some(150.0),
                 ..Default::default()
             },
         );
