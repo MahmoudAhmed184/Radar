@@ -2,7 +2,7 @@ pub mod actions;
 pub mod bridge;
 pub mod desktop_sink;
 pub mod engine;
-pub mod notification_quick_apply;
+pub mod notification_prefill;
 pub mod secrets;
 pub mod signalr_client;
 pub mod sync_client;
@@ -24,9 +24,9 @@ pub use engine::{
     DesktopEngine, DesktopRefreshOutcome, DetailRefreshRoute, PlatformSyncOutcome,
     ServerConnectionState, desired_server_platform_enabled, resolve_detail_refresh_route,
 };
-pub use notification_quick_apply::{
-    NotificationClickRoute, NotificationQuickApplyDeps, NotificationQuickApplyOutcome,
-    classify_notification_click, handle_notification_quick_apply,
+pub use notification_prefill::{
+    NotificationClickRoute, NotificationPrefillDeps, NotificationPrefillOutcome,
+    classify_notification_click, handle_notification_prefill,
 };
 pub use secrets::{BRIDGE_TOKEN_SLOT, GEMINI_API_KEY_SLOT, SecretStore, generate_bridge_token};
 pub use signalr_client::{

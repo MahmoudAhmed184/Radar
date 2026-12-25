@@ -945,7 +945,7 @@ fn main() {
                         tracing::warn!(url = %url, error = %err, "failed to open notification URL");
                     }
                 }
-                radar_desktop::NotificationClickRoute::QuickApply {
+                radar_desktop::NotificationClickRoute::Prefill {
                     job_key,
                     activation_token,
                 } => {
@@ -956,7 +956,7 @@ fn main() {
                     ) else {
                         tracing::warn!(
                             job_key = %job_key,
-                            "cannot run Quick Apply notification action without live engine/bridge"
+                            "cannot run Prefill notification action without live engine/bridge"
                         );
                         return;
                     };
@@ -971,7 +971,7 @@ fn main() {
                             .get_ai_settings()
                             .map(|cfg| cfg.bridge_enabled)
                             .unwrap_or(true);
-                        let deps = radar_desktop::NotificationQuickApplyDeps {
+                        let deps = radar_desktop::NotificationPrefillDeps {
                             store: &engine.store,
                             clock: clock.as_ref(),
                             sink: sink.as_ref(),
@@ -980,23 +980,23 @@ fn main() {
                             launcher: &launcher,
                             bridge_enabled,
                         };
-                        let outcome = radar_desktop::handle_notification_quick_apply(
+                        let outcome = radar_desktop::handle_notification_prefill(
                             &deps,
                             &job_key,
                             activation_token.as_deref(),
                         );
                         // Keep Radar closed in tray: update state silently without open()/activate().
                         match outcome {
-                            radar_desktop::NotificationQuickApplyOutcome::NoOp { .. } => {}
-                            radar_desktop::NotificationQuickApplyOutcome::NoProposalOpenedBrowser {
+                            radar_desktop::NotificationPrefillOutcome::NoOp { .. } => {}
+                            radar_desktop::NotificationPrefillOutcome::NoProposalOpenedBrowser {
                                 ..
                             }
-                            | radar_desktop::NotificationQuickApplyOutcome::Dispatched { .. } => {
+                            | radar_desktop::NotificationPrefillOutcome::Dispatched { .. } => {
                                 ui_handle.update(|s: &mut AppState, _: &mut Tx| {
                                     s.reload_from_store();
                                 });
                             }
-                            radar_desktop::NotificationQuickApplyOutcome::Failed {
+                            radar_desktop::NotificationPrefillOutcome::Failed {
                                 job_url,
                                 proposal_text,
                                 message,

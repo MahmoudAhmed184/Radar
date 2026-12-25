@@ -3,15 +3,15 @@ use crate::actions::{
     validate_external_url,
 };
 use radar_core::{
-    AutofillStatus, Clock, NotificationTraySink, Platform, QUICK_APPLY_NOTIFICATION_ACTION_ID,
+    AutofillStatus, Clock, NotificationTraySink, PREFILL_NOTIFICATION_ACTION_ID, Platform,
     QuickApplyCapability, QuickApplyFormLimits, QuickApplyRequest, generate_uuid_v4,
     quick_apply_capability, validate_quick_apply_url,
 };
-use radar_storage::{DesktopStore, QuickApplyProposalLookup};
+use radar_storage::{DesktopStore, PrefillProposalLookup};
 use std::str::FromStr;
 
-/// Dependencies injected into [`handle_notification_quick_apply`].
-pub struct NotificationQuickApplyDeps<'a> {
+/// Dependencies injected into [`handle_notification_prefill`].
+pub struct NotificationPrefillDeps<'a> {
     pub store: &'a DesktopStore,
     pub clock: &'a dyn Clock,
     pub sink: &'a dyn NotificationTraySink,
@@ -33,7 +33,7 @@ pub enum NotificationClickRoute {
         url: String,
         activation_token: Option<String>,
     },
-    QuickApply {
+    Prefill {
         job_key: String,
         activation_token: Option<String>,
     },
@@ -42,9 +42,9 @@ pub enum NotificationClickRoute {
     },
 }
 
-/// Outcome returned by [`handle_notification_quick_apply`].
+/// Outcome returned by [`handle_notification_prefill`].
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum NotificationQuickApplyOutcome {
+pub enum NotificationPrefillOutcome {
     /// Job was missing, invalid key, disabled platform, or failed URL validation; no side effects.
     NoOp { reason: String },
     /// No draft or default template existed; marked read, refreshed badge, opened job URL directly.
@@ -82,7 +82,7 @@ fn parse_job_composite_key(job_key: &str) -> Option<(Platform, &str)> {
 
 /// Routes a notification click strictly per ADR 0001 C5 & issue `#16`:
 /// - `None` (body click / `"default"` mapped by `rune-notify`): opens Radar (or external URL).
-/// - `Some("quick_apply")`: runs tray-preserving Quick Apply without raising Radar.
+/// - `Some("prefill")`: runs tray-preserving Prefill without raising Radar.
 /// - Any other `Some(action)`: logs and ignores (no window raise, no browser launch).
 pub fn classify_notification_click(
     action: Option<&str>,
@@ -92,13 +92,13 @@ pub fn classify_notification_click(
     activation_token: Option<&str>,
 ) -> NotificationClickRoute {
     match action {
-        Some(QUICK_APPLY_NOTIFICATION_ACTION_ID) => match job_key {
-            Some(key) if !key.trim().is_empty() => NotificationClickRoute::QuickApply {
+        Some(PREFILL_NOTIFICATION_ACTION_ID) => match job_key {
+            Some(key) if !key.trim().is_empty() => NotificationClickRoute::Prefill {
                 job_key: key.trim().to_string(),
                 activation_token: activation_token.map(str::to_owned),
             },
             _ => NotificationClickRoute::IgnoreUnknownAction {
-                action: QUICK_APPLY_NOTIFICATION_ACTION_ID.to_string(),
+                action: PREFILL_NOTIFICATION_ACTION_ID.to_string(),
             },
         },
         Some(other) => NotificationClickRoute::IgnoreUnknownAction {
@@ -122,7 +122,7 @@ pub fn classify_notification_click(
     }
 }
 
-fn format_quick_apply_failure_guidance(
+fn format_prefill_failure_guidance(
     platform: Platform,
     outcome: &AutofillDispatchOutcome,
     copied_to_clipboard: bool,
@@ -137,13 +137,13 @@ fn format_quick_apply_failure_guidance(
 
     match outcome {
         AutofillDispatchOutcome::Disconnected { reason, .. } => (
-            "Quick Apply failed — bridge disconnected".to_string(),
+            "Prefill failed — bridge disconnected".to_string(),
             format!(
                 "{reason} Check Settings → Drafting to reconnect the browser bridge.{fallback_suffix}"
             ),
         ),
         AutofillDispatchOutcome::Expired { reason, .. } => (
-            "Quick Apply timed out".to_string(),
+            "Prefill timed out".to_string(),
             format!(
                 "{reason} Confirm Radar Companion is connected in Settings → Drafting.{fallback_suffix}"
             ),
@@ -152,7 +152,7 @@ fn format_quick_apply_failure_guidance(
             status: AutofillStatus::PermissionRequired,
             ..
         } => (
-            "Quick Apply needs site permission".to_string(),
+            "Prefill needs site permission".to_string(),
             format!(
                 "Grant {} access in the Radar Companion extension popup.{fallback_suffix}",
                 platform.display_name()
@@ -163,7 +163,7 @@ fn format_quick_apply_failure_guidance(
             reason,
             ..
         } => (
-            "Quick Apply unsupported on this page".to_string(),
+            "Prefill unsupported on this page".to_string(),
             format!("{reason}{fallback_suffix}"),
         ),
         AutofillDispatchOutcome::Rejected {
@@ -171,7 +171,7 @@ fn format_quick_apply_failure_guidance(
             reason,
             ..
         } => (
-            "Quick Apply needs sign-in".to_string(),
+            "Prefill needs sign-in".to_string(),
             format!("{reason}{fallback_suffix}"),
         ),
         AutofillDispatchOutcome::Rejected {
@@ -187,25 +187,25 @@ fn format_quick_apply_failure_guidance(
             reason,
             ..
         } => (
-            "Quick Apply form not found".to_string(),
+            "Prefill form not found".to_string(),
             format!("{reason}{fallback_suffix}"),
         ),
         AutofillDispatchOutcome::Rejected { reason, .. } => (
-            "Quick Apply failed".to_string(),
+            "Prefill failed".to_string(),
             format!("{reason}{fallback_suffix}"),
         ),
         AutofillDispatchOutcome::Partial { summary, .. } => (
-            "Quick Apply partially filled".to_string(),
+            "Prefill partially filled".to_string(),
             format!("{summary} Review and submit manually."),
         ),
         AutofillDispatchOutcome::Prefilled { .. } => (
-            "Quick Apply completed".to_string(),
+            "Prefill completed".to_string(),
             "Proposal form prefilled — review and submit manually.".to_string(),
         ),
     }
 }
 
-/// Reusable tray-preserving Quick Apply handler invoked by the OS notification **Quick Apply**
+/// Reusable tray-preserving Prefill handler invoked by the OS notification **Prefill**
 /// action button (`#16`, ADR 0001 C5).
 ///
 /// Never raises the Radar window, leaves `is_applied` and `is_hidden` untouched, marks the job
@@ -213,14 +213,14 @@ fn format_quick_apply_failure_guidance(
 /// `queued -> final -> draft -> #19 default_templates`, computes `#19/#32` `bid_usd` and
 /// `delivery_days`, dispatches via `#14` `autofill_proposal`, and surfaces an actionable OS
 /// notification + clipboard/browser fallback on bridge failure.
-pub fn handle_notification_quick_apply(
-    deps: &NotificationQuickApplyDeps<'_>,
+pub fn handle_notification_prefill(
+    deps: &NotificationPrefillDeps<'_>,
     job_key: &str,
     activation_token: Option<&str>,
-) -> NotificationQuickApplyOutcome {
+) -> NotificationPrefillOutcome {
     let Some((platform, external_id)) = parse_job_composite_key(job_key) else {
-        tracing::warn!(job_key = %job_key, "ignoring Quick Apply notification with invalid job_key");
-        return NotificationQuickApplyOutcome::NoOp {
+        tracing::warn!(job_key = %job_key, "ignoring Prefill notification with invalid job_key");
+        return NotificationPrefillOutcome::NoOp {
             reason: format!("Invalid job_key: {job_key}"),
         };
     };
@@ -228,14 +228,14 @@ pub fn handle_notification_quick_apply(
     let job = match deps.store.get_job_by_composite_key(platform, external_id) {
         Ok(Some(j)) => j,
         Ok(None) => {
-            tracing::warn!(job_key = %job_key, "ignoring Quick Apply notification for missing job");
-            return NotificationQuickApplyOutcome::NoOp {
+            tracing::warn!(job_key = %job_key, "ignoring Prefill notification for missing job");
+            return NotificationPrefillOutcome::NoOp {
                 reason: format!("Missing job: {job_key}"),
             };
         }
         Err(err) => {
-            tracing::warn!(job_key = %job_key, error = %err, "failed to load job for Quick Apply");
-            return NotificationQuickApplyOutcome::NoOp {
+            tracing::warn!(job_key = %job_key, error = %err, "failed to load job for Prefill");
+            return NotificationPrefillOutcome::NoOp {
                 reason: format!("Database error loading {job_key}: {err}"),
             };
         }
@@ -246,9 +246,9 @@ pub fn handle_notification_quick_apply(
             job_key = %job_key,
             platform = %job.job.platform,
             reason,
-            "ignoring Quick Apply notification for disabled platform"
+            "ignoring Prefill notification for disabled platform"
         );
-        return NotificationQuickApplyOutcome::NoOp {
+        return NotificationPrefillOutcome::NoOp {
             reason: reason.to_string(),
         };
     }
@@ -260,9 +260,9 @@ pub fn handle_notification_quick_apply(
                 job_key = %job_key,
                 url = %job.job.url,
                 error = %err,
-                "ignoring Quick Apply notification with invalid URL"
+                "ignoring Prefill notification with invalid URL"
             );
-            return NotificationQuickApplyOutcome::NoOp {
+            return NotificationPrefillOutcome::NoOp {
                 reason: err.to_string(),
             };
         }
@@ -271,28 +271,28 @@ pub fn handle_notification_quick_apply(
     // Valid jobs remain actionable even when already read, hidden, or applied.
     // Leave `is_applied` and `is_hidden` untouched.
     if let Err(err) = deps.store.set_job_read(job.id, true) {
-        tracing::warn!(job_id = job.id, error = %err, "failed to mark job read on Quick Apply");
+        tracing::warn!(job_id = job.id, error = %err, "failed to mark job read on Prefill");
     }
     if let Ok(unread) = deps.store.unread_inbox_count() {
         deps.sink.set_unread_badge(unread);
     }
 
-    let lookup = match deps.store.lookup_quick_apply_proposal(&job) {
+    let lookup = match deps.store.lookup_prefill_proposal(&job) {
         Ok(found) => found,
         Err(err) => {
             tracing::warn!(
                 job_key = %job_key,
                 error = %err,
-                "proposal lookup failed during notification Quick Apply"
+                "proposal lookup failed during notification Prefill"
             );
-            QuickApplyProposalLookup::None
+            PrefillProposalLookup::None
         }
     };
     let proposal_source = lookup.proposal_source();
     let Some(proposal_text) = lookup.proposal_text().map(ToOwned::to_owned) else {
         tracing::info!(
             job_key = %job_key,
-            "no draft or default template found for notification Quick Apply; opening project URL"
+            "no draft or default template found for notification Prefill; opening project URL"
         );
         if let Err(err) = deps
             .launcher
@@ -302,10 +302,10 @@ pub fn handle_notification_quick_apply(
                 job_key = %job_key,
                 url = %valid_url,
                 error = %err,
-                "failed to open project URL on Quick Apply"
+                "failed to open project URL on Prefill"
             );
         }
-        return NotificationQuickApplyOutcome::NoProposalOpenedBrowser {
+        return NotificationPrefillOutcome::NoProposalOpenedBrowser {
             job_id: job.id,
             job_url: valid_url,
         };
@@ -329,7 +329,7 @@ pub fn handle_notification_quick_apply(
                 .launcher
                 .open_url_with_token(&valid_url, activation_token)
                 .is_ok();
-            let title = "Quick Apply failed".to_string();
+            let title = "Prefill failed".to_string();
             let suffix = match (copied, opened) {
                 (true, true) => " Proposal copied to clipboard and opened in your browser.",
                 (true, false) => " Proposal copied to clipboard.",
@@ -337,11 +337,11 @@ pub fn handle_notification_quick_apply(
                 (false, false) => "",
             };
             let message = format!("{err}{suffix}");
-            tracing::warn!(job_key = %job_key, error = %err, "Quick Apply request build failed");
+            tracing::warn!(job_key = %job_key, error = %err, "Prefill request build failed");
             let _ = deps
                 .sink
-                .notify_quick_apply_failure(job_key, &title, &message, None);
-            return NotificationQuickApplyOutcome::Failed {
+                .notify_prefill_failure(job_key, &title, &message, None);
+            return NotificationPrefillOutcome::Failed {
                 job_id: job.id,
                 job_url: valid_url,
                 proposal_text,
@@ -370,9 +370,9 @@ pub fn handle_notification_quick_apply(
                 job_key = %job_key,
                 proposal_source,
                 request_id = %req.request_id,
-                "notification Quick Apply prefilled via browser bridge"
+                "notification Prefill completed via browser bridge"
             );
-            NotificationQuickApplyOutcome::Dispatched {
+            NotificationPrefillOutcome::Dispatched {
                 job_id: job.id,
                 proposal_source,
                 request_id: req.request_id,
@@ -381,11 +381,11 @@ pub fn handle_notification_quick_apply(
         }
         AutofillDispatchOutcome::Partial { .. } => {
             let (title, message) =
-                format_quick_apply_failure_guidance(job.job.platform, &outcome, false, false);
-            let _ =
-                deps.sink
-                    .notify_quick_apply_failure(job_key, &title, &message, Some(&valid_url));
-            NotificationQuickApplyOutcome::Dispatched {
+                format_prefill_failure_guidance(job.job.platform, &outcome, false, false);
+            let _ = deps
+                .sink
+                .notify_prefill_failure(job_key, &title, &message, Some(&valid_url));
+            NotificationPrefillOutcome::Dispatched {
                 job_id: job.id,
                 proposal_source,
                 request_id: req.request_id,
@@ -424,18 +424,18 @@ pub fn handle_notification_quick_apply(
                 }
             };
             let (title, message) =
-                format_quick_apply_failure_guidance(job.job.platform, &outcome, copied, opened);
+                format_prefill_failure_guidance(job.job.platform, &outcome, copied, opened);
             tracing::warn!(
                 job_key = %job_key,
                 proposal_source,
                 request_id = %req.request_id,
                 error = %message,
-                "notification Quick Apply bridge dispatch failed"
+                "notification Prefill bridge dispatch failed"
             );
             let _ = deps
                 .sink
-                .notify_quick_apply_failure(job_key, &title, &message, None);
-            NotificationQuickApplyOutcome::Failed {
+                .notify_prefill_failure(job_key, &title, &message, None);
+            NotificationPrefillOutcome::Failed {
                 job_id: job.id,
                 job_url: valid_url,
                 proposal_text: req.proposal_text,

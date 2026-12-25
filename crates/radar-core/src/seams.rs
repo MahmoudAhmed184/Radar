@@ -174,7 +174,7 @@ pub trait NotificationTraySink: Send + Sync {
     fn notify_tracked_summary(&self, _events: &[TrackedEvent]) -> Result<(), String> {
         Ok(())
     }
-    fn notify_quick_apply_failure(
+    fn notify_prefill_failure(
         &self,
         _job_key: &str,
         _title: &str,

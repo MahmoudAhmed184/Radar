@@ -303,15 +303,15 @@ pub fn is_quick_apply_supported(platform: Platform) -> bool {
     quick_apply_capability(platform).is_enabled()
 }
 
-/// D-Bus / `rune-notify` action ID for the matched job notification Quick Apply button (`#16`).
-pub const QUICK_APPLY_NOTIFICATION_ACTION_ID: &str = "quick_apply";
+/// D-Bus / `rune-notify` action ID for the matched job notification Prefill button (`#16`).
+pub const PREFILL_NOTIFICATION_ACTION_ID: &str = "prefill";
 
-/// Human-readable button label for the matched job notification Quick Apply action (`#16`).
-pub const QUICK_APPLY_NOTIFICATION_ACTION_LABEL: &str = "⚡ Quick Apply";
+/// Human-readable button label for the matched job notification Prefill action (`#16`).
+pub const PREFILL_NOTIFICATION_ACTION_LABEL: &str = "Prefill";
 
-/// Returns whether a matched job notification should attach the Quick Apply action button (`#16`,
+/// Returns whether a matched job notification should attach the Prefill action button (`#16`,
 /// ADR 0001 C5). Reuses `#19`'s centralized platform capability gate and HTTPS URL allowlist.
-pub fn should_attach_quick_apply_notification_action(job: &ScrapedJob) -> bool {
+pub fn should_attach_prefill_notification_action(job: &ScrapedJob) -> bool {
     is_quick_apply_supported(job.platform)
         && validate_quick_apply_url(job.platform, &job.url).is_ok()
 }
@@ -1112,7 +1112,7 @@ mod tests {
     }
 
     #[test]
-    fn notification_quick_apply_gate_allows_all_four_platforms_and_valid_urls_only() {
+    fn notification_prefill_gate_allows_all_four_platforms_and_valid_urls_only() {
         let valid_urls = [
             (Platform::Mostaql, "https://mostaql.com/project/123-demo"),
             (
@@ -1125,8 +1125,8 @@ mod tests {
         for (platform, url) in valid_urls {
             let job = sample_job(platform, url, Some(100.0));
             assert!(
-                should_attach_quick_apply_notification_action(&job),
-                "expected Quick Apply action enabled for {platform} ({url})"
+                should_attach_prefill_notification_action(&job),
+                "expected Prefill action enabled for {platform} ({url})"
             );
         }
 
@@ -1145,8 +1145,8 @@ mod tests {
         for (platform, url) in invalid_urls {
             let job = sample_job(platform, url, Some(100.0));
             assert!(
-                !should_attach_quick_apply_notification_action(&job),
-                "expected Quick Apply action omitted for {platform} ({url})"
+                !should_attach_prefill_notification_action(&job),
+                "expected Prefill action omitted for {platform} ({url})"
             );
         }
     }

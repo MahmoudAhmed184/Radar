@@ -83,9 +83,9 @@ Standardize on **`#14`**: a single loopback WebSocket bridge inside `radar-deskt
 - Derive `jobs.is_applied` strictly as `EXISTS(SELECT 1 FROM proposals WHERE job_id = jobs.id)` (including `is_hidden = 1` rows).
 - Update `#12` and `#23` to read/write `proposals` (replacing all `past_proposals` references).
 
-### C5. Notification Quick Apply & Platform Capability Gate (`#14`, `#16`, `#19`, `#32`)
+### C5. Notification Prefill & Platform Capability Gate (`#14`, `#16`, `#19`, `#32`)
 
-- Adopt `#16`'s **tray-preserving flow** (clicking **Quick Apply** keeps Radar closed in the tray, marks read, refreshes badge, triggers prefill via `#14` bridge).
+- Adopt `#16`'s **tray-preserving flow** (clicking **Prefill** keeps Radar closed in the tray, marks read, refreshes badge, triggers prefill via `#14` bridge).
 - Use `#19`'s centralized platform capability check everywhere (reading pane, `A` shortcut, command palette, notification button):
   - Enabled: `mostaql`, `khamsat`, `nafezly`, and `kafiil` (`kafiil` bid form selectors verified live in `#46` and re-verified on project `26974` in `#60`; `nafezly` `form#offer-form` / `#offer_description` verified live on project `60652` in `#60`).
 - Send `#19`/`#32`'s `bid_usd` and `delivery_days` through `#14`'s `autofill_proposal` command.
@@ -244,7 +244,7 @@ CREATE TABLE IF NOT EXISTS local_scraper_state (
 - Existing `local_fallback_config` rows migrate into `local_scraper_state` under `mode = 'radar'`; `signalr` rows seed with `local_ip = 0`; `local` rows seed with `local_ip = 1` (all four enabled locally).
 
 ### 6. Shared Desktop Ports & Top Bar Layout
-- **`NotificationTraySink` (`#10` base):** Returns `Result<(), String>`; extended sequentially by `#15` (`notify_admin_message`), `#16` (`quick_apply` action on all four supported platforms), and `#18` (coalesced tracking summary).
+- **`NotificationTraySink` (`#10` base):** Returns `Result<(), String>`; extended sequentially by `#15` (`notify_admin_message`), `#16` (`prefill` action labeled **Prefill** on all four supported platforms, `30s` auto-dismiss on job notifications), and `#18` (coalesced tracking summary).
 - **`ClipboardPort`:** One persistent `arboard::Clipboard` handle (Linux `wayland-data-control`) shared by `#12`, `#14`, `#19`, `#21`.
 - **`UrlLauncher`:** Single `xdg-open` wrapper forwarding `XDG_ACTIVATION_TOKEN` (no shell, validated `http`/`https` URL).
 - **Job detail pane top bar (verified at `960x620`):**

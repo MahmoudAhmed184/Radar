@@ -1,14 +1,13 @@
 use chrono::{DateTime, TimeZone, Utc};
 use radar_core::{
     AutofillStatus, Clock, DetailFetchStatus, HealthWarning, JobSource, NotificationState,
-    NotificationTraySink, Platform, QUICK_APPLY_NOTIFICATION_ACTION_ID,
-    QUICK_APPLY_NOTIFICATION_ACTION_LABEL, QuickApplyPricingConfig, QuickApplyRequest, ScrapedJob,
-    ServerJob,
+    NotificationTraySink, PREFILL_NOTIFICATION_ACTION_ID, PREFILL_NOTIFICATION_ACTION_LABEL,
+    Platform, QuickApplyPricingConfig, QuickApplyRequest, ScrapedJob, ServerJob,
 };
 use radar_desktop::{
-    AutofillDispatchOutcome, MemoryClipboard, NotificationClickRoute, NotificationQuickApplyDeps,
-    NotificationQuickApplyOutcome, QuickApplyTransportPort, RecordingUrlLauncher,
-    build_job_notification, classify_notification_click, handle_notification_quick_apply,
+    AutofillDispatchOutcome, MemoryClipboard, NotificationClickRoute, NotificationPrefillDeps,
+    NotificationPrefillOutcome, QuickApplyTransportPort, RecordingUrlLauncher,
+    build_job_notification, classify_notification_click, handle_notification_prefill,
 };
 use radar_storage::DesktopStore;
 use std::sync::{Arc, Mutex};
@@ -28,7 +27,7 @@ type FailureRecord = (String, String, String, Option<String>);
 #[derive(Default)]
 struct RecordingSink {
     badges: Mutex<Vec<u32>>,
-    qa_failures: Mutex<Vec<FailureRecord>>,
+    prefill_failures: Mutex<Vec<FailureRecord>>,
 }
 
 impl NotificationTraySink for RecordingSink {
@@ -44,14 +43,14 @@ impl NotificationTraySink for RecordingSink {
     fn notify_admin_message(&self, _: &str, _: &str, _: Option<&str>) -> Result<(), String> {
         Ok(())
     }
-    fn notify_quick_apply_failure(
+    fn notify_prefill_failure(
         &self,
         job_key: &str,
         title: &str,
         body: &str,
         job_url: Option<&str>,
     ) -> Result<(), String> {
-        self.qa_failures.lock().unwrap().push((
+        self.prefill_failures.lock().unwrap().push((
             job_key.to_string(),
             title.to_string(),
             body.to_string(),
@@ -135,7 +134,9 @@ fn insert_job(store: &DesktopStore, seq: i64, job: ScrapedJob) -> i64 {
 }
 
 #[test]
-fn build_job_notification_attaches_quick_apply_action_for_all_four_platforms() {
+fn build_job_notification_attaches_prefill_action_for_all_four_platforms() {
+    assert_eq!(PREFILL_NOTIFICATION_ACTION_ID, "prefill");
+    assert_eq!(PREFILL_NOTIFICATION_ACTION_LABEL, "Prefill");
     assert_eq!(
         radar_desktop::JOB_NOTIFICATION_EXPIRE_AFTER,
         std::time::Duration::from_secs(30)
@@ -153,9 +154,9 @@ fn build_job_notification_attaches_quick_apply_action_for_all_four_platforms() {
         let note = build_job_notification(&job, &["Rust".to_string()]);
         let dbg = format!("{note:?}");
         assert!(
-            dbg.contains(QUICK_APPLY_NOTIFICATION_ACTION_ID)
-                && dbg.contains(QUICK_APPLY_NOTIFICATION_ACTION_LABEL),
-            "expected Quick Apply button for {platform}: {dbg}"
+            dbg.contains(PREFILL_NOTIFICATION_ACTION_ID)
+                && dbg.contains(PREFILL_NOTIFICATION_ACTION_LABEL),
+            "expected Prefill button for {platform}: {dbg}"
         );
         assert!(
             dbg.contains("expires_after: Some(30s)"),
@@ -166,13 +167,13 @@ fn build_job_notification_attaches_quick_apply_action_for_all_four_platforms() {
     let bad = sample_job(Platform::Mostaql, "102", "http://mostaql.com/project/102");
     let dbg_bad = format!("{:?}", build_job_notification(&bad, &[]));
     assert!(
-        !dbg_bad.contains(QUICK_APPLY_NOTIFICATION_ACTION_ID),
-        "must omit Quick Apply action for invalid URL: {dbg_bad}"
+        !dbg_bad.contains(PREFILL_NOTIFICATION_ACTION_ID),
+        "must omit Prefill action for invalid URL: {dbg_bad}"
     );
 }
 
 #[test]
-fn classify_notification_click_routes_body_quick_apply_external_and_unknown() {
+fn classify_notification_click_routes_body_prefill_external_and_unknown() {
     // Body click (`default` mapped to None by rune-notify).
     assert_eq!(
         classify_notification_click(None, Some("mostaql:1"), None, None, Some("tok-1")),
@@ -183,30 +184,30 @@ fn classify_notification_click_routes_body_quick_apply_external_and_unknown() {
         }
     );
 
-    // Quick Apply action button.
+    // Prefill action button.
     assert_eq!(
         classify_notification_click(
-            Some("quick_apply"),
+            Some("prefill"),
             Some("kafiil:26974"),
             None,
             None,
-            Some("tok-qa"),
+            Some("tok-pf"),
         ),
-        NotificationClickRoute::QuickApply {
+        NotificationClickRoute::Prefill {
             job_key: "kafiil:26974".into(),
-            activation_token: Some("tok-qa".into()),
+            activation_token: Some("tok-pf".into()),
         }
     );
 
-    // Quick Apply action with missing job_key degrades safely to no-op.
+    // Prefill action with missing job_key degrades safely to no-op.
     assert_eq!(
-        classify_notification_click(Some("quick_apply"), None, None, None, None),
+        classify_notification_click(Some("prefill"), None, None, None, None),
         NotificationClickRoute::IgnoreUnknownAction {
-            action: "quick_apply".into(),
+            action: "prefill".into(),
         }
     );
 
-    // Unknown action is ignored without opening window or browser.
+    // Legacy or unknown action is ignored without opening window or browser.
     assert_eq!(
         classify_notification_click(
             Some("mark_read"),
@@ -237,7 +238,7 @@ fn classify_notification_click_routes_body_quick_apply_external_and_unknown() {
 }
 
 #[test]
-fn quick_apply_handler_marks_read_dispatches_pricing_and_preserves_applied_and_hidden() {
+fn prefill_handler_marks_read_dispatches_pricing_and_preserves_applied_and_hidden() {
     let dir = tempdir().unwrap();
     let store = DesktopStore::open(dir.path().join("desktop.db")).unwrap();
     let clock = FixedClock(Utc.with_ymd_and_hms(2026, 12, 25, 10, 0, 0).unwrap());
@@ -272,7 +273,7 @@ fn quick_apply_handler_marks_read_dispatches_pricing_and_preserves_applied_and_h
         request_id: "ignored".into(),
         tab_url: Some("https://kafiil.com/project/26974".into()),
     });
-    let deps = NotificationQuickApplyDeps {
+    let deps = NotificationPrefillDeps {
         store: &store,
         clock: &clock,
         sink: &sink,
@@ -282,10 +283,10 @@ fn quick_apply_handler_marks_read_dispatches_pricing_and_preserves_applied_and_h
         bridge_enabled: true,
     };
 
-    let outcome = handle_notification_quick_apply(&deps, "kafiil:26974", Some("wayland-tok-1"));
+    let outcome = handle_notification_prefill(&deps, "kafiil:26974", Some("wayland-tok-1"));
     assert!(matches!(
         outcome,
-        NotificationQuickApplyOutcome::Dispatched {
+        NotificationPrefillOutcome::Dispatched {
             proposal_source: "template",
             ..
         }
@@ -296,7 +297,7 @@ fn quick_apply_handler_marks_read_dispatches_pricing_and_preserves_applied_and_h
     assert!(after.is_applied);
     assert!(after.is_hidden);
     assert_eq!(*sink.badges.lock().unwrap(), vec![0]);
-    assert!(sink.qa_failures.lock().unwrap().is_empty());
+    assert!(sink.prefill_failures.lock().unwrap().is_empty());
     assert!(launcher.opened().is_empty());
     assert!(clipboard.snapshot().is_empty());
 
@@ -311,7 +312,7 @@ fn quick_apply_handler_marks_read_dispatches_pricing_and_preserves_applied_and_h
 }
 
 #[test]
-fn quick_apply_handler_no_ops_on_missing_job_and_invalid_url() {
+fn prefill_handler_no_ops_on_missing_job_and_invalid_url() {
     let dir = tempdir().unwrap();
     let store = DesktopStore::open(dir.path().join("desktop.db")).unwrap();
     let clock = FixedClock(Utc.with_ymd_and_hms(2026, 12, 25, 10, 0, 0).unwrap());
@@ -322,7 +323,7 @@ fn quick_apply_handler_no_ops_on_missing_job_and_invalid_url() {
         request_id: "r".into(),
         tab_url: None,
     });
-    let deps = NotificationQuickApplyDeps {
+    let deps = NotificationPrefillDeps {
         store: &store,
         clock: &clock,
         sink: &sink,
@@ -333,8 +334,8 @@ fn quick_apply_handler_no_ops_on_missing_job_and_invalid_url() {
     };
 
     assert!(matches!(
-        handle_notification_quick_apply(&deps, "mostaql:missing", Some("tok")),
-        NotificationQuickApplyOutcome::NoOp { .. }
+        handle_notification_prefill(&deps, "mostaql:missing", Some("tok")),
+        NotificationPrefillOutcome::NoOp { .. }
     ));
 
     let bad_id = insert_job(
@@ -343,19 +344,19 @@ fn quick_apply_handler_no_ops_on_missing_job_and_invalid_url() {
         sample_job(Platform::Mostaql, "555", "http://mostaql.com/project/555"),
     );
     assert!(matches!(
-        handle_notification_quick_apply(&deps, "mostaql:555", Some("tok")),
-        NotificationQuickApplyOutcome::NoOp { .. }
+        handle_notification_prefill(&deps, "mostaql:555", Some("tok")),
+        NotificationPrefillOutcome::NoOp { .. }
     ));
 
     assert!(!store.get_job_by_id(bad_id).unwrap().unwrap().is_read);
     assert!(sink.badges.lock().unwrap().is_empty());
-    assert!(sink.qa_failures.lock().unwrap().is_empty());
+    assert!(sink.prefill_failures.lock().unwrap().is_empty());
     assert!(transport.calls.lock().unwrap().is_empty());
     assert!(launcher.opened().is_empty());
 }
 
 #[test]
-fn quick_apply_handler_opens_browser_silently_when_no_proposal_exists() {
+fn prefill_handler_opens_browser_silently_when_no_proposal_exists() {
     let dir = tempdir().unwrap();
     let store = DesktopStore::open(dir.path().join("desktop.db")).unwrap();
     let clock = FixedClock(Utc.with_ymd_and_hms(2026, 12, 25, 10, 0, 0).unwrap());
@@ -371,7 +372,7 @@ fn quick_apply_handler_opens_browser_silently_when_no_proposal_exists() {
         1,
         sample_job(Platform::Mostaql, "777", "https://mostaql.com/project/777"),
     );
-    let deps = NotificationQuickApplyDeps {
+    let deps = NotificationPrefillDeps {
         store: &store,
         clock: &clock,
         sink: &sink,
@@ -381,10 +382,10 @@ fn quick_apply_handler_opens_browser_silently_when_no_proposal_exists() {
         bridge_enabled: true,
     };
 
-    let outcome = handle_notification_quick_apply(&deps, "mostaql:777", Some("tok-wayland"));
+    let outcome = handle_notification_prefill(&deps, "mostaql:777", Some("tok-wayland"));
     assert_eq!(
         outcome,
-        NotificationQuickApplyOutcome::NoProposalOpenedBrowser {
+        NotificationPrefillOutcome::NoProposalOpenedBrowser {
             job_id,
             job_url: "https://mostaql.com/project/777".into(),
         }
@@ -400,11 +401,11 @@ fn quick_apply_handler_opens_browser_silently_when_no_proposal_exists() {
             Some("tok-wayland".into())
         )]
     );
-    assert!(sink.qa_failures.lock().unwrap().is_empty());
+    assert!(sink.prefill_failures.lock().unwrap().is_empty());
 }
 
 #[test]
-fn quick_apply_handler_surfaces_actionable_notifications_and_fallbacks_on_bridge_failures() {
+fn prefill_handler_surfaces_actionable_notifications_and_fallbacks_on_bridge_failures() {
     let cases = [
         (
             "disconnected",
@@ -472,7 +473,7 @@ fn quick_apply_handler_surfaces_actionable_notifications_and_fallbacks_on_bridge
             ),
         );
         let transport = ScriptedTransport::new(dispatch_outcome);
-        let deps = NotificationQuickApplyDeps {
+        let deps = NotificationPrefillDeps {
             store: &store,
             clock: &clock,
             sink: &sink,
@@ -482,11 +483,11 @@ fn quick_apply_handler_surfaces_actionable_notifications_and_fallbacks_on_bridge
             bridge_enabled: true,
         };
 
-        let outcome = handle_notification_quick_apply(&deps, "nafezly:60652", Some("tok-fail"));
+        let outcome = handle_notification_prefill(&deps, "nafezly:60652", Some("tok-fail"));
         assert!(
             matches!(
                 outcome,
-                NotificationQuickApplyOutcome::Failed {
+                NotificationPrefillOutcome::Failed {
                     copied_to_clipboard: true,
                     opened_browser,
                     ..
@@ -507,7 +508,7 @@ fn quick_apply_handler_surfaces_actionable_notifications_and_fallbacks_on_bridge
         } else {
             assert!(launcher.opened().is_empty(), "case {label}");
         }
-        let failures = sink.qa_failures.lock().unwrap();
+        let failures = sink.prefill_failures.lock().unwrap();
         assert_eq!(failures.len(), 1, "case {label}");
         assert!(
             failures[0].1.to_lowercase().contains(expected_title),

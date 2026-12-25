@@ -27,29 +27,29 @@ pub struct QueueQuickApplyDraftParams {
     pub mark_job_read: bool,
 }
 
-/// Result of looking up the best existing proposal text for a notification Quick Apply (`#16`,
+/// Result of looking up the best existing proposal text for notification Prefill (`#16`,
 /// ADR 0001 C5).
 #[derive(Debug, Clone, PartialEq)]
-pub enum QuickApplyProposalLookup {
+pub enum PrefillProposalLookup {
     Draft(Box<ProposalDraft>),
     Template(ResolvedDefaultTemplate),
     None,
 }
 
-impl QuickApplyProposalLookup {
+impl PrefillProposalLookup {
     pub fn proposal_source(&self) -> &'static str {
         match self {
-            QuickApplyProposalLookup::Draft(_) => "draft",
-            QuickApplyProposalLookup::Template(_) => "template",
-            QuickApplyProposalLookup::None => "none",
+            PrefillProposalLookup::Draft(_) => "draft",
+            PrefillProposalLookup::Template(_) => "template",
+            PrefillProposalLookup::None => "none",
         }
     }
 
     pub fn proposal_text(&self) -> Option<&str> {
         match self {
-            QuickApplyProposalLookup::Draft(d) => Some(d.draft_text.trim()),
-            QuickApplyProposalLookup::Template(r) => Some(r.template.body.trim()),
-            QuickApplyProposalLookup::None => None,
+            PrefillProposalLookup::Draft(d) => Some(d.draft_text.trim()),
+            PrefillProposalLookup::Template(r) => Some(r.template.body.trim()),
+            PrefillProposalLookup::None => None,
         }
     }
 }
@@ -482,16 +482,16 @@ impl DesktopStore {
         }))
     }
 
-    /// Read-only proposal lookup for notification Quick Apply (`#16`, ADR 0001 C5):
+    /// Read-only proposal lookup for notification Prefill (`#16`, ADR 0001 C5):
     /// 1. Non-blank `drafts` matching `job_id` or `(job_id IS NULL AND platform AND external_job_id)`,
     ///    ordered strictly by status `queued` -> `final` -> `draft`, then `job_id` match before
     ///    `(platform, external_job_id)` match, then newest `updated_at DESC, id DESC`.
     /// 2. Falls back to `#19`'s static `default_templates` via `normalized_category` -> `is_default = 1`.
-    /// 3. Returns `QuickApplyProposalLookup::None` when neither yields non-blank text.
-    pub fn lookup_quick_apply_proposal(
+    /// 3. Returns `PrefillProposalLookup::None` when neither yields non-blank text.
+    pub fn lookup_prefill_proposal(
         &self,
         job: &DesktopJob,
-    ) -> Result<QuickApplyProposalLookup, StorageError> {
+    ) -> Result<PrefillProposalLookup, StorageError> {
         let draft = {
             let conn = self.conn.lock().expect("desktop db mutex poisoned");
             // Filter blank text in Rust via `str::trim()` so tabs, newlines, CRs, and Unicode
@@ -531,14 +531,14 @@ impl DesktopStore {
             matched
         };
         if let Some(d) = draft {
-            return Ok(QuickApplyProposalLookup::Draft(Box::new(d)));
+            return Ok(PrefillProposalLookup::Draft(Box::new(d)));
         }
         if let Some(tpl) =
             self.resolve_default_template_for_job(job.job.platform, job.job.category.as_deref())?
         {
-            return Ok(QuickApplyProposalLookup::Template(tpl));
+            return Ok(PrefillProposalLookup::Template(tpl));
         }
-        Ok(QuickApplyProposalLookup::None)
+        Ok(PrefillProposalLookup::None)
     }
 
     // --- `#19` Quick Apply Draft Lifecycle ---

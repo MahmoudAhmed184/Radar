@@ -1,9 +1,9 @@
 use crate::actions::validate_external_url;
 use crate::ui::theme::tray_icon_rgba;
 use radar_core::{
-    HealthWarning, NotificationTraySink, Platform, QUICK_APPLY_NOTIFICATION_ACTION_ID,
-    QUICK_APPLY_NOTIFICATION_ACTION_LABEL, ScrapedJob, TrackedEvent,
-    format_coalesced_tracking_summary, should_attach_quick_apply_notification_action,
+    HealthWarning, NotificationTraySink, PREFILL_NOTIFICATION_ACTION_ID,
+    PREFILL_NOTIFICATION_ACTION_LABEL, Platform, ScrapedJob, TrackedEvent,
+    format_coalesced_tracking_summary, should_attach_prefill_notification_action,
 };
 use rune::Tray;
 use rune_notify::{Notification, Urgency};
@@ -60,7 +60,7 @@ fn post_notification(kind: &'static str, key: &str, note: &Notification) -> Resu
 }
 
 /// Builds the OS notification payload for a matched job (`#10`, `#16`).
-/// Attaches the **Quick Apply** button only when `#19`'s centralized platform capability gate and
+/// Attaches the **Prefill** button only when `#19`'s centralized platform capability gate and
 /// HTTPS URL allowlist pass.
 pub fn build_job_notification(job: &ScrapedJob, matched_profile_names: &[String]) -> Notification {
     let profile_label = if matched_profile_names.is_empty() {
@@ -86,10 +86,10 @@ pub fn build_job_notification(job: &ScrapedJob, matched_profile_names: &[String]
         .urgency(Urgency::Normal)
         .sound(true)
         .expires_after(JOB_NOTIFICATION_EXPIRE_AFTER);
-    if should_attach_quick_apply_notification_action(job) {
+    if should_attach_prefill_notification_action(job) {
         note = note.action(
-            QUICK_APPLY_NOTIFICATION_ACTION_ID,
-            QUICK_APPLY_NOTIFICATION_ACTION_LABEL,
+            PREFILL_NOTIFICATION_ACTION_ID,
+            PREFILL_NOTIFICATION_ACTION_LABEL,
         );
     }
     note
@@ -205,14 +205,14 @@ impl NotificationTraySink for RuneNotificationTraySink {
         post_notification("tracked_summary", key, &note)
     }
 
-    fn notify_quick_apply_failure(
+    fn notify_prefill_failure(
         &self,
         job_key: &str,
         title: &str,
         body: &str,
         job_url: Option<&str>,
     ) -> Result<(), String> {
-        let key = format!("quick-apply-error-{job_key}");
+        let key = format!("prefill-error-{job_key}");
         let mut note = Notification::new(&key, title)
             .body(body)
             .info("job_key", job_key)
@@ -224,7 +224,7 @@ impl NotificationTraySink for RuneNotificationTraySink {
         {
             note = note.info("external_url", valid);
         }
-        post_notification("quick_apply_failure", &key, &note)
+        post_notification("prefill_failure", &key, &note)
     }
 
     fn notification_capabilities(&self) -> Vec<String> {
