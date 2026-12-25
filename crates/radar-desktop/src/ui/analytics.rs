@@ -7,7 +7,7 @@ use radar_storage::{
 };
 use rune::{Align, El, ScrollSpec, Tx, col, el, row, spacer, text};
 use rune_kit::{
-    Badge, BadgeVariant, BarChart, Button, ButtonVariant, Callout, Cell, ControlSize, Divider, Kit,
+    Badge, BadgeVariant, BarChart, Button, ButtonVariant, Cell, ControlSize, Divider, Kit,
     LineChart, ScrollBar, SegmentedControl, Select, SelectAppearance, SelectOption, Table,
     TableColumn, TableStyle,
 };
@@ -959,11 +959,11 @@ pub fn view(s: &AppState, k: &Kit, compact: bool, layer: &mut Vec<El>) -> El {
             .padding(20.0)
             .gap(12.0)
             .child(
-                Callout::danger()
-                    .title("Analytics query failed")
-                    .description(err.clone())
-                    .build(k)
-                    .key("analytics-error-callout"),
+                text(format!("Analytics query failed: {err}"))
+                    .font(k.ty.small)
+                    .color(k.c.text_muted)
+                    .wrap()
+                    .key("analytics-error-text"),
             )
             .child(
                 row().child(

@@ -13,7 +13,7 @@ use radar_core::{
 use radar_storage::{QueuePrefillDraftParams, QueuePrefillResult};
 use rune::{Direction, El, ScrollSpec, col, el, icon, row, spacer, text};
 use rune_kit::{
-    Badge, BadgeVariant, Button, ButtonVariant, Callout, ControlSize, Dialog, Divider, Kit,
+    Badge, BadgeVariant, Button, ButtonVariant, ControlSize, Dialog, Divider, Kit,
     Placement, Popover, ScrollBar,
 };
 use rune_theme_opencode::icons as ic;
@@ -204,7 +204,7 @@ pub fn split_button(
         k,
         |st: &mut AppState| {
             st.prefill_menu_open = false;
-            st.open_settings(SettingsTab::Templates);
+            st.open_settings(SettingsTab::Prefill);
         },
     ));
 
@@ -366,7 +366,7 @@ pub fn build_preview_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
                 .variant(ButtonVariant::Ghost)
                 .on_press(|st: &mut AppState| {
                     st.prefill_preview = None;
-                    st.open_settings(SettingsTab::Templates);
+                    st.open_settings(SettingsTab::Prefill);
                 })
                 .build(k)
                 .key("prefill-preview-manage-btn"),
@@ -479,14 +479,15 @@ pub fn build_overwrite_user_edited_dialog(s: &AppState, k: &Kit, layer: &mut Vec
         return;
     };
     let job_id = dlg.job_id;
-    let body = Callout::warning()
-        .title("Active draft has manual edits")
-        .description(format!(
-            "A queued Prefill draft for \"{}\" has been manually edited. Overwrite it with the static template?",
-            dlg.job_title
-        ))
-        .build(k)
-        .key("prefill-overwrite-warning");
+    let body = text(format!(
+        "A queued Prefill draft for \"{}\" has been manually edited. Overwrite it with the static template?",
+        dlg.job_title
+    ))
+    .font(k.ty.ui)
+    .color(k.c.text_muted)
+    .w_full()
+    .wrap()
+    .key("prefill-overwrite-warning");
 
     let footer = row()
         .w_full()
@@ -771,7 +772,7 @@ impl AppState {
                 &req.proposal_text,
                 AutofillDispatchOutcome::Disconnected {
                     request_id: req.request_id.clone(),
-                    reason: "Browser bridge is disabled in Settings → Drafting.".to_string(),
+                    reason: "Browser bridge is disabled in Settings → Connections.".to_string(),
                 },
                 assistant_job_id,
                 draft_id,

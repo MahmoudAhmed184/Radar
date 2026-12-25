@@ -12,7 +12,7 @@ use radar_core::{
 };
 use rune::{Cx, Direction, El, ScrollPos, ScrollSpec, Tx, col, el, icon, row, spacer, text};
 use rune_kit::{
-    Badge, BadgeVariant, Button, ButtonVariant, Callout, Collapsible, ControlSize, Divider,
+    Badge, BadgeVariant, Button, ButtonVariant, Collapsible, ControlSize, Divider,
     IconButton, IconButtonVariant, Keybind, Kit, ScrollBar, SegmentedControl, Spinner, TextArea,
     TextInput,
 };
@@ -741,9 +741,11 @@ pub fn view(
             }
         }
         list_top = list_top.child(
-            Callout::warning()
+            col()
+                .w_full()
+                .px(12.0)
+                .py(8.0)
                 .child(body)
-                .build(k)
                 .key("coverage-warning-strip"),
         );
     }
@@ -757,16 +759,11 @@ pub fn view(
             .padding(12.0)
             .gap(10.0)
             .child(
-                Callout::danger()
-                    .title("Search failed")
-                    .child(
-                        text(err.clone())
-                            .font(k.ty.small)
-                            .color(k.c.danger.fg)
-                            .w_full()
-                            .wrap(),
-                    )
-                    .build(k),
+                text(format!("Search failed: {err}"))
+                    .font(k.ty.small)
+                    .color(k.c.text_muted)
+                    .w_full()
+                    .wrap(),
             )
             .child(
                 row().w_full().gap(8.0).child(

@@ -12,7 +12,7 @@ use radar_core::{
 };
 use rune::{Cx, Direction, El, ScrollSpec, Tx, col, el, icon, row, spacer, text};
 use rune_kit::{
-    Badge, BadgeVariant, Button, ButtonVariant, Callout, Collapsible, ControlSize, Dialog, Divider,
+    Badge, BadgeVariant, Button, ButtonVariant, Collapsible, ControlSize, Dialog, Divider,
     IconButton, IconButtonVariant, Keybind, Kit, ScrollBar, Select, SelectAppearance, SelectOption,
     Spinner, Switch, TextArea, TextInput,
 };
@@ -982,16 +982,11 @@ pub fn view(
                     .padding(12.0)
                     .gap(10.0)
                     .child(
-                        Callout::danger()
-                            .title("Search failed")
-                            .child(
-                                text(err.clone())
-                                    .font(k.ty.small)
-                                    .color(k.c.danger.fg)
-                                    .w_full()
-                                    .wrap(),
-                            )
-                            .build(k),
+                        text(format!("Search failed: {err}"))
+                            .font(k.ty.small)
+                            .color(k.c.text_muted)
+                            .w_full()
+                            .wrap(),
                     )
                     .child(
                         row().w_full().gap(8.0).child(
@@ -1380,16 +1375,11 @@ pub fn view(
                     .padding(12.0)
                     .gap(10.0)
                     .child(
-                        Callout::danger()
-                            .title("Search failed")
-                            .child(
-                                text(err.clone())
-                                    .font(k.ty.small)
-                                    .color(k.c.danger.fg)
-                                    .w_full()
-                                    .wrap(),
-                            )
-                            .build(k),
+                        text(format!("Search failed: {err}"))
+                            .font(k.ty.small)
+                            .color(k.c.text_muted)
+                            .w_full()
+                            .wrap(),
                     )
                     .child(
                         row().w_full().gap(8.0).child(
@@ -1747,36 +1737,18 @@ pub fn view(
                 content = content.child(score_card);
             }
 
-            // Deterministic pre-submit linter flags callout.
+            // Deterministic pre-submit linter flags (compact badges, no warning box).
             if !d.linter_flags.is_empty() {
                 let mut flag_badges = row().w_full().gap(6.0).flex_wrap();
                 for flag in &d.linter_flags {
                     flag_badges = flag_badges.child(
                         Badge::new(AppState::format_linter_flag_label(flag))
-                            .variant(BadgeVariant::Warning)
+                            .variant(BadgeVariant::Neutral)
                             .build(k)
                             .key(format!("draft-lint-flag-{flag}")),
                     );
                 }
-                content = content.child(
-                    Callout::warning()
-                        .title("Pre-submit linter warnings")
-                        .child(
-                            col()
-                                .w_full()
-                                .gap(6.0)
-                                .child(
-                                    text("Fix flagged items below before prefilling in your browser (manual submission stays required).")
-                                        .font(k.ty.small)
-                                        .color(k.c.warning.fg)
-                                        .w_full()
-                                        .wrap(),
-                                )
-                                .child(flag_badges),
-                        )
-                        .build(k)
-                        .key("draft-linter-callout"),
-                );
+                content = content.child(flag_badges.key("draft-linter-flags"));
             }
 
             // Inline editable draft body (marks `user_edited = true` on Save).
@@ -1954,10 +1926,11 @@ pub fn build_draft_regenerate_confirm_dialog(s: &AppState, k: &Kit, layer: &mut 
     if s.draft_regenerate_confirm.is_none() {
         return;
     }
-    let body = Callout::warning()
-        .title("Draft has manual edits")
-        .description("Regenerating will replace your manual edits in this draft. Continue?")
-        .build(k)
+    let body = text("Regenerating will replace your manual edits in this draft. Continue?")
+        .font(k.ty.ui)
+        .color(k.c.text_muted)
+        .w_full()
+        .wrap()
         .key("draft-regenerate-warning");
 
     let footer = row()

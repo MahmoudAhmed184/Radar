@@ -1,9 +1,9 @@
 use crate::ui::state::{AppState, ProposalComposerState};
 use crate::ui::theme::{pill_kit, platform_tile};
-use radar_core::{BRIDGE_PROMPT_MAX_CHARS, BridgeTarget, ExecutionMode};
+use radar_core::{BridgeTarget, ExecutionMode};
 use rune::{Direction, El, ScrollSpec, Tx, col, row, spacer, text};
 use rune_kit::{
-    Button, ButtonVariant, Callout, Checkbox, ControlSize, Dialog, Divider, Field, IconButton,
+    Button, ButtonVariant, Checkbox, ControlSize, Dialog, Divider, Field, IconButton,
     IconButtonVariant, Kit, ScrollBar, SegmentedControl, Select, SelectAppearance, SelectOption,
     Spinner, Switch, TextArea,
 };
@@ -277,24 +277,7 @@ pub fn build_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
     };
 
     // Alerts: only live prompt truncation notice appears inline.
-    // Generation errors are shown via toast notifications so the composer layout never shifts.
-    let mut alerts = col().w_full().gap(8.0);
-    let has_trunc = comp.preview_was_truncated && comp.mode != ExecutionMode::DirectApi;
-    if has_trunc {
-        alerts = alerts.child(
-            Callout::warning()
-                .role("status")
-                .title(format!(
-                    "Prompt exceeds {BRIDGE_PROMPT_MAX_CHARS} characters"
-                ))
-                .description(format!(
-                    "Combined prompt is {} chars and will be safely truncated to {} chars with closing tags preserved.",
-                    comp.preview_original_chars, BRIDGE_PROMPT_MAX_CHARS
-                ))
-                .build(k)
-                .key("composer-truncation-warning"),
-        );
-    }
+    // Generation errors and truncation notices are shown via toast notifications so the composer layout never shifts.
 
     // Proposal editor: compact while empty so Generate/Paste comes first clearly.
     let has_body = !comp.body.text.trim().is_empty();
@@ -451,10 +434,11 @@ pub fn build_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
         .child(delivery_strip);
     if let Some(ref reason) = comp.preview_required_reason {
         content = content.child(
-            Callout::info()
-                .title("Preview required")
-                .description(reason.clone())
-                .build(k)
+            text(format!("Preview required: {reason}"))
+                .font(k.ty.small)
+                .color(k.c.text_faint)
+                .w_full()
+                .wrap()
                 .key("composer-preview-required-notice"),
         );
     }
@@ -473,9 +457,6 @@ pub fn build_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
     }
     if let Some(sw) = switcher_row {
         content = content.child(sw);
-    }
-    if has_trunc {
-        content = content.child(alerts);
     }
     content = content.child(editor);
     if let Some(ex_box) = examples_box {

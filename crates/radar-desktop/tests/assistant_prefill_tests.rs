@@ -882,7 +882,7 @@ fn settings_drafting_disclosure_withdraw_and_storage_no_raw_table_names() {
     s.ai_settings.gemini_model_id = "gemini-helium".to_string();
     s.ai_settings.gemini_base_url = Some("https://proxy.example.com/gemini".to_string());
     s.gemini_base_url_input = TextEdit::new("https://proxy.example.com/gemini");
-    s.open_settings(SettingsTab::Drafting);
+    s.open_settings(SettingsTab::Connections);
 
     let mut rt = Runtime::new(s, view, (1120.0, 740.0), Env::default());
     rt.frame(1.0 / 60.0);

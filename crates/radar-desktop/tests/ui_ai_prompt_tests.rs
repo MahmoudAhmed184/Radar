@@ -209,11 +209,11 @@ fn prompt_split_button_menu_sink_edit_empty_state_and_manage_prompts() {
     );
     *sink.fail_with.lock().unwrap() = None;
 
-    // Manage prompts… jumps to Settings -> Drafting.
+    // Manage prompts… jumps to Settings -> Prompts.
     tap(&mut rt, "prompt-menu-btn");
     tap(&mut rt, "prompt-menu-manage");
     assert!(rt.state.settings_open);
-    assert_eq!(rt.state.settings_tab, SettingsTab::Drafting);
+    assert_eq!(rt.state.settings_tab, SettingsTab::Prompts);
 
     // Deleting all templates switches main AI button tooltip to "Add a prompt template" and opens editor.
     rt.state.settings_open = false;
@@ -253,13 +253,13 @@ fn settings_crud_validation_delete_confirmation_and_command_palette_manage_promp
     rt.poll = Some(poll);
     rt.frame(0.0);
 
-    // Command palette "Manage prompts…" jumps directly to Settings -> Drafting.
+    // Command palette "Manage prompts…" jumps directly to Settings -> Prompts.
     rt.state.cmd_palette_open = true;
     rt.settle_all();
     rt.frame(1.0 / 60.0);
     tap(&mut rt, "cmd-manage-prompts");
     assert!(rt.state.settings_open);
-    assert_eq!(rt.state.settings_tab, SettingsTab::Drafting);
+    assert_eq!(rt.state.settings_tab, SettingsTab::Prompts);
 
     // Inline validation: blank fields and duplicate case-insensitive names fail.
     rt.state.open_new_template_editor();

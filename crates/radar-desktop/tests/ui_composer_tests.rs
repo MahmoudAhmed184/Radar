@@ -190,13 +190,12 @@ fn settings_drafting_privacy_dialog_key_controls_and_storage_tab_clean() {
         scale: 1.0,
     };
     let mut state = init_demo();
-    state.open_settings(SettingsTab::Drafting);
+    state.open_settings(SettingsTab::Connections);
     let mut rt = Runtime::new(state, view, (1220.0, 760.0), env);
     rt.poll = Some(poll);
     rt.frame(0.0);
 
     assert!(has_elem(&rt, "settings-default-mode-select-trigger"));
-    assert!(has_elem(&rt, "settings-gemini-privacy-notice"));
     assert!(has_elem(&rt, "gemini-key-input"));
     assert!(has_elem(&rt, "gemini-key-save-btn"));
     assert!(has_elem(&rt, "gemini-model-input"));
@@ -210,16 +209,21 @@ fn settings_drafting_privacy_dialog_key_controls_and_storage_tab_clean() {
     assert!(has_elem(&rt, "bridge-copy-token-btn"));
     assert!(has_elem(&rt, "bridge-rotate-token-btn"));
     assert!(has_elem(&rt, "bridge-reset-origin-btn"));
-    assert_eq!(SettingsTab::Drafting.label(), "Drafting");
-    assert!(!SettingsTab::Drafting.label().contains('&'));
-    assert!(!SettingsTab::Drafting.label().contains("AI"));
+    assert_eq!(SettingsTab::Prompts.label(), "Prompts");
+    assert!(!SettingsTab::Prompts.label().contains('&'));
+    assert!(!SettingsTab::Prompts.label().contains("AI"));
+    assert_eq!(SettingsTab::Connections.label(), "Connections");
 
-    // Editable system prompts & prompt templates open focused editor modals.
-    assert!(has_elem(&rt, "sp-edit-1"));
-    assert!(has_elem(&rt, "tpl-edit-1"));
+    // Editable system prompts & prompt templates live in Prompts and open focused editor modals.
+    let mut prompts_state = init_demo();
+    prompts_state.open_settings(SettingsTab::Prompts);
+    let mut rt_p = Runtime::new(prompts_state, view, (1220.0, 760.0), env);
+    rt_p.frame(0.0);
+    assert!(has_elem(&rt_p, "sp-edit-1"));
+    assert!(has_elem(&rt_p, "tpl-edit-1"));
 
     let mut sp_state = init_demo();
-    sp_state.open_settings(SettingsTab::Drafting);
+    sp_state.open_settings(SettingsTab::Prompts);
     sp_state.open_edit_system_prompt_editor(1);
     let mut rt_sp = Runtime::new(sp_state, view, (1220.0, 760.0), env);
     rt_sp.frame(0.0);
@@ -231,7 +235,7 @@ fn settings_drafting_privacy_dialog_key_controls_and_storage_tab_clean() {
     assert_eq!(rt_sp.state.system_prompts[0].name, "Updated Writer");
 
     let mut tpl_state = init_demo();
-    tpl_state.open_settings(SettingsTab::Drafting);
+    tpl_state.open_settings(SettingsTab::Prompts);
     tpl_state.open_edit_template_editor(1);
     let mut rt_tpl = Runtime::new(tpl_state, view, (1220.0, 760.0), env);
     rt_tpl.frame(0.0);

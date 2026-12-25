@@ -13,7 +13,7 @@ use radar_core::{
 };
 use rune::{Direction, El, col, icon, row, spacer, text};
 use rune_kit::{
-    Badge, BadgeVariant, Button, ButtonVariant, Callout, ControlSize, Dialog, Kit, Spinner,
+    Badge, BadgeVariant, Button, ButtonVariant, ControlSize, Dialog, Kit, Spinner,
 };
 use rune_theme_opencode::icons as ic;
 
@@ -278,54 +278,44 @@ pub fn build_draft_provenance_bar(
         let draft_id = err.draft_id;
         let copy_body = err.proposal_text.clone();
         let copy_url = err.job_url.clone();
-        let err_callout = Callout::danger()
-            .role("alert")
-            .title("Browser prefill failed — draft kept saved")
+        let err_row = row()
+            .w_full()
+            .gap(6.0)
+            .center_y()
+            .flex_wrap()
             .child(
-                col()
-                    .w_full()
-                    .gap(8.0)
-                    .child(
-                        text(err.reason.clone())
-                            .font(k.ty.small)
-                            .color(k.c.danger.fg)
-                            .w_full()
-                            .wrap(),
-                    )
-                    .child(
-                        row()
-                            .w_full()
-                            .gap(6.0)
-                            .center_y()
-                            .flex_wrap()
-                            .child(
-                                Button::new("Retry prefill")
-                                    .icon(&ic::REFRESH)
-                                    .variant(ButtonVariant::Neutral)
-                                    .control_size(ControlSize::Small)
-                                    .disabled(in_flight.is_some())
-                                    .on_press(move |st: &mut AppState| {
-                                        st.retry_assistant_prefill(job_id, draft_id);
-                                    })
-                                    .build(k)
-                                    .key("assistant-retry-prefill-btn"),
-                            )
-                            .child(
-                                Button::new("Copy & Open")
-                                    .icon(&ic::COPY)
-                                    .variant(ButtonVariant::Ghost)
-                                    .control_size(ControlSize::Small)
-                                    .on_press(move |st: &mut AppState| {
-                                        st.copy_and_open_fallback(&copy_body, &copy_url);
-                                    })
-                                    .build(k)
-                                    .key("assistant-copy-open-btn"),
-                            ),
-                    ),
+                text(format!("Prefill failed — {}", err.reason))
+                    .font(k.ty.small)
+                    .color(k.c.text_muted)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .wrap(),
             )
-            .build(k)
+            .child(
+                Button::new("Retry prefill")
+                    .icon(&ic::REFRESH)
+                    .variant(ButtonVariant::Neutral)
+                    .control_size(ControlSize::Small)
+                    .disabled(in_flight.is_some())
+                    .on_press(move |st: &mut AppState| {
+                        st.retry_assistant_prefill(job_id, draft_id);
+                    })
+                    .build(k)
+                    .key("assistant-retry-prefill-btn"),
+            )
+            .child(
+                Button::new("Copy & Open")
+                    .icon(&ic::COPY)
+                    .variant(ButtonVariant::Ghost)
+                    .control_size(ControlSize::Small)
+                    .on_press(move |st: &mut AppState| {
+                        st.copy_and_open_fallback(&copy_body, &copy_url);
+                    })
+                    .build(k)
+                    .key("assistant-copy-open-btn"),
+            )
             .key("assistant-prefill-error");
-        stack = stack.child(err_callout);
+        stack = stack.child(err_row);
     }
 
     Some((stack, next_wake))
@@ -376,13 +366,14 @@ pub fn build_hard_gate_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
 
     if is_user_written {
         body = body.child(
-            Callout::warning()
-                .title("User-written draft override")
-                .description(
-                    "This draft contains manual edits. Proceeding overrides the failed hard gates for this single action only.",
-                )
-                .build(k)
-                .key("assistant-hard-gate-user-draft-warning"),
+            text(
+                "This draft contains manual edits. Proceeding overrides the failed hard gates for this single action only.",
+            )
+            .font(k.ty.small)
+            .color(k.c.text_muted)
+            .w_full()
+            .wrap()
+            .key("assistant-hard-gate-user-draft-warning"),
         );
     } else {
         body = body.child(
@@ -755,7 +746,7 @@ impl AppState {
             let reason = if was_enabled_but_stale {
                 "Standing consent was cleared because your provider, model, API key, or custom base URL changed. Review the prompt before generating."
             } else {
-                "Standing consent is turned off — preview the prompt here before generating, or enable Standing consent in Settings → Drafting."
+                "Standing consent is turned off — preview the prompt here before generating, or enable Standing consent in Settings → Connections."
             };
             self.open_composer_for_job(job.id);
             if let Some(comp) = self.composer.as_mut() {
@@ -783,7 +774,7 @@ impl AppState {
                 Some(k) if !k.trim().is_empty() => k,
                 _ => {
                     self.push_toast(
-                        "Gemini API key is missing. Add it in Settings → Drafting.",
+                        "Gemini API key is missing. Add it in Settings → Connections.",
                         None,
                     );
                     return;
@@ -913,7 +904,7 @@ impl AppState {
         }
 
         self.push_toast(
-            "Browser bridge is unavailable. Connect Radar Companion in Settings → Drafting.",
+            "Browser bridge is unavailable. Connect Radar Companion in Settings → Connections.",
             None,
         );
     }
