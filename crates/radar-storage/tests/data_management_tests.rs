@@ -1,0 +1,520 @@
+use chrono::{DateTime, Duration, Utc};
+use radar_core::{
+    AutoVacuumMode, DraftStatus, FilterProfile, JobSource, KeywordMode, MAX_SETTINGS_IMPORT_BYTES,
+    MonitoringMode, NotificationState, Platform, ProjectTypeFilter, QuietHoursConfig, ScrapedJob,
+    SettingsImportMode, ThemeMode,
+};
+use radar_storage::{
+    DesktopStore, ServerStore, StorageError, parse_settings_import_json, sweep_stale_backup_temps,
+};
+use rusqlite::{Connection, params};
+use std::fs;
+use tempfile::tempdir;
+
+fn make_job(ext_id: &str, title: &str, scraped_at: DateTime<Utc>) -> ScrapedJob {
+    ScrapedJob {
+        platform: Platform::Mostaql,
+        external_id: ext_id.to_string(),
+        title: title.to_string(),
+        description: format!("Description for {title}"),
+        url: format!("https://mostaql.com/project/{ext_id}"),
+        budget_min: Some(200.0),
+        budget_max: Some(500.0),
+        currency: Some("USD".to_string()),
+        budget_raw: None,
+        category: None,
+        skills: vec!["rust".to_string()],
+        offers_count: Some(3),
+        project_type: None,
+        renew_every: None,
+        renew_raw: None,
+        duration_raw: None,
+        duration_days: None,
+        project_status: None,
+        client_metrics_json: None,
+        posted_at: Some(scraped_at),
+        posted_raw: None,
+        scraped_at,
+    }
+}
+
+fn make_profile(id: i64, name: &str, include_keyword: &str) -> FilterProfile {
+    FilterProfile {
+        id,
+        name: name.to_string(),
+        enabled: true,
+        platforms: vec![Platform::Mostaql],
+        categories: Vec::new(),
+        allow_missing_category: true,
+        project_type_filter: ProjectTypeFilter::All,
+        include_keywords: vec![include_keyword.to_string()],
+        include_mode: KeywordMode::Any,
+        exclude_keywords: Vec::new(),
+        tags: Vec::new(),
+        min_budget: None,
+        max_budget: None,
+        allow_missing_budget: true,
+        max_offers: None,
+    }
+}
+
+#[test]
+fn settings_export_import_omits_secrets_server_url_and_resets_proposal_sync_state() {
+    let dir = tempdir().unwrap();
+    let src = DesktopStore::open(dir.path().join("src.db")).unwrap();
+    src.set_server_base_url("http://100.64.9.9:8787").unwrap();
+    src.set_signalr_server_url("http://100.64.9.8:9999")
+        .unwrap();
+    src.set_bridge_pinned_origin(Some("chrome-extension://secret-origin"))
+        .unwrap();
+    src.set_theme_mode(ThemeMode::Dark).unwrap();
+    src.set_alerts_paused(true).unwrap();
+    src.set_monitoring_mode(MonitoringMode::Local).unwrap();
+    src.set_platform_enabled(Platform::Khamsat, false).unwrap();
+    src.set_platform_alerts_muted(Platform::Nafezly, true)
+        .unwrap();
+    src.update_quiet_hours(&QuietHoursConfig {
+        enabled: false,
+        start_eet: "01:00".into(),
+        end_eet: "06:30".into(),
+    })
+    .unwrap();
+    src.create_filter_profile(&make_profile(0, "Rust Jobs", "rust"))
+        .unwrap();
+
+    // Mark source proposal_sync_state dirty so we ensure it's never exported.
+    {
+        let conn = Connection::open(dir.path().join("src.db")).unwrap();
+        conn.execute(
+            "UPDATE proposal_sync_state
+             SET auth_status = 'ok', last_synced_at = '2026-12-01T10:00:00Z',
+                 last_error = 'stale cursor', available_bids = 7, active_projects_count = 2
+             WHERE platform = 'mostaql'",
+            [],
+        )
+        .unwrap();
+    }
+
+    let exported_json = src.export_settings_json().unwrap();
+    for forbidden in [
+        "server_base_url",
+        "100.64.9.9",
+        "signalr_server_url",
+        "100.64.9.8",
+        "bridge_pinned_origin",
+        "secret-origin",
+        "proposal_sync_state",
+        "stale cursor",
+        "gemini_api_key",
+    ] {
+        assert!(
+            !exported_json.contains(forbidden),
+            "forbidden secret/endpoint field leaked into export JSON: {forbidden}"
+        );
+    }
+
+    // Import into a destination DB with its own server_base_url and dirty proposal_sync_state.
+    let dst_path = dir.path().join("dst.db");
+    let dst = DesktopStore::open(&dst_path).unwrap();
+    dst.set_server_base_url("http://100.64.2.2:8787").unwrap();
+    {
+        let conn = Connection::open(&dst_path).unwrap();
+        conn.execute(
+            "UPDATE proposal_sync_state
+             SET auth_status = 'expired', last_attempted_at = '2026-12-10T00:00:00Z',
+                 last_synced_at = '2026-12-09T00:00:00Z', last_error = 'old error',
+                 available_bids = 4, active_projects_count = 1,
+                 quota_fetched_at = '2026-12-09T00:00:00Z', quota_warning = 'low'
+             WHERE platform = 'mostaql'",
+            [],
+        )
+        .unwrap();
+    }
+
+    let parsed = parse_settings_import_json(exported_json.as_bytes()).unwrap();
+    let result = dst
+        .import_settings(&parsed, SettingsImportMode::Replace)
+        .unwrap();
+    assert!(result.proposal_sync_reset);
+
+    let sync = dst.get_sync_state().unwrap();
+    assert_eq!(sync.server_base_url, "http://100.64.2.2:8787");
+    assert_eq!(sync.theme_mode, ThemeMode::Dark);
+    assert!(sync.alerts_paused);
+    assert_eq!(sync.monitoring_mode, MonitoringMode::Local);
+
+    let qh = dst.get_quiet_hours().unwrap();
+    assert!(!qh.enabled);
+    assert_eq!(qh.start_eet, "01:00");
+    assert_eq!(qh.end_eet, "06:30");
+
+    let prefs = dst.list_platform_preferences().unwrap();
+    let khamsat = prefs
+        .iter()
+        .find(|p| p.platform == Platform::Khamsat)
+        .unwrap();
+    let nafezly = prefs
+        .iter()
+        .find(|p| p.platform == Platform::Nafezly)
+        .unwrap();
+    assert!(!khamsat.enabled);
+    assert!(nafezly.alerts_muted);
+
+    // Verify proposal_sync_state was completely reset so stale cursors cannot break #13.
+    let conn = Connection::open(&dst_path).unwrap();
+    let (auth_status, last_synced, last_err, avail_bids): (
+        String,
+        Option<String>,
+        Option<String>,
+        Option<i64>,
+    ) = conn
+        .query_row(
+            "SELECT auth_status, last_synced_at, last_error, available_bids
+             FROM proposal_sync_state WHERE platform = 'mostaql'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .unwrap();
+    assert_eq!(auth_status, "not_connected");
+    assert!(last_synced.is_none());
+    assert!(last_err.is_none());
+    assert!(avail_bids.is_none());
+}
+
+#[test]
+fn settings_import_rejects_future_schema_and_oversized_payload() {
+    let future = r#"{
+        "schema_version": 99,
+        "exported_at": "2026-12-25T10:00:00Z",
+        "theme_mode": "auto",
+        "alerts_paused": false,
+        "quiet_hours_config": { "enabled": true, "start_eet": "23:00", "end_eet": "07:00" },
+        "monitoring_mode": "radar",
+        "platform_preferences": [],
+        "filter_profiles": []
+    }"#;
+    let err = parse_settings_import_json(future.as_bytes()).unwrap_err();
+    assert!(matches!(err, StorageError::SettingsImport(_)));
+
+    let zero = future.replace("99", "0");
+    let err = parse_settings_import_json(zero.as_bytes()).unwrap_err();
+    assert!(matches!(err, StorageError::SettingsImport(_)));
+
+    let oversized = vec![b' '; MAX_SETTINGS_IMPORT_BYTES + 1];
+    let err = parse_settings_import_json(&oversized).unwrap_err();
+    assert!(matches!(err, StorageError::SettingsImport(_)));
+}
+
+#[test]
+fn settings_import_merge_replace_and_reevaluate_jobs() {
+    let dir = tempdir().unwrap();
+    let store = DesktopStore::open(dir.path().join("desktop.db")).unwrap();
+    let now = Utc::now();
+
+    let p1 = store
+        .create_filter_profile(&make_profile(0, "Old Rust", "rust"))
+        .unwrap();
+    let p2 = store
+        .create_filter_profile(&make_profile(0, "Keep Local", "python"))
+        .unwrap();
+
+    store
+        .insert_incoming_job(
+            &make_job("j-rust", "Rust CLI tool", now),
+            JobSource::LocalFallback,
+            None,
+            &[],
+            NotificationState::NotMatched,
+        )
+        .unwrap();
+    store
+        .insert_incoming_job(
+            &make_job("j-go", "Go microservice", now),
+            JobSource::LocalFallback,
+            None,
+            &[],
+            NotificationState::NotMatched,
+        )
+        .unwrap();
+
+    let mut export = store.export_settings().unwrap();
+    export.filter_profiles = vec![
+        make_profile(p1.id, "Updated Go", "microservice"),
+        make_profile(99, "New Profile", "typescript"),
+    ];
+
+    let preview = store.preview_settings_import(&export).unwrap();
+    assert_eq!(preview.incoming_profile_count, 2);
+    assert_eq!(preview.merge_replaced_count, 1);
+    assert_eq!(preview.merge_added_count, 1);
+    assert_eq!(preview.replace_removed_count, 1);
+
+    // Merge keeps p2, replaces p1, adds 99.
+    store
+        .import_settings(&export, SettingsImportMode::Merge)
+        .unwrap();
+    let profiles = store.list_filter_profiles().unwrap();
+    assert_eq!(profiles.len(), 3);
+    assert!(
+        profiles
+            .iter()
+            .any(|p| p.id == p1.id && p.name == "Updated Go")
+    );
+    assert!(
+        profiles
+            .iter()
+            .any(|p| p.id == p2.id && p.name == "Keep Local")
+    );
+    assert!(
+        profiles
+            .iter()
+            .any(|p| p.id == 99 && p.name == "New Profile")
+    );
+
+    // Jobs re-evaluated atomically without notifications: j-go now matches!
+    let all_jobs = store
+        .list_jobs(radar_storage::JobListFilter::All, None, 50)
+        .unwrap();
+    assert!(
+        all_jobs
+            .iter()
+            .find(|j| j.job.external_id == "j-go")
+            .unwrap()
+            .is_matched
+    );
+    assert!(
+        !all_jobs
+            .iter()
+            .find(|j| j.job.external_id == "j-rust")
+            .unwrap()
+            .is_matched
+    );
+
+    // Replace wipes p2 and leaves only the 2 incoming profiles.
+    store
+        .import_settings(&export, SettingsImportMode::Replace)
+        .unwrap();
+    let profiles_after = store.list_filter_profiles().unwrap();
+    assert_eq!(profiles_after.len(), 2);
+    assert!(!profiles_after.iter().any(|p| p.id == p2.id));
+}
+
+#[test]
+fn backup_to_produces_verified_wal_snapshot_and_checks_disk_and_existing() {
+    let dir = tempdir().unwrap();
+    let desktop_db = dir.path().join("desktop.db");
+    let desktop = DesktopStore::open(&desktop_db).unwrap();
+    let now = Utc::now();
+    desktop
+        .insert_incoming_job(
+            &make_job("wal-1", "WAL committed job", now),
+            JobSource::LocalFallback,
+            None,
+            &[],
+            NotificationState::NotMatched,
+        )
+        .unwrap();
+
+    let backup_path = dir.path().join("desktop-backup.db");
+    let result = desktop.backup_to(&backup_path).unwrap();
+    assert!(result.size_bytes > 0);
+
+    // Rejects overwriting an existing file.
+    let dup = desktop.backup_to(&backup_path).unwrap_err();
+    assert!(matches!(dup, StorageError::BackupExists(_)));
+
+    // Rejects insufficient disk space.
+    let no_space_path = dir.path().join("too-big.db");
+    let err = desktop
+        .backup_to_with_min_free_bytes(&no_space_path, u64::MAX)
+        .unwrap_err();
+    assert!(matches!(err, StorageError::InsufficientDiskSpace { .. }));
+    assert!(!no_space_path.exists());
+
+    // Verify integrity and contents of snapshot.
+    let snap = Connection::open(&backup_path).unwrap();
+    let integrity: String = snap
+        .query_row("PRAGMA integrity_check;", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(integrity, "ok");
+    let count: i64 = snap
+        .query_row(
+            "SELECT COUNT(*) FROM jobs WHERE external_id = 'wal-1'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(count, 1);
+
+    // Verify stale temp sweep on ServerStore::open only deletes matching temp files.
+    let srv_dir = tempdir().unwrap();
+    let srv_db = srv_dir.path().join("server.db");
+    let stale = srv_dir.path().join("radar-backup-abc123.db.tmp");
+    let keep = srv_dir.path().join("notes.txt");
+    fs::write(&stale, b"stale").unwrap();
+    fs::write(&keep, b"keep").unwrap();
+    let _srv = ServerStore::open(&srv_db).unwrap();
+    assert!(!stale.exists());
+    assert!(keep.exists());
+
+    fs::write(&stale, b"stale-again").unwrap();
+    assert_eq!(sweep_stale_backup_temps(&srv_db), 1);
+    assert!(!stale.exists());
+}
+
+#[test]
+fn history_cleanup_protects_all_work_including_active_drafts_and_syncs_fts5() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("desktop.db");
+    let store = DesktopStore::open(&db_path).unwrap();
+    assert_eq!(
+        store.auto_vacuum_mode().unwrap(),
+        AutoVacuumMode::Incremental
+    );
+
+    let now = Utc::now();
+    let old = now - Duration::days(120);
+    let recent = now - Duration::days(10);
+
+    let insert = |ext: &str, title: &str, ts: DateTime<Utc>| {
+        store
+            .insert_incoming_job(
+                &make_job(ext, title, ts),
+                JobSource::LocalFallback,
+                None,
+                &[],
+                NotificationState::NotMatched,
+            )
+            .unwrap()
+            .unwrap()
+    };
+
+    let eligible = insert("old-del", "Disposable listing", old);
+    let bookmarked = insert("old-bm", "Bookmarked job", old);
+    let applied = insert("old-app", "Applied job", old);
+    let noted = insert("old-note", "Noted job", old);
+    let tracked = insert("old-trk", "Tracked job", old);
+    let proposed = insert("old-prop", "Proposal linked job", old);
+    let draft_active = insert("old-draft", "Active draft job", old);
+    let draft_final = insert("old-final", "Final draft job", old);
+    let draft_queued = insert("old-queued", "Queued draft job", old);
+    let draft_archived = insert("old-arch", "Archived draft job", old);
+    let fresh = insert("new-keep", "Recent job", recent);
+
+    store.set_job_bookmarked(bookmarked.id, true).unwrap();
+    store.set_job_note(noted.id, "Keep this note").unwrap();
+
+    // Direct SQLite setup for remaining protection links.
+    let conn = Connection::open(&db_path).unwrap();
+    conn.execute(
+        "UPDATE jobs SET is_applied = 1 WHERE id = ?1",
+        params![applied.id],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO tracked_jobs (platform, external_id, is_tracked, tracking_state, client_updated_at, first_seen_at)
+         VALUES ('mostaql', ?1, 1, 'active', '2026-09-01T00:00:00Z', '2026-09-01T00:00:00Z')",
+        params![tracked.job.external_id],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO proposals (job_id, platform, external_job_id, source, project_title, project_url, status, created_at, updated_at)
+         VALUES (?1, 'mostaql', ?2, 'manual', 'Proposal job', 'https://mostaql.com/project/old-prop', 'pending', '2026-09-01T00:00:00Z', '2026-09-01T00:00:00Z')",
+        params![proposed.id, proposed.job.external_id],
+    )
+    .unwrap();
+    for (job_id, status) in [
+        (draft_active.id, DraftStatus::Draft.as_str()),
+        (draft_final.id, DraftStatus::Final.as_str()),
+        (draft_queued.id, DraftStatus::Queued.as_str()),
+        (draft_archived.id, DraftStatus::Archived.as_str()),
+    ] {
+        conn.execute(
+            "INSERT INTO drafts (job_id, platform, draft_text, status, created_at, updated_at)
+             VALUES (?1, 'mostaql', 'body', ?2, '2026-09-01T00:00:00Z', '2026-09-01T00:00:00Z')",
+            params![job_id, status],
+        )
+        .unwrap();
+    }
+
+    let preview = store.preview_history_cleanup_at(90, now).unwrap();
+    assert_eq!(preview.eligible_to_delete, 2); // eligible + draft_archived
+    assert_eq!(preview.protected_old_count, 8);
+    assert_eq!(preview.protected_bookmarked, 1);
+    assert_eq!(preview.protected_applied, 1);
+    assert_eq!(preview.protected_noted, 1);
+    assert_eq!(preview.protected_tracked, 1);
+    assert_eq!(preview.protected_proposal_linked, 1);
+    assert_eq!(preview.protected_active_draft, 3);
+    assert_eq!(preview.auto_vacuum, AutoVacuumMode::Incremental);
+
+    let result = store.run_history_cleanup_at(90, now).unwrap();
+    assert_eq!(result.deleted_count, 2);
+    assert_eq!(result.protected_count, 8);
+
+    // Deleted jobs gone; protected & fresh remain.
+    for gone_id in [eligible.id, draft_archived.id] {
+        assert!(store.get_job_by_id(gone_id).unwrap().is_none());
+    }
+    for kept_id in [
+        bookmarked.id,
+        applied.id,
+        noted.id,
+        tracked.id,
+        proposed.id,
+        draft_active.id,
+        draft_final.id,
+        draft_queued.id,
+        fresh.id,
+    ] {
+        assert!(store.get_job_by_id(kept_id).unwrap().is_some());
+    }
+
+    // Archived draft row survives with job_id set to NULL.
+    let archived_job_id: Option<i64> = conn
+        .query_row(
+            "SELECT job_id FROM drafts WHERE status = 'archived'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(archived_job_id.is_none());
+
+    // FTS5 integrity check passes after atomic deletion via triggers.
+    conn.execute(
+        "INSERT INTO jobs_fts(jobs_fts) VALUES('integrity-check')",
+        [],
+    )
+    .unwrap();
+}
+
+#[test]
+fn history_cleanup_on_legacy_auto_vacuum_none_db_leaves_mode_unchanged() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("legacy.db");
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "PRAGMA auto_vacuum = NONE; CREATE TABLE sentinel(id INTEGER PRIMARY KEY);",
+        )
+        .unwrap();
+    }
+    let store = DesktopStore::open(&db_path).unwrap();
+    assert_eq!(store.auto_vacuum_mode().unwrap(), AutoVacuumMode::None);
+
+    let old = Utc::now() - Duration::days(120);
+    store
+        .insert_incoming_job(
+            &make_job("legacy-old", "Old listing", old),
+            JobSource::LocalFallback,
+            None,
+            &[],
+            NotificationState::NotMatched,
+        )
+        .unwrap();
+
+    let res = store.run_history_cleanup(90).unwrap();
+    assert_eq!(res.deleted_count, 1);
+    assert_eq!(res.auto_vacuum, AutoVacuumMode::None);
+    assert_eq!(store.auto_vacuum_mode().unwrap(), AutoVacuumMode::None);
+}

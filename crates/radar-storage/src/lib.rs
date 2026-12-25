@@ -1,4 +1,5 @@
 pub mod analytics;
+pub mod data_management;
 pub mod desktop_store;
 mod proposal_store;
 pub mod search;
@@ -12,6 +13,10 @@ pub use analytics::{
     SkillCount, TimeGranularity, TrendBucket, TrendMode, analytics_tz_offset,
     build_analytics_report_in_memory, format_hm_utc2, truncate_axis_label,
 };
+pub use data_management::{
+    BACKUP_TEMP_PREFIX, BACKUP_TEMP_SUFFIX, available_disk_bytes, ensure_free_space_for_backup,
+    parse_settings_import_json, sweep_stale_backup_temps,
+};
 pub use desktop_store::{
     DesktopStore, JobListFilter, PlatformPreference, SyncState, merge_linked_note, normalize_note,
 };
@@ -22,7 +27,7 @@ pub use search::{
 pub use server_store::ServerStore;
 
 use rusqlite::Connection;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -44,6 +49,19 @@ pub enum StorageError {
     },
     #[error("{0}")]
     NotFound(String),
+    #[error("{0}")]
+    SettingsImport(String),
+    #[error("backup destination already exists: {}", .0.display())]
+    BackupExists(PathBuf),
+    #[error(
+        "insufficient disk space for backup (available {available_bytes} bytes, need at least {required_bytes} bytes)"
+    )]
+    InsufficientDiskSpace {
+        available_bytes: u64,
+        required_bytes: u64,
+    },
+    #[error("could not check available disk space: {0}")]
+    DiskSpaceCheck(String),
 }
 
 pub(crate) fn open_wal_connection(path: &Path) -> Result<Connection, StorageError> {
@@ -53,6 +71,13 @@ pub(crate) fn open_wal_connection(path: &Path) -> Result<Connection, StorageErro
         std::fs::create_dir_all(parent)?;
     }
     let conn = Connection::open(path)?;
+    // Configure `auto_vacuum = INCREMENTAL` strictly on brand-new SQLite databases
+    // before any tables or pages are written. Existing `NONE` databases are left intact
+    // to avoid a blocking full rewrite (#28).
+    let page_count: i64 = conn.query_row("PRAGMA page_count;", [], |r| r.get(0))?;
+    if page_count == 0 {
+        conn.execute_batch("PRAGMA auto_vacuum = INCREMENTAL;")?;
+    }
     // SQLite official PRAGMA docs: WAL + NORMAL durability, bounded ~2 MiB page cache,
     // and in-memory temp tables/sorts.
     conn.execute_batch(

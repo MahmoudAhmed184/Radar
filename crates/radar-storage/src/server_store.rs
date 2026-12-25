@@ -7,7 +7,7 @@ use radar_core::{
     truncate_utc_secs,
 };
 use rusqlite::{Connection, OptionalExtension, params};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 
@@ -16,18 +16,27 @@ use std::sync::{Arc, Mutex};
 #[derive(Clone)]
 pub struct ServerStore {
     pub(crate) conn: Arc<Mutex<Connection>>,
+    pub(crate) path: PathBuf,
 }
 
 impl ServerStore {
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StorageError> {
-        let conn = open_wal_connection(path.as_ref())?;
-        Self::init(conn)
+        let path_buf = path.as_ref().to_path_buf();
+        let conn = open_wal_connection(&path_buf)?;
+        // Sweep any leftover `radar-backup-*.db.tmp` snapshots from a hard crash (#28).
+        let _ = crate::data_management::sweep_stale_backup_temps(&path_buf);
+        Self::init(conn, path_buf)
     }
 
-    fn init(mut conn: Connection) -> Result<Self, StorageError> {
+    pub fn db_path(&self) -> &Path {
+        &self.path
+    }
+
+    fn init(mut conn: Connection, path: PathBuf) -> Result<Self, StorageError> {
         migrate_server_store(&mut conn)?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
+            path,
         })
     }
 

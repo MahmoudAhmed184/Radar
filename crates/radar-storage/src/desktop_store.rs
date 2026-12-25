@@ -14,7 +14,7 @@ use radar_core::{
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 
@@ -105,15 +105,21 @@ const FTS_BACKFILL_BATCH_SIZE: usize = 200;
 #[derive(Clone)]
 pub struct DesktopStore {
     pub(crate) conn: Arc<Mutex<Connection>>,
+    pub(crate) path: PathBuf,
 }
 
 impl DesktopStore {
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StorageError> {
-        let conn = open_wal_connection(path.as_ref())?;
-        Self::init(conn)
+        let path_buf = path.as_ref().to_path_buf();
+        let conn = open_wal_connection(&path_buf)?;
+        Self::init(conn, path_buf)
     }
 
-    fn init(conn: Connection) -> Result<Self, StorageError> {
+    pub fn db_path(&self) -> &Path {
+        &self.path
+    }
+
+    fn init(conn: Connection, path: PathBuf) -> Result<Self, StorageError> {
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS jobs (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -343,6 +349,7 @@ impl DesktopStore {
 
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
+            path,
         })
     }
 
@@ -2023,7 +2030,7 @@ fn query_jobs_conn(
     }
     Ok(out)
 }
-fn get_sync_state_conn(conn: &Connection) -> Result<SyncState, StorageError> {
+pub(crate) fn get_sync_state_conn(conn: &Connection) -> Result<SyncState, StorageError> {
     let mut stmt = conn.prepare_cached(
         "SELECT server_base_url, signalr_server_url, monitoring_mode, local_paused,
                 local_window_start_eet, local_window_end_eet,
@@ -2050,7 +2057,7 @@ fn get_sync_state_conn(conn: &Connection) -> Result<SyncState, StorageError> {
     .map_err(StorageError::from)
 }
 
-fn get_quiet_hours_conn(conn: &Connection) -> Result<QuietHoursConfig, StorageError> {
+pub(crate) fn get_quiet_hours_conn(conn: &Connection) -> Result<QuietHoursConfig, StorageError> {
     let mut stmt = conn.prepare_cached(
         "SELECT enabled, start_eet, end_eet FROM quiet_hours_config WHERE id = 1",
     )?;
@@ -2064,7 +2071,9 @@ fn get_quiet_hours_conn(conn: &Connection) -> Result<QuietHoursConfig, StorageEr
     .map_err(StorageError::from)
 }
 
-fn list_filter_profiles_conn(conn: &Connection) -> Result<Vec<FilterProfile>, StorageError> {
+pub(crate) fn list_filter_profiles_conn(
+    conn: &Connection,
+) -> Result<Vec<FilterProfile>, StorageError> {
     let mut stmt = conn.prepare_cached(
         "SELECT id, name, enabled, platforms_json, categories_json, allow_missing_category,
                 project_type_filter, include_keywords_json, include_mode, exclude_keywords_json,
@@ -2086,7 +2095,7 @@ fn has_active_filter_profiles_conn(conn: &Connection) -> Result<bool, StorageErr
     Ok(exists != 0)
 }
 
-fn reevaluate_all_jobs_conn(conn: &Connection) -> Result<usize, StorageError> {
+pub(crate) fn reevaluate_all_jobs_conn(conn: &Connection) -> Result<usize, StorageError> {
     let compiled_profiles: Vec<CompiledProfile> = {
         let mut stmt = conn.prepare_cached(
             "SELECT id, name, enabled, platforms_json, categories_json, allow_missing_category,
