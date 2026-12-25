@@ -53,6 +53,7 @@ pub fn poll(s: &mut AppState, now: f64, tx: &mut Tx) -> bool {
     let analytics_drained = s.drain_analytics_async_result();
     let bridge_drained = s.drain_bridge_async_result();
     let test_drained = s.drain_gemini_test_async_result();
+    let storage_drained = s.drain_storage_async_results();
     let toasts_dirty = s.poll_toasts(now, tx);
     let note_dirty = s.poll_note_autosave(now, tx);
     if s.take_quit_now_request() {
@@ -65,6 +66,7 @@ pub fn poll(s: &mut AppState, now: f64, tx: &mut Tx) -> bool {
         || analytics_drained
         || bridge_drained
         || test_drained
+        || storage_drained
         || toasts_dirty
         || note_dirty
 }
@@ -831,6 +833,8 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     // Mount modal dialogs, confirm alert, command palette, and toast stack at the window root.
     let (win_w, win_h) = cx.window_size();
     settings::build_dialog(s, k, win_w, win_h, cx.unix_ms(), &mut layer);
+    settings::build_import_settings_dialog(s, k, &mut layer);
+    settings::build_cleanup_history_dialog(s, k, &mut layer);
     settings_ai::build_system_prompt_editor(s, k, &mut layer);
     settings_ai::build_template_editor(s, k, &mut layer);
     filters::build_dialog(s, k, &mut layer);

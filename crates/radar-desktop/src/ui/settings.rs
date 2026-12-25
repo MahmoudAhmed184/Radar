@@ -7,7 +7,8 @@ use crate::ui::theme::{
     success_color, warning_color,
 };
 use radar_core::{
-    HealthStatus, MonitoringMode, Platform, PlatformHealth, ThemeMode, is_within_cairo_window,
+    HISTORY_CLEANUP_PRESETS, HealthStatus, MonitoringMode, Platform, PlatformHealth,
+    SettingsImportMode, ThemeMode, is_within_cairo_window,
 };
 use rune::{El, ScrollSpec, TextEdit, Tx, col, el, icon, row, spacer, text};
 use rune_kit::{
@@ -1065,15 +1066,27 @@ fn sources_pane(s: &AppState, k: &Kit, now_ms: i64) -> El {
 }
 
 fn storage_pane(s: &AppState, k: &Kit) -> El {
-    group_card(
+    let pill_k = pill_kit(k, 26.0, 12.0);
+    let local_card = group_card(
         k,
         vec![
             setting_row(
                 "SQLite WAL",
-                Some("Local offline archive"),
-                text("Active")
-                    .font(k.ty.caption().mono())
-                    .color(success_color(k)),
+                Some(s.auto_vacuum_mode.cleanup_space_note()),
+                row()
+                    .gap(8.0)
+                    .center_y()
+                    .child(
+                        Badge::new(s.auto_vacuum_mode.display_label())
+                            .variant(BadgeVariant::Neutral)
+                            .build(k)
+                            .key("storage-auto-vacuum-badge"),
+                    )
+                    .child(
+                        text("Active")
+                            .font(k.ty.caption().mono())
+                            .color(success_color(k)),
+                    ),
                 k,
             ),
             setting_row(
@@ -1093,7 +1106,346 @@ fn storage_pane(s: &AppState, k: &Kit) -> El {
                 k,
             ),
         ],
-    )
+    );
+
+    let transfer_btns = row()
+        .gap(8.0)
+        .center_y()
+        .child(
+            Button::new("Export settings")
+                .variant(ButtonVariant::Neutral)
+                .control_size(ControlSize::Regular)
+                .on_press(|st: &mut AppState| st.request_export_settings())
+                .build(k)
+                .key("storage-export-settings-btn"),
+        )
+        .child(
+            Button::new("Import settings")
+                .variant(ButtonVariant::Neutral)
+                .control_size(ControlSize::Regular)
+                .on_press(|st: &mut AppState| st.request_import_settings())
+                .build(k)
+                .key("storage-import-settings-btn"),
+        );
+
+    let desktop_backup_btn = Button::new(if s.desktop_backup_in_flight {
+        "Exporting…"
+    } else {
+        "Export desktop backup"
+    })
+    .variant(ButtonVariant::Neutral)
+    .control_size(ControlSize::Regular)
+    .disabled(s.desktop_backup_in_flight)
+    .on_press(|st: &mut AppState| st.request_export_desktop_backup())
+    .build(k)
+    .key("storage-export-desktop-backup-btn");
+
+    let server_backup_enabled = s.monitoring_mode == MonitoringMode::Radar;
+    let server_backup_desc = if server_backup_enabled {
+        "Stream a consistent offline snapshot from the Radar server. Backups are unencrypted."
+    } else {
+        "Available only in Radar server mode."
+    };
+    let server_backup_btn = Button::new(if s.server_backup_in_flight {
+        "Exporting…"
+    } else {
+        "Export server backup"
+    })
+    .variant(ButtonVariant::Neutral)
+    .control_size(ControlSize::Regular)
+    .disabled(!server_backup_enabled || s.server_backup_in_flight)
+    .on_press(|st: &mut AppState| st.request_export_server_backup())
+    .build(k)
+    .key("storage-export-server-backup-btn");
+
+    let selected_idx = HISTORY_CLEANUP_PRESETS
+        .iter()
+        .position(|d| *d == s.cleanup_cutoff_days)
+        .unwrap_or(2);
+    let cutoff_seg = SegmentedControl::new(&["30d", "60d", "90d", "180d"], Some(selected_idx))
+        .key("storage-cleanup-cutoff-seg")
+        .label("Cleanup window")
+        .segment_key(0, "cleanup-preset-30")
+        .segment_key(1, "cleanup-preset-60")
+        .segment_key(2, "cleanup-preset-90")
+        .segment_key(3, "cleanup-preset-180")
+        .fit()
+        .on_pick(|st: &mut AppState, i: usize, _: &mut Tx| {
+            if let Some(days) = HISTORY_CLEANUP_PRESETS.get(i).copied() {
+                st.set_cleanup_cutoff_days(days);
+            }
+        })
+        .build(&pill_k);
+
+    let cleanup_btn = Button::new("Clean up history")
+        .icon(&ic::TRASH)
+        .variant(ButtonVariant::Danger)
+        .control_size(ControlSize::Regular)
+        .on_press(|st: &mut AppState| st.open_cleanup_history_dialog())
+        .build(k)
+        .key("storage-cleanup-history-btn");
+
+    let cleanup_desc = format!(
+        "Removes listings scraped more than {} days ago while protecting bookmarked, applied, tracked, proposal-linked, noted, and active-draft jobs. {}",
+        s.cleanup_cutoff_days,
+        s.auto_vacuum_mode.cleanup_space_note()
+    );
+
+    let data_card = group_card(
+        k,
+        vec![
+            setting_row(
+                "Settings transfer",
+                Some(
+                    "Export or import filter profiles, preferences, and alert rules as JSON. API keys, passwords, browser pairing, and server URLs are excluded. Importing resets proposal sync cursors.",
+                ),
+                transfer_btns,
+                k,
+            ),
+            setting_row(
+                "Desktop backup",
+                Some(
+                    "Save a consistent offline SQLite snapshot to a new file. Local backups are unencrypted.",
+                ),
+                desktop_backup_btn,
+                k,
+            ),
+            setting_row(
+                "Server backup",
+                Some(server_backup_desc),
+                server_backup_btn,
+                k,
+            ),
+            setting_row(
+                "Cleanup window",
+                Some("Prune local listings scraped earlier than the selected age"),
+                cutoff_seg,
+                k,
+            ),
+            setting_row(
+                "Job history cleanup",
+                Some(cleanup_desc.as_str()),
+                cleanup_btn,
+                k,
+            ),
+        ],
+    );
+
+    col()
+        .w_full()
+        .min_w(0.0)
+        .gap(20.0)
+        .child(
+            col()
+                .w_full()
+                .min_w(0.0)
+                .gap(12.0)
+                .child(section_header("Local storage", None, k))
+                .child(local_card),
+        )
+        .child(
+            col()
+                .w_full()
+                .min_w(0.0)
+                .gap(12.0)
+                .child(section_header("Data", None, k))
+                .child(data_card),
+        )
+}
+
+/// Confirmation dialog showing dry-run Merge vs Replace counts before importing settings JSON (#28).
+pub fn build_import_settings_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
+    let Some((_, ref preview)) = s.pending_settings_import else {
+        return;
+    };
+    let pill_k = pill_kit(k, 28.0, 14.0);
+    let mode_idx = match s.import_settings_mode {
+        SettingsImportMode::Merge => 0,
+        SettingsImportMode::Replace => 1,
+    };
+    let mode_seg = SegmentedControl::new(&["Merge", "Replace"], Some(mode_idx))
+        .key("import-settings-mode-seg")
+        .label("Import mode")
+        .segment_key(0, "import-mode-merge")
+        .segment_key(1, "import-mode-replace")
+        .fit()
+        .on_pick(|st: &mut AppState, i: usize, _: &mut Tx| {
+            st.import_settings_mode = if i == 1 {
+                SettingsImportMode::Replace
+            } else {
+                SettingsImportMode::Merge
+            };
+        })
+        .build(&pill_k);
+
+    let (added, replaced, removed) = preview.counts_for_mode(s.import_settings_mode);
+    let summary_text = match s.import_settings_mode {
+        SettingsImportMode::Merge => format!(
+            "Merge matches profiles by ID: {added} added, {replaced} replaced, unmatched local profiles preserved."
+        ),
+        SettingsImportMode::Replace => format!(
+            "Replace clears existing profiles first: {added} imported, {removed} local profiles removed."
+        ),
+    };
+
+    let body = col()
+        .key("import-settings-dialog-body")
+        .w_full()
+        .gap(12.0)
+        .child(
+            text(format!(
+                "Schema v{} · Exported {} · {} incoming profiles",
+                preview.schema_version,
+                preview.exported_at.format("%Y-%m-%d %H:%M UTC"),
+                preview.incoming_profile_count
+            ))
+            .font(k.ty.small)
+            .color(k.c.text_faint)
+            .wrap(),
+        )
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .child(text("Profile import mode").font(k.ty.ui_medium).color(k.c.text_base))
+                .child(spacer())
+                .child(mode_seg),
+        )
+        .child(
+            text(summary_text)
+                .font(k.ty.ui)
+                .color(k.c.text_muted)
+                .w_full()
+                .wrap(),
+        )
+        .child(
+            text("Preferences and alert rules will be updated. Secrets and server URLs remain untouched, and proposal sync cursors will be reset.")
+                .font(k.ty.small)
+                .color(k.c.text_faint)
+                .w_full()
+                .wrap(),
+        );
+
+    let footer = row()
+        .w_full()
+        .gap(8.0)
+        .child(spacer())
+        .child(
+            Button::new("Cancel")
+                .variant(ButtonVariant::Neutral)
+                .on_press(|st: &mut AppState| st.cancel_import_settings())
+                .build(k)
+                .key("import-settings-cancel"),
+        )
+        .child(
+            Button::new(if s.import_settings_mode == SettingsImportMode::Replace {
+                "Replace & import"
+            } else {
+                "Import settings"
+            })
+            .variant(if s.import_settings_mode == SettingsImportMode::Replace {
+                ButtonVariant::Danger
+            } else {
+                ButtonVariant::Contrast
+            })
+            .on_press(|st: &mut AppState| st.confirm_import_settings_now())
+            .build(k)
+            .key("import-settings-confirm"),
+        );
+
+    Dialog::alert("import-settings-dialog", "Import settings?")
+        .open(true)
+        .width(480.0)
+        .fit()
+        .body_padded(true)
+        .on_close(|st: &mut AppState| st.cancel_import_settings())
+        .child(body)
+        .footer(footer)
+        .build(k, layer);
+}
+
+/// Confirmation dialog showing dry-run deletion and protection counts before history cleanup (#28).
+pub fn build_cleanup_history_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
+    let Some(ref preview) = s.pending_cleanup_preview else {
+        return;
+    };
+    let breakdown = format!(
+        "Protected old jobs ({}): {} bookmarked · {} applied · {} noted · {} tracked · {} proposal-linked · {} active draft",
+        preview.protected_old_count,
+        preview.protected_bookmarked,
+        preview.protected_applied,
+        preview.protected_noted,
+        preview.protected_tracked,
+        preview.protected_proposal_linked,
+        preview.protected_active_draft,
+    );
+
+    let body = col()
+        .key("cleanup-history-dialog-body")
+        .w_full()
+        .gap(10.0)
+        .child(
+            text(format!(
+                "{} job(s) scraped before {} ({} days ago) will be permanently deleted.",
+                preview.eligible_to_delete,
+                preview.cutoff_at.format("%Y-%m-%d %H:%M UTC"),
+                preview.cutoff_days,
+            ))
+            .font(k.ty.ui)
+            .color(k.c.text_base)
+            .w_full()
+            .wrap(),
+        )
+        .child(
+            text(breakdown)
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .w_full()
+                .wrap(),
+        )
+        .child(
+            text(preview.auto_vacuum.cleanup_space_note())
+                .font(k.ty.small)
+                .color(k.c.text_faint)
+                .w_full()
+                .wrap(),
+        );
+
+    let delete_label = if preview.eligible_to_delete == 0 {
+        "Nothing to delete".to_string()
+    } else {
+        format!("Delete {} job(s)", preview.eligible_to_delete)
+    };
+    let footer = row()
+        .w_full()
+        .gap(8.0)
+        .child(spacer())
+        .child(
+            Button::new("Cancel")
+                .variant(ButtonVariant::Neutral)
+                .on_press(|st: &mut AppState| st.cancel_cleanup_history())
+                .build(k)
+                .key("cleanup-history-cancel"),
+        )
+        .child(
+            Button::new(delete_label)
+                .icon(&ic::TRASH)
+                .variant(ButtonVariant::Danger)
+                .disabled(preview.eligible_to_delete == 0)
+                .on_press(|st: &mut AppState| st.confirm_cleanup_history_now())
+                .build(k)
+                .key("cleanup-history-confirm"),
+        );
+
+    Dialog::alert("cleanup-history-dialog", "Clean up job history?")
+        .open(true)
+        .width(480.0)
+        .fit()
+        .body_padded(true)
+        .on_close(|st: &mut AppState| st.cancel_cleanup_history())
+        .child(body)
+        .footer(footer)
+        .build(k, layer);
 }
 
 /// Builds the T3 Code–style 2-pane modal Settings dialog (`rune_kit::Dialog`).

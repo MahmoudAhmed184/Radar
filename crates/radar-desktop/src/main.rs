@@ -740,6 +740,15 @@ fn main() {
                 s.theme_mode = ThemeMode::Light;
                 s.open_settings(SettingsTab::Drafting);
             }),
+            ("settings-storage", |s: &mut AppState| {
+                s.seed_demo_data();
+                s.open_settings(SettingsTab::Storage);
+            }),
+            ("settings-storage-light", |s: &mut AppState| {
+                s.seed_demo_data();
+                s.theme_mode = ThemeMode::Light;
+                s.open_settings(SettingsTab::Storage);
+            }),
             ("template-editor", |s: &mut AppState| {
                 s.seed_demo_data();
                 s.open_settings(SettingsTab::Drafting);

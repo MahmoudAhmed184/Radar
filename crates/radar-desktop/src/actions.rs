@@ -1,5 +1,6 @@
 use radar_core::{AiGenerateStatus, BridgeTarget};
 use std::io::Write;
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 
@@ -404,5 +405,181 @@ pub fn apply_bridge_fallback(
                 result,
             }
         }
+    }
+}
+
+/// Seam 4d: Native open/save file dialog port used by Settings -> Storage (#28).
+///
+/// Uses `kdialog` (KDE Plasma) with `zenity` fallback on Linux; deterministic in tests.
+pub trait FileDialogPort: Send + Sync {
+    fn pick_open_file(
+        &self,
+        title: &str,
+        filter_label: &str,
+        ext: &str,
+    ) -> Result<Option<PathBuf>, String>;
+    fn pick_save_file(
+        &self,
+        title: &str,
+        default_name: &str,
+        filter_label: &str,
+        ext: &str,
+    ) -> Result<Option<PathBuf>, String>;
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+pub struct SystemFileDialog;
+
+impl SystemFileDialog {
+    fn run_kdialog(args: &[String]) -> Result<Option<PathBuf>, Option<String>> {
+        let output = match Command::new("kdialog").args(args).output() {
+            Ok(o) => o,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Err(None),
+            Err(err) => return Err(Some(format!("kdialog failed: {err}"))),
+        };
+        if output.status.success() {
+            let text = String::from_utf8_lossy(&output.stdout);
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(PathBuf::from(trimmed)))
+            }
+        } else if output.status.code() == Some(1) {
+            // User cancelled the dialog.
+            Ok(None)
+        } else {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            Err(Some(format!("kdialog error: {}", stderr.trim())))
+        }
+    }
+
+    fn run_zenity(args: &[String]) -> Result<Option<PathBuf>, String> {
+        let output = Command::new("zenity")
+            .args(args)
+            .output()
+            .map_err(|e| format!("No file picker available (install kdialog or zenity): {e}"))?;
+        if output.status.success() {
+            let text = String::from_utf8_lossy(&output.stdout);
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(PathBuf::from(trimmed)))
+            }
+        } else if output.status.code() == Some(1) {
+            Ok(None)
+        } else {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            Err(format!("zenity error: {}", stderr.trim()))
+        }
+    }
+}
+
+impl FileDialogPort for SystemFileDialog {
+    fn pick_open_file(
+        &self,
+        title: &str,
+        filter_label: &str,
+        ext: &str,
+    ) -> Result<Option<PathBuf>, String> {
+        if rune::is_headless() {
+            return Ok(None);
+        }
+        let kargs = vec![
+            "--title".to_string(),
+            title.to_string(),
+            "--getopenfilename".to_string(),
+            ".".to_string(),
+            format!("*.{ext} |{filter_label} (*.{ext})"),
+        ];
+        match Self::run_kdialog(&kargs) {
+            Ok(res) => Ok(res),
+            Err(Some(err)) => Err(err),
+            Err(None) => {
+                let zargs = vec![
+                    "--file-selection".to_string(),
+                    "--title".to_string(),
+                    title.to_string(),
+                    "--file-filter".to_string(),
+                    format!("{filter_label} | *.{ext}"),
+                ];
+                Self::run_zenity(&zargs)
+            }
+        }
+    }
+
+    fn pick_save_file(
+        &self,
+        title: &str,
+        default_name: &str,
+        filter_label: &str,
+        ext: &str,
+    ) -> Result<Option<PathBuf>, String> {
+        if rune::is_headless() {
+            return Ok(None);
+        }
+        let kargs = vec![
+            "--title".to_string(),
+            title.to_string(),
+            "--getsavefilename".to_string(),
+            default_name.to_string(),
+            format!("*.{ext} |{filter_label} (*.{ext})"),
+        ];
+        match Self::run_kdialog(&kargs) {
+            Ok(res) => Ok(res),
+            Err(Some(err)) => Err(err),
+            Err(None) => {
+                let zargs = vec![
+                    "--file-selection".to_string(),
+                    "--save".to_string(),
+                    "--confirm-overwrite".to_string(),
+                    "--title".to_string(),
+                    title.to_string(),
+                    "--filename".to_string(),
+                    default_name.to_string(),
+                    "--file-filter".to_string(),
+                    format!("{filter_label} | *.{ext}"),
+                ];
+                Self::run_zenity(&zargs)
+            }
+        }
+    }
+}
+
+/// Deterministic in-memory file dialog stub for headless UI tests (#28).
+#[derive(Debug, Default, Clone)]
+pub struct MemoryFileDialog {
+    open_choice: Arc<Mutex<Option<PathBuf>>>,
+    save_choice: Arc<Mutex<Option<PathBuf>>>,
+}
+
+impl MemoryFileDialog {
+    pub fn with_open_and_save(open: Option<PathBuf>, save: Option<PathBuf>) -> Self {
+        Self {
+            open_choice: Arc::new(Mutex::new(open)),
+            save_choice: Arc::new(Mutex::new(save)),
+        }
+    }
+}
+
+impl FileDialogPort for MemoryFileDialog {
+    fn pick_open_file(
+        &self,
+        _title: &str,
+        _filter_label: &str,
+        _ext: &str,
+    ) -> Result<Option<PathBuf>, String> {
+        Ok(self.open_choice.lock().expect("file dialog mutex").clone())
+    }
+
+    fn pick_save_file(
+        &self,
+        _title: &str,
+        _default_name: &str,
+        _filter_label: &str,
+        _ext: &str,
+    ) -> Result<Option<PathBuf>, String> {
+        Ok(self.save_choice.lock().expect("file dialog mutex").clone())
     }
 }

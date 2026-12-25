@@ -3173,6 +3173,32 @@ impl DesktopEngine {
             event: transition.event,
         })
     }
+
+    /// Streams a WAL-safe backup snapshot from `radar-server`'s `POST /backup/export` endpoint
+    /// directly to `dest_path`, surfacing HTTP `409 Conflict` explicitly (#28).
+    pub async fn export_server_backup_to(
+        &self,
+        dest_path: &std::path::Path,
+    ) -> Result<u64, String> {
+        let sync = self.store.get_sync_state().map_err(|e| e.to_string())?;
+        if sync.monitoring_mode != MonitoringMode::Radar {
+            return Err("Server backup export is only available in Radar server mode.".to_string());
+        }
+        let client = self
+            .server_client(&sync.server_base_url)
+            .map_err(|e| e.to_string())?;
+        match client.export_server_backup_to(dest_path).await {
+            Ok(bytes) => Ok(bytes),
+            Err(SyncClientError::ServerStatus { status: 409, .. }) => Err(
+                "A server backup export is already running. Try again once it finishes."
+                    .to_string(),
+            ),
+            Err(SyncClientError::ServerStatus { status, body, .. }) => {
+                Err(format!("Server backup failed (HTTP {status}): {body}"))
+            }
+            Err(err) => Err(err.to_string()),
+        }
+    }
 }
 
 /// Minimal adapter so `ScraperEngine` checks local dedup and saves mode-scoped local health,

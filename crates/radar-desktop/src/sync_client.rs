@@ -1,8 +1,11 @@
+use futures_util::StreamExt;
 use radar_core::{
     DeleteTrackedRequest, JobsPage, Platform, PlatformHealth, PlatformToggleRequest,
     ScheduleUpdateRequest, ServerConfig, ServerHealthSnapshot, ServerJob, TrackedCheckResponse,
     TrackedEventsResponse, TrackedJob, TrackedListResponse, UpsertTrackedRequest, WreqTransport,
 };
+use std::io::Write;
+use std::path::Path;
 use std::time::Duration;
 use thiserror::Error;
 use url::Url;
@@ -283,6 +286,82 @@ impl ServerClient {
             .await
             .map_err(|e| SyncClientError::Http(e.to_string()))?;
         parse_json_response(resp).await
+    }
+
+    /// Streams a WAL-safe `VACUUM INTO` snapshot from `POST /backup/export` directly to `dest_path`
+    /// in chunks without buffering the database in memory, calling `sync_all()` before returning (#28).
+    pub async fn export_server_backup_to(&self, dest_path: &Path) -> Result<u64, SyncClientError> {
+        if dest_path.exists() {
+            return Err(SyncClientError::Http(format!(
+                "backup destination already exists: {}",
+                dest_path.display()
+            )));
+        }
+        let url = format!("{}/backup/export", self.base_url);
+        let resp = self
+            .client
+            .post(&url)
+            .timeout(Duration::from_secs(300))
+            .send()
+            .await
+            .map_err(|e| SyncClientError::Http(e.to_string()))?;
+        let status = resp.status().as_u16();
+        if !(200..300).contains(&status) {
+            let body = resp
+                .text()
+                .await
+                .map_err(|e| SyncClientError::Http(e.to_string()))?;
+            return Err(SyncClientError::ServerStatus {
+                status,
+                body,
+                retry_after_secs: None,
+            });
+        }
+
+        if let Some(parent) = dest_path.parent()
+            && !parent.as_os_str().is_empty()
+            && let Err(err) = std::fs::create_dir_all(parent)
+        {
+            return Err(SyncClientError::Http(format!(
+                "failed to create backup directory: {err}"
+            )));
+        }
+
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(dest_path)
+            .map_err(|e| SyncClientError::Http(format!("failed to create backup file: {e}")))?;
+
+        let mut stream = resp.bytes_stream();
+        let mut total = 0u64;
+        while let Some(chunk_res) = stream.next().await {
+            let chunk = match chunk_res {
+                Ok(c) => c,
+                Err(err) => {
+                    drop(file);
+                    let _ = std::fs::remove_file(dest_path);
+                    return Err(SyncClientError::Http(err.to_string()));
+                }
+            };
+            if let Err(err) = file.write_all(&chunk) {
+                drop(file);
+                let _ = std::fs::remove_file(dest_path);
+                return Err(SyncClientError::Http(format!(
+                    "failed to write backup file: {err}"
+                )));
+            }
+            total = total.saturating_add(chunk.len() as u64);
+        }
+
+        if let Err(err) = file.sync_all() {
+            drop(file);
+            let _ = std::fs::remove_file(dest_path);
+            return Err(SyncClientError::Http(format!(
+                "failed to sync backup file: {err}"
+            )));
+        }
+        Ok(total)
     }
 }
 
