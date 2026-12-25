@@ -23,13 +23,20 @@ fn make_job(
         budget_min: Some(100.0),
         budget_max: Some(300.0),
         currency: Some("USD".to_string()),
+        budget_raw: Some("$100 - $300".to_string()),
         category: Some("Development".to_string()),
         skills: skills.iter().map(|s| (*s).to_string()).collect(),
         offers_count: Some(2),
+        project_type: None,
+        renew_every: None,
+        renew_raw: None,
+        duration_raw: None,
+        duration_days: None,
+        project_status: None,
+        client_metrics_json: None,
         posted_at: None,
         posted_raw: Some("now".to_string()),
         scraped_at: Utc::now(),
-        ..Default::default()
     }
 }
 
