@@ -7,7 +7,7 @@ use chrono::{DateTime, Utc};
 use radar_core::{DesktopJob, ProjectType, ProjectTypeFilter, ScrapedJob};
 use rune::{Cx, Direction, El, ScrollSpec, Tx, col, el, icon, row, spacer, text};
 use rune_kit::{
-    Badge, BadgeVariant, Button, ButtonVariant, ControlSize, Divider, IconButton,
+    Badge, BadgeVariant, Button, ButtonVariant, Callout, ControlSize, Divider, IconButton,
     IconButtonVariant, Keybind, Kit, ScrollBar, SegmentedControl, TextInput,
 };
 use rune_theme_opencode::icons as ic;
@@ -201,7 +201,7 @@ fn inbox_pill_btn(
         .pressed(active)
         .on_press(move |s: &mut AppState| {
             s.inbox_tab = target;
-            s.ensure_valid_selection();
+            s.refresh_search();
         })
         .build(k)
         .key(key)
@@ -431,25 +431,37 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>, k: &Kit, compact: bool, integra
     let now_ms = cx.unix_ms();
     let mut next_wake_ms: Option<i64> = None;
 
+    let search_trailing = if s.search_query.text.is_empty() {
+        el().key("cmd-palette-trigger")
+            .role("button")
+            .label("Command palette")
+            .cursor(rune::Cursor::Pointer)
+            .on_press(|st: &mut AppState| {
+                st.cmd_query = rune::TextEdit::new("");
+                st.cmd_palette_open = true;
+            })
+            .child(Keybind::new(&["⌘K"]).build(k))
+    } else {
+        IconButton::new(&ic::CLOSE_SMALL)
+            .variant(IconButtonVariant::Ghost)
+            .control_size(ControlSize::Mini)
+            .side(20.0)
+            .label("Clear search")
+            .help("Clear search")
+            .on_press(|st: &mut AppState| st.clear_search())
+            .build(k)
+            .key("job-search-clear")
+    };
+
     let search_input = TextInput::new(&s.search_query)
         .label("Filter jobs")
-        .placeholder("Filter jobs")
+        .placeholder("Search jobs")
         .leading_icon(&ic::MAGNIFYING_GLASS)
         .width(None)
-        .trailing(
-            el().key("cmd-palette-trigger")
-                .role("button")
-                .label("Command palette")
-                .cursor(rune::Cursor::Pointer)
-                .on_press(|st: &mut AppState| {
-                    st.cmd_query = rune::TextEdit::new("");
-                    st.cmd_palette_open = true;
-                })
-                .child(Keybind::new(&["⌘K"]).build(k)),
-        )
+        .trailing(search_trailing)
         .on_edit(|st: &mut AppState| &mut st.search_query)
         .on_change(|st: &mut AppState, _| {
-            st.ensure_valid_selection();
+            st.refresh_search();
         })
         .build(k)
         .key("job-search-input");
@@ -522,33 +534,72 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>, k: &Kit, compact: bool, integra
         list_top = list_top.child(pills).child(pt_seg);
     }
 
-    let list_body = if visible.is_empty() {
-        let (glyph, title, desc) = match s.sidebar_view {
-            SidebarView::Bookmarked => (
-                bookmark_icon(false),
-                "No bookmarked jobs",
-                "Bookmark a listing to save it here.",
-            ),
-            SidebarView::Applications => {
-                unreachable!("Applications routed to applications::view")
+    let list_body = if let Some(err) = &s.search_error {
+        col()
+            .key("inbox-search-error")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .padding(12.0)
+            .gap(10.0)
+            .child(
+                Callout::danger()
+                    .title("Search failed")
+                    .child(
+                        text(err.clone())
+                            .font(k.ty.small)
+                            .color(k.c.danger.fg)
+                            .w_full()
+                            .wrap(),
+                    )
+                    .build(k),
+            )
+            .child(
+                row().w_full().gap(8.0).child(
+                    Button::new("Clear search")
+                        .variant(ButtonVariant::Neutral)
+                        .control_size(ControlSize::Small)
+                        .on_press(|st: &mut AppState| st.clear_search())
+                        .build(k)
+                        .key("inbox-search-error-clear"),
+                ),
+            )
+    } else if visible.is_empty() {
+        let is_searching = s.search_results.is_some();
+        let (glyph, title, desc) = if is_searching {
+            (
+                &ic::MAGNIFYING_GLASS,
+                "No matching jobs",
+                "Try a different keyword or clear the search filter.",
+            )
+        } else {
+            match s.sidebar_view {
+                SidebarView::Bookmarked => (
+                    bookmark_icon(false),
+                    "No bookmarked jobs",
+                    "Bookmark a listing to save it here.",
+                ),
+                SidebarView::Applications => {
+                    unreachable!("Applications routed to applications::view")
+                }
+                SidebarView::Inbox => match s.inbox_tab {
+                    InboxTab::Unread => (
+                        &ic::CIRCLE_CHECK,
+                        "All caught up",
+                        "No unread jobs right now.",
+                    ),
+                    InboxTab::All => (
+                        &ic::MAGNIFYING_GLASS,
+                        "No jobs yet",
+                        "Scraped listings will appear here.",
+                    ),
+                    InboxTab::Inbox => (
+                        &ic::MAGNIFYING_GLASS,
+                        "No jobs match this view",
+                        "Adjust search, source, or filter profiles.",
+                    ),
+                },
             }
-            SidebarView::Inbox => match s.inbox_tab {
-                InboxTab::Unread => (
-                    &ic::CIRCLE_CHECK,
-                    "All caught up",
-                    "No unread jobs right now.",
-                ),
-                InboxTab::All => (
-                    &ic::MAGNIFYING_GLASS,
-                    "No jobs yet",
-                    "Scraped listings will appear here.",
-                ),
-                InboxTab::Inbox => (
-                    &ic::MAGNIFYING_GLASS,
-                    "No jobs match this view",
-                    "Adjust search, source, or filter profiles.",
-                ),
-            },
         };
         col()
             .w_full()
@@ -898,12 +949,16 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>, k: &Kit, compact: bool, integra
             .child(empty_state(
                 "inbox-detail-empty",
                 &ic::MAGNIFYING_GLASS,
-                if visible.is_empty() {
+                if s.search_error.is_some() {
+                    "Search unavailable"
+                } else if visible.is_empty() {
                     "No job selected"
                 } else {
                     "Select a job to read details"
                 },
-                if visible.is_empty() {
+                if s.search_error.is_some() {
+                    "Clear search to view listings again."
+                } else if visible.is_empty() {
                     "There are no matching listings in this view."
                 } else {
                     "Pick a listing from the list to read its full description."

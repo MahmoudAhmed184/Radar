@@ -1938,3 +1938,194 @@ fn inbox_and_filter_dialog_render_recurring_badge_budget_raw_raw_timestamp_and_h
             .contains("Fixed and Recurring match only Mostaql listings")
     );
 }
+
+#[test]
+fn inbox_search_queries_full_archive_beyond_500_moves_selection_and_clears_cleanly() {
+    use std::sync::Arc;
+
+    struct NoopSink;
+    impl radar_core::NotificationTraySink for NoopSink {
+        fn notify_job(&self, _: &ScrapedJob, _: &[String]) -> Result<(), String> {
+            Ok(())
+        }
+        fn notify_job_summary(&self, _: Platform, _: usize) -> Result<(), String> {
+            Ok(())
+        }
+        fn notify_health_warning(&self, _: &radar_core::HealthWarning) -> Result<(), String> {
+            Ok(())
+        }
+        fn notify_admin_message(&self, _: &str, _: &str, _: Option<&str>) -> Result<(), String> {
+            Ok(())
+        }
+        fn notify_test(&self) -> Result<(), String> {
+            Ok(())
+        }
+        fn set_unread_badge(&self, _: u32) {}
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("desktop.db");
+    let tokio_rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let store = radar_storage::DesktopStore::open(&db_path).unwrap();
+    let engine = radar_desktop::DesktopEngine::new(
+        store.clone(),
+        Arc::new(StubTransport),
+        Arc::new(radar_core::SystemClock),
+        Arc::new(NoopSink),
+    );
+
+    let now = Utc::now();
+    // Oldest row (id 1) sits outside the 500-row in-memory slice after inserting 605 rows.
+    let old_job = store
+        .insert_incoming_job(
+            &ScrapedJob {
+                platform: Platform::Mostaql,
+                external_id: "old-archive-1".into(),
+                title: "تَطْـوِير مَنَصَّة deeparchive".into(),
+                description: "Older than 500 rows with AI requirement".into(),
+                url: "https://mostaql.com/project/old-archive-1".into(),
+                budget_min: Some(300.0),
+                budget_max: Some(600.0),
+                currency: Some("USD".into()),
+                category: None,
+                skills: vec!["AI".into()],
+                offers_count: Some(2),
+                posted_at: Some(now),
+                posted_raw: None,
+                scraped_at: now,
+                ..Default::default()
+            },
+            JobSource::Server,
+            Some(1),
+            &[],
+            NotificationState::NotMatched,
+        )
+        .unwrap()
+        .unwrap();
+
+    for i in 2..=605 {
+        store
+            .insert_incoming_job(
+                &ScrapedJob {
+                    platform: Platform::Kafiil,
+                    external_id: format!("fill-{i}"),
+                    title: format!("Recent job {i}"),
+                    description: "General listing".into(),
+                    url: format!("https://kafiil.com/project/{i}"),
+                    budget_min: None,
+                    budget_max: None,
+                    currency: None,
+                    category: None,
+                    skills: Vec::new(),
+                    offers_count: None,
+                    posted_at: Some(now),
+                    posted_raw: None,
+                    scraped_at: now,
+                    ..Default::default()
+                },
+                JobSource::Server,
+                Some(i),
+                &[],
+                NotificationState::NotMatched,
+            )
+            .unwrap();
+    }
+
+    let s = AppState::from_engine(engine, tokio_rt.handle().clone(), true);
+    let mut rt = Runtime::new(
+        s,
+        view,
+        (1280.0, 800.0),
+        Env {
+            system_dark: true,
+            scale: 1.0,
+        },
+    );
+    rt.poll = Some(poll);
+    rt.frame(0.0);
+
+    // Without search, only the newest 500 jobs are loaded in memory.
+    assert_eq!(rt.state.jobs.len(), 500);
+    assert!(!rt.state.jobs.iter().any(|j| j.id == old_job.id));
+    let initial_selected = rt.state.selected_job_id;
+    assert_ne!(initial_selected, Some(old_job.id));
+
+    // Normalized mixed query with Arabic variants + short token finds the archived row!
+    rt.state.search_query = TextEdit::new("تطوير منصه ai");
+    rt.state.refresh_search();
+    rt.notify_clock_change(ClockChangeKind::SystemClockAdjusted);
+    rt.frame(0.0);
+    assert_eq!(rt.state.visible_jobs().len(), 1);
+    assert_eq!(rt.state.selected_job_id, Some(old_job.id));
+    assert!(has_elem(&rt, "job-search-clear"));
+
+    // Selecting/marking read works even for rows outside the 500-row slice.
+    rt.state.select_job(old_job.id);
+    rt.notify_clock_change(ClockChangeKind::SystemClockAdjusted);
+    rt.frame(0.0);
+    let reloaded = store
+        .get_job_by_composite_key(Platform::Mostaql, "old-archive-1")
+        .unwrap()
+        .unwrap();
+    assert!(reloaded.is_read);
+
+    // Clearing via the clear button restores normal view ordering immediately.
+    tap(&mut rt, "job-search-clear");
+    assert_eq!(rt.state.search_query.text, "");
+    assert!(rt.state.search_results.is_none());
+    assert_eq!(rt.state.visible_jobs().len(), 500);
+    assert_eq!(rt.state.selected_job_id, initial_selected);
+}
+
+#[test]
+fn inbox_search_shows_error_callout_separately_from_empty_state_and_wires_applications() {
+    let mut s = init_demo();
+    s.search_query = TextEdit::new("no_such_listing_xyz");
+    s.refresh_search();
+    let mut rt = Runtime::new(
+        s,
+        view,
+        (1280.0, 800.0),
+        Env {
+            system_dark: true,
+            scale: 1.0,
+        },
+    );
+    rt.poll = Some(poll);
+    rt.frame(0.0);
+
+    // Zero matches -> calm search empty state (no error callout).
+    assert!(has_elem(&rt, "inbox-empty"));
+    assert!(!has_elem(&rt, "inbox-search-error"));
+    assert!(text_inside(&rt, "inbox-empty").contains("No matching jobs"));
+
+    // Real SQLite error -> error callout shown instead of "No matching jobs".
+    rt.state.search_error = Some("SQLite error: FTS5 failure".to_string());
+    rt.notify_clock_change(ClockChangeKind::SystemClockAdjusted);
+    rt.frame(0.0);
+    assert!(has_elem(&rt, "inbox-search-error"));
+    assert!(!has_elem(&rt, "inbox-empty"));
+    assert!(text_inside(&rt, "inbox-search-error").contains("SQLite error: FTS5 failure"));
+
+    tap(&mut rt, "inbox-search-error-clear");
+    assert!(rt.state.search_error.is_none());
+    assert_eq!(rt.state.search_query.text, "");
+
+    // Applications view search filters Sent and Drafts and shows clear button.
+    tap(&mut rt, "nav-applications");
+    assert!(has_elem(&rt, "applications-search-input"));
+    rt.state.applications_search_query = TextEdit::new("nonexistent");
+    rt.state.refresh_applications_search();
+    rt.notify_clock_change(ClockChangeKind::SystemClockAdjusted);
+    rt.frame(0.0);
+    assert!(has_elem(&rt, "applications-search-clear"));
+    assert!(text_inside(&rt, "applications-sent-list-empty").contains("No matching applications"));
+    tap(&mut rt, "applications-tab-drafts");
+    assert!(text_inside(&rt, "applications-drafts-list-empty").contains("No matching drafts"));
+    tap(&mut rt, "applications-search-clear");
+    assert_eq!(rt.state.applications_search_query.text, "");
+    assert!(has_elem(&rt, "applications-drafts-list"));
+}

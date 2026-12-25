@@ -182,7 +182,7 @@ fn build_command_palette(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
             action: |st| {
                 st.sidebar_view = SidebarView::Inbox;
                 st.cmd_palette_open = false;
-                st.ensure_valid_selection();
+                st.refresh_search();
             },
         },
         CmdEntry {
@@ -193,7 +193,7 @@ fn build_command_palette(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
             action: |st| {
                 st.sidebar_view = SidebarView::Bookmarked;
                 st.cmd_palette_open = false;
-                st.ensure_valid_selection();
+                st.refresh_search();
             },
         },
         CmdEntry {
@@ -204,7 +204,7 @@ fn build_command_palette(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
             action: |st| {
                 st.sidebar_view = SidebarView::Applications;
                 st.cmd_palette_open = false;
-                st.ensure_valid_selection();
+                st.refresh_applications_search();
             },
         },
     ];
@@ -380,7 +380,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         .on_select(|st: &mut AppState, _| {
             st.sidebar_view = SidebarView::Inbox;
             st.platform_filter = None;
-            st.ensure_valid_selection();
+            st.refresh_search();
         });
     if s.unread_inbox_count > 0 {
         inbox_row = inbox_row.status(RowStatus::Other(
@@ -399,7 +399,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         .status(count_badge(bookmarked_count))
         .on_select(|st: &mut AppState, _| {
             st.sidebar_view = SidebarView::Bookmarked;
-            st.ensure_valid_selection();
+            st.refresh_search();
         });
 
     let applications_row = SidebarRow::new("Applications")
@@ -408,7 +408,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         .status(count_badge(applications_count))
         .on_select(|st: &mut AppState, _| {
             st.sidebar_view = SidebarView::Applications;
-            st.ensure_valid_selection();
+            st.refresh_applications_search();
         });
 
     // Collapsible Filters section with + button and per-row ⋯ native Menu.
@@ -575,7 +575,8 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
                 } else {
                     Some(plat)
                 };
-                app.ensure_valid_selection();
+                app.refresh_search();
+                app.refresh_applications_search();
             })
             .build(k)
             .key(key);

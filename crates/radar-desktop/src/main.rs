@@ -64,6 +64,7 @@ fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         || s.tpl_editor.is_some()
         || s.confirm_delete_filter.is_some()
         || s.search_query.focused
+        || s.applications_search_query.focused
     {
         return false;
     }
@@ -509,6 +510,28 @@ fn main() {
                 s.seed_demo_data();
                 s.open_settings(SettingsTab::Drafting);
                 s.open_edit_template_editor(1);
+            }),
+            ("inbox-search", |s: &mut AppState| {
+                s.seed_demo_data();
+                s.search_query = rune::TextEdit::new("rust");
+                s.refresh_search();
+            }),
+            ("inbox-search-light", |s: &mut AppState| {
+                s.seed_demo_data();
+                s.theme_mode = ThemeMode::Light;
+                s.search_query = rune::TextEdit::new("rust");
+                s.refresh_search();
+            }),
+            ("inbox-search-empty", |s: &mut AppState| {
+                s.seed_demo_data();
+                s.search_query = rune::TextEdit::new("nonexistentterm");
+                s.refresh_search();
+            }),
+            ("inbox-search-error", |s: &mut AppState| {
+                s.seed_demo_data();
+                s.search_query = rune::TextEdit::new("rust");
+                s.search_results = Some(Vec::new());
+                s.search_error = Some("SQLite error: malformed inverted index".to_string());
             }),
         ],
         ..AppSpec::new(

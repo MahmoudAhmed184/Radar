@@ -1,10 +1,10 @@
 use crate::ui::state::{AppState, ApplicationsTab};
 use crate::ui::theme::{DETAIL_TITLE, empty_state, platform_tile};
 use radar_core::{ExecutionMode, ProposalOutcome};
-use rune::{Direction, El, ScrollSpec, col, row, spacer, text};
+use rune::{Direction, El, ScrollSpec, col, el, row, spacer, text};
 use rune_kit::{
-    Badge, BadgeVariant, Button, ButtonVariant, ControlSize, Divider, IconButton,
-    IconButtonVariant, Kit, ScrollBar,
+    Badge, BadgeVariant, Button, ButtonVariant, Callout, ControlSize, Divider, IconButton,
+    IconButtonVariant, Kit, ScrollBar, TextInput,
 };
 use rune_theme_opencode::icons as ic;
 
@@ -65,17 +65,30 @@ pub fn view(s: &AppState, k: &Kit, compact: bool) -> El {
     let list_w = if compact { 280.0 } else { 324.0 };
     let is_sent = s.applications_tab == ApplicationsTab::Sent;
 
-    let visible_sent: Vec<_> = s
-        .sent_applications
-        .iter()
-        .filter(|p| !p.is_hidden)
-        .filter(|p| s.platform_filter.is_none_or(|pf| pf == p.platform))
-        .collect();
-    let visible_drafts: Vec<_> = s
-        .all_drafts
-        .iter()
-        .filter(|d| s.platform_filter.is_none_or(|pf| pf == d.platform))
-        .collect();
+    let is_searching = s.applications_search_results_sent.is_some()
+        || s.applications_search_results_drafts.is_some();
+
+    let visible_sent: Vec<_> = if s.applications_search_error.is_some() {
+        Vec::new()
+    } else if let Some(results) = &s.applications_search_results_sent {
+        results.iter().collect()
+    } else {
+        s.sent_applications
+            .iter()
+            .filter(|p| !p.is_hidden)
+            .filter(|p| s.platform_filter.is_none_or(|pf| pf == p.platform))
+            .collect()
+    };
+    let visible_drafts: Vec<_> = if s.applications_search_error.is_some() {
+        Vec::new()
+    } else if let Some(results) = &s.applications_search_results_drafts {
+        results.iter().collect()
+    } else {
+        s.all_drafts
+            .iter()
+            .filter(|d| s.platform_filter.is_none_or(|pf| pf == d.platform))
+            .collect()
+    };
 
     let count = if is_sent {
         visible_sent.len()
@@ -109,12 +122,38 @@ pub fn view(s: &AppState, k: &Kit, compact: bool) -> El {
         }
     };
 
-    // Match Inbox list header: simple filter pills in one persistent row, zero unmount flicker.
-    let list_header = row()
+    // Match Inbox list header: search bar + filter pills in one persistent container.
+    let mut search_builder = TextInput::new(&s.applications_search_query)
+        .label("Search applications")
+        .placeholder(if is_sent {
+            "Search sent applications"
+        } else {
+            "Search drafts"
+        })
+        .leading_icon(&ic::MAGNIFYING_GLASS)
+        .width(None)
+        .on_edit(|st: &mut AppState| &mut st.applications_search_query)
+        .on_change(|st: &mut AppState, _| {
+            st.refresh_applications_search();
+        });
+    if !s.applications_search_query.text.is_empty() {
+        search_builder = search_builder.trailing(
+            IconButton::new(&ic::CLOSE_SMALL)
+                .variant(IconButtonVariant::Ghost)
+                .control_size(ControlSize::Mini)
+                .side(20.0)
+                .label("Clear search")
+                .help("Clear search")
+                .on_press(|st: &mut AppState| st.clear_applications_search())
+                .build(k)
+                .key("applications-search-clear"),
+        );
+    }
+    let search_input = search_builder.build(k).key("applications-search-input");
+
+    let pills_row = row()
         .key("applications-header")
         .w_full()
-        .h(48.0)
-        .px(12.0)
         .gap(6.0)
         .center_y()
         .child(tab_pill(
@@ -138,6 +177,16 @@ pub fn view(s: &AppState, k: &Kit, compact: bool) -> El {
                 .color(k.c.text_faint),
         );
 
+    let list_header = col()
+        .key("applications-list-top")
+        .w_full()
+        .px(12.0)
+        .pt(12.0)
+        .pb(12.0)
+        .gap(12.0)
+        .child(el().w_full().min_w(0.0).child(search_input))
+        .child(pills_row);
+
     let mut list_body: Option<El> = None;
 
     let mut list_items = col()
@@ -157,12 +206,59 @@ pub fn view(s: &AppState, k: &Kit, compact: bool) -> El {
             .and_then(|id| visible_sent.iter().copied().find(|p| p.id == id))
             .or_else(|| visible_sent.first().copied());
 
-        if visible_sent.is_empty() {
+        if let Some(err) = &s.applications_search_error {
+            list_body = Some(
+                col()
+                    .key("applications-search-error")
+                    .w_full()
+                    .grow(1.0)
+                    .min_h(0.0)
+                    .padding(12.0)
+                    .gap(10.0)
+                    .child(
+                        Callout::danger()
+                            .title("Search failed")
+                            .child(
+                                text(err.clone())
+                                    .font(k.ty.small)
+                                    .color(k.c.danger.fg)
+                                    .w_full()
+                                    .wrap(),
+                            )
+                            .build(k),
+                    )
+                    .child(
+                        row().w_full().gap(8.0).child(
+                            Button::new("Clear search")
+                                .variant(ButtonVariant::Neutral)
+                                .control_size(ControlSize::Small)
+                                .on_press(|st: &mut AppState| st.clear_applications_search())
+                                .build(k)
+                                .key("applications-search-error-clear"),
+                        ),
+                    ),
+            );
+        } else if visible_sent.is_empty() {
+            let (title, desc) = if is_searching {
+                (
+                    "No matching applications",
+                    "Try a different keyword or clear the search filter.",
+                )
+            } else {
+                (
+                    "No sent applications",
+                    "Synced from your logged-in browser.",
+                )
+            };
             list_body = Some(col().w_full().grow(1.0).min_h(0.0).child(empty_state(
                 "applications-sent-list-empty",
-                &ic::CIRCLE_CHECK,
-                "No sent applications",
-                "Synced from your logged-in browser.",
+                if is_searching {
+                    &ic::MAGNIFYING_GLASS
+                } else {
+                    &ic::CIRCLE_CHECK
+                },
+                title,
+                desc,
                 k,
             )));
         } else {
@@ -351,6 +447,14 @@ pub fn view(s: &AppState, k: &Kit, compact: bool) -> El {
                         .child(content)
                         .scroll_bar(k),
                 )
+        } else if s.applications_search_error.is_some() {
+            empty_state(
+                "applications-sent-empty",
+                &ic::MAGNIFYING_GLASS,
+                "Search unavailable",
+                "Clear search to view your saved applications.",
+                k,
+            )
         } else {
             empty_state(
                 "applications-sent-empty",
@@ -366,12 +470,56 @@ pub fn view(s: &AppState, k: &Kit, compact: bool) -> El {
             .and_then(|id| visible_drafts.iter().copied().find(|d| d.id == id))
             .or_else(|| visible_drafts.first().copied());
 
-        if visible_drafts.is_empty() {
+        if let Some(err) = &s.applications_search_error {
+            list_body = Some(
+                col()
+                    .key("applications-search-error")
+                    .w_full()
+                    .grow(1.0)
+                    .min_h(0.0)
+                    .padding(12.0)
+                    .gap(10.0)
+                    .child(
+                        Callout::danger()
+                            .title("Search failed")
+                            .child(
+                                text(err.clone())
+                                    .font(k.ty.small)
+                                    .color(k.c.danger.fg)
+                                    .w_full()
+                                    .wrap(),
+                            )
+                            .build(k),
+                    )
+                    .child(
+                        row().w_full().gap(8.0).child(
+                            Button::new("Clear search")
+                                .variant(ButtonVariant::Neutral)
+                                .control_size(ControlSize::Small)
+                                .on_press(|st: &mut AppState| st.clear_applications_search())
+                                .build(k)
+                                .key("applications-search-error-clear"),
+                        ),
+                    ),
+            );
+        } else if visible_drafts.is_empty() {
+            let (title, desc) = if is_searching {
+                (
+                    "No matching drafts",
+                    "Try a different keyword or clear the search filter.",
+                )
+            } else {
+                ("No drafts yet", "Draft a proposal from any job in Inbox.")
+            };
             list_body = Some(col().w_full().grow(1.0).min_h(0.0).child(empty_state(
                 "applications-drafts-list-empty",
-                &ic::EDIT,
-                "No drafts yet",
-                "Draft a proposal from any job in Inbox.",
+                if is_searching {
+                    &ic::MAGNIFYING_GLASS
+                } else {
+                    &ic::EDIT
+                },
+                title,
+                desc,
                 k,
             )));
         } else {
@@ -547,6 +695,14 @@ pub fn view(s: &AppState, k: &Kit, compact: bool) -> El {
                         )
                         .scroll_bar(k),
                 )
+        } else if s.applications_search_error.is_some() {
+            empty_state(
+                "applications-drafts-empty",
+                &ic::MAGNIFYING_GLASS,
+                "Search unavailable",
+                "Clear search to view your saved drafts.",
+                k,
+            )
         } else {
             empty_state(
                 "applications-drafts-empty",
