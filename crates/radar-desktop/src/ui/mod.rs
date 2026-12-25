@@ -14,7 +14,7 @@ use crate::signalr_client::SignalRConnectionState;
 use crate::ui::state::{AlertDeliveryStatus, AppState, SettingsTab, SidebarView};
 use crate::ui::theme::{
     bookmark_icon, danger_color, health_dot_color, hollow_status_ring, platform_tile, resolve_dark,
-    status_dot, success_color, warning_color,
+    status_dot, success_color, track_icon, warning_color,
 };
 use chrono::{DateTime, Utc};
 use radar_core::{HealthStatus, MonitoringMode, Platform};
@@ -47,6 +47,7 @@ fn platform_row_status(plat: Platform, st: HealthStatus, k: &Kit) -> RowStatus {
 pub fn poll(s: &mut AppState, now: f64, tx: &mut Tx) -> bool {
     let drained = s.drain_test_notification_result();
     let detail_drained = s.drain_detail_refresh_results();
+    let tracked_drained = s.drain_tracked_async_results();
     let ai_drained = s.drain_ai_async_result();
     let analytics_drained = s.drain_analytics_async_result();
     let bridge_drained = s.drain_bridge_async_result();
@@ -54,6 +55,7 @@ pub fn poll(s: &mut AppState, now: f64, tx: &mut Tx) -> bool {
     let toasts_dirty = s.poll_toasts(now, tx);
     drained
         || detail_drained
+        || tracked_drained
         || ai_drained
         || analytics_drained
         || bridge_drained
@@ -159,6 +161,16 @@ fn build_command_palette(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
             action: |st| {
                 st.cmd_palette_open = false;
                 st.set_sidebar_view(SidebarView::Applications);
+            },
+        },
+        CmdEntry {
+            key: "cmd-go-tracked",
+            label: "Go to Tracked",
+            glyph: track_icon(false),
+            keys: &["G", "T"],
+            action: |st| {
+                st.cmd_palette_open = false;
+                st.set_sidebar_view(SidebarView::Tracked);
             },
         },
         CmdEntry {
@@ -370,6 +382,26 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         .on_select(|st: &mut AppState, _| {
             st.set_sidebar_view(SidebarView::Applications);
         });
+
+    let unread_tracked = s.unread_tracked_count();
+    let active_tracked = s.active_tracked_count();
+    let mut tracked_row = SidebarRow::new("Tracked")
+        .icon(track_icon(unread_tracked > 0))
+        .selected(s.sidebar_view == SidebarView::Tracked)
+        .on_select(|st: &mut AppState, _| {
+            st.set_sidebar_view(SidebarView::Tracked);
+        });
+    if unread_tracked > 0 {
+        tracked_row = tracked_row.status(RowStatus::Other(
+            Badge::new(unread_tracked.to_string())
+                .variant(BadgeVariant::Warning)
+                .mono()
+                .build(k)
+                .key("tracked-unread-badge"),
+        ));
+    } else if active_tracked > 0 {
+        tracked_row = tracked_row.status(count_badge(active_tracked));
+    }
 
     let analytics_row = SidebarRow::new("Analytics")
         .icon(&ic::WINDOW_ANALYTICS)
@@ -683,6 +715,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         .child(inbox_row.build(k).key("nav-inbox"))
         .child(bookmarked_row.build(k).key("nav-bookmarked"))
         .child(applications_row.build(k).key("nav-applications"))
+        .child(tracked_row.build(k).key("nav-tracked"))
         .child(analytics_row.build(k).key("nav-analytics"))
         .child(el().h(12.0).a11y_hidden())
         .section(filters_section)
@@ -699,7 +732,9 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     let workspace = match s.sidebar_view {
         SidebarView::Applications => applications::view(s, k, compact),
         SidebarView::Analytics => analytics::view(s, k, compact, &mut layer),
-        SidebarView::Inbox | SidebarView::Bookmarked => inbox::view(s, cx, k, compact, integrated),
+        SidebarView::Inbox | SidebarView::Bookmarked | SidebarView::Tracked => {
+            inbox::view(s, cx, k, compact, integrated)
+        }
     };
 
     let mut split_builder = SplitView::new(workspace)

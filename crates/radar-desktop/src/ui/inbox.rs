@@ -1,11 +1,14 @@
 use crate::engine::DetailRefreshRoute;
 use crate::ui::state::{AppState, InboxTab, LIST_AT_TOP_THRESHOLD_PX, SidebarView};
 use crate::ui::theme::{
-    DETAIL_TITLE, accent_amber, accent_blue, bookmark_icon, empty_state, pill_kit, platform_tile,
-    status_dot,
+    DETAIL_TITLE, accent_amber, accent_blue, accent_orange, bookmark_icon, empty_state, pill_kit,
+    platform_tile, status_dot, track_icon,
 };
 use chrono::{DateTime, Utc};
-use radar_core::{DesktopJob, DetailFetchStatus, ProjectType, ProjectTypeFilter, ScrapedJob};
+use radar_core::{
+    ClientMetrics, DesktopJob, DetailFetchStatus, ProjectType, ProjectTypeFilter, ScrapedJob,
+    TrackedEvent, TrackedJob, TrackedSnapshot, TrackingState,
+};
 use rune::{Cx, Direction, El, ScrollPos, ScrollSpec, Tx, col, el, icon, row, spacer, text};
 use rune_kit::{
     Badge, BadgeVariant, Button, ButtonVariant, Callout, ControlSize, Divider, IconButton,
@@ -309,12 +312,22 @@ fn card_action_btn(
         .opacity(if spec.bright { 1.0 } else { 0.56 })
 }
 
-fn job_card(item: &DesktopJob, selected: bool, posted: &str, k: &Kit) -> El {
+fn job_card(
+    item: &DesktopJob,
+    selected: bool,
+    posted: &str,
+    tracked: Option<&TrackedJob>,
+    show_stop_reason: bool,
+    k: &Kit,
+) -> El {
     let job_id = item.id;
     let unread = !item.is_read;
     let bookmarked = item.is_bookmarked;
+    let is_tracked = tracked.is_some_and(TrackedJob::is_active_watch);
+    let has_tracked_unread = tracked.is_some_and(|t| t.has_unread_high_signal);
     let blue = accent_blue(k);
     let amber = accent_amber(k);
+    let orange = accent_orange(k);
 
     let offers_short = item
         .job
@@ -359,6 +372,17 @@ fn job_card(item: &DesktopJob, selected: bool, posted: &str, k: &Kit) -> El {
         );
     if unread {
         top = top.child(status_dot(blue, 6.0).key(format!("job-unread-dot-{job_id}")));
+    }
+    if has_tracked_unread {
+        top = top.child(status_dot(orange, 6.0).key(format!("job-track-unread-{job_id}")));
+    }
+    if show_stop_reason && let Some(reason) = tracked.and_then(|t| t.stop_reason) {
+        top = top.child(
+            Badge::new(reason.display_name())
+                .variant(BadgeVariant::Subtle)
+                .build(k)
+                .key(format!("track-stop-reason-{job_id}")),
+        );
     }
     if item.job.project_type == Some(ProjectType::Recurring) {
         top = top.child(
@@ -409,6 +433,22 @@ fn job_card(item: &DesktopJob, selected: bool, posted: &str, k: &Kit) -> El {
             },
             k,
             move |st: &mut AppState| st.toggle_job_bookmarked(job_id),
+        ))
+        .child(card_action_btn(
+            CardActionSpec {
+                key: format!("job-track-{job_id}"),
+                glyph: track_icon(is_tracked),
+                label: if is_tracked {
+                    "Stop tracking"
+                } else {
+                    "Track project"
+                },
+                tint: is_tracked.then_some(orange),
+                bright: is_tracked || selected,
+                danger: false,
+            },
+            k,
+            move |st: &mut AppState| st.toggle_job_tracked(job_id),
         ))
         .child(card_action_btn(
             CardActionSpec {
@@ -579,6 +619,41 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>, k: &Kit, compact: bool, integra
         })
         .build(&pt_k);
         list_top = list_top.child(pills).child(pt_seg);
+    } else if s.sidebar_view == SidebarView::Tracked {
+        let stopped_toggle = Button::new(if s.tracked_show_stopped {
+            "Hide stopped"
+        } else {
+            "Show stopped"
+        })
+        .variant(if s.tracked_show_stopped {
+            ButtonVariant::Neutral
+        } else {
+            ButtonVariant::GhostMuted
+        })
+        .control_size(ControlSize::Small)
+        .pressed(s.tracked_show_stopped)
+        .on_press(|st: &mut AppState| st.toggle_tracked_show_stopped())
+        .build(k)
+        .key("tracked-show-stopped");
+        let count_lbl = format!(
+            "{}/{} active",
+            s.active_tracked_count(),
+            radar_core::TRACKED_ACTIVE_HARD_CAP
+        );
+        list_top = list_top.child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(stopped_toggle)
+                .child(spacer())
+                .child(
+                    text(count_lbl)
+                        .font(k.ty.small.mono())
+                        .color(k.c.text_faint)
+                        .single_line(),
+                ),
+        );
     }
 
     let coverage_warnings = s.unacknowledged_coverage_warnings(s.platform_filter);
@@ -701,6 +776,11 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>, k: &Kit, compact: bool, integra
                     "No bookmarked jobs",
                     "Bookmark a listing to save it here.",
                 ),
+                SidebarView::Tracked => (
+                    track_icon(false),
+                    "No tracked projects",
+                    "Click Track on any job to monitor client activity and status changes.",
+                ),
                 SidebarView::Applications | SidebarView::Analytics => {
                     unreachable!("Applications and Analytics routed to dedicated views")
                 }
@@ -745,6 +825,8 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>, k: &Kit, compact: bool, integra
                     item,
                     s.selected_job_id == Some(item.id),
                     &posted,
+                    s.tracked_for_job(item),
+                    s.sidebar_view == SidebarView::Tracked,
                     k,
                 ))
             },
@@ -800,8 +882,33 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>, k: &Kit, compact: bool, integra
             DetailRefreshRoute::Unsupported(reason) => Some(reason.clone()),
             _ => None,
         };
+        let tracked_row = s.tracked_for_job(item);
+        let is_tracked = tracked_row.is_some_and(TrackedJob::is_active_watch);
+        let tracked_events = s.tracked_events_for_job(item);
+        let orange = accent_orange(k);
+        let track_btn = if is_tracked {
+            IconButton::from_el(icon(track_icon(true), 15.0).color(k.c.white))
+                .variant(IconButtonVariant::Ghost)
+                .control_size(ControlSize::Regular)
+                .label("Tracked")
+                .help("Tracked — click to stop tracking (T)")
+                .on_press(move |st: &mut AppState| st.toggle_job_tracked(item_id))
+                .build(k)
+                .key("track-job-btn")
+                .fill(orange)
+                .radius(k.radius.md)
+        } else {
+            IconButton::from_el(icon(track_icon(false), 15.0).color(k.c.icon_muted))
+                .variant(IconButtonVariant::Ghost)
+                .control_size(ControlSize::Regular)
+                .label("Track")
+                .help("Track project activity (T)")
+                .on_press(move |st: &mut AppState| st.toggle_job_tracked(item_id))
+                .build(k)
+                .key("track-job-btn")
+        };
 
-        // Reading pane top bar: [tile] Platform on left + optional draft badge + Refresh details + Propose + Open on right.
+        // Reading pane top bar: [tile] Platform on left + optional draft badge + Track + Refresh details + Propose + Open on right.
         let mut detail_top = row()
             .key("detail-top-bar")
             .w_full()
@@ -861,6 +968,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>, k: &Kit, compact: bool, integra
                 .key("refresh-detail-btn")
         };
         let detail_top = detail_top
+            .child(track_btn)
             .child(refresh_btn)
             .child(
                 Button::new("Propose")
@@ -1075,6 +1183,54 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>, k: &Kit, compact: bool, integra
             },
         );
 
+        let client_meta_section = build_client_metadata_section(item, tracked_row, k);
+        let tracking_history_section = tracked_row.map(|t| {
+            let now_utc = DateTime::from_timestamp_millis(now_ms).unwrap_or_else(Utc::now);
+            let cooldown = s.tracked_cooldown_secs(item, now_utc);
+            let checking = s.checking_tracked_keys.contains(&item.job.composite_key());
+            build_tracking_history_section(
+                item_id,
+                t,
+                tracked_events,
+                cooldown,
+                checking,
+                now_ms,
+                k,
+            )
+        });
+
+        let mut detail_stack = col()
+            .w_full()
+            .min_w(0.0)
+            .px(if compact { 18.0 } else { 28.0 })
+            .py(20.0)
+            .gap(16.0)
+            .child(
+                col().w_full().min_w(0.0).gap(6.0).child(sub_row).child(
+                    text(item.job.title.clone())
+                        .font(DETAIL_TITLE)
+                        .color(k.c.text_base)
+                        .w_full()
+                        .wrap()
+                        .dir(Direction::Auto),
+                ),
+            )
+            .child(
+                col()
+                    .w_full()
+                    .min_w(0.0)
+                    .child(Divider::horizontal().build(k))
+                    .child(meta_strip)
+                    .child(Divider::horizontal().build(k)),
+            );
+        if let Some(sec) = client_meta_section {
+            detail_stack = detail_stack.child(sec);
+        }
+        detail_stack = detail_stack.child(desc_body).child(skills_row);
+        if let Some(sec) = tracking_history_section {
+            detail_stack = detail_stack.child(sec);
+        }
+
         let body_scroll = col()
             .key(format!("inbox-detail-scroll-{item_id}"))
             .w_full()
@@ -1084,34 +1240,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>, k: &Kit, compact: bool, integra
             .scroll(ScrollSpec {
                 stick_bottom: false,
             })
-            .child(
-                col()
-                    .w_full()
-                    .min_w(0.0)
-                    .px(if compact { 18.0 } else { 28.0 })
-                    .py(20.0)
-                    .gap(16.0)
-                    .child(
-                        col().w_full().min_w(0.0).gap(6.0).child(sub_row).child(
-                            text(item.job.title.clone())
-                                .font(DETAIL_TITLE)
-                                .color(k.c.text_base)
-                                .w_full()
-                                .wrap()
-                                .dir(Direction::Auto),
-                        ),
-                    )
-                    .child(
-                        col()
-                            .w_full()
-                            .min_w(0.0)
-                            .child(Divider::horizontal().build(k))
-                            .child(meta_strip)
-                            .child(Divider::horizontal().build(k)),
-                    )
-                    .child(desc_body)
-                    .child(skills_row),
-            )
+            .child(detail_stack)
             .scroll_bar(k);
 
         let shortcut_hint = row()
@@ -1130,6 +1259,13 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>, k: &Kit, compact: bool, integra
                     .center_y()
                     .child(Keybind::new(&["B"]).build(k))
                     .child(text("bookmark").font(k.ty.small).color(k.c.text_faint)),
+            )
+            .child(
+                row()
+                    .gap(6.0)
+                    .center_y()
+                    .child(Keybind::new(&["T"]).build(k))
+                    .child(text("track").font(k.ty.small).color(k.c.text_faint)),
             )
             .child(
                 row()
@@ -1208,4 +1344,205 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>, k: &Kit, compact: bool, integra
         .child(list_pane)
         .child(Divider::vertical().build(k))
         .child(detail_pane)
+}
+
+/// Renders the Client & project metadata section showing ONLY fields present on this platform (#18).
+fn build_client_metadata_section(
+    item: &DesktopJob,
+    tracked: Option<&TrackedJob>,
+    k: &Kit,
+) -> Option<El> {
+    let job_snap = TrackedSnapshot::from_job(&item.job);
+    let snap = tracked
+        .and_then(|t| t.latest_snapshot.as_ref())
+        .map(|s| s.merge_over(&job_snap))
+        .unwrap_or(job_snap);
+    let metrics = item
+        .job
+        .client_metrics_json
+        .as_deref()
+        .and_then(ClientMetrics::from_json_str);
+
+    let mut cells: Vec<El> = Vec::new();
+    if let Some(status) = snap.display_status() {
+        cells.push(meta_cell("Status", status, false, k));
+    }
+    if let Some(name) = snap
+        .client_name
+        .clone()
+        .or_else(|| metrics.as_ref().and_then(|m| m.client_name.clone()))
+        .filter(|s| !s.trim().is_empty())
+    {
+        cells.push(meta_cell("Client", name, false, k));
+    }
+    if let Some(joined) = snap
+        .client_joined
+        .clone()
+        .or_else(|| metrics.as_ref().and_then(|m| m.client_joined.clone()))
+        .filter(|s| !s.trim().is_empty())
+    {
+        cells.push(meta_cell("Joined", joined, true, k));
+    }
+    if let Some(hr) = snap.client_hiring_rate {
+        cells.push(meta_cell("Hiring rate", format!("{hr:.0}%"), true, k));
+    }
+    if let Some(open) = snap.client_open_projects {
+        cells.push(meta_cell("Open projects", open.to_string(), true, k));
+    }
+    if let Some(inp) = snap.client_in_progress_projects {
+        cells.push(meta_cell("In progress", inp.to_string(), true, k));
+    }
+    if let Some(comms) = snap.ongoing_communications {
+        cells.push(meta_cell("Ongoing comms", comms.to_string(), true, k));
+    }
+    if let Some(avg) = snap.avg_offer_amount {
+        cells.push(meta_cell("Avg offer", format_money_full(avg), true, k));
+    }
+
+    if cells.is_empty() {
+        return None;
+    }
+
+    let mut grid = row().w_full().min_w(0.0).gap(20.0).flex_wrap();
+    for cell in cells {
+        grid = grid.child(cell);
+    }
+    Some(
+        col()
+            .key("detail-client-meta")
+            .w_full()
+            .min_w(0.0)
+            .padding(12.0)
+            .gap(10.0)
+            .radius(k.radius.lg)
+            .fill(k.c.layer_01)
+            .border(0.5, k.c.border_muted)
+            .child(
+                text("Client & project")
+                    .font(k.ty.small_medium)
+                    .color(k.c.text_muted),
+            )
+            .child(grid),
+    )
+}
+
+/// Renders the Check now control (with 60s cooldown) and Change history timeline on tracked jobs (#18).
+fn build_tracking_history_section(
+    job_id: i64,
+    tracked: &TrackedJob,
+    events: &[TrackedEvent],
+    cooldown_secs: Option<u64>,
+    checking: bool,
+    now_ms: i64,
+    k: &Kit,
+) -> El {
+    let state_badge = match (tracked.tracking_state, tracked.stop_reason) {
+        (TrackingState::Active, _) => Badge::new("Tracking · active")
+            .variant(BadgeVariant::Warning)
+            .build(k),
+        (TrackingState::SlowPoll, _) => Badge::new("Tracking · slow poll")
+            .variant(BadgeVariant::Subtle)
+            .build(k),
+        (TrackingState::Stopped, Some(reason)) => {
+            Badge::new(format!("Stopped · {}", reason.display_name()))
+                .variant(BadgeVariant::Subtle)
+                .build(k)
+        }
+        (TrackingState::Stopped, None) => {
+            Badge::new("Stopped").variant(BadgeVariant::Subtle).build(k)
+        }
+    };
+
+    let check_btn = if checking {
+        Button::new("Checking…")
+            .variant(ButtonVariant::Neutral)
+            .control_size(ControlSize::Small)
+            .disabled(true)
+            .build(k)
+            .key("tracked-check-now-btn")
+    } else if let Some(secs) = cooldown_secs {
+        Button::new(format!("Check now ({secs}s)"))
+            .variant(ButtonVariant::Neutral)
+            .control_size(ControlSize::Small)
+            .disabled(true)
+            .build(k)
+            .key("tracked-check-now-btn")
+    } else {
+        Button::new("Check now")
+            .icon(&ic::REFRESH)
+            .variant(ButtonVariant::Neutral)
+            .control_size(ControlSize::Small)
+            .on_press(move |st: &mut AppState| st.check_tracked_now(job_id))
+            .build(k)
+            .key("tracked-check-now-btn")
+    };
+
+    let mut header = row()
+        .w_full()
+        .min_w(0.0)
+        .gap(8.0)
+        .center_y()
+        .child(
+            text("Change history")
+                .font(k.ty.small_medium)
+                .color(k.c.text_muted),
+        )
+        .child(state_badge)
+        .child(spacer());
+    if tracked.is_tracked && tracked.tracking_state != TrackingState::Stopped {
+        header = header.child(check_btn);
+    }
+
+    let mut sec = col()
+        .key("tracked-change-history")
+        .w_full()
+        .min_w(0.0)
+        .padding(12.0)
+        .gap(8.0)
+        .radius(k.radius.lg)
+        .fill(k.c.layer_01)
+        .border(0.5, k.c.border_muted)
+        .child(header);
+
+    if events.is_empty() {
+        sec = sec.child(
+            text("No recorded changes yet. Radar will append diffs as metrics move.")
+                .font(k.ty.small)
+                .color(k.c.text_faint)
+                .wrap(),
+        );
+    } else {
+        for (idx, ev) in events.iter().take(20).enumerate() {
+            let (when, _) = format_relative_time(ev.recorded_at, now_ms);
+            let line_color = if ev.is_high_signal {
+                accent_orange(k)
+            } else {
+                k.c.text_base
+            };
+            sec = sec.child(
+                row()
+                    .key(format!("tracked-ev-row-{idx}"))
+                    .w_full()
+                    .min_w(0.0)
+                    .gap(8.0)
+                    .center_y()
+                    .child(
+                        text(when)
+                            .font(k.ty.small.mono())
+                            .color(k.c.text_faint)
+                            .single_line(),
+                    )
+                    .child(
+                        text(ev.summary_line())
+                            .font(k.ty.small)
+                            .color(line_color)
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .wrap()
+                            .dir(Direction::Auto),
+                    ),
+            );
+        }
+    }
+    sec
 }

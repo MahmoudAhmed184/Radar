@@ -1,6 +1,9 @@
 use crate::actions::validate_external_url;
 use crate::ui::theme::tray_icon_rgba;
-use radar_core::{HealthWarning, NotificationTraySink, Platform, ScrapedJob};
+use radar_core::{
+    HealthWarning, NotificationTraySink, Platform, ScrapedJob, TrackedEvent,
+    format_coalesced_tracking_summary,
+};
 use rune::Tray;
 use rune_notify::{Notification, Urgency};
 use std::sync::{
@@ -136,6 +139,59 @@ impl NotificationTraySink for RuneNotificationTraySink {
             note = note.info("external_url", valid);
         }
         post_notification("admin_message", &key, &note)
+    }
+
+    fn notify_tracked_event(&self, event: &TrackedEvent, title: &str) -> Result<(), String> {
+        if !event.is_high_signal {
+            return Ok(());
+        }
+        // Stable key per tracked project lets `rune-notify` replace older popups via `replaces_id`.
+        let key = format!("tracked-{}", event.composite_key());
+        let heading = if title.trim().is_empty() {
+            format!("Tracked update: {}", event.external_id)
+        } else {
+            format!("Tracked update: {}", title.trim())
+        };
+        let note = Notification::new(&key, heading)
+            .body(event.summary_line())
+            .info("job_key", event.composite_key())
+            .info("view", "tracked")
+            .urgency(Urgency::Normal)
+            .sound(true);
+        post_notification("tracked", &key, &note)
+    }
+
+    fn notify_tracked_summary(&self, events: &[TrackedEvent]) -> Result<(), String> {
+        let high: Vec<&TrackedEvent> = events.iter().filter(|e| e.is_high_signal).collect();
+        if high.is_empty() {
+            return Ok(());
+        }
+        if high.len() == 1 {
+            let ev = high[0];
+            let title = ev.job_title.as_deref().unwrap_or(&ev.external_id);
+            return self.notify_tracked_event(ev, title);
+        }
+        let owned: Vec<TrackedEvent> = high.into_iter().cloned().collect();
+        let (title, body) = format_coalesced_tracking_summary(&owned);
+        // Stable summary key prevents reconnect popup storms and updates in place when supported.
+        let key = "tracked-reconnect-summary";
+        let note = Notification::new(key, title)
+            .body(body)
+            .info("view", "tracked")
+            .urgency(Urgency::Normal)
+            .sound(true);
+        post_notification("tracked_summary", key, &note)
+    }
+
+    fn notification_capabilities(&self) -> Vec<String> {
+        // Query basic capability hints from the active `rune-notify` backend without panicking.
+        // Note: `rune-notify` already gates actions/replaces_id internally against the daemon's
+        // `GetCapabilities` response before emitting D-Bus hints.
+        if rune_notify::available() {
+            vec!["body".to_string(), "replaces_id".to_string()]
+        } else {
+            Vec::new()
+        }
     }
 
     fn notify_test(&self) -> Result<(), String> {

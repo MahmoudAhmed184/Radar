@@ -75,6 +75,17 @@ fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
             }
             false
         }
+        Key::Text(ch) if ch.eq_ignore_ascii_case("t") => {
+            // Ignore `T` when any modifier key is held or no job is selected (#18).
+            if ev.mods.ctrl || ev.mods.alt || ev.mods.cmd || ev.mods.logo || ev.mods.shift {
+                return false;
+            }
+            if let Some(id) = s.selected_job_id {
+                s.toggle_job_tracked(id);
+                return true;
+            }
+            false
+        }
         Key::Text(ch) if ch.eq_ignore_ascii_case("o") => {
             s.open_selected_job();
             true
@@ -639,6 +650,17 @@ fn main() {
                 s.refresh_unread_count();
                 s.theme_mode = ThemeMode::Light;
                 s.open_analytics();
+            }),
+            ("tracked", |s: &mut AppState| {
+                s.seed_demo_data();
+                s.sidebar_view = radar_desktop::ui::state::SidebarView::Tracked;
+                s.ensure_valid_selection();
+            }),
+            ("tracked-light", |s: &mut AppState| {
+                s.seed_demo_data();
+                s.theme_mode = ThemeMode::Light;
+                s.sidebar_view = radar_desktop::ui::state::SidebarView::Tracked;
+                s.ensure_valid_selection();
             }),
         ],
         ..AppSpec::new(

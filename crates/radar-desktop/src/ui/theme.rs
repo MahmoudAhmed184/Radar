@@ -24,6 +24,24 @@ pub fn bookmark_icon(filled: bool) -> &'static Icon {
     if filled { &BOOKMARK_FILLED } else { &BOOKMARK }
 }
 
+/// Crisp 16×16 target/radar tracking icon matching OpenCode's stroke style (#18).
+pub static TRACK: Icon = Icon {
+    name: "track",
+    view: 16.0,
+    body: r#"<circle cx="8" cy="8" r="5.25" stroke-width="1.3" stroke="currentColor" fill="none"/><circle cx="8" cy="8" r="1.75" fill="currentColor"/><path d="M8 1.25V3M8 13V14.75M1.25 8H3M13 8H14.75" stroke-width="1.25" stroke-linecap="round" stroke="currentColor"/>"#,
+};
+
+/// Crisp 16×16 active filled tracking icon (#18).
+pub static TRACK_FILLED: Icon = Icon {
+    name: "track-filled",
+    view: 16.0,
+    body: r#"<circle cx="8" cy="8" r="5.25" stroke-width="1.4" stroke="currentColor" fill="currentColor" fill-opacity="0.22"/><circle cx="8" cy="8" r="2.2" fill="currentColor"/><path d="M8 1.25V3M8 13V14.75M1.25 8H3M13 8H14.75" stroke-width="1.3" stroke-linecap="round" stroke="currentColor"/>"#,
+};
+
+pub fn track_icon(active: bool) -> &'static Icon {
+    if active { &TRACK_FILLED } else { &TRACK }
+}
+
 /// Resolves effective dark/light polarity from persisted `ThemeMode` and OS appearance.
 pub fn resolve_dark(mode: ThemeMode, system_dark: bool) -> bool {
     match mode {
@@ -205,6 +223,11 @@ pub fn accent_blue(k: &Kit) -> Color {
 
 pub fn accent_amber(k: &Kit) -> Color {
     rune_theme_opencode::scale("amber", k.dark, 9)
+}
+
+/// Distinct orange accent for active Track / Tracked state (#18).
+pub fn accent_orange(k: &Kit) -> Color {
+    rune_theme_opencode::scale("ember", k.dark, 9)
 }
 
 /// Generates a 44×44 RGBA radar ring-and-dot tray icon tuned for both dark and light KDE panels.

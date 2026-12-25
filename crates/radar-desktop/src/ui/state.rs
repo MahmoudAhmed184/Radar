@@ -21,8 +21,10 @@ use radar_core::{
     KeywordMode, LocalScraperEntry, MonitoringMode, NotificationState, Platform, PlatformHealth,
     ProjectType, ProjectTypeFilter, PromptTemplate, ProposalDraft, ProposalOrigin, ProposalOutcome,
     ProposalRecord, ProposalStatus, QuietHoursConfig, ScrapedJob, ServerConfig,
-    ServerHealthSnapshot, SystemPrompt, ThemeMode, dry_run_profile, evaluate_profiles,
-    is_within_cairo_window, render_sanitized_health_report_json, validate_hhmm_pair,
+    ServerHealthSnapshot, SystemPrompt, ThemeMode, TrackedCheckResponse, TrackedEvent, TrackedJob,
+    TrackedSnapshot, TrackingState, check_tracking_manual_cooldown, dry_run_profile,
+    evaluate_profiles, is_within_cairo_window, render_sanitized_health_report_json,
+    validate_hhmm_pair,
 };
 use radar_storage::{
     AnalyticsQuery, AnalyticsReport, AnalyticsScope, AnalyticsTimeRange, JobListFilter,
@@ -71,12 +73,25 @@ pub fn should_defer_new_arrivals(s: &AppState) -> bool {
         )
 }
 
+/// Async completion payloads for UI-initiated project tracking actions (#18).
+pub enum TrackedAsyncOutcome {
+    Toggled {
+        key: String,
+        result: Result<(Box<TrackedJob>, bool), String>,
+    },
+    Checked {
+        key: String,
+        result: Result<Box<TrackedCheckResponse>, String>,
+    },
+}
+
 /// Primary sidebar navigation items.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SidebarView {
     Inbox,
     Bookmarked,
     Applications,
+    Tracked,
     Analytics,
 }
 
@@ -486,6 +501,13 @@ pub struct AppState {
     pub refreshing_job_ids: BTreeSet<i64>,
     detail_refresh_results: Arc<Mutex<Vec<(i64, DesktopRefreshOutcome)>>>,
 
+    // Project tracking state (#18)
+    pub tracked_jobs: BTreeMap<String, TrackedJob>,
+    pub tracked_events: BTreeMap<String, Vec<TrackedEvent>>,
+    pub tracked_show_stopped: bool,
+    pub checking_tracked_keys: BTreeSet<String>,
+    tracked_async_results: Arc<Mutex<Vec<TrackedAsyncOutcome>>>,
+
     // Toast stack state
     pub toasts: ToastStack<ToastItem>,
     last_clock: f64,
@@ -638,6 +660,11 @@ impl AppState {
             test_notification_result: Arc::new(Mutex::new(None)),
             refreshing_job_ids: BTreeSet::new(),
             detail_refresh_results: Arc::new(Mutex::new(Vec::new())),
+            tracked_jobs: BTreeMap::new(),
+            tracked_events: BTreeMap::new(),
+            tracked_show_stopped: false,
+            checking_tracked_keys: BTreeSet::new(),
+            tracked_async_results: Arc::new(Mutex::new(Vec::new())),
             toasts: ToastStack::default(),
             last_clock: 0.0,
             pending_toasts: Vec::new(),
@@ -1006,6 +1033,89 @@ impl AppState {
                 updated_at: now - Duration::minutes(12),
             });
         }
+        if self.tracked_jobs.is_empty()
+            && let Some(first) = self.jobs.first().cloned()
+        {
+            let snap = TrackedSnapshot {
+                project_status: Some(radar_core::ProjectStatus::Open),
+                project_status_raw: Some("مفتوح".into()),
+                offers_count: Some(14),
+                avg_offer_amount: Some(420.0),
+                ongoing_communications: Some(2),
+                client_hiring_rate: Some(78.0),
+                client_open_projects: Some(1),
+                client_in_progress_projects: Some(2),
+                client_name: Some("Ahmed Hassan".into()),
+                client_joined: Some("2022-04-12".into()),
+            };
+            let key = first.job.composite_key();
+            self.tracked_jobs.insert(
+                key.clone(),
+                TrackedJob {
+                    platform: first.job.platform,
+                    external_id: first.job.external_id.clone(),
+                    is_tracked: true,
+                    tracking_state: TrackingState::Active,
+                    stop_reason: None,
+                    is_applied: first.is_applied,
+                    manual_retrack_on_closed: false,
+                    next_poll_at: Some(now + Duration::minutes(6)),
+                    last_poll_at: Some(now - Duration::minutes(2)),
+                    last_change_at: Some(now - Duration::minutes(2)),
+                    last_manual_check_at: None,
+                    consecutive_not_found: 0,
+                    consecutive_poll_failures: 0,
+                    ownership_epoch: 0,
+                    client_updated_at: now - Duration::minutes(2),
+                    first_seen_at: now - Duration::hours(3),
+                    latest_snapshot: Some(snap.clone()),
+                    sync_pending: false,
+                    has_unread_high_signal: true,
+                },
+            );
+            self.tracked_events.insert(
+                key,
+                vec![
+                    TrackedEvent {
+                        event_seq_id: 2,
+                        platform: first.job.platform,
+                        external_id: first.job.external_id.clone(),
+                        event_kind: radar_core::TrackedEventKind::CommsIncreased,
+                        changed_fields: vec![
+                            radar_core::TrackedFieldChange {
+                                field: "ongoing_communications".into(),
+                                label: "Ongoing comms".into(),
+                                old_value: Some("0".into()),
+                                new_value: Some("2".into()),
+                                is_high_signal: true,
+                            },
+                            radar_core::TrackedFieldChange {
+                                field: "offers_count".into(),
+                                label: "Offers".into(),
+                                old_value: Some("10".into()),
+                                new_value: Some("14".into()),
+                                is_high_signal: false,
+                            },
+                        ],
+                        is_high_signal: true,
+                        snapshot: snap.clone(),
+                        recorded_at: now - Duration::minutes(2),
+                        job_title: Some(first.job.title.clone()),
+                    },
+                    TrackedEvent {
+                        event_seq_id: 1,
+                        platform: first.job.platform,
+                        external_id: first.job.external_id,
+                        event_kind: radar_core::TrackedEventKind::Baseline,
+                        changed_fields: vec![],
+                        is_high_signal: false,
+                        snapshot: snap,
+                        recorded_at: now - Duration::hours(2),
+                        job_title: Some(first.job.title),
+                    },
+                ],
+            );
+        }
 
         self.server_health = Some(ServerHealthSnapshot {
             config: ServerConfig {
@@ -1258,6 +1368,8 @@ impl AppState {
         }
         self.drain_test_notification_result();
         self.drain_detail_refresh_results();
+        self.drain_tracked_async_results();
+        self.reload_tracked_from_store();
         self.drain_ai_async_result();
         self.drain_bridge_async_result();
         self.drain_gemini_test_async_result();
@@ -1562,6 +1674,265 @@ impl AppState {
         true
     }
 
+    /// Refreshes cached tracked watches and recent events from `DesktopStore`.
+    pub fn reload_tracked_from_store(&mut self) {
+        let Some(engine) = &self.engine else {
+            return;
+        };
+        if let Ok(rows) = engine.store.list_tracked(true) {
+            self.tracked_jobs = rows.into_iter().map(|r| (r.composite_key(), r)).collect();
+        }
+        if let Ok(events) = engine.store.list_all_recent_tracked_events(30) {
+            self.tracked_events = events.into_iter().collect();
+        }
+    }
+
+    pub fn tracked_for_job(&self, item: &DesktopJob) -> Option<&TrackedJob> {
+        self.tracked_jobs.get(&item.job.composite_key())
+    }
+
+    pub fn is_job_tracked(&self, item: &DesktopJob) -> bool {
+        self.tracked_for_job(item)
+            .is_some_and(TrackedJob::is_active_watch)
+    }
+
+    pub fn tracked_events_for_job(&self, item: &DesktopJob) -> &[TrackedEvent] {
+        self.tracked_events
+            .get(&item.job.composite_key())
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    pub fn unread_tracked_count(&self) -> usize {
+        self.tracked_jobs
+            .values()
+            .filter(|t| t.has_unread_high_signal)
+            .count()
+    }
+
+    pub fn active_tracked_count(&self) -> usize {
+        self.tracked_jobs
+            .values()
+            .filter(|t| t.is_active_watch())
+            .count()
+    }
+
+    pub fn toggle_tracked_show_stopped(&mut self) {
+        self.tracked_show_stopped = !self.tracked_show_stopped;
+    }
+
+    pub fn tracked_cooldown_secs(&self, item: &DesktopJob, now_utc: DateTime<Utc>) -> Option<u64> {
+        let t = self.tracked_for_job(item)?;
+        check_tracking_manual_cooldown(t.last_manual_check_at, None, now_utc)
+            .err()
+            .map(|cd| cd.retry_after_secs)
+    }
+
+    pub fn drain_tracked_async_results(&mut self) -> bool {
+        let batch = {
+            let mut guard = self
+                .tracked_async_results
+                .lock()
+                .expect("tracked async results mutex");
+            std::mem::take(&mut *guard)
+        };
+        if batch.is_empty() {
+            return false;
+        }
+        for outcome in batch {
+            match outcome {
+                TrackedAsyncOutcome::Toggled { key, result } => match result {
+                    Ok((tracked, warn_20)) => {
+                        let enabled =
+                            tracked.is_tracked && tracked.tracking_state != TrackingState::Stopped;
+                        self.tracked_jobs.insert(key, *tracked);
+                        if warn_20 && enabled {
+                            self.push_toast(
+                                format!(
+                                    "Warning: {}/{} active tracked jobs",
+                                    self.active_tracked_count(),
+                                    radar_core::TRACKED_ACTIVE_HARD_CAP
+                                ),
+                                None,
+                            );
+                        } else if enabled {
+                            self.push_toast("Project tracked", None);
+                        } else {
+                            self.push_toast("Stopped tracking project", None);
+                        }
+                    }
+                    Err(err) => {
+                        self.reload_tracked_from_store();
+                        self.push_toast(err, None);
+                    }
+                },
+                TrackedAsyncOutcome::Checked { key, result } => {
+                    self.checking_tracked_keys.remove(&key);
+                    match result {
+                        Ok(resp) => {
+                            let has_ev = resp.event.is_some();
+                            self.tracked_jobs.insert(key.clone(), resp.tracked);
+                            if let Some(ev) = resp.event {
+                                self.tracked_events.entry(key).or_default().insert(0, ev);
+                            }
+                            self.push_toast(
+                                if has_ev {
+                                    "Tracked project updated"
+                                } else {
+                                    "Checked — no changes"
+                                },
+                                None,
+                            );
+                        }
+                        Err(err) => {
+                            self.push_toast(err, None);
+                        }
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    pub fn toggle_job_tracked(&mut self, job_id: i64) {
+        let Some(job) = self
+            .jobs
+            .iter()
+            .chain(self.search_results.iter().flatten())
+            .find(|j| j.id == job_id)
+            .cloned()
+        else {
+            return;
+        };
+        let key = job.job.composite_key();
+        let enable = !self.is_job_tracked(&job);
+
+        if let (Some(engine), Some(rt)) = (self.engine.clone(), self.tokio_handle.clone()) {
+            let slot = Arc::clone(&self.tracked_async_results);
+            let plat = job.job.platform;
+            let ext_id = job.job.external_id.clone();
+            rt.spawn(async move {
+                let result = engine
+                    .toggle_job_tracked(plat, &ext_id, enable)
+                    .await
+                    .map(|(t, w)| (Box::new(t), w));
+                slot.lock()
+                    .expect("tracked async results mutex")
+                    .push(TrackedAsyncOutcome::Toggled { key, result });
+                engine.notify_ui();
+            });
+            return;
+        }
+
+        // Preview/headless mode (no background runtime).
+        let now = Utc::now();
+        if enable {
+            let active = self.active_tracked_count();
+            let already = self
+                .tracked_jobs
+                .get(&key)
+                .is_some_and(TrackedJob::is_active_watch);
+            match radar_core::check_track_cap(active, already) {
+                Ok(cap) => {
+                    let snap = TrackedSnapshot::from_job(&job.job);
+                    let (st, manual) = radar_core::initial_tracking_state(
+                        job.job.platform,
+                        Some(&snap),
+                        job.is_applied,
+                        None,
+                    );
+                    self.tracked_jobs.insert(
+                        key.clone(),
+                        TrackedJob {
+                            platform: job.job.platform,
+                            external_id: job.job.external_id.clone(),
+                            is_tracked: true,
+                            tracking_state: st,
+                            stop_reason: None,
+                            is_applied: job.is_applied,
+                            manual_retrack_on_closed: manual,
+                            next_poll_at: Some(now + Duration::minutes(6)),
+                            last_poll_at: None,
+                            last_change_at: Some(now),
+                            last_manual_check_at: None,
+                            consecutive_not_found: 0,
+                            consecutive_poll_failures: 0,
+                            ownership_epoch: 0,
+                            client_updated_at: now,
+                            first_seen_at: job.job.scraped_at,
+                            latest_snapshot: Some(snap),
+                            sync_pending: false,
+                            has_unread_high_signal: false,
+                        },
+                    );
+                    if cap.warn_threshold_reached {
+                        self.push_toast(
+                            format!(
+                                "Warning: {}/{} active tracked jobs",
+                                cap.active_count_after,
+                                radar_core::TRACKED_ACTIVE_HARD_CAP
+                            ),
+                            None,
+                        );
+                    } else {
+                        self.push_toast("Project tracked", None);
+                    }
+                }
+                Err(msg) => {
+                    self.push_toast(msg, None);
+                }
+            }
+        } else {
+            if let Some(t) = self.tracked_jobs.get_mut(&key) {
+                t.is_tracked = false;
+                t.tracking_state = TrackingState::Stopped;
+                t.stop_reason = Some(radar_core::TrackStopReason::UserUntracked);
+                t.next_poll_at = None;
+                t.client_updated_at = now;
+            }
+            self.push_toast("Stopped tracking project", None);
+        }
+    }
+
+    pub fn check_tracked_now(&mut self, job_id: i64) {
+        let Some(job) = self
+            .jobs
+            .iter()
+            .chain(self.search_results.iter().flatten())
+            .find(|j| j.id == job_id)
+            .cloned()
+        else {
+            return;
+        };
+        let key = job.job.composite_key();
+        if self.checking_tracked_keys.contains(&key) {
+            return;
+        }
+        let now = Utc::now();
+        if let Some(secs) = self.tracked_cooldown_secs(&job, now) {
+            self.push_toast(format!("Check now cooldown active ({secs}s left)"), None);
+            return;
+        }
+        let (Some(engine), Some(rt)) = (self.engine.clone(), self.tokio_handle.clone()) else {
+            if let Some(t) = self.tracked_jobs.get_mut(&key) {
+                t.last_manual_check_at = Some(now);
+            }
+            self.push_toast("Check now unavailable in preview mode", None);
+            return;
+        };
+        self.checking_tracked_keys.insert(key.clone());
+        let plat = job.job.platform;
+        let ext_id = job.job.external_id.clone();
+        let slot = Arc::clone(&self.tracked_async_results);
+        rt.spawn(async move {
+            let result = engine.check_tracked_now(plat, &ext_id).await.map(Box::new);
+            slot.lock()
+                .expect("tracked async results mutex")
+                .push(TrackedAsyncOutcome::Checked { key, result });
+            engine.notify_ui();
+        });
+    }
+
     /// Triggers a one-shot manual Stage 2 detail refresh for `job_id` (#29).
     pub fn refresh_job_detail(&mut self, job_id: i64) {
         if self.refreshing_job_ids.contains(&job_id) {
@@ -1713,11 +2084,13 @@ impl AppState {
         match self.sidebar_view {
             SidebarView::Bookmarked => JobListFilter::Bookmarked,
             SidebarView::Applications => JobListFilter::Proposals,
-            SidebarView::Inbox | SidebarView::Analytics => match self.inbox_tab {
-                InboxTab::Inbox => JobListFilter::Inbox,
-                InboxTab::Unread => JobListFilter::Unread,
-                InboxTab::All => JobListFilter::AllVisible,
-            },
+            SidebarView::Inbox | SidebarView::Tracked | SidebarView::Analytics => {
+                match self.inbox_tab {
+                    InboxTab::Inbox => JobListFilter::Inbox,
+                    InboxTab::Unread => JobListFilter::Unread,
+                    InboxTab::All => JobListFilter::AllVisible,
+                }
+            }
         }
     }
 
@@ -1728,6 +2101,9 @@ impl AppState {
         let view_ok = match self.sidebar_view {
             SidebarView::Bookmarked => j.is_bookmarked,
             SidebarView::Applications => j.is_applied,
+            SidebarView::Tracked => self
+                .tracked_for_job(j)
+                .is_some_and(|t| t.is_active_watch() || self.tracked_show_stopped),
             SidebarView::Inbox | SidebarView::Analytics => match self.inbox_tab {
                 InboxTab::Inbox => !has_active_filters || j.is_matched,
                 InboxTab::Unread => !j.is_read && (!has_active_filters || j.is_matched),
@@ -1934,18 +2310,35 @@ impl AppState {
         self.visible_jobs().into_iter().find(|j| j.id == id)
     }
 
-    /// Selects a job card and automatically marks it Read if unread.
+    /// Selects a job card, marks it Read if unread, and clears any high-signal tracked unread badge.
     pub fn select_job(&mut self, job_id: i64) {
         self.selected_job_id = Some(job_id);
-        let was_unread = self
+        let found = self
             .jobs
             .iter()
             .chain(self.search_results.iter().flatten())
             .find(|j| j.id == job_id)
-            .is_some_and(|j| !j.is_read);
-        if was_unread {
-            self.set_job_read(job_id, true, false);
-            self.push_toast("Marked as read", None);
+            .map(|j| {
+                (
+                    !j.is_read,
+                    j.job.platform,
+                    j.job.external_id.clone(),
+                    j.job.composite_key(),
+                )
+            });
+        if let Some((was_unread, plat, ext_id, comp_key)) = found {
+            if was_unread {
+                self.set_job_read(job_id, true, false);
+                self.push_toast("Marked as read", None);
+            }
+            if let Some(t) = self.tracked_jobs.get_mut(&comp_key)
+                && t.has_unread_high_signal
+            {
+                t.has_unread_high_signal = false;
+                if let Some(eng) = &self.engine {
+                    let _ = eng.store.clear_tracked_unread(plat, &ext_id);
+                }
+            }
         }
     }
 

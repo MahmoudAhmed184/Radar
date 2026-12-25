@@ -9,19 +9,22 @@ use chrono::{DateTime, Utc};
 use eventsource_stream::Eventsource;
 use futures_util::StreamExt;
 use radar_core::{
-    Clock, CoverageCheckConfig, DesktopJob, DetailFetchMeta, DetailFetchStatus,
-    DetailRefreshOutcome, HealthWarning, HttpTransport, JobSource, MonitoringMode,
-    NotificationDispatchMode, NotificationState, NotificationTraySink, Platform, PlatformHealth,
-    RefreshCooldown, RefreshCooldownReason, ScrapedJob, ScraperEngine, ScraperStore, ServerConfig,
-    ServerEvent, ServerHealthSnapshot, WreqTransport, apply_detail_block_to_health,
-    check_detail_refresh_cooldown, check_detail_refresh_deferral, evaluate_profiles,
-    is_within_cairo_window, next_jittered_poll_interval, resolve_notification_state,
+    Clock, CoverageCheckConfig, CursorExpiredPayload, DeleteTrackedRequest, DesktopJob,
+    DetailFetchMeta, DetailFetchStatus, DetailRefreshOutcome, HealthWarning, HttpTransport,
+    JobSource, MoliPriority, MonitoringMode, NotificationDispatchMode, NotificationState,
+    NotificationTraySink, Platform, PlatformHealth, PriorityGate, RefreshCooldown,
+    RefreshCooldownReason, ScrapedJob, ScraperEngine, ScraperStore, ServerConfig, ServerEvent,
+    ServerHealthSnapshot, TrackedCheckResponse, TrackedEvent, TrackedJob, TrackedSnapshot,
+    UpsertTrackedRequest, WreqTransport, apply_detail_block_to_health,
+    check_detail_refresh_cooldown, check_detail_refresh_deferral, check_tracking_manual_cooldown,
+    evaluate_profiles, evaluate_tracking_poll_outcome, is_within_cairo_window,
+    next_jittered_poll_interval, next_tracked_poll_interval, resolve_notification_state,
 };
-use radar_storage::DesktopStore;
+use radar_storage::{DesktopStore, StorageError};
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::sync::{Semaphore, watch};
+use tokio::sync::watch;
 use tokio::task::JoinSet;
 use tracing::{info, warn};
 use wreq::ws::message::Message as WsMessage;
@@ -145,7 +148,7 @@ pub struct DesktopEngine {
     /// desktop session so restarting in Local mode never emits a false outage-gap warning (#27).
     local_session_polled: Arc<Mutex<BTreeSet<(MonitoringMode, Platform)>>>,
     pending_toasts: Arc<Mutex<Vec<String>>>,
-    detail_gate: Arc<Semaphore>,
+    moli_gate: PriorityGate,
     url_changed_tx: Arc<watch::Sender<u64>>,
     ui_wake: Arc<Mutex<Option<UiWake>>>,
 }
@@ -192,7 +195,7 @@ impl DesktopEngine {
             quiet_seed: Arc::new(Mutex::new(BTreeSet::new())),
             local_session_polled: Arc::new(Mutex::new(BTreeSet::new())),
             pending_toasts: Arc::new(Mutex::new(Vec::new())),
-            detail_gate: Arc::new(Semaphore::new(1)),
+            moli_gate: PriorityGate::new(),
             url_changed_tx: Arc::new(url_changed_tx),
             ui_wake: Arc::new(Mutex::new(None)),
         }
@@ -884,7 +887,23 @@ impl DesktopEngine {
                 }
             }
 
+            // Flush offline tracking mutations and catch up missed tracking events (coalesced notify).
+            let _ = self
+                .flush_pending_tracked_sync_for_generation(generation, &target_url)
+                .await;
+            if let Err(err) = self
+                .catch_up_tracked_events_for_generation(generation, &target_url)
+                .await
+            {
+                warn!(url = %target_url, error = %err, "tracked event catch-up failed before SSE connect");
+            }
+
             let events_url = format!("{target_url}/events");
+            let last_event_seq = self
+                .store
+                .get_sync_state()
+                .map(|s| s.last_event_seq_id)
+                .unwrap_or(0);
             // Reuse the persistent SSE client (10s connect timeout, no total timeout).
             let sse_client = match &self.sse_client {
                 Some(c) => c.clone(),
@@ -920,8 +939,12 @@ impl DesktopEngine {
                     }
                 },
             };
+            let mut sse_req = sse_client.get(&events_url);
+            if last_event_seq > 0 {
+                sse_req = sse_req.header("last-event-id", last_event_seq.to_string());
+            }
             let resp = tokio::select! {
-                res = sse_client.get(&events_url).send() => res,
+                res = sse_req.send() => res,
                 res = url_changed.changed() => {
                     if res.is_err() {
                         break 'outer;
@@ -952,7 +975,7 @@ impl DesktopEngine {
                                             retry_secs = 2;
                                             continue 'outer;
                                         }
-                                        self.handle_sse_data(&ev.data);
+                                        self.handle_sse_frame(&ev.event, &ev.data);
                                     }
                                     Some(Err(err)) => {
                                         warn!(
@@ -1029,6 +1052,28 @@ impl DesktopEngine {
     }
 
     pub fn handle_sse_data(&self, data: &str) {
+        self.handle_sse_frame("", data);
+    }
+
+    pub fn handle_sse_frame(&self, event_name: &str, data: &str) {
+        if event_name == "cursor_expired" {
+            let Ok(_expired) = serde_json::from_str::<CursorExpiredPayload>(data) else {
+                return;
+            };
+            if self.monitoring_mode() == MonitoringMode::Radar
+                && let Ok((generation, url)) = self.capture_target()
+            {
+                let engine = self.clone();
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    handle.spawn(async move {
+                        let _ = engine
+                            .recover_tracked_snapshot_for_generation(generation, &url)
+                            .await;
+                    });
+                }
+            }
+            return;
+        }
         let Ok(event) = serde_json::from_str::<ServerEvent>(data) else {
             return;
         };
@@ -1114,6 +1159,39 @@ impl DesktopEngine {
                     }
                 }
                 self.notify_ui();
+            }
+            ServerEvent::Tracked { tracked, event } => {
+                let advance = self.monitoring_mode() == MonitoringMode::Radar;
+                if let Ok(inserted) = self.store.apply_server_tracked_event(
+                    Some(tracked.as_ref()),
+                    event.as_deref(),
+                    advance,
+                ) {
+                    if inserted
+                        && let Some(ev) = event.as_deref()
+                        && ev.is_high_signal
+                        && !self.is_quiet_hours_active().unwrap_or(false)
+                        && !self
+                            .store
+                            .is_platform_alerts_muted(ev.platform)
+                            .unwrap_or(false)
+                    {
+                        let title = ev
+                            .job_title
+                            .as_deref()
+                            .map(ToOwned::to_owned)
+                            .or_else(|| {
+                                self.store
+                                    .get_job_by_composite_key(ev.platform, &ev.external_id)
+                                    .ok()
+                                    .flatten()
+                                    .map(|j| j.job.title)
+                            })
+                            .unwrap_or_else(|| ev.external_id.clone());
+                        let _ = self.sink.notify_tracked_event(ev, &title);
+                    }
+                    self.notify_ui();
+                }
             }
         }
     }
@@ -1408,6 +1486,32 @@ impl DesktopEngine {
                         };
                         tokio::select! {
                             _ = tokio::time::sleep(wait) => {}
+                            _ = stop.changed() => {
+                                if *stop.borrow() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+
+            // Lightweight local tracking loop (runs only for desktop-owned platforms).
+            {
+                let engine = self.clone();
+                let mut stop = mode_stop_rx.clone();
+                tasks.spawn(async move {
+                    loop {
+                        if *stop.borrow() {
+                            break;
+                        }
+                        for platform in Platform::ALL {
+                            if engine.should_poll_tracked_locally(active_mode, platform) {
+                                let _ = engine.poll_local_tracked_once(active_mode, platform).await;
+                            }
+                        }
+                        tokio::select! {
+                            _ = tokio::time::sleep(Duration::from_secs(30)) => {}
                             _ = stop.changed() => {
                                 if *stop.borrow() {
                                     break;
@@ -2015,6 +2119,12 @@ impl DesktopEngine {
         self.notify_ui();
 
         if mode == MonitoringMode::Radar {
+            // Single-owner handoff (#18): when returning a platform from local fallback to the
+            // server, push latest desktop tracked snapshot baselines under a bumped ownership_epoch
+            // BEFORE re-enabling server polling so the server emits no duplicate change event.
+            if !local_enabled {
+                let _ = self.handoff_tracked_platform_to_server(platform).await;
+            }
             let desired = desired_server_platform_enabled(platform_enabled, local_enabled);
             Ok(self.sync_platform_desired_state(platform, desired).await)
         } else {
@@ -2401,8 +2511,8 @@ impl DesktopEngine {
         }
 
         let in_quiet = self.is_quiet_hours_active().unwrap_or(false);
-        let permit = self.detail_gate.try_acquire();
-        if let Some(reason) = check_detail_refresh_deferral(in_quiet, permit.is_err()) {
+        let permit = self.moli_gate.try_acquire();
+        if let Some(reason) = check_detail_refresh_deferral(in_quiet, permit.is_none()) {
             drop(permit);
             let meta = DetailFetchMeta::deferred_at(now, reason);
             if let Ok(Some(updated)) =
@@ -2417,7 +2527,9 @@ impl DesktopEngine {
 
         let scraper =
             ScraperEngine::for_local_fallback(Arc::clone(&self.transport), Arc::clone(&self.clock));
-        let outcome = scraper.fetch_job_detail(platform, &existing.job.url).await;
+        let outcome = scraper
+            .fetch_job_detail_with_priority(platform, &existing.job.url, MoliPriority::CheckNow)
+            .await;
         drop(permit);
 
         match outcome {
@@ -2497,6 +2609,569 @@ impl DesktopEngine {
             return;
         }
         let _ = self.sink.notify_health_warning(warning);
+    }
+
+    /// Returns `true` when the desktop owns tracking polls for `(mode, platform)`:
+    /// - `local` and `signalr` modes are always desktop-driven (never mutating server cursors)
+    /// - `radar` mode is server-driven EXCEPT for platforms with Local IP fallback enabled.
+    pub fn should_poll_tracked_locally(&self, mode: MonitoringMode, platform: Platform) -> bool {
+        if !self.is_platform_enabled(platform) {
+            return false;
+        }
+        match mode {
+            MonitoringMode::Local | MonitoringMode::SignalR => true,
+            MonitoringMode::Radar => self.is_local_ip_enabled(mode, platform),
+        }
+    }
+
+    /// Fetches missed tracking events from `GET /tracked/events?since_seq={last_event_seq_id}`,
+    /// recovers via `GET /tracked` on `410 Gone`, commits events before advancing the cursor,
+    /// and coalesces missed high-signal notifications into a single summary popup (respecting
+    /// Quiet Hours with no replay).
+    pub async fn catch_up_tracked_events_for_generation(
+        &self,
+        generation: u64,
+        url: &str,
+    ) -> Result<usize, SyncClientError> {
+        if self.monitoring_mode() != MonitoringMode::Radar
+            || self.current_generation() != generation
+        {
+            return Ok(0);
+        }
+        let client = self.server_client(url)?;
+        let since_seq = self
+            .store
+            .get_sync_state()
+            .map(|s| s.last_event_seq_id)
+            .unwrap_or(0);
+
+        let resp = match client.fetch_tracked_events_since(since_seq, 500).await {
+            Ok(r) => r,
+            Err(SyncClientError::ServerStatus { status: 410, .. }) => {
+                self.recover_tracked_snapshot_for_generation(generation, url)
+                    .await?;
+                return Ok(0);
+            }
+            Err(err) => return Err(err),
+        };
+
+        if self.current_generation() != generation
+            || self.monitoring_mode() != MonitoringMode::Radar
+        {
+            return Ok(0);
+        }
+
+        // Refresh latest tracked job state from snapshot when any events arrived.
+        let snapshot_rows = if !resp.events.is_empty() {
+            client.fetch_tracked().await.ok().map(|s| s.tracked)
+        } else {
+            None
+        };
+
+        let mut high_signal_missed: Vec<TrackedEvent> = Vec::new();
+        let mut applied = 0usize;
+        for ev in &resp.events {
+            let matching_tracked = snapshot_rows.as_ref().and_then(|rows| {
+                rows.iter()
+                    .find(|r| r.platform == ev.platform && r.external_id == ev.external_id)
+            });
+            match self
+                .store
+                .apply_server_tracked_event(matching_tracked, Some(ev), true)
+            {
+                Ok(inserted) => {
+                    if inserted {
+                        applied += 1;
+                        if ev.is_high_signal
+                            && !self
+                                .store
+                                .is_platform_alerts_muted(ev.platform)
+                                .unwrap_or(false)
+                        {
+                            let mut with_title = ev.clone();
+                            if with_title.job_title.is_none() {
+                                with_title.job_title = self
+                                    .store
+                                    .get_job_by_composite_key(ev.platform, &ev.external_id)
+                                    .ok()
+                                    .flatten()
+                                    .map(|j| j.job.title);
+                            }
+                            high_signal_missed.push(with_title);
+                        }
+                    }
+                }
+                Err(err) => {
+                    warn!(seq = ev.event_seq_id, error = %err, "failed to commit tracked event; cursor not advanced");
+                    break;
+                }
+            }
+        }
+
+        if let Some(rows) = snapshot_rows {
+            let _ = self
+                .store
+                .replace_tracked_snapshot(&rows, resp.latest_seq_id, true);
+        }
+
+        // Coalesced summary notification on reconnect; strictly suppressed during Quiet Hours
+        // with no replay afterward.
+        if !high_signal_missed.is_empty() && !self.is_quiet_hours_active().unwrap_or(false) {
+            let _ = self.sink.notify_tracked_summary(&high_signal_missed);
+        }
+        if applied > 0 {
+            self.notify_ui();
+        }
+        Ok(applied)
+    }
+
+    /// Full snapshot recovery after `cursor_expired` (HTTP 410 or SSE `event: cursor_expired`).
+    pub async fn recover_tracked_snapshot_for_generation(
+        &self,
+        generation: u64,
+        url: &str,
+    ) -> Result<(), SyncClientError> {
+        if self.monitoring_mode() != MonitoringMode::Radar
+            || self.current_generation() != generation
+        {
+            return Ok(());
+        }
+        let client = self.server_client(url)?;
+        let snapshot = client.fetch_tracked().await?;
+        if self.current_generation() != generation
+            || self.monitoring_mode() != MonitoringMode::Radar
+        {
+            return Ok(());
+        }
+        let _ =
+            self.store
+                .replace_tracked_snapshot(&snapshot.tracked, snapshot.latest_seq_id, true);
+        self.notify_ui();
+        Ok(())
+    }
+
+    /// Pushes offline `sync_pending` tracking mutations to `radar-server`.
+    pub async fn flush_pending_tracked_sync_for_generation(
+        &self,
+        generation: u64,
+        url: &str,
+    ) -> Result<usize, SyncClientError> {
+        if self.monitoring_mode() != MonitoringMode::Radar
+            || self.current_generation() != generation
+        {
+            return Ok(0);
+        }
+        let pending = self.store.list_pending_sync_tracked().unwrap_or_default();
+        if pending.is_empty() {
+            return Ok(0);
+        }
+        let client = self.server_client(url)?;
+        let mut flushed = 0usize;
+        for row in pending {
+            if self.is_local_ip_enabled(MonitoringMode::Radar, row.platform) {
+                continue;
+            }
+            let res = if row.is_tracked {
+                let req = UpsertTrackedRequest {
+                    is_applied: row.is_applied,
+                    manual_retrack_on_closed: Some(row.manual_retrack_on_closed),
+                    baseline_snapshot: row.latest_snapshot.clone(),
+                    ownership_epoch: Some(row.ownership_epoch),
+                    client_updated_at: row.client_updated_at,
+                    first_seen_at: Some(row.first_seen_at),
+                    is_tracked: Some(true),
+                    tracking_state: Some(row.tracking_state),
+                    stop_reason: row.stop_reason,
+                    last_change_at: row.last_change_at,
+                };
+                client
+                    .upsert_tracked(row.platform, &row.external_id, &req)
+                    .await
+                    .map(Some)
+            } else {
+                let req = DeleteTrackedRequest {
+                    client_updated_at: row.client_updated_at,
+                    ownership_epoch: Some(row.ownership_epoch),
+                };
+                client
+                    .delete_tracked(row.platform, &row.external_id, &req)
+                    .await
+            };
+            match res {
+                Ok(Some(srv)) => {
+                    let _ = self
+                        .store
+                        .mark_tracked_synced(row.platform, &row.external_id, &srv);
+                    flushed += 1;
+                }
+                Ok(None) => {
+                    flushed += 1;
+                }
+                Err(SyncClientError::ServerStatus {
+                    status: 409, body, ..
+                }) => {
+                    warn!(platform = %row.platform, external_id = %row.external_id, error = %body, "tracked sync hit 25-job cap");
+                }
+                Err(err) => {
+                    warn!(platform = %row.platform, external_id = %row.external_id, error = %err, "deferred tracked sync retry");
+                }
+            }
+        }
+        if flushed > 0 {
+            self.notify_ui();
+        }
+        Ok(flushed)
+    }
+
+    /// Single-owner fallback handoff: pushes desktop's latest tracked baselines under a bumped
+    /// `ownership_epoch` before re-enabling server polling for `platform`.
+    pub async fn handoff_tracked_platform_to_server(
+        &self,
+        platform: Platform,
+    ) -> Result<usize, String> {
+        if self.monitoring_mode() != MonitoringMode::Radar {
+            return Ok(0);
+        }
+        let rows = self
+            .store
+            .bump_platform_ownership_epoch(platform)
+            .map_err(|e| e.to_string())?;
+        if rows.is_empty() {
+            return Ok(0);
+        }
+        let (_gen, url) = self.capture_target().map_err(|e| e.to_string())?;
+        let client = self.server_client(url).map_err(|e| e.to_string())?;
+        let mut pushed = 0usize;
+        for row in rows {
+            let req = UpsertTrackedRequest {
+                is_applied: row.is_applied,
+                manual_retrack_on_closed: Some(row.manual_retrack_on_closed),
+                baseline_snapshot: row.latest_snapshot.clone(),
+                ownership_epoch: Some(row.ownership_epoch),
+                client_updated_at: row.client_updated_at,
+                first_seen_at: Some(row.first_seen_at),
+                is_tracked: Some(row.is_tracked),
+                tracking_state: Some(row.tracking_state),
+                stop_reason: row.stop_reason,
+                last_change_at: row.last_change_at,
+            };
+            if let Ok(srv) = client
+                .upsert_tracked(row.platform, &row.external_id, &req)
+                .await
+            {
+                let _ = self
+                    .store
+                    .mark_tracked_synced(row.platform, &row.external_id, &srv);
+                pushed += 1;
+            }
+        }
+        Ok(pushed)
+    }
+
+    /// Toggles tracking for `(platform, external_id)`, enforcing the 25-cap, writing locally with
+    /// `sync_pending` when offline, and syncing immediately to `radar-server` in server-driven
+    /// `radar` mode.
+    pub async fn toggle_job_tracked(
+        &self,
+        platform: Platform,
+        external_id: &str,
+        enable: bool,
+    ) -> Result<(TrackedJob, bool /* warn_20 */), String> {
+        let job = self
+            .store
+            .get_job_by_composite_key(platform, external_id)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("job {platform}:{external_id} not found"))?;
+        let now = self.clock.now_utc();
+        let mode = self.monitoring_mode();
+        let server_driven =
+            mode == MonitoringMode::Radar && !self.is_local_ip_enabled(mode, job.job.platform);
+        let snap = Some(TrackedSnapshot::from_job(&job.job));
+        let (local, warn_20) = self
+            .store
+            .set_tracked_local(
+                job.job.platform,
+                &job.job.external_id,
+                enable,
+                job.is_applied,
+                snap.clone(),
+                job.job.scraped_at,
+                now,
+                server_driven,
+            )
+            .map_err(|e| match e {
+                StorageError::TrackCapExceeded(msg) => msg,
+                other => other.to_string(),
+            })?;
+        self.notify_ui();
+
+        if server_driven
+            && let Ok((_gen, url)) = self.capture_target()
+            && let Ok(client) = self.server_client(url)
+        {
+            let sync_res = if enable {
+                let req = UpsertTrackedRequest {
+                    is_applied: local.is_applied,
+                    manual_retrack_on_closed: Some(local.manual_retrack_on_closed),
+                    baseline_snapshot: snap,
+                    ownership_epoch: Some(local.ownership_epoch),
+                    client_updated_at: local.client_updated_at,
+                    first_seen_at: Some(local.first_seen_at),
+                    is_tracked: Some(true),
+                    tracking_state: None,
+                    stop_reason: None,
+                    last_change_at: local.last_change_at,
+                };
+                client
+                    .upsert_tracked(local.platform, &local.external_id, &req)
+                    .await
+                    .map(Some)
+            } else {
+                let req = DeleteTrackedRequest {
+                    client_updated_at: local.client_updated_at,
+                    ownership_epoch: Some(local.ownership_epoch),
+                };
+                client
+                    .delete_tracked(local.platform, &local.external_id, &req)
+                    .await
+            };
+            match sync_res {
+                Ok(Some(srv)) => {
+                    let _ =
+                        self.store
+                            .mark_tracked_synced(local.platform, &local.external_id, &srv);
+                    self.notify_ui();
+                    return Ok((srv, warn_20));
+                }
+                Err(SyncClientError::ServerStatus {
+                    status: 409, body, ..
+                }) => {
+                    // Server rejected due to 25-job cap: roll back local enable.
+                    let _ = self.store.set_tracked_local(
+                        job.job.platform,
+                        &job.job.external_id,
+                        false,
+                        job.is_applied,
+                        None,
+                        job.job.scraped_at,
+                        now,
+                        false,
+                    );
+                    self.notify_ui();
+                    return Err(body);
+                }
+                Ok(None) | Err(_) => {
+                    // Offline or transient failure: keep `sync_pending = true` for reconnect flush.
+                }
+            }
+        }
+        Ok((local, warn_20))
+    }
+
+    /// Immediately syncs `is_applied` changes on an already-tracked job to `radar-server`
+    /// so Mostaql `مغلق` slow-poll behavior stays accurate (#18).
+    pub async fn sync_tracked_is_applied(
+        &self,
+        platform: Platform,
+        external_id: &str,
+        is_applied: bool,
+    ) -> Result<(), String> {
+        let now = self.clock.now_utc();
+        let mode = self.monitoring_mode();
+        let server_driven =
+            mode == MonitoringMode::Radar && !self.is_local_ip_enabled(mode, platform);
+        let Some(local) = self
+            .store
+            .set_tracked_applied_local(platform, external_id, is_applied, now, server_driven)
+            .map_err(|e| e.to_string())?
+        else {
+            return Ok(());
+        };
+        if server_driven
+            && let Ok((_gen, url)) = self.capture_target()
+            && let Ok(client) = self.server_client(url)
+        {
+            let req = UpsertTrackedRequest {
+                is_applied: local.is_applied,
+                manual_retrack_on_closed: Some(local.manual_retrack_on_closed),
+                baseline_snapshot: local.latest_snapshot.clone(),
+                ownership_epoch: Some(local.ownership_epoch),
+                client_updated_at: local.client_updated_at,
+                first_seen_at: Some(local.first_seen_at),
+                is_tracked: Some(local.is_tracked),
+                tracking_state: Some(local.tracking_state),
+                stop_reason: local.stop_reason,
+                last_change_at: local.last_change_at,
+            };
+            if let Ok(srv) = client.upsert_tracked(platform, external_id, &req).await {
+                let _ = self.store.mark_tracked_synced(platform, external_id, &srv);
+            }
+        }
+        self.notify_ui();
+        Ok(())
+    }
+
+    /// Executes a manual Check now request for a tracked project (60s cooldown, routes to
+    /// server in server-driven `radar` mode or local `moli_gate` otherwise).
+    pub async fn check_tracked_now(
+        &self,
+        platform: Platform,
+        external_id: &str,
+    ) -> Result<TrackedCheckResponse, String> {
+        let mode = self.monitoring_mode();
+        if mode == MonitoringMode::Radar && !self.is_local_ip_enabled(mode, platform) {
+            let (_gen, url) = self.capture_target().map_err(|e| e.to_string())?;
+            let client = self.server_client(url).map_err(|e| e.to_string())?;
+            match client.check_tracked_now(platform, external_id).await {
+                Ok(resp) => {
+                    let _ = self.store.apply_server_tracked_event(
+                        Some(&resp.tracked),
+                        resp.event.as_ref(),
+                        true,
+                    );
+                    self.notify_ui();
+                    return Ok(resp);
+                }
+                Err(SyncClientError::ServerStatus {
+                    status: 429,
+                    retry_after_secs,
+                    ..
+                }) => {
+                    let secs = retry_after_secs.unwrap_or(60);
+                    return Err(format!("Check now cooldown active ({secs}s left)"));
+                }
+                Err(err) => return Err(err.to_string()),
+            }
+        }
+
+        let tracked = self
+            .store
+            .get_tracked(platform, external_id)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "Job is not tracked".to_string())?;
+        let now = self.clock.now_utc();
+        let health_backoff = self
+            .store
+            .list_local_scraper_state(mode)
+            .ok()
+            .and_then(|rows| rows.into_iter().find(|e| e.platform == platform))
+            .and_then(|e| e.health.backoff_until);
+        if let Err(cd) =
+            check_tracking_manual_cooldown(tracked.last_manual_check_at, health_backoff, now)
+        {
+            return Err(format!(
+                "Check now cooldown active ({}s left)",
+                cd.retry_after_secs
+            ));
+        }
+        let tracked = self
+            .store
+            .set_tracked_manual_check_at(platform, external_id, now)
+            .map_err(|e| e.to_string())?
+            .unwrap_or(tracked);
+        self.run_local_tracked_poll(&tracked, MoliPriority::CheckNow)
+            .await
+    }
+
+    /// Runs one pass of local tracking polls for desktop-owned `platform` without mutating
+    /// `last_event_seq_id` or `last_synced_seq_id` (mode isolation!).
+    pub async fn poll_local_tracked_once(
+        &self,
+        mode: MonitoringMode,
+        platform: Platform,
+    ) -> Result<usize, String> {
+        if !self.should_poll_tracked_locally(mode, platform) {
+            return Ok(0);
+        }
+        if mode == MonitoringMode::Local {
+            let sync = self.store.get_sync_state().map_err(|e| e.to_string())?;
+            let now = self.clock.now_utc();
+            if sync.local_paused
+                || !is_within_cairo_window(
+                    now,
+                    &sync.local_window_start_eet,
+                    &sync.local_window_end_eet,
+                )
+            {
+                return Ok(0);
+            }
+        }
+        let now = self.clock.now_utc();
+        let due = self
+            .store
+            .list_due_local_tracked(platform, now, 10)
+            .map_err(|e| e.to_string())?;
+        let mut count = 0usize;
+        for tracked in due {
+            if self
+                .run_local_tracked_poll(&tracked, MoliPriority::BackgroundTrack)
+                .await
+                .is_ok()
+            {
+                count += 1;
+            }
+        }
+        Ok(count)
+    }
+
+    async fn run_local_tracked_poll(
+        &self,
+        tracked: &TrackedJob,
+        priority: MoliPriority,
+    ) -> Result<TrackedCheckResponse, String> {
+        let existing_job = self
+            .store
+            .get_job_by_composite_key(tracked.platform, &tracked.external_id)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("job {}:{} not found", tracked.platform, tracked.external_id))?;
+
+        let _permit = self.moli_gate.acquire(priority).await;
+        let scraper =
+            ScraperEngine::for_local_fallback(Arc::clone(&self.transport), Arc::clone(&self.clock));
+        let outcome = scraper
+            .fetch_tracked_detail(tracked.platform, &existing_job.job.url, priority)
+            .await;
+        let next_interval = {
+            let mut rng = rand::rng();
+            next_tracked_poll_interval(tracked.tracking_state, &mut rng)
+        };
+        let now = self.clock.now_utc();
+        let transition = evaluate_tracking_poll_outcome(
+            tracked,
+            existing_job.job.posted_at,
+            Some(&existing_job.job.title),
+            outcome,
+            now,
+            next_interval,
+        );
+        self.store
+            .record_local_tracked_poll(&transition.updated, transition.event.as_ref())
+            .map_err(|e| e.to_string())?;
+
+        if let Some(ev) = &transition.event
+            && ev.is_high_signal
+            && !self.is_quiet_hours_active().unwrap_or(false)
+            && !self
+                .store
+                .is_platform_alerts_muted(ev.platform)
+                .unwrap_or(false)
+        {
+            let _ = self.sink.notify_tracked_event(ev, &existing_job.job.title);
+        }
+        if let Some(detail) = &transition.merged_detail {
+            let meta = DetailFetchMeta::ready_at(now);
+            let _ = self.store.update_job_detail(
+                tracked.platform,
+                &tracked.external_id,
+                Some(detail),
+                &meta,
+            );
+        }
+        self.notify_ui();
+        Ok(TrackedCheckResponse {
+            tracked: transition.updated,
+            event: transition.event,
+        })
     }
 }
 

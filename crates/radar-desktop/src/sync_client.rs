@@ -1,6 +1,7 @@
 use radar_core::{
-    JobsPage, Platform, PlatformHealth, PlatformToggleRequest, ScheduleUpdateRequest, ServerConfig,
-    ServerHealthSnapshot, ServerJob, WreqTransport,
+    DeleteTrackedRequest, JobsPage, Platform, PlatformHealth, PlatformToggleRequest,
+    ScheduleUpdateRequest, ServerConfig, ServerHealthSnapshot, ServerJob, TrackedCheckResponse,
+    TrackedEventsResponse, TrackedJob, TrackedListResponse, UpsertTrackedRequest, WreqTransport,
 };
 use std::time::Duration;
 use thiserror::Error;
@@ -173,6 +174,103 @@ impl ServerClient {
     ) -> Result<ServerJob, SyncClientError> {
         let url = format!(
             "{}/jobs/{}/{}/refresh-detail",
+            self.base_url,
+            platform.as_str(),
+            external_id
+        );
+        let resp = self
+            .client
+            .post(&url)
+            .timeout(Duration::from_secs(25))
+            .send()
+            .await
+            .map_err(|e| SyncClientError::Http(e.to_string()))?;
+        parse_json_response(resp).await
+    }
+
+    pub async fn fetch_tracked(&self) -> Result<TrackedListResponse, SyncClientError> {
+        let url = format!("{}/tracked", self.base_url);
+        let resp = self
+            .client
+            .get(&url)
+            .send()
+            .await
+            .map_err(|e| SyncClientError::Http(e.to_string()))?;
+        parse_json_response(resp).await
+    }
+
+    pub async fn fetch_tracked_events_since(
+        &self,
+        since_seq: i64,
+        limit: usize,
+    ) -> Result<TrackedEventsResponse, SyncClientError> {
+        let url = format!(
+            "{}/tracked/events?since_seq={since_seq}&limit={limit}",
+            self.base_url
+        );
+        let resp = self
+            .client
+            .get(&url)
+            .send()
+            .await
+            .map_err(|e| SyncClientError::Http(e.to_string()))?;
+        parse_json_response(resp).await
+    }
+
+    pub async fn upsert_tracked(
+        &self,
+        platform: Platform,
+        external_id: &str,
+        body: &UpsertTrackedRequest,
+    ) -> Result<TrackedJob, SyncClientError> {
+        let url = format!(
+            "{}/tracked/{}/{}",
+            self.base_url,
+            platform.as_str(),
+            external_id
+        );
+        let resp = self
+            .client
+            .put(&url)
+            .json(body)
+            .send()
+            .await
+            .map_err(|e| SyncClientError::Http(e.to_string()))?;
+        parse_json_response(resp).await
+    }
+
+    pub async fn delete_tracked(
+        &self,
+        platform: Platform,
+        external_id: &str,
+        body: &DeleteTrackedRequest,
+    ) -> Result<Option<TrackedJob>, SyncClientError> {
+        let url = format!(
+            "{}/tracked/{}/{}",
+            self.base_url,
+            platform.as_str(),
+            external_id
+        );
+        let resp = self
+            .client
+            .delete(&url)
+            .json(body)
+            .send()
+            .await
+            .map_err(|e| SyncClientError::Http(e.to_string()))?;
+        if resp.status().as_u16() == 204 {
+            return Ok(None);
+        }
+        parse_json_response(resp).await.map(Some)
+    }
+
+    pub async fn check_tracked_now(
+        &self,
+        platform: Platform,
+        external_id: &str,
+    ) -> Result<TrackedCheckResponse, SyncClientError> {
+        let url = format!(
+            "{}/tracked/{}/{}/check",
             self.base_url,
             platform.as_str(),
             external_id
