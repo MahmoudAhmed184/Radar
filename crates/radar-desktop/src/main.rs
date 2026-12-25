@@ -81,7 +81,6 @@ fn tray_menu(mode: MonitoringMode, scraper_paused: bool, alerts_paused: bool) ->
                 },
             ));
         }
-        MonitoringMode::SignalR => {}
     }
     items.push(TrayItem::Separator);
     items.push(TrayItem::action("quit", "Quit"));
@@ -558,19 +557,6 @@ fn main() {
                 s.theme_mode = ThemeMode::Light;
                 s.open_settings(SettingsTab::Server);
             }),
-            ("settings-server-signalr", |s: &mut AppState| {
-                s.seed_demo_data();
-                s.set_monitoring_mode(MonitoringMode::SignalR);
-                s.dismiss_all_toasts();
-                s.open_settings(SettingsTab::Server);
-            }),
-            ("settings-server-signalr-light", |s: &mut AppState| {
-                s.seed_demo_data();
-                s.theme_mode = ThemeMode::Light;
-                s.set_monitoring_mode(MonitoringMode::SignalR);
-                s.dismiss_all_toasts();
-                s.open_settings(SettingsTab::Server);
-            }),
             ("settings-server-local", |s: &mut AppState| {
                 s.seed_demo_data();
                 s.set_monitoring_mode(MonitoringMode::Local);
@@ -583,39 +569,6 @@ fn main() {
                 s.set_monitoring_mode(MonitoringMode::Local);
                 s.dismiss_all_toasts();
                 s.open_settings(SettingsTab::Server);
-            }),
-            ("settings-sources-signalr", |s: &mut AppState| {
-                s.seed_demo_data();
-                s.set_monitoring_mode(MonitoringMode::SignalR);
-                let providers = [
-                    radar_core::Platform::Mostaql,
-                    radar_core::Platform::Khamsat,
-                    radar_core::Platform::Nafezly,
-                ]
-                .into_iter()
-                .collect();
-                s.signalr_state = radar_desktop::SignalRConnectionState::Connected {
-                    url: "http://100.64.0.2:5000".into(),
-                    providers,
-                };
-                s.signalr_job_counts
-                    .insert(radar_core::Platform::Mostaql, 14);
-                s.signalr_job_counts
-                    .insert(radar_core::Platform::Khamsat, 8);
-                s.signalr_job_counts
-                    .insert(radar_core::Platform::Nafezly, 5);
-                if let Some(entry) = s
-                    .local_scrapers
-                    .iter_mut()
-                    .find(|e| e.platform == radar_core::Platform::Kafiil)
-                {
-                    entry.enabled = true;
-                    entry.health.status = radar_core::HealthStatus::Healthy;
-                    entry.health.last_http_status = Some(200);
-                    entry.health.total_inserted = 3;
-                }
-                s.dismiss_all_toasts();
-                s.open_settings(SettingsTab::Sources);
             }),
             ("settings-sources", |s: &mut AppState| {
                 s.seed_demo_data();
@@ -834,24 +787,26 @@ fn main() {
                 s.open_composer_for_job(1);
                 s.set_composer_mode(radar_core::ExecutionMode::WebBridge);
             }),
-            ("settings-drafting", |s: &mut AppState| {
+            ("settings-connections", |s: &mut AppState| {
                 s.seed_demo_data();
                 s.ai_settings.default_execution_mode = radar_core::ExecutionMode::DirectApi;
                 s.ai_settings.gemini_base_url =
                     Some("https://proxy.example.com/gemini".to_string());
                 s.gemini_base_url_input = rune::TextEdit::new("https://proxy.example.com/gemini");
-                s.open_settings(SettingsTab::Drafting);
+                s.dismiss_all_toasts();
+                s.open_settings(SettingsTab::Connections);
             }),
-            ("settings-drafting-light", |s: &mut AppState| {
+            ("settings-connections-light", |s: &mut AppState| {
                 s.seed_demo_data();
                 s.theme_mode = ThemeMode::Light;
                 s.ai_settings.default_execution_mode = radar_core::ExecutionMode::DirectApi;
                 s.ai_settings.gemini_base_url =
                     Some("https://proxy.example.com/gemini".to_string());
                 s.gemini_base_url_input = rune::TextEdit::new("https://proxy.example.com/gemini");
-                s.open_settings(SettingsTab::Drafting);
+                s.dismiss_all_toasts();
+                s.open_settings(SettingsTab::Connections);
             }),
-            ("settings-drafting-consent", |s: &mut AppState| {
+            ("settings-connections-consent", |s: &mut AppState| {
                 s.seed_demo_data();
                 s.ai_settings.default_execution_mode = radar_core::ExecutionMode::DirectApi;
                 s.ai_settings.gemini_base_url =
@@ -859,22 +814,21 @@ fn main() {
                 s.gemini_base_url_input = rune::TextEdit::new("https://proxy.example.com/gemini");
                 s.enable_standing_consent_now();
                 s.dismiss_all_toasts();
-                s.open_settings(SettingsTab::Drafting);
+                s.open_settings(SettingsTab::Connections);
             }),
-            ("settings-drafting-consent-light", |s: &mut AppState| {
+            ("settings-prompts", |s: &mut AppState| {
                 s.seed_demo_data();
-                s.theme_mode = ThemeMode::Light;
-                s.ai_settings.default_execution_mode = radar_core::ExecutionMode::DirectApi;
-                s.ai_settings.gemini_base_url =
-                    Some("https://proxy.example.com/gemini".to_string());
-                s.gemini_base_url_input = rune::TextEdit::new("https://proxy.example.com/gemini");
-                s.enable_standing_consent_now();
                 s.dismiss_all_toasts();
-                s.open_settings(SettingsTab::Drafting);
+                s.open_settings(SettingsTab::Prompts);
+            }),
+            ("settings-prefill", |s: &mut AppState| {
+                s.seed_demo_data();
+                s.dismiss_all_toasts();
+                s.open_settings(SettingsTab::Prefill);
             }),
             ("settings-tpl-editor", |s: &mut AppState| {
                 s.seed_demo_data();
-                s.open_settings(SettingsTab::Drafting);
+                s.open_settings(SettingsTab::Prompts);
                 if let Some(id) = s.prompt_templates.first().map(|t| t.id) {
                     s.open_edit_template_editor(id);
                 }
@@ -882,12 +836,12 @@ fn main() {
             ("settings-tpl-editor-light", |s: &mut AppState| {
                 s.seed_demo_data();
                 s.theme_mode = ThemeMode::Light;
-                s.open_settings(SettingsTab::Drafting);
+                s.open_settings(SettingsTab::Prompts);
                 if let Some(id) = s.prompt_templates.first().map(|t| t.id) {
                     s.open_edit_template_editor(id);
                 }
             }),
-            ("settings-templates", |s: &mut AppState| {
+            ("settings-prefill-pricing", |s: &mut AppState| {
                 s.seed_demo_data();
                 s.sync_prefill_settings_from_store(
                     radar_core::PrefillPricingConfig {
@@ -896,9 +850,9 @@ fn main() {
                     },
                     true,
                 );
-                s.open_settings(SettingsTab::Templates);
+                s.open_settings(SettingsTab::Prefill);
             }),
-            ("settings-templates-light", |s: &mut AppState| {
+            ("settings-prefill-pricing-light", |s: &mut AppState| {
                 s.seed_demo_data();
                 s.theme_mode = ThemeMode::Light;
                 s.sync_prefill_settings_from_store(
@@ -908,7 +862,7 @@ fn main() {
                     },
                     true,
                 );
-                s.open_settings(SettingsTab::Templates);
+                s.open_settings(SettingsTab::Prefill);
             }),
             ("prefill-preview", |s: &mut AppState| {
                 s.seed_demo_data();
@@ -944,7 +898,7 @@ fn main() {
             }),
             ("template-editor", |s: &mut AppState| {
                 s.seed_demo_data();
-                s.open_settings(SettingsTab::Drafting);
+                s.open_settings(SettingsTab::Prompts);
                 s.open_edit_template_editor(1);
             }),
             ("inbox-search", |s: &mut AppState| {
@@ -1216,7 +1170,6 @@ fn main() {
                             MonitoringMode::Radar => eng
                                 .cached_server_health()
                                 .is_some_and(|h| h.config.global_paused),
-                            MonitoringMode::SignalR => false,
                         };
                         if let Ok(guard) = tray_ref.lock()
                             && let Some(tray) = guard.as_ref()
@@ -1301,7 +1254,6 @@ fn main() {
                                     tx.request_poll();
                                 });
                             }
-                            MonitoringMode::SignalR => {}
                         }
                     }
                 }

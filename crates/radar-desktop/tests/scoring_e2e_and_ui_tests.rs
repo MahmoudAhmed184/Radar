@@ -6,7 +6,6 @@ use radar_core::{
     PrefillRequest, ScoreLlmRequest, ScrapedJob, TransportError, parser_for,
 };
 use radar_desktop::ui::state::{AppState, ApplicationsTab, SettingsTab, SidebarView};
-use radar_desktop::ui::unsaved::UnsavedEditorKind;
 use radar_desktop::{
     AutofillDispatchOutcome, SubmissionBridge, evaluate_and_draft_job, handoff_draft_to_prefill,
 };
@@ -275,34 +274,38 @@ async fn e2e_scrape_score_cache_draft_prefill_and_fail_fast_pause_on_auth_error(
 }
 
 #[test]
-fn headless_ui_settings_drafting_dirty_guard_and_applications_drafts_review_queue() {
-    // 1. Settings -> Drafting: scoring policy dirty guard + zero bio field.
+fn headless_ui_settings_prefill_instant_save_and_applications_drafts_review_queue() {
+    // 1. Settings -> Prefill: scoring policy instant-save + revert on invalid leave.
     let mut state = AppState::empty();
     state.seed_demo_data();
-    state.open_settings(SettingsTab::Drafting);
-    assert!(!state.is_scoring_policy_dirty());
+    state.open_settings(SettingsTab::Prefill);
     assert!(state.any_explicit_editor_dirty().is_none());
 
+    // Valid edit persists immediately on instant-save.
     state.pol_min_score_input = rune::TextEdit::new("85");
-    assert!(state.is_scoring_policy_dirty());
-    assert_eq!(
-        state.any_explicit_editor_dirty(),
-        Some(UnsavedEditorKind::ScoringPolicy)
-    );
+    state.save_scoring_policy_instant(false);
+    assert_eq!(state.apply_policy.min_llm_score, 85);
 
-    // Switching tabs opens shared Unsaved changes dialog.
+    // Invalid transient edit leaves saved policy untouched; switching tabs reverts and proceeds.
+    state.pol_min_score_input = rune::TextEdit::new("abc");
+    state.save_scoring_policy_instant(false);
+    assert_eq!(state.apply_policy.min_llm_score, 85);
+    assert_eq!(state.pol_min_score_input.text, "abc");
+
     state.request_switch_settings_tab(SettingsTab::Appearance);
-    assert!(state.unsaved_dialog.is_some());
-    assert_eq!(state.settings_tab, SettingsTab::Drafting);
-
-    // Saving resolves dialog and transitions cleanly.
-    state.resolve_unsaved_save();
     assert!(state.unsaved_dialog.is_none());
     assert_eq!(state.settings_tab, SettingsTab::Appearance);
     assert_eq!(state.apply_policy.min_llm_score, 85);
+    assert_eq!(state.pol_min_score_input.text, "85");
+    assert!(
+        state
+            .pending_toasts_snapshot()
+            .iter()
+            .any(|t| t.message.contains("Min LLM score"))
+    );
 
-    // Render Settings -> Drafting headless and verify key controls exist.
-    state.open_settings(SettingsTab::Drafting);
+    // Render Settings -> Prefill headless and verify key controls exist.
+    state.open_settings(SettingsTab::Prefill);
     let mut rt = Runtime::new(
         state,
         radar_desktop::ui::view,
@@ -345,7 +348,7 @@ fn headless_ui_settings_drafting_dirty_guard_and_applications_drafts_review_queu
         rtd.frame(1.0 / 60.0);
     }
     assert!(rtd.find("draft-score-breakdown").is_some());
-    assert!(rtd.find("draft-linter-callout").is_some());
+    assert!(rtd.find("draft-linter-flags").is_some());
     assert!(rtd.find("draft-inline-editor").is_some());
     assert!(rtd.find("draft-prefill-2").is_some());
     assert!(rtd.find("draft-regenerate-confirm").is_some());

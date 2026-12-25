@@ -7,7 +7,7 @@ use radar_desktop::DesktopEngine;
 use radar_desktop::ui::state::{
     AppState, NOTE_AUTOSAVE_DEBOUNCE_SECS, NoteSaveState, SettingsTab, SidebarView,
 };
-use radar_desktop::ui::unsaved::{DirtyEditor, PendingAction, UnsavedEditorKind};
+use radar_desktop::ui::unsaved::{DirtyEditor, PendingAction};
 use radar_desktop::ui::{poll, view};
 use radar_storage::DesktopStore;
 use rune::{Env, Runtime, TextEdit};
@@ -267,7 +267,6 @@ fn unsaved_dialog_stay_discard_save_success_and_save_error() {
     assert!(rt.state.filter_form_open);
     assert_eq!(rt.state.draft.min_budget.text, "not-a-number");
     assert!(rt.state.filter_form_error.is_some());
-    assert!(has_elem(&rt, "ff-error"));
 
     // 4. Fixing value and clicking Save commits changes and executes CloseModal.
     rt.update(|s, _| {
@@ -280,34 +279,21 @@ fn unsaved_dialog_stay_discard_save_success_and_save_error() {
     assert!(!rt.state.filter_form_open);
     assert_eq!(rt.state.profiles[0].min_budget, Some(250.0));
 
-    // 5. System Prompt editor: Save error on empty name stays in editor.
-    rt.state.open_settings(SettingsTab::Drafting);
+    // 5. System Prompt editor: closing with invalid empty name auto-attempts save, toasts error, and closes.
+    rt.state.open_settings(SettingsTab::Prompts);
     rt.state.open_edit_system_prompt_editor(1);
     rt.state.sys_prompt_editor.as_mut().unwrap().name = TextEdit::new("   ");
     rt.state.request_close_system_prompt_editor();
-    assert_eq!(
-        rt.state.unsaved_dialog.as_ref().unwrap().editor,
-        UnsavedEditorKind::SystemPrompt
-    );
-    rt.state.resolve_unsaved_save();
     assert!(rt.state.unsaved_dialog.is_none());
-    assert!(rt.state.sys_prompt_editor.is_some());
-    assert!(rt.state.sys_prompt_editor.as_ref().unwrap().error.is_some());
-    rt.state.resolve_unsaved_discard(); // no-op since dialog closed
-    assert!(rt.state.sys_prompt_editor.is_some());
+    assert!(rt.state.sys_prompt_editor.is_none());
 
-    // 6. Prompt Template editor: Discard reverts and closes.
-    rt.state.sys_prompt_editor = None;
+    // 6. Prompt Template editor: closing with valid edits auto-saves immediately.
     rt.state.open_edit_template_editor(1);
-    rt.state.tpl_editor.as_mut().unwrap().body = TextEdit::new("Temp body");
+    rt.state.tpl_editor.as_mut().unwrap().body = TextEdit::new("Saved on close body");
     rt.state.request_close_template_editor();
-    assert_eq!(
-        rt.state.unsaved_dialog.as_ref().unwrap().editor,
-        UnsavedEditorKind::PromptTemplate
-    );
-    rt.state.resolve_unsaved_discard();
+    assert!(rt.state.unsaved_dialog.is_none());
     assert!(rt.state.tpl_editor.is_none());
-    assert_ne!(rt.state.prompt_templates[0].body, "Temp body");
+    assert_eq!(rt.state.prompt_templates[0].body, "Saved on close body");
 }
 
 #[test]
@@ -327,17 +313,13 @@ fn switch_item_settings_tab_and_sidebar_view_guards() {
     assert_eq!(s.draft.id, 2);
     assert_eq!(s.profiles[0].name, "Rust & Systems");
 
-    // Settings tab switch while SystemPrompt editor is dirty.
+    // Settings tab switch while SystemPrompt editor is dirty auto-saves and switches without dialog.
     s.close_filter_form();
-    s.open_settings(SettingsTab::Drafting);
+    s.open_settings(SettingsTab::Prompts);
     s.open_edit_system_prompt_editor(1);
     s.sys_prompt_editor.as_mut().unwrap().body = TextEdit::new("Dirty prompt body");
     s.request_switch_settings_tab(SettingsTab::Appearance);
-    assert_eq!(
-        s.unsaved_dialog.as_ref().unwrap().pending,
-        PendingAction::SwitchSettingsTab(SettingsTab::Appearance)
-    );
-    s.resolve_unsaved_save();
+    assert!(s.unsaved_dialog.is_none());
     assert!(s.sys_prompt_editor.is_none());
     assert_eq!(s.settings_tab, SettingsTab::Appearance);
     assert_eq!(s.system_prompts[0].prompt_text, "Dirty prompt body");

@@ -9,7 +9,6 @@ use crate::engine::{
 };
 use crate::proposal_sync::{AuthFetchPort, ProposalSyncRunResult};
 use crate::secrets::SecretStore;
-use crate::signalr_client::SignalRConnectionState;
 use crate::sync_client::validate_server_url;
 use crate::ui::assistant_prefill::{
     AssistantGenAsyncResult, AssistantHardGateDialog, AssistantPrefillFailure,
@@ -18,13 +17,11 @@ use crate::ui::assistant_prefill::{
 use crate::ui::prefill::{
     PrefillAlreadyAppliedDialog, PrefillAsyncResult, PrefillOverwriteDialog, PrefillPreviewState,
 };
-use crate::ui::scoring_actions::{ScoringAsyncResult, build_scoring_policy_snapshot};
-use crate::ui::settings_templates::{
-    DefaultTemplateEditorState, PersonaEditorState, PrefillPricingSnapshot,
-};
+use crate::ui::scoring_actions::ScoringAsyncResult;
+use crate::ui::settings_templates::{DefaultTemplateEditorState, PersonaEditorState};
 use crate::ui::unsaved::{
-    DirtyEditor, PendingAction, ProfileSnapshot, PromptTemplateSnapshot, ScoringPolicySnapshot,
-    SystemPromptSnapshot, UnsavedChangesDialog, UnsavedEditorKind,
+    DirtyEditor, PendingAction, ProfileSnapshot, PromptTemplateSnapshot, SystemPromptSnapshot,
+    UnsavedChangesDialog, UnsavedEditorKind,
 };
 use chrono::{DateTime, Duration, Utc};
 use radar_core::{
@@ -373,60 +370,73 @@ impl PromptTemplateEditorState {
 pub enum SettingsTab {
     Appearance,
     Notifications,
-    Server,
     Sources,
+    Server,
     Storage,
-    Templates,
-    Drafting,
+    Connections,
+    Prompts,
+    Prefill,
 }
 
 impl SettingsTab {
-    pub const ALL: [SettingsTab; 7] = [
+    pub const ALL: [SettingsTab; 8] = [
         SettingsTab::Appearance,
         SettingsTab::Notifications,
-        SettingsTab::Server,
         SettingsTab::Sources,
+        SettingsTab::Server,
         SettingsTab::Storage,
-        SettingsTab::Templates,
-        SettingsTab::Drafting,
+        SettingsTab::Connections,
+        SettingsTab::Prompts,
+        SettingsTab::Prefill,
     ];
 
     pub fn label(self) -> &'static str {
         match self {
             SettingsTab::Appearance => "Appearance",
             SettingsTab::Notifications => "Notifications",
-            SettingsTab::Server => "Server",
             SettingsTab::Sources => "Sources",
+            SettingsTab::Server => "Server",
             SettingsTab::Storage => "Storage",
-            SettingsTab::Templates => "Templates",
-            SettingsTab::Drafting => "Drafting",
+            SettingsTab::Connections => "Connections",
+            SettingsTab::Prompts => "Prompts",
+            SettingsTab::Prefill => "Prefill",
         }
     }
 
     pub fn title(self) -> &'static str {
-        match self {
-            SettingsTab::Appearance => "Appearance",
-            SettingsTab::Notifications => "Notifications",
-            SettingsTab::Server => "Server",
-            SettingsTab::Sources => "Sources",
-            SettingsTab::Storage => "Storage",
-            SettingsTab::Templates => "Templates",
-            SettingsTab::Drafting => "Drafting",
-        }
+        self.label()
     }
 
-    pub fn description(self) -> &'static str {
-        match self {
-            SettingsTab::Appearance => "Theme follows your KDE Plasma preference by default",
-            SettingsTab::Notifications => "Desktop alerts, quiet hours, and delivery test",
-            SettingsTab::Server => "Monitoring mode, server endpoint, pause, and Cairo time window",
-            SettingsTab::Sources => "Per-marketplace status and local residential IP",
-            SettingsTab::Storage => {
-                "Local archive, backups, settings transfer, and history cleanup"
-            }
-            SettingsTab::Templates => "Static plain-text Prefill templates, defaults, and personas",
-            SettingsTab::Drafting => "Gemini API, browser bridge, prompts, and AI templates",
+    pub fn matches_search(self, query: &str) -> bool {
+        let q = query.trim().to_ascii_lowercase();
+        if q.is_empty() {
+            return true;
         }
+        let haystack = match self {
+            SettingsTab::Appearance => "appearance theme auto light dark kde plasma reduce motion animation",
+            SettingsTab::Notifications => {
+                "notifications platform alerts mute mostaql khamsat nafezly kafiil desktop quiet hours silent window cairo test delivery"
+            }
+            SettingsTab::Sources => {
+                "sources marketplaces platforms mostaql khamsat nafezly kafiil enabled disabled health status report"
+            }
+            SettingsTab::Server => {
+                "server monitoring mode radar local tailscale endpoint pause schedule cairo window residential ip fallback headless browser"
+            }
+            SettingsTab::Storage => {
+                "storage sqlite wal kwallet keyring export import settings transfer desktop backup server backup cleanup history prune"
+            }
+            SettingsTab::Connections => {
+                "connections default drafting mode gemini api key model tokens base url thinking level temperature test connection browser bridge websocket port 8788 claude chatgpt auto-click generate pairing token origin standing consent"
+            }
+            SettingsTab::Prompts => {
+                "prompts prompt templates system prompts personas writing language tone experience portfolio restore defaults"
+            }
+            SettingsTab::Prefill => {
+                "prefill static templates pricing delivery extra days price position scoring policy pause threshold hiring rate account age daily cap cooldown credit floor active project offers client budget style examples freelancer hard gates skills languages exclusions khamsat quota staleness decision audit log"
+            }
+        };
+        haystack.contains(&q)
     }
 }
 
@@ -625,6 +635,7 @@ pub struct AppState {
     // Modals
     pub settings_open: bool,
     pub settings_tab: SettingsTab,
+    pub settings_search_input: TextEdit,
     pub filter_form_open: bool,
     pub filter_form_error: Option<String>,
     pub unsaved_dialog: Option<UnsavedChangesDialog>,
@@ -650,10 +661,6 @@ pub struct AppState {
     pub server_end_input: TextEdit,
     pub server_health: Option<ServerHealthSnapshot>,
     pub connection_state: ServerConnectionState,
-    pub signalr_url_input: TextEdit,
-    pub signalr_url_error: Option<String>,
-    pub signalr_state: SignalRConnectionState,
-    pub signalr_job_counts: BTreeMap<Platform, u64>,
     pub local_paused: bool,
     pub local_start_input: TextEdit,
     pub local_end_input: TextEdit,
@@ -664,7 +671,6 @@ pub struct AppState {
     pub kwallet_ready: bool,
     pub last_synced_seq_id: i64,
     synced_server_url: String,
-    synced_signalr_url: String,
     synced_local_start: String,
     synced_local_end: String,
     synced_schedule_url: Option<String>,
@@ -787,7 +793,6 @@ pub struct AppState {
     // Named freelancer personas (#31)
     pub personas: Vec<radar_core::FreelancerPersona>,
     pub persona_editor: Option<PersonaEditorState>,
-    pub persona_error: Option<String>,
 
     // Prefill & static default templates (#19, #32, ADR 0001 C2/C3/C5/C9)
     pub default_templates: Vec<DefaultTemplate>,
@@ -796,8 +801,7 @@ pub struct AppState {
     pub prefill_settings: PrefillPricingConfig,
     pub prefill_price_pct_input: TextEdit,
     pub prefill_extra_days_input: TextEdit,
-    pub prefill_settings_dirty: DirtyEditor<PrefillPricingSnapshot>,
-    pub prefill_settings_error: Option<String>,
+    pub prefill_save_seq: u64,
     pub prefill_menu_open: bool,
     pub prefill_preview: Option<PrefillPreviewState>,
     pub prefill_already_applied: Option<PrefillAlreadyAppliedDialog>,
@@ -810,8 +814,7 @@ pub struct AppState {
     pub apply_policy: ApplyPolicy,
     pub apply_decisions: BTreeMap<i64, ApplyDecisionRecord>,
     pub apply_audit_log: Vec<ApplyAuditEntry>,
-    pub scoring_dirty: DirtyEditor<ScoringPolicySnapshot>,
-    pub scoring_policy_error: Option<String>,
+    pub scoring_save_seq: u64,
     pub fp_min_budget_input: TextEdit,
     pub fp_max_budget_input: TextEdit,
     pub fp_min_days_input: TextEdit,
@@ -882,7 +885,6 @@ impl AppState {
         let quiet = QuietHoursConfig::default();
         let default_fp = FreelancerProfile::default();
         let default_pol = ApplyPolicy::default();
-        let scoring_snap = build_scoring_policy_snapshot(&default_fp, &default_pol);
 
         Self {
             sidebar_view: SidebarView::Inbox,
@@ -922,6 +924,7 @@ impl AppState {
             reduce_motion: false,
             settings_open: false,
             settings_tab: SettingsTab::Appearance,
+            settings_search_input: TextEdit::new(""),
             filter_form_open: false,
             filter_form_error: None,
             unsaved_dialog: None,
@@ -947,10 +950,6 @@ impl AppState {
             server_end_input: TextEdit::new("21:00"),
             server_health: None,
             connection_state: ServerConnectionState::Disconnected,
-            signalr_url_input: TextEdit::new(""),
-            signalr_url_error: None,
-            signalr_state: SignalRConnectionState::NotConfigured,
-            signalr_job_counts: BTreeMap::new(),
             local_paused: false,
             local_start_input: TextEdit::new("00:00"),
             local_end_input: TextEdit::new("00:00"),
@@ -961,7 +960,6 @@ impl AppState {
             kwallet_ready: true,
             last_synced_seq_id: 0,
             synced_server_url: "http://100.64.0.1:8787".to_string(),
-            synced_signalr_url: String::new(),
             synced_local_start: "00:00".to_string(),
             synced_local_end: "00:00".to_string(),
             synced_schedule_url: None,
@@ -1068,57 +1066,92 @@ impl AppState {
             storage_async_results: Arc::new(Mutex::new(Vec::new())),
             personas: Vec::new(),
             persona_editor: None,
-            persona_error: None,
             default_templates: Vec::new(),
             default_tpl_editor: None,
             confirm_delete_default_template: None,
             prefill_settings: PrefillPricingConfig::default(),
             prefill_price_pct_input: TextEdit::new("0"),
             prefill_extra_days_input: TextEdit::new("0"),
-            prefill_settings_dirty: DirtyEditor::new(PrefillPricingSnapshot::from_config(
-                PrefillPricingConfig::default(),
-            )),
-            prefill_settings_error: None,
+            prefill_save_seq: 0,
             prefill_menu_open: false,
             prefill_preview: None,
             prefill_already_applied: None,
             prefill_overwrite_confirm: None,
             prefill_transport: None,
             prefill_async_results: Arc::new(Mutex::new(Vec::new())),
+            fp_min_budget_input: TextEdit::new(
+                default_fp
+                    .min_budget
+                    .map(|v| format!("{v:.0}"))
+                    .unwrap_or_default(),
+            ),
+            fp_max_budget_input: TextEdit::new(
+                default_fp
+                    .max_budget
+                    .map(|v| format!("{v:.0}"))
+                    .unwrap_or_default(),
+            ),
+            fp_min_days_input: TextEdit::new(
+                default_fp
+                    .min_delivery_days
+                    .map(|v| v.to_string())
+                    .unwrap_or_default(),
+            ),
+            fp_max_days_input: TextEdit::new(
+                default_fp
+                    .max_delivery_days
+                    .map(|v| v.to_string())
+                    .unwrap_or_default(),
+            ),
+            fp_active_cap_input: TextEdit::new(default_fp.active_project_cap.to_string()),
+            fp_target_skills_input: TextEdit::new(default_fp.target_skills.join(", ")),
+            fp_preferred_langs_input: TextEdit::new(default_fp.preferred_languages.join(", ")),
+            fp_hard_exclusions_input: TextEdit::new(default_fp.hard_exclusions.join(", ")),
+            fp_khamsat_cats_input: TextEdit::new(default_fp.khamsat_categories.join(", ")),
+            fp_available: default_fp.available,
+            pol_min_score_input: TextEdit::new(default_pol.min_llm_score.to_string()),
+            pol_draft_threshold_input: TextEdit::new(default_pol.draft_threshold.to_string()),
+            pol_min_hiring_rate_input: TextEdit::new(format!("{:.0}", default_pol.min_hiring_rate)),
+            pol_min_age_days_input: TextEdit::new(default_pol.min_account_age_days.to_string()),
+            pol_daily_cap_input: TextEdit::new(default_pol.daily_cap_cairo.to_string()),
+            pol_cooldown_secs_input: TextEdit::new(default_pol.cooldown_base_secs.to_string()),
+            pol_credit_floor_input: TextEdit::new(default_pol.credit_floor.to_string()),
+            pol_active_limit_input: TextEdit::new(default_pol.active_project_limit.to_string()),
+            pol_max_open_input: TextEdit::new(
+                default_pol
+                    .max_open_projects
+                    .map(|v| v.to_string())
+                    .unwrap_or_default(),
+            ),
+            pol_max_in_progress_input: TextEdit::new(
+                default_pol
+                    .max_in_progress_projects
+                    .map(|v| v.to_string())
+                    .unwrap_or_default(),
+            ),
+            pol_max_comms_input: TextEdit::new(
+                default_pol
+                    .max_ongoing_communications
+                    .map(|v| v.to_string())
+                    .unwrap_or_default(),
+            ),
+            pol_max_offers_input: TextEdit::new(
+                default_pol
+                    .max_offers
+                    .map(|v| v.to_string())
+                    .unwrap_or_default(),
+            ),
+            pol_style_limit_input: TextEdit::new(default_pol.style_example_limit.to_string()),
+            pol_allow_new_client: default_pol.allow_new_client_metrics,
+            pol_allow_missing_client: default_pol.allow_missing_client_metrics,
+            pol_allow_missing_budget: default_pol.allow_missing_budget,
+            pol_system_prompt_id: default_pol.system_prompt_id,
+            pol_system_prompt_select: SelectState::default(),
+            scoring_save_seq: 0,
             freelancer_profile: default_fp,
             apply_policy: default_pol,
             apply_decisions: BTreeMap::new(),
             apply_audit_log: Vec::new(),
-            fp_min_budget_input: TextEdit::new(&scoring_snap.fp_min_budget),
-            fp_max_budget_input: TextEdit::new(&scoring_snap.fp_max_budget),
-            fp_min_days_input: TextEdit::new(&scoring_snap.fp_min_days),
-            fp_max_days_input: TextEdit::new(&scoring_snap.fp_max_days),
-            fp_active_cap_input: TextEdit::new(&scoring_snap.fp_active_cap),
-            fp_target_skills_input: TextEdit::new(&scoring_snap.fp_target_skills),
-            fp_preferred_langs_input: TextEdit::new(&scoring_snap.fp_preferred_langs),
-            fp_hard_exclusions_input: TextEdit::new(&scoring_snap.fp_hard_exclusions),
-            fp_khamsat_cats_input: TextEdit::new(&scoring_snap.fp_khamsat_cats),
-            fp_available: scoring_snap.fp_available,
-            pol_min_score_input: TextEdit::new(&scoring_snap.pol_min_score),
-            pol_draft_threshold_input: TextEdit::new(&scoring_snap.pol_draft_threshold),
-            pol_min_hiring_rate_input: TextEdit::new(&scoring_snap.pol_min_hiring_rate),
-            pol_min_age_days_input: TextEdit::new(&scoring_snap.pol_min_age_days),
-            pol_daily_cap_input: TextEdit::new(&scoring_snap.pol_daily_cap),
-            pol_cooldown_secs_input: TextEdit::new(&scoring_snap.pol_cooldown_secs),
-            pol_credit_floor_input: TextEdit::new(&scoring_snap.pol_credit_floor),
-            pol_active_limit_input: TextEdit::new(&scoring_snap.pol_active_limit),
-            pol_max_open_input: TextEdit::new(&scoring_snap.pol_max_open),
-            pol_max_in_progress_input: TextEdit::new(&scoring_snap.pol_max_in_progress),
-            pol_max_comms_input: TextEdit::new(&scoring_snap.pol_max_comms),
-            pol_max_offers_input: TextEdit::new(&scoring_snap.pol_max_offers),
-            pol_style_limit_input: TextEdit::new(&scoring_snap.pol_style_limit),
-            pol_allow_new_client: scoring_snap.pol_allow_new_client,
-            pol_allow_missing_client: scoring_snap.pol_allow_missing_client,
-            pol_allow_missing_budget: scoring_snap.pol_allow_missing_budget,
-            pol_system_prompt_id: scoring_snap.pol_system_prompt_id,
-            pol_system_prompt_select: SelectState::default(),
-            scoring_dirty: DirtyEditor::new(scoring_snap),
-            scoring_policy_error: None,
             quota_available_bids_input: TextEdit::new(""),
             quota_active_projects_input: TextEdit::new(""),
             draft_editor_id: None,
@@ -1845,12 +1878,6 @@ impl AppState {
                 self.server_url_input = TextEdit::new(&sync.server_base_url);
                 self.synced_server_url = sync.server_base_url;
             }
-            if sync.signalr_server_url != self.synced_signalr_url
-                && self.signalr_url_input.text == self.synced_signalr_url
-            {
-                self.signalr_url_input = TextEdit::new(&sync.signalr_server_url);
-                self.synced_signalr_url = sync.signalr_server_url;
-            }
             if sync.local_window_start_eet != self.synced_local_start
                 && self.local_start_input.text == self.synced_local_start
             {
@@ -1870,9 +1897,6 @@ impl AppState {
         if let Ok(scrapers) = engine.store.list_local_scraper_state(self.monitoring_mode) {
             self.local_scrapers = scrapers;
         }
-        if let Ok(counts) = engine.store.count_jobs_by_source(JobSource::SignalR) {
-            self.signalr_job_counts = counts;
-        }
         if let Ok(prefs) = engine.store.list_platform_preferences() {
             self.platform_preferences = prefs;
         }
@@ -1882,15 +1906,12 @@ impl AppState {
         }
         self.server_health = engine.cached_server_health();
         self.connection_state = engine.connection_state();
-        self.signalr_state = engine.signalr_state();
         if let Some((seq, msg)) = engine.latest_status_message()
             && seq != self.last_engine_status_seq
         {
             self.last_engine_status_seq = seq;
-            if (self.monitoring_mode == MonitoringMode::Radar
-                && matches!(self.connection_state, ServerConnectionState::Error { .. }))
-                || (self.monitoring_mode == MonitoringMode::SignalR
-                    && matches!(self.signalr_state, SignalRConnectionState::Error { .. }))
+            if self.monitoring_mode == MonitoringMode::Radar
+                && matches!(self.connection_state, ServerConnectionState::Error { .. })
             {
                 self.push_toast(msg, None);
             }
@@ -2127,26 +2148,10 @@ impl AppState {
             .is_some_and(PromptTemplateEditorState::is_dirty)
     }
 
-    /// Returns the topmost dirty explicit-save editor, if any.
-    /// Idle `Propose` drafts are intentionally excluded (auto-saved on close).
+    /// Returns the active dirty explicit-save editor (`FilterProfile` only; Settings instant-save / auto-save).
     pub fn any_explicit_editor_dirty(&self) -> Option<UnsavedEditorKind> {
-        if self.is_system_prompt_dirty() {
-            Some(UnsavedEditorKind::SystemPrompt)
-        } else if self.is_template_dirty() {
-            Some(UnsavedEditorKind::PromptTemplate)
-        } else if self.is_default_template_dirty() {
-            Some(UnsavedEditorKind::DefaultTemplate)
-        } else if self.is_persona_editor_dirty() {
-            Some(UnsavedEditorKind::Persona)
-        } else if self.is_prefill_settings_dirty() {
-            Some(UnsavedEditorKind::PrefillSettings)
-        } else if self.is_scoring_policy_dirty() {
-            Some(UnsavedEditorKind::ScoringPolicy)
-        } else if self.is_filter_draft_dirty() {
-            Some(UnsavedEditorKind::FilterProfile)
-        } else {
-            None
-        }
+        self.is_filter_draft_dirty()
+            .then_some(UnsavedEditorKind::FilterProfile)
     }
 
     pub(crate) fn open_unsaved_dialog(
@@ -2173,173 +2178,50 @@ impl AppState {
                 self.draft.apply_snapshot(self.filter_dirty.saved());
                 self.filter_form_error = None;
             }
-            UnsavedEditorKind::SystemPrompt => {
-                if let Some(ed) = self.sys_prompt_editor.as_mut() {
-                    ed.discard_to_snapshot();
-                }
-            }
-            UnsavedEditorKind::PromptTemplate => {
-                if let Some(ed) = self.tpl_editor.as_mut() {
-                    ed.discard_to_snapshot();
-                }
-            }
-            UnsavedEditorKind::DefaultTemplate => {
-                if let Some(ed) = self.default_tpl_editor.as_mut() {
-                    ed.discard_to_snapshot();
-                }
-            }
-            UnsavedEditorKind::Persona => {
-                if let Some(ed) = self.persona_editor.as_mut() {
-                    ed.discard_to_snapshot();
-                }
-            }
-            UnsavedEditorKind::PrefillSettings => {
-                self.discard_prefill_settings();
-            }
-            UnsavedEditorKind::ScoringPolicy => {
-                self.discard_scoring_policy_edits();
-            }
         }
         self.execute_pending_action(dialog.editor, dialog.pending);
     }
 
     /// Saves the guarded editor; executes `PendingAction` only on `Ok(())`.
-    /// On `Err(msg)`, keeps the editor open with edits intact and shows the error inside the editor.
+    /// On `Err(msg)`, keeps the editor open with edits intact and toasts the error.
     pub fn resolve_unsaved_save(&mut self) {
         let Some(dialog) = self.unsaved_dialog.take() else {
             return;
         };
         let result = match dialog.editor {
             UnsavedEditorKind::FilterProfile => self.try_save_draft_profile(),
-            UnsavedEditorKind::SystemPrompt => self.try_save_system_prompt_editor(),
-            UnsavedEditorKind::PromptTemplate => self.try_save_template_editor(),
-            UnsavedEditorKind::DefaultTemplate => self.try_save_default_template_editor(),
-            UnsavedEditorKind::Persona => self.try_save_persona_editor(),
-            UnsavedEditorKind::PrefillSettings => self.try_save_prefill_settings(),
-            UnsavedEditorKind::ScoringPolicy => self.try_save_scoring_policy(),
         };
         match result {
             Ok(()) => self.execute_pending_action(dialog.editor, dialog.pending),
-            Err(msg) => match dialog.editor {
-                UnsavedEditorKind::FilterProfile => self.filter_form_error = Some(msg),
-                UnsavedEditorKind::SystemPrompt => {
-                    if let Some(ed) = self.sys_prompt_editor.as_mut() {
-                        ed.error = Some(msg);
-                    }
-                }
-                UnsavedEditorKind::PromptTemplate => {
-                    if let Some(ed) = self.tpl_editor.as_mut() {
-                        ed.error = Some(msg);
-                    }
-                }
-                UnsavedEditorKind::DefaultTemplate => {
-                    if let Some(ed) = self.default_tpl_editor.as_mut() {
-                        ed.error = Some(msg);
-                    }
-                }
-                UnsavedEditorKind::Persona => {
-                    if let Some(ed) = self.persona_editor.as_mut() {
-                        ed.error = Some(msg);
-                    }
-                }
-                UnsavedEditorKind::PrefillSettings => {
-                    self.prefill_settings_error = Some(msg);
-                }
-                UnsavedEditorKind::ScoringPolicy => {
-                    self.scoring_policy_error = Some(msg);
-                }
-            },
+            Err(msg) => {
+                self.filter_form_error = Some(msg.clone());
+                self.push_toast(msg, None);
+            }
         }
     }
 
     fn execute_pending_action(&mut self, editor: UnsavedEditorKind, pending: PendingAction) {
-        match pending {
-            PendingAction::CloseModal => match editor {
-                UnsavedEditorKind::FilterProfile => self.close_filter_form_force(),
-                UnsavedEditorKind::SystemPrompt => self.sys_prompt_editor = None,
-                UnsavedEditorKind::PromptTemplate => self.tpl_editor = None,
-                UnsavedEditorKind::DefaultTemplate => self.default_tpl_editor = None,
-                UnsavedEditorKind::Persona => self.persona_editor = None,
-                UnsavedEditorKind::PrefillSettings | UnsavedEditorKind::ScoringPolicy => {
-                    self.settings_open = false
-                }
-            },
-            PendingAction::SwitchSettingsTab(tab) => {
-                match editor {
-                    UnsavedEditorKind::SystemPrompt => self.sys_prompt_editor = None,
-                    UnsavedEditorKind::PromptTemplate => self.tpl_editor = None,
-                    UnsavedEditorKind::DefaultTemplate => self.default_tpl_editor = None,
-                    UnsavedEditorKind::Persona => self.persona_editor = None,
-                    UnsavedEditorKind::PrefillSettings | UnsavedEditorKind::ScoringPolicy => {}
-                    UnsavedEditorKind::FilterProfile => self.close_filter_form_force(),
-                }
+        match (editor, pending) {
+            (UnsavedEditorKind::FilterProfile, PendingAction::CloseModal) => {
+                self.close_filter_form_force();
+            }
+            (UnsavedEditorKind::FilterProfile, PendingAction::SwitchSettingsTab(tab)) => {
+                self.close_filter_form_force();
                 self.settings_tab = tab;
                 self.settings_open = true;
             }
-            PendingAction::SwitchSidebarView(view) => {
-                match editor {
-                    UnsavedEditorKind::FilterProfile => self.close_filter_form_force(),
-                    UnsavedEditorKind::SystemPrompt => {
-                        self.sys_prompt_editor = None;
-                        self.settings_open = false;
-                    }
-                    UnsavedEditorKind::PromptTemplate => {
-                        self.tpl_editor = None;
-                        self.settings_open = false;
-                    }
-                    UnsavedEditorKind::DefaultTemplate => {
-                        self.default_tpl_editor = None;
-                        self.settings_open = false;
-                    }
-                    UnsavedEditorKind::Persona => {
-                        self.persona_editor = None;
-                        self.settings_open = false;
-                    }
-                    UnsavedEditorKind::PrefillSettings | UnsavedEditorKind::ScoringPolicy => {
-                        self.settings_open = false;
-                    }
-                }
+            (UnsavedEditorKind::FilterProfile, PendingAction::SwitchSidebarView(view)) => {
+                self.close_filter_form_force();
                 self.set_sidebar_view_force(view);
             }
-            PendingAction::SwitchItem { id } => match editor {
-                UnsavedEditorKind::FilterProfile => {
-                    if id == "new" {
-                        self.open_new_filter_force();
-                    } else if let Ok(pid) = id.parse::<i64>() {
-                        self.open_edit_filter_force(pid);
-                    }
+            (UnsavedEditorKind::FilterProfile, PendingAction::SwitchItem { id }) => {
+                if id == "new" {
+                    self.open_new_filter_force();
+                } else if let Ok(pid) = id.parse::<i64>() {
+                    self.open_edit_filter_force(pid);
                 }
-                UnsavedEditorKind::SystemPrompt => {
-                    if id == "new" {
-                        self.open_new_system_prompt_editor_force();
-                    } else if let Ok(sid) = id.parse::<i64>() {
-                        self.open_edit_system_prompt_editor_force(sid);
-                    }
-                }
-                UnsavedEditorKind::PromptTemplate => {
-                    if id == "new" {
-                        self.open_new_template_editor_force();
-                    } else if let Ok(tid) = id.parse::<i64>() {
-                        self.open_edit_template_editor_force(tid);
-                    }
-                }
-                UnsavedEditorKind::DefaultTemplate => {
-                    if id == "new" {
-                        self.open_new_default_template_editor_force();
-                    } else if let Ok(tid) = id.parse::<i64>() {
-                        self.open_edit_default_template_editor_force(tid);
-                    }
-                }
-                UnsavedEditorKind::Persona => {
-                    if id == "new" {
-                        self.open_new_persona_editor_force();
-                    } else {
-                        self.open_edit_persona_editor_force(&id);
-                    }
-                }
-                UnsavedEditorKind::PrefillSettings | UnsavedEditorKind::ScoringPolicy => {}
-            },
-            PendingAction::QuitApp => {
+            }
+            (_, PendingAction::QuitApp) => {
                 if self.prepare_quit() {
                     self.quit_now_requested = true;
                 }
@@ -2347,21 +2229,40 @@ impl AppState {
         }
     }
 
-    pub fn request_close_settings(&mut self) {
-        if let Some(editor) = self.any_explicit_editor_dirty() {
-            match editor {
-                UnsavedEditorKind::SystemPrompt
-                | UnsavedEditorKind::PromptTemplate
-                | UnsavedEditorKind::DefaultTemplate
-                | UnsavedEditorKind::Persona
-                | UnsavedEditorKind::PrefillSettings
-                | UnsavedEditorKind::ScoringPolicy => {
-                    self.open_unsaved_dialog(editor, PendingAction::CloseModal);
-                    return;
-                }
-                UnsavedEditorKind::FilterProfile => {}
+    /// Flushes any pending Settings edits and open modal editors on leave.
+    /// Validation errors revert cleanly and surface as toasts.
+    pub fn auto_save_settings_on_leave(&mut self) {
+        self.flush_prefill_settings_on_leave();
+        self.flush_scoring_policy_on_leave();
+        if self.is_system_prompt_dirty() {
+            if let Err(err) = self.try_save_system_prompt_editor() {
+                self.push_toast(err, None);
             }
+            self.sys_prompt_editor = None;
         }
+        if self.is_template_dirty() {
+            if let Err(err) = self.try_save_template_editor() {
+                self.push_toast(err, None);
+            }
+            self.tpl_editor = None;
+        }
+        if self.is_default_template_dirty() {
+            if let Err(err) = self.try_save_default_template_editor() {
+                self.push_toast(err, None);
+            }
+            self.default_tpl_editor = None;
+        }
+        if self.is_persona_editor_dirty() {
+            if let Err(err) = self.try_save_persona_editor() {
+                self.push_toast(err, None);
+            }
+            self.persona_editor = None;
+        }
+    }
+
+    pub fn request_close_settings(&mut self) {
+        self.auto_save_settings_on_leave();
+        self.settings_search_input = TextEdit::new("");
         self.settings_open = false;
     }
 
@@ -2369,25 +2270,12 @@ impl AppState {
         if self.settings_tab == tab && self.settings_open {
             return;
         }
-        if let Some(editor) = self.any_explicit_editor_dirty()
-            && matches!(
-                editor,
-                UnsavedEditorKind::SystemPrompt
-                    | UnsavedEditorKind::PromptTemplate
-                    | UnsavedEditorKind::DefaultTemplate
-                    | UnsavedEditorKind::Persona
-                    | UnsavedEditorKind::PrefillSettings
-                    | UnsavedEditorKind::ScoringPolicy
-            )
-        {
-            self.open_unsaved_dialog(editor, PendingAction::SwitchSettingsTab(tab));
-            return;
-        }
+        self.auto_save_settings_on_leave();
         self.settings_tab = tab;
         self.settings_open = true;
     }
 
-    /// Validates `#30` note flush and explicit-save dirty state before quitting Radar (#35).
+    /// Validates `#30` note flush and auto-saves any dirty Settings state before quitting Radar.
     /// Returns `true` when Radar may exit immediately, or `false` when quit must be deferred.
     pub fn prepare_quit(&mut self) -> bool {
         if !self.flush_active_note() {
@@ -2410,8 +2298,9 @@ impl AppState {
             }
             return false;
         }
-        if let Some(editor) = self.any_explicit_editor_dirty() {
-            self.open_unsaved_dialog(editor, PendingAction::QuitApp);
+        self.auto_save_settings_on_leave();
+        if self.is_filter_draft_dirty() {
+            self.open_unsaved_dialog(UnsavedEditorKind::FilterProfile, PendingAction::QuitApp);
             if let Some(ref reopen) = self.reopen_window {
                 reopen();
             }
@@ -2575,8 +2464,9 @@ impl AppState {
 
     /// Switches the primary sidebar view (guarding dirty explicit editors) and flushes deferred arrivals cleanly (#34, #35).
     pub fn set_sidebar_view(&mut self, view: SidebarView) {
-        if let Some(editor) = self.any_explicit_editor_dirty() {
-            self.open_unsaved_dialog(editor, PendingAction::SwitchSidebarView(view));
+        self.auto_save_settings_on_leave();
+        if self.is_filter_draft_dirty() {
+            self.open_unsaved_dialog(UnsavedEditorKind::FilterProfile, PendingAction::SwitchSidebarView(view));
             return;
         }
         self.set_sidebar_view_force(view);
@@ -4006,8 +3896,12 @@ impl AppState {
     // --- Settings modal actions ---
 
     pub fn open_settings(&mut self, tab: SettingsTab) {
-        if let Some(editor) = self.any_explicit_editor_dirty() {
-            self.open_unsaved_dialog(editor, PendingAction::SwitchSettingsTab(tab));
+        self.auto_save_settings_on_leave();
+        if self.is_filter_draft_dirty() {
+            self.open_unsaved_dialog(
+                UnsavedEditorKind::FilterProfile,
+                PendingAction::SwitchSettingsTab(tab),
+            );
             return;
         }
         self.filter_menu_id = None;
@@ -4510,7 +4404,6 @@ impl AppState {
         }
         self.monitoring_mode = mode;
         self.server_url_error = None;
-        self.signalr_url_error = None;
         if let Some(engine) = &self.engine {
             if let Err(err) = engine.set_monitoring_mode(mode) {
                 self.push_toast(format!("Failed to switch mode: {err}"), None);
@@ -4519,7 +4412,6 @@ impl AppState {
             if let Ok(scrapers) = engine.store.list_local_scraper_state(mode) {
                 self.local_scrapers = scrapers;
             }
-            self.signalr_state = engine.signalr_state();
             self.connection_state = engine.connection_state();
             self.server_health = engine.cached_server_health();
         } else {
@@ -4534,48 +4426,8 @@ impl AppState {
                     health: PlatformHealth::new(platform),
                 })
                 .collect();
-            if mode == MonitoringMode::SignalR && self.signalr_url_input.text.trim().is_empty() {
-                self.signalr_state = SignalRConnectionState::NotConfigured;
-            }
         }
         self.push_toast(format!("Switched to {}", mode.display_name()), None);
-    }
-
-    pub fn save_signalr_url(&mut self) {
-        let raw = self.signalr_url_input.text.trim().to_string();
-        if raw.is_empty() {
-            self.signalr_url_error = None;
-            self.signalr_url_input = TextEdit::new("");
-            self.synced_signalr_url.clear();
-            self.signalr_state = SignalRConnectionState::NotConfigured;
-            if let Some(engine) = &self.engine {
-                let _ = engine.set_signalr_server_url("");
-            }
-            self.push_toast("SignalR server cleared (Not configured)", None);
-            return;
-        }
-        let url = match validate_server_url(&raw) {
-            Ok(valid) => valid,
-            Err(err) => {
-                self.signalr_url_error = Some(err.clone());
-                self.push_toast(err, None);
-                return;
-            }
-        };
-        self.signalr_url_error = None;
-        self.signalr_url_input = TextEdit::new(&url);
-        self.synced_signalr_url = url.clone();
-        self.signalr_state = SignalRConnectionState::Connecting { url: url.clone() };
-        if let Some(engine) = &self.engine
-            && let Err(err) = engine.set_signalr_server_url(&url)
-        {
-            self.signalr_url_error = Some(err.clone());
-            self.signalr_state = SignalRConnectionState::Error {
-                url,
-                message: err.clone(),
-            };
-            self.push_toast(err, None);
-        }
     }
 
     pub fn toggle_local_pause(&mut self) {
@@ -4753,8 +4605,6 @@ impl AppState {
             }
         } else if next {
             format!("{} switched to local IP", platform.display_name())
-        } else if mode == MonitoringMode::SignalR {
-            format!("{} local IP disabled", platform.display_name())
         } else {
             format!("{} restored to server", platform.display_name())
         };
@@ -4765,9 +4615,10 @@ impl AppState {
 
     /// Opens the Analytics page and triggers a fresh query over the full local archive.
     pub fn open_analytics(&mut self) {
-        if let Some(editor) = self.any_explicit_editor_dirty() {
+        self.auto_save_settings_on_leave();
+        if self.is_filter_draft_dirty() {
             self.open_unsaved_dialog(
-                editor,
+                UnsavedEditorKind::FilterProfile,
                 PendingAction::SwitchSidebarView(SidebarView::Analytics),
             );
             return;
@@ -5301,24 +5152,6 @@ impl AppState {
                     HealthStatus::Idle
                 } else {
                     health.map(|h| h.status).unwrap_or(HealthStatus::Idle)
-                }
-            }
-            MonitoringMode::SignalR => {
-                if local_on {
-                    return health.map(|h| h.status).unwrap_or(HealthStatus::Idle);
-                }
-                match &self.signalr_state {
-                    SignalRConnectionState::Connected { providers, .. } => {
-                        if providers.contains(&plat) {
-                            HealthStatus::Healthy
-                        } else {
-                            HealthStatus::Disabled
-                        }
-                    }
-                    SignalRConnectionState::Error { .. } => HealthStatus::Warning,
-                    SignalRConnectionState::Connecting { .. }
-                    | SignalRConnectionState::NotConfigured
-                    | SignalRConnectionState::Disconnected => HealthStatus::Idle,
                 }
             }
             MonitoringMode::Radar => {

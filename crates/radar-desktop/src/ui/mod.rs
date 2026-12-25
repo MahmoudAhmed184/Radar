@@ -15,7 +15,6 @@ pub mod theme;
 pub mod unsaved;
 
 use crate::engine::ServerConnectionState;
-use crate::signalr_client::SignalRConnectionState;
 use crate::ui::state::{AlertDeliveryStatus, AppState, SettingsTab, SidebarView};
 use crate::ui::theme::{
     bookmark_icon, danger_color, health_dot_color, hollow_status_ring, platform_tile, resolve_dark,
@@ -285,7 +284,7 @@ fn build_command_palette(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
             keys: &[],
             action: |st| {
                 st.cmd_palette_open = false;
-                st.open_settings(SettingsTab::Drafting);
+                st.open_settings(SettingsTab::Prompts);
             },
         },
         CmdEntry {
@@ -445,7 +444,7 @@ fn build_toasts(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
         if entry.options.open_templates_tab {
             toast = toast.action(k, "Open Templates", true, move |st: &mut AppState, _| {
                 st.dismiss_all_toasts();
-                st.open_settings(SettingsTab::Templates);
+                st.open_settings(SettingsTab::Prefill);
             });
         }
         region = region.toast(toast.build(k));
@@ -776,21 +775,6 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
             }
             ServerConnectionState::Error { .. } => ("Unreachable".to_string(), danger_color(k)),
             ServerConnectionState::Disconnected => ("Offline".to_string(), k.c.icon_faint),
-        },
-        MonitoringMode::SignalR => match &s.signalr_state {
-            SignalRConnectionState::Connected { .. } => {
-                ("SignalR · Connected".to_string(), success_color(k))
-            }
-            SignalRConnectionState::Connecting { .. } => {
-                ("SignalR · Connecting".to_string(), warning_color(k))
-            }
-            SignalRConnectionState::Error { .. } => {
-                ("SignalR · Error".to_string(), danger_color(k))
-            }
-            SignalRConnectionState::NotConfigured => ("Not configured".to_string(), k.c.icon_faint),
-            SignalRConnectionState::Disconnected => {
-                ("SignalR · Offline".to_string(), k.c.icon_faint)
-            }
         },
         MonitoringMode::Local => {
             if s.local_paused {

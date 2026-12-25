@@ -1,6 +1,5 @@
 use radar_core::PersonaLanguage;
 use radar_desktop::ui::state::{AppState, SettingsTab};
-use radar_desktop::ui::unsaved::{PendingAction, UnsavedEditorKind};
 use radar_desktop::ui::{poll, view};
 use rune::{Env, Runtime, TextEdit};
 
@@ -75,7 +74,7 @@ fn settings_templates_personas_render_cleanly_at_960x620_and_1280x800() {
         } else {
             radar_core::ThemeMode::Light
         };
-        s.open_settings(SettingsTab::Templates);
+        s.open_settings(SettingsTab::Prompts);
         let mut rt = Runtime::new(
             s,
             view,
@@ -98,7 +97,7 @@ fn settings_templates_personas_render_cleanly_at_960x620_and_1280x800() {
 #[test]
 fn persona_crud_delete_guards_unsaved_guard_and_shortcut_blocking() {
     let mut s = init_demo();
-    s.open_settings(SettingsTab::Templates);
+    s.open_settings(SettingsTab::Prompts);
     let default_id = s.default_persona().unwrap().id.clone();
     let other_id = s
         .personas
@@ -108,35 +107,27 @@ fn persona_crud_delete_guards_unsaved_guard_and_shortcut_blocking() {
         .id
         .clone();
 
-    // Deleting active default when >1 exist is blocked with clear feedback.
+    // Deleting active default when >1 exist is blocked with clear toast feedback.
     s.delete_persona_now(&default_id);
     assert_eq!(s.personas.len(), 2);
     assert!(
-        s.persona_error
-            .as_deref()
-            .is_some_and(|e| e.contains("default"))
+        s.pending_toasts_snapshot()
+            .iter()
+            .any(|t| t.message.contains("default"))
     );
 
-    // Shortcut blocking + Unsaved changes guard for persona editor.
+    // Shortcut blocking + auto-save on close for persona editor.
     s.open_new_persona_editor();
     assert!(s.should_block_single_key_shortcuts());
     s.persona_editor.as_mut().unwrap().name = TextEdit::new("Database Tuning");
     s.persona_editor.as_mut().unwrap().language = PersonaLanguage::Ar;
     s.request_close_persona_editor();
-    assert!(matches!(
-        s.unsaved_dialog.as_ref().map(|d| (d.editor, &d.pending)),
-        Some((UnsavedEditorKind::Persona, PendingAction::CloseModal))
-    ));
-    s.cancel_unsaved_dialog();
-
-    // Switching to another persona UUID while dirty triggers SwitchItem { id: String }.
-    s.open_edit_persona_editor(&other_id);
-    assert!(matches!(
-        s.unsaved_dialog.as_ref().map(|d| &d.pending),
-        Some(PendingAction::SwitchItem { id }) if id == &other_id
-    ));
-    s.resolve_unsaved_save();
+    assert!(s.unsaved_dialog.is_none());
+    assert!(s.persona_editor.is_none());
     assert_eq!(s.personas.len(), 3);
+
+    // Switching to another persona UUID while dirty still works cleanly.
+    s.open_edit_persona_editor(&other_id);
     assert_eq!(
         s.persona_editor.as_ref().and_then(|e| e.id.as_deref()),
         Some(other_id.as_str())
@@ -170,9 +161,9 @@ fn persona_crud_delete_guards_unsaved_guard_and_shortcut_blocking() {
     s.delete_persona_now(&default_id);
     assert_eq!(s.personas.len(), 1);
     assert!(
-        s.persona_error
-            .as_deref()
-            .is_some_and(|e| e.contains("last remaining"))
+        s.pending_toasts_snapshot()
+            .iter()
+            .any(|t| t.message.contains("last remaining"))
     );
 }
 

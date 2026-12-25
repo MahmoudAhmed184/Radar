@@ -8,7 +8,7 @@ use crate::ui::state::{
     SystemPromptEditorState, ToastItem,
 };
 use crate::ui::unsaved::{
-    DirtyEditor, PendingAction, PromptTemplateSnapshot, SystemPromptSnapshot, UnsavedEditorKind,
+    DirtyEditor, PromptTemplateSnapshot, SystemPromptSnapshot,
 };
 use chrono::Utc;
 use radar_core::{
@@ -449,7 +449,7 @@ impl AppState {
         (None, String::new())
     }
 
-    /// Runs the active prompt template (or opens Add template if zero templates exist) (#21).
+    /// Runs the active prompt template (or opens Add prompt if zero templates exist) (#21).
     pub fn trigger_active_prompt(&mut self, job_id: i64) {
         self.prompt_menu_open = false;
         let Some(tid) = self.active_prompt_template().map(|t| t.id) else {
@@ -783,7 +783,7 @@ impl AppState {
         let api_key = self.secrets.read_gemini_api_key().ok().flatten();
         let Some(api_key) = api_key.filter(|k| !k.trim().is_empty()) else {
             self.push_toast(
-                "Gemini API key is missing. Add it in Settings -> Drafting.",
+                "Gemini API key is missing. Add it in Settings -> Connections.",
                 None,
             );
             return;
@@ -1504,7 +1504,7 @@ impl AppState {
         self.push_toast("Draft deleted", None);
     }
 
-    // --- Settings -> Drafting actions ---
+    // --- Settings -> Connections & Prompts actions ---
 
     pub fn request_save_gemini_api_key(&mut self) {
         let key = self.gemini_key_input.text.trim().to_string();
@@ -1750,23 +1750,19 @@ impl AppState {
     }
 
     pub fn request_close_system_prompt_editor(&mut self) {
-        if self.is_system_prompt_dirty() {
-            self.unsaved_dialog = Some(crate::ui::unsaved::UnsavedChangesDialog {
-                editor: UnsavedEditorKind::SystemPrompt,
-                pending: PendingAction::CloseModal,
-            });
-            return;
+        if self.is_system_prompt_dirty()
+            && let Err(err) = self.try_save_system_prompt_editor()
+        {
+            self.push_toast(err, None);
         }
         self.sys_prompt_editor = None;
     }
 
     pub fn open_new_system_prompt_editor(&mut self) {
-        if self.is_system_prompt_dirty() {
-            self.unsaved_dialog = Some(crate::ui::unsaved::UnsavedChangesDialog {
-                editor: UnsavedEditorKind::SystemPrompt,
-                pending: PendingAction::SwitchItem { id: "new".into() },
-            });
-            return;
+        if self.is_system_prompt_dirty()
+            && let Err(err) = self.try_save_system_prompt_editor()
+        {
+            self.push_toast(err, None);
         }
         self.open_new_system_prompt_editor_force();
     }
@@ -1791,12 +1787,9 @@ impl AppState {
     pub fn open_edit_system_prompt_editor(&mut self, id: i64) {
         if self.is_system_prompt_dirty()
             && self.sys_prompt_editor.as_ref().and_then(|e| e.id) != Some(id)
+            && let Err(err) = self.try_save_system_prompt_editor()
         {
-            self.unsaved_dialog = Some(crate::ui::unsaved::UnsavedChangesDialog {
-                editor: UnsavedEditorKind::SystemPrompt,
-                pending: PendingAction::SwitchItem { id: id.to_string() },
-            });
-            return;
+            self.push_toast(err, None);
         }
         self.open_edit_system_prompt_editor_force(id);
     }
@@ -1821,7 +1814,9 @@ impl AppState {
     }
 
     pub fn save_system_prompt_editor(&mut self) {
-        let _ = self.try_save_system_prompt_editor();
+        if let Err(err) = self.try_save_system_prompt_editor() {
+            self.push_toast(err, None);
+        }
     }
 
     pub fn try_save_system_prompt_editor(&mut self) -> Result<(), String> {
@@ -1977,23 +1972,19 @@ impl AppState {
     }
 
     pub fn request_close_template_editor(&mut self) {
-        if self.is_template_dirty() {
-            self.unsaved_dialog = Some(crate::ui::unsaved::UnsavedChangesDialog {
-                editor: UnsavedEditorKind::PromptTemplate,
-                pending: PendingAction::CloseModal,
-            });
-            return;
+        if self.is_template_dirty()
+            && let Err(err) = self.try_save_template_editor()
+        {
+            self.push_toast(err, None);
         }
         self.tpl_editor = None;
     }
 
     pub fn open_new_template_editor(&mut self) {
-        if self.is_template_dirty() {
-            self.unsaved_dialog = Some(crate::ui::unsaved::UnsavedChangesDialog {
-                editor: UnsavedEditorKind::PromptTemplate,
-                pending: PendingAction::SwitchItem { id: "new".into() },
-            });
-            return;
+        if self.is_template_dirty()
+            && let Err(err) = self.try_save_template_editor()
+        {
+            self.push_toast(err, None);
         }
         self.open_new_template_editor_force();
     }
@@ -2018,12 +2009,11 @@ impl AppState {
     }
 
     pub fn open_edit_template_editor(&mut self, id: i64) {
-        if self.is_template_dirty() && self.tpl_editor.as_ref().and_then(|e| e.id) != Some(id) {
-            self.unsaved_dialog = Some(crate::ui::unsaved::UnsavedChangesDialog {
-                editor: UnsavedEditorKind::PromptTemplate,
-                pending: PendingAction::SwitchItem { id: id.to_string() },
-            });
-            return;
+        if self.is_template_dirty()
+            && self.tpl_editor.as_ref().and_then(|e| e.id) != Some(id)
+            && let Err(err) = self.try_save_template_editor()
+        {
+            self.push_toast(err, None);
         }
         self.open_edit_template_editor_force(id);
     }
@@ -2064,7 +2054,9 @@ impl AppState {
     }
 
     pub fn save_template_editor(&mut self) {
-        let _ = self.try_save_template_editor();
+        if let Err(err) = self.try_save_template_editor() {
+            self.push_toast(err, None);
+        }
     }
 
     pub fn try_save_template_editor(&mut self) -> Result<(), String> {

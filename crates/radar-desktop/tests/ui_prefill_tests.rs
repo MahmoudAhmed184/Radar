@@ -273,21 +273,19 @@ fn already_applied_confirm_missing_template_and_templates_tab_dirty_guard() {
             .open_templates_tab
     );
 
-    // DirtyEditor guard on Settings -> Templates editor.
-    s.open_settings(SettingsTab::Templates);
+    // Leaving Settings -> Prefill auto-saves dirty default template editor without a dialog.
+    s.open_settings(SettingsTab::Prefill);
     s.open_new_default_template_editor();
     s.default_tpl_editor.as_mut().unwrap().name = rune::TextEdit::new("Draft Name");
     s.request_switch_settings_tab(SettingsTab::Appearance);
-    assert!(s.unsaved_dialog.is_some());
-    assert_eq!(s.settings_tab, SettingsTab::Templates);
-    s.resolve_unsaved_discard();
+    assert!(s.unsaved_dialog.is_none());
     assert_eq!(s.settings_tab, SettingsTab::Appearance);
 }
 
 #[test]
 fn templates_tab_copy_does_not_leak_internal_table_names() {
     let mut s = demo_state();
-    s.open_settings(SettingsTab::Templates);
+    s.open_settings(SettingsTab::Prefill);
     let mut rt = Runtime::new(s, view, (1280.0, 800.0), Env::default());
     for _ in 0..3 {
         rt.frame(1.0 / 60.0);
@@ -412,47 +410,52 @@ fn preview_shows_computed_bid_delivery_and_skip_reasons() {
 }
 
 #[test]
-fn settings_templates_pricing_unsaved_guard_validation_and_clamping() {
+fn settings_templates_pricing_instant_save_validation_and_clamping() {
     let mut s = demo_state();
-    s.open_settings(SettingsTab::Templates);
-    assert!(!s.is_prefill_settings_dirty());
+    s.open_settings(SettingsTab::Prefill);
+    assert_eq!(s.prefill_settings.price_position_pct, 0);
+    assert_eq!(s.prefill_settings.extra_days, 0);
 
-    // Edit then undo clears dirty automatically.
+    // Transient valid typing saves immediately.
     s.prefill_price_pct_input = rune::TextEdit::new("40");
-    assert!(s.is_prefill_settings_dirty());
-    s.prefill_price_pct_input = rune::TextEdit::new("0");
-    assert!(!s.is_prefill_settings_dirty());
+    s.save_prefill_settings_instant(false);
+    assert_eq!(s.prefill_settings.price_position_pct, 40);
 
-    // Dirty pricing settings block tab switching via #35 dialog.
+    // Transient invalid typing leaves saved value untouched without reverting mid-keystroke.
     s.prefill_price_pct_input = rune::TextEdit::new("abc");
+    s.save_prefill_settings_instant(false);
+    assert_eq!(s.prefill_settings.price_position_pct, 40);
+    assert_eq!(s.prefill_price_pct_input.text, "abc");
+
+    // Switching tabs flushes: reverts invalid input, toasts error, and switches without blocking dialog.
     s.request_switch_settings_tab(SettingsTab::Appearance);
-    assert!(s.unsaved_dialog.is_some());
-    assert_eq!(s.settings_tab, SettingsTab::Templates);
+    assert!(s.unsaved_dialog.is_none());
+    assert_eq!(s.settings_tab, SettingsTab::Appearance);
+    assert_eq!(s.prefill_settings.price_position_pct, 40);
+    assert_eq!(s.prefill_price_pct_input.text, "40");
+    assert!(
+        s.pending_toasts_snapshot()
+            .iter()
+            .any(|t| t.message.contains("Price position"))
+    );
 
-    // Invalid input keeps user on Templates with error message.
-    s.resolve_unsaved_save();
-    assert_eq!(s.settings_tab, SettingsTab::Templates);
-    assert!(s.prefill_settings_error.is_some());
-
-    // Out-of-range numeric values clamp on Save and resume tab switch.
+    // Out-of-range numeric values clamp on save/leave and normalize text inputs.
+    s.open_settings(SettingsTab::Prefill);
     s.prefill_price_pct_input = rune::TextEdit::new("150");
     s.prefill_extra_days_input = rune::TextEdit::new("120");
     s.request_switch_settings_tab(SettingsTab::Appearance);
-    assert!(s.unsaved_dialog.is_some());
-    s.resolve_unsaved_save();
+    assert!(s.unsaved_dialog.is_none());
     assert_eq!(s.settings_tab, SettingsTab::Appearance);
     assert_eq!(s.prefill_settings.price_position_pct, 100);
     assert_eq!(s.prefill_settings.extra_days, 90);
     assert_eq!(s.prefill_price_pct_input.text, "100");
     assert_eq!(s.prefill_extra_days_input.text, "90");
-    assert!(!s.is_prefill_settings_dirty());
 
-    // Discard reverts edited values back to saved snapshot and closes Settings.
-    s.open_settings(SettingsTab::Templates);
+    // Closing Settings flushes edited values cleanly with no dialog.
+    s.open_settings(SettingsTab::Prefill);
     s.prefill_extra_days_input = rune::TextEdit::new("12");
     s.request_close_settings();
-    assert!(s.unsaved_dialog.is_some());
-    s.resolve_unsaved_discard();
+    assert!(s.unsaved_dialog.is_none());
     assert!(!s.settings_open);
-    assert_eq!(s.prefill_extra_days_input.text, "90");
+    assert_eq!(s.prefill_settings.extra_days, 12);
 }

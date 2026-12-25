@@ -11,7 +11,7 @@ use radar_core::{
 };
 use rune::{Direction, El, Tx, col, el, icon, row, spacer, text};
 use rune_kit::{
-    Badge, BadgeVariant, Button, ButtonVariant, Callout, Checkbox, ControlSize, Dialog, Divider,
+    Badge, BadgeVariant, Button, ButtonVariant, Checkbox, ControlSize, Dialog, Divider,
     Field, IconButton, IconButtonVariant, Kit, Placement, Popover, SegmentedControl, Select,
     SelectAppearance, SelectOption, Switch, TextArea, TextInput,
 };
@@ -20,10 +20,10 @@ use rune_theme_opencode::icons as ic;
 /// Compact icon-only **Prompt** split button in the Inbox reading pane top bar (#21).
 ///
 /// - Main segment runs the active prompt template (copying rendered prompt via `PromptActionSink`),
-///   or opens Add template when zero templates exist.
+///   or opens Add prompt when zero templates exist.
 /// - Permanent vertical divider separates main action and chevron menu toggle.
 /// - Dropdown lists saved prompt templates (checkmark on active, inline edit icon without running),
-///   followed by **Add template** and **Manage prompts…**.
+///   followed by **Add prompt** and **Manage prompts…**.
 pub fn prompt_split_button(s: &AppState, job_id: i64, k: &Kit, layer: &mut Vec<El>) -> El {
     let active_tpl = s.active_prompt_template();
     let active_id = active_tpl.map(|t| t.id);
@@ -168,7 +168,7 @@ pub fn prompt_split_button(s: &AppState, job_id: i64, k: &Kit, layer: &mut Vec<E
         .child(el().py(2.0).child(Divider::horizontal().build(k)))
         .child(split_menu_item(
             "prompt-menu-add-template",
-            "Add template",
+            "Add prompt",
             &ic::PLUS,
             k,
             |st: &mut AppState| {
@@ -183,7 +183,7 @@ pub fn prompt_split_button(s: &AppState, job_id: i64, k: &Kit, layer: &mut Vec<E
             k,
             |st: &mut AppState| {
                 st.prompt_menu_open = false;
-                st.open_settings(SettingsTab::Drafting);
+                st.open_settings(SettingsTab::Prompts);
             },
         ));
 
@@ -205,16 +205,10 @@ pub fn prompt_split_button(s: &AppState, job_id: i64, k: &Kit, layer: &mut Vec<E
     split_el
 }
 
-/// Settings -> Drafting pane (`#12`, `#14`, `#21`) matching the exact grouped-row layout
-/// of every other Settings tab by reusing `settings::{group_card, setting_row, section_header}`.
-pub fn pane(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
+/// Settings -> Connections pane (`#12`, `#14`, `#33`): default drafting mode, Gemini API,
+/// browser bridge, and standing consent.
+pub fn connections_pane(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
     let pill_k = pill_kit(k, 26.0, 12.0);
-
-    let privacy_notice = Callout::info()
-        .title("Gemini Free Tier privacy notice")
-        .description("Google's Free Tier terms permit prompts and responses to be used to improve Google products. Keep client NDAs and credentials out of prompts.")
-        .build(k)
-        .key("settings-gemini-privacy-notice");
 
     // --- Drafting defaults ---
     let mode_options = [
@@ -377,7 +371,7 @@ pub fn pane(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
                         TextInput::new(&s.gemini_base_url_input)
                             .label("Custom Gemini base URL")
                             .placeholder(DEFAULT_GEMINI_BASE_URL)
-                            .width(Some(210.0))
+                            .width(Some(260.0))
                             .on_edit(|st: &mut AppState| &mut st.gemini_base_url_input)
                             .build(k)
                             .key("gemini-base-url-input"),
@@ -579,6 +573,118 @@ pub fn pane(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
         ],
     );
 
+    // --- Standing consent (#33, local-only opt-in) ---
+    let (consent_provider_id, consent_model, consent_key_rev, consent_base_url) =
+        s.active_standing_consent_binding();
+    let consent_provider_label = s.active_standing_consent_provider_label();
+    let consent_valid = s.is_active_standing_consent_valid();
+    let consent_base_display = consent_base_url
+        .as_deref()
+        .unwrap_or(DEFAULT_GEMINI_BASE_URL);
+    let consent_endpoint_label = if consent_provider_id == "gemini" {
+        if consent_base_url.is_some() {
+            format!("Custom base URL: {consent_base_display}")
+        } else {
+            format!("Base URL: Default ({DEFAULT_GEMINI_BASE_URL})")
+        }
+    } else {
+        "Base URL: Browser session (no API endpoint)".to_string()
+    };
+    let binding_prefix = if consent_valid {
+        "Bound to"
+    } else {
+        "Will bind to"
+    };
+    let consent_desc = format!(
+        "{binding_prefix}: {consent_provider_label} · model {consent_model} · {consent_endpoint_label} · key rev {consent_key_rev}. \
+         When enabled, qualifying jobs without a saved draft send public project text and your selected persona without a preview step and may incur provider charges. Manual submission stays required."
+    );
+    let mut consent_controls = row().gap(8.0).center_y();
+    if consent_valid {
+        consent_controls = consent_controls.child(
+            Button::new("Withdraw consent")
+                .variant(ButtonVariant::Danger)
+                .control_size(ControlSize::Small)
+                .on_press(|st: &mut AppState| st.withdraw_standing_consent_now())
+                .build(k)
+                .key("standing-consent-withdraw-btn"),
+        );
+    }
+    consent_controls = consent_controls.child(
+        Switch::new(consent_valid)
+            .key("standing-consent-toggle")
+            .label("Standing consent")
+            .hide_label()
+            .on_toggle(|st: &mut AppState| st.toggle_standing_consent())
+            .build(k),
+    );
+    let consent_status_note = if consent_valid {
+        "Active for this exact provider, model, key revision, and base URL. Cleared automatically on any change or settings import."
+    } else {
+        "Off by default. Cleared automatically if provider, model, key revision, or custom base URL changes, and never enabled by settings import."
+    };
+    let consent_card = group_card(
+        k,
+        vec![
+            setting_row(
+                "One-click generation without preview",
+                Some(consent_status_note),
+                consent_controls,
+                k,
+            ),
+            setting_row(
+                "Bound provider disclosure",
+                Some(&consent_desc),
+                Badge::new(if consent_valid { "Active" } else { "Off" })
+                    .variant(if consent_valid {
+                        BadgeVariant::Warning
+                    } else {
+                        BadgeVariant::Subtle
+                    })
+                    .build(k)
+                    .key("standing-consent-status-badge"),
+                k,
+            ),
+        ],
+    );
+
+
+    col()
+        .w_full()
+        .gap(18.0)
+        .child(
+            col()
+                .w_full()
+                .gap(8.0)
+                .child(section_header("Defaults", None, k))
+                .child(defaults_card),
+        )
+        .child(
+            col()
+                .key("settings-standing-consent-section")
+                .w_full()
+                .gap(8.0)
+                .child(section_header("Standing consent", None, k))
+                .child(consent_card),
+        )
+        .child(
+            col()
+                .w_full()
+                .gap(8.0)
+                .child(section_header("Gemini API", None, k))
+                .child(gemini_card),
+        )
+        .child(
+            col()
+                .w_full()
+                .gap(8.0)
+                .child(section_header("Browser bridge", None, k))
+                .child(bridge_card),
+        )
+}
+
+/// Settings -> Prompts pane (`#21`, `#31`): prompt templates, system prompts, and writing personas.
+pub fn pane(s: &AppState, k: &Kit, _layer: &mut Vec<El>) -> El {
     // --- System prompts ---
     let sp_rows: Vec<El> = if s.system_prompts.is_empty() {
         vec![setting_row(
@@ -702,37 +808,68 @@ pub fn pane(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
             .collect()
     };
 
-    // --- Scoring & prefill policy (#23, prefill-only per ADR 0001 C2) ---
-    let scoring_dirty = s.is_scoring_policy_dirty();
-    let mut scoring_actions = row().gap(6.0).center_y();
-    if scoring_dirty {
-        scoring_actions = scoring_actions.child(
-            Badge::new("Unsaved")
-                .variant(BadgeVariant::Warning)
-                .build(k)
-                .key("scoring-policy-unsaved-badge"),
-        );
-    }
-    scoring_actions = scoring_actions
+
+    col()
+        .w_full()
+        .gap(18.0)
         .child(
-            Button::new("Reset")
-                .variant(ButtonVariant::Ghost)
-                .control_size(ControlSize::Small)
-                .disabled(!scoring_dirty)
-                .on_press(|st: &mut AppState| st.discard_scoring_policy_edits())
-                .build(k)
-                .key("scoring-policy-reset-btn"),
+            col()
+                .w_full()
+                .gap(8.0)
+                .child(section_header(
+                    "Prompt templates",
+                    Some(
+                        row()
+                            .gap(6.0)
+                            .center_y()
+                            .child(
+                                Button::new("Restore defaults")
+                                    .variant(ButtonVariant::Ghost)
+                                    .control_size(ControlSize::Small)
+                                    .on_press(|st: &mut AppState| st.restore_default_prompts_now())
+                                    .build(k)
+                                    .key("restore-default-prompts-btn"),
+                            )
+                            .child(
+                                Button::new("New template")
+                                    .icon(&ic::PLUS)
+                                    .variant(ButtonVariant::Neutral)
+                                    .control_size(ControlSize::Small)
+                                    .on_press(|st: &mut AppState| st.open_new_template_editor())
+                                    .build(k)
+                                    .key("new-tpl-open-btn"),
+                            ),
+                    ),
+                    k,
+                ))
+                .child(group_card(k, tpl_rows)),
         )
         .child(
-            Button::new("Save")
-                .variant(ButtonVariant::Contrast)
-                .control_size(ControlSize::Small)
-                .disabled(!scoring_dirty)
-                .on_press(|st: &mut AppState| st.save_scoring_policy_now())
-                .build(k)
-                .key("scoring-policy-save-btn"),
-        );
+            col()
+                .w_full()
+                .gap(8.0)
+                .child(section_header(
+                    "System prompts",
+                    Some(
+                        Button::new("New prompt")
+                            .icon(&ic::PLUS)
+                            .variant(ButtonVariant::Neutral)
+                            .control_size(ControlSize::Small)
+                            .on_press(|st: &mut AppState| st.open_new_system_prompt_editor())
+                            .build(k)
+                            .key("new-sp-open-btn"),
+                    ),
+                    k,
+                ))
+                .child(group_card(k, sp_rows)),
+        )
+        .child(crate::ui::settings_templates::personas_section(s, k))
+}
 
+/// Scoring policy, freelancer hard gates, account quota, and decision audit log sections
+/// aggregated into Settings -> Prefill.
+pub(crate) fn prefill_policy_sections(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> Vec<El> {
+    // --- Scoring & prefill policy (#23, prefill-only per ADR 0001 C2; instant-save) ---
     let mut sp_select_opts = vec![SelectOption::new("default", "Active default prompt")];
     for sp in &s.system_prompts {
         sp_select_opts.push(SelectOption::new(sp.id.to_string(), sp.name.clone()));
@@ -756,6 +893,7 @@ pub fn pane(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
             } else {
                 id.parse::<i64>().ok()
             };
+            st.save_scoring_policy_instant(true);
         })
         .build(k, layer);
 
@@ -807,6 +945,8 @@ pub fn pane(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
                             .placeholder("80")
                             .width(Some(62.0))
                             .on_edit(|st: &mut AppState| &mut st.pol_min_score_input)
+                            .on_change(|st: &mut AppState, _| st.save_scoring_policy_instant(false))
+                            .on_submit(|st: &mut AppState, _| st.save_scoring_policy_instant(true))
                             .build(k)
                             .key("pol-min-score-input"),
                     )
@@ -817,6 +957,8 @@ pub fn pane(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
                             .placeholder("65")
                             .width(Some(62.0))
                             .on_edit(|st: &mut AppState| &mut st.pol_draft_threshold_input)
+                            .on_change(|st: &mut AppState, _| st.save_scoring_policy_instant(false))
+                            .on_submit(|st: &mut AppState, _| st.save_scoring_policy_instant(true))
                             .build(k)
                             .key("pol-draft-threshold-input"),
                     ),
@@ -834,6 +976,8 @@ pub fn pane(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
                             .placeholder("40")
                             .width(Some(62.0))
                             .on_edit(|st: &mut AppState| &mut st.pol_min_hiring_rate_input)
+                            .on_change(|st: &mut AppState, _| st.save_scoring_policy_instant(false))
+                            .on_submit(|st: &mut AppState, _| st.save_scoring_policy_instant(true))
                             .build(k)
                             .key("pol-min-hiring-rate-input"),
                     )
@@ -844,6 +988,8 @@ pub fn pane(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
                             .placeholder("30")
                             .width(Some(62.0))
                             .on_edit(|st: &mut AppState| &mut st.pol_min_age_days_input)
+                            .on_change(|st: &mut AppState, _| st.save_scoring_policy_instant(false))
+                            .on_submit(|st: &mut AppState, _| st.save_scoring_policy_instant(true))
                             .build(k)
                             .key("pol-min-age-days-input"),
                     )
@@ -864,6 +1010,8 @@ pub fn pane(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
                             .placeholder("3")
                             .width(Some(58.0))
                             .on_edit(|st: &mut AppState| &mut st.pol_daily_cap_input)
+                            .on_change(|st: &mut AppState, _| st.save_scoring_policy_instant(false))
+                            .on_submit(|st: &mut AppState, _| st.save_scoring_policy_instant(true))
                             .build(k)
                             .key("pol-daily-cap-input"),
                     )
@@ -874,6 +1022,8 @@ pub fn pane(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
                             .placeholder("180")
                             .width(Some(66.0))
                             .on_edit(|st: &mut AppState| &mut st.pol_cooldown_secs_input)
+                            .on_change(|st: &mut AppState, _| st.save_scoring_policy_instant(false))
+                            .on_submit(|st: &mut AppState, _| st.save_scoring_policy_instant(true))
                             .build(k)
                             .key("pol-cooldown-secs-input"),
                     )
@@ -894,6 +1044,8 @@ pub fn pane(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
                             .placeholder("5")
                             .width(Some(58.0))
                             .on_edit(|st: &mut AppState| &mut st.pol_credit_floor_input)
+                            .on_change(|st: &mut AppState, _| st.save_scoring_policy_instant(false))
+                            .on_submit(|st: &mut AppState, _| st.save_scoring_policy_instant(true))
                             .build(k)
                             .key("pol-credit-floor-input"),
                     )
@@ -904,6 +1056,8 @@ pub fn pane(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
                             .placeholder("3")
                             .width(Some(58.0))
                             .on_edit(|st: &mut AppState| &mut st.pol_active_limit_input)
+                            .on_change(|st: &mut AppState, _| st.save_scoring_policy_instant(false))
+                            .on_submit(|st: &mut AppState, _| st.save_scoring_policy_instant(true))
                             .build(k)
                             .key("pol-active-limit-input"),
                     )
@@ -922,6 +1076,8 @@ pub fn pane(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
                             .placeholder("open")
                             .width(Some(54.0))
                             .on_edit(|st: &mut AppState| &mut st.pol_max_open_input)
+                            .on_change(|st: &mut AppState, _| st.save_scoring_policy_instant(false))
+                            .on_submit(|st: &mut AppState, _| st.save_scoring_policy_instant(true))
                             .build(k)
                             .key("pol-max-open-input"),
                     )
@@ -931,6 +1087,8 @@ pub fn pane(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
                             .placeholder("prog")
                             .width(Some(54.0))
                             .on_edit(|st: &mut AppState| &mut st.pol_max_in_progress_input)
+                            .on_change(|st: &mut AppState, _| st.save_scoring_policy_instant(false))
+                            .on_submit(|st: &mut AppState, _| st.save_scoring_policy_instant(true))
                             .build(k)
                             .key("pol-max-in-progress-input"),
                     )
@@ -940,6 +1098,8 @@ pub fn pane(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
                             .placeholder("comm")
                             .width(Some(54.0))
                             .on_edit(|st: &mut AppState| &mut st.pol_max_comms_input)
+                            .on_change(|st: &mut AppState, _| st.save_scoring_policy_instant(false))
+                            .on_submit(|st: &mut AppState, _| st.save_scoring_policy_instant(true))
                             .build(k)
                             .key("pol-max-comms-input"),
                     )
@@ -949,6 +1109,8 @@ pub fn pane(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
                             .placeholder("bids")
                             .width(Some(54.0))
                             .on_edit(|st: &mut AppState| &mut st.pol_max_offers_input)
+                            .on_change(|st: &mut AppState, _| st.save_scoring_policy_instant(false))
+                            .on_submit(|st: &mut AppState, _| st.save_scoring_policy_instant(true))
                             .build(k)
                             .key("pol-max-offers-input"),
                     ),
@@ -965,6 +1127,7 @@ pub fn pane(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
                     .hide_label()
                     .on_toggle(|st: &mut AppState| {
                         st.pol_allow_new_client = !st.pol_allow_new_client;
+                        st.save_scoring_policy_instant(true);
                     })
                     .build(k),
                 k,
@@ -978,6 +1141,7 @@ pub fn pane(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
                     .hide_label()
                     .on_toggle(|st: &mut AppState| {
                         st.pol_allow_missing_client = !st.pol_allow_missing_client;
+                        st.save_scoring_policy_instant(true);
                     })
                     .build(k),
                 k,
@@ -991,6 +1155,7 @@ pub fn pane(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
                     .hide_label()
                     .on_toggle(|st: &mut AppState| {
                         st.pol_allow_missing_budget = !st.pol_allow_missing_budget;
+                        st.save_scoring_policy_instant(true);
                     })
                     .build(k),
                 k,
@@ -1006,6 +1171,8 @@ pub fn pane(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
                         .placeholder("3")
                         .width(Some(48.0))
                         .on_edit(|st: &mut AppState| &mut st.pol_style_limit_input)
+                        .on_change(|st: &mut AppState, _| st.save_scoring_policy_instant(false))
+                        .on_submit(|st: &mut AppState, _| st.save_scoring_policy_instant(true))
                         .build(k)
                         .key("pol-style-limit-input"),
                 ),
@@ -1021,13 +1188,16 @@ pub fn pane(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
             setting_row(
                 "Available for new projects",
                 Some(
-                    "Stage 1 rejects all jobs locally when turned off (personas live in Settings -> Templates)",
+                    "Stage 1 rejects all jobs locally when turned off (personas live in Settings -> Prompts)",
                 ),
                 Switch::new(s.fp_available)
                     .key("fp-available-toggle")
                     .label("Available for new projects")
                     .hide_label()
-                    .on_toggle(|st: &mut AppState| st.fp_available = !st.fp_available)
+                    .on_toggle(|st: &mut AppState| {
+                        st.fp_available = !st.fp_available;
+                        st.save_scoring_policy_instant(true);
+                    })
                     .build(k),
                 k,
             ),
@@ -1043,6 +1213,8 @@ pub fn pane(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
                             .placeholder("25")
                             .width(Some(76.0))
                             .on_edit(|st: &mut AppState| &mut st.fp_min_budget_input)
+                            .on_change(|st: &mut AppState, _| st.save_scoring_policy_instant(false))
+                            .on_submit(|st: &mut AppState, _| st.save_scoring_policy_instant(true))
                             .build(k)
                             .key("fp-min-budget-input"),
                     )
@@ -1053,6 +1225,8 @@ pub fn pane(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
                             .placeholder("optional")
                             .width(Some(76.0))
                             .on_edit(|st: &mut AppState| &mut st.fp_max_budget_input)
+                            .on_change(|st: &mut AppState, _| st.save_scoring_policy_instant(false))
+                            .on_submit(|st: &mut AppState, _| st.save_scoring_policy_instant(true))
                             .build(k)
                             .key("fp-max-budget-input"),
                     ),
@@ -1070,6 +1244,8 @@ pub fn pane(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
                             .placeholder("1")
                             .width(Some(54.0))
                             .on_edit(|st: &mut AppState| &mut st.fp_min_days_input)
+                            .on_change(|st: &mut AppState, _| st.save_scoring_policy_instant(false))
+                            .on_submit(|st: &mut AppState, _| st.save_scoring_policy_instant(true))
                             .build(k)
                             .key("fp-min-days-input"),
                     )
@@ -1080,6 +1256,8 @@ pub fn pane(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
                             .placeholder("90")
                             .width(Some(54.0))
                             .on_edit(|st: &mut AppState| &mut st.fp_max_days_input)
+                            .on_change(|st: &mut AppState, _| st.save_scoring_policy_instant(false))
+                            .on_submit(|st: &mut AppState, _| st.save_scoring_policy_instant(true))
                             .build(k)
                             .key("fp-max-days-input"),
                     )
@@ -1090,6 +1268,8 @@ pub fn pane(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
                             .placeholder("3")
                             .width(Some(48.0))
                             .on_edit(|st: &mut AppState| &mut st.fp_active_cap_input)
+                            .on_change(|st: &mut AppState, _| st.save_scoring_policy_instant(false))
+                            .on_submit(|st: &mut AppState, _| st.save_scoring_policy_instant(true))
                             .build(k)
                             .key("fp-active-cap-input"),
                     ),
@@ -1103,6 +1283,8 @@ pub fn pane(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
                     .placeholder("Rust, TypeScript, SQLite")
                     .width(Some(240.0))
                     .on_edit(|st: &mut AppState| &mut st.fp_target_skills_input)
+                    .on_change(|st: &mut AppState, _| st.save_scoring_policy_instant(false))
+                    .on_submit(|st: &mut AppState, _| st.save_scoring_policy_instant(true))
                     .build(k)
                     .key("fp-target-skills-input"),
                 k,
@@ -1115,6 +1297,8 @@ pub fn pane(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
                     .placeholder("ar, en")
                     .width(Some(160.0))
                     .on_edit(|st: &mut AppState| &mut st.fp_preferred_langs_input)
+                    .on_change(|st: &mut AppState, _| st.save_scoring_policy_instant(false))
+                    .on_submit(|st: &mut AppState, _| st.save_scoring_policy_instant(true))
                     .build(k)
                     .key("fp-preferred-langs-input"),
                 k,
@@ -1127,6 +1311,8 @@ pub fn pane(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
                     .placeholder("wordpress, wix")
                     .width(Some(240.0))
                     .on_edit(|st: &mut AppState| &mut st.fp_hard_exclusions_input)
+                    .on_change(|st: &mut AppState, _| st.save_scoring_policy_instant(false))
+                    .on_submit(|st: &mut AppState, _| st.save_scoring_policy_instant(true))
                     .build(k)
                     .key("fp-hard-exclusions-input"),
                 k,
@@ -1139,6 +1325,8 @@ pub fn pane(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
                     .placeholder("برمجة وتطوير")
                     .width(Some(240.0))
                     .on_edit(|st: &mut AppState| &mut st.fp_khamsat_cats_input)
+                    .on_change(|st: &mut AppState, _| st.save_scoring_policy_instant(false))
+                    .on_submit(|st: &mut AppState, _| st.save_scoring_policy_instant(true))
                     .build(k)
                     .key("fp-khamsat-cats-input"),
                 k,
@@ -1272,209 +1460,42 @@ pub fn pane(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
         group_card(k, audit_rows).key("scoring-audit-log-list")
     };
 
-    // --- Standing consent (#33, local-only opt-in) ---
-    let (consent_provider_id, consent_model, consent_key_rev, consent_base_url) =
-        s.active_standing_consent_binding();
-    let consent_provider_label = s.active_standing_consent_provider_label();
-    let consent_valid = s.is_active_standing_consent_valid();
-    let consent_base_display = consent_base_url
-        .as_deref()
-        .unwrap_or(DEFAULT_GEMINI_BASE_URL);
-    let consent_endpoint_label = if consent_provider_id == "gemini" {
-        if consent_base_url.is_some() {
-            format!("Custom base URL: {consent_base_display}")
-        } else {
-            format!("Base URL: Default ({DEFAULT_GEMINI_BASE_URL})")
-        }
-    } else {
-        "Base URL: Browser session (no API endpoint)".to_string()
-    };
-    let binding_prefix = if consent_valid {
-        "Bound to"
-    } else {
-        "Will bind to"
-    };
-    let consent_desc = format!(
-        "{binding_prefix}: {consent_provider_label} · model {consent_model} · {consent_endpoint_label} · key rev {consent_key_rev}. \
-         When enabled, qualifying jobs without a saved draft send public project text and your selected persona without a preview step and may incur provider charges. Manual submission stays required."
-    );
-    let mut consent_controls = row().gap(8.0).center_y();
-    if consent_valid {
-        consent_controls = consent_controls.child(
-            Button::new("Withdraw consent")
-                .variant(ButtonVariant::Danger)
-                .control_size(ControlSize::Small)
-                .on_press(|st: &mut AppState| st.withdraw_standing_consent_now())
-                .build(k)
-                .key("standing-consent-withdraw-btn"),
-        );
-    }
-    consent_controls = consent_controls.child(
-        Switch::new(consent_valid)
-            .key("standing-consent-toggle")
-            .label("Standing consent")
-            .hide_label()
-            .on_toggle(|st: &mut AppState| st.toggle_standing_consent())
-            .build(k),
-    );
-    let consent_status_note = if consent_valid {
-        "Active for this exact provider, model, key revision, and base URL. Cleared automatically on any change or settings import."
-    } else {
-        "Off by default. Cleared automatically if provider, model, key revision, or custom base URL changes, and never enabled by settings import."
-    };
-    let consent_card = group_card(
-        k,
-        vec![
-            setting_row(
-                "One-click generation without preview",
-                Some(consent_status_note),
-                consent_controls,
-                k,
-            ),
-            setting_row(
-                "Bound provider disclosure",
-                Some(&consent_desc),
-                Badge::new(if consent_valid { "Active" } else { "Off" })
-                    .variant(if consent_valid {
-                        BadgeVariant::Warning
-                    } else {
-                        BadgeVariant::Subtle
-                    })
-                    .build(k)
-                    .key("standing-consent-status-badge"),
-                k,
-            ),
-        ],
-    );
 
-    let mut scoring_section = col()
+    let scoring_section = col()
         .key("settings-scoring-policy-section")
         .w_full()
         .gap(8.0)
         .child(section_header(
             "Scoring & prefill policy",
-            Some(scoring_actions),
+            Some(
+                text("Saves automatically")
+                    .font(k.ty.small)
+                    .color(k.c.text_faint),
+            ),
             k,
         ))
         .child(policy_card);
-    if let Some(ref err) = s.scoring_policy_error {
-        scoring_section = scoring_section.child(
-            Callout::danger()
-                .role("alert")
-                .title(err.clone())
-                .build(k)
-                .key("scoring-policy-error"),
-        );
-    }
 
-    col()
-        .w_full()
-        .gap(18.0)
-        .child(privacy_notice)
-        .child(
-            col()
-                .w_full()
-                .gap(8.0)
-                .child(section_header("Defaults", None, k))
-                .child(defaults_card),
-        )
-        .child(
-            col()
-                .key("settings-standing-consent-section")
-                .w_full()
-                .gap(8.0)
-                .child(section_header("Standing consent", None, k))
-                .child(consent_card),
-        )
-        .child(
-            col()
-                .w_full()
-                .gap(8.0)
-                .child(section_header("Gemini API", None, k))
-                .child(gemini_card),
-        )
-        .child(
-            col()
-                .w_full()
-                .gap(8.0)
-                .child(section_header("Browser bridge", None, k))
-                .child(bridge_card),
-        )
-        .child(scoring_section)
-        .child(
-            col()
-                .key("settings-freelancer-profile-section")
-                .w_full()
-                .gap(8.0)
-                .child(section_header("Freelancer hard gates", None, k))
-                .child(profile_card),
-        )
-        .child(
-            col()
-                .key("settings-quota-readout-section")
-                .w_full()
-                .gap(8.0)
-                .child(section_header("Account quota & staleness", None, k))
-                .child(quota_card),
-        )
-        .child(
-            col()
-                .w_full()
-                .gap(8.0)
-                .child(section_header("Decision audit log", None, k))
-                .child(audit_section),
-        )
-        .child(
-            col()
-                .w_full()
-                .gap(8.0)
-                .child(section_header(
-                    "System prompts",
-                    Some(
-                        Button::new("New prompt")
-                            .icon(&ic::PLUS)
-                            .variant(ButtonVariant::Neutral)
-                            .control_size(ControlSize::Small)
-                            .on_press(|st: &mut AppState| st.open_new_system_prompt_editor())
-                            .build(k)
-                            .key("new-sp-open-btn"),
-                    ),
-                    k,
-                ))
-                .child(group_card(k, sp_rows)),
-        )
-        .child(
-            col()
-                .w_full()
-                .gap(8.0)
-                .child(section_header(
-                    "Prompt templates",
-                    Some(
-                        row()
-                            .gap(6.0)
-                            .center_y()
-                            .child(
-                                Button::new("Restore defaults")
-                                    .variant(ButtonVariant::Ghost)
-                                    .control_size(ControlSize::Small)
-                                    .on_press(|st: &mut AppState| st.restore_default_prompts_now())
-                                    .build(k)
-                                    .key("restore-default-prompts-btn"),
-                            )
-                            .child(
-                                Button::new("New template")
-                                    .icon(&ic::PLUS)
-                                    .variant(ButtonVariant::Neutral)
-                                    .control_size(ControlSize::Small)
-                                    .on_press(|st: &mut AppState| st.open_new_template_editor())
-                                    .build(k)
-                                    .key("new-tpl-open-btn"),
-                            ),
-                    ),
-                    k,
-                ))
-                .child(group_card(k, tpl_rows)),
-        )
+    vec![
+        scoring_section,
+        col()
+            .key("settings-freelancer-profile-section")
+            .w_full()
+            .gap(8.0)
+            .child(section_header("Freelancer hard gates", None, k))
+            .child(profile_card),
+        col()
+            .key("settings-quota-readout-section")
+            .w_full()
+            .gap(8.0)
+            .child(section_header("Account quota & staleness", None, k))
+            .child(quota_card),
+        col()
+            .w_full()
+            .gap(8.0)
+            .child(section_header("Decision audit log", None, k))
+            .child(audit_section),
+    ]
 }
 
 /// Focused modal dialog for creating or editing a `SystemPrompt`.
@@ -1488,7 +1509,7 @@ pub fn build_system_prompt_editor(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
         "New System Prompt"
     };
 
-    let mut body = col()
+    let body = col()
         .w_full()
         .gap(12.0)
         .child(
@@ -1556,16 +1577,6 @@ pub fn build_system_prompt_editor(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
                         .color(k.c.text_muted),
                 ),
         );
-
-    if let Some(ref err) = ed.error {
-        body = body.child(
-            Callout::danger()
-                .role("alert")
-                .title(err.clone())
-                .build(k)
-                .key("sp-editor-error"),
-        );
-    }
 
     let footer = row()
         .w_full()
@@ -1670,7 +1681,7 @@ pub fn build_template_editor(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
         );
     }
 
-    let mut body = col()
+    let body = col()
         .w_full()
         .gap(12.0)
         .child(
@@ -1765,16 +1776,6 @@ pub fn build_template_editor(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
                 )
                 .build(k),
         );
-
-    if let Some(ref err) = ed.error {
-        body = body.child(
-            Callout::danger()
-                .role("alert")
-                .title(err.clone())
-                .build(k)
-                .key("tpl-editor-error"),
-        );
-    }
 
     let footer = row()
         .w_full()

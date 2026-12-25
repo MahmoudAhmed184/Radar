@@ -1,5 +1,4 @@
 use crate::engine::ServerConnectionState;
-use crate::signalr_client::SignalRConnectionState;
 use crate::ui::inbox::format_relative_time;
 use crate::ui::state::{AppState, SettingsTab};
 use crate::ui::theme::{
@@ -12,7 +11,7 @@ use radar_core::{
 };
 use rune::{El, ScrollSpec, TextEdit, Tx, col, el, icon, row, spacer, text};
 use rune_kit::{
-    Badge, BadgeVariant, Button, ButtonVariant, Callout, ControlSize, Dialog, Divider, IconButton,
+    Badge, BadgeVariant, Button, ButtonVariant, ControlSize, Dialog, Divider, IconButton,
     IconButtonVariant, Keybind, Kit, ScrollBar, SegmentedControl, Spinner, Switch, TextInput,
 };
 use rune_theme_opencode::icons as ic;
@@ -109,38 +108,6 @@ fn format_source_line(
             "Disabled on desktop"
         };
         return ("Disabled".into(), detail.into());
-    }
-    if s.monitoring_mode == MonitoringMode::SignalR && !local_on {
-        return match &s.signalr_state {
-            SignalRConnectionState::NotConfigured => (
-                "Not configured".into(),
-                "Set a SignalR server URL in Server".into(),
-            ),
-            SignalRConnectionState::Disconnected => (
-                "Disconnected".into(),
-                "Waiting to connect to SignalR server".into(),
-            ),
-            SignalRConnectionState::Connecting { .. } => {
-                ("Connecting…".into(), "Awaiting SignalR handshake".into())
-            }
-            SignalRConnectionState::Error { .. } => {
-                ("Unavailable".into(), "SignalR server unreachable".into())
-            }
-            SignalRConnectionState::Connected { providers, .. } => {
-                if !providers.contains(&plat) {
-                    (
-                        "Not provided".into(),
-                        "Not provided by SignalR server · enable Local IP to scrape".into(),
-                    )
-                } else {
-                    let count = s.signalr_job_counts.get(&plat).copied().unwrap_or(0);
-                    (
-                        "SignalR live".into(),
-                        format!("Provided by SignalR server · {count} stored"),
-                    )
-                }
-            }
-        };
     }
     if s.monitoring_mode == MonitoringMode::Local {
         if !local_on {
@@ -256,11 +223,12 @@ fn tab_icon(tab: SettingsTab) -> &'static rune::Icon {
     match tab {
         SettingsTab::Appearance => &ic::APPEARANCE,
         SettingsTab::Notifications => &ic::NOTIFICATIONS,
-        SettingsTab::Server => &ic::SERVER,
         SettingsTab::Sources => &ic::GLOBE,
+        SettingsTab::Server => &ic::SERVER,
         SettingsTab::Storage => &ic::LOCK,
-        SettingsTab::Templates => &ic::FILE_DOCUMENT,
-        SettingsTab::Drafting => &ic::SLIDERS,
+        SettingsTab::Connections => &ic::LINK,
+        SettingsTab::Prompts => &ic::PROMPT,
+        SettingsTab::Prefill => &ic::FILE_DOCUMENT,
     }
 }
 
@@ -303,6 +271,75 @@ fn appearance_pane(s: &AppState, k: &Kit) -> El {
 }
 
 fn notifications_pane(s: &AppState, k: &Kit) -> El {
+    let platform_alert_rows: Vec<El> = Platform::ALL
+        .into_iter()
+        .map(|plat| {
+            let platform_enabled = s.is_platform_enabled(plat);
+            let alerts_muted = s.is_platform_alerts_muted(plat);
+            let alerts_toggle_key = match plat {
+                Platform::Mostaql => "src-alerts-mostaql",
+                Platform::Khamsat => "src-alerts-khamsat",
+                Platform::Nafezly => "src-alerts-nafezly",
+                Platform::Kafiil => "src-alerts-kafiil",
+            };
+            let desc = if !platform_enabled {
+                "Platform disabled in Sources"
+            } else if alerts_muted {
+                "Alerts muted"
+            } else {
+                "Alerts active"
+            };
+            row()
+                .key(format!("notif-alert-row-{}", plat.as_str()))
+                .w_full()
+                .min_w(0.0)
+                .px(16.0)
+                .py(12.0)
+                .gap(16.0)
+                .center_y()
+                .opacity(if platform_enabled { 1.0 } else { 0.55 })
+                .child(
+                    row()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(12.0)
+                        .center_y()
+                        .child(platform_tile(plat, 18.0, k))
+                        .child(
+                            col()
+                                .gap(2.0)
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .child(
+                                    text(plat.display_name())
+                                        .font(k.ty.ui_medium)
+                                        .color(if platform_enabled {
+                                            k.c.text_base
+                                        } else {
+                                            k.c.text_muted
+                                        })
+                                        .single_line(),
+                                )
+                                .child(
+                                    text(desc)
+                                        .font(k.ty.small)
+                                        .color(k.c.text_faint)
+                                        .truncate(),
+                                ),
+                        ),
+                )
+                .child(
+                    Switch::new(!alerts_muted)
+                        .key(alerts_toggle_key)
+                        .label(format!("{} alerts", plat.display_name()))
+                        .hide_label()
+                        .disabled(!platform_enabled)
+                        .on_toggle(move |st: &mut AppState| st.toggle_platform_alerts_muted(plat))
+                        .build(k),
+                )
+        })
+        .collect();
+
     let window_controls = row()
         .gap(6.0)
         .center_y()
@@ -358,56 +395,74 @@ fn notifications_pane(s: &AppState, k: &Kit) -> El {
         ),
     };
 
-    group_card(
-        k,
-        vec![
-            setting_row(
-                "Desktop alerts",
-                Some(&desktop_alerts_desc),
-                Switch::new(!s.alerts_paused)
-                    .key("settings-alerts-toggle")
-                    .label("Desktop alerts")
-                    .hide_label()
-                    .on_toggle(|st: &mut AppState| st.toggle_alerts_paused())
-                    .build(k),
-                k,
-            ),
-            setting_row(
-                "Quiet hours (Cairo time)",
-                Some("Mute popups overnight; never replay"),
-                Switch::new(s.quiet_hours.enabled)
-                    .key("quiet-toggle")
-                    .label("Quiet hours enabled")
-                    .hide_label()
-                    .on_toggle(|st: &mut AppState| {
-                        st.quiet_hours.enabled = !st.quiet_hours.enabled;
-                        st.save_quiet_hours();
-                    })
-                    .build(k),
-                k,
-            ),
-            setting_row("Silent window", None, window_controls, k),
-            setting_row(
-                "Test delivery",
-                Some("Bypasses pause, quiet hours, and filter profiles"),
-                test_btn,
-                k,
-            ),
-        ],
-    )
+    col()
+        .w_full()
+        .min_w(0.0)
+        .gap(20.0)
+        .child(
+            col()
+                .w_full()
+                .min_w(0.0)
+                .gap(12.0)
+                .child(section_header("Platform alerts", None, k))
+                .child(group_card(k, platform_alert_rows)),
+        )
+        .child(
+            col()
+                .w_full()
+                .min_w(0.0)
+                .gap(12.0)
+                .child(section_header("Delivery", None, k))
+                .child(group_card(
+                    k,
+                    vec![
+                        setting_row(
+                            "Desktop alerts",
+                            Some(&desktop_alerts_desc),
+                            Switch::new(!s.alerts_paused)
+                                .key("settings-alerts-toggle")
+                                .label("Desktop alerts")
+                                .hide_label()
+                                .on_toggle(|st: &mut AppState| st.toggle_alerts_paused())
+                                .build(k),
+                            k,
+                        ),
+                        setting_row(
+                            "Quiet hours (Cairo time)",
+                            Some("Mute popups overnight; never replay"),
+                            Switch::new(s.quiet_hours.enabled)
+                                .key("quiet-toggle")
+                                .label("Quiet hours enabled")
+                                .hide_label()
+                                .on_toggle(|st: &mut AppState| {
+                                    st.quiet_hours.enabled = !st.quiet_hours.enabled;
+                                    st.save_quiet_hours();
+                                })
+                                .build(k),
+                            k,
+                        ),
+                        setting_row("Silent window", None, window_controls, k),
+                        setting_row(
+                            "Test delivery",
+                            Some("Bypasses pause, quiet hours, and filter profiles"),
+                            test_btn,
+                            k,
+                        ),
+                    ],
+                )),
+        )
 }
 
 fn server_pane(s: &AppState, k: &Kit) -> El {
     let mode_pill_k = pill_kit(k, 28.0, 12.0);
     let mode_seg = SegmentedControl::new(
-        &["Radar server", "SignalR server", "Local"],
+        &["Radar server", "Local"],
         Some(s.monitoring_mode.index()),
     )
     .key("monitoring-mode-seg")
     .label("Monitoring mode")
     .segment_key(0, "mode-radar")
-    .segment_key(1, "mode-signalr")
-    .segment_key(2, "mode-local")
+    .segment_key(1, "mode-local")
     .fit()
     .on_pick(|st: &mut AppState, i: usize, _: &mut Tx| {
         st.set_monitoring_mode(MonitoringMode::from_index(i));
@@ -426,7 +481,6 @@ fn server_pane(s: &AppState, k: &Kit) -> El {
 
     match s.monitoring_mode {
         MonitoringMode::Radar => stack = stack.child(radar_server_section(s, k)),
-        MonitoringMode::SignalR => stack = stack.child(signalr_server_section(s, k)),
         MonitoringMode::Local => stack = stack.child(local_mode_section(s, k)),
     }
     stack
@@ -451,7 +505,7 @@ fn radar_server_section(s: &AppState, k: &Kit) -> El {
         ServerConnectionState::Disconnected => "Disconnected".into(),
     };
 
-    let url_controls = row()
+    let mut url_controls = row()
         .gap(6.0)
         .center_y()
         .child(
@@ -483,6 +537,17 @@ fn radar_server_section(s: &AppState, k: &Kit) -> El {
             .build(k)
             .key("server-url-save"),
         );
+    if matches!(s.connection_state, ServerConnectionState::Error { .. }) {
+        url_controls = url_controls.child(
+            Button::new("Retry")
+                .icon(&ic::REFRESH)
+                .variant(ButtonVariant::Neutral)
+                .control_size(ControlSize::Regular)
+                .on_press(|st: &mut AppState| st.retry_server_connect())
+                .build(k)
+                .key("server-retry-btn"),
+        );
+    }
 
     let schedule_controls = row()
         .gap(6.0)
@@ -513,226 +578,116 @@ fn radar_server_section(s: &AppState, k: &Kit) -> El {
                 .key("server-schedule-save"),
         );
 
-    let mut stack = col().w_full().gap(12.0);
-    if let Some(err) = &s.server_url_error {
-        stack = stack.child(
-            Callout::danger()
-                .role("alert")
-                .title("Invalid server URL")
-                .description(err.clone())
-                .wrap_anywhere()
-                .build(k)
-                .key("server-url-error-callout"),
-        );
-    } else if let ServerConnectionState::Error { url, message } = &s.connection_state {
-        stack = stack.child(
-            Callout::danger()
-                .role("alert")
-                .title(if url.is_empty() {
-                    "Cannot reach remote server".to_string()
-                } else {
-                    format!("Cannot reach {url}")
-                })
-                .description(message.clone())
-                .wrap_anywhere()
-                .trailing(
-                    Button::new("Retry")
-                        .icon(&ic::REFRESH)
-                        .variant(ButtonVariant::Neutral)
-                        .on_press(|st: &mut AppState| st.retry_server_connect())
-                        .build(k)
-                        .key("server-retry-btn"),
-                )
-                .build(k)
-                .key("server-error-callout"),
-        );
-    } else if let (ServerConnectionState::Connected { .. }, Some(snap)) =
-        (&s.connection_state, &s.server_health)
-        && !snap.config.global_paused
-        && !is_within_cairo_window(
-            snap.server_time,
-            &snap.config.window_start_eet,
-            &snap.config.window_end_eet,
-        )
-    {
-        stack = stack.child(
-            Callout::info()
-                .role("status")
-                .title("Outside server scrape window")
-                .description(format!(
-                    "Scheduled for {}–{} Cairo time",
-                    snap.config.window_start_eet, snap.config.window_end_eet
-                ))
-                .build(k)
-                .key("server-window-callout"),
-        );
-    }
+    let stack = col().w_full().gap(12.0);
 
-    stack.child(group_card(
-        k,
-        vec![
-            setting_row("Tailscale endpoint", Some(&url_desc), url_controls, k),
-            setting_row(
-                "Remote scraping",
-                Some(if server_paused {
-                    "Scraping is currently paused"
-                } else {
-                    "Pause all server polling"
-                }),
-                Button::new(if server_paused {
-                    "Resume server"
-                } else {
-                    "Pause server"
-                })
-                .variant(if server_paused {
-                    ButtonVariant::Contrast
-                } else {
-                    ButtonVariant::Neutral
-                })
-                .control_size(ControlSize::Regular)
-                .on_press(|st: &mut AppState| st.toggle_server_pause())
-                .build(k)
-                .key("server-pause-toggle"),
-                k,
-            ),
-            setting_row("12h Cairo time window", None, schedule_controls, k),
-        ],
-    ))
-}
-
-fn signalr_server_section(s: &AppState, k: &Kit) -> El {
-    let is_connecting = matches!(s.signalr_state, SignalRConnectionState::Connecting { .. });
-    let (status_text, provider_summary) = match &s.signalr_state {
-        SignalRConnectionState::NotConfigured => (
-            "Not configured".to_string(),
-            "Enter a SignalR server base URL to connect".to_string(),
-        ),
-        SignalRConnectionState::Disconnected => (
-            "Disconnected".to_string(),
-            "Not yet connected to SignalR server".to_string(),
-        ),
-        SignalRConnectionState::Connecting { .. } => (
-            "Connecting…".to_string(),
-            "Checking /health and negotiating SignalR".to_string(),
-        ),
-        SignalRConnectionState::Error { .. } => (
-            "Connection error".to_string(),
-            "Will retry automatically with backoff".to_string(),
-        ),
-        SignalRConnectionState::Connected { providers, .. } => {
-            let names: Vec<&'static str> = Platform::ALL
-                .into_iter()
-                .filter(|p| providers.contains(p))
-                .map(Platform::display_name)
-                .collect();
-            let summary = if names.is_empty() {
-                "None advertised".to_string()
-            } else {
-                names.join(", ")
+    let local_ip_rows: Vec<El> = Platform::ALL
+        .into_iter()
+        .map(|plat| {
+            let platform_enabled = s.is_platform_enabled(plat);
+            let (_, local_on) = s.platform_health_record(plat);
+            let local_toggle_key = match plat {
+                Platform::Mostaql => "fb-mostaql",
+                Platform::Khamsat => "fb-khamsat",
+                Platform::Nafezly => "fb-nafezly",
+                Platform::Kafiil => "fb-kafiil",
             };
-            ("Connected (SignalR WebSocket)".to_string(), summary)
-        }
-    };
-
-    let url_controls = row()
-        .gap(6.0)
-        .center_y()
-        .child(
-            TextInput::new(&s.signalr_url_input)
-                .label("SignalR server base URL")
-                .placeholder("http://100.64.0.2:5000")
-                .width(Some(240.0))
-                .invalid(s.signalr_url_error.is_some())
-                .on_edit(|st: &mut AppState| &mut st.signalr_url_input)
-                .on_change(|st: &mut AppState, _| st.signalr_url_error = None)
-                .on_submit(|st: &mut AppState, _| st.save_signalr_url())
-                .build(k)
-                .key("signalr-url"),
-        )
-        .child(
-            Button::new(if is_connecting {
-                "Connecting"
+            let desc = if !platform_enabled {
+                "Platform disabled in Sources"
+            } else if local_on {
+                "Scraping via local residential IP"
             } else {
-                "Connect"
-            })
-            .variant(ButtonVariant::Neutral)
-            .control_size(ControlSize::Regular)
-            .disabled(is_connecting)
-            .leading(if is_connecting {
-                Spinner::new().size(11.0).color(k.c.text_muted).build(k)
-            } else {
-                el().size(0.0, 0.0).a11y_hidden()
-            })
-            .on_press(|st: &mut AppState| st.save_signalr_url())
-            .build(k)
-            .key("signalr-url-save"),
-        );
-
-    let mut stack = col().w_full().gap(12.0);
-    if let Some(err) = &s.signalr_url_error {
-        stack = stack.child(
-            Callout::danger()
-                .role("alert")
-                .title("Invalid SignalR server URL")
-                .description(err.clone())
-                .wrap_anywhere()
-                .build(k)
-                .key("signalr-url-error-callout"),
-        );
-    } else if let SignalRConnectionState::Error { url, message } = &s.signalr_state {
-        stack = stack.child(
-            Callout::danger()
-                .role("alert")
-                .title(if url.is_empty() {
-                    "Cannot reach SignalR server".to_string()
-                } else {
-                    format!("Cannot reach {url}")
-                })
-                .description(message.clone())
-                .wrap_anywhere()
-                .trailing(
-                    Button::new("Retry")
-                        .icon(&ic::REFRESH)
-                        .variant(ButtonVariant::Neutral)
-                        .on_press(|st: &mut AppState| st.save_signalr_url())
-                        .build(k)
-                        .key("signalr-retry-btn"),
+                "Using Radar server"
+            };
+            row()
+                .key(format!("server-local-ip-row-{}", plat.as_str()))
+                .w_full()
+                .min_w(0.0)
+                .px(16.0)
+                .py(12.0)
+                .gap(16.0)
+                .center_y()
+                .opacity(if platform_enabled { 1.0 } else { 0.55 })
+                .child(
+                    row()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(12.0)
+                        .center_y()
+                        .child(platform_tile(plat, 18.0, k))
+                        .child(
+                            col()
+                                .gap(2.0)
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .child(
+                                    text(plat.display_name())
+                                        .font(k.ty.ui_medium)
+                                        .color(if platform_enabled {
+                                            k.c.text_base
+                                        } else {
+                                            k.c.text_muted
+                                        })
+                                        .single_line(),
+                                )
+                                .child(
+                                    text(desc)
+                                        .font(k.ty.small)
+                                        .color(k.c.text_faint)
+                                        .truncate(),
+                                ),
+                        ),
                 )
-                .build(k)
-                .key("signalr-error-callout"),
-        );
-    }
+                .child(
+                    Switch::new(local_on)
+                        .key(local_toggle_key)
+                        .label(format!("{} local IP fallback", plat.display_name()))
+                        .hide_label()
+                        .disabled(!platform_enabled)
+                        .on_toggle(move |st: &mut AppState| st.toggle_local_scraper(plat))
+                        .build(k),
+                )
+        })
+        .collect();
 
     stack
         .child(group_card(
             k,
             vec![
+                setting_row("Tailscale endpoint", Some(&url_desc), url_controls, k),
                 setting_row(
-                    "SignalR server URL",
-                    Some("Base server URL only — do not append /jobNotificationHub"),
-                    url_controls,
+                    "Remote scraping",
+                    Some(if server_paused {
+                        "Scraping is currently paused"
+                    } else {
+                        "Pause all server polling"
+                    }),
+                    Button::new(if server_paused {
+                        "Resume server"
+                    } else {
+                        "Pause server"
+                    })
+                    .variant(if server_paused {
+                        ButtonVariant::Contrast
+                    } else {
+                        ButtonVariant::Neutral
+                    })
+                    .control_size(ControlSize::Regular)
+                    .on_press(|st: &mut AppState| st.toggle_server_pause())
+                    .build(k)
+                    .key("server-pause-toggle"),
                     k,
                 ),
-                setting_row(
-                    "SignalR status",
-                    Some(&status_text),
-                    text(provider_summary)
-                        .font(k.ty.small)
-                        .color(k.c.text_muted)
-                        .wrap(),
-                    k,
-                ),
+                setting_row("12h Cairo time window", None, schedule_controls, k),
             ],
         ))
         .child(
-            Callout::info()
-                .role("status")
-                .title("SignalR server feature scope")
-                .description(
-                    "Offline job catch-up, remote pause, and remote schedule controls are not supported by SignalR server. Your Radar server sync cursor stays frozen while in SignalR mode.",
-                )
-                .build(k)
-                .key("signalr-scope-callout"),
+            col()
+                .w_full()
+                .min_w(0.0)
+                .gap(8.0)
+                .pt(8.0)
+                .child(section_header("Local residential IP", None, k))
+                .child(group_card(k, local_ip_rows)),
         )
 }
 
@@ -849,11 +804,11 @@ fn sources_pane(s: &AppState, k: &Kit, now_ms: i64) -> El {
             } else {
                 format!("status-dot-{}", plat.as_str())
             };
-            let (alerts_toggle_key, local_toggle_key, enabled_toggle_key) = match plat {
-                Platform::Mostaql => ("src-alerts-mostaql", "fb-mostaql", "src-enabled-mostaql"),
-                Platform::Khamsat => ("src-alerts-khamsat", "fb-khamsat", "src-enabled-khamsat"),
-                Platform::Nafezly => ("src-alerts-nafezly", "fb-nafezly", "src-enabled-nafezly"),
-                Platform::Kafiil => ("src-alerts-kafiil", "fb-kafiil", "src-enabled-kafiil"),
+            let enabled_toggle_key = match plat {
+                Platform::Mostaql => "src-enabled-mostaql",
+                Platform::Khamsat => "src-enabled-khamsat",
+                Platform::Nafezly => "src-enabled-nafezly",
+                Platform::Kafiil => "src-enabled-kafiil",
             };
 
             let mut title_row = row()
@@ -912,54 +867,6 @@ fn sources_pane(s: &AppState, k: &Kit, now_ms: i64) -> El {
                         ),
                 );
 
-            let alerts_control = row()
-                .gap(6.0)
-                .center_y()
-                .opacity(if platform_enabled { 1.0 } else { 0.45 })
-                .child(
-                    text("Alerts")
-                        .font(k.ty.small)
-                        .color(if platform_enabled && !alerts_muted {
-                            k.c.text_muted
-                        } else {
-                            k.c.text_faint
-                        })
-                        .single_line(),
-                )
-                .child(
-                    Switch::new(!alerts_muted)
-                        .key(alerts_toggle_key)
-                        .label(format!("{} alerts", plat.display_name()))
-                        .hide_label()
-                        .disabled(!platform_enabled)
-                        .on_toggle(move |st: &mut AppState| st.toggle_platform_alerts_muted(plat))
-                        .build(k),
-                );
-
-            let local_ip_control = row()
-                .gap(6.0)
-                .center_y()
-                .opacity(if platform_enabled { 1.0 } else { 0.45 })
-                .child(
-                    text("Local IP")
-                        .font(k.ty.small)
-                        .color(if platform_enabled && local_on {
-                            k.c.text_muted
-                        } else {
-                            k.c.text_faint
-                        })
-                        .single_line(),
-                )
-                .child(
-                    Switch::new(local_on)
-                        .key(local_toggle_key)
-                        .label(format!("{} local IP fallback", plat.display_name()))
-                        .hide_label()
-                        .disabled(!platform_enabled)
-                        .on_toggle(move |st: &mut AppState| st.toggle_local_scraper(plat))
-                        .build(k),
-                );
-
             let enabled_control = row()
                 .gap(6.0)
                 .center_y()
@@ -982,24 +889,6 @@ fn sources_pane(s: &AppState, k: &Kit, now_ms: i64) -> El {
                         .build(k),
                 );
 
-            let trailing_controls = if s.monitoring_mode == MonitoringMode::Local {
-                row()
-                    .gap(12.0)
-                    .center_y()
-                    .child(alerts_control)
-                    .child(el().w(1.0).h(16.0).fill(k.c.border_muted).a11y_hidden())
-                    .child(enabled_control)
-            } else {
-                row()
-                    .gap(12.0)
-                    .center_y()
-                    .child(alerts_control)
-                    .child(el().w(1.0).h(16.0).fill(k.c.border_muted).a11y_hidden())
-                    .child(local_ip_control)
-                    .child(el().w(1.0).h(16.0).fill(k.c.border_muted).a11y_hidden())
-                    .child(enabled_control)
-            };
-
             let mut item = col()
                 .key(format!("health-row-{}", plat.as_str()))
                 .w_full()
@@ -1014,36 +903,32 @@ fn sources_pane(s: &AppState, k: &Kit, now_ms: i64) -> El {
                         .gap(12.0)
                         .center_y()
                         .child(info_cluster)
-                        .child(trailing_controls),
+                        .child(enabled_control),
                 );
 
             if let Some(gap) = active_gap {
                 let dismiss_btn = Button::new("Dismiss")
-                    .variant(ButtonVariant::Neutral)
+                    .variant(ButtonVariant::Ghost)
                     .control_size(ControlSize::Small)
                     .on_press(move |st: &mut AppState| st.dismiss_coverage_warning(plat))
                     .build(k)
                     .key(format!("src-dismiss-gap-{}", plat.as_str()));
                 item = item.child(
-                    Callout::warning()
+                    row()
+                        .w_full()
+                        .min_w(0.0)
+                        .gap(12.0)
+                        .center_y()
                         .child(
-                            row()
-                                .w_full()
+                            text(gap.message.clone())
+                                .font(k.ty.small)
+                                .color(k.c.text_muted)
+                                .grow(1.0)
                                 .min_w(0.0)
-                                .gap(12.0)
-                                .center_y()
-                                .child(
-                                    text(gap.message.clone())
-                                        .font(k.ty.small)
-                                        .color(k.c.warning.fg)
-                                        .grow(1.0)
-                                        .min_w(0.0)
-                                        .wrap(),
-                                )
-                                .child(dismiss_btn),
+                                .wrap(),
                         )
-                        .build(k)
-                        .key(format!("src-gap-callout-{}", plat.as_str())),
+                        .child(dismiss_btn)
+                        .key(format!("src-gap-row-{}", plat.as_str())),
                 );
             }
 
@@ -1333,12 +1218,12 @@ pub fn build_import_settings_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) 
         );
     if merge_blocked {
         body = body.child(
-            Callout::warning()
-                .role("alert")
-                .title("Persona limit exceeded in Merge mode")
-                .description("Merging these personas would exceed the 10-persona cap. Choose Replace mode instead.")
-                .build(k)
-                .key("import-settings-persona-limit-warning"),
+            text("Merging these personas would exceed the 10-persona cap. Choose Replace mode instead.")
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .w_full()
+                .wrap()
+                .key("import-settings-persona-limit-note"),
         );
     }
 
@@ -1477,8 +1362,11 @@ pub fn build_dialog(
     if !s.settings_open {
         return;
     }
-    let modal_w = (win_w - 48.0).clamp(780.0, 960.0);
-    let modal_h = (win_h - 48.0).clamp(540.0, 680.0);
+    // Proportional T3 Code sizing that always clears the window titlebar buttons (~44px top).
+    let max_w = (win_w - 48.0).max(0.0);
+    let modal_w = (win_w * 0.78).clamp(912.0, 1300.0).min(max_w);
+    let max_h = (win_h - 112.0).max(0.0);
+    let modal_h = (win_h * 0.88).min(max_h).min(960.0);
 
     let conn_dot = match s.monitoring_mode {
         MonitoringMode::Radar => match &s.connection_state {
@@ -1486,14 +1374,6 @@ pub fn build_dialog(
             ServerConnectionState::Connecting { .. } => warning_color(k),
             ServerConnectionState::Error { .. } | ServerConnectionState::Disconnected => {
                 danger_color(k)
-            }
-        },
-        MonitoringMode::SignalR => match &s.signalr_state {
-            SignalRConnectionState::Connected { .. } => success_color(k),
-            SignalRConnectionState::Connecting { .. } => warning_color(k),
-            SignalRConnectionState::Error { .. } => danger_color(k),
-            SignalRConnectionState::NotConfigured | SignalRConnectionState::Disconnected => {
-                k.c.icon_faint
             }
         },
         MonitoringMode::Local => {
@@ -1506,93 +1386,183 @@ pub fn build_dialog(
     };
     let source_issue = any_source_issue(s).map(|st| health_dot_color(st, k));
 
-    let mut nav = col()
+    let query = s.settings_search_input.text.trim().to_string();
+    let search_trailing = if query.is_empty() {
+        Keybind::new(&["/"]).build(k)
+    } else {
+        IconButton::new(&ic::CLOSE_SMALL)
+            .variant(IconButtonVariant::Ghost)
+            .control_size(ControlSize::Mini)
+            .side(20.0)
+            .label("Clear settings search")
+            .on_press(|st: &mut AppState| {
+                st.settings_search_input = TextEdit::new("");
+            })
+            .build(k)
+            .key("settings-search-clear")
+    };
+    let search_bar = TextInput::new(&s.settings_search_input)
+        .label("Search settings")
+        .placeholder("Search")
+        .leading_icon(&ic::MAGNIFYING_GLASS)
+        .trailing(search_trailing)
+        .width(None)
+        .on_edit(|st: &mut AppState| &mut st.settings_search_input)
+        .build(k)
+        .key("settings-search-input");
+
+    let groups: &[(&str, &[SettingsTab])] = &[
+        ("", &[SettingsTab::Appearance, SettingsTab::Notifications]),
+        (
+            "Monitoring",
+            &[
+                SettingsTab::Sources,
+                SettingsTab::Server,
+                SettingsTab::Storage,
+            ],
+        ),
+        ("Connections", &[SettingsTab::Connections]),
+        ("Workflow", &[SettingsTab::Prompts, SettingsTab::Prefill]),
+    ];
+
+    let mut nav_list = col().w_full().gap(2.0);
+    let mut any_match = false;
+    for (group_idx, (group_label, tabs)) in groups.iter().enumerate() {
+        let visible_tabs: Vec<SettingsTab> = tabs
+            .iter()
+            .copied()
+            .filter(|t| t.matches_search(&query))
+            .collect();
+        if visible_tabs.is_empty() {
+            continue;
+        }
+        any_match = true;
+        if !group_label.is_empty() {
+            nav_list = nav_list.child(
+                text(*group_label)
+                    .font(k.ty.caption())
+                    .color(k.c.text_faint)
+                    .px(10.0)
+                    .pt(if group_idx == 0 { 4.0 } else { 14.0 })
+                    .pb(4.0),
+            );
+        }
+        for tab in visible_tabs {
+            let selected = s.settings_tab == tab;
+            let key = match tab {
+                SettingsTab::Appearance => "settings-tab-appearance",
+                SettingsTab::Notifications => "settings-tab-notifications",
+                SettingsTab::Sources => "settings-tab-sources",
+                SettingsTab::Server => "settings-tab-server",
+                SettingsTab::Storage => "settings-tab-storage",
+                SettingsTab::Connections => "settings-tab-connections",
+                SettingsTab::Prompts => "settings-tab-prompts",
+                SettingsTab::Prefill => "settings-tab-prefill",
+            };
+            let mut r = row()
+                .key(key)
+                .role("tab")
+                .label(tab.label())
+                .w_full()
+                .h(34.0)
+                .px(10.0)
+                .gap(10.0)
+                .center_y()
+                .radius(k.radius.md)
+                .cursor(rune::Cursor::Pointer)
+                .on_press(move |st: &mut AppState| st.request_switch_settings_tab(tab))
+                .child(icon(tab_icon(tab), 15.0).color(if selected {
+                    k.c.icon_base
+                } else {
+                    k.c.icon_muted
+                }))
+                .child(
+                    text(tab.label())
+                        .font(if selected { k.ty.ui_medium } else { k.ty.ui })
+                        .color(if selected {
+                            k.c.text_base
+                        } else {
+                            k.c.text_muted
+                        })
+                        .single_line(),
+                );
+            if tab == SettingsTab::Server {
+                r = r.child(spacer()).child(status_dot(conn_dot, 6.0));
+            } else if tab == SettingsTab::Sources
+                && let Some(c) = source_issue
+            {
+                r = r
+                    .child(spacer())
+                    .child(status_dot(c, 6.0).key("settings-tab-sources-dot"));
+            }
+            let item = if selected {
+                r.fill(k.c.layer_03)
+            } else {
+                k.hover_surface(r, rune::Color::TRANSPARENT, k.c.hover, false, true)
+            };
+            nav_list = nav_list.child(item);
+        }
+    }
+    if !any_match {
+        nav_list = nav_list.child(
+            text("No matching settings")
+                .font(k.ty.small)
+                .color(k.c.text_faint)
+                .px(10.0)
+                .py(12.0),
+        );
+    }
+
+    let nav = col()
         .key("settings-nav")
-        .w(196.0)
+        .w(228.0)
         .h_full()
         .fill(k.c.page)
         .px(12.0)
-        .py(16.0)
-        .gap(4.0)
+        .py(14.0)
+        .gap(12.0)
+        .child(search_bar)
         .child(
-            row()
+            col()
                 .w_full()
-                .px(8.0)
-                .pb(12.0)
-                .center_y()
-                .child(text("Settings").font(k.ty.body_medium).color(k.c.text_base))
-                .child(spacer())
-                .child(Keybind::new(&["Esc"]).build(k)),
+                .grow(1.0)
+                .min_h(0.0)
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .child(nav_list)
+                .scroll_bar(k),
         );
-
-    for tab in SettingsTab::ALL {
-        let selected = s.settings_tab == tab;
-        let key = match tab {
-            SettingsTab::Appearance => "settings-tab-appearance",
-            SettingsTab::Notifications => "settings-tab-notifications",
-            SettingsTab::Server => "settings-tab-server",
-            SettingsTab::Sources => "settings-tab-sources",
-            SettingsTab::Storage => "settings-tab-storage",
-            SettingsTab::Templates => "settings-tab-templates",
-            SettingsTab::Drafting => "settings-tab-drafting",
-        };
-        let mut r = row()
-            .key(key)
-            .role("tab")
-            .label(tab.label())
-            .w_full()
-            .h(30.0)
-            .px(8.0)
-            .gap(8.0)
-            .center_y()
-            .radius(k.radius.md)
-            .cursor(rune::Cursor::Pointer)
-            .on_press(move |st: &mut AppState| st.request_switch_settings_tab(tab))
-            .child(icon(tab_icon(tab), 14.0).color(if selected {
-                k.c.icon_base
-            } else {
-                k.c.icon_muted
-            }))
-            .child(
-                text(tab.label())
-                    .font(if selected { k.ty.ui_medium } else { k.ty.ui })
-                    .color(if selected {
-                        k.c.text_base
-                    } else {
-                        k.c.text_muted
-                    })
-                    .single_line(),
-            );
-        if tab == SettingsTab::Server {
-            r = r.child(spacer()).child(status_dot(conn_dot, 6.0));
-        } else if tab == SettingsTab::Sources
-            && let Some(c) = source_issue
-        {
-            r = r
-                .child(spacer())
-                .child(status_dot(c, 6.0).key("settings-tab-sources-dot"));
-        }
-        let item = if selected {
-            r.fill(k.c.layer_03)
-        } else {
-            k.hover_surface(r, rune::Color::TRANSPARENT, k.c.hover, false, true)
-        };
-        nav = nav.child(item);
-    }
 
     let pane = match s.settings_tab {
         SettingsTab::Appearance => appearance_pane(s, k).key("settings-pane-appearance"),
         SettingsTab::Notifications => notifications_pane(s, k).key("settings-pane-notifications"),
-        SettingsTab::Server => server_pane(s, k).key("settings-pane-server"),
         SettingsTab::Sources => sources_pane(s, k, now_ms).key("settings-pane-sources"),
+        SettingsTab::Server => server_pane(s, k).key("settings-pane-server"),
         SettingsTab::Storage => storage_pane(s, k).key("settings-pane-storage"),
-        SettingsTab::Templates => {
-            crate::ui::settings_templates::pane(s, k).key("settings-pane-templates")
+        SettingsTab::Connections => {
+            crate::ui::settings_ai::connections_pane(s, k, layer).key("settings-pane-connections")
         }
-        SettingsTab::Drafting => {
-            crate::ui::settings_ai::pane(s, k, layer).key("settings-pane-drafting")
+        SettingsTab::Prompts => {
+            crate::ui::settings_ai::pane(s, k, layer).key("settings-pane-prompts")
+        }
+        SettingsTab::Prefill => {
+            crate::ui::settings_templates::pane(s, k, layer).key("settings-pane-prefill")
         }
     };
+
+    let breadcrumb = row()
+        .gap(8.0)
+        .center_y()
+        .grow(1.0)
+        .min_w(0.0)
+        .child(text("Settings").font(k.ty.body).color(k.c.text_muted))
+        .child(text("/").font(k.ty.body).color(k.c.text_faint))
+        .child(
+            text(s.settings_tab.title())
+                .font(k.ty.body_medium)
+                .color(k.c.text_base),
+        );
 
     let body = row()
         .key("settings-modal-body")
@@ -1612,26 +1582,10 @@ pub fn build_dialog(
                     row()
                         .w_full()
                         .px(24.0)
-                        .pt(20.0)
-                        .pb(16.0)
+                        .h(52.0)
                         .gap(12.0)
                         .center_y()
-                        .child(
-                            col()
-                                .gap(2.0)
-                                .grow(1.0)
-                                .min_w(0.0)
-                                .child(
-                                    text(s.settings_tab.title())
-                                        .font(k.ty.body_medium)
-                                        .color(k.c.text_base),
-                                )
-                                .child(
-                                    text(s.settings_tab.description())
-                                        .font(k.ty.small)
-                                        .color(k.c.text_faint),
-                                ),
-                        )
+                        .child(breadcrumb)
                         .child(
                             IconButton::new(&ic::CLOSE)
                                 .variant(IconButtonVariant::Ghost)
@@ -1653,7 +1607,7 @@ pub fn build_dialog(
                         .scroll(ScrollSpec {
                             stick_bottom: false,
                         })
-                        .child(col().w_full().padding(20.0).child(pane))
+                        .child(col().w_full().px(32.0).py(24.0).child(pane))
                         .scroll_bar(k),
                 ),
         );

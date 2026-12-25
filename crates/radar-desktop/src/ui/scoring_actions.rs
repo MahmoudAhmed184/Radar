@@ -1,6 +1,5 @@
 use crate::scoring::{draft_proposal_for_job, evaluate_and_draft_job};
 use crate::ui::state::{AppState, ToastItem};
-use crate::ui::unsaved::{DirtyEditor, ScoringPolicySnapshot};
 use chrono::{Duration, Utc};
 use radar_core::{
     ApplyAuditEntry, ApplyDecisionKind, ApplyDecisionRecord, ApplyPolicy, ClientMetrics,
@@ -90,41 +89,6 @@ fn parse_req_u8_pct(raw: &str, label: &str) -> Result<u8, String> {
     Ok(v)
 }
 
-pub fn build_scoring_policy_snapshot(
-    fp: &FreelancerProfile,
-    pol: &ApplyPolicy,
-) -> ScoringPolicySnapshot {
-    ScoringPolicySnapshot {
-        fp_min_budget: format_opt_f64(fp.min_budget),
-        fp_max_budget: format_opt_f64(fp.max_budget),
-        fp_min_days: format_opt_u32(fp.min_delivery_days),
-        fp_max_days: format_opt_u32(fp.max_delivery_days),
-        fp_active_cap: fp.active_project_cap.to_string(),
-        fp_target_skills: fp.target_skills.join(", "),
-        fp_preferred_langs: fp.preferred_languages.join(", "),
-        fp_hard_exclusions: fp.hard_exclusions.join(", "),
-        fp_khamsat_cats: fp.khamsat_categories.join(", "),
-        fp_available: fp.available,
-        pol_min_score: pol.min_llm_score.to_string(),
-        pol_draft_threshold: pol.draft_threshold.to_string(),
-        pol_min_hiring_rate: format_opt_f64(Some(pol.min_hiring_rate)),
-        pol_min_age_days: pol.min_account_age_days.to_string(),
-        pol_daily_cap: pol.daily_cap_cairo.to_string(),
-        pol_cooldown_secs: pol.cooldown_base_secs.to_string(),
-        pol_credit_floor: pol.credit_floor.to_string(),
-        pol_active_limit: pol.active_project_limit.to_string(),
-        pol_max_open: format_opt_u32(pol.max_open_projects),
-        pol_max_in_progress: format_opt_u32(pol.max_in_progress_projects),
-        pol_max_comms: format_opt_u32(pol.max_ongoing_communications),
-        pol_max_offers: format_opt_u32(pol.max_offers),
-        pol_style_limit: pol.style_example_limit.to_string(),
-        pol_allow_new_client: pol.allow_new_client_metrics,
-        pol_allow_missing_client: pol.allow_missing_client_metrics,
-        pol_allow_missing_budget: pol.allow_missing_budget,
-        pol_system_prompt_id: pol.system_prompt_id,
-    }
-}
-
 impl AppState {
     /// Loads `#23` freelancer hard-gate profile, prefill-only apply policy, cached decisions,
     /// and audit log rows from `DesktopStore`.
@@ -132,14 +96,13 @@ impl AppState {
         let Some(engine) = self.engine.clone() else {
             return;
         };
-        let was_dirty = self.is_scoring_policy_dirty();
         if let Ok(fp) = engine.store.get_freelancer_profile() {
             self.freelancer_profile = fp;
         }
         if let Ok(pol) = engine.store.get_apply_policy() {
             self.apply_policy = pol;
         }
-        if !was_dirty {
+        if !self.any_scoring_input_focused() {
             self.sync_scoring_inputs_from_models();
         }
         if let Ok(decisions) = engine.store.list_latest_apply_decisions() {
@@ -151,37 +114,96 @@ impl AppState {
         self.sync_quota_inputs_from_state();
     }
 
+    fn any_scoring_input_focused(&self) -> bool {
+        self.fp_min_budget_input.focused
+            || self.fp_max_budget_input.focused
+            || self.fp_min_days_input.focused
+            || self.fp_max_days_input.focused
+            || self.fp_active_cap_input.focused
+            || self.fp_target_skills_input.focused
+            || self.fp_preferred_langs_input.focused
+            || self.fp_hard_exclusions_input.focused
+            || self.fp_khamsat_cats_input.focused
+            || self.pol_min_score_input.focused
+            || self.pol_draft_threshold_input.focused
+            || self.pol_min_hiring_rate_input.focused
+            || self.pol_min_age_days_input.focused
+            || self.pol_daily_cap_input.focused
+            || self.pol_cooldown_secs_input.focused
+            || self.pol_credit_floor_input.focused
+            || self.pol_active_limit_input.focused
+            || self.pol_max_open_input.focused
+            || self.pol_max_in_progress_input.focused
+            || self.pol_max_comms_input.focused
+            || self.pol_max_offers_input.focused
+            || self.pol_style_limit_input.focused
+    }
+
     fn sync_scoring_inputs_from_models(&mut self) {
-        let snap = build_scoring_policy_snapshot(&self.freelancer_profile, &self.apply_policy);
-        self.fp_min_budget_input = TextEdit::new(&snap.fp_min_budget);
-        self.fp_max_budget_input = TextEdit::new(&snap.fp_max_budget);
-        self.fp_min_days_input = TextEdit::new(&snap.fp_min_days);
-        self.fp_max_days_input = TextEdit::new(&snap.fp_max_days);
-        self.fp_active_cap_input = TextEdit::new(&snap.fp_active_cap);
-        self.fp_target_skills_input = TextEdit::new(&snap.fp_target_skills);
-        self.fp_preferred_langs_input = TextEdit::new(&snap.fp_preferred_langs);
-        self.fp_hard_exclusions_input = TextEdit::new(&snap.fp_hard_exclusions);
-        self.fp_khamsat_cats_input = TextEdit::new(&snap.fp_khamsat_cats);
-        self.fp_available = snap.fp_available;
-        self.pol_min_score_input = TextEdit::new(&snap.pol_min_score);
-        self.pol_draft_threshold_input = TextEdit::new(&snap.pol_draft_threshold);
-        self.pol_min_hiring_rate_input = TextEdit::new(&snap.pol_min_hiring_rate);
-        self.pol_min_age_days_input = TextEdit::new(&snap.pol_min_age_days);
-        self.pol_daily_cap_input = TextEdit::new(&snap.pol_daily_cap);
-        self.pol_cooldown_secs_input = TextEdit::new(&snap.pol_cooldown_secs);
-        self.pol_credit_floor_input = TextEdit::new(&snap.pol_credit_floor);
-        self.pol_active_limit_input = TextEdit::new(&snap.pol_active_limit);
-        self.pol_max_open_input = TextEdit::new(&snap.pol_max_open);
-        self.pol_max_in_progress_input = TextEdit::new(&snap.pol_max_in_progress);
-        self.pol_max_comms_input = TextEdit::new(&snap.pol_max_comms);
-        self.pol_max_offers_input = TextEdit::new(&snap.pol_max_offers);
-        self.pol_style_limit_input = TextEdit::new(&snap.pol_style_limit);
-        self.pol_allow_new_client = snap.pol_allow_new_client;
-        self.pol_allow_missing_client = snap.pol_allow_missing_client;
-        self.pol_allow_missing_budget = snap.pol_allow_missing_budget;
-        self.pol_system_prompt_id = snap.pol_system_prompt_id;
-        self.scoring_dirty = DirtyEditor::new(snap);
-        self.scoring_policy_error = None;
+        let fp = &self.freelancer_profile;
+        let pol = &self.apply_policy;
+        self.fp_min_budget_input = TextEdit::new(format_opt_f64(fp.min_budget));
+        self.fp_max_budget_input = TextEdit::new(format_opt_f64(fp.max_budget));
+        self.fp_min_days_input = TextEdit::new(format_opt_u32(fp.min_delivery_days));
+        self.fp_max_days_input = TextEdit::new(format_opt_u32(fp.max_delivery_days));
+        self.fp_active_cap_input = TextEdit::new(fp.active_project_cap.to_string());
+        self.fp_target_skills_input = TextEdit::new(fp.target_skills.join(", "));
+        self.fp_preferred_langs_input = TextEdit::new(fp.preferred_languages.join(", "));
+        self.fp_hard_exclusions_input = TextEdit::new(fp.hard_exclusions.join(", "));
+        self.fp_khamsat_cats_input = TextEdit::new(fp.khamsat_categories.join(", "));
+        self.fp_available = fp.available;
+        self.pol_min_score_input = TextEdit::new(pol.min_llm_score.to_string());
+        self.pol_draft_threshold_input = TextEdit::new(pol.draft_threshold.to_string());
+        self.pol_min_hiring_rate_input = TextEdit::new(format_opt_f64(Some(pol.min_hiring_rate)));
+        self.pol_min_age_days_input = TextEdit::new(pol.min_account_age_days.to_string());
+        self.pol_daily_cap_input = TextEdit::new(pol.daily_cap_cairo.to_string());
+        self.pol_cooldown_secs_input = TextEdit::new(pol.cooldown_base_secs.to_string());
+        self.pol_credit_floor_input = TextEdit::new(pol.credit_floor.to_string());
+        self.pol_active_limit_input = TextEdit::new(pol.active_project_limit.to_string());
+        self.pol_max_open_input = TextEdit::new(format_opt_u32(pol.max_open_projects));
+        self.pol_max_in_progress_input = TextEdit::new(format_opt_u32(pol.max_in_progress_projects));
+        self.pol_max_comms_input = TextEdit::new(format_opt_u32(pol.max_ongoing_communications));
+        self.pol_max_offers_input = TextEdit::new(format_opt_u32(pol.max_offers));
+        self.pol_style_limit_input = TextEdit::new(pol.style_example_limit.to_string());
+        self.pol_allow_new_client = pol.allow_new_client_metrics;
+        self.pol_allow_missing_client = pol.allow_missing_client_metrics;
+        self.pol_allow_missing_budget = pol.allow_missing_budget;
+        self.pol_system_prompt_id = pol.system_prompt_id;
+    }
+
+    fn scoring_inputs_match_models(&self) -> bool {
+        let fp = &self.freelancer_profile;
+        let pol = &self.apply_policy;
+        self.fp_min_budget_input.text.trim() == format_opt_f64(fp.min_budget)
+            && self.fp_max_budget_input.text.trim() == format_opt_f64(fp.max_budget)
+            && self.fp_min_days_input.text.trim() == format_opt_u32(fp.min_delivery_days)
+            && self.fp_max_days_input.text.trim() == format_opt_u32(fp.max_delivery_days)
+            && self.fp_active_cap_input.text.trim() == fp.active_project_cap.to_string()
+            && self.fp_target_skills_input.text.trim() == fp.target_skills.join(", ")
+            && self.fp_preferred_langs_input.text.trim() == fp.preferred_languages.join(", ")
+            && self.fp_hard_exclusions_input.text.trim() == fp.hard_exclusions.join(", ")
+            && self.fp_khamsat_cats_input.text.trim() == fp.khamsat_categories.join(", ")
+            && self.fp_available == fp.available
+            && self.pol_min_score_input.text.trim() == pol.min_llm_score.to_string()
+            && self.pol_draft_threshold_input.text.trim() == pol.draft_threshold.to_string()
+            && self.pol_min_hiring_rate_input.text.trim()
+                == format_opt_f64(Some(pol.min_hiring_rate))
+            && self.pol_min_age_days_input.text.trim() == pol.min_account_age_days.to_string()
+            && self.pol_daily_cap_input.text.trim() == pol.daily_cap_cairo.to_string()
+            && self.pol_cooldown_secs_input.text.trim() == pol.cooldown_base_secs.to_string()
+            && self.pol_credit_floor_input.text.trim() == pol.credit_floor.to_string()
+            && self.pol_active_limit_input.text.trim() == pol.active_project_limit.to_string()
+            && self.pol_max_open_input.text.trim() == format_opt_u32(pol.max_open_projects)
+            && self.pol_max_in_progress_input.text.trim()
+                == format_opt_u32(pol.max_in_progress_projects)
+            && self.pol_max_comms_input.text.trim()
+                == format_opt_u32(pol.max_ongoing_communications)
+            && self.pol_max_offers_input.text.trim() == format_opt_u32(pol.max_offers)
+            && self.pol_style_limit_input.text.trim() == pol.style_example_limit.to_string()
+            && self.pol_allow_new_client == pol.allow_new_client_metrics
+            && self.pol_allow_missing_client == pol.allow_missing_client_metrics
+            && self.pol_allow_missing_budget == pol.allow_missing_budget
+            && self.pol_system_prompt_id == pol.system_prompt_id
     }
 
     fn sync_quota_inputs_from_state(&mut self) {
@@ -196,47 +218,7 @@ impl AppState {
         }
     }
 
-    fn current_scoring_policy_snapshot(&self) -> ScoringPolicySnapshot {
-        ScoringPolicySnapshot {
-            fp_min_budget: self.fp_min_budget_input.text.trim().to_string(),
-            fp_max_budget: self.fp_max_budget_input.text.trim().to_string(),
-            fp_min_days: self.fp_min_days_input.text.trim().to_string(),
-            fp_max_days: self.fp_max_days_input.text.trim().to_string(),
-            fp_active_cap: self.fp_active_cap_input.text.trim().to_string(),
-            fp_target_skills: self.fp_target_skills_input.text.trim().to_string(),
-            fp_preferred_langs: self.fp_preferred_langs_input.text.trim().to_string(),
-            fp_hard_exclusions: self.fp_hard_exclusions_input.text.trim().to_string(),
-            fp_khamsat_cats: self.fp_khamsat_cats_input.text.trim().to_string(),
-            fp_available: self.fp_available,
-            pol_min_score: self.pol_min_score_input.text.trim().to_string(),
-            pol_draft_threshold: self.pol_draft_threshold_input.text.trim().to_string(),
-            pol_min_hiring_rate: self.pol_min_hiring_rate_input.text.trim().to_string(),
-            pol_min_age_days: self.pol_min_age_days_input.text.trim().to_string(),
-            pol_daily_cap: self.pol_daily_cap_input.text.trim().to_string(),
-            pol_cooldown_secs: self.pol_cooldown_secs_input.text.trim().to_string(),
-            pol_credit_floor: self.pol_credit_floor_input.text.trim().to_string(),
-            pol_active_limit: self.pol_active_limit_input.text.trim().to_string(),
-            pol_max_open: self.pol_max_open_input.text.trim().to_string(),
-            pol_max_in_progress: self.pol_max_in_progress_input.text.trim().to_string(),
-            pol_max_comms: self.pol_max_comms_input.text.trim().to_string(),
-            pol_max_offers: self.pol_max_offers_input.text.trim().to_string(),
-            pol_style_limit: self.pol_style_limit_input.text.trim().to_string(),
-            pol_allow_new_client: self.pol_allow_new_client,
-            pol_allow_missing_client: self.pol_allow_missing_client,
-            pol_allow_missing_budget: self.pol_allow_missing_budget,
-            pol_system_prompt_id: self.pol_system_prompt_id,
-        }
-    }
-
-    pub fn is_scoring_policy_dirty(&self) -> bool {
-        self.current_scoring_policy_snapshot() != *self.scoring_dirty.saved()
-    }
-
-    pub fn discard_scoring_policy_edits(&mut self) {
-        self.sync_scoring_inputs_from_models();
-    }
-
-    pub fn try_save_scoring_policy(&mut self) -> Result<(), String> {
+    fn build_next_scoring_models(&self) -> Result<(FreelancerProfile, ApplyPolicy), String> {
         let min_budget = parse_opt_f64(&self.fp_min_budget_input.text, "Min budget")?;
         let max_budget = parse_opt_f64(&self.fp_max_budget_input.text, "Max budget")?;
         if let (Some(lo), Some(hi)) = (min_budget, max_budget)
@@ -286,12 +268,6 @@ impl AppState {
         let style_example_limit =
             parse_req_u32(&self.pol_style_limit_input.text, "Style examples (K)")?.clamp(1, 10);
 
-        let now = self
-            .engine
-            .as_ref()
-            .map(|e| e.now_utc())
-            .unwrap_or_else(Utc::now);
-
         let mut next_fp = self.freelancer_profile.clone();
         next_fp.min_budget = min_budget;
         next_fp.max_budget = max_budget;
@@ -323,37 +299,108 @@ impl AppState {
         next_pol.system_prompt_id = self.pol_system_prompt_id;
         next_pol.style_example_limit = style_example_limit;
 
-        if let Some(engine) = &self.engine {
-            self.freelancer_profile = engine
-                .store
-                .save_freelancer_profile(&next_fp, now)
-                .map_err(|e| e.to_string())?;
-            self.apply_policy = engine
-                .store
-                .save_apply_policy(&next_pol, now)
-                .map_err(|e| e.to_string())?;
-        } else {
-            next_fp.profile_version += 1;
-            next_fp.updated_at = truncate_utc_secs(now);
-            next_pol.rules_version += 1;
-            next_pol.updated_at = truncate_utc_secs(now);
-            self.freelancer_profile = next_fp;
-            self.apply_policy = next_pol;
-        }
-        self.sync_scoring_inputs_from_models();
-        self.push_toast("Scoring & prefill policy saved", None);
-        Ok(())
+        Ok((next_fp, next_pol))
     }
 
-    pub fn save_scoring_policy_now(&mut self) {
-        if let Err(err) = self.try_save_scoring_policy() {
-            self.scoring_policy_error = Some(err);
+    /// Saves scoring policy and freelancer hard gates immediately with sequence-guarded revert.
+    /// During transient typing (`toast_on_error = false`), invalid intermediate text leaves the
+    /// saved models untouched without nagging. On submit, toggle, select, or leave
+    /// (`toast_on_error = true`), invalid input or store failures revert inputs and toast.
+    pub fn save_scoring_policy_instant(&mut self, toast_on_error: bool) {
+        self.scoring_save_seq = self.scoring_save_seq.wrapping_add(1);
+        let seq = self.scoring_save_seq;
+        let (mut next_fp, mut next_pol) = match self.build_next_scoring_models() {
+            Ok(pair) => pair,
+            Err(err) => {
+                if toast_on_error {
+                    self.sync_scoring_inputs_from_models();
+                    self.push_toast(err, None);
+                }
+                return;
+            }
+        };
+
+        let fp_changed = next_fp != self.freelancer_profile;
+        let pol_changed = next_pol != self.apply_policy;
+        if !fp_changed && !pol_changed {
+            if toast_on_error {
+                self.sync_scoring_inputs_from_models();
+            }
+            return;
+        }
+
+        let now = self
+            .engine
+            .as_ref()
+            .map(|e| e.now_utc())
+            .unwrap_or_else(Utc::now);
+
+        if let Some(engine) = &self.engine {
+            if fp_changed {
+                match engine.store.save_freelancer_profile(&next_fp, now) {
+                    Ok(saved_fp) => {
+                        if self.scoring_save_seq == seq {
+                            self.freelancer_profile = saved_fp;
+                        }
+                    }
+                    Err(err) => {
+                        if self.scoring_save_seq == seq {
+                            self.sync_scoring_inputs_from_models();
+                            self.push_toast(
+                                format!("Failed to save freelancer hard gates: {err}"),
+                                None,
+                            );
+                        }
+                        return;
+                    }
+                }
+            }
+            if pol_changed {
+                match engine.store.save_apply_policy(&next_pol, now) {
+                    Ok(saved_pol) => {
+                        if self.scoring_save_seq == seq {
+                            self.apply_policy = saved_pol;
+                        }
+                    }
+                    Err(err) => {
+                        if self.scoring_save_seq == seq {
+                            self.sync_scoring_inputs_from_models();
+                            self.push_toast(
+                                format!("Failed to save scoring policy: {err}"),
+                                None,
+                            );
+                        }
+                        return;
+                    }
+                }
+            }
+        } else if self.scoring_save_seq == seq {
+            if fp_changed {
+                next_fp.profile_version += 1;
+                next_fp.updated_at = truncate_utc_secs(now);
+                self.freelancer_profile = next_fp;
+            }
+            if pol_changed {
+                next_pol.rules_version += 1;
+                next_pol.updated_at = truncate_utc_secs(now);
+                self.apply_policy = next_pol;
+            }
+        }
+
+        if self.scoring_save_seq == seq && toast_on_error {
+            self.sync_scoring_inputs_from_models();
+        }
+    }
+
+    pub fn flush_scoring_policy_on_leave(&mut self) {
+        if !self.scoring_inputs_match_models() {
+            self.save_scoring_policy_instant(true);
         }
     }
 
     pub fn toggle_scoring_global_pause(&mut self) {
         let next_paused = !self.apply_policy.global_paused;
-        let reason = next_paused.then_some("Paused manually in Settings -> Drafting");
+        let reason = next_paused.then_some("Paused manually in Settings -> Prefill");
         let now = self
             .engine
             .as_ref()
@@ -565,7 +612,7 @@ impl AppState {
             Ok(Some(k)) if !k.trim().is_empty() => k,
             _ => {
                 self.push_toast(
-                    "Add a Gemini API key in Settings -> Drafting to regenerate drafts.",
+                    "Add a Gemini API key in Settings -> Connections to regenerate drafts.",
                     None,
                 );
                 return;
@@ -685,7 +732,7 @@ impl AppState {
             Ok(Some(k)) if !k.trim().is_empty() => k,
             _ => {
                 self.push_toast(
-                    "Add a Gemini API key in Settings -> Drafting to score jobs.",
+                    "Add a Gemini API key in Settings -> Connections to score jobs.",
                     None,
                 );
                 return;
@@ -731,7 +778,7 @@ impl AppState {
                 .apply_policy
                 .pause_reason
                 .as_deref()
-                .unwrap_or("Scoring & prefill actions are paused in Settings -> Drafting.");
+                .unwrap_or("Scoring & prefill actions are paused in Settings -> Prefill.");
             self.push_toast(format!("Prefill paused: {reason}"), None);
             return;
         }

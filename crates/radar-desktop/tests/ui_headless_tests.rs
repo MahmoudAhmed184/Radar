@@ -275,15 +275,12 @@ fn settings_modal_theme_modes_server_errors_and_local_fallback() {
     assert!(has_elem(&rt, "quiet-start"));
     assert!(has_elem(&rt, "quiet-end"));
 
-    // Server tab rejects invalid URL with inline alert callout.
+    // Server tab rejects invalid URL with toast and toggles Local IP fallback.
     tap(&mut rt, "settings-tab-server");
     rt.state.server_url_input = TextEdit::new("ftp://bad.example");
     tap(&mut rt, "server-url-save");
     assert!(rt.state.server_url_error.is_some());
-    assert_eq!(elem_of(&rt, "server-url-error-callout").role, "alert");
-
-    // Sources tab toggles local fallback cleanly.
-    tap(&mut rt, "settings-tab-sources");
+    assert!(!has_elem(&rt, "server-url-error-callout"));
     tap(&mut rt, "fb-mostaql");
     assert!(
         rt.state
@@ -293,6 +290,12 @@ fn settings_modal_theme_modes_server_errors_and_local_fallback() {
             .unwrap()
             .enabled
     );
+
+    // Sources tab renders enabled controls cleanly.
+    tap(&mut rt, "settings-tab-sources");
+    assert!(has_elem(&rt, "src-enabled-mostaql"));
+    assert!(!has_elem(&rt, "fb-mostaql"));
+    assert!(!has_elem(&rt, "src-alerts-mostaql"));
 
     // Storage tab avoids dumping internal dev table names.
     tap(&mut rt, "settings-tab-storage");
@@ -319,7 +322,7 @@ fn settings_modal_theme_modes_server_errors_and_local_fallback() {
     for _ in 0..3 {
         rt_err.frame(1.0 / 60.0);
     }
-    assert_eq!(elem_of(&rt_err, "server-error-callout").role, "alert");
+    assert!(!has_elem(&rt_err, "server-error-callout"));
     assert!(has_elem(&rt_err, "server-retry-btn"));
 }
 
@@ -641,8 +644,8 @@ fn settings_sources_idle_window_callout_and_accurate_status() {
     for _ in 0..3 {
         rt.frame(1.0 / 60.0);
     }
-    assert_eq!(elem_of(&rt, "server-window-callout").role, "status");
-    assert!(text_inside(&rt, "server-window-callout").contains("09:00–21:00 Cairo time"));
+    assert!(!has_elem(&rt, "server-window-callout"));
+    assert!(text_inside(&rt, "settings-pane-server").contains("Cairo time window"));
 
     let mut rt = Runtime::new(base_idle_state(10, false), view, (1220.0, 760.0), env);
     for _ in 0..3 {
@@ -747,9 +750,10 @@ fn sidebar_right_axis_alignment_search_spacing_and_dialog_sizing() {
     rt_settings.frame(0.0);
     let sd = rect_of(&rt_settings, "settings-dialog");
     assert_near("settings width", sd[2], 912.0, 1.0);
-    assert_near("settings height", sd[3], 572.0, 1.0);
-    assert!(sd[0] >= 16.0 && sd[0] + sd[2] <= 944.5);
-    assert!(sd[1] >= 16.0 && sd[1] + sd[3] <= 604.5);
+    assert_near("settings height", sd[3], 508.0, 1.0);
+    assert!(sd[0] >= 12.0 && sd[0] + sd[2] <= 948.5);
+    assert!(sd[1] >= 48.0 && sd[1] + sd[3] <= 572.5, "Settings dialog must clear titlebar: {sd:?}");
+    assert!(has_elem(&rt_settings, "settings-search-input"));
 
     let mut s_filter = init_demo();
     s_filter.open_edit_filter(1);
@@ -1577,8 +1581,8 @@ fn sources_enabled_toggle_disabled_state_precedence_warnings_and_sidebar_hollow_
         "Mostaql disabled"
     );
 
-    // Disable Nafezly (which has Local IP saved ON): Local IP switch becomes disabled and ignores clicks,
-    // while preserving its saved true value across disable and re-enable.
+    // Disable Nafezly (which has Local IP saved ON): Local IP switch in Server becomes disabled
+    // and ignores clicks, while preserving its saved true value across disable and re-enable.
     assert!(
         rt.state
             .local_scrapers
@@ -1590,6 +1594,7 @@ fn sources_enabled_toggle_disabled_state_precedence_warnings_and_sidebar_hollow_
     tap(&mut rt, "src-enabled-nafezly");
     assert!(!rt.state.is_platform_enabled(Platform::Nafezly));
     assert!(text_inside(&rt, "health-row-nafezly").contains("Local IP saved"));
+    tap(&mut rt, "settings-tab-server");
     assert!(elem_of(&rt, "fb-nafezly").disabled);
     tap(&mut rt, "fb-nafezly");
     assert!(
@@ -1601,6 +1606,7 @@ fn sources_enabled_toggle_disabled_state_precedence_warnings_and_sidebar_hollow_
             .enabled,
         "clicking disabled Local IP switch must preserve saved value"
     );
+    tap(&mut rt, "settings-tab-sources");
 
     // Disabled takes precedence over Paused when global_paused is active.
     rt.update(|st, _| {
@@ -1626,9 +1632,10 @@ fn sources_enabled_toggle_disabled_state_precedence_warnings_and_sidebar_hollow_
         ));
     }
 
-    // Re-enable Nafezly -> Local IP switch is active again and still ON.
+    // Re-enable Nafezly -> Local IP switch in Server is active again and still ON.
     tap(&mut rt, "src-enabled-nafezly");
     assert!(rt.state.is_platform_enabled(Platform::Nafezly));
+    tap(&mut rt, "settings-tab-server");
     assert!(!elem_of(&rt, "fb-nafezly").disabled);
     assert!(
         rt.state
@@ -1648,7 +1655,7 @@ fn sources_enabled_toggle_disabled_state_precedence_warnings_and_sidebar_hollow_
 }
 
 #[test]
-fn monitoring_mode_selector_switches_server_sync_and_signalr_sources_views() {
+fn monitoring_mode_selector_switches_between_radar_server_and_local() {
     let env = Env {
         system_dark: true,
         scale: 1.0,
@@ -1659,50 +1666,19 @@ fn monitoring_mode_selector_switches_server_sync_and_signalr_sources_views() {
     rt.poll = Some(poll);
     rt.frame(0.0);
 
-    // 3-way Monitoring mode control starts on Radar server with Cairo time label.
+    // 2-way Monitoring mode control starts on Radar server with Cairo time label and Local IP toggles.
     assert!(has_elem(&rt, "monitoring-mode-seg"));
     assert!(has_elem(&rt, "mode-radar"));
-    assert!(has_elem(&rt, "mode-signalr"));
     assert!(has_elem(&rt, "mode-local"));
+    assert!(has_elem(&rt, "fb-kafiil"));
     assert!(text_inside(&rt, "settings-pane-server").contains("Cairo time"));
     assert!(!text_inside(&rt, "settings-pane-server").contains("EET"));
     assert!(text_inside(&rt, "sidebar-conn-status").contains("Live · seq 42"));
 
-    // Switch to SignalR server with empty URL -> Not configured idle state & helper copy.
-    tap(&mut rt, "mode-signalr");
-    assert_eq!(
-        rt.state.monitoring_mode,
-        radar_core::MonitoringMode::SignalR
-    );
-    assert!(text_inside(&rt, "settings-pane-server").contains("/jobNotificationHub"));
-    assert!(text_inside(&rt, "settings-pane-server").contains("Not configured"));
-    assert!(text_inside(&rt, "settings-pane-server").contains("not supported by SignalR"));
-    assert!(text_inside(&rt, "sidebar-conn-status").contains("Not configured"));
-
-    // Populate connected SignalR state with Mostaql/Khamsat/Nafezly + Local IP Kafiil.
-    rt.state.signalr_state = radar_desktop::SignalRConnectionState::Connected {
-        url: "http://100.64.0.2:5000".into(),
-        providers: [
-            radar_core::Platform::Mostaql,
-            radar_core::Platform::Khamsat,
-            radar_core::Platform::Nafezly,
-        ]
-        .into_iter()
-        .collect(),
-    };
-    rt.state.signalr_job_counts.insert(Platform::Mostaql, 7);
-    tap(&mut rt, "settings-tab-sources");
-    assert!(text_inside(&rt, "health-row-mostaql").contains("SignalR live"));
-    assert!(text_inside(&rt, "health-row-mostaql").contains("7 stored"));
-    assert!(text_inside(&rt, "health-row-kafiil").contains("Not provided by SignalR"));
-
-    // Enable Local IP on Kafiil -> switches to real local scraper telemetry.
+    // Enable Local IP on Kafiil from Server tab -> Sources reflects local telemetry.
     tap(&mut rt, "fb-kafiil");
+    tap(&mut rt, "settings-tab-sources");
     assert!(text_inside(&rt, "health-row-kafiil").contains("Local IP"));
-    assert!(
-        !text_inside(&rt, "health-row-kafiil").contains("Not provided by SignalR"),
-        "enabled Local IP row should show local telemetry"
-    );
 
     // Switch to Local -> shows local pause, Cairo time window, browser fallback status.
     tap(&mut rt, "settings-tab-server");
@@ -1720,8 +1696,7 @@ fn monitoring_mode_selector_switches_server_sync_and_signalr_sources_views() {
 }
 
 #[test]
-fn settings_sources_alert_mute_switches_fit_at_960x620_and_1280x800_and_update_notifications_desc()
-{
+fn settings_notifications_alert_mute_switches_fit_at_960x620_and_1280x800_and_update_desc() {
     let env = Env {
         system_dark: true,
         scale: 1.0,
@@ -1729,7 +1704,7 @@ fn settings_sources_alert_mute_switches_fit_at_960x620_and_1280x800_and_update_n
 
     for (w, h) in [(960.0, 620.0), (1280.0, 800.0)] {
         let mut s = init_demo();
-        s.open_settings(SettingsTab::Sources);
+        s.open_settings(SettingsTab::Notifications);
         let mut rt = Runtime::new(s, view, (w, h), env);
         rt.poll = Some(poll);
         rt.frame(0.0);
@@ -1755,19 +1730,20 @@ fn settings_sources_alert_mute_switches_fit_at_960x620_and_1280x800_and_update_n
     }
 
     let mut s = init_demo();
-    s.open_settings(SettingsTab::Sources);
+    s.open_settings(SettingsTab::Notifications);
     let mut rt = Runtime::new(s, view, (1280.0, 800.0), env);
     rt.poll = Some(poll);
     rt.frame(0.0);
 
-    // Muting Khamsat shows toast, marks row detail, and keeps platform enabled.
+    // Muting Khamsat shows toast, updates Notifications desc, marks Sources row, and keeps platform enabled.
     tap(&mut rt, "src-alerts-khamsat");
     assert!(rt.state.is_platform_alerts_muted(Platform::Khamsat));
     assert!(rt.state.is_platform_enabled(Platform::Khamsat));
+    assert!(!has_elem(&rt, "notifications-status-callout"));
     assert!(
-        text_inside(&rt, "health-row-khamsat").contains("Alerts muted"),
+        text_inside(&rt, "settings-pane-notifications").contains("1 platform muted"),
         "{}",
-        text_inside(&rt, "health-row-khamsat")
+        text_inside(&rt, "settings-pane-notifications")
     );
     assert!(
         rt.state
@@ -1776,21 +1752,17 @@ fn settings_sources_alert_mute_switches_fit_at_960x620_and_1280x800_and_update_n
             .iter()
             .any(|t| t.options.message == "Khamsat alerts muted")
     );
-
-    // Notifications pane shows 1 enabled platform muted, with no status callout banner.
-    tap(&mut rt, "settings-tab-notifications");
-    assert!(!has_elem(&rt, "notifications-status-callout"));
+    tap(&mut rt, "settings-tab-sources");
     assert!(
-        text_inside(&rt, "settings-pane-notifications").contains("1 platform muted"),
+        text_inside(&rt, "health-row-khamsat").contains("Alerts muted"),
         "{}",
-        text_inside(&rt, "settings-pane-notifications")
+        text_inside(&rt, "health-row-khamsat")
     );
 
-    // Muting Kafiil shows 2 platforms muted; disabling Kafiil drops enabled muted count to 1
-    // while keeping Kafiil's saved alerts_muted flag intact and disabling its Alerts switch.
-    tap(&mut rt, "settings-tab-sources");
-    tap(&mut rt, "src-alerts-kafiil");
+    // Muting Kafiil shows 2 platforms muted; disabling Kafiil in Sources drops enabled muted count to 1
+    // while keeping Kafiil's saved alerts_muted flag intact and disabling its Alerts switch in Notifications.
     tap(&mut rt, "settings-tab-notifications");
+    tap(&mut rt, "src-alerts-kafiil");
     assert!(
         text_inside(&rt, "settings-pane-notifications").contains("2 platforms muted"),
         "{}",
@@ -1800,19 +1772,17 @@ fn settings_sources_alert_mute_switches_fit_at_960x620_and_1280x800_and_update_n
     tap(&mut rt, "settings-tab-sources");
     tap(&mut rt, "src-enabled-kafiil");
     assert!(rt.state.is_platform_alerts_muted(Platform::Kafiil));
-    assert!(elem_of(&rt, "src-alerts-kafiil").disabled);
     tap(&mut rt, "settings-tab-notifications");
+    assert!(elem_of(&rt, "src-alerts-kafiil").disabled);
     assert!(
         text_inside(&rt, "settings-pane-notifications").contains("1 platform muted"),
         "{}",
         text_inside(&rt, "settings-pane-notifications")
     );
 
-    // Unmuting Khamsat shows toast and clears row marker.
-    tap(&mut rt, "settings-tab-sources");
+    // Unmuting Khamsat shows toast and clears row marker in Sources.
     tap(&mut rt, "src-alerts-khamsat");
     assert!(!rt.state.is_platform_alerts_muted(Platform::Khamsat));
-    assert!(!text_inside(&rt, "health-row-khamsat").contains("Alerts muted"));
     assert!(
         rt.state
             .toasts
@@ -1820,6 +1790,8 @@ fn settings_sources_alert_mute_switches_fit_at_960x620_and_1280x800_and_update_n
             .iter()
             .any(|t| t.options.message == "Khamsat alerts unmuted")
     );
+    tap(&mut rt, "settings-tab-sources");
+    assert!(!text_inside(&rt, "health-row-khamsat").contains("Alerts muted"));
 }
 
 #[test]
@@ -2171,7 +2143,7 @@ fn inbox_search_shows_error_callout_separately_from_empty_state_and_wires_applic
 
 #[test]
 fn inbox_detail_renders_refresh_button_and_status_chips_without_clipping() {
-    use radar_core::{DetailFetchStatus, MonitoringMode};
+    use radar_core::DetailFetchStatus;
 
     let env = Env {
         system_dark: true,
@@ -2207,17 +2179,6 @@ fn inbox_detail_renders_refresh_button_and_status_chips_without_clipping() {
         assert!(chip[2] > 0.0 && chip[3] > 0.0);
         assert!(chip[0] >= 0.0 && chip[0] + chip[2] <= 960.0);
     }
-
-    // SignalR mode without Local IP dynamically renders Unsupported chip and disables refresh button.
-    let mut s = init_demo();
-    s.set_monitoring_mode(MonitoringMode::SignalR);
-    s.dismiss_all_toasts();
-    let mut rt = Runtime::new(s, view, (1280.0, 800.0), env);
-    rt.poll = Some(poll);
-    rt.frame(0.0);
-    assert!(has_elem(&rt, "detail-status-chip"));
-    assert!(text_inside(&rt, "detail-status-chip").contains("Unsupported"));
-    assert!(elem_of(&rt, "refresh-detail-btn").disabled);
 
     // Ready state renders compact last-fetched age and no failure/deferred chip.
     let s = init_demo();
@@ -2283,7 +2244,7 @@ fn coverage_warning_strip_sources_last_new_job_and_copy_health_report() {
     tap(&mut rt, "btn-settings");
     tap(&mut rt, "settings-tab-sources");
     assert!(text_inside(&rt, "health-row-khamsat").contains("Last new job"));
-    assert!(has_elem(&rt, "src-gap-callout-khamsat"));
+    assert!(has_elem(&rt, "src-gap-row-khamsat"));
     assert!(has_elem(&rt, "sources-copy-health-report"));
 
     tap(&mut rt, "sources-copy-health-report");
@@ -2297,9 +2258,9 @@ fn coverage_warning_strip_sources_last_new_job_and_copy_health_report() {
         "Sanitized health report copied"
     );
 
-    // Dismissing from Sources clears both the callout and the Inbox notice strip.
+    // Dismissing from Sources clears both the row and the Inbox notice strip.
     tap(&mut rt, "src-dismiss-gap-khamsat");
-    assert!(!has_elem(&rt, "src-gap-callout-khamsat"));
+    assert!(!has_elem(&rt, "src-gap-row-khamsat"));
     tap(&mut rt, "settings-close-btn");
     assert!(!has_elem(&rt, "coverage-warning-strip"));
 }

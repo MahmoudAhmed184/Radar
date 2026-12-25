@@ -1,7 +1,7 @@
 use crate::ui::settings::{group_card, section_header, setting_row};
 use crate::ui::state::AppState;
 use crate::ui::theme::{danger_color, empty_state, pill_kit};
-use crate::ui::unsaved::{DirtyEditor, PendingAction, UnsavedEditorKind};
+use crate::ui::unsaved::DirtyEditor;
 use chrono::Utc;
 use radar_core::{
     DEFAULT_TEMPLATE_MAX_CHARS, DefaultTemplate, EXTRA_DAYS_MAX, FreelancerPersona,
@@ -13,7 +13,7 @@ use radar_core::{
 };
 use rune::{Direction, El, TextEdit, Tx, col, row, spacer, text};
 use rune_kit::{
-    Badge, BadgeVariant, Button, ButtonVariant, Callout, ControlSize, Dialog, Field, IconButton,
+    Badge, BadgeVariant, Button, ButtonVariant, ControlSize, Dialog, Field, IconButton,
     IconButtonVariant, Kit, SegmentedControl, Switch, TextArea, TextInput,
 };
 use rune_theme_opencode::icons as ic;
@@ -39,7 +39,6 @@ pub struct PersonaEditorState {
     pub language: PersonaLanguage,
     pub is_default: bool,
     pub was_default: bool,
-    pub error: Option<String>,
     pub dirty: DirtyEditor<PersonaSnapshot>,
 }
 
@@ -67,7 +66,6 @@ impl PersonaEditorState {
         self.tone = TextEdit::new(&saved.tone);
         self.language = saved.language;
         self.is_default = saved.is_default;
-        self.error = None;
         self.dirty.discard();
     }
 }
@@ -81,23 +79,6 @@ pub struct DefaultTemplateSnapshot {
     pub is_default: bool,
 }
 
-/// Normalized snapshot of Prefill pricing/delivery settings for `#35` dirty tracking.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PrefillPricingSnapshot {
-    pub price_position_pct: String,
-    pub extra_days: String,
-}
-
-impl PrefillPricingSnapshot {
-    pub fn from_config(cfg: PrefillPricingConfig) -> Self {
-        let c = cfg.clamped();
-        Self {
-            price_position_pct: c.price_position_pct.to_string(),
-            extra_days: c.extra_days.to_string(),
-        }
-    }
-}
-
 /// Focused modal editor state for creating or editing a static `DefaultTemplate` (`#19`).
 pub struct DefaultTemplateEditorState {
     pub id: Option<i64>,
@@ -105,7 +86,6 @@ pub struct DefaultTemplateEditorState {
     pub category: TextEdit,
     pub body: TextEdit,
     pub is_default: bool,
-    pub error: Option<String>,
     pub dirty: DirtyEditor<DefaultTemplateSnapshot>,
 }
 
@@ -129,20 +109,14 @@ impl DefaultTemplateEditorState {
         self.category = TextEdit::new(&saved.category);
         self.body = TextEdit::new(&saved.body);
         self.is_default = saved.is_default;
-        self.error = None;
         self.dirty.discard();
     }
 }
 
-/// Settings -> Templates pane (`#19`, ADR 0001 C3/C9).
-/// Reuses `settings::{group_card, setting_row, section_header}` for OpenCode Rune parity.
-pub fn pane(s: &AppState, k: &Kit) -> El {
-    let info_notice = Callout::info()
-        .title("Static Prefill templates")
-        .description("Plain-text proposals reused directly by Prefill (max 16,000 characters; no {placeholder} interpolation). Category matches fall back to your single global default.")
-        .build(k)
-        .key("settings-templates-notice");
-
+/// Settings -> Prefill pane (`#19`, ADR 0001 C3/C9).
+/// Aggregates static Prefill templates, pricing defaults, scoring & prefill policy,
+/// freelancer hard gates, account quota, and decision audit log.
+pub fn pane(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
     let rows: Vec<El> = if s.default_templates.is_empty() {
         vec![setting_row(
             "No saved templates yet",
@@ -258,39 +232,13 @@ pub fn pane(s: &AppState, k: &Kit) -> El {
             .collect()
     };
 
-    let pricing_dirty = s.is_prefill_settings_dirty();
     let live_example = format_pricing_example(
         &s.prefill_price_pct_input.text,
         &s.prefill_extra_days_input.text,
     );
-    let mut pricing_trailing = row().gap(6.0).center_y();
-    if pricing_dirty {
-        pricing_trailing = pricing_trailing.child(
-            Badge::new("Unsaved")
-                .variant(BadgeVariant::Warning)
-                .build(k)
-                .key("prefill-settings-unsaved-badge"),
-        );
-    }
-    pricing_trailing = pricing_trailing
-        .child(
-            Button::new("Reset")
-                .variant(ButtonVariant::Ghost)
-                .control_size(ControlSize::Small)
-                .disabled(!pricing_dirty)
-                .on_press(|st: &mut AppState| st.discard_prefill_settings())
-                .build(k)
-                .key("prefill-settings-reset-btn"),
-        )
-        .child(
-            Button::new("Save")
-                .variant(ButtonVariant::Contrast)
-                .control_size(ControlSize::Small)
-                .disabled(!pricing_dirty)
-                .on_press(|st: &mut AppState| st.save_prefill_settings())
-                .build(k)
-                .key("prefill-settings-save-btn"),
-        );
+    let pricing_trailing = text("Saves automatically")
+        .font(k.ty.small)
+        .color(k.c.text_faint);
 
     let pricing_card = group_card(
         k,
@@ -309,6 +257,12 @@ pub fn pane(s: &AppState, k: &Kit) -> El {
                             .placeholder("0")
                             .width(Some(72.0))
                             .on_edit(|st: &mut AppState| &mut st.prefill_price_pct_input)
+                            .on_change(|st: &mut AppState, _| {
+                                st.save_prefill_settings_instant(false)
+                            })
+                            .on_submit(|st: &mut AppState, _| {
+                                st.save_prefill_settings_instant(true)
+                            })
                             .build(k)
                             .key("prefill-price-pct-input"),
                     )
@@ -332,6 +286,12 @@ pub fn pane(s: &AppState, k: &Kit) -> El {
                             .placeholder("0")
                             .width(Some(72.0))
                             .on_edit(|st: &mut AppState| &mut st.prefill_extra_days_input)
+                            .on_change(|st: &mut AppState, _| {
+                                st.save_prefill_settings_instant(false)
+                            })
+                            .on_submit(|st: &mut AppState, _| {
+                                st.save_prefill_settings_instant(true)
+                            })
                             .build(k)
                             .key("prefill-extra-days-input"),
                     )
@@ -342,21 +302,43 @@ pub fn pane(s: &AppState, k: &Kit) -> El {
         ],
     );
 
-    let mut pricing_section = col()
+    let pricing_section = col()
         .w_full()
         .gap(8.0)
         .child(section_header("Pricing & delivery defaults", None, k))
         .child(pricing_card);
-    if let Some(ref err) = s.prefill_settings_error {
-        pricing_section = pricing_section.child(
-            Callout::danger()
-                .role("alert")
-                .title(err.clone())
-                .build(k)
-                .key("prefill-settings-error"),
-        );
-    }
 
+    let mut stack = col()
+        .w_full()
+        .gap(18.0)
+        .child(
+            col()
+                .w_full()
+                .gap(8.0)
+                .child(section_header(
+                    "Prefill templates",
+                    Some(
+                        Button::new("New template")
+                            .icon(&ic::PLUS)
+                            .variant(ButtonVariant::Neutral)
+                            .control_size(ControlSize::Small)
+                            .on_press(|st: &mut AppState| st.open_new_default_template_editor())
+                            .build(k)
+                            .key("new-default-tpl-open-btn"),
+                    ),
+                    k,
+                ))
+                .child(group_card(k, rows)),
+        )
+        .child(pricing_section);
+    for section in crate::ui::settings_ai::prefill_policy_sections(s, k, layer) {
+        stack = stack.child(section);
+    }
+    stack
+}
+
+/// Writing personas CRUD section rendered under Settings -> Prompts (`#31`).
+pub(crate) fn personas_section(s: &AppState, k: &Kit) -> El {
     let persona_rows: Vec<El> = if s.personas.is_empty() {
         vec![empty_state(
             "personas-empty-state",
@@ -485,7 +467,7 @@ pub fn pane(s: &AppState, k: &Kit) -> El {
                 .key("new-persona-open-btn"),
         );
 
-    let mut personas_section = col()
+    col()
         .key("settings-personas-section")
         .w_full()
         .gap(8.0)
@@ -494,42 +476,7 @@ pub fn pane(s: &AppState, k: &Kit) -> El {
             Some(personas_header_trailing),
             k,
         ))
-        .child(group_card(k, persona_rows));
-    if let Some(ref err) = s.persona_error {
-        personas_section = personas_section.child(
-            Callout::danger()
-                .role("alert")
-                .title(err.clone())
-                .build(k)
-                .key("personas-section-error"),
-        );
-    }
-
-    col()
-        .w_full()
-        .gap(18.0)
-        .child(info_notice)
-        .child(
-            col()
-                .w_full()
-                .gap(8.0)
-                .child(section_header(
-                    "Prefill templates",
-                    Some(
-                        Button::new("New template")
-                            .icon(&ic::PLUS)
-                            .variant(ButtonVariant::Neutral)
-                            .control_size(ControlSize::Small)
-                            .on_press(|st: &mut AppState| st.open_new_default_template_editor())
-                            .build(k)
-                            .key("new-default-tpl-open-btn"),
-                    ),
-                    k,
-                ))
-                .child(group_card(k, rows)),
-        )
-        .child(pricing_section)
-        .child(personas_section)
+        .child(group_card(k, persona_rows))
 }
 
 fn parse_clamped_pricing_inputs(
@@ -726,16 +673,6 @@ pub fn build_editor_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
                 ),
         );
 
-    if let Some(ref err) = ed.error {
-        body = body.child(
-            Callout::danger()
-                .role("alert")
-                .title(err.clone())
-                .build(k)
-                .key("default-tpl-editor-error"),
-        );
-    }
-
     let footer = row()
         .w_full()
         .gap(8.0)
@@ -826,18 +763,10 @@ pub fn build_delete_default_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
 
 impl AppState {
     pub fn open_new_default_template_editor(&mut self) {
-        if self
-            .default_tpl_editor
-            .as_ref()
-            .is_some_and(DefaultTemplateEditorState::is_dirty)
+        if self.is_default_template_dirty()
+            && let Err(err) = self.try_save_default_template_editor()
         {
-            self.open_unsaved_dialog(
-                UnsavedEditorKind::DefaultTemplate,
-                PendingAction::SwitchItem {
-                    id: "new".to_string(),
-                },
-            );
-            return;
+            self.push_toast(err, None);
         }
         self.open_new_default_template_editor_force();
     }
@@ -856,7 +785,6 @@ impl AppState {
             category: TextEdit::new(""),
             body: TextEdit::new(""),
             is_default: auto_default,
-            error: None,
             dirty: DirtyEditor::new(snap),
         });
     }
@@ -866,12 +794,9 @@ impl AppState {
             .default_tpl_editor
             .as_ref()
             .is_some_and(|e| e.id != Some(id) && e.is_dirty())
+            && let Err(err) = self.try_save_default_template_editor()
         {
-            self.open_unsaved_dialog(
-                UnsavedEditorKind::DefaultTemplate,
-                PendingAction::SwitchItem { id: id.to_string() },
-            );
-            return;
+            self.push_toast(err, None);
         }
         self.open_edit_default_template_editor_force(id);
     }
@@ -893,22 +818,15 @@ impl AppState {
             category: TextEdit::new(&cat),
             body: TextEdit::new(&tpl.body),
             is_default: tpl.is_default,
-            error: None,
             dirty: DirtyEditor::new(snap),
         });
     }
 
     pub fn request_close_default_template_editor(&mut self) {
-        if self
-            .default_tpl_editor
-            .as_ref()
-            .is_some_and(DefaultTemplateEditorState::is_dirty)
+        if self.is_default_template_dirty()
+            && let Err(err) = self.try_save_default_template_editor()
         {
-            self.open_unsaved_dialog(
-                UnsavedEditorKind::DefaultTemplate,
-                PendingAction::CloseModal,
-            );
-            return;
+            self.push_toast(err, None);
         }
         self.default_tpl_editor = None;
     }
@@ -1020,10 +938,8 @@ impl AppState {
     }
 
     pub fn save_default_template_editor(&mut self) {
-        if let Err(err) = self.try_save_default_template_editor()
-            && let Some(ed) = self.default_tpl_editor.as_mut()
-        {
-            ed.error = Some(err);
+        if let Err(err) = self.try_save_default_template_editor() {
+            self.push_toast(err, None);
         }
     }
 
@@ -1089,65 +1005,76 @@ impl AppState {
         self.push_toast("Template deleted", None);
     }
 
-    // --- `#32` Prefill pricing & delivery settings (`#35` dirty-tracked) ---
+    // --- `#32` Prefill pricing & delivery settings (instant-save + sequence-guarded revert) ---
 
-    pub fn current_prefill_settings_snapshot(&self) -> PrefillPricingSnapshot {
-        PrefillPricingSnapshot {
-            price_position_pct: self.prefill_price_pct_input.text.trim().to_string(),
-            extra_days: self.prefill_extra_days_input.text.trim().to_string(),
-        }
-    }
-
-    pub fn is_prefill_settings_dirty(&self) -> bool {
-        self.current_prefill_settings_snapshot() != *self.prefill_settings_dirty.saved()
+    fn sync_prefill_inputs_from_saved(&mut self) {
+        let clamped = self.prefill_settings.clamped();
+        self.prefill_price_pct_input = TextEdit::new(clamped.price_position_pct.to_string());
+        self.prefill_extra_days_input = TextEdit::new(clamped.extra_days.to_string());
     }
 
     pub fn sync_prefill_settings_from_store(&mut self, cfg: PrefillPricingConfig, force: bool) {
         let clamped = cfg.clamped();
         self.prefill_settings = clamped;
-        if force || !self.is_prefill_settings_dirty() {
-            let snap = PrefillPricingSnapshot::from_config(clamped);
-            self.prefill_price_pct_input = TextEdit::new(&snap.price_position_pct);
-            self.prefill_extra_days_input = TextEdit::new(&snap.extra_days);
-            self.prefill_settings_dirty.commit(snap);
-            self.prefill_settings_error = None;
+        if force
+            || (!self.prefill_price_pct_input.focused && !self.prefill_extra_days_input.focused)
+        {
+            self.sync_prefill_inputs_from_saved();
         }
     }
 
-    pub fn discard_prefill_settings(&mut self) {
-        let saved = self.prefill_settings_dirty.saved().clone();
-        self.prefill_price_pct_input = TextEdit::new(&saved.price_position_pct);
-        self.prefill_extra_days_input = TextEdit::new(&saved.extra_days);
-        self.prefill_settings_dirty.discard();
-        self.prefill_settings_error = None;
-    }
-
-    pub(crate) fn try_save_prefill_settings(&mut self) -> Result<(), String> {
-        let parsed = parse_clamped_pricing_inputs(
+    pub fn save_prefill_settings_instant(&mut self, toast_on_error: bool) {
+        self.prefill_save_seq = self.prefill_save_seq.wrapping_add(1);
+        let seq = self.prefill_save_seq;
+        let parsed = match parse_clamped_pricing_inputs(
             &self.prefill_price_pct_input.text,
             &self.prefill_extra_days_input.text,
-        )?;
+        ) {
+            Ok(cfg) => cfg,
+            Err(err) => {
+                if toast_on_error {
+                    self.sync_prefill_inputs_from_saved();
+                    self.push_toast(err, None);
+                }
+                return;
+            }
+        };
+        if parsed == self.prefill_settings {
+            if toast_on_error {
+                self.sync_prefill_inputs_from_saved();
+            }
+            return;
+        }
         let saved = if let Some(engine) = &self.engine {
-            engine
-                .store
-                .set_prefill_settings(parsed)
-                .map_err(|e| e.to_string())?
+            match engine.store.set_prefill_settings(parsed) {
+                Ok(s) => s,
+                Err(err) => {
+                    if self.prefill_save_seq == seq {
+                        self.sync_prefill_inputs_from_saved();
+                        self.push_toast(format!("Failed to save prefill defaults: {err}"), None);
+                    }
+                    return;
+                }
+            }
         } else {
             parsed.clamped()
         };
-        self.prefill_settings = saved;
-        let snap = PrefillPricingSnapshot::from_config(saved);
-        self.prefill_price_pct_input = TextEdit::new(&snap.price_position_pct);
-        self.prefill_extra_days_input = TextEdit::new(&snap.extra_days);
-        self.prefill_settings_dirty.commit(snap);
-        self.prefill_settings_error = None;
-        self.push_toast("Prefill defaults saved", None);
-        Ok(())
+        if self.prefill_save_seq == seq {
+            self.prefill_settings = saved;
+            if toast_on_error {
+                self.sync_prefill_inputs_from_saved();
+            }
+        }
     }
 
-    pub fn save_prefill_settings(&mut self) {
-        if let Err(err) = self.try_save_prefill_settings() {
-            self.prefill_settings_error = Some(err);
+    pub fn flush_prefill_settings_on_leave(&mut self) {
+        let clamped = self.prefill_settings.clamped();
+        let pct_matches =
+            self.prefill_price_pct_input.text.trim() == clamped.price_position_pct.to_string();
+        let days_matches =
+            self.prefill_extra_days_input.text.trim() == clamped.extra_days.to_string();
+        if !pct_matches || !days_matches {
+            self.save_prefill_settings_instant(true);
         }
     }
 
@@ -1161,25 +1088,17 @@ impl AppState {
     }
 
     pub fn open_new_persona_editor(&mut self) {
-        if self
-            .persona_editor
-            .as_ref()
-            .is_some_and(PersonaEditorState::is_dirty)
+        if self.is_persona_editor_dirty()
+            && let Err(err) = self.try_save_persona_editor()
         {
-            self.open_unsaved_dialog(
-                UnsavedEditorKind::Persona,
-                PendingAction::SwitchItem {
-                    id: "new".to_string(),
-                },
-            );
-            return;
+            self.push_toast(err, None);
         }
         self.open_new_persona_editor_force();
     }
 
     pub(crate) fn open_new_persona_editor_force(&mut self) {
         if self.personas.len() >= PERSONA_MAX_COUNT {
-            self.persona_error = Some(format!("Maximum of {PERSONA_MAX_COUNT} personas reached."));
+            self.push_toast(format!("Maximum of {PERSONA_MAX_COUNT} personas reached."), None);
             return;
         }
         let auto_default = self.personas.is_empty();
@@ -1191,7 +1110,6 @@ impl AppState {
             language: PersonaLanguage::Ar,
             is_default: auto_default,
         };
-        self.persona_error = None;
         self.persona_editor = Some(PersonaEditorState {
             id: None,
             name: TextEdit::new(""),
@@ -1201,7 +1119,6 @@ impl AppState {
             language: PersonaLanguage::Ar,
             is_default: auto_default,
             was_default: false,
-            error: None,
             dirty: DirtyEditor::new(snap),
         });
     }
@@ -1211,12 +1128,9 @@ impl AppState {
             .persona_editor
             .as_ref()
             .is_some_and(|e| e.id.as_deref() != Some(id) && e.is_dirty())
+            && let Err(err) = self.try_save_persona_editor()
         {
-            self.open_unsaved_dialog(
-                UnsavedEditorKind::Persona,
-                PendingAction::SwitchItem { id: id.to_string() },
-            );
-            return;
+            self.push_toast(err, None);
         }
         self.open_edit_persona_editor_force(id);
     }
@@ -1233,7 +1147,6 @@ impl AppState {
             language: p.language,
             is_default: p.is_default,
         };
-        self.persona_error = None;
         self.persona_editor = Some(PersonaEditorState {
             id: Some(p.id),
             name: TextEdit::new(&p.name),
@@ -1243,19 +1156,15 @@ impl AppState {
             language: p.language,
             is_default: p.is_default,
             was_default: p.is_default,
-            error: None,
             dirty: DirtyEditor::new(snap),
         });
     }
 
     pub fn request_close_persona_editor(&mut self) {
-        if self
-            .persona_editor
-            .as_ref()
-            .is_some_and(PersonaEditorState::is_dirty)
+        if self.is_persona_editor_dirty()
+            && let Err(err) = self.try_save_persona_editor()
         {
-            self.open_unsaved_dialog(UnsavedEditorKind::Persona, PendingAction::CloseModal);
-            return;
+            self.push_toast(err, None);
         }
         self.persona_editor = None;
     }
@@ -1362,26 +1271,21 @@ impl AppState {
             });
         }
         self.persona_editor = None;
-        self.persona_error = None;
         self.recompute_composer_preview();
         self.push_toast("Persona saved", None);
         Ok(())
     }
 
     pub fn save_persona_editor(&mut self) {
-        if let Err(err) = self.try_save_persona_editor()
-            && let Some(ed) = self.persona_editor.as_mut()
-        {
-            ed.error = Some(err);
+        if let Err(err) = self.try_save_persona_editor() {
+            self.push_toast(err, None);
         }
     }
 
     pub fn set_default_persona_now(&mut self, id: &str) {
         if let Some(engine) = &self.engine {
             if let Err(err) = engine.store.set_default_persona(id) {
-                let msg = err.to_string();
-                self.persona_error = Some(msg.clone());
-                self.push_toast(msg, None);
+                self.push_toast(err.to_string(), None);
                 return;
             }
             if let Ok(list) = engine.store.list_personas() {
@@ -1401,7 +1305,6 @@ impl AppState {
                     .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
             });
         }
-        self.persona_error = None;
         self.push_toast("Default persona updated", None);
     }
 
@@ -1410,25 +1313,20 @@ impl AppState {
             return;
         };
         if self.personas.len() <= 1 {
-            let msg = "Cannot delete the last remaining persona.".to_string();
-            self.persona_error = Some(msg.clone());
-            self.push_toast(msg, None);
+            self.push_toast("Cannot delete the last remaining persona.", None);
             return;
         }
         if target.is_default {
-            let msg =
-                "Cannot delete the active default persona. Mark another persona as default first."
-                    .to_string();
-            self.persona_error = Some(msg.clone());
-            self.push_toast(msg, None);
+            self.push_toast(
+                "Cannot delete the active default persona. Mark another persona as default first.",
+                None,
+            );
             return;
         }
 
         if let Some(engine) = &self.engine {
             if let Err(err) = engine.store.delete_persona(id) {
-                let msg = err.to_string();
-                self.persona_error = Some(msg.clone());
-                self.push_toast(msg, None);
+                self.push_toast(err.to_string(), None);
                 return;
             }
             if let Ok(list) = engine.store.list_personas() {
@@ -1447,7 +1345,6 @@ impl AppState {
         }
 
         self.reset_deleted_persona_selectors(id);
-        self.persona_error = None;
         self.push_toast("Persona deleted", None);
     }
 
@@ -1512,7 +1409,7 @@ pub fn build_persona_editor_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
         PersonaLanguage::En => 1,
     };
 
-    let mut body = col()
+    let body = col()
         .w_full()
         .gap(12.0)
         .child(
@@ -1671,16 +1568,6 @@ pub fn build_persona_editor_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
                 .color(k.c.text_faint)
                 .wrap(),
         );
-
-    if let Some(ref err) = ed.error {
-        body = body.child(
-            Callout::danger()
-                .role("alert")
-                .title(err.clone())
-                .build(k)
-                .key("persona-editor-error"),
-        );
-    }
 
     let footer = row()
         .w_full()
