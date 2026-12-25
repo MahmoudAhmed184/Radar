@@ -1215,6 +1215,10 @@ pub struct DesktopJob {
     pub detail_last_attempt_at: Option<DateTime<Utc>>,
     #[serde(default)]
     pub detail_error: Option<String>,
+    /// Desktop-only private note stored strictly in local SQLite (`jobs.notes`),
+    /// never synced to `radar-server`, indexed in FTS5, or included in AI prompts (#30).
+    #[serde(default)]
+    pub notes: Option<String>,
 }
 
 /// Include keyword matching mode inside a Filter Profile.

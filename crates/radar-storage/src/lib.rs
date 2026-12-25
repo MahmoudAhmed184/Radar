@@ -12,7 +12,9 @@ pub use analytics::{
     SkillCount, TimeGranularity, TrendBucket, TrendMode, analytics_tz_offset,
     build_analytics_report_in_memory, format_hm_utc2, truncate_axis_label,
 };
-pub use desktop_store::{DesktopStore, JobListFilter, PlatformPreference, SyncState};
+pub use desktop_store::{
+    DesktopStore, JobListFilter, PlatformPreference, SyncState, merge_linked_note, normalize_note,
+};
 pub use search::{
     Fts5TableSpec, ParsedSearchQuery, append_fts5_search_predicates, build_search_text_norm,
     escape_fts5_literal, escape_like_literal, parse_search_query,

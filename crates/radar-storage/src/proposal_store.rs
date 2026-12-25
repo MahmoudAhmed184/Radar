@@ -1,3 +1,4 @@
+use crate::desktop_store::{merge_linked_note, normalize_note};
 pub(crate) use crate::ensure_column;
 use crate::search::{build_search_text_norm, parse_search_query};
 use crate::{DesktopStore, StorageError, fmt_dt, parse_dt};
@@ -685,22 +686,53 @@ impl DesktopStore {
     ) -> Result<Vec<ProposalRecord>, StorageError> {
         let conn = self.conn.lock().expect("desktop db mutex poisoned");
         let sql = if include_hidden {
-            "SELECT id, job_id, platform, external_job_id, external_bid_id, source,
-                    project_title, project_url, status, raw_status, bid_amount, currency,
-                    duration_days, body, notes, submitted_at, last_seen_at, is_hidden,
-                    is_pinned, language, skills_json, category, outcome, created_at, updated_at
-             FROM proposals ORDER BY COALESCE(submitted_at, created_at) DESC, id DESC"
+            "SELECT p.id, p.job_id, p.platform, p.external_job_id, p.external_bid_id, p.source,
+                    p.project_title, p.project_url, p.status, p.raw_status, p.bid_amount, p.currency,
+                    p.duration_days, p.body,
+                    CASE WHEN p.job_id IS NOT NULL THEN j.notes ELSE p.notes END,
+                    p.submitted_at, p.last_seen_at, p.is_hidden,
+                    p.is_pinned, p.language, p.skills_json, p.category, p.outcome,
+                    p.created_at, p.updated_at
+             FROM proposals p
+             LEFT JOIN jobs j ON j.id = p.job_id
+             ORDER BY COALESCE(p.submitted_at, p.created_at) DESC, p.id DESC"
         } else {
-            "SELECT id, job_id, platform, external_job_id, external_bid_id, source,
-                    project_title, project_url, status, raw_status, bid_amount, currency,
-                    duration_days, body, notes, submitted_at, last_seen_at, is_hidden,
-                    is_pinned, language, skills_json, category, outcome, created_at, updated_at
-             FROM proposals WHERE is_hidden = 0 ORDER BY COALESCE(submitted_at, created_at) DESC, id DESC"
+            "SELECT p.id, p.job_id, p.platform, p.external_job_id, p.external_bid_id, p.source,
+                    p.project_title, p.project_url, p.status, p.raw_status, p.bid_amount, p.currency,
+                    p.duration_days, p.body,
+                    CASE WHEN p.job_id IS NOT NULL THEN j.notes ELSE p.notes END,
+                    p.submitted_at, p.last_seen_at, p.is_hidden,
+                    p.is_pinned, p.language, p.skills_json, p.category, p.outcome,
+                    p.created_at, p.updated_at
+             FROM proposals p
+             LEFT JOIN jobs j ON j.id = p.job_id
+             WHERE p.is_hidden = 0
+             ORDER BY COALESCE(p.submitted_at, p.created_at) DESC, p.id DESC"
         };
         let mut stmt = conn.prepare(sql)?;
         let rows = stmt.query_map([], row_to_proposal)?;
         rows.collect::<Result<Vec<_>, _>>()
             .map_err(StorageError::from)
+    }
+
+    pub fn get_proposal(&self, id: i64) -> Result<Option<ProposalRecord>, StorageError> {
+        let conn = self.conn.lock().expect("desktop db mutex poisoned");
+        conn.query_row(
+            "SELECT p.id, p.job_id, p.platform, p.external_job_id, p.external_bid_id, p.source,
+                    p.project_title, p.project_url, p.status, p.raw_status, p.bid_amount, p.currency,
+                    p.duration_days, p.body,
+                    CASE WHEN p.job_id IS NOT NULL THEN j.notes ELSE p.notes END,
+                    p.submitted_at, p.last_seen_at, p.is_hidden,
+                    p.is_pinned, p.language, p.skills_json, p.category, p.outcome,
+                    p.created_at, p.updated_at
+             FROM proposals p
+             LEFT JOIN jobs j ON j.id = p.job_id
+             WHERE p.id = ?1",
+            params![id],
+            row_to_proposal,
+        )
+        .optional()
+        .map_err(StorageError::from)
     }
 
     pub fn create_proposal(&self, rec: &ProposalRecord) -> Result<ProposalRecord, StorageError> {
@@ -709,6 +741,33 @@ impl DesktopStore {
         let now = now_utc_str();
         let skills_json = serde_json::to_string(&rec.skills)?;
         let submitted = fmt_dt_secs(rec.submitted_at).unwrap_or_else(|| now.clone());
+
+        let (stored_proposal_note, effective_note) = if let Some(job_id) = rec.job_id {
+            let existing_job_note: Option<String> = tx
+                .query_row(
+                    "SELECT notes FROM jobs WHERE id = ?1",
+                    params![job_id],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .ok_or_else(|| {
+                    StorageError::NotFound(format!(
+                        "job {job_id} not found while creating linked proposal"
+                    ))
+                })?;
+            let merged = merge_linked_note(existing_job_note.as_deref(), rec.notes.as_deref());
+            if merged != existing_job_note {
+                tx.execute(
+                    "UPDATE jobs SET notes = ?1 WHERE id = ?2",
+                    params![merged, job_id],
+                )?;
+            }
+            (None, merged)
+        } else {
+            let norm = rec.notes.as_deref().and_then(normalize_note);
+            (norm.clone(), norm)
+        };
+
         tx.execute(
             "INSERT INTO proposals (
                 job_id, platform, external_job_id, external_bid_id, source,
@@ -735,7 +794,7 @@ impl DesktopStore {
                 rec.currency,
                 rec.duration_days.map(i64::from),
                 rec.body,
-                rec.notes,
+                stored_proposal_note,
                 submitted,
                 fmt_dt(rec.last_seen_at),
                 rec.is_hidden as i64,
@@ -754,10 +813,117 @@ impl DesktopStore {
         tx.commit()?;
         let mut saved = rec.clone();
         saved.id = id;
+        saved.notes = effective_note;
         saved.submitted_at = parse_dt(Some(submitted));
         saved.created_at = parse_dt(Some(now.clone())).unwrap_or_else(Utc::now);
         saved.updated_at = parse_dt(Some(now)).unwrap_or_else(Utc::now);
         Ok(saved)
+    }
+
+    /// Updates a proposal's private note following the single-source-of-truth contract (#30, C11):
+    /// - When linked (`proposals.job_id IS NOT NULL`), writes normalized text directly to
+    ///   `jobs.notes` and keeps `proposals.notes = NULL`.
+    /// - When unlinked (`proposals.job_id IS NULL`), writes normalized text to `proposals.notes`.
+    pub fn update_proposal_note(
+        &self,
+        proposal_id: i64,
+        raw: &str,
+    ) -> Result<Option<String>, StorageError> {
+        let mut conn = self.conn.lock().expect("desktop db mutex poisoned");
+        let tx = conn.transaction()?;
+        let job_id: Option<i64> = tx
+            .query_row(
+                "SELECT job_id FROM proposals WHERE id = ?1",
+                params![proposal_id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .ok_or_else(|| {
+                StorageError::NotFound(format!("proposal {proposal_id} not found for note update"))
+            })?;
+
+        let normalized = normalize_note(raw);
+        let now = now_utc_str();
+        if let Some(jid) = job_id {
+            let changed = tx.execute(
+                "UPDATE jobs SET notes = ?1 WHERE id = ?2",
+                params![normalized, jid],
+            )?;
+            if changed == 0 {
+                return Err(StorageError::NotFound(format!(
+                    "linked job {jid} not found for proposal {proposal_id}"
+                )));
+            }
+            tx.execute(
+                "UPDATE proposals SET notes = NULL, updated_at = ?1 WHERE id = ?2",
+                params![now, proposal_id],
+            )?;
+        } else {
+            tx.execute(
+                "UPDATE proposals SET notes = ?1, updated_at = ?2 WHERE id = ?3",
+                params![normalized, now, proposal_id],
+            )?;
+        }
+        tx.commit()?;
+        Ok(normalized)
+    }
+
+    /// Atomically links a proposal to `job_id` in one SQLite transaction per ADR 0001 C11:
+    /// - Merges any non-empty `proposals.notes` into `jobs.notes` (keeping `jobs.notes` unchanged
+    ///   if equal or already containing the trimmed proposal note, otherwise appending
+    ///   `"\n\n---\n" || proposals.notes`).
+    /// - Sets `proposals.job_id = job_id` and `proposals.notes = NULL`.
+    /// - Recomputes `jobs.is_applied` for both the new job and any previously linked job.
+    pub fn link_proposal_to_job(
+        &self,
+        proposal_id: i64,
+        job_id: i64,
+    ) -> Result<Option<String>, StorageError> {
+        let mut conn = self.conn.lock().expect("desktop db mutex poisoned");
+        let tx = conn.transaction()?;
+        let (old_job_id, proposal_notes): (Option<i64>, Option<String>) = tx
+            .query_row(
+                "SELECT job_id, notes FROM proposals WHERE id = ?1",
+                params![proposal_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?
+            .ok_or_else(|| {
+                StorageError::NotFound(format!("proposal {proposal_id} not found for linking"))
+            })?;
+
+        let job_notes: Option<String> = tx
+            .query_row(
+                "SELECT notes FROM jobs WHERE id = ?1",
+                params![job_id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .ok_or_else(|| {
+                StorageError::NotFound(format!(
+                    "job {job_id} not found while linking proposal {proposal_id}"
+                ))
+            })?;
+
+        let merged = merge_linked_note(job_notes.as_deref(), proposal_notes.as_deref());
+        if merged != job_notes {
+            tx.execute(
+                "UPDATE jobs SET notes = ?1 WHERE id = ?2",
+                params![merged, job_id],
+            )?;
+        }
+        tx.execute(
+            "UPDATE proposals SET job_id = ?1, notes = NULL, updated_at = ?2 WHERE id = ?3",
+            params![job_id, now_utc_str(), proposal_id],
+        )?;
+        if let Some(prev_id) = old_job_id
+            && prev_id != job_id
+        {
+            recompute_job_is_applied(&tx, prev_id)?;
+        }
+        recompute_job_is_applied(&tx, job_id)?;
+        tx.commit()?;
+        Ok(merged)
     }
 
     pub fn delete_proposal(&self, id: i64) -> Result<(), StorageError> {

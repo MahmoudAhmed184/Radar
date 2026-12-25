@@ -18,6 +18,39 @@ use std::path::Path;
 use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 
+/// Normalizes a private job or proposal note by trimming outer whitespace and mapping
+/// empty/whitespace-only strings to `None` (SQL `NULL`) while preserving internal newlines (#30).
+pub fn normalize_note(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+/// Merges a proposal note into a job note per ADR 0001 C11:
+/// - Both empty -> `None`.
+/// - One non-empty -> that normalized note.
+/// - Both non-empty -> keep `job_note` unchanged when equal or already containing
+///   `proposal_note`; otherwise append `"\n\n---\n" || proposal_note`.
+pub fn merge_linked_note(job_note: Option<&str>, proposal_note: Option<&str>) -> Option<String> {
+    let j = job_note.and_then(normalize_note);
+    let p = proposal_note.and_then(normalize_note);
+    match (j, p) {
+        (None, None) => None,
+        (None, Some(pn)) => Some(pn),
+        (Some(jn), None) => Some(jn),
+        (Some(jn), Some(pn)) => {
+            if jn == pn || jn.contains(&pn) {
+                Some(jn)
+            } else {
+                Some(format!("{jn}\n\n---\n{pn}"))
+            }
+        }
+    }
+}
+
 /// Desktop-owned per-platform preferences, kept separate from Local IP fallback and server config.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PlatformPreference {
@@ -108,6 +141,7 @@ impl DesktopStore {
                 matched_profile_ids_json TEXT NOT NULL DEFAULT '[]',
                 notification_state TEXT NOT NULL DEFAULT 'not_matched',
                 search_text_norm TEXT NOT NULL DEFAULT '',
+                notes TEXT,
                 UNIQUE(platform, external_id)
             );
             CREATE INDEX IF NOT EXISTS idx_desktop_jobs_seq
@@ -304,6 +338,7 @@ impl DesktopStore {
         migrate_v6_to_v7(&mut conn)?;
         migrate_v7_to_v8(&mut conn)?;
         crate::tracking_store::migrate_desktop_tracking_v8_to_v9(&mut conn)?;
+        migrate_v9_to_v10(&mut conn)?;
         crate::analytics::normalize_job_timestamps(&mut conn)?;
 
         Ok(Self {
@@ -489,6 +524,7 @@ impl DesktopStore {
             detail_fetched_at,
             detail_last_attempt_at,
             detail_error: detail.error.clone(),
+            notes: None,
         }))
     }
 
@@ -787,6 +823,7 @@ impl DesktopStore {
                 detail_fetched_at,
                 detail_last_attempt_at,
                 detail_error: sj.detail_error.clone(),
+                notes: None,
             },
             true,
         ))
@@ -839,6 +876,29 @@ impl DesktopStore {
     ) -> Result<Option<DesktopJob>, StorageError> {
         let conn = self.conn.lock().expect("desktop db mutex poisoned");
         get_desktop_job_conn(&conn, platform, external_id)
+    }
+
+    pub fn get_job_by_id(&self, job_id: i64) -> Result<Option<DesktopJob>, StorageError> {
+        let conn = self.conn.lock().expect("desktop db mutex poisoned");
+        get_desktop_job_by_id_conn(&conn, job_id)
+    }
+
+    /// Saves a normalized private note on a desktop job (`jobs.notes`), returning the stored
+    /// `Option<String>` (`None` when cleared/whitespace-only so history cleanup never protects
+    /// cleared notes). Never updates `search_text_norm` or `jobs_fts` (#30).
+    pub fn set_job_note(&self, job_id: i64, raw: &str) -> Result<Option<String>, StorageError> {
+        let normalized = normalize_note(raw);
+        let conn = self.conn.lock().expect("desktop db mutex poisoned");
+        let changed = conn.execute(
+            "UPDATE jobs SET notes = ?1 WHERE id = ?2",
+            params![normalized, job_id],
+        )?;
+        if changed == 0 {
+            return Err(StorageError::NotFound(format!(
+                "job {job_id} not found for note update"
+            )));
+        }
+        Ok(normalized)
     }
 
     pub fn all_jobs_for_dry_run(&self) -> Result<Vec<ScrapedJob>, StorageError> {
@@ -1777,6 +1837,60 @@ fn migrate_v7_to_v8(conn: &mut Connection) -> Result<(), StorageError> {
     Ok(())
 }
 
+/// Additive transactional migration `v9 -> v10` (#30, ADR 0001 C11):
+/// - Adds nullable `jobs.notes TEXT` on desktop SQLite (never on `ServerStore` or `jobs_fts`).
+/// - Reconciles any pre-existing linked `proposals` rows with non-null `proposals.notes` into
+///   `jobs.notes` using `merge_linked_note` and clears `proposals.notes = NULL`.
+fn migrate_v9_to_v10(conn: &mut Connection) -> Result<(), StorageError> {
+    let version: i64 = conn.query_row("PRAGMA user_version;", [], |r| r.get(0))?;
+    if version >= 10 {
+        return Ok(());
+    }
+    let tx = conn.transaction()?;
+    ensure_column(
+        &tx,
+        "jobs",
+        "notes",
+        "ALTER TABLE jobs ADD COLUMN notes TEXT",
+    )?;
+
+    // Normalize any legacy linked proposal notes into jobs.notes atomically.
+    if table_exists(&tx, "proposals")? {
+        let pending: Vec<(i64, i64, Option<String>)> = {
+            let mut stmt = tx.prepare(
+                "SELECT p.id, p.job_id, p.notes
+                 FROM proposals p
+                 JOIN jobs j ON j.id = p.job_id
+                 WHERE p.job_id IS NOT NULL AND p.notes IS NOT NULL
+                 ORDER BY p.id ASC",
+            )?;
+            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                .collect::<Result<Vec<_>, _>>()?
+        };
+        for (pid, jid, p_notes) in pending {
+            let cur_job_note: Option<String> =
+                tx.query_row("SELECT notes FROM jobs WHERE id = ?1", params![jid], |r| {
+                    r.get(0)
+                })?;
+            let merged = merge_linked_note(cur_job_note.as_deref(), p_notes.as_deref());
+            if merged != cur_job_note {
+                tx.execute(
+                    "UPDATE jobs SET notes = ?1 WHERE id = ?2",
+                    params![merged, jid],
+                )?;
+            }
+            tx.execute(
+                "UPDATE proposals SET notes = NULL WHERE id = ?1",
+                params![pid],
+            )?;
+        }
+    }
+
+    tx.pragma_update(None, "user_version", 10_i64)?;
+    tx.commit()?;
+    Ok(())
+}
+
 fn update_job_searchable_text_conn(
     conn: &Connection,
     job_id: i64,
@@ -1793,6 +1907,28 @@ fn update_job_searchable_text_conn(
     Ok(changed > 0)
 }
 
+fn get_desktop_job_by_id_conn(
+    conn: &Connection,
+    job_id: i64,
+) -> Result<Option<DesktopJob>, StorageError> {
+    conn.query_row(
+        "SELECT id, server_seq_id, source, platform, external_id, title, description, url,
+                budget_min, budget_max, currency, budget_raw, category, skills_json,
+                offers_count, project_type, renew_every, renew_raw,
+                duration_raw, duration_days, project_status, client_metrics_json,
+                posted_at, posted_raw, scraped_at,
+                is_read, is_bookmarked, is_applied, is_hidden,
+                is_matched, matched_profile_ids_json, notification_state,
+                detail_status, detail_fetched_at, detail_last_attempt_at, detail_error,
+                notes
+         FROM jobs WHERE id = ?1",
+        params![job_id],
+        row_to_desktop_job,
+    )
+    .optional()
+    .map_err(StorageError::from)
+}
+
 fn get_desktop_job_conn(
     conn: &Connection,
     platform: Platform,
@@ -1806,7 +1942,8 @@ fn get_desktop_job_conn(
                 posted_at, posted_raw, scraped_at,
                 is_read, is_bookmarked, is_applied, is_hidden,
                 is_matched, matched_profile_ids_json, notification_state,
-                detail_status, detail_fetched_at, detail_last_attempt_at, detail_error
+                detail_status, detail_fetched_at, detail_last_attempt_at, detail_error,
+                notes
          FROM jobs WHERE platform = ?1 AND external_id = ?2",
         params![platform.as_str(), external_id],
         row_to_desktop_job,
@@ -1871,7 +2008,8 @@ fn query_jobs_conn(
                 posted_at, posted_raw, scraped_at,
                 is_read, is_bookmarked, is_applied, is_hidden,
                 is_matched, matched_profile_ids_json, notification_state,
-                detail_status, detail_fetched_at, detail_last_attempt_at, detail_error
+                detail_status, detail_fetched_at, detail_last_attempt_at, detail_error,
+                notes
          FROM jobs
          {where_sql}
          ORDER BY COALESCE(posted_at, scraped_at) DESC, id DESC
@@ -2096,6 +2234,7 @@ fn row_to_desktop_job(r: &rusqlite::Row<'_>) -> rusqlite::Result<DesktopJob> {
         detail_fetched_at: parse_dt(r.get(33)?),
         detail_last_attempt_at: parse_dt(r.get(34)?),
         detail_error: r.get(35)?,
+        notes: r.get(36)?,
     })
 }
 
