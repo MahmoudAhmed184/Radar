@@ -121,6 +121,15 @@ async fn axum_server_exposes_catchup_sse_stream_and_control_endpoints() {
             assert_eq!(job.seq_id, 1);
             assert_eq!(job.job.platform, Platform::Nafezly);
             assert_eq!(job.job.external_id, "902");
+            assert_eq!(job.job.budget_raw.as_deref(), Some("$100"));
+            assert_eq!(job.job.duration_raw.as_deref(), Some("7 أيام"));
+            assert_eq!(job.job.duration_days, Some(7));
+            assert_eq!(
+                job.job.project_status,
+                Some(radar_core::ProjectStatus::Open)
+            );
+            assert_eq!(job.job.project_type, None);
+            assert!(job.job.client_metrics_json.is_some());
         }
         other => panic!("expected job event, got {other:?}"),
     }
@@ -135,6 +144,15 @@ async fn axum_server_exposes_catchup_sse_stream_and_control_endpoints() {
         .await
         .unwrap();
     assert_eq!(page0.jobs.len(), 1);
+    assert_eq!(page0.jobs[0].job.budget_raw.as_deref(), Some("$100"));
+    assert_eq!(page0.jobs[0].job.duration_raw.as_deref(), Some("7 أيام"));
+    assert_eq!(page0.jobs[0].job.duration_days, Some(7));
+    assert_eq!(
+        page0.jobs[0].job.project_status,
+        Some(radar_core::ProjectStatus::Open)
+    );
+    assert_eq!(page0.jobs[0].job.project_type, None);
+    assert!(page0.jobs[0].job.client_metrics_json.is_some());
     assert_eq!(page0.latest_seq_id, 1);
     assert!(!page0.has_more);
 
