@@ -135,7 +135,7 @@ pub fn clean_display_text(input: &str) -> String {
 
 static DURATION_NUM_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"^(\d+)\s*(يوم|يوما|ايام|اسبوع|اسبوعا|اسابيع|شهر|شهرا|اشهر|شهور|days?|d|weeks?|wks?|w|months?|mos?)$",
+        r"^(\d+)\s*(يومين|يومان|يوم|يوما|ايام|اسبوعين|اسبوعان|اسبوع|اسبوعا|اسابيع|شهرين|شهران|شهر|شهرا|اشهر|شهور|days?|d|weeks?|wks?|w|months?|mos?)$",
     )
     .expect("valid duration regex")
 });
@@ -388,12 +388,15 @@ pub fn parse_duration_days(raw: &str) -> Option<u32> {
         }
         let unit_days: u32 = match &caps[2] {
             "يوم" | "يوما" | "ايام" | "d" | "day" | "days" => 1,
+            "يومين" | "يومان" if count == 2 => 1,
             "اسبوع" | "اسبوعا" | "اسابيع" | "w" | "wk" | "wks" | "week" | "weeks" => {
                 7
             }
+            "اسبوعين" | "اسبوعان" if count == 2 => 7,
             "شهر" | "شهرا" | "اشهر" | "شهور" | "mo" | "mos" | "month" | "months" => {
                 30
             }
+            "شهرين" | "شهران" if count == 2 => 30,
             _ => return None,
         };
         return count.checked_mul(unit_days);
@@ -435,7 +438,8 @@ pub fn parse_project_type_label(raw: &str) -> Option<ProjectType> {
     if norm.is_empty() {
         return None;
     }
-    if norm.contains("متكرر")
+    if norm.contains("متجدد")
+        || norm.contains("متكرر")
         || norm.contains("عقد دوري")
         || norm.contains("recurring")
         || norm.contains("retainer")

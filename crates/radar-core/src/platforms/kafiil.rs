@@ -1,4 +1,6 @@
-use crate::model::{ClientMetrics, JobDetailData, ListingStub, MetricValue, Platform};
+use crate::model::{
+    ClientMetrics, JobDetailData, ListingStub, MetricValue, Platform, ProjectStatus,
+};
 use crate::platforms::{
     PlatformParser, element_text, parse_datetime_opt, resolve_platform_url, selector,
 };
@@ -34,7 +36,6 @@ static TD_SEL: LazyLock<Selector> = LazyLock::new(|| selector("td"));
 static CAT_SEL: LazyLock<Selector> = LazyLock::new(|| selector("a[href*='category_id=']"));
 static SPAN_TITLE_SEL: LazyLock<Selector> = LazyLock::new(|| selector("span[title]"));
 static STATUS_TAG_SEL: LazyLock<Selector> = LazyLock::new(|| selector("span.tag"));
-static CLIENT_LINK_SEL: LazyLock<Selector> = LazyLock::new(|| selector("a.user, a[href*='/u/']"));
 
 pub struct KafiilParser;
 
@@ -218,6 +219,11 @@ impl PlatformParser for KafiilParser {
                     } else if label.contains("حاله المشروع") && !value.is_empty() {
                         detail.project_status = Some(parse_project_status(&value));
                         metrics.project_status_raw = Some(value);
+                    } else if label.contains("اكتمل في") && detail.project_status.is_none() {
+                        // Live Kafiil completed detail pages omit `<span class="tag">` and instead
+                        // emit `إكتمل فى` in `table.info-table`.
+                        detail.project_status = Some(ProjectStatus::Completed);
+                        metrics.project_status_raw = Some("مكتمل".to_string());
                     } else if label.contains("تاريخ النشر") && !value.is_empty() {
                         table_date = Some(value);
                     }
@@ -233,13 +239,6 @@ impl PlatformParser for KafiilParser {
             if !raw.is_empty() {
                 detail.project_status = Some(parse_project_status(&raw));
                 metrics.project_status_raw = Some(raw);
-            }
-        }
-
-        if let Some(el) = doc.select(&CLIENT_LINK_SEL).next() {
-            let name = element_text(el);
-            if !name.is_empty() {
-                metrics.client_name = Some(name);
             }
         }
 

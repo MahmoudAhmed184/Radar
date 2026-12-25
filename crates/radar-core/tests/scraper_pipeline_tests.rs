@@ -10,12 +10,16 @@ use std::sync::{Arc, Mutex};
 
 const MOSTAQL_LIST: &str = include_str!("../../../fixtures/mostaql/list.html");
 const MOSTAQL_DETAIL: &str = include_str!("../../../fixtures/mostaql/detail.html");
+const MOSTAQL_DETAIL_RECURRING: &str =
+    include_str!("../../../fixtures/mostaql/detail_recurring.html");
 const KHAMSAT_LIST: &str = include_str!("../../../fixtures/khamsat/list.html");
 const KHAMSAT_DETAIL: &str = include_str!("../../../fixtures/khamsat/detail.html");
 const NAFEZLY_LIST: &str = include_str!("../../../fixtures/nafezly/list.html");
 const NAFEZLY_DETAIL: &str = include_str!("../../../fixtures/nafezly/detail.html");
 const KAFIIL_LIST: &str = include_str!("../../../fixtures/kafiil/list.html");
 const KAFIIL_DETAIL: &str = include_str!("../../../fixtures/kafiil/detail.html");
+const KAFIIL_DETAIL_COMPLETED: &str =
+    include_str!("../../../fixtures/kafiil/detail_completed.html");
 
 struct FakeClock(Mutex<DateTime<Utc>>);
 impl FakeClock {
@@ -1035,6 +1039,54 @@ fn parsers_extract_contract_types_status_duration_and_client_metrics() {
         ClientMetrics::from_json_str(kh_detail.client_metrics_json.as_deref().unwrap())
             .expect("khamsat metrics");
     assert_eq!(kh_metrics.client_name.as_deref(), Some("عميل خمسات"));
+
+    // Live-captured sanitized Mostaql recurring contract (`عقد متجدد`, `يتجدد كل: شهر`, `مالك`).
+    let m_rec = parser_for(Platform::Mostaql).parse_detail(MOSTAQL_DETAIL_RECURRING);
+    assert_eq!(m_rec.project_type, Some(ProjectType::Recurring));
+    assert_eq!(m_rec.renew_every, Some(RenewalPeriod::Month));
+    assert_eq!(m_rec.renew_raw.as_deref(), Some("شهر"));
+    assert_eq!(m_rec.budget_min, Some(100.0));
+    assert_eq!(m_rec.budget_max, Some(100.0));
+    assert_eq!(m_rec.budget_raw.as_deref(), Some("$100.00"));
+    assert_eq!(m_rec.project_status, Some(ProjectStatus::Open));
+    let m_rec_metrics = ClientMetrics::from_json_str(m_rec.client_metrics_json.as_deref().unwrap())
+        .expect("mostaql recurring metrics");
+    assert_eq!(m_rec_metrics.client_name.as_deref(), Some("عميل تجريبي"));
+    assert_eq!(m_rec_metrics.client_type.as_deref(), Some("مالك"));
+
+    // Live-captured sanitized Kafiil completed detail page (no tag badge; `إكتمل فى` row).
+    let k_done = parser_for(Platform::Kafiil).parse_detail(KAFIIL_DETAIL_COMPLETED);
+    assert_eq!(k_done.project_status, Some(ProjectStatus::Completed));
+    assert_eq!(k_done.duration_days, Some(1));
+    assert_eq!(k_done.offers_count, Some(22));
+    assert_eq!(k_done.project_type, None);
+    let k_done_metrics =
+        ClientMetrics::from_json_str(k_done.client_metrics_json.as_deref().unwrap())
+            .expect("kafiil completed metrics");
+    assert_eq!(k_done_metrics.client_name, None);
+    assert_eq!(k_done_metrics.project_status_raw.as_deref(), Some("مكتمل"));
+    assert_eq!(k_done_metrics.avg_offer_amount, MetricValue::Value(31.64));
+
+    // Live Nafezly owner card link (`data-profile-role="owner"`) ignores nav `/u/` links.
+    let n_owner_html = r#"<!doctype html><html lang="ar" dir="rtl"><body>
+      <a href="/u/my-profile">حسابي الشخصي</a>
+      <section class="main-nafez-box-styles">
+        <div class="mb-1">بطاقة المشروع</div>
+        <div class="col-12 row"><div>حالة المشروع</div><div>مفتوح</div></div>
+        <div class="col-12 row"><div>المدة المتاحة</div><div>1 أيام</div></div>
+        <a href="javascript:void(0)" data-profile-role="owner"><img alt="Client"></a>
+        <a href="javascript:void(0)" data-profile-role="owner">صاحب المشروع التجريبي</a>
+      </section>
+    </body></html>"#;
+    let n_owner = parser_for(Platform::Nafezly).parse_detail(n_owner_html);
+    assert_eq!(n_owner.duration_days, Some(1));
+    let n_owner_metrics =
+        ClientMetrics::from_json_str(n_owner.client_metrics_json.as_deref().unwrap())
+            .expect("nafezly owner metrics");
+    assert_eq!(
+        n_owner_metrics.client_name.as_deref(),
+        Some("صاحب المشروع التجريبي")
+    );
 }
 
 #[test]

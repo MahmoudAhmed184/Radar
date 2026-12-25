@@ -59,6 +59,8 @@ static STATUS_BADGE_SEL: LazyLock<Selector> = LazyLock::new(|| {
 });
 static CLIENT_LINK_SEL: LazyLock<Selector> =
     LazyLock::new(|| selector("h5.profile__name, .carda__body a[href*='/u/']"));
+static CLIENT_TYPE_SEL: LazyLock<Selector> =
+    LazyLock::new(|| selector(".profile_card ul.meta_items li"));
 static BREADCRUMB_CAT_SEL: LazyLock<Selector> = LazyLock::new(|| {
     selector("ol.breadcrumb li[data-index='2'] a, .breadcrumb li[data-index='2'] a")
 });
@@ -277,13 +279,21 @@ impl PlatformParser for MostaqlParser {
             }
         }
 
-        // Client name fallback from profile card link.
+        // Client name & role fallback from profile card.
         if metrics.client_name.is_none()
             && let Some(el) = doc.select(&CLIENT_LINK_SEL).next()
         {
             let txt = element_text(el);
             if !txt.is_empty() {
                 metrics.client_name = Some(txt);
+            }
+        }
+        if metrics.client_type.is_none()
+            && let Some(el) = doc.select(&CLIENT_TYPE_SEL).next()
+        {
+            let txt = element_text(el);
+            if !txt.is_empty() {
+                metrics.client_type = Some(txt);
             }
         }
 

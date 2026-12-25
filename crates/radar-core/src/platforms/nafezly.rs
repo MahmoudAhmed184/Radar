@@ -40,7 +40,8 @@ static DIV_SEL: LazyLock<Selector> = LazyLock::new(|| selector("div"));
 static TAG_SEL: LazyLock<Selector> = LazyLock::new(|| selector("a.tag-class"));
 static LD_JSON_SEL: LazyLock<Selector> =
     LazyLock::new(|| selector("script[type='application/ld+json']"));
-static CLIENT_LINK_SEL: LazyLock<Selector> = LazyLock::new(|| selector("a[href*='/u/']"));
+static CLIENT_LINK_SEL: LazyLock<Selector> =
+    LazyLock::new(|| selector("a[data-profile-role='owner'], a[href*='/u/']"));
 
 pub struct NafezlyParser;
 
@@ -169,12 +170,12 @@ impl PlatformParser for NafezlyParser {
 
             if norm.contains("بطاقه المشروع") {
                 if metrics.client_name.is_none()
-                    && let Some(el) = bx.select(&CLIENT_LINK_SEL).next()
+                    && let Some(name) = bx
+                        .select(&CLIENT_LINK_SEL)
+                        .map(element_text)
+                        .find(|t| !t.is_empty())
                 {
-                    let name = element_text(el);
-                    if !name.is_empty() {
-                        metrics.client_name = Some(name);
-                    }
+                    metrics.client_name = Some(name);
                 }
                 for row in bx.select(&DIV_ROW_SEL) {
                     let cells: Vec<_> = row
