@@ -22,7 +22,10 @@ use tokio::sync::{Notify, mpsc, oneshot, watch};
 use tracing::{info, warn};
 
 const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
-const MAX_WS_FRAME_BYTES: usize = 2 * 1024 * 1024;
+/// Maximum reassembled RFC 6455 message size. Must exceed `AUTH_FETCH_MAX_BYTES` (2 MiB)
+/// with headroom for JSON string escaping of large HTML documents.
+const MAX_WS_MESSAGE_BYTES: usize = 6 * 1024 * 1024;
+const MAX_WS_FRAME_BYTES: usize = MAX_WS_MESSAGE_BYTES;
 
 /// Live status snapshot of the loopback WebSocket bridge exposed to Settings -> Drafting.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -591,7 +594,7 @@ impl BridgeServer {
 
         // First frame must be a valid `auth` message within `auth_timeout` (2s).
         let first_frame = tokio::time::timeout(auth_timeout, read_ws_frame(&mut reader)).await;
-        let Ok(Ok(Some((0x1, payload)))) = first_frame else {
+        let Ok(Ok(Some((true, 0x1, payload)))) = first_frame else {
             send_auth_error_and_close(
                 &out_tx,
                 BRIDGE_CLOSE_AUTH_FAILED,
@@ -703,43 +706,83 @@ impl BridgeServer {
         self.connected_notify.notify_waiters();
         info!(origin = %origin, "companion extension authenticated");
 
-        let mut keepalive = tokio::time::interval(keepalive_interval);
-        keepalive.tick().await;
-
-        loop {
-            tokio::select! {
-                _ = keepalive.tick() => {
-                    let ping = BridgeMessage::Ping {
-                        protocol_version: BRIDGE_PROTOCOL_VERSION,
-                        ts_ms: Utc::now().timestamp_millis(),
-                    };
-                    if let Ok(json) = serde_json::to_string(&ping)
-                        && out_tx.send(OutboundFrame::Text(json)).is_err()
-                    {
-                        break;
-                    }
-                    let _ = out_tx.send(OutboundFrame::Ping(Vec::new()));
+        // Run keepalive on a separate task so `read_ws_frame` is NEVER cancelled mid-frame
+        // by a `tokio::select!` timer tick (which would desynchronize the TCP stream).
+        let ka_tx = out_tx.clone();
+        let keepalive_task = tokio::spawn(async move {
+            let mut keepalive = tokio::time::interval(keepalive_interval);
+            keepalive.tick().await;
+            loop {
+                keepalive.tick().await;
+                let ping = BridgeMessage::Ping {
+                    protocol_version: BRIDGE_PROTOCOL_VERSION,
+                    ts_ms: Utc::now().timestamp_millis(),
+                };
+                if let Ok(json) = serde_json::to_string(&ping)
+                    && ka_tx.send(OutboundFrame::Text(json)).is_err()
+                {
+                    break;
                 }
-                frame = read_ws_frame(&mut reader) => {
-                    match frame {
-                        Ok(Some((0x1, data))) => {
-                            if let Ok(txt) = String::from_utf8(data)
-                                && let Ok(msg) = serde_json::from_str::<BridgeMessage>(&txt)
-                            {
-                                self.handle_client_message(msg, &out_tx);
-                            }
-                        }
-                        Ok(Some((0x9, data))) => {
-                            // Protocol ping -> respond with pong frame (RFC 6455 opcode 0xA).
-                            let _ = out_tx.send(OutboundFrame::Pong(data));
-                        }
-                        Ok(Some((0xA, _))) => {}
-                        Ok(Some((0x8, _))) | Ok(None) | Err(_) => break,
-                        Ok(Some(_)) => {}
-                    }
+                if ka_tx.send(OutboundFrame::Ping(Vec::new())).is_err() {
+                    break;
                 }
             }
+        });
+
+        let mut frag_opcode: Option<u8> = None;
+        let mut frag_buf: Vec<u8> = Vec::new();
+
+        while let Ok(Some((fin, opcode, data))) = read_ws_frame(&mut reader).await {
+            match opcode {
+                // RFC 6455 control frames may be interleaved between fragments.
+                0x9 => {
+                    let _ = out_tx.send(OutboundFrame::Pong(data));
+                }
+                0xA => {}
+                0x8 => break,
+                // Start of a new text (0x1) or binary (0x2) message.
+                0x1 | 0x2 => {
+                    if frag_opcode.is_some() {
+                        warn!("unexpected new data frame while fragmented message in progress");
+                        break;
+                    }
+                    if fin {
+                        if opcode == 0x1 {
+                            self.dispatch_client_text_payload(data, &out_tx);
+                        }
+                    } else {
+                        frag_opcode = Some(opcode);
+                        frag_buf = data;
+                    }
+                }
+                // Continuation frame (0x0) belonging to an active fragmented message.
+                0x0 => {
+                    let Some(active_op) = frag_opcode else {
+                        warn!("unexpected WebSocket continuation frame without start frame");
+                        break;
+                    };
+                    if frag_buf.len().saturating_add(data.len()) > MAX_WS_MESSAGE_BYTES {
+                        warn!(
+                            bytes = frag_buf.len().saturating_add(data.len()),
+                            "reassembled WebSocket message exceeded maximum size"
+                        );
+                        break;
+                    }
+                    frag_buf.extend_from_slice(&data);
+                    if fin {
+                        frag_opcode = None;
+                        let assembled = std::mem::take(&mut frag_buf);
+                        if active_op == 0x1 {
+                            self.dispatch_client_text_payload(assembled, &out_tx);
+                        }
+                    }
+                }
+                _ => {}
+            }
         }
+
+        keepalive_task.abort();
+        drop(out_tx);
 
         {
             let mut inner = self.inner.lock().expect("bridge mutex");
@@ -749,6 +792,28 @@ impl BridgeServer {
             }
         }
         let _ = writer_task.await;
+    }
+
+    fn dispatch_client_text_payload(
+        &self,
+        data: Vec<u8>,
+        out_tx: &mpsc::UnboundedSender<OutboundFrame>,
+    ) {
+        match String::from_utf8(data) {
+            Ok(txt) => match serde_json::from_str::<BridgeMessage>(&txt) {
+                Ok(msg) => self.handle_client_message(msg, out_tx),
+                Err(err) => {
+                    warn!(
+                        bytes = txt.len(),
+                        error = %err,
+                        "ignoring malformed bridge client message"
+                    );
+                }
+            },
+            Err(err) => {
+                warn!(error = %err, "ignoring non-UTF-8 WebSocket text message");
+            }
+        }
     }
 
     fn set_last_error(&self, msg: &str) {
@@ -1124,7 +1189,7 @@ async fn perform_http_upgrade_read<R: AsyncBufReadExt + Unpin>(
 
 async fn read_ws_frame<R: AsyncReadExt + Unpin>(
     reader: &mut R,
-) -> Result<Option<(u8, Vec<u8>)>, std::io::Error> {
+) -> Result<Option<(bool, u8, Vec<u8>)>, std::io::Error> {
     let mut header = [0u8; 2];
     if let Err(err) = reader.read_exact(&mut header).await {
         if err.kind() == std::io::ErrorKind::UnexpectedEof {
@@ -1132,6 +1197,7 @@ async fn read_ws_frame<R: AsyncReadExt + Unpin>(
         }
         return Err(err);
     }
+    let fin = (header[0] & 0x80) != 0;
     let opcode = header[0] & 0x0F;
     let masked = (header[1] & 0x80) != 0;
     let mut len = (header[1] & 0x7F) as usize;
@@ -1173,7 +1239,7 @@ async fn read_ws_frame<R: AsyncReadExt + Unpin>(
             *b ^= mask[i % 4];
         }
     }
-    Ok(Some((opcode, payload)))
+    Ok(Some((fin, opcode, payload)))
 }
 
 async fn write_ws_frame<W: AsyncWriteExt + Unpin>(

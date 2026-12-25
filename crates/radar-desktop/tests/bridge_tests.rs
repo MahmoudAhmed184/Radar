@@ -492,3 +492,225 @@ fn fallback_rules_handle_offline_and_selector_failure_without_duplicate_tab() {
     assert_eq!(cb2.snapshot(), "Prompt text 2");
     assert!(launcher2.opened().is_empty());
 }
+
+fn encode_masked_ws_frame(fin: bool, opcode: u8, bytes: &[u8]) -> Vec<u8> {
+    let mask = [0x37u8, 0xFA, 0x21, 0x3D];
+    let mut frame = Vec::with_capacity(14 + bytes.len());
+    frame.push((if fin { 0x80 } else { 0x00 }) | (opcode & 0x0F));
+    if bytes.len() <= 125 {
+        frame.push(0x80 | bytes.len() as u8);
+    } else if bytes.len() <= 65_535 {
+        frame.push(0x80 | 126);
+        frame.extend_from_slice(&(bytes.len() as u16).to_be_bytes());
+    } else {
+        frame.push(0x80 | 127);
+        frame.extend_from_slice(&(bytes.len() as u64).to_be_bytes());
+    }
+    frame.extend_from_slice(&mask);
+    for (i, b) in bytes.iter().enumerate() {
+        frame.push(b ^ mask[i % 4]);
+    }
+    frame
+}
+
+async fn ws_read_until_command(stream: &mut TcpStream) -> BridgeMessage {
+    loop {
+        let (op, bytes) = ws_read_frame(stream).await;
+        if op == 0x1
+            && let Ok(msg) = serde_json::from_slice::<BridgeMessage>(&bytes)
+            && matches!(msg, BridgeMessage::Command { .. })
+        {
+            return msg;
+        }
+    }
+}
+
+#[tokio::test]
+async fn bridge_reassembles_fragmented_large_auth_fetch_with_interleaved_ping() {
+    let dir = tempdir().unwrap();
+    let store = DesktopStore::open(dir.path().join("desktop.db")).unwrap();
+    let secrets = SecretStore::in_memory();
+    let token = secrets.get_or_create_bridge_token().unwrap();
+    let server = BridgeServer::new(store, secrets).with_timeouts(
+        Duration::from_secs(2),
+        Duration::from_secs(60),
+        Duration::from_secs(10),
+    );
+
+    let listener = BridgeServer::bind_loopback(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)
+        .await
+        .unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let serve_handle = tokio::spawn({
+        let s = server.clone();
+        async move { s.serve(listener, shutdown_rx).await }
+    });
+
+    let (mut ws, resp) =
+        ws_connect(addr, "chrome-extension://abcdefghijklmnopabcdefghijklmnop").await;
+    assert!(resp.starts_with("HTTP/1.1 101 "));
+    ws_send_text(
+        &mut ws,
+        &serde_json::to_string(&BridgeMessage::Auth {
+            protocol_version: BRIDGE_PROTOCOL_VERSION,
+            token,
+        })
+        .unwrap(),
+    )
+    .await;
+    let (op, ok_bytes) = ws_read_frame(&mut ws).await;
+    assert_eq!(op, 0x1);
+    assert!(matches!(
+        serde_json::from_slice::<BridgeMessage>(&ok_bytes).unwrap(),
+        BridgeMessage::AuthOk { .. }
+    ));
+
+    // Dispatch an auth_fetch whose reply is >180 KB and split across 3 RFC 6455 fragments
+    // (mirroring Chromium's ~128 KB WebSocket text frame fragmentation) with an interleaved Ping.
+    let large_body = format!("<html><body>{}</body></html>", "x".repeat(180_000));
+    let af_task = {
+        let s = server.clone();
+        tokio::spawn(async move {
+            s.dispatch_auth_fetch_async("af-frag", Platform::Mostaql, "https://mostaql.com/")
+                .await
+        })
+    };
+    let cmd = ws_read_until_command(&mut ws).await;
+    assert!(matches!(cmd, BridgeMessage::Command { ref id, .. } if id == "af-frag"));
+
+    let full_json = serde_json::to_string(&BridgeMessage::AuthFetchResult {
+        id: "af-frag".into(),
+        protocol_version: BRIDGE_PROTOCOL_VERSION,
+        status: AuthFetchStatus::Ok,
+        http_status: Some(200),
+        content_type: Some("text/html".into()),
+        final_url: Some("https://mostaql.com/".into()),
+        body: Some(large_body.clone()),
+        login_detected: false,
+        challenge_detected: false,
+        retry_after_ms: None,
+        error: None,
+    })
+    .unwrap();
+    let raw = full_json.as_bytes();
+    let split1 = 65_000;
+    let split2 = 130_000;
+
+    ws.write_all(&encode_masked_ws_frame(false, 0x1, &raw[..split1]))
+        .await
+        .unwrap();
+    ws.write_all(&encode_masked_ws_frame(true, 0x9, b"hb"))
+        .await
+        .unwrap();
+    ws.write_all(&encode_masked_ws_frame(false, 0x0, &raw[split1..split2]))
+        .await
+        .unwrap();
+    ws.write_all(&encode_masked_ws_frame(true, 0x0, &raw[split2..]))
+        .await
+        .unwrap();
+
+    // Server must answer the interleaved Ping with Pong without corrupting the reassembly buffer.
+    let (pong_op, pong_payload) = ws_read_frame(&mut ws).await;
+    assert_eq!(pong_op, 0xA);
+    assert_eq!(pong_payload, b"hb");
+
+    assert_eq!(
+        af_task.await.unwrap(),
+        AuthFetchDispatchResult::Response {
+            request_id: "af-frag".into(),
+            status: AuthFetchStatus::Ok,
+            http_status: Some(200),
+            content_type: Some("text/html".into()),
+            final_url: Some("https://mostaql.com/".into()),
+            body: Some(large_body),
+            login_detected: false,
+            challenge_detected: false,
+            retry_after_ms: None,
+            error: None,
+        }
+    );
+
+    let _ = shutdown_tx.send(true);
+    let _ = serve_handle.await;
+}
+
+#[tokio::test]
+async fn bridge_keepalive_does_not_corrupt_in_flight_slow_frame() {
+    let dir = tempdir().unwrap();
+    let store = DesktopStore::open(dir.path().join("desktop.db")).unwrap();
+    let secrets = SecretStore::in_memory();
+    let token = secrets.get_or_create_bridge_token().unwrap();
+    // Very short keepalive interval so multiple keepalives fire mid-frame.
+    let server = BridgeServer::new(store, secrets).with_timeouts(
+        Duration::from_secs(2),
+        Duration::from_millis(20),
+        Duration::from_secs(10),
+    );
+
+    let listener = BridgeServer::bind_loopback(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)
+        .await
+        .unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let serve_handle = tokio::spawn({
+        let s = server.clone();
+        async move { s.serve(listener, shutdown_rx).await }
+    });
+
+    let (mut ws, _) = ws_connect(addr, "chrome-extension://abcdefghijklmnopabcdefghijklmnop").await;
+    ws_send_text(
+        &mut ws,
+        &serde_json::to_string(&BridgeMessage::Auth {
+            protocol_version: BRIDGE_PROTOCOL_VERSION,
+            token,
+        })
+        .unwrap(),
+    )
+    .await;
+    let _ = ws_read_frame(&mut ws).await; // auth_ok
+
+    let af_task = {
+        let s = server.clone();
+        tokio::spawn(async move {
+            s.dispatch_auth_fetch_async("af-slow", Platform::Mostaql, "https://mostaql.com/")
+                .await
+        })
+    };
+    let cmd = ws_read_until_command(&mut ws).await;
+    assert!(matches!(cmd, BridgeMessage::Command { ref id, .. } if id == "af-slow"));
+
+    let json = serde_json::to_string(&BridgeMessage::AuthFetchResult {
+        id: "af-slow".into(),
+        protocol_version: BRIDGE_PROTOCOL_VERSION,
+        status: AuthFetchStatus::Ok,
+        http_status: Some(200),
+        content_type: Some("text/html".into()),
+        final_url: Some("https://mostaql.com/".into()),
+        body: Some("<html>ok</html>".into()),
+        login_detected: false,
+        challenge_detected: false,
+        retry_after_ms: None,
+        error: None,
+    })
+    .unwrap();
+    let frame = encode_masked_ws_frame(true, 0x1, json.as_bytes());
+    let mid = frame.len() / 2;
+
+    // Send first half of a single WebSocket frame, wait across several keepalive ticks, then send rest.
+    ws.write_all(&frame[..mid]).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    ws.write_all(&frame[mid..]).await.unwrap();
+
+    assert!(matches!(
+        af_task.await.unwrap(),
+        AuthFetchDispatchResult::Response {
+            status: AuthFetchStatus::Ok,
+            body: Some(ref body),
+            ..
+        } if body == "<html>ok</html>"
+    ));
+
+    let _ = shutdown_tx.send(true);
+    let _ = serve_handle.await;
+}
