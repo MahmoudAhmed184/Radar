@@ -1,8 +1,8 @@
 use crate::engine::DetailRefreshRoute;
-use crate::ui::state::{AppState, InboxTab, LIST_AT_TOP_THRESHOLD_PX, SidebarView};
+use crate::ui::state::{AppState, InboxTab, LIST_AT_TOP_THRESHOLD_PX, NoteSaveState, SidebarView};
 use crate::ui::theme::{
-    DETAIL_TITLE, accent_amber, accent_blue, accent_orange, bookmark_icon, empty_state, pill_kit,
-    platform_tile, status_dot, track_icon,
+    DETAIL_TITLE, accent_amber, accent_blue, accent_orange, bookmark_icon, danger_color,
+    empty_state, pill_kit, platform_tile, status_dot, success_color, track_icon, warning_color,
 };
 use chrono::{DateTime, Utc};
 use radar_core::{
@@ -1557,27 +1557,110 @@ fn build_tracking_history_section(
     sec
 }
 
-/// Renders the shared, collapsible Private notes section backed by `jobs.notes` (#30).
+/// Renders the shared, collapsible Private notes section backed by `jobs.notes` (#30, #35).
 /// Uses OpenCode desktop (Rune) `Collapsible` + `TextArea` styling on the same card surface as
-/// `detail-client-meta` and `tracked-change-history`. Debounced auto-save and inline status
-/// indicators will land in #35.
+/// `detail-client-meta` and `tracked-change-history`, with 600ms debounced auto-save and inline
+/// status (`Unsaved`, `Saving…`, `Saved`, `Save failed` + **Retry**).
 fn build_private_notes_section(s: &AppState, item: &DesktopJob, k: &Kit) -> El {
     let has_saved_note = item.notes.is_some();
     let mut header_trailing = row().gap(6.0).center_y();
-    if !s.notes_expanded && has_saved_note {
-        header_trailing = header_trailing.child(
-            Badge::new("Has note")
-                .variant(BadgeVariant::Subtle)
-                .build(k)
-                .key("detail-private-notes-badge"),
-        );
-    } else {
-        header_trailing = header_trailing.child(
-            text("Local only")
-                .font(k.ty.small)
-                .color(k.c.text_faint)
-                .single_line(),
-        );
+    match s.note_save_state {
+        NoteSaveState::Clean => {
+            if !s.notes_expanded && has_saved_note {
+                header_trailing = header_trailing.child(
+                    Badge::new("Has note")
+                        .variant(BadgeVariant::Subtle)
+                        .build(k)
+                        .key("detail-private-notes-badge"),
+                );
+            } else {
+                header_trailing = header_trailing.child(
+                    text("Local only")
+                        .font(k.ty.small)
+                        .color(k.c.text_faint)
+                        .single_line(),
+                );
+            }
+        }
+        NoteSaveState::Unsaved => {
+            header_trailing = header_trailing.child(
+                row()
+                    .key("note-status-unsaved")
+                    .role("status")
+                    .label("Unsaved")
+                    .gap(5.0)
+                    .center_y()
+                    .child(status_dot(warning_color(k), 6.0))
+                    .child(
+                        text("Unsaved")
+                            .font(k.ty.small_medium)
+                            .color(warning_color(k))
+                            .single_line(),
+                    ),
+            );
+        }
+        NoteSaveState::Saving => {
+            header_trailing = header_trailing.child(
+                row()
+                    .key("note-status-saving")
+                    .role("status")
+                    .label("Saving…")
+                    .gap(5.0)
+                    .center_y()
+                    .child(Spinner::new().size(10.0).color(k.c.text_muted).build(k))
+                    .child(
+                        text("Saving…")
+                            .font(k.ty.small_medium)
+                            .color(k.c.text_muted)
+                            .single_line(),
+                    ),
+            );
+        }
+        NoteSaveState::Saved => {
+            header_trailing = header_trailing.child(
+                row()
+                    .key("note-status-saved")
+                    .role("status")
+                    .label("Saved")
+                    .gap(4.0)
+                    .center_y()
+                    .child(icon(&ic::CHECK, 11.0).color(success_color(k)))
+                    .child(
+                        text("Saved")
+                            .font(k.ty.small_medium)
+                            .color(success_color(k))
+                            .single_line(),
+                    ),
+            );
+        }
+        NoteSaveState::SaveFailed => {
+            header_trailing = header_trailing
+                .child(
+                    row()
+                        .key("note-status-failed")
+                        .role("status")
+                        .label("Save failed")
+                        .gap(5.0)
+                        .center_y()
+                        .child(status_dot(danger_color(k), 6.0))
+                        .child(
+                            text("Save failed")
+                                .font(k.ty.small_medium)
+                                .color(danger_color(k))
+                                .single_line(),
+                        ),
+                )
+                .child(
+                    Button::new("Retry")
+                        .variant(ButtonVariant::Neutral)
+                        .control_size(ControlSize::Small)
+                        .on_press(|st: &mut AppState| {
+                            st.flush_active_note();
+                        })
+                        .build(k)
+                        .key("note-retry-btn"),
+                );
+        }
     }
 
     let editor = TextArea::new(&s.note_editor)
@@ -1589,7 +1672,10 @@ fn build_private_notes_section(s: &AppState, item: &DesktopJob, k: &Kit) -> El {
         .scroll_bar(true)
         .return_inserts_newline(true)
         .on_edit(|st: &mut AppState| &mut st.note_editor)
-        .on_change(|st: &mut AppState, _| st.on_note_editor_changed())
+        .on_change(|st: &mut AppState, tx: &mut Tx| {
+            st.on_note_editor_changed();
+            tx.request_poll();
+        })
         .on_submit(|st: &mut AppState, _| {
             st.flush_active_note();
         })
@@ -1603,39 +1689,46 @@ fn build_private_notes_section(s: &AppState, item: &DesktopJob, k: &Kit) -> El {
         .dir(Direction::Auto)
         .key("detail-private-notes-input");
 
-    let body = col()
-        .w_full()
-        .min_w(0.0)
-        .pt(6.0)
-        .gap(6.0)
-        .child(editor)
-        .child(
-            row()
+    let mut body = col().w_full().min_w(0.0).pt(6.0).gap(6.0).child(editor);
+    if s.note_save_state == NoteSaveState::SaveFailed
+        && let Some(ref err) = s.note_save_error
+    {
+        body = body.child(
+            text(format!("Could not save note: {err}"))
+                .key("note-save-error-detail")
+                .font(k.ty.small)
+                .color(danger_color(k))
                 .w_full()
-                .min_w(0.0)
-                .gap(8.0)
-                .center_y()
-                .child(
-                    text("Excluded from search, server sync, and AI prompts")
-                        .font(k.ty.small)
-                        .color(k.c.text_faint)
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .wrap(),
-                )
-                .child(
-                    row()
-                        .gap(4.0)
-                        .center_y()
-                        .child(Keybind::new(&["Ctrl", "Enter"]).build(k))
-                        .child(
-                            text("save")
-                                .font(k.ty.small)
-                                .color(k.c.text_faint)
-                                .single_line(),
-                        ),
-                ),
+                .wrap(),
         );
+    }
+    body = body.child(
+        row()
+            .w_full()
+            .min_w(0.0)
+            .gap(8.0)
+            .center_y()
+            .child(
+                text("Excluded from search, server sync, and AI prompts")
+                    .font(k.ty.small)
+                    .color(k.c.text_faint)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .wrap(),
+            )
+            .child(
+                row()
+                    .gap(4.0)
+                    .center_y()
+                    .child(Keybind::new(&["Ctrl", "Enter"]).build(k))
+                    .child(
+                        text("save")
+                            .font(k.ty.small)
+                            .color(k.c.text_faint)
+                            .single_line(),
+                    ),
+            ),
+    );
 
     let collapsible = Collapsible::new("Private notes", s.notes_expanded)
         .key("detail-private-notes-toggle")

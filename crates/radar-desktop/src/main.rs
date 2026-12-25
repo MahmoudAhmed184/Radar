@@ -4,7 +4,10 @@ use radar_desktop::ui::state::{AppState, SettingsTab};
 use radar_desktop::ui::theme::tray_icon_rgba;
 use radar_desktop::{DesktopEngine, RuneNotificationTraySink, SecretStore};
 use radar_storage::DesktopStore;
-use rune::{App, AppSpec, Key, KeyEvent, Titlebar, Tray, TrayEvent, TrayItem, TraySpec, Tx};
+use rune::{
+    App, AppSpec, Key, KeyEvent, QuitReason, QuitResponse, Titlebar, Tray, TrayEvent, TrayItem,
+    TraySpec, Tx,
+};
 use rune_notify::{Click, Identity};
 use std::cell::RefCell;
 use std::path::PathBuf;
@@ -37,8 +40,7 @@ fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
             return true;
         }
         Key::Command('q') => {
-            s.flush_active_note();
-            tx.quit();
+            tx.request_quit();
             return true;
         }
         Key::Command('k') => {
@@ -98,6 +100,18 @@ fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
             true
         }
         _ => false,
+    }
+}
+
+fn on_quit_request(s: &mut AppState, reason: QuitReason, _: &mut Tx) -> QuitResponse {
+    if reason == QuitReason::SessionEnd {
+        let _ = s.flush_active_note();
+        return QuitResponse::Quit;
+    }
+    if s.prepare_quit() {
+        QuitResponse::Quit
+    } else {
+        QuitResponse::Defer
     }
 }
 
@@ -338,6 +352,67 @@ fn main() {
                 s.note_job_id = None;
                 s.sync_note_editor_for_selection();
                 s.notes_expanded = true;
+            }),
+            ("unsaved-changes", |s: &mut AppState| {
+                s.seed_demo_data();
+                s.open_edit_filter(1);
+                s.draft.name = rune::TextEdit::new("Rust & Systems (Edited)");
+                s.close_filter_form();
+            }),
+            ("unsaved-changes-light", |s: &mut AppState| {
+                s.seed_demo_data();
+                s.theme_mode = ThemeMode::Light;
+                s.open_edit_filter(1);
+                s.draft.name = rune::TextEdit::new("Rust & Systems (Edited)");
+                s.close_filter_form();
+            }),
+            ("inbox-notes-unsaved", |s: &mut AppState| {
+                s.seed_demo_data();
+                s.selected_job_id = Some(1);
+                s.note_job_id = None;
+                s.sync_note_editor_for_selection();
+                s.notes_expanded = true;
+                s.note_editor = rune::TextEdit::new("Drafting follow-up question for client…");
+                s.on_note_editor_changed();
+            }),
+            ("inbox-notes-saving", |s: &mut AppState| {
+                s.seed_demo_data();
+                s.selected_job_id = Some(1);
+                s.note_job_id = None;
+                s.sync_note_editor_for_selection();
+                s.notes_expanded = true;
+                s.note_editor = rune::TextEdit::new("Saving note update…");
+                s.note_save_state = radar_desktop::ui::state::NoteSaveState::Saving;
+            }),
+            ("inbox-notes-saved", |s: &mut AppState| {
+                s.seed_demo_data();
+                s.selected_job_id = Some(1);
+                s.note_job_id = None;
+                s.sync_note_editor_for_selection();
+                s.notes_expanded = true;
+                s.note_editor = rune::TextEdit::new("Ask client about WASM bundle size target.");
+                s.note_save_state = radar_desktop::ui::state::NoteSaveState::Saved;
+            }),
+            ("inbox-notes-failed", |s: &mut AppState| {
+                s.seed_demo_data();
+                s.selected_job_id = Some(1);
+                s.note_job_id = None;
+                s.sync_note_editor_for_selection();
+                s.notes_expanded = true;
+                s.note_editor = rune::TextEdit::new("Unsaved note after storage error.");
+                s.note_save_state = radar_desktop::ui::state::NoteSaveState::SaveFailed;
+                s.note_save_error = Some("SQLite database is locked".into());
+            }),
+            ("inbox-notes-failed-light", |s: &mut AppState| {
+                s.seed_demo_data();
+                s.theme_mode = ThemeMode::Light;
+                s.selected_job_id = Some(1);
+                s.note_job_id = None;
+                s.sync_note_editor_for_selection();
+                s.notes_expanded = true;
+                s.note_editor = rune::TextEdit::new("Unsaved note after storage error.");
+                s.note_save_state = radar_desktop::ui::state::NoteSaveState::SaveFailed;
+                s.note_save_error = Some("SQLite database is locked".into());
             }),
             ("inbox-detail-failed", |s: &mut AppState| {
                 s.seed_demo_data();
@@ -738,7 +813,8 @@ fn main() {
         .release_gpu_when_closed()
         .on_close(|_, _| {
             tracing::info!("window closed to tray; GPU context released");
-        });
+        })
+        .on_quit_request_with_reason(on_quit_request);
 
     if start_minimized && !headless {
         app = app.windowless();
@@ -746,6 +822,11 @@ fn main() {
 
     if !headless {
         let handle = app.handle();
+        let reopen_handle = handle.clone();
+        handle.update(move |s: &mut AppState, _: &mut Tx| {
+            let h = reopen_handle.clone();
+            s.reopen_window = Some(Arc::new(move || h.open()));
+        });
         if let Some(engine) = &live_engine_opt {
             let ui_handle = handle.clone();
             engine.set_ui_wake(Arc::new(move || {
@@ -926,10 +1007,7 @@ fn main() {
                     }
                 }
                 "quit" => {
-                    tray_app.update(|s: &mut AppState, _| {
-                        s.flush_active_note();
-                    });
-                    tray_app.quit();
+                    tray_app.request_quit();
                 }
                 _ => {}
             },
