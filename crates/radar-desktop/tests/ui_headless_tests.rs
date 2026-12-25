@@ -763,7 +763,7 @@ fn sidebar_right_axis_alignment_search_spacing_and_dialog_sizing() {
     let mut rt_filter = Runtime::new(s_filter, view, (960.0, 620.0), env);
     rt_filter.frame(0.0);
     let fd = rect_of(&rt_filter, "filter-form-dialog");
-    assert_near("filter-form width", fd[2], 660.0, 1.0);
+    assert_near("filter-form width", fd[2], 912.0, 1.0);
     assert!(fd[0] >= 16.0 && fd[0] + fd[2] <= 944.5);
     assert!(fd[1] >= 16.0 && fd[1] + fd[3] <= 604.5);
 }
@@ -1316,7 +1316,7 @@ fn filter_dialog_categories_grid_conditional_controls_and_live_dry_run() {
 
     // Dialog remains 660px wide and fits inside 960x620.
     let dialog = rect_of(&rt, "filter-form-dialog");
-    assert_near("dialog width", dialog[2], 660.0, 1.0);
+    assert_near("dialog width", dialog[2], 912.0, 1.0);
     assert!(dialog[0] >= 16.0 && dialog[0] + dialog[2] <= 944.5);
     assert!(dialog[1] >= 16.0 && dialog[1] + dialog[3] <= 604.5);
 

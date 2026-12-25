@@ -29,7 +29,7 @@ fn field_input(
 
 /// Builds the modal Filter Profile popup form (`rune_kit::Dialog` with pinned footer).
 /// NO Delete button inside the form — Delete lives in the sidebar `⋯` menu.
-pub fn build_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
+pub fn build_dialog(s: &AppState, k: &Kit, win_w: f32, win_h: f32, layer: &mut Vec<El>) {
     if !s.filter_form_open {
         return;
     }
@@ -467,10 +467,11 @@ pub fn build_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
                 .key("ff-save-btn"),
         );
 
+    let (modal_w, modal_h) = crate::ui::theme::primary_modal_size(win_w, win_h);
     Dialog::new("filter-form", title)
         .open(true)
-        .width(660.0)
-        .fit()
+        .width(modal_w)
+        .height(modal_h)
         .body_padded(true)
         .body_scrollable(true)
         .header_action(active_toggle)

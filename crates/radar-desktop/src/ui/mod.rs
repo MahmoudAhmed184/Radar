@@ -985,8 +985,8 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     prefill::build_already_applied_dialog(s, k, &mut layer);
     prefill::build_overwrite_user_edited_dialog(s, k, &mut layer);
     applications::build_draft_regenerate_confirm_dialog(s, k, &mut layer);
-    filters::build_dialog(s, k, &mut layer);
-    composer::build_dialog(s, k, &mut layer);
+    filters::build_dialog(s, k, win_w, win_h, &mut layer);
+    composer::build_dialog(s, k, win_w, win_h, &mut layer);
     composer::build_privacy_dialog(s, k, &mut layer);
     build_delete_confirm_dialog(s, k, &mut layer);
     unsaved::build_dialog(s, k, &mut layer);

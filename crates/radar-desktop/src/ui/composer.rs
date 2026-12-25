@@ -1,7 +1,7 @@
 use crate::ui::state::{AppState, ProposalComposerState};
-use crate::ui::theme::{CALCULATOR, pill_kit, platform_tile};
+use crate::ui::theme::{pill_kit, platform_tile, primary_modal_size};
 use radar_core::{BridgeTarget, ExecutionMode};
-use rune::{Direction, El, ScrollSpec, Tx, col, el, row, spacer, text};
+use rune::{Direction, El, ScrollSpec, Tx, col, el, icon, row, spacer, text};
 use rune_kit::{
     Button, ButtonVariant, Checkbox, ControlSize, Dialog, Divider, IconButton, IconButtonVariant,
     Kit, ScrollBar, SegmentedControl, Select, SelectAppearance, SelectOption, Spinner, Switch,
@@ -21,7 +21,7 @@ fn template_select(s: &AppState, comp: &ProposalComposerState, k: &Kit, layer: &
         .placeholder("Template")
         .appearance(SelectAppearance::Field)
         .control_size(ControlSize::Small)
-        .width(150.0)
+        .width(164.0)
         .current(current.as_deref())
         .open_state(&s.composer_tpl_select, |st: &mut AppState| {
             &mut st.composer_tpl_select
@@ -49,7 +49,7 @@ fn persona_select(s: &AppState, comp: &ProposalComposerState, k: &Kit, layer: &m
         .placeholder("Persona")
         .appearance(SelectAppearance::Field)
         .control_size(ControlSize::Small)
-        .width(142.0)
+        .width(152.0)
         .current(comp.persona_id.as_deref())
         .open_state(&s.composer_persona_select, |st: &mut AppState| {
             &mut st.composer_persona_select
@@ -60,19 +60,43 @@ fn persona_select(s: &AppState, comp: &ProposalComposerState, k: &Kit, layer: &m
         .build(k, layer)
 }
 
-/// Unified **Propose** modal (R2 layout):
+fn target_select(s: &AppState, comp: &ProposalComposerState, k: &Kit, layer: &mut Vec<El>) -> El {
+    let opts = BridgeTarget::ALL
+        .into_iter()
+        .map(|t| SelectOption::new(t.as_str(), t.display_name()));
+    Select::options("composer-target-select", opts)
+        .label("Chat provider")
+        .appearance(SelectAppearance::Field)
+        .control_size(ControlSize::Small)
+        .width(104.0)
+        .current(Some(comp.bridge_target.as_str()))
+        .open_state(&s.composer_target_select, |st: &mut AppState| {
+            &mut st.composer_target_select
+        })
+        .on_choose(|st: &mut AppState, id, _: &mut Tx| {
+            if let Ok(target) = id.parse::<BridgeTarget>()
+                && let Some(c) = st.composer.as_mut()
+            {
+                c.bridge_target = target;
+            }
+        })
+        .build(k, layer)
+}
+
+/// Unified **Propose** modal (R2 layout, sized identically to Settings & Filter profile modals):
 /// - Header: platform badge + `Propose` + compact draft switcher pills + top-right close `×`.
 /// - Job title strip (`Direction::Auto`).
-/// - Offer row: editable `Bid (USD)`, `Delivery (days)`, and `Estimate` button.
-/// - Source bar: `Gemini API | Browser bridge` toggle left, `Template` & `Persona` dropdowns right.
-/// - Unified editor box: borderless `TextArea` + thin bottom bar with icon-only Copy, char count,
-///   and **icon-only Generate** button.
-/// - Footer: `Style bids` toggle switch left, green `Prefill` primary CTA right.
+/// - Offer row: editable `Bid (USD)`, `Delivery (days)`, and plain `Estimate` button.
+/// - Single-row source bar: `Browser bridge | Gemini API` toggle left, `Template` & `Persona` right.
+/// - Growing unified editor box: borderless `TextArea` + thin bottom bar with icon-only Copy,
+///   char count, IDE-style provider dropdown (in Browser bridge mode), and dead-centered icon-only Generate button.
+/// - Footer: `Style bids` toggle switch left, clean `Prefill` CTA right (consistent `CIRCLE_CHECK` icon).
 /// - Non-empty drafts auto-save silently on close or prefill.
-pub fn build_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
+pub fn build_dialog(s: &AppState, k: &Kit, win_w: f32, win_h: f32, layer: &mut Vec<El>) {
     let Some(ref comp) = s.composer else {
         return;
     };
+    let (modal_w, modal_h) = primary_modal_size(win_w, win_h);
     let pill_k = pill_kit(k, 26.0, 11.0);
     let job_drafts = s.drafts_for_job(comp.job_id);
 
@@ -126,8 +150,8 @@ pub fn build_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
 
     let header = row()
         .w_full()
-        .px(18.0)
-        .py(11.0)
+        .px(20.0)
+        .py(12.0)
         .gap(10.0)
         .center_y()
         .child(title_row)
@@ -142,7 +166,7 @@ pub fn build_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
                 .key("composer-close-btn"),
         );
 
-    let job_strip = row().w_full().px(18.0).py(10.0).child(
+    let job_strip = row().w_full().px(20.0).py(12.0).child(
         text(comp.job_title.clone())
             .font(k.ty.ui_medium)
             .color(k.c.text_base)
@@ -153,7 +177,7 @@ pub fn build_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
             .dir(Direction::Auto),
     );
 
-    // Row 1: Editable Bid (USD), Delivery (days), and Estimate button.
+    // Row 1: Editable Bid (USD), Delivery (days), and plain text Estimate button.
     let bid_label_row = row()
         .w_full()
         .center_y()
@@ -190,7 +214,7 @@ pub fn build_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
     let offer_row = row()
         .key("composer-offer-row")
         .w_full()
-        .gap(10.0)
+        .gap(12.0)
         .child(
             col()
                 .grow(1.0)
@@ -243,7 +267,6 @@ pub fn build_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
                 .child(text(" ").font(k.ty.small_medium))
                 .child(
                     Button::new("Estimate")
-                        .icon(&CALCULATOR)
                         .variant(ButtonVariant::Neutral)
                         .control_size(ControlSize::Regular)
                         .help("Fill bid and delivery days from job budget and duration")
@@ -253,7 +276,7 @@ pub fn build_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
                 ),
         );
 
-    // Row 2: Mode pill on the left, Template & Persona dropdowns on the right.
+    // Row 2: Single-row source bar — Mode pill left, Template & Persona dropdowns right.
     let mode_idx = match comp.mode {
         ExecutionMode::WebBridge | ExecutionMode::Prefill => 0,
         ExecutionMode::DirectApi => 1,
@@ -275,59 +298,32 @@ pub fn build_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
         .build(&pill_k);
 
     let mut selectors = row()
-        .gap(6.0)
+        .gap(8.0)
         .center_y()
         .child(template_select(s, comp, k, layer));
     if !s.personas.is_empty() {
         selectors = selectors.child(persona_select(s, comp, k, layer));
     }
 
-    let mut source_bar = col()
+    let source_bar = row()
         .key("composer-delivery-strip")
         .w_full()
-        .px(9.0)
-        .py(7.0)
-        .gap(7.0)
+        .px(10.0)
+        .py(8.0)
+        .gap(10.0)
+        .center_y()
+        .flex_wrap()
         .radius(k.radius.lg)
         .fill(k.c.bg_base)
         .border(0.5, k.c.border_muted)
-        .child(
-            row()
-                .w_full()
-                .gap(8.0)
-                .center_y()
-                .flex_wrap()
-                .child(mode_seg)
-                .child(spacer())
-                .child(selectors),
-        );
+        .child(mode_seg)
+        .child(spacer())
+        .child(selectors);
 
-    if comp.mode != ExecutionMode::DirectApi {
-        let target_idx = match comp.bridge_target {
-            BridgeTarget::Claude => 0,
-            BridgeTarget::Chatgpt => 1,
-            BridgeTarget::Gemini => 2,
-        };
-        let target_seg = SegmentedControl::new(&["Claude", "ChatGPT", "Gemini"], Some(target_idx))
-            .key("composer-target-seg")
-            .label("Chat provider")
-            .segment_key(0, "composer-target-claude")
-            .segment_key(1, "composer-target-chatgpt")
-            .segment_key(2, "composer-target-gemini")
-            .fit()
-            .on_pick(|st: &mut AppState, i: usize, _: &mut Tx| {
-                if let Some(c) = st.composer.as_mut() {
-                    c.bridge_target = BridgeTarget::ALL[i.min(2)];
-                }
-            })
-            .build(&pill_k);
-        source_bar = source_bar.child(row().w_full().center_y().child(target_seg).child(spacer()));
-    }
-
-    // Row 3: Unified proposal editor box with thin docked footer bar (Copy icon, char count, icon-only Generate).
-    let has_body = !comp.body.text.trim().is_empty();
+    // Row 3: Unified proposal editor box with thin docked footer bar
+    // (icon-only Copy, char count, IDE-style provider dropdown, centered icon-only Generate).
     let placeholder = if comp.mode == ExecutionMode::DirectApi {
-        "Write your proposal or click Generate below.".to_string()
+        "Write your proposal or click Generate.".to_string()
     } else {
         format!(
             "Write your proposal or send to {}.",
@@ -343,7 +339,7 @@ pub fn build_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
     };
     let gen_control = if comp.generating {
         el().key("composer-generate-btn")
-            .size(26.0, 26.0)
+            .size(28.0, 28.0)
             .radius(k.radius.sm)
             .fill(k.c.layer_03)
             .center()
@@ -351,24 +347,34 @@ pub fn build_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
             .help(gen_help)
             .child(Spinner::new().size(12.0).color(k.c.text_muted).build(k))
     } else {
-        Button::new("")
-            .icon(&ic::ARROW_UP)
-            .variant(ButtonVariant::Contrast)
-            .control_size(ControlSize::Small)
-            .help(gen_help.clone())
-            .on_press(|st: &mut AppState| st.run_composer_generate())
-            .build(k)
-            .key("composer-generate-btn")
-            .label(gen_help)
-            .w(26.0)
-            .h(26.0)
-            .px(0.0)
+        k.hover_surface(
+            el().key("composer-generate-btn")
+                .role("button")
+                .label(gen_help.clone())
+                .help(gen_help)
+                .size(28.0, 28.0)
+                .radius(k.radius.sm)
+                .center()
+                .cursor(rune::Cursor::Pointer)
+                .on_press(|st: &mut AppState| st.run_composer_generate())
+                .child(icon(&ic::ARROW_UP, 14.0).color(k.c.page).a11y_hidden()),
+            k.c.text_base,
+            k.c.text_strong,
+            false,
+            true,
+        )
     };
+
+    let mut editor_footer_right = row().gap(8.0).center_y();
+    if comp.mode != ExecutionMode::DirectApi {
+        editor_footer_right = editor_footer_right.child(target_select(s, comp, k, layer));
+    }
+    editor_footer_right = editor_footer_right.child(gen_control);
 
     let editor_footer = row()
         .w_full()
-        .px(8.0)
-        .py(6.0)
+        .px(10.0)
+        .py(7.0)
         .gap(8.0)
         .center_y()
         .fill(k.c.layer_01)
@@ -389,24 +395,26 @@ pub fn build_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
                 .color(k.c.text_faint),
         )
         .child(spacer())
-        .child(gen_control);
+        .child(editor_footer_right);
 
     let editor_box = col()
         .key("composer-editor-box")
         .w_full()
+        .grow(1.0)
+        .min_h(160.0)
         .radius(k.radius.lg)
         .fill(k.c.bg_base)
         .border(0.5, k.c.border_muted)
         .clip_rounded(k.radius.lg)
         .child(
-            el().w_full().px(4.0).py(4.0).child(
+            el().w_full().grow(1.0).min_h(0.0).px(6.0).py(6.0).child(
                 TextArea::new(&comp.body)
                     .label("Proposal body")
                     .placeholder(placeholder)
                     .plain()
                     .width(None)
-                    .rows(if has_body { 9 } else { 5 })
-                    .max_height(260.0)
+                    .rows(10)
+                    .max_height((modal_h - 320.0).max(160.0))
                     .on_edit(|st: &mut AppState| {
                         &mut st
                             .composer
@@ -439,8 +447,8 @@ pub fn build_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
             .key("composer-examples-list")
             .w_full()
             .px(12.0)
-            .py(8.0)
-            .gap(5.0)
+            .py(9.0)
+            .gap(6.0)
             .radius(k.radius.md)
             .fill(k.c.bg_base)
             .border(0.5, k.c.border_muted);
@@ -469,10 +477,12 @@ pub fn build_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
 
     let mut content = col()
         .w_full()
+        .grow(1.0)
         .min_w(0.0)
-        .px(18.0)
-        .py(14.0)
-        .gap(12.0)
+        .min_h(0.0)
+        .px(20.0)
+        .py(16.0)
+        .gap(14.0)
         .child(offer_row)
         .child(source_bar)
         .child(editor_box);
@@ -480,7 +490,7 @@ pub fn build_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
         content = content.child(list);
     }
 
-    // Modal footer: Style bids toggle on left, Prefill primary CTA on right.
+    // Modal footer: Style bids toggle on left, neutral/contrast Prefill button (matching icon) on right.
     let style_toggle =
         row()
             .gap(8.0)
@@ -502,20 +512,10 @@ pub fn build_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
                 },
             ));
 
-    let prefill_palette = crate::ui::theme::SplitButtonPalette::success(k, true);
     let prefill_btn = Button::new("Prefill")
-        .icon(&ic::CHECK)
-        .variant(ButtonVariant::Ghost)
+        .icon(&ic::CIRCLE_CHECK)
+        .variant(ButtonVariant::Contrast)
         .control_size(ControlSize::Regular)
-        .skin_with(move |mut skin| {
-            skin.fill = prefill_palette.fill;
-            skin.hover = prefill_palette.hover;
-            skin.pressed = prefill_palette.pressed;
-            skin.ink = prefill_palette.ink;
-            skin.icon = prefill_palette.icon;
-            skin.ring = Some((prefill_palette.border_width, prefill_palette.border));
-            skin
-        })
         .help("Save draft and prefill in browser")
         .on_press(|st: &mut AppState| st.prefill_from_composer())
         .build(k)
@@ -524,8 +524,8 @@ pub fn build_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
 
     let footer = row()
         .w_full()
-        .px(18.0)
-        .py(11.0)
+        .px(20.0)
+        .py(12.0)
         .gap(10.0)
         .center_y()
         .child(style_toggle)
@@ -558,12 +558,10 @@ pub fn build_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
         .child(Divider::horizontal().build(k))
         .child(footer);
 
-    let show_examples = comp.include_style_examples && !eligible_examples.is_empty();
-    let dialog_h = if show_examples { 640.0 } else { 500.0 };
     Dialog::new("composer", "Propose")
         .open(true)
-        .width(740.0)
-        .height(dialog_h)
+        .width(modal_w)
+        .height(modal_h)
         .header(false)
         .on_close(|st: &mut AppState| st.close_composer())
         .child(shell)

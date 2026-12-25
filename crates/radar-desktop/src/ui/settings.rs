@@ -1353,11 +1353,7 @@ pub fn build_dialog(
     if !s.settings_open {
         return;
     }
-    // Proportional T3 Code sizing that always clears the window titlebar buttons (~44px top).
-    let max_w = (win_w - 48.0).max(0.0);
-    let modal_w = (win_w * 0.78).clamp(912.0, 1300.0).min(max_w);
-    let max_h = (win_h - 112.0).max(0.0);
-    let modal_h = (win_h * 0.88).min(max_h).min(960.0);
+    let (modal_w, modal_h) = crate::ui::theme::primary_modal_size(win_w, win_h);
 
     let conn_dot = match s.monitoring_mode {
         MonitoringMode::Radar => match &s.connection_state {

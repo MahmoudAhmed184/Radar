@@ -42,12 +42,15 @@ pub fn track_icon(active: bool) -> &'static Icon {
     if active { &TRACK_FILLED } else { &TRACK }
 }
 
-/// Crisp 16×16 monochrome calculator icon for the Propose modal Estimate action.
-pub static CALCULATOR: Icon = Icon {
-    name: "calculator",
-    view: 16.0,
-    body: r#"<rect x="2.75" y="1.75" width="10.5" height="12.5" rx="1.5" stroke-width="1.3" stroke="currentColor" fill="none"/><path d="M5.25 4.75H10.75M5.5 8H6.5M9.5 8H10.5M5.5 11H6.5M9.5 11H10.5" stroke-width="1.3" stroke-linecap="round" stroke="currentColor"/>"#,
-};
+/// Shared proportional dimensions for primary modals (`Settings`, `Propose`, `Filter profile`),
+/// matching T3 Code sizing while always clearing the window titlebar buttons (~44px top).
+pub fn primary_modal_size(win_w: f32, win_h: f32) -> (f32, f32) {
+    let max_w = (win_w - 48.0).max(0.0);
+    let modal_w = (win_w * 0.78).clamp(912.0, 1300.0).min(max_w);
+    let max_h = (win_h - 112.0).max(0.0);
+    let modal_h = (win_h * 0.88).min(max_h).min(960.0);
+    (modal_w, modal_h)
+}
 
 /// Resolves effective dark/light polarity from persisted `ThemeMode` and OS appearance.
 pub fn resolve_dark(mode: ThemeMode, system_dark: bool) -> bool {
