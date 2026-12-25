@@ -13,6 +13,7 @@ use radar_core::{
     NotificationDispatchMode, NotificationState, NotificationTraySink, Platform, PlatformHealth,
     ScrapedJob, ScraperEngine, ScraperStore, ServerConfig, ServerEvent, ServerHealthSnapshot,
     evaluate_profiles, is_within_cairo_window, next_jittered_poll_interval,
+    resolve_notification_state,
 };
 use radar_storage::DesktopStore;
 use std::collections::BTreeSet;
@@ -543,12 +544,12 @@ impl DesktopEngine {
             NotificationState::NotMatched
         } else if mode == NotificationDispatchMode::CatchUp {
             NotificationState::SuppressedCatchUp
-        } else if sync.alerts_paused {
-            NotificationState::SuppressedPaused
-        } else if in_quiet {
-            NotificationState::SuppressedQuietHours
         } else {
-            NotificationState::Dispatched
+            let platform_alerts_muted = self
+                .store
+                .is_platform_alerts_muted(job.platform)
+                .map_err(|e| e.to_string())?;
+            resolve_notification_state(sync.alerts_paused, in_quiet, platform_alerts_muted)
         };
 
         let inserted = self
@@ -1814,6 +1815,16 @@ impl DesktopEngine {
             let _ = self.poll_local_scraper_once(mode, platform).await;
         }
         Ok(outcome)
+    }
+
+    /// Persists the desktop-owned per-platform `alerts_muted` flag without touching scraping,
+    /// server state, or previously suppressed job rows (unmuting never replays muted popups).
+    pub fn set_platform_alerts_muted(&self, platform: Platform, muted: bool) -> Result<(), String> {
+        self.store
+            .set_platform_alerts_muted(platform, muted)
+            .map_err(|e| e.to_string())?;
+        self.notify_ui();
+        Ok(())
     }
 
     /// Switches a platform's saved local scraper toggle for `mode`.

@@ -1528,3 +1528,295 @@ async fn reconcile_fetches_fresh_snapshot_puts_only_mismatches_and_isolates_fail
 
     server_task.abort();
 }
+
+#[tokio::test]
+async fn per_platform_alert_mute_suppresses_live_and_local_popups_without_dropping_jobs_or_replaying()
+ {
+    let dir = tempdir().unwrap();
+    let store = DesktopStore::open(dir.path().join("desktop.db")).unwrap();
+    // Active daytime window in Cairo (10:00 UTC = 12:00 EET), quiet hours 23:00-07:00.
+    let day_clock = FakeClock::new(Utc.with_ymd_and_hms(2026, 12, 23, 10, 0, 0).unwrap());
+    let transport = NafezlyBatchTransport::new(4, 1200);
+    let sink = Arc::new(RecordingSink::default());
+
+    let engine = DesktopEngine::new(
+        store.clone(),
+        transport.clone(),
+        day_clock.clone(),
+        sink.clone(),
+    );
+
+    // Mute Khamsat and Nafezly alerts while keeping both platforms enabled.
+    engine
+        .set_platform_alerts_muted(Platform::Khamsat, true)
+        .unwrap();
+    engine
+        .set_platform_alerts_muted(Platform::Nafezly, true)
+        .unwrap();
+    store
+        .set_local_scraper_enabled(MonitoringMode::Local, Platform::Nafezly, true)
+        .unwrap();
+    store
+        .set_local_scraper_enabled(MonitoringMode::Radar, Platform::Nafezly, true)
+        .unwrap();
+
+    // 1. Live SSE event on muted Khamsat (zero active profiles -> alert-eligible):
+    //    persisted in Inbox/Unread, badge incremented, SuppressedPlatformMuted, zero notify_job calls.
+    let khamsat_job = radar_core::ServerJob {
+        seq_id: 1,
+        job: ScrapedJob {
+            platform: Platform::Khamsat,
+            external_id: "muted-kh-1".into(),
+            title: "Khamsat database task".into(),
+            description: "Build schema".into(),
+            url: "https://khamsat.com/requests/muted-kh-1".into(),
+            budget_min: Some(100.0),
+            budget_max: Some(200.0),
+            currency: Some("USD".into()),
+            category: Some("community_requests".into()),
+            skills: vec!["SQL".into()],
+            offers_count: Some(1),
+            posted_at: Some(day_clock.now_utc()),
+            posted_raw: Some("now".into()),
+            scraped_at: day_clock.now_utc(),
+        },
+    };
+    let sse_kh = serde_json::to_string(&radar_core::ServerEvent::Job {
+        job: Box::new(khamsat_job),
+    })
+    .unwrap();
+    engine.handle_sse_data(&sse_kh);
+
+    let saved_kh = store
+        .get_job_by_composite_key(Platform::Khamsat, "muted-kh-1")
+        .unwrap()
+        .expect("muted job must still be persisted");
+    assert!(!saved_kh.is_read);
+    assert!(!saved_kh.is_matched); // 0 active profiles
+    assert_eq!(
+        saved_kh.notification_state,
+        NotificationState::SuppressedPlatformMuted
+    );
+    assert_eq!(store.unread_inbox_count().unwrap(), 1);
+    assert_eq!(sink.badge_updates.lock().unwrap().last().copied(), Some(1));
+    assert!(sink.job_notifications.lock().unwrap().is_empty());
+
+    // 2. Unmuted platform (Mostaql) in the same session dispatches normally.
+    let mostaql_job = radar_core::ServerJob {
+        seq_id: 2,
+        job: ScrapedJob {
+            platform: Platform::Mostaql,
+            external_id: "unmuted-mo-1".into(),
+            title: "Rust API project".into(),
+            description: "Need Rust engineer".into(),
+            url: "https://mostaql.com/project/unmuted-mo-1".into(),
+            budget_min: Some(500.0),
+            budget_max: Some(1000.0),
+            currency: Some("USD".into()),
+            category: None,
+            skills: vec!["Rust".into()],
+            offers_count: Some(2),
+            posted_at: Some(day_clock.now_utc()),
+            posted_raw: Some("now".into()),
+            scraped_at: day_clock.now_utc(),
+        },
+    };
+    let sse_mo = serde_json::to_string(&radar_core::ServerEvent::Job {
+        job: Box::new(mostaql_job),
+    })
+    .unwrap();
+    engine.handle_sse_data(&sse_mo);
+    assert_eq!(sink.job_notifications.lock().unwrap().len(), 1);
+    assert_eq!(
+        sink.job_notifications.lock().unwrap()[0].0,
+        "mostaql:unmuted-mo-1"
+    );
+    let saved_mo = store
+        .get_job_by_composite_key(Platform::Mostaql, "unmuted-mo-1")
+        .unwrap()
+        .unwrap();
+    assert_eq!(saved_mo.notification_state, NotificationState::Dispatched);
+
+    // 3. Local poll batch (>= 4 jobs) on muted Nafezly suppresses both notify_job and notify_job_summary.
+    let local_inserted = engine
+        .poll_local_scraper_once(MonitoringMode::Local, Platform::Nafezly)
+        .await
+        .unwrap();
+    assert_eq!(local_inserted, 4);
+    let nafezly_jobs = store
+        .list_jobs(JobListFilter::Unread, Some(Platform::Nafezly), 20)
+        .unwrap();
+    assert_eq!(nafezly_jobs.len(), 4);
+    assert!(
+        nafezly_jobs
+            .iter()
+            .all(|j| j.notification_state == NotificationState::SuppressedPlatformMuted)
+    );
+    assert_eq!(sink.job_notifications.lock().unwrap().len(), 1);
+    assert!(sink.summary_notifications.lock().unwrap().is_empty());
+    assert_eq!(store.unread_inbox_count().unwrap(), 6);
+
+    // 4. Matching active filter profile still marks muted jobs is_matched = true.
+    store
+        .create_filter_profile(&FilterProfile {
+            name: "Khamsat SQL".into(),
+            enabled: true,
+            platforms: vec![Platform::Khamsat],
+            include_keywords: vec!["sql".into()],
+            ..FilterProfile::default()
+        })
+        .unwrap();
+    let khamsat_matched = radar_core::ServerJob {
+        seq_id: 3,
+        job: ScrapedJob {
+            platform: Platform::Khamsat,
+            external_id: "muted-kh-2".into(),
+            title: "SQL indexing task".into(),
+            description: "Optimize postgres queries".into(),
+            url: "https://khamsat.com/requests/muted-kh-2".into(),
+            budget_min: None,
+            budget_max: None,
+            currency: None,
+            category: Some("community_requests".into()),
+            skills: vec!["SQL".into()],
+            offers_count: Some(0),
+            posted_at: Some(day_clock.now_utc()),
+            posted_raw: Some("now".into()),
+            scraped_at: day_clock.now_utc(),
+        },
+    };
+    engine.handle_sse_data(
+        &serde_json::to_string(&radar_core::ServerEvent::Job {
+            job: Box::new(khamsat_matched),
+        })
+        .unwrap(),
+    );
+    let saved_matched = store
+        .get_job_by_composite_key(Platform::Khamsat, "muted-kh-2")
+        .unwrap()
+        .unwrap();
+    assert!(saved_matched.is_matched);
+    assert!(!saved_matched.is_read);
+    assert_eq!(
+        saved_matched.notification_state,
+        NotificationState::SuppressedPlatformMuted
+    );
+    assert_eq!(sink.job_notifications.lock().unwrap().len(), 1);
+
+    // 5. Global pause and quiet hours beat per-platform mute in precedence.
+    store.set_alerts_paused(true).unwrap();
+    let paused_job = radar_core::ServerJob {
+        seq_id: 4,
+        job: ScrapedJob {
+            platform: Platform::Khamsat,
+            external_id: "muted-kh-paused".into(),
+            title: "SQL paused check".into(),
+            description: "sql".into(),
+            url: "https://khamsat.com/requests/muted-kh-paused".into(),
+            budget_min: None,
+            budget_max: None,
+            currency: None,
+            category: None,
+            skills: vec![],
+            offers_count: None,
+            posted_at: Some(day_clock.now_utc()),
+            posted_raw: None,
+            scraped_at: day_clock.now_utc(),
+        },
+    };
+    engine.handle_sse_data(
+        &serde_json::to_string(&radar_core::ServerEvent::Job {
+            job: Box::new(paused_job),
+        })
+        .unwrap(),
+    );
+    assert_eq!(
+        store
+            .get_job_by_composite_key(Platform::Khamsat, "muted-kh-paused")
+            .unwrap()
+            .unwrap()
+            .notification_state,
+        NotificationState::SuppressedPaused
+    );
+    store.set_alerts_paused(false).unwrap();
+
+    // 6. Scraper health warnings on a muted platform still notify outside quiet hours
+    //    and remain suppressed during quiet hours per #10.
+    let warning = HealthWarning {
+        platform: Platform::Khamsat,
+        kind: radar_core::WarningKind::ConsecutiveHttpBlocks,
+        consecutive_count: 3,
+        last_http_status: Some(403),
+        message: "Blocked".into(),
+        occurred_at: day_clock.now_utc(),
+        from_local_fallback: false,
+    };
+    let health_event = serde_json::to_string(&radar_core::ServerEvent::Health {
+        health: radar_core::PlatformHealth::new(Platform::Khamsat),
+        warning: Some(warning),
+    })
+    .unwrap();
+    engine.handle_sse_data(&health_event);
+    assert_eq!(sink.health_warnings.lock().unwrap().len(), 1);
+
+    // Switch clock to quiet hours (23:00 UTC = 01:00 EET).
+    day_clock.set(Utc.with_ymd_and_hms(2026, 12, 23, 23, 0, 0).unwrap());
+    engine.handle_sse_data(&health_event);
+    assert_eq!(
+        sink.health_warnings.lock().unwrap().len(),
+        1,
+        "quiet hours must still silence health warnings"
+    );
+    let quiet_job = radar_core::ServerJob {
+        seq_id: 5,
+        job: ScrapedJob {
+            platform: Platform::Khamsat,
+            external_id: "muted-kh-quiet".into(),
+            title: "SQL quiet check".into(),
+            description: "sql".into(),
+            url: "https://khamsat.com/requests/muted-kh-quiet".into(),
+            budget_min: None,
+            budget_max: None,
+            currency: None,
+            category: None,
+            skills: vec![],
+            offers_count: None,
+            posted_at: Some(day_clock.now_utc()),
+            posted_raw: None,
+            scraped_at: day_clock.now_utc(),
+        },
+    };
+    engine.handle_sse_data(
+        &serde_json::to_string(&radar_core::ServerEvent::Job {
+            job: Box::new(quiet_job),
+        })
+        .unwrap(),
+    );
+    assert_eq!(
+        store
+            .get_job_by_composite_key(Platform::Khamsat, "muted-kh-quiet")
+            .unwrap()
+            .unwrap()
+            .notification_state,
+        NotificationState::SuppressedQuietHours
+    );
+
+    // 7. Unmuting never replays previously muted jobs.
+    day_clock.set(Utc.with_ymd_and_hms(2026, 12, 24, 10, 0, 0).unwrap());
+    engine
+        .set_platform_alerts_muted(Platform::Khamsat, false)
+        .unwrap();
+    engine
+        .set_platform_alerts_muted(Platform::Nafezly, false)
+        .unwrap();
+    assert_eq!(sink.job_notifications.lock().unwrap().len(), 1);
+    assert!(sink.summary_notifications.lock().unwrap().is_empty());
+    assert_eq!(
+        store
+            .get_job_by_composite_key(Platform::Khamsat, "muted-kh-1")
+            .unwrap()
+            .unwrap()
+            .notification_state,
+        NotificationState::SuppressedPlatformMuted
+    );
+}
