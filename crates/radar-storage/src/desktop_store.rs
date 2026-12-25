@@ -32,7 +32,7 @@ pub struct PlatformPreference {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SyncState {
     pub server_base_url: String,
-    pub rasid_server_url: String,
+    pub signalr_server_url: String,
     pub monitoring_mode: MonitoringMode,
     pub local_paused: bool,
     pub local_window_start_eet: String,
@@ -644,10 +644,10 @@ impl DesktopStore {
         Ok(())
     }
 
-    pub fn set_rasid_server_url(&self, url: &str) -> Result<(), StorageError> {
+    pub fn set_signalr_server_url(&self, url: &str) -> Result<(), StorageError> {
         let conn = self.conn.lock().expect("desktop db mutex poisoned");
         conn.execute(
-            "UPDATE sync_state SET rasid_server_url = ?1 WHERE id = 1",
+            "UPDATE sync_state SET signalr_server_url = ?1 WHERE id = 1",
             params![url.trim().trim_end_matches('/')],
         )?;
         Ok(())
@@ -1007,10 +1007,10 @@ impl DesktopStore {
 }
 
 /// Additive transactional migration `v3 -> v4` (ADR 0001 Shared Contract #5 & issue #15):
-/// - Adds `monitoring_mode`, `rasid_server_url`, `local_paused`, `local_window_start_eet`,
+/// - Adds `monitoring_mode`, `signalr_server_url`, `local_paused`, `local_window_start_eet`,
 ///   `local_window_end_eet`, and `last_event_seq_id` to `sync_state`.
 /// - Splits legacy `local_fallback_config` into global `platform_preferences` and mode-scoped
-///   `local_scraper_state`, copying existing rows under `mode = 'radar'`, seeding `rasid` with
+///   `local_scraper_state`, copying existing rows under `mode = 'radar'`, seeding `signalr` with
 ///   `local_ip = 0`, and seeding `local` with `local_ip = 1` for all four platforms.
 /// - Drops superseded `local_fallback_config`.
 fn migrate_v3_to_v4(conn: &mut Connection) -> Result<(), StorageError> {
@@ -1026,8 +1026,8 @@ fn migrate_v3_to_v4(conn: &mut Connection) -> Result<(), StorageError> {
             "ALTER TABLE sync_state ADD COLUMN monitoring_mode TEXT NOT NULL DEFAULT 'radar'",
         ),
         (
-            "rasid_server_url",
-            "ALTER TABLE sync_state ADD COLUMN rasid_server_url TEXT NOT NULL DEFAULT ''",
+            "signalr_server_url",
+            "ALTER TABLE sync_state ADD COLUMN signalr_server_url TEXT NOT NULL DEFAULT ''",
         ),
         (
             "local_paused",
@@ -1102,7 +1102,7 @@ fn migrate_v3_to_v4(conn: &mut Connection) -> Result<(), StorageError> {
         )?;
         for (mode, default_local_ip) in [
             (MonitoringMode::Radar, 0_i64),
-            (MonitoringMode::Rasid, 0_i64),
+            (MonitoringMode::SignalR, 0_i64),
             (MonitoringMode::Local, 1_i64),
         ] {
             tx.execute(
@@ -1125,7 +1125,7 @@ fn migrate_v3_to_v4(conn: &mut Connection) -> Result<(), StorageError> {
 
 fn get_sync_state_conn(conn: &Connection) -> Result<SyncState, StorageError> {
     let mut stmt = conn.prepare_cached(
-        "SELECT server_base_url, rasid_server_url, monitoring_mode, local_paused,
+        "SELECT server_base_url, signalr_server_url, monitoring_mode, local_paused,
                 local_window_start_eet, local_window_end_eet,
                 last_synced_seq_id, last_event_seq_id, alerts_paused, sidebar_collapsed, theme_mode
          FROM sync_state WHERE id = 1",
@@ -1135,7 +1135,7 @@ fn get_sync_state_conn(conn: &Connection) -> Result<SyncState, StorageError> {
         let theme_raw: String = r.get(10)?;
         Ok(SyncState {
             server_base_url: r.get(0)?,
-            rasid_server_url: r.get(1)?,
+            signalr_server_url: r.get(1)?,
             monitoring_mode: MonitoringMode::from_str(&mode_raw).unwrap_or(MonitoringMode::Radar),
             local_paused: r.get::<_, i64>(3)? != 0,
             local_window_start_eet: r.get(4)?,

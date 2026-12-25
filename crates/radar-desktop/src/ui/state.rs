@@ -4,8 +4,8 @@ use crate::actions::{
 };
 use crate::bridge::{BridgeServer, BridgeServerStatus};
 use crate::engine::{DesktopEngine, ServerConnectionState};
-use crate::rasid_client::RasidConnectionState;
 use crate::secrets::SecretStore;
+use crate::signalr_client::SignalRConnectionState;
 use crate::sync_client::validate_server_url;
 use chrono::{DateTime, Duration, Utc};
 use radar_core::{
@@ -289,10 +289,10 @@ pub struct AppState {
     pub server_end_input: TextEdit,
     pub server_health: Option<ServerHealthSnapshot>,
     pub connection_state: ServerConnectionState,
-    pub rasid_url_input: TextEdit,
-    pub rasid_url_error: Option<String>,
-    pub rasid_state: RasidConnectionState,
-    pub rasid_job_counts: BTreeMap<Platform, u64>,
+    pub signalr_url_input: TextEdit,
+    pub signalr_url_error: Option<String>,
+    pub signalr_state: SignalRConnectionState,
+    pub signalr_job_counts: BTreeMap<Platform, u64>,
     pub local_paused: bool,
     pub local_start_input: TextEdit,
     pub local_end_input: TextEdit,
@@ -302,7 +302,7 @@ pub struct AppState {
     pub kwallet_ready: bool,
     pub last_synced_seq_id: i64,
     synced_server_url: String,
-    synced_rasid_url: String,
+    synced_signalr_url: String,
     synced_local_start: String,
     synced_local_end: String,
     synced_schedule_url: Option<String>,
@@ -425,10 +425,10 @@ impl AppState {
             server_end_input: TextEdit::new("21:00"),
             server_health: None,
             connection_state: ServerConnectionState::Disconnected,
-            rasid_url_input: TextEdit::new(""),
-            rasid_url_error: None,
-            rasid_state: RasidConnectionState::NotConfigured,
-            rasid_job_counts: BTreeMap::new(),
+            signalr_url_input: TextEdit::new(""),
+            signalr_url_error: None,
+            signalr_state: SignalRConnectionState::NotConfigured,
+            signalr_job_counts: BTreeMap::new(),
             local_paused: false,
             local_start_input: TextEdit::new("00:00"),
             local_end_input: TextEdit::new("00:00"),
@@ -438,7 +438,7 @@ impl AppState {
             kwallet_ready: true,
             last_synced_seq_id: 0,
             synced_server_url: "http://100.64.0.1:8787".to_string(),
-            synced_rasid_url: String::new(),
+            synced_signalr_url: String::new(),
             synced_local_start: "00:00".to_string(),
             synced_local_end: "00:00".to_string(),
             synced_schedule_url: None,
@@ -914,11 +914,11 @@ impl AppState {
                 self.server_url_input = TextEdit::new(&sync.server_base_url);
                 self.synced_server_url = sync.server_base_url;
             }
-            if sync.rasid_server_url != self.synced_rasid_url
-                && self.rasid_url_input.text == self.synced_rasid_url
+            if sync.signalr_server_url != self.synced_signalr_url
+                && self.signalr_url_input.text == self.synced_signalr_url
             {
-                self.rasid_url_input = TextEdit::new(&sync.rasid_server_url);
-                self.synced_rasid_url = sync.rasid_server_url;
+                self.signalr_url_input = TextEdit::new(&sync.signalr_server_url);
+                self.synced_signalr_url = sync.signalr_server_url;
             }
             if sync.local_window_start_eet != self.synced_local_start
                 && self.local_start_input.text == self.synced_local_start
@@ -939,8 +939,8 @@ impl AppState {
         if let Ok(scrapers) = engine.store.list_local_scraper_state(self.monitoring_mode) {
             self.local_scrapers = scrapers;
         }
-        if let Ok(counts) = engine.store.count_jobs_by_source(JobSource::Rasid) {
-            self.rasid_job_counts = counts;
+        if let Ok(counts) = engine.store.count_jobs_by_source(JobSource::SignalR) {
+            self.signalr_job_counts = counts;
         }
         if let Ok(prefs) = engine.store.list_platform_preferences() {
             self.platform_preferences = prefs;
@@ -951,15 +951,15 @@ impl AppState {
         }
         self.server_health = engine.cached_server_health();
         self.connection_state = engine.connection_state();
-        self.rasid_state = engine.rasid_state();
+        self.signalr_state = engine.signalr_state();
         if let Some((seq, msg)) = engine.latest_status_message()
             && seq != self.last_engine_status_seq
         {
             self.last_engine_status_seq = seq;
             if (self.monitoring_mode == MonitoringMode::Radar
                 && matches!(self.connection_state, ServerConnectionState::Error { .. }))
-                || (self.monitoring_mode == MonitoringMode::Rasid
-                    && matches!(self.rasid_state, RasidConnectionState::Error { .. }))
+                || (self.monitoring_mode == MonitoringMode::SignalR
+                    && matches!(self.signalr_state, SignalRConnectionState::Error { .. }))
             {
                 self.push_toast(msg, None);
             }
@@ -1691,7 +1691,7 @@ impl AppState {
         }
         self.monitoring_mode = mode;
         self.server_url_error = None;
-        self.rasid_url_error = None;
+        self.signalr_url_error = None;
         if let Some(engine) = &self.engine {
             if let Err(err) = engine.set_monitoring_mode(mode) {
                 self.push_toast(format!("Failed to switch mode: {err}"), None);
@@ -1700,7 +1700,7 @@ impl AppState {
             if let Ok(scrapers) = engine.store.list_local_scraper_state(mode) {
                 self.local_scrapers = scrapers;
             }
-            self.rasid_state = engine.rasid_state();
+            self.signalr_state = engine.signalr_state();
             self.connection_state = engine.connection_state();
             self.server_health = engine.cached_server_health();
         } else {
@@ -1715,43 +1715,43 @@ impl AppState {
                     health: PlatformHealth::new(platform),
                 })
                 .collect();
-            if mode == MonitoringMode::Rasid && self.rasid_url_input.text.trim().is_empty() {
-                self.rasid_state = RasidConnectionState::NotConfigured;
+            if mode == MonitoringMode::SignalR && self.signalr_url_input.text.trim().is_empty() {
+                self.signalr_state = SignalRConnectionState::NotConfigured;
             }
         }
         self.push_toast(format!("Switched to {}", mode.display_name()), None);
     }
 
-    pub fn save_rasid_url(&mut self) {
-        let raw = self.rasid_url_input.text.trim().to_string();
+    pub fn save_signalr_url(&mut self) {
+        let raw = self.signalr_url_input.text.trim().to_string();
         if raw.is_empty() {
-            self.rasid_url_error = None;
-            self.rasid_url_input = TextEdit::new("");
-            self.synced_rasid_url.clear();
-            self.rasid_state = RasidConnectionState::NotConfigured;
+            self.signalr_url_error = None;
+            self.signalr_url_input = TextEdit::new("");
+            self.synced_signalr_url.clear();
+            self.signalr_state = SignalRConnectionState::NotConfigured;
             if let Some(engine) = &self.engine {
-                let _ = engine.set_rasid_server_url("");
+                let _ = engine.set_signalr_server_url("");
             }
-            self.push_toast("Rasid server cleared (Not configured)", None);
+            self.push_toast("SignalR server cleared (Not configured)", None);
             return;
         }
         let url = match validate_server_url(&raw) {
             Ok(valid) => valid,
             Err(err) => {
-                self.rasid_url_error = Some(err.clone());
+                self.signalr_url_error = Some(err.clone());
                 self.push_toast(err, None);
                 return;
             }
         };
-        self.rasid_url_error = None;
-        self.rasid_url_input = TextEdit::new(&url);
-        self.synced_rasid_url = url.clone();
-        self.rasid_state = RasidConnectionState::Connecting { url: url.clone() };
+        self.signalr_url_error = None;
+        self.signalr_url_input = TextEdit::new(&url);
+        self.synced_signalr_url = url.clone();
+        self.signalr_state = SignalRConnectionState::Connecting { url: url.clone() };
         if let Some(engine) = &self.engine
-            && let Err(err) = engine.set_rasid_server_url(&url)
+            && let Err(err) = engine.set_signalr_server_url(&url)
         {
-            self.rasid_url_error = Some(err.clone());
-            self.rasid_state = RasidConnectionState::Error {
+            self.signalr_url_error = Some(err.clone());
+            self.signalr_state = SignalRConnectionState::Error {
                 url,
                 message: err.clone(),
             };
@@ -1892,7 +1892,7 @@ impl AppState {
             }
         } else if next {
             format!("{} switched to local IP", platform.display_name())
-        } else if mode == MonitoringMode::Rasid {
+        } else if mode == MonitoringMode::SignalR {
             format!("{} local IP disabled", platform.display_name())
         } else {
             format!("{} restored to server", platform.display_name())

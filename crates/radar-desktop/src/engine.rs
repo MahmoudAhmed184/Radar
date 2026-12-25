@@ -1,8 +1,8 @@
 use crate::actions::validate_external_url;
-use crate::rasid_client::{
-    RasidClientConfig, RasidConnectionState, RasidError, RasidEvent, SignalRRecord,
+use crate::signalr_client::{
+    SignalRClientConfig, SignalRConnectionState, SignalRError, SignalREvent, SignalRRecord,
     connect_and_handshake, fetch_health_hub_path, fetch_providers, jittered_backoff_duration,
-    map_rasid_job_value, negotiate_signalr, parse_signalr_record, split_signalr_records,
+    map_signalr_job_value, negotiate_signalr, parse_signalr_record, split_signalr_records,
 };
 use crate::sync_client::{ServerClient, SyncClientError, validate_server_url};
 use chrono::{DateTime, Utc};
@@ -52,24 +52,24 @@ struct ConnectionTracker {
     generation: u64,
     monitoring_mode: MonitoringMode,
     state: ServerConnectionState,
-    rasid_state: RasidConnectionState,
+    signalr_state: SignalRConnectionState,
     last_health: Option<ServerHealthSnapshot>,
     status_seq: u64,
     status_message: Option<String>,
 }
 
 impl ConnectionTracker {
-    fn new(monitoring_mode: MonitoringMode, rasid_url: &str) -> Self {
-        let rasid_state = if rasid_url.trim().is_empty() {
-            RasidConnectionState::NotConfigured
+    fn new(monitoring_mode: MonitoringMode, signalr_url: &str) -> Self {
+        let signalr_state = if signalr_url.trim().is_empty() {
+            SignalRConnectionState::NotConfigured
         } else {
-            RasidConnectionState::Disconnected
+            SignalRConnectionState::Disconnected
         };
         Self {
             generation: 0,
             monitoring_mode,
             state: ServerConnectionState::Disconnected,
-            rasid_state,
+            signalr_state,
             last_health: None,
             status_seq: 0,
             status_message: None,
@@ -83,9 +83,9 @@ impl ConnectionTracker {
 }
 
 /// Desktop background engine coordinating:
-/// - A single active [`MonitoringMode`] (`radar`, `rasid`, or `local`) at any time
+/// - A single active [`MonitoringMode`] (`radar`, `signalr`, or `local`) at any time
 /// - `radar`: Catch-up sync, live SSE, remote controls, and optional Local IP fallback
-/// - `rasid`: ASP.NET Core SignalR JSON-v1 over WebSocket and optional Local IP fallback
+/// - `signalr`: ASP.NET Core SignalR JSON-v1 over WebSocket and optional Local IP fallback
 /// - `local`: Direct scraping for all four platforms with local pause & Cairo time window
 #[derive(Clone)]
 pub struct DesktopEngine {
@@ -95,7 +95,7 @@ pub struct DesktopEngine {
     sink: Arc<dyn NotificationTraySink>,
     api_client: Option<wreq::Client>,
     sse_client: Option<wreq::Client>,
-    rasid_config: Arc<Mutex<RasidClientConfig>>,
+    signalr_config: Arc<Mutex<SignalRClientConfig>>,
     local_stagger_step: Arc<Mutex<Duration>>,
     tracker: Arc<Mutex<ConnectionTracker>>,
     quiet_seed: Arc<Mutex<BTreeSet<Platform>>>,
@@ -117,9 +117,9 @@ impl DesktopEngine {
             .as_ref()
             .map(|s| s.monitoring_mode)
             .unwrap_or(MonitoringMode::Radar);
-        let initial_rasid_url = sync
+        let initial_signalr_url = sync
             .as_ref()
-            .map(|s| s.rasid_server_url.as_str())
+            .map(|s| s.signalr_server_url.as_str())
             .unwrap_or("");
         // Build shared `wreq::Client` pools once instead of allocating a new BoringSSL
         // context and connection pool per HTTP request, SSE reconnect, or SignalR WS.
@@ -139,11 +139,11 @@ impl DesktopEngine {
             sink,
             api_client,
             sse_client,
-            rasid_config: Arc::new(Mutex::new(RasidClientConfig::default())),
+            signalr_config: Arc::new(Mutex::new(SignalRClientConfig::default())),
             local_stagger_step: Arc::new(Mutex::new(Duration::from_secs(3))),
             tracker: Arc::new(Mutex::new(ConnectionTracker::new(
                 initial_mode,
-                initial_rasid_url,
+                initial_signalr_url,
             ))),
             quiet_seed: Arc::new(Mutex::new(BTreeSet::new())),
             pending_toasts: Arc::new(Mutex::new(Vec::new())),
@@ -152,14 +152,14 @@ impl DesktopEngine {
         }
     }
 
-    pub fn set_rasid_client_config(&self, cfg: RasidClientConfig) {
-        *self.rasid_config.lock().expect("rasid_config mutex") = cfg;
+    pub fn set_signalr_client_config(&self, cfg: SignalRClientConfig) {
+        *self.signalr_config.lock().expect("signalr_config mutex") = cfg;
     }
 
-    pub fn rasid_client_config(&self) -> RasidClientConfig {
-        self.rasid_config
+    pub fn signalr_client_config(&self) -> SignalRClientConfig {
+        self.signalr_config
             .lock()
-            .expect("rasid_config mutex")
+            .expect("signalr_config mutex")
             .clone()
     }
 
@@ -174,11 +174,11 @@ impl DesktopEngine {
             .monitoring_mode
     }
 
-    pub fn rasid_state(&self) -> RasidConnectionState {
+    pub fn signalr_state(&self) -> SignalRConnectionState {
         self.tracker
             .lock()
             .expect("connection tracker mutex")
-            .rasid_state
+            .signalr_state
             .clone()
     }
 
@@ -330,10 +330,10 @@ impl DesktopEngine {
             .map_err(|e| e.to_string())?;
         let _ = self.store.reset_last_listing_ids(prev_mode);
         let _ = self.store.reset_last_listing_ids(mode);
-        let rasid_url = self
+        let signalr_url = self
             .store
             .get_sync_state()
-            .map(|s| s.rasid_server_url)
+            .map(|s| s.signalr_server_url)
             .unwrap_or_default();
 
         let generation = {
@@ -342,12 +342,12 @@ impl DesktopEngine {
             t.monitoring_mode = mode;
             t.last_health = None;
             t.state = ServerConnectionState::Disconnected;
-            t.rasid_state = if rasid_url.trim().is_empty() {
-                RasidConnectionState::NotConfigured
-            } else if mode == MonitoringMode::Rasid {
-                RasidConnectionState::Connecting { url: rasid_url }
+            t.signalr_state = if signalr_url.trim().is_empty() {
+                SignalRConnectionState::NotConfigured
+            } else if mode == MonitoringMode::SignalR {
+                SignalRConnectionState::Connecting { url: signalr_url }
             } else {
-                RasidConnectionState::Disconnected
+                SignalRConnectionState::Disconnected
             };
             t.set_status(format!("Switched mode to {}", mode.display_name()));
             t.generation
@@ -357,19 +357,19 @@ impl DesktopEngine {
         Ok(generation)
     }
 
-    /// Validates and persists the Rasid server base URL. An empty URL transitions cleanly to
-    /// `RasidConnectionState::NotConfigured` with no error callout or reconnect loop.
-    pub fn set_rasid_server_url(&self, raw_url: &str) -> Result<(u64, String), String> {
+    /// Validates and persists the SignalR server base URL. An empty URL transitions cleanly to
+    /// `SignalRConnectionState::NotConfigured` with no error callout or reconnect loop.
+    pub fn set_signalr_server_url(&self, raw_url: &str) -> Result<(u64, String), String> {
         let trimmed = raw_url.trim();
         if trimmed.is_empty() {
             self.store
-                .set_rasid_server_url("")
+                .set_signalr_server_url("")
                 .map_err(|e| e.to_string())?;
             let generation = {
                 let mut t = self.tracker.lock().expect("connection tracker mutex");
                 t.generation = t.generation.wrapping_add(1);
-                t.rasid_state = RasidConnectionState::NotConfigured;
-                t.set_status("Rasid server not configured".to_string());
+                t.signalr_state = SignalRConnectionState::NotConfigured;
+                t.set_status("SignalR server not configured".to_string());
                 t.generation
             };
             let _ = self.url_changed_tx.send(generation);
@@ -379,17 +379,17 @@ impl DesktopEngine {
 
         let url = validate_server_url(trimmed)?;
         self.store
-            .set_rasid_server_url(&url)
+            .set_signalr_server_url(&url)
             .map_err(|e| e.to_string())?;
         let generation = {
             let mut t = self.tracker.lock().expect("connection tracker mutex");
             t.generation = t.generation.wrapping_add(1);
-            t.rasid_state = if t.monitoring_mode == MonitoringMode::Rasid {
-                RasidConnectionState::Connecting { url: url.clone() }
+            t.signalr_state = if t.monitoring_mode == MonitoringMode::SignalR {
+                SignalRConnectionState::Connecting { url: url.clone() }
             } else {
-                RasidConnectionState::Disconnected
+                SignalRConnectionState::Disconnected
             };
-            t.set_status(format!("Connecting to Rasid {url}…"));
+            t.set_status(format!("Connecting to SignalR {url}…"));
             t.generation
         };
         let _ = self.url_changed_tx.send(generation);
@@ -1025,7 +1025,7 @@ impl DesktopEngine {
 
     /// Runs one local scrape cycle for `(mode, platform)`.
     /// In `MonitoringMode::Local`, respects `local_paused` and the local Cairo time window and
-    /// tags inserted jobs as `JobSource::Local`. In `Radar` and `Rasid` modes, scrapes 24/7
+    /// tags inserted jobs as `JobSource::Local`. In `Radar` and `SignalR` modes, scrapes 24/7
     /// when Local IP is toggled on and tags inserted jobs as `JobSource::LocalFallback`.
     pub async fn poll_local_scraper_once(
         &self,
@@ -1207,11 +1207,11 @@ impl DesktopEngine {
                         eng.run_sse_loop(rx).await;
                     });
                 }
-                MonitoringMode::Rasid => {
+                MonitoringMode::SignalR => {
                     let eng = self.clone();
                     let rx = mode_stop_rx.clone();
                     tasks.spawn(async move {
-                        eng.run_rasid_loop(rx).await;
+                        eng.run_signalr_loop(rx).await;
                     });
                 }
                 MonitoringMode::Local => {}
@@ -1297,25 +1297,25 @@ impl DesktopEngine {
         }
     }
 
-    /// Connects to a Rasid ASP.NET Core SignalR hub over WebSocket JSON-v1, checking `/health`
+    /// Connects to a SignalR ASP.NET Core SignalR hub over WebSocket JSON-v1, checking `/health`
     /// and `/api/providers` first, enforcing inactivity timeout, and reconnecting with jittered
     /// exponential backoff (2s..30s) reset only after a valid `{}` handshake succeeds.
-    pub async fn run_rasid_loop(&self, mut shutdown_rx: watch::Receiver<bool>) {
+    pub async fn run_signalr_loop(&self, mut shutdown_rx: watch::Receiver<bool>) {
         let mut url_changed = self.url_changed_tx.subscribe();
         let mut backoff_attempt = 0_u32;
 
         'outer: loop {
-            if *shutdown_rx.borrow() || self.monitoring_mode() != MonitoringMode::Rasid {
+            if *shutdown_rx.borrow() || self.monitoring_mode() != MonitoringMode::SignalR {
                 break;
             }
             let generation = *url_changed.borrow_and_update();
-            let cfg = self.rasid_client_config();
+            let cfg = self.signalr_client_config();
 
             let target_url = match self.store.get_sync_state() {
                 Ok(sync) => {
-                    let raw = sync.rasid_server_url.trim().to_string();
+                    let raw = sync.signalr_server_url.trim().to_string();
                     if raw.is_empty() {
-                        self.set_rasid_state(generation, RasidConnectionState::NotConfigured);
+                        self.set_signalr_state(generation, SignalRConnectionState::NotConfigured);
                         tokio::select! {
                             res = url_changed.changed() => {
                                 if res.is_err() {
@@ -1335,9 +1335,9 @@ impl DesktopEngine {
                     match validate_server_url(&raw) {
                         Ok(valid) => valid,
                         Err(err) => {
-                            self.set_rasid_state(
+                            self.set_signalr_state(
                                 generation,
-                                RasidConnectionState::Error {
+                                SignalRConnectionState::Error {
                                     url: raw,
                                     message: err,
                                 },
@@ -1361,15 +1361,15 @@ impl DesktopEngine {
                     }
                 }
                 Err(err) => {
-                    self.set_rasid_state(
+                    self.set_signalr_state(
                         generation,
-                        RasidConnectionState::Error {
+                        SignalRConnectionState::Error {
                             url: String::new(),
                             message: err.to_string(),
                         },
                     );
                     if self
-                        .wait_rasid_backoff(
+                        .wait_signalr_backoff(
                             &cfg,
                             &mut backoff_attempt,
                             &mut url_changed,
@@ -1383,9 +1383,9 @@ impl DesktopEngine {
                 }
             };
 
-            self.set_rasid_state(
+            self.set_signalr_state(
                 generation,
-                RasidConnectionState::Connecting {
+                SignalRConnectionState::Connecting {
                     url: target_url.clone(),
                 },
             );
@@ -1398,15 +1398,15 @@ impl DesktopEngine {
                 {
                     Ok(c) => c,
                     Err(err) => {
-                        self.set_rasid_state(
+                        self.set_signalr_state(
                             generation,
-                            RasidConnectionState::Error {
+                            SignalRConnectionState::Error {
                                 url: target_url,
                                 message: format!("HTTP client error: {err}"),
                             },
                         );
                         if self
-                            .wait_rasid_backoff(
+                            .wait_signalr_backoff(
                                 &cfg,
                                 &mut backoff_attempt,
                                 &mut url_changed,
@@ -1422,8 +1422,8 @@ impl DesktopEngine {
             };
 
             let connect_res: Result<
-                (wreq::ws::WebSocket, Vec<RasidEvent>, BTreeSet<Platform>),
-                RasidError,
+                (wreq::ws::WebSocket, Vec<SignalREvent>, BTreeSet<Platform>),
+                SignalRError,
             > = tokio::select! {
                 res = async {
                     let hub_path = fetch_health_hub_path(&client, &target_url, cfg.request_timeout).await?;
@@ -1450,16 +1450,16 @@ impl DesktopEngine {
             let (mut ws, trailing, providers) = match connect_res {
                 Ok(tuple) => tuple,
                 Err(err) => {
-                    warn!(url = %target_url, error = %err, "Rasid SignalR connect failed");
-                    self.set_rasid_state(
+                    warn!(url = %target_url, error = %err, "SignalR connect failed");
+                    self.set_signalr_state(
                         generation,
-                        RasidConnectionState::Error {
+                        SignalRConnectionState::Error {
                             url: target_url,
                             message: err.to_string(),
                         },
                     );
                     if self
-                        .wait_rasid_backoff(
+                        .wait_signalr_backoff(
                             &cfg,
                             &mut backoff_attempt,
                             &mut url_changed,
@@ -1475,9 +1475,9 @@ impl DesktopEngine {
 
             // Reset exponential backoff strictly after a valid `{}` handshake succeeds.
             backoff_attempt = 0;
-            self.set_rasid_state(
+            self.set_signalr_state(
                 generation,
-                RasidConnectionState::Connected {
+                SignalRConnectionState::Connected {
                     url: target_url.clone(),
                     providers,
                 },
@@ -1485,7 +1485,7 @@ impl DesktopEngine {
 
             let mut should_reconnect = false;
             for ev in trailing {
-                if self.handle_rasid_event(generation, ev) {
+                if self.handle_signalr_event(generation, ev) {
                     should_reconnect = true;
                     break;
                 }
@@ -1514,11 +1514,11 @@ impl DesktopEngine {
                         warn!(
                             url = %target_url,
                             timeout = ?cfg.inactivity_timeout,
-                            "Rasid SignalR inactivity timeout; reconnecting"
+                            "SignalR inactivity timeout; reconnecting"
                         );
-                        self.set_rasid_state(
+                        self.set_signalr_state(
                             generation,
-                            RasidConnectionState::Error {
+                            SignalRConnectionState::Error {
                                 url: target_url.clone(),
                                 message: format!(
                                     "Inactivity timeout after {:?}",
@@ -1529,14 +1529,14 @@ impl DesktopEngine {
                         break;
                     }
                     Ok(None) => {
-                        warn!(url = %target_url, "Rasid SignalR socket closed; reconnecting");
+                        warn!(url = %target_url, "SignalR socket closed; reconnecting");
                         break;
                     }
                     Ok(Some(Err(err))) => {
-                        warn!(url = %target_url, error = %err, "Rasid SignalR read error; reconnecting");
-                        self.set_rasid_state(
+                        warn!(url = %target_url, error = %err, "SignalR read error; reconnecting");
+                        self.set_signalr_state(
                             generation,
-                            RasidConnectionState::Error {
+                            SignalRConnectionState::Error {
                                 url: target_url.clone(),
                                 message: err.to_string(),
                             },
@@ -1547,7 +1547,7 @@ impl DesktopEngine {
                         WsMessage::Text(text) => {
                             for rec in split_signalr_records(&text) {
                                 if let SignalRRecord::Event(ev) = parse_signalr_record(rec, false)
-                                    && self.handle_rasid_event(generation, ev)
+                                    && self.handle_signalr_event(generation, ev)
                                 {
                                     should_reconnect = true;
                                     break;
@@ -1559,7 +1559,7 @@ impl DesktopEngine {
                         }
                         WsMessage::Pong(_) | WsMessage::Binary(_) => {}
                         WsMessage::Close(_) => {
-                            warn!(url = %target_url, "Rasid SignalR received close frame; reconnecting");
+                            warn!(url = %target_url, "SignalR received close frame; reconnecting");
                             break;
                         }
                     },
@@ -1567,7 +1567,7 @@ impl DesktopEngine {
             }
 
             if self
-                .wait_rasid_backoff(
+                .wait_signalr_backoff(
                     &cfg,
                     &mut backoff_attempt,
                     &mut url_changed,
@@ -1580,9 +1580,9 @@ impl DesktopEngine {
         }
     }
 
-    async fn wait_rasid_backoff(
+    async fn wait_signalr_backoff(
         &self,
-        cfg: &RasidClientConfig,
+        cfg: &SignalRClientConfig,
         attempt: &mut u32,
         url_changed: &mut watch::Receiver<u64>,
         shutdown_rx: &mut watch::Receiver<bool>,
@@ -1603,31 +1603,31 @@ impl DesktopEngine {
         }
     }
 
-    fn set_rasid_state(&self, generation: u64, state: RasidConnectionState) {
+    fn set_signalr_state(&self, generation: u64, state: SignalRConnectionState) {
         let changed = {
             let mut t = self.tracker.lock().expect("connection tracker mutex");
             if t.generation != generation {
                 return;
             }
-            if t.rasid_state == state {
+            if t.signalr_state == state {
                 return;
             }
             match &state {
-                RasidConnectionState::NotConfigured => {
-                    t.set_status("Rasid server not configured".to_string());
+                SignalRConnectionState::NotConfigured => {
+                    t.set_status("SignalR server not configured".to_string());
                 }
-                RasidConnectionState::Connecting { url } => {
-                    t.set_status(format!("Connecting to Rasid {url}…"));
+                SignalRConnectionState::Connecting { url } => {
+                    t.set_status(format!("Connecting to SignalR {url}…"));
                 }
-                RasidConnectionState::Connected { url, .. } => {
-                    t.set_status(format!("Connected to Rasid {url}"));
+                SignalRConnectionState::Connected { url, .. } => {
+                    t.set_status(format!("Connected to SignalR {url}"));
                 }
-                RasidConnectionState::Error { url, message } => {
-                    t.set_status(format!("Rasid error ({url}): {message}"));
+                SignalRConnectionState::Error { url, message } => {
+                    t.set_status(format!("SignalR error ({url}): {message}"));
                 }
-                RasidConnectionState::Disconnected => {}
+                SignalRConnectionState::Disconnected => {}
             }
-            t.rasid_state = state;
+            t.signalr_state = state;
             true
         };
         if changed {
@@ -1636,42 +1636,42 @@ impl DesktopEngine {
     }
 
     /// Handles a decoded SignalR event. Returns `true` when the hub requested close (type 7).
-    pub fn handle_rasid_event(&self, generation: u64, event: RasidEvent) -> bool {
+    pub fn handle_signalr_event(&self, generation: u64, event: SignalREvent) -> bool {
         if self.current_generation() != generation
-            || self.monitoring_mode() != MonitoringMode::Rasid
+            || self.monitoring_mode() != MonitoringMode::SignalR
         {
             return true;
         }
         match event {
-            RasidEvent::Connected | RasidEvent::Ping | RasidEvent::Other => false,
-            RasidEvent::Close { error, .. } => {
+            SignalREvent::Connected | SignalREvent::Ping | SignalREvent::Other => false,
+            SignalREvent::Close { error, .. } => {
                 if let Some(err) = error {
-                    warn!(error = %err, "Rasid SignalR close frame carried error");
+                    warn!(error = %err, "SignalR close frame carried error");
                 }
                 true
             }
-            RasidEvent::NewJobsDetected { timestamp, jobs } => {
+            SignalREvent::NewJobsDetected { timestamp, jobs } => {
                 let batch_scraped_at = timestamp
                     .as_deref()
                     .and_then(|ts| DateTime::parse_from_rfc3339(ts).ok())
                     .map(|dt| dt.with_timezone(&Utc))
                     .unwrap_or_else(|| self.clock.now_utc());
                 for raw_job in &jobs {
-                    let Some(job) = map_rasid_job_value(raw_job, batch_scraped_at) else {
+                    let Some(job) = map_signalr_job_value(raw_job, batch_scraped_at) else {
                         continue;
                     };
                     let _ = self.ingest_job_with_mode(
                         &job,
-                        JobSource::Rasid,
+                        JobSource::SignalR,
                         None,
                         NotificationDispatchMode::Live,
                     );
                 }
                 false
             }
-            RasidEvent::AdminMessageReceived { title, body, url } => {
+            SignalREvent::AdminMessageReceived { title, body, url } => {
                 if title.trim().is_empty() && body.trim().is_empty() {
-                    warn!("ignoring blank Rasid AdminMessageReceived notification");
+                    warn!("ignoring blank SignalR AdminMessageReceived notification");
                     return false;
                 }
                 let alerts_paused = self
@@ -1680,7 +1680,7 @@ impl DesktopEngine {
                     .map(|s| s.alerts_paused)
                     .unwrap_or(false);
                 if alerts_paused || self.is_quiet_hours_active().unwrap_or(false) {
-                    info!("suppressing Rasid AdminMessageReceived (paused or quiet hours)");
+                    info!("suppressing SignalR AdminMessageReceived (paused or quiet hours)");
                     return false;
                 }
                 let safe_url = url
@@ -1690,7 +1690,7 @@ impl DesktopEngine {
                     self.sink
                         .notify_admin_message(title.trim(), body.trim(), safe_url.as_deref())
                 {
-                    warn!(error = %err, "failed to dispatch Rasid admin notification");
+                    warn!(error = %err, "failed to dispatch SignalR admin notification");
                 }
                 false
             }
@@ -1829,7 +1829,7 @@ impl DesktopEngine {
 
     /// Switches a platform's saved local scraper toggle for `mode`.
     /// Only syncs `platform_enabled && !local_ip_enabled` to the Tailscale server in `Radar` mode;
-    /// never sends control requests to Rasid and never mutates another mode's toggles.
+    /// never sends control requests to SignalR and never mutates another mode's toggles.
     pub async fn set_platform_local_scraper(
         &self,
         mode: MonitoringMode,

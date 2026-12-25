@@ -78,7 +78,7 @@ pub const BRIDGE_PROMPT_MAX_CHARS: usize = 20_000;
 pub const MAX_STYLE_EXAMPLES: usize = 3;
 
 /// All 20 supported prompt template placeholders:
-/// Rasid's 18 compatibility names plus `platform` and `offers_count`.
+/// 18 compatibility names plus `platform` and `offers_count`.
 pub const PROMPT_PLACEHOLDERS: [&str; 20] = [
     "title",
     "description",

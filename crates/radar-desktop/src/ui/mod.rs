@@ -9,7 +9,7 @@ pub mod state;
 pub mod theme;
 
 use crate::engine::ServerConnectionState;
-use crate::rasid_client::RasidConnectionState;
+use crate::signalr_client::SignalRConnectionState;
 use crate::ui::state::{AlertDeliveryStatus, AppState, SettingsTab, SidebarView};
 use crate::ui::theme::{
     bookmark_icon, danger_color, health_dot_color, hollow_status_ring, platform_tile, resolve_dark,
@@ -45,23 +45,23 @@ fn platform_effective_health(s: &AppState, plat: Platform) -> HealthStatus {
                 }
             })
             .unwrap_or(HealthStatus::Disabled),
-        MonitoringMode::Rasid => {
+        MonitoringMode::SignalR => {
             if local_entry.is_some_and(|e| e.enabled) {
                 return local_entry
                     .map(|e| e.health.status)
                     .unwrap_or(HealthStatus::Idle);
             }
-            match &s.rasid_state {
-                RasidConnectionState::Connected { providers, .. } => {
+            match &s.signalr_state {
+                SignalRConnectionState::Connected { providers, .. } => {
                     if providers.contains(&plat) {
                         HealthStatus::Healthy
                     } else {
                         HealthStatus::Disabled
                     }
                 }
-                RasidConnectionState::Connecting { .. } => HealthStatus::Idle,
-                RasidConnectionState::Error { .. } => HealthStatus::Warning,
-                RasidConnectionState::NotConfigured | RasidConnectionState::Disconnected => {
+                SignalRConnectionState::Connecting { .. } => HealthStatus::Idle,
+                SignalRConnectionState::Error { .. } => HealthStatus::Warning,
+                SignalRConnectionState::NotConfigured | SignalRConnectionState::Disconnected => {
                     HealthStatus::Idle
                 }
             }
@@ -603,22 +603,26 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
             ServerConnectionState::Error { .. } => ("Unreachable".to_string(), danger_color(k)),
             ServerConnectionState::Disconnected => ("Offline".to_string(), k.c.icon_faint),
         },
-        MonitoringMode::Rasid => match &s.rasid_state {
-            RasidConnectionState::Connected { .. } => {
-                ("Rasid · Connected".to_string(), success_color(k))
+        MonitoringMode::SignalR => match &s.signalr_state {
+            SignalRConnectionState::Connected { .. } => {
+                ("SignalR · Connected".to_string(), success_color(k))
             }
-            RasidConnectionState::Connecting { .. } => {
-                ("Rasid · Connecting".to_string(), warning_color(k))
+            SignalRConnectionState::Connecting { .. } => {
+                ("SignalR · Connecting".to_string(), warning_color(k))
             }
-            RasidConnectionState::Error { .. } => ("Rasid · Error".to_string(), danger_color(k)),
-            RasidConnectionState::NotConfigured => ("Not configured".to_string(), k.c.icon_faint),
-            RasidConnectionState::Disconnected => ("Rasid · Offline".to_string(), k.c.icon_faint),
+            SignalRConnectionState::Error { .. } => {
+                ("SignalR · Error".to_string(), danger_color(k))
+            }
+            SignalRConnectionState::NotConfigured => ("Not configured".to_string(), k.c.icon_faint),
+            SignalRConnectionState::Disconnected => {
+                ("SignalR · Offline".to_string(), k.c.icon_faint)
+            }
         },
         MonitoringMode::Local => {
             if s.local_paused {
-                ("Local only · Paused".to_string(), k.c.icon_faint)
+                ("Local · Paused".to_string(), k.c.icon_faint)
             } else {
-                ("Local only · Active".to_string(), success_color(k))
+                ("Local · Active".to_string(), success_color(k))
             }
         }
     };

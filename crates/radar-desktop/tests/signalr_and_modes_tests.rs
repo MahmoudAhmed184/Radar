@@ -9,9 +9,9 @@ use radar_core::{
     MonitoringMode, NotificationTraySink, Platform, QuietHoursConfig, ScrapedJob, TransportError,
 };
 use radar_desktop::{
-    DesktopEngine, RasidClientConfig, RasidConnectionState, RasidEvent, SIGNALR_RS,
+    DesktopEngine, SIGNALR_RS, SignalRClientConfig, SignalRConnectionState, SignalREvent,
     build_signalr_ws_url, connect_and_handshake, fetch_health_hub_path, fetch_providers,
-    map_rasid_job_value, negotiate_signalr, parse_signalr_record, split_signalr_records,
+    map_signalr_job_value, negotiate_signalr, parse_signalr_record, split_signalr_records,
     validate_hub_path,
 };
 use radar_storage::{DesktopStore, JobListFilter};
@@ -104,7 +104,7 @@ impl NotificationTraySink for RecordingSink {
 }
 
 #[derive(Clone)]
-struct MockRasidState {
+struct MockSignalRState {
     hub_path: Option<String>,
     providers_status: u16,
     providers_body: String,
@@ -115,11 +115,11 @@ struct MockRasidState {
     seen_ws_ids: Arc<Mutex<Vec<String>>>,
 }
 
-async fn spawn_mock_rasid(state: MockRasidState) -> (String, tokio::task::JoinHandle<()>) {
+async fn spawn_mock_signalr(state: MockSignalRState) -> (String, tokio::task::JoinHandle<()>) {
     let app = Router::new()
         .route(
             "/health",
-            get(|State(st): State<MockRasidState>| async move {
+            get(|State(st): State<MockSignalRState>| async move {
                 let body = match st.hub_path {
                     Some(p) => json!({ "status": "ok", "hubPath": p }),
                     None => json!({ "status": "ok" }),
@@ -129,7 +129,7 @@ async fn spawn_mock_rasid(state: MockRasidState) -> (String, tokio::task::JoinHa
         )
         .route(
             "/api/providers",
-            get(|State(st): State<MockRasidState>| async move {
+            get(|State(st): State<MockSignalRState>| async move {
                 (
                     axum::http::StatusCode::from_u16(st.providers_status).unwrap(),
                     st.providers_body,
@@ -138,18 +138,18 @@ async fn spawn_mock_rasid(state: MockRasidState) -> (String, tokio::task::JoinHa
         )
         .route(
             "/jobNotificationHub/negotiate",
-            post(|State(st): State<MockRasidState>| async move { Json(st.negotiate_body) }),
+            post(|State(st): State<MockSignalRState>| async move { Json(st.negotiate_body) }),
         )
         .route(
             "/customHub/negotiate",
-            post(|State(st): State<MockRasidState>| async move { Json(st.negotiate_body) }),
+            post(|State(st): State<MockSignalRState>| async move { Json(st.negotiate_body) }),
         )
         .route(
             "/jobNotificationHub",
             get(
                 |ws: WebSocketUpgrade,
                  Query(q): Query<HashMap<String, String>>,
-                 State(st): State<MockRasidState>| async move {
+                 State(st): State<MockSignalRState>| async move {
                     if let Some(id) = q.get("id") {
                         st.seen_ws_ids.lock().unwrap().push(id.clone());
                     }
@@ -162,7 +162,7 @@ async fn spawn_mock_rasid(state: MockRasidState) -> (String, tokio::task::JoinHa
             get(
                 |ws: WebSocketUpgrade,
                  Query(q): Query<HashMap<String, String>>,
-                 State(st): State<MockRasidState>| async move {
+                 State(st): State<MockSignalRState>| async move {
                     if let Some(id) = q.get("id") {
                         st.seen_ws_ids.lock().unwrap().push(id.clone());
                     }
@@ -180,7 +180,7 @@ async fn spawn_mock_rasid(state: MockRasidState) -> (String, tokio::task::JoinHa
     (format!("http://{addr}"), handle)
 }
 
-async fn handle_mock_ws(mut socket: WebSocket, st: MockRasidState) {
+async fn handle_mock_ws(mut socket: WebSocket, st: MockSignalRState) {
     // Wait for SignalR handshake frame.
     let _ = socket.recv().await;
     let _ = socket
@@ -215,13 +215,13 @@ fn hub_path_validation_and_ws_url_encoding() {
     assert_eq!(validate_hub_path(None), "/jobNotificationHub");
 
     let url_tok = build_signalr_ws_url(
-        "https://rasid.example:5000",
+        "https://signalr.example:5000",
         "/customHub",
         Some("tok+1/2=="),
         Some("conn-id"),
     )
     .unwrap();
-    assert!(url_tok.starts_with("wss://rasid.example:5000/customHub?id="));
+    assert!(url_tok.starts_with("wss://signalr.example:5000/customHub?id="));
     assert!(url_tok.contains("tok%2B1%2F2%3D%3D"));
 
     let url_fallback = build_signalr_ws_url(
@@ -251,11 +251,11 @@ fn signalr_record_splitting_handshake_and_malformed_job_filtering() {
     ));
     assert!(matches!(
         parse_signalr_record(parts[1], false),
-        radar_desktop::SignalRRecord::Event(RasidEvent::Ping)
+        radar_desktop::SignalRRecord::Event(SignalREvent::Ping)
     ));
     assert!(matches!(
         parse_signalr_record(parts[2], false),
-        radar_desktop::SignalRRecord::Event(RasidEvent::Close { .. })
+        radar_desktop::SignalRRecord::Event(SignalREvent::Close { .. })
     ));
 
     let err_rec = parse_signalr_record(r#"{"error":"protocol mismatch"}"#, true);
@@ -266,7 +266,7 @@ fn signalr_record_splitting_handshake_and_malformed_job_filtering() {
 
     let scraped_at = Utc.with_ymd_and_hms(2026, 12, 25, 10, 0, 0).unwrap();
     // Valid job with unparseable postedAt -> posted_at stays None (C6).
-    let valid = map_rasid_job_value(
+    let valid = map_signalr_job_value(
         &json!({
             "id": "12345",
             "platformId": "MOSTAQL",
@@ -290,7 +290,7 @@ fn signalr_record_splitting_handshake_and_malformed_job_filtering() {
 
     // Unknown platform & non-http(s) url skipped.
     assert!(
-        map_rasid_job_value(
+        map_signalr_job_value(
             &json!({
                 "id": "1",
                 "platformId": "upwork",
@@ -302,7 +302,7 @@ fn signalr_record_splitting_handshake_and_malformed_job_filtering() {
         .is_none()
     );
     assert!(
-        map_rasid_job_value(
+        map_signalr_job_value(
             &json!({
                 "id": "2",
                 "platformId": "mostaql",
@@ -316,13 +316,13 @@ fn signalr_record_splitting_handshake_and_malformed_job_filtering() {
 }
 
 #[tokio::test]
-async fn mock_rasid_negotiate_handshake_coalesced_frames_and_provider_fallback() {
+async fn mock_signalr_negotiate_handshake_coalesced_frames_and_provider_fallback() {
     let seen_ids = Arc::new(Mutex::new(Vec::new()));
     let coalesced = format!(
-        "{{}}{rs}{{\"type\":1,\"target\":\"NewJobsDetected\",\"arguments\":[{{\"timestamp\":\"2026-12-25T10:00:00Z\",\"jobs\":[{{\"id\":\"9001\",\"platformId\":\"Mostaql\",\"title\":\"Valid Rasid Job\",\"url\":\"https://mostaql.com/project/9001\",\"description\":\"Verbatim\"}},{{\"id\":\"9002\",\"platformId\":\"unknown_plat\",\"title\":\"Skip Me\",\"url\":\"https://example.com/2\"}}]}}]}}{rs}{{\"type\":1,\"target\":\"AdminMessageReceived\",\"arguments\":[{{\"title\":\"Notice\",\"body\":\"Maintenance\",\"url\":\"https://example.com/status\"}}]}}{rs}",
+        "{{}}{rs}{{\"type\":1,\"target\":\"NewJobsDetected\",\"arguments\":[{{\"timestamp\":\"2026-12-25T10:00:00Z\",\"jobs\":[{{\"id\":\"9001\",\"platformId\":\"Mostaql\",\"title\":\"Valid SignalR Job\",\"url\":\"https://mostaql.com/project/9001\",\"description\":\"Verbatim\"}},{{\"id\":\"9002\",\"platformId\":\"unknown_plat\",\"title\":\"Skip Me\",\"url\":\"https://example.com/2\"}}]}}]}}{rs}{{\"type\":1,\"target\":\"AdminMessageReceived\",\"arguments\":[{{\"title\":\"Notice\",\"body\":\"Maintenance\",\"url\":\"https://example.com/status\"}}]}}{rs}",
         rs = SIGNALR_RS
     );
-    let (url, server) = spawn_mock_rasid(MockRasidState {
+    let (url, server) = spawn_mock_signalr(MockSignalRState {
         hub_path: Some("/customHub".into()),
         providers_status: 500,
         providers_body: "oops".into(),
@@ -361,10 +361,10 @@ async fn mock_rasid_negotiate_handshake_coalesced_frames_and_provider_fallback()
     assert_eq!(seen_ids.lock().unwrap().as_slice(), &["tok-abc"]);
     assert_eq!(trailing.len(), 2);
 
-    // Feed trailing events into DesktopEngine in Rasid mode.
+    // Feed trailing events into DesktopEngine in SignalR mode.
     let dir = tempdir().unwrap();
     let store = DesktopStore::open(dir.path().join("desktop.db")).unwrap();
-    store.set_monitoring_mode(MonitoringMode::Rasid).unwrap();
+    store.set_monitoring_mode(MonitoringMode::SignalR).unwrap();
     store
         .update_quiet_hours(&QuietHoursConfig {
             enabled: false,
@@ -378,13 +378,13 @@ async fn mock_rasid_negotiate_handshake_coalesced_frames_and_provider_fallback()
         FakeClock::new(Utc.with_ymd_and_hms(2026, 12, 25, 10, 0, 0).unwrap()),
         sink.clone(),
     );
-    let generation = engine.set_rasid_server_url(&url).unwrap().0;
+    let generation = engine.set_signalr_server_url(&url).unwrap().0;
     for ev in trailing {
-        assert!(!engine.handle_rasid_event(generation, ev));
+        assert!(!engine.handle_signalr_event(generation, ev));
     }
     let stored = store.list_jobs(JobListFilter::All, None, 10).unwrap();
     assert_eq!(stored.len(), 1);
-    assert_eq!(stored[0].source, JobSource::Rasid);
+    assert_eq!(stored[0].source, JobSource::SignalR);
     assert_eq!(stored[0].job.external_id, "9001");
     assert_eq!(sink.jobs.lock().unwrap().len(), 1);
     assert_eq!(
@@ -397,18 +397,18 @@ async fn mock_rasid_negotiate_handshake_coalesced_frames_and_provider_fallback()
     );
 
     // Blank and unsafe-scheme AdminMessageReceived handling.
-    engine.handle_rasid_event(
+    engine.handle_signalr_event(
         generation,
-        RasidEvent::AdminMessageReceived {
+        SignalREvent::AdminMessageReceived {
             title: "  ".into(),
             body: "".into(),
             url: Some("https://example.com".into()),
         },
     );
     assert_eq!(sink.admin_messages.lock().unwrap().len(), 1);
-    engine.handle_rasid_event(
+    engine.handle_signalr_event(
         generation,
-        RasidEvent::AdminMessageReceived {
+        SignalREvent::AdminMessageReceived {
             title: "Unsafe".into(),
             body: "Click".into(),
             url: Some("javascript:alert(1)".into()),
@@ -417,7 +417,7 @@ async fn mock_rasid_negotiate_handshake_coalesced_frames_and_provider_fallback()
     assert_eq!(sink.admin_messages.lock().unwrap()[1].2, None);
 
     // Missing WebSockets transport produces clear error.
-    let (no_ws_url, no_ws_server) = spawn_mock_rasid(MockRasidState {
+    let (no_ws_url, no_ws_server) = spawn_mock_signalr(MockSignalRState {
         hub_path: None,
         providers_status: 200,
         providers_body: r#"["mostaql"]"#.into(),
@@ -442,7 +442,7 @@ async fn mock_rasid_negotiate_handshake_coalesced_frames_and_provider_fallback()
     assert!(err.to_string().contains("WebSockets"));
 
     // Handshake error rejected.
-    let (bad_hs_url, bad_hs_server) = spawn_mock_rasid(MockRasidState {
+    let (bad_hs_url, bad_hs_server) = spawn_mock_signalr(MockSignalRState {
         hub_path: None,
         providers_status: 200,
         providers_body: r#"["mostaql"]"#.into(),
@@ -477,7 +477,7 @@ async fn mock_rasid_negotiate_handshake_coalesced_frames_and_provider_fallback()
 #[tokio::test]
 async fn mode_switch_coordinator_cycles_and_inactivity_timeout_reconnects() {
     let seen_ids = Arc::new(Mutex::new(Vec::new()));
-    let (url, server) = spawn_mock_rasid(MockRasidState {
+    let (url, server) = spawn_mock_signalr(MockSignalRState {
         hub_path: None,
         providers_status: 200,
         providers_body: r#"["mostaql","khamsat"]"#.into(),
@@ -502,7 +502,7 @@ async fn mode_switch_coordinator_cycles_and_inactivity_timeout_reconnects() {
         clock.clone(),
         sink,
     );
-    engine.set_rasid_client_config(RasidClientConfig {
+    engine.set_signalr_client_config(SignalRClientConfig {
         connect_timeout: Duration::from_secs(2),
         request_timeout: Duration::from_secs(2),
         inactivity_timeout: Duration::from_millis(120),
@@ -517,13 +517,16 @@ async fn mode_switch_coordinator_cycles_and_inactivity_timeout_reconnects() {
         coord_engine.run_mode_coordinator(stop_rx).await;
     });
 
-    // Empty Rasid URL stays NotConfigured with no reconnect loop.
-    engine.set_monitoring_mode(MonitoringMode::Rasid).unwrap();
+    // Empty SignalR server URL stays NotConfigured with no reconnect loop.
+    engine.set_monitoring_mode(MonitoringMode::SignalR).unwrap();
     tokio::time::sleep(Duration::from_millis(50)).await;
-    assert_eq!(engine.rasid_state(), RasidConnectionState::NotConfigured);
+    assert_eq!(
+        engine.signalr_state(),
+        SignalRConnectionState::NotConfigured
+    );
 
     // Setting valid URL connects and reconnects after inactivity timeout.
-    engine.set_rasid_server_url(&url).unwrap();
+    engine.set_signalr_server_url(&url).unwrap();
     tokio::time::sleep(Duration::from_millis(450)).await;
     assert!(
         seen_ids.lock().unwrap().len() >= 2,
@@ -531,7 +534,7 @@ async fn mode_switch_coordinator_cycles_and_inactivity_timeout_reconnects() {
         *seen_ids.lock().unwrap()
     );
 
-    // Cycle to Local only -> Cairo window & pause gating.
+    // Cycle to Local -> Cairo window & pause gating.
     engine.set_monitoring_mode(MonitoringMode::Local).unwrap();
     engine.set_local_paused(true).unwrap();
     assert_eq!(

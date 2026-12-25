@@ -128,7 +128,7 @@ fn tray_menu(mode: MonitoringMode, scraper_paused: bool, alerts_paused: bool) ->
                 },
             ));
         }
-        MonitoringMode::Rasid => {}
+        MonitoringMode::SignalR => {}
     }
     items.push(TrayItem::Separator);
     items.push(TrayItem::action("quit", "Quit"));
@@ -295,16 +295,16 @@ fn main() {
                 s.theme_mode = ThemeMode::Light;
                 s.open_settings(SettingsTab::Server);
             }),
-            ("settings-server-rasid", |s: &mut AppState| {
+            ("settings-server-signalr", |s: &mut AppState| {
                 s.seed_demo_data();
-                s.set_monitoring_mode(MonitoringMode::Rasid);
+                s.set_monitoring_mode(MonitoringMode::SignalR);
                 s.dismiss_all_toasts();
                 s.open_settings(SettingsTab::Server);
             }),
-            ("settings-server-rasid-light", |s: &mut AppState| {
+            ("settings-server-signalr-light", |s: &mut AppState| {
                 s.seed_demo_data();
                 s.theme_mode = ThemeMode::Light;
-                s.set_monitoring_mode(MonitoringMode::Rasid);
+                s.set_monitoring_mode(MonitoringMode::SignalR);
                 s.dismiss_all_toasts();
                 s.open_settings(SettingsTab::Server);
             }),
@@ -321,9 +321,9 @@ fn main() {
                 s.dismiss_all_toasts();
                 s.open_settings(SettingsTab::Server);
             }),
-            ("settings-sources-rasid", |s: &mut AppState| {
+            ("settings-sources-signalr", |s: &mut AppState| {
                 s.seed_demo_data();
-                s.set_monitoring_mode(MonitoringMode::Rasid);
+                s.set_monitoring_mode(MonitoringMode::SignalR);
                 let providers = [
                     radar_core::Platform::Mostaql,
                     radar_core::Platform::Khamsat,
@@ -331,13 +331,16 @@ fn main() {
                 ]
                 .into_iter()
                 .collect();
-                s.rasid_state = radar_desktop::RasidConnectionState::Connected {
+                s.signalr_state = radar_desktop::SignalRConnectionState::Connected {
                     url: "http://100.64.0.2:5000".into(),
                     providers,
                 };
-                s.rasid_job_counts.insert(radar_core::Platform::Mostaql, 14);
-                s.rasid_job_counts.insert(radar_core::Platform::Khamsat, 8);
-                s.rasid_job_counts.insert(radar_core::Platform::Nafezly, 5);
+                s.signalr_job_counts
+                    .insert(radar_core::Platform::Mostaql, 14);
+                s.signalr_job_counts
+                    .insert(radar_core::Platform::Khamsat, 8);
+                s.signalr_job_counts
+                    .insert(radar_core::Platform::Nafezly, 5);
                 if let Some(entry) = s
                     .local_scrapers
                     .iter_mut()
@@ -605,7 +608,7 @@ fn main() {
                             MonitoringMode::Radar => eng
                                 .cached_server_health()
                                 .is_some_and(|h| h.config.global_paused),
-                            MonitoringMode::Rasid => false,
+                            MonitoringMode::SignalR => false,
                         };
                         if let Ok(guard) = tray_ref.lock()
                             && let Some(tray) = guard.as_ref()
@@ -690,7 +693,7 @@ fn main() {
                                     tx.request_poll();
                                 });
                             }
-                            MonitoringMode::Rasid => {}
+                            MonitoringMode::SignalR => {}
                         }
                     }
                 }

@@ -14,15 +14,15 @@ use wreq::Client;
 use wreq::ws::WebSocket;
 use wreq::ws::message::Message;
 
-pub const DEFAULT_RASID_HUB_PATH: &str = "/jobNotificationHub";
+pub const DEFAULT_SIGNALR_HUB_PATH: &str = "/jobNotificationHub";
 pub const SIGNALR_RS: char = '\x1e';
 pub const SIGNALR_HANDSHAKE: &str = "{\"protocol\":\"json\",\"version\":1}\x1e";
-pub const DEFAULT_RASID_PROVIDERS: [Platform; 3] =
+pub const DEFAULT_SIGNALR_PROVIDERS: [Platform; 3] =
     [Platform::Mostaql, Platform::Khamsat, Platform::Nafezly];
 
-/// Configurable timeouts and reconnect bounds for the Rasid SignalR client.
+/// Configurable timeouts and reconnect bounds for the SignalR client.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RasidClientConfig {
+pub struct SignalRClientConfig {
     pub connect_timeout: Duration,
     pub request_timeout: Duration,
     pub inactivity_timeout: Duration,
@@ -30,7 +30,7 @@ pub struct RasidClientConfig {
     pub max_backoff: Duration,
 }
 
-impl Default for RasidClientConfig {
+impl Default for SignalRClientConfig {
     fn default() -> Self {
         Self {
             connect_timeout: Duration::from_secs(10),
@@ -42,20 +42,20 @@ impl Default for RasidClientConfig {
     }
 }
 
-/// Errors raised during Rasid HTTP discovery, negotiation, or SignalR WebSocket communication.
+/// Errors raised during SignalR HTTP discovery, negotiation, or SignalR WebSocket communication.
 #[derive(Debug, Error)]
-pub enum RasidError {
-    #[error("HTTP error contacting Rasid server: {0}")]
+pub enum SignalRError {
+    #[error("HTTP error contacting SignalR server: {0}")]
     Http(String),
-    #[error("Rasid server returned HTTP {status}: {body}")]
+    #[error("SignalR server returned HTTP {status}: {body}")]
     ServerStatus { status: u16, body: String },
-    #[error("failed to decode Rasid response: {0}")]
+    #[error("failed to decode SignalR response: {0}")]
     Decode(String),
-    #[error("Rasid server did not advertise the WebSockets transport")]
+    #[error("SignalR server did not advertise the WebSockets transport")]
     WebSocketsNotSupported,
     #[error("SignalR negotiate response missing connectionToken and connectionId")]
     MissingConnectionToken,
-    #[error("invalid Rasid WebSocket URL: {0}")]
+    #[error("invalid SignalR WebSocket URL: {0}")]
     InvalidUrl(String),
     #[error("SignalR WebSocket error: {0}")]
     WebSocket(String),
@@ -67,9 +67,9 @@ pub enum RasidError {
     Closed,
 }
 
-/// Explicit Rasid server connection lifecycle exposed to Settings and the sidebar footer.
+/// Explicit SignalR server connection lifecycle exposed to Settings and the sidebar footer.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum RasidConnectionState {
+pub enum SignalRConnectionState {
     NotConfigured,
     Disconnected,
     Connecting {
@@ -90,13 +90,13 @@ pub enum RasidConnectionState {
 pub enum SignalRRecord {
     HandshakeOk,
     HandshakeError(String),
-    Event(RasidEvent),
+    Event(SignalREvent),
     Ignored,
 }
 
-/// Parsed Rasid SignalR hub event or control frame.
+/// Parsed SignalR hub event or control frame.
 #[derive(Debug, Clone, PartialEq)]
-pub enum RasidEvent {
+pub enum SignalREvent {
     Connected,
     NewJobsDetected {
         timestamp: Option<String>,
@@ -117,7 +117,7 @@ pub enum RasidEvent {
 
 /// Raw job item inside a `NewJobsDetected` batch payload.
 #[derive(Debug, Clone, Default, Deserialize)]
-pub struct RasidJobPayload {
+pub struct SignalRJobPayload {
     #[serde(default)]
     pub id: Option<String>,
     #[serde(
@@ -147,13 +147,13 @@ pub struct RasidJobPayload {
     pub category: Option<String>,
 }
 
-/// Validates a relative SignalR hub path returned by Rasid `GET /health`.
+/// Validates a relative SignalR hub path returned by SignalR `GET /health`.
 /// Accepts only a single leading `/` (not `//`), no `..` path segment, no query string,
 /// no fragment, no backslashes, and no whitespace/control chars.
 /// Falls back to `/jobNotificationHub` otherwise.
 pub fn validate_hub_path(raw: Option<&str>) -> String {
     let Some(raw) = raw else {
-        return DEFAULT_RASID_HUB_PATH.to_string();
+        return DEFAULT_SIGNALR_HUB_PATH.to_string();
     };
     let trimmed = raw.trim();
     if trimmed.is_empty()
@@ -164,14 +164,14 @@ pub fn validate_hub_path(raw: Option<&str>) -> String {
         || trimmed.contains('\\')
         || trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
     {
-        return DEFAULT_RASID_HUB_PATH.to_string();
+        return DEFAULT_SIGNALR_HUB_PATH.to_string();
     }
     if trimmed.split('/').any(|seg| seg == "..") {
-        return DEFAULT_RASID_HUB_PATH.to_string();
+        return DEFAULT_SIGNALR_HUB_PATH.to_string();
     }
     let normalized = trimmed.trim_end_matches('/');
     if normalized.is_empty() || normalized == "/" {
-        return DEFAULT_RASID_HUB_PATH.to_string();
+        return DEFAULT_SIGNALR_HUB_PATH.to_string();
     }
     normalized.to_string()
 }
@@ -191,22 +191,22 @@ pub fn build_signalr_ws_url(
     hub_path: &str,
     connection_token: Option<&str>,
     connection_id: Option<&str>,
-) -> Result<String, RasidError> {
+) -> Result<String, SignalRError> {
     let token = connection_token
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .or_else(|| connection_id.map(str::trim).filter(|s| !s.is_empty()))
-        .ok_or(RasidError::MissingConnectionToken)?;
+        .ok_or(SignalRError::MissingConnectionToken)?;
 
     let base = base_url.trim().trim_end_matches('/');
     let mut parsed = Url::parse(&format!("{base}{hub_path}"))
-        .map_err(|e| RasidError::InvalidUrl(e.to_string()))?;
+        .map_err(|e| SignalRError::InvalidUrl(e.to_string()))?;
     let ws_scheme = match parsed.scheme() {
         "http" => "ws",
         "https" => "wss",
         "ws" | "wss" => parsed.scheme(),
         other => {
-            return Err(RasidError::InvalidUrl(format!(
+            return Err(SignalRError::InvalidUrl(format!(
                 "unsupported scheme '{other}'"
             )));
         }
@@ -214,7 +214,7 @@ pub fn build_signalr_ws_url(
     let ws_scheme = ws_scheme.to_string();
     parsed
         .set_scheme(&ws_scheme)
-        .map_err(|_| RasidError::InvalidUrl("failed to switch scheme to ws/wss".into()))?;
+        .map_err(|_| SignalRError::InvalidUrl("failed to switch scheme to ws/wss".into()))?;
     parsed.query_pairs_mut().append_pair("id", token);
     Ok(parsed.into())
 }
@@ -250,8 +250,8 @@ pub fn parse_signalr_record(raw: &str, expect_handshake: bool) -> SignalRRecord 
 
     let msg_type = obj.get("type").and_then(|v| v.as_u64()).unwrap_or(0);
     match msg_type {
-        6 => SignalRRecord::Event(RasidEvent::Ping),
-        7 => SignalRRecord::Event(RasidEvent::Close {
+        6 => SignalRRecord::Event(SignalREvent::Ping),
+        7 => SignalRRecord::Event(SignalREvent::Close {
             error: obj
                 .get("error")
                 .and_then(|v| v.as_str())
@@ -273,23 +273,23 @@ pub fn parse_signalr_record(raw: &str, expect_handshake: bool) -> SignalRRecord 
                 .unwrap_or(&[]);
             SignalRRecord::Event(parse_invocation(target, args))
         }
-        _ => SignalRRecord::Event(RasidEvent::Other),
+        _ => SignalRRecord::Event(SignalREvent::Other),
     }
 }
 
-fn parse_invocation(target: &str, args: &[serde_json::Value]) -> RasidEvent {
+fn parse_invocation(target: &str, args: &[serde_json::Value]) -> SignalREvent {
     match target {
-        "Connected" => RasidEvent::Connected,
-        "Pong" => RasidEvent::Other,
+        "Connected" => SignalREvent::Connected,
+        "Pong" => SignalREvent::Other,
         "NewJobsDetected" => parse_new_jobs_detected(args),
         "AdminMessageReceived" => parse_admin_message(args),
-        _ => RasidEvent::Other,
+        _ => SignalREvent::Other,
     }
 }
 
-fn parse_new_jobs_detected(args: &[serde_json::Value]) -> RasidEvent {
+fn parse_new_jobs_detected(args: &[serde_json::Value]) -> SignalREvent {
     let Some(first) = args.first() else {
-        return RasidEvent::NewJobsDetected {
+        return SignalREvent::NewJobsDetected {
             timestamp: None,
             jobs: Vec::new(),
         };
@@ -306,37 +306,37 @@ fn parse_new_jobs_detected(args: &[serde_json::Value]) -> RasidEvent {
             .and_then(|v| v.as_array())
             .cloned()
             .unwrap_or_default();
-        return RasidEvent::NewJobsDetected { timestamp, jobs };
+        return SignalREvent::NewJobsDetected { timestamp, jobs };
     }
     if let Some(arr) = first.as_array() {
-        return RasidEvent::NewJobsDetected {
+        return SignalREvent::NewJobsDetected {
             timestamp: None,
             jobs: arr.clone(),
         };
     }
-    RasidEvent::NewJobsDetected {
+    SignalREvent::NewJobsDetected {
         timestamp: None,
         jobs: Vec::new(),
     }
 }
 
-fn parse_admin_message(args: &[serde_json::Value]) -> RasidEvent {
+fn parse_admin_message(args: &[serde_json::Value]) -> SignalREvent {
     let Some(first) = args.first() else {
-        return RasidEvent::AdminMessageReceived {
+        return SignalREvent::AdminMessageReceived {
             title: String::new(),
             body: String::new(),
             url: None,
         };
     };
     if let Some(s) = first.as_str() {
-        return RasidEvent::AdminMessageReceived {
+        return SignalREvent::AdminMessageReceived {
             title: String::new(),
             body: s.to_string(),
             url: None,
         };
     }
     let Some(obj) = first.as_object() else {
-        return RasidEvent::AdminMessageReceived {
+        return SignalREvent::AdminMessageReceived {
             title: String::new(),
             body: String::new(),
             url: None,
@@ -350,7 +350,7 @@ fn parse_admin_message(args: &[serde_json::Value]) -> RasidEvent {
         }
         None
     };
-    RasidEvent::AdminMessageReceived {
+    SignalREvent::AdminMessageReceived {
         title: get_str(&["title", "Title"]).unwrap_or_default(),
         body: get_str(&["body", "Body", "message", "Message", "content", "Content"])
             .unwrap_or_default(),
@@ -362,28 +362,28 @@ fn parse_admin_message(args: &[serde_json::Value]) -> RasidEvent {
 /// Returns `None` (with a warning) for unknown platforms or malformed records so valid
 /// items in the same batch are never dropped.
 /// Leaves `posted_at = None` when unparseable (ADR 0001 C6).
-pub fn map_rasid_job_value(
+pub fn map_signalr_job_value(
     value: &serde_json::Value,
     batch_scraped_at: DateTime<Utc>,
 ) -> Option<ScrapedJob> {
-    let payload: RasidJobPayload = match serde_json::from_value(value.clone()) {
+    let payload: SignalRJobPayload = match serde_json::from_value(value.clone()) {
         Ok(p) => p,
         Err(err) => {
-            warn!(error = %err, "skipping malformed Rasid job payload");
+            warn!(error = %err, "skipping malformed SignalR job payload");
             return None;
         }
     };
-    map_rasid_job(&payload, batch_scraped_at)
+    map_signalr_job(&payload, batch_scraped_at)
 }
 
-/// Converts a typed [`RasidJobPayload`] into a [`ScrapedJob`].
-pub fn map_rasid_job(
-    payload: &RasidJobPayload,
+/// Converts a typed [`SignalRJobPayload`] into a [`ScrapedJob`].
+pub fn map_signalr_job(
+    payload: &SignalRJobPayload,
     batch_scraped_at: DateTime<Utc>,
 ) -> Option<ScrapedJob> {
     let platform_raw = payload.platform_id.as_deref().unwrap_or_default().trim();
     let Ok(platform) = platform_raw.parse::<Platform>() else {
-        warn!(platform_id = %platform_raw, "skipping Rasid job with unknown platformId");
+        warn!(platform_id = %platform_raw, "skipping SignalR job with unknown platformId");
         return None;
     };
 
@@ -394,7 +394,7 @@ pub fn map_rasid_job(
         warn!(
             platform = %platform,
             id = %external_id,
-            "skipping malformed Rasid job with empty id, title, or url"
+            "skipping malformed SignalR job with empty id, title, or url"
         );
         return None;
     }
@@ -403,7 +403,7 @@ pub fn map_rasid_job(
             platform = %platform,
             id = %external_id,
             url = %url_raw,
-            "skipping Rasid job with invalid or non-http(s) url"
+            "skipping SignalR job with invalid or non-http(s) url"
         );
         return None;
     };
@@ -451,21 +451,21 @@ pub async fn fetch_health_hub_path(
     client: &Client,
     base_url: &str,
     timeout: Duration,
-) -> Result<String, RasidError> {
+) -> Result<String, SignalRError> {
     let url = format!("{}/health", base_url.trim().trim_end_matches('/'));
     let resp = client
         .get(&url)
         .timeout(timeout)
         .send()
         .await
-        .map_err(|e| RasidError::Http(e.to_string()))?;
+        .map_err(|e| SignalRError::Http(e.to_string()))?;
     let status = resp.status().as_u16();
     let text = resp
         .text()
         .await
-        .map_err(|e| RasidError::Http(e.to_string()))?;
+        .map_err(|e| SignalRError::Http(e.to_string()))?;
     if !(200..300).contains(&status) {
-        return Err(RasidError::ServerStatus { status, body: text });
+        return Err(SignalRError::ServerStatus { status, body: text });
     }
     let hub_path = serde_json::from_str::<serde_json::Value>(&text)
         .ok()
@@ -485,33 +485,33 @@ pub async fn fetch_providers(
     base_url: &str,
     timeout: Duration,
 ) -> BTreeSet<Platform> {
-    let fallback = || DEFAULT_RASID_PROVIDERS.into_iter().collect();
+    let fallback = || DEFAULT_SIGNALR_PROVIDERS.into_iter().collect();
     let url = format!("{}/api/providers", base_url.trim().trim_end_matches('/'));
     let resp = match client.get(&url).timeout(timeout).send().await {
         Ok(r) => r,
         Err(err) => {
-            warn!(url = %url, error = %err, "Rasid /api/providers failed; falling back to defaults");
+            warn!(url = %url, error = %err, "SignalR /api/providers failed; falling back to defaults");
             return fallback();
         }
     };
     let status = resp.status().as_u16();
     if !(200..300).contains(&status) {
-        warn!(url = %url, status, "Rasid /api/providers returned non-2xx; falling back to defaults");
+        warn!(url = %url, status, "SignalR /api/providers returned non-2xx; falling back to defaults");
         return fallback();
     }
     let text = match resp.text().await {
         Ok(t) => t,
         Err(err) => {
-            warn!(url = %url, error = %err, "failed to read Rasid /api/providers body; falling back to defaults");
+            warn!(url = %url, error = %err, "failed to read SignalR /api/providers body; falling back to defaults");
             return fallback();
         }
     };
     let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) else {
-        warn!(url = %url, "invalid JSON from Rasid /api/providers; falling back to defaults");
+        warn!(url = %url, "invalid JSON from SignalR /api/providers; falling back to defaults");
         return fallback();
     };
     parse_providers_json(&val).unwrap_or_else(|| {
-        warn!(url = %url, "unrecognized schema from Rasid /api/providers; falling back to defaults");
+        warn!(url = %url, "unrecognized schema from SignalR /api/providers; falling back to defaults");
         fallback()
     })
 }
@@ -571,7 +571,7 @@ pub async fn negotiate_signalr(
     base_url: &str,
     hub_path: &str,
     timeout: Duration,
-) -> Result<String, RasidError> {
+) -> Result<String, SignalRError> {
     let base = base_url.trim().trim_end_matches('/');
     let url = format!("{base}{hub_path}/negotiate?negotiateVersion=1");
     let resp = client
@@ -579,23 +579,23 @@ pub async fn negotiate_signalr(
         .timeout(timeout)
         .send()
         .await
-        .map_err(|e| RasidError::Http(e.to_string()))?;
+        .map_err(|e| SignalRError::Http(e.to_string()))?;
     let status = resp.status().as_u16();
     let text = resp
         .text()
         .await
-        .map_err(|e| RasidError::Http(e.to_string()))?;
+        .map_err(|e| SignalRError::Http(e.to_string()))?;
     if !(200..300).contains(&status) {
-        return Err(RasidError::ServerStatus { status, body: text });
+        return Err(SignalRError::ServerStatus { status, body: text });
     }
     let negotiated: NegotiateResponse =
-        serde_json::from_str(&text).map_err(|e| RasidError::Decode(e.to_string()))?;
+        serde_json::from_str(&text).map_err(|e| SignalRError::Decode(e.to_string()))?;
     let has_ws = negotiated
         .available_transports
         .iter()
         .any(|t| t.transport.eq_ignore_ascii_case("WebSockets"));
     if !has_ws {
-        return Err(RasidError::WebSocketsNotSupported);
+        return Err(SignalRError::WebSocketsNotSupported);
     }
     build_signalr_ws_url(
         base,
@@ -612,33 +612,33 @@ pub async fn connect_and_handshake(
     client: &Client,
     ws_url: &str,
     inactivity_timeout: Duration,
-) -> Result<(WebSocket, Vec<RasidEvent>), RasidError> {
+) -> Result<(WebSocket, Vec<SignalREvent>), SignalRError> {
     let mut ws = client
         .websocket(ws_url)
         .send()
         .await
-        .map_err(|e| RasidError::WebSocket(e.to_string()))?
+        .map_err(|e| SignalRError::WebSocket(e.to_string()))?
         .into_websocket()
         .await
-        .map_err(|e| RasidError::WebSocket(e.to_string()))?;
+        .map_err(|e| SignalRError::WebSocket(e.to_string()))?;
 
     ws.send(Message::text(SIGNALR_HANDSHAKE))
         .await
-        .map_err(|e| RasidError::WebSocket(e.to_string()))?;
+        .map_err(|e| SignalRError::WebSocket(e.to_string()))?;
 
     let frame = tokio::time::timeout(inactivity_timeout, ws.recv())
         .await
-        .map_err(|_| RasidError::InactivityTimeout(inactivity_timeout))?;
+        .map_err(|_| SignalRError::InactivityTimeout(inactivity_timeout))?;
 
     let Some(msg_res) = frame else {
-        return Err(RasidError::Closed);
+        return Err(SignalRError::Closed);
     };
-    let msg = msg_res.map_err(|e| RasidError::WebSocket(e.to_string()))?;
+    let msg = msg_res.map_err(|e| SignalRError::WebSocket(e.to_string()))?;
     let text = match msg {
         Message::Text(t) => t,
-        Message::Close(_) => return Err(RasidError::Closed),
+        Message::Close(_) => return Err(SignalRError::Closed),
         other => {
-            return Err(RasidError::HandshakeFailed(format!(
+            return Err(SignalRError::HandshakeFailed(format!(
                 "expected text handshake response, got {other:?}"
             )));
         }
@@ -646,15 +646,15 @@ pub async fn connect_and_handshake(
 
     let records = split_signalr_records(&text);
     let Some((first, rest)) = records.split_first() else {
-        return Err(RasidError::HandshakeFailed(
+        return Err(SignalRError::HandshakeFailed(
             "empty handshake response frame".into(),
         ));
     };
     match parse_signalr_record(first, true) {
         SignalRRecord::HandshakeOk => {}
-        SignalRRecord::HandshakeError(err) => return Err(RasidError::HandshakeFailed(err)),
+        SignalRRecord::HandshakeError(err) => return Err(SignalRError::HandshakeFailed(err)),
         other => {
-            return Err(RasidError::HandshakeFailed(format!(
+            return Err(SignalRError::HandshakeFailed(format!(
                 "unexpected handshake response: {other:?}"
             )));
         }

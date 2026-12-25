@@ -1,5 +1,5 @@
 use crate::engine::ServerConnectionState;
-use crate::rasid_client::RasidConnectionState;
+use crate::signalr_client::SignalRConnectionState;
 use crate::ui::state::{AppState, SettingsTab};
 use crate::ui::theme::{
     danger_color, health_dot_color, pill_kit, platform_status_indicator, platform_tile, status_dot,
@@ -108,33 +108,33 @@ fn format_source_line(
         };
         return ("Disabled".into(), detail.into());
     }
-    if s.monitoring_mode == MonitoringMode::Rasid && !local_on {
-        return match &s.rasid_state {
-            RasidConnectionState::NotConfigured => (
+    if s.monitoring_mode == MonitoringMode::SignalR && !local_on {
+        return match &s.signalr_state {
+            SignalRConnectionState::NotConfigured => (
                 "Not configured".into(),
-                "Set a Rasid server URL in Server & Sync".into(),
+                "Set a SignalR server URL in Server & Sync".into(),
             ),
-            RasidConnectionState::Disconnected => (
+            SignalRConnectionState::Disconnected => (
                 "Disconnected".into(),
-                "Waiting to connect to Rasid server".into(),
+                "Waiting to connect to SignalR server".into(),
             ),
-            RasidConnectionState::Connecting { .. } => {
+            SignalRConnectionState::Connecting { .. } => {
                 ("Connecting…".into(), "Awaiting SignalR handshake".into())
             }
-            RasidConnectionState::Error { .. } => {
-                ("Unavailable".into(), "Rasid SignalR unreachable".into())
+            SignalRConnectionState::Error { .. } => {
+                ("Unavailable".into(), "SignalR server unreachable".into())
             }
-            RasidConnectionState::Connected { providers, .. } => {
+            SignalRConnectionState::Connected { providers, .. } => {
                 if !providers.contains(&plat) {
                     (
                         "Not provided".into(),
-                        "Not provided by Rasid · enable Local IP to scrape".into(),
+                        "Not provided by SignalR server · enable Local IP to scrape".into(),
                     )
                 } else {
-                    let count = s.rasid_job_counts.get(&plat).copied().unwrap_or(0);
+                    let count = s.signalr_job_counts.get(&plat).copied().unwrap_or(0);
                     (
                         "SignalR live".into(),
-                        format!("Provided by Rasid · {count} stored"),
+                        format!("Provided by SignalR server · {count} stored"),
                     )
                 }
             }
@@ -142,7 +142,7 @@ fn format_source_line(
     }
     if s.monitoring_mode == MonitoringMode::Local {
         if !local_on {
-            return ("Paused".into(), "Disabled in Local only mode".into());
+            return ("Paused".into(), "Disabled in Local mode".into());
         }
         if s.local_paused {
             return ("Paused".into(), "Local scraping paused".into());
@@ -244,14 +244,14 @@ fn any_source_issue(s: &AppState) -> Option<HealthStatus> {
                 .filter(|e| e.enabled)
                 .map(|e| e.health.status)
                 .unwrap_or(HealthStatus::Idle),
-            MonitoringMode::Rasid => {
+            MonitoringMode::SignalR => {
                 if local_entry.is_some_and(|e| e.enabled) {
                     local_entry
                         .map(|e| e.health.status)
                         .unwrap_or(HealthStatus::Idle)
                 } else {
-                    match &s.rasid_state {
-                        RasidConnectionState::Error { .. } => HealthStatus::Warning,
+                    match &s.signalr_state {
+                        SignalRConnectionState::Error { .. } => HealthStatus::Warning,
                         _ => HealthStatus::Idle,
                     }
                 }
@@ -416,13 +416,13 @@ fn notifications_pane(s: &AppState, k: &Kit) -> El {
 fn server_pane(s: &AppState, k: &Kit) -> El {
     let mode_pill_k = pill_kit(k, 28.0, 12.0);
     let mode_seg = SegmentedControl::new(
-        &["Radar server", "Rasid server", "Local only"],
+        &["Radar server", "SignalR server", "Local"],
         Some(s.monitoring_mode.index()),
     )
     .key("monitoring-mode-seg")
     .label("Monitoring mode")
     .segment_key(0, "mode-radar")
-    .segment_key(1, "mode-rasid")
+    .segment_key(1, "mode-signalr")
     .segment_key(2, "mode-local")
     .fit()
     .on_pick(|st: &mut AppState, i: usize, _: &mut Tx| {
@@ -442,7 +442,7 @@ fn server_pane(s: &AppState, k: &Kit) -> El {
 
     match s.monitoring_mode {
         MonitoringMode::Radar => stack = stack.child(radar_server_section(s, k)),
-        MonitoringMode::Rasid => stack = stack.child(rasid_server_section(s, k)),
+        MonitoringMode::SignalR => stack = stack.child(signalr_server_section(s, k)),
         MonitoringMode::Local => stack = stack.child(local_mode_section(s, k)),
     }
     stack
@@ -616,26 +616,26 @@ fn radar_server_section(s: &AppState, k: &Kit) -> El {
     ))
 }
 
-fn rasid_server_section(s: &AppState, k: &Kit) -> El {
-    let is_connecting = matches!(s.rasid_state, RasidConnectionState::Connecting { .. });
-    let (status_text, provider_summary) = match &s.rasid_state {
-        RasidConnectionState::NotConfigured => (
+fn signalr_server_section(s: &AppState, k: &Kit) -> El {
+    let is_connecting = matches!(s.signalr_state, SignalRConnectionState::Connecting { .. });
+    let (status_text, provider_summary) = match &s.signalr_state {
+        SignalRConnectionState::NotConfigured => (
             "Not configured".to_string(),
-            "Enter a Rasid base URL to connect".to_string(),
+            "Enter a SignalR server base URL to connect".to_string(),
         ),
-        RasidConnectionState::Disconnected => (
+        SignalRConnectionState::Disconnected => (
             "Disconnected".to_string(),
-            "Not yet connected to Rasid".to_string(),
+            "Not yet connected to SignalR server".to_string(),
         ),
-        RasidConnectionState::Connecting { .. } => (
+        SignalRConnectionState::Connecting { .. } => (
             "Connecting…".to_string(),
             "Checking /health and negotiating SignalR".to_string(),
         ),
-        RasidConnectionState::Error { .. } => (
+        SignalRConnectionState::Error { .. } => (
             "Connection error".to_string(),
             "Will retry automatically with backoff".to_string(),
         ),
-        RasidConnectionState::Connected { providers, .. } => {
+        SignalRConnectionState::Connected { providers, .. } => {
             let names: Vec<&'static str> = Platform::ALL
                 .into_iter()
                 .filter(|p| providers.contains(p))
@@ -654,16 +654,16 @@ fn rasid_server_section(s: &AppState, k: &Kit) -> El {
         .gap(6.0)
         .center_y()
         .child(
-            TextInput::new(&s.rasid_url_input)
-                .label("Rasid server base URL")
+            TextInput::new(&s.signalr_url_input)
+                .label("SignalR server base URL")
                 .placeholder("http://100.64.0.2:5000")
                 .width(Some(240.0))
-                .invalid(s.rasid_url_error.is_some())
-                .on_edit(|st: &mut AppState| &mut st.rasid_url_input)
-                .on_change(|st: &mut AppState, _| st.rasid_url_error = None)
-                .on_submit(|st: &mut AppState, _| st.save_rasid_url())
+                .invalid(s.signalr_url_error.is_some())
+                .on_edit(|st: &mut AppState| &mut st.signalr_url_input)
+                .on_change(|st: &mut AppState, _| st.signalr_url_error = None)
+                .on_submit(|st: &mut AppState, _| st.save_signalr_url())
                 .build(k)
-                .key("rasid-url"),
+                .key("signalr-url"),
         )
         .child(
             Button::new(if is_connecting {
@@ -679,28 +679,28 @@ fn rasid_server_section(s: &AppState, k: &Kit) -> El {
             } else {
                 el().size(0.0, 0.0).a11y_hidden()
             })
-            .on_press(|st: &mut AppState| st.save_rasid_url())
+            .on_press(|st: &mut AppState| st.save_signalr_url())
             .build(k)
-            .key("rasid-url-save"),
+            .key("signalr-url-save"),
         );
 
     let mut stack = col().w_full().gap(12.0);
-    if let Some(err) = &s.rasid_url_error {
+    if let Some(err) = &s.signalr_url_error {
         stack = stack.child(
             Callout::danger()
                 .role("alert")
-                .title("Invalid Rasid server URL")
+                .title("Invalid SignalR server URL")
                 .description(err.clone())
                 .wrap_anywhere()
                 .build(k)
-                .key("rasid-url-error-callout"),
+                .key("signalr-url-error-callout"),
         );
-    } else if let RasidConnectionState::Error { url, message } = &s.rasid_state {
+    } else if let SignalRConnectionState::Error { url, message } = &s.signalr_state {
         stack = stack.child(
             Callout::danger()
                 .role("alert")
                 .title(if url.is_empty() {
-                    "Cannot reach Rasid server".to_string()
+                    "Cannot reach SignalR server".to_string()
                 } else {
                     format!("Cannot reach {url}")
                 })
@@ -710,12 +710,12 @@ fn rasid_server_section(s: &AppState, k: &Kit) -> El {
                     Button::new("Retry")
                         .icon(&ic::REFRESH)
                         .variant(ButtonVariant::Neutral)
-                        .on_press(|st: &mut AppState| st.save_rasid_url())
+                        .on_press(|st: &mut AppState| st.save_signalr_url())
                         .build(k)
-                        .key("rasid-retry-btn"),
+                        .key("signalr-retry-btn"),
                 )
                 .build(k)
-                .key("rasid-error-callout"),
+                .key("signalr-error-callout"),
         );
     }
 
@@ -724,7 +724,7 @@ fn rasid_server_section(s: &AppState, k: &Kit) -> El {
             k,
             vec![
                 setting_row(
-                    "Rasid server URL",
+                    "SignalR server URL",
                     Some("Base server URL only — do not append /jobNotificationHub"),
                     url_controls,
                     k,
@@ -743,12 +743,12 @@ fn rasid_server_section(s: &AppState, k: &Kit) -> El {
         .child(
             Callout::info()
                 .role("status")
-                .title("Rasid feature scope")
+                .title("SignalR server feature scope")
                 .description(
-                    "Offline job catch-up, remote pause, and remote schedule controls are not supported by Rasid. Your Radar server sync cursor stays frozen while in Rasid mode.",
+                    "Offline job catch-up, remote pause, and remote schedule controls are not supported by SignalR server. Your Radar server sync cursor stays frozen while in SignalR mode.",
                 )
                 .build(k)
-                .key("rasid-scope-callout"),
+                .key("signalr-scope-callout"),
         )
 }
 
@@ -849,16 +849,16 @@ fn sources_pane(s: &AppState, k: &Kit) -> El {
             };
             let status = if !platform_enabled {
                 HealthStatus::Disabled
-            } else if s.monitoring_mode == MonitoringMode::Rasid && !local_on {
-                match &s.rasid_state {
-                    RasidConnectionState::Connected { providers, .. } => {
+            } else if s.monitoring_mode == MonitoringMode::SignalR && !local_on {
+                match &s.signalr_state {
+                    SignalRConnectionState::Connected { providers, .. } => {
                         if providers.contains(&plat) {
                             HealthStatus::Healthy
                         } else {
                             HealthStatus::Disabled
                         }
                     }
-                    RasidConnectionState::Error { .. } => HealthStatus::Warning,
+                    SignalRConnectionState::Error { .. } => HealthStatus::Warning,
                     _ => HealthStatus::Idle,
                 }
             } else if s.monitoring_mode == MonitoringMode::Local {
@@ -1057,11 +1057,11 @@ pub fn build_dialog(s: &AppState, k: &Kit, win_w: f32, win_h: f32, layer: &mut V
                 danger_color(k)
             }
         },
-        MonitoringMode::Rasid => match &s.rasid_state {
-            RasidConnectionState::Connected { .. } => success_color(k),
-            RasidConnectionState::Connecting { .. } => warning_color(k),
-            RasidConnectionState::Error { .. } => danger_color(k),
-            RasidConnectionState::NotConfigured | RasidConnectionState::Disconnected => {
+        MonitoringMode::SignalR => match &s.signalr_state {
+            SignalRConnectionState::Connected { .. } => success_color(k),
+            SignalRConnectionState::Connecting { .. } => warning_color(k),
+            SignalRConnectionState::Error { .. } => danger_color(k),
+            SignalRConnectionState::NotConfigured | SignalRConnectionState::Disconnected => {
                 k.c.icon_faint
             }
         },

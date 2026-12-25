@@ -252,21 +252,21 @@ pub fn resolve_nullable_posted_at(
 pub enum MonitoringMode {
     #[default]
     Radar,
-    Rasid,
+    SignalR,
     Local,
 }
 
 impl MonitoringMode {
     pub const ALL: [MonitoringMode; 3] = [
         MonitoringMode::Radar,
-        MonitoringMode::Rasid,
+        MonitoringMode::SignalR,
         MonitoringMode::Local,
     ];
 
     pub fn as_str(self) -> &'static str {
         match self {
             MonitoringMode::Radar => "radar",
-            MonitoringMode::Rasid => "rasid",
+            MonitoringMode::SignalR => "signalr",
             MonitoringMode::Local => "local",
         }
     }
@@ -274,22 +274,22 @@ impl MonitoringMode {
     pub fn display_name(self) -> &'static str {
         match self {
             MonitoringMode::Radar => "Radar server",
-            MonitoringMode::Rasid => "Rasid server",
-            MonitoringMode::Local => "Local only",
+            MonitoringMode::SignalR => "SignalR server",
+            MonitoringMode::Local => "Local",
         }
     }
 
     pub fn index(self) -> usize {
         match self {
             MonitoringMode::Radar => 0,
-            MonitoringMode::Rasid => 1,
+            MonitoringMode::SignalR => 1,
             MonitoringMode::Local => 2,
         }
     }
 
     pub fn from_index(idx: usize) -> Self {
         match idx {
-            1 => MonitoringMode::Rasid,
+            1 => MonitoringMode::SignalR,
             2 => MonitoringMode::Local,
             _ => MonitoringMode::Radar,
         }
@@ -308,7 +308,7 @@ impl FromStr for MonitoringMode {
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s.trim().to_ascii_lowercase().as_str() {
             "radar" => Ok(MonitoringMode::Radar),
-            "rasid" => Ok(MonitoringMode::Rasid),
+            "signalr" => Ok(MonitoringMode::SignalR),
             "local" => Ok(MonitoringMode::Local),
             other => Err(format!("unknown monitoring mode: {other}")),
         }
@@ -328,7 +328,7 @@ pub struct ServerJob {
 #[serde(rename_all = "snake_case")]
 pub enum JobSource {
     Server,
-    Rasid,
+    SignalR,
     Local,
     LocalFallback,
 }
@@ -337,7 +337,7 @@ impl JobSource {
     pub fn as_str(self) -> &'static str {
         match self {
             JobSource::Server => "server",
-            JobSource::Rasid => "rasid",
+            JobSource::SignalR => "signalr",
             JobSource::Local => "local",
             JobSource::LocalFallback => "local_fallback",
         }
@@ -346,8 +346,8 @@ impl JobSource {
     pub fn display_name(self) -> &'static str {
         match self {
             JobSource::Server => "Server sync",
-            JobSource::Rasid => "Rasid server",
-            JobSource::Local => "Local only",
+            JobSource::SignalR => "SignalR server",
+            JobSource::Local => "Local",
             JobSource::LocalFallback => "Local IP",
         }
     }
@@ -359,7 +359,7 @@ impl FromStr for JobSource {
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s {
             "server" => Ok(JobSource::Server),
-            "rasid" => Ok(JobSource::Rasid),
+            "signalr" => Ok(JobSource::SignalR),
             "local" => Ok(JobSource::Local),
             "local_fallback" => Ok(JobSource::LocalFallback),
             other => Err(format!("unknown job source: {other}")),

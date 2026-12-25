@@ -102,7 +102,7 @@ Standardize on **`#14`**: a single loopback WebSocket bridge inside `radar-deskt
   CREATE INDEX IF NOT EXISTS idx_desktop_jobs_effective_posted_platform
       ON jobs(COALESCE(posted_at, scraped_at), platform);
   ```
-- `#15` Rasid ingestion must obey `#24`'s `resolve_posted_at` (leave `posted_at = None` when unparseable).
+- `#15` SignalR ingestion must obey `#24`'s `resolve_posted_at` (leave `posted_at = None` when unparseable).
 
 ### C7. Timezones (`#15`, `#17`, `#18`, `#23`)
 
@@ -200,7 +200,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_drafts_queued_job
   - `duration_raw TEXT` and `project_status TEXT` (`ProjectStatus`: `open | in_progress | completed | closed | unknown`).
   - `#24` fields: `project_type TEXT`, `renew_every TEXT`, `renew_raw TEXT`, `budget_raw TEXT`, `duration_days INTEGER`.
   - `#29` fields: `detail_status TEXT`, `detail_fetched_at TEXT`, `detail_last_attempt_at TEXT`, `detail_error TEXT`.
-- One canonical mapper in `radar-core` converts `Job` + `client_metrics_json` + `duration_raw` + `project_status` into `#21`'s 20 placeholders (preserving Rasid placeholder names such as `underway_projects`, `communications`, `client_joined`, `duration`).
+- One canonical mapper in `radar-core` converts `Job` + `client_metrics_json` + `duration_raw` + `project_status` into `#21`'s 20 placeholders (preserving compatibility placeholder names such as `underway_projects`, `communications`, `client_joined`, `duration`).
 
 ### 4. Mostaql 30-Day Bid Credits (`#13`, `#23`)
 - Drop `#23`'s `bid_credit_ledger` and standalone `credit_state` balance duplication.
@@ -220,7 +220,7 @@ CREATE TABLE IF NOT EXISTS platform_preferences (
 
 -- Mode-scoped local scraping state & health telemetry (#15, #27)
 CREATE TABLE IF NOT EXISTS local_scraper_state (
-    mode TEXT NOT NULL,                     -- 'radar' | 'rasid' | 'local'
+    mode TEXT NOT NULL,                     -- 'radar' | 'signalr' | 'local'
     platform TEXT NOT NULL,
     local_ip INTEGER NOT NULL DEFAULT 0,
     status TEXT NOT NULL DEFAULT 'idle',
@@ -242,7 +242,7 @@ CREATE TABLE IF NOT EXISTS local_scraper_state (
 ```
 
 - Migration seeds `platform_preferences` strictly with `enabled = 1, alerts_muted = 0` (never reading `server_config.enabled_platforms`).
-- Existing `local_fallback_config` rows migrate into `local_scraper_state` under `mode = 'radar'`; `rasid` rows seed with `local_ip = 0`; `local` rows seed with `local_ip = 1` (all four enabled locally).
+- Existing `local_fallback_config` rows migrate into `local_scraper_state` under `mode = 'radar'`; `signalr` rows seed with `local_ip = 0`; `local` rows seed with `local_ip = 1` (all four enabled locally).
 
 ### 6. Shared Desktop Ports & Top Bar Layout
 - **`NotificationTraySink` (`#10` base):** Returns `Result<(), String>`; extended sequentially by `#15` (`notify_admin_message`), `#16` (`quick_apply` action on non-Kafiil jobs), and `#18` (coalesced tracking summary).
@@ -262,10 +262,10 @@ CREATE TABLE IF NOT EXISTS local_scraper_state (
 | `#13` | On `Partial` sync, preserve current `auth_status` unless it is `'expired'` or `'error'` (never promote `'not_connected'` or `'error'` to `'ok'`). |
 | `#15` | Use `wreq` built-in WebSocket (`ws`) support for SignalR *(verify exact Cargo feature flag name on `wreq 0.16.5` when online; `Cargo.lock` currently has no `tokio-tungstenite`)*. Freeze both `last_synced_seq_id` and `last_event_seq_id` outside `radar` mode. |
 | `#17` | Check non-USD / `budget_raw` before `budget_min IS NULL AND budget_max IS NULL` so `#24` non-USD rows classify under **Non-USD or invalid budget**. |
-| `#18` | Public HTTP + `moli` polling (`radar` = server-driven; `local`/`rasid` = desktop-driven without mutating server cursors). `PUT /tracked/...` above 25-cap returns `409 Conflict`. Reconnect coalescing emits a summary notification. Columns: `duration_raw TEXT`, `project_status TEXT`; enum `ProjectStatus { Open, InProgress, Completed, Closed, Unknown }`. |
+| `#18` | Public HTTP + `moli` polling (`radar` = server-driven; `local`/`signalr` = desktop-driven without mutating server cursors). `PUT /tracked/...` above 25-cap returns `409 Conflict`. Reconnect coalescing emits a summary notification. Columns: `duration_raw TEXT`, `project_status TEXT`; enum `ProjectStatus { Open, InProgress, Completed, Closed, Unknown }`. |
 | `#23` | Prefill-only: drop `CURRENT_RISK_ACK_VERSION`, `submission_locks`, and `bid_credit_ledger`. Split three-state defaults into `allow_new_client_metrics INTEGER NOT NULL DEFAULT 1` and `allow_missing_client_metrics INTEGER NOT NULL DEFAULT 1`. Provide explicit `CREATE TABLE` DDL with `YYYY-MM-DDTHH:MM:SSZ` timestamps and `apply_policies.system_prompt_id ... ON DELETE SET NULL`. Land `#31` before `#23` Stage 2b so `freelancer_profile.bio` is never read. |
 | `#25` | Mandate one `DesktopStore` write helper that always recomputes `search_text_norm`, backed by SQLite `AFTER INSERT`, `AFTER UPDATE OF search_text_norm`, and `AFTER DELETE` triggers on `jobs_fts`. |
-| `#27` | Disable outage gap check in `rasid` mode, reset `last_listing_ids_json` on `#15` mode switch, and include HTTP `202` in 3-strike challenge handling. |
+| `#27` | Disable outage gap check in `signalr` mode, reset `last_listing_ids_json` on `#15` mode switch, and include HTTP `202` in 3-strike challenge handling. |
 | `#28` | Omit `server_base_url` from `SettingsExport`. Exclude or reset `proposal_sync_state` on restore/import so stale sync cursors do not break `#13` syncing. Protect active `drafts` (`status IN ('draft', 'final', 'queued')`) during history cleanup. Call `sync_all()` on any retained `VACUUM INTO` snapshot file and check free disk space before vacuuming. |
 | `#29` | `merge_detail_non_destructive` covers `#18` (`duration_raw`, `project_status`), `#24` (`project_type`, `renew_*`, `budget_raw`, `duration_days`), and `#23` (`client_metrics_json`). Route manual **Refresh details** through `#18`'s priority `moli` gate at `Check now` priority; write `DetailFetchStatus::Deferred` when deferred under load or quiet hours. Return `409 Conflict` (disabled platform) and `502 Bad Gateway` (transient upstream failure). Reuse `ServerEvent::Job` with desktop upsert semantics without overwriting active `#30`/`#35` note edits. |
 | `#31` | `freelancer_personas.id TEXT PRIMARY KEY` (UUID v4). Prompt contract strictly sends 4 fields (`experience`, `portfolio`, `tone`, `language`); remove `"five drafting fields / persona context"`. |

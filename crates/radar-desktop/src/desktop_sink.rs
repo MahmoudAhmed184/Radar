@@ -121,7 +121,7 @@ impl NotificationTraySink for RuneNotificationTraySink {
             TEST_NOTIFICATION_SEQ.fetch_add(1, Ordering::Relaxed)
         );
         let heading = if title.trim().is_empty() {
-            "Rasid announcement"
+            "SignalR announcement"
         } else {
             title.trim()
         };
