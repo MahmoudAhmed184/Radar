@@ -440,6 +440,15 @@ fn notification_proposal_lookup_honors_status_job_id_and_template_priority() {
         radar_storage::QuickApplyProposalLookup::None
     );
 
+    let draft_id_of = |res: &radar_storage::QuickApplyProposalLookup| match res {
+        radar_storage::QuickApplyProposalLookup::Draft(d) => Some(d.id),
+        _ => None,
+    };
+    let template_id_of = |res: &radar_storage::QuickApplyProposalLookup| match res {
+        radar_storage::QuickApplyProposalLookup::Template(r) => Some(r.template.id),
+        _ => None,
+    };
+
     // 2. Global default template used when no draft or category template matches.
     let global_tpl = store
         .create_default_template("Global", None, "Global fallback body", true)
@@ -447,15 +456,15 @@ fn notification_proposal_lookup_honors_status_job_id_and_template_priority() {
     let found = store.lookup_quick_apply_proposal(&job).unwrap();
     assert_eq!(found.proposal_source(), "template");
     assert_eq!(found.proposal_text(), Some("Global fallback body"));
-    assert_eq!(found.template_id(), Some(global_tpl.id));
-    assert_eq!(found.draft_id(), None);
+    assert_eq!(template_id_of(&found), Some(global_tpl.id));
+    assert_eq!(draft_id_of(&found), None);
 
     // 3. Unrelated category template does not shadow global default; matching normalized category wins.
     let _unrelated = store
         .create_default_template("Design", Some("تصميم"), "Design body", false)
         .unwrap();
     let found_still_global = store.lookup_quick_apply_proposal(&job).unwrap();
-    assert_eq!(found_still_global.template_id(), Some(global_tpl.id));
+    assert_eq!(template_id_of(&found_still_global), Some(global_tpl.id));
 
     let dev_tpl = store
         .create_default_template(
@@ -467,7 +476,7 @@ fn notification_proposal_lookup_honors_status_job_id_and_template_priority() {
         .unwrap();
     let found_cat = store.lookup_quick_apply_proposal(&job).unwrap();
     assert_eq!(found_cat.proposal_source(), "template");
-    assert_eq!(found_cat.template_id(), Some(dev_tpl.id));
+    assert_eq!(template_id_of(&found_cat), Some(dev_tpl.id));
     assert_eq!(found_cat.proposal_text(), Some("Dev category body"));
 
     // Blank body in default_templates is ignored (simulate legacy direct SQLite row).
@@ -478,7 +487,7 @@ fn notification_proposal_lookup_honors_status_job_id_and_template_priority() {
     )
     .unwrap();
     let found_after_blank_cat = store.lookup_quick_apply_proposal(&job).unwrap();
-    assert_eq!(found_after_blank_cat.template_id(), Some(global_tpl.id));
+    assert_eq!(template_id_of(&found_after_blank_cat), Some(global_tpl.id));
 
     // 4. Draft lookup priority: queued -> final -> draft; within same status job_id beats external_job_id;
     //    blank draft_text is skipped.
@@ -513,7 +522,7 @@ fn notification_proposal_lookup_honors_status_job_id_and_template_priority() {
     );
     let found = store.lookup_quick_apply_proposal(&job).unwrap();
     assert_eq!(found.proposal_source(), "draft");
-    assert_eq!(found.draft_id(), Some(draft_ext));
+    assert_eq!(draft_id_of(&found), Some(draft_ext));
 
     // Within same status (`draft`), job_id match beats newer external_job_id match.
     let draft_job = insert_draft(
@@ -524,7 +533,7 @@ fn notification_proposal_lookup_honors_status_job_id_and_template_priority() {
         "2026-12-25T10:00:00Z",
     );
     let found = store.lookup_quick_apply_proposal(&job).unwrap();
-    assert_eq!(found.draft_id(), Some(draft_job));
+    assert_eq!(draft_id_of(&found), Some(draft_job));
 
     // `final` beats `draft` even when matched by external_job_id and older.
     let final_ext = insert_draft(
@@ -535,7 +544,7 @@ fn notification_proposal_lookup_honors_status_job_id_and_template_priority() {
         "2026-12-25T09:50:00Z",
     );
     let found = store.lookup_quick_apply_proposal(&job).unwrap();
-    assert_eq!(found.draft_id(), Some(final_ext));
+    assert_eq!(draft_id_of(&found), Some(final_ext));
 
     // `final` matched by job_id beats `final` matched by external_job_id.
     let final_job = insert_draft(
@@ -546,7 +555,7 @@ fn notification_proposal_lookup_honors_status_job_id_and_template_priority() {
         "2026-12-25T09:40:00Z",
     );
     let found = store.lookup_quick_apply_proposal(&job).unwrap();
-    assert_eq!(found.draft_id(), Some(final_job));
+    assert_eq!(draft_id_of(&found), Some(final_job));
 
     // `queued` beats `final` even when matched by external_job_id and older.
     let queued_ext = insert_draft(
@@ -557,7 +566,7 @@ fn notification_proposal_lookup_honors_status_job_id_and_template_priority() {
         "2026-12-25T09:30:00Z",
     );
     let found = store.lookup_quick_apply_proposal(&job).unwrap();
-    assert_eq!(found.draft_id(), Some(queued_ext));
+    assert_eq!(draft_id_of(&found), Some(queued_ext));
 
     // Non-blank `queued` matched by job_id wins above all (replace the blank queued row).
     conn.execute(
@@ -573,6 +582,6 @@ fn notification_proposal_lookup_honors_status_job_id_and_template_priority() {
         "2026-12-25T09:20:00Z",
     );
     let found = store.lookup_quick_apply_proposal(&job).unwrap();
-    assert_eq!(found.draft_id(), Some(queued_job));
+    assert_eq!(draft_id_of(&found), Some(queued_job));
     assert_eq!(found.proposal_text(), Some("Queued by job id"));
 }

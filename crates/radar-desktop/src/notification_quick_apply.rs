@@ -70,8 +70,7 @@ pub enum NotificationQuickApplyOutcome {
     },
 }
 
-/// Parses a `platform:external_id` composite job key used in notification user info.
-pub fn parse_job_composite_key(job_key: &str) -> Option<(Platform, &str)> {
+fn parse_job_composite_key(job_key: &str) -> Option<(Platform, &str)> {
     let (plat_raw, ext_raw) = job_key.trim().split_once(':')?;
     let platform = Platform::from_str(plat_raw.trim()).ok()?;
     let external_id = ext_raw.trim();
@@ -123,8 +122,7 @@ pub fn classify_notification_click(
     }
 }
 
-/// Formats an actionable OS notification / toast title and body for a `#14` bridge failure.
-pub fn format_quick_apply_failure_guidance(
+fn format_quick_apply_failure_guidance(
     platform: Platform,
     outcome: &AutofillDispatchOutcome,
     copied_to_clipboard: bool,

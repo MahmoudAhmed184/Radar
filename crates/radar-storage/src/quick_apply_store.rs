@@ -52,20 +52,6 @@ impl QuickApplyProposalLookup {
             QuickApplyProposalLookup::None => None,
         }
     }
-
-    pub fn draft_id(&self) -> Option<i64> {
-        match self {
-            QuickApplyProposalLookup::Draft(d) => Some(d.id),
-            QuickApplyProposalLookup::Template(_) | QuickApplyProposalLookup::None => None,
-        }
-    }
-
-    pub fn template_id(&self) -> Option<i64> {
-        match self {
-            QuickApplyProposalLookup::Template(r) => Some(r.template.id),
-            QuickApplyProposalLookup::Draft(_) | QuickApplyProposalLookup::None => None,
-        }
-    }
 }
 
 /// Outcome of attempting to atomically supersede/queue a Quick Apply draft.
