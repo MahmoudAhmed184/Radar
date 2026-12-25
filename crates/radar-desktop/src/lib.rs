@@ -4,6 +4,7 @@ pub mod desktop_sink;
 pub mod engine;
 pub mod notification_prefill;
 pub mod proposal_sync;
+pub mod scoring;
 pub mod secrets;
 pub mod signalr_client;
 pub mod sync_client;
@@ -37,6 +38,10 @@ pub use proposal_sync::{
     primary_sync_launch_url, run_proposal_sync_coordinator, sync_kafiil_proposals,
     sync_khamsat_proposals, sync_mostaql_proposals, sync_nafezly_proposals,
     sync_platform_proposals,
+};
+pub use scoring::{
+    EvaluateJobOutcome, SubmissionBridge, apply_account_readback, draft_proposal_for_job,
+    evaluate_and_draft_job, handoff_draft_to_prefill, trigger_fail_fast_pause,
 };
 pub use secrets::{BRIDGE_TOKEN_SLOT, GEMINI_API_KEY_SLOT, SecretStore, generate_bridge_token};
 pub use signalr_client::{

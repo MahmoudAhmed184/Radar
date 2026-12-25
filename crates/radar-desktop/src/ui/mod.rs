@@ -5,6 +5,7 @@ pub mod composer;
 pub mod filters;
 pub mod inbox;
 pub mod prefill;
+pub mod scoring_actions;
 pub mod settings;
 pub mod settings_ai;
 pub mod settings_templates;
@@ -162,6 +163,7 @@ pub fn poll(s: &mut AppState, now: f64, tx: &mut Tx) -> bool {
     let test_drained = s.drain_gemini_test_async_result();
     let storage_drained = s.drain_storage_async_results();
     let proposals_synced = s.drain_proposal_sync_results();
+    let scoring_drained = s.drain_scoring_async_results();
     let toasts_dirty = s.poll_toasts(now, tx);
     let note_dirty = s.poll_note_autosave(now, tx);
     if s.take_quit_now_request() {
@@ -177,6 +179,7 @@ pub fn poll(s: &mut AppState, now: f64, tx: &mut Tx) -> bool {
         || test_drained
         || storage_drained
         || proposals_synced
+        || scoring_drained
         || toasts_dirty
         || note_dirty
 }
@@ -997,6 +1000,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     prefill::build_preview_dialog(s, k, &mut layer);
     prefill::build_already_applied_dialog(s, k, &mut layer);
     prefill::build_overwrite_user_edited_dialog(s, k, &mut layer);
+    applications::build_draft_regenerate_confirm_dialog(s, k, &mut layer);
     filters::build_dialog(s, k, &mut layer);
     composer::build_dialog(s, k, &mut layer);
     composer::build_privacy_dialog(s, k, &mut layer);

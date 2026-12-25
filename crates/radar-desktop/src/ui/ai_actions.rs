@@ -86,6 +86,7 @@ impl AppState {
             self.bridge_status = srv.status();
         }
         self.gemini_key_configured = self.secrets.has_gemini_api_key().unwrap_or(false);
+        self.reload_scoring_from_store();
     }
 
     pub fn drafts_for_job(&self, job_id: i64) -> Vec<&ProposalDraft> {

@@ -6,8 +6,9 @@ use crate::ui::theme::{
 };
 use chrono::{DateTime, Utc};
 use radar_core::{
-    ClientMetrics, DesktopJob, DetailFetchStatus, ProjectType, ProjectTypeFilter, ScrapedJob,
-    TrackedEvent, TrackedJob, TrackedSnapshot, TrackingState,
+    ApplyDecisionKind, ApplyDecisionRecord, ClientMetrics, DesktopJob, DetailFetchStatus,
+    MetricValue, Platform, ProjectType, ProjectTypeFilter, ScrapedJob, TrackedEvent, TrackedJob,
+    TrackedSnapshot, TrackingState,
 };
 use rune::{Cx, Direction, El, ScrollPos, ScrollSpec, Tx, col, el, icon, row, spacer, text};
 use rune_kit::{
@@ -1067,6 +1068,23 @@ pub fn view(
                     ),
             );
         }
+        if let Some(dec) = s.apply_decisions.get(&item_id) {
+            let variant = match dec.decision {
+                ApplyDecisionKind::Apply => BadgeVariant::Success,
+                ApplyDecisionKind::Review => BadgeVariant::Warning,
+                ApplyDecisionKind::Skip => BadgeVariant::Danger,
+            };
+            let label = dec
+                .score
+                .map(|sc| format!("{} · {sc}", dec.decision.display_name()))
+                .unwrap_or_else(|| dec.decision.display_name().to_string());
+            sub_row = sub_row.child(
+                Badge::new(label)
+                    .variant(variant)
+                    .build(k)
+                    .key("detail-header-score-badge"),
+            );
+        }
         // Compact Stage 2 detail status chip (#29): Failed / Deferred / Unsupported or Ready age.
         if unsupported_reason.is_some() || item.detail_status == DetailFetchStatus::Unsupported {
             let tip = unsupported_reason
@@ -1227,6 +1245,12 @@ pub fn view(
         );
 
         let client_meta_section = build_client_metadata_section(item, tracked_row, k);
+        let scoring_section = build_decision_score_section(
+            item_id,
+            s.apply_decisions.get(&item_id),
+            s.scoring_in_flight_jobs.contains(&item_id),
+            k,
+        );
         let tracking_history_section = tracked_row.map(|t| {
             let now_utc = DateTime::from_timestamp_millis(now_ms).unwrap_or_else(Utc::now);
             let cooldown = s.tracked_cooldown_secs(item, now_utc);
@@ -1273,7 +1297,9 @@ pub fn view(
         if let Some(sec) = tracking_history_section {
             detail_stack = detail_stack.child(sec);
         }
-        detail_stack = detail_stack.child(build_private_notes_section(s, item, k));
+        detail_stack = detail_stack
+            .child(build_private_notes_section(s, item, k))
+            .child(scoring_section);
 
         let body_scroll = col()
             .key(format!("inbox-detail-scroll-{item_id}"))
@@ -1390,7 +1416,205 @@ pub fn view(
         .child(detail_pane)
 }
 
-/// Renders the Client & project metadata section showing ONLY fields present on this platform (#18).
+fn metric_chip_cell(label: &'static str, value_el: El, k: &Kit) -> El {
+    col()
+        .gap(3.0)
+        .min_w(0.0)
+        .child(
+            text(label)
+                .font(k.ty.small_medium)
+                .color(k.c.text_faint)
+                .single_line(),
+        )
+        .child(value_el)
+}
+
+fn three_state_percent_chip(val: &MetricValue<f64>, fallback: Option<f64>, k: &Kit) -> El {
+    match val {
+        MetricValue::Value(v) => text(format!("{v:.0}%"))
+            .font(k.ty.caption().mono())
+            .color(k.c.text_base)
+            .single_line(),
+        MetricValue::NotCalculated => Badge::new("Not calculated")
+            .variant(BadgeVariant::Warning)
+            .build(k),
+        MetricValue::Missing => match fallback {
+            Some(v) => text(format!("{v:.0}%"))
+                .font(k.ty.caption().mono())
+                .color(k.c.text_base)
+                .single_line(),
+            None => text("N/A")
+                .font(k.ty.caption().mono())
+                .color(k.c.text_faint)
+                .single_line(),
+        },
+    }
+}
+
+fn three_state_u32_chip(val: &MetricValue<u32>, fallback: Option<u32>, k: &Kit) -> El {
+    match val {
+        MetricValue::Value(v) => text(v.to_string())
+            .font(k.ty.caption().mono())
+            .color(k.c.text_base)
+            .single_line(),
+        MetricValue::NotCalculated => Badge::new("Not calculated")
+            .variant(BadgeVariant::Warning)
+            .build(k),
+        MetricValue::Missing => match fallback {
+            Some(v) => text(v.to_string())
+                .font(k.ty.caption().mono())
+                .color(k.c.text_base)
+                .single_line(),
+            None => text("N/A")
+                .font(k.ty.caption().mono())
+                .color(k.c.text_faint)
+                .single_line(),
+        },
+    }
+}
+
+/// Renders the Stage 2a decision score, rationale, and gate-failure strip in the Inbox detail pane (#23).
+fn build_decision_score_section(
+    job_id: i64,
+    decision: Option<&ApplyDecisionRecord>,
+    scoring: bool,
+    k: &Kit,
+) -> El {
+    let score_btn = Button::new(if scoring { "Scoring…" } else { "Score" })
+        .icon(&ic::PROMPT)
+        .variant(ButtonVariant::Neutral)
+        .control_size(ControlSize::Small)
+        .disabled(scoring)
+        .on_press(move |st: &mut AppState| st.score_job_now(job_id))
+        .build(k)
+        .key("detail-score-job-btn");
+
+    let Some(dec) = decision else {
+        return row()
+            .key("detail-decision-card")
+            .w_full()
+            .min_w(0.0)
+            .px(12.0)
+            .py(10.0)
+            .gap(10.0)
+            .center_y()
+            .radius(k.radius.lg)
+            .fill(k.c.layer_01)
+            .border(0.5, k.c.border_muted)
+            .child(
+                text("Not scored yet — run Stage 1 gates and structured scoring.")
+                    .font(k.ty.small)
+                    .color(k.c.text_faint)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .wrap(),
+            )
+            .child(score_btn);
+    };
+
+    let (dec_label, dec_variant) = match dec.decision {
+        ApplyDecisionKind::Apply => ("Apply", BadgeVariant::Success),
+        ApplyDecisionKind::Review => ("Review", BadgeVariant::Warning),
+        ApplyDecisionKind::Skip => ("Skip", BadgeVariant::Danger),
+    };
+    let mut header = row()
+        .w_full()
+        .min_w(0.0)
+        .gap(8.0)
+        .center_y()
+        .flex_wrap()
+        .child(
+            text("Suitability score")
+                .font(k.ty.small_medium)
+                .color(k.c.text_muted),
+        )
+        .child(
+            Badge::new(dec_label)
+                .variant(dec_variant)
+                .build(k)
+                .key("detail-decision-badge"),
+        );
+    if let Some(sc) = dec.score {
+        header = header.child(
+            Badge::new(format!("{sc}/100"))
+                .variant(if sc >= 80 {
+                    BadgeVariant::Success
+                } else if sc >= 65 {
+                    BadgeVariant::Warning
+                } else {
+                    BadgeVariant::Subtle
+                })
+                .build(k)
+                .key("detail-score-badge"),
+        );
+    }
+    if let Some(sub) = &dec.sub_scores {
+        header = header.child(
+            text(format!(
+                "Client {} · Fit {} · Budget {}",
+                sub.client_trust, sub.fit, sub.budget
+            ))
+            .font(k.ty.small.mono())
+            .color(k.c.text_faint)
+            .single_line(),
+        );
+    }
+    header = header.child(spacer()).child(score_btn);
+
+    let mut card = col()
+        .key("detail-decision-card")
+        .w_full()
+        .min_w(0.0)
+        .padding(12.0)
+        .gap(8.0)
+        .radius(k.radius.lg)
+        .fill(k.c.layer_01)
+        .border(0.5, k.c.border_muted)
+        .child(header);
+
+    if let Some(rat) = dec
+        .rationale
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        card = card.child(
+            text(rat.to_string())
+                .key("detail-decision-rationale")
+                .font(k.ty.small)
+                .color(k.c.text_base)
+                .w_full()
+                .wrap()
+                .dir(Direction::Auto),
+        );
+    }
+    if !dec.gate_failures.is_empty() {
+        let mut gates_row = row().w_full().min_w(0.0).gap(6.0).flex_wrap();
+        for f in &dec.gate_failures {
+            gates_row = gates_row.child(
+                Badge::new(f.summary())
+                    .variant(BadgeVariant::Danger)
+                    .build(k),
+            );
+        }
+        card = card.child(gates_row);
+    } else if !dec.risk_flags.is_empty() {
+        let mut flags_row = row().w_full().min_w(0.0).gap(6.0).flex_wrap();
+        for f in &dec.risk_flags {
+            flags_row = flags_row.child(
+                Badge::new(f.clone())
+                    .variant(BadgeVariant::Warning)
+                    .build(k),
+            );
+        }
+        card = card.child(flags_row);
+    }
+
+    card
+}
+
+/// Renders the Client & project metadata section with distinct three-state chips
+/// (numeric values, `Not calculated`, and `N/A`) (#18, #23).
 fn build_client_metadata_section(
     item: &DesktopJob,
     tracked: Option<&TrackedJob>,
@@ -1406,6 +1630,9 @@ fn build_client_metadata_section(
         .client_metrics_json
         .as_deref()
         .and_then(ClientMetrics::from_json_str);
+
+    let show_three_state_slots =
+        item.job.platform == Platform::Mostaql || metrics.as_ref().is_some_and(|m| !m.is_empty());
 
     let mut cells: Vec<El> = Vec::new();
     if let Some(status) = snap.display_status() {
@@ -1427,17 +1654,61 @@ fn build_client_metadata_section(
     {
         cells.push(meta_cell("Joined", joined, true, k));
     }
-    if let Some(hr) = snap.client_hiring_rate {
-        cells.push(meta_cell("Hiring rate", format!("{hr:.0}%"), true, k));
+
+    let m = metrics.as_ref();
+    let has_hr =
+        m.is_some_and(|x| !x.hiring_rate.is_missing()) || snap.client_hiring_rate.is_some();
+    if show_three_state_slots || has_hr {
+        cells.push(metric_chip_cell(
+            "Hiring rate",
+            three_state_percent_chip(
+                m.map(|x| &x.hiring_rate).unwrap_or(&MetricValue::Missing),
+                snap.client_hiring_rate,
+                k,
+            ),
+            k,
+        ));
     }
-    if let Some(open) = snap.client_open_projects {
-        cells.push(meta_cell("Open projects", open.to_string(), true, k));
+    let has_open =
+        m.is_some_and(|x| !x.open_projects.is_missing()) || snap.client_open_projects.is_some();
+    if show_three_state_slots || has_open {
+        cells.push(metric_chip_cell(
+            "Open projects",
+            three_state_u32_chip(
+                m.map(|x| &x.open_projects).unwrap_or(&MetricValue::Missing),
+                snap.client_open_projects,
+                k,
+            ),
+            k,
+        ));
     }
-    if let Some(inp) = snap.client_in_progress_projects {
-        cells.push(meta_cell("In progress", inp.to_string(), true, k));
+    let has_inp = m.is_some_and(|x| !x.in_progress_projects.is_missing())
+        || snap.client_in_progress_projects.is_some();
+    if show_three_state_slots || has_inp {
+        cells.push(metric_chip_cell(
+            "In progress",
+            three_state_u32_chip(
+                m.map(|x| &x.in_progress_projects)
+                    .unwrap_or(&MetricValue::Missing),
+                snap.client_in_progress_projects,
+                k,
+            ),
+            k,
+        ));
     }
-    if let Some(comms) = snap.ongoing_communications {
-        cells.push(meta_cell("Ongoing comms", comms.to_string(), true, k));
+    let has_comms = m.is_some_and(|x| !x.ongoing_communications.is_missing())
+        || snap.ongoing_communications.is_some();
+    if show_three_state_slots || has_comms {
+        cells.push(metric_chip_cell(
+            "Ongoing comms",
+            three_state_u32_chip(
+                m.map(|x| &x.ongoing_communications)
+                    .unwrap_or(&MetricValue::Missing),
+                snap.ongoing_communications,
+                k,
+            ),
+            k,
+        ));
     }
     if let Some(avg) = snap.avg_offer_amount {
         cells.push(meta_cell("Avg offer", format_money_full(avg), true, k));

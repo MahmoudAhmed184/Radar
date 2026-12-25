@@ -86,6 +86,7 @@ pub enum UnsavedEditorKind {
     DefaultTemplate,
     PrefillSettings,
     Persona,
+    ScoringPolicy,
 }
 
 impl UnsavedEditorKind {
@@ -97,6 +98,7 @@ impl UnsavedEditorKind {
             UnsavedEditorKind::DefaultTemplate => "this Prefill template",
             UnsavedEditorKind::PrefillSettings => "Prefill pricing & delivery settings",
             UnsavedEditorKind::Persona => "this persona",
+            UnsavedEditorKind::ScoringPolicy => "scoring & prefill policy settings",
         }
     }
 }
@@ -142,6 +144,38 @@ pub struct PromptTemplateSnapshot {
     pub category: String,
     pub system_prompt_id: Option<i64>,
     pub body: String,
+}
+
+/// Normalized snapshot of `#23` freelancer hard-gate profile & scoring policy for `#35` dirty tracking.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScoringPolicySnapshot {
+    pub fp_min_budget: String,
+    pub fp_max_budget: String,
+    pub fp_min_days: String,
+    pub fp_max_days: String,
+    pub fp_active_cap: String,
+    pub fp_target_skills: String,
+    pub fp_preferred_langs: String,
+    pub fp_hard_exclusions: String,
+    pub fp_khamsat_cats: String,
+    pub fp_available: bool,
+    pub pol_min_score: String,
+    pub pol_draft_threshold: String,
+    pub pol_min_hiring_rate: String,
+    pub pol_min_age_days: String,
+    pub pol_daily_cap: String,
+    pub pol_cooldown_secs: String,
+    pub pol_credit_floor: String,
+    pub pol_active_limit: String,
+    pub pol_max_open: String,
+    pub pol_max_in_progress: String,
+    pub pol_max_comms: String,
+    pub pol_max_offers: String,
+    pub pol_style_limit: String,
+    pub pol_allow_new_client: bool,
+    pub pol_allow_missing_client: bool,
+    pub pol_allow_missing_budget: bool,
+    pub pol_system_prompt_id: Option<i64>,
 }
 
 /// Renders the shared OpenCode-styled **Unsaved changes** `Dialog` (**Discard**, **Stay**, **Save**).

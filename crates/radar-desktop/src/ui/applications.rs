@@ -5,13 +5,14 @@ use crate::ui::theme::{
 };
 use chrono::{DateTime, Utc};
 use radar_core::{
-    ExecutionMode, Platform, ProposalOutcome, ProposalRecord, ProposalStatus,
-    ProposalSyncAuthStatus, compute_applications_summary, compute_mostaql_quota_summary,
-    format_countdown_minutes,
+    ApplyDecisionKind, ExecutionMode, Platform, PrefillFormLimits, ProposalOutcome, ProposalRecord,
+    ProposalStatus, ProposalSyncAuthStatus, compute_applications_summary,
+    compute_mostaql_quota_summary, compute_prefill_numbers, format_countdown_minutes,
+    prefill_capability, rank_drafts_for_review,
 };
 use rune::{Cx, Direction, El, ScrollSpec, Tx, col, el, icon, row, spacer, text};
 use rune_kit::{
-    Badge, BadgeVariant, Button, ButtonVariant, Callout, Collapsible, ControlSize, Divider,
+    Badge, BadgeVariant, Button, ButtonVariant, Callout, Collapsible, ControlSize, Dialog, Divider,
     IconButton, IconButtonVariant, Keybind, Kit, ScrollBar, Select, SelectAppearance, SelectOption,
     Spinner, Switch, TextArea, TextInput,
 };
@@ -755,12 +756,15 @@ pub fn view(
     let visible_drafts: Vec<_> = if s.applications_search_error.is_some() {
         Vec::new()
     } else if let Some(results) = &s.applications_search_results_drafts {
-        results.iter().collect()
+        let raw: Vec<_> = results.iter().collect();
+        rank_drafts_for_review(&raw, &s.apply_decisions)
     } else {
-        s.all_drafts
+        let raw: Vec<_> = s
+            .all_drafts
             .iter()
             .filter(|d| s.platform_filter.is_none_or(|pf| pf == d.platform))
-            .collect()
+            .collect();
+        rank_drafts_for_review(&raw, &s.apply_decisions)
     };
 
     let count = if is_sent {
@@ -1424,8 +1428,73 @@ pub fn view(
                 let active = selected.is_some_and(|sel| sel.id == did);
                 let title = draft_title(d);
                 let mode = draft_mode_label(d);
+                let dec = d.job_id.and_then(|jid| s.apply_decisions.get(&jid));
 
-                let item = col()
+                let mut top_row = row()
+                    .w_full()
+                    .gap(6.0)
+                    .center_y()
+                    .child(platform_tile(d.platform, 15.0, k))
+                    .child(
+                        text(d.platform.display_name())
+                            .font(k.ty.small_medium)
+                            .color(k.c.text_faint)
+                            .single_line(),
+                    );
+                if let Some(decision) = dec {
+                    let variant = match decision.decision {
+                        ApplyDecisionKind::Apply => BadgeVariant::Success,
+                        ApplyDecisionKind::Review => BadgeVariant::Warning,
+                        ApplyDecisionKind::Skip => BadgeVariant::Danger,
+                    };
+                    let lbl = decision
+                        .score
+                        .map(|sc| format!("{} · {sc}", decision.decision.display_name()))
+                        .unwrap_or_else(|| decision.decision.display_name().to_string());
+                    top_row = top_row.child(
+                        Badge::new(lbl)
+                            .variant(variant)
+                            .build(k)
+                            .key(format!("draft-row-score-{did}")),
+                    );
+                }
+                top_row = top_row
+                    .child(spacer())
+                    .child(Badge::new(mode).variant(BadgeVariant::Subtle).build(k));
+
+                let mut meta_foot = row().w_full().gap(6.0).center_y().flex_wrap();
+                if !d.linter_flags.is_empty() {
+                    let count = d.linter_flags.len();
+                    let label = if count == 1 {
+                        "1 lint flag".to_string()
+                    } else {
+                        format!("{count} lint flags")
+                    };
+                    meta_foot = meta_foot.child(
+                        Badge::new(label)
+                            .variant(BadgeVariant::Warning)
+                            .build(k)
+                            .key(format!("draft-row-lint-{did}")),
+                    );
+                }
+                if d.user_edited {
+                    meta_foot = meta_foot.child(
+                        Badge::new("Edited")
+                            .variant(BadgeVariant::Subtle)
+                            .build(k)
+                            .key(format!("draft-row-edited-{did}")),
+                    );
+                }
+                if let Some(bid) = d.suggested_bid {
+                    meta_foot = meta_foot.child(
+                        text(format!("${bid:.0}"))
+                            .font(k.ty.small.mono())
+                            .color(k.c.text_faint)
+                            .single_line(),
+                    );
+                }
+
+                let mut item = col()
                     .key(format!("draft-row-{did}"))
                     .role("button")
                     .label(title.clone())
@@ -1436,22 +1505,8 @@ pub fn view(
                     .gap(5.0)
                     .radius(k.radius.md)
                     .cursor(rune::Cursor::Pointer)
-                    .on_press(move |st: &mut AppState| st.selected_draft_id = Some(did))
-                    .child(
-                        row()
-                            .w_full()
-                            .gap(6.0)
-                            .center_y()
-                            .child(platform_tile(d.platform, 15.0, k))
-                            .child(
-                                text(d.platform.display_name())
-                                    .font(k.ty.small_medium)
-                                    .color(k.c.text_faint)
-                                    .single_line(),
-                            )
-                            .child(spacer())
-                            .child(Badge::new(mode).variant(BadgeVariant::Subtle).build(k)),
-                    )
+                    .on_press(move |st: &mut AppState| st.select_draft_in_applications(did))
+                    .child(top_row)
                     .child(
                         text(title)
                             .font(if active { k.ty.ui_medium } else { k.ty.ui })
@@ -1461,6 +1516,9 @@ pub fn view(
                             .max_lines(2)
                             .dir(Direction::Auto),
                     );
+                if !d.linter_flags.is_empty() || d.user_edited || d.suggested_bid.is_some() {
+                    item = item.child(meta_foot);
+                }
                 let styled = if active {
                     item.fill(k.c.layer_03)
                 } else {
@@ -1475,12 +1533,33 @@ pub fn view(
             let job_id = d.job_id;
             let title = draft_title(d);
             let mode = draft_mode_label(d);
+            let decision = job_id.and_then(|jid| s.apply_decisions.get(&jid));
+            let linked_job = job_id.and_then(|jid| s.jobs.iter().find(|j| j.id == jid));
+            let prefill_cap = prefill_capability(d.platform);
+            let prefill_enabled = prefill_cap.is_enabled() && linked_job.is_some();
+            let regenerating = job_id.is_some_and(|jid| s.scoring_in_flight_jobs.contains(&jid));
+
+            let computed_nums = linked_job.map(|j| {
+                compute_prefill_numbers(&j.job, s.prefill_settings, PrefillFormLimits::default())
+            });
+            let eff_bid_text = d
+                .suggested_bid
+                .map(|b| format!("${b:.0}"))
+                .or_else(|| computed_nums.and_then(|n| n.bid_usd.map(|b| format!("${b}"))))
+                .unwrap_or_else(|| "Blank".to_string());
+            let eff_days_text = d
+                .suggested_days
+                .map(|days| format!("{days} days"))
+                .or_else(|| {
+                    computed_nums.and_then(|n| n.delivery_days.map(|days| format!("{days} days")))
+                })
+                .unwrap_or_else(|| "Blank".to_string());
 
             let mut top_bar = row()
                 .w_full()
                 .h(48.0)
-                .px(if compact { 16.0 } else { 24.0 })
-                .gap(8.0)
+                .px(if compact { 14.0 } else { 24.0 })
+                .gap(6.0)
                 .center_y()
                 .child(platform_tile(d.platform, 16.0, k))
                 .child(
@@ -1496,47 +1575,63 @@ pub fn view(
                 )
                 .child(spacer())
                 .child(
-                    IconButton::new(&ic::TRASH)
-                        .variant(IconButtonVariant::GhostDanger)
-                        .control_size(ControlSize::Regular)
-                        .label("Delete draft")
-                        .on_press(move |st: &mut AppState| st.delete_draft(did))
+                    Button::new(if regenerating {
+                        "Regenerating…"
+                    } else {
+                        "Regenerate"
+                    })
+                    .icon(&ic::REFRESH)
+                    .variant(ButtonVariant::Neutral)
+                    .control_size(ControlSize::Small)
+                    .disabled(regenerating || job_id.is_none())
+                    .on_press(move |st: &mut AppState| st.request_regenerate_draft(did))
+                    .build(k)
+                    .key(format!("draft-regenerate-{did}")),
+                )
+                .child(
+                    Button::new("Pre-fill in Browser")
+                        .icon(&ic::CIRCLE_CHECK)
+                        .variant(ButtonVariant::Contrast)
+                        .control_size(ControlSize::Small)
+                        .disabled(!prefill_enabled)
+                        .on_press(move |st: &mut AppState| st.prefill_draft_in_browser(did))
                         .build(k)
-                        .key(format!("draft-delete-{did}")),
+                        .key(format!("draft-prefill-{did}")),
                 );
             if let Some(jid) = job_id {
                 top_bar = top_bar.child(
-                    Button::new("Open in Composer")
-                        .variant(ButtonVariant::Contrast)
-                        .control_size(ControlSize::Regular)
+                    Button::new("Composer")
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Small)
                         .on_press(move |st: &mut AppState| st.open_composer_for_job_draft(jid, did))
                         .build(k)
                         .key(format!("draft-open-{did}")),
                 );
             }
-
-            let body_text = if d.draft_text.trim().is_empty() {
-                text("No draft text yet. Open in Composer to generate or paste a reply.")
-                    .font(k.ty.body)
-                    .color(k.c.text_faint)
-                    .w_full()
-                    .wrap()
-            } else {
-                text(d.draft_text.trim().to_string())
-                    .font(k.ty.body)
-                    .color(k.c.text_base)
-                    .w_full()
-                    .wrap()
-                    .dir(Direction::Auto)
-            };
+            top_bar = top_bar.child(
+                IconButton::new(&ic::TRASH)
+                    .variant(IconButtonVariant::GhostDanger)
+                    .control_size(ControlSize::Small)
+                    .label("Delete draft")
+                    .on_press(move |st: &mut AppState| st.delete_draft(did))
+                    .build(k)
+                    .key(format!("draft-delete-{did}")),
+            );
 
             let meta_strip = row()
                 .w_full()
                 .min_w(0.0)
                 .py(12.0)
-                .gap(24.0)
+                .gap(20.0)
                 .flex_wrap()
-                .child(meta_cell("Mode", mode, false, k))
+                .child(meta_cell("Bid", eff_bid_text, true, k))
+                .child(meta_cell("Delivery", eff_days_text, true, k))
+                .child(meta_cell(
+                    "Persona",
+                    d.persona_name.clone().unwrap_or_else(|| "Default".into()),
+                    false,
+                    k,
+                ))
                 .child(meta_cell(
                     "Model",
                     d.model_name.clone().unwrap_or_else(|| "-".to_string()),
@@ -1549,6 +1644,231 @@ pub fn view(
                     true,
                     k,
                 ));
+
+            let mut content = col()
+                .w_full()
+                .min_w(0.0)
+                .px(if compact { 16.0 } else { 28.0 })
+                .py(18.0)
+                .gap(14.0)
+                .child(
+                    text(title)
+                        .font(DETAIL_TITLE)
+                        .color(k.c.text_base)
+                        .w_full()
+                        .wrap()
+                        .dir(Direction::Auto),
+                )
+                .child(
+                    col()
+                        .w_full()
+                        .child(Divider::horizontal().build(k))
+                        .child(meta_strip)
+                        .child(Divider::horizontal().build(k)),
+                );
+
+            // Stage 1 / Stage 2a score & gate breakdown card.
+            if let Some(dec) = decision {
+                let dec_variant = match dec.decision {
+                    ApplyDecisionKind::Apply => BadgeVariant::Success,
+                    ApplyDecisionKind::Review => BadgeVariant::Warning,
+                    ApplyDecisionKind::Skip => BadgeVariant::Danger,
+                };
+                let mut dec_header = row()
+                    .w_full()
+                    .gap(8.0)
+                    .center_y()
+                    .flex_wrap()
+                    .child(
+                        text("Score & gates")
+                            .font(k.ty.small_medium)
+                            .color(k.c.text_muted),
+                    )
+                    .child(
+                        Badge::new(dec.decision.display_name())
+                            .variant(dec_variant)
+                            .build(k)
+                            .key("draft-detail-decision-badge"),
+                    );
+                if let Some(sc) = dec.score {
+                    dec_header = dec_header.child(
+                        Badge::new(format!("{sc}/100"))
+                            .variant(if sc >= 80 {
+                                BadgeVariant::Success
+                            } else {
+                                BadgeVariant::Warning
+                            })
+                            .build(k)
+                            .key("draft-detail-score-badge"),
+                    );
+                }
+                if let Some(sub) = &dec.sub_scores {
+                    dec_header = dec_header.child(
+                        text(format!(
+                            "Client {} · Fit {} · Budget {}",
+                            sub.client_trust, sub.fit, sub.budget
+                        ))
+                        .font(k.ty.small.mono())
+                        .color(k.c.text_faint)
+                        .single_line(),
+                    );
+                }
+                let mut score_card = col()
+                    .key("draft-score-breakdown")
+                    .w_full()
+                    .min_w(0.0)
+                    .padding(12.0)
+                    .gap(8.0)
+                    .radius(k.radius.lg)
+                    .fill(k.c.layer_01)
+                    .border(0.5, k.c.border_muted)
+                    .child(dec_header);
+                if let Some(rat) = dec.rationale.as_deref().filter(|r| !r.trim().is_empty()) {
+                    score_card = score_card.child(
+                        text(rat.to_string())
+                            .font(k.ty.small)
+                            .color(k.c.text_base)
+                            .w_full()
+                            .wrap()
+                            .dir(Direction::Auto),
+                    );
+                }
+                if !dec.gate_failures.is_empty() {
+                    let mut g_row = row().w_full().gap(6.0).flex_wrap();
+                    for f in &dec.gate_failures {
+                        g_row = g_row.child(
+                            Badge::new(f.summary())
+                                .variant(BadgeVariant::Danger)
+                                .build(k),
+                        );
+                    }
+                    score_card = score_card.child(g_row);
+                }
+                content = content.child(score_card);
+            }
+
+            // Deterministic pre-submit linter flags callout.
+            if !d.linter_flags.is_empty() {
+                let mut flag_badges = row().w_full().gap(6.0).flex_wrap();
+                for flag in &d.linter_flags {
+                    flag_badges = flag_badges.child(
+                        Badge::new(AppState::format_linter_flag_label(flag))
+                            .variant(BadgeVariant::Warning)
+                            .build(k)
+                            .key(format!("draft-lint-flag-{flag}")),
+                    );
+                }
+                content = content.child(
+                    Callout::warning()
+                        .title("Pre-submit linter warnings")
+                        .child(
+                            col()
+                                .w_full()
+                                .gap(6.0)
+                                .child(
+                                    text("Fix flagged items below before prefilling in your browser (manual submission stays required).")
+                                        .font(k.ty.small)
+                                        .color(k.c.warning.fg)
+                                        .w_full()
+                                        .wrap(),
+                                )
+                                .child(flag_badges),
+                        )
+                        .build(k)
+                        .key("draft-linter-callout"),
+                );
+            }
+
+            // Inline editable draft body (marks `user_edited = true` on Save).
+            let editor_matches = s.draft_editor_id == Some(did);
+            let editor_ref = &s.draft_editor_body;
+            let editor_dirty = editor_matches && s.draft_editor_body.text != d.draft_text;
+            let draft_editor_box = if editor_matches {
+                col()
+                    .key("draft-inline-editor-card")
+                    .w_full()
+                    .min_w(0.0)
+                    .gap(8.0)
+                    .child(
+                        row()
+                            .w_full()
+                            .center_y()
+                            .gap(8.0)
+                            .child(
+                                text("Proposal draft")
+                                    .font(k.ty.small_medium)
+                                    .color(k.c.text_muted),
+                            )
+                            .child(if d.user_edited {
+                                Badge::new("Manually edited")
+                                    .variant(BadgeVariant::Subtle)
+                                    .build(k)
+                            } else {
+                                Badge::new("Generated")
+                                    .variant(BadgeVariant::Subtle)
+                                    .build(k)
+                            })
+                            .child(spacer())
+                            .child(
+                                Button::new("Save edit")
+                                    .variant(ButtonVariant::Neutral)
+                                    .control_size(ControlSize::Small)
+                                    .disabled(!editor_dirty)
+                                    .on_press(|st: &mut AppState| {
+                                        st.save_selected_draft_inline_edit()
+                                    })
+                                    .build(k)
+                                    .key("draft-save-edit-btn"),
+                            ),
+                    )
+                    .child(
+                        TextArea::new(editor_ref)
+                            .label("Edit proposal draft")
+                            .placeholder("Edit your proposal text before prefilling…")
+                            .width(None)
+                            .auto_grow(6, 14)
+                            .max_height(320.0)
+                            .scroll_bar(true)
+                            .return_inserts_newline(true)
+                            .on_edit(|st: &mut AppState| &mut st.draft_editor_body)
+                            .on_focus_change(|st: &mut AppState, focused, _| {
+                                st.inline_editor_focused = focused;
+                            })
+                            .build(k)
+                            .dir(Direction::Auto)
+                            .key("draft-inline-editor"),
+                    )
+            } else {
+                let body_text = if d.draft_text.trim().is_empty() {
+                    text("No draft text yet. Click Regenerate or Composer to write a proposal.")
+                        .font(k.ty.body)
+                        .color(k.c.text_faint)
+                        .w_full()
+                        .wrap()
+                } else {
+                    text(d.draft_text.trim().to_string())
+                        .font(k.ty.body)
+                        .color(k.c.text_base)
+                        .w_full()
+                        .wrap()
+                        .dir(Direction::Auto)
+                };
+                col().w_full().gap(8.0).child(body_text).child(
+                    row().w_full().child(
+                        Button::new("Edit inline")
+                            .icon(&ic::EDIT_SMALL_2)
+                            .variant(ButtonVariant::Neutral)
+                            .control_size(ControlSize::Small)
+                            .on_press(move |st: &mut AppState| {
+                                st.select_draft_in_applications(did);
+                            })
+                            .build(k)
+                            .key("draft-start-edit-btn"),
+                    ),
+                )
+            };
+
+            content = content.child(draft_editor_box);
 
             col()
                 .w_full()
@@ -1565,30 +1885,7 @@ pub fn view(
                         .scroll(ScrollSpec {
                             stick_bottom: false,
                         })
-                        .child(
-                            col()
-                                .w_full()
-                                .min_w(0.0)
-                                .px(if compact { 18.0 } else { 28.0 })
-                                .py(20.0)
-                                .gap(16.0)
-                                .child(
-                                    text(title)
-                                        .font(DETAIL_TITLE)
-                                        .color(k.c.text_base)
-                                        .w_full()
-                                        .wrap()
-                                        .dir(Direction::Auto),
-                                )
-                                .child(
-                                    col()
-                                        .w_full()
-                                        .child(Divider::horizontal().build(k))
-                                        .child(meta_strip)
-                                        .child(Divider::horizontal().build(k)),
-                                )
-                                .child(body_text),
-                        )
+                        .child(content)
                         .scroll_bar(k),
                 )
         } else if s.applications_search_error.is_some() {
@@ -1650,4 +1947,45 @@ pub fn view(
         .child(list_pane)
         .child(Divider::vertical().build(k))
         .child(detail_container)
+}
+
+/// Overwrite confirmation modal when regenerating a manually edited draft (`user_edited == true`, `#23`).
+pub fn build_draft_regenerate_confirm_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
+    if s.draft_regenerate_confirm.is_none() {
+        return;
+    }
+    let body = Callout::warning()
+        .title("Draft has manual edits")
+        .description("Regenerating will replace your manual edits in this draft. Continue?")
+        .build(k)
+        .key("draft-regenerate-warning");
+
+    let footer = row()
+        .w_full()
+        .gap(8.0)
+        .child(spacer())
+        .child(
+            Button::new("Cancel")
+                .variant(ButtonVariant::Contrast)
+                .on_press(|st: &mut AppState| st.draft_regenerate_confirm = None)
+                .build(k)
+                .key("draft-regenerate-cancel"),
+        )
+        .child(
+            Button::new("Overwrite & regenerate")
+                .variant(ButtonVariant::Danger)
+                .on_press(|st: &mut AppState| st.confirm_regenerate_draft_overwrite())
+                .build(k)
+                .key("draft-regenerate-confirm"),
+        );
+
+    Dialog::alert("draft-regenerate-confirm", "Overwrite edited draft?")
+        .open(true)
+        .width(440.0)
+        .fit()
+        .body_padded(true)
+        .on_close(|st: &mut AppState| st.draft_regenerate_confirm = None)
+        .child(body)
+        .footer(footer)
+        .build(k, layer);
 }

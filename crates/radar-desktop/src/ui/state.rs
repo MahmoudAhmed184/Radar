@@ -14,30 +14,32 @@ use crate::sync_client::validate_server_url;
 use crate::ui::prefill::{
     PrefillAlreadyAppliedDialog, PrefillAsyncResult, PrefillOverwriteDialog, PrefillPreviewState,
 };
+use crate::ui::scoring_actions::{ScoringAsyncResult, build_scoring_policy_snapshot};
 use crate::ui::settings_templates::{
     DefaultTemplateEditorState, PersonaEditorState, PrefillPricingSnapshot,
 };
 use crate::ui::unsaved::{
-    DirtyEditor, PendingAction, ProfileSnapshot, PromptTemplateSnapshot, SystemPromptSnapshot,
-    UnsavedChangesDialog, UnsavedEditorKind,
+    DirtyEditor, PendingAction, ProfileSnapshot, PromptTemplateSnapshot, ScoringPolicySnapshot,
+    SystemPromptSnapshot, UnsavedChangesDialog, UnsavedEditorKind,
 };
 use chrono::{DateTime, Duration, Utc};
 use radar_core::{
-    AiSettings, AutoVacuumMode, BridgeTarget, BrowserFallback, BrowserFallbackStatus,
-    CleanupPreview, CoverageWarning, DEFAULT_CLARIFYING_TEMPLATE_BODY,
-    DEFAULT_CLARIFYING_TEMPLATE_NAME, DEFAULT_GEMINI_MODEL_ID, DEFAULT_SHORT_TEMPLATE_BODY,
-    DEFAULT_SHORT_TEMPLATE_NAME, DEFAULT_SYSTEM_PROMPT_NAME, DEFAULT_SYSTEM_PROMPT_TEXT,
-    DEFAULT_TEMPLATE_BODY, DEFAULT_TEMPLATE_NAME, DefaultTemplate, DesktopJob, DetailFetchStatus,
-    DraftStatus, DryRunReport, ExecutionMode, FilterProfile, GEMINI_DEFAULT_MAX_OUTPUT_TOKENS,
-    HISTORY_CLEANUP_PRESETS, HealthStatus, HttpTransport, JobCategory, JobSource, KeywordMode,
-    LocalScraperEntry, MonitoringMode, NotificationState, Platform, PlatformHealth,
-    PrefillPricingConfig, ProjectType, ProjectTypeFilter, PromptTemplate, ProposalDraft,
-    ProposalOrigin, ProposalOutcome, ProposalRecord, ProposalStatus, ProposalSyncAuthStatus,
-    ProposalSyncState, QuietHoursConfig, ScrapedJob, ServerConfig, ServerHealthSnapshot,
-    SettingsExport, SettingsImportMode, SettingsImportPreview, SystemPrompt, ThemeMode,
-    TrackedCheckResponse, TrackedEvent, TrackedJob, TrackedSnapshot, TrackingState,
-    check_tracking_manual_cooldown, dry_run_profile, evaluate_profiles, is_within_cairo_window,
-    render_sanitized_health_report_json, validate_hhmm_pair,
+    AiSettings, ApplyAuditEntry, ApplyDecisionRecord, ApplyPolicy, AutoVacuumMode, BridgeTarget,
+    BrowserFallback, BrowserFallbackStatus, CleanupPreview, CoverageWarning,
+    DEFAULT_CLARIFYING_TEMPLATE_BODY, DEFAULT_CLARIFYING_TEMPLATE_NAME, DEFAULT_GEMINI_MODEL_ID,
+    DEFAULT_SHORT_TEMPLATE_BODY, DEFAULT_SHORT_TEMPLATE_NAME, DEFAULT_SYSTEM_PROMPT_NAME,
+    DEFAULT_SYSTEM_PROMPT_TEXT, DEFAULT_TEMPLATE_BODY, DEFAULT_TEMPLATE_NAME, DefaultTemplate,
+    DesktopJob, DetailFetchStatus, DraftStatus, DryRunReport, ExecutionMode, FilterProfile,
+    FreelancerProfile, GEMINI_DEFAULT_MAX_OUTPUT_TOKENS, HISTORY_CLEANUP_PRESETS, HealthStatus,
+    HttpTransport, JobCategory, JobSource, KeywordMode, LocalScraperEntry, MonitoringMode,
+    NotificationState, Platform, PlatformHealth, PrefillPricingConfig, ProjectType,
+    ProjectTypeFilter, PromptTemplate, ProposalDraft, ProposalOrigin, ProposalOutcome,
+    ProposalRecord, ProposalStatus, ProposalSyncAuthStatus, ProposalSyncState, QuietHoursConfig,
+    ScrapedJob, ServerConfig, ServerHealthSnapshot, SettingsExport, SettingsImportMode,
+    SettingsImportPreview, SystemPrompt, ThemeMode, TrackedCheckResponse, TrackedEvent, TrackedJob,
+    TrackedSnapshot, TrackingState, check_tracking_manual_cooldown, dry_run_profile,
+    evaluate_profiles, is_within_cairo_window, render_sanitized_health_report_json,
+    validate_hhmm_pair,
 };
 use radar_storage::{
     AnalyticsQuery, AnalyticsReport, AnalyticsScope, AnalyticsTimeRange, JobListFilter,
@@ -789,6 +791,49 @@ pub struct AppState {
     pub prefill_overwrite_confirm: Option<PrefillOverwriteDialog>,
     pub prefill_transport: Option<Arc<dyn PrefillTransportPort>>,
     pub(crate) prefill_async_results: Arc<Mutex<Vec<PrefillAsyncResult>>>,
+
+    // Client-metric scoring, drafting policy, and ranked prefill queue (#23)
+    pub freelancer_profile: FreelancerProfile,
+    pub apply_policy: ApplyPolicy,
+    pub apply_decisions: BTreeMap<i64, ApplyDecisionRecord>,
+    pub apply_audit_log: Vec<ApplyAuditEntry>,
+    pub scoring_dirty: DirtyEditor<ScoringPolicySnapshot>,
+    pub scoring_policy_error: Option<String>,
+    pub fp_min_budget_input: TextEdit,
+    pub fp_max_budget_input: TextEdit,
+    pub fp_min_days_input: TextEdit,
+    pub fp_max_days_input: TextEdit,
+    pub fp_active_cap_input: TextEdit,
+    pub fp_target_skills_input: TextEdit,
+    pub fp_preferred_langs_input: TextEdit,
+    pub fp_hard_exclusions_input: TextEdit,
+    pub fp_khamsat_cats_input: TextEdit,
+    pub fp_available: bool,
+    pub pol_min_score_input: TextEdit,
+    pub pol_draft_threshold_input: TextEdit,
+    pub pol_min_hiring_rate_input: TextEdit,
+    pub pol_min_age_days_input: TextEdit,
+    pub pol_daily_cap_input: TextEdit,
+    pub pol_cooldown_secs_input: TextEdit,
+    pub pol_credit_floor_input: TextEdit,
+    pub pol_active_limit_input: TextEdit,
+    pub pol_max_open_input: TextEdit,
+    pub pol_max_in_progress_input: TextEdit,
+    pub pol_max_comms_input: TextEdit,
+    pub pol_max_offers_input: TextEdit,
+    pub pol_style_limit_input: TextEdit,
+    pub pol_allow_new_client: bool,
+    pub pol_allow_missing_client: bool,
+    pub pol_allow_missing_budget: bool,
+    pub pol_system_prompt_id: Option<i64>,
+    pub pol_system_prompt_select: SelectState,
+    pub quota_available_bids_input: TextEdit,
+    pub quota_active_projects_input: TextEdit,
+    pub draft_editor_id: Option<i64>,
+    pub draft_editor_body: TextEdit,
+    pub draft_regenerate_confirm: Option<i64>,
+    pub scoring_in_flight_jobs: BTreeSet<i64>,
+    pub(crate) scoring_async_results: Arc<Mutex<Vec<ScoringAsyncResult>>>,
 }
 
 /// Completed background task results for Settings -> Storage Data actions (#28).
@@ -822,6 +867,9 @@ impl AppState {
             })
             .collect();
         let quiet = QuietHoursConfig::default();
+        let default_fp = FreelancerProfile::default();
+        let default_pol = ApplyPolicy::default();
+        let scoring_snap = build_scoring_policy_snapshot(&default_fp, &default_pol);
 
         Self {
             sidebar_view: SidebarView::Inbox,
@@ -1016,6 +1064,47 @@ impl AppState {
             prefill_overwrite_confirm: None,
             prefill_transport: None,
             prefill_async_results: Arc::new(Mutex::new(Vec::new())),
+            freelancer_profile: default_fp,
+            apply_policy: default_pol,
+            apply_decisions: BTreeMap::new(),
+            apply_audit_log: Vec::new(),
+            fp_min_budget_input: TextEdit::new(&scoring_snap.fp_min_budget),
+            fp_max_budget_input: TextEdit::new(&scoring_snap.fp_max_budget),
+            fp_min_days_input: TextEdit::new(&scoring_snap.fp_min_days),
+            fp_max_days_input: TextEdit::new(&scoring_snap.fp_max_days),
+            fp_active_cap_input: TextEdit::new(&scoring_snap.fp_active_cap),
+            fp_target_skills_input: TextEdit::new(&scoring_snap.fp_target_skills),
+            fp_preferred_langs_input: TextEdit::new(&scoring_snap.fp_preferred_langs),
+            fp_hard_exclusions_input: TextEdit::new(&scoring_snap.fp_hard_exclusions),
+            fp_khamsat_cats_input: TextEdit::new(&scoring_snap.fp_khamsat_cats),
+            fp_available: scoring_snap.fp_available,
+            pol_min_score_input: TextEdit::new(&scoring_snap.pol_min_score),
+            pol_draft_threshold_input: TextEdit::new(&scoring_snap.pol_draft_threshold),
+            pol_min_hiring_rate_input: TextEdit::new(&scoring_snap.pol_min_hiring_rate),
+            pol_min_age_days_input: TextEdit::new(&scoring_snap.pol_min_age_days),
+            pol_daily_cap_input: TextEdit::new(&scoring_snap.pol_daily_cap),
+            pol_cooldown_secs_input: TextEdit::new(&scoring_snap.pol_cooldown_secs),
+            pol_credit_floor_input: TextEdit::new(&scoring_snap.pol_credit_floor),
+            pol_active_limit_input: TextEdit::new(&scoring_snap.pol_active_limit),
+            pol_max_open_input: TextEdit::new(&scoring_snap.pol_max_open),
+            pol_max_in_progress_input: TextEdit::new(&scoring_snap.pol_max_in_progress),
+            pol_max_comms_input: TextEdit::new(&scoring_snap.pol_max_comms),
+            pol_max_offers_input: TextEdit::new(&scoring_snap.pol_max_offers),
+            pol_style_limit_input: TextEdit::new(&scoring_snap.pol_style_limit),
+            pol_allow_new_client: scoring_snap.pol_allow_new_client,
+            pol_allow_missing_client: scoring_snap.pol_allow_missing_client,
+            pol_allow_missing_budget: scoring_snap.pol_allow_missing_budget,
+            pol_system_prompt_id: scoring_snap.pol_system_prompt_id,
+            pol_system_prompt_select: SelectState::default(),
+            scoring_dirty: DirtyEditor::new(scoring_snap),
+            scoring_policy_error: None,
+            quota_available_bids_input: TextEdit::new(""),
+            quota_active_projects_input: TextEdit::new(""),
+            draft_editor_id: None,
+            draft_editor_body: TextEdit::new(""),
+            draft_regenerate_confirm: None,
+            scoring_in_flight_jobs: BTreeSet::new(),
+            scoring_async_results: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
@@ -1672,6 +1761,7 @@ impl AppState {
                 updated_at: now - Duration::hours(2),
             },
         ];
+        self.seed_scoring_demo_data();
     }
 
     pub fn reload_from_store(&mut self) {
@@ -1897,6 +1987,7 @@ impl AppState {
             || self.prefill_preview.is_some()
             || self.prefill_already_applied.is_some()
             || self.prefill_overwrite_confirm.is_some()
+            || self.draft_regenerate_confirm.is_some()
             || self.confirm_delete_filter.is_some()
             || self.unsaved_dialog.is_some()
             || self.pending_settings_import.is_some()
@@ -1915,6 +2006,7 @@ impl AppState {
             || self.inline_editor_focused
             || self.note_editor.focused
             || self.proposal_note_editor.focused
+            || self.draft_editor_body.focused
     }
 
     /// Dismisses only the topmost open overlay (delete confirm before editor modal,
@@ -1937,6 +2029,7 @@ impl AppState {
             return true;
         }
         if self.prefill_overwrite_confirm.take().is_some()
+            || self.draft_regenerate_confirm.take().is_some()
             || self.prefill_already_applied.take().is_some()
             || self.prefill_preview.take().is_some()
         {
@@ -2024,6 +2117,8 @@ impl AppState {
             Some(UnsavedEditorKind::Persona)
         } else if self.is_prefill_settings_dirty() {
             Some(UnsavedEditorKind::PrefillSettings)
+        } else if self.is_scoring_policy_dirty() {
+            Some(UnsavedEditorKind::ScoringPolicy)
         } else if self.is_filter_draft_dirty() {
             Some(UnsavedEditorKind::FilterProfile)
         } else {
@@ -2078,6 +2173,9 @@ impl AppState {
             UnsavedEditorKind::PrefillSettings => {
                 self.discard_prefill_settings();
             }
+            UnsavedEditorKind::ScoringPolicy => {
+                self.discard_scoring_policy_edits();
+            }
         }
         self.execute_pending_action(dialog.editor, dialog.pending);
     }
@@ -2095,6 +2193,7 @@ impl AppState {
             UnsavedEditorKind::DefaultTemplate => self.try_save_default_template_editor(),
             UnsavedEditorKind::Persona => self.try_save_persona_editor(),
             UnsavedEditorKind::PrefillSettings => self.try_save_prefill_settings(),
+            UnsavedEditorKind::ScoringPolicy => self.try_save_scoring_policy(),
         };
         match result {
             Ok(()) => self.execute_pending_action(dialog.editor, dialog.pending),
@@ -2123,6 +2222,9 @@ impl AppState {
                 UnsavedEditorKind::PrefillSettings => {
                     self.prefill_settings_error = Some(msg);
                 }
+                UnsavedEditorKind::ScoringPolicy => {
+                    self.scoring_policy_error = Some(msg);
+                }
             },
         }
     }
@@ -2135,7 +2237,9 @@ impl AppState {
                 UnsavedEditorKind::PromptTemplate => self.tpl_editor = None,
                 UnsavedEditorKind::DefaultTemplate => self.default_tpl_editor = None,
                 UnsavedEditorKind::Persona => self.persona_editor = None,
-                UnsavedEditorKind::PrefillSettings => self.settings_open = false,
+                UnsavedEditorKind::PrefillSettings | UnsavedEditorKind::ScoringPolicy => {
+                    self.settings_open = false
+                }
             },
             PendingAction::SwitchSettingsTab(tab) => {
                 match editor {
@@ -2143,7 +2247,7 @@ impl AppState {
                     UnsavedEditorKind::PromptTemplate => self.tpl_editor = None,
                     UnsavedEditorKind::DefaultTemplate => self.default_tpl_editor = None,
                     UnsavedEditorKind::Persona => self.persona_editor = None,
-                    UnsavedEditorKind::PrefillSettings => {}
+                    UnsavedEditorKind::PrefillSettings | UnsavedEditorKind::ScoringPolicy => {}
                     UnsavedEditorKind::FilterProfile => self.close_filter_form_force(),
                 }
                 self.settings_tab = tab;
@@ -2168,7 +2272,7 @@ impl AppState {
                         self.persona_editor = None;
                         self.settings_open = false;
                     }
-                    UnsavedEditorKind::PrefillSettings => {
+                    UnsavedEditorKind::PrefillSettings | UnsavedEditorKind::ScoringPolicy => {
                         self.settings_open = false;
                     }
                 }
@@ -2210,7 +2314,7 @@ impl AppState {
                         self.open_edit_persona_editor_force(&id);
                     }
                 }
-                UnsavedEditorKind::PrefillSettings => {}
+                UnsavedEditorKind::PrefillSettings | UnsavedEditorKind::ScoringPolicy => {}
             },
             PendingAction::QuitApp => {
                 if self.prepare_quit() {
@@ -2227,7 +2331,8 @@ impl AppState {
                 | UnsavedEditorKind::PromptTemplate
                 | UnsavedEditorKind::DefaultTemplate
                 | UnsavedEditorKind::Persona
-                | UnsavedEditorKind::PrefillSettings => {
+                | UnsavedEditorKind::PrefillSettings
+                | UnsavedEditorKind::ScoringPolicy => {
                     self.open_unsaved_dialog(editor, PendingAction::CloseModal);
                     return;
                 }
@@ -2249,6 +2354,7 @@ impl AppState {
                     | UnsavedEditorKind::DefaultTemplate
                     | UnsavedEditorKind::Persona
                     | UnsavedEditorKind::PrefillSettings
+                    | UnsavedEditorKind::ScoringPolicy
             )
         {
             self.open_unsaved_dialog(editor, PendingAction::SwitchSettingsTab(tab));
