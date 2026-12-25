@@ -14,7 +14,7 @@ radar-core.workspace = true
 radar-storage.workspace = true
 rand.workspace = true
 rune.workspace = true
-rune-kit.workspace = true
+rune-kit = { workspace = true, features = ["chart", "table"] }
 rune-theme-opencode.workspace = true
 rune-notify.workspace = true
 serde.workspace = true
