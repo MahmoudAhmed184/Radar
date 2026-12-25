@@ -7,6 +7,7 @@ use crate::engine::{
     DesktopEngine, DesktopRefreshOutcome, DetailRefreshRoute, ServerConnectionState,
     resolve_detail_refresh_route,
 };
+use crate::proposal_sync::{AuthFetchPort, ProposalSyncRunResult};
 use crate::secrets::SecretStore;
 use crate::signalr_client::SignalRConnectionState;
 use crate::sync_client::validate_server_url;
@@ -31,11 +32,12 @@ use radar_core::{
     HISTORY_CLEANUP_PRESETS, HealthStatus, HttpTransport, JobCategory, JobSource, KeywordMode,
     LocalScraperEntry, MonitoringMode, NotificationState, Platform, PlatformHealth,
     PrefillPricingConfig, ProjectType, ProjectTypeFilter, PromptTemplate, ProposalDraft,
-    ProposalOrigin, ProposalOutcome, ProposalRecord, ProposalStatus, QuietHoursConfig, ScrapedJob,
-    ServerConfig, ServerHealthSnapshot, SettingsExport, SettingsImportMode, SettingsImportPreview,
-    SystemPrompt, ThemeMode, TrackedCheckResponse, TrackedEvent, TrackedJob, TrackedSnapshot,
-    TrackingState, check_tracking_manual_cooldown, dry_run_profile, evaluate_profiles,
-    is_within_cairo_window, render_sanitized_health_report_json, validate_hhmm_pair,
+    ProposalOrigin, ProposalOutcome, ProposalRecord, ProposalStatus, ProposalSyncAuthStatus,
+    ProposalSyncState, QuietHoursConfig, ScrapedJob, ServerConfig, ServerHealthSnapshot,
+    SettingsExport, SettingsImportMode, SettingsImportPreview, SystemPrompt, ThemeMode,
+    TrackedCheckResponse, TrackedEvent, TrackedJob, TrackedSnapshot, TrackingState,
+    check_tracking_manual_cooldown, dry_run_profile, evaluate_profiles, is_within_cairo_window,
+    render_sanitized_health_report_json, validate_hhmm_pair,
 };
 use radar_storage::{
     AnalyticsQuery, AnalyticsReport, AnalyticsScope, AnalyticsTimeRange, JobListFilter,
@@ -62,6 +64,15 @@ pub const LIST_AT_TOP_THRESHOLD_PX: f32 = 4.0;
 pub const NOTE_AUTOSAVE_DEBOUNCE_SECS: f64 = 0.6;
 const TOAST_WAKE_KEY: WakeKey = WakeKey::new(0x5241_4441_5200_0001);
 const NOTE_WAKE_KEY: WakeKey = WakeKey::new(0x5241_4441_5200_0002);
+const PROPOSAL_NOTE_WAKE_KEY: WakeKey = WakeKey::new(0x5241_4441_5200_0003);
+
+/// Completed background result for a manual/automatic proposal sync run (`#13`).
+pub enum ProposalSyncAsyncEvent {
+    Finished {
+        platform: Platform,
+        result: Result<ProposalSyncRunResult, String>,
+    },
+}
 
 /// Inline private-note auto-save state (#30 / #35, ADR 0001).
 /// Deferred Inbox arrivals stay paused during `Unsaved`, `Saving`, and `SaveFailed` even after blur.
@@ -426,6 +437,7 @@ pub enum AlertDeliveryStatus {
 pub struct ToastItem {
     pub message: String,
     pub undo_job_id: Option<i64>,
+    pub undo_proposal_id: Option<i64>,
     pub persistent: bool,
     pub copy_and_open: Option<(String, String)>,
     pub open_templates_tab: bool,
@@ -670,7 +682,7 @@ pub struct AppState {
 
     // Toast stack state
     pub toasts: ToastStack<ToastItem>,
-    last_clock: f64,
+    pub(crate) last_clock: f64,
     pending_toasts: Vec<ToastItem>,
 
     // Live background engine (None in headless/scene tests)
@@ -681,6 +693,21 @@ pub struct AppState {
     pub applications_tab: ApplicationsTab,
     pub sent_applications: Vec<ProposalRecord>,
     pub selected_sent_id: Option<i64>,
+    pub sent_status_filter: Option<ProposalStatus>,
+    pub sent_show_hidden: bool,
+    pub applications_platform_select: SelectState,
+    pub applications_status_select: SelectState,
+    pub proposal_sync_states: BTreeMap<Platform, ProposalSyncState>,
+    pub proposal_sync_in_flight: BTreeSet<Platform>,
+    pub auth_fetch_port: Option<Arc<dyn AuthFetchPort>>,
+    pub(crate) proposal_sync_results: Arc<Mutex<Vec<ProposalSyncAsyncEvent>>>,
+    pub proposal_note_id: Option<i64>,
+    pub proposal_note_editor: TextEdit,
+    pub proposal_notes_expanded: bool,
+    pub proposal_note_save_state: NoteSaveState,
+    pub proposal_note_save_error: Option<String>,
+    pub proposal_note_autosave_due: Option<f64>,
+    pub(crate) proposal_note_autosave_needs_arm: bool,
     pub all_drafts: Vec<ProposalDraft>,
     pub selected_draft_id: Option<i64>,
     pub system_prompts: Vec<SystemPrompt>,
@@ -894,6 +921,24 @@ impl AppState {
             applications_tab: ApplicationsTab::Sent,
             sent_applications: Vec::new(),
             selected_sent_id: None,
+            sent_status_filter: None,
+            sent_show_hidden: false,
+            applications_platform_select: SelectState::default(),
+            applications_status_select: SelectState::default(),
+            proposal_sync_states: Platform::ALL
+                .into_iter()
+                .map(|p| (p, ProposalSyncState::not_connected(p)))
+                .collect(),
+            proposal_sync_in_flight: BTreeSet::new(),
+            auth_fetch_port: None,
+            proposal_sync_results: Arc::new(Mutex::new(Vec::new())),
+            proposal_note_id: None,
+            proposal_note_editor: TextEdit::new(""),
+            proposal_notes_expanded: false,
+            proposal_note_save_state: NoteSaveState::Clean,
+            proposal_note_save_error: None,
+            proposal_note_autosave_due: None,
+            proposal_note_autosave_needs_arm: false,
             all_drafts: Vec::new(),
             selected_draft_id: None,
             system_prompts: Vec::new(),
@@ -1238,33 +1283,104 @@ impl AppState {
             ];
         }
         if self.sent_applications.is_empty() {
-            self.sent_applications.push(ProposalRecord {
-                id: 1,
-                job_id: Some(3),
-                platform: Platform::Mostaql,
-                external_job_id: Some("120001".into()),
-                external_bid_id: None,
-                source: ProposalOrigin::Manual,
-                project_title: "Rust CLI & SQLite Automation".into(),
-                project_url: "https://mostaql.com/project/120001".into(),
-                status: ProposalStatus::Completed,
-                raw_status: None,
-                bid_amount: Some(450.0),
-                currency: Some("USD".into()),
-                duration_days: Some(7),
-                body: Some("Built a zero-dependency Rust CLI with WAL-backed SQLite sync and full integration tests. Happy to deliver a milestone plan today.".into()),
-                notes: None,
-                submitted_at: Some(now - Duration::days(3)),
-                last_seen_at: None,
-                is_hidden: false,
-                is_pinned: true,
-                language: Some("en".into()),
-                skills: vec!["Rust".into(), "SQLite".into()],
-                category: None,
-                outcome: Some(ProposalOutcome::Won),
-                created_at: now - Duration::days(3),
-                updated_at: now - Duration::days(3),
-            });
+            self.sent_applications = vec![
+                ProposalRecord {
+                    id: 1,
+                    job_id: Some(3),
+                    platform: Platform::Mostaql,
+                    external_job_id: Some("120001".into()),
+                    external_bid_id: None,
+                    source: ProposalOrigin::Manual,
+                    project_title: "Rust CLI & SQLite Automation".into(),
+                    project_url: "https://mostaql.com/project/120001".into(),
+                    status: ProposalStatus::Completed,
+                    raw_status: None,
+                    bid_amount: Some(450.0),
+                    currency: Some("USD".into()),
+                    duration_days: Some(7),
+                    body: Some("Built a zero-dependency Rust CLI with WAL-backed SQLite sync and full integration tests. Happy to deliver a milestone plan today.".into()),
+                    notes: None,
+                    submitted_at: Some(now - Duration::days(3)),
+                    last_seen_at: None,
+                    is_hidden: false,
+                    is_pinned: true,
+                    language: Some("en".into()),
+                    skills: vec!["Rust".into(), "SQLite".into()],
+                    category: None,
+                    outcome: Some(ProposalOutcome::Won),
+                    created_at: now - Duration::days(3),
+                    updated_at: now - Duration::days(3),
+                },
+                ProposalRecord {
+                    id: 2,
+                    job_id: None,
+                    platform: Platform::Mostaql,
+                    external_job_id: Some("1293099".into()),
+                    external_bid_id: Some("900201".into()),
+                    source: ProposalOrigin::Extension,
+                    project_title: "بناء واجهة برمجية لمزامنة الفواتير مع SQLite".into(),
+                    project_url: "https://mostaql.com/project/1293099".into(),
+                    status: ProposalStatus::Pending,
+                    raw_status: Some("بانتظار الموافقة".into()),
+                    bid_amount: Some(320.0),
+                    currency: Some("USD".into()),
+                    duration_days: Some(6),
+                    body: Some("خبرة عملية في بناء واجهات API سريعة وموثوقة مع SQLite WAL واختبارات تكامل شاملة.".into()),
+                    notes: None,
+                    submitted_at: Some(now - Duration::hours(4)),
+                    last_seen_at: Some(now - Duration::minutes(14)),
+                    is_hidden: false,
+                    is_pinned: false,
+                    language: Some("ar".into()),
+                    skills: vec!["Rust".into(), "API".into()],
+                    category: None,
+                    outcome: None,
+                    created_at: now - Duration::hours(4),
+                    updated_at: now - Duration::minutes(14),
+                },
+                ProposalRecord {
+                    id: 3,
+                    job_id: None,
+                    platform: Platform::Nafezly,
+                    external_job_id: Some("60652".into()),
+                    external_bid_id: Some("700112".into()),
+                    source: ProposalOrigin::Extension,
+                    project_title: "Refactoring Webhook Worker & Rate Limiting".into(),
+                    project_url: "https://nafezly.com/project/60652".into(),
+                    status: ProposalStatus::InProgress,
+                    raw_status: Some("قيد التنفيذ".into()),
+                    bid_amount: Some(280.0),
+                    currency: Some("USD".into()),
+                    duration_days: Some(5),
+                    body: Some("Will refactor the worker queue with bounded retries, exponential backoff, and structured metrics.".into()),
+                    notes: None,
+                    submitted_at: Some(now - Duration::days(6)),
+                    last_seen_at: Some(now - Duration::minutes(40)),
+                    is_hidden: false,
+                    is_pinned: false,
+                    language: Some("en".into()),
+                    skills: vec!["TypeScript".into(), "Queues".into()],
+                    category: None,
+                    outcome: None,
+                    created_at: now - Duration::days(6),
+                    updated_at: now - Duration::minutes(40),
+                },
+            ];
+            self.proposal_sync_states.insert(
+                Platform::Mostaql,
+                ProposalSyncState {
+                    platform: Platform::Mostaql,
+                    auth_status: ProposalSyncAuthStatus::Ok,
+                    last_attempted_at: Some(now - Duration::minutes(14)),
+                    last_synced_at: Some(now - Duration::minutes(14)),
+                    last_error: None,
+                    available_bids: Some(8),
+                    active_projects_count: Some(1),
+                    quota_fetched_at: Some(now - Duration::minutes(14)),
+                    quota_warning: None,
+                },
+            );
+            self.sync_proposal_note_editor_for_selection();
         }
         if self.personas.is_empty() {
             self.personas = vec![
@@ -1684,6 +1800,7 @@ impl AppState {
         self.drain_ai_async_result();
         self.drain_bridge_async_result();
         self.drain_gemini_test_async_result();
+        self.drain_proposal_sync_results();
         self.sanitize_analytics_profile_selection();
         self.reload_ai_from_store();
         if let Ok(tpls) = engine.store.list_default_templates() {
@@ -1792,6 +1909,7 @@ impl AppState {
             || self.applications_search_query.focused
             || self.inline_editor_focused
             || self.note_editor.focused
+            || self.proposal_note_editor.focused
     }
 
     /// Dismisses only the topmost open overlay (delete confirm before editor modal,
@@ -2148,6 +2266,16 @@ impl AppState {
             }
             return false;
         }
+        if !self.flush_active_proposal_note() {
+            if let Some(pid) = self.proposal_note_id {
+                self.selected_sent_id = Some(pid);
+                self.proposal_notes_expanded = true;
+            }
+            if let Some(ref reopen) = self.reopen_window {
+                reopen();
+            }
+            return false;
+        }
         if let Some(editor) = self.any_explicit_editor_dirty() {
             self.open_unsaved_dialog(editor, PendingAction::QuitApp);
             if let Some(ref reopen) = self.reopen_window {
@@ -2321,7 +2449,7 @@ impl AppState {
     }
 
     pub(crate) fn set_sidebar_view_force(&mut self, view: SidebarView) {
-        if !self.flush_active_note() {
+        if !self.flush_active_note() || !self.flush_active_proposal_note() {
             return;
         }
         self.sidebar_view = view;
@@ -2335,7 +2463,7 @@ impl AppState {
 
     /// Switches the active Inbox tab and flushes any deferred arrivals cleanly (#34).
     pub fn set_inbox_tab(&mut self, tab: InboxTab) {
-        if !self.flush_active_note() {
+        if !self.flush_active_note() || !self.flush_active_proposal_note() {
             return;
         }
         self.inbox_tab = tab;
@@ -2344,7 +2472,7 @@ impl AppState {
 
     /// Toggles the sidebar platform filter and flushes any deferred arrivals cleanly (#34).
     pub fn toggle_platform_filter(&mut self, platform: Platform) {
-        if !self.flush_active_note() {
+        if !self.flush_active_note() || !self.flush_active_proposal_note() {
             return;
         }
         self.platform_filter = if self.platform_filter == Some(platform) {
@@ -2358,7 +2486,7 @@ impl AppState {
 
     /// Updates the Inbox project type filter and flushes any deferred arrivals cleanly (#34).
     pub fn set_project_type_filter(&mut self, filter: ProjectTypeFilter) {
-        if !self.flush_active_note() {
+        if !self.flush_active_note() || !self.flush_active_proposal_note() {
             return;
         }
         self.project_type_filter = filter;
@@ -2766,10 +2894,9 @@ impl AppState {
         self.dry_run = dry_run_profile(&profile, &self.all_jobs_archive, 8);
     }
 
-    /// Computes `(bookmarked, applications)` sidebar counts in a single pass over `self.jobs`.
+    /// Computes `(bookmarked, applications)` sidebar counts.
     pub fn sidebar_counts(&self) -> (usize, usize) {
         let mut bookmarked = 0usize;
-        let mut applications = 0usize;
         for j in &self.jobs {
             if j.is_hidden {
                 continue;
@@ -2777,10 +2904,12 @@ impl AppState {
             if j.is_bookmarked {
                 bookmarked += 1;
             }
-            if j.is_applied {
-                applications += 1;
-            }
         }
+        let applications = self
+            .sent_applications
+            .iter()
+            .filter(|p| !p.is_hidden)
+            .count();
         (bookmarked, applications)
     }
 
@@ -2931,7 +3060,7 @@ impl AppState {
 
     /// Clears the Inbox/Bookmarked search box and immediately restores normal view ordering.
     pub fn clear_search(&mut self) {
-        if !self.flush_active_note() {
+        if !self.flush_active_note() || !self.flush_active_proposal_note() {
             return;
         }
         self.search_query = TextEdit::new("");
@@ -2953,7 +3082,7 @@ impl AppState {
 
         if let Some(engine) = &self.engine {
             let sent = engine.store.search_proposals(
-                false,
+                self.sent_show_hidden,
                 self.platform_filter,
                 &self.applications_search_query.text,
             );
@@ -2976,12 +3105,18 @@ impl AppState {
             let sent = self
                 .sent_applications
                 .iter()
-                .filter(|p| !p.is_hidden)
+                .filter(|p| self.sent_show_hidden || !p.is_hidden)
                 .filter(|p| self.platform_filter.is_none_or(|pf| pf == p.platform))
                 .filter(|p| {
                     let mut extra = p.skills.clone();
                     if let Some(ext) = &p.external_job_id {
                         extra.push(ext.clone());
+                    }
+                    if let Some(notes) = &p.notes {
+                        extra.push(notes.clone());
+                    }
+                    if let Some(raw_status) = &p.raw_status {
+                        extra.push(raw_status.clone());
                     }
                     let hay = build_search_text_norm(
                         &p.project_title,
@@ -3106,35 +3241,58 @@ impl AppState {
         }
     }
 
-    /// Drives the `#30` 600ms debounced auto-save timer on Rune's poll clock (#35).
+    /// Drives the `#30` 600ms debounced auto-save timers on Rune's poll clock (#35, #13).
     pub fn poll_note_autosave(&mut self, now: f64, tx: &mut Tx) -> bool {
+        let mut dirty = false;
         if self.note_autosave_needs_arm {
             self.note_autosave_needs_arm = false;
             if self.is_note_dirty() {
                 let due = now + NOTE_AUTOSAVE_DEBOUNCE_SECS;
                 self.note_autosave_due = Some(due);
                 tx.wake_at_key(NOTE_WAKE_KEY, due);
-                return true;
+                dirty = true;
+            } else {
+                self.note_autosave_due = None;
+                tx.cancel_wake(NOTE_WAKE_KEY);
             }
-            self.note_autosave_due = None;
+        } else if let Some(due) = self.note_autosave_due {
+            if now >= due {
+                self.note_autosave_due = None;
+                tx.cancel_wake(NOTE_WAKE_KEY);
+                self.flush_active_note();
+                dirty = true;
+            } else {
+                tx.wake_at_key(NOTE_WAKE_KEY, due);
+            }
+        } else {
             tx.cancel_wake(NOTE_WAKE_KEY);
-            return false;
         }
 
-        let Some(due) = self.note_autosave_due else {
-            tx.cancel_wake(NOTE_WAKE_KEY);
-            return false;
-        };
-
-        if now >= due {
-            self.note_autosave_due = None;
-            tx.cancel_wake(NOTE_WAKE_KEY);
-            self.flush_active_note();
-            return true;
+        if self.proposal_note_autosave_needs_arm {
+            self.proposal_note_autosave_needs_arm = false;
+            if self.is_proposal_note_dirty() {
+                let due = now + NOTE_AUTOSAVE_DEBOUNCE_SECS;
+                self.proposal_note_autosave_due = Some(due);
+                tx.wake_at_key(PROPOSAL_NOTE_WAKE_KEY, due);
+                dirty = true;
+            } else {
+                self.proposal_note_autosave_due = None;
+                tx.cancel_wake(PROPOSAL_NOTE_WAKE_KEY);
+            }
+        } else if let Some(due) = self.proposal_note_autosave_due {
+            if now >= due {
+                self.proposal_note_autosave_due = None;
+                tx.cancel_wake(PROPOSAL_NOTE_WAKE_KEY);
+                self.flush_active_proposal_note();
+                dirty = true;
+            } else {
+                tx.wake_at_key(PROPOSAL_NOTE_WAKE_KEY, due);
+            }
+        } else {
+            tx.cancel_wake(PROPOSAL_NOTE_WAKE_KEY);
         }
 
-        tx.wake_at_key(NOTE_WAKE_KEY, due);
-        false
+        dirty
     }
 
     /// Toggles the collapsible Private notes section on the reading pane (#30).
@@ -3197,6 +3355,28 @@ impl AppState {
         for app in &mut self.sent_applications {
             if app.job_id == Some(job_id) {
                 app.notes = saved.clone();
+            }
+        }
+        if let Some(results) = &mut self.applications_search_results_sent {
+            for app in results.iter_mut() {
+                if app.job_id == Some(job_id) {
+                    app.notes = saved.clone();
+                }
+            }
+        }
+        if let Some(pid) = self.proposal_note_id
+            && self
+                .sent_applications
+                .iter()
+                .any(|p| p.id == pid && p.job_id == Some(job_id))
+            && matches!(
+                self.proposal_note_save_state,
+                NoteSaveState::Clean | NoteSaveState::Saved
+            )
+        {
+            self.proposal_note_editor = TextEdit::new(saved.as_deref().unwrap_or(""));
+            if saved.is_some() {
+                self.proposal_notes_expanded = true;
             }
         }
         self.note_save_error = None;
@@ -3374,6 +3554,7 @@ impl AppState {
         self.pending_toasts.push(ToastItem {
             message: message.into(),
             undo_job_id,
+            undo_proposal_id: None,
             persistent: false,
             copy_and_open: None,
             open_templates_tab: false,
@@ -4457,7 +4638,7 @@ impl AppState {
             );
             return;
         }
-        if !self.flush_active_note() {
+        if !self.flush_active_note() || !self.flush_active_proposal_note() {
             return;
         }
         self.sidebar_view = SidebarView::Analytics;

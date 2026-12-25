@@ -200,6 +200,7 @@ fn main() {
         app_state.url_launcher = Arc::new(radar_desktop::SystemUrlLauncher);
         app_state.bridge_dispatch = Some(Arc::new(bridge_server.clone()));
         app_state.prefill_transport = Some(Arc::new(bridge_server.clone()));
+        app_state.auth_fetch_port = Some(Arc::new(bridge_server.clone()));
         app_state.bridge_server = Some(bridge_server.clone());
         app_state.ai_http_transport = Some(transport);
         app_state.reload_ai_from_store();
@@ -660,8 +661,20 @@ fn main() {
                 s.sidebar_view = radar_desktop::ui::state::SidebarView::Applications;
                 s.applications_tab = radar_desktop::ui::state::ApplicationsTab::Sent;
             }),
+            ("applications-light", |s: &mut AppState| {
+                s.seed_demo_data();
+                s.theme_mode = ThemeMode::Light;
+                s.sidebar_view = radar_desktop::ui::state::SidebarView::Applications;
+                s.applications_tab = radar_desktop::ui::state::ApplicationsTab::Sent;
+            }),
             ("applications-drafts", |s: &mut AppState| {
                 s.seed_demo_data();
+                s.sidebar_view = radar_desktop::ui::state::SidebarView::Applications;
+                s.applications_tab = radar_desktop::ui::state::ApplicationsTab::Drafts;
+            }),
+            ("applications-drafts-light", |s: &mut AppState| {
+                s.seed_demo_data();
+                s.theme_mode = ThemeMode::Light;
                 s.sidebar_view = radar_desktop::ui::state::SidebarView::Applications;
                 s.applications_tab = radar_desktop::ui::state::ApplicationsTab::Drafts;
             }),
@@ -669,6 +682,22 @@ fn main() {
                 s.seed_demo_data();
                 s.sent_applications.clear();
                 s.all_drafts.clear();
+                s.proposal_sync_states = radar_core::Platform::ALL
+                    .into_iter()
+                    .map(|p| (p, radar_core::ProposalSyncState::not_connected(p)))
+                    .collect();
+                s.sidebar_view = radar_desktop::ui::state::SidebarView::Applications;
+                s.applications_tab = radar_desktop::ui::state::ApplicationsTab::Sent;
+            }),
+            ("applications-empty-light", |s: &mut AppState| {
+                s.seed_demo_data();
+                s.theme_mode = ThemeMode::Light;
+                s.sent_applications.clear();
+                s.all_drafts.clear();
+                s.proposal_sync_states = radar_core::Platform::ALL
+                    .into_iter()
+                    .map(|p| (p, radar_core::ProposalSyncState::not_connected(p)))
+                    .collect();
                 s.sidebar_view = radar_desktop::ui::state::SidebarView::Applications;
                 s.applications_tab = radar_desktop::ui::state::ApplicationsTab::Sent;
             }),
@@ -953,6 +982,7 @@ fn main() {
                                     s.push_toast_item(radar_desktop::ui::state::ToastItem {
                                         message,
                                         undo_job_id: None,
+                                        undo_proposal_id: None,
                                         persistent: true,
                                         copy_and_open: Some((proposal_text, job_url)),
                                         open_templates_tab: false,

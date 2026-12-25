@@ -3,8 +3,9 @@ use crate::actions::{
     apply_bridge_fallback, dispatch_bridge_with_fallback,
 };
 use crate::ui::state::{
-    AppState, InFlightDraftMeta, PromptTemplateEditorState, ProposalComposerState,
-    SystemPromptEditorState,
+    AppState, ApplicationsTab, InFlightDraftMeta, NOTE_AUTOSAVE_DEBOUNCE_SECS, NoteSaveState,
+    PromptTemplateEditorState, ProposalComposerState, ProposalSyncAsyncEvent,
+    SystemPromptEditorState, ToastItem,
 };
 use crate::ui::unsaved::{
     DirtyEditor, PendingAction, PromptTemplateSnapshot, SystemPromptSnapshot, UnsavedEditorKind,
@@ -12,10 +13,12 @@ use crate::ui::unsaved::{
 use chrono::Utc;
 use radar_core::{
     BridgeTarget, DEFAULT_GEMINI_MODEL_ID, DraftStatus, ExecutionMode, GeminiRequest,
-    MAX_STYLE_EXAMPLES, PromptTemplate, ProposalDraft, ProposalRecord, build_bridge_prompt,
+    MAX_STYLE_EXAMPLES, Platform, PromptTemplate, ProposalDraft, ProposalOutcome, ProposalRecord,
+    ProposalStatus, ProposalSyncOutcome, ProposalSyncState, build_bridge_prompt,
     generate_with_gemini, render_prompt, render_prompt_with_examples_and_persona,
     select_style_examples, test_gemini_connection,
 };
+use radar_storage::normalize_note;
 use rune::TextEdit;
 
 impl AppState {
@@ -57,8 +60,24 @@ impl AppState {
         if let Ok(last_tpl) = engine.store.get_last_used_template_id() {
             self.last_used_template_id = last_tpl;
         }
-        if let Ok(props) = engine.store.list_proposals(false) {
+        if let Ok(props) = engine.store.list_proposals(true) {
             self.sent_applications = props;
+        }
+        if let Ok(states) = engine.store.list_proposal_sync_states() {
+            for st in states {
+                self.proposal_sync_states.insert(st.platform, st);
+            }
+        }
+        if !self.is_proposal_note_dirty()
+            && self.proposal_note_save_state != NoteSaveState::SaveFailed
+        {
+            let cur_id = self.proposal_note_id;
+            if let Some(pid) = cur_id {
+                let saved = self.stored_note_for_proposal(pid);
+                self.proposal_note_editor = TextEdit::new(saved.as_deref().unwrap_or(""));
+            } else {
+                self.sync_proposal_note_editor_for_selection();
+            }
         }
         if let Ok(drafts) = engine.store.list_drafts() {
             self.all_drafts = drafts;
@@ -1008,14 +1027,390 @@ impl AppState {
         true
     }
 
-    pub fn delete_submitted_proposal(&mut self, id: i64) {
-        if let Some(engine) = &self.engine {
-            let _ = engine.store.delete_proposal(id);
-            self.reload_ai_from_store();
-        } else {
-            self.sent_applications.retain(|p| p.id != id);
+    pub fn set_applications_tab(&mut self, tab: ApplicationsTab) {
+        if self.applications_tab == tab {
+            return;
         }
-        self.push_toast("Application removed", None);
+        if !self.flush_active_proposal_note() {
+            return;
+        }
+        self.applications_tab = tab;
+    }
+
+    pub fn set_applications_platform_filter(&mut self, platform: Option<Platform>) {
+        if self.platform_filter == platform {
+            return;
+        }
+        if !self.flush_active_proposal_note() {
+            return;
+        }
+        self.platform_filter = platform;
+        self.refresh_applications_search();
+        self.sync_proposal_note_editor_for_selection();
+    }
+
+    pub fn set_sent_status_filter(&mut self, status: Option<ProposalStatus>) {
+        if self.sent_status_filter == status {
+            return;
+        }
+        if !self.flush_active_proposal_note() {
+            return;
+        }
+        self.sent_status_filter = status;
+        self.sync_proposal_note_editor_for_selection();
+    }
+
+    pub fn toggle_sent_show_hidden(&mut self) {
+        if !self.flush_active_proposal_note() {
+            return;
+        }
+        self.sent_show_hidden = !self.sent_show_hidden;
+        if self.applications_search_results_sent.is_some() {
+            self.refresh_applications_search();
+        }
+        self.sync_proposal_note_editor_for_selection();
+    }
+
+    pub fn select_sent_proposal(&mut self, id: i64) {
+        if self.selected_sent_id != Some(id) && !self.flush_active_proposal_note() {
+            return;
+        }
+        self.selected_sent_id = Some(id);
+        self.sync_proposal_note_editor_for_selection();
+    }
+
+    pub fn stored_note_for_proposal(&self, proposal_id: i64) -> Option<String> {
+        self.sent_applications
+            .iter()
+            .chain(self.applications_search_results_sent.iter().flatten())
+            .find(|p| p.id == proposal_id)
+            .and_then(|p| p.notes.clone())
+    }
+
+    pub fn is_proposal_note_dirty(&self) -> bool {
+        let Some(pid) = self.proposal_note_id else {
+            return false;
+        };
+        normalize_note(&self.proposal_note_editor.text) != self.stored_note_for_proposal(pid)
+    }
+
+    pub fn sync_proposal_note_editor_for_selection(&mut self) {
+        let target_id = self
+            .selected_sent_id
+            .filter(|id| {
+                self.sent_applications
+                    .iter()
+                    .any(|p| p.id == *id && (self.sent_show_hidden || !p.is_hidden))
+            })
+            .or_else(|| {
+                self.sent_applications
+                    .iter()
+                    .find(|p| {
+                        (self.sent_show_hidden || !p.is_hidden)
+                            && self.platform_filter.is_none_or(|pf| pf == p.platform)
+                            && self.sent_status_filter.is_none_or(|sf| sf == p.status)
+                    })
+                    .map(|p| p.id)
+            });
+        if self.proposal_note_id == target_id {
+            return;
+        }
+        self.proposal_note_id = target_id;
+        let saved = target_id.and_then(|pid| self.stored_note_for_proposal(pid));
+        self.proposal_notes_expanded = saved.is_some();
+        self.proposal_note_editor = TextEdit::new(saved.as_deref().unwrap_or(""));
+        self.proposal_note_save_state = NoteSaveState::Clean;
+        self.proposal_note_save_error = None;
+        self.proposal_note_autosave_due = None;
+        self.proposal_note_autosave_needs_arm = false;
+    }
+
+    pub fn on_proposal_note_editor_changed(&mut self) {
+        if self.is_proposal_note_dirty() {
+            self.proposal_note_save_state = NoteSaveState::Unsaved;
+            self.proposal_note_save_error = None;
+            self.proposal_note_autosave_due = Some(self.last_clock + NOTE_AUTOSAVE_DEBOUNCE_SECS);
+            self.proposal_note_autosave_needs_arm = true;
+        } else {
+            self.proposal_note_save_state = NoteSaveState::Clean;
+            self.proposal_note_save_error = None;
+            self.proposal_note_autosave_due = None;
+            self.proposal_note_autosave_needs_arm = false;
+        }
+    }
+
+    pub fn toggle_proposal_notes_expanded(&mut self) {
+        self.proposal_notes_expanded = !self.proposal_notes_expanded;
+    }
+
+    /// Persists the Sent proposal private note immediately following ADR 0001 C11:
+    /// linked proposals write straight to `jobs.notes` and synchronize Inbox state in memory.
+    pub fn flush_active_proposal_note(&mut self) -> bool {
+        self.proposal_note_autosave_due = None;
+        self.proposal_note_autosave_needs_arm = false;
+        let Some(pid) = self.proposal_note_id else {
+            self.proposal_note_save_state = NoteSaveState::Clean;
+            self.proposal_note_save_error = None;
+            return true;
+        };
+        let normalized = normalize_note(&self.proposal_note_editor.text);
+        let current = self.stored_note_for_proposal(pid);
+        if normalized == current && self.proposal_note_save_state != NoteSaveState::SaveFailed {
+            if matches!(
+                self.proposal_note_save_state,
+                NoteSaveState::Unsaved | NoteSaveState::Saving
+            ) {
+                self.proposal_note_save_state = NoteSaveState::Clean;
+            }
+            self.proposal_note_save_error = None;
+            return true;
+        }
+
+        self.proposal_note_save_state = NoteSaveState::Saving;
+        let saved = if let Some(engine) = &self.engine {
+            match engine
+                .store
+                .update_proposal_note(pid, &self.proposal_note_editor.text)
+            {
+                Ok(val) => val,
+                Err(err) => {
+                    self.proposal_note_save_error = Some(err.to_string());
+                    self.proposal_note_save_state = NoteSaveState::SaveFailed;
+                    return false;
+                }
+            }
+        } else {
+            normalized
+        };
+
+        let linked_job_id = self
+            .sent_applications
+            .iter()
+            .find(|p| p.id == pid)
+            .and_then(|p| p.job_id);
+        if let Some(p) = self.sent_applications.iter_mut().find(|p| p.id == pid) {
+            p.notes = saved.clone();
+        }
+        if let Some(results) = &mut self.applications_search_results_sent
+            && let Some(p) = results.iter_mut().find(|p| p.id == pid)
+        {
+            p.notes = saved.clone();
+        }
+        if let Some(jid) = linked_job_id {
+            if let Some(job) = self.jobs.iter_mut().find(|j| j.id == jid) {
+                job.notes = saved.clone();
+            }
+            if let Some(results) = &mut self.search_results
+                && let Some(job) = results.iter_mut().find(|j| j.id == jid)
+            {
+                job.notes = saved.clone();
+            }
+            for p in &mut self.sent_applications {
+                if p.job_id == Some(jid) {
+                    p.notes = saved.clone();
+                }
+            }
+            if self.note_job_id == Some(jid)
+                && matches!(
+                    self.note_save_state,
+                    NoteSaveState::Clean | NoteSaveState::Saved
+                )
+            {
+                self.note_editor = TextEdit::new(saved.as_deref().unwrap_or(""));
+                if saved.is_some() {
+                    self.notes_expanded = true;
+                }
+            }
+        }
+        self.proposal_note_save_error = None;
+        self.proposal_note_save_state = NoteSaveState::Saved;
+        true
+    }
+
+    pub fn hide_sent_proposal(&mut self, id: i64) {
+        if self.proposal_note_id == Some(id) && !self.flush_active_proposal_note() {
+            return;
+        }
+        if let Some(p) = self.sent_applications.iter_mut().find(|p| p.id == id) {
+            p.is_hidden = true;
+        }
+        if let Some(engine) = &self.engine {
+            let _ = engine.store.set_proposal_hidden(id, true);
+        }
+        if self.applications_search_results_sent.is_some() {
+            self.refresh_applications_search();
+        }
+        self.sync_proposal_note_editor_for_selection();
+        self.push_toast_item(ToastItem {
+            message: "Application hidden".to_string(),
+            undo_job_id: None,
+            undo_proposal_id: Some(id),
+            persistent: false,
+            copy_and_open: None,
+            open_templates_tab: false,
+        });
+    }
+
+    pub fn restore_sent_proposal(&mut self, id: i64) {
+        if let Some(p) = self.sent_applications.iter_mut().find(|p| p.id == id) {
+            p.is_hidden = false;
+        }
+        if let Some(engine) = &self.engine {
+            let _ = engine.store.set_proposal_hidden(id, false);
+        }
+        if self.applications_search_results_sent.is_some() {
+            self.refresh_applications_search();
+        }
+        self.selected_sent_id = Some(id);
+        self.sync_proposal_note_editor_for_selection();
+        self.dismiss_all_toasts();
+        self.push_toast("Application restored", None);
+    }
+
+    pub fn toggle_sent_proposal_pinned(&mut self, id: i64) {
+        let Some(next) = self
+            .sent_applications
+            .iter_mut()
+            .find(|p| p.id == id)
+            .map(|p| {
+                p.is_pinned = !p.is_pinned;
+                p.is_pinned
+            })
+        else {
+            return;
+        };
+        if let Some(results) = &mut self.applications_search_results_sent
+            && let Some(p) = results.iter_mut().find(|p| p.id == id)
+        {
+            p.is_pinned = next;
+        }
+        if let Some(engine) = &self.engine {
+            let _ = engine.store.set_proposal_pinned(id, next);
+        }
+        self.push_toast(
+            if next {
+                "Pinned proposal"
+            } else {
+                "Unpinned proposal"
+            },
+            None,
+        );
+    }
+
+    pub fn set_sent_proposal_outcome(&mut self, id: i64, outcome: Option<ProposalOutcome>) {
+        if let Some(p) = self.sent_applications.iter_mut().find(|p| p.id == id) {
+            p.outcome = outcome;
+        }
+        if let Some(results) = &mut self.applications_search_results_sent
+            && let Some(p) = results.iter_mut().find(|p| p.id == id)
+        {
+            p.outcome = outcome;
+        }
+        if let Some(engine) = &self.engine {
+            let _ = engine.store.set_proposal_outcome(id, outcome);
+        }
+        let msg = match outcome {
+            Some(o) => format!("Outcome set to {}", o.display_name()),
+            None => "Outcome cleared".to_string(),
+        };
+        self.push_toast(msg, None);
+    }
+
+    /// Triggers an on-demand Mostaql proposal sync via `#14`'s `auth_fetch`.
+    pub fn sync_proposals_now(&mut self) {
+        let platform = Platform::Mostaql;
+        if self.proposal_sync_in_flight.contains(&platform) {
+            return;
+        }
+        let Some(port) = self.auth_fetch_port.clone() else {
+            self.push_toast(
+                "Connect the Radar Companion extension to sync Mostaql bids.",
+                None,
+            );
+            return;
+        };
+        if !port.is_connected() {
+            self.push_toast(
+                "Extension offline — open your browser with Radar Companion to sync.",
+                None,
+            );
+            return;
+        }
+        let (Some(engine), Some(rt)) = (self.engine.clone(), self.tokio_handle.clone()) else {
+            self.push_toast("Proposal sync is unavailable in preview mode.", None);
+            return;
+        };
+
+        self.proposal_sync_in_flight.insert(platform);
+        let slot = std::sync::Arc::clone(&self.proposal_sync_results);
+        rt.spawn(async move {
+            let res = crate::proposal_sync::sync_mostaql_proposals(
+                port.as_ref(),
+                &engine.store,
+                Utc::now(),
+            )
+            .await;
+            slot.lock().expect("proposal sync results mutex").push(
+                ProposalSyncAsyncEvent::Finished {
+                    platform,
+                    result: res,
+                },
+            );
+            engine.notify_ui();
+        });
+    }
+
+    pub fn drain_proposal_sync_results(&mut self) -> bool {
+        let batch = {
+            let mut guard = self
+                .proposal_sync_results
+                .lock()
+                .expect("proposal sync results mutex");
+            std::mem::take(&mut *guard)
+        };
+        if batch.is_empty() {
+            return false;
+        }
+        for event in batch {
+            let ProposalSyncAsyncEvent::Finished { platform, result } = event;
+            self.proposal_sync_in_flight.remove(&platform);
+            match result {
+                Ok(run) => {
+                    self.proposal_sync_states.insert(platform, run.sync_state);
+                    self.reload_ai_from_store();
+                    if self.applications_search_results_sent.is_some() {
+                        self.refresh_applications_search();
+                    }
+                    let msg = match run.outcome {
+                        ProposalSyncOutcome::Full => format!(
+                            "Synced {} ({} new, {} updated)",
+                            platform.display_name(),
+                            run.ingest.inserted,
+                            run.ingest.updated
+                        ),
+                        ProposalSyncOutcome::Partial { warning } => {
+                            format!("Partial sync: {warning}")
+                        }
+                        ProposalSyncOutcome::AuthExpired { reason } => {
+                            format!("Session expired: {reason}")
+                        }
+                        ProposalSyncOutcome::Failed { error } => {
+                            format!("Sync failed: {error}")
+                        }
+                    };
+                    self.push_toast(msg, None);
+                }
+                Err(err) => {
+                    let st = self
+                        .proposal_sync_states
+                        .entry(platform)
+                        .or_insert_with(|| ProposalSyncState::not_connected(platform));
+                    st.last_error = Some(err.clone());
+                    self.push_toast(format!("Sync failed: {err}"), None);
+                }
+            }
+        }
+        true
     }
 
     pub fn delete_draft(&mut self, id: i64) {

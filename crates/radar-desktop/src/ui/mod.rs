@@ -110,6 +110,7 @@ pub fn handle_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     match ev.key {
         Key::Command('w') => {
             s.flush_active_note();
+            s.flush_active_proposal_note();
             tx.close_window();
             return true;
         }
@@ -160,6 +161,7 @@ pub fn poll(s: &mut AppState, now: f64, tx: &mut Tx) -> bool {
     let prefill_drained = s.drain_prefill_async_results();
     let test_drained = s.drain_gemini_test_async_result();
     let storage_drained = s.drain_storage_async_results();
+    let proposals_synced = s.drain_proposal_sync_results();
     let toasts_dirty = s.poll_toasts(now, tx);
     let note_dirty = s.poll_note_autosave(now, tx);
     if s.take_quit_now_request() {
@@ -174,6 +176,7 @@ pub fn poll(s: &mut AppState, now: f64, tx: &mut Tx) -> bool {
         || prefill_drained
         || test_drained
         || storage_drained
+        || proposals_synced
         || toasts_dirty
         || note_dirty
 }
@@ -405,6 +408,11 @@ fn build_toasts(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
         if let Some(undo_id) = entry.options.undo_job_id {
             toast = toast.action(k, "Undo", true, move |st: &mut AppState, _| {
                 st.undo_hide_job(undo_id);
+            });
+        }
+        if let Some(undo_pid) = entry.options.undo_proposal_id {
+            toast = toast.action(k, "Undo", true, move |st: &mut AppState, _| {
+                st.restore_sent_proposal(undo_pid);
             });
         }
         if let Some((ref body, ref url)) = entry.options.copy_and_open {
@@ -882,7 +890,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     };
 
     let workspace = match s.sidebar_view {
-        SidebarView::Applications => applications::view(s, k, compact),
+        SidebarView::Applications => applications::view(s, cx, k, compact, &mut layer),
         SidebarView::Analytics => analytics::view(s, k, compact, &mut layer),
         SidebarView::Inbox | SidebarView::Bookmarked | SidebarView::Tracked => {
             inbox::view(s, cx, k, compact, integrated, &mut layer)

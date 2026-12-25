@@ -3,6 +3,7 @@ pub mod bridge;
 pub mod desktop_sink;
 pub mod engine;
 pub mod notification_prefill;
+pub mod proposal_sync;
 pub mod secrets;
 pub mod signalr_client;
 pub mod sync_client;
@@ -28,6 +29,10 @@ pub use engine::{
 pub use notification_prefill::{
     NotificationClickRoute, NotificationPrefillDeps, NotificationPrefillOutcome,
     classify_notification_click, handle_notification_prefill,
+};
+pub use proposal_sync::{
+    AuthFetchFuture, AuthFetchPort, MOSTAQL_BIDS_MAX_PAGES, ProposalSyncRunResult,
+    sync_mostaql_proposals,
 };
 pub use secrets::{BRIDGE_TOKEN_SLOT, GEMINI_API_KEY_SLOT, SecretStore, generate_bridge_token};
 pub use signalr_client::{

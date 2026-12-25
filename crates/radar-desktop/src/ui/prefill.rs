@@ -856,6 +856,7 @@ impl AppState {
                 self.push_toast_item(ToastItem {
                     message: reason,
                     undo_job_id: None,
+                    undo_proposal_id: None,
                     persistent: true,
                     copy_and_open: Some((proposal_text.to_string(), job_url.to_string())),
                     open_templates_tab: false,
@@ -868,6 +869,7 @@ impl AppState {
                 self.push_toast_item(ToastItem {
                     message: reason,
                     undo_job_id: None,
+                    undo_proposal_id: None,
                     persistent: true,
                     copy_and_open: Some((proposal_text.to_string(), job_url.to_string())),
                     open_templates_tab: false,
@@ -881,6 +883,7 @@ impl AppState {
             message: "No Prefill template matches this job and no global default is set."
                 .to_string(),
             undo_job_id: None,
+            undo_proposal_id: None,
             persistent: true,
             copy_and_open: None,
             open_templates_tab: true,
