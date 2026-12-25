@@ -655,8 +655,8 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>, k: &Kit, compact: bool, integra
                     "No bookmarked jobs",
                     "Bookmark a listing to save it here.",
                 ),
-                SidebarView::Applications => {
-                    unreachable!("Applications routed to applications::view")
+                SidebarView::Applications | SidebarView::Analytics => {
+                    unreachable!("Applications and Analytics routed to dedicated views")
                 }
                 SidebarView::Inbox => match s.inbox_tab {
                     InboxTab::Unread => (

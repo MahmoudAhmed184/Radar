@@ -1,4 +1,5 @@
 pub mod ai_actions;
+pub mod analytics;
 pub mod applications;
 pub mod composer;
 pub mod filters;
@@ -47,10 +48,17 @@ pub fn poll(s: &mut AppState, now: f64, tx: &mut Tx) -> bool {
     let drained = s.drain_test_notification_result();
     let detail_drained = s.drain_detail_refresh_results();
     let ai_drained = s.drain_ai_async_result();
+    let analytics_drained = s.drain_analytics_async_result();
     let bridge_drained = s.drain_bridge_async_result();
     let test_drained = s.drain_gemini_test_async_result();
     let toasts_dirty = s.poll_toasts(now, tx);
-    drained || detail_drained || ai_drained || bridge_drained || test_drained || toasts_dirty
+    drained
+        || detail_drained
+        || ai_drained
+        || analytics_drained
+        || bridge_drained
+        || test_drained
+        || toasts_dirty
 }
 
 fn build_delete_confirm_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
@@ -149,11 +157,20 @@ fn build_command_palette(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
             key: "cmd-go-applications",
             label: "Go to Applications",
             glyph: &ic::CIRCLE_CHECK,
-            keys: &["G", "A"],
+            keys: &["G", "P"],
             action: |st| {
                 st.sidebar_view = SidebarView::Applications;
                 st.cmd_palette_open = false;
                 st.refresh_applications_search();
+            },
+        },
+        CmdEntry {
+            key: "cmd-go-analytics",
+            label: "Go to Analytics",
+            glyph: &ic::WINDOW_ANALYTICS,
+            keys: &["G", "A"],
+            action: |st| {
+                st.open_analytics();
             },
         },
     ];
@@ -358,6 +375,13 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         .on_select(|st: &mut AppState, _| {
             st.sidebar_view = SidebarView::Applications;
             st.refresh_applications_search();
+        });
+
+    let analytics_row = SidebarRow::new("Analytics")
+        .icon(&ic::WINDOW_ANALYTICS)
+        .selected(s.sidebar_view == SidebarView::Analytics)
+        .on_select(|st: &mut AppState, _| {
+            st.open_analytics();
         });
 
     // Collapsible Filters section with + button and per-row ⋯ native Menu.
@@ -671,6 +695,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         .child(inbox_row.build(k).key("nav-inbox"))
         .child(bookmarked_row.build(k).key("nav-bookmarked"))
         .child(applications_row.build(k).key("nav-applications"))
+        .child(analytics_row.build(k).key("nav-analytics"))
         .child(el().h(12.0).a11y_hidden())
         .section(filters_section)
         .child(el().h(12.0).a11y_hidden())
@@ -683,10 +708,10 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         sidebar
     };
 
-    let workspace = if s.sidebar_view == SidebarView::Applications {
-        applications::view(s, k, compact)
-    } else {
-        inbox::view(s, cx, k, compact, integrated)
+    let workspace = match s.sidebar_view {
+        SidebarView::Applications => applications::view(s, k, compact),
+        SidebarView::Analytics => analytics::view(s, k, compact, &mut layer),
+        SidebarView::Inbox | SidebarView::Bookmarked => inbox::view(s, cx, k, compact, integrated),
     };
 
     let mut split_builder = SplitView::new(workspace)

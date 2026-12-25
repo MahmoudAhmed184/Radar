@@ -6,17 +6,18 @@ use radar_desktop::{DesktopEngine, RuneNotificationTraySink, SecretStore};
 use radar_storage::DesktopStore;
 use rune::{App, AppSpec, Key, KeyEvent, Titlebar, Tray, TrayEvent, TrayItem, TraySpec, Tx};
 use rune_notify::{Click, Identity};
+use std::cell::RefCell;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use tokio::sync::watch;
 
 const APP_ID: &str = "dev.radar.desktop";
-static INIT_STATE: OnceLock<Mutex<Option<AppState>>> = OnceLock::new();
+thread_local! {
+    static INIT_STATE: RefCell<Option<AppState>> = const { RefCell::new(None) };
+}
 
 fn init_app_state() -> AppState {
-    if let Some(cell) = INIT_STATE.get()
-        && let Some(s) = cell.lock().expect("init state mutex").take()
-    {
+    if let Some(s) = INIT_STATE.with(|cell| cell.borrow_mut().take()) {
         return s;
     }
     let mut s = AppState::empty();
@@ -253,7 +254,9 @@ fn main() {
         rt_opt = Some(rt);
     }
 
-    let _ = INIT_STATE.set(Mutex::new(init_state_cell));
+    INIT_STATE.with(|cell| {
+        *cell.borrow_mut() = init_state_cell;
+    });
 
     let spec = AppSpec::<AppState> {
         min_size: Some((920.0, 580.0)),
@@ -601,6 +604,26 @@ fn main() {
                 s.search_query = rune::TextEdit::new("rust");
                 s.search_results = Some(Vec::new());
                 s.search_error = Some("SQLite error: malformed inverted index".to_string());
+            }),
+            ("analytics", |s: &mut AppState| {
+                s.seed_analytics_demo_data();
+            }),
+            ("analytics-light", |s: &mut AppState| {
+                s.seed_analytics_demo_data();
+                s.theme_mode = ThemeMode::Light;
+            }),
+            ("analytics-empty", |s: &mut AppState| {
+                s.jobs.clear();
+                s.profiles.clear();
+                s.refresh_unread_count();
+                s.open_analytics();
+            }),
+            ("analytics-empty-light", |s: &mut AppState| {
+                s.jobs.clear();
+                s.profiles.clear();
+                s.refresh_unread_count();
+                s.theme_mode = ThemeMode::Light;
+                s.open_analytics();
             }),
         ],
         ..AppSpec::new(

@@ -25,11 +25,13 @@ use radar_core::{
     is_within_cairo_window, render_sanitized_health_report_json, validate_hhmm_pair,
 };
 use radar_storage::{
-    JobListFilter, PlatformPreference, build_search_text_norm, parse_search_query,
+    AnalyticsQuery, AnalyticsReport, AnalyticsScope, AnalyticsTimeRange, JobListFilter,
+    PlatformPreference, PostingTimeMode, ProfilePipelineRow, TrendMode,
+    build_analytics_report_in_memory, build_search_text_norm, parse_search_query,
 };
 use rune::{TextEdit, Tx, WakeKey};
 use rune_kit::shell::PaneState;
-use rune_kit::{SelectState, ToastEffect, ToastEvent, ToastStack};
+use rune_kit::{SelectState, SortDir, TableState, ToastEffect, ToastEvent, ToastStack};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{
     Arc, Mutex,
@@ -48,6 +50,116 @@ pub enum SidebarView {
     Inbox,
     Bookmarked,
     Applications,
+    Analytics,
+}
+
+/// Independent state backing the read-only Analytics view (#17, ADR 0001 C6/C7).
+pub struct AnalyticsState {
+    pub time_range: AnalyticsTimeRange,
+    pub scope: AnalyticsScope,
+    /// Optional selected enabled filter profile ID (reset to `None` when disabled/deleted).
+    pub profile_id: Option<i64>,
+    /// Independent from `AppState::platform_filter` so Inbox Sources never couples with Analytics.
+    pub platform: Option<Platform>,
+    pub trend_mode: TrendMode,
+    pub posting_time_mode: PostingTimeMode,
+    pub report: Option<AnalyticsReport>,
+    pub loading: bool,
+    pub error: Option<String>,
+    /// Monotonic generation ID used to discard stale background query results.
+    pub generation_id: u64,
+    pub async_result: AnalyticsAsyncResultSlot,
+    pub profile_select: SelectState,
+    pub platform_select: SelectState,
+    pub profile_table_state: TableState,
+    pub sorted_profiles: Vec<ProfilePipelineRow>,
+    pub trend_hover: Option<usize>,
+    pub platform_hover: Option<usize>,
+    pub budget_hover: Option<usize>,
+    pub posting_hover: Option<usize>,
+    pub category_hover: Option<usize>,
+    pub skill_hover: Option<usize>,
+}
+
+impl AnalyticsState {
+    pub fn new() -> Self {
+        let mut profile_table_state = TableState::new();
+        profile_table_state.set_sort("matched", SortDir::Descending);
+        Self {
+            time_range: AnalyticsTimeRange::default(),
+            scope: AnalyticsScope::default(),
+            profile_id: None,
+            platform: None,
+            trend_mode: TrendMode::default(),
+            posting_time_mode: PostingTimeMode::default(),
+            report: None,
+            loading: false,
+            error: None,
+            generation_id: 0,
+            async_result: Arc::new(Mutex::new(None)),
+            profile_select: SelectState::default(),
+            platform_select: SelectState::default(),
+            profile_table_state,
+            sorted_profiles: Vec::new(),
+            trend_hover: None,
+            platform_hover: None,
+            budget_hover: None,
+            posting_hover: None,
+            category_hover: None,
+            skill_hover: None,
+        }
+    }
+
+    pub fn sync_table_rows(&mut self) {
+        let Some(report) = &self.report else {
+            self.sorted_profiles.clear();
+            self.profile_table_state.clear_selection();
+            return;
+        };
+        let mut rows = report.profiles.clone();
+        let (sort_col, sort_dir) = self
+            .profile_table_state
+            .sort()
+            .unwrap_or(("matched", SortDir::Descending));
+        sort_profile_pipeline_rows(&mut rows, sort_col, sort_dir);
+        self.sorted_profiles = rows;
+        self.profile_table_state.clear_selection();
+        if let Some(pid) = report.query.profile_id {
+            self.profile_table_state.select(pid.to_string());
+        }
+    }
+}
+
+impl Default for AnalyticsState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+pub fn sort_profile_pipeline_rows(rows: &mut [ProfilePipelineRow], col: &str, dir: SortDir) {
+    rows.sort_by(|a, b| {
+        // Always keep disabled profiles pinned at the bottom of the table (#17).
+        b.enabled.cmp(&a.enabled).then_with(|| {
+            let ord = match col {
+                "profile" => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
+                "matched" => a.matched.cmp(&b.matched),
+                "match_pct" => a
+                    .match_rate_pct
+                    .unwrap_or(-1.0)
+                    .total_cmp(&b.match_rate_pct.unwrap_or(-1.0)),
+                "read" => a.read.cmp(&b.read),
+                "bookmarked" => a.bookmarked.cmp(&b.bookmarked),
+                "proposals" => a.proposals.cmp(&b.proposals),
+                _ => a.matched.cmp(&b.matched),
+            };
+            let sorted = dir.apply(ord);
+            if sorted.is_eq() {
+                a.name.cmp(&b.name)
+            } else {
+                sorted
+            }
+        })
+    });
 }
 
 /// Filter pills displayed directly under search on the Inbox view.
@@ -253,6 +365,8 @@ impl ProfileDraft {
 }
 
 pub(crate) type AiAsyncResultSlot = Arc<Mutex<Option<(i64, Result<String, String>)>>>;
+pub(crate) type AnalyticsAsyncResultSlot =
+    Arc<Mutex<Option<(u64, Result<AnalyticsReport, String>)>>>;
 pub(crate) type GeminiTestAsyncResultSlot = Arc<Mutex<Option<Result<(), String>>>>;
 pub(crate) type BridgeAsyncResultSlot =
     Arc<Mutex<Option<(Option<i64>, BridgeTarget, String, BridgeDispatchResult)>>>;
@@ -384,6 +498,9 @@ pub struct AppState {
     pub(crate) ai_async_result: AiAsyncResultSlot,
     pub(crate) gemini_test_async_result: GeminiTestAsyncResultSlot,
     pub(crate) bridge_async_result: BridgeAsyncResultSlot,
+
+    // Read-only Analytics page state (#17)
+    pub analytics: AnalyticsState,
 }
 
 impl AppState {
@@ -522,6 +639,7 @@ impl AppState {
             ai_async_result: Arc::new(Mutex::new(None)),
             gemini_test_async_result: Arc::new(Mutex::new(None)),
             bridge_async_result: Arc::new(Mutex::new(None)),
+            analytics: AnalyticsState::new(),
         }
     }
 
@@ -1087,6 +1205,7 @@ impl AppState {
         self.drain_ai_async_result();
         self.drain_bridge_async_result();
         self.drain_gemini_test_async_result();
+        self.sanitize_analytics_profile_selection();
         self.reload_ai_from_store();
         if !self.applications_search_query.text.trim().is_empty() {
             self.refresh_applications_search();
@@ -1364,7 +1483,7 @@ impl AppState {
         match self.sidebar_view {
             SidebarView::Bookmarked => JobListFilter::Bookmarked,
             SidebarView::Applications => JobListFilter::Proposals,
-            SidebarView::Inbox => match self.inbox_tab {
+            SidebarView::Inbox | SidebarView::Analytics => match self.inbox_tab {
                 InboxTab::Inbox => JobListFilter::Inbox,
                 InboxTab::Unread => JobListFilter::Unread,
                 InboxTab::All => JobListFilter::AllVisible,
@@ -1379,7 +1498,7 @@ impl AppState {
         let view_ok = match self.sidebar_view {
             SidebarView::Bookmarked => j.is_bookmarked,
             SidebarView::Applications => j.is_applied,
-            SidebarView::Inbox => match self.inbox_tab {
+            SidebarView::Inbox | SidebarView::Analytics => match self.inbox_tab {
                 InboxTab::Inbox => !has_active_filters || j.is_matched,
                 InboxTab::Unread => !j.is_read && (!has_active_filters || j.is_matched),
                 InboxTab::All => true,
@@ -1866,6 +1985,10 @@ impl AppState {
             self.ensure_valid_selection();
             self.recompute_dry_run();
         }
+        self.sanitize_analytics_profile_selection();
+        if self.sidebar_view == SidebarView::Analytics {
+            self.refresh_analytics();
+        }
         self.push_toast(
             format!("{name} {}", if enabled { "enabled" } else { "disabled" }),
             None,
@@ -1893,6 +2016,10 @@ impl AppState {
             self.refresh_unread_count();
             self.ensure_valid_selection();
             self.recompute_dry_run();
+        }
+        self.sanitize_analytics_profile_selection();
+        if self.sidebar_view == SidebarView::Analytics {
+            self.refresh_analytics();
         }
         self.push_toast(format!("Deleted \"{name}\""), None);
     }
@@ -2350,6 +2477,505 @@ impl AppState {
             format!("{} restored to server", platform.display_name())
         };
         self.push_toast(msg, None);
+    }
+
+    // --- Analytics page actions (#17, ADR 0001 C6/C7) ---
+
+    /// Opens the Analytics page and triggers a fresh query over the full local archive.
+    pub fn open_analytics(&mut self) {
+        self.sidebar_view = SidebarView::Analytics;
+        self.cmd_palette_open = false;
+        self.filter_menu_id = None;
+        self.refresh_analytics();
+    }
+
+    /// Resets the selected Analytics filter profile to `All profiles` (`None`) if it was
+    /// disabled or deleted so stale IDs are never queried (#17).
+    pub fn sanitize_analytics_profile_selection(&mut self) -> bool {
+        let Some(selected_id) = self.analytics.profile_id else {
+            return false;
+        };
+        let still_enabled = self
+            .profiles
+            .iter()
+            .any(|p| p.id == selected_id && p.enabled);
+        if !still_enabled {
+            self.analytics.profile_id = None;
+            return true;
+        }
+        false
+    }
+
+    pub fn set_analytics_time_range(&mut self, range: AnalyticsTimeRange) {
+        if self.analytics.time_range == range {
+            return;
+        }
+        self.analytics.time_range = range;
+        self.analytics.trend_hover = None;
+        self.analytics.platform_hover = None;
+        self.analytics.budget_hover = None;
+        self.analytics.posting_hover = None;
+        self.analytics.category_hover = None;
+        self.analytics.skill_hover = None;
+        self.refresh_analytics();
+    }
+
+    pub fn set_analytics_scope(&mut self, scope: AnalyticsScope) {
+        if self.analytics.scope == scope {
+            return;
+        }
+        self.analytics.scope = scope;
+        self.analytics.trend_hover = None;
+        self.refresh_analytics();
+    }
+
+    pub fn set_analytics_profile(&mut self, profile_id: Option<i64>) {
+        let next = profile_id.filter(|&id| self.profiles.iter().any(|p| p.id == id && p.enabled));
+        if self.analytics.profile_id == next {
+            return;
+        }
+        self.analytics.profile_id = next;
+        self.analytics.trend_hover = None;
+        self.refresh_analytics();
+    }
+
+    pub fn set_analytics_platform(&mut self, platform: Option<Platform>) {
+        if self.analytics.platform == platform {
+            return;
+        }
+        self.analytics.platform = platform;
+        self.analytics.trend_hover = None;
+        self.analytics.platform_hover = None;
+        self.analytics.budget_hover = None;
+        self.analytics.posting_hover = None;
+        self.analytics.category_hover = None;
+        self.analytics.skill_hover = None;
+        self.refresh_analytics();
+    }
+
+    pub fn set_analytics_trend_mode(&mut self, mode: TrendMode) {
+        self.analytics.trend_mode = mode;
+        self.analytics.trend_hover = None;
+    }
+
+    pub fn set_analytics_posting_time_mode(&mut self, mode: PostingTimeMode) {
+        self.analytics.posting_time_mode = mode;
+        self.analytics.posting_hover = None;
+    }
+
+    pub fn sort_analytics_profiles(&mut self, col: &str, dir: SortDir) {
+        self.analytics.profile_table_state.set_sort(col, dir);
+        sort_profile_pipeline_rows(&mut self.analytics.sorted_profiles, col, dir);
+    }
+
+    /// Runs the Analytics aggregate query off the UI thread (when a live `DesktopEngine` is
+    /// attached) using a monotonic generation ID so stale results are discarded.
+    /// In headless preview mode (no engine), runs the identical SQLite query in memory.
+    pub fn refresh_analytics(&mut self) {
+        self.sanitize_analytics_profile_selection();
+        self.analytics.generation_id = self.analytics.generation_id.wrapping_add(1);
+        let gen_id = self.analytics.generation_id;
+        let query = AnalyticsQuery {
+            range: self.analytics.time_range,
+            scope: self.analytics.scope,
+            profile_id: self.analytics.profile_id,
+            platform: self.analytics.platform,
+            now_utc: Utc::now(),
+        };
+
+        if let Some(engine) = self.engine.clone() {
+            self.analytics.loading = true;
+            self.analytics.error = None;
+            let slot = Arc::clone(&self.analytics.async_result);
+            std::thread::Builder::new()
+                .name("radar-analytics".to_string())
+                .spawn(move || {
+                    let res = engine
+                        .store
+                        .query_analytics(&query)
+                        .map_err(|err| err.to_string());
+                    *slot.lock().expect("analytics result mutex") = Some((gen_id, res));
+                    engine.notify_ui();
+                })
+                .expect("failed to spawn analytics query thread");
+        } else {
+            self.analytics.loading = false;
+            match build_analytics_report_in_memory(&self.jobs, &self.profiles, &query) {
+                Ok(report) => {
+                    self.analytics.error = None;
+                    self.analytics.report = Some(report);
+                    self.analytics.sync_table_rows();
+                }
+                Err(err) => {
+                    self.analytics.error = Some(err.to_string());
+                }
+            }
+        }
+    }
+
+    /// Drains a completed background Analytics result, discarding it if a newer request
+    /// has already advanced `analytics.generation_id`.
+    pub fn drain_analytics_async_result(&mut self) -> bool {
+        let completed = self
+            .analytics
+            .async_result
+            .lock()
+            .expect("analytics result mutex")
+            .take();
+        let Some((gen_id, res)) = completed else {
+            return false;
+        };
+        if gen_id != self.analytics.generation_id {
+            return false;
+        }
+        self.analytics.loading = false;
+        match res {
+            Ok(report) => {
+                // Keep profile selection synchronized if DB disabled/deleted it mid-flight.
+                self.analytics.profile_id = report.query.profile_id;
+                self.analytics.error = None;
+                self.analytics.report = Some(report);
+                self.analytics.sync_table_rows();
+            }
+            Err(err) => {
+                self.analytics.error = Some(err);
+            }
+        }
+        true
+    }
+
+    /// Populates realistic multi-day archive data for Analytics snapshot scenes.
+    pub fn seed_analytics_demo_data(&mut self) {
+        self.seed_demo_data();
+        let now = Utc::now();
+        // Add one disabled profile so the table demonstrates bottom-pinned Disabled rows.
+        self.profiles.push(FilterProfile {
+            id: 3,
+            name: "Legacy WordPress".to_string(),
+            enabled: false,
+            platforms: vec![Platform::Mostaql],
+            categories: Vec::new(),
+            allow_missing_category: true,
+            project_type_filter: ProjectTypeFilter::All,
+            include_keywords: vec!["wordpress".into()],
+            include_mode: KeywordMode::Any,
+            exclude_keywords: Vec::new(),
+            tags: Vec::new(),
+            min_budget: None,
+            max_budget: None,
+            allow_missing_budget: true,
+            max_offers: None,
+        });
+
+        type DemoSeedRow = (
+            i64,
+            Platform,
+            &'static str,
+            Option<(f64, f64, &'static str)>,
+            Option<&'static str>,
+            &'static str,
+            &'static [&'static str],
+            bool,
+            bool,
+            bool,
+            bool,
+            &'static [i64],
+        );
+        let extra: &[DemoSeedRow] = &[
+            (
+                10,
+                Platform::Mostaql,
+                "2026-01",
+                Some((250.0, 500.0, "USD")),
+                None,
+                "برمجة، تطوير المواقع والتطبيقات",
+                &["Rust", "SQLite", "Backend"],
+                true,
+                true,
+                false,
+                false,
+                &[1],
+            ),
+            (
+                11,
+                Platform::Mostaql,
+                "2026-02",
+                Some((1000.0, 2500.0, "USD")),
+                None,
+                "برمجة، تطوير المواقع والتطبيقات",
+                &["rust", "TypeScript", "API"],
+                true,
+                false,
+                true,
+                true,
+                &[1],
+            ),
+            (
+                12,
+                Platform::Mostaql,
+                "2026-03",
+                Some((100.0, 250.0, "USD")),
+                None,
+                "ذكاء اصطناعي وتعلم الآلة",
+                &["Python", "LLM", "RAG"],
+                true,
+                true,
+                false,
+                false,
+                &[2],
+            ),
+            (
+                13,
+                Platform::Mostaql,
+                "2026-04",
+                Some((50.0, 100.0, "USD")),
+                None,
+                "تصميم، فيديو وصوتيات",
+                &["UI/UX", "Figma"],
+                false,
+                false,
+                false,
+                false,
+                &[],
+            ),
+            (
+                14,
+                Platform::Mostaql,
+                "2026-05",
+                None,
+                Some("500 EUR"),
+                "برمجة، تطوير المواقع والتطبيقات",
+                &["Backend", "Docker"],
+                false,
+                false,
+                false,
+                false,
+                &[],
+            ),
+            (
+                15,
+                Platform::Khamsat,
+                "2026-06",
+                None,
+                None,
+                "community_requests",
+                &[],
+                true,
+                true,
+                false,
+                false,
+                &[2],
+            ),
+            (
+                16,
+                Platform::Khamsat,
+                "2026-07",
+                None,
+                None,
+                "community_requests",
+                &[],
+                false,
+                false,
+                false,
+                false,
+                &[],
+            ),
+            (
+                17,
+                Platform::Khamsat,
+                "2026-08",
+                None,
+                None,
+                "برمجة",
+                &[],
+                true,
+                true,
+                true,
+                false,
+                &[1, 2],
+            ),
+            (
+                18,
+                Platform::Nafezly,
+                "2026-09",
+                Some((400.0, 800.0, "USD")),
+                None,
+                "برمجة، تطوير المواقع والتطبيقات",
+                &["React", "TypeScript", "SQL"],
+                true,
+                true,
+                false,
+                true,
+                &[1, 2],
+            ),
+            (
+                19,
+                Platform::Nafezly,
+                "2026-10",
+                Some((150.0, 300.0, "USD")),
+                None,
+                "تطوير التطبيقات",
+                &["Flutter", "REST API"],
+                false,
+                false,
+                false,
+                false,
+                &[],
+            ),
+            (
+                20,
+                Platform::Nafezly,
+                "2026-11",
+                Some((2600.0, 4000.0, "USD")),
+                None,
+                "برمجة، تطوير المواقع والتطبيقات",
+                &["Rust", "PostgreSQL", "Docker"],
+                true,
+                true,
+                true,
+                true,
+                &[1, 2],
+            ),
+            (
+                21,
+                Platform::Kafiil,
+                "2026-12",
+                Some((60.0, 90.0, "USD")),
+                None,
+                "تطوير الويب",
+                &["PHP", "Laravel"],
+                false,
+                false,
+                false,
+                false,
+                &[],
+            ),
+            (
+                22,
+                Platform::Kafiil,
+                "2026-13",
+                Some((200.0, 400.0, "USD")),
+                None,
+                "قواعد البيانات",
+                &["sql", "PostgreSQL", "تحليل بيانات"],
+                true,
+                false,
+                false,
+                false,
+                &[2],
+            ),
+            (
+                23,
+                Platform::Kafiil,
+                "2026-14",
+                None,
+                None,
+                "خدمات عامة",
+                &[],
+                false,
+                false,
+                false,
+                false,
+                &[],
+            ),
+            (
+                24,
+                Platform::Mostaql,
+                "2026-15",
+                Some((750.0, 1250.0, "USD")),
+                None,
+                "ذكاء اصطناعي وتعلم الآلة",
+                &["Python", "تحليل البيانات", "SQL"],
+                true,
+                true,
+                false,
+                false,
+                &[2],
+            ),
+            (
+                25,
+                Platform::Mostaql,
+                "2026-16",
+                Some((20.0, 40.0, "USD")),
+                None,
+                "كتابة ومحتوى",
+                &["Copywriting"],
+                false,
+                false,
+                false,
+                true,
+                &[],
+            ),
+        ];
+
+        for (
+            idx,
+            &(
+                id,
+                platform,
+                ext_id,
+                budget,
+                budget_raw,
+                cat,
+                skills,
+                matched,
+                read,
+                bookmarked,
+                applied,
+                profs,
+            ),
+        ) in extra.iter().enumerate()
+        {
+            let days_ago = (idx as i64 * 2) % 27;
+            let hours_ago = (idx as i64 * 5) % 22;
+            let ts = now - Duration::days(days_ago) - Duration::hours(hours_ago);
+            let (bmin, bmax, cur) = match budget {
+                Some((lo, hi, c)) => (Some(lo), Some(hi), Some(c.to_string())),
+                None if budget_raw.is_some() => (None, None, Some("EUR".to_string())),
+                None => (None, None, None),
+            };
+            self.jobs.push(DesktopJob {
+                id,
+                server_seq_id: Some(100 + id),
+                source: JobSource::Server,
+                job: ScrapedJob {
+                    platform,
+                    external_id: ext_id.to_string(),
+                    title: format!("Sample job #{id}"),
+                    description: "Sample analytics seed job".to_string(),
+                    url: format!("https://example.com/{id}"),
+                    budget_min: bmin,
+                    budget_max: bmax,
+                    currency: cur,
+                    budget_raw: budget_raw.map(ToOwned::to_owned),
+                    category: Some(cat.to_string()),
+                    skills: skills.iter().map(|s| (*s).to_string()).collect(),
+                    offers_count: Some((idx % 12) as u32 + 1),
+                    project_type: Some(ProjectType::Fixed),
+                    renew_every: None,
+                    renew_raw: None,
+                    duration_raw: None,
+                    duration_days: None,
+                    project_status: None,
+                    client_metrics_json: None,
+                    posted_at: Some(ts),
+                    posted_raw: None,
+                    scraped_at: ts,
+                },
+                is_read: read,
+                is_bookmarked: bookmarked,
+                is_applied: applied,
+                is_hidden: idx == 3, // include soft-hidden job to reflect real totals
+                is_matched: matched,
+                matched_profile_ids: profs.to_vec(),
+                notification_state: NotificationState::NotMatched,
+                detail_status: DetailFetchStatus::Ready,
+                detail_fetched_at: Some(ts),
+                detail_last_attempt_at: None,
+                detail_error: None,
+            });
+        }
+        self.open_analytics();
     }
 
     /// Returns the active `PlatformHealth` record for `plat` and whether local scraping owns it.
