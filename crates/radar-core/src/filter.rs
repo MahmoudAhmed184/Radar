@@ -18,7 +18,7 @@ const CAT_TRAINING_AND_SUPPORT: &[JobCategory] = &[
     JobCategory::SupportDataEntry,
 ];
 
-fn normalize_category(raw: &str) -> String {
+pub fn normalize_category(raw: &str) -> String {
     let norm = normalize_text(raw);
     if norm.is_empty() {
         return norm;

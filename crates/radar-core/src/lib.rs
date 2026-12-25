@@ -7,6 +7,7 @@ pub mod health_report;
 pub mod model;
 pub mod platforms;
 pub mod proposal;
+pub mod quick_apply;
 pub mod schedule;
 pub mod scraper_engine;
 pub mod seams;
@@ -24,7 +25,7 @@ pub use browser_fallback::{
 pub use data_transfer::*;
 pub use filter::{
     CompiledProfile, dry_run_profile, evaluate_compiled_profiles, evaluate_profile,
-    evaluate_profiles, map_job_categories,
+    evaluate_profiles, map_job_categories, normalize_category,
 };
 pub use gemini::{
     GeminiError, GeminiErrorCategory, GeminiRequest, GeminiResponse, build_gemini_body,
@@ -38,6 +39,7 @@ pub use health_report::{
 pub use model::*;
 pub use platforms::{PlatformParser, is_anti_bot_block, parser_for};
 pub use proposal::*;
+pub use quick_apply::*;
 pub use schedule::{
     compute_backoff, is_within_cairo_window, next_cairo_window_start_utc,
     next_jittered_poll_interval, parse_hhmm_minutes, resolve_cairo_local_datetime,
