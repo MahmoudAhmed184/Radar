@@ -344,44 +344,90 @@ jobs:
               if warnings:
                   print(f"ERROR [{scene}] layout/tree warnings: {warnings}")
                   failed = True
+              def in_viewport(x, y, w, h):
+                  return x >= -0.5 and y >= -0.5 and x + w <= 1280.5 and y + h <= 800.5
+
+              def unpack_rect(rect):
+                  if isinstance(rect, dict):
+                      return (
+                          rect.get("x", 0),
+                          rect.get("y", 0),
+                          rect.get("w", rect.get("width", 0)),
+                          rect.get("h", rect.get("height", 0)),
+                      )
+                  if isinstance(rect, list) and len(rect) == 4:
+                      return tuple(rect)
+                  return None
+
               oob = []
+              clipped_oob = 0
               zero_interactive = []
 
-              def walk(node):
+              elements = data.get("elements") or []
+              clip_paths = []
+              for el in elements:
+                  if el.get("clips") is True:
+                      parsed = unpack_rect(el.get("rect"))
+                      if parsed and in_viewport(*parsed):
+                          path = el.get("path")
+                          if isinstance(path, str):
+                              clip_paths.append(path)
+
+              def is_clipped(path):
+                  return isinstance(path, str) and any(path.startswith(cp + "/") for cp in clip_paths)
+
+              for el in elements:
+                  if not isinstance(el, dict):
+                      continue
+                  parsed = unpack_rect(el.get("rect"))
+                  key = el.get("key")
+                  role = el.get("role")
+                  label = el.get("label")
+                  if parsed:
+                      x, y, w, h = parsed
+                      if not in_viewport(x, y, w, h):
+                          if is_clipped(el.get("path")):
+                              clipped_oob += 1
+                          else:
+                              oob.append((key, role, label, (x, y, w, h)))
+                      if role in ("button", "tab", "switch", "checkbox") and (w <= 0 or h <= 0):
+                          zero_interactive.append((key, role, label))
+
+              def walk_a11y(node, clip_ok=False):
+                  clipped = 0
                   if isinstance(node, dict):
-                      rect = node.get("rect") or node.get("bounds") or node.get("layout")
+                      parsed = unpack_rect(node.get("bounds"))
                       key = node.get("key")
                       role = node.get("role")
-                      label = node.get("label")
-                      if isinstance(rect, dict):
-                          x = rect.get("x", 0)
-                          y = rect.get("y", 0)
-                          w = rect.get("w", rect.get("width", 0))
-                          h = rect.get("h", rect.get("height", 0))
-                          if x < -0.5 or y < -0.5 or x + w > 1280.5 or y + h > 800.5:
-                              oob.append((key, role, label, (x, y, w, h)))
+                      label = node.get("label") or node.get("name")
+                      in_vp = False
+                      if parsed:
+                          x, y, w, h = parsed
+                          in_vp = in_viewport(x, y, w, h)
+                          if not in_vp:
+                              if clip_ok:
+                                  clipped += 1
+                              else:
+                                  oob.append((key, role, label, (x, y, w, h)))
                           if role in ("button", "tab", "switch", "checkbox") and (w <= 0 or h <= 0):
                               zero_interactive.append((key, role, label))
-                      elif isinstance(rect, list) and len(rect) == 4:
-                          x, y, w, h = rect
-                          if x < -0.5 or y < -0.5 or x + w > 1280.5 or y + h > 800.5:
-                              oob.append((key, role, label, (x, y, w, h)))
-                          if role in ("button", "tab", "switch", "checkbox") and (w <= 0 or h <= 0):
-                              zero_interactive.append((key, role, label))
-                      for v in node.values():
-                          walk(v)
+                      next_clip_ok = clip_ok or ("clips" in (node.get("states") or []) and in_vp)
+                      for ch in node.get("children") or []:
+                          clipped += walk_a11y(ch, next_clip_ok)
                   elif isinstance(node, list):
                       for item in node:
-                          walk(item)
+                          clipped += walk_a11y(item, clip_ok)
+                  return clipped
 
-              walk(data)
+              clipped_oob += walk_a11y(data.get("accessibility"))
               if oob:
                   print(f"ERROR [{scene}] out-of-bounds nodes: {oob[:8]}")
                   failed = True
               if zero_interactive:
                   print(f"ERROR [{scene}] zero-size interactive controls: {zero_interactive[:8]}")
                   failed = True
-              print(f"OK [{scene}]: png={png.stat().st_size}B warnings=0 oob=0 zero_interactive=0")
+              if not warnings and not oob and not zero_interactive:
+                  print(f"OK [{scene}]: png={png.stat().st_size}B warnings=0 oob=0 clipped_oob={clipped_oob} zero_interactive=0")
 
           if failed:
               raise SystemExit(1)
