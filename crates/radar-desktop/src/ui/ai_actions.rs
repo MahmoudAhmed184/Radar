@@ -1318,6 +1318,9 @@ impl AppState {
 
     /// Triggers an on-demand proposal sync via `#14`'s `auth_fetch` for the currently filtered
     /// platform, or across all enabled marketplaces when "All platforms" is selected.
+    /// If the browser is closed, launches it straight onto the first marketplace URL, syncs all
+    /// platforms concurrently, and closes the launched temporary tab (or browser if no other tabs
+    /// remain) as soon as syncing finishes — matching Propose's browser lifecycle.
     pub fn sync_proposals_now(&mut self) {
         let targets: Vec<Platform> = if let Some(platform) = self.platform_filter {
             vec![platform]
@@ -1346,6 +1349,7 @@ impl AppState {
             return;
         }
 
+        let bridge_srv = self.bridge_server.clone();
         let Some(port) = self.auth_fetch_port.clone() else {
             self.push_toast(
                 "Connect the Radar Companion extension to sync submitted proposals.",
@@ -1353,7 +1357,7 @@ impl AppState {
             );
             return;
         };
-        if !port.is_connected() {
+        if bridge_srv.is_none() && !port.is_connected() {
             self.push_toast(
                 "Extension offline — open your browser with Radar Companion to sync.",
                 None,
@@ -1365,39 +1369,84 @@ impl AppState {
             return;
         };
 
+        if !port.is_connected() {
+            self.push_toast("Waiting for Radar Companion…", None);
+        }
         for &platform in &pending {
             self.proposal_sync_in_flight.insert(platform);
         }
         let slot = std::sync::Arc::clone(&self.proposal_sync_results);
         let gate = self.proposal_sync_gate.clone();
+        let launch_url = crate::proposal_sync::primary_sync_launch_url(pending[0]);
+
         rt.spawn(async move {
+            let mut launched_tab = false;
+            if let Some(ref srv) = bridge_srv
+                && !srv.is_connected()
+            {
+                let (connected, did_launch) = srv.ensure_connected_or_launch(launch_url).await;
+                launched_tab = did_launch;
+                if !connected {
+                    for platform in pending {
+                        slot.lock().expect("proposal sync results mutex").push(
+                            ProposalSyncAsyncEvent::Finished {
+                                platform,
+                                result: Err(
+                                    "Extension offline — open your browser with Radar Companion to sync."
+                                        .to_string(),
+                                ),
+                            },
+                        );
+                    }
+                    engine.notify_ui();
+                    return;
+                }
+            }
+
+            let mut join_set = tokio::task::JoinSet::new();
             for platform in pending {
-                let res = if let Some(_permit) = gate.try_acquire(platform) {
-                    crate::proposal_sync::sync_platform_proposals(
-                        platform,
-                        port.as_ref(),
-                        &engine.store,
-                        Utc::now(),
-                    )
-                    .await
-                } else {
-                    engine
-                        .store
-                        .get_proposal_sync_state(platform)
-                        .map(|sync_state| crate::proposal_sync::ProposalSyncRunResult {
-                            ingest: radar_core::IngestResult::default(),
-                            sync_state,
-                            outcome: ProposalSyncOutcome::Full,
-                        })
-                        .map_err(|e| e.to_string())
-                };
-                slot.lock().expect("proposal sync results mutex").push(
-                    ProposalSyncAsyncEvent::Finished {
-                        platform,
-                        result: res,
-                    },
-                );
-                engine.notify_ui();
+                let port_c = std::sync::Arc::clone(&port);
+                let store_c = engine.store.clone();
+                let gate_c = gate.clone();
+                join_set.spawn(async move {
+                    let res = if let Some(_permit) = gate_c.try_acquire(platform) {
+                        crate::proposal_sync::sync_platform_proposals(
+                            platform,
+                            port_c.as_ref(),
+                            &store_c,
+                            Utc::now(),
+                        )
+                        .await
+                    } else {
+                        store_c
+                            .get_proposal_sync_state(platform)
+                            .map(|sync_state| crate::proposal_sync::ProposalSyncRunResult {
+                                ingest: radar_core::IngestResult::default(),
+                                sync_state,
+                                outcome: ProposalSyncOutcome::Full,
+                            })
+                            .map_err(|e| e.to_string())
+                    };
+                    (platform, res)
+                });
+            }
+
+            while let Some(joined) = join_set.join_next().await {
+                if let Ok((platform, res)) = joined {
+                    slot.lock().expect("proposal sync results mutex").push(
+                        ProposalSyncAsyncEvent::Finished {
+                            platform,
+                            result: res,
+                        },
+                    );
+                    engine.notify_ui();
+                }
+            }
+
+            if launched_tab
+                && let Some(ref srv) = bridge_srv
+            {
+                srv.close_launched_tab(launch_url);
             }
         });
     }

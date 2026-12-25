@@ -711,6 +711,22 @@ async fn bridge_keepalive_does_not_corrupt_in_flight_slow_frame() {
         } if body == "<html>ok</html>"
     ));
 
+    // Verify close_launched_tab emits the expected control message on the active socket.
+    assert!(server.close_launched_tab("https://mostaql.com/dashboard/bids"));
+    let close_msg = loop {
+        let (op, bytes) = ws_read_frame(&mut ws).await;
+        if op == 0x1
+            && let Ok(msg) = serde_json::from_slice::<BridgeMessage>(&bytes)
+            && matches!(msg, BridgeMessage::CloseLaunchedTab { .. })
+        {
+            break msg;
+        }
+    };
+    assert!(matches!(
+        close_msg,
+        BridgeMessage::CloseLaunchedTab { ref url, .. } if url == "https://mostaql.com/dashboard/bids"
+    ));
+
     let _ = shutdown_tx.send(true);
     let _ = serve_handle.await;
 }

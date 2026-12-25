@@ -204,6 +204,26 @@ impl BridgeServer {
         }
     }
 
+    /// Instructs the companion extension to close the temporary tab that Radar desktop
+    /// cold-launched onto `url` (which also closes the browser if no other tabs exist).
+    pub fn close_launched_tab(&self, url: &str) -> bool {
+        let outbound = {
+            let inner = self.inner.lock().expect("bridge mutex");
+            inner.active.as_ref().map(|a| a.outbound.clone())
+        };
+        let Some(outbound) = outbound else {
+            return false;
+        };
+        let msg = BridgeMessage::CloseLaunchedTab {
+            protocol_version: BRIDGE_PROTOCOL_VERSION,
+            url: url.to_string(),
+        };
+        let Ok(json) = serde_json::to_string(&msg) else {
+            return false;
+        };
+        outbound.send(OutboundFrame::Text(json)).is_ok()
+    }
+
     /// Binds a TCP listener strictly on a loopback address. Non-loopback IPs are refused,
     /// and occupied ports return an explicit error (no random fallback port).
     pub async fn bind_loopback(ip: IpAddr, port: u16) -> Result<TcpListener, String> {

@@ -284,6 +284,10 @@ pub enum BridgeMessage {
         id: String,
         protocol_version: u32,
     },
+    CloseLaunchedTab {
+        protocol_version: u32,
+        url: String,
+    },
     AiGenerateResult {
         id: String,
         protocol_version: u32,
@@ -349,6 +353,9 @@ impl BridgeMessage {
             | BridgeMessage::Cancel {
                 protocol_version, ..
             }
+            | BridgeMessage::CloseLaunchedTab {
+                protocol_version, ..
+            }
             | BridgeMessage::AiGenerateResult {
                 protocol_version, ..
             }
@@ -370,6 +377,7 @@ impl BridgeMessage {
             BridgeMessage::Pong { .. } => "pong",
             BridgeMessage::Command { .. } => "command",
             BridgeMessage::Cancel { .. } => "cancel",
+            BridgeMessage::CloseLaunchedTab { .. } => "close_launched_tab",
             BridgeMessage::AiGenerateResult { .. } => "ai_generate_result",
             BridgeMessage::AuthFetchResult { .. } => "auth_fetch_result",
             BridgeMessage::AutofillProposalResult { .. } => "autofill_proposal_result",

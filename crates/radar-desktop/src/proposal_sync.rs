@@ -681,6 +681,16 @@ pub async fn sync_khamsat_proposals(
     })
 }
 
+/// Primary allowlisted authenticated URL used when launching a closed browser for proposal sync.
+pub fn primary_sync_launch_url(platform: Platform) -> &'static str {
+    match platform {
+        Platform::Mostaql => "https://mostaql.com/dashboard/bids",
+        Platform::Nafezly => "https://nafezly.com/my/offers/waiting",
+        Platform::Kafiil => "https://kafiil.com/project/my-bids",
+        Platform::Khamsat => "https://khamsat.com/requests",
+    }
+}
+
 /// Dispatches proposal sync for any of the four supported marketplaces (`#13`).
 pub async fn sync_platform_proposals(
     platform: Platform,
@@ -825,7 +835,7 @@ async fn run_auto_sync_cycle<I>(
 ) where
     I: IntoIterator<Item = Platform>,
 {
-    let mut changed = false;
+    let mut join_set = tokio::task::JoinSet::new();
     for platform in platforms {
         if !bridge.is_connected() {
             break;
@@ -834,23 +844,38 @@ async fn run_auto_sync_cycle<I>(
         if !force_even_if_recent && !should_auto_sync_platform(&engine.store, platform, now) {
             continue;
         }
-        let Some(_permit) = gate.try_acquire(platform) else {
+        let Some(permit) = gate.try_acquire(platform) else {
             debug!(platform = %platform.as_str(), "skipping auto proposal sync: already in flight");
             continue;
         };
-        match sync_platform_proposals(platform, bridge, &engine.store, now).await {
-            Ok(run) => {
-                info!(
-                    platform = %platform.as_str(),
-                    inserted = run.ingest.inserted,
-                    updated = run.ingest.updated,
-                    outcome = ?run.outcome,
-                    "background proposal sync finished"
-                );
-                changed = true;
-            }
-            Err(err) => {
-                warn!(platform = %platform.as_str(), error = %err, "background proposal sync error");
+        let store = engine.store.clone();
+        let port = bridge.clone();
+        join_set.spawn(async move {
+            let _permit = permit;
+            (
+                platform,
+                sync_platform_proposals(platform, &port, &store, now).await,
+            )
+        });
+    }
+
+    let mut changed = false;
+    while let Some(joined) = join_set.join_next().await {
+        if let Ok((platform, res)) = joined {
+            match res {
+                Ok(run) => {
+                    info!(
+                        platform = %platform.as_str(),
+                        inserted = run.ingest.inserted,
+                        updated = run.ingest.updated,
+                        outcome = ?run.outcome,
+                        "background proposal sync finished"
+                    );
+                    changed = true;
+                }
+                Err(err) => {
+                    warn!(platform = %platform.as_str(), error = %err, "background proposal sync error");
+                }
             }
         }
     }
