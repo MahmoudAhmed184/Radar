@@ -102,7 +102,7 @@ fn text_key(ch: &str) -> KeyEvent {
 }
 
 #[test]
-fn ai_split_button_menu_sink_edit_empty_state_and_manage_prompts() {
+fn prompt_split_button_menu_sink_edit_empty_state_and_manage_prompts() {
     let (mut state, sink) = init_demo_with_sink();
     // Ensure a non-default second system prompt exists so we can verify effective ID resolution.
     state.system_prompts.push(radar_core::SystemPrompt {
@@ -135,14 +135,14 @@ fn ai_split_button_menu_sink_edit_empty_state_and_manage_prompts() {
     rt.frame(0.0);
 
     // Split button, divider, chevron, and explicit tooltip are present.
-    assert!(has_elem(&rt, "ai-split"));
-    assert!(has_elem(&rt, "ai-split-divider"));
-    assert!(has_elem(&rt, "ai-split-btn"));
-    assert!(has_elem(&rt, "ai-menu-btn"));
+    assert!(has_elem(&rt, "prompt-split"));
+    assert!(has_elem(&rt, "prompt-split-divider"));
+    assert!(has_elem(&rt, "prompt-split-btn"));
+    assert!(has_elem(&rt, "prompt-menu-btn"));
     let main_label = rt
         .elements()
         .iter()
-        .find(|e| !e.exiting && e.key.as_deref() == Some("ai-split-btn"))
+        .find(|e| !e.exiting && e.key.as_deref() == Some("prompt-split-btn"))
         .and_then(|e| e.label.clone())
         .unwrap_or_default();
     assert!(
@@ -151,7 +151,7 @@ fn ai_split_button_menu_sink_edit_empty_state_and_manage_prompts() {
     );
 
     // Clicking main button invokes sink with resolved default system_prompt_id.
-    tap(&mut rt, "ai-split-btn");
+    tap(&mut rt, "prompt-split-btn");
     {
         let calls = sink.calls.lock().unwrap();
         assert_eq!(calls.len(), 1);
@@ -168,9 +168,9 @@ fn ai_split_button_menu_sink_edit_empty_state_and_manage_prompts() {
     assert!(!job.is_applied);
 
     // Open chevron menu and verify inline Edit opens editor WITHOUT invoking sink.
-    tap(&mut rt, "ai-menu-btn");
-    assert!(has_elem(&rt, "ai-menu-list"));
-    tap(&mut rt, &format!("ai-menu-tpl-edit-{tpl2_id}"));
+    tap(&mut rt, "prompt-menu-btn");
+    assert!(has_elem(&rt, "prompt-menu-list"));
+    tap(&mut rt, &format!("prompt-menu-tpl-edit-{tpl2_id}"));
     assert!(rt.state.tpl_editor.is_some());
     assert_eq!(rt.state.tpl_editor.as_ref().unwrap().id, Some(tpl2_id));
     assert_eq!(sink.calls.lock().unwrap().len(), 1);
@@ -179,8 +179,8 @@ fn ai_split_button_menu_sink_edit_empty_state_and_manage_prompts() {
     rt.frame(1.0 / 60.0);
 
     // Clicking template #2 row switches last_used_template_id and resolves override system_prompt_id = 99.
-    tap(&mut rt, "ai-menu-btn");
-    tap(&mut rt, &format!("ai-menu-tpl-{tpl2_id}"));
+    tap(&mut rt, "prompt-menu-btn");
+    tap(&mut rt, &format!("prompt-menu-tpl-{tpl2_id}"));
     assert_eq!(rt.state.last_used_template_id, Some(tpl2_id));
     {
         let calls = sink.calls.lock().unwrap();
@@ -192,7 +192,7 @@ fn ai_split_button_menu_sink_edit_empty_state_and_manage_prompts() {
 
     // Sink failure surfaces an error toast instead of a copy confirmation.
     *sink.fail_with.lock().unwrap() = Some("clipboard unavailable".into());
-    tap(&mut rt, "ai-split-btn");
+    tap(&mut rt, "prompt-split-btn");
     assert!(
         rt.state.toasts.entries().iter().any(|t| t
             .options
@@ -210,8 +210,8 @@ fn ai_split_button_menu_sink_edit_empty_state_and_manage_prompts() {
     *sink.fail_with.lock().unwrap() = None;
 
     // Manage prompts… jumps to Settings -> Drafting.
-    tap(&mut rt, "ai-menu-btn");
-    tap(&mut rt, "ai-menu-manage");
+    tap(&mut rt, "prompt-menu-btn");
+    tap(&mut rt, "prompt-menu-manage");
     assert!(rt.state.settings_open);
     assert_eq!(rt.state.settings_tab, SettingsTab::Drafting);
 
@@ -223,11 +223,11 @@ fn ai_split_button_menu_sink_edit_empty_state_and_manage_prompts() {
     let empty_label = rt
         .elements()
         .iter()
-        .find(|e| !e.exiting && e.key.as_deref() == Some("ai-split-btn"))
+        .find(|e| !e.exiting && e.key.as_deref() == Some("prompt-split-btn"))
         .and_then(|e| e.label.clone())
         .unwrap_or_default();
     assert_eq!(empty_label, "Add a prompt template");
-    tap(&mut rt, "ai-split-btn");
+    tap(&mut rt, "prompt-split-btn");
     assert!(rt.state.tpl_editor.is_some());
     assert_eq!(rt.state.tpl_editor.as_ref().unwrap().id, None);
 }
@@ -337,17 +337,17 @@ fn single_key_shortcuts_blocked_and_escape_dismisses_topmost_only() {
     let keys = ["j", "k", "b", "o", "a", "t"];
 
     // 1. Blocked when AI dropdown menu is open.
-    s.ai_menu_open = true;
+    s.prompt_menu_open = true;
     for k in keys {
         assert!(
             !handle_shortcut_key(&mut s, &text_key(k)),
-            "shortcut '{k}' should be blocked while ai_menu_open"
+            "shortcut '{k}' should be blocked while prompt_menu_open"
         );
     }
     assert_eq!(s.selected_job_id, Some(initial_id));
 
     // 2. Blocked when delete confirmation dialog is open (even with Settings behind it).
-    s.ai_menu_open = false;
+    s.prompt_menu_open = false;
     s.settings_open = true;
     s.confirm_delete_prompt_template = Some((1, "Standard".into()));
     for k in keys {

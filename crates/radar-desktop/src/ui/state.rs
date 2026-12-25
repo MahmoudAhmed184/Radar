@@ -245,7 +245,7 @@ pub struct ProposalComposerState {
     pub bridge_target: BridgeTarget,
     pub system_prompt_id: Option<i64>,
     pub template_id: Option<i64>,
-    pub include_past_proposals: bool,
+    pub include_style_examples: bool,
     pub selected_example_ids: Vec<i64>,
     pub body: TextEdit,
     pub user_edited: bool,
@@ -272,7 +272,7 @@ pub struct InFlightDraftMeta {
     pub system_prompt_id: Option<i64>,
     pub prompt_template_id: Option<i64>,
     pub prompt_snapshot: Option<String>,
-    pub past_proposal_ids: Vec<i64>,
+    pub style_example_ids: Vec<i64>,
     pub user_edited: bool,
 }
 
@@ -704,7 +704,7 @@ pub struct AppState {
     pub tpl_editor_sys_select: SelectState,
     pub confirm_delete_system_prompt: Option<(i64, String)>,
     pub confirm_delete_prompt_template: Option<(i64, String)>,
-    pub ai_menu_open: bool,
+    pub prompt_menu_open: bool,
     pub prompt_action_sink: Option<Arc<dyn PromptActionSink>>,
     pub secrets: SecretStore,
     pub clipboard: Arc<dyn ClipboardPort>,
@@ -911,7 +911,7 @@ impl AppState {
             tpl_editor_sys_select: SelectState::default(),
             confirm_delete_system_prompt: None,
             confirm_delete_prompt_template: None,
-            ai_menu_open: false,
+            prompt_menu_open: false,
             prompt_action_sink: None,
             secrets: SecretStore::in_memory(),
             clipboard: Arc::new(MemoryClipboard::new("")),
@@ -1272,7 +1272,7 @@ impl AppState {
                 error_reason: None,
                 expires_at: None,
                 user_edited: false,
-                past_proposal_ids: vec![1],
+                style_example_ids: vec![1],
                 linter_flags: vec![],
                 persona_id: None,
                 persona_name: None,
@@ -1743,7 +1743,7 @@ impl AppState {
     /// must be suppressed because a modal, dropdown menu, delete dialog, or text input is active (#21).
     pub fn should_block_single_key_shortcuts(&self) -> bool {
         self.has_open_modal()
-            || self.ai_menu_open
+            || self.prompt_menu_open
             || self.prefill_menu_open
             || self.filter_menu_id.is_some()
             || self.search_query.focused
@@ -1806,8 +1806,8 @@ impl AppState {
             self.cmd_palette_open = false;
             return true;
         }
-        if self.ai_menu_open {
-            self.ai_menu_open = false;
+        if self.prompt_menu_open {
+            self.prompt_menu_open = false;
             return true;
         }
         if self.prefill_menu_open {

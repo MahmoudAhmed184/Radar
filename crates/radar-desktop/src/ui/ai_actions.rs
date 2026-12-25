@@ -116,7 +116,7 @@ impl AppState {
             .filter(|tid| self.prompt_templates.iter().any(|t| t.id == *tid))
             .or_else(|| self.prompt_templates.first().map(|t| t.id));
 
-        let (mode, bridge_target, sys_id, tpl_id, body_text, past_ids) = if let Some(ref d) = draft
+        let (mode, bridge_target, sys_id, tpl_id, body_text, style_ids) = if let Some(ref d) = draft
         {
             let target = d
                 .provider
@@ -130,7 +130,7 @@ impl AppState {
                 d.system_prompt_id.or(default_sys),
                 d.prompt_template_id.or(default_tpl),
                 d.draft_text.clone(),
-                d.past_proposal_ids.clone(),
+                d.style_example_ids.clone(),
             )
         } else {
             (
@@ -156,8 +156,8 @@ impl AppState {
             bridge_target,
             system_prompt_id: sys_id,
             template_id: tpl_id,
-            include_past_proposals: !past_ids.is_empty(),
-            selected_example_ids: past_ids,
+            include_style_examples: !style_ids.is_empty(),
+            selected_example_ids: style_ids,
             body: TextEdit::new(&body_text),
             user_edited: false,
             generating: false,
@@ -250,7 +250,7 @@ impl AppState {
         let Some((platform, turn_on)) = self
             .composer
             .as_ref()
-            .map(|c| (c.platform, !c.include_past_proposals))
+            .map(|c| (c.platform, !c.include_style_examples))
         else {
             return;
         };
@@ -260,7 +260,7 @@ impl AppState {
             Vec::new()
         };
         if let Some(c) = self.composer.as_mut() {
-            c.include_past_proposals = turn_on;
+            c.include_style_examples = turn_on;
             c.selected_example_ids = preselected;
         }
         self.recompute_composer_preview();
@@ -303,8 +303,8 @@ impl AppState {
     }
 
     /// Runs the active prompt template (or opens Add template if zero templates exist) (#21).
-    pub fn trigger_active_ai_prompt(&mut self, job_id: i64) {
-        self.ai_menu_open = false;
+    pub fn trigger_active_prompt(&mut self, job_id: i64) {
+        self.prompt_menu_open = false;
         let Some(tid) = self.active_prompt_template().map(|t| t.id) else {
             self.open_new_template_editor();
             return;
@@ -316,7 +316,7 @@ impl AppState {
     /// via `radar_core::render_prompt`, and hands `{ system, user }` + effective `system_prompt_id`
     /// to `PromptActionSink`. Leaves `is_read`, `is_bookmarked`, and `is_applied` untouched (#21).
     pub fn run_prompt_template_for_job(&mut self, job_id: i64, template_id: i64) {
-        self.ai_menu_open = false;
+        self.prompt_menu_open = false;
         let Some(tpl) = self
             .prompt_templates
             .iter()
@@ -384,7 +384,7 @@ impl AppState {
             .and_then(|id| self.prompt_templates.iter().find(|t| t.id == id))
             .map(|t| t.body.as_str())
             .unwrap_or("{title}\n\n{description}");
-        let examples: Vec<&ProposalRecord> = if comp.include_past_proposals {
+        let examples: Vec<&ProposalRecord> = if comp.include_style_examples {
             comp.selected_example_ids
                 .iter()
                 .filter_map(|id| self.sent_applications.iter().find(|p| p.id == *id))
@@ -459,7 +459,7 @@ impl AppState {
             error_reason: None,
             expires_at: None,
             user_edited: comp.user_edited,
-            past_proposal_ids: if comp.include_past_proposals {
+            style_example_ids: if comp.include_style_examples {
                 comp.selected_example_ids.clone()
             } else {
                 Vec::new()
@@ -548,7 +548,7 @@ impl AppState {
             error_reason: None,
             expires_at: None,
             user_edited: meta.user_edited,
-            past_proposal_ids: meta.past_proposal_ids.clone(),
+            style_example_ids: meta.style_example_ids.clone(),
             linter_flags: Vec::new(),
             persona_id: None,
             persona_name: None,
@@ -622,7 +622,7 @@ impl AppState {
             system_prompt_id: comp.system_prompt_id,
             prompt_template_id: comp.template_id,
             prompt_snapshot: Some(comp.preview_prompt.clone()),
-            past_proposal_ids: if comp.include_past_proposals {
+            style_example_ids: if comp.include_style_examples {
                 comp.selected_example_ids.clone()
             } else {
                 Vec::new()

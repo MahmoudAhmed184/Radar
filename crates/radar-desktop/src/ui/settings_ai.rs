@@ -13,7 +13,7 @@ use rune_kit::{
 };
 use rune_theme_opencode::icons as ic;
 
-fn apply_ai_split_skin(mut skin: ButtonSkin, k: &Kit) -> ButtonSkin {
+fn apply_prompt_split_skin(mut skin: ButtonSkin, k: &Kit) -> ButtonSkin {
     skin.fill = rune::Color::TRANSPARENT;
     skin.hover = k.c.hover;
     skin.pressed = k.c.layer_03;
@@ -23,32 +23,32 @@ fn apply_ai_split_skin(mut skin: ButtonSkin, k: &Kit) -> ButtonSkin {
     skin
 }
 
-/// Secondary **AI** split button in the Inbox reading pane top bar next to **Open** (#21, ADR 0001).
+/// Secondary **Prompt** split button in the Inbox reading pane top bar next to **Open** (#21, ADR 0001).
 ///
 /// - Main segment runs the active prompt template (copying rendered prompt via `PromptActionSink`),
 ///   or opens Add template when zero templates exist.
 /// - Permanent vertical divider separates main action and chevron menu toggle.
 /// - Dropdown lists saved prompt templates (checkmark on active, inline edit icon without running),
 ///   followed by **Open Propose…**, **Add template**, and **Manage prompts…**.
-pub fn ai_split_button(s: &AppState, job_id: i64, k: &Kit, layer: &mut Vec<El>) -> El {
+pub fn prompt_split_button(s: &AppState, job_id: i64, k: &Kit, layer: &mut Vec<El>) -> El {
     let active_tpl = s.active_prompt_template();
     let active_id = active_tpl.map(|t| t.id);
     let main_help = match active_tpl {
         Some(t) => format!("Copy rendered prompt: {}", t.name),
         None => "Add a prompt template".to_string(),
     };
-    let menu_open = s.ai_menu_open;
+    let menu_open = s.prompt_menu_open;
 
     let k_main = k.clone();
-    let main_btn = Button::new("AI")
+    let main_btn = Button::new("Prompt")
         .icon(&ic::PROMPT)
         .variant(ButtonVariant::Ghost)
         .control_size(ControlSize::Regular)
         .help(main_help.clone())
-        .skin_with(move |skin| apply_ai_split_skin(skin, &k_main))
-        .on_press(move |st: &mut AppState| st.trigger_active_ai_prompt(job_id))
+        .skin_with(move |skin| apply_prompt_split_skin(skin, &k_main))
+        .on_press(move |st: &mut AppState| st.trigger_active_prompt(job_id))
         .build(k)
-        .key("ai-split-btn")
+        .key("prompt-split-btn")
         .label(main_help)
         .radius(0.0);
 
@@ -57,30 +57,30 @@ pub fn ai_split_button(s: &AppState, job_id: i64, k: &Kit, layer: &mut Vec<El>) 
         .icon(&ic::CHEVRON_DOWN)
         .variant(ButtonVariant::Ghost)
         .control_size(ControlSize::Regular)
-        .help("AI prompt options")
-        .skin_with(move |skin| apply_ai_split_skin(skin, &k_chev))
+        .help("Prompt options")
+        .skin_with(move |skin| apply_prompt_split_skin(skin, &k_chev))
         .on_press(|st: &mut AppState| {
             st.prefill_menu_open = false;
-            st.ai_menu_open = !st.ai_menu_open;
+            st.prompt_menu_open = !st.prompt_menu_open;
         })
         .build(k)
-        .key("ai-menu-btn")
-        .label("AI prompt options")
+        .key("prompt-menu-btn")
+        .label("Prompt options")
         .expanded(menu_open)
         .w(26.0)
         .px(0.0)
         .radius(0.0);
 
-    // Permanent vertical divider between main AI action and chevron segment (#21).
+    // Permanent vertical divider between main Prompt action and chevron segment (#21).
     let divider = el()
-        .key("ai-split-divider")
+        .key("prompt-split-divider")
         .w(1.0)
         .h(18.0)
         .fill(k.c.border_muted)
         .a11y_hidden();
 
     let split_el = row()
-        .key("ai-split")
+        .key("prompt-split")
         .gap(0.0)
         .center_y()
         .radius(k.radius.md)
@@ -91,7 +91,7 @@ pub fn ai_split_button(s: &AppState, job_id: i64, k: &Kit, layer: &mut Vec<El>) 
         .child(divider)
         .child(chev_btn);
 
-    let mut menu_body = col().key("ai-menu-list").w_full().gap(2.0);
+    let mut menu_body = col().key("prompt-menu-list").w_full().gap(2.0);
     if s.prompt_templates.is_empty() {
         menu_body = menu_body.child(
             text("No saved prompt templates yet")
@@ -128,7 +128,7 @@ pub fn ai_split_button(s: &AppState, job_id: i64, k: &Kit, layer: &mut Vec<El>) 
             }
             let run_area = k.hover_surface(
                 row()
-                    .key(format!("ai-menu-tpl-{tid}"))
+                    .key(format!("prompt-menu-tpl-{tid}"))
                     .role("menuitem")
                     .label(tpl.name.clone())
                     .grow(1.0)
@@ -156,15 +156,15 @@ pub fn ai_split_button(s: &AppState, job_id: i64, k: &Kit, layer: &mut Vec<El>) 
                 .label(format!("Edit {}", tpl.name))
                 .help("Edit template without running")
                 .on_press(move |st: &mut AppState| {
-                    st.ai_menu_open = false;
+                    st.prompt_menu_open = false;
                     st.open_edit_template_editor(tid);
                 })
                 .build(k)
-                .key(format!("ai-menu-tpl-edit-{tid}"));
+                .key(format!("prompt-menu-tpl-edit-{tid}"));
 
             menu_body = menu_body.child(
                 row()
-                    .key(format!("ai-menu-tpl-row-{tid}"))
+                    .key(format!("prompt-menu-tpl-row-{tid}"))
                     .w_full()
                     .min_w(0.0)
                     .pr(2.0)
@@ -205,45 +205,45 @@ pub fn ai_split_button(s: &AppState, job_id: i64, k: &Kit, layer: &mut Vec<El>) 
     menu_body = menu_body
         .child(el().py(2.0).child(Divider::horizontal().build(k)))
         .child(menu_item_row(
-            "ai-menu-propose",
+            "prompt-menu-propose",
             "Open Propose…",
             &ic::PENCIL_LINE,
             Box::new(move |st: &mut AppState| {
-                st.ai_menu_open = false;
+                st.prompt_menu_open = false;
                 st.open_composer_for_job(job_id);
             }),
         ))
         .child(menu_item_row(
-            "ai-menu-add-template",
+            "prompt-menu-add-template",
             "Add template",
             &ic::PLUS,
             Box::new(|st: &mut AppState| {
-                st.ai_menu_open = false;
+                st.prompt_menu_open = false;
                 st.open_new_template_editor();
             }),
         ))
         .child(menu_item_row(
-            "ai-menu-manage",
+            "prompt-menu-manage",
             "Manage prompts…",
             &ic::SLIDERS,
             Box::new(|st: &mut AppState| {
-                st.ai_menu_open = false;
+                st.prompt_menu_open = false;
                 st.open_settings(SettingsTab::Drafting);
             }),
         ));
 
-    Popover::new("ai-menu")
+    Popover::new("prompt-menu")
         .open(menu_open)
-        .anchor_key("ai-split")
+        .anchor_key("prompt-split")
         .placement(Placement::BottomEnd)
         .gutter(4.0)
         .padding(4.0)
         .min_width(260.0)
         .max_width(340.0)
-        .label("AI prompt options")
+        .label("Prompt options")
         .close_on_escape(true)
-        .exclude_dismiss_key("ai-menu-btn")
-        .on_close(|st: &mut AppState| st.ai_menu_open = false)
+        .exclude_dismiss_key("prompt-menu-btn")
+        .on_close(|st: &mut AppState| st.prompt_menu_open = false)
         .child(menu_body)
         .build_overlay(k, layer);
 

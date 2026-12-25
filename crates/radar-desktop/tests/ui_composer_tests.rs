@@ -88,7 +88,7 @@ fn inbox_draft_button_composer_switcher_examples_and_save_to_submitted_dialog() 
         error_reason: None,
         expires_at: None,
         user_edited: false,
-        past_proposal_ids: vec![],
+        style_example_ids: vec![],
         linter_flags: vec![],
         persona_id: None,
         persona_name: None,
@@ -103,13 +103,13 @@ fn inbox_draft_button_composer_switcher_examples_and_save_to_submitted_dialog() 
 
     // Subtle draft indicator + AI split button appear in Inbox detail bar.
     assert!(has_elem(&rt, "detail-draft-indicator"));
-    assert!(has_elem(&rt, "ai-split-btn"));
-    assert!(has_elem(&rt, "ai-menu-btn"));
+    assert!(has_elem(&rt, "prompt-split-btn"));
+    assert!(has_elem(&rt, "prompt-menu-btn"));
 
-    // Opening the AI menu and clicking Open Propose… opens modal with latest draft first (#2).
-    tap(&mut rt, "ai-menu-btn");
-    assert!(has_elem(&rt, "ai-menu-propose"));
-    tap(&mut rt, "ai-menu-propose");
+    // Opening the Prompt menu and clicking Open Propose… opens modal with latest draft first (#2).
+    tap(&mut rt, "prompt-menu-btn");
+    assert!(has_elem(&rt, "prompt-menu-propose"));
+    tap(&mut rt, "prompt-menu-propose");
     assert!(rt.state.composer.is_some());
     assert_eq!(rt.state.composer.as_ref().unwrap().draft_id, Some(2));
     assert!(has_elem(&rt, "composer-draft-switcher"));
@@ -121,9 +121,9 @@ fn inbox_draft_button_composer_switcher_examples_and_save_to_submitted_dialog() 
     assert!(has_elem(&rt, "composer-gemini-privacy-note"));
 
     // Include past proposals toggle defaults to OFF; enabling pre-selects style example #1.
-    assert!(!rt.state.composer.as_ref().unwrap().include_past_proposals);
+    assert!(!rt.state.composer.as_ref().unwrap().include_style_examples);
     tap(&mut rt, "composer-include-examples");
-    assert!(rt.state.composer.as_ref().unwrap().include_past_proposals);
+    assert!(rt.state.composer.as_ref().unwrap().include_style_examples);
     assert_eq!(
         rt.state.composer.as_ref().unwrap().selected_example_ids,
         vec![1]

@@ -233,20 +233,20 @@ fn main() {
                 s.settings_open = false;
                 s.filter_form_open = false;
             }),
-            ("inbox-ai-menu", |s: &mut AppState| {
+            ("inbox-prompt-menu", |s: &mut AppState| {
                 s.seed_demo_data();
                 s.settings_open = false;
                 s.filter_form_open = false;
                 s.cmd_palette_open = false;
-                s.ai_menu_open = true;
+                s.prompt_menu_open = true;
             }),
-            ("inbox-ai-menu-light", |s: &mut AppState| {
+            ("inbox-prompt-menu-light", |s: &mut AppState| {
                 s.seed_demo_data();
                 s.theme_mode = ThemeMode::Light;
                 s.settings_open = false;
                 s.filter_form_open = false;
                 s.cmd_palette_open = false;
-                s.ai_menu_open = true;
+                s.prompt_menu_open = true;
             }),
             ("inbox-notes", |s: &mut AppState| {
                 s.seed_demo_data();

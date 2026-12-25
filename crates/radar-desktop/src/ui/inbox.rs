@@ -924,13 +924,13 @@ pub fn view(
                 .key("track-job-btn")
         };
 
-        // Reading pane top bar: [tile] Platform on left + optional draft badge + Track + Refresh details + Prefill + AI + Open on right.
+        // Reading pane top bar: [tile] Platform on left + optional draft badge + Track + Refresh details + Prefill + Prompt + Open on right.
         let mut detail_top = row()
             .key("detail-top-bar")
             .w_full()
             .h(48.0)
-            .px(if compact { 16.0 } else { 24.0 })
-            .gap(8.0)
+            .px(if compact { 12.0 } else { 24.0 })
+            .gap(if compact { 4.0 } else { 8.0 })
             .center_y()
             .child(platform_tile(item.job.platform, 16.0, k))
             .child(
@@ -993,7 +993,7 @@ pub fn view(
                 k,
                 layer,
             ))
-            .child(crate::ui::settings_ai::ai_split_button(
+            .child(crate::ui::settings_ai::prompt_split_button(
                 s, item_id, k, layer,
             ))
             .child(

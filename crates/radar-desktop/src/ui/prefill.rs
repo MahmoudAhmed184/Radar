@@ -144,7 +144,7 @@ pub fn split_button(
         .control_size(ControlSize::Regular)
         .skin_with(move |skin| apply_prefill_skin(skin, &k_chev, enabled))
         .on_press(move |st: &mut AppState| {
-            st.ai_menu_open = false;
+            st.prompt_menu_open = false;
             st.prefill_menu_open = !st.prefill_menu_open;
         });
     if let Some(reason) = disabled_reason {
@@ -706,7 +706,7 @@ impl AppState {
                 error_reason: None,
                 expires_at: Some(expires_at),
                 user_edited: false,
-                past_proposal_ids: Vec::new(),
+                style_example_ids: Vec::new(),
                 linter_flags: Vec::new(),
                 persona_id: None,
                 persona_name: None,
