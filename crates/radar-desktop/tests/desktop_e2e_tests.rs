@@ -1018,10 +1018,10 @@ async fn health_warnings_bypass_alerts_paused_outside_quiet_hours_and_suppress_d
         from_local_fallback: false,
     };
     let health_event = serde_json::to_string(&radar_core::ServerEvent::Health {
-        health: radar_core::PlatformHealth {
+        health: Box::new(radar_core::PlatformHealth {
             status: radar_core::HealthStatus::Warning,
             ..radar_core::PlatformHealth::new(Platform::Mostaql)
-        },
+        }),
         warning: Some(warning.clone()),
     })
     .unwrap();
@@ -1169,10 +1169,10 @@ async fn disabled_platform_drops_sse_and_catchup_jobs_advances_cursor_and_suppre
         from_local_fallback: false,
     };
     let health_event = serde_json::to_string(&radar_core::ServerEvent::Health {
-        health: radar_core::PlatformHealth {
+        health: Box::new(radar_core::PlatformHealth {
             status: radar_core::HealthStatus::Warning,
             ..radar_core::PlatformHealth::new(Platform::Mostaql)
-        },
+        }),
         warning: Some(warning.clone()),
     })
     .unwrap();
@@ -1824,7 +1824,7 @@ async fn per_platform_alert_mute_suppresses_live_and_local_popups_without_droppi
         from_local_fallback: false,
     };
     let health_event = serde_json::to_string(&radar_core::ServerEvent::Health {
-        health: radar_core::PlatformHealth::new(Platform::Khamsat),
+        health: Box::new(radar_core::PlatformHealth::new(Platform::Khamsat)),
         warning: Some(warning),
     })
     .unwrap();
@@ -2088,4 +2088,111 @@ async fn detail_refresh_source_mode_matrix_and_sse_upsert_preserve_state() {
     assert_eq!(hits[0].detail_status, DetailFetchStatus::Ready);
 
     server_task.abort();
+}
+
+#[tokio::test]
+async fn local_mode_restart_suppresses_outage_gap_while_in_session_stall_warns_and_signalr_disables_it()
+ {
+    struct Repeat304Transport;
+    impl HttpTransport for Repeat304Transport {
+        fn get(
+            &self,
+            req: radar_core::HttpRequest,
+        ) -> BoxFuture<'_, Result<HttpResponse, TransportError>> {
+            Box::pin(async move {
+                Ok(HttpResponse {
+                    status: 304,
+                    url: req.url,
+                    headers: std::collections::BTreeMap::new(),
+                    body: String::new(),
+                })
+            })
+        }
+    }
+
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("local_cov.db");
+    let t0 = Utc.with_ymd_and_hms(2026, 12, 23, 10, 0, 0).unwrap();
+    let store = DesktopStore::open(&db_path).unwrap();
+    store.set_monitoring_mode(MonitoringMode::Local).unwrap();
+    let mut prior = radar_core::PlatformHealth::new(Platform::Mostaql);
+    prior.status = radar_core::HealthStatus::Healthy;
+    prior.last_success_at = Some(t0 - chrono::Duration::hours(2));
+    store
+        .save_local_scraper_health(MonitoringMode::Local, &prior)
+        .unwrap();
+
+    // 1. Fresh DesktopEngine (simulating reopen in Local mode after 2h downtime): NO outage warning.
+    let clock = Arc::new(FakeClock(Mutex::new(t0)));
+    let engine = DesktopEngine::new(
+        store.clone(),
+        Arc::new(Repeat304Transport),
+        clock.clone(),
+        Arc::new(RecordingSink::default()),
+    );
+    engine
+        .poll_local_scraper_once(MonitoringMode::Local, Platform::Mostaql)
+        .await
+        .unwrap();
+    let after_restart = store
+        .list_local_scraper_state(MonitoringMode::Local)
+        .unwrap()
+        .into_iter()
+        .find(|e| e.platform == Platform::Mostaql)
+        .unwrap();
+    assert!(
+        after_restart
+            .health
+            .unacknowledged_coverage_warning()
+            .is_none()
+    );
+
+    // 2. In-session stall > 5m DOES fire OutageGap warning.
+    clock.set(t0 + chrono::Duration::minutes(8));
+    engine
+        .poll_local_scraper_once(MonitoringMode::Local, Platform::Mostaql)
+        .await
+        .unwrap();
+    let after_stall = store
+        .list_local_scraper_state(MonitoringMode::Local)
+        .unwrap()
+        .into_iter()
+        .find(|e| e.platform == Platform::Mostaql)
+        .unwrap();
+    assert_eq!(
+        after_stall
+            .health
+            .unacknowledged_coverage_warning()
+            .unwrap()
+            .kind,
+        radar_core::CoverageGapKind::OutageGap
+    );
+
+    // 3. SignalR mode disables outage gap check even after a multi-hour stall.
+    engine.set_monitoring_mode(MonitoringMode::SignalR).unwrap();
+    store
+        .set_local_scraper_enabled(MonitoringMode::SignalR, Platform::Khamsat, true)
+        .unwrap();
+    let mut sig_prior = radar_core::PlatformHealth::new(Platform::Khamsat);
+    sig_prior.status = radar_core::HealthStatus::Healthy;
+    sig_prior.last_success_at = Some(t0 - chrono::Duration::hours(4));
+    store
+        .save_local_scraper_health(MonitoringMode::SignalR, &sig_prior)
+        .unwrap();
+    engine
+        .poll_local_scraper_once(MonitoringMode::SignalR, Platform::Khamsat)
+        .await
+        .unwrap();
+    clock.set(t0 + chrono::Duration::hours(1));
+    engine
+        .poll_local_scraper_once(MonitoringMode::SignalR, Platform::Khamsat)
+        .await
+        .unwrap();
+    let after_sig = store
+        .list_local_scraper_state(MonitoringMode::SignalR)
+        .unwrap()
+        .into_iter()
+        .find(|e| e.platform == Platform::Khamsat)
+        .unwrap();
+    assert!(after_sig.health.unacknowledged_coverage_warning().is_none());
 }

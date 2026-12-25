@@ -535,6 +535,81 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>, k: &Kit, compact: bool, integra
         list_top = list_top.child(pills).child(pt_seg);
     }
 
+    let coverage_warnings = s.unacknowledged_coverage_warnings(s.platform_filter);
+    if !coverage_warnings.is_empty() {
+        let count = coverage_warnings.len();
+        let summary = if count == 1 {
+            "1 coverage warning".to_string()
+        } else {
+            format!("{count} coverage warnings")
+        };
+        let toggle_label = if s.coverage_strip_expanded {
+            "Hide details"
+        } else {
+            "Show details"
+        };
+        let header = row()
+            .w_full()
+            .min_w(0.0)
+            .gap(8.0)
+            .center_y()
+            .child(
+                text(summary)
+                    .font(k.ty.small_medium)
+                    .color(k.c.warning.fg)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .single_line(),
+            )
+            .child(
+                Button::new(toggle_label)
+                    .variant(ButtonVariant::Ghost)
+                    .control_size(ControlSize::Small)
+                    .on_press(|st: &mut AppState| {
+                        st.coverage_strip_expanded = !st.coverage_strip_expanded;
+                    })
+                    .build(k)
+                    .key("coverage-warning-toggle"),
+            );
+        let mut body = col().w_full().min_w(0.0).gap(6.0).child(header);
+        if s.coverage_strip_expanded {
+            for cw in coverage_warnings {
+                let plat = cw.platform;
+                body = body.child(
+                    row()
+                        .w_full()
+                        .min_w(0.0)
+                        .gap(8.0)
+                        .center_y()
+                        .child(
+                            text(cw.message)
+                                .font(k.ty.caption())
+                                .color(k.c.warning.fg)
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .wrap(),
+                        )
+                        .child(
+                            Button::new("Dismiss")
+                                .variant(ButtonVariant::Neutral)
+                                .control_size(ControlSize::Small)
+                                .on_press(move |st: &mut AppState| {
+                                    st.dismiss_coverage_warning(plat);
+                                })
+                                .build(k)
+                                .key(format!("coverage-warning-dismiss-{}", plat.as_str())),
+                        ),
+                );
+            }
+        }
+        list_top = list_top.child(
+            Callout::warning()
+                .child(body)
+                .build(k)
+                .key("coverage-warning-strip"),
+        );
+    }
+
     let list_body = if let Some(err) = &s.search_error {
         col()
             .key("inbox-search-error")

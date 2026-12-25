@@ -9,13 +9,13 @@ use chrono::{DateTime, Utc};
 use eventsource_stream::Eventsource;
 use futures_util::StreamExt;
 use radar_core::{
-    Clock, DesktopJob, DetailFetchMeta, DetailFetchStatus, DetailRefreshOutcome, HealthWarning,
-    HttpTransport, JobSource, MonitoringMode, NotificationDispatchMode, NotificationState,
-    NotificationTraySink, Platform, PlatformHealth, RefreshCooldown, RefreshCooldownReason,
-    ScrapedJob, ScraperEngine, ScraperStore, ServerConfig, ServerEvent, ServerHealthSnapshot,
-    WreqTransport, apply_detail_block_to_health, check_detail_refresh_cooldown,
-    check_detail_refresh_deferral, evaluate_profiles, is_within_cairo_window,
-    next_jittered_poll_interval, resolve_notification_state,
+    Clock, CoverageCheckConfig, DesktopJob, DetailFetchMeta, DetailFetchStatus,
+    DetailRefreshOutcome, HealthWarning, HttpTransport, JobSource, MonitoringMode,
+    NotificationDispatchMode, NotificationState, NotificationTraySink, Platform, PlatformHealth,
+    RefreshCooldown, RefreshCooldownReason, ScrapedJob, ScraperEngine, ScraperStore, ServerConfig,
+    ServerEvent, ServerHealthSnapshot, WreqTransport, apply_detail_block_to_health,
+    check_detail_refresh_cooldown, check_detail_refresh_deferral, evaluate_profiles,
+    is_within_cairo_window, next_jittered_poll_interval, resolve_notification_state,
 };
 use radar_storage::DesktopStore;
 use std::collections::BTreeSet;
@@ -141,6 +141,9 @@ pub struct DesktopEngine {
     local_stagger_step: Arc<Mutex<Duration>>,
     tracker: Arc<Mutex<ConnectionTracker>>,
     quiet_seed: Arc<Mutex<BTreeSet<Platform>>>,
+    /// Tracks `(mode, platform)` pairs that have completed at least one poll in the current
+    /// desktop session so restarting in Local mode never emits a false outage-gap warning (#27).
+    local_session_polled: Arc<Mutex<BTreeSet<(MonitoringMode, Platform)>>>,
     pending_toasts: Arc<Mutex<Vec<String>>>,
     detail_gate: Arc<Semaphore>,
     url_changed_tx: Arc<watch::Sender<u64>>,
@@ -187,6 +190,7 @@ impl DesktopEngine {
                 initial_signalr_url,
             ))),
             quiet_seed: Arc::new(Mutex::new(BTreeSet::new())),
+            local_session_polled: Arc::new(Mutex::new(BTreeSet::new())),
             pending_toasts: Arc::new(Mutex::new(Vec::new())),
             detail_gate: Arc::new(Semaphore::new(1)),
             url_changed_tx: Arc::new(url_changed_tx),
@@ -372,6 +376,10 @@ impl DesktopEngine {
             .map_err(|e| e.to_string())?;
         let _ = self.store.reset_last_listing_ids(prev_mode);
         let _ = self.store.reset_last_listing_ids(mode);
+        self.local_session_polled
+            .lock()
+            .expect("local_session_polled mutex")
+            .clear();
         let signalr_url = self
             .store
             .get_sync_state()
@@ -443,6 +451,12 @@ impl DesktopEngine {
         self.store
             .set_local_paused(paused)
             .map_err(|e| e.to_string())?;
+        if !paused {
+            self.local_session_polled
+                .lock()
+                .expect("local_session_polled mutex")
+                .retain(|(m, _)| *m != MonitoringMode::Local);
+        }
         self.notify_ui();
         Ok(())
     }
@@ -1072,7 +1086,7 @@ impl DesktopEngine {
                             .iter_mut()
                             .find(|p| p.platform == health.platform)
                     {
-                        *slot = health;
+                        *slot = *health;
                     }
                 }
                 if let Some(w) = warning {
@@ -1145,6 +1159,18 @@ impl DesktopEngine {
         };
 
         let quiet_seed = self.is_quiet_seed_armed(platform);
+        let already_polled_this_session = self
+            .local_session_polled
+            .lock()
+            .expect("local_session_polled mutex")
+            .contains(&(mode, platform));
+        // Disable outage gap check in SignalR mode (ADR 0001 #27) and on the first poll of a
+        // desktop session in Local/fallback mode so normal app restarts stay quiet.
+        let check_outage_gap = mode != MonitoringMode::SignalR && already_polled_this_session;
+        let coverage_cfg = CoverageCheckConfig {
+            configured_poll_interval: Duration::from_secs(45),
+            check_outage_gap,
+        };
         let adapter = LocalScraperStoreAdapter {
             store: self.store.clone(),
             mode,
@@ -1152,7 +1178,7 @@ impl DesktopEngine {
         let scraper =
             ScraperEngine::for_local_fallback(Arc::clone(&self.transport), Arc::clone(&self.clock));
         let result = scraper
-            .poll_platform(
+            .poll_platform_with_coverage(
                 platform,
                 entry.health,
                 &adapter,
@@ -1160,8 +1186,16 @@ impl DesktopEngine {
                 paused,
                 &window_start,
                 &window_end,
+                coverage_cfg,
             )
             .await;
+
+        if result.skipped_reason.is_none() && mode != MonitoringMode::SignalR {
+            self.local_session_polled
+                .lock()
+                .expect("local_session_polled mutex")
+                .insert((mode, platform));
+        }
 
         let poll_succeeded = result.skipped_reason.is_none()
             && result.health.last_error.is_none()
@@ -1259,6 +1293,39 @@ impl DesktopEngine {
         }
         self.notify_ui();
         Ok(inserted)
+    }
+
+    /// Persists acknowledgement of an active coverage warning on either local scraper state
+    /// or `radar-server` (via `POST /health/{platform}/acknowledge-gap`).
+    pub async fn acknowledge_coverage_gap(&self, platform: Platform) -> Result<(), String> {
+        let mode = self.monitoring_mode();
+        let local_on = self.is_local_ip_enabled(mode, platform);
+        if mode == MonitoringMode::Local || local_on {
+            self.store
+                .acknowledge_local_coverage_gap(mode, platform)
+                .map_err(|e| e.to_string())?;
+            self.notify_ui();
+            return Ok(());
+        }
+        if mode == MonitoringMode::Radar {
+            let (generation, url) = self.capture_target().map_err(|e| e.to_string())?;
+            let client = self.server_client(url).map_err(|e| e.to_string())?;
+            let updated = client
+                .acknowledge_coverage_gap(platform)
+                .await
+                .map_err(|e| e.to_string())?;
+            {
+                let mut t = self.tracker.lock().expect("connection tracker mutex");
+                if t.generation == generation
+                    && let Some(snap) = t.last_health.as_mut()
+                    && let Some(slot) = snap.platforms.iter_mut().find(|h| h.platform == platform)
+                {
+                    *slot = updated;
+                }
+            }
+            self.notify_ui();
+        }
+        Ok(())
     }
 
     /// Backwards-compatible wrapper running one local IP fallback cycle in `MonitoringMode::Radar`.
@@ -1893,8 +1960,16 @@ impl DesktopEngine {
         let reenabled_with_local_poll = !was_enabled && enabled && local_ip_enabled;
         if !enabled {
             self.clear_quiet_seed(platform);
+            self.local_session_polled
+                .lock()
+                .expect("local_session_polled mutex")
+                .retain(|(_, p)| *p != platform);
         } else if reenabled_with_local_poll {
             self.arm_quiet_seed(platform);
+            self.local_session_polled
+                .lock()
+                .expect("local_session_polled mutex")
+                .retain(|(_, p)| *p != platform);
         }
         self.notify_ui();
 
