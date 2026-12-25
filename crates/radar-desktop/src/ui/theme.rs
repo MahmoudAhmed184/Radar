@@ -115,7 +115,7 @@ pub fn platform_meta(platform: Platform, k: &Kit) -> (&'static str, Color, Color
     (initial, bg, fg)
 }
 
-/// Shared calm centered empty state used consistently across Inbox, Bookmarked, and Applications.
+/// Shared calm centered empty state used consistently across full-height panes (Inbox, Bookmarked, Applications).
 pub fn empty_state(
     key: &'static str,
     glyph: &'static Icon,
@@ -148,6 +148,41 @@ pub fn empty_state(
                     .wrap()
                     .align(Align::Center),
             ),
+        )
+}
+
+/// Auto-height empty state safe to place inside scrollable Settings cards without vertical overflow.
+pub fn empty_state_card(
+    key: &'static str,
+    glyph: &'static Icon,
+    title: &'static str,
+    description: &'static str,
+    k: &Kit,
+) -> El {
+    col()
+        .key(key)
+        .w_full()
+        .min_w(0.0)
+        .center()
+        .px(24.0)
+        .py(28.0)
+        .gap(6.0)
+        .child(icon(glyph, 22.0).color(k.c.icon_faint))
+        .child(
+            text(title)
+                .font(k.ty.ui_medium)
+                .color(k.c.text_base)
+                .w_full()
+                .align(Align::Center),
+        )
+        .child(
+            text(description)
+                .font(k.ty.small)
+                .color(k.c.text_faint)
+                .w_full()
+                .max_w(540.0)
+                .wrap()
+                .align(Align::Center),
         )
 }
 

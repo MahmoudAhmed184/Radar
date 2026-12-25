@@ -1,6 +1,6 @@
 use crate::ui::settings::{group_card, section_header, setting_row};
 use crate::ui::state::AppState;
-use crate::ui::theme::{danger_color, empty_state, pill_kit};
+use crate::ui::theme::{danger_color, empty_state_card, pill_kit};
 use crate::ui::unsaved::DirtyEditor;
 use chrono::Utc;
 use radar_core::{
@@ -98,7 +98,7 @@ impl DefaultTemplateEditorState {
 /// safety limits, job preferences, Mostaql bid quota, and decision history.
 pub fn pane(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
     let rows: Vec<El> = if s.default_templates.is_empty() {
-        vec![empty_state(
+        vec![empty_state_card(
             "default-tpl-empty-state",
             &ic::FILE_DOCUMENT,
             "No saved templates yet",
@@ -320,7 +320,7 @@ pub fn pane(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
 /// Writing personas CRUD section rendered under Settings -> Prompts (`#31`).
 pub(crate) fn personas_section(s: &AppState, k: &Kit) -> El {
     let persona_rows: Vec<El> = if s.personas.is_empty() {
-        vec![empty_state(
+        vec![empty_state_card(
             "personas-empty-state",
             &ic::PROMPT,
             "No personas yet",

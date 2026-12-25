@@ -350,6 +350,58 @@ fn headless_ui_settings_prefill_instant_save_and_applications_drafts_review_queu
         "Settings -> Prefill copy should not contain ' & ': {settings_body}"
     );
 
+    // Verify empty-state cards (Templates, Decision history, Personas) never overflow vertically.
+    let mut empty_state = AppState::empty();
+    empty_state.seed_demo_data();
+    empty_state.default_templates.clear();
+    empty_state.apply_audit_log.clear();
+    empty_state.personas.clear();
+    empty_state.open_settings(SettingsTab::Prefill);
+    let mut rte = Runtime::new(
+        empty_state,
+        radar_desktop::ui::view,
+        (960.0, 620.0),
+        Env::default(),
+    );
+    for _ in 0..3 {
+        rte.frame(1.0 / 60.0);
+    }
+    for card_key in ["default-tpl-empty-state", "audit-log-empty-state"] {
+        let card_rect = rte
+            .elements()
+            .iter()
+            .find(|e| !e.exiting && e.key.as_deref() == Some(card_key))
+            .unwrap_or_else(|| panic!("{card_key} should render"))
+            .rect;
+        assert!(
+            card_rect[3] >= 90.0,
+            "{card_key} height too small to contain wrapped text: {card_rect:?}"
+        );
+        for el in rte.elements() {
+            if el.exiting || el.text.is_none() {
+                continue;
+            }
+            let t = el.text.as_deref().unwrap_or("");
+            let matches_card = match card_key {
+                "default-tpl-empty-state" => {
+                    t.contains("No saved templates yet") || t.contains("Create a plain-text")
+                }
+                "audit-log-empty-state" => {
+                    t.contains("No decisions yet") || t.contains("Scored jobs, skipped checks")
+                }
+                _ => false,
+            };
+            if matches_card {
+                assert!(
+                    el.rect[1] >= card_rect[1] + 16.0
+                        && el.rect[1] + el.rect[3] <= card_rect[1] + card_rect[3] - 16.0,
+                    "{card_key} text '{t}' overflows card bounds {card_rect:?}: {:?}",
+                    el.rect
+                );
+            }
+        }
+    }
+
     // 2. Applications -> Drafts: ranked queue, linter flags, inline edit blocks shortcuts, regenerate confirm.
     let mut drafts_state = AppState::empty();
     drafts_state.seed_demo_data();

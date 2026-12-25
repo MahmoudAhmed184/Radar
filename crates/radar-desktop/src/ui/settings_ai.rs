@@ -1,7 +1,7 @@
 use crate::ui::settings::{group_card, section_header, setting_row};
 use crate::ui::state::{AppState, SettingsTab};
 use crate::ui::theme::{
-    SplitButtonPalette, apply_split_segment_skin, empty_state, pill_kit, split_button_shell,
+    SplitButtonPalette, apply_split_segment_skin, empty_state_card, pill_kit, split_button_shell,
     split_menu_item, status_dot, success_color, warning_color,
 };
 use chrono::Utc;
@@ -1477,20 +1477,17 @@ pub(crate) fn prefill_policy_sections(s: &AppState, k: &Kit, layer: &mut Vec<El>
 
     // --- Recent decision history ---
     let audit_section = if s.apply_audit_log.is_empty() {
-        col()
-            .key("scoring-audit-log-empty")
-            .w_full()
-            .radius(k.radius.lg)
-            .fill(k.c.bg_base)
-            .border(0.5, k.c.border_muted)
-            .py(18.0)
-            .child(empty_state(
+        group_card(
+            k,
+            vec![empty_state_card(
                 "audit-log-empty-state",
                 &ic::FILE_DOCUMENT,
                 "No decisions yet",
                 "Scored jobs, skipped checks, and prefill handoffs appear here.",
                 k,
-            ))
+            )],
+        )
+        .key("scoring-audit-log-empty")
     } else {
         let audit_rows: Vec<El> = s
             .apply_audit_log

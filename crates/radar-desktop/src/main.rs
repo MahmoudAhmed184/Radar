@@ -826,6 +826,13 @@ fn main() {
                 s.dismiss_all_toasts();
                 s.open_settings(SettingsTab::Prefill);
             }),
+            ("settings-prefill-empty", |s: &mut AppState| {
+                s.seed_demo_data();
+                s.default_templates.clear();
+                s.apply_audit_log.clear();
+                s.dismiss_all_toasts();
+                s.open_settings(SettingsTab::Prefill);
+            }),
             ("settings-tpl-editor", |s: &mut AppState| {
                 s.seed_demo_data();
                 s.open_settings(SettingsTab::Prompts);
