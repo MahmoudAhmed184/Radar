@@ -1019,7 +1019,7 @@ pub fn view(
                     .label("Propose"),
             )
             .child(crate::ui::settings_ai::prompt_split_button(
-                s, item_id, compact, k, layer,
+                s, item_id, k, layer,
             ))
             .child(
                 IconButton::new(&ic::SQUARE_ARROW_TOP_RIGHT)

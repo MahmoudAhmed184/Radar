@@ -16,20 +16,14 @@ use rune_kit::{
 };
 use rune_theme_opencode::icons as ic;
 
-/// Secondary **Prompt** split button in the Inbox reading pane top bar (#21).
+/// Compact icon-only **Prompt** split button in the Inbox reading pane top bar (#21).
 ///
 /// - Main segment runs the active prompt template (copying rendered prompt via `PromptActionSink`),
-///   or opens Add template when zero templates exist. Collapses to icon-only when `compact`.
+///   or opens Add template when zero templates exist.
 /// - Permanent vertical divider separates main action and chevron menu toggle.
 /// - Dropdown lists saved prompt templates (checkmark on active, inline edit icon without running),
 ///   followed by **Add template** and **Manage prompts…**.
-pub fn prompt_split_button(
-    s: &AppState,
-    job_id: i64,
-    compact: bool,
-    k: &Kit,
-    layer: &mut Vec<El>,
-) -> El {
+pub fn prompt_split_button(s: &AppState, job_id: i64, k: &Kit, layer: &mut Vec<El>) -> El {
     let active_tpl = s.active_prompt_template();
     let active_id = active_tpl.map(|t| t.id);
     let main_help = match active_tpl {
@@ -39,20 +33,23 @@ pub fn prompt_split_button(
     let menu_open = s.prompt_menu_open;
 
     let palette = SplitButtonPalette::neutral(k);
-    let mut main_btn = Button::new(if compact { "" } else { "Prompt" })
-        .icon(&ic::PROMPT)
-        .variant(ButtonVariant::Ghost)
-        .control_size(ControlSize::Regular)
-        .help(main_help.clone())
-        .skin_with(move |skin| apply_split_segment_skin(skin, palette))
-        .on_press(move |st: &mut AppState| st.trigger_active_prompt(job_id))
-        .build(k)
-        .key("prompt-split-btn")
-        .label(main_help)
-        .radius(0.0);
-    if compact {
-        main_btn = main_btn.w(28.0).px(0.0);
-    }
+    let main_btn = k.hover_surface(
+        row()
+            .key("prompt-split-btn")
+            .role("button")
+            .label(main_help.clone())
+            .help(main_help)
+            .w(32.0)
+            .h(24.0)
+            .center()
+            .cursor(rune::Cursor::Pointer)
+            .on_press(move |st: &mut AppState| st.trigger_active_prompt(job_id))
+            .child(icon(&ic::PROMPT, 14.0).color(palette.icon).a11y_hidden()),
+        rune::Color::TRANSPARENT,
+        palette.hover,
+        false,
+        true,
+    );
 
     let chev_btn = Button::new("")
         .icon(&ic::CHEVRON_DOWN)
