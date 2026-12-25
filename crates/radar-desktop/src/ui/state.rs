@@ -14,7 +14,7 @@ use crate::ui::quick_apply::{
     QuickApplyAlreadyAppliedDialog, QuickApplyAsyncResult, QuickApplyOverwriteDialog,
     QuickApplyPreviewState,
 };
-use crate::ui::settings_templates::DefaultTemplateEditorState;
+use crate::ui::settings_templates::{DefaultTemplateEditorState, QuickApplyPricingSnapshot};
 use crate::ui::unsaved::{
     DirtyEditor, PendingAction, ProfileSnapshot, PromptTemplateSnapshot, SystemPromptSnapshot,
     UnsavedChangesDialog, UnsavedEditorKind,
@@ -30,11 +30,11 @@ use radar_core::{
     HISTORY_CLEANUP_PRESETS, HealthStatus, HttpTransport, JobCategory, JobSource, KeywordMode,
     LocalScraperEntry, MonitoringMode, NotificationState, Platform, PlatformHealth, ProjectType,
     ProjectTypeFilter, PromptTemplate, ProposalDraft, ProposalOrigin, ProposalOutcome,
-    ProposalRecord, ProposalStatus, QuietHoursConfig, ScrapedJob, ServerConfig,
-    ServerHealthSnapshot, SettingsExport, SettingsImportMode, SettingsImportPreview, SystemPrompt,
-    ThemeMode, TrackedCheckResponse, TrackedEvent, TrackedJob, TrackedSnapshot, TrackingState,
-    check_tracking_manual_cooldown, dry_run_profile, evaluate_profiles, is_within_cairo_window,
-    render_sanitized_health_report_json, validate_hhmm_pair,
+    ProposalRecord, ProposalStatus, QuickApplyPricingConfig, QuietHoursConfig, ScrapedJob,
+    ServerConfig, ServerHealthSnapshot, SettingsExport, SettingsImportMode, SettingsImportPreview,
+    SystemPrompt, ThemeMode, TrackedCheckResponse, TrackedEvent, TrackedJob, TrackedSnapshot,
+    TrackingState, check_tracking_manual_cooldown, dry_run_profile, evaluate_profiles,
+    is_within_cairo_window, render_sanitized_health_report_json, validate_hhmm_pair,
 };
 use radar_storage::{
     AnalyticsQuery, AnalyticsReport, AnalyticsScope, AnalyticsTimeRange, JobListFilter,
@@ -728,10 +728,15 @@ pub struct AppState {
     pub file_dialog: Arc<dyn FileDialogPort>,
     storage_async_results: Arc<Mutex<Vec<StorageAsyncEvent>>>,
 
-    // Quick Apply & static default templates (#19, ADR 0001 C2/C3/C5/C9)
+    // Quick Apply & static default templates (#19, #32, ADR 0001 C2/C3/C5/C9)
     pub default_templates: Vec<DefaultTemplate>,
     pub default_tpl_editor: Option<DefaultTemplateEditorState>,
     pub confirm_delete_default_template: Option<(i64, String)>,
+    pub quick_apply_settings: QuickApplyPricingConfig,
+    pub quick_apply_price_pct_input: TextEdit,
+    pub quick_apply_extra_days_input: TextEdit,
+    pub quick_apply_settings_dirty: DirtyEditor<QuickApplyPricingSnapshot>,
+    pub quick_apply_settings_error: Option<String>,
     pub quick_apply_menu_open: bool,
     pub quick_apply_preview: Option<QuickApplyPreviewState>,
     pub quick_apply_already_applied: Option<QuickApplyAlreadyAppliedDialog>,
@@ -923,6 +928,13 @@ impl AppState {
             default_templates: Vec::new(),
             default_tpl_editor: None,
             confirm_delete_default_template: None,
+            quick_apply_settings: QuickApplyPricingConfig::default(),
+            quick_apply_price_pct_input: TextEdit::new("0"),
+            quick_apply_extra_days_input: TextEdit::new("0"),
+            quick_apply_settings_dirty: DirtyEditor::new(QuickApplyPricingSnapshot::from_config(
+                QuickApplyPricingConfig::default(),
+            )),
+            quick_apply_settings_error: None,
             quick_apply_menu_open: false,
             quick_apply_preview: None,
             quick_apply_already_applied: None,
@@ -1626,6 +1638,9 @@ impl AppState {
         if let Ok(tpls) = engine.store.list_default_templates() {
             self.default_templates = tpls;
         }
+        if let Ok(qa_cfg) = engine.store.get_quick_apply_settings() {
+            self.sync_quick_apply_settings_from_store(qa_cfg, false);
+        }
         if let Ok(mode) = engine.store.auto_vacuum_mode() {
             self.auto_vacuum_mode = mode;
         }
@@ -1739,6 +1754,8 @@ impl AppState {
             Some(UnsavedEditorKind::PromptTemplate)
         } else if self.is_default_template_dirty() {
             Some(UnsavedEditorKind::DefaultTemplate)
+        } else if self.is_quick_apply_settings_dirty() {
+            Some(UnsavedEditorKind::QuickApplySettings)
         } else if self.is_filter_draft_dirty() {
             Some(UnsavedEditorKind::FilterProfile)
         } else {
@@ -1785,6 +1802,9 @@ impl AppState {
                     ed.discard_to_snapshot();
                 }
             }
+            UnsavedEditorKind::QuickApplySettings => {
+                self.discard_quick_apply_settings();
+            }
         }
         self.execute_pending_action(dialog.editor, dialog.pending);
     }
@@ -1800,6 +1820,7 @@ impl AppState {
             UnsavedEditorKind::SystemPrompt => self.try_save_system_prompt_editor(),
             UnsavedEditorKind::PromptTemplate => self.try_save_template_editor(),
             UnsavedEditorKind::DefaultTemplate => self.try_save_default_template_editor(),
+            UnsavedEditorKind::QuickApplySettings => self.try_save_quick_apply_settings(),
         };
         match result {
             Ok(()) => self.execute_pending_action(dialog.editor, dialog.pending),
@@ -1820,6 +1841,9 @@ impl AppState {
                         ed.error = Some(msg);
                     }
                 }
+                UnsavedEditorKind::QuickApplySettings => {
+                    self.quick_apply_settings_error = Some(msg);
+                }
             },
         }
     }
@@ -1831,12 +1855,14 @@ impl AppState {
                 UnsavedEditorKind::SystemPrompt => self.sys_prompt_editor = None,
                 UnsavedEditorKind::PromptTemplate => self.tpl_editor = None,
                 UnsavedEditorKind::DefaultTemplate => self.default_tpl_editor = None,
+                UnsavedEditorKind::QuickApplySettings => self.settings_open = false,
             },
             PendingAction::SwitchSettingsTab(tab) => {
                 match editor {
                     UnsavedEditorKind::SystemPrompt => self.sys_prompt_editor = None,
                     UnsavedEditorKind::PromptTemplate => self.tpl_editor = None,
                     UnsavedEditorKind::DefaultTemplate => self.default_tpl_editor = None,
+                    UnsavedEditorKind::QuickApplySettings => {}
                     UnsavedEditorKind::FilterProfile => self.close_filter_form_force(),
                 }
                 self.settings_tab = tab;
@@ -1855,6 +1881,9 @@ impl AppState {
                     }
                     UnsavedEditorKind::DefaultTemplate => {
                         self.default_tpl_editor = None;
+                        self.settings_open = false;
+                    }
+                    UnsavedEditorKind::QuickApplySettings => {
                         self.settings_open = false;
                     }
                 }
@@ -1889,6 +1918,7 @@ impl AppState {
                         self.open_edit_default_template_editor_force(tid);
                     }
                 }
+                UnsavedEditorKind::QuickApplySettings => {}
             },
             PendingAction::QuitApp => {
                 if self.prepare_quit() {
@@ -1903,7 +1933,8 @@ impl AppState {
             match editor {
                 UnsavedEditorKind::SystemPrompt
                 | UnsavedEditorKind::PromptTemplate
-                | UnsavedEditorKind::DefaultTemplate => {
+                | UnsavedEditorKind::DefaultTemplate
+                | UnsavedEditorKind::QuickApplySettings => {
                     self.open_unsaved_dialog(editor, PendingAction::CloseModal);
                     return;
                 }
@@ -1923,6 +1954,7 @@ impl AppState {
                 UnsavedEditorKind::SystemPrompt
                     | UnsavedEditorKind::PromptTemplate
                     | UnsavedEditorKind::DefaultTemplate
+                    | UnsavedEditorKind::QuickApplySettings
             )
         {
             self.open_unsaved_dialog(editor, PendingAction::SwitchSettingsTab(tab));
@@ -3628,6 +3660,9 @@ impl AppState {
             Ok(result) => {
                 let (added, replaced, removed) = result.preview.counts_for_mode(mode);
                 let _ = engine.set_monitoring_mode(export.monitoring_mode);
+                if let Ok(qa_cfg) = engine.store.get_quick_apply_settings() {
+                    self.sync_quick_apply_settings_from_store(qa_cfg, true);
+                }
                 self.reload_from_store_immediate();
                 let mode_label = match mode {
                     SettingsImportMode::Merge => "merged",

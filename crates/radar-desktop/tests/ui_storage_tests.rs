@@ -148,6 +148,8 @@ fn import_settings_and_cleanup_dialogs_render_counts_and_modes() {
         monitoring_mode: MonitoringMode::Radar,
         platform_preferences: Vec::new(),
         filter_profiles: Vec::new(),
+        price_position_pct: 0,
+        extra_days: 0,
     };
     s.pending_settings_import = Some((
         export,

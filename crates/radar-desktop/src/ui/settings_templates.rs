@@ -3,7 +3,11 @@ use crate::ui::state::AppState;
 use crate::ui::theme::danger_color;
 use crate::ui::unsaved::{DirtyEditor, PendingAction, UnsavedEditorKind};
 use chrono::Utc;
-use radar_core::{DEFAULT_TEMPLATE_MAX_CHARS, DefaultTemplate, normalize_template_category};
+use radar_core::{
+    DEFAULT_TEMPLATE_MAX_CHARS, DefaultTemplate, EXTRA_DAYS_MAX, PRICE_POSITION_PCT_MAX, Platform,
+    ProjectType, QuickApplyFormLimits, QuickApplyPricingConfig, ScrapedJob,
+    compute_quick_apply_prefill_numbers, normalize_template_category,
+};
 use rune::{Direction, El, TextEdit, col, row, spacer, text};
 use rune_kit::{
     Badge, BadgeVariant, Button, ButtonVariant, Callout, ControlSize, Dialog, Field, IconButton,
@@ -18,6 +22,23 @@ pub struct DefaultTemplateSnapshot {
     pub category: String,
     pub body: String,
     pub is_default: bool,
+}
+
+/// Normalized snapshot of Quick Apply pricing/delivery settings for `#35` dirty tracking.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuickApplyPricingSnapshot {
+    pub price_position_pct: String,
+    pub extra_days: String,
+}
+
+impl QuickApplyPricingSnapshot {
+    pub fn from_config(cfg: QuickApplyPricingConfig) -> Self {
+        let c = cfg.clamped();
+        Self {
+            price_position_pct: c.price_position_pct.to_string(),
+            extra_days: c.extra_days.to_string(),
+        }
+    }
 }
 
 /// Focused modal editor state for creating or editing a static `DefaultTemplate` (`#19`).
@@ -180,13 +201,110 @@ pub fn pane(s: &AppState, k: &Kit) -> El {
             .collect()
     };
 
+    let pricing_dirty = s.is_quick_apply_settings_dirty();
+    let live_example = format_pricing_example(
+        &s.quick_apply_price_pct_input.text,
+        &s.quick_apply_extra_days_input.text,
+    );
+    let mut pricing_trailing = row().gap(6.0).center_y();
+    if pricing_dirty {
+        pricing_trailing = pricing_trailing.child(
+            Badge::new("Unsaved")
+                .variant(BadgeVariant::Warning)
+                .build(k)
+                .key("qa-settings-unsaved-badge"),
+        );
+    }
+    pricing_trailing = pricing_trailing
+        .child(
+            Button::new("Reset")
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .disabled(!pricing_dirty)
+                .on_press(|st: &mut AppState| st.discard_quick_apply_settings())
+                .build(k)
+                .key("qa-settings-reset-btn"),
+        )
+        .child(
+            Button::new("Save")
+                .variant(ButtonVariant::Contrast)
+                .control_size(ControlSize::Small)
+                .disabled(!pricing_dirty)
+                .on_press(|st: &mut AppState| st.save_quick_apply_settings())
+                .build(k)
+                .key("qa-settings-save-btn"),
+        );
+
+    let pricing_card = group_card(
+        k,
+        vec![
+            setting_row(
+                "Price position (%)",
+                Some(
+                    "Where the prefilled USD bid lands between minimum and maximum budget (0–100%).",
+                ),
+                row()
+                    .gap(6.0)
+                    .center_y()
+                    .child(
+                        TextInput::new(&s.quick_apply_price_pct_input)
+                            .label("Price position percent")
+                            .placeholder("0")
+                            .width(Some(72.0))
+                            .on_edit(|st: &mut AppState| &mut st.quick_apply_price_pct_input)
+                            .build(k)
+                            .key("qa-price-pct-input"),
+                    )
+                    .child(
+                        text("%")
+                            .font(k.ty.small.mono())
+                            .color(k.c.text_faint)
+                            .w(28.0),
+                    ),
+                k,
+            ),
+            setting_row(
+                "Extra delivery days",
+                Some("Buffer days added to parsed project duration on non-recurring jobs (0–90)."),
+                row()
+                    .gap(6.0)
+                    .center_y()
+                    .child(
+                        TextInput::new(&s.quick_apply_extra_days_input)
+                            .label("Extra delivery days")
+                            .placeholder("0")
+                            .width(Some(72.0))
+                            .on_edit(|st: &mut AppState| &mut st.quick_apply_extra_days_input)
+                            .build(k)
+                            .key("qa-extra-days-input"),
+                    )
+                    .child(text("days").font(k.ty.small).color(k.c.text_faint).w(28.0)),
+                k,
+            ),
+            setting_row("Example prefill", Some(&live_example), pricing_trailing, k),
+        ],
+    );
+
+    let mut pricing_section = col()
+        .w_full()
+        .gap(8.0)
+        .child(section_header("Pricing & delivery defaults", None, k))
+        .child(pricing_card);
+    if let Some(ref err) = s.quick_apply_settings_error {
+        pricing_section = pricing_section.child(
+            Callout::danger()
+                .role("alert")
+                .title(err.clone())
+                .build(k)
+                .key("qa-settings-error"),
+        );
+    }
+
     let personas_card = group_card(
         k,
         vec![setting_row(
-            "Pricing, delivery, and personas",
-            Some(
-                "Saved pricing/delivery defaults and freelancer personas will appear in this tab.",
-            ),
+            "Freelancer personas",
+            Some("Named freelancer personas will appear in this tab."),
             Badge::new("Planned").variant(BadgeVariant::Subtle).build(k),
             k,
         )],
@@ -215,6 +333,7 @@ pub fn pane(s: &AppState, k: &Kit) -> El {
                 ))
                 .child(group_card(k, rows)),
         )
+        .child(pricing_section)
         .child(
             col()
                 .w_full()
@@ -222,6 +341,67 @@ pub fn pane(s: &AppState, k: &Kit) -> El {
                 .child(section_header("Planned defaults", None, k))
                 .child(personas_card),
         )
+}
+
+fn parse_clamped_pricing_inputs(
+    pct_raw: &str,
+    days_raw: &str,
+) -> Result<QuickApplyPricingConfig, String> {
+    let pct_str = pct_raw.trim();
+    let pct_i64 = pct_str
+        .parse::<i64>()
+        .map_err(|_| "Price position (%) must be a whole number between 0 and 100.".to_string())?;
+    let days_str = days_raw.trim();
+    let days_i64 = days_str
+        .parse::<i64>()
+        .map_err(|_| "Extra delivery days must be a whole number between 0 and 90.".to_string())?;
+    Ok(QuickApplyPricingConfig {
+        price_position_pct: pct_i64.clamp(0, i64::from(PRICE_POSITION_PCT_MAX)) as u8,
+        extra_days: days_i64.clamp(0, i64::from(EXTRA_DAYS_MAX)) as u16,
+    })
+}
+
+fn format_pricing_example(pct_raw: &str, days_raw: &str) -> String {
+    let Ok(cfg) = parse_clamped_pricing_inputs(pct_raw, days_raw) else {
+        return "Enter whole numbers to preview the computed bid and delivery days.".to_string();
+    };
+    let sample = ScrapedJob {
+        platform: Platform::Mostaql,
+        external_id: "example".into(),
+        title: "Example".into(),
+        description: String::new(),
+        url: "https://mostaql.com/project/example".into(),
+        budget_min: Some(100.0),
+        budget_max: Some(200.0),
+        currency: Some("USD".into()),
+        budget_raw: Some("$100 - $200".into()),
+        category: None,
+        skills: Vec::new(),
+        offers_count: None,
+        project_type: Some(ProjectType::Fixed),
+        renew_every: None,
+        renew_raw: None,
+        duration_raw: Some("7 days".into()),
+        duration_days: Some(7),
+        project_status: None,
+        client_metrics_json: None,
+        posted_at: None,
+        posted_raw: None,
+        scraped_at: Utc::now(),
+    };
+    let nums = compute_quick_apply_prefill_numbers(&sample, cfg, QuickApplyFormLimits::default());
+    let bid_str = nums
+        .bid_usd
+        .map(|b| format!("${b}"))
+        .unwrap_or_else(|| "blank".to_string());
+    let days_str = nums
+        .delivery_days
+        .map(|d| format!("{d} days"))
+        .unwrap_or_else(|| "blank".to_string());
+    format!(
+        "$100–$200 at {}% → {bid_str} · 7 days + {} extra → {days_str}",
+        cfg.price_position_pct, cfg.extra_days
+    )
 }
 
 /// Focused modal editor dialog for static `DefaultTemplate` CRUD (`#19`, guarded by `#35`).
@@ -718,5 +898,71 @@ impl AppState {
             }
         }
         self.push_toast("Template deleted", None);
+    }
+
+    // --- `#32` Quick Apply pricing & delivery settings (`#35` dirty-tracked) ---
+
+    pub fn current_quick_apply_settings_snapshot(&self) -> QuickApplyPricingSnapshot {
+        QuickApplyPricingSnapshot {
+            price_position_pct: self.quick_apply_price_pct_input.text.trim().to_string(),
+            extra_days: self.quick_apply_extra_days_input.text.trim().to_string(),
+        }
+    }
+
+    pub fn is_quick_apply_settings_dirty(&self) -> bool {
+        self.current_quick_apply_settings_snapshot() != *self.quick_apply_settings_dirty.saved()
+    }
+
+    pub fn sync_quick_apply_settings_from_store(
+        &mut self,
+        cfg: QuickApplyPricingConfig,
+        force: bool,
+    ) {
+        let clamped = cfg.clamped();
+        self.quick_apply_settings = clamped;
+        if force || !self.is_quick_apply_settings_dirty() {
+            let snap = QuickApplyPricingSnapshot::from_config(clamped);
+            self.quick_apply_price_pct_input = TextEdit::new(&snap.price_position_pct);
+            self.quick_apply_extra_days_input = TextEdit::new(&snap.extra_days);
+            self.quick_apply_settings_dirty.commit(snap);
+            self.quick_apply_settings_error = None;
+        }
+    }
+
+    pub fn discard_quick_apply_settings(&mut self) {
+        let saved = self.quick_apply_settings_dirty.saved().clone();
+        self.quick_apply_price_pct_input = TextEdit::new(&saved.price_position_pct);
+        self.quick_apply_extra_days_input = TextEdit::new(&saved.extra_days);
+        self.quick_apply_settings_dirty.discard();
+        self.quick_apply_settings_error = None;
+    }
+
+    pub(crate) fn try_save_quick_apply_settings(&mut self) -> Result<(), String> {
+        let parsed = parse_clamped_pricing_inputs(
+            &self.quick_apply_price_pct_input.text,
+            &self.quick_apply_extra_days_input.text,
+        )?;
+        let saved = if let Some(engine) = &self.engine {
+            engine
+                .store
+                .set_quick_apply_settings(parsed)
+                .map_err(|e| e.to_string())?
+        } else {
+            parsed.clamped()
+        };
+        self.quick_apply_settings = saved;
+        let snap = QuickApplyPricingSnapshot::from_config(saved);
+        self.quick_apply_price_pct_input = TextEdit::new(&snap.price_position_pct);
+        self.quick_apply_extra_days_input = TextEdit::new(&snap.extra_days);
+        self.quick_apply_settings_dirty.commit(snap);
+        self.quick_apply_settings_error = None;
+        self.push_toast("Quick Apply defaults saved", None);
+        Ok(())
+    }
+
+    pub fn save_quick_apply_settings(&mut self) {
+        if let Err(err) = self.try_save_quick_apply_settings() {
+            self.quick_apply_settings_error = Some(err);
+        }
     }
 }

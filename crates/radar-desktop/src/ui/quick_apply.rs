@@ -4,7 +4,8 @@ use crate::ui::theme::success_color;
 use chrono::{Duration, Utc};
 use radar_core::{
     DEFAULT_TEMPLATE_MAX_CHARS, DraftStatus, ExecutionMode, QUICK_APPLY_TTL_SECS,
-    QuickApplyCapability, QuickApplyRequest, ResolvedDefaultTemplate, TemplateMatchReason,
+    QuickApplyCapability, QuickApplyFormLimits, QuickApplyNumbers, QuickApplyRequest,
+    ResolvedDefaultTemplate, TemplateMatchReason, compute_quick_apply_prefill_numbers,
     generate_uuid_v4, job_category_lookup_keys, normalize_template_category,
     quick_apply_capability, validate_quick_apply_url,
 };
@@ -16,15 +17,14 @@ use rune_kit::{
 };
 use rune_theme_opencode::icons as ic;
 
-/// Preview modal state for Quick Apply (`#19`).
+/// Preview modal state for Quick Apply (`#19`, `#32`).
 #[derive(Debug, Clone)]
 pub struct QuickApplyPreviewState {
     pub job_id: i64,
     pub job_title: String,
     pub platform: radar_core::Platform,
     pub job_url: String,
-    pub budget_min: Option<f64>,
-    pub currency: Option<String>,
+    pub numbers: QuickApplyNumbers,
     pub resolved: ResolvedDefaultTemplate,
 }
 
@@ -233,14 +233,27 @@ pub fn build_preview_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
             .variant(BadgeVariant::Subtle)
             .build(k),
     };
-    let amount_label = preview
-        .budget_min
-        .filter(|v| v.is_finite() && *v > 0.0)
-        .map(|v| {
-            let cur = preview.currency.as_deref().unwrap_or("USD");
-            format!("{v:.0} {cur}")
-        })
-        .unwrap_or_else(|| "Not set".to_string());
+    let (bid_label, bid_variant) = match (preview.numbers.bid_usd, preview.numbers.bid_skip_reason)
+    {
+        (Some(bid), _) => (format!("Bid: ${bid}"), BadgeVariant::Subtle),
+        (None, Some(reason)) => (
+            format!("Bid: Blank ({})", reason.display_label()),
+            BadgeVariant::Warning,
+        ),
+        (None, None) => ("Bid: Blank".to_string(), BadgeVariant::Subtle),
+    };
+    let (days_label, days_variant) = match (
+        preview.numbers.delivery_days,
+        preview.numbers.duration_skip_reason,
+    ) {
+        (Some(1), _) => ("Delivery: 1 day".to_string(), BadgeVariant::Subtle),
+        (Some(days), _) => (format!("Delivery: {days} days"), BadgeVariant::Subtle),
+        (None, Some(reason)) => (
+            format!("Delivery: Blank ({})", reason.display_label()),
+            BadgeVariant::Warning,
+        ),
+        (None, None) => ("Delivery: Blank".to_string(), BadgeVariant::Subtle),
+    };
 
     let header_meta = col()
         .w_full()
@@ -257,13 +270,7 @@ pub fn build_preview_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
                         .color(k.c.text_base)
                         .dir(Direction::Auto),
                 )
-                .child(match_badge)
-                .child(spacer())
-                .child(
-                    Badge::new(format!("Bid: {amount_label}"))
-                        .variant(BadgeVariant::Subtle)
-                        .build(k),
-                ),
+                .child(match_badge),
         )
         .child(
             text(preview.job_title.clone())
@@ -272,6 +279,25 @@ pub fn build_preview_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
                 .w_full()
                 .wrap()
                 .dir(Direction::Auto),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(6.0)
+                .center_y()
+                .flex_wrap()
+                .child(
+                    Badge::new(bid_label)
+                        .variant(bid_variant)
+                        .build(k)
+                        .key("qa-preview-bid-badge"),
+                )
+                .child(
+                    Badge::new(days_label)
+                        .variant(days_variant)
+                        .build(k)
+                        .key("qa-preview-days-badge"),
+                ),
         );
 
     let body_box = col()
@@ -512,13 +538,17 @@ impl AppState {
             self.push_missing_template_toast();
             return;
         };
+        let numbers = compute_quick_apply_prefill_numbers(
+            &job.job,
+            self.quick_apply_settings,
+            QuickApplyFormLimits::default(),
+        );
         self.quick_apply_preview = Some(QuickApplyPreviewState {
             job_id: job.id,
             job_title: job.job.title,
             platform: job.job.platform,
             job_url: job.job.url,
-            budget_min: job.job.budget_min,
-            currency: job.job.currency,
+            numbers,
             resolved,
         });
     }
@@ -592,6 +622,8 @@ impl AppState {
         let req = match QuickApplyRequest::build(
             &job.job,
             &resolved.template.body,
+            self.quick_apply_settings,
+            QuickApplyFormLimits::default(),
             now,
             request_id.clone(),
         ) {
@@ -616,6 +648,7 @@ impl AppState {
                     template_id: Some(resolved.template.id),
                     proposal_text: req.proposal_text.clone(),
                     suggested_bid: req.amount,
+                    suggested_days: req.delivery_days,
                     currency: job.job.currency.clone(),
                     request_id: req.request_id.clone(),
                     now,
@@ -678,7 +711,7 @@ impl AppState {
                 provider: Some("extension".into()),
                 prompt_snapshot: None,
                 suggested_bid: req.amount,
-                suggested_days: None,
+                suggested_days: req.delivery_days,
                 currency: job.job.currency.clone(),
                 request_id: Some(req.request_id.clone()),
                 error_reason: None,

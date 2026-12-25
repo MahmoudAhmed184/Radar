@@ -765,20 +765,48 @@ fn main() {
             }),
             ("settings-templates", |s: &mut AppState| {
                 s.seed_demo_data();
+                s.sync_quick_apply_settings_from_store(
+                    radar_core::QuickApplyPricingConfig {
+                        price_position_pct: 50,
+                        extra_days: 2,
+                    },
+                    true,
+                );
                 s.open_settings(SettingsTab::Templates);
             }),
             ("settings-templates-light", |s: &mut AppState| {
                 s.seed_demo_data();
                 s.theme_mode = ThemeMode::Light;
+                s.sync_quick_apply_settings_from_store(
+                    radar_core::QuickApplyPricingConfig {
+                        price_position_pct: 50,
+                        extra_days: 2,
+                    },
+                    true,
+                );
                 s.open_settings(SettingsTab::Templates);
             }),
             ("quick-apply-preview", |s: &mut AppState| {
                 s.seed_demo_data();
+                s.sync_quick_apply_settings_from_store(
+                    radar_core::QuickApplyPricingConfig {
+                        price_position_pct: 50,
+                        extra_days: 2,
+                    },
+                    true,
+                );
                 s.open_quick_apply_preview(1);
             }),
             ("quick-apply-preview-light", |s: &mut AppState| {
                 s.seed_demo_data();
                 s.theme_mode = ThemeMode::Light;
+                s.sync_quick_apply_settings_from_store(
+                    radar_core::QuickApplyPricingConfig {
+                        price_position_pct: 50,
+                        extra_days: 2,
+                    },
+                    true,
+                );
                 s.open_quick_apply_preview(1);
             }),
             ("settings-storage", |s: &mut AppState| {

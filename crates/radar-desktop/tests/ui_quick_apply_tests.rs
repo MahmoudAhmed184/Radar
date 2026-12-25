@@ -295,6 +295,7 @@ fn templates_tab_copy_does_not_leak_internal_table_names() {
     let rendered = all_text(&rt);
     for forbidden in [
         "default_templates",
+        "quick_apply_settings",
         "past_proposals",
         "system_prompts",
         "prompt_templates",
@@ -344,4 +345,114 @@ fn command_palette_and_shortcut_key_event_shapes() {
         mapped,
         AutofillDispatchOutcome::Partial { summary, .. } if summary.contains("bid_usd")
     ));
+}
+
+#[test]
+fn preview_shows_computed_bid_delivery_and_skip_reasons() {
+    let mut s = demo_state();
+    let transport = Arc::new(FakePrefillTransport::new(
+        AutofillDispatchOutcome::Prefilled {
+            request_id: String::new(),
+            tab_url: Some("https://mostaql.com/project/1293010-design".into()),
+        },
+    ));
+    s.quick_apply_transport = Some(transport.clone());
+    s.sync_quick_apply_settings_from_store(
+        radar_core::QuickApplyPricingConfig {
+            price_position_pct: 50,
+            extra_days: 2,
+        },
+        true,
+    );
+
+    // Job 1 in demo data: $500-$1000 USD, Fixed, 15 days => $750 and 17 days.
+    s.open_quick_apply_preview(1);
+    let mut rt = Runtime::new(s, view, (1280.0, 800.0), Env::default());
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+    let rendered = all_text(&rt);
+    assert!(rendered.contains("Bid: $750"), "got: {rendered}");
+    assert!(rendered.contains("Delivery: 17 days"), "got: {rendered}");
+
+    // Dispatch carries computed amount & delivery_days and stores suggested_days on draft.
+    rt.state.trigger_quick_apply(1);
+    let calls = transport.calls();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].amount, Some(750.0));
+    assert_eq!(calls[0].delivery_days, Some(17));
+    let draft = rt
+        .state
+        .all_drafts
+        .iter()
+        .find(|d| d.job_id == Some(1) && d.execution_mode == Some(ExecutionMode::QuickApply))
+        .unwrap();
+    assert_eq!(draft.suggested_bid, Some(750.0));
+    assert_eq!(draft.suggested_days, Some(17));
+
+    // Recurring non-USD job shows clear skip reasons in preview.
+    let mut skip_s = demo_state();
+    let j = skip_s.jobs.iter_mut().find(|j| j.id == 1).unwrap();
+    j.job.currency = Some("EUR".into());
+    j.job.project_type = Some(radar_core::ProjectType::Recurring);
+    skip_s.open_quick_apply_preview(1);
+    let mut skip_rt = Runtime::new(skip_s, view, (1280.0, 800.0), Env::default());
+    for _ in 0..3 {
+        skip_rt.frame(1.0 / 60.0);
+    }
+    let skip_text = all_text(&skip_rt);
+    assert!(
+        skip_text.contains("Bid: Blank (non-USD budget)"),
+        "got: {skip_text}"
+    );
+    assert!(
+        skip_text.contains("Delivery: Blank (recurring contract)"),
+        "got: {skip_text}"
+    );
+}
+
+#[test]
+fn settings_templates_pricing_unsaved_guard_validation_and_clamping() {
+    let mut s = demo_state();
+    s.open_settings(SettingsTab::Templates);
+    assert!(!s.is_quick_apply_settings_dirty());
+
+    // Edit then undo clears dirty automatically.
+    s.quick_apply_price_pct_input = rune::TextEdit::new("40");
+    assert!(s.is_quick_apply_settings_dirty());
+    s.quick_apply_price_pct_input = rune::TextEdit::new("0");
+    assert!(!s.is_quick_apply_settings_dirty());
+
+    // Dirty pricing settings block tab switching via #35 dialog.
+    s.quick_apply_price_pct_input = rune::TextEdit::new("abc");
+    s.request_switch_settings_tab(SettingsTab::Appearance);
+    assert!(s.unsaved_dialog.is_some());
+    assert_eq!(s.settings_tab, SettingsTab::Templates);
+
+    // Invalid input keeps user on Templates with error message.
+    s.resolve_unsaved_save();
+    assert_eq!(s.settings_tab, SettingsTab::Templates);
+    assert!(s.quick_apply_settings_error.is_some());
+
+    // Out-of-range numeric values clamp on Save and resume tab switch.
+    s.quick_apply_price_pct_input = rune::TextEdit::new("150");
+    s.quick_apply_extra_days_input = rune::TextEdit::new("120");
+    s.request_switch_settings_tab(SettingsTab::Appearance);
+    assert!(s.unsaved_dialog.is_some());
+    s.resolve_unsaved_save();
+    assert_eq!(s.settings_tab, SettingsTab::Appearance);
+    assert_eq!(s.quick_apply_settings.price_position_pct, 100);
+    assert_eq!(s.quick_apply_settings.extra_days, 90);
+    assert_eq!(s.quick_apply_price_pct_input.text, "100");
+    assert_eq!(s.quick_apply_extra_days_input.text, "90");
+    assert!(!s.is_quick_apply_settings_dirty());
+
+    // Discard reverts edited values back to saved snapshot and closes Settings.
+    s.open_settings(SettingsTab::Templates);
+    s.quick_apply_extra_days_input = rune::TextEdit::new("12");
+    s.request_close_settings();
+    assert!(s.unsaved_dialog.is_some());
+    s.resolve_unsaved_discard();
+    assert!(!s.settings_open);
+    assert_eq!(s.quick_apply_extra_days_input.text, "90");
 }

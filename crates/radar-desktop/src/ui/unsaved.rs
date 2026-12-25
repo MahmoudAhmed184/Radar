@@ -84,6 +84,7 @@ pub enum UnsavedEditorKind {
     SystemPrompt,
     PromptTemplate,
     DefaultTemplate,
+    QuickApplySettings,
 }
 
 impl UnsavedEditorKind {
@@ -93,6 +94,7 @@ impl UnsavedEditorKind {
             UnsavedEditorKind::SystemPrompt => "this system prompt",
             UnsavedEditorKind::PromptTemplate => "this prompt template",
             UnsavedEditorKind::DefaultTemplate => "this Quick Apply template",
+            UnsavedEditorKind::QuickApplySettings => "Quick Apply pricing & delivery settings",
         }
     }
 }
