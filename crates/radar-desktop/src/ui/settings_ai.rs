@@ -659,7 +659,7 @@ pub fn build_system_prompt_editor(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
         .child(
             Button::new("Cancel")
                 .variant(ButtonVariant::Neutral)
-                .on_press(|st: &mut AppState| st.sys_prompt_editor = None)
+                .on_press(|st: &mut AppState| st.request_close_system_prompt_editor())
                 .build(k)
                 .key("sp-editor-cancel"),
         )
@@ -676,7 +676,7 @@ pub fn build_system_prompt_editor(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
         .width(620.0)
         .fit()
         .body_padded(true)
-        .on_close(|st: &mut AppState| st.sys_prompt_editor = None)
+        .on_close(|st: &mut AppState| st.request_close_system_prompt_editor())
         .child(body)
         .footer(footer)
         .build(k, layer);
@@ -799,7 +799,7 @@ pub fn build_template_editor(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
         .child(
             Button::new("Cancel")
                 .variant(ButtonVariant::Neutral)
-                .on_press(|st: &mut AppState| st.tpl_editor = None)
+                .on_press(|st: &mut AppState| st.request_close_template_editor())
                 .build(k)
                 .key("tpl-editor-cancel"),
         )
@@ -816,7 +816,7 @@ pub fn build_template_editor(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
         .width(680.0)
         .fit()
         .body_padded(true)
-        .on_close(|st: &mut AppState| st.tpl_editor = None)
+        .on_close(|st: &mut AppState| st.request_close_template_editor())
         .child(body)
         .footer(footer)
         .build(k, layer);

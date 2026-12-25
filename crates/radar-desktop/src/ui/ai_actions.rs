@@ -1,6 +1,10 @@
 use crate::actions::{BridgeDispatchResult, apply_bridge_fallback, dispatch_bridge_with_fallback};
 use crate::ui::state::{
-    AppState, PromptTemplateEditorState, ProposalComposerState, SystemPromptEditorState,
+    AppState, InFlightDraftMeta, PromptTemplateEditorState, ProposalComposerState,
+    SystemPromptEditorState,
+};
+use crate::ui::unsaved::{
+    DirtyEditor, PendingAction, PromptTemplateSnapshot, SystemPromptSnapshot, UnsavedEditorKind,
 };
 use chrono::Utc;
 use radar_core::{
@@ -150,6 +154,7 @@ impl AppState {
             body: TextEdit::new(&body_text),
             user_edited: false,
             generating: false,
+            in_flight_seq: None,
             preview_prompt: String::new(),
             preview_original_chars: 0,
             preview_was_truncated: false,
@@ -168,25 +173,49 @@ impl AppState {
         self.recompute_composer_preview();
     }
 
+    /// Closes the `Propose` modal without ever showing the Unsaved changes dialog (#35, ADR 0001).
+    ///
+    /// - Idle non-empty drafts auto-save silently to `Drafts`.
+    /// - If an AI generation (Direct Gemini or Web Bridge) is still in flight, the pending request
+    ///   continues silently in the background and saves its output to `Drafts` on completion.
     pub fn close_composer(&mut self) {
-        let should_autosave = if let Some(comp) = self.composer.as_ref() {
-            let current = comp.body.text.trim();
-            if current.is_empty() {
-                false
-            } else if let Some(did) = comp.draft_id {
-                self.all_drafts
-                    .iter()
-                    .find(|d| d.id == did)
-                    .map(|d| d.draft_text.trim() != current)
-                    .unwrap_or(true)
+        let (should_autosave, was_generating, active_seq) =
+            if let Some(comp) = self.composer.as_ref() {
+                let current = comp.body.text.trim();
+                let autosave = if current.is_empty() {
+                    false
+                } else if let Some(did) = comp.draft_id {
+                    self.all_drafts
+                        .iter()
+                        .find(|d| d.id == did)
+                        .map(|d| d.draft_text.trim() != current)
+                        .unwrap_or(true)
+                } else {
+                    true
+                };
+                (autosave, comp.generating, comp.in_flight_seq)
             } else {
-                true
+                (false, false, None)
+            };
+        if should_autosave && let Some(saved_id) = self.persist_composer_draft() {
+            if !was_generating {
+                self.push_toast("Draft saved", None);
             }
-        } else {
-            false
-        };
-        if should_autosave {
-            let _ = self.save_composer_draft();
+            if let Some(seq) = active_seq {
+                if let Some(meta) = self.in_flight_ai.as_mut()
+                    && meta.seq == seq
+                {
+                    meta.draft_id = Some(saved_id);
+                }
+                if let Some(meta) = self.in_flight_bridge.as_mut()
+                    && meta.seq == seq
+                {
+                    meta.draft_id = Some(saved_id);
+                }
+            }
+        }
+        if was_generating {
+            self.push_toast("Generating in background — will save to Drafts", None);
         }
         self.composer = None;
     }
@@ -433,6 +462,112 @@ impl AppState {
         Some(saved_id)
     }
 
+    fn persist_draft_from_meta(&mut self, meta: &InFlightDraftMeta, text: &str) -> Option<i64> {
+        let now = Utc::now();
+        let existing_id = meta.draft_id;
+        let draft = ProposalDraft {
+            id: existing_id.unwrap_or(0),
+            job_id: Some(meta.job_id),
+            platform: meta.platform,
+            external_job_id: Some(meta.external_job_id.clone()),
+            system_prompt_id: meta.system_prompt_id,
+            template_id: None,
+            prompt_template_id: meta.prompt_template_id,
+            draft_text: text.to_string(),
+            model_name: meta.model_name.clone(),
+            execution_mode: Some(meta.mode),
+            provider: meta.provider.clone(),
+            prompt_snapshot: meta.prompt_snapshot.clone(),
+            suggested_bid: None,
+            suggested_days: None,
+            currency: Some("USD".into()),
+            request_id: None,
+            error_reason: None,
+            expires_at: None,
+            user_edited: meta.user_edited,
+            past_proposal_ids: meta.past_proposal_ids.clone(),
+            linter_flags: Vec::new(),
+            persona_id: None,
+            persona_name: None,
+            status: DraftStatus::Draft,
+            created_at: now,
+            updated_at: now,
+        };
+
+        let saved_id = if let Some(engine) = &self.engine {
+            if existing_id.is_some() {
+                if let Err(err) = engine.store.update_draft(&draft) {
+                    self.push_toast(format!("Failed to save draft: {err}"), None);
+                    return None;
+                }
+                draft.id
+            } else {
+                match engine.store.create_draft(&draft) {
+                    Ok(saved) => saved.id,
+                    Err(err) => {
+                        self.push_toast(format!("Failed to create draft: {err}"), None);
+                        return None;
+                    }
+                }
+            }
+        } else if let Some(eid) = existing_id
+            && let Some(slot) = self.all_drafts.iter_mut().find(|d| d.id == eid)
+        {
+            *slot = draft;
+            eid
+        } else {
+            let next_id = self.all_drafts.iter().map(|d| d.id).max().unwrap_or(0) + 1;
+            let mut saved = draft;
+            saved.id = next_id;
+            self.all_drafts.insert(0, saved);
+            next_id
+        };
+
+        if let Some(engine) = &self.engine
+            && let Ok(list) = engine.store.list_drafts()
+        {
+            self.all_drafts = list;
+        }
+        Some(saved_id)
+    }
+
+    fn capture_in_flight_meta(
+        &mut self,
+        mode: ExecutionMode,
+        target: BridgeTarget,
+    ) -> InFlightDraftMeta {
+        self.recompute_composer_preview();
+        let seq = self.next_in_flight_seq;
+        self.next_in_flight_seq = self.next_in_flight_seq.wrapping_add(1);
+        let comp = self.composer.as_ref().expect("composer open for generate");
+        let model_name =
+            (mode == ExecutionMode::DirectApi).then(|| self.ai_settings.gemini_model_id.clone());
+        let provider = match mode {
+            ExecutionMode::DirectApi => Some("gemini".to_string()),
+            ExecutionMode::WebBridge => Some(target.as_str().to_string()),
+            ExecutionMode::QuickApply => None,
+        };
+        InFlightDraftMeta {
+            seq,
+            job_id: comp.job_id,
+            platform: comp.platform,
+            external_job_id: comp.external_job_id.clone(),
+            draft_id: comp.draft_id,
+            mode,
+            provider,
+            model_name,
+            system_prompt_id: comp.system_prompt_id,
+            prompt_template_id: comp.template_id,
+            prompt_snapshot: Some(comp.preview_prompt.clone()),
+            past_proposal_ids: if comp.include_past_proposals {
+                comp.selected_example_ids.clone()
+            } else {
+                Vec::new()
+            },
+            user_edited: comp.user_edited,
+        }
+    }
+
     pub fn run_composer_generate(&mut self) {
         let Some((system_prompt, user_prompt, bridge_prompt, _, _)) =
             self.current_composer_rendered()
@@ -458,8 +593,12 @@ impl AppState {
             // Non-blocking async dispatch through live BridgeServer when Tokio handle is available.
             if let (Some(srv), Some(rt)) = (self.bridge_server.clone(), self.tokio_handle.clone()) {
                 let already_connected = srv.is_connected();
+                let meta = self.capture_in_flight_meta(mode, target);
+                let seq = meta.seq;
+                self.in_flight_bridge = Some(meta);
                 if let Some(c) = self.composer.as_mut() {
                     c.generating = true;
+                    c.in_flight_seq = Some(seq);
                 }
                 if !already_connected {
                     self.push_toast("Waiting for Radar Companion...", None);
@@ -573,8 +712,12 @@ impl AppState {
         req.thinking_level = Some(self.ai_settings.gemini_thinking_level);
         req.temperature = self.ai_settings.gemini_temperature;
         req.max_output_tokens = self.ai_settings.gemini_max_output_tokens;
+        let meta = self.capture_in_flight_meta(mode, target);
+        let seq = meta.seq;
+        self.in_flight_ai = Some(meta);
         if let Some(c) = self.composer.as_mut() {
             c.generating = true;
+            c.in_flight_seq = Some(seq);
         }
         let slot = std::sync::Arc::clone(&self.ai_async_result);
         let engine_opt = self.engine.clone();
@@ -601,6 +744,7 @@ impl AppState {
             if let Some(c) = self.composer.as_mut() {
                 c.body = TextEdit::new(output);
                 c.generating = false;
+                c.in_flight_seq = None;
                 let _ = self.persist_composer_draft();
             } else if let Some(did) = saved_id
                 && let Some(d) = self.all_drafts.iter_mut().find(|x| x.id == did)
@@ -612,6 +756,7 @@ impl AppState {
             }
         } else if let Some(c) = self.composer.as_mut() {
             c.generating = false;
+            c.in_flight_seq = None;
         }
         self.push_toast(outcome.message, None);
     }
@@ -625,14 +770,65 @@ impl AppState {
         let Some((saved_id, target, prompt, result)) = res else {
             return false;
         };
-        let outcome = apply_bridge_fallback(
-            result,
-            self.clipboard.as_ref(),
-            self.url_launcher.as_ref(),
-            target,
-            &prompt,
-        );
-        self.apply_bridge_outcome_to_composer(saved_id, outcome);
+        let meta = self.in_flight_bridge.take();
+        let matches_open_composer = match (&self.composer, &meta) {
+            (Some(c), Some(m)) => c.in_flight_seq == Some(m.seq) && c.job_id == m.job_id,
+            (Some(_), None) => true,
+            (None, _) => false,
+        };
+
+        if matches_open_composer {
+            let outcome = apply_bridge_fallback(
+                result,
+                self.clipboard.as_ref(),
+                self.url_launcher.as_ref(),
+                target,
+                &prompt,
+            );
+            self.apply_bridge_outcome_to_composer(saved_id, outcome);
+            return true;
+        }
+
+        // Composer was closed or switched to another job while generation was in flight:
+        // silently persist finished output to Drafts without stealing clipboard or launching tabs.
+        match result {
+            BridgeDispatchResult::Completed { output, .. } if !output.trim().is_empty() => {
+                if let Some(m) = meta {
+                    let _ = self.persist_draft_from_meta(&m, &output);
+                    self.push_toast("Draft saved in background", None);
+                } else if let Some(did) = saved_id
+                    && let Some(d) = self.all_drafts.iter_mut().find(|x| x.id == did)
+                {
+                    d.draft_text = output;
+                    if let Some(eng) = &self.engine {
+                        let _ = eng.store.update_draft(d);
+                    }
+                    self.push_toast("Draft saved in background", None);
+                }
+            }
+            BridgeDispatchResult::Completed { .. }
+            | BridgeDispatchResult::Injected { .. }
+            | BridgeDispatchResult::Clicked { .. } => {}
+            BridgeDispatchResult::Offline => {
+                self.push_toast("Background draft failed: Radar Companion is offline", None);
+            }
+            BridgeDispatchResult::Expired => {
+                self.push_toast("Background draft failed: browser bridge expired", None);
+            }
+            BridgeDispatchResult::PermissionRequired { provider } => {
+                self.push_toast(
+                    format!(
+                        "Background draft failed: grant permission for {}",
+                        provider.display_name()
+                    ),
+                    None,
+                );
+            }
+            BridgeDispatchResult::SelectorFailed { reason, .. }
+            | BridgeDispatchResult::Failed { reason, .. } => {
+                self.push_toast(format!("Background draft failed: {reason}"), None);
+            }
+        }
         true
     }
 
@@ -662,31 +858,50 @@ impl AppState {
         let Some((draft_id, outcome)) = res else {
             return false;
         };
+        let meta = self.in_flight_ai.take();
+        let matches_open_composer = match (&self.composer, &meta) {
+            (Some(c), Some(m)) => c.in_flight_seq == Some(m.seq) && c.job_id == m.job_id,
+            (Some(_), None) => true,
+            (None, _) => false,
+        };
         let toast_msg = match outcome {
             Ok(text) => {
-                if let Some(c) = self.composer.as_mut() {
-                    c.generating = false;
-                    c.body = TextEdit::new(&text);
-                    let _ = self.persist_composer_draft();
+                if matches_open_composer {
+                    if let Some(c) = self.composer.as_mut() {
+                        c.generating = false;
+                        c.in_flight_seq = None;
+                        c.body = TextEdit::new(&text);
+                        let _ = self.persist_composer_draft();
+                    }
                     Some("Draft generated".to_string())
-                } else {
-                    if draft_id > 0
+                } else if !text.trim().is_empty() {
+                    if let Some(m) = meta {
+                        let _ = self.persist_draft_from_meta(&m, &text);
+                        Some("Draft saved in background".to_string())
+                    } else if draft_id > 0
                         && let Some(d) = self.all_drafts.iter_mut().find(|d| d.id == draft_id)
                     {
                         d.draft_text = text;
                         if let Some(eng) = &self.engine {
                             let _ = eng.store.update_draft(d);
                         }
+                        Some("Draft saved in background".to_string())
+                    } else {
+                        None
                     }
+                } else {
                     None
                 }
             }
             Err(err) => {
-                if let Some(c) = self.composer.as_mut() {
-                    c.generating = false;
+                if matches_open_composer {
+                    if let Some(c) = self.composer.as_mut() {
+                        c.generating = false;
+                        c.in_flight_seq = None;
+                    }
                     Some(format!("Generation failed: {err}"))
                 } else {
-                    None
+                    Some(format!("Background draft failed: {err}"))
                 }
             }
         };
@@ -879,19 +1094,66 @@ impl AppState {
         self.push_toast("Paired extension origin reset", None);
     }
 
+    pub fn request_close_system_prompt_editor(&mut self) {
+        if self.is_system_prompt_dirty() {
+            self.unsaved_dialog = Some(crate::ui::unsaved::UnsavedChangesDialog {
+                editor: UnsavedEditorKind::SystemPrompt,
+                pending: PendingAction::CloseModal,
+            });
+            return;
+        }
+        self.sys_prompt_editor = None;
+    }
+
     pub fn open_new_system_prompt_editor(&mut self) {
+        if self.is_system_prompt_dirty() {
+            self.unsaved_dialog = Some(crate::ui::unsaved::UnsavedChangesDialog {
+                editor: UnsavedEditorKind::SystemPrompt,
+                pending: PendingAction::SwitchItem { id: "new".into() },
+            });
+            return;
+        }
+        self.open_new_system_prompt_editor_force();
+    }
+
+    pub(crate) fn open_new_system_prompt_editor_force(&mut self) {
+        let is_default = self.system_prompts.is_empty();
+        let snap = SystemPromptSnapshot {
+            name: String::new(),
+            body: String::new(),
+            is_default,
+        };
         self.sys_prompt_editor = Some(SystemPromptEditorState {
             id: None,
             name: TextEdit::new(""),
             body: TextEdit::new(""),
-            is_default: self.system_prompts.is_empty(),
+            is_default,
             error: None,
+            dirty: DirtyEditor::new(snap),
         });
     }
 
     pub fn open_edit_system_prompt_editor(&mut self, id: i64) {
+        if self.is_system_prompt_dirty()
+            && self.sys_prompt_editor.as_ref().and_then(|e| e.id) != Some(id)
+        {
+            self.unsaved_dialog = Some(crate::ui::unsaved::UnsavedChangesDialog {
+                editor: UnsavedEditorKind::SystemPrompt,
+                pending: PendingAction::SwitchItem { id: id.to_string() },
+            });
+            return;
+        }
+        self.open_edit_system_prompt_editor_force(id);
+    }
+
+    pub(crate) fn open_edit_system_prompt_editor_force(&mut self, id: i64) {
         let Some(sp) = self.system_prompts.iter().find(|p| p.id == id).cloned() else {
             return;
+        };
+        let snap = SystemPromptSnapshot {
+            name: sp.name.trim().to_string(),
+            body: sp.prompt_text.trim().to_string(),
+            is_default: sp.is_default,
         };
         self.sys_prompt_editor = Some(SystemPromptEditorState {
             id: Some(sp.id),
@@ -899,22 +1161,28 @@ impl AppState {
             body: TextEdit::new(&sp.prompt_text),
             is_default: sp.is_default,
             error: None,
+            dirty: DirtyEditor::new(snap),
         });
     }
 
     pub fn save_system_prompt_editor(&mut self) {
+        let _ = self.try_save_system_prompt_editor();
+    }
+
+    pub fn try_save_system_prompt_editor(&mut self) -> Result<(), String> {
         let Some(ed) = self.sys_prompt_editor.as_ref() else {
-            return;
+            return Ok(());
         };
         let id = ed.id;
         let name = ed.name.text.trim().to_string();
         let body = ed.body.text.trim().to_string();
         let is_default = ed.is_default;
         if name.is_empty() || body.is_empty() {
+            let msg = "Both name and instructions are required.".to_string();
             if let Some(e) = self.sys_prompt_editor.as_mut() {
-                e.error = Some("Both name and instructions are required.".into());
+                e.error = Some(msg.clone());
             }
-            return;
+            return Err(msg);
         }
         if let Some(engine) = &self.engine {
             let res = match id {
@@ -927,10 +1195,11 @@ impl AppState {
                     .map(|_| ()),
             };
             if let Err(err) = res {
+                let msg = err.to_string();
                 if let Some(e) = self.sys_prompt_editor.as_mut() {
-                    e.error = Some(err.to_string());
+                    e.error = Some(msg.clone());
                 }
-                return;
+                return Err(msg);
             }
             self.reload_ai_from_store();
         } else {
@@ -966,6 +1235,7 @@ impl AppState {
             },
             None,
         );
+        Ok(())
     }
 
     pub fn set_default_system_prompt(&mut self, id: i64) {
@@ -988,26 +1258,72 @@ impl AppState {
         }
     }
 
+    pub fn request_close_template_editor(&mut self) {
+        if self.is_template_dirty() {
+            self.unsaved_dialog = Some(crate::ui::unsaved::UnsavedChangesDialog {
+                editor: UnsavedEditorKind::PromptTemplate,
+                pending: PendingAction::CloseModal,
+            });
+            return;
+        }
+        self.tpl_editor = None;
+    }
+
     pub fn open_new_template_editor(&mut self) {
+        if self.is_template_dirty() {
+            self.unsaved_dialog = Some(crate::ui::unsaved::UnsavedChangesDialog {
+                editor: UnsavedEditorKind::PromptTemplate,
+                pending: PendingAction::SwitchItem { id: "new".into() },
+            });
+            return;
+        }
+        self.open_new_template_editor_force();
+    }
+
+    pub(crate) fn open_new_template_editor_force(&mut self) {
+        let snap = PromptTemplateSnapshot {
+            name: String::new(),
+            category: String::new(),
+            body: String::new(),
+        };
         self.tpl_editor = Some(PromptTemplateEditorState {
             id: None,
             name: TextEdit::new(""),
             category: TextEdit::new(""),
             body: TextEdit::new(""),
             error: None,
+            dirty: DirtyEditor::new(snap),
         });
     }
 
     pub fn open_edit_template_editor(&mut self, id: i64) {
+        if self.is_template_dirty() && self.tpl_editor.as_ref().and_then(|e| e.id) != Some(id) {
+            self.unsaved_dialog = Some(crate::ui::unsaved::UnsavedChangesDialog {
+                editor: UnsavedEditorKind::PromptTemplate,
+                pending: PendingAction::SwitchItem { id: id.to_string() },
+            });
+            return;
+        }
+        self.open_edit_template_editor_force(id);
+    }
+
+    pub(crate) fn open_edit_template_editor_force(&mut self, id: i64) {
         let Some(tpl) = self.prompt_templates.iter().find(|t| t.id == id).cloned() else {
             return;
+        };
+        let cat = tpl.category.as_deref().unwrap_or("");
+        let snap = PromptTemplateSnapshot {
+            name: tpl.name.trim().to_string(),
+            category: cat.trim().to_string(),
+            body: tpl.body.trim().to_string(),
         };
         self.tpl_editor = Some(PromptTemplateEditorState {
             id: Some(tpl.id),
             name: TextEdit::new(&tpl.name),
-            category: TextEdit::new(tpl.category.as_deref().unwrap_or("")),
+            category: TextEdit::new(cat),
             body: TextEdit::new(&tpl.body),
             error: None,
+            dirty: DirtyEditor::new(snap),
         });
     }
 
@@ -1025,8 +1341,12 @@ impl AppState {
     }
 
     pub fn save_template_editor(&mut self) {
+        let _ = self.try_save_template_editor();
+    }
+
+    pub fn try_save_template_editor(&mut self) -> Result<(), String> {
         let Some(ed) = self.tpl_editor.as_ref() else {
-            return;
+            return Ok(());
         };
         let id = ed.id;
         let name = ed.name.text.trim().to_string();
@@ -1034,10 +1354,11 @@ impl AppState {
         let cat_opt = (!category.is_empty()).then_some(category.as_str());
         let body = ed.body.text.trim().to_string();
         if name.is_empty() || body.is_empty() {
+            let msg = "Both template name and body are required.".to_string();
             if let Some(e) = self.tpl_editor.as_mut() {
-                e.error = Some("Both template name and body are required.".into());
+                e.error = Some(msg.clone());
             }
-            return;
+            return Err(msg);
         }
         if let Some(engine) = &self.engine {
             let res = match id {
@@ -1050,10 +1371,11 @@ impl AppState {
                     .map(|_| ()),
             };
             if let Err(err) = res {
+                let msg = err.to_string();
                 if let Some(e) = self.tpl_editor.as_mut() {
-                    e.error = Some(err.to_string());
+                    e.error = Some(msg.clone());
                 }
-                return;
+                return Err(msg);
             }
             self.reload_ai_from_store();
         } else if let Some(existing) = id
@@ -1089,6 +1411,7 @@ impl AppState {
             },
             None,
         );
+        Ok(())
     }
 
     pub fn delete_prompt_template(&mut self, id: i64) {

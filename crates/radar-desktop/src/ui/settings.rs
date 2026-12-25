@@ -1177,7 +1177,7 @@ pub fn build_dialog(
             .center_y()
             .radius(k.radius.md)
             .cursor(rune::Cursor::Pointer)
-            .on_press(move |st: &mut AppState| st.settings_tab = tab)
+            .on_press(move |st: &mut AppState| st.request_switch_settings_tab(tab))
             .child(icon(tab_icon(tab), 14.0).color(if selected {
                 k.c.icon_base
             } else {
@@ -1264,7 +1264,7 @@ pub fn build_dialog(
                                 .variant(IconButtonVariant::Ghost)
                                 .control_size(ControlSize::Regular)
                                 .label("Close settings")
-                                .on_press(|st: &mut AppState| st.settings_open = false)
+                                .on_press(|st: &mut AppState| st.request_close_settings())
                                 .build(k)
                                 .key("settings-close-btn"),
                         ),
@@ -1290,7 +1290,7 @@ pub fn build_dialog(
         .width(modal_w)
         .height(modal_h)
         .header(false)
-        .on_close(|st: &mut AppState| st.settings_open = false)
+        .on_close(|st: &mut AppState| st.request_close_settings())
         .child(body)
         .build(k, layer);
 }

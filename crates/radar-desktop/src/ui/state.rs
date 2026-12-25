@@ -10,6 +10,10 @@ use crate::engine::{
 use crate::secrets::SecretStore;
 use crate::signalr_client::SignalRConnectionState;
 use crate::sync_client::validate_server_url;
+use crate::ui::unsaved::{
+    DirtyEditor, PendingAction, ProfileSnapshot, PromptTemplateSnapshot, SystemPromptSnapshot,
+    UnsavedChangesDialog, UnsavedEditorKind,
+};
 use chrono::{DateTime, Duration, Utc};
 use radar_core::{
     AiSettings, BridgeTarget, BrowserFallback, BrowserFallbackStatus, CoverageWarning,
@@ -46,7 +50,10 @@ pub const TOAST_TIMEOUT_SECS: f64 = 3.2;
 pub const SEARCH_RESULT_LIMIT: usize = 500;
 /// Scroll-top tolerance in logical pixels for treating the Inbox list as idle at the top (#34).
 pub const LIST_AT_TOP_THRESHOLD_PX: f32 = 4.0;
+/// Debounce interval for `#30` private job note auto-save (#35, ADR 0001 C8).
+pub const NOTE_AUTOSAVE_DEBOUNCE_SECS: f64 = 0.6;
 const TOAST_WAKE_KEY: WakeKey = WakeKey::new(0x5241_4441_5200_0001);
+const NOTE_WAKE_KEY: WakeKey = WakeKey::new(0x5241_4441_5200_0002);
 
 /// Inline private-note auto-save state (#30 / #35, ADR 0001).
 /// Deferred Inbox arrivals stay paused during `Unsaved`, `Saving`, and `SaveFailed` even after blur.
@@ -237,9 +244,30 @@ pub struct ProposalComposerState {
     pub body: TextEdit,
     pub user_edited: bool,
     pub generating: bool,
+    pub in_flight_seq: Option<u64>,
     pub preview_prompt: String,
     pub preview_original_chars: usize,
     pub preview_was_truncated: bool,
+}
+
+/// Captured metadata for an active `Propose` generation (#35, ADR 0001).
+/// Closing `Propose` mid-generation never shows a blocking Save/Discard/Stay dialog;
+/// the pending request finishes silently in the background and saves to `Drafts`.
+#[derive(Debug, Clone)]
+pub struct InFlightDraftMeta {
+    pub seq: u64,
+    pub job_id: i64,
+    pub platform: Platform,
+    pub external_job_id: String,
+    pub draft_id: Option<i64>,
+    pub mode: ExecutionMode,
+    pub provider: Option<String>,
+    pub model_name: Option<String>,
+    pub system_prompt_id: Option<i64>,
+    pub prompt_template_id: Option<i64>,
+    pub prompt_snapshot: Option<String>,
+    pub past_proposal_ids: Vec<i64>,
+    pub user_edited: bool,
 }
 
 /// Focused editor modal state for creating or editing a `SystemPrompt`.
@@ -249,6 +277,30 @@ pub struct SystemPromptEditorState {
     pub body: TextEdit,
     pub is_default: bool,
     pub error: Option<String>,
+    pub dirty: DirtyEditor<SystemPromptSnapshot>,
+}
+
+impl SystemPromptEditorState {
+    pub fn normalized_snapshot(&self) -> SystemPromptSnapshot {
+        SystemPromptSnapshot {
+            name: self.name.text.trim().to_string(),
+            body: self.body.text.trim().to_string(),
+            is_default: self.is_default,
+        }
+    }
+
+    pub fn is_dirty(&self) -> bool {
+        self.normalized_snapshot() != *self.dirty.saved()
+    }
+
+    pub fn discard_to_snapshot(&mut self) {
+        let saved = self.dirty.saved().clone();
+        self.name = TextEdit::new(&saved.name);
+        self.body = TextEdit::new(&saved.body);
+        self.is_default = saved.is_default;
+        self.error = None;
+        self.dirty.discard();
+    }
 }
 
 /// Focused editor modal state for creating or editing a `PromptTemplate`.
@@ -258,6 +310,30 @@ pub struct PromptTemplateEditorState {
     pub category: TextEdit,
     pub body: TextEdit,
     pub error: Option<String>,
+    pub dirty: DirtyEditor<PromptTemplateSnapshot>,
+}
+
+impl PromptTemplateEditorState {
+    pub fn normalized_snapshot(&self) -> PromptTemplateSnapshot {
+        PromptTemplateSnapshot {
+            name: self.name.text.trim().to_string(),
+            category: self.category.text.trim().to_string(),
+            body: self.body.text.trim().to_string(),
+        }
+    }
+
+    pub fn is_dirty(&self) -> bool {
+        self.normalized_snapshot() != *self.dirty.saved()
+    }
+
+    pub fn discard_to_snapshot(&mut self) {
+        let saved = self.dirty.saved().clone();
+        self.name = TextEdit::new(&saved.name);
+        self.category = TextEdit::new(&saved.category);
+        self.body = TextEdit::new(&saved.body);
+        self.error = None;
+        self.dirty.discard();
+    }
 }
 
 /// Left-rail sections inside the modal Settings dialog.
@@ -404,6 +480,54 @@ impl ProfileDraft {
             max_offers,
         }
     }
+
+    pub fn normalized_snapshot(&self) -> ProfileSnapshot {
+        let split_csv = |s: &str| -> Vec<String> {
+            s.split(',')
+                .map(|part| part.trim().to_string())
+                .filter(|part| !part.is_empty())
+                .collect()
+        };
+        let mut platforms = self.platforms.clone();
+        platforms.sort_by_key(|p| p.as_str());
+        platforms.dedup();
+        let mut categories = self.categories.clone();
+        categories.sort_by_key(|c| c.as_str());
+        categories.dedup();
+        ProfileSnapshot {
+            name: self.name.text.trim().to_string(),
+            enabled: self.enabled,
+            platforms,
+            categories,
+            allow_missing_category: self.allow_missing_category,
+            project_type_filter: self.project_type_filter,
+            include_keywords: split_csv(&self.include_keywords.text),
+            include_mode: self.include_mode,
+            exclude_keywords: split_csv(&self.exclude_keywords.text),
+            tags: split_csv(&self.tags.text),
+            min_budget: self.min_budget.text.trim().to_string(),
+            max_budget: self.max_budget.text.trim().to_string(),
+            allow_missing_budget: self.allow_missing_budget,
+            max_offers: self.max_offers.text.trim().to_string(),
+        }
+    }
+
+    pub fn apply_snapshot(&mut self, snap: &ProfileSnapshot) {
+        self.name = TextEdit::new(&snap.name);
+        self.enabled = snap.enabled;
+        self.platforms = snap.platforms.clone();
+        self.categories = snap.categories.clone();
+        self.allow_missing_category = snap.allow_missing_category;
+        self.project_type_filter = snap.project_type_filter;
+        self.include_keywords = TextEdit::new(snap.include_keywords.join(", "));
+        self.include_mode = snap.include_mode;
+        self.exclude_keywords = TextEdit::new(snap.exclude_keywords.join(", "));
+        self.tags = TextEdit::new(snap.tags.join(", "));
+        self.min_budget = TextEdit::new(&snap.min_budget);
+        self.max_budget = TextEdit::new(&snap.max_budget);
+        self.allow_missing_budget = snap.allow_missing_budget;
+        self.max_offers = TextEdit::new(&snap.max_offers);
+    }
 }
 
 pub(crate) type AiAsyncResultSlot = Arc<Mutex<Option<(i64, Result<String, String>)>>>;
@@ -442,6 +566,9 @@ pub struct AppState {
     pub list_at_top: bool,
     pub inline_editor_focused: bool,
     pub note_save_state: NoteSaveState,
+    pub note_save_error: Option<String>,
+    pub note_autosave_due: Option<f64>,
+    note_autosave_needs_arm: bool,
     // Single shared private-notes editor state across Inbox, Bookmarked, and Tracked (#30).
     pub note_editor: TextEdit,
     pub note_job_id: Option<i64>,
@@ -456,12 +583,17 @@ pub struct AppState {
     pub settings_open: bool,
     pub settings_tab: SettingsTab,
     pub filter_form_open: bool,
+    pub filter_form_error: Option<String>,
+    pub unsaved_dialog: Option<UnsavedChangesDialog>,
     pub cmd_palette_open: bool,
     pub cmd_query: TextEdit,
+    quit_now_requested: bool,
+    pub reopen_window: Option<Arc<dyn Fn() + Send + Sync>>,
 
     // Filter profile form state
     pub profiles: Vec<FilterProfile>,
     pub draft: ProfileDraft,
+    pub filter_dirty: DirtyEditor<ProfileSnapshot>,
     pub dry_run: DryRunReport,
 
     // Settings & Health state
@@ -559,6 +691,9 @@ pub struct AppState {
     pub(crate) ai_async_result: AiAsyncResultSlot,
     pub(crate) gemini_test_async_result: GeminiTestAsyncResultSlot,
     pub(crate) bridge_async_result: BridgeAsyncResultSlot,
+    pub in_flight_ai: Option<InFlightDraftMeta>,
+    pub in_flight_bridge: Option<InFlightDraftMeta>,
+    pub(crate) next_in_flight_seq: u64,
 
     // Read-only Analytics page state (#17)
     pub analytics: AnalyticsState,
@@ -568,6 +703,7 @@ impl AppState {
     pub fn empty() -> Self {
         let default_profile = FilterProfile::default();
         let draft = ProfileDraft::from_profile(&default_profile);
+        let filter_dirty = DirtyEditor::new(draft.normalized_snapshot());
         let local_scrapers = Platform::ALL
             .into_iter()
             .map(|platform| LocalScraperEntry {
@@ -614,6 +750,9 @@ impl AppState {
             list_at_top: true,
             inline_editor_focused: false,
             note_save_state: NoteSaveState::Clean,
+            note_save_error: None,
+            note_autosave_due: None,
+            note_autosave_needs_arm: false,
             note_editor: TextEdit::new(""),
             note_job_id: None,
             notes_expanded: false,
@@ -623,10 +762,15 @@ impl AppState {
             settings_open: false,
             settings_tab: SettingsTab::Appearance,
             filter_form_open: false,
+            filter_form_error: None,
+            unsaved_dialog: None,
             cmd_palette_open: false,
             cmd_query: TextEdit::new(""),
+            quit_now_requested: false,
+            reopen_window: None,
             profiles: Vec::new(),
             draft,
+            filter_dirty,
             dry_run: DryRunReport {
                 total_evaluated: 0,
                 matched_count: 0,
@@ -714,6 +858,9 @@ impl AppState {
             ai_async_result: Arc::new(Mutex::new(None)),
             gemini_test_async_result: Arc::new(Mutex::new(None)),
             bridge_async_result: Arc::new(Mutex::new(None)),
+            in_flight_ai: None,
+            in_flight_bridge: None,
+            next_in_flight_seq: 1,
             analytics: AnalyticsState::new(),
         }
     }
@@ -1461,6 +1608,220 @@ impl AppState {
             || self.sys_prompt_editor.is_some()
             || self.tpl_editor.is_some()
             || self.confirm_delete_filter.is_some()
+            || self.unsaved_dialog.is_some()
+    }
+
+    // --- Unsaved changes guard for explicit-save editors (#35) ---
+
+    pub fn is_filter_draft_dirty(&self) -> bool {
+        self.filter_form_open && self.draft.normalized_snapshot() != *self.filter_dirty.saved()
+    }
+
+    pub fn is_system_prompt_dirty(&self) -> bool {
+        self.sys_prompt_editor
+            .as_ref()
+            .is_some_and(SystemPromptEditorState::is_dirty)
+    }
+
+    pub fn is_template_dirty(&self) -> bool {
+        self.tpl_editor
+            .as_ref()
+            .is_some_and(PromptTemplateEditorState::is_dirty)
+    }
+
+    /// Returns the topmost dirty explicit-save editor, if any.
+    /// Idle `Propose` drafts are intentionally excluded (auto-saved on close).
+    pub fn any_explicit_editor_dirty(&self) -> Option<UnsavedEditorKind> {
+        if self.is_system_prompt_dirty() {
+            Some(UnsavedEditorKind::SystemPrompt)
+        } else if self.is_template_dirty() {
+            Some(UnsavedEditorKind::PromptTemplate)
+        } else if self.is_filter_draft_dirty() {
+            Some(UnsavedEditorKind::FilterProfile)
+        } else {
+            None
+        }
+    }
+
+    fn open_unsaved_dialog(&mut self, editor: UnsavedEditorKind, pending: PendingAction) {
+        self.unsaved_dialog = Some(UnsavedChangesDialog { editor, pending });
+    }
+
+    /// Dismisses only the Unsaved changes dialog and leaves the editor untouched (`Stay` / `Esc`).
+    pub fn cancel_unsaved_dialog(&mut self) {
+        self.unsaved_dialog = None;
+    }
+
+    /// Reverts the guarded editor to its saved snapshot and runs the interrupted action (`Discard`).
+    pub fn resolve_unsaved_discard(&mut self) {
+        let Some(dialog) = self.unsaved_dialog.take() else {
+            return;
+        };
+        match dialog.editor {
+            UnsavedEditorKind::FilterProfile => {
+                self.filter_dirty.discard();
+                self.draft.apply_snapshot(self.filter_dirty.saved());
+                self.filter_form_error = None;
+            }
+            UnsavedEditorKind::SystemPrompt => {
+                if let Some(ed) = self.sys_prompt_editor.as_mut() {
+                    ed.discard_to_snapshot();
+                }
+            }
+            UnsavedEditorKind::PromptTemplate => {
+                if let Some(ed) = self.tpl_editor.as_mut() {
+                    ed.discard_to_snapshot();
+                }
+            }
+        }
+        self.execute_pending_action(dialog.editor, dialog.pending);
+    }
+
+    /// Saves the guarded editor; executes `PendingAction` only on `Ok(())`.
+    /// On `Err(msg)`, keeps the editor open with edits intact and shows the error inside the editor.
+    pub fn resolve_unsaved_save(&mut self) {
+        let Some(dialog) = self.unsaved_dialog.take() else {
+            return;
+        };
+        let result = match dialog.editor {
+            UnsavedEditorKind::FilterProfile => self.try_save_draft_profile(),
+            UnsavedEditorKind::SystemPrompt => self.try_save_system_prompt_editor(),
+            UnsavedEditorKind::PromptTemplate => self.try_save_template_editor(),
+        };
+        match result {
+            Ok(()) => self.execute_pending_action(dialog.editor, dialog.pending),
+            Err(msg) => match dialog.editor {
+                UnsavedEditorKind::FilterProfile => self.filter_form_error = Some(msg),
+                UnsavedEditorKind::SystemPrompt => {
+                    if let Some(ed) = self.sys_prompt_editor.as_mut() {
+                        ed.error = Some(msg);
+                    }
+                }
+                UnsavedEditorKind::PromptTemplate => {
+                    if let Some(ed) = self.tpl_editor.as_mut() {
+                        ed.error = Some(msg);
+                    }
+                }
+            },
+        }
+    }
+
+    fn execute_pending_action(&mut self, editor: UnsavedEditorKind, pending: PendingAction) {
+        match pending {
+            PendingAction::CloseModal => match editor {
+                UnsavedEditorKind::FilterProfile => self.close_filter_form_force(),
+                UnsavedEditorKind::SystemPrompt => self.sys_prompt_editor = None,
+                UnsavedEditorKind::PromptTemplate => self.tpl_editor = None,
+            },
+            PendingAction::SwitchSettingsTab(tab) => {
+                match editor {
+                    UnsavedEditorKind::SystemPrompt => self.sys_prompt_editor = None,
+                    UnsavedEditorKind::PromptTemplate => self.tpl_editor = None,
+                    UnsavedEditorKind::FilterProfile => self.close_filter_form_force(),
+                }
+                self.settings_tab = tab;
+                self.settings_open = true;
+            }
+            PendingAction::SwitchSidebarView(view) => {
+                match editor {
+                    UnsavedEditorKind::FilterProfile => self.close_filter_form_force(),
+                    UnsavedEditorKind::SystemPrompt => {
+                        self.sys_prompt_editor = None;
+                        self.settings_open = false;
+                    }
+                    UnsavedEditorKind::PromptTemplate => {
+                        self.tpl_editor = None;
+                        self.settings_open = false;
+                    }
+                }
+                self.set_sidebar_view_force(view);
+            }
+            PendingAction::SwitchItem { id } => match editor {
+                UnsavedEditorKind::FilterProfile => {
+                    if id == "new" {
+                        self.open_new_filter_force();
+                    } else if let Ok(pid) = id.parse::<i64>() {
+                        self.open_edit_filter_force(pid);
+                    }
+                }
+                UnsavedEditorKind::SystemPrompt => {
+                    if id == "new" {
+                        self.open_new_system_prompt_editor_force();
+                    } else if let Ok(sid) = id.parse::<i64>() {
+                        self.open_edit_system_prompt_editor_force(sid);
+                    }
+                }
+                UnsavedEditorKind::PromptTemplate => {
+                    if id == "new" {
+                        self.open_new_template_editor_force();
+                    } else if let Ok(tid) = id.parse::<i64>() {
+                        self.open_edit_template_editor_force(tid);
+                    }
+                }
+            },
+            PendingAction::QuitApp => {
+                if self.prepare_quit() {
+                    self.quit_now_requested = true;
+                }
+            }
+        }
+    }
+
+    pub fn request_close_settings(&mut self) {
+        if let Some(editor) = self.any_explicit_editor_dirty() {
+            match editor {
+                UnsavedEditorKind::SystemPrompt | UnsavedEditorKind::PromptTemplate => {
+                    self.open_unsaved_dialog(editor, PendingAction::CloseModal);
+                    return;
+                }
+                UnsavedEditorKind::FilterProfile => {}
+            }
+        }
+        self.settings_open = false;
+    }
+
+    pub fn request_switch_settings_tab(&mut self, tab: SettingsTab) {
+        if self.settings_tab == tab && self.settings_open {
+            return;
+        }
+        if let Some(editor) = self.any_explicit_editor_dirty()
+            && matches!(
+                editor,
+                UnsavedEditorKind::SystemPrompt | UnsavedEditorKind::PromptTemplate
+            )
+        {
+            self.open_unsaved_dialog(editor, PendingAction::SwitchSettingsTab(tab));
+            return;
+        }
+        self.settings_tab = tab;
+        self.settings_open = true;
+    }
+
+    /// Validates `#30` note flush and explicit-save dirty state before quitting Radar (#35).
+    /// Returns `true` when Radar may exit immediately, or `false` when quit must be deferred.
+    pub fn prepare_quit(&mut self) -> bool {
+        if !self.flush_active_note() {
+            if let Some(note_job_id) = self.note_job_id {
+                self.selected_job_id = Some(note_job_id);
+                self.notes_expanded = true;
+            }
+            if let Some(ref reopen) = self.reopen_window {
+                reopen();
+            }
+            return false;
+        }
+        if let Some(editor) = self.any_explicit_editor_dirty() {
+            self.open_unsaved_dialog(editor, PendingAction::QuitApp);
+            if let Some(ref reopen) = self.reopen_window {
+                reopen();
+            }
+            return false;
+        }
+        true
+    }
+
+    pub fn take_quit_now_request(&mut self) -> bool {
+        std::mem::take(&mut self.quit_now_requested)
     }
 
     /// Updates an already-loaded job in place without reordering the list or raising the
@@ -1612,26 +1973,42 @@ impl AppState {
         }
     }
 
-    /// Switches the primary sidebar view and flushes any deferred arrivals cleanly (#34).
+    /// Switches the primary sidebar view (guarding dirty explicit editors) and flushes deferred arrivals cleanly (#34, #35).
     pub fn set_sidebar_view(&mut self, view: SidebarView) {
-        self.flush_active_note();
+        if let Some(editor) = self.any_explicit_editor_dirty() {
+            self.open_unsaved_dialog(editor, PendingAction::SwitchSidebarView(view));
+            return;
+        }
+        self.set_sidebar_view_force(view);
+    }
+
+    pub(crate) fn set_sidebar_view_force(&mut self, view: SidebarView) {
+        if !self.flush_active_note() {
+            return;
+        }
         self.sidebar_view = view;
         self.flush_pending_new_jobs();
         if view == SidebarView::Applications {
             self.refresh_applications_search();
+        } else if view == SidebarView::Analytics {
+            self.refresh_analytics();
         }
     }
 
     /// Switches the active Inbox tab and flushes any deferred arrivals cleanly (#34).
     pub fn set_inbox_tab(&mut self, tab: InboxTab) {
-        self.flush_active_note();
+        if !self.flush_active_note() {
+            return;
+        }
         self.inbox_tab = tab;
         self.flush_pending_new_jobs();
     }
 
     /// Toggles the sidebar platform filter and flushes any deferred arrivals cleanly (#34).
     pub fn toggle_platform_filter(&mut self, platform: Platform) {
-        self.flush_active_note();
+        if !self.flush_active_note() {
+            return;
+        }
         self.platform_filter = if self.platform_filter == Some(platform) {
             None
         } else {
@@ -1643,7 +2020,9 @@ impl AppState {
 
     /// Updates the Inbox project type filter and flushes any deferred arrivals cleanly (#34).
     pub fn set_project_type_filter(&mut self, filter: ProjectTypeFilter) {
-        self.flush_active_note();
+        if !self.flush_active_note() {
+            return;
+        }
         self.project_type_filter = filter;
         self.flush_pending_new_jobs();
     }
@@ -2214,7 +2593,9 @@ impl AppState {
 
     /// Clears the Inbox/Bookmarked search box and immediately restores normal view ordering.
     pub fn clear_search(&mut self) {
-        self.flush_active_note();
+        if !self.flush_active_note() {
+            return;
+        }
         self.search_query = TextEdit::new("");
         self.search_results = None;
         self.search_error = None;
@@ -2367,16 +2748,55 @@ impl AppState {
         self.notes_expanded = saved.is_some();
         self.note_editor = TextEdit::new(saved.as_deref().unwrap_or(""));
         self.note_save_state = NoteSaveState::Clean;
+        self.note_save_error = None;
+        self.note_autosave_due = None;
+        self.note_autosave_needs_arm = false;
     }
 
-    /// Updates `note_save_state` when the user edits text inside the shared private-notes editor.
-    /// Debounced auto-save and inline status indicators are deferred to #35.
+    /// Updates `note_save_state` and arms the 600ms debounce timer when the user edits text (#35).
     pub fn on_note_editor_changed(&mut self) {
-        self.note_save_state = if self.is_note_dirty() {
-            NoteSaveState::Unsaved
+        if self.is_note_dirty() {
+            self.note_save_state = NoteSaveState::Unsaved;
+            self.note_save_error = None;
+            self.note_autosave_due = Some(self.last_clock + NOTE_AUTOSAVE_DEBOUNCE_SECS);
+            self.note_autosave_needs_arm = true;
         } else {
-            NoteSaveState::Clean
+            self.note_save_state = NoteSaveState::Clean;
+            self.note_save_error = None;
+            self.note_autosave_due = None;
+            self.note_autosave_needs_arm = false;
+        }
+    }
+
+    /// Drives the `#30` 600ms debounced auto-save timer on Rune's poll clock (#35).
+    pub fn poll_note_autosave(&mut self, now: f64, tx: &mut Tx) -> bool {
+        if self.note_autosave_needs_arm {
+            self.note_autosave_needs_arm = false;
+            if self.is_note_dirty() {
+                let due = now + NOTE_AUTOSAVE_DEBOUNCE_SECS;
+                self.note_autosave_due = Some(due);
+                tx.wake_at_key(NOTE_WAKE_KEY, due);
+                return true;
+            }
+            self.note_autosave_due = None;
+            tx.cancel_wake(NOTE_WAKE_KEY);
+            return false;
+        }
+
+        let Some(due) = self.note_autosave_due else {
+            tx.cancel_wake(NOTE_WAKE_KEY);
+            return false;
         };
+
+        if now >= due {
+            self.note_autosave_due = None;
+            tx.cancel_wake(NOTE_WAKE_KEY);
+            self.flush_active_note();
+            return true;
+        }
+
+        tx.wake_at_key(NOTE_WAKE_KEY, due);
+        false
     }
 
     /// Toggles the collapsible Private notes section on the reading pane (#30).
@@ -2387,24 +2807,37 @@ impl AppState {
     /// Persists the shared private-notes editor immediately to `jobs.notes` (normalized via
     /// `normalize_note`) and propagates the saved value to linked in-memory `sent_applications`.
     /// Returns `true` on success or when there is nothing to save.
+    ///
+    /// On storage failure, records `note_save_error`, sets `NoteSaveState::SaveFailed`,
+    /// and never emits a toast (errors surface purely inline with **Retry**).
     pub fn flush_active_note(&mut self) -> bool {
+        self.note_autosave_due = None;
+        self.note_autosave_needs_arm = false;
         let Some(job_id) = self.note_job_id else {
             self.note_save_state = NoteSaveState::Clean;
+            self.note_save_error = None;
             return true;
         };
         let normalized = normalize_note(&self.note_editor.text);
         let current = self.stored_note_for_job(job_id);
         if normalized == current && self.note_save_state != NoteSaveState::SaveFailed {
-            self.note_save_state = NoteSaveState::Clean;
+            if matches!(
+                self.note_save_state,
+                NoteSaveState::Unsaved | NoteSaveState::Saving
+            ) {
+                self.note_save_state = NoteSaveState::Clean;
+            }
+            self.note_save_error = None;
             return true;
         }
 
+        self.note_save_state = NoteSaveState::Saving;
         let saved = if let Some(engine) = &self.engine {
             match engine.store.set_job_note(job_id, &self.note_editor.text) {
                 Ok(val) => val,
                 Err(err) => {
+                    self.note_save_error = Some(err.to_string());
                     self.note_save_state = NoteSaveState::SaveFailed;
-                    self.push_toast(format!("Failed to save note: {err}"), None);
                     return false;
                 }
             }
@@ -2428,15 +2861,17 @@ impl AppState {
                 app.notes = saved.clone();
             }
         }
-        self.note_save_state = NoteSaveState::Clean;
+        self.note_save_error = None;
+        self.note_save_state = NoteSaveState::Saved;
         true
     }
 
     /// Selects a job card, flushes any active note edit, marks it Read if unread,
     /// and clears any high-signal tracked unread badge.
+    /// If flushing the active note fails, cancels the job switch so the user stays on the job.
     pub fn select_job(&mut self, job_id: i64) {
-        if self.selected_job_id != Some(job_id) {
-            self.flush_active_note();
+        if self.selected_job_id != Some(job_id) && !self.flush_active_note() {
+            return;
         }
         self.selected_job_id = Some(job_id);
         self.sync_note_editor_for_selection();
@@ -2703,7 +3138,16 @@ impl AppState {
     }
 
     pub fn close_filter_form(&mut self) {
+        if self.is_filter_draft_dirty() {
+            self.open_unsaved_dialog(UnsavedEditorKind::FilterProfile, PendingAction::CloseModal);
+            return;
+        }
+        self.close_filter_form_force();
+    }
+
+    pub(crate) fn close_filter_form_force(&mut self) {
         self.filter_form_open = false;
+        self.filter_form_error = None;
         if self.engine.is_some() && !self.all_jobs_archive.is_empty() {
             self.all_jobs_archive.clear();
             self.all_jobs_archive.shrink_to_fit();
@@ -2711,23 +3155,49 @@ impl AppState {
     }
 
     pub fn open_new_filter(&mut self) {
+        if self.is_filter_draft_dirty() {
+            self.open_unsaved_dialog(
+                UnsavedEditorKind::FilterProfile,
+                PendingAction::SwitchItem { id: "new".into() },
+            );
+            return;
+        }
+        self.open_new_filter_force();
+    }
+
+    pub(crate) fn open_new_filter_force(&mut self) {
         self.filter_menu_id = None;
         self.cmd_palette_open = false;
         self.settings_open = false;
+        self.filter_form_error = None;
         self.ensure_dry_run_archive_loaded();
         self.draft = ProfileDraft::from_profile(&FilterProfile::default());
+        self.filter_dirty = DirtyEditor::new(self.draft.normalized_snapshot());
         self.recompute_dry_run();
         self.filter_form_open = true;
     }
 
     pub fn open_edit_filter(&mut self, id: i64) {
+        if self.is_filter_draft_dirty() && self.draft.id != id {
+            self.open_unsaved_dialog(
+                UnsavedEditorKind::FilterProfile,
+                PendingAction::SwitchItem { id: id.to_string() },
+            );
+            return;
+        }
+        self.open_edit_filter_force(id);
+    }
+
+    pub(crate) fn open_edit_filter_force(&mut self, id: i64) {
         self.filter_menu_id = None;
         self.cmd_palette_open = false;
+        self.filter_form_error = None;
         let Some(profile) = self.profiles.iter().find(|p| p.id == id).cloned() else {
             return;
         };
         self.ensure_dry_run_archive_loaded();
         self.draft = ProfileDraft::from_profile(&profile);
+        self.filter_dirty = DirtyEditor::new(self.draft.normalized_snapshot());
         self.recompute_dry_run();
         self.filter_form_open = true;
     }
@@ -2793,27 +3263,50 @@ impl AppState {
     }
 
     pub fn save_draft_profile(&mut self) {
+        if let Err(err) = self.try_save_draft_profile() {
+            self.filter_form_error = Some(err.clone());
+            self.push_toast(format!("Save failed: {err}"), None);
+        }
+    }
+
+    pub fn try_save_draft_profile(&mut self) -> Result<(), String> {
+        let min_raw = self.draft.min_budget.text.trim();
+        let max_raw = self.draft.max_budget.text.trim();
+        let offers_raw = self.draft.max_offers.text.trim();
+        if !min_raw.is_empty() && min_raw.parse::<f64>().is_err() {
+            return Err("Min budget must be a valid number.".into());
+        }
+        if !max_raw.is_empty() && max_raw.parse::<f64>().is_err() {
+            return Err("Max budget must be a valid number.".into());
+        }
+        if !offers_raw.is_empty() && offers_raw.parse::<u32>().is_err() {
+            return Err("Max offers must be a whole number.".into());
+        }
         let profile = self.draft.to_profile();
         if let Some(engine) = self.engine.clone() {
             if profile.id == 0 {
                 match engine.store.create_filter_profile(&profile) {
                     Ok(saved) => {
-                        self.close_filter_form();
+                        self.filter_dirty.commit(self.draft.normalized_snapshot());
+                        self.close_filter_form_force();
                         self.push_toast(format!("Created \"{}\"", saved.name), None);
                         self.reload_from_store_immediate();
                         engine.refresh_unread_badge();
+                        Ok(())
                     }
-                    Err(err) => self.push_toast(format!("Save failed: {err}"), None),
+                    Err(err) => Err(err.to_string()),
                 }
             } else {
                 match engine.store.update_filter_profile(&profile) {
                     Ok(()) => {
-                        self.close_filter_form();
+                        self.filter_dirty.commit(self.draft.normalized_snapshot());
+                        self.close_filter_form_force();
                         self.push_toast(format!("Saved \"{}\"", profile.name), None);
                         self.reload_from_store_immediate();
                         engine.refresh_unread_badge();
+                        Ok(())
                     }
-                    Err(err) => self.push_toast(format!("Update failed: {err}"), None),
+                    Err(err) => Err(err.to_string()),
                 }
             }
         } else {
@@ -2829,21 +3322,27 @@ impl AppState {
                 *slot = profile;
                 self.push_toast(format!("Saved \"{name}\""), None);
             }
-            self.filter_form_open = false;
+            self.filter_dirty.commit(self.draft.normalized_snapshot());
+            self.close_filter_form_force();
             self.merge_deferred_jobs_into_list();
             self.reevaluate_local_jobs();
             self.refresh_unread_count();
             self.ensure_valid_selection();
             self.recompute_dry_run();
+            Ok(())
         }
     }
 
     // --- Settings modal actions ---
 
     pub fn open_settings(&mut self, tab: SettingsTab) {
+        if let Some(editor) = self.any_explicit_editor_dirty() {
+            self.open_unsaved_dialog(editor, PendingAction::SwitchSettingsTab(tab));
+            return;
+        }
         self.filter_menu_id = None;
         self.cmd_palette_open = false;
-        self.close_filter_form();
+        self.close_filter_form_force();
         self.settings_tab = tab;
         self.settings_open = true;
     }
@@ -3252,6 +3751,16 @@ impl AppState {
 
     /// Opens the Analytics page and triggers a fresh query over the full local archive.
     pub fn open_analytics(&mut self) {
+        if let Some(editor) = self.any_explicit_editor_dirty() {
+            self.open_unsaved_dialog(
+                editor,
+                PendingAction::SwitchSidebarView(SidebarView::Analytics),
+            );
+            return;
+        }
+        if !self.flush_active_note() {
+            return;
+        }
         self.sidebar_view = SidebarView::Analytics;
         self.cmd_palette_open = false;
         self.filter_menu_id = None;

@@ -3,7 +3,8 @@ use crate::ui::theme::{pill_kit, platform_tile, status_dot, success_color};
 use radar_core::{JobCategory, KeywordMode, Platform, ProjectTypeFilter};
 use rune::{Direction, El, GridTrack, TextEdit, Tx, col, el, row, spacer, text};
 use rune_kit::{
-    Button, ButtonVariant, ControlSize, Dialog, Field, Kit, SegmentedControl, Switch, TextInput,
+    Button, ButtonVariant, Callout, ControlSize, Dialog, Field, Kit, SegmentedControl, Switch,
+    TextInput,
 };
 
 fn field_input(
@@ -310,7 +311,7 @@ pub fn build_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
                 .wrap(),
         );
 
-    let body = col()
+    let mut body = col()
         .w_full()
         .gap(16.0)
         .child(field_input(
@@ -420,6 +421,16 @@ pub fn build_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
                         .build(k),
                 ),
         );
+
+    if let Some(ref err) = s.filter_form_error {
+        body = body.child(
+            Callout::danger()
+                .role("alert")
+                .title(err.clone())
+                .build(k)
+                .key("ff-error"),
+        );
+    }
 
     let match_color = if s.dry_run.matched_count > 0 {
         success_color(k)

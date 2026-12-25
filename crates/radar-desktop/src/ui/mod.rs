@@ -8,6 +8,7 @@ pub mod settings;
 pub mod settings_ai;
 pub mod state;
 pub mod theme;
+pub mod unsaved;
 
 use crate::engine::ServerConnectionState;
 use crate::signalr_client::SignalRConnectionState;
@@ -53,6 +54,10 @@ pub fn poll(s: &mut AppState, now: f64, tx: &mut Tx) -> bool {
     let bridge_drained = s.drain_bridge_async_result();
     let test_drained = s.drain_gemini_test_async_result();
     let toasts_dirty = s.poll_toasts(now, tx);
+    let note_dirty = s.poll_note_autosave(now, tx);
+    if s.take_quit_now_request() {
+        tx.quit();
+    }
     drained
         || detail_drained
         || tracked_drained
@@ -61,6 +66,7 @@ pub fn poll(s: &mut AppState, now: f64, tx: &mut Tx) -> bool {
         || bridge_drained
         || test_drained
         || toasts_dirty
+        || note_dirty
 }
 
 fn build_delete_confirm_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
@@ -831,6 +837,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     composer::build_dialog(s, k, &mut layer);
     composer::build_privacy_dialog(s, k, &mut layer);
     build_delete_confirm_dialog(s, k, &mut layer);
+    unsaved::build_dialog(s, k, &mut layer);
     build_command_palette(s, k, &mut layer);
     build_toasts(s, k, &mut layer);
 
