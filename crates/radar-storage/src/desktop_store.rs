@@ -5,11 +5,12 @@ use crate::search::{
 use crate::{StorageError, ensure_column, fmt_dt, open_wal_connection, parse_dt};
 use chrono::Utc;
 use radar_core::{
-    CompiledProfile, DesktopJob, DetailFetchMeta, DetailFetchStatus, FilterProfile, HealthStatus,
-    JobCategory, JobDetailData, JobSource, KeywordMode, LocalScraperEntry, MonitoringMode,
-    NotificationState, Platform, PlatformHealth, ProjectStatus, ProjectType, ProjectTypeFilter,
-    QuietHoursConfig, RenewalPeriod, ScrapedJob, ServerJob, ThemeMode, evaluate_compiled_profiles,
-    format_utc_secs, merge_detail_non_destructive, truncate_utc_secs,
+    CompiledProfile, CoverageWarning, DesktopJob, DetailFetchMeta, DetailFetchStatus,
+    FilterProfile, HealthStatus, JobCategory, JobDetailData, JobSource, KeywordMode,
+    LocalScraperEntry, MonitoringMode, NotificationState, Platform, PlatformHealth, ProjectStatus,
+    ProjectType, ProjectTypeFilter, QuietHoursConfig, RenewalPeriod, ScrapedJob, ServerJob,
+    ThemeMode, evaluate_compiled_profiles, format_utc_secs, merge_detail_non_destructive,
+    truncate_utc_secs,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::BTreeMap;
@@ -301,6 +302,7 @@ impl DesktopStore {
         migrate_v4_to_v5(&mut conn)?;
         migrate_v5_to_v6(&mut conn)?;
         migrate_v6_to_v7(&mut conn)?;
+        migrate_v7_to_v8(&mut conn)?;
 
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
@@ -979,11 +981,18 @@ impl DesktopStore {
     }
 
     pub fn set_monitoring_mode(&self, mode: MonitoringMode) -> Result<(), StorageError> {
-        let conn = self.conn.lock().expect("desktop db mutex poisoned");
-        conn.execute(
+        let mut conn = self.conn.lock().expect("desktop db mutex poisoned");
+        let tx = conn.transaction()?;
+        tx.execute(
             "UPDATE sync_state SET monitoring_mode = ?1 WHERE id = 1",
             params![mode.as_str()],
         )?;
+        // Reset zero-overlap baselines on every mode switch (ADR 0001 #27).
+        tx.execute(
+            "UPDATE local_scraper_state SET last_listing_ids_json = NULL",
+            [],
+        )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -1259,8 +1268,9 @@ impl DesktopStore {
         let conn = self.conn.lock().expect("desktop db mutex poisoned");
         let mut stmt = conn.prepare_cached(
             "SELECT mode, platform, local_ip, status, last_check_at, last_success_at,
-                    last_http_status, consecutive_http_failures, consecutive_zero_parses,
-                    backoff_until, last_etag, last_modified, last_error, total_inserted
+                    last_new_job_at, last_http_status, consecutive_http_failures,
+                    consecutive_zero_parses, backoff_until, last_etag, last_modified,
+                    last_error, total_inserted, coverage_warning_json, last_listing_ids_json
              FROM local_scraper_state
              WHERE mode = ?1",
         )?;
@@ -1311,17 +1321,30 @@ impl DesktopStore {
         h: &PlatformHealth,
     ) -> Result<(), StorageError> {
         let conn = self.conn.lock().expect("desktop db mutex poisoned");
+        let coverage_warning_json = h
+            .coverage_warning
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()?;
+        let last_listing_ids_json = if h.last_listing_ids.is_empty() {
+            None
+        } else {
+            Some(serde_json::to_string(&h.last_listing_ids)?)
+        };
         conn.execute(
             "UPDATE local_scraper_state SET
                 status = ?1, last_check_at = ?2, last_success_at = ?3,
-                last_http_status = ?4, consecutive_http_failures = ?5,
-                consecutive_zero_parses = ?6, backoff_until = ?7,
-                last_etag = ?8, last_modified = ?9, last_error = ?10, total_inserted = ?11
-             WHERE mode = ?12 AND platform = ?13",
+                last_new_job_at = ?4, last_http_status = ?5,
+                consecutive_http_failures = ?6, consecutive_zero_parses = ?7,
+                backoff_until = ?8, last_etag = ?9, last_modified = ?10,
+                last_error = ?11, total_inserted = ?12,
+                coverage_warning_json = ?13, last_listing_ids_json = ?14
+             WHERE mode = ?15 AND platform = ?16",
             params![
                 h.status.as_str(),
                 fmt_dt(h.last_check_at),
                 fmt_dt(h.last_success_at),
+                fmt_dt(h.last_new_job_at),
                 h.last_http_status.map(i64::from),
                 i64::from(h.consecutive_http_failures),
                 i64::from(h.consecutive_zero_parses),
@@ -1330,11 +1353,49 @@ impl DesktopStore {
                 h.last_modified,
                 h.last_error,
                 h.total_inserted as i64,
+                coverage_warning_json,
+                last_listing_ids_json,
                 mode.as_str(),
                 h.platform.as_str(),
             ],
         )?;
         Ok(())
+    }
+
+    /// Persists dismissal of any active coverage warning in `local_scraper_state` (#27).
+    pub fn acknowledge_local_coverage_gap(
+        &self,
+        mode: MonitoringMode,
+        platform: Platform,
+    ) -> Result<Option<PlatformHealth>, StorageError> {
+        let mut conn = self.conn.lock().expect("desktop db mutex poisoned");
+        let tx = conn.transaction()?;
+        let row: Option<LocalScraperEntry> = tx
+            .query_row(
+                "SELECT mode, platform, local_ip, status, last_check_at, last_success_at,
+                        last_new_job_at, last_http_status, consecutive_http_failures,
+                        consecutive_zero_parses, backoff_until, last_etag, last_modified,
+                        last_error, total_inserted, coverage_warning_json, last_listing_ids_json
+                 FROM local_scraper_state
+                 WHERE mode = ?1 AND platform = ?2",
+                params![mode.as_str(), platform.as_str()],
+                row_to_local_scraper,
+            )
+            .optional()?;
+        let Some(mut entry) = row else {
+            return Ok(None);
+        };
+        if let Some(warning) = entry.health.coverage_warning.as_mut() {
+            warning.acknowledged = true;
+            let json = serde_json::to_string(warning)?;
+            tx.execute(
+                "UPDATE local_scraper_state SET coverage_warning_json = ?1
+                 WHERE mode = ?2 AND platform = ?3",
+                params![json, mode.as_str(), platform.as_str()],
+            )?;
+        }
+        tx.commit()?;
+        Ok(Some(entry.health))
     }
 
     /// Resets `last_listing_ids_json` for a mode on mode switch (ADR 0001 #27).
@@ -1680,6 +1741,36 @@ fn migrate_v6_to_v7(conn: &mut Connection) -> Result<(), StorageError> {
         [],
     )?;
     tx.pragma_update(None, "user_version", 7_i64)?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// Additive transactional migration `v7 -> v8` (#27, ADR 0001 Shared Contract #5).
+/// Ensures `last_new_job_at`, `coverage_warning_json`, and `last_listing_ids_json` exist on
+/// `local_scraper_state` for any database created before those columns were added.
+fn migrate_v7_to_v8(conn: &mut Connection) -> Result<(), StorageError> {
+    let version: i64 = conn.query_row("PRAGMA user_version;", [], |r| r.get(0))?;
+    if version >= 8 {
+        return Ok(());
+    }
+    let tx = conn.transaction()?;
+    for (col, sql) in [
+        (
+            "last_new_job_at",
+            "ALTER TABLE local_scraper_state ADD COLUMN last_new_job_at TEXT",
+        ),
+        (
+            "coverage_warning_json",
+            "ALTER TABLE local_scraper_state ADD COLUMN coverage_warning_json TEXT",
+        ),
+        (
+            "last_listing_ids_json",
+            "ALTER TABLE local_scraper_state ADD COLUMN last_listing_ids_json TEXT",
+        ),
+    ] {
+        ensure_column(&tx, "local_scraper_state", col, sql)?;
+    }
+    tx.pragma_update(None, "user_version", 8_i64)?;
     tx.commit()?;
     Ok(())
 }
@@ -2057,10 +2148,12 @@ fn row_to_local_scraper(r: &rusqlite::Row<'_>) -> rusqlite::Result<LocalScraperE
     let platform_str: String = r.get(1)?;
     let local_ip: i64 = r.get(2)?;
     let status_str: String = r.get(3)?;
-    let http_status: Option<i64> = r.get(6)?;
-    let failures: i64 = r.get(7)?;
-    let zeros: i64 = r.get(8)?;
-    let inserted: i64 = r.get(13)?;
+    let http_status: Option<i64> = r.get(7)?;
+    let failures: i64 = r.get(8)?;
+    let zeros: i64 = r.get(9)?;
+    let inserted: i64 = r.get(14)?;
+    let warning_json: Option<String> = r.get(15)?;
+    let listing_ids_json: Option<String> = r.get(16)?;
 
     let mode = MonitoringMode::from_str(&mode_str).unwrap_or(MonitoringMode::Radar);
     let platform = Platform::from_str(&platform_str).unwrap_or(Platform::Mostaql);
@@ -2073,14 +2166,22 @@ fn row_to_local_scraper(r: &rusqlite::Row<'_>) -> rusqlite::Result<LocalScraperE
             status: HealthStatus::from_str(&status_str).unwrap_or(HealthStatus::Idle),
             last_check_at: parse_dt(r.get(4)?),
             last_success_at: parse_dt(r.get(5)?),
+            last_new_job_at: parse_dt(r.get(6)?),
             last_http_status: http_status.and_then(|s| u16::try_from(s).ok()),
             consecutive_http_failures: u32::try_from(failures.max(0)).unwrap_or(0),
             consecutive_zero_parses: u32::try_from(zeros.max(0)).unwrap_or(0),
-            backoff_until: parse_dt(r.get(9)?),
-            last_etag: r.get(10)?,
-            last_modified: r.get(11)?,
-            last_error: r.get(12)?,
+            backoff_until: parse_dt(r.get(10)?),
+            last_etag: r.get(11)?,
+            last_modified: r.get(12)?,
+            last_error: r.get(13)?,
             total_inserted: inserted.max(0) as u64,
+            coverage_warning: warning_json
+                .as_deref()
+                .and_then(|s| serde_json::from_str::<CoverageWarning>(s).ok()),
+            last_listing_ids: listing_ids_json
+                .as_deref()
+                .and_then(|s| serde_json::from_str::<Vec<String>>(s).ok())
+                .unwrap_or_default(),
         },
     })
 }
