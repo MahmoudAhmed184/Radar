@@ -296,3 +296,57 @@ async fn follows_http_redirects() {
     );
     assert_eq!(resp.body, "arrived");
 }
+
+#[tokio::test]
+async fn plain_local_bypasses_unreachable_proxy_env_vars() {
+    if std::env::var_os("RADAR_TEST_PROXY_CHILD").is_none() {
+        let dead = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_addr = dead.local_addr().unwrap();
+        drop(dead);
+        let proxy_url = format!("http://{dead_addr}");
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("--exact")
+            .arg("plain_local_bypasses_unreachable_proxy_env_vars")
+            .arg("--nocapture")
+            .env("RADAR_TEST_PROXY_CHILD", "1")
+            .env("HTTP_PROXY", &proxy_url)
+            .env("HTTPS_PROXY", &proxy_url)
+            .env("ALL_PROXY", &proxy_url)
+            .env("http_proxy", &proxy_url)
+            .env("https_proxy", &proxy_url)
+            .env("all_proxy", &proxy_url)
+            .output()
+            .expect("spawn child test process");
+        assert!(
+            output.status.success(),
+            "child test failed: stdout={}\nstderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let _req = read_http_request(&mut stream).await;
+        write_http_response(
+            &mut stream,
+            "200 OK",
+            &[("Content-Type", "text/plain")],
+            b"direct-ok",
+        )
+        .await;
+    });
+
+    let transport = WreqTransport::plain_local().expect("plain_local transport");
+    let resp = transport
+        .get(HttpRequest::get(format!("http://{addr}/health")))
+        .await
+        .expect("request must bypass proxy");
+    srv.await.unwrap();
+
+    assert_eq!(resp.status, 200);
+    assert_eq!(resp.body, "direct-ok");
+}

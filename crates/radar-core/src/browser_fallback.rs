@@ -172,6 +172,11 @@ impl BrowserFallback {
         }
     }
 
+    /// Returns `true` when the single-flight `moli` browser fallback lock is currently held.
+    pub fn is_busy(&self) -> bool {
+        self.launch_lock.try_lock().is_err()
+    }
+
     /// Fetches `url` with Moli, serialized behind the shared single-flight launch lock.
     pub async fn fetch(&self, url: &str) -> Result<BrowserPage, BrowserFallbackError> {
         validate_fallback_url(url)?;
@@ -382,6 +387,18 @@ fn wait_script_for_url(url: &str) -> &'static str {
 fn stderr_snippet(bytes: &[u8]) -> String {
     let text = String::from_utf8_lossy(bytes);
     text.trim().chars().take(STDERR_SNIPPET_BYTES).collect()
+}
+
+/// Returns a deferral reason when a manual Stage 2 refresh should record
+/// `DetailFetchStatus::Deferred` instead of launching an outbound fetch (#29, ADR 0001 #29).
+pub fn check_detail_refresh_deferral(in_quiet_hours: bool, under_load: bool) -> Option<String> {
+    if under_load {
+        Some("Deferred while another detail fetch is running".to_string())
+    } else if in_quiet_hours {
+        Some("Deferred during quiet hours".to_string())
+    } else {
+        None
+    }
 }
 
 #[cfg(test)]

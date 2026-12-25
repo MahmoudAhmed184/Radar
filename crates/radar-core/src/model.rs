@@ -371,6 +371,14 @@ impl Platform {
             Platform::Kafiil => "https://kafiil.com/projects",
         }
     }
+
+    /// Whether Stage 2 detail page fetching is supported for this marketplace (#29).
+    pub fn supports_detail_refresh(self) -> bool {
+        matches!(
+            self,
+            Platform::Mostaql | Platform::Khamsat | Platform::Nafezly | Platform::Kafiil
+        )
+    }
 }
 
 impl fmt::Display for Platform {
@@ -714,12 +722,301 @@ impl FromStr for MonitoringMode {
     }
 }
 
-/// Persisted server-side job carrying its monotonic `seq_id` cursor.
+/// Persisted Stage 2 detail-fetch lifecycle state on stored jobs (#29, ADR 0001 Shared Contract #3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DetailFetchStatus {
+    #[default]
+    Ready,
+    Failed,
+    Deferred,
+    Unsupported,
+}
+
+impl DetailFetchStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            DetailFetchStatus::Ready => "ready",
+            DetailFetchStatus::Failed => "failed",
+            DetailFetchStatus::Deferred => "deferred",
+            DetailFetchStatus::Unsupported => "unsupported",
+        }
+    }
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            DetailFetchStatus::Ready => "Ready",
+            DetailFetchStatus::Failed => "Details failed",
+            DetailFetchStatus::Deferred => "Deferred",
+            DetailFetchStatus::Unsupported => "Unsupported",
+        }
+    }
+}
+
+impl fmt::Display for DetailFetchStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for DetailFetchStatus {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "ready" => Ok(DetailFetchStatus::Ready),
+            "failed" => Ok(DetailFetchStatus::Failed),
+            "deferred" => Ok(DetailFetchStatus::Deferred),
+            "unsupported" => Ok(DetailFetchStatus::Unsupported),
+            other => Err(format!("unknown detail fetch status: {other}")),
+        }
+    }
+}
+
+/// Persisted Stage 2 detail-fetch tracking metadata accompanying a stored job write (#29).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DetailFetchMeta {
+    pub status: DetailFetchStatus,
+    pub fetched_at: Option<DateTime<Utc>>,
+    pub last_attempt_at: Option<DateTime<Utc>>,
+    pub error: Option<String>,
+}
+
+impl DetailFetchMeta {
+    pub fn ready_at(now: DateTime<Utc>) -> Self {
+        let ts = truncate_utc_secs(now);
+        Self {
+            status: DetailFetchStatus::Ready,
+            fetched_at: Some(ts),
+            last_attempt_at: Some(ts),
+            error: None,
+        }
+    }
+
+    pub fn failed_at(now: DateTime<Utc>, error: impl Into<String>) -> Self {
+        let ts = truncate_utc_secs(now);
+        Self {
+            status: DetailFetchStatus::Failed,
+            fetched_at: None,
+            last_attempt_at: Some(ts),
+            error: Some(error.into()),
+        }
+    }
+
+    pub fn deferred_at(now: DateTime<Utc>, reason: impl Into<String>) -> Self {
+        let ts = truncate_utc_secs(now);
+        Self {
+            status: DetailFetchStatus::Deferred,
+            fetched_at: None,
+            last_attempt_at: Some(ts),
+            error: Some(reason.into()),
+        }
+    }
+
+    pub fn unsupported() -> Self {
+        Self {
+            status: DetailFetchStatus::Unsupported,
+            fetched_at: None,
+            last_attempt_at: None,
+            error: None,
+        }
+    }
+}
+
+/// Per-job minimum cooldown between manual Stage 2 detail refresh attempts (#29).
+pub const DETAIL_REFRESH_COOLDOWN_SECS: u64 = 60;
+
+/// Why a manual Stage 2 detail refresh request was rejected with HTTP 429 (#29).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RefreshCooldownReason {
+    PlatformBackoff,
+    JobCooldown,
+}
+
+impl RefreshCooldownReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RefreshCooldownReason::PlatformBackoff => "platform_backoff",
+            RefreshCooldownReason::JobCooldown => "job_cooldown",
+        }
+    }
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            RefreshCooldownReason::PlatformBackoff => "platform backoff",
+            RefreshCooldownReason::JobCooldown => "job cooldown",
+        }
+    }
+}
+
+impl fmt::Display for RefreshCooldownReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Structured cooldown error shared by `radar-server` and `radar-desktop` (#29).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
+#[error("detail refresh throttled ({reason}): retry after {retry_after_secs}s")]
+pub struct RefreshCooldown {
+    pub reason: RefreshCooldownReason,
+    pub retry_after_secs: u64,
+}
+
+/// Enforces both per-platform `health.backoff_until` (including `Retry-After`) and the
+/// 60-second per-job cooldown before issuing any outbound Stage 2 request (#29).
+/// When both guards are active, returns whichever wait duration is longer.
+pub fn check_detail_refresh_cooldown(
+    health: &PlatformHealth,
+    detail_last_attempt_at: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+) -> Result<(), RefreshCooldown> {
+    let ceil_secs = |remaining: chrono::Duration| -> u64 {
+        let ms = remaining.num_milliseconds().max(1) as u64;
+        ms.div_ceil(1000)
+    };
+
+    let platform_wait = health
+        .backoff_until
+        .filter(|until| now < *until)
+        .map(|until| ceil_secs(until - now));
+
+    let job_wait = detail_last_attempt_at
+        .map(|last| last + chrono::Duration::seconds(DETAIL_REFRESH_COOLDOWN_SECS as i64))
+        .filter(|until| now < *until)
+        .map(|until| ceil_secs(until - now));
+
+    match (platform_wait, job_wait) {
+        (Some(p), Some(j)) if p >= j => Err(RefreshCooldown {
+            reason: RefreshCooldownReason::PlatformBackoff,
+            retry_after_secs: p,
+        }),
+        (Some(_), Some(j)) => Err(RefreshCooldown {
+            reason: RefreshCooldownReason::JobCooldown,
+            retry_after_secs: j,
+        }),
+        (Some(p), None) => Err(RefreshCooldown {
+            reason: RefreshCooldownReason::PlatformBackoff,
+            retry_after_secs: p,
+        }),
+        (None, Some(j)) => Err(RefreshCooldown {
+            reason: RefreshCooldownReason::JobCooldown,
+            retry_after_secs: j,
+        }),
+        (None, None) => Ok(()),
+    }
+}
+
+/// Returns `true` when a parsed Stage 2 `JobDetailData` contains at least one usable field (#29).
+pub fn has_usable_detail(detail: &JobDetailData) -> bool {
+    let non_empty = |opt: &Option<String>| opt.as_deref().is_some_and(|s| !s.trim().is_empty());
+    non_empty(&detail.description)
+        || non_empty(&detail.budget_raw)
+        || detail.budget_min.is_some()
+        || detail.budget_max.is_some()
+        || non_empty(&detail.category)
+        || !detail.skills.is_empty()
+        || detail.offers_count.is_some()
+        || detail.project_type.is_some()
+        || detail.renew_every.is_some()
+        || non_empty(&detail.renew_raw)
+        || non_empty(&detail.duration_raw)
+        || detail.duration_days.is_some()
+        || detail.project_status.is_some()
+        || non_empty(&detail.client_metrics_json)
+}
+
+/// Merges a Stage 2 `JobDetailData` response into an existing `ScrapedJob` without ever
+/// overwriting cached values with `None` or empty strings/lists (#29, ADR 0001 #29).
+/// Covers standard job fields plus `#18` (`duration_raw`, `project_status`),
+/// `#24` (`project_type`, `renew_every`, `renew_raw`, `budget_raw`, `duration_days`),
+/// and `#23` (`client_metrics_json`).
+pub fn merge_detail_non_destructive(existing: &mut ScrapedJob, detail: JobDetailData) {
+    let non_empty = |opt: Option<String>| opt.filter(|s| !s.trim().is_empty());
+
+    if let Some(desc) = non_empty(detail.description) {
+        existing.description = desc;
+    }
+    if let Some(lo) = detail.budget_min {
+        existing.budget_min = Some(lo);
+    }
+    if let Some(hi) = detail.budget_max {
+        existing.budget_max = Some(hi);
+    }
+    if let Some(cur) = non_empty(detail.currency) {
+        existing.currency = Some(cur);
+    }
+    if let Some(raw) = non_empty(detail.budget_raw) {
+        existing.budget_raw = Some(raw);
+    }
+    if let Some(cat) = non_empty(detail.category) {
+        existing.category = Some(cat);
+    }
+    if !detail.skills.is_empty() {
+        for skill in detail.skills {
+            if skill.trim().is_empty() {
+                continue;
+            }
+            if !existing
+                .skills
+                .iter()
+                .any(|s| s.eq_ignore_ascii_case(&skill))
+            {
+                existing.skills.push(skill);
+            }
+        }
+    }
+    if let Some(offers) = detail.offers_count {
+        existing.offers_count = Some(offers);
+    }
+    if let Some(pt) = detail.project_type {
+        existing.project_type = Some(pt);
+    }
+    if let Some(re) = detail.renew_every {
+        existing.renew_every = Some(re);
+    }
+    if let Some(rr) = non_empty(detail.renew_raw) {
+        existing.renew_raw = Some(rr);
+    }
+    if let Some(dr) = non_empty(detail.duration_raw) {
+        let parsed_days = parse_duration_days(&dr);
+        existing.duration_raw = Some(dr);
+        if detail.duration_days.is_none() && existing.duration_days.is_none() {
+            existing.duration_days = parsed_days;
+        }
+    }
+    if let Some(dd) = detail.duration_days {
+        existing.duration_days = Some(dd);
+    }
+    if let Some(ps) = detail.project_status {
+        existing.project_status = Some(ps);
+    }
+    if let Some(cm) = non_empty(detail.client_metrics_json) {
+        existing.client_metrics_json = Some(cm);
+    }
+    if let Some(posted_at) = detail.posted_at {
+        existing.posted_at = Some(truncate_utc_secs(posted_at));
+    }
+    if let Some(posted_raw) = non_empty(detail.posted_raw) {
+        existing.posted_raw = Some(posted_raw);
+    }
+}
+
+/// Persisted server-side job carrying its monotonic `seq_id` cursor and Stage 2 detail status.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ServerJob {
     pub seq_id: i64,
     #[serde(flatten)]
     pub job: ScrapedJob,
+    #[serde(default)]
+    pub detail_status: DetailFetchStatus,
+    #[serde(default)]
+    pub detail_fetched_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub detail_last_attempt_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub detail_error: Option<String>,
 }
 
 /// Where a desktop job record originated.
@@ -906,6 +1203,14 @@ pub struct DesktopJob {
     pub is_matched: bool,
     pub matched_profile_ids: Vec<i64>,
     pub notification_state: NotificationState,
+    #[serde(default)]
+    pub detail_status: DetailFetchStatus,
+    #[serde(default)]
+    pub detail_fetched_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub detail_last_attempt_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub detail_error: Option<String>,
 }
 
 /// Include keyword matching mode inside a Filter Profile.
@@ -1309,5 +1614,138 @@ mod tests {
                 "paused={paused} quiet={quiet} muted={muted}"
             );
         }
+    }
+
+    #[test]
+    fn detail_fetch_status_serializes_lowercase_and_round_trips() {
+        for (status, expected) in [
+            (DetailFetchStatus::Ready, "ready"),
+            (DetailFetchStatus::Failed, "failed"),
+            (DetailFetchStatus::Deferred, "deferred"),
+            (DetailFetchStatus::Unsupported, "unsupported"),
+        ] {
+            assert_eq!(status.as_str(), expected);
+            assert_eq!(DetailFetchStatus::from_str(expected).unwrap(), status);
+            let json = serde_json::to_string(&status).unwrap();
+            assert_eq!(json, format!("\"{expected}\""));
+            let back: DetailFetchStatus = serde_json::from_str(&json).unwrap();
+            assert_eq!(back, status);
+        }
+    }
+
+    #[test]
+    fn merge_detail_non_destructive_preserves_cached_fields_and_merges_v18_v23_v24() {
+        let now = Utc::now();
+        let mut existing = ScrapedJob {
+            platform: Platform::Mostaql,
+            external_id: "77".into(),
+            title: "Original title".into(),
+            description: "Existing full description".into(),
+            url: "https://mostaql.com/project/77".into(),
+            budget_min: Some(100.0),
+            budget_max: Some(250.0),
+            currency: Some("USD".into()),
+            budget_raw: Some("$100 - $250".into()),
+            category: Some("Development".into()),
+            skills: vec!["Rust".into()],
+            offers_count: Some(4),
+            project_type: Some(ProjectType::Recurring),
+            renew_every: Some(RenewalPeriod::Month),
+            renew_raw: Some("شهريا".into()),
+            duration_raw: Some("10 أيام".into()),
+            duration_days: Some(10),
+            project_status: Some(ProjectStatus::Open),
+            client_metrics_json: Some("{\"schema_version\":1,\"client_name\":\"Ali\"}".into()),
+            posted_at: Some(truncate_utc_secs(now - chrono::Duration::hours(2))),
+            posted_raw: Some("منذ ساعتين".into()),
+            scraped_at: truncate_utc_secs(now),
+        };
+        let original = existing.clone();
+
+        // Empty/None detail payload must never wipe existing cached values.
+        merge_detail_non_destructive(
+            &mut existing,
+            JobDetailData {
+                description: Some("   ".into()),
+                budget_raw: Some(String::new()),
+                skills: Vec::new(),
+                ..JobDetailData::default()
+            },
+        );
+        assert_eq!(existing, original);
+
+        // Partial update populates only incoming non-empty fields and deduplicates skills.
+        merge_detail_non_destructive(
+            &mut existing,
+            JobDetailData {
+                description: Some("Updated full description".into()),
+                skills: vec!["rust".into(), "SQLite".into()],
+                offers_count: Some(9),
+                project_status: Some(ProjectStatus::InProgress),
+                duration_raw: Some("14 أيام".into()),
+                duration_days: Some(14),
+                project_type: Some(ProjectType::Fixed),
+                renew_every: None,
+                renew_raw: None,
+                budget_raw: Some("$250 - $500".into()),
+                client_metrics_json: Some("{\"schema_version\":1,\"client_name\":\"Sara\"}".into()),
+                ..JobDetailData::default()
+            },
+        );
+        assert_eq!(existing.description, "Updated full description");
+        assert_eq!(existing.skills, vec!["Rust", "SQLite"]);
+        assert_eq!(existing.offers_count, Some(9));
+        assert_eq!(existing.budget_min, Some(100.0));
+        assert_eq!(existing.budget_max, Some(250.0));
+        assert_eq!(existing.budget_raw.as_deref(), Some("$250 - $500"));
+        assert_eq!(existing.project_status, Some(ProjectStatus::InProgress));
+        assert_eq!(existing.duration_raw.as_deref(), Some("14 أيام"));
+        assert_eq!(existing.duration_days, Some(14));
+        assert_eq!(existing.project_type, Some(ProjectType::Fixed));
+        assert_eq!(existing.renew_every, Some(RenewalPeriod::Month));
+        assert_eq!(existing.renew_raw.as_deref(), Some("شهريا"));
+        assert_eq!(
+            existing.client_metrics_json.as_deref(),
+            Some("{\"schema_version\":1,\"client_name\":\"Sara\"}")
+        );
+    }
+
+    #[test]
+    fn check_detail_refresh_cooldown_enforces_job_and_platform_guards() {
+        let now = DateTime::parse_from_rfc3339("2026-12-25T10:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let mut health = PlatformHealth::new(Platform::Mostaql);
+
+        assert!(check_detail_refresh_cooldown(&health, None, now).is_ok());
+
+        // 60s per-job cooldown.
+        let err =
+            check_detail_refresh_cooldown(&health, Some(now - chrono::Duration::seconds(15)), now)
+                .unwrap_err();
+        assert_eq!(err.reason, RefreshCooldownReason::JobCooldown);
+        assert_eq!(err.retry_after_secs, 45);
+
+        // Cooldown expired at exactly 60s.
+        assert!(
+            check_detail_refresh_cooldown(&health, Some(now - chrono::Duration::seconds(60)), now)
+                .is_ok()
+        );
+
+        // Platform backoff longer than job cooldown wins.
+        health.backoff_until = Some(now + chrono::Duration::seconds(120));
+        let err =
+            check_detail_refresh_cooldown(&health, Some(now - chrono::Duration::seconds(15)), now)
+                .unwrap_err();
+        assert_eq!(err.reason, RefreshCooldownReason::PlatformBackoff);
+        assert_eq!(err.retry_after_secs, 120);
+
+        // Shorter platform backoff lets longer job cooldown win.
+        health.backoff_until = Some(now + chrono::Duration::seconds(10));
+        let err =
+            check_detail_refresh_cooldown(&health, Some(now - chrono::Duration::seconds(15)), now)
+                .unwrap_err();
+        assert_eq!(err.reason, RefreshCooldownReason::JobCooldown);
+        assert_eq!(err.retry_after_secs, 45);
     }
 }

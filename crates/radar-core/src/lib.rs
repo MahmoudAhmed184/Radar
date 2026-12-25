@@ -16,6 +16,7 @@ pub(crate) const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
 pub use bridge_protocol::*;
 pub use browser_fallback::{
     BrowserFallback, BrowserFallbackError, BrowserFallbackStatus, BrowserPage,
+    check_detail_refresh_deferral,
 };
 pub use filter::{
     CompiledProfile, dry_run_profile, evaluate_compiled_profiles, evaluate_profile,
@@ -33,7 +34,10 @@ pub use schedule::{
     next_jittered_poll_interval, parse_hhmm_minutes, resolve_cairo_local_datetime,
     validate_hhmm_pair,
 };
-pub use scraper_engine::{PollCycleResult, ScraperEngine, ScraperStore};
+pub use scraper_engine::{
+    DetailRefreshOutcome, PollCycleResult, ScraperEngine, ScraperStore,
+    apply_detail_block_to_health,
+};
 pub use seams::*;
 pub use text::{
     ParsedBudget, clean_display_text, fold_digits, normalize_text, parse_budget,

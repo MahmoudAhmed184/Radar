@@ -89,6 +89,11 @@ impl WreqTransport {
         })
     }
 
+    /// Returns a cloned handle to the underlying `wreq::Client` connection pool.
+    pub fn client(&self) -> Client {
+        self.client.clone()
+    }
+
     /// Enables the on-demand headless browser fallback used only after plain HTTP hits a challenge.
     pub fn with_browser_fallback(mut self, fallback: Option<BrowserFallback>) -> Self {
         self.browser_fallback = fallback;
