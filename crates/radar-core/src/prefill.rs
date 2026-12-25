@@ -8,14 +8,14 @@ use std::str::FromStr;
 use thiserror::Error;
 use url::{Host, Url};
 
-/// Maximum Unicode scalar values allowed in a static Quick Apply template (`#19`, ADR 0001 C3).
+/// Maximum Unicode scalar values allowed in a static Prefill template (`#19`, ADR 0001 C3).
 pub const DEFAULT_TEMPLATE_MAX_CHARS: usize = 16_000;
 
-/// Schema version for `QuickApplyRequest` handed to the companion extension transport (`#19`).
-pub const QUICK_APPLY_SCHEMA_VERSION: u32 = 1;
+/// Schema version for `PrefillRequest` handed to the companion extension transport (`#19`).
+pub const PREFILL_SCHEMA_VERSION: u32 = 1;
 
-/// Time-to-live in seconds for a queued Quick Apply prefill request (`5 minutes`).
-pub const QUICK_APPLY_TTL_SECS: i64 = 300;
+/// Time-to-live in seconds for a queued Prefill request (`5 minutes`).
+pub const PREFILL_TTL_SECS: i64 = 300;
 
 /// Maximum configurable price position percentage (`#32`).
 pub const PRICE_POSITION_PCT_MAX: u8 = 100;
@@ -23,9 +23,9 @@ pub const PRICE_POSITION_PCT_MAX: u8 = 100;
 /// Maximum configurable extra delivery days buffer (`#32`).
 pub const EXTRA_DAYS_MAX: u16 = 90;
 
-/// Desktop-owned pricing and delivery buffer defaults for Quick Apply (`#32`, ADR 0001).
+/// Desktop-owned pricing and delivery buffer defaults for Prefill (`#32`, ADR 0001).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub struct QuickApplyPricingConfig {
+pub struct PrefillPricingConfig {
     /// Percentage position (`0..=100`) between `budget_min` and `budget_max`.
     #[serde(default)]
     pub price_position_pct: u8,
@@ -34,7 +34,7 @@ pub struct QuickApplyPricingConfig {
     pub extra_days: u16,
 }
 
-impl QuickApplyPricingConfig {
+impl PrefillPricingConfig {
     /// Returns a copy with `price_position_pct` clamped to `0..=100` and `extra_days` clamped to `0..=90`.
     pub fn clamped(self) -> Self {
         Self {
@@ -46,14 +46,14 @@ impl QuickApplyPricingConfig {
 
 /// Optional platform bid-form and duration bounds used to clamp computed prefill values (`#32`).
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
-pub struct QuickApplyFormLimits {
+pub struct PrefillFormLimits {
     pub bid_min: Option<f64>,
     pub bid_max: Option<f64>,
     pub days_min: Option<u32>,
     pub days_max: Option<u32>,
 }
 
-/// Explicit reason why Quick Apply left the USD bid amount blank (`#32`).
+/// Explicit reason why Prefill left the USD bid amount blank (`#32`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BidSkipReason {
@@ -92,7 +92,7 @@ impl std::fmt::Display for BidSkipReason {
     }
 }
 
-/// Explicit reason why Quick Apply left delivery days blank (`#32`).
+/// Explicit reason why Prefill left delivery days blank (`#32`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DurationSkipReason {
@@ -125,9 +125,9 @@ impl std::fmt::Display for DurationSkipReason {
     }
 }
 
-/// Computed numeric prefill values and skip reasons for Quick Apply (`#32`).
+/// Computed numeric prefill values and skip reasons for Prefill (`#32`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct QuickApplyNumbers {
+pub struct PrefillNumbers {
     pub bid_usd: Option<i64>,
     pub delivery_days: Option<u32>,
     pub bid_skip_reason: Option<BidSkipReason>,
@@ -139,16 +139,16 @@ pub struct QuickApplyNumbers {
 /// Uses integer arithmetic scaled to cents to avoid float drift and rounds half-up to whole USD:
 /// `(min_cents * 100 + (max_cents - min_cents) * pct + 5_000) / 10_000`
 /// (equivalent to `(min * 100 + (max - min) * pct + 50) / 100` for whole-dollar inputs).
-pub fn compute_quick_apply_prefill_numbers(
+pub fn compute_prefill_numbers(
     job: &ScrapedJob,
-    cfg: QuickApplyPricingConfig,
-    form_limits: QuickApplyFormLimits,
-) -> QuickApplyNumbers {
+    cfg: PrefillPricingConfig,
+    form_limits: PrefillFormLimits,
+) -> PrefillNumbers {
     let cfg = cfg.clamped();
     let (bid_usd, bid_skip_reason) = compute_bid_usd(job, cfg.price_position_pct, form_limits);
     let (delivery_days, duration_skip_reason) =
         compute_delivery_days(job, cfg.extra_days, form_limits);
-    QuickApplyNumbers {
+    PrefillNumbers {
         bid_usd,
         delivery_days,
         bid_skip_reason,
@@ -159,7 +159,7 @@ pub fn compute_quick_apply_prefill_numbers(
 fn compute_bid_usd(
     job: &ScrapedJob,
     price_position_pct: u8,
-    form_limits: QuickApplyFormLimits,
+    form_limits: PrefillFormLimits,
 ) -> (Option<i64>, Option<BidSkipReason>) {
     // Reject explicit non-USD currencies before inspecting bounds.
     let currency_norm = job
@@ -240,7 +240,7 @@ fn compute_bid_usd(
 fn compute_delivery_days(
     job: &ScrapedJob,
     extra_days: u16,
-    form_limits: QuickApplyFormLimits,
+    form_limits: PrefillFormLimits,
 ) -> (Option<u32>, Option<DurationSkipReason>) {
     if job.project_type == Some(ProjectType::Recurring) {
         return (None, Some(DurationSkipReason::RecurringContract));
@@ -265,42 +265,42 @@ fn compute_delivery_days(
     }
 }
 
-/// Centralized platform capability gate for Quick Apply (`#19`, ADR 0001 C5).
+/// Centralized platform capability gate for Prefill (`#19`, ADR 0001 C5).
 ///
 /// Every entry point (reading pane button, `A` shortcut, command palette, and notification
-/// action builder) must route through [`quick_apply_capability`].
+/// action builder) must route through [`prefill_capability`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum QuickApplyCapability {
+pub enum PrefillCapability {
     Enabled,
     Disabled { reason: &'static str },
 }
 
-impl QuickApplyCapability {
+impl PrefillCapability {
     pub fn is_enabled(self) -> bool {
-        matches!(self, QuickApplyCapability::Enabled)
+        matches!(self, PrefillCapability::Enabled)
     }
 
     pub fn disabled_reason(self) -> Option<&'static str> {
         match self {
-            QuickApplyCapability::Enabled => None,
-            QuickApplyCapability::Disabled { reason } => Some(reason),
+            PrefillCapability::Enabled => None,
+            PrefillCapability::Disabled { reason } => Some(reason),
         }
     }
 }
 
-/// Returns whether Quick Apply prefill is enabled for `platform`.
+/// Returns whether Prefill is enabled for `platform`.
 /// All four marketplaces (`mostaql`, `khamsat`, `nafezly`, `kafiil`) are enabled.
-pub fn quick_apply_capability(platform: Platform) -> QuickApplyCapability {
+pub fn prefill_capability(platform: Platform) -> PrefillCapability {
     match platform {
         Platform::Mostaql | Platform::Khamsat | Platform::Nafezly | Platform::Kafiil => {
-            QuickApplyCapability::Enabled
+            PrefillCapability::Enabled
         }
     }
 }
 
-/// Convenience boolean wrapper around [`quick_apply_capability`].
-pub fn is_quick_apply_supported(platform: Platform) -> bool {
-    quick_apply_capability(platform).is_enabled()
+/// Convenience boolean wrapper around [`prefill_capability`].
+pub fn is_prefill_supported(platform: Platform) -> bool {
+    prefill_capability(platform).is_enabled()
 }
 
 /// D-Bus / `rune-notify` action ID for the matched job notification Prefill button (`#16`).
@@ -312,12 +312,11 @@ pub const PREFILL_NOTIFICATION_ACTION_LABEL: &str = "Prefill";
 /// Returns whether a matched job notification should attach the Prefill action button (`#16`,
 /// ADR 0001 C5). Reuses `#19`'s centralized platform capability gate and HTTPS URL allowlist.
 pub fn should_attach_prefill_notification_action(job: &ScrapedJob) -> bool {
-    is_quick_apply_supported(job.platform)
-        && validate_quick_apply_url(job.platform, &job.url).is_ok()
+    is_prefill_supported(job.platform) && validate_prefill_url(job.platform, &job.url).is_ok()
 }
 
-/// Exact HTTPS `Host::Domain` allowlist for Quick Apply prefill dispatch (`#19`).
-pub fn quick_apply_allowed_host(platform: Platform) -> Option<&'static str> {
+/// Exact HTTPS `Host::Domain` allowlist for Prefill dispatch (`#19`).
+pub fn prefill_allowed_host(platform: Platform) -> Option<&'static str> {
     match platform {
         Platform::Mostaql => Some("mostaql.com"),
         Platform::Khamsat => Some("khamsat.com"),
@@ -339,7 +338,7 @@ pub struct DefaultTemplate {
     pub updated_at: DateTime<Utc>,
 }
 
-/// Explains why a `DefaultTemplate` was chosen for a job during Quick Apply resolution.
+/// Explains why a `DefaultTemplate` was chosen for a job during Prefill resolution.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TemplateMatchReason {
     CategoryMatch,
@@ -428,9 +427,9 @@ pub fn job_category_lookup_keys(platform: Platform, raw_category: Option<&str>) 
     keys
 }
 
-/// Errors produced while validating or constructing a [`QuickApplyRequest`].
+/// Errors produced while validating or constructing a [`PrefillRequest`].
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
-pub enum QuickApplyError {
+pub enum PrefillError {
     #[error("{0}")]
     UnsupportedPlatform(&'static str),
     #[error("Job external ID cannot be empty.")]
@@ -441,7 +440,7 @@ pub enum QuickApplyError {
     InvalidProposalText(String),
 }
 
-/// Validates a project URL for Quick Apply prefill dispatch (`#19`).
+/// Validates a project URL for Prefill dispatch (`#19`).
 ///
 /// Enforces:
 /// - `https` scheme only
@@ -449,42 +448,39 @@ pub enum QuickApplyError {
 /// - no embedded username or password
 /// - exact `Host::Domain` match against the platform allowlist (no IP literals or subdomains)
 /// - strips any URL fragment
-pub fn validate_quick_apply_url(
-    platform: Platform,
-    raw_url: &str,
-) -> Result<String, QuickApplyError> {
-    let allowed_host = quick_apply_allowed_host(platform).ok_or_else(|| {
-        QuickApplyError::UnsupportedPlatform(
-            quick_apply_capability(platform)
+pub fn validate_prefill_url(platform: Platform, raw_url: &str) -> Result<String, PrefillError> {
+    let allowed_host = prefill_allowed_host(platform).ok_or_else(|| {
+        PrefillError::UnsupportedPlatform(
+            prefill_capability(platform)
                 .disabled_reason()
-                .unwrap_or("Platform does not support Quick Apply."),
+                .unwrap_or("Platform does not support Prefill."),
         )
     })?;
 
     let trimmed = raw_url.trim();
     if trimmed.is_empty() {
-        return Err(QuickApplyError::InvalidUrl("URL is empty.".to_string()));
+        return Err(PrefillError::InvalidUrl("URL is empty.".to_string()));
     }
-    let mut parsed = Url::parse(trimmed).map_err(|e| QuickApplyError::InvalidUrl(e.to_string()))?;
+    let mut parsed = Url::parse(trimmed).map_err(|e| PrefillError::InvalidUrl(e.to_string()))?;
     if parsed.scheme() != "https" {
-        return Err(QuickApplyError::InvalidUrl(
+        return Err(PrefillError::InvalidUrl(
             "Only https:// URLs are allowed.".to_string(),
         ));
     }
     if parsed.port().is_some() {
-        return Err(QuickApplyError::InvalidUrl(
+        return Err(PrefillError::InvalidUrl(
             "Explicit ports are not allowed.".to_string(),
         ));
     }
     if !parsed.username().is_empty() || parsed.password().is_some() {
-        return Err(QuickApplyError::InvalidUrl(
+        return Err(PrefillError::InvalidUrl(
             "URLs with embedded credentials are not allowed.".to_string(),
         ));
     }
     match parsed.host() {
         Some(Host::Domain(domain)) if domain.eq_ignore_ascii_case(allowed_host) => {}
         _ => {
-            return Err(QuickApplyError::InvalidUrl(format!(
+            return Err(PrefillError::InvalidUrl(format!(
                 "Host must be exactly {allowed_host}."
             )));
         }
@@ -522,7 +518,7 @@ pub fn generate_uuid_v4() -> String {
 
 /// Versioned prefill payload contract handed to the companion extension transport (`#19`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct QuickApplyRequest {
+pub struct PrefillRequest {
     pub schema_version: u32,
     pub request_id: String,
     pub platform: String,
@@ -537,43 +533,43 @@ pub struct QuickApplyRequest {
     pub expires_at: String,
 }
 
-impl QuickApplyRequest {
+impl PrefillRequest {
     /// Validates platform capability, URL allowlist, static proposal text, and computes
-    /// pricing/duration fields using [`compute_quick_apply_prefill_numbers`], constructing a
+    /// pricing/duration fields using [`compute_prefill_numbers`], constructing a
     /// schema version `1` request with a fixed whole-second UTC `Z` 300s TTL.
     pub fn build(
         job: &ScrapedJob,
         proposal_text: &str,
-        pricing: QuickApplyPricingConfig,
-        form_limits: QuickApplyFormLimits,
+        pricing: PrefillPricingConfig,
+        form_limits: PrefillFormLimits,
         now: DateTime<Utc>,
         request_id: String,
-    ) -> Result<Self, QuickApplyError> {
-        if let QuickApplyCapability::Disabled { reason } = quick_apply_capability(job.platform) {
-            return Err(QuickApplyError::UnsupportedPlatform(reason));
+    ) -> Result<Self, PrefillError> {
+        if let PrefillCapability::Disabled { reason } = prefill_capability(job.platform) {
+            return Err(PrefillError::UnsupportedPlatform(reason));
         }
         let external_job_id = job.external_id.trim();
         if external_job_id.is_empty() {
-            return Err(QuickApplyError::EmptyExternalJobId);
+            return Err(PrefillError::EmptyExternalJobId);
         }
-        let job_url = validate_quick_apply_url(job.platform, &job.url)?;
+        let job_url = validate_prefill_url(job.platform, &job.url)?;
         let trimmed_body = proposal_text.trim();
         if trimmed_body.is_empty() {
-            return Err(QuickApplyError::InvalidProposalText(
+            return Err(PrefillError::InvalidProposalText(
                 "Template text cannot be empty.".to_string(),
             ));
         }
         let char_count = trimmed_body.chars().count();
         if char_count > DEFAULT_TEMPLATE_MAX_CHARS {
-            return Err(QuickApplyError::InvalidProposalText(format!(
+            return Err(PrefillError::InvalidProposalText(format!(
                 "Template text is {char_count} characters; maximum allowed is {DEFAULT_TEMPLATE_MAX_CHARS}."
             )));
         }
-        let numbers = compute_quick_apply_prefill_numbers(job, pricing, form_limits);
+        let numbers = compute_prefill_numbers(job, pricing, form_limits);
         let created = DateTime::from_timestamp(now.timestamp(), 0).unwrap_or(now);
-        let expires = created + Duration::seconds(QUICK_APPLY_TTL_SECS);
+        let expires = created + Duration::seconds(PREFILL_TTL_SECS);
         Ok(Self {
-            schema_version: QUICK_APPLY_SCHEMA_VERSION,
+            schema_version: PREFILL_SCHEMA_VERSION,
             request_id,
             platform: job.platform.as_str().to_string(),
             external_job_id: external_job_id.to_string(),
@@ -590,9 +586,9 @@ impl QuickApplyRequest {
     pub fn to_autofill_payload(
         &self,
         force_overwrite: bool,
-    ) -> Result<AutofillProposalPayload, QuickApplyError> {
+    ) -> Result<AutofillProposalPayload, PrefillError> {
         let platform = Platform::from_str(&self.platform)
-            .map_err(|_| QuickApplyError::UnsupportedPlatform("Unsupported platform."))?;
+            .map_err(|_| PrefillError::UnsupportedPlatform("Unsupported platform."))?;
         Ok(AutofillProposalPayload {
             platform,
             project_url: self.job_url.clone(),
@@ -639,30 +635,28 @@ mod tests {
     #[test]
     fn capability_gate_enables_all_four_platforms() {
         for platform in Platform::ALL {
-            assert!(is_quick_apply_supported(platform));
-            assert_eq!(quick_apply_capability(platform).disabled_reason(), None);
+            assert!(is_prefill_supported(platform));
+            assert_eq!(prefill_capability(platform).disabled_reason(), None);
         }
     }
 
     #[test]
     fn url_validation_enforces_https_exact_domain_and_strips_fragments() {
         assert_eq!(
-            validate_quick_apply_url(Platform::Mostaql, "https://mostaql.com/project/99#bid-form")
+            validate_prefill_url(Platform::Mostaql, "https://mostaql.com/project/99#bid-form")
                 .unwrap(),
             "https://mostaql.com/project/99"
         );
         assert_eq!(
-            validate_quick_apply_url(Platform::Khamsat, "https://khamsat.com/requests/55").unwrap(),
+            validate_prefill_url(Platform::Khamsat, "https://khamsat.com/requests/55").unwrap(),
             "https://khamsat.com/requests/55"
         );
         assert_eq!(
-            validate_quick_apply_url(Platform::Nafezly, "https://nafezly.com/project/77#top")
-                .unwrap(),
+            validate_prefill_url(Platform::Nafezly, "https://nafezly.com/project/77#top").unwrap(),
             "https://nafezly.com/project/77"
         );
         assert_eq!(
-            validate_quick_apply_url(Platform::Kafiil, "https://kafiil.com/project/26974#bid")
-                .unwrap(),
+            validate_prefill_url(Platform::Kafiil, "https://kafiil.com/project/26974#bid").unwrap(),
             "https://kafiil.com/project/26974"
         );
         for bad in [
@@ -676,13 +670,13 @@ mod tests {
             "https://khamsat.com/project/99",
         ] {
             assert!(
-                validate_quick_apply_url(Platform::Mostaql, bad).is_err(),
+                validate_prefill_url(Platform::Mostaql, bad).is_err(),
                 "expected rejection for {bad}"
             );
         }
-        assert!(validate_quick_apply_url(Platform::Kafiil, "http://kafiil.com/project/1").is_err());
+        assert!(validate_prefill_url(Platform::Kafiil, "http://kafiil.com/project/1").is_err());
         assert!(
-            validate_quick_apply_url(Platform::Kafiil, "https://sub.kafiil.com/project/1").is_err()
+            validate_prefill_url(Platform::Kafiil, "https://sub.kafiil.com/project/1").is_err()
         );
     }
 
@@ -728,7 +722,7 @@ mod tests {
     }
 
     #[test]
-    fn quick_apply_request_contract_uses_computed_pricing_and_delivery() {
+    fn prefill_request_contract_uses_computed_pricing_and_delivery() {
         let now = Utc.with_ymd_and_hms(2026, 12, 25, 12, 30, 45).unwrap();
         let req_id = generate_uuid_v4();
         assert_eq!(req_id.len(), 36);
@@ -740,15 +734,15 @@ mod tests {
             Some(150.0),
         );
         job.duration_days = Some(7);
-        let cfg = QuickApplyPricingConfig {
+        let cfg = PrefillPricingConfig {
             price_position_pct: 50,
             extra_days: 3,
         };
-        let req = QuickApplyRequest::build(
+        let req = PrefillRequest::build(
             &job,
             "  Hello {title}  ",
             cfg,
-            QuickApplyFormLimits::default(),
+            PrefillFormLimits::default(),
             now,
             req_id.clone(),
         )
@@ -775,13 +769,13 @@ mod tests {
             Some(100.0),
         );
         job.budget_max = Some(250.0);
-        let no_limits = QuickApplyFormLimits::default();
+        let no_limits = PrefillFormLimits::default();
 
         // 0%, 50%, 100%
         assert_eq!(
-            compute_quick_apply_prefill_numbers(
+            compute_prefill_numbers(
                 &job,
-                QuickApplyPricingConfig {
+                PrefillPricingConfig {
                     price_position_pct: 0,
                     extra_days: 0
                 },
@@ -791,9 +785,9 @@ mod tests {
             Some(100)
         );
         assert_eq!(
-            compute_quick_apply_prefill_numbers(
+            compute_prefill_numbers(
                 &job,
-                QuickApplyPricingConfig {
+                PrefillPricingConfig {
                     price_position_pct: 50,
                     extra_days: 0
                 },
@@ -803,9 +797,9 @@ mod tests {
             Some(175)
         );
         assert_eq!(
-            compute_quick_apply_prefill_numbers(
+            compute_prefill_numbers(
                 &job,
-                QuickApplyPricingConfig {
+                PrefillPricingConfig {
                     price_position_pct: 100,
                     extra_days: 0
                 },
@@ -818,9 +812,9 @@ mod tests {
         // Half-up rounding: 100..101 at 50% => 100.5 => 101
         job.budget_max = Some(101.0);
         assert_eq!(
-            compute_quick_apply_prefill_numbers(
+            compute_prefill_numbers(
                 &job,
-                QuickApplyPricingConfig {
+                PrefillPricingConfig {
                     price_position_pct: 50,
                     extra_days: 0
                 },
@@ -834,9 +828,9 @@ mod tests {
         job.budget_min = Some(100.5);
         job.budget_max = None;
         assert_eq!(
-            compute_quick_apply_prefill_numbers(
+            compute_prefill_numbers(
                 &job,
-                QuickApplyPricingConfig {
+                PrefillPricingConfig {
                     price_position_pct: 75,
                     extra_days: 0
                 },
@@ -847,9 +841,9 @@ mod tests {
         );
         job.budget_min = Some(100.49);
         assert_eq!(
-            compute_quick_apply_prefill_numbers(
+            compute_prefill_numbers(
                 &job,
-                QuickApplyPricingConfig {
+                PrefillPricingConfig {
                     price_position_pct: 0,
                     extra_days: 0
                 },
@@ -864,9 +858,9 @@ mod tests {
         job.budget_max = None;
         for pct in [0, 75, 100, 200] {
             assert_eq!(
-                compute_quick_apply_prefill_numbers(
+                compute_prefill_numbers(
                     &job,
-                    QuickApplyPricingConfig {
+                    PrefillPricingConfig {
                         price_position_pct: pct,
                         extra_days: 0
                     },
@@ -881,13 +875,13 @@ mod tests {
         job.budget_min = Some(100.0);
         job.budget_max = Some(500.0);
         assert_eq!(
-            compute_quick_apply_prefill_numbers(
+            compute_prefill_numbers(
                 &job,
-                QuickApplyPricingConfig {
+                PrefillPricingConfig {
                     price_position_pct: 0,
                     extra_days: 0
                 },
-                QuickApplyFormLimits {
+                PrefillFormLimits {
                     bid_min: Some(150.0),
                     bid_max: Some(400.0),
                     ..Default::default()
@@ -897,13 +891,13 @@ mod tests {
             Some(150)
         );
         assert_eq!(
-            compute_quick_apply_prefill_numbers(
+            compute_prefill_numbers(
                 &job,
-                QuickApplyPricingConfig {
+                PrefillPricingConfig {
                     price_position_pct: 100,
                     extra_days: 0
                 },
-                QuickApplyFormLimits {
+                PrefillFormLimits {
                     bid_min: Some(150.0),
                     bid_max: Some(400.0),
                     ..Default::default()
@@ -912,13 +906,13 @@ mod tests {
             .bid_usd,
             Some(400)
         );
-        let bad_form = compute_quick_apply_prefill_numbers(
+        let bad_form = compute_prefill_numbers(
             &job,
-            QuickApplyPricingConfig {
+            PrefillPricingConfig {
                 price_position_pct: 50,
                 extra_days: 0,
             },
-            QuickApplyFormLimits {
+            PrefillFormLimits {
                 bid_min: Some(250.0),
                 bid_max: Some(150.0),
                 ..Default::default()
@@ -934,36 +928,24 @@ mod tests {
         let mut missing = job.clone();
         missing.budget_min = None;
         assert_eq!(
-            compute_quick_apply_prefill_numbers(
-                &missing,
-                QuickApplyPricingConfig::default(),
-                no_limits
-            )
-            .bid_skip_reason,
+            compute_prefill_numbers(&missing, PrefillPricingConfig::default(), no_limits)
+                .bid_skip_reason,
             Some(BidSkipReason::MissingBudget)
         );
 
         let mut non_usd = job.clone();
         non_usd.currency = Some("EUR".into());
         assert_eq!(
-            compute_quick_apply_prefill_numbers(
-                &non_usd,
-                QuickApplyPricingConfig::default(),
-                no_limits
-            )
-            .bid_skip_reason,
+            compute_prefill_numbers(&non_usd, PrefillPricingConfig::default(), no_limits)
+                .bid_skip_reason,
             Some(BidSkipReason::NonUsd)
         );
 
         let mut no_cur = job.clone();
         no_cur.currency = None;
         assert_eq!(
-            compute_quick_apply_prefill_numbers(
-                &no_cur,
-                QuickApplyPricingConfig::default(),
-                no_limits
-            )
-            .bid_skip_reason,
+            compute_prefill_numbers(&no_cur, PrefillPricingConfig::default(), no_limits)
+                .bid_skip_reason,
             Some(BidSkipReason::NonUsd)
         );
 
@@ -971,12 +953,8 @@ mod tests {
             let mut non_pos = job.clone();
             non_pos.budget_min = Some(invalid);
             assert_eq!(
-                compute_quick_apply_prefill_numbers(
-                    &non_pos,
-                    QuickApplyPricingConfig::default(),
-                    no_limits
-                )
-                .bid_skip_reason,
+                compute_prefill_numbers(&non_pos, PrefillPricingConfig::default(), no_limits)
+                    .bid_skip_reason,
                 Some(BidSkipReason::NonPositive)
             );
         }
@@ -984,12 +962,8 @@ mod tests {
         let mut nan_min = job.clone();
         nan_min.budget_min = Some(f64::NAN);
         assert_eq!(
-            compute_quick_apply_prefill_numbers(
-                &nan_min,
-                QuickApplyPricingConfig::default(),
-                no_limits
-            )
-            .bid_skip_reason,
+            compute_prefill_numbers(&nan_min, PrefillPricingConfig::default(), no_limits)
+                .bid_skip_reason,
             Some(BidSkipReason::MissingBudget)
         );
 
@@ -997,12 +971,8 @@ mod tests {
         inverted.budget_min = Some(400.0);
         inverted.budget_max = Some(200.0);
         assert_eq!(
-            compute_quick_apply_prefill_numbers(
-                &inverted,
-                QuickApplyPricingConfig::default(),
-                no_limits
-            )
-            .bid_skip_reason,
+            compute_prefill_numbers(&inverted, PrefillPricingConfig::default(), no_limits)
+                .bid_skip_reason,
             Some(BidSkipReason::InvertedBounds)
         );
     }
@@ -1016,33 +986,33 @@ mod tests {
         );
         job.duration_days = Some(7);
         job.project_type = Some(ProjectType::Fixed);
-        let cfg = QuickApplyPricingConfig {
+        let cfg = PrefillPricingConfig {
             price_position_pct: 50,
             extra_days: 150, // clamped to 90
         };
-        let fixed = compute_quick_apply_prefill_numbers(&job, cfg, QuickApplyFormLimits::default());
+        let fixed = compute_prefill_numbers(&job, cfg, PrefillFormLimits::default());
         assert_eq!(fixed.delivery_days, Some(97));
         assert_eq!(fixed.duration_skip_reason, None);
 
         job.project_type = None;
-        let unknown = compute_quick_apply_prefill_numbers(
+        let unknown = compute_prefill_numbers(
             &job,
-            QuickApplyPricingConfig {
+            PrefillPricingConfig {
                 price_position_pct: 0,
                 extra_days: 2,
             },
-            QuickApplyFormLimits::default(),
+            PrefillFormLimits::default(),
         );
         assert_eq!(unknown.delivery_days, Some(9));
 
         job.project_type = Some(ProjectType::Recurring);
-        let recurring = compute_quick_apply_prefill_numbers(
+        let recurring = compute_prefill_numbers(
             &job,
-            QuickApplyPricingConfig {
+            PrefillPricingConfig {
                 price_position_pct: 50,
                 extra_days: 5,
             },
-            QuickApplyFormLimits::default(),
+            PrefillFormLimits::default(),
         );
         assert_eq!(recurring.bid_usd, Some(300));
         assert_eq!(recurring.delivery_days, None);
@@ -1053,10 +1023,10 @@ mod tests {
 
         job.project_type = Some(ProjectType::Fixed);
         job.duration_days = None;
-        let missing = compute_quick_apply_prefill_numbers(
+        let missing = compute_prefill_numbers(
             &job,
-            QuickApplyPricingConfig::default(),
-            QuickApplyFormLimits::default(),
+            PrefillPricingConfig::default(),
+            PrefillFormLimits::default(),
         );
         assert_eq!(missing.delivery_days, None);
         assert_eq!(
@@ -1066,13 +1036,13 @@ mod tests {
 
         // Live platform duration bounds (e.g. Nafezly/Kafiil 1..=90).
         job.duration_days = Some(85);
-        let capped_high = compute_quick_apply_prefill_numbers(
+        let capped_high = compute_prefill_numbers(
             &job,
-            QuickApplyPricingConfig {
+            PrefillPricingConfig {
                 price_position_pct: 0,
                 extra_days: 10,
             },
-            QuickApplyFormLimits {
+            PrefillFormLimits {
                 days_min: Some(1),
                 days_max: Some(90),
                 ..Default::default()
@@ -1082,10 +1052,10 @@ mod tests {
         assert_eq!(capped_high.duration_skip_reason, None);
 
         job.duration_days = Some(1);
-        let capped_low = compute_quick_apply_prefill_numbers(
+        let capped_low = compute_prefill_numbers(
             &job,
-            QuickApplyPricingConfig::default(),
-            QuickApplyFormLimits {
+            PrefillPricingConfig::default(),
+            PrefillFormLimits {
                 days_min: Some(3),
                 days_max: Some(90),
                 ..Default::default()
@@ -1093,10 +1063,10 @@ mod tests {
         );
         assert_eq!(capped_low.delivery_days, Some(3));
 
-        let bad_days = compute_quick_apply_prefill_numbers(
+        let bad_days = compute_prefill_numbers(
             &job,
-            QuickApplyPricingConfig::default(),
-            QuickApplyFormLimits {
+            PrefillPricingConfig::default(),
+            PrefillFormLimits {
                 days_min: Some(10),
                 days_max: Some(5),
                 ..Default::default()

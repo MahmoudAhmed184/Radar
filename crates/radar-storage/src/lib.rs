@@ -1,8 +1,8 @@
 pub mod analytics;
 pub mod data_management;
 pub mod desktop_store;
+mod prefill_store;
 mod proposal_store;
-mod quick_apply_store;
 pub mod search;
 pub mod server_store;
 mod tracking_store;
@@ -21,9 +21,7 @@ pub use data_management::{
 pub use desktop_store::{
     DesktopStore, JobListFilter, PlatformPreference, SyncState, merge_linked_note, normalize_note,
 };
-pub use quick_apply_store::{
-    PrefillProposalLookup, QueueQuickApplyDraftParams, QueueQuickApplyResult,
-};
+pub use prefill_store::{PrefillProposalLookup, QueuePrefillDraftParams, QueuePrefillResult};
 pub use search::{
     Fts5TableSpec, ParsedSearchQuery, append_fts5_search_predicates, build_search_text_norm,
     escape_fts5_literal, escape_like_literal, parse_search_query,

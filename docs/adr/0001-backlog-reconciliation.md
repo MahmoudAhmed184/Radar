@@ -54,7 +54,7 @@ Standardize on **`#14`**: a single loopback WebSocket bridge inside `radar-deskt
 
 ### C3. Split `default_templates` vs `prompt_templates` (`#12`, `#16`, `#19`, `#21`, `#23`, `#31`)
 
-- **`default_templates` (existing table, `#19` only):** Static plain-text Quick Apply proposals.
+- **`default_templates` (existing table, `#19` only):** Static plain-text Prefill proposals.
   - Columns added: `is_default INTEGER NOT NULL DEFAULT 0`, `normalized_category TEXT`.
   - Partial unique indexes: `UNIQUE(is_default) WHERE is_default = 1`, `UNIQUE(normalized_category) WHERE normalized_category IS NOT NULL`.
   - Validation: plain text only (no `{placeholder}` interpolation), max `16_000` Unicode scalar values.
@@ -126,7 +126,7 @@ Standardize on **`#14`**: a single loopback WebSocket bridge inside `radar-deskt
   3. **Server** (existing + `#15` `MonitoringMode` selector)
   4. **Sources** (existing + `#11` Enabled, `#26` Alerts mute, `#27` Last new job / warning / Copy health report)
   5. **Storage** (existing + `#28` Data section; no raw table names)
-  6. **Templates** *(implemented in `#19`)* — `#19` static Quick Apply templates, `#32` pricing/delivery defaults, `#31` freelancer personas.
+  6. **Templates** *(implemented in `#19`)* — `#19` static Prefill templates, `#32` pricing/delivery defaults, `#31` freelancer personas.
   7. **Drafting** *(shipped in `v0.4.0`)* — `#12` Gemini settings, `#21` prompt templates & system prompts, `#33` Standing Consent, `#14` WS bridge settings, `#23` scoring & prefill rules.
 - **Internal naming alignment:** Keep SQLite table names `proposals` / `proposal_sync_state` and `proposal_store.rs` at the storage layer only. Track a standalone refactor PR ([`#44`](https://github.com/MahmoudAhmed184/Radar/issues/44)) to rename the UI symbols (`SidebarView::Proposals` → `SidebarView::Applications`, `ProposalsTab::Submitted` → `ApplicationsTab::Sent`, `nav-proposals` → `nav-applications`, `cmd-go-proposals` → `cmd-go-applications`, `proposals.rs` → `applications.rs`, `proposals-*` widget keys, `proposals_tab` / `submitted_proposals` / `selected_submitted_id` / `proposals_count()`, `main.rs` snapshot scenes `proposals*` → `applications*`, associated tests, and `.github/workflows/ci.yml` snapshot scenes) to match the shipped UI labels.
 
@@ -164,7 +164,7 @@ CREATE TABLE IF NOT EXISTS drafts (
     prompt_template_id INTEGER REFERENCES prompt_templates(id) ON DELETE SET NULL,
     draft_text TEXT NOT NULL,
     model_name TEXT,                        -- preserved from existing schema (fixes #33 `model`)
-    execution_mode TEXT,                    -- 'direct_api' | 'web_bridge' | 'quick_apply'
+    execution_mode TEXT,                    -- 'direct_api' | 'web_bridge' | 'prefill'
     provider TEXT,
     prompt_snapshot TEXT,
     suggested_bid REAL,                     -- replaces #19 `amount`
@@ -248,7 +248,7 @@ CREATE TABLE IF NOT EXISTS local_scraper_state (
 - **`ClipboardPort`:** One persistent `arboard::Clipboard` handle (Linux `wayland-data-control`) shared by `#12`, `#14`, `#19`, `#21`.
 - **`UrlLauncher`:** Single `xdg-open` wrapper forwarding `XDG_ACTIVATION_TOKEN` (no shell, validated `http`/`https` URL).
 - **Job detail pane top bar (verified at `960x620`):**
-  1. Primary **Quick Apply** split button (`#19` template apply + `#33` **Quick Apply with Assistant**)
+  1. Primary **Prefill** split button (`#19` template apply + `#33` **Prefill with Assistant**)
   2. Secondary **AI** split button (`#21` copy prompt + `#12` **`Propose`** composer)
   3. Icon buttons: **Track** (`#18`), **Refresh details** (`#29`), **Open**
 - **Shortcut blocker (`#21`):** Block `J`, `K`, `B`, `O`, **`A`**, and **`T`** whenever any dropdown menu, modal, dialog, or text input is open/focused (`P` / `Mark Applied` shortcut removed in `v0.4.0`).
@@ -268,7 +268,7 @@ CREATE TABLE IF NOT EXISTS local_scraper_state (
 | `#28` | Omit `server_base_url` from `SettingsExport`. Exclude or reset `proposal_sync_state` on restore/import so stale sync cursors do not break `#13` syncing. Protect active `drafts` (`status IN ('draft', 'final', 'queued')`) during history cleanup. Call `sync_all()` on any retained `VACUUM INTO` snapshot file and check free disk space before vacuuming. |
 | `#29` | `merge_detail_non_destructive` covers `#18` (`duration_raw`, `project_status`), `#24` (`project_type`, `renew_*`, `budget_raw`, `duration_days`), and `#23` (`client_metrics_json`). Route manual **Refresh details** through `#18`'s priority `moli` gate at `Check now` priority; write `DetailFetchStatus::Deferred` when deferred under load or quiet hours. Return `409 Conflict` (disabled platform) and `502 Bad Gateway` (transient upstream failure). Reuse `ServerEvent::Job` with desktop upsert semantics without overwriting active `#30`/`#35` note edits. |
 | `#31` | `freelancer_personas.id TEXT PRIMARY KEY` (UUID v4). Prompt contract strictly sends 4 fields (`experience`, `portfolio`, `tone`, `language`); remove `"five drafting fields / persona context"`. |
-| `#32` | Dedicated singleton table `quick_apply_settings(id INTEGER PRIMARY KEY CHECK (id = 1), price_position_pct INTEGER NOT NULL DEFAULT 0, extra_days INTEGER NOT NULL DEFAULT 0)`, guarded by `#35`. Use integer math `(min * 100 + (max - min) * pct + 50) / 100`. Define `bid_skip_reason = "invalid_form_budget_range"` when `form_min > form_max`. |
+| `#32` | Dedicated singleton table `prefill_settings(id INTEGER PRIMARY KEY CHECK (id = 1), price_position_pct INTEGER NOT NULL DEFAULT 0, extra_days INTEGER NOT NULL DEFAULT 0)`, guarded by `#35`. Use integer math `(min * 100 + (max - min) * pct + 50) / 100`. Define `bid_skip_reason = "invalid_form_budget_range"` when `form_min > form_max`. |
 | `#33` | Local-only singleton table `ai_standing_consent` (excluded from `#28` export; forced off on import). Reference `SecretStore` (not hardcoded KWallet) for `key_revision`. Use active in-session `#31` persona override (fallback to default). Pass `#32` `bid_usd`/`delivery_days`. Run `#23` Stage 1 hard gates on draft reuse (explicit override warning for user-written drafts). Enforce Standing Consent or preview modal on **Regenerate**. |
 | `#34`, `#35` | `#34` defers list reflow during `#35` post-blur `Unsaved`, `Saving…`, or `Save failed` states. Add `PendingAction::SwitchItem { id: String }` to `#35` for switching templates, prompts, or personas (using `String` to accommodate both integer IDs and `#31` UUIDs). Exclude idle **`Propose`** drafts from `#35`'s unsaved-changes guard (since `Propose` auto-saves on close). Closing **`Propose`** during an active in-flight generation (Direct Gemini or Web Bridge) never shows a blocking dialog; instead, the request continues silently in the background and saves its completed output to `Drafts` (without stealing clipboard or launching browser tabs on background failure). |
 

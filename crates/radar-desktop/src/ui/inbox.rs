@@ -986,11 +986,10 @@ pub fn view(
         let detail_top = detail_top
             .child(track_btn)
             .child(refresh_btn)
-            .child(crate::ui::quick_apply::split_button(
+            .child(crate::ui::prefill::split_button(
                 s,
                 item_id,
                 item.job.platform,
-                compact,
                 k,
                 layer,
             ))

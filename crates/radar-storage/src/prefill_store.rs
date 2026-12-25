@@ -1,17 +1,17 @@
-use crate::proposal_store::row_to_draft;
+use crate::proposal_store::{row_to_draft, table_exists};
 use crate::{DesktopStore, StorageError, ensure_column, parse_dt};
 use chrono::{DateTime, Utc};
 use radar_core::{
-    DefaultTemplate, DesktopJob, DraftStatus, ExecutionMode, Platform, ProposalDraft,
-    QuickApplyPricingConfig, ResolvedDefaultTemplate, TemplateMatchReason, format_utc_secs,
+    DefaultTemplate, DesktopJob, DraftStatus, ExecutionMode, Platform, PrefillPricingConfig,
+    ProposalDraft, ResolvedDefaultTemplate, TemplateMatchReason, format_utc_secs,
     job_category_lookup_keys, normalize_template_category, validate_default_template,
 };
 use rusqlite::{Connection, ErrorCode, OptionalExtension, TransactionBehavior, params};
 use std::collections::HashSet;
 
-/// Parameters for atomically queueing a Quick Apply draft (`#19`, ADR 0001 C2/C3).
+/// Parameters for atomically queueing a Prefill draft (`#19`, ADR 0001 C2/C3).
 #[derive(Debug, Clone)]
-pub struct QueueQuickApplyDraftParams {
+pub struct QueuePrefillDraftParams {
     pub job_id: i64,
     pub platform: Platform,
     pub external_job_id: String,
@@ -54,15 +54,15 @@ impl PrefillProposalLookup {
     }
 }
 
-/// Outcome of attempting to atomically supersede/queue a Quick Apply draft.
+/// Outcome of attempting to atomically supersede/queue a Prefill draft.
 #[derive(Debug, Clone)]
-pub enum QueueQuickApplyResult {
+pub enum QueuePrefillResult {
     Queued(ProposalDraft),
     /// Existing active `queued` draft on this job has `user_edited = 1` and overwrite was not confirmed.
     BlockedByUserEdit(ProposalDraft),
 }
 
-/// Additive `v10 -> v11` migration for `#19` static Quick Apply `default_templates`
+/// Additive `v10 -> v11` migration for `#19` static Prefill `default_templates`
 /// and defensive idempotency checks on `drafts` partial unique indexes (ADR 0001 C3).
 pub(crate) fn migrate_v10_to_v11(conn: &mut Connection) -> Result<(), StorageError> {
     let version: i64 = conn.query_row("PRAGMA user_version;", [], |r| r.get(0))?;
@@ -115,7 +115,7 @@ pub(crate) fn migrate_v10_to_v11(conn: &mut Connection) -> Result<(), StorageErr
         [],
     )?;
 
-    // Ensure `drafts` Quick Apply columns and partial unique indexes exist (idempotent with v1->v2).
+    // Ensure `drafts` Prefill columns and partial unique indexes exist (idempotent with v1->v2).
     for (col, sql) in [
         (
             "request_id",
@@ -156,7 +156,7 @@ pub(crate) fn migrate_v10_to_v11(conn: &mut Connection) -> Result<(), StorageErr
     Ok(())
 }
 
-/// Additive `v11 -> v12` migration creating the singleton `quick_apply_settings` table (`#32`, ADR 0001).
+/// Additive `v11 -> v12` migration creating the singleton `prefill_settings` table (`#32`, ADR 0001).
 pub(crate) fn migrate_v11_to_v12(conn: &mut Connection) -> Result<(), StorageError> {
     let version: i64 = conn.query_row("PRAGMA user_version;", [], |r| r.get(0))?;
     if version >= 12 {
@@ -164,12 +164,12 @@ pub(crate) fn migrate_v11_to_v12(conn: &mut Connection) -> Result<(), StorageErr
     }
     let tx = conn.transaction()?;
     tx.execute_batch(
-        "CREATE TABLE IF NOT EXISTS quick_apply_settings (
+        "CREATE TABLE IF NOT EXISTS prefill_settings (
              id INTEGER PRIMARY KEY CHECK (id = 1),
              price_position_pct INTEGER NOT NULL DEFAULT 0,
              extra_days INTEGER NOT NULL DEFAULT 0
          );
-         INSERT OR IGNORE INTO quick_apply_settings (id, price_position_pct, extra_days)
+         INSERT OR IGNORE INTO prefill_settings (id, price_position_pct, extra_days)
          VALUES (1, 0, 0);",
     )?;
     tx.pragma_update(None, "user_version", 12_i64)?;
@@ -177,30 +177,80 @@ pub(crate) fn migrate_v11_to_v12(conn: &mut Connection) -> Result<(), StorageErr
     Ok(())
 }
 
-pub(crate) fn get_quick_apply_settings_conn(
+/// Additive `v12 -> v13` migration renaming `quick_apply_settings` -> `prefill_settings`
+/// and updating stored `drafts.execution_mode = 'quick_apply'` -> `'prefill'`.
+pub(crate) fn migrate_v12_to_v13(conn: &mut Connection) -> Result<(), StorageError> {
+    let version: i64 = conn.query_row("PRAGMA user_version;", [], |r| r.get(0))?;
+    if version >= 13 {
+        return Ok(());
+    }
+    let tx = conn.transaction()?;
+    let has_old = table_exists(&tx, "quick_apply_settings")?;
+    let has_new = table_exists(&tx, "prefill_settings")?;
+    if has_old && !has_new {
+        tx.execute_batch("ALTER TABLE quick_apply_settings RENAME TO prefill_settings;")?;
+    } else {
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS prefill_settings (
+                 id INTEGER PRIMARY KEY CHECK (id = 1),
+                 price_position_pct INTEGER NOT NULL DEFAULT 0,
+                 extra_days INTEGER NOT NULL DEFAULT 0
+             );
+             INSERT OR IGNORE INTO prefill_settings (id, price_position_pct, extra_days)
+             VALUES (1, 0, 0);",
+        )?;
+        if has_old {
+            tx.execute_batch(
+                "UPDATE prefill_settings SET
+                     price_position_pct = (SELECT price_position_pct FROM quick_apply_settings WHERE id = 1),
+                     extra_days = (SELECT extra_days FROM quick_apply_settings WHERE id = 1)
+                 WHERE id = 1 AND EXISTS (SELECT 1 FROM quick_apply_settings WHERE id = 1);
+                 DROP TABLE quick_apply_settings;",
+            )?;
+        }
+    }
+    let has_execution_mode = {
+        let mut stmt = tx.prepare("PRAGMA table_info(drafts)")?;
+        let cols: Vec<String> = stmt
+            .query_map([], |r| r.get::<_, String>(1))?
+            .collect::<Result<Vec<_>, _>>()?;
+        cols.iter().any(|c| c == "execution_mode")
+    };
+    if has_execution_mode {
+        tx.execute(
+            "UPDATE drafts SET execution_mode = 'prefill' WHERE execution_mode = 'quick_apply'",
+            [],
+        )?;
+    }
+    tx.pragma_update(None, "user_version", 13_i64)?;
+    tx.commit()?;
+    Ok(())
+}
+
+pub(crate) fn get_prefill_settings_conn(
     conn: &Connection,
-) -> Result<QuickApplyPricingConfig, StorageError> {
+) -> Result<PrefillPricingConfig, StorageError> {
     let row: Option<(i64, i64)> = conn
         .query_row(
-            "SELECT price_position_pct, extra_days FROM quick_apply_settings WHERE id = 1",
+            "SELECT price_position_pct, extra_days FROM prefill_settings WHERE id = 1",
             [],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?;
     let (pct, extra) = row.unwrap_or((0, 0));
-    Ok(QuickApplyPricingConfig {
+    Ok(PrefillPricingConfig {
         price_position_pct: pct.clamp(0, i64::from(radar_core::PRICE_POSITION_PCT_MAX)) as u8,
         extra_days: extra.clamp(0, i64::from(radar_core::EXTRA_DAYS_MAX)) as u16,
     })
 }
 
-pub(crate) fn set_quick_apply_settings_conn(
+pub(crate) fn set_prefill_settings_conn(
     conn: &Connection,
-    cfg: QuickApplyPricingConfig,
-) -> Result<QuickApplyPricingConfig, StorageError> {
+    cfg: PrefillPricingConfig,
+) -> Result<PrefillPricingConfig, StorageError> {
     let clamped = cfg.clamped();
     conn.execute(
-        "INSERT INTO quick_apply_settings (id, price_position_pct, extra_days)
+        "INSERT INTO prefill_settings (id, price_position_pct, extra_days)
          VALUES (1, ?1, ?2)
          ON CONFLICT(id) DO UPDATE SET price_position_pct = ?1, extra_days = ?2",
         params![
@@ -255,22 +305,22 @@ fn clean_optional_category(raw: Option<&str>) -> Option<String> {
 }
 
 impl DesktopStore {
-    // --- `#32` Singleton Quick Apply Pricing & Delivery Settings ---
+    // --- `#32` Singleton Prefill Pricing & Delivery Settings ---
 
-    pub fn get_quick_apply_settings(&self) -> Result<QuickApplyPricingConfig, StorageError> {
+    pub fn get_prefill_settings(&self) -> Result<PrefillPricingConfig, StorageError> {
         let conn = self.conn.lock().expect("desktop db mutex poisoned");
-        get_quick_apply_settings_conn(&conn)
+        get_prefill_settings_conn(&conn)
     }
 
-    pub fn set_quick_apply_settings(
+    pub fn set_prefill_settings(
         &self,
-        cfg: QuickApplyPricingConfig,
-    ) -> Result<QuickApplyPricingConfig, StorageError> {
+        cfg: PrefillPricingConfig,
+    ) -> Result<PrefillPricingConfig, StorageError> {
         let conn = self.conn.lock().expect("desktop db mutex poisoned");
-        set_quick_apply_settings_conn(&conn, cfg)
+        set_prefill_settings_conn(&conn, cfg)
     }
 
-    // --- `#19` Static Quick Apply Templates (`default_templates`) CRUD ---
+    // --- `#19` Static Prefill Templates (`default_templates`) CRUD ---
 
     pub fn list_default_templates(&self) -> Result<Vec<DefaultTemplate>, StorageError> {
         let conn = self.conn.lock().expect("desktop db mutex poisoned");
@@ -541,7 +591,7 @@ impl DesktopStore {
         Ok(PrefillProposalLookup::None)
     }
 
-    // --- `#19` Quick Apply Draft Lifecycle ---
+    // --- `#19` Prefill Draft Lifecycle ---
 
     /// Lazily transitions overdue `queued` drafts to `expired` using fixed whole-second UTC `Z`
     /// string comparison (`status = 'queued' AND expires_at IS NOT NULL AND expires_at < ?now`).
@@ -562,12 +612,12 @@ impl DesktopStore {
     /// 2. Checks for an existing `queued` draft on `job_id`; refuses to supersede if `user_edited = 1`
     ///    and `!allow_overwrite_user_edited`.
     /// 3. Marks any remaining `queued` draft on `job_id` as `superseded`.
-    /// 4. Inserts the new `queued` draft row with `execution_mode = 'quick_apply'`.
+    /// 4. Inserts the new `queued` draft row with `execution_mode = 'prefill'`.
     /// 5. Marks `jobs.is_read = 1` when `mark_job_read` is true, leaving `jobs.is_applied` unchanged.
-    pub fn queue_quick_apply_draft(
+    pub fn queue_prefill_draft(
         &self,
-        p: QueueQuickApplyDraftParams,
-    ) -> Result<QueueQuickApplyResult, StorageError> {
+        p: QueuePrefillDraftParams,
+    ) -> Result<QueuePrefillResult, StorageError> {
         let now_str = format_utc_secs(p.now);
         let expires_str = format_utc_secs(p.expires_at);
         let mut conn = self.conn.lock().expect("desktop db mutex poisoned");
@@ -597,7 +647,7 @@ impl DesktopStore {
 
         if let Some(prev) = existing {
             if prev.user_edited && !p.allow_overwrite_user_edited {
-                return Ok(QueueQuickApplyResult::BlockedByUserEdit(prev));
+                return Ok(QueuePrefillResult::BlockedByUserEdit(prev));
             }
             tx.execute(
                 "UPDATE drafts SET status = 'superseded', updated_at = ?1 WHERE id = ?2 AND status = 'queued'",
@@ -625,7 +675,7 @@ impl DesktopStore {
                 p.external_job_id,
                 p.template_id,
                 p.proposal_text,
-                ExecutionMode::QuickApply.as_str(),
+                ExecutionMode::Prefill.as_str(),
                 p.suggested_bid,
                 p.suggested_days.map(i64::from),
                 p.currency,
@@ -654,13 +704,13 @@ impl DesktopStore {
             row_to_draft,
         )?;
         tx.commit()?;
-        Ok(QueueQuickApplyResult::Queued(created))
+        Ok(QueuePrefillResult::Queued(created))
     }
 
-    /// Transitions a `queued` draft to a terminal Quick Apply outcome (`prefilled`, `failed`, or
+    /// Transitions a `queued` draft to a terminal Prefill outcome (`prefilled`, `failed`, or
     /// `expired`). Never overwrites already-terminal `superseded`, `expired`, `prefilled`, or
     /// `failed` rows. Returns `true` if a row was updated.
-    pub fn apply_quick_apply_outcome(
+    pub fn apply_prefill_outcome(
         &self,
         request_id: &str,
         status: DraftStatus,
@@ -672,7 +722,7 @@ impl DesktopStore {
             DraftStatus::Prefilled | DraftStatus::Failed | DraftStatus::Expired
         ) {
             return Err(StorageError::Validation(format!(
-                "Invalid Quick Apply terminal status: {}",
+                "Invalid Prefill terminal status: {}",
                 status.as_str()
             )));
         }

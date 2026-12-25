@@ -41,7 +41,7 @@ pub fn pane(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
     ];
     let current_mode = match s.ai_settings.default_execution_mode {
         ExecutionMode::DirectApi => "direct_api",
-        ExecutionMode::WebBridge | ExecutionMode::QuickApply => "web_bridge",
+        ExecutionMode::WebBridge | ExecutionMode::Prefill => "web_bridge",
     };
     let default_mode_select = Select::options("settings-default-mode-select", mode_options)
         .label("Default drafting mode")

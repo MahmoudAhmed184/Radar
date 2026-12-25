@@ -115,7 +115,7 @@ pub fn build_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
 
     // Mode bar full width, with provider pills directly below (left-aligned, separate control).
     let mode_idx = match comp.mode {
-        ExecutionMode::WebBridge | ExecutionMode::QuickApply => 0,
+        ExecutionMode::WebBridge | ExecutionMode::Prefill => 0,
         ExecutionMode::DirectApi => 1,
     };
     let mode_seg = SegmentedControl::new(&["Browser bridge", "Gemini API"], Some(mode_idx))

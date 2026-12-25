@@ -3,13 +3,12 @@ use crate::ui::state::{AppState, SettingsTab, ToastItem};
 use crate::ui::theme::success_color;
 use chrono::{Duration, Utc};
 use radar_core::{
-    DEFAULT_TEMPLATE_MAX_CHARS, DraftStatus, ExecutionMode, QUICK_APPLY_TTL_SECS,
-    QuickApplyCapability, QuickApplyFormLimits, QuickApplyNumbers, QuickApplyRequest,
-    ResolvedDefaultTemplate, TemplateMatchReason, compute_quick_apply_prefill_numbers,
-    generate_uuid_v4, job_category_lookup_keys, normalize_template_category,
-    quick_apply_capability, validate_quick_apply_url,
+    DEFAULT_TEMPLATE_MAX_CHARS, DraftStatus, ExecutionMode, PREFILL_TTL_SECS, PrefillCapability,
+    PrefillFormLimits, PrefillNumbers, PrefillRequest, ResolvedDefaultTemplate,
+    TemplateMatchReason, compute_prefill_numbers, generate_uuid_v4, job_category_lookup_keys,
+    normalize_template_category, prefill_capability, validate_prefill_url,
 };
-use radar_storage::{QueueQuickApplyDraftParams, QueueQuickApplyResult};
+use radar_storage::{QueuePrefillDraftParams, QueuePrefillResult};
 use rune::{Direction, El, ScrollSpec, col, el, icon, row, spacer, text};
 use rune_kit::{
     Badge, BadgeVariant, Button, ButtonSkin, ButtonVariant, Callout, ControlSize, Dialog, Divider,
@@ -17,41 +16,41 @@ use rune_kit::{
 };
 use rune_theme_opencode::icons as ic;
 
-/// Preview modal state for Quick Apply (`#19`, `#32`).
+/// Preview modal state for Prefill (`#19`, `#32`).
 #[derive(Debug, Clone)]
-pub struct QuickApplyPreviewState {
+pub struct PrefillPreviewState {
     pub job_id: i64,
     pub job_title: String,
     pub platform: radar_core::Platform,
     pub job_url: String,
-    pub numbers: QuickApplyNumbers,
+    pub numbers: PrefillNumbers,
     pub resolved: ResolvedDefaultTemplate,
 }
 
-/// Pending confirmation when triggering Quick Apply on an already-applied job (`is_applied == true`).
+/// Pending confirmation when triggering Prefill on an already-applied job (`is_applied == true`).
 #[derive(Debug, Clone)]
-pub struct QuickApplyAlreadyAppliedDialog {
+pub struct PrefillAlreadyAppliedDialog {
     pub job_id: i64,
     pub job_title: String,
 }
 
 /// Pending confirmation when an active `queued` draft has `user_edited = 1`.
 #[derive(Debug, Clone)]
-pub struct QuickApplyOverwriteDialog {
+pub struct PrefillOverwriteDialog {
     pub job_id: i64,
     pub job_title: String,
 }
 
 /// Background completion event delivered from the `#14` bridge transport.
-pub(crate) struct QuickApplyAsyncResult {
+pub(crate) struct PrefillAsyncResult {
     pub request_id: String,
     pub job_url: String,
     pub proposal_text: String,
     pub outcome: AutofillDispatchOutcome,
 }
 
-/// Applies the subtle green OpenCode-matched button skin for Quick Apply.
-fn apply_quick_apply_skin(mut skin: ButtonSkin, k: &Kit, enabled: bool) -> ButtonSkin {
+/// Applies the subtle green OpenCode-matched button skin for Prefill.
+fn apply_prefill_skin(mut skin: ButtonSkin, k: &Kit, enabled: bool) -> ButtonSkin {
     let base = success_color(k);
     if !enabled {
         skin.fill = k.c.layer_03;
@@ -104,102 +103,100 @@ pub fn resolve_template_in_memory(
         })
 }
 
-/// Renders the **Quick Apply** split button placed in the Inbox reading pane top bar (`#19`, ADR 0001).
+/// Renders the **Prefill** split button placed in the Inbox reading pane top bar (`#19`, ADR 0001).
 pub fn split_button(
     s: &AppState,
     job_id: i64,
     platform: radar_core::Platform,
-    compact: bool,
     k: &Kit,
     layer: &mut Vec<El>,
 ) -> El {
-    let cap = quick_apply_capability(platform);
+    let cap = prefill_capability(platform);
     let enabled = cap.is_enabled();
     let disabled_reason = cap.disabled_reason();
-    let primary_label = if compact { "Apply" } else { "Quick Apply" };
 
     let k_main = k.clone();
-    let mut main_btn = Button::new(primary_label)
+    let mut main_btn = Button::new("Prefill")
         .icon(&ic::CIRCLE_CHECK)
         .variant(ButtonVariant::Outline)
         .control_size(ControlSize::Regular)
-        .skin_with(move |skin| apply_quick_apply_skin(skin, &k_main, enabled))
+        .skin_with(move |skin| apply_prefill_skin(skin, &k_main, enabled))
         .disabled(!enabled)
-        .on_press(move |st: &mut AppState| st.trigger_quick_apply(job_id));
+        .on_press(move |st: &mut AppState| st.trigger_prefill(job_id));
     if let Some(reason) = disabled_reason {
         main_btn = main_btn.help(reason);
     }
     let main_el =
         main_btn
             .build(k)
-            .key("quick-apply-btn")
+            .key("prefill-btn")
             .label(if let Some(reason) = disabled_reason {
-                format!("Quick Apply unavailable: {reason}")
+                format!("Prefill unavailable: {reason}")
             } else {
-                "Quick Apply".to_string()
+                "Prefill".to_string()
             });
 
-    let menu_open = s.quick_apply_menu_open;
+    let menu_open = s.prefill_menu_open;
     let k_chev = k.clone();
     let mut chev_btn = Button::new("")
         .icon(&ic::CHEVRON_DOWN)
         .variant(ButtonVariant::Outline)
         .control_size(ControlSize::Regular)
-        .skin_with(move |skin| apply_quick_apply_skin(skin, &k_chev, enabled))
+        .skin_with(move |skin| apply_prefill_skin(skin, &k_chev, enabled))
         .on_press(move |st: &mut AppState| {
-            st.quick_apply_menu_open = !st.quick_apply_menu_open;
+            st.prefill_menu_open = !st.prefill_menu_open;
         });
     if let Some(reason) = disabled_reason {
         chev_btn = chev_btn.help(reason);
     }
     let chev_el = chev_btn
         .build(k)
-        .key("quick-apply-menu-btn")
-        .label("Quick Apply options")
+        .key("prefill-menu-btn")
+        .label("Prefill options")
         .expanded(menu_open)
         .w(26.0)
         .px(0.0);
 
     let make_menu = || {
-        let mut menu = Menu::new("quick-apply-menu")
-            .label("Quick Apply options")
+        let mut menu = Menu::new("prefill-menu")
+            .label("Prefill options")
             .open(menu_open)
             .min_width(188.0)
-            .on_close(|st: &mut AppState| st.quick_apply_menu_open = false);
+            .on_close(|st: &mut AppState| st.prefill_menu_open = false);
         if enabled {
             menu = menu
                 .item(
                     MenuItem::new("Preview template…")
-                        .key("qa-menu-preview")
+                        .key("prefill-menu-preview")
                         .icon(&ic::OUTLINE_EYE)
                         .on_select(move |st: &mut AppState| {
-                            st.quick_apply_menu_open = false;
-                            st.open_quick_apply_preview(job_id);
+                            st.prefill_menu_open = false;
+                            st.open_prefill_preview(job_id);
                         }),
                 )
                 .item(
-                    MenuItem::new("Quick Apply now")
-                        .key("qa-menu-apply")
+                    MenuItem::new("Prefill now")
+                        .key("prefill-menu-apply")
                         .icon(&ic::CIRCLE_CHECK)
                         .on_select(move |st: &mut AppState| {
-                            st.quick_apply_menu_open = false;
-                            st.trigger_quick_apply(job_id);
+                            st.prefill_menu_open = false;
+                            st.trigger_prefill(job_id);
                         }),
                 )
                 .separator();
         } else if let Some(reason) = disabled_reason {
             menu = menu.item(
                 MenuItem::new(reason)
-                    .key("qa-menu-disabled-reason")
+                    .key("prefill-menu-disabled-reason")
                     .disabled(true),
             );
         }
         menu.item(
             MenuItem::new("Manage templates…")
-                .key("qa-menu-manage")
+                .key("prefill-menu-manage")
                 .icon(&ic::SLIDERS)
                 .on_select(|st: &mut AppState| {
-                    st.quick_apply_menu_open = false;
+                    st.prefill_menu_open = false;
                     st.open_settings(SettingsTab::Templates);
                 }),
         )
@@ -209,17 +206,17 @@ pub fn split_button(
         make_menu().build_overlay(k, layer);
     }
     row()
-        .key("quick-apply-split")
+        .key("prefill-split")
         .gap(1.0)
         .center_y()
         .child(main_el)
         .child(chev_trigger)
 }
 
-/// Renders the **Quick Apply Preview** modal showing the resolved static template,
+/// Renders the **Prefill Preview** modal showing the resolved static template,
 /// match reason, optional bid amount, and `Direction::Auto` body preview.
 pub fn build_preview_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
-    let Some(ref preview) = s.quick_apply_preview else {
+    let Some(ref preview) = s.prefill_preview else {
         return;
     };
     let job_id = preview.job_id;
@@ -288,18 +285,18 @@ pub fn build_preview_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
                     Badge::new(bid_label)
                         .variant(bid_variant)
                         .build(k)
-                        .key("qa-preview-bid-badge"),
+                        .key("prefill-preview-bid-badge"),
                 )
                 .child(
                     Badge::new(days_label)
                         .variant(days_variant)
                         .build(k)
-                        .key("qa-preview-days-badge"),
+                        .key("prefill-preview-days-badge"),
                 ),
         );
 
     let body_box = col()
-        .key("qa-preview-body-scroll")
+        .key("prefill-preview-body-scroll")
         .w_full()
         .h(260.0)
         .min_h(120.0)
@@ -348,19 +345,19 @@ pub fn build_preview_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
             Button::new("Manage templates")
                 .variant(ButtonVariant::Ghost)
                 .on_press(|st: &mut AppState| {
-                    st.quick_apply_preview = None;
+                    st.prefill_preview = None;
                     st.open_settings(SettingsTab::Templates);
                 })
                 .build(k)
-                .key("qa-preview-manage-btn"),
+                .key("prefill-preview-manage-btn"),
         )
         .child(spacer())
         .child(
             Button::new("Cancel")
                 .variant(ButtonVariant::Neutral)
-                .on_press(|st: &mut AppState| st.quick_apply_preview = None)
+                .on_press(|st: &mut AppState| st.prefill_preview = None)
                 .build(k)
-                .key("qa-preview-cancel-btn"),
+                .key("prefill-preview-cancel-btn"),
         )
         .child(
             Button::new("Copy & Open")
@@ -368,35 +365,35 @@ pub fn build_preview_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
                 .variant(ButtonVariant::Neutral)
                 .on_press(|st: &mut AppState| st.copy_and_open_from_preview())
                 .build(k)
-                .key("qa-preview-copy-open-btn"),
+                .key("prefill-preview-copy-open-btn"),
         )
         .child(
-            Button::new("Quick Apply")
+            Button::new("Prefill")
                 .icon(&ic::CIRCLE_CHECK)
                 .variant(ButtonVariant::Contrast)
                 .on_press(move |st: &mut AppState| {
-                    st.quick_apply_preview = None;
-                    st.trigger_quick_apply(job_id);
+                    st.prefill_preview = None;
+                    st.trigger_prefill(job_id);
                 })
                 .build(k)
-                .key("qa-preview-apply-btn"),
+                .key("prefill-preview-apply-btn"),
         );
 
-    Dialog::new("quick-apply-preview", "Quick Apply Preview")
+    Dialog::new("prefill-preview", "Prefill Preview")
         .open(true)
         .width(640.0)
         .fit()
         .body_padded(true)
-        .on_close(|st: &mut AppState| st.quick_apply_preview = None)
+        .on_close(|st: &mut AppState| st.prefill_preview = None)
         .child(content)
         .footer(footer)
         .build(k, layer);
 }
 
-/// Alert dialog shown before queueing Quick Apply on a job already under Applications (`is_applied == true`).
+/// Alert dialog shown before queueing Prefill on a job already under Applications (`is_applied == true`).
 /// Default focus stays on **Cancel** so accidental `A` then `Enter` never queues a duplicate.
 pub fn build_already_applied_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
-    let Some(ref dlg) = s.quick_apply_already_applied else {
+    let Some(ref dlg) = s.prefill_already_applied else {
         return;
     };
     let job_id = dlg.job_id;
@@ -405,7 +402,7 @@ pub fn build_already_applied_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) 
         .gap(8.0)
         .child(
             text(format!(
-                "\"{}\" is already marked under Applications. Queue another Quick Apply prefill draft anyway?",
+                "\"{}\" is already marked under Applications. Queue another Prefill draft anyway?",
                 dlg.job_title
             ))
             .font(k.ty.ui)
@@ -430,27 +427,27 @@ pub fn build_already_applied_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) 
         .child(
             Button::new("Cancel")
                 .variant(ButtonVariant::Contrast)
-                .on_press(|st: &mut AppState| st.quick_apply_already_applied = None)
+                .on_press(|st: &mut AppState| st.prefill_already_applied = None)
                 .build(k)
-                .key("qa-already-applied-cancel"),
+                .key("prefill-already-applied-cancel"),
         )
         .child(
             Button::new("Queue anyway")
                 .variant(ButtonVariant::Neutral)
                 .on_press(move |st: &mut AppState| {
-                    st.quick_apply_already_applied = None;
-                    st.execute_quick_apply(job_id, false, true);
+                    st.prefill_already_applied = None;
+                    st.execute_prefill(job_id, false, true);
                 })
                 .build(k)
-                .key("qa-already-applied-confirm"),
+                .key("prefill-already-applied-confirm"),
         );
 
-    Dialog::alert("quick-apply-already-applied", "Already in Applications")
+    Dialog::alert("prefill-already-applied", "Already in Applications")
         .open(true)
         .width(440.0)
         .fit()
         .body_padded(true)
-        .on_close(|st: &mut AppState| st.quick_apply_already_applied = None)
+        .on_close(|st: &mut AppState| st.prefill_already_applied = None)
         .child(body)
         .footer(footer)
         .build(k, layer);
@@ -458,18 +455,18 @@ pub fn build_already_applied_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) 
 
 /// Alert dialog shown when superseding an active `queued` draft with `user_edited = 1` (ADR 0001).
 pub fn build_overwrite_user_edited_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
-    let Some(ref dlg) = s.quick_apply_overwrite_confirm else {
+    let Some(ref dlg) = s.prefill_overwrite_confirm else {
         return;
     };
     let job_id = dlg.job_id;
     let body = Callout::warning()
         .title("Active draft has manual edits")
         .description(format!(
-            "A queued Quick Apply draft for \"{}\" has been manually edited. Overwrite it with the static template?",
+            "A queued Prefill draft for \"{}\" has been manually edited. Overwrite it with the static template?",
             dlg.job_title
         ))
         .build(k)
-        .key("qa-overwrite-warning");
+        .key("prefill-overwrite-warning");
 
     let footer = row()
         .w_full()
@@ -478,27 +475,27 @@ pub fn build_overwrite_user_edited_dialog(s: &AppState, k: &Kit, layer: &mut Vec
         .child(
             Button::new("Cancel")
                 .variant(ButtonVariant::Contrast)
-                .on_press(|st: &mut AppState| st.quick_apply_overwrite_confirm = None)
+                .on_press(|st: &mut AppState| st.prefill_overwrite_confirm = None)
                 .build(k)
-                .key("qa-overwrite-cancel"),
+                .key("prefill-overwrite-cancel"),
         )
         .child(
             Button::new("Overwrite draft")
                 .variant(ButtonVariant::Danger)
                 .on_press(move |st: &mut AppState| {
-                    st.quick_apply_overwrite_confirm = None;
-                    st.execute_quick_apply(job_id, true, true);
+                    st.prefill_overwrite_confirm = None;
+                    st.execute_prefill(job_id, true, true);
                 })
                 .build(k)
-                .key("qa-overwrite-confirm"),
+                .key("prefill-overwrite-confirm"),
         );
 
-    Dialog::alert("quick-apply-overwrite", "Overwrite edited draft?")
+    Dialog::alert("prefill-overwrite", "Overwrite edited draft?")
         .open(true)
         .width(460.0)
         .fit()
         .body_padded(true)
-        .on_close(|st: &mut AppState| st.quick_apply_overwrite_confirm = None)
+        .on_close(|st: &mut AppState| st.prefill_overwrite_confirm = None)
         .child(body)
         .footer(footer)
         .build(k, layer);
@@ -521,12 +518,11 @@ impl AppState {
         }
     }
 
-    pub fn open_quick_apply_preview(&mut self, job_id: i64) {
+    pub fn open_prefill_preview(&mut self, job_id: i64) {
         let Some(job) = self.jobs.iter().find(|j| j.id == job_id).cloned() else {
             return;
         };
-        if let QuickApplyCapability::Disabled { reason } = quick_apply_capability(job.job.platform)
-        {
+        if let PrefillCapability::Disabled { reason } = prefill_capability(job.job.platform) {
             self.push_toast(reason, None);
             return;
         }
@@ -536,12 +532,12 @@ impl AppState {
             self.push_missing_template_toast();
             return;
         };
-        let numbers = compute_quick_apply_prefill_numbers(
+        let numbers = compute_prefill_numbers(
             &job.job,
-            self.quick_apply_settings,
-            QuickApplyFormLimits::default(),
+            self.prefill_settings,
+            PrefillFormLimits::default(),
         );
-        self.quick_apply_preview = Some(QuickApplyPreviewState {
+        self.prefill_preview = Some(PrefillPreviewState {
             job_id: job.id,
             job_title: job.job.title,
             platform: job.job.platform,
@@ -552,10 +548,10 @@ impl AppState {
     }
 
     pub fn copy_and_open_from_preview(&mut self) {
-        let Some(preview) = self.quick_apply_preview.clone() else {
+        let Some(preview) = self.prefill_preview.clone() else {
             return;
         };
-        let valid_url = match validate_quick_apply_url(preview.platform, &preview.job_url) {
+        let valid_url = match validate_prefill_url(preview.platform, &preview.job_url) {
             Ok(u) => u,
             Err(err) => {
                 self.push_toast(err.to_string(), None);
@@ -570,16 +566,16 @@ impl AppState {
             self.push_toast(format!("Template copied, failed to open URL: {err}"), None);
             return;
         }
-        self.quick_apply_preview = None;
+        self.prefill_preview = None;
         self.push_toast("Copied template and opened project", None);
     }
 
     /// Public entry point shared by the reading pane button, `A` shortcut, and command palette.
-    pub fn trigger_quick_apply(&mut self, job_id: i64) {
-        self.execute_quick_apply(job_id, false, false);
+    pub fn trigger_prefill(&mut self, job_id: i64) {
+        self.execute_prefill(job_id, false, false);
     }
 
-    pub(crate) fn execute_quick_apply(
+    pub(crate) fn execute_prefill(
         &mut self,
         job_id: i64,
         allow_overwrite_user_edited: bool,
@@ -589,14 +585,13 @@ impl AppState {
             return;
         };
         // 1. Single centralized platform capability gate.
-        if let QuickApplyCapability::Disabled { reason } = quick_apply_capability(job.job.platform)
-        {
+        if let PrefillCapability::Disabled { reason } = prefill_capability(job.job.platform) {
             self.push_toast(reason, None);
             return;
         }
         // 2. Confirm before queueing on a job already in Applications (`is_applied == true`).
         if job.is_applied && !skip_already_applied_confirm {
-            self.quick_apply_already_applied = Some(QuickApplyAlreadyAppliedDialog {
+            self.prefill_already_applied = Some(PrefillAlreadyAppliedDialog {
                 job_id: job.id,
                 job_title: job.job.title,
             });
@@ -616,11 +611,11 @@ impl AppState {
             .map(|e| e.now_utc())
             .unwrap_or_else(Utc::now);
         let request_id = generate_uuid_v4();
-        let req = match QuickApplyRequest::build(
+        let req = match PrefillRequest::build(
             &job.job,
             &resolved.template.body,
-            self.quick_apply_settings,
-            QuickApplyFormLimits::default(),
+            self.prefill_settings,
+            PrefillFormLimits::default(),
             now,
             request_id.clone(),
         ) {
@@ -632,42 +627,40 @@ impl AppState {
         };
 
         let expires_at = chrono::DateTime::from_timestamp(now.timestamp(), 0).unwrap_or(now)
-            + Duration::seconds(QUICK_APPLY_TTL_SECS);
+            + Duration::seconds(PREFILL_TTL_SECS);
 
         // 4. Persist queued draft + mark job read (leaving `is_applied` strictly unchanged).
         if let Some(engine) = self.engine.clone() {
-            let queued = engine
-                .store
-                .queue_quick_apply_draft(QueueQuickApplyDraftParams {
-                    job_id: job.id,
-                    platform: job.job.platform,
-                    external_job_id: job.job.external_id.clone(),
-                    template_id: Some(resolved.template.id),
-                    proposal_text: req.proposal_text.clone(),
-                    suggested_bid: req.amount,
-                    suggested_days: req.delivery_days,
-                    currency: job.job.currency.clone(),
-                    request_id: req.request_id.clone(),
-                    now,
-                    expires_at,
-                    allow_overwrite_user_edited,
-                    mark_job_read: true,
-                });
+            let queued = engine.store.queue_prefill_draft(QueuePrefillDraftParams {
+                job_id: job.id,
+                platform: job.job.platform,
+                external_job_id: job.job.external_id.clone(),
+                template_id: Some(resolved.template.id),
+                proposal_text: req.proposal_text.clone(),
+                suggested_bid: req.amount,
+                suggested_days: req.delivery_days,
+                currency: job.job.currency.clone(),
+                request_id: req.request_id.clone(),
+                now,
+                expires_at,
+                allow_overwrite_user_edited,
+                mark_job_read: true,
+            });
             match queued {
-                Ok(QueueQuickApplyResult::BlockedByUserEdit(_)) => {
-                    self.quick_apply_overwrite_confirm = Some(QuickApplyOverwriteDialog {
+                Ok(QueuePrefillResult::BlockedByUserEdit(_)) => {
+                    self.prefill_overwrite_confirm = Some(PrefillOverwriteDialog {
                         job_id: job.id,
                         job_title: job.job.title,
                     });
                     return;
                 }
-                Ok(QueueQuickApplyResult::Queued(_)) => {
+                Ok(QueuePrefillResult::Queued(_)) => {
                     if let Ok(drafts) = engine.store.list_drafts() {
                         self.all_drafts = drafts;
                     }
                 }
                 Err(err) => {
-                    self.push_toast(format!("Failed to queue Quick Apply draft: {err}"), None);
+                    self.push_toast(format!("Failed to queue Prefill draft: {err}"), None);
                     return;
                 }
             }
@@ -680,7 +673,7 @@ impl AppState {
                 .cloned()
             {
                 if prev.user_edited && !allow_overwrite_user_edited {
-                    self.quick_apply_overwrite_confirm = Some(QuickApplyOverwriteDialog {
+                    self.prefill_overwrite_confirm = Some(PrefillOverwriteDialog {
                         job_id: job.id,
                         job_title: job.job.title,
                     });
@@ -702,7 +695,7 @@ impl AppState {
                 prompt_template_id: None,
                 draft_text: req.proposal_text.clone(),
                 model_name: None,
-                execution_mode: Some(ExecutionMode::QuickApply),
+                execution_mode: Some(ExecutionMode::Prefill),
                 provider: Some("extension".into()),
                 prompt_snapshot: None,
                 suggested_bid: req.amount,
@@ -730,7 +723,7 @@ impl AppState {
 
         // 5. Dispatch via the `#14` prefill transport seam.
         if self.bridge_server.is_some() && !self.ai_settings.bridge_enabled {
-            self.handle_quick_apply_outcome(
+            self.handle_prefill_outcome(
                 &req.request_id,
                 &req.job_url,
                 &req.proposal_text,
@@ -741,8 +734,8 @@ impl AppState {
             );
             return;
         }
-        let Some(transport) = self.quick_apply_transport.clone() else {
-            self.handle_quick_apply_outcome(
+        let Some(transport) = self.prefill_transport.clone() else {
+            self.handle_prefill_outcome(
                 &req.request_id,
                 &req.job_url,
                 &req.proposal_text,
@@ -755,13 +748,13 @@ impl AppState {
         };
 
         if let Some(handle) = self.tokio_handle.clone() {
-            let slot = self.quick_apply_async_results.clone();
+            let slot = self.prefill_async_results.clone();
             let engine_opt = self.engine.clone();
             let job_url = req.job_url.clone();
             let proposal_text = req.proposal_text.clone();
             let req_id = req.request_id.clone();
             let toast_msg = if transport.is_connected() {
-                "Sending Quick Apply prefill to browser…"
+                "Sending Prefill to browser…"
             } else {
                 "Waiting for Radar Companion…"
             };
@@ -769,7 +762,7 @@ impl AppState {
             handle.spawn_blocking(move || {
                 let outcome = transport.dispatch_autofill(&req);
                 if let Ok(mut q) = slot.lock() {
-                    q.push(QuickApplyAsyncResult {
+                    q.push(PrefillAsyncResult {
                         request_id: req_id,
                         job_url,
                         proposal_text,
@@ -782,18 +775,13 @@ impl AppState {
             });
         } else {
             let outcome = transport.dispatch_autofill(&req);
-            self.handle_quick_apply_outcome(
-                &req.request_id,
-                &req.job_url,
-                &req.proposal_text,
-                outcome,
-            );
+            self.handle_prefill_outcome(&req.request_id, &req.job_url, &req.proposal_text, outcome);
         }
     }
 
-    pub fn drain_quick_apply_async_results(&mut self) -> bool {
-        let batch: Vec<QuickApplyAsyncResult> = self
-            .quick_apply_async_results
+    pub fn drain_prefill_async_results(&mut self) -> bool {
+        let batch: Vec<PrefillAsyncResult> = self
+            .prefill_async_results
             .lock()
             .ok()
             .map(|mut q| std::mem::take(&mut *q))
@@ -802,7 +790,7 @@ impl AppState {
             return false;
         }
         for item in batch {
-            self.handle_quick_apply_outcome(
+            self.handle_prefill_outcome(
                 &item.request_id,
                 &item.job_url,
                 &item.proposal_text,
@@ -814,7 +802,7 @@ impl AppState {
 
     /// Applies an extension callback/dispatch outcome, honoring terminal-state protection
     /// (`WHERE request_id = ? AND status = 'queued'`).
-    pub fn handle_quick_apply_outcome(
+    pub fn handle_prefill_outcome(
         &mut self,
         request_id: &str,
         job_url: &str,
@@ -844,7 +832,7 @@ impl AppState {
         let applied = if let Some(engine) = &self.engine {
             let ok = engine
                 .store
-                .apply_quick_apply_outcome(request_id, target_status, err_reason, now)
+                .apply_prefill_outcome(request_id, target_status, err_reason, now)
                 .unwrap_or(false);
             if let Ok(drafts) = engine.store.list_drafts() {
                 self.all_drafts = drafts;
@@ -898,7 +886,7 @@ impl AppState {
 
     pub fn push_missing_template_toast(&mut self) {
         self.push_toast_item(ToastItem {
-            message: "No Quick Apply template matches this job and no global default is set."
+            message: "No Prefill template matches this job and no global default is set."
                 .to_string(),
             undo_job_id: None,
             persistent: true,

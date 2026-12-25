@@ -1,5 +1,5 @@
 use crate::actions::{
-    AutofillDispatchOutcome, BridgeDispatchPort, BridgeDispatchResult, QuickApplyTransportPort,
+    AutofillDispatchOutcome, BridgeDispatchPort, BridgeDispatchResult, PrefillTransportPort,
 };
 use crate::secrets::SecretStore;
 use chrono::Utc;
@@ -1001,12 +1001,12 @@ pub fn map_autofill_dispatch_result(
     }
 }
 
-impl QuickApplyTransportPort for BridgeServer {
+impl PrefillTransportPort for BridgeServer {
     fn is_connected(&self) -> bool {
         BridgeServer::is_connected(self)
     }
 
-    fn dispatch_autofill(&self, req: &radar_core::QuickApplyRequest) -> AutofillDispatchOutcome {
+    fn dispatch_autofill(&self, req: &radar_core::PrefillRequest) -> AutofillDispatchOutcome {
         let payload = match req.to_autofill_payload(false) {
             Ok(p) => p,
             Err(err) => {

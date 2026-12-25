@@ -10,7 +10,7 @@ pub mod ui;
 
 pub use actions::{
     AutofillDispatchOutcome, BridgeDispatchPort, BridgeDispatchResult, BridgeFallbackOutcome,
-    ClipboardPort, MemoryClipboard, QuickApplyTransportPort, RecordingUrlLauncher, SystemClipboard,
+    ClipboardPort, MemoryClipboard, PrefillTransportPort, RecordingUrlLauncher, SystemClipboard,
     SystemUrlLauncher, UrlLauncher, dispatch_bridge_with_fallback, validate_external_url,
 };
 pub use bridge::{

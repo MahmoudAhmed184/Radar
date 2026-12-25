@@ -345,8 +345,9 @@ impl DesktopStore {
         migrate_v7_to_v8(&mut conn)?;
         crate::tracking_store::migrate_desktop_tracking_v8_to_v9(&mut conn)?;
         migrate_v9_to_v10(&mut conn)?;
-        crate::quick_apply_store::migrate_v10_to_v11(&mut conn)?;
-        crate::quick_apply_store::migrate_v11_to_v12(&mut conn)?;
+        crate::prefill_store::migrate_v10_to_v11(&mut conn)?;
+        crate::prefill_store::migrate_v11_to_v12(&mut conn)?;
+        crate::prefill_store::migrate_v12_to_v13(&mut conn)?;
         crate::analytics::normalize_job_timestamps(&mut conn)?;
 
         Ok(Self {

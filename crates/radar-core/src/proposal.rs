@@ -163,7 +163,7 @@ pub enum ExecutionMode {
     DirectApi,
     #[default]
     WebBridge,
-    QuickApply,
+    Prefill,
 }
 
 impl ExecutionMode {
@@ -171,7 +171,7 @@ impl ExecutionMode {
         match self {
             ExecutionMode::DirectApi => "direct_api",
             ExecutionMode::WebBridge => "web_bridge",
-            ExecutionMode::QuickApply => "quick_apply",
+            ExecutionMode::Prefill => "prefill",
         }
     }
 
@@ -179,7 +179,7 @@ impl ExecutionMode {
         match self {
             ExecutionMode::DirectApi => "Direct Gemini API",
             ExecutionMode::WebBridge => "Web Bridge",
-            ExecutionMode::QuickApply => "Quick Apply",
+            ExecutionMode::Prefill => "Prefill",
         }
     }
 }
@@ -191,7 +191,7 @@ impl FromStr for ExecutionMode {
         match s.trim().to_ascii_lowercase().as_str() {
             "direct_api" | "direct" | "gemini" => Ok(ExecutionMode::DirectApi),
             "web_bridge" | "bridge" => Ok(ExecutionMode::WebBridge),
-            "quick_apply" => Ok(ExecutionMode::QuickApply),
+            "prefill" => Ok(ExecutionMode::Prefill),
             other => Err(format!("unknown execution mode: {other}")),
         }
     }

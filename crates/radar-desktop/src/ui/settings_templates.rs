@@ -5,8 +5,8 @@ use crate::ui::unsaved::{DirtyEditor, PendingAction, UnsavedEditorKind};
 use chrono::Utc;
 use radar_core::{
     DEFAULT_TEMPLATE_MAX_CHARS, DefaultTemplate, EXTRA_DAYS_MAX, PRICE_POSITION_PCT_MAX, Platform,
-    ProjectType, QuickApplyFormLimits, QuickApplyPricingConfig, ScrapedJob,
-    compute_quick_apply_prefill_numbers, normalize_template_category,
+    PrefillFormLimits, PrefillPricingConfig, ProjectType, ScrapedJob, compute_prefill_numbers,
+    normalize_template_category,
 };
 use rune::{Direction, El, TextEdit, col, row, spacer, text};
 use rune_kit::{
@@ -15,7 +15,7 @@ use rune_kit::{
 };
 use rune_theme_opencode::icons as ic;
 
-/// Normalized snapshot of a static Quick Apply `DefaultTemplate` editor for `#35` dirty tracking.
+/// Normalized snapshot of a static Prefill `DefaultTemplate` editor for `#35` dirty tracking.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DefaultTemplateSnapshot {
     pub name: String,
@@ -24,15 +24,15 @@ pub struct DefaultTemplateSnapshot {
     pub is_default: bool,
 }
 
-/// Normalized snapshot of Quick Apply pricing/delivery settings for `#35` dirty tracking.
+/// Normalized snapshot of Prefill pricing/delivery settings for `#35` dirty tracking.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct QuickApplyPricingSnapshot {
+pub struct PrefillPricingSnapshot {
     pub price_position_pct: String,
     pub extra_days: String,
 }
 
-impl QuickApplyPricingSnapshot {
-    pub fn from_config(cfg: QuickApplyPricingConfig) -> Self {
+impl PrefillPricingSnapshot {
+    pub fn from_config(cfg: PrefillPricingConfig) -> Self {
         let c = cfg.clamped();
         Self {
             price_position_pct: c.price_position_pct.to_string(),
@@ -81,8 +81,8 @@ impl DefaultTemplateEditorState {
 /// Reuses `settings::{group_card, setting_row, section_header}` for OpenCode Rune parity.
 pub fn pane(s: &AppState, k: &Kit) -> El {
     let info_notice = Callout::info()
-        .title("Static Quick Apply templates")
-        .description("Plain-text proposals reused directly by Quick Apply (max 16,000 characters; no {placeholder} interpolation). Category matches fall back to your single global default.")
+        .title("Static Prefill templates")
+        .description("Plain-text proposals reused directly by Prefill (max 16,000 characters; no {placeholder} interpolation). Category matches fall back to your single global default.")
         .build(k)
         .key("settings-templates-notice");
 
@@ -201,10 +201,10 @@ pub fn pane(s: &AppState, k: &Kit) -> El {
             .collect()
     };
 
-    let pricing_dirty = s.is_quick_apply_settings_dirty();
+    let pricing_dirty = s.is_prefill_settings_dirty();
     let live_example = format_pricing_example(
-        &s.quick_apply_price_pct_input.text,
-        &s.quick_apply_extra_days_input.text,
+        &s.prefill_price_pct_input.text,
+        &s.prefill_extra_days_input.text,
     );
     let mut pricing_trailing = row().gap(6.0).center_y();
     if pricing_dirty {
@@ -212,7 +212,7 @@ pub fn pane(s: &AppState, k: &Kit) -> El {
             Badge::new("Unsaved")
                 .variant(BadgeVariant::Warning)
                 .build(k)
-                .key("qa-settings-unsaved-badge"),
+                .key("prefill-settings-unsaved-badge"),
         );
     }
     pricing_trailing = pricing_trailing
@@ -221,18 +221,18 @@ pub fn pane(s: &AppState, k: &Kit) -> El {
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
                 .disabled(!pricing_dirty)
-                .on_press(|st: &mut AppState| st.discard_quick_apply_settings())
+                .on_press(|st: &mut AppState| st.discard_prefill_settings())
                 .build(k)
-                .key("qa-settings-reset-btn"),
+                .key("prefill-settings-reset-btn"),
         )
         .child(
             Button::new("Save")
                 .variant(ButtonVariant::Contrast)
                 .control_size(ControlSize::Small)
                 .disabled(!pricing_dirty)
-                .on_press(|st: &mut AppState| st.save_quick_apply_settings())
+                .on_press(|st: &mut AppState| st.save_prefill_settings())
                 .build(k)
-                .key("qa-settings-save-btn"),
+                .key("prefill-settings-save-btn"),
         );
 
     let pricing_card = group_card(
@@ -247,13 +247,13 @@ pub fn pane(s: &AppState, k: &Kit) -> El {
                     .gap(6.0)
                     .center_y()
                     .child(
-                        TextInput::new(&s.quick_apply_price_pct_input)
+                        TextInput::new(&s.prefill_price_pct_input)
                             .label("Price position percent")
                             .placeholder("0")
                             .width(Some(72.0))
-                            .on_edit(|st: &mut AppState| &mut st.quick_apply_price_pct_input)
+                            .on_edit(|st: &mut AppState| &mut st.prefill_price_pct_input)
                             .build(k)
-                            .key("qa-price-pct-input"),
+                            .key("prefill-price-pct-input"),
                     )
                     .child(
                         text("%")
@@ -270,13 +270,13 @@ pub fn pane(s: &AppState, k: &Kit) -> El {
                     .gap(6.0)
                     .center_y()
                     .child(
-                        TextInput::new(&s.quick_apply_extra_days_input)
+                        TextInput::new(&s.prefill_extra_days_input)
                             .label("Extra delivery days")
                             .placeholder("0")
                             .width(Some(72.0))
-                            .on_edit(|st: &mut AppState| &mut st.quick_apply_extra_days_input)
+                            .on_edit(|st: &mut AppState| &mut st.prefill_extra_days_input)
                             .build(k)
-                            .key("qa-extra-days-input"),
+                            .key("prefill-extra-days-input"),
                     )
                     .child(text("days").font(k.ty.small).color(k.c.text_faint).w(28.0)),
                 k,
@@ -290,13 +290,13 @@ pub fn pane(s: &AppState, k: &Kit) -> El {
         .gap(8.0)
         .child(section_header("Pricing & delivery defaults", None, k))
         .child(pricing_card);
-    if let Some(ref err) = s.quick_apply_settings_error {
+    if let Some(ref err) = s.prefill_settings_error {
         pricing_section = pricing_section.child(
             Callout::danger()
                 .role("alert")
                 .title(err.clone())
                 .build(k)
-                .key("qa-settings-error"),
+                .key("prefill-settings-error"),
         );
     }
 
@@ -319,7 +319,7 @@ pub fn pane(s: &AppState, k: &Kit) -> El {
                 .w_full()
                 .gap(8.0)
                 .child(section_header(
-                    "Quick Apply templates",
+                    "Prefill templates",
                     Some(
                         Button::new("New template")
                             .icon(&ic::PLUS)
@@ -346,7 +346,7 @@ pub fn pane(s: &AppState, k: &Kit) -> El {
 fn parse_clamped_pricing_inputs(
     pct_raw: &str,
     days_raw: &str,
-) -> Result<QuickApplyPricingConfig, String> {
+) -> Result<PrefillPricingConfig, String> {
     let pct_str = pct_raw.trim();
     let pct_i64 = pct_str
         .parse::<i64>()
@@ -355,7 +355,7 @@ fn parse_clamped_pricing_inputs(
     let days_i64 = days_str
         .parse::<i64>()
         .map_err(|_| "Extra delivery days must be a whole number between 0 and 90.".to_string())?;
-    Ok(QuickApplyPricingConfig {
+    Ok(PrefillPricingConfig {
         price_position_pct: pct_i64.clamp(0, i64::from(PRICE_POSITION_PCT_MAX)) as u8,
         extra_days: days_i64.clamp(0, i64::from(EXTRA_DAYS_MAX)) as u16,
     })
@@ -389,7 +389,7 @@ fn format_pricing_example(pct_raw: &str, days_raw: &str) -> String {
         posted_raw: None,
         scraped_at: Utc::now(),
     };
-    let nums = compute_quick_apply_prefill_numbers(&sample, cfg, QuickApplyFormLimits::default());
+    let nums = compute_prefill_numbers(&sample, cfg, PrefillFormLimits::default());
     let bid_str = nums
         .bid_usd
         .map(|b| format!("${b}"))
@@ -410,9 +410,9 @@ pub fn build_editor_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
         return;
     };
     let title = if ed.id.is_some() {
-        "Edit Quick Apply Template"
+        "Edit Prefill Template"
     } else {
-        "New Quick Apply Template"
+        "New Prefill Template"
     };
     let (char_count, over_limit) = AppState::template_char_limit_hint(&ed.body.text);
     let cat_match_hint = AppState::normalize_category_preview(&ed.category.text);
@@ -484,7 +484,7 @@ pub fn build_editor_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
                 .label("Proposal text (static plain text)")
                 .control(
                     TextArea::new(&ed.body)
-                        .label("Quick Apply template text")
+                        .label("Prefill template text")
                         .placeholder("Write your static Arabic or English proposal text...")
                         .width(None)
                         .rows(9)
@@ -587,7 +587,7 @@ pub fn build_delete_default_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
         .gap(8.0)
         .child(
             text(format!(
-                "\"{name}\" is currently your global default template. Deleting it leaves no default selected — Quick Apply will not auto-promote another template."
+                "\"{name}\" is currently your global default template. Deleting it leaves no default selected — Prefill will not auto-promote another template."
             ))
             .font(k.ty.ui)
             .color(k.c.text_muted)
@@ -900,69 +900,65 @@ impl AppState {
         self.push_toast("Template deleted", None);
     }
 
-    // --- `#32` Quick Apply pricing & delivery settings (`#35` dirty-tracked) ---
+    // --- `#32` Prefill pricing & delivery settings (`#35` dirty-tracked) ---
 
-    pub fn current_quick_apply_settings_snapshot(&self) -> QuickApplyPricingSnapshot {
-        QuickApplyPricingSnapshot {
-            price_position_pct: self.quick_apply_price_pct_input.text.trim().to_string(),
-            extra_days: self.quick_apply_extra_days_input.text.trim().to_string(),
+    pub fn current_prefill_settings_snapshot(&self) -> PrefillPricingSnapshot {
+        PrefillPricingSnapshot {
+            price_position_pct: self.prefill_price_pct_input.text.trim().to_string(),
+            extra_days: self.prefill_extra_days_input.text.trim().to_string(),
         }
     }
 
-    pub fn is_quick_apply_settings_dirty(&self) -> bool {
-        self.current_quick_apply_settings_snapshot() != *self.quick_apply_settings_dirty.saved()
+    pub fn is_prefill_settings_dirty(&self) -> bool {
+        self.current_prefill_settings_snapshot() != *self.prefill_settings_dirty.saved()
     }
 
-    pub fn sync_quick_apply_settings_from_store(
-        &mut self,
-        cfg: QuickApplyPricingConfig,
-        force: bool,
-    ) {
+    pub fn sync_prefill_settings_from_store(&mut self, cfg: PrefillPricingConfig, force: bool) {
         let clamped = cfg.clamped();
-        self.quick_apply_settings = clamped;
-        if force || !self.is_quick_apply_settings_dirty() {
-            let snap = QuickApplyPricingSnapshot::from_config(clamped);
-            self.quick_apply_price_pct_input = TextEdit::new(&snap.price_position_pct);
-            self.quick_apply_extra_days_input = TextEdit::new(&snap.extra_days);
-            self.quick_apply_settings_dirty.commit(snap);
-            self.quick_apply_settings_error = None;
+        self.prefill_settings = clamped;
+        if force || !self.is_prefill_settings_dirty() {
+            let snap = PrefillPricingSnapshot::from_config(clamped);
+            self.prefill_price_pct_input = TextEdit::new(&snap.price_position_pct);
+            self.prefill_extra_days_input = TextEdit::new(&snap.extra_days);
+            self.prefill_settings_dirty.commit(snap);
+            self.prefill_settings_error = None;
         }
     }
 
-    pub fn discard_quick_apply_settings(&mut self) {
-        let saved = self.quick_apply_settings_dirty.saved().clone();
-        self.quick_apply_price_pct_input = TextEdit::new(&saved.price_position_pct);
-        self.quick_apply_extra_days_input = TextEdit::new(&saved.extra_days);
-        self.quick_apply_settings_dirty.discard();
-        self.quick_apply_settings_error = None;
+    pub fn discard_prefill_settings(&mut self) {
+        let saved = self.prefill_settings_dirty.saved().clone();
+        self.prefill_price_pct_input = TextEdit::new(&saved.price_position_pct);
+        self.prefill_extra_days_input = TextEdit::new(&saved.extra_days);
+        self.prefill_settings_dirty.discard();
+        self.prefill_settings_error = None;
     }
 
-    pub(crate) fn try_save_quick_apply_settings(&mut self) -> Result<(), String> {
+    pub(crate) fn try_save_prefill_settings(&mut self) -> Result<(), String> {
         let parsed = parse_clamped_pricing_inputs(
-            &self.quick_apply_price_pct_input.text,
-            &self.quick_apply_extra_days_input.text,
+            &self.prefill_price_pct_input.text,
+            &self.prefill_extra_days_input.text,
         )?;
         let saved = if let Some(engine) = &self.engine {
             engine
                 .store
-                .set_quick_apply_settings(parsed)
+                .set_prefill_settings(parsed)
                 .map_err(|e| e.to_string())?
         } else {
             parsed.clamped()
         };
-        self.quick_apply_settings = saved;
-        let snap = QuickApplyPricingSnapshot::from_config(saved);
-        self.quick_apply_price_pct_input = TextEdit::new(&snap.price_position_pct);
-        self.quick_apply_extra_days_input = TextEdit::new(&snap.extra_days);
-        self.quick_apply_settings_dirty.commit(snap);
-        self.quick_apply_settings_error = None;
-        self.push_toast("Quick Apply defaults saved", None);
+        self.prefill_settings = saved;
+        let snap = PrefillPricingSnapshot::from_config(saved);
+        self.prefill_price_pct_input = TextEdit::new(&snap.price_position_pct);
+        self.prefill_extra_days_input = TextEdit::new(&snap.extra_days);
+        self.prefill_settings_dirty.commit(snap);
+        self.prefill_settings_error = None;
+        self.push_toast("Prefill defaults saved", None);
         Ok(())
     }
 
-    pub fn save_quick_apply_settings(&mut self) {
-        if let Err(err) = self.try_save_quick_apply_settings() {
-            self.quick_apply_settings_error = Some(err);
+    pub fn save_prefill_settings(&mut self) {
+        if let Err(err) = self.try_save_prefill_settings() {
+            self.prefill_settings_error = Some(err);
         }
     }
 }

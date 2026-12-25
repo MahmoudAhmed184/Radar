@@ -4,7 +4,7 @@ pub mod applications;
 pub mod composer;
 pub mod filters;
 pub mod inbox;
-pub mod quick_apply;
+pub mod prefill;
 pub mod settings;
 pub mod settings_ai;
 pub mod settings_templates;
@@ -54,7 +54,7 @@ pub fn poll(s: &mut AppState, now: f64, tx: &mut Tx) -> bool {
     let ai_drained = s.drain_ai_async_result();
     let analytics_drained = s.drain_analytics_async_result();
     let bridge_drained = s.drain_bridge_async_result();
-    let qa_drained = s.drain_quick_apply_async_results();
+    let prefill_drained = s.drain_prefill_async_results();
     let test_drained = s.drain_gemini_test_async_result();
     let storage_drained = s.drain_storage_async_results();
     let toasts_dirty = s.poll_toasts(now, tx);
@@ -68,7 +68,7 @@ pub fn poll(s: &mut AppState, now: f64, tx: &mut Tx) -> bool {
         || ai_drained
         || analytics_drained
         || bridge_drained
-        || qa_drained
+        || prefill_drained
         || test_drained
         || storage_drained
         || toasts_dirty
@@ -132,16 +132,16 @@ fn build_command_palette(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
     }
     let entries = [
         CmdEntry {
-            key: "cmd-quick-apply",
-            label: "Quick Apply",
+            key: "cmd-prefill",
+            label: "Prefill",
             glyph: &ic::CIRCLE_CHECK,
             keys: &["A"],
             action: |st| {
                 st.cmd_palette_open = false;
                 if let Some(id) = st.selected_job_id {
-                    st.trigger_quick_apply(id);
+                    st.trigger_prefill(id);
                 } else {
-                    st.push_toast("Select a job to run Quick Apply.", None);
+                    st.push_toast("Select a job to run Prefill.", None);
                 }
             },
         },
@@ -870,9 +870,9 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     settings_ai::build_template_editor(s, k, &mut layer);
     settings_templates::build_editor_dialog(s, k, &mut layer);
     settings_templates::build_delete_default_dialog(s, k, &mut layer);
-    quick_apply::build_preview_dialog(s, k, &mut layer);
-    quick_apply::build_already_applied_dialog(s, k, &mut layer);
-    quick_apply::build_overwrite_user_edited_dialog(s, k, &mut layer);
+    prefill::build_preview_dialog(s, k, &mut layer);
+    prefill::build_already_applied_dialog(s, k, &mut layer);
+    prefill::build_overwrite_user_edited_dialog(s, k, &mut layer);
     filters::build_dialog(s, k, &mut layer);
     composer::build_dialog(s, k, &mut layer);
     composer::build_privacy_dialog(s, k, &mut layer);

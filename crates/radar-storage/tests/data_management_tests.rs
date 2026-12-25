@@ -79,7 +79,7 @@ fn settings_export_import_omits_secrets_server_url_and_resets_proposal_sync_stat
         end_eet: "06:30".into(),
     })
     .unwrap();
-    src.set_quick_apply_settings(radar_core::QuickApplyPricingConfig {
+    src.set_prefill_settings(radar_core::PrefillPricingConfig {
         price_position_pct: 50,
         extra_days: 4,
     })
@@ -166,8 +166,8 @@ fn settings_export_import_omits_secrets_server_url_and_resets_proposal_sync_stat
     assert!(nafezly.alerts_muted);
 
     assert_eq!(
-        dst.get_quick_apply_settings().unwrap(),
-        radar_core::QuickApplyPricingConfig {
+        dst.get_prefill_settings().unwrap(),
+        radar_core::PrefillPricingConfig {
             price_position_pct: 50,
             extra_days: 4,
         }
@@ -180,8 +180,8 @@ fn settings_export_import_omits_secrets_server_url_and_resets_proposal_sync_stat
     dst.import_settings(&unclamped, SettingsImportMode::Merge)
         .unwrap();
     assert_eq!(
-        dst.get_quick_apply_settings().unwrap(),
-        radar_core::QuickApplyPricingConfig {
+        dst.get_prefill_settings().unwrap(),
+        radar_core::PrefillPricingConfig {
             price_position_pct: 100,
             extra_days: 90,
         }

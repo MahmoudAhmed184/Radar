@@ -1,11 +1,9 @@
 use chrono::{Duration, TimeZone, Utc};
 use radar_core::{
     DEFAULT_TEMPLATE_MAX_CHARS, DetailFetchStatus, DraftStatus, JobSource, NotificationState,
-    Platform, QuickApplyPricingConfig, ScrapedJob, ServerJob, TemplateMatchReason,
+    Platform, PrefillPricingConfig, ScrapedJob, ServerJob, TemplateMatchReason,
 };
-use radar_storage::{
-    DesktopStore, QueueQuickApplyDraftParams, QueueQuickApplyResult, StorageError,
-};
+use radar_storage::{DesktopStore, QueuePrefillDraftParams, QueuePrefillResult, StorageError};
 use rusqlite::Connection;
 use tempfile::TempDir;
 
@@ -105,7 +103,7 @@ fn v10_to_v11_migration_backfills_normalized_categories_and_creates_partial_uniq
     let version: i64 = verify
         .query_row("PRAGMA user_version;", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 12);
+    assert_eq!(version, 13);
     for idx in [
         "idx_default_templates_single_default",
         "idx_default_templates_normalized_category",
@@ -206,8 +204,8 @@ fn template_crud_auto_default_uniqueness_resolution_and_delete_behavior() {
         Some("برمجة، تطوير المواقع والتطبيقات"),
     );
     let now = Utc.with_ymd_and_hms(2026, 12, 25, 11, 0, 0).unwrap();
-    let QueueQuickApplyResult::Queued(draft) = store
-        .queue_quick_apply_draft(QueueQuickApplyDraftParams {
+    let QueuePrefillResult::Queued(draft) = store
+        .queue_prefill_draft(QueuePrefillDraftParams {
             job_id,
             platform: Platform::Mostaql,
             external_job_id: "777".into(),
@@ -249,8 +247,8 @@ fn begin_immediate_supersede_respects_user_edited_leaves_is_applied_and_guards_t
     let t0 = Utc.with_ymd_and_hms(2026, 12, 25, 12, 0, 0).unwrap();
 
     // First queue marks job read while leaving is_applied false.
-    let QueueQuickApplyResult::Queued(d1) = store
-        .queue_quick_apply_draft(QueueQuickApplyDraftParams {
+    let QueuePrefillResult::Queued(d1) = store
+        .queue_prefill_draft(QueuePrefillDraftParams {
             job_id,
             platform: Platform::Mostaql,
             external_job_id: "901".into(),
@@ -275,8 +273,8 @@ fn begin_immediate_supersede_respects_user_edited_leaves_is_applied_and_guards_t
 
     // Second queue supersedes d1 atomically.
     let t1 = t0 + Duration::seconds(20);
-    let QueueQuickApplyResult::Queued(d2) = store
-        .queue_quick_apply_draft(QueueQuickApplyDraftParams {
+    let QueuePrefillResult::Queued(d2) = store
+        .queue_prefill_draft(QueuePrefillDraftParams {
             job_id,
             platform: Platform::Mostaql,
             external_job_id: "901".into(),
@@ -308,7 +306,7 @@ fn begin_immediate_supersede_respects_user_edited_leaves_is_applied_and_guards_t
     // Late callback for superseded req-1 must NOT overwrite status.
     assert!(
         !store
-            .apply_quick_apply_outcome(
+            .apply_prefill_outcome(
                 "req-1",
                 DraftStatus::Prefilled,
                 None,
@@ -329,7 +327,7 @@ fn begin_immediate_supersede_respects_user_edited_leaves_is_applied_and_guards_t
     store.update_draft(&edited).unwrap();
 
     let blocked = store
-        .queue_quick_apply_draft(QueueQuickApplyDraftParams {
+        .queue_prefill_draft(QueuePrefillDraftParams {
             job_id,
             platform: Platform::Mostaql,
             external_job_id: "901".into(),
@@ -345,7 +343,7 @@ fn begin_immediate_supersede_respects_user_edited_leaves_is_applied_and_guards_t
             mark_job_read: true,
         })
         .unwrap();
-    assert!(matches!(blocked, QueueQuickApplyResult::BlockedByUserEdit(prev) if prev.id == d2.id));
+    assert!(matches!(blocked, QueuePrefillResult::BlockedByUserEdit(prev) if prev.id == d2.id));
 
     // Lazy expiry transitions overdue queued drafts strictly using whole-second UTC Z comparison.
     let t_after_ttl = t1 + Duration::seconds(301);
@@ -353,7 +351,7 @@ fn begin_immediate_supersede_respects_user_edited_leaves_is_applied_and_guards_t
     assert_eq!(expired_count, 1);
     assert!(
         !store
-            .apply_quick_apply_outcome("req-2", DraftStatus::Prefilled, None, t_after_ttl)
+            .apply_prefill_outcome("req-2", DraftStatus::Prefilled, None, t_after_ttl)
             .unwrap()
     );
     let all = store.list_drafts_for_job(job_id).unwrap();
@@ -364,7 +362,7 @@ fn begin_immediate_supersede_respects_user_edited_leaves_is_applied_and_guards_t
 }
 
 #[test]
-fn v11_to_v12_quick_apply_settings_defaults_and_clamping() {
+fn v11_to_v13_prefill_settings_defaults_migration_and_clamping() {
     let dir = TempDir::new().unwrap();
     let db_path = dir.path().join("legacy_v11.db");
     {
@@ -372,17 +370,17 @@ fn v11_to_v12_quick_apply_settings_defaults_and_clamping() {
     }
     let conn = Connection::open(&db_path).unwrap();
     conn.execute_batch(
-        "DROP TABLE IF EXISTS quick_apply_settings;
+        "DROP TABLE IF EXISTS prefill_settings;
          PRAGMA user_version = 11;",
     )
     .unwrap();
     drop(conn);
 
-    // Migrated DB starts at defaults (0, 0) and advances to user_version = 12.
+    // Migrated DB starts at defaults (0, 0) and advances to user_version = 13.
     let store = DesktopStore::open(&db_path).unwrap();
     assert_eq!(
-        store.get_quick_apply_settings().unwrap(),
-        QuickApplyPricingConfig {
+        store.get_prefill_settings().unwrap(),
+        PrefillPricingConfig {
             price_position_pct: 0,
             extra_days: 0,
         }
@@ -391,33 +389,65 @@ fn v11_to_v12_quick_apply_settings_defaults_and_clamping() {
     let version: i64 = verify
         .query_row("PRAGMA user_version;", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 12);
+    assert_eq!(version, 13);
 
     // Clamping on save.
     let saved = store
-        .set_quick_apply_settings(QuickApplyPricingConfig {
+        .set_prefill_settings(PrefillPricingConfig {
             price_position_pct: 180,
             extra_days: 200,
         })
         .unwrap();
     assert_eq!(saved.price_position_pct, 100);
     assert_eq!(saved.extra_days, 90);
-    assert_eq!(store.get_quick_apply_settings().unwrap(), saved);
+    assert_eq!(store.get_prefill_settings().unwrap(), saved);
 
     // Clamping on load if raw out-of-range values were written directly to SQLite.
     verify
         .execute(
-            "UPDATE quick_apply_settings SET price_position_pct = -15, extra_days = 999 WHERE id = 1",
+            "UPDATE prefill_settings SET price_position_pct = -15, extra_days = 999 WHERE id = 1",
             [],
         )
         .unwrap();
     assert_eq!(
-        store.get_quick_apply_settings().unwrap(),
-        QuickApplyPricingConfig {
+        store.get_prefill_settings().unwrap(),
+        PrefillPricingConfig {
             price_position_pct: 0,
             extra_days: 90,
         }
     );
+    drop(verify);
+    drop(store);
+
+    // Simulate a live v12 DB with `quick_apply_settings` and `drafts.execution_mode = 'quick_apply'`.
+    let conn = Connection::open(&db_path).unwrap();
+    conn.execute_batch(
+        "ALTER TABLE prefill_settings RENAME TO quick_apply_settings;
+         UPDATE quick_apply_settings SET price_position_pct = 50, extra_days = 3 WHERE id = 1;
+         INSERT INTO drafts (platform, external_job_id, draft_text, execution_mode, status, created_at, updated_at)
+         VALUES ('mostaql', '123', 'Legacy draft', 'quick_apply', 'prefilled', '2026-12-25T10:00:00Z', '2026-12-25T10:00:00Z');
+         PRAGMA user_version = 12;",
+    )
+    .unwrap();
+    drop(conn);
+
+    let migrated = DesktopStore::open(&db_path).unwrap();
+    assert_eq!(
+        migrated.get_prefill_settings().unwrap(),
+        PrefillPricingConfig {
+            price_position_pct: 50,
+            extra_days: 3,
+        }
+    );
+    let check = Connection::open(&db_path).unwrap();
+    let mode: String = check
+        .query_row(
+            "SELECT execution_mode FROM drafts WHERE external_job_id = '123'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(mode, "prefill");
 }
 
 #[test]

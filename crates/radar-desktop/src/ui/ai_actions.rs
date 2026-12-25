@@ -377,7 +377,7 @@ impl AppState {
         let provider = match comp.mode {
             ExecutionMode::DirectApi => Some("gemini".to_string()),
             ExecutionMode::WebBridge => Some(comp.bridge_target.as_str().to_string()),
-            ExecutionMode::QuickApply => None,
+            ExecutionMode::Prefill => None,
         };
         let draft = ProposalDraft {
             id: existing_id.unwrap_or(0),
@@ -548,7 +548,7 @@ impl AppState {
         let provider = match mode {
             ExecutionMode::DirectApi => Some("gemini".to_string()),
             ExecutionMode::WebBridge => Some(target.as_str().to_string()),
-            ExecutionMode::QuickApply => None,
+            ExecutionMode::Prefill => None,
         };
         InFlightDraftMeta {
             seq,
@@ -621,7 +621,7 @@ impl AppState {
                         .await
                     } else {
                         // Reuse shared browser-launch + reconnect-grace helper so Browser bridge
-                        // and Quick Apply behave identically when the browser is closed.
+                        // and Prefill behave identically when the browser is closed.
                         let (connected, launched_tab) = srv
                             .ensure_connected_or_launch(target.fresh_chat_url())
                             .await;

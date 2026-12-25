@@ -2,12 +2,12 @@ use chrono::{DateTime, TimeZone, Utc};
 use radar_core::{
     AutofillStatus, Clock, DetailFetchStatus, HealthWarning, JobSource, NotificationState,
     NotificationTraySink, PREFILL_NOTIFICATION_ACTION_ID, PREFILL_NOTIFICATION_ACTION_LABEL,
-    Platform, QuickApplyPricingConfig, QuickApplyRequest, ScrapedJob, ServerJob,
+    Platform, PrefillPricingConfig, PrefillRequest, ScrapedJob, ServerJob,
 };
 use radar_desktop::{
     AutofillDispatchOutcome, MemoryClipboard, NotificationClickRoute, NotificationPrefillDeps,
-    NotificationPrefillOutcome, QuickApplyTransportPort, RecordingUrlLauncher,
-    build_job_notification, classify_notification_click, handle_notification_prefill,
+    NotificationPrefillOutcome, PrefillTransportPort, RecordingUrlLauncher, build_job_notification,
+    classify_notification_click, handle_notification_prefill,
 };
 use radar_storage::DesktopStore;
 use std::sync::{Arc, Mutex};
@@ -68,7 +68,7 @@ impl NotificationTraySink for RecordingSink {
 
 struct ScriptedTransport {
     outcome: AutofillDispatchOutcome,
-    calls: Arc<Mutex<Vec<QuickApplyRequest>>>,
+    calls: Arc<Mutex<Vec<PrefillRequest>>>,
 }
 
 impl ScriptedTransport {
@@ -80,12 +80,12 @@ impl ScriptedTransport {
     }
 }
 
-impl QuickApplyTransportPort for ScriptedTransport {
+impl PrefillTransportPort for ScriptedTransport {
     fn is_connected(&self) -> bool {
         !matches!(self.outcome, AutofillDispatchOutcome::Disconnected { .. })
     }
 
-    fn dispatch_autofill(&self, req: &QuickApplyRequest) -> AutofillDispatchOutcome {
+    fn dispatch_autofill(&self, req: &PrefillRequest) -> AutofillDispatchOutcome {
         self.calls.lock().unwrap().push(req.clone());
         self.outcome.clone()
     }
@@ -247,7 +247,7 @@ fn prefill_handler_marks_read_dispatches_pricing_and_preserves_applied_and_hidde
     let launcher = RecordingUrlLauncher::default();
 
     store
-        .set_quick_apply_settings(QuickApplyPricingConfig {
+        .set_prefill_settings(PrefillPricingConfig {
             price_position_pct: 50,
             extra_days: 2,
         })

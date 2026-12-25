@@ -61,7 +61,7 @@ fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
 
     // Single-key reading shortcuts apply only when no modal/menu/input is capturing typing.
     if s.has_open_modal()
-        || s.quick_apply_menu_open
+        || s.prefill_menu_open
         || s.filter_menu_id.is_some()
         || s.search_query.focused
         || s.applications_search_query.focused
@@ -84,7 +84,7 @@ fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
                 return false;
             }
             if let Some(id) = s.selected_job_id {
-                s.trigger_quick_apply(id);
+                s.trigger_prefill(id);
                 return true;
             }
             false
@@ -220,7 +220,7 @@ fn main() {
             .map(PathBuf::from)
             .unwrap_or_else(|_| default_db_path());
         let store = DesktopStore::open(&db_path).expect("failed to open local SQLite WAL database");
-        // Lazily expire overdue queued Quick Apply drafts on startup (#19).
+        // Lazily expire overdue queued Prefill drafts on startup (#19).
         let _ = store.expire_overdue_queued_drafts(chrono::Utc::now());
         if let Ok(url) = std::env::var("RADAR_SERVER_URL")
             && !url.trim().is_empty()
@@ -290,7 +290,7 @@ fn main() {
         app_state.clipboard = Arc::new(radar_desktop::SystemClipboard);
         app_state.url_launcher = Arc::new(radar_desktop::SystemUrlLauncher);
         app_state.bridge_dispatch = Some(Arc::new(bridge_server.clone()));
-        app_state.quick_apply_transport = Some(Arc::new(bridge_server.clone()));
+        app_state.prefill_transport = Some(Arc::new(bridge_server.clone()));
         app_state.bridge_server = Some(bridge_server.clone());
         app_state.ai_http_transport = Some(transport);
         app_state.reload_ai_from_store();
@@ -767,8 +767,8 @@ fn main() {
             }),
             ("settings-templates", |s: &mut AppState| {
                 s.seed_demo_data();
-                s.sync_quick_apply_settings_from_store(
-                    radar_core::QuickApplyPricingConfig {
+                s.sync_prefill_settings_from_store(
+                    radar_core::PrefillPricingConfig {
                         price_position_pct: 50,
                         extra_days: 2,
                     },
@@ -779,8 +779,8 @@ fn main() {
             ("settings-templates-light", |s: &mut AppState| {
                 s.seed_demo_data();
                 s.theme_mode = ThemeMode::Light;
-                s.sync_quick_apply_settings_from_store(
-                    radar_core::QuickApplyPricingConfig {
+                s.sync_prefill_settings_from_store(
+                    radar_core::PrefillPricingConfig {
                         price_position_pct: 50,
                         extra_days: 2,
                     },
@@ -788,28 +788,28 @@ fn main() {
                 );
                 s.open_settings(SettingsTab::Templates);
             }),
-            ("quick-apply-preview", |s: &mut AppState| {
+            ("prefill-preview", |s: &mut AppState| {
                 s.seed_demo_data();
-                s.sync_quick_apply_settings_from_store(
-                    radar_core::QuickApplyPricingConfig {
+                s.sync_prefill_settings_from_store(
+                    radar_core::PrefillPricingConfig {
                         price_position_pct: 50,
                         extra_days: 2,
                     },
                     true,
                 );
-                s.open_quick_apply_preview(1);
+                s.open_prefill_preview(1);
             }),
-            ("quick-apply-preview-light", |s: &mut AppState| {
+            ("prefill-preview-light", |s: &mut AppState| {
                 s.seed_demo_data();
                 s.theme_mode = ThemeMode::Light;
-                s.sync_quick_apply_settings_from_store(
-                    radar_core::QuickApplyPricingConfig {
+                s.sync_prefill_settings_from_store(
+                    radar_core::PrefillPricingConfig {
                         price_position_pct: 50,
                         extra_days: 2,
                     },
                     true,
                 );
-                s.open_quick_apply_preview(1);
+                s.open_prefill_preview(1);
             }),
             ("settings-storage", |s: &mut AppState| {
                 s.seed_demo_data();

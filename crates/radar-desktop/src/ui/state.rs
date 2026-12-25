@@ -1,6 +1,6 @@
 use crate::actions::{
     BridgeDispatchPort, BridgeDispatchResult, ClipboardPort, FileDialogPort, MemoryClipboard,
-    QuickApplyTransportPort, RecordingUrlLauncher, SystemFileDialog, UrlLauncher,
+    PrefillTransportPort, RecordingUrlLauncher, SystemFileDialog, UrlLauncher,
 };
 use crate::bridge::{BridgeServer, BridgeServerStatus};
 use crate::engine::{
@@ -10,11 +10,10 @@ use crate::engine::{
 use crate::secrets::SecretStore;
 use crate::signalr_client::SignalRConnectionState;
 use crate::sync_client::validate_server_url;
-use crate::ui::quick_apply::{
-    QuickApplyAlreadyAppliedDialog, QuickApplyAsyncResult, QuickApplyOverwriteDialog,
-    QuickApplyPreviewState,
+use crate::ui::prefill::{
+    PrefillAlreadyAppliedDialog, PrefillAsyncResult, PrefillOverwriteDialog, PrefillPreviewState,
 };
-use crate::ui::settings_templates::{DefaultTemplateEditorState, QuickApplyPricingSnapshot};
+use crate::ui::settings_templates::{DefaultTemplateEditorState, PrefillPricingSnapshot};
 use crate::ui::unsaved::{
     DirtyEditor, PendingAction, ProfileSnapshot, PromptTemplateSnapshot, SystemPromptSnapshot,
     UnsavedChangesDialog, UnsavedEditorKind,
@@ -28,9 +27,9 @@ use radar_core::{
     DEFAULT_TEMPLATE_BODY, DEFAULT_TEMPLATE_NAME, DefaultTemplate, DesktopJob, DetailFetchStatus,
     DraftStatus, DryRunReport, ExecutionMode, FilterProfile, GEMINI_DEFAULT_MAX_OUTPUT_TOKENS,
     HISTORY_CLEANUP_PRESETS, HealthStatus, HttpTransport, JobCategory, JobSource, KeywordMode,
-    LocalScraperEntry, MonitoringMode, NotificationState, Platform, PlatformHealth, ProjectType,
-    ProjectTypeFilter, PromptTemplate, ProposalDraft, ProposalOrigin, ProposalOutcome,
-    ProposalRecord, ProposalStatus, QuickApplyPricingConfig, QuietHoursConfig, ScrapedJob,
+    LocalScraperEntry, MonitoringMode, NotificationState, Platform, PlatformHealth,
+    PrefillPricingConfig, ProjectType, ProjectTypeFilter, PromptTemplate, ProposalDraft,
+    ProposalOrigin, ProposalOutcome, ProposalRecord, ProposalStatus, QuietHoursConfig, ScrapedJob,
     ServerConfig, ServerHealthSnapshot, SettingsExport, SettingsImportMode, SettingsImportPreview,
     SystemPrompt, ThemeMode, TrackedCheckResponse, TrackedEvent, TrackedJob, TrackedSnapshot,
     TrackingState, check_tracking_manual_cooldown, dry_run_profile, evaluate_profiles,
@@ -399,9 +398,7 @@ impl SettingsTab {
             SettingsTab::Storage => {
                 "Local archive, backups, settings transfer, and history cleanup"
             }
-            SettingsTab::Templates => {
-                "Static plain-text Quick Apply templates, defaults, and personas"
-            }
+            SettingsTab::Templates => "Static plain-text Prefill templates, defaults, and personas",
             SettingsTab::Drafting => "Gemini API, browser bridge, prompts, and AI templates",
         }
     }
@@ -728,21 +725,21 @@ pub struct AppState {
     pub file_dialog: Arc<dyn FileDialogPort>,
     storage_async_results: Arc<Mutex<Vec<StorageAsyncEvent>>>,
 
-    // Quick Apply & static default templates (#19, #32, ADR 0001 C2/C3/C5/C9)
+    // Prefill & static default templates (#19, #32, ADR 0001 C2/C3/C5/C9)
     pub default_templates: Vec<DefaultTemplate>,
     pub default_tpl_editor: Option<DefaultTemplateEditorState>,
     pub confirm_delete_default_template: Option<(i64, String)>,
-    pub quick_apply_settings: QuickApplyPricingConfig,
-    pub quick_apply_price_pct_input: TextEdit,
-    pub quick_apply_extra_days_input: TextEdit,
-    pub quick_apply_settings_dirty: DirtyEditor<QuickApplyPricingSnapshot>,
-    pub quick_apply_settings_error: Option<String>,
-    pub quick_apply_menu_open: bool,
-    pub quick_apply_preview: Option<QuickApplyPreviewState>,
-    pub quick_apply_already_applied: Option<QuickApplyAlreadyAppliedDialog>,
-    pub quick_apply_overwrite_confirm: Option<QuickApplyOverwriteDialog>,
-    pub quick_apply_transport: Option<Arc<dyn QuickApplyTransportPort>>,
-    pub(crate) quick_apply_async_results: Arc<Mutex<Vec<QuickApplyAsyncResult>>>,
+    pub prefill_settings: PrefillPricingConfig,
+    pub prefill_price_pct_input: TextEdit,
+    pub prefill_extra_days_input: TextEdit,
+    pub prefill_settings_dirty: DirtyEditor<PrefillPricingSnapshot>,
+    pub prefill_settings_error: Option<String>,
+    pub prefill_menu_open: bool,
+    pub prefill_preview: Option<PrefillPreviewState>,
+    pub prefill_already_applied: Option<PrefillAlreadyAppliedDialog>,
+    pub prefill_overwrite_confirm: Option<PrefillOverwriteDialog>,
+    pub prefill_transport: Option<Arc<dyn PrefillTransportPort>>,
+    pub(crate) prefill_async_results: Arc<Mutex<Vec<PrefillAsyncResult>>>,
 }
 
 /// Completed background task results for Settings -> Storage Data actions (#28).
@@ -928,19 +925,19 @@ impl AppState {
             default_templates: Vec::new(),
             default_tpl_editor: None,
             confirm_delete_default_template: None,
-            quick_apply_settings: QuickApplyPricingConfig::default(),
-            quick_apply_price_pct_input: TextEdit::new("0"),
-            quick_apply_extra_days_input: TextEdit::new("0"),
-            quick_apply_settings_dirty: DirtyEditor::new(QuickApplyPricingSnapshot::from_config(
-                QuickApplyPricingConfig::default(),
+            prefill_settings: PrefillPricingConfig::default(),
+            prefill_price_pct_input: TextEdit::new("0"),
+            prefill_extra_days_input: TextEdit::new("0"),
+            prefill_settings_dirty: DirtyEditor::new(PrefillPricingSnapshot::from_config(
+                PrefillPricingConfig::default(),
             )),
-            quick_apply_settings_error: None,
-            quick_apply_menu_open: false,
-            quick_apply_preview: None,
-            quick_apply_already_applied: None,
-            quick_apply_overwrite_confirm: None,
-            quick_apply_transport: None,
-            quick_apply_async_results: Arc::new(Mutex::new(Vec::new())),
+            prefill_settings_error: None,
+            prefill_menu_open: false,
+            prefill_preview: None,
+            prefill_already_applied: None,
+            prefill_overwrite_confirm: None,
+            prefill_transport: None,
+            prefill_async_results: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
@@ -1638,8 +1635,8 @@ impl AppState {
         if let Ok(tpls) = engine.store.list_default_templates() {
             self.default_templates = tpls;
         }
-        if let Ok(qa_cfg) = engine.store.get_quick_apply_settings() {
-            self.sync_quick_apply_settings_from_store(qa_cfg, false);
+        if let Ok(prefill_cfg) = engine.store.get_prefill_settings() {
+            self.sync_prefill_settings_from_store(prefill_cfg, false);
         }
         if let Ok(mode) = engine.store.auto_vacuum_mode() {
             self.auto_vacuum_mode = mode;
@@ -1718,9 +1715,9 @@ impl AppState {
             || self.tpl_editor.is_some()
             || self.default_tpl_editor.is_some()
             || self.confirm_delete_default_template.is_some()
-            || self.quick_apply_preview.is_some()
-            || self.quick_apply_already_applied.is_some()
-            || self.quick_apply_overwrite_confirm.is_some()
+            || self.prefill_preview.is_some()
+            || self.prefill_already_applied.is_some()
+            || self.prefill_overwrite_confirm.is_some()
             || self.confirm_delete_filter.is_some()
             || self.unsaved_dialog.is_some()
             || self.pending_settings_import.is_some()
@@ -1754,8 +1751,8 @@ impl AppState {
             Some(UnsavedEditorKind::PromptTemplate)
         } else if self.is_default_template_dirty() {
             Some(UnsavedEditorKind::DefaultTemplate)
-        } else if self.is_quick_apply_settings_dirty() {
-            Some(UnsavedEditorKind::QuickApplySettings)
+        } else if self.is_prefill_settings_dirty() {
+            Some(UnsavedEditorKind::PrefillSettings)
         } else if self.is_filter_draft_dirty() {
             Some(UnsavedEditorKind::FilterProfile)
         } else {
@@ -1802,8 +1799,8 @@ impl AppState {
                     ed.discard_to_snapshot();
                 }
             }
-            UnsavedEditorKind::QuickApplySettings => {
-                self.discard_quick_apply_settings();
+            UnsavedEditorKind::PrefillSettings => {
+                self.discard_prefill_settings();
             }
         }
         self.execute_pending_action(dialog.editor, dialog.pending);
@@ -1820,7 +1817,7 @@ impl AppState {
             UnsavedEditorKind::SystemPrompt => self.try_save_system_prompt_editor(),
             UnsavedEditorKind::PromptTemplate => self.try_save_template_editor(),
             UnsavedEditorKind::DefaultTemplate => self.try_save_default_template_editor(),
-            UnsavedEditorKind::QuickApplySettings => self.try_save_quick_apply_settings(),
+            UnsavedEditorKind::PrefillSettings => self.try_save_prefill_settings(),
         };
         match result {
             Ok(()) => self.execute_pending_action(dialog.editor, dialog.pending),
@@ -1841,8 +1838,8 @@ impl AppState {
                         ed.error = Some(msg);
                     }
                 }
-                UnsavedEditorKind::QuickApplySettings => {
-                    self.quick_apply_settings_error = Some(msg);
+                UnsavedEditorKind::PrefillSettings => {
+                    self.prefill_settings_error = Some(msg);
                 }
             },
         }
@@ -1855,14 +1852,14 @@ impl AppState {
                 UnsavedEditorKind::SystemPrompt => self.sys_prompt_editor = None,
                 UnsavedEditorKind::PromptTemplate => self.tpl_editor = None,
                 UnsavedEditorKind::DefaultTemplate => self.default_tpl_editor = None,
-                UnsavedEditorKind::QuickApplySettings => self.settings_open = false,
+                UnsavedEditorKind::PrefillSettings => self.settings_open = false,
             },
             PendingAction::SwitchSettingsTab(tab) => {
                 match editor {
                     UnsavedEditorKind::SystemPrompt => self.sys_prompt_editor = None,
                     UnsavedEditorKind::PromptTemplate => self.tpl_editor = None,
                     UnsavedEditorKind::DefaultTemplate => self.default_tpl_editor = None,
-                    UnsavedEditorKind::QuickApplySettings => {}
+                    UnsavedEditorKind::PrefillSettings => {}
                     UnsavedEditorKind::FilterProfile => self.close_filter_form_force(),
                 }
                 self.settings_tab = tab;
@@ -1883,7 +1880,7 @@ impl AppState {
                         self.default_tpl_editor = None;
                         self.settings_open = false;
                     }
-                    UnsavedEditorKind::QuickApplySettings => {
+                    UnsavedEditorKind::PrefillSettings => {
                         self.settings_open = false;
                     }
                 }
@@ -1918,7 +1915,7 @@ impl AppState {
                         self.open_edit_default_template_editor_force(tid);
                     }
                 }
-                UnsavedEditorKind::QuickApplySettings => {}
+                UnsavedEditorKind::PrefillSettings => {}
             },
             PendingAction::QuitApp => {
                 if self.prepare_quit() {
@@ -1934,7 +1931,7 @@ impl AppState {
                 UnsavedEditorKind::SystemPrompt
                 | UnsavedEditorKind::PromptTemplate
                 | UnsavedEditorKind::DefaultTemplate
-                | UnsavedEditorKind::QuickApplySettings => {
+                | UnsavedEditorKind::PrefillSettings => {
                     self.open_unsaved_dialog(editor, PendingAction::CloseModal);
                     return;
                 }
@@ -1954,7 +1951,7 @@ impl AppState {
                 UnsavedEditorKind::SystemPrompt
                     | UnsavedEditorKind::PromptTemplate
                     | UnsavedEditorKind::DefaultTemplate
-                    | UnsavedEditorKind::QuickApplySettings
+                    | UnsavedEditorKind::PrefillSettings
             )
         {
             self.open_unsaved_dialog(editor, PendingAction::SwitchSettingsTab(tab));
@@ -3660,8 +3657,8 @@ impl AppState {
             Ok(result) => {
                 let (added, replaced, removed) = result.preview.counts_for_mode(mode);
                 let _ = engine.set_monitoring_mode(export.monitoring_mode);
-                if let Ok(qa_cfg) = engine.store.get_quick_apply_settings() {
-                    self.sync_quick_apply_settings_from_store(qa_cfg, true);
+                if let Ok(prefill_cfg) = engine.store.get_prefill_settings() {
+                    self.sync_prefill_settings_from_store(prefill_cfg, true);
                 }
                 self.reload_from_store_immediate();
                 let mode_label = match mode {

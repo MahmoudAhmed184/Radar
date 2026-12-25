@@ -1,19 +1,19 @@
 use radar_core::{
     AutofillFieldOutcome, AutofillFieldResult, AutofillStatus, DraftStatus, ExecutionMode,
-    Platform, QuickApplyRequest,
+    Platform, PrefillRequest,
 };
 use radar_desktop::bridge::{AutofillDispatchResult, map_autofill_dispatch_result};
 use radar_desktop::ui::state::{AppState, InboxTab, SettingsTab};
 use radar_desktop::ui::view;
 use radar_desktop::{
-    AutofillDispatchOutcome, MemoryClipboard, QuickApplyTransportPort, RecordingUrlLauncher,
+    AutofillDispatchOutcome, MemoryClipboard, PrefillTransportPort, RecordingUrlLauncher,
 };
 use rune::{Env, Key, KeyEvent, Mods, Runtime};
 use std::sync::{Arc, Mutex};
 
 struct FakePrefillTransport {
     next: Mutex<AutofillDispatchOutcome>,
-    seen: Mutex<Vec<QuickApplyRequest>>,
+    seen: Mutex<Vec<PrefillRequest>>,
 }
 
 impl FakePrefillTransport {
@@ -24,17 +24,17 @@ impl FakePrefillTransport {
         }
     }
 
-    fn calls(&self) -> Vec<QuickApplyRequest> {
+    fn calls(&self) -> Vec<PrefillRequest> {
         self.seen.lock().unwrap().clone()
     }
 }
 
-impl QuickApplyTransportPort for FakePrefillTransport {
+impl PrefillTransportPort for FakePrefillTransport {
     fn is_connected(&self) -> bool {
         true
     }
 
-    fn dispatch_autofill(&self, req: &QuickApplyRequest) -> AutofillDispatchOutcome {
+    fn dispatch_autofill(&self, req: &PrefillRequest) -> AutofillDispatchOutcome {
         self.seen.lock().unwrap().push(req.clone());
         let mut out = self.next.lock().unwrap().clone();
         match &mut out {
@@ -87,7 +87,7 @@ fn all_text(rt: &Runtime<AppState>) -> String {
 }
 
 #[test]
-fn quick_apply_button_enabled_at_960x620_including_kafiil() {
+fn prefill_button_enabled_at_960x620_including_kafiil() {
     let mut s = demo_state();
     let kafiil_id = s
         .jobs
@@ -107,9 +107,9 @@ fn quick_apply_button_enabled_at_960x620_including_kafiil() {
     for _ in 0..3 {
         rt.frame(1.0 / 60.0);
     }
-    assert!(rt.find("quick-apply-split").is_some());
-    assert!(rt.find("quick-apply-btn").is_some());
-    assert!(rt.find("quick-apply-menu-btn").is_some());
+    assert!(rt.find("prefill-split").is_some());
+    assert!(rt.find("prefill-btn").is_some());
+    assert!(rt.find("prefill-menu-btn").is_some());
 
     // Switch to Kafiil via a fresh Runtime on All tab with Kafiil selected.
     let mut kafiil_s = demo_state();
@@ -119,15 +119,15 @@ fn quick_apply_button_enabled_at_960x620_including_kafiil() {
     for _ in 0..3 {
         kafiil_rt.frame(1.0 / 60.0);
     }
-    assert!(kafiil_rt.find("quick-apply-btn").is_some());
+    assert!(kafiil_rt.find("prefill-btn").is_some());
     assert!(
         kafiil_rt
             .elements()
             .iter()
-            .any(|e| !e.exiting && e.key.as_deref() == Some("quick-apply-btn") && !e.disabled)
+            .any(|e| !e.exiting && e.key.as_deref() == Some("prefill-btn") && !e.disabled)
     );
 
-    // Kafiil Quick Apply dispatches cleanly over the bridge and leaves is_applied unchanged.
+    // Kafiil Prefill dispatches cleanly over the bridge and leaves is_applied unchanged.
     let mut dispatch_s = demo_state();
     let transport = Arc::new(FakePrefillTransport::new(
         AutofillDispatchOutcome::Prefilled {
@@ -135,7 +135,7 @@ fn quick_apply_button_enabled_at_960x620_including_kafiil() {
             tab_url: Some("https://kafiil.com/project/26920".into()),
         },
     ));
-    dispatch_s.quick_apply_transport = Some(transport.clone());
+    dispatch_s.prefill_transport = Some(transport.clone());
     let kafiil_job = dispatch_s
         .jobs
         .iter_mut()
@@ -145,7 +145,7 @@ fn quick_apply_button_enabled_at_960x620_including_kafiil() {
     kafiil_job.is_applied = false;
     let kafiil_job_id = kafiil_job.id;
 
-    dispatch_s.trigger_quick_apply(kafiil_job_id);
+    dispatch_s.trigger_prefill(kafiil_job_id);
     let updated = dispatch_s
         .jobs
         .iter()
@@ -161,7 +161,7 @@ fn quick_apply_button_enabled_at_960x620_including_kafiil() {
         .all_drafts
         .iter()
         .find(|d| {
-            d.job_id == Some(kafiil_job_id) && d.execution_mode == Some(ExecutionMode::QuickApply)
+            d.job_id == Some(kafiil_job_id) && d.execution_mode == Some(ExecutionMode::Prefill)
         })
         .unwrap();
     assert_eq!(draft.status, DraftStatus::Prefilled);
@@ -176,7 +176,7 @@ fn valid_dispatch_marks_read_and_leaves_is_applied_unchanged() {
             tab_url: Some("https://mostaql.com/project/1293010-design".into()),
         },
     ));
-    s.quick_apply_transport = Some(transport.clone());
+    s.prefill_transport = Some(transport.clone());
 
     let job = s
         .jobs
@@ -187,7 +187,7 @@ fn valid_dispatch_marks_read_and_leaves_is_applied_unchanged() {
     job.is_applied = false;
     let job_id = job.id;
 
-    s.trigger_quick_apply(job_id);
+    s.trigger_prefill(job_id);
     let updated = s.jobs.iter().find(|j| j.id == job_id).unwrap();
     assert!(updated.is_read);
     assert!(!updated.is_applied);
@@ -195,7 +195,7 @@ fn valid_dispatch_marks_read_and_leaves_is_applied_unchanged() {
     let draft = s
         .all_drafts
         .iter()
-        .find(|d| d.job_id == Some(job_id) && d.execution_mode == Some(ExecutionMode::QuickApply))
+        .find(|d| d.job_id == Some(job_id) && d.execution_mode == Some(ExecutionMode::Prefill))
         .unwrap();
     assert_eq!(draft.status, DraftStatus::Prefilled);
 }
@@ -207,7 +207,7 @@ fn disconnected_toast_persists_and_copy_and_open_leaves_draft_failed() {
     let opener = Arc::new(RecordingUrlLauncher::default());
     s.clipboard = clip.clone();
     s.url_launcher = opener.clone();
-    s.quick_apply_transport = Some(Arc::new(FakePrefillTransport::new(
+    s.prefill_transport = Some(Arc::new(FakePrefillTransport::new(
         AutofillDispatchOutcome::Disconnected {
             request_id: String::new(),
             reason: "Companion extension offline".into(),
@@ -220,7 +220,7 @@ fn disconnected_toast_persists_and_copy_and_open_leaves_draft_failed() {
         .unwrap()
         .id;
 
-    s.trigger_quick_apply(job_id);
+    s.trigger_prefill(job_id);
     assert_eq!(s.pending_toasts_snapshot().len(), 1);
     assert!(s.pending_toasts_snapshot()[0].persistent);
     let (body, url) = s.pending_toasts_snapshot()[0]
@@ -234,7 +234,7 @@ fn disconnected_toast_persists_and_copy_and_open_leaves_draft_failed() {
     let draft = s
         .all_drafts
         .iter()
-        .find(|d| d.job_id == Some(job_id) && d.execution_mode == Some(ExecutionMode::QuickApply))
+        .find(|d| d.job_id == Some(job_id) && d.execution_mode == Some(ExecutionMode::Prefill))
         .unwrap();
     assert_eq!(draft.status, DraftStatus::Failed);
 }
@@ -252,19 +252,19 @@ fn already_applied_confirm_missing_template_and_templates_tab_dirty_guard() {
 
     // Already-applied confirmation dialog opens before queueing any draft.
     let before = s.all_drafts.len();
-    s.trigger_quick_apply(job_id);
-    assert!(s.quick_apply_already_applied.is_some());
+    s.trigger_prefill(job_id);
+    assert!(s.prefill_already_applied.is_some());
     assert_eq!(s.all_drafts.len(), before);
 
     // Clear templates: missing template opens persistent toast linking to Templates.
-    s.quick_apply_already_applied = None;
+    s.prefill_already_applied = None;
     s.jobs
         .iter_mut()
         .find(|j| j.id == job_id)
         .unwrap()
         .is_applied = false;
     s.default_templates.clear();
-    s.trigger_quick_apply(job_id);
+    s.trigger_prefill(job_id);
     assert_eq!(s.all_drafts.len(), before);
     assert!(
         s.pending_toasts_snapshot()
@@ -295,7 +295,7 @@ fn templates_tab_copy_does_not_leak_internal_table_names() {
     let rendered = all_text(&rt);
     for forbidden in [
         "default_templates",
-        "quick_apply_settings",
+        "prefill_settings",
         "past_proposals",
         "system_prompts",
         "prompt_templates",
@@ -307,10 +307,10 @@ fn templates_tab_copy_does_not_leak_internal_table_names() {
     }
     // Opening preview modal via split button menu works end-to-end.
     tap(&mut rt, "settings-close-btn");
-    tap(&mut rt, "quick-apply-menu-btn");
-    tap(&mut rt, "qa-menu-preview");
-    assert!(rt.state.quick_apply_preview.is_some());
-    assert!(rt.find("qa-preview-apply-btn").is_some());
+    tap(&mut rt, "prefill-menu-btn");
+    tap(&mut rt, "prefill-menu-preview");
+    assert!(rt.state.prefill_preview.is_some());
+    assert!(rt.find("prefill-preview-apply-btn").is_some());
 }
 
 #[test]
@@ -321,7 +321,7 @@ fn command_palette_and_shortcut_key_event_shapes() {
     for _ in 0..2 {
         rt.frame(1.0 / 60.0);
     }
-    assert!(rt.find("cmd-quick-apply").is_some());
+    assert!(rt.find("cmd-prefill").is_some());
 
     // Sanity check KeyEvent modifiers compile and map_autofill_dispatch_result handles Partial.
     let _ = KeyEvent {
@@ -356,9 +356,9 @@ fn preview_shows_computed_bid_delivery_and_skip_reasons() {
             tab_url: Some("https://mostaql.com/project/1293010-design".into()),
         },
     ));
-    s.quick_apply_transport = Some(transport.clone());
-    s.sync_quick_apply_settings_from_store(
-        radar_core::QuickApplyPricingConfig {
+    s.prefill_transport = Some(transport.clone());
+    s.sync_prefill_settings_from_store(
+        radar_core::PrefillPricingConfig {
             price_position_pct: 50,
             extra_days: 2,
         },
@@ -366,7 +366,7 @@ fn preview_shows_computed_bid_delivery_and_skip_reasons() {
     );
 
     // Job 1 in demo data: $500-$1000 USD, Fixed, 15 days => $750 and 17 days.
-    s.open_quick_apply_preview(1);
+    s.open_prefill_preview(1);
     let mut rt = Runtime::new(s, view, (1280.0, 800.0), Env::default());
     for _ in 0..3 {
         rt.frame(1.0 / 60.0);
@@ -376,7 +376,7 @@ fn preview_shows_computed_bid_delivery_and_skip_reasons() {
     assert!(rendered.contains("Delivery: 17 days"), "got: {rendered}");
 
     // Dispatch carries computed amount & delivery_days and stores suggested_days on draft.
-    rt.state.trigger_quick_apply(1);
+    rt.state.trigger_prefill(1);
     let calls = transport.calls();
     assert_eq!(calls.len(), 1);
     assert_eq!(calls[0].amount, Some(750.0));
@@ -385,7 +385,7 @@ fn preview_shows_computed_bid_delivery_and_skip_reasons() {
         .state
         .all_drafts
         .iter()
-        .find(|d| d.job_id == Some(1) && d.execution_mode == Some(ExecutionMode::QuickApply))
+        .find(|d| d.job_id == Some(1) && d.execution_mode == Some(ExecutionMode::Prefill))
         .unwrap();
     assert_eq!(draft.suggested_bid, Some(750.0));
     assert_eq!(draft.suggested_days, Some(17));
@@ -395,7 +395,7 @@ fn preview_shows_computed_bid_delivery_and_skip_reasons() {
     let j = skip_s.jobs.iter_mut().find(|j| j.id == 1).unwrap();
     j.job.currency = Some("EUR".into());
     j.job.project_type = Some(radar_core::ProjectType::Recurring);
-    skip_s.open_quick_apply_preview(1);
+    skip_s.open_prefill_preview(1);
     let mut skip_rt = Runtime::new(skip_s, view, (1280.0, 800.0), Env::default());
     for _ in 0..3 {
         skip_rt.frame(1.0 / 60.0);
@@ -415,16 +415,16 @@ fn preview_shows_computed_bid_delivery_and_skip_reasons() {
 fn settings_templates_pricing_unsaved_guard_validation_and_clamping() {
     let mut s = demo_state();
     s.open_settings(SettingsTab::Templates);
-    assert!(!s.is_quick_apply_settings_dirty());
+    assert!(!s.is_prefill_settings_dirty());
 
     // Edit then undo clears dirty automatically.
-    s.quick_apply_price_pct_input = rune::TextEdit::new("40");
-    assert!(s.is_quick_apply_settings_dirty());
-    s.quick_apply_price_pct_input = rune::TextEdit::new("0");
-    assert!(!s.is_quick_apply_settings_dirty());
+    s.prefill_price_pct_input = rune::TextEdit::new("40");
+    assert!(s.is_prefill_settings_dirty());
+    s.prefill_price_pct_input = rune::TextEdit::new("0");
+    assert!(!s.is_prefill_settings_dirty());
 
     // Dirty pricing settings block tab switching via #35 dialog.
-    s.quick_apply_price_pct_input = rune::TextEdit::new("abc");
+    s.prefill_price_pct_input = rune::TextEdit::new("abc");
     s.request_switch_settings_tab(SettingsTab::Appearance);
     assert!(s.unsaved_dialog.is_some());
     assert_eq!(s.settings_tab, SettingsTab::Templates);
@@ -432,27 +432,27 @@ fn settings_templates_pricing_unsaved_guard_validation_and_clamping() {
     // Invalid input keeps user on Templates with error message.
     s.resolve_unsaved_save();
     assert_eq!(s.settings_tab, SettingsTab::Templates);
-    assert!(s.quick_apply_settings_error.is_some());
+    assert!(s.prefill_settings_error.is_some());
 
     // Out-of-range numeric values clamp on Save and resume tab switch.
-    s.quick_apply_price_pct_input = rune::TextEdit::new("150");
-    s.quick_apply_extra_days_input = rune::TextEdit::new("120");
+    s.prefill_price_pct_input = rune::TextEdit::new("150");
+    s.prefill_extra_days_input = rune::TextEdit::new("120");
     s.request_switch_settings_tab(SettingsTab::Appearance);
     assert!(s.unsaved_dialog.is_some());
     s.resolve_unsaved_save();
     assert_eq!(s.settings_tab, SettingsTab::Appearance);
-    assert_eq!(s.quick_apply_settings.price_position_pct, 100);
-    assert_eq!(s.quick_apply_settings.extra_days, 90);
-    assert_eq!(s.quick_apply_price_pct_input.text, "100");
-    assert_eq!(s.quick_apply_extra_days_input.text, "90");
-    assert!(!s.is_quick_apply_settings_dirty());
+    assert_eq!(s.prefill_settings.price_position_pct, 100);
+    assert_eq!(s.prefill_settings.extra_days, 90);
+    assert_eq!(s.prefill_price_pct_input.text, "100");
+    assert_eq!(s.prefill_extra_days_input.text, "90");
+    assert!(!s.is_prefill_settings_dirty());
 
     // Discard reverts edited values back to saved snapshot and closes Settings.
     s.open_settings(SettingsTab::Templates);
-    s.quick_apply_extra_days_input = rune::TextEdit::new("12");
+    s.prefill_extra_days_input = rune::TextEdit::new("12");
     s.request_close_settings();
     assert!(s.unsaved_dialog.is_some());
     s.resolve_unsaved_discard();
     assert!(!s.settings_open);
-    assert_eq!(s.quick_apply_extra_days_input.text, "90");
+    assert_eq!(s.prefill_extra_days_input.text, "90");
 }

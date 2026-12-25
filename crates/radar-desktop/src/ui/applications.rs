@@ -117,7 +117,7 @@ pub fn view(s: &AppState, k: &Kit, compact: bool) -> El {
                 .as_deref()
                 .map(|p| format!("Bridge · {p}"))
                 .unwrap_or_else(|| "Bridge".to_string()),
-            Some(ExecutionMode::QuickApply) => "Quick Apply".to_string(),
+            Some(ExecutionMode::Prefill) => "Prefill".to_string(),
             None => "Draft".to_string(),
         }
     };

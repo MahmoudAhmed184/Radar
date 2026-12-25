@@ -1,11 +1,11 @@
 use crate::actions::{
-    AutofillDispatchOutcome, ClipboardPort, QuickApplyTransportPort, UrlLauncher,
+    AutofillDispatchOutcome, ClipboardPort, PrefillTransportPort, UrlLauncher,
     validate_external_url,
 };
 use radar_core::{
     AutofillStatus, Clock, NotificationTraySink, PREFILL_NOTIFICATION_ACTION_ID, Platform,
-    QuickApplyCapability, QuickApplyFormLimits, QuickApplyRequest, generate_uuid_v4,
-    quick_apply_capability, validate_quick_apply_url,
+    PrefillCapability, PrefillFormLimits, PrefillRequest, generate_uuid_v4, prefill_capability,
+    validate_prefill_url,
 };
 use radar_storage::{DesktopStore, PrefillProposalLookup};
 use std::str::FromStr;
@@ -15,7 +15,7 @@ pub struct NotificationPrefillDeps<'a> {
     pub store: &'a DesktopStore,
     pub clock: &'a dyn Clock,
     pub sink: &'a dyn NotificationTraySink,
-    pub transport: &'a dyn QuickApplyTransportPort,
+    pub transport: &'a dyn PrefillTransportPort,
     pub clipboard: &'a dyn ClipboardPort,
     pub launcher: &'a dyn UrlLauncher,
     pub bridge_enabled: bool,
@@ -241,7 +241,7 @@ pub fn handle_notification_prefill(
         }
     };
 
-    if let QuickApplyCapability::Disabled { reason } = quick_apply_capability(job.job.platform) {
+    if let PrefillCapability::Disabled { reason } = prefill_capability(job.job.platform) {
         tracing::warn!(
             job_key = %job_key,
             platform = %job.job.platform,
@@ -253,7 +253,7 @@ pub fn handle_notification_prefill(
         };
     }
 
-    let valid_url = match validate_quick_apply_url(job.job.platform, &job.job.url) {
+    let valid_url = match validate_prefill_url(job.job.platform, &job.job.url) {
         Ok(url) => url,
         Err(err) => {
             tracing::warn!(
@@ -311,14 +311,14 @@ pub fn handle_notification_prefill(
         };
     };
 
-    let pricing = deps.store.get_quick_apply_settings().unwrap_or_default();
+    let pricing = deps.store.get_prefill_settings().unwrap_or_default();
     let now = deps.clock.now_utc();
     let request_id = generate_uuid_v4();
-    let req = match QuickApplyRequest::build(
+    let req = match PrefillRequest::build(
         &job.job,
         &proposal_text,
         pricing,
-        QuickApplyFormLimits::default(),
+        PrefillFormLimits::default(),
         now,
         request_id,
     ) {
