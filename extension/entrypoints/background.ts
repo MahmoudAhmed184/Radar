@@ -155,7 +155,7 @@ async function fetchViaBrowserTab(
     const tempTab = await browser.tabs.create({ url: targetUrl, active: false });
     if (tempTab.id === undefined) return null;
     tempTabId = tempTab.id;
-    await waitForTabComplete(tempTabId, Math.min(timeoutMs, 12_000));
+    await waitForTabComplete(tempTabId, Math.min(timeoutMs, 12_000), expectedHost);
     const loaded = await browser.tabs.get(tempTabId);
     const finalUrl = loaded.url || targetUrl;
     if (isKnownLoginRedirectUrl(finalUrl)) {
@@ -557,10 +557,20 @@ async function sendAiResult(
   }
 }
 
-async function waitForTabComplete(tabId: number, timeoutMs = 15_000): Promise<void> {
+async function waitForTabComplete(
+  tabId: number,
+  timeoutMs = 15_000,
+  expectedHost?: string
+): Promise<void> {
+  const isReady = (tab: { status?: string; url?: string }) => {
+    if (tab.status !== 'complete') return false;
+    if (!expectedHost) return true;
+    return urlHostMatches(tab.url, expectedHost) || isKnownLoginRedirectUrl(tab.url);
+  };
+
   try {
     const existing = await browser.tabs.get(tabId);
-    if (existing.status === 'complete') return;
+    if (isReady(existing)) return;
   } catch {
     return;
   }
@@ -574,8 +584,15 @@ async function waitForTabComplete(tabId: number, timeoutMs = 15_000): Promise<vo
       browser.tabs.onUpdated.removeListener(onUpdated);
       resolve();
     };
-    const onUpdated = (id: number, info: { status?: string }) => {
-      if (id === tabId && info.status === 'complete') {
+    const onUpdated = (
+      id: number,
+      info: { status?: string; url?: string },
+      tab?: { status?: string; url?: string }
+    ) => {
+      if (id !== tabId) return;
+      const status = info.status ?? tab?.status;
+      const url = info.url ?? tab?.url;
+      if (isReady({ status, url })) {
         finish();
       }
     };

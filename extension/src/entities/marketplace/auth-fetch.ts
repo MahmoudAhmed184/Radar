@@ -91,6 +91,10 @@ export function detectChallengeResponse(
   }
 
   const lower = body.toLowerCase();
+  // Note: Cloudflare injects passive invisible JS Detection beacons
+  // (`/cdn-cgi/challenge-platform/scripts/jsd/main.js`) into normal HTTP 200 pages
+  // (e.g., kafiil.com/project/my-bids). Only match the active interstitial path
+  // (`/cdn-cgi/challenge-platform/h/`) or explicit challenge markers on HTTP 200.
   const hasChallengeMarker =
     lower.includes('challenges.cloudflare.com') ||
     lower.includes('cf-turnstile') ||
@@ -98,7 +102,7 @@ export function detectChallengeResponse(
     lower.includes('checking your browser') ||
     lower.includes('verify you are human') ||
     lower.includes('aws-waf-token') ||
-    lower.includes('challenge-platform') ||
+    lower.includes('/cdn-cgi/challenge-platform/h/') ||
     lower.includes('__cf_chl_opt');
 
   if (hasChallengeMarker) {
@@ -106,6 +110,7 @@ export function detectChallengeResponse(
   }
   if (status === 403 || status === 503) {
     return (
+      lower.includes('challenge-platform') ||
       lower.includes('cloudflare') ||
       lower.includes('enable javascript') ||
       lower.includes('captcha') ||

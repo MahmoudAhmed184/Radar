@@ -304,6 +304,23 @@ describe('auth_fetch allowlist and URL guards', () => {
     });
     expect(ch.status).toBe('challenge_required');
     expect(ch.challenge_detected).toBe(true);
+
+    // Passive Cloudflare JS Detection beacon (`/cdn-cgi/challenge-platform/scripts/jsd/main.js`)
+    // injected into normal HTTP 200 Kafiil pages must NOT false-positive as a challenge.
+    const passiveBeaconProxy = createAuthFetchProxy({
+      hasPermission: async () => true,
+      fetchImpl: async () =>
+        new Response(
+          "<html><head><title>عروضي</title></head><body><script>var u='/cdn-cgi/challenge-platform/scripts/jsd/main.js?ray=abc';</script><div id='projects'></div></body></html>",
+          { status: 200 }
+        ),
+    });
+    const passiveOk = await passiveBeaconProxy.execute('af-kafiil-jsd', {
+      platform: 'kafiil',
+      url: 'https://kafiil.com/project/my-bids',
+    });
+    expect(passiveOk.status).toBe('ok');
+    expect(passiveOk.challenge_detected).toBe(false);
   });
 
   it('enforces per-host concurrency 1, 2s+jitter spacing, and Retry-After on HTTP 429', async () => {
