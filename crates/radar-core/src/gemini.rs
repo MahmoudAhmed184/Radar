@@ -51,6 +51,7 @@ impl GeminiError {
 pub struct GeminiRequest {
     pub api_key: String,
     pub model_id: String,
+    pub base_url: Option<String>,
     pub system_prompt: String,
     pub user_prompt: String,
     pub thinking_level: Option<ThinkingLevel>,
@@ -71,6 +72,7 @@ impl GeminiRequest {
         Self {
             api_key: api_key.into(),
             model_id: model_id.into(),
+            base_url: None,
             system_prompt: system_prompt.into(),
             user_prompt: user_prompt.into(),
             thinking_level: Some(ThinkingLevel::Low),
@@ -89,12 +91,19 @@ pub struct GeminiResponse {
     pub finish_reason: Option<String>,
 }
 
-/// Builds the Gemini `generateContent` endpoint URL for the given model ID.
-pub fn gemini_endpoint_url(model_id: &str) -> String {
+/// Builds the Gemini `generateContent` endpoint URL for the given model ID and optional custom base URL.
+pub fn gemini_endpoint_url_with_base(model_id: &str, base_url: Option<&str>) -> String {
+    let base = crate::consent::normalize_custom_base_url(base_url)
+        .unwrap_or_else(|| crate::consent::DEFAULT_GEMINI_BASE_URL.to_string());
     let trimmed = model_id.trim();
     let trimmed = trimmed.strip_prefix("models/").unwrap_or(trimmed);
     let encoded: String = url::form_urlencoded::byte_serialize(trimmed.as_bytes()).collect();
-    format!("https://generativelanguage.googleapis.com/v1beta/models/{encoded}:generateContent")
+    format!("{base}/v1beta/models/{encoded}:generateContent")
+}
+
+/// Builds the Gemini `generateContent` endpoint URL for the given model ID on Google AI Studio.
+pub fn gemini_endpoint_url(model_id: &str) -> String {
+    gemini_endpoint_url_with_base(model_id, None)
 }
 
 /// Serializes a `GeminiRequest` into the official `generateContent` JSON body.
@@ -144,7 +153,7 @@ pub fn build_gemini_body(req: &GeminiRequest) -> serde_json::Value {
 }
 
 fn build_http_request(req: &GeminiRequest) -> HttpRequest {
-    let url = gemini_endpoint_url(&req.model_id);
+    let url = gemini_endpoint_url_with_base(&req.model_id, req.base_url.as_deref());
     let body = build_gemini_body(req).to_string();
     HttpRequest::post(url, body)
         .with_header("content-type", "application/json")
@@ -343,12 +352,22 @@ pub async fn generate_with_gemini(
     parse_gemini_response(&resp.body)
 }
 
-/// Sends a minimal `generateContent` ping using the configured model ID.
+/// Sends a minimal `generateContent` ping using the configured model ID on Google AI Studio.
 /// HTTP 200 is treated as verified even if thinking consumes all output tokens.
 pub async fn test_gemini_connection(
     transport: &dyn HttpTransport,
     api_key: &str,
     model_id: &str,
+) -> Result<(), GeminiError> {
+    test_gemini_connection_with_base(transport, api_key, model_id, None).await
+}
+
+/// Sends a minimal `generateContent` ping using the configured model ID and optional custom base URL.
+pub async fn test_gemini_connection_with_base(
+    transport: &dyn HttpTransport,
+    api_key: &str,
+    model_id: &str,
+    base_url: Option<&str>,
 ) -> Result<(), GeminiError> {
     if api_key.trim().is_empty() {
         return Err(GeminiError::new(
@@ -367,6 +386,7 @@ pub async fn test_gemini_connection(
         ));
     }
     let mut req = GeminiRequest::new(api_key, model_id, "", "Reply with OK.");
+    req.base_url = crate::consent::normalize_custom_base_url(base_url);
     req.thinking_level = Some(ThinkingLevel::Minimal);
     req.temperature = None;
     req.max_output_tokens = Some(16);

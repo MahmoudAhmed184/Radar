@@ -1,5 +1,6 @@
 pub mod bridge_protocol;
 pub mod browser_fallback;
+pub mod consent;
 pub mod data_transfer;
 pub mod filter;
 pub mod gemini;
@@ -25,6 +26,7 @@ pub use browser_fallback::{
     BrowserFallback, BrowserFallbackError, BrowserFallbackStatus, BrowserPage, MoliPriority,
     PriorityGate, PriorityPermit, check_detail_refresh_deferral,
 };
+pub use consent::*;
 pub use data_transfer::*;
 pub use filter::{
     CompiledProfile, dry_run_profile, evaluate_compiled_profiles, evaluate_profile,
@@ -32,7 +34,8 @@ pub use filter::{
 };
 pub use gemini::{
     GeminiError, GeminiErrorCategory, GeminiRequest, GeminiResponse, build_gemini_body,
-    gemini_endpoint_url, generate_with_gemini, parse_gemini_response, test_gemini_connection,
+    gemini_endpoint_url, gemini_endpoint_url_with_base, generate_with_gemini,
+    parse_gemini_response, test_gemini_connection, test_gemini_connection_with_base,
 };
 pub use health_report::{
     ErrorCategory, SanitizedCoverageWarning, SanitizedHealthReport, SanitizedPlatformHealth,
