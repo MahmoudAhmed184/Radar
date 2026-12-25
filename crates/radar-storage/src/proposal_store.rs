@@ -600,104 +600,120 @@ fn row_to_sync_state(r: &rusqlite::Row<'_>) -> rusqlite::Result<ProposalSyncStat
     })
 }
 
+pub(crate) fn get_ai_settings_conn(conn: &Connection) -> Result<AiSettings, StorageError> {
+    conn.query_row(
+        "SELECT default_execution_mode, default_bridge_target, auto_click_generate,
+                gemini_model_id, gemini_base_url, gemini_thinking_level, gemini_temperature,
+                gemini_temperature_enabled, gemini_max_output_tokens, gemini_max_tokens_enabled,
+                gemini_privacy_confirmed, bridge_enabled, bridge_port, bridge_pinned_origin
+         FROM ai_settings WHERE id = 1",
+        [],
+        |r| {
+            let mode_raw: String = r.get(0)?;
+            let target_raw: String = r.get(1)?;
+            let model_raw: String = r.get(3)?;
+            let base_raw: Option<String> = r.get(4)?;
+            let thinking_raw: String = r.get(5)?;
+            let temp_val: f64 = r.get(6)?;
+            let temp_enabled: bool = r.get::<_, i64>(7)? != 0;
+            let max_tok: i64 = r.get(8)?;
+            let max_tok_enabled: bool = r.get::<_, i64>(9)? != 0;
+            let port: i64 = r.get(12)?;
+            Ok(AiSettings {
+                default_execution_mode: ExecutionMode::from_str(&mode_raw)
+                    .unwrap_or(ExecutionMode::WebBridge),
+                default_bridge_target: BridgeTarget::from_str(&target_raw)
+                    .unwrap_or(BridgeTarget::Claude),
+                auto_click_generate: r.get::<_, i64>(2)? != 0,
+                gemini_model_id: if model_raw.trim().is_empty() {
+                    DEFAULT_GEMINI_MODEL_ID.to_string()
+                } else {
+                    model_raw
+                },
+                gemini_base_url: radar_core::normalize_custom_base_url(base_raw.as_deref()),
+                gemini_thinking_level: ThinkingLevel::from_str(&thinking_raw)
+                    .unwrap_or(ThinkingLevel::Low),
+                gemini_temperature: temp_enabled.then(|| temp_val.clamp(0.0, 2.0)),
+                gemini_max_output_tokens: max_tok_enabled.then(|| {
+                    u32::try_from(max_tok.clamp(16, 65_536))
+                        .unwrap_or(GEMINI_DEFAULT_MAX_OUTPUT_TOKENS)
+                }),
+                gemini_privacy_confirmed: r.get::<_, i64>(10)? != 0,
+                bridge_enabled: r.get::<_, i64>(11)? != 0,
+                bridge_port: u16::try_from(port.clamp(1, 65535)).unwrap_or(8788),
+                bridge_pinned_origin: r.get(13)?,
+            })
+        },
+    )
+    .map_err(StorageError::from)
+}
+
+pub(crate) fn update_ai_settings_conn(
+    conn: &Connection,
+    s: &AiSettings,
+) -> Result<(), StorageError> {
+    let model_id = if s.gemini_model_id.trim().is_empty() {
+        DEFAULT_GEMINI_MODEL_ID
+    } else {
+        s.gemini_model_id.trim()
+    };
+    let base_url = radar_core::normalize_custom_base_url(s.gemini_base_url.as_deref());
+    let (temp_enabled, temp_val) = match s.gemini_temperature {
+        Some(t) => (1_i64, t.clamp(0.0, 2.0)),
+        None => (0_i64, 0.4),
+    };
+    let (max_tok_enabled, max_tok_val) = match s.gemini_max_output_tokens {
+        Some(m) => (1_i64, i64::from(m.clamp(16, 65_536))),
+        None => (0_i64, i64::from(GEMINI_DEFAULT_MAX_OUTPUT_TOKENS)),
+    };
+    conn.execute(
+        "UPDATE ai_settings SET
+            default_execution_mode = ?1,
+            default_bridge_target = ?2,
+            auto_click_generate = ?3,
+            gemini_model_id = ?4,
+            gemini_base_url = ?5,
+            gemini_thinking_level = ?6,
+            gemini_temperature = ?7,
+            gemini_temperature_enabled = ?8,
+            gemini_max_output_tokens = ?9,
+            gemini_max_tokens_enabled = ?10,
+            gemini_privacy_confirmed = ?11,
+            bridge_enabled = ?12,
+            bridge_port = ?13,
+            bridge_pinned_origin = ?14
+         WHERE id = 1",
+        params![
+            s.default_execution_mode.as_str(),
+            s.default_bridge_target.as_str(),
+            s.auto_click_generate as i64,
+            model_id,
+            base_url,
+            s.gemini_thinking_level.as_str(),
+            temp_val,
+            temp_enabled,
+            max_tok_val,
+            max_tok_enabled,
+            s.gemini_privacy_confirmed as i64,
+            s.bridge_enabled as i64,
+            i64::from(s.bridge_port.max(1)),
+            s.bridge_pinned_origin,
+        ],
+    )?;
+    Ok(())
+}
+
 impl DesktopStore {
     // --- Drafting and bridge settings (zero secrets in SQLite) ---
 
     pub fn get_ai_settings(&self) -> Result<AiSettings, StorageError> {
         let conn = self.conn.lock().expect("desktop db mutex poisoned");
-        conn.query_row(
-            "SELECT default_execution_mode, default_bridge_target, auto_click_generate,
-                    gemini_model_id, gemini_thinking_level, gemini_temperature,
-                    gemini_temperature_enabled, gemini_max_output_tokens, gemini_max_tokens_enabled,
-                    gemini_privacy_confirmed, bridge_enabled, bridge_port, bridge_pinned_origin
-             FROM ai_settings WHERE id = 1",
-            [],
-            |r| {
-                let mode_raw: String = r.get(0)?;
-                let target_raw: String = r.get(1)?;
-                let model_raw: String = r.get(3)?;
-                let thinking_raw: String = r.get(4)?;
-                let temp_val: f64 = r.get(5)?;
-                let temp_enabled: bool = r.get::<_, i64>(6)? != 0;
-                let max_tok: i64 = r.get(7)?;
-                let max_tok_enabled: bool = r.get::<_, i64>(8)? != 0;
-                let port: i64 = r.get(11)?;
-                Ok(AiSettings {
-                    default_execution_mode: ExecutionMode::from_str(&mode_raw)
-                        .unwrap_or(ExecutionMode::WebBridge),
-                    default_bridge_target: BridgeTarget::from_str(&target_raw)
-                        .unwrap_or(BridgeTarget::Claude),
-                    auto_click_generate: r.get::<_, i64>(2)? != 0,
-                    gemini_model_id: if model_raw.trim().is_empty() {
-                        DEFAULT_GEMINI_MODEL_ID.to_string()
-                    } else {
-                        model_raw
-                    },
-                    gemini_thinking_level: ThinkingLevel::from_str(&thinking_raw)
-                        .unwrap_or(ThinkingLevel::Low),
-                    gemini_temperature: temp_enabled.then(|| temp_val.clamp(0.0, 2.0)),
-                    gemini_max_output_tokens: max_tok_enabled.then(|| {
-                        u32::try_from(max_tok.clamp(16, 65_536))
-                            .unwrap_or(GEMINI_DEFAULT_MAX_OUTPUT_TOKENS)
-                    }),
-                    gemini_privacy_confirmed: r.get::<_, i64>(9)? != 0,
-                    bridge_enabled: r.get::<_, i64>(10)? != 0,
-                    bridge_port: u16::try_from(port.clamp(1, 65535)).unwrap_or(8788),
-                    bridge_pinned_origin: r.get(12)?,
-                })
-            },
-        )
-        .map_err(StorageError::from)
+        get_ai_settings_conn(&conn)
     }
 
     pub fn update_ai_settings(&self, s: &AiSettings) -> Result<(), StorageError> {
-        let model_id = if s.gemini_model_id.trim().is_empty() {
-            DEFAULT_GEMINI_MODEL_ID
-        } else {
-            s.gemini_model_id.trim()
-        };
-        let (temp_enabled, temp_val) = match s.gemini_temperature {
-            Some(t) => (1_i64, t.clamp(0.0, 2.0)),
-            None => (0_i64, 0.4),
-        };
-        let (max_tok_enabled, max_tok_val) = match s.gemini_max_output_tokens {
-            Some(m) => (1_i64, i64::from(m.clamp(16, 65_536))),
-            None => (0_i64, i64::from(GEMINI_DEFAULT_MAX_OUTPUT_TOKENS)),
-        };
         let conn = self.conn.lock().expect("desktop db mutex poisoned");
-        conn.execute(
-            "UPDATE ai_settings SET
-                default_execution_mode = ?1,
-                default_bridge_target = ?2,
-                auto_click_generate = ?3,
-                gemini_model_id = ?4,
-                gemini_thinking_level = ?5,
-                gemini_temperature = ?6,
-                gemini_temperature_enabled = ?7,
-                gemini_max_output_tokens = ?8,
-                gemini_max_tokens_enabled = ?9,
-                gemini_privacy_confirmed = ?10,
-                bridge_enabled = ?11,
-                bridge_port = ?12,
-                bridge_pinned_origin = ?13
-             WHERE id = 1",
-            params![
-                s.default_execution_mode.as_str(),
-                s.default_bridge_target.as_str(),
-                s.auto_click_generate as i64,
-                model_id,
-                s.gemini_thinking_level.as_str(),
-                temp_val,
-                temp_enabled,
-                max_tok_val,
-                max_tok_enabled,
-                s.gemini_privacy_confirmed as i64,
-                s.bridge_enabled as i64,
-                i64::from(s.bridge_port.max(1)),
-                s.bridge_pinned_origin,
-            ],
-        )?;
-        Ok(())
+        update_ai_settings_conn(&conn, s)
     }
 
     pub fn get_last_used_template_id(&self) -> Result<Option<i64>, StorageError> {

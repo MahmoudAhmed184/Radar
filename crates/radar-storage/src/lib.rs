@@ -1,4 +1,5 @@
 pub mod analytics;
+mod consent_store;
 pub mod data_management;
 pub mod desktop_store;
 mod persona_store;
