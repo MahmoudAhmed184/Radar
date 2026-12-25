@@ -4,6 +4,7 @@ pub mod desktop_store;
 mod persona_store;
 mod prefill_store;
 mod proposal_store;
+mod scoring_store;
 pub mod search;
 pub mod server_store;
 mod tracking_store;
@@ -24,6 +25,7 @@ pub use desktop_store::{
 };
 pub use persona_store::PersonaError;
 pub use prefill_store::{PrefillProposalLookup, QueuePrefillDraftParams, QueuePrefillResult};
+pub use scoring_store::DraftSaveOutcome;
 pub use search::{
     Fts5TableSpec, ParsedSearchQuery, append_fts5_search_predicates, build_search_text_norm,
     escape_fts5_literal, escape_like_literal, parse_search_query,

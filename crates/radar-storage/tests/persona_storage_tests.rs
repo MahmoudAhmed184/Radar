@@ -99,6 +99,7 @@ fn migrates_legacy_freelancer_profile_bio_into_default_persona_once() {
         conn.execute_batch(
             "DELETE FROM freelancer_personas;
              DROP TABLE freelancer_personas;
+             DROP TABLE IF EXISTS freelancer_profile;
              CREATE TABLE freelancer_profile (
                  id INTEGER PRIMARY KEY CHECK (id = 1),
                  bio TEXT,

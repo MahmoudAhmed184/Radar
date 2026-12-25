@@ -1,0 +1,1110 @@
+use crate::{DesktopStore, StorageError, fmt_dt, parse_dt};
+use chrono::{DateTime, Utc};
+use radar_core::{
+    ApplyAuditEntry, ApplyDecisionKind, ApplyDecisionRecord, ApplyPolicy, CachedClientProfile,
+    ClientMetrics, ClientProfileCacheStatus, FreelancerProfile, MAX_AUDIT_EXCERPT_CHARS, Platform,
+    ProposalDraft, ProposalSyncState, ScoreSubScores, Stage1GateFailure, cairo_day_bounds_utc,
+    format_utc_secs, redact_and_bound_excerpt, truncate_utc_secs,
+};
+use rusqlite::{Connection, OptionalExtension, params};
+use std::collections::BTreeMap;
+use std::str::FromStr;
+
+/// Result of attempting to save or regenerate a Stage 2b draft with `user_edited` protection.
+#[derive(Debug, Clone, PartialEq)]
+pub enum DraftSaveOutcome {
+    Saved(Box<ProposalDraft>),
+    BlockedByUserEdit { existing_draft_id: i64 },
+}
+
+/// Transactional additive migration `v16 -> v17` for `#23` (ADR 0001 C2/C3/C4/C7):
+/// - `client_profiles_cache` (local positive/negative TTL cache)
+/// - `freelancer_profile` (global hard-gate fields ONLY — zero `bio` column)
+/// - `apply_policies` (prefill-only — zero auto-submit/risk-ack/submission-locks, split three-state defaults)
+/// - `apply_decisions` (cached Stage 1 + Stage 2a outcomes keyed by `(job_id, rules_version, profile_version)`)
+/// - `apply_audit_log` (append-only, redacted bounded excerpts, `style_example_ids_json`)
+pub(crate) fn migrate_v16_to_v17(conn: &mut Connection) -> Result<(), StorageError> {
+    let version: i64 = conn.query_row("PRAGMA user_version;", [], |r| r.get(0))?;
+    if version >= 17 {
+        return Ok(());
+    }
+    let tx = conn.transaction()?;
+    let now = format_utc_secs(truncate_utc_secs(Utc::now()));
+
+    // If a pre-v16 legacy `freelancer_profile` table (e.g. with deprecated `bio`) exists,
+    // `v15 -> v16` already migrated its bio/language into `freelancer_personas`. Rebuild the
+    // table cleanly into the v17 bio-free hard-gate schema.
+    let fp_cols: Vec<String> = {
+        let mut stmt = tx.prepare("PRAGMA table_info(freelancer_profile)")?;
+        stmt.query_map([], |r| r.get::<_, String>(1))?
+            .collect::<Result<Vec<_>, _>>()?
+    };
+    if !fp_cols.is_empty()
+        && (!fp_cols.iter().any(|c| c == "profile_version")
+            || fp_cols.iter().any(|c| c.eq_ignore_ascii_case("bio")))
+    {
+        tx.execute("DROP TABLE freelancer_profile", [])?;
+    }
+
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS client_profiles_cache (
+            platform TEXT NOT NULL,
+            client_id TEXT NOT NULL,
+            profile_json TEXT,
+            status TEXT NOT NULL CHECK (status IN ('ok', 'not_found', 'error')),
+            last_http_status INTEGER,
+            fetched_at TEXT NOT NULL,
+            expires_at TEXT NOT NULL,
+            error_message TEXT,
+            PRIMARY KEY (platform, client_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_client_profiles_cache_expires
+            ON client_profiles_cache(expires_at);
+
+        CREATE TABLE IF NOT EXISTS freelancer_profile (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            min_budget REAL,
+            max_budget REAL,
+            min_delivery_days INTEGER,
+            max_delivery_days INTEGER,
+            target_skills_json TEXT NOT NULL DEFAULT '[]',
+            preferred_languages_json TEXT NOT NULL DEFAULT '[\"ar\",\"en\"]',
+            available INTEGER NOT NULL DEFAULT 1,
+            active_project_cap INTEGER NOT NULL DEFAULT 3,
+            khamsat_categories_json TEXT NOT NULL DEFAULT '[]',
+            hard_exclusions_json TEXT NOT NULL DEFAULT '[]',
+            profile_version INTEGER NOT NULL DEFAULT 1,
+            updated_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS apply_policies (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            rules_version INTEGER NOT NULL DEFAULT 1,
+            min_llm_score INTEGER NOT NULL DEFAULT 80,
+            draft_threshold INTEGER NOT NULL DEFAULT 65,
+            credit_floor INTEGER NOT NULL DEFAULT 5,
+            active_project_limit INTEGER NOT NULL DEFAULT 3,
+            daily_cap_cairo INTEGER NOT NULL DEFAULT 3,
+            cooldown_base_secs INTEGER NOT NULL DEFAULT 180,
+            min_hiring_rate REAL NOT NULL DEFAULT 40.0,
+            min_account_age_days INTEGER NOT NULL DEFAULT 30,
+            max_open_projects INTEGER,
+            max_in_progress_projects INTEGER,
+            max_ongoing_communications INTEGER,
+            max_offers INTEGER,
+            allow_new_client_metrics INTEGER NOT NULL DEFAULT 1,
+            allow_missing_client_metrics INTEGER NOT NULL DEFAULT 1,
+            allow_missing_budget INTEGER NOT NULL DEFAULT 1,
+            system_prompt_id INTEGER REFERENCES system_prompts(id) ON DELETE SET NULL,
+            style_example_limit INTEGER NOT NULL DEFAULT 3,
+            max_example_chars INTEGER NOT NULL DEFAULT 6000,
+            quota_stale_hours INTEGER NOT NULL DEFAULT 24,
+            global_paused INTEGER NOT NULL DEFAULT 0,
+            pause_reason TEXT,
+            updated_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS apply_decisions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            job_id INTEGER NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+            rules_version INTEGER NOT NULL,
+            profile_version INTEGER NOT NULL,
+            stage1_passed INTEGER NOT NULL,
+            gate_failures_json TEXT NOT NULL DEFAULT '[]',
+            score INTEGER,
+            sub_scores_json TEXT,
+            decision TEXT NOT NULL CHECK (decision IN ('apply', 'review', 'skip')),
+            rationale TEXT,
+            risk_flags_json TEXT NOT NULL DEFAULT '[]',
+            suggested_bid REAL,
+            suggested_days INTEGER,
+            model_name TEXT,
+            evaluated_at TEXT NOT NULL,
+            UNIQUE(job_id, rules_version, profile_version)
+        );
+        CREATE INDEX IF NOT EXISTS idx_apply_decisions_job_latest
+            ON apply_decisions(job_id, evaluated_at DESC, id DESC);
+
+        CREATE TABLE IF NOT EXISTS apply_audit_log (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            job_key TEXT NOT NULL,
+            stage_reached TEXT NOT NULL,
+            gate_failure_reasons_json TEXT NOT NULL DEFAULT '[]',
+            client_metrics_snapshot_json TEXT,
+            profile_version INTEGER NOT NULL,
+            rules_version INTEGER NOT NULL,
+            llm_model TEXT,
+            score INTEGER,
+            rationale TEXT,
+            prompt_excerpt TEXT,
+            response_excerpt TEXT,
+            system_prompt_id INTEGER,
+            style_example_ids_json TEXT NOT NULL DEFAULT '[]',
+            linter_flags_json TEXT NOT NULL DEFAULT '[]',
+            action_taken TEXT NOT NULL,
+            credit_balance_before INTEGER,
+            credit_balance_after INTEGER,
+            error_code TEXT,
+            occurred_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_apply_audit_log_occurred
+            ON apply_audit_log(occurred_at DESC, id DESC);",
+    )?;
+
+    tx.execute(
+        "INSERT OR IGNORE INTO freelancer_profile (
+            id, min_budget, max_budget, min_delivery_days, max_delivery_days,
+            target_skills_json, preferred_languages_json, available, active_project_cap,
+            khamsat_categories_json, hard_exclusions_json, profile_version, updated_at
+         ) VALUES (
+            1, 25.0, NULL, 1, 90,
+            '[]', '[\"ar\",\"en\"]', 1, 3,
+            '[]', '[]', 1, ?1
+         )",
+        params![now],
+    )?;
+
+    let default_sys_id: Option<i64> = tx
+        .query_row(
+            "SELECT id FROM system_prompts WHERE is_default = 1 ORDER BY id ASC LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+
+    tx.execute(
+        "INSERT OR IGNORE INTO apply_policies (
+            id, rules_version, min_llm_score, draft_threshold, credit_floor,
+            active_project_limit, daily_cap_cairo, cooldown_base_secs,
+            min_hiring_rate, min_account_age_days,
+            max_open_projects, max_in_progress_projects, max_ongoing_communications, max_offers,
+            allow_new_client_metrics, allow_missing_client_metrics, allow_missing_budget,
+            system_prompt_id, style_example_limit, max_example_chars, quota_stale_hours,
+            global_paused, pause_reason, updated_at
+         ) VALUES (
+            1, 1, 80, 65, 5,
+            3, 3, 180,
+            40.0, 30,
+            NULL, NULL, NULL, NULL,
+            1, 1, 1,
+            ?1, 3, 6000, 24,
+            0, NULL, ?2
+         )",
+        params![default_sys_id, now],
+    )?;
+
+    tx.pragma_update(None, "user_version", 17_i64)?;
+    tx.commit()?;
+    Ok(())
+}
+
+impl DesktopStore {
+    // --- Lazy client profile cache (`client_profiles_cache`) ---
+
+    pub fn get_cached_client_profile(
+        &self,
+        platform: Platform,
+        client_id: &str,
+    ) -> Result<Option<CachedClientProfile>, StorageError> {
+        let conn = self.conn.lock().expect("desktop db mutex poisoned");
+        conn.query_row(
+            "SELECT platform, client_id, profile_json, status, last_http_status,
+                    fetched_at, expires_at, error_message
+             FROM client_profiles_cache
+             WHERE platform = ?1 AND client_id = ?2",
+            params![platform.as_str(), client_id.trim()],
+            row_to_cached_profile,
+        )
+        .optional()
+        .map_err(StorageError::from)
+    }
+
+    pub fn get_fresh_client_profile(
+        &self,
+        platform: Platform,
+        client_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Option<CachedClientProfile>, StorageError> {
+        let Some(entry) = self.get_cached_client_profile(platform, client_id)? else {
+            return Ok(None);
+        };
+        Ok(entry.is_fresh(now).then_some(entry))
+    }
+
+    pub fn upsert_cached_client_profile(
+        &self,
+        entry: &CachedClientProfile,
+    ) -> Result<(), StorageError> {
+        let conn = self.conn.lock().expect("desktop db mutex poisoned");
+        let profile_json = entry
+            .profile
+            .as_ref()
+            .and_then(ClientMetrics::to_json_if_non_empty);
+        let fetched = format_utc_secs(truncate_utc_secs(entry.fetched_at));
+        let expires = format_utc_secs(truncate_utc_secs(entry.expires_at));
+        conn.execute(
+            "INSERT INTO client_profiles_cache (
+                platform, client_id, profile_json, status, last_http_status,
+                fetched_at, expires_at, error_message
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(platform, client_id) DO UPDATE SET
+                profile_json = excluded.profile_json,
+                status = excluded.status,
+                last_http_status = excluded.last_http_status,
+                fetched_at = excluded.fetched_at,
+                expires_at = excluded.expires_at,
+                error_message = excluded.error_message",
+            params![
+                entry.platform.as_str(),
+                entry.client_id.trim(),
+                profile_json,
+                entry.status.as_str(),
+                entry.last_http_status.map(i64::from),
+                fetched,
+                expires,
+                entry.error_message,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn purge_expired_client_profiles(&self, now: DateTime<Utc>) -> Result<usize, StorageError> {
+        let conn = self.conn.lock().expect("desktop db mutex poisoned");
+        let cutoff = format_utc_secs(truncate_utc_secs(now));
+        let deleted = conn.execute(
+            "DELETE FROM client_profiles_cache WHERE expires_at <= ?1",
+            params![cutoff],
+        )?;
+        Ok(deleted)
+    }
+
+    // --- Freelancer profile (global hard-gate fields ONLY — zero `bio`) ---
+
+    pub fn get_freelancer_profile(&self) -> Result<FreelancerProfile, StorageError> {
+        let conn = self.conn.lock().expect("desktop db mutex poisoned");
+        get_freelancer_profile_conn(&conn)
+    }
+
+    pub fn save_freelancer_profile(
+        &self,
+        profile: &FreelancerProfile,
+        now: DateTime<Utc>,
+    ) -> Result<FreelancerProfile, StorageError> {
+        if let (Some(lo), Some(hi)) = (profile.min_budget, profile.max_budget)
+            && lo > hi
+        {
+            return Err(StorageError::Validation(
+                "Minimum budget cannot exceed maximum budget.".into(),
+            ));
+        }
+        if let Some(lo) = profile.min_budget
+            && (!lo.is_finite() || lo < 0.0)
+        {
+            return Err(StorageError::Validation(
+                "Minimum budget must be a non-negative number.".into(),
+            ));
+        }
+        if let Some(hi) = profile.max_budget
+            && (!hi.is_finite() || hi <= 0.0)
+        {
+            return Err(StorageError::Validation(
+                "Maximum budget must be positive.".into(),
+            ));
+        }
+        if let (Some(lo), Some(hi)) = (profile.min_delivery_days, profile.max_delivery_days)
+            && lo > hi
+        {
+            return Err(StorageError::Validation(
+                "Minimum delivery days cannot exceed maximum delivery days.".into(),
+            ));
+        }
+
+        let mut conn = self.conn.lock().expect("desktop db mutex poisoned");
+        let tx = conn.transaction()?;
+        let cur_ver: i64 = tx.query_row(
+            "SELECT profile_version FROM freelancer_profile WHERE id = 1",
+            [],
+            |r| r.get(0),
+        )?;
+        let next_ver = cur_ver.saturating_add(1);
+        let ts = truncate_utc_secs(now);
+        let ts_str = format_utc_secs(ts);
+
+        let skills_json = serde_json::to_string(&profile.target_skills)?;
+        let langs_json = serde_json::to_string(&profile.preferred_languages)?;
+        let khamsat_json = serde_json::to_string(&profile.khamsat_categories)?;
+        let excl_json = serde_json::to_string(&profile.hard_exclusions)?;
+
+        tx.execute(
+            "UPDATE freelancer_profile SET
+                min_budget = ?1,
+                max_budget = ?2,
+                min_delivery_days = ?3,
+                max_delivery_days = ?4,
+                target_skills_json = ?5,
+                preferred_languages_json = ?6,
+                available = ?7,
+                active_project_cap = ?8,
+                khamsat_categories_json = ?9,
+                hard_exclusions_json = ?10,
+                profile_version = ?11,
+                updated_at = ?12
+             WHERE id = 1",
+            params![
+                profile.min_budget,
+                profile.max_budget,
+                profile.min_delivery_days.map(i64::from),
+                profile.max_delivery_days.map(i64::from),
+                skills_json,
+                langs_json,
+                i64::from(profile.available),
+                i64::from(profile.active_project_cap.max(1)),
+                khamsat_json,
+                excl_json,
+                next_ver,
+                ts_str,
+            ],
+        )?;
+        tx.commit()?;
+
+        let mut saved = profile.clone();
+        saved.active_project_cap = saved.active_project_cap.max(1);
+        saved.profile_version = next_ver;
+        saved.updated_at = ts;
+        Ok(saved)
+    }
+
+    // --- Prefill-only apply policies (`apply_policies`) ---
+
+    pub fn get_apply_policy(&self) -> Result<ApplyPolicy, StorageError> {
+        let conn = self.conn.lock().expect("desktop db mutex poisoned");
+        get_apply_policy_conn(&conn)
+    }
+
+    pub fn save_apply_policy(
+        &self,
+        policy: &ApplyPolicy,
+        now: DateTime<Utc>,
+    ) -> Result<ApplyPolicy, StorageError> {
+        if policy.min_llm_score > 100 || policy.draft_threshold > 100 {
+            return Err(StorageError::Validation(
+                "Score thresholds must be between 0 and 100.".into(),
+            ));
+        }
+        if !policy.min_hiring_rate.is_finite() || !(0.0..=100.0).contains(&policy.min_hiring_rate) {
+            return Err(StorageError::Validation(
+                "Minimum hiring rate must be between 0 and 100.".into(),
+            ));
+        }
+
+        let mut conn = self.conn.lock().expect("desktop db mutex poisoned");
+        let tx = conn.transaction()?;
+        let cur_ver: i64 = tx.query_row(
+            "SELECT rules_version FROM apply_policies WHERE id = 1",
+            [],
+            |r| r.get(0),
+        )?;
+        let next_ver = cur_ver.saturating_add(1);
+        let ts = truncate_utc_secs(now);
+        let ts_str = format_utc_secs(ts);
+
+        tx.execute(
+            "UPDATE apply_policies SET
+                rules_version = ?1,
+                min_llm_score = ?2,
+                draft_threshold = ?3,
+                credit_floor = ?4,
+                active_project_limit = ?5,
+                daily_cap_cairo = ?6,
+                cooldown_base_secs = ?7,
+                min_hiring_rate = ?8,
+                min_account_age_days = ?9,
+                max_open_projects = ?10,
+                max_in_progress_projects = ?11,
+                max_ongoing_communications = ?12,
+                max_offers = ?13,
+                allow_new_client_metrics = ?14,
+                allow_missing_client_metrics = ?15,
+                allow_missing_budget = ?16,
+                system_prompt_id = ?17,
+                style_example_limit = ?18,
+                max_example_chars = ?19,
+                quota_stale_hours = ?20,
+                global_paused = ?21,
+                pause_reason = ?22,
+                updated_at = ?23
+             WHERE id = 1",
+            params![
+                next_ver,
+                i64::from(policy.min_llm_score),
+                i64::from(policy.draft_threshold),
+                i64::from(policy.credit_floor),
+                i64::from(policy.active_project_limit.max(1)),
+                i64::from(policy.daily_cap_cairo),
+                i64::from(policy.cooldown_base_secs),
+                policy.min_hiring_rate,
+                i64::from(policy.min_account_age_days),
+                policy.max_open_projects.map(i64::from),
+                policy.max_in_progress_projects.map(i64::from),
+                policy.max_ongoing_communications.map(i64::from),
+                policy.max_offers.map(i64::from),
+                i64::from(policy.allow_new_client_metrics),
+                i64::from(policy.allow_missing_client_metrics),
+                i64::from(policy.allow_missing_budget),
+                policy.system_prompt_id,
+                i64::from(policy.style_example_limit.clamp(1, 10)),
+                policy.max_example_chars.clamp(500, 20_000) as i64,
+                i64::from(policy.quota_stale_hours),
+                i64::from(policy.global_paused),
+                policy.pause_reason,
+                ts_str,
+            ],
+        )?;
+        tx.commit()?;
+
+        let mut saved = policy.clone();
+        saved.rules_version = next_ver;
+        saved.active_project_limit = saved.active_project_limit.max(1);
+        saved.style_example_limit = saved.style_example_limit.clamp(1, 10);
+        saved.max_example_chars = saved.max_example_chars.clamp(500, 20_000);
+        saved.updated_at = ts;
+        Ok(saved)
+    }
+
+    /// Updates global pause status without bumping `rules_version`, preserving Stage 2a decision caches.
+    pub fn set_apply_policy_paused(
+        &self,
+        paused: bool,
+        reason: Option<&str>,
+        now: DateTime<Utc>,
+    ) -> Result<ApplyPolicy, StorageError> {
+        let conn = self.conn.lock().expect("desktop db mutex poisoned");
+        let ts_str = format_utc_secs(truncate_utc_secs(now));
+        let clean_reason = if paused {
+            reason
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+        } else {
+            None
+        };
+        conn.execute(
+            "UPDATE apply_policies SET global_paused = ?1, pause_reason = ?2, updated_at = ?3 WHERE id = 1",
+            params![i64::from(paused), clean_reason, ts_str],
+        )?;
+        get_apply_policy_conn(&conn)
+    }
+
+    // --- Reuse `#13` `proposal_sync_state` for manual / DOM-readback account quota ---
+
+    pub fn update_account_quota_readback(
+        &self,
+        platform: Platform,
+        available_bids: Option<u32>,
+        active_projects_count: Option<u32>,
+        observed_at: DateTime<Utc>,
+    ) -> Result<ProposalSyncState, StorageError> {
+        let ts = format_utc_secs(truncate_utc_secs(observed_at));
+        {
+            let conn = self.conn.lock().expect("desktop db mutex poisoned");
+            conn.execute(
+                "INSERT OR IGNORE INTO proposal_sync_state (platform, auth_status) VALUES (?1, 'not_connected')",
+                params![platform.as_str()],
+            )?;
+            conn.execute(
+                "UPDATE proposal_sync_state SET
+                    available_bids = COALESCE(?1, available_bids),
+                    active_projects_count = COALESCE(?2, active_projects_count),
+                    quota_fetched_at = ?3,
+                    quota_warning = NULL
+                 WHERE platform = ?4",
+                params![
+                    available_bids.map(i64::from),
+                    active_projects_count.map(i64::from),
+                    ts,
+                    platform.as_str(),
+                ],
+            )?;
+        }
+        self.get_proposal_sync_state(platform)
+    }
+
+    /// Counts submitted proposals and prefilled drafts for `platform` in `now`'s `Africa/Cairo`
+    /// calendar day (DST-safe via `cairo_day_bounds_utc`).
+    pub fn count_cairo_day_actions(
+        &self,
+        platform: Platform,
+        now: DateTime<Utc>,
+    ) -> Result<u32, StorageError> {
+        let Some((start, end)) = cairo_day_bounds_utc(now) else {
+            return Ok(0);
+        };
+        let start_s = format_utc_secs(start);
+        let end_s = format_utc_secs(end);
+        let conn = self.conn.lock().expect("desktop db mutex poisoned");
+        let prop_count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM proposals
+             WHERE platform = ?1 AND submitted_at IS NOT NULL
+               AND submitted_at >= ?2 AND submitted_at < ?3",
+            params![platform.as_str(), start_s, end_s],
+            |r| r.get(0),
+        )?;
+        let prefill_count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM drafts
+             WHERE platform = ?1 AND status = 'prefilled'
+               AND updated_at >= ?2 AND updated_at < ?3",
+            params![platform.as_str(), start_s, end_s],
+            |r| r.get(0),
+        )?;
+        Ok((prop_count.max(0) + prefill_count.max(0)) as u32)
+    }
+
+    /// Returns the most recent submission or prefill timestamp on `platform` for cooldown enforcement.
+    pub fn latest_platform_action_at(
+        &self,
+        platform: Platform,
+    ) -> Result<Option<DateTime<Utc>>, StorageError> {
+        let conn = self.conn.lock().expect("desktop db mutex poisoned");
+        let latest_prop: Option<String> = conn
+            .query_row(
+                "SELECT MAX(submitted_at) FROM proposals WHERE platform = ?1",
+                params![platform.as_str()],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
+        let latest_prefill: Option<String> = conn
+            .query_row(
+                "SELECT MAX(updated_at) FROM drafts WHERE platform = ?1 AND status = 'prefilled'",
+                params![platform.as_str()],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
+        Ok(match (parse_dt(latest_prop), parse_dt(latest_prefill)) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        })
+    }
+
+    // --- Stage 1 + Stage 2a cached decisions (`apply_decisions`) ---
+
+    pub fn get_cached_apply_decision(
+        &self,
+        job_id: i64,
+        rules_version: i64,
+        profile_version: i64,
+    ) -> Result<Option<ApplyDecisionRecord>, StorageError> {
+        let conn = self.conn.lock().expect("desktop db mutex poisoned");
+        conn.query_row(
+            "SELECT id, job_id, rules_version, profile_version, stage1_passed, gate_failures_json,
+                    score, sub_scores_json, decision, rationale, risk_flags_json,
+                    suggested_bid, suggested_days, model_name, evaluated_at
+             FROM apply_decisions
+             WHERE job_id = ?1 AND rules_version = ?2 AND profile_version = ?3",
+            params![job_id, rules_version, profile_version],
+            row_to_decision,
+        )
+        .optional()
+        .map_err(StorageError::from)
+    }
+
+    pub fn get_latest_apply_decision(
+        &self,
+        job_id: i64,
+    ) -> Result<Option<ApplyDecisionRecord>, StorageError> {
+        let conn = self.conn.lock().expect("desktop db mutex poisoned");
+        conn.query_row(
+            "SELECT id, job_id, rules_version, profile_version, stage1_passed, gate_failures_json,
+                    score, sub_scores_json, decision, rationale, risk_flags_json,
+                    suggested_bid, suggested_days, model_name, evaluated_at
+             FROM apply_decisions
+             WHERE job_id = ?1
+             ORDER BY evaluated_at DESC, id DESC
+             LIMIT 1",
+            params![job_id],
+            row_to_decision,
+        )
+        .optional()
+        .map_err(StorageError::from)
+    }
+
+    pub fn list_latest_apply_decisions(
+        &self,
+    ) -> Result<BTreeMap<i64, ApplyDecisionRecord>, StorageError> {
+        let conn = self.conn.lock().expect("desktop db mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT id, job_id, rules_version, profile_version, stage1_passed, gate_failures_json,
+                    score, sub_scores_json, decision, rationale, risk_flags_json,
+                    suggested_bid, suggested_days, model_name, evaluated_at
+             FROM apply_decisions
+             ORDER BY evaluated_at DESC, id DESC",
+        )?;
+        let rows = stmt.query_map([], row_to_decision)?;
+        let mut map = BTreeMap::new();
+        for row in rows {
+            let rec = row?;
+            map.entry(rec.job_id).or_insert(rec);
+        }
+        Ok(map)
+    }
+
+    pub fn upsert_apply_decision(
+        &self,
+        rec: &ApplyDecisionRecord,
+    ) -> Result<ApplyDecisionRecord, StorageError> {
+        let conn = self.conn.lock().expect("desktop db mutex poisoned");
+        let gate_json = serde_json::to_string(&rec.gate_failures)?;
+        let sub_json = rec
+            .sub_scores
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()?;
+        let risk_json = serde_json::to_string(&rec.risk_flags)?;
+        let evaluated_ts = truncate_utc_secs(rec.evaluated_at);
+        let evaluated_str = format_utc_secs(evaluated_ts);
+
+        conn.execute(
+            "INSERT INTO apply_decisions (
+                job_id, rules_version, profile_version, stage1_passed, gate_failures_json,
+                score, sub_scores_json, decision, rationale, risk_flags_json,
+                suggested_bid, suggested_days, model_name, evaluated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+             ON CONFLICT(job_id, rules_version, profile_version) DO UPDATE SET
+                stage1_passed = excluded.stage1_passed,
+                gate_failures_json = excluded.gate_failures_json,
+                score = excluded.score,
+                sub_scores_json = excluded.sub_scores_json,
+                decision = excluded.decision,
+                rationale = excluded.rationale,
+                risk_flags_json = excluded.risk_flags_json,
+                suggested_bid = excluded.suggested_bid,
+                suggested_days = excluded.suggested_days,
+                model_name = excluded.model_name,
+                evaluated_at = excluded.evaluated_at",
+            params![
+                rec.job_id,
+                rec.rules_version,
+                rec.profile_version,
+                i64::from(rec.stage1_passed),
+                gate_json,
+                rec.score.map(i64::from),
+                sub_json,
+                rec.decision.as_str(),
+                rec.rationale,
+                risk_json,
+                rec.suggested_bid,
+                rec.suggested_days.map(i64::from),
+                rec.model_name,
+                evaluated_str,
+            ],
+        )?;
+        let id: i64 = conn.query_row(
+            "SELECT id FROM apply_decisions
+             WHERE job_id = ?1 AND rules_version = ?2 AND profile_version = ?3",
+            params![rec.job_id, rec.rules_version, rec.profile_version],
+            |r| r.get(0),
+        )?;
+        let mut saved = rec.clone();
+        saved.id = id;
+        saved.evaluated_at = evaluated_ts;
+        Ok(saved)
+    }
+
+    // --- `user_edited` protection for Stage 2b drafting & regeneration ---
+
+    /// Saves or updates a generated draft for `draft.job_id` (or `draft.id`), refusing to
+    /// overwrite an existing row where `user_edited = 1` unless `allow_overwrite_user_edited` is true.
+    pub fn save_or_regenerate_draft(
+        &self,
+        draft: &ProposalDraft,
+        allow_overwrite_user_edited: bool,
+        now: DateTime<Utc>,
+    ) -> Result<DraftSaveOutcome, StorageError> {
+        let mut conn = self.conn.lock().expect("desktop db mutex poisoned");
+        let tx = conn.transaction()?;
+
+        let existing: Option<(i64, bool)> = if draft.id > 0 {
+            tx.query_row(
+                "SELECT id, user_edited != 0 FROM drafts WHERE id = ?1",
+                params![draft.id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?
+        } else if let Some(jid) = draft.job_id {
+            tx.query_row(
+                "SELECT id, user_edited != 0 FROM drafts
+                 WHERE job_id = ?1 AND status IN ('draft', 'final', 'queued')
+                 ORDER BY updated_at DESC, id DESC LIMIT 1",
+                params![jid],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?
+        } else {
+            None
+        };
+
+        if let Some((existing_id, was_edited)) = existing {
+            if was_edited && !allow_overwrite_user_edited {
+                return Ok(DraftSaveOutcome::BlockedByUserEdit {
+                    existing_draft_id: existing_id,
+                });
+            }
+            let ts = truncate_utc_secs(now);
+            let ts_str = format_utc_secs(ts);
+            let style_json = serde_json::to_string(&draft.style_example_ids)?;
+            let flags_json = serde_json::to_string(&draft.linter_flags)?;
+            tx.execute(
+                "UPDATE drafts SET
+                    system_prompt_id = ?1,
+                    draft_text = ?2,
+                    model_name = ?3,
+                    execution_mode = ?4,
+                    provider = ?5,
+                    prompt_snapshot = ?6,
+                    suggested_bid = ?7,
+                    suggested_days = ?8,
+                    currency = ?9,
+                    error_reason = ?10,
+                    user_edited = 0,
+                    style_example_ids_json = ?11,
+                    linter_flags_json = ?12,
+                    persona_id = ?13,
+                    persona_name = ?14,
+                    status = ?15,
+                    updated_at = ?16
+                 WHERE id = ?17",
+                params![
+                    draft.system_prompt_id,
+                    draft.draft_text,
+                    draft.model_name,
+                    draft.execution_mode.map(|m| m.as_str()),
+                    draft.provider,
+                    draft.prompt_snapshot,
+                    draft.suggested_bid,
+                    draft.suggested_days.map(i64::from),
+                    draft.currency,
+                    draft.error_reason,
+                    style_json,
+                    flags_json,
+                    draft.persona_id,
+                    draft.persona_name,
+                    draft.status.as_str(),
+                    ts_str,
+                    existing_id,
+                ],
+            )?;
+            tx.commit()?;
+            let mut saved = draft.clone();
+            saved.id = existing_id;
+            saved.user_edited = false;
+            saved.updated_at = ts;
+            return Ok(DraftSaveOutcome::Saved(Box::new(saved)));
+        }
+
+        let ts = truncate_utc_secs(now);
+        let ts_str = format_utc_secs(ts);
+        let style_json = serde_json::to_string(&draft.style_example_ids)?;
+        let flags_json = serde_json::to_string(&draft.linter_flags)?;
+        tx.execute(
+            "INSERT INTO drafts (
+                job_id, platform, external_job_id, system_prompt_id, template_id,
+                prompt_template_id, draft_text, model_name, execution_mode, provider,
+                prompt_snapshot, suggested_bid, suggested_days, currency, request_id,
+                error_reason, expires_at, user_edited, style_example_ids_json,
+                linter_flags_json, persona_id, persona_name, status, created_at, updated_at
+             ) VALUES (
+                ?1, ?2, ?3, ?4, ?5,
+                ?6, ?7, ?8, ?9, ?10,
+                ?11, ?12, ?13, ?14, ?15,
+                ?16, ?17, ?18, ?19,
+                ?20, ?21, ?22, ?23, ?24, ?24
+             )",
+            params![
+                draft.job_id,
+                draft.platform.as_str(),
+                draft.external_job_id,
+                draft.system_prompt_id,
+                draft.template_id,
+                draft.prompt_template_id,
+                draft.draft_text,
+                draft.model_name,
+                draft.execution_mode.map(|m| m.as_str()),
+                draft.provider,
+                draft.prompt_snapshot,
+                draft.suggested_bid,
+                draft.suggested_days.map(i64::from),
+                draft.currency,
+                draft.request_id,
+                draft.error_reason,
+                fmt_dt(draft.expires_at),
+                i64::from(draft.user_edited),
+                style_json,
+                flags_json,
+                draft.persona_id,
+                draft.persona_name,
+                draft.status.as_str(),
+                ts_str,
+            ],
+        )?;
+        let id = tx.last_insert_rowid();
+        tx.commit()?;
+        let mut saved = draft.clone();
+        saved.id = id;
+        saved.created_at = ts;
+        saved.updated_at = ts;
+        Ok(DraftSaveOutcome::Saved(Box::new(saved)))
+    }
+
+    // --- Append-only decision & prefill audit log (`apply_audit_log`) ---
+
+    /// Appends one immutable audit row, redacting secrets and bounding prompt/response excerpts.
+    pub fn append_apply_audit_log(&self, entry: &ApplyAuditEntry) -> Result<i64, StorageError> {
+        let conn = self.conn.lock().expect("desktop db mutex poisoned");
+        let gate_json = serde_json::to_string(&entry.gate_failure_reasons)?;
+        let style_json = serde_json::to_string(&entry.style_example_ids)?;
+        let flags_json = serde_json::to_string(&entry.linter_flags)?;
+        let prompt_excerpt = entry
+            .prompt_excerpt
+            .as_deref()
+            .map(|s| redact_and_bound_excerpt(s, MAX_AUDIT_EXCERPT_CHARS));
+        let response_excerpt = entry
+            .response_excerpt
+            .as_deref()
+            .map(|s| redact_and_bound_excerpt(s, MAX_AUDIT_EXCERPT_CHARS));
+        let occurred = format_utc_secs(truncate_utc_secs(entry.occurred_at));
+
+        conn.execute(
+            "INSERT INTO apply_audit_log (
+                job_key, stage_reached, gate_failure_reasons_json, client_metrics_snapshot_json,
+                profile_version, rules_version, llm_model, score, rationale,
+                prompt_excerpt, response_excerpt, system_prompt_id, style_example_ids_json,
+                linter_flags_json, action_taken, credit_balance_before, credit_balance_after,
+                error_code, occurred_at
+             ) VALUES (
+                ?1, ?2, ?3, ?4,
+                ?5, ?6, ?7, ?8, ?9,
+                ?10, ?11, ?12, ?13,
+                ?14, ?15, ?16, ?17,
+                ?18, ?19
+             )",
+            params![
+                entry.job_key,
+                entry.stage_reached,
+                gate_json,
+                entry.client_metrics_snapshot_json,
+                entry.profile_version,
+                entry.rules_version,
+                entry.llm_model,
+                entry.score.map(i64::from),
+                entry.rationale,
+                prompt_excerpt,
+                response_excerpt,
+                entry.system_prompt_id,
+                style_json,
+                flags_json,
+                entry.action_taken,
+                entry.credit_balance_before.map(i64::from),
+                entry.credit_balance_after.map(i64::from),
+                entry.error_code,
+                occurred,
+            ],
+        )?;
+        Ok(conn.last_insert_rowid())
+    }
+
+    pub fn list_apply_audit_log(&self, limit: usize) -> Result<Vec<ApplyAuditEntry>, StorageError> {
+        let conn = self.conn.lock().expect("desktop db mutex poisoned");
+        let cap = limit.clamp(1, 500) as i64;
+        let mut stmt = conn.prepare(
+            "SELECT id, job_key, stage_reached, gate_failure_reasons_json,
+                    client_metrics_snapshot_json, profile_version, rules_version,
+                    llm_model, score, rationale, prompt_excerpt, response_excerpt,
+                    system_prompt_id, style_example_ids_json, linter_flags_json,
+                    action_taken, credit_balance_before, credit_balance_after,
+                    error_code, occurred_at
+             FROM apply_audit_log
+             ORDER BY occurred_at DESC, id DESC
+             LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![cap], row_to_audit_entry)?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(StorageError::from)
+    }
+}
+
+fn get_freelancer_profile_conn(conn: &Connection) -> Result<FreelancerProfile, StorageError> {
+    conn.query_row(
+        "SELECT min_budget, max_budget, min_delivery_days, max_delivery_days,
+                target_skills_json, preferred_languages_json, available, active_project_cap,
+                khamsat_categories_json, hard_exclusions_json, profile_version, updated_at
+         FROM freelancer_profile WHERE id = 1",
+        [],
+        |r| {
+            let min_d: Option<i64> = r.get(2)?;
+            let max_d: Option<i64> = r.get(3)?;
+            let skills_json: String = r.get(4)?;
+            let langs_json: String = r.get(5)?;
+            let cap: i64 = r.get(7)?;
+            let khamsat_json: String = r.get(8)?;
+            let excl_json: String = r.get(9)?;
+            let updated_raw: String = r.get(11)?;
+            Ok(FreelancerProfile {
+                min_budget: r.get(0)?,
+                max_budget: r.get(1)?,
+                min_delivery_days: min_d.and_then(|v| u32::try_from(v).ok()),
+                max_delivery_days: max_d.and_then(|v| u32::try_from(v).ok()),
+                target_skills: serde_json::from_str(&skills_json).unwrap_or_default(),
+                preferred_languages: serde_json::from_str(&langs_json).unwrap_or_default(),
+                available: r.get::<_, i64>(6)? != 0,
+                active_project_cap: u32::try_from(cap.max(1)).unwrap_or(3),
+                khamsat_categories: serde_json::from_str(&khamsat_json).unwrap_or_default(),
+                hard_exclusions: serde_json::from_str(&excl_json).unwrap_or_default(),
+                profile_version: r.get(10)?,
+                updated_at: parse_dt(Some(updated_raw)).unwrap_or_else(Utc::now),
+            })
+        },
+    )
+    .map_err(StorageError::from)
+}
+
+fn get_apply_policy_conn(conn: &Connection) -> Result<ApplyPolicy, StorageError> {
+    conn.query_row(
+        "SELECT rules_version, min_llm_score, draft_threshold, credit_floor,
+                active_project_limit, daily_cap_cairo, cooldown_base_secs,
+                min_hiring_rate, min_account_age_days,
+                max_open_projects, max_in_progress_projects, max_ongoing_communications,
+                max_offers, allow_new_client_metrics, allow_missing_client_metrics,
+                allow_missing_budget, system_prompt_id, style_example_limit,
+                max_example_chars, quota_stale_hours, global_paused, pause_reason, updated_at
+         FROM apply_policies WHERE id = 1",
+        [],
+        |r| {
+            let min_score: i64 = r.get(1)?;
+            let draft_thr: i64 = r.get(2)?;
+            let credit_floor: i64 = r.get(3)?;
+            let active_limit: i64 = r.get(4)?;
+            let daily_cap: i64 = r.get(5)?;
+            let cooldown: i64 = r.get(6)?;
+            let min_age: i64 = r.get(8)?;
+            let max_open: Option<i64> = r.get(9)?;
+            let max_inp: Option<i64> = r.get(10)?;
+            let max_comms: Option<i64> = r.get(11)?;
+            let max_offers: Option<i64> = r.get(12)?;
+            let ex_limit: i64 = r.get(17)?;
+            let ex_chars: i64 = r.get(18)?;
+            let stale_h: i64 = r.get(19)?;
+            let updated_raw: String = r.get(22)?;
+            Ok(ApplyPolicy {
+                rules_version: r.get(0)?,
+                min_llm_score: u8::try_from(min_score.clamp(0, 100)).unwrap_or(80),
+                draft_threshold: u8::try_from(draft_thr.clamp(0, 100)).unwrap_or(65),
+                credit_floor: u32::try_from(credit_floor.max(0)).unwrap_or(5),
+                active_project_limit: u32::try_from(active_limit.max(1)).unwrap_or(3),
+                daily_cap_cairo: u32::try_from(daily_cap.max(0)).unwrap_or(3),
+                cooldown_base_secs: u32::try_from(cooldown.max(0)).unwrap_or(180),
+                min_hiring_rate: r.get(7)?,
+                min_account_age_days: u32::try_from(min_age.max(0)).unwrap_or(30),
+                max_open_projects: max_open.and_then(|v| u32::try_from(v).ok()),
+                max_in_progress_projects: max_inp.and_then(|v| u32::try_from(v).ok()),
+                max_ongoing_communications: max_comms.and_then(|v| u32::try_from(v).ok()),
+                max_offers: max_offers.and_then(|v| u32::try_from(v).ok()),
+                allow_new_client_metrics: r.get::<_, i64>(13)? != 0,
+                allow_missing_client_metrics: r.get::<_, i64>(14)? != 0,
+                allow_missing_budget: r.get::<_, i64>(15)? != 0,
+                system_prompt_id: r.get(16)?,
+                style_example_limit: u32::try_from(ex_limit.clamp(1, 10)).unwrap_or(3),
+                max_example_chars: usize::try_from(ex_chars.clamp(500, 20_000)).unwrap_or(6000),
+                quota_stale_hours: u32::try_from(stale_h.max(0)).unwrap_or(24),
+                global_paused: r.get::<_, i64>(20)? != 0,
+                pause_reason: r.get(21)?,
+                updated_at: parse_dt(Some(updated_raw)).unwrap_or_else(Utc::now),
+            })
+        },
+    )
+    .map_err(StorageError::from)
+}
+
+fn row_to_cached_profile(r: &rusqlite::Row<'_>) -> rusqlite::Result<CachedClientProfile> {
+    let plat_raw: String = r.get(0)?;
+    let profile_json: Option<String> = r.get(2)?;
+    let status_raw: String = r.get(3)?;
+    let http_status: Option<i64> = r.get(4)?;
+    let fetched_raw: String = r.get(5)?;
+    let expires_raw: String = r.get(6)?;
+    Ok(CachedClientProfile {
+        platform: Platform::from_str(&plat_raw).unwrap_or(Platform::Mostaql),
+        client_id: r.get(1)?,
+        profile: profile_json
+            .as_deref()
+            .and_then(ClientMetrics::from_json_str),
+        status: ClientProfileCacheStatus::from_str(&status_raw)
+            .unwrap_or(ClientProfileCacheStatus::Error),
+        last_http_status: http_status.and_then(|v| u16::try_from(v).ok()),
+        fetched_at: parse_dt(Some(fetched_raw)).unwrap_or_else(Utc::now),
+        expires_at: parse_dt(Some(expires_raw)).unwrap_or_else(Utc::now),
+        error_message: r.get(7)?,
+    })
+}
+
+fn row_to_decision(r: &rusqlite::Row<'_>) -> rusqlite::Result<ApplyDecisionRecord> {
+    let gate_json: String = r.get(5)?;
+    let score: Option<i64> = r.get(6)?;
+    let sub_json: Option<String> = r.get(7)?;
+    let decision_raw: String = r.get(8)?;
+    let risk_json: String = r.get(10)?;
+    let days: Option<i64> = r.get(12)?;
+    let eval_raw: String = r.get(14)?;
+    Ok(ApplyDecisionRecord {
+        id: r.get(0)?,
+        job_id: r.get(1)?,
+        rules_version: r.get(2)?,
+        profile_version: r.get(3)?,
+        stage1_passed: r.get::<_, i64>(4)? != 0,
+        gate_failures: serde_json::from_str::<Vec<Stage1GateFailure>>(&gate_json)
+            .unwrap_or_default(),
+        score: score.and_then(|v| u8::try_from(v).ok()),
+        sub_scores: sub_json
+            .as_deref()
+            .and_then(|s| serde_json::from_str::<ScoreSubScores>(s).ok()),
+        decision: ApplyDecisionKind::from_str(&decision_raw).unwrap_or(ApplyDecisionKind::Skip),
+        rationale: r.get(9)?,
+        risk_flags: serde_json::from_str(&risk_json).unwrap_or_default(),
+        suggested_bid: r.get(11)?,
+        suggested_days: days.and_then(|v| u32::try_from(v).ok()),
+        model_name: r.get(13)?,
+        evaluated_at: parse_dt(Some(eval_raw)).unwrap_or_else(Utc::now),
+    })
+}
+
+fn row_to_audit_entry(r: &rusqlite::Row<'_>) -> rusqlite::Result<ApplyAuditEntry> {
+    let gate_json: String = r.get(3)?;
+    let score: Option<i64> = r.get(8)?;
+    let style_json: String = r.get(13)?;
+    let flags_json: String = r.get(14)?;
+    let before: Option<i64> = r.get(16)?;
+    let after: Option<i64> = r.get(17)?;
+    let occurred_raw: String = r.get(19)?;
+    Ok(ApplyAuditEntry {
+        id: r.get(0)?,
+        job_key: r.get(1)?,
+        stage_reached: r.get(2)?,
+        gate_failure_reasons: serde_json::from_str(&gate_json).unwrap_or_default(),
+        client_metrics_snapshot_json: r.get(4)?,
+        profile_version: r.get(5)?,
+        rules_version: r.get(6)?,
+        llm_model: r.get(7)?,
+        score: score.and_then(|v| u8::try_from(v).ok()),
+        rationale: r.get(9)?,
+        prompt_excerpt: r.get(10)?,
+        response_excerpt: r.get(11)?,
+        system_prompt_id: r.get(12)?,
+        style_example_ids: serde_json::from_str(&style_json).unwrap_or_default(),
+        linter_flags: serde_json::from_str(&flags_json).unwrap_or_default(),
+        action_taken: r.get(15)?,
+        credit_balance_before: before.and_then(|v| u32::try_from(v).ok()),
+        credit_balance_after: after.and_then(|v| u32::try_from(v).ok()),
+        error_code: r.get(18)?,
+        occurred_at: parse_dt(Some(occurred_raw)).unwrap_or_else(Utc::now),
+    })
+}
