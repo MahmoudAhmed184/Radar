@@ -1,4 +1,5 @@
 use crate::model::{FilterProfile, MonitoringMode, Platform, QuietHoursConfig, ThemeMode};
+use crate::persona::FreelancerPersona;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -40,6 +41,10 @@ pub struct SettingsExport {
     pub price_position_pct: u8,
     #[serde(default)]
     pub extra_days: u16,
+    #[serde(default)]
+    pub personas: Vec<FreelancerPersona>,
+    #[serde(default)]
+    pub default_persona_id: Option<String>,
 }
 
 /// Strategy for applying incoming `filter_profiles` during settings import (#28).
@@ -60,6 +65,12 @@ pub struct SettingsImportPreview {
     pub merge_added_count: usize,
     pub replace_added_count: usize,
     pub replace_removed_count: usize,
+    pub incoming_persona_count: usize,
+    pub persona_merge_replaced_count: usize,
+    pub persona_merge_added_count: usize,
+    pub persona_replace_added_count: usize,
+    pub persona_replace_removed_count: usize,
+    pub persona_merge_exceeds_limit: bool,
 }
 
 impl SettingsImportPreview {

@@ -946,7 +946,30 @@ pub fn render_prompt_with_examples(
     job: &ScrapedJob,
     examples: &[&ProposalRecord],
 ) -> RenderedPrompt {
+    render_prompt_with_examples_and_persona(system_prompt, template_body, job, examples, None)
+}
+
+/// Renders a prompt with optional style examples and an optional `#31` freelancer persona.
+///
+/// Only the persona's `language`, `experience`, `portfolio`, and `tone` fields are included;
+/// `id`, `name`, inactive personas, and any deprecated `bio` are never emitted.
+pub fn render_prompt_with_examples_and_persona(
+    system_prompt: &str,
+    template_body: &str,
+    job: &ScrapedJob,
+    examples: &[&ProposalRecord],
+    persona: Option<&crate::persona::FreelancerPersona>,
+) -> RenderedPrompt {
     let mut rendered = render_prompt(system_prompt, template_body, job);
+    if let Some(p) = persona {
+        let persona_block = crate::persona::format_persona_prompt_block(p);
+        if !persona_block.is_empty() {
+            if !rendered.user.trim().is_empty() {
+                rendered.user.push_str("\n\n");
+            }
+            rendered.user.push_str(&persona_block);
+        }
+    }
     let block = format_style_examples_block(examples);
     if !block.is_empty() {
         if !rendered.user.trim().is_empty() {

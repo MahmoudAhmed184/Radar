@@ -5,6 +5,7 @@ pub mod filter;
 pub mod gemini;
 pub mod health_report;
 pub mod model;
+pub mod persona;
 pub mod platforms;
 pub mod prefill;
 pub mod proposal;
@@ -37,6 +38,7 @@ pub use health_report::{
     sanitize_error_summary,
 };
 pub use model::*;
+pub use persona::*;
 pub use platforms::{PlatformParser, is_anti_bot_block, parser_for};
 pub use prefill::*;
 pub use proposal::*;
