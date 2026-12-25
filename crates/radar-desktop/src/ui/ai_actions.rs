@@ -1316,15 +1316,39 @@ impl AppState {
         self.push_toast(msg, None);
     }
 
-    /// Triggers an on-demand Mostaql proposal sync via `#14`'s `auth_fetch`.
+    /// Triggers an on-demand proposal sync via `#14`'s `auth_fetch` for the currently filtered
+    /// platform, or across all enabled marketplaces when "All platforms" is selected.
     pub fn sync_proposals_now(&mut self) {
-        let platform = Platform::Mostaql;
-        if self.proposal_sync_in_flight.contains(&platform) {
+        let targets: Vec<Platform> = if let Some(platform) = self.platform_filter {
+            vec![platform]
+        } else {
+            let enabled: Vec<Platform> = Platform::ALL
+                .into_iter()
+                .filter(|p| {
+                    self.platform_preferences
+                        .iter()
+                        .find(|pref| pref.platform == *p)
+                        .is_none_or(|pref| pref.enabled)
+                })
+                .collect();
+            if enabled.is_empty() {
+                Platform::ALL.to_vec()
+            } else {
+                enabled
+            }
+        };
+
+        let pending: Vec<Platform> = targets
+            .into_iter()
+            .filter(|p| !self.proposal_sync_in_flight.contains(p))
+            .collect();
+        if pending.is_empty() {
             return;
         }
+
         let Some(port) = self.auth_fetch_port.clone() else {
             self.push_toast(
-                "Connect the Radar Companion extension to sync Mostaql bids.",
+                "Connect the Radar Companion extension to sync submitted proposals.",
                 None,
             );
             return;
@@ -1341,22 +1365,40 @@ impl AppState {
             return;
         };
 
-        self.proposal_sync_in_flight.insert(platform);
+        for &platform in &pending {
+            self.proposal_sync_in_flight.insert(platform);
+        }
         let slot = std::sync::Arc::clone(&self.proposal_sync_results);
+        let gate = self.proposal_sync_gate.clone();
         rt.spawn(async move {
-            let res = crate::proposal_sync::sync_mostaql_proposals(
-                port.as_ref(),
-                &engine.store,
-                Utc::now(),
-            )
-            .await;
-            slot.lock().expect("proposal sync results mutex").push(
-                ProposalSyncAsyncEvent::Finished {
-                    platform,
-                    result: res,
-                },
-            );
-            engine.notify_ui();
+            for platform in pending {
+                let res = if let Some(_permit) = gate.try_acquire(platform) {
+                    crate::proposal_sync::sync_platform_proposals(
+                        platform,
+                        port.as_ref(),
+                        &engine.store,
+                        Utc::now(),
+                    )
+                    .await
+                } else {
+                    engine
+                        .store
+                        .get_proposal_sync_state(platform)
+                        .map(|sync_state| crate::proposal_sync::ProposalSyncRunResult {
+                            ingest: radar_core::IngestResult::default(),
+                            sync_state,
+                            outcome: ProposalSyncOutcome::Full,
+                        })
+                        .map_err(|e| e.to_string())
+                };
+                slot.lock().expect("proposal sync results mutex").push(
+                    ProposalSyncAsyncEvent::Finished {
+                        platform,
+                        result: res,
+                    },
+                );
+                engine.notify_ui();
+            }
         });
     }
 
@@ -1371,6 +1413,7 @@ impl AppState {
         if batch.is_empty() {
             return false;
         }
+        let mut last_toast: Option<String> = None;
         for event in batch {
             let ProposalSyncAsyncEvent::Finished { platform, result } = event;
             self.proposal_sync_in_flight.remove(&platform);
@@ -1389,16 +1432,16 @@ impl AppState {
                             run.ingest.updated
                         ),
                         ProposalSyncOutcome::Partial { warning } => {
-                            format!("Partial sync: {warning}")
+                            format!("{} partial sync: {warning}", platform.display_name())
                         }
                         ProposalSyncOutcome::AuthExpired { reason } => {
-                            format!("Session expired: {reason}")
+                            format!("{} session expired: {reason}", platform.display_name())
                         }
                         ProposalSyncOutcome::Failed { error } => {
-                            format!("Sync failed: {error}")
+                            format!("{} sync failed: {error}", platform.display_name())
                         }
                     };
-                    self.push_toast(msg, None);
+                    last_toast = Some(msg);
                 }
                 Err(err) => {
                     let st = self
@@ -1406,9 +1449,12 @@ impl AppState {
                         .entry(platform)
                         .or_insert_with(|| ProposalSyncState::not_connected(platform));
                     st.last_error = Some(err.clone());
-                    self.push_toast(format!("Sync failed: {err}"), None);
+                    last_toast = Some(format!("{} sync failed: {err}", platform.display_name()));
                 }
             }
+        }
+        if let Some(msg) = last_toast {
+            self.push_toast(msg, None);
         }
         true
     }

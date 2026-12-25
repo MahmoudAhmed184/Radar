@@ -845,6 +845,26 @@ impl AppState {
             return;
         }
 
+        // After a successful prefill, schedule an automatic follow-up proposal sync for that
+        // platform so submitted bids are detected automatically without clicking "Sync now".
+        if matches!(
+            outcome,
+            AutofillDispatchOutcome::Prefilled { .. } | AutofillDispatchOutcome::Partial { .. }
+        ) && let Some(tx) = &self.proposal_sync_trigger
+        {
+            let target_platform = self
+                .all_drafts
+                .iter()
+                .find(|d| d.request_id.as_deref() == Some(request_id))
+                .map(|d| d.platform);
+            if let Some(platform) = target_platform {
+                let _ = tx.send(crate::proposal_sync::ProposalSyncTrigger::DelayedPlatform {
+                    platform,
+                    delay: crate::proposal_sync::PROPOSAL_POST_PREFILL_DELAY,
+                });
+            }
+        }
+
         match outcome {
             AutofillDispatchOutcome::Prefilled { .. } => {
                 self.push_toast("Proposal form prefilled — review and submit manually", None);

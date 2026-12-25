@@ -125,48 +125,122 @@ fn format_bid(p: &ProposalRecord, unset: &str) -> String {
 }
 
 fn build_sync_status_bar(s: &AppState, now_ms: i64, k: &Kit, compact: bool) -> El {
-    let sync_state = s.proposal_sync_states.get(&Platform::Mostaql);
-    let in_flight = s.proposal_sync_in_flight.contains(&Platform::Mostaql);
     let connected =
         s.auth_fetch_port.as_ref().is_some_and(|p| p.is_connected()) || s.bridge_status.connected;
 
+    let scope_platforms: Vec<Platform> = if let Some(p) = s.platform_filter {
+        vec![p]
+    } else {
+        Platform::ALL.to_vec()
+    };
+
+    let active_in_flight: Vec<Platform> = scope_platforms
+        .iter()
+        .copied()
+        .filter(|p| s.proposal_sync_in_flight.contains(p))
+        .collect();
+    let in_flight = !active_in_flight.is_empty();
+
     let (dot_color, primary_label, error_detail) = if in_flight {
-        (k.c.text_muted, "Syncing Mostaql…".to_string(), None)
-    } else if let Some(st) = sync_state {
-        match st.auth_status {
-            ProposalSyncAuthStatus::Ok => {
-                let label = st
-                    .last_synced_at
-                    .map(|ts| format!("Synced {}", format_relative_minutes(ts, now_ms)))
-                    .unwrap_or_else(|| "Connected".to_string());
-                (success_color(k), label, st.last_error.clone())
-            }
-            ProposalSyncAuthStatus::Expired => (
-                danger_color(k),
-                "Session expired".to_string(),
-                st.last_error.clone(),
-            ),
-            ProposalSyncAuthStatus::Error => (
-                danger_color(k),
-                "Sync failed".to_string(),
-                st.last_error.clone(),
-            ),
-            ProposalSyncAuthStatus::NotConnected => {
-                if connected {
-                    (k.c.text_muted, "Ready to sync".to_string(), None)
-                } else {
-                    (
-                        k.c.icon_faint,
-                        "Extension not connected".to_string(),
-                        st.last_error.clone(),
-                    )
+        let label = if active_in_flight.len() == 1 {
+            format!("Syncing {}…", active_in_flight[0].display_name())
+        } else {
+            "Syncing marketplaces…".to_string()
+        };
+        (k.c.text_muted, label, None)
+    } else if let Some(platform) = s.platform_filter {
+        let sync_state = s.proposal_sync_states.get(&platform);
+        if let Some(st) = sync_state {
+            match st.auth_status {
+                ProposalSyncAuthStatus::Ok => {
+                    let label = st
+                        .last_synced_at
+                        .map(|ts| format!("Synced {}", format_relative_minutes(ts, now_ms)))
+                        .unwrap_or_else(|| "Connected".to_string());
+                    (success_color(k), label, st.last_error.clone())
+                }
+                ProposalSyncAuthStatus::Expired => (
+                    danger_color(k),
+                    format!("{} session expired", platform.display_name()),
+                    st.last_error.clone(),
+                ),
+                ProposalSyncAuthStatus::Error => (
+                    danger_color(k),
+                    format!("{} sync failed", platform.display_name()),
+                    st.last_error.clone(),
+                ),
+                ProposalSyncAuthStatus::NotConnected => {
+                    if connected {
+                        (k.c.text_muted, "Ready to sync".to_string(), None)
+                    } else {
+                        (
+                            k.c.icon_faint,
+                            "Extension not connected".to_string(),
+                            st.last_error.clone(),
+                        )
+                    }
                 }
             }
+        } else if connected {
+            (k.c.text_muted, "Ready to sync".to_string(), None)
+        } else {
+            (k.c.icon_faint, "Extension not connected".to_string(), None)
         }
-    } else if connected {
-        (k.c.text_muted, "Ready to sync".to_string(), None)
     } else {
-        (k.c.icon_faint, "Extension not connected".to_string(), None)
+        let states: Vec<&radar_core::ProposalSyncState> = scope_platforms
+            .iter()
+            .filter_map(|p| s.proposal_sync_states.get(p))
+            .collect();
+        let expired: Vec<_> = states
+            .iter()
+            .copied()
+            .filter(|st| st.auth_status == ProposalSyncAuthStatus::Expired)
+            .collect();
+        let errored: Vec<_> = states
+            .iter()
+            .copied()
+            .filter(|st| st.auth_status == ProposalSyncAuthStatus::Error)
+            .collect();
+        let synced_ok: Vec<_> = states
+            .iter()
+            .copied()
+            .filter(|st| st.auth_status == ProposalSyncAuthStatus::Ok)
+            .collect();
+
+        if !expired.is_empty() {
+            let names: Vec<_> = expired
+                .iter()
+                .map(|st| st.platform.display_name())
+                .collect();
+            let err = expired.iter().find_map(|st| st.last_error.clone());
+            (
+                danger_color(k),
+                format!("Session expired ({})", names.join(", ")),
+                err,
+            )
+        } else if !errored.is_empty() {
+            let names: Vec<_> = errored
+                .iter()
+                .map(|st| st.platform.display_name())
+                .collect();
+            let err = errored.iter().find_map(|st| st.last_error.clone());
+            (
+                danger_color(k),
+                format!("Sync failed ({})", names.join(", ")),
+                err,
+            )
+        } else if !synced_ok.is_empty() {
+            let latest_ts = synced_ok.iter().filter_map(|st| st.last_synced_at).max();
+            let label = latest_ts
+                .map(|ts| format!("Synced {}", format_relative_minutes(ts, now_ms)))
+                .unwrap_or_else(|| "Connected".to_string());
+            let warn_err = synced_ok.iter().find_map(|st| st.last_error.clone());
+            (success_color(k), label, warn_err)
+        } else if connected {
+            (k.c.text_muted, "Ready to sync".to_string(), None)
+        } else {
+            (k.c.icon_faint, "Extension not connected".to_string(), None)
+        }
     };
 
     let mut status_col = col().min_w(0.0).grow(1.0).gap(2.0).child(
@@ -1085,11 +1159,13 @@ pub fn view(
             let submitted_text = p
                 .submitted_at
                 .map(|ts| {
-                    format!(
-                        "{} ({})",
-                        ts.format("%Y-%m-%d"),
-                        format_relative_minutes(ts, now_ms)
-                    )
+                    let date_str = ts.format("%Y-%m-%d").to_string();
+                    let rel = format_relative_minutes(ts, now_ms);
+                    if rel == date_str {
+                        date_str
+                    } else {
+                        format!("{date_str} ({rel})")
+                    }
                 })
                 .unwrap_or_else(|| "Unknown".to_string());
             let linked_text = p

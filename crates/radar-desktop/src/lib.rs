@@ -31,8 +31,11 @@ pub use notification_prefill::{
     classify_notification_click, handle_notification_prefill,
 };
 pub use proposal_sync::{
-    AuthFetchFuture, AuthFetchPort, MOSTAQL_BIDS_MAX_PAGES, ProposalSyncRunResult,
-    sync_mostaql_proposals,
+    AuthFetchFuture, AuthFetchPort, KAFIIL_BIDS_MAX_PAGES, KHAMSAT_MAX_CANDIDATE_REQUESTS,
+    MOSTAQL_BIDS_MAX_PAGES, NAFEZLY_OFFERS_MAX_PAGES, PROPOSAL_AUTO_SYNC_INTERVAL,
+    PROPOSAL_POST_PREFILL_DELAY, ProposalSyncGate, ProposalSyncRunResult, ProposalSyncTrigger,
+    run_proposal_sync_coordinator, sync_kafiil_proposals, sync_khamsat_proposals,
+    sync_mostaql_proposals, sync_nafezly_proposals, sync_platform_proposals,
 };
 pub use secrets::{BRIDGE_TOKEN_SLOT, GEMINI_API_KEY_SLOT, SecretStore, generate_bridge_token};
 pub use signalr_client::{

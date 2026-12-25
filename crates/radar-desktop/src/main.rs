@@ -165,6 +165,8 @@ fn main() {
         let bridge_server = radar_desktop::BridgeServer::new(store.clone(), secrets.clone());
         let bridge_cfg = store.get_ai_settings().unwrap_or_default();
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let proposal_sync_gate = radar_desktop::ProposalSyncGate::default();
+        let (proposal_sync_tx, proposal_sync_rx) = tokio::sync::mpsc::unbounded_channel();
         if bridge_cfg.bridge_enabled {
             let bs = bridge_server.clone();
             let brx = shutdown_rx.clone();
@@ -186,6 +188,20 @@ fn main() {
                     }
                 }
             });
+            let sync_engine = engine.clone();
+            let sync_bridge = bridge_server.clone();
+            let sync_gate = proposal_sync_gate.clone();
+            let sync_shutdown = shutdown_rx.clone();
+            rt.spawn(async move {
+                radar_desktop::run_proposal_sync_coordinator(
+                    sync_engine,
+                    sync_bridge,
+                    sync_gate,
+                    proposal_sync_rx,
+                    sync_shutdown,
+                )
+                .await;
+            });
         }
         let coord_engine = engine.clone();
         let coord_rx = shutdown_rx.clone();
@@ -201,6 +217,8 @@ fn main() {
         app_state.bridge_dispatch = Some(Arc::new(bridge_server.clone()));
         app_state.prefill_transport = Some(Arc::new(bridge_server.clone()));
         app_state.auth_fetch_port = Some(Arc::new(bridge_server.clone()));
+        app_state.proposal_sync_gate = proposal_sync_gate;
+        app_state.proposal_sync_trigger = Some(proposal_sync_tx);
         app_state.bridge_server = Some(bridge_server.clone());
         app_state.ai_http_transport = Some(transport);
         app_state.reload_ai_from_store();

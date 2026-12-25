@@ -459,18 +459,46 @@ fn sync_now_executes_real_auth_fetch_ingest_into_sqlite_and_updates_ui_states() 
         )
         .unwrap();
 
-    let bids_fixture = std::fs::read_to_string(
-        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../..")
-            .join("fixtures/mostaql_dashboard_bids_page1.json"),
-    )
-    .unwrap();
-    let quota_fixture = std::fs::read_to_string(
-        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../..")
-            .join("fixtures/mostaql_homepage_quota.html"),
-    )
-    .unwrap();
+    let root_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let bids_fixture =
+        std::fs::read_to_string(root_dir.join("fixtures/mostaql_dashboard_bids_page1.json"))
+            .unwrap();
+    let quota_fixture =
+        std::fs::read_to_string(root_dir.join("fixtures/mostaql_homepage_quota.html")).unwrap();
+    let nafezly_fixture =
+        std::fs::read_to_string(root_dir.join("fixtures/nafezly_my_offers.html")).unwrap();
+    let kafiil_fixture =
+        std::fs::read_to_string(root_dir.join("fixtures/kafiil_my_bids.html")).unwrap();
+    let khamsat_fixture =
+        std::fs::read_to_string(root_dir.join("fixtures/khamsat_request_proposals.html")).unwrap();
+
+    // Seed a bookmarked Khamsat request so Khamsat sync discovers and checks it automatically.
+    let mut kh_scraped = make_job(Platform::Khamsat, "612776");
+    kh_scraped.url = "https://khamsat.com/requests/612776-logo-design".into();
+    let kh_job = store
+        .insert_incoming_job(
+            &kh_scraped,
+            JobSource::Server,
+            Some(2),
+            &[],
+            NotificationState::NotMatched,
+        )
+        .unwrap()
+        .expect("khamsat job inserted");
+    store.set_job_bookmarked(kh_job.id, true).unwrap();
+
+    let ok_html = |id: &str, url: &str, body: String| AuthFetchDispatchResult::Response {
+        request_id: id.into(),
+        status: AuthFetchStatus::Ok,
+        http_status: Some(200),
+        content_type: Some("text/html".into()),
+        final_url: Some(url.into()),
+        body: Some(body),
+        login_detected: false,
+        challenge_detected: false,
+        retry_after_ms: None,
+        error: None,
+    };
 
     let mut responses = HashMap::new();
     responses.insert(
@@ -505,18 +533,46 @@ fn sync_now_executes_real_auth_fetch_ingest_into_sqlite_and_updates_ui_states() 
     );
     responses.insert(
         "https://mostaql.com/".to_string(),
-        AuthFetchDispatchResult::Response {
-            request_id: "q1".into(),
-            status: AuthFetchStatus::Ok,
-            http_status: Some(200),
-            content_type: Some("text/html".into()),
-            final_url: Some("https://mostaql.com/".into()),
-            body: Some(quota_fixture),
-            login_detected: false,
-            challenge_detected: false,
-            retry_after_ms: None,
-            error: None,
-        },
+        ok_html("q1", "https://mostaql.com/", quota_fixture),
+    );
+    responses.insert(
+        "https://nafezly.com/my/offers/waiting".to_string(),
+        ok_html(
+            "n1",
+            "https://nafezly.com/my/offers/waiting",
+            nafezly_fixture,
+        ),
+    );
+    for empty_bucket in ["underway", "rejected", "finished"] {
+        let u = format!("https://nafezly.com/my/offers/{empty_bucket}");
+        responses.insert(
+            u.clone(),
+            ok_html(
+                empty_bucket,
+                &u,
+                "<div id=\"main-content\"><div class=\"col-lg-9\"></div></div>".into(),
+            ),
+        );
+    }
+    responses.insert(
+        "https://kafiil.com/project/my-bids".to_string(),
+        ok_html("k1", "https://kafiil.com/project/my-bids", kafiil_fixture),
+    );
+    responses.insert(
+        "https://khamsat.com/requests".to_string(),
+        ok_html(
+            "kh0",
+            "https://khamsat.com/requests",
+            khamsat_fixture.clone(),
+        ),
+    );
+    responses.insert(
+        "https://khamsat.com/requests/612776-logo-design".to_string(),
+        ok_html(
+            "kh1",
+            "https://khamsat.com/requests/612776-logo-design",
+            khamsat_fixture,
+        ),
     );
     let port = FakeAuthFetchPort {
         responses: Arc::new(responses),
@@ -586,41 +642,75 @@ fn sync_now_executes_real_auth_fetch_ingest_into_sqlite_and_updates_ui_states() 
     assert!(text_inside(&rt, "applications-sync-label").contains("Sync failed"));
     assert!(text_inside(&rt, "applications-sync-error").contains("HTTP 502"));
 
-    // Clicking Sync now triggers async re-sync through AuthFetchPort -> SQLite -> UI state.
+    // Clicking Sync now on All platforms triggers async sync across ALL 4 marketplaces.
     tap(&mut rt, "applications-sync-now-btn");
-    for _ in 0..50 {
-        if !rt
-            .state
-            .proposal_sync_in_flight
-            .contains(&Platform::Mostaql)
-        {
+    for _ in 0..80 {
+        if rt.state.proposal_sync_in_flight.is_empty() {
             break;
         }
         rt.state.drain_proposal_sync_results();
         std::thread::sleep(Duration::from_millis(10));
     }
     rt.frame(0.0);
-    assert!(
-        !rt.state
-            .proposal_sync_in_flight
-            .contains(&Platform::Mostaql)
+    assert!(rt.state.proposal_sync_in_flight.is_empty());
+    for plat in Platform::ALL {
+        assert_eq!(
+            rt.state
+                .proposal_sync_states
+                .get(&plat)
+                .unwrap()
+                .auth_status,
+            ProposalSyncAuthStatus::Ok,
+            "expected {plat:?} to reach Ok status"
+        );
+    }
+    // Verify Kafiil quota, Nafezly offer, and auto-linked Khamsat request proposal persisted.
+    assert_eq!(
+        store
+            .get_proposal_sync_state(Platform::Kafiil)
+            .unwrap()
+            .available_bids,
+        Some(8)
+    );
+    let all_props = store.list_proposals(true).unwrap();
+    assert_eq!(
+        all_props
+            .iter()
+            .filter(|p| p.platform == Platform::Nafezly)
+            .count(),
+        1
     );
     assert_eq!(
-        rt.state
-            .proposal_sync_states
-            .get(&Platform::Mostaql)
+        all_props
+            .iter()
+            .filter(|p| p.platform == Platform::Kafiil)
+            .count(),
+        1
+    );
+    assert_eq!(
+        all_props
+            .iter()
+            .filter(|p| p.platform == Platform::Khamsat)
+            .count(),
+        1
+    );
+    assert!(
+        store
+            .get_job_by_composite_key(Platform::Khamsat, "612776")
             .unwrap()
-            .auth_status,
-        ProposalSyncAuthStatus::Ok
+            .unwrap()
+            .is_applied
     );
     assert!(text_inside(&rt, "applications-sync-label").contains("Synced"));
 
-    // Verify not_connected state renders clearly when port is absent.
+    // Verify not_connected state renders clearly when port is absent and all platforms reset.
     rt.update(|s, _| {
         s.auth_fetch_port = None;
-        let st = s.proposal_sync_states.get_mut(&Platform::Mostaql).unwrap();
-        st.auth_status = ProposalSyncAuthStatus::NotConnected;
-        st.last_error = None;
+        for plat in Platform::ALL {
+            let st = s.proposal_sync_states.get_mut(&plat).unwrap();
+            st.auth_status = ProposalSyncAuthStatus::NotConnected;
+            st.last_error = None;
+        }
     });
     rt.frame(0.0);
     assert!(text_inside(&rt, "applications-sync-label").contains("Extension not connected"));

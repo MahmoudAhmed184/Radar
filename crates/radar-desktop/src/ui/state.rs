@@ -700,6 +700,9 @@ pub struct AppState {
     pub proposal_sync_states: BTreeMap<Platform, ProposalSyncState>,
     pub proposal_sync_in_flight: BTreeSet<Platform>,
     pub auth_fetch_port: Option<Arc<dyn AuthFetchPort>>,
+    pub proposal_sync_gate: crate::proposal_sync::ProposalSyncGate,
+    pub proposal_sync_trigger:
+        Option<tokio::sync::mpsc::UnboundedSender<crate::proposal_sync::ProposalSyncTrigger>>,
     pub(crate) proposal_sync_results: Arc<Mutex<Vec<ProposalSyncAsyncEvent>>>,
     pub proposal_note_id: Option<i64>,
     pub proposal_note_editor: TextEdit,
@@ -931,6 +934,8 @@ impl AppState {
                 .collect(),
             proposal_sync_in_flight: BTreeSet::new(),
             auth_fetch_port: None,
+            proposal_sync_gate: crate::proposal_sync::ProposalSyncGate::default(),
+            proposal_sync_trigger: None,
             proposal_sync_results: Arc::new(Mutex::new(Vec::new())),
             proposal_note_id: None,
             proposal_note_editor: TextEdit::new(""),
