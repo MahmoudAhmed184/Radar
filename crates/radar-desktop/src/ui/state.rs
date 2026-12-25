@@ -370,10 +370,10 @@ impl SettingsTab {
         match self {
             SettingsTab::Appearance => "Appearance",
             SettingsTab::Notifications => "Notifications",
-            SettingsTab::Server => "Server & Sync",
+            SettingsTab::Server => "Server",
             SettingsTab::Sources => "Sources",
             SettingsTab::Storage => "Storage",
-            SettingsTab::Templates => "Templates & Personas",
+            SettingsTab::Templates => "Templates",
             SettingsTab::Drafting => "Drafting",
         }
     }
@@ -381,11 +381,11 @@ impl SettingsTab {
     pub fn title(self) -> &'static str {
         match self {
             SettingsTab::Appearance => "Appearance",
-            SettingsTab::Notifications => "Notifications & quiet hours",
-            SettingsTab::Server => "Server & sync",
-            SettingsTab::Sources => "Sources & fallback",
+            SettingsTab::Notifications => "Notifications",
+            SettingsTab::Server => "Server",
+            SettingsTab::Sources => "Sources",
             SettingsTab::Storage => "Storage",
-            SettingsTab::Templates => "Templates & Personas",
+            SettingsTab::Templates => "Templates",
             SettingsTab::Drafting => "Drafting",
         }
     }

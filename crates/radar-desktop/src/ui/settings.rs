@@ -114,7 +114,7 @@ fn format_source_line(
         return match &s.signalr_state {
             SignalRConnectionState::NotConfigured => (
                 "Not configured".into(),
-                "Set a SignalR server URL in Server & Sync".into(),
+                "Set a SignalR server URL in Server".into(),
             ),
             SignalRConnectionState::Disconnected => (
                 "Disconnected".into(),
