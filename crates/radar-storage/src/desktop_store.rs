@@ -301,6 +301,7 @@ impl DesktopStore {
         migrate_v4_to_v5(&mut conn)?;
         migrate_v5_to_v6(&mut conn)?;
         migrate_v6_to_v7(&mut conn)?;
+        crate::analytics::normalize_job_timestamps(&mut conn)?;
 
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
