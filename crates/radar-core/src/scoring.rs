@@ -25,8 +25,6 @@ pub const CLIENT_PROFILE_TTL_OK_SECS: i64 = 24 * 3600;
 pub const CLIENT_PROFILE_TTL_NOT_FOUND_SECS: i64 = 6 * 3600;
 /// Negative cache TTL for transient client-profile fetch errors (30 minutes).
 pub const CLIENT_PROFILE_TTL_ERROR_SECS: i64 = 30 * 60;
-/// Default minimum interval between outbound lazy client-profile HTTP fetches.
-pub const CLIENT_PROFILE_MIN_FETCH_INTERVAL_SECS: i64 = 5;
 /// Mostaql minimum project bid floor in USD.
 pub const MOSTAQL_MIN_BID_USD: f64 = 25.0;
 /// Maximum allowed length for a Stage 2a LLM rationale string (Unicode scalar values).
@@ -111,7 +109,7 @@ impl CachedClientProfile {
             status: ClientProfileCacheStatus::Ok,
             last_http_status: Some(http_status),
             fetched_at: fetched,
-            expires_at: fetched + Duration::seconds(CLIENT_PROFILE_TTL_OK_SECS),
+            expires_at: fetched + Duration::seconds(ClientProfileCacheStatus::Ok.ttl_secs()),
             error_message: None,
         }
     }
@@ -130,7 +128,7 @@ impl CachedClientProfile {
             status: ClientProfileCacheStatus::NotFound,
             last_http_status: Some(http_status),
             fetched_at: fetched,
-            expires_at: fetched + Duration::seconds(CLIENT_PROFILE_TTL_NOT_FOUND_SECS),
+            expires_at: fetched + Duration::seconds(ClientProfileCacheStatus::NotFound.ttl_secs()),
             error_message: Some(format!("HTTP {http_status} profile not found")),
         }
     }
@@ -150,7 +148,7 @@ impl CachedClientProfile {
             status: ClientProfileCacheStatus::Error,
             last_http_status: http_status,
             fetched_at: fetched,
-            expires_at: fetched + Duration::seconds(CLIENT_PROFILE_TTL_ERROR_SECS),
+            expires_at: fetched + Duration::seconds(ClientProfileCacheStatus::Error.ttl_secs()),
             error_message: Some(message.into()),
         }
     }

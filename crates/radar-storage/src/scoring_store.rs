@@ -201,7 +201,7 @@ pub(crate) fn migrate_v16_to_v17(conn: &mut Connection) -> Result<(), StorageErr
 impl DesktopStore {
     // --- Lazy client profile cache (`client_profiles_cache`) ---
 
-    pub fn get_cached_client_profile(
+    fn get_cached_client_profile(
         &self,
         platform: Platform,
         client_id: &str,
@@ -266,16 +266,6 @@ impl DesktopStore {
             ],
         )?;
         Ok(())
-    }
-
-    pub fn purge_expired_client_profiles(&self, now: DateTime<Utc>) -> Result<usize, StorageError> {
-        let conn = self.conn.lock().expect("desktop db mutex poisoned");
-        let cutoff = format_utc_secs(truncate_utc_secs(now));
-        let deleted = conn.execute(
-            "DELETE FROM client_profiles_cache WHERE expires_at <= ?1",
-            params![cutoff],
-        )?;
-        Ok(deleted)
     }
 
     // --- Freelancer profile (global hard-gate fields ONLY — zero `bio`) ---
@@ -603,26 +593,6 @@ impl DesktopStore {
              FROM apply_decisions
              WHERE job_id = ?1 AND rules_version = ?2 AND profile_version = ?3",
             params![job_id, rules_version, profile_version],
-            row_to_decision,
-        )
-        .optional()
-        .map_err(StorageError::from)
-    }
-
-    pub fn get_latest_apply_decision(
-        &self,
-        job_id: i64,
-    ) -> Result<Option<ApplyDecisionRecord>, StorageError> {
-        let conn = self.conn.lock().expect("desktop db mutex poisoned");
-        conn.query_row(
-            "SELECT id, job_id, rules_version, profile_version, stage1_passed, gate_failures_json,
-                    score, sub_scores_json, decision, rationale, risk_flags_json,
-                    suggested_bid, suggested_days, model_name, evaluated_at
-             FROM apply_decisions
-             WHERE job_id = ?1
-             ORDER BY evaluated_at DESC, id DESC
-             LIMIT 1",
-            params![job_id],
             row_to_decision,
         )
         .optional()

@@ -153,7 +153,7 @@ impl AppState {
         self.sync_quota_inputs_from_state();
     }
 
-    pub fn sync_scoring_inputs_from_models(&mut self) {
+    fn sync_scoring_inputs_from_models(&mut self) {
         let snap = build_scoring_policy_snapshot(&self.freelancer_profile, &self.apply_policy);
         self.fp_min_budget_input = TextEdit::new(&snap.fp_min_budget);
         self.fp_max_budget_input = TextEdit::new(&snap.fp_max_budget);
@@ -186,7 +186,7 @@ impl AppState {
         self.scoring_policy_error = None;
     }
 
-    pub fn sync_quota_inputs_from_state(&mut self) {
+    fn sync_quota_inputs_from_state(&mut self) {
         if let Some(st) = self.proposal_sync_states.get(&Platform::Mostaql) {
             self.quota_available_bids_input =
                 TextEdit::new(st.available_bids.map(|v| v.to_string()).unwrap_or_default());
@@ -198,7 +198,7 @@ impl AppState {
         }
     }
 
-    pub fn current_scoring_policy_snapshot(&self) -> ScoringPolicySnapshot {
+    fn current_scoring_policy_snapshot(&self) -> ScoringPolicySnapshot {
         ScoringPolicySnapshot {
             fp_min_budget: self.fp_min_budget_input.text.trim().to_string(),
             fp_max_budget: self.fp_max_budget_input.text.trim().to_string(),
@@ -450,7 +450,7 @@ impl AppState {
         self.sync_draft_editor_for_selection();
     }
 
-    pub fn sync_draft_editor_for_selection(&mut self) {
+    fn sync_draft_editor_for_selection(&mut self) {
         let Some(did) = self.selected_draft_id else {
             self.draft_editor_id = None;
             self.draft_editor_body = TextEdit::new("");
@@ -519,7 +519,7 @@ impl AppState {
         }
     }
 
-    pub fn execute_regenerate_draft(&mut self, draft_id: i64, allow_overwrite_user_edited: bool) {
+    fn execute_regenerate_draft(&mut self, draft_id: i64, allow_overwrite_user_edited: bool) {
         let Some(draft) = self.all_drafts.iter().find(|d| d.id == draft_id).cloned() else {
             return;
         };
@@ -728,6 +728,15 @@ impl AppState {
     /// for prefill-only browser handoff via `#19`/`#32` (`compute_prefill_numbers`, `prefill_capability`,
     /// `PrefillTransportPort`).
     pub fn prefill_draft_in_browser(&mut self, draft_id: i64) {
+        if self.apply_policy.global_paused {
+            let reason = self
+                .apply_policy
+                .pause_reason
+                .as_deref()
+                .unwrap_or("Scoring & prefill actions are paused in Settings -> Drafting.");
+            self.push_toast(format!("Prefill paused: {reason}"), None);
+            return;
+        }
         let Some(draft) = self.all_drafts.iter().find(|d| d.id == draft_id).cloned() else {
             return;
         };

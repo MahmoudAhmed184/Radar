@@ -6,12 +6,12 @@ use radar_core::{
     ClientProfileParser, Clock, DEFAULT_SYSTEM_PROMPT_TEXT, DesktopJob, DraftLlmRequest,
     DraftStatus, ExecutionMode, HttpTransport, LlmClient, NotificationTraySink, PREFILL_TTL_SECS,
     PauseTrigger, Platform, PrefillCapability, PrefillFormLimits, PrefillPricingConfig,
-    PrefillRequest, ProposalDraft, ScoreLlmRequest, Stage1Context, ThinkingLevel,
-    build_stage2a_scoring_prompt, build_stage2b_draft_prompt, classify_http_or_bridge_pause,
-    compute_prefill_numbers, evaluate_cheap_job_gates, evaluate_stage1_gates,
-    fetch_lazy_client_profile, generate_uuid_v4, lazy_client_profile_url, lint_proposal_draft,
-    parse_and_validate_score_response, prefill_capability, resolve_final_decision,
-    select_scoring_style_examples, should_auto_draft, truncate_utc_secs, validate_bid_and_duration,
+    PrefillRequest, ProposalDraft, ScoreLlmRequest, Stage1Context, build_stage2a_scoring_prompt,
+    build_stage2b_draft_prompt, classify_http_or_bridge_pause, compute_prefill_numbers,
+    evaluate_cheap_job_gates, evaluate_stage1_gates, fetch_lazy_client_profile, generate_uuid_v4,
+    lazy_client_profile_url, lint_proposal_draft, parse_and_validate_score_response,
+    prefill_capability, resolve_final_decision, select_scoring_style_examples, should_auto_draft,
+    truncate_utc_secs, validate_bid_and_duration,
 };
 use radar_storage::{DesktopStore, DraftSaveOutcome};
 
@@ -748,9 +748,4 @@ pub fn handoff_draft_to_prefill(
     }
 
     Ok(outcome)
-}
-
-/// Helper to build a default `ScoreLlmRequest` with thinking level `Low` for tests/UI.
-pub fn default_score_thinking_level(level: ThinkingLevel) -> ThinkingLevel {
-    level
 }
