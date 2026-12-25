@@ -17,9 +17,6 @@ pub const QUICK_APPLY_SCHEMA_VERSION: u32 = 1;
 /// Time-to-live in seconds for a queued Quick Apply prefill request (`5 minutes`).
 pub const QUICK_APPLY_TTL_SECS: i64 = 300;
 
-/// Explicit disabled reason surfaced consistently across every Quick Apply entry point on Kafiil.
-pub const KAFIIL_QUICK_APPLY_DISABLED_REASON: &str = "Quick Apply is not yet supported on Kafiil.";
-
 /// Centralized platform capability gate for Quick Apply (`#19`, ADR 0001 C5).
 ///
 /// Every entry point (reading pane button, `A` shortcut, command palette, and notification
@@ -44,13 +41,12 @@ impl QuickApplyCapability {
 }
 
 /// Returns whether Quick Apply prefill is enabled for `platform`.
-/// Enabled: `mostaql`, `khamsat`, `nafezly`. Disabled: `kafiil` with explicit reason.
+/// All four marketplaces (`mostaql`, `khamsat`, `nafezly`, `kafiil`) are enabled.
 pub fn quick_apply_capability(platform: Platform) -> QuickApplyCapability {
     match platform {
-        Platform::Mostaql | Platform::Khamsat | Platform::Nafezly => QuickApplyCapability::Enabled,
-        Platform::Kafiil => QuickApplyCapability::Disabled {
-            reason: KAFIIL_QUICK_APPLY_DISABLED_REASON,
-        },
+        Platform::Mostaql | Platform::Khamsat | Platform::Nafezly | Platform::Kafiil => {
+            QuickApplyCapability::Enabled
+        }
     }
 }
 
@@ -65,7 +61,7 @@ pub fn quick_apply_allowed_host(platform: Platform) -> Option<&'static str> {
         Platform::Mostaql => Some("mostaql.com"),
         Platform::Khamsat => Some("khamsat.com"),
         Platform::Nafezly => Some("nafezly.com"),
-        Platform::Kafiil => None,
+        Platform::Kafiil => Some("kafiil.com"),
     }
 }
 
@@ -378,16 +374,11 @@ mod tests {
     }
 
     #[test]
-    fn capability_gate_enables_three_and_disables_kafiil() {
-        assert!(is_quick_apply_supported(Platform::Mostaql));
-        assert!(is_quick_apply_supported(Platform::Khamsat));
-        assert!(is_quick_apply_supported(Platform::Nafezly));
-        assert!(!is_quick_apply_supported(Platform::Kafiil));
-        let cap = quick_apply_capability(Platform::Kafiil);
-        assert_eq!(
-            cap.disabled_reason(),
-            Some(KAFIIL_QUICK_APPLY_DISABLED_REASON)
-        );
+    fn capability_gate_enables_all_four_platforms() {
+        for platform in Platform::ALL {
+            assert!(is_quick_apply_supported(platform));
+            assert_eq!(quick_apply_capability(platform).disabled_reason(), None);
+        }
     }
 
     #[test]
@@ -406,6 +397,11 @@ mod tests {
                 .unwrap(),
             "https://nafezly.com/project/77"
         );
+        assert_eq!(
+            validate_quick_apply_url(Platform::Kafiil, "https://kafiil.com/project/26974#bid")
+                .unwrap(),
+            "https://kafiil.com/project/26974"
+        );
         for bad in [
             "http://mostaql.com/project/99",
             "https://mostaql.com:8443/project/99",
@@ -421,8 +417,9 @@ mod tests {
                 "expected rejection for {bad}"
             );
         }
+        assert!(validate_quick_apply_url(Platform::Kafiil, "http://kafiil.com/project/1").is_err());
         assert!(
-            validate_quick_apply_url(Platform::Kafiil, "https://kafiil.com/project/1").is_err()
+            validate_quick_apply_url(Platform::Kafiil, "https://sub.kafiil.com/project/1").is_err()
         );
     }
 

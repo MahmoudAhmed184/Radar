@@ -1,6 +1,6 @@
 use radar_core::{
     AutofillFieldOutcome, AutofillFieldResult, AutofillStatus, DraftStatus, ExecutionMode,
-    KAFIIL_QUICK_APPLY_DISABLED_REASON, Platform, QuickApplyRequest,
+    Platform, QuickApplyRequest,
 };
 use radar_desktop::bridge::{AutofillDispatchResult, map_autofill_dispatch_result};
 use radar_desktop::ui::state::{AppState, InboxTab, SettingsTab};
@@ -87,7 +87,7 @@ fn all_text(rt: &Runtime<AppState>) -> String {
 }
 
 #[test]
-fn quick_apply_button_present_at_960x620_and_kafiil_shows_accessible_reason() {
+fn quick_apply_button_enabled_at_960x620_including_kafiil() {
     let mut s = demo_state();
     let kafiil_id = s
         .jobs
@@ -110,7 +110,6 @@ fn quick_apply_button_present_at_960x620_and_kafiil_shows_accessible_reason() {
     assert!(rt.find("quick-apply-split").is_some());
     assert!(rt.find("quick-apply-btn").is_some());
     assert!(rt.find("quick-apply-menu-btn").is_some());
-    assert!(rt.find("quick-apply-disabled-reason").is_none());
 
     // Switch to Kafiil via a fresh Runtime on All tab with Kafiil selected.
     let mut kafiil_s = demo_state();
@@ -122,13 +121,50 @@ fn quick_apply_button_present_at_960x620_and_kafiil_shows_accessible_reason() {
     }
     assert!(kafiil_rt.find("quick-apply-btn").is_some());
     assert!(
-        kafiil_rt
+        !kafiil_rt
             .elements()
             .iter()
             .any(|e| !e.exiting && e.key.as_deref() == Some("quick-apply-disabled-reason"))
     );
-    let text = all_text(&kafiil_rt);
-    assert!(text.contains(KAFIIL_QUICK_APPLY_DISABLED_REASON));
+
+    // Kafiil Quick Apply dispatches cleanly over the bridge and leaves is_applied unchanged.
+    let mut dispatch_s = demo_state();
+    let transport = Arc::new(FakePrefillTransport::new(
+        AutofillDispatchOutcome::Prefilled {
+            request_id: String::new(),
+            tab_url: Some("https://kafiil.com/project/26920".into()),
+        },
+    ));
+    dispatch_s.quick_apply_transport = Some(transport.clone());
+    let kafiil_job = dispatch_s
+        .jobs
+        .iter_mut()
+        .find(|j| j.job.platform == Platform::Kafiil)
+        .unwrap();
+    kafiil_job.is_read = false;
+    kafiil_job.is_applied = false;
+    let kafiil_job_id = kafiil_job.id;
+
+    dispatch_s.trigger_quick_apply(kafiil_job_id);
+    let updated = dispatch_s
+        .jobs
+        .iter()
+        .find(|j| j.id == kafiil_job_id)
+        .unwrap();
+    assert!(updated.is_read);
+    assert!(!updated.is_applied);
+    let calls = transport.calls();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].platform, "kafiil");
+    assert_eq!(calls[0].job_url, "https://kafiil.com/project/26920");
+    let draft = dispatch_s
+        .all_drafts
+        .iter()
+        .find(|d| {
+            d.job_id == Some(kafiil_job_id) && d.execution_mode == Some(ExecutionMode::QuickApply)
+        })
+        .unwrap();
+    assert_eq!(draft.status, DraftStatus::Prefilled);
 }
 
 #[test]
@@ -220,7 +256,7 @@ fn already_applied_confirm_missing_template_and_templates_tab_dirty_guard() {
     assert!(s.quick_apply_already_applied.is_some());
     assert_eq!(s.all_drafts.len(), before);
 
-    // Clear templates: missing template opens persistent toast linking to Templates & Personas.
+    // Clear templates: missing template opens persistent toast linking to Templates.
     s.quick_apply_already_applied = None;
     s.jobs
         .iter_mut()
@@ -237,7 +273,7 @@ fn already_applied_confirm_missing_template_and_templates_tab_dirty_guard() {
             .open_templates_tab
     );
 
-    // DirtyEditor guard on Settings -> Templates & Personas editor.
+    // DirtyEditor guard on Settings -> Templates editor.
     s.open_settings(SettingsTab::Templates);
     s.open_new_default_template_editor();
     s.default_tpl_editor.as_mut().unwrap().name = rune::TextEdit::new("Draft Name");

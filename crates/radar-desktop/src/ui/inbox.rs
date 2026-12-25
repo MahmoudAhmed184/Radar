@@ -1048,12 +1048,6 @@ pub fn view(
                     ),
             );
         }
-        // Accessible non-hover reason when Quick Apply is disabled on this platform (Kafiil, #19).
-        if let Some(reason) =
-            radar_core::quick_apply_capability(item.job.platform).disabled_reason()
-        {
-            sub_row = sub_row.child(crate::ui::quick_apply::kafiil_helper_chip(reason, k));
-        }
         // Compact Stage 2 detail status chip (#29): Failed / Deferred / Unsupported or Ready age.
         if unsupported_reason.is_some() || item.detail_status == DetailFetchStatus::Unsupported {
             let tip = unsupported_reason

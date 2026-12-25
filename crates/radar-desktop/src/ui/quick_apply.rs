@@ -1,6 +1,6 @@
 use crate::actions::AutofillDispatchOutcome;
 use crate::ui::state::{AppState, SettingsTab, ToastItem};
-use crate::ui::theme::{danger_color, success_color};
+use crate::ui::theme::success_color;
 use chrono::{Duration, Utc};
 use radar_core::{
     DEFAULT_TEMPLATE_MAX_CHARS, DraftStatus, ExecutionMode, QUICK_APPLY_TTL_SECS,
@@ -479,23 +479,6 @@ pub fn build_overwrite_user_edited_dialog(s: &AppState, k: &Kit, layer: &mut Vec
         .child(body)
         .footer(footer)
         .build(k, layer);
-}
-
-/// Formats the small inline helper text shown under Kafiil's reading pane header so the disabled
-/// reason is always reachable by keyboard and assistive technology (not hover-only).
-pub fn kafiil_helper_chip(reason: &str, k: &Kit) -> El {
-    row()
-        .key("quick-apply-disabled-reason")
-        .role("status")
-        .gap(5.0)
-        .center_y()
-        .child(icon(&ic::INFO, 12.0).color(danger_color(k)))
-        .child(
-            text(reason.to_string())
-                .font(k.ty.small)
-                .color(k.c.text_faint)
-                .wrap(),
-        )
 }
 
 impl AppState {

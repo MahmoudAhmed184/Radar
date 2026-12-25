@@ -56,7 +56,7 @@ impl DefaultTemplateEditorState {
     }
 }
 
-/// Settings -> Templates & Personas pane (`#19`, ADR 0001 C3/C9).
+/// Settings -> Templates pane (`#19`, ADR 0001 C3/C9).
 /// Reuses `settings::{group_card, setting_row, section_header}` for OpenCode Rune parity.
 pub fn pane(s: &AppState, k: &Kit) -> El {
     let info_notice = Callout::info()
