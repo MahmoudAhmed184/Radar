@@ -2,8 +2,8 @@ use chrono::{DateTime, Duration as ChronoDuration, TimeZone, Utc};
 use radar_core::{
     BoxFuture, Clock, HealthStatus, HttpRequest, HttpResponse, HttpTransport, Platform,
     PlatformHealth, ScrapedJob, ScraperEngine, ScraperStore, TransportError, WarningKind,
-    is_anti_bot_block, is_within_eet_window, next_jittered_poll_interval, parse_relative_datetime,
-    parser_for,
+    is_anti_bot_block, is_within_cairo_window, next_jittered_poll_interval,
+    parse_relative_datetime, parser_for,
 };
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
@@ -402,15 +402,15 @@ async fn three_consecutive_zero_parse_results_emit_health_warning() {
 
 #[test]
 fn schedule_window_handles_daytime_overnight_and_jitter_bounds() {
-    // 10:00 UTC == 12:00 EET (inside 09:00-21:00, outside 23:00-07:00)
-    let noon_eet = Utc.with_ymd_and_hms(2026, 12, 22, 10, 0, 0).unwrap();
-    assert!(is_within_eet_window(noon_eet, "09:00", "21:00"));
-    assert!(!is_within_eet_window(noon_eet, "23:00", "07:00"));
+    // 10:00 UTC == 12:00 Cairo winter time (inside 09:00-21:00, outside 23:00-07:00)
+    let noon_cairo = Utc.with_ymd_and_hms(2026, 12, 22, 10, 0, 0).unwrap();
+    assert!(is_within_cairo_window(noon_cairo, "09:00", "21:00"));
+    assert!(!is_within_cairo_window(noon_cairo, "23:00", "07:00"));
 
-    // 22:00 UTC == 00:00 EET (outside 09:00-21:00, inside 23:00-07:00)
-    let midnight_eet = Utc.with_ymd_and_hms(2026, 12, 22, 22, 0, 0).unwrap();
-    assert!(!is_within_eet_window(midnight_eet, "09:00", "21:00"));
-    assert!(is_within_eet_window(midnight_eet, "23:00", "07:00"));
+    // 22:00 UTC == 00:00 Cairo winter time (outside 09:00-21:00, inside 23:00-07:00)
+    let midnight_cairo = Utc.with_ymd_and_hms(2026, 12, 22, 22, 0, 0).unwrap();
+    assert!(!is_within_cairo_window(midnight_cairo, "09:00", "21:00"));
+    assert!(is_within_cairo_window(midnight_cairo, "23:00", "07:00"));
 
     let mut rng = rand::rng();
     let mut sum = 0.0;
@@ -428,7 +428,7 @@ fn schedule_window_handles_daytime_overnight_and_jitter_bounds() {
 
 #[test]
 fn cairo_window_handles_dst_winter_summer_and_24h_range() {
-    use radar_core::{MonitoringMode, is_within_cairo_window, resolve_nullable_posted_at};
+    use radar_core::{MonitoringMode, resolve_nullable_posted_at};
 
     // Winter (EET = UTC+2): 20:30 UTC == 22:30 Cairo (outside 23:00-07:00)
     let winter_utc = Utc.with_ymd_and_hms(2026, 12, 22, 20, 30, 0).unwrap();

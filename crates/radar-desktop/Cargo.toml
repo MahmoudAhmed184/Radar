@@ -10,7 +10,6 @@ chrono.workspace = true
 directories.workspace = true
 eventsource-stream.workspace = true
 futures-util.workspace = true
-open.workspace = true
 radar-core.workspace = true
 radar-storage.workspace = true
 rand.workspace = true

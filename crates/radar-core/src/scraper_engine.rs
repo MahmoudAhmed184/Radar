@@ -2,7 +2,7 @@ use crate::model::{
     HealthStatus, HealthWarning, Platform, PlatformHealth, ScrapedJob, WarningKind,
 };
 use crate::platforms::{PlatformParser, is_anti_bot_block, parser_for};
-use crate::schedule::{compute_backoff, is_within_eet_window};
+use crate::schedule::{compute_backoff, is_within_cairo_window};
 use crate::seams::{Clock, HttpRequest, HttpTransport};
 use chrono::Duration as ChronoDuration;
 use std::sync::Arc;
@@ -51,7 +51,7 @@ impl ScraperEngine {
         }
     }
 
-    /// Runs a single poll cycle for `platform`, respecting pause, enabled flag, active EET window,
+    /// Runs a single poll cycle for `platform`, respecting pause, enabled flag, active Cairo time window,
     /// backoff timestamp, conditional `ETag`/`If-Modified-Since`, and two-stage detail fetching.
     #[allow(clippy::too_many_arguments)]
     pub async fn poll_platform(
@@ -114,7 +114,7 @@ impl ScraperEngine {
             };
         }
 
-        if !is_within_eet_window(now, window_start_eet, window_end_eet) {
+        if !is_within_cairo_window(now, window_start_eet, window_end_eet) {
             health.status = HealthStatus::Idle;
             let _ = store.save_health(health);
             return PollCycleResult {

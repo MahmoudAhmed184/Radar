@@ -586,18 +586,6 @@ impl DesktopStore {
         has_active_filter_profiles_conn(&conn)
     }
 
-    /// Re-evaluates `is_matched` and `matched_profile_ids_json` for every stored job against
-    /// currently enabled Filter Profiles without mutating `notification_state` or user flags.
-    pub fn reevaluate_all_jobs(&self) -> Result<usize, StorageError> {
-        let mut conn = self.conn.lock().expect("desktop db mutex poisoned");
-        let tx = conn.transaction()?;
-        let updated = reevaluate_all_jobs_conn(&tx)?;
-        tx.commit()?;
-        Ok(updated)
-    }
-
-    /// Count of visible unread jobs using Inbox rules: matched unread jobs when at least one
-    /// active Filter Profile exists, otherwise all visible unread jobs.
     /// Fetches filter profiles, sync state, and quiet hours under a single DB lock for job ingestion.
     pub fn get_ingestion_context(
         &self,

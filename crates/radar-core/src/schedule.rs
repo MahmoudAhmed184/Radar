@@ -1,14 +1,8 @@
-use chrono::{DateTime, FixedOffset, Timelike, Utc};
+use chrono::{DateTime, Timelike, Utc};
 use chrono_tz::Africa::Cairo;
 use rand::RngExt;
 use std::time::Duration;
 use thiserror::Error;
-
-/// Fixed EET offset (UTC+02:00) retained for non-DST callers.
-/// Scrape windows and desktop Quiet Hours use [`is_within_cairo_window`] (`Africa/Cairo`).
-pub fn eet_offset() -> FixedOffset {
-    FixedOffset::east_opt(2 * 3600).expect("valid UTC+02:00 offset")
-}
 
 #[derive(Debug, Error, PartialEq, Eq)]
 #[error("invalid HH:MM time '{0}'; expected 00:00..=23:59")]
@@ -58,12 +52,6 @@ pub fn is_within_cairo_window(now_utc: DateTime<Utc>, start_hhmm: &str, end_hhmm
     } else {
         current >= start || current < end
     }
-}
-
-/// Alias delegating to [`is_within_cairo_window`] so all active scrape windows and quiet hours
-/// use DST-aware `Africa/Cairo` wall-clock time (ADR 0001 C7).
-pub fn is_within_eet_window(now_utc: DateTime<Utc>, start_hhmm: &str, end_hhmm: &str) -> bool {
-    is_within_cairo_window(now_utc, start_hhmm, end_hhmm)
 }
 
 /// Randomized jittered poll interval between 30 and 45 seconds (~35s average)

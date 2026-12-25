@@ -483,17 +483,6 @@ impl DesktopEngine {
     }
 
     /// Runs the full evaluation + quiet-hours gate + persistence + notification/badge pipeline
-    /// for a single incoming job using live event dispatch semantics.
-    pub fn ingest_job(
-        &self,
-        job: &ScrapedJob,
-        source: JobSource,
-        server_seq_id: Option<i64>,
-    ) -> Result<Option<DesktopJob>, String> {
-        self.ingest_job_with_mode(job, source, server_seq_id, NotificationDispatchMode::Live)
-    }
-
-    /// Runs the full evaluation + quiet-hours gate + persistence + notification/badge pipeline
     /// for a single incoming job with an explicit [`NotificationDispatchMode`].
     pub fn ingest_job_with_mode(
         &self,
@@ -2061,7 +2050,7 @@ impl DesktopEngine {
 }
 
 /// Minimal adapter so `ScraperEngine` checks local dedup and saves mode-scoped local health,
-/// while actual job insertion (with filter evaluation & quiet hours) goes through `ingest_job`.
+/// while actual job insertion (with filter evaluation & quiet hours) goes through `ingest_job_inner`.
 struct LocalScraperStoreAdapter {
     store: DesktopStore,
     mode: MonitoringMode,
@@ -2073,7 +2062,7 @@ impl ScraperStore for LocalScraperStoreAdapter {
     }
 
     fn insert_job(&self, _job: &ScrapedJob) -> Result<bool, String> {
-        // Actual insertion happens through `DesktopEngine::ingest_job` so filtering,
+        // Actual insertion happens through `DesktopEngine::ingest_job_inner` so filtering,
         // quiet-hours gating, notifications, and tray badges all execute uniformly.
         Ok(true)
     }
