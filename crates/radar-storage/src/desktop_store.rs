@@ -782,6 +782,44 @@ impl DesktopStore {
         Ok(())
     }
 
+    /// Returns whether desktop job alerts for `platform` are muted (defaults to `false` if absent).
+    pub fn is_platform_alerts_muted(&self, platform: Platform) -> Result<bool, StorageError> {
+        let conn = self.conn.lock().expect("desktop db mutex poisoned");
+        let mut stmt = conn
+            .prepare_cached("SELECT alerts_muted FROM platform_preferences WHERE platform = ?1")?;
+        let val: Option<i64> = stmt
+            .query_row(params![platform.as_str()], |r| r.get(0))
+            .optional()?;
+        Ok(val.is_some_and(|v| v != 0))
+    }
+
+    /// Persists the desktop-owned `alerts_muted` flag for `platform` without modifying `enabled`,
+    /// local scraper state, `jobs`, or `filter_profiles`.
+    pub fn set_platform_alerts_muted(
+        &self,
+        platform: Platform,
+        muted: bool,
+    ) -> Result<(), StorageError> {
+        let conn = self.conn.lock().expect("desktop db mutex poisoned");
+        conn.execute(
+            "INSERT INTO platform_preferences (platform, enabled, alerts_muted)
+             VALUES (?1, 1, ?2)
+             ON CONFLICT(platform) DO UPDATE SET alerts_muted = excluded.alerts_muted",
+            params![platform.as_str(), muted as i64],
+        )?;
+        Ok(())
+    }
+
+    /// Returns all platforms whose desktop job alerts are currently muted, in canonical order.
+    pub fn muted_alert_platforms(&self) -> Result<Vec<Platform>, StorageError> {
+        let prefs = self.list_platform_preferences()?;
+        Ok(prefs
+            .into_iter()
+            .filter(|p| p.alerts_muted)
+            .map(|p| p.platform)
+            .collect())
+    }
+
     pub fn list_filter_profiles(&self) -> Result<Vec<FilterProfile>, StorageError> {
         let conn = self.conn.lock().expect("desktop db mutex poisoned");
         list_filter_profiles_conn(&conn)

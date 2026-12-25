@@ -1110,3 +1110,103 @@ fn v4_migration_splits_legacy_tables_isolates_health_and_freezes_cursors() {
     assert_eq!(signalr_counts.get(&Platform::Mostaql).copied(), Some(1));
     assert_eq!(signalr_counts.get(&Platform::Kafiil).copied(), None);
 }
+
+#[test]
+fn platform_alerts_muted_defaults_false_and_persists_independently_across_reopen() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("desktop_alerts.db");
+
+    // Simulate an existing DB without alerts_muted rows populated.
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE local_fallback_config (
+                platform TEXT PRIMARY KEY,
+                enabled INTEGER NOT NULL DEFAULT 0,
+                status TEXT NOT NULL DEFAULT 'idle',
+                last_check_at TEXT,
+                last_success_at TEXT,
+                last_http_status INTEGER,
+                consecutive_http_failures INTEGER NOT NULL DEFAULT 0,
+                consecutive_zero_parses INTEGER NOT NULL DEFAULT 0,
+                backoff_until TEXT,
+                last_etag TEXT,
+                last_modified TEXT,
+                last_error TEXT,
+                total_inserted INTEGER NOT NULL DEFAULT 0
+            );
+            INSERT INTO local_fallback_config (platform, enabled, status, total_inserted) VALUES
+                ('mostaql', 1, 'healthy', 12),
+                ('khamsat', 0, 'idle', 0);",
+        )
+        .unwrap();
+    }
+
+    let store = DesktopStore::open(&db_path).unwrap();
+    for p in Platform::ALL {
+        assert!(!store.is_platform_alerts_muted(p).unwrap());
+    }
+    assert!(store.muted_alert_platforms().unwrap().is_empty());
+
+    // Mute Khamsat and Kafiil without touching enabled or local scraper telemetry.
+    store.set_platform_enabled(Platform::Kafiil, false).unwrap();
+    store
+        .set_platform_alerts_muted(Platform::Khamsat, true)
+        .unwrap();
+    store
+        .set_platform_alerts_muted(Platform::Kafiil, true)
+        .unwrap();
+    assert!(store.is_platform_alerts_muted(Platform::Khamsat).unwrap());
+    assert!(store.is_platform_alerts_muted(Platform::Kafiil).unwrap());
+    assert!(!store.is_platform_alerts_muted(Platform::Mostaql).unwrap());
+    assert!(store.is_platform_enabled(Platform::Khamsat).unwrap());
+    assert!(!store.is_platform_enabled(Platform::Kafiil).unwrap());
+    assert_eq!(
+        store.muted_alert_platforms().unwrap(),
+        vec![Platform::Khamsat, Platform::Kafiil]
+    );
+
+    // Health telemetry remains intact.
+    let mostaql_scraper = store
+        .list_local_scraper_state(MonitoringMode::Radar)
+        .unwrap()
+        .into_iter()
+        .find(|e| e.platform == Platform::Mostaql)
+        .unwrap();
+    assert!(mostaql_scraper.enabled);
+    assert_eq!(mostaql_scraper.health.total_inserted, 12);
+
+    // Reopen preserves mute and enabled flags independently.
+    drop(store);
+    let reopened = DesktopStore::open(&db_path).unwrap();
+    assert_eq!(
+        reopened.muted_alert_platforms().unwrap(),
+        vec![Platform::Khamsat, Platform::Kafiil]
+    );
+    assert!(reopened.is_platform_enabled(Platform::Khamsat).unwrap());
+    assert!(!reopened.is_platform_enabled(Platform::Kafiil).unwrap());
+
+    // Toggling enabled preserves alerts_muted.
+    reopened
+        .set_platform_enabled(Platform::Kafiil, true)
+        .unwrap();
+    assert!(reopened.is_platform_alerts_muted(Platform::Kafiil).unwrap());
+
+    // Unmuting clears only alerts_muted.
+    reopened
+        .set_platform_alerts_muted(Platform::Khamsat, false)
+        .unwrap();
+    assert_eq!(
+        reopened.muted_alert_platforms().unwrap(),
+        vec![Platform::Kafiil]
+    );
+    assert!(reopened.is_platform_enabled(Platform::Khamsat).unwrap());
+
+    // Switching monitoring mode preserves global alerts_muted.
+    reopened.set_monitoring_mode(MonitoringMode::Local).unwrap();
+    assert!(reopened.is_platform_alerts_muted(Platform::Kafiil).unwrap());
+    reopened
+        .set_monitoring_mode(MonitoringMode::SignalR)
+        .unwrap();
+    assert!(reopened.is_platform_alerts_muted(Platform::Kafiil).unwrap());
+}
