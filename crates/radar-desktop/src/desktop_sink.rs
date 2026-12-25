@@ -11,6 +11,10 @@ use std::sync::{
     Arc, Mutex,
     atomic::{AtomicU64, Ordering},
 };
+use std::time::Duration;
+
+/// Auto-dismiss duration for matched job and summary desktop notifications.
+pub const JOB_NOTIFICATION_EXPIRE_AFTER: Duration = Duration::from_secs(30);
 
 static TEST_NOTIFICATION_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -80,7 +84,8 @@ pub fn build_job_notification(job: &ScrapedJob, matched_profile_names: &[String]
         .body(body)
         .info("job_key", job.composite_key())
         .urgency(Urgency::Normal)
-        .sound(true);
+        .sound(true)
+        .expires_after(JOB_NOTIFICATION_EXPIRE_AFTER);
     if should_attach_quick_apply_notification_action(job) {
         note = note.action(
             QUICK_APPLY_NOTIFICATION_ACTION_ID,
@@ -109,7 +114,8 @@ impl NotificationTraySink for RuneNotificationTraySink {
             .body(body)
             .info("view", "inbox")
             .urgency(Urgency::Normal)
-            .sound(true);
+            .sound(true)
+            .expires_after(JOB_NOTIFICATION_EXPIRE_AFTER);
         post_notification("job_summary", &key, &note)
     }
 

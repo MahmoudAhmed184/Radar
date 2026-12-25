@@ -136,6 +136,10 @@ fn insert_job(store: &DesktopStore, seq: i64, job: ScrapedJob) -> i64 {
 
 #[test]
 fn build_job_notification_attaches_quick_apply_action_for_all_four_platforms() {
+    assert_eq!(
+        radar_desktop::JOB_NOTIFICATION_EXPIRE_AFTER,
+        std::time::Duration::from_secs(30)
+    );
     for (platform, url) in [
         (Platform::Mostaql, "https://mostaql.com/project/101"),
         (
@@ -152,6 +156,10 @@ fn build_job_notification_attaches_quick_apply_action_for_all_four_platforms() {
             dbg.contains(QUICK_APPLY_NOTIFICATION_ACTION_ID)
                 && dbg.contains(QUICK_APPLY_NOTIFICATION_ACTION_LABEL),
             "expected Quick Apply button for {platform}: {dbg}"
+        );
+        assert!(
+            dbg.contains("expires_after: Some(30s)"),
+            "expected 30s expiry on job notification for {platform}: {dbg}"
         );
     }
 

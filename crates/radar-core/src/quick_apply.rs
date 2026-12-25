@@ -307,7 +307,7 @@ pub fn is_quick_apply_supported(platform: Platform) -> bool {
 pub const QUICK_APPLY_NOTIFICATION_ACTION_ID: &str = "quick_apply";
 
 /// Human-readable button label for the matched job notification Quick Apply action (`#16`).
-pub const QUICK_APPLY_NOTIFICATION_ACTION_LABEL: &str = "Quick Apply";
+pub const QUICK_APPLY_NOTIFICATION_ACTION_LABEL: &str = "⚡ Quick Apply";
 
 /// Returns whether a matched job notification should attach the Quick Apply action button (`#16`,
 /// ADR 0001 C5). Reuses `#19`'s centralized platform capability gate and HTTPS URL allowlist.
