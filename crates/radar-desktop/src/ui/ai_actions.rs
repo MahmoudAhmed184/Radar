@@ -1474,12 +1474,18 @@ impl AppState {
                         self.refresh_applications_search();
                     }
                     let msg = match run.outcome {
-                        ProposalSyncOutcome::Full => format!(
-                            "Synced {} ({} new, {} updated)",
-                            platform.display_name(),
-                            run.ingest.inserted,
-                            run.ingest.updated
-                        ),
+                        ProposalSyncOutcome::Full => {
+                            if run.ingest.inserted == 0 && run.ingest.updated == 0 {
+                                format!("Synced {} — up to date", platform.display_name())
+                            } else {
+                                format!(
+                                    "Synced {} ({} new, {} updated)",
+                                    platform.display_name(),
+                                    run.ingest.inserted,
+                                    run.ingest.updated
+                                )
+                            }
+                        }
                         ProposalSyncOutcome::Partial { warning } => {
                             format!("{} partial sync: {warning}", platform.display_name())
                         }

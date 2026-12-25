@@ -1499,30 +1499,30 @@ impl DesktopStore {
                 } else {
                     existing.source
                 };
-                let new_bid_id = ext_bid_id.or(existing.external_bid_id);
-                let new_ext_job_id = ext_job_id.or(existing.external_job_id);
-                let new_title = project_title.unwrap_or(existing.project_title);
-                let new_url = project_url.unwrap_or(existing.project_url);
+                let new_bid_id = ext_bid_id.or_else(|| existing.external_bid_id.clone());
+                let new_ext_job_id = ext_job_id.or_else(|| existing.external_job_id.clone());
+                let new_title = project_title.unwrap_or_else(|| existing.project_title.clone());
+                let new_url = project_url.unwrap_or_else(|| existing.project_url.clone());
                 let (new_status, new_raw_status) = if let Some(raw) = raw_status {
                     (incoming.status, Some(raw))
                 } else if incoming.status != ProposalStatus::Unknown {
-                    (incoming.status, existing.raw_status)
+                    (incoming.status, existing.raw_status.clone())
                 } else {
-                    (existing.status, existing.raw_status)
+                    (existing.status, existing.raw_status.clone())
                 };
                 let new_bid_amount = bid_amount.or(existing.bid_amount);
-                let new_currency = currency.or(existing.currency);
+                let new_currency = currency.or_else(|| existing.currency.clone());
                 let new_duration_days = existing.duration_days.or(incoming.duration_days);
                 let new_body = if existing
                     .body
                     .as_deref()
                     .is_some_and(|b| !b.trim().is_empty())
                 {
-                    existing.body
+                    existing.body.clone()
                 } else {
-                    body.or(existing.body)
+                    body.or_else(|| existing.body.clone())
                 };
-                let new_submitted_at = submitted_at_str.or(existing.submitted_at);
+                let new_submitted_at = submitted_at_str.or_else(|| existing.submitted_at.clone());
 
                 // Auto-link when previously unlinked and matching job exists (ADR 0001 C11).
                 let mut linked_job_id = existing.job_id;
@@ -1549,48 +1549,70 @@ impl DesktopStore {
                     next_proposal_notes = None;
                 }
 
-                tx.execute(
-                    "UPDATE proposals SET
-                        job_id = ?1,
-                        external_job_id = ?2,
-                        external_bid_id = ?3,
-                        source = ?4,
-                        project_title = ?5,
-                        project_url = ?6,
-                        status = ?7,
-                        raw_status = ?8,
-                        bid_amount = ?9,
-                        currency = ?10,
-                        duration_days = ?11,
-                        body = ?12,
-                        notes = ?13,
-                        submitted_at = ?14,
-                        last_seen_at = ?15,
-                        updated_at = ?15
-                     WHERE id = ?16",
-                    params![
-                        linked_job_id,
-                        new_ext_job_id,
-                        new_bid_id,
-                        new_source.as_str(),
-                        new_title,
-                        new_url,
-                        new_status.as_str(),
-                        new_raw_status,
-                        new_bid_amount,
-                        new_currency,
-                        new_duration_days.map(i64::from),
-                        new_body,
-                        next_proposal_notes,
-                        new_submitted_at,
-                        now_str,
-                        pid,
-                    ],
-                )?;
-                if let Some(jid) = linked_job_id {
-                    recompute_job_is_applied(&tx, jid)?;
+                let changed = linked_job_id != existing.job_id
+                    || new_ext_job_id != existing.external_job_id
+                    || new_bid_id != existing.external_bid_id
+                    || new_source != existing.source
+                    || new_title != existing.project_title
+                    || new_url != existing.project_url
+                    || new_status != existing.status
+                    || new_raw_status != existing.raw_status
+                    || new_bid_amount != existing.bid_amount
+                    || new_currency != existing.currency
+                    || new_duration_days != existing.duration_days
+                    || new_body != existing.body
+                    || next_proposal_notes != existing.notes
+                    || new_submitted_at != existing.submitted_at;
+
+                if changed {
+                    tx.execute(
+                        "UPDATE proposals SET
+                            job_id = ?1,
+                            external_job_id = ?2,
+                            external_bid_id = ?3,
+                            source = ?4,
+                            project_title = ?5,
+                            project_url = ?6,
+                            status = ?7,
+                            raw_status = ?8,
+                            bid_amount = ?9,
+                            currency = ?10,
+                            duration_days = ?11,
+                            body = ?12,
+                            notes = ?13,
+                            submitted_at = ?14,
+                            last_seen_at = ?15,
+                            updated_at = ?15
+                         WHERE id = ?16",
+                        params![
+                            linked_job_id,
+                            new_ext_job_id,
+                            new_bid_id,
+                            new_source.as_str(),
+                            new_title,
+                            new_url,
+                            new_status.as_str(),
+                            new_raw_status,
+                            new_bid_amount,
+                            new_currency,
+                            new_duration_days.map(i64::from),
+                            new_body,
+                            next_proposal_notes,
+                            new_submitted_at,
+                            now_str,
+                            pid,
+                        ],
+                    )?;
+                    if let Some(jid) = linked_job_id {
+                        recompute_job_is_applied(&tx, jid)?;
+                    }
+                    result.updated += 1;
+                } else {
+                    tx.execute(
+                        "UPDATE proposals SET last_seen_at = ?1 WHERE id = ?2",
+                        params![now_str, pid],
+                    )?;
                 }
-                result.updated += 1;
             } else {
                 let Some(url) = project_url else {
                     result.skipped += 1;

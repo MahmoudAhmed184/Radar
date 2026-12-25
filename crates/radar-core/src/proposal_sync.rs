@@ -503,7 +503,7 @@ fn extract_bid_id_from_row(row: ElementRef<'_>) -> Option<String> {
     None
 }
 
-fn parse_mostaql_bid_amount(text: &str) -> (Option<f64>, Option<String>) {
+fn parse_bid_amount(text: &str) -> (Option<f64>, Option<String>) {
     let cleaned = clean_display_text(text);
     if cleaned.is_empty() {
         return (None, None);
@@ -581,7 +581,7 @@ fn parse_mostaql_bid_row(
     let mut duration_days = None;
     for li in row.select(&META_LI_SEL) {
         if bid_amount.is_none() && li.select(&MONEY_ICON_SEL).next().is_some() {
-            let (amt, cur) = parse_mostaql_bid_amount(&element_text(li));
+            let (amt, cur) = parse_bid_amount(&element_text(li));
             bid_amount = amt;
             currency = cur;
             continue;
@@ -859,7 +859,7 @@ pub fn parse_nafezly_offers_page(
             None => default_status,
         };
         let card_text = element_text(card);
-        let (bid_amount, currency) = parse_mostaql_bid_amount(&card_text);
+        let (bid_amount, currency) = parse_bid_amount(&card_text);
         let duration_days = extract_duration_from_card(card);
         let submitted_at = card
             .select(&TIME_DT_SEL)
@@ -996,7 +996,7 @@ pub fn parse_kafiil_my_bids_page(
         let (bid_amount, currency) = card
             .select(&KAFIIL_PRICE_SEL)
             .next()
-            .map(|el| parse_mostaql_bid_amount(&element_text(el)))
+            .map(|el| parse_bid_amount(&element_text(el)))
             .unwrap_or((None, None));
         let duration_days = extract_duration_from_card(card);
         let submitted_at = card
@@ -1126,7 +1126,7 @@ pub fn parse_khamsat_request_my_proposal(
         let (bid_amount, currency) = note
             .select(&KHAMSAT_NOTE_PRICE_SEL)
             .next()
-            .map(|el| parse_mostaql_bid_amount(&element_text(el)))
+            .map(|el| parse_bid_amount(&element_text(el)))
             .unwrap_or((None, None));
         let body = note
             .select(&KHAMSAT_NOTE_BODY_SEL)

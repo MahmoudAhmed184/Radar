@@ -485,7 +485,7 @@ impl FromStr for ProposalOutcome {
     }
 }
 
-/// Row in `#13`'s `proposals` table (replacing dropped `past_proposals`).
+/// Submitted proposal row stored in the local `proposals` table (`#13`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ProposalRecord {
     pub id: i64,

@@ -859,6 +859,10 @@ fn ingest_synced_proposals_outcomes_quota_and_sticky_expired() {
     let r2 = store.ingest_synced_proposals(&full).unwrap();
     assert_eq!(r2.inserted, 0);
     assert_eq!(r2.updated, 1);
+    // Re-ingesting identical data must NOT report spurious updates (updated == 0).
+    let r2_noop = store.ingest_synced_proposals(&full).unwrap();
+    assert_eq!(r2_noop.inserted, 0);
+    assert_eq!(r2_noop.updated, 0);
     let s2 = store.get_proposal_sync_state(Platform::Mostaql).unwrap();
     assert_eq!(s2.auth_status, ProposalSyncAuthStatus::Ok);
     assert!(s2.last_synced_at.is_some());
