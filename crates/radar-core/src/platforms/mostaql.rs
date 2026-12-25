@@ -435,6 +435,7 @@ fn parse_row(row: ElementRef<'_>, seen: &mut HashSet<String>) -> Option<ListingS
         duration_days: None,
         project_status: None,
         client_metrics_json: None,
+        is_pinned: false,
         posted_at,
         posted_raw,
     })

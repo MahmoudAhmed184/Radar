@@ -29,15 +29,10 @@ pub fn parser_for(platform: Platform) -> Arc<dyn PlatformParser> {
     }
 }
 
-/// Detects HTTP 403/429 rate limits and WAF/Cloudflare anti-bot challenge responses
+/// Detects HTTP 403/429/202 rate limits and WAF/Cloudflare anti-bot challenge responses
 /// (including AWS WAF HTTP 202 `x-amzn-waf-action: challenge` and Cloudflare `cf-mitigated`).
 pub fn is_anti_bot_block(resp: &HttpResponse) -> bool {
-    if resp.status == 403 || resp.status == 429 {
-        return true;
-    }
-    if resp.status == 202
-        && (resp.header("x-amzn-waf-action").is_some() || resp.body.trim().is_empty())
-    {
+    if resp.status == 403 || resp.status == 429 || resp.status == 202 {
         return true;
     }
     if resp.header("x-amzn-waf-action").is_some()
