@@ -1,14 +1,15 @@
+use crate::engine::DetailRefreshRoute;
 use crate::ui::state::{AppState, InboxTab, SidebarView};
 use crate::ui::theme::{
     DETAIL_TITLE, accent_amber, accent_blue, bookmark_icon, empty_state, pill_kit, platform_tile,
     status_dot,
 };
 use chrono::{DateTime, Utc};
-use radar_core::{DesktopJob, ProjectType, ProjectTypeFilter, ScrapedJob};
+use radar_core::{DesktopJob, DetailFetchStatus, ProjectType, ProjectTypeFilter, ScrapedJob};
 use rune::{Cx, Direction, El, ScrollSpec, Tx, col, el, icon, row, spacer, text};
 use rune_kit::{
     Badge, BadgeVariant, Button, ButtonVariant, Callout, ControlSize, Divider, IconButton,
-    IconButtonVariant, Keybind, Kit, ScrollBar, SegmentedControl, TextInput,
+    IconButtonVariant, Keybind, Kit, ScrollBar, SegmentedControl, Spinner, TextInput,
 };
 use rune_theme_opencode::icons as ic;
 
@@ -640,10 +641,6 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>, k: &Kit, compact: bool, integra
             .scroll_bar(k)
     };
 
-    if let Some(deadline_ms) = next_wake_ms {
-        cx.wake_at_unix(deadline_ms);
-    }
-
     let list_pane = col()
         .key("inbox-list-pane")
         .w(list_w)
@@ -669,8 +666,14 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>, k: &Kit, compact: bool, integra
             .find(|pr| item.matched_profile_ids.contains(&pr.id));
 
         let draft_count = s.draft_count_for_job(item_id);
+        let refresh_route = s.detail_refresh_route(item.job.platform);
+        let is_refreshing = s.refreshing_job_ids.contains(&item_id);
+        let unsupported_reason = match &refresh_route {
+            DetailRefreshRoute::Unsupported(reason) => Some(reason.clone()),
+            _ => None,
+        };
 
-        // Reading pane top bar: [tile] Platform on left + optional draft badge + Propose + Open on right.
+        // Reading pane top bar: [tile] Platform on left + optional draft badge + Refresh details + Propose + Open on right.
         let mut detail_top = row()
             .key("detail-top-bar")
             .w_full()
@@ -701,7 +704,36 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>, k: &Kit, compact: bool, integra
                     .child(Badge::new(label).variant(BadgeVariant::Subtle).build(k)),
             );
         }
+        let refresh_btn = if is_refreshing {
+            IconButton::from_el(Spinner::new().size(13.0).color(k.c.text_muted).build(k))
+                .variant(IconButtonVariant::Ghost)
+                .control_size(ControlSize::Regular)
+                .label("Refreshing details")
+                .help("Refreshing details…")
+                .disabled(true)
+                .build(k)
+                .key("refresh-detail-btn")
+        } else if let Some(ref reason) = unsupported_reason {
+            IconButton::new(&ic::REFRESH)
+                .variant(IconButtonVariant::Ghost)
+                .control_size(ControlSize::Regular)
+                .label("Refresh details (unsupported)")
+                .help(reason.clone())
+                .disabled(true)
+                .build(k)
+                .key("refresh-detail-btn")
+        } else {
+            IconButton::new(&ic::REFRESH)
+                .variant(IconButtonVariant::Ghost)
+                .control_size(ControlSize::Regular)
+                .label("Refresh details")
+                .help("Refresh details")
+                .on_press(move |st: &mut AppState| st.refresh_job_detail(item_id))
+                .build(k)
+                .key("refresh-detail-btn")
+        };
         let detail_top = detail_top
+            .child(refresh_btn)
             .child(
                 Button::new("Propose")
                     .icon(&ic::PENCIL_LINE)
@@ -755,6 +787,74 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>, k: &Kit, compact: bool, integra
                             .build(k),
                     ),
             );
+        }
+        // Compact Stage 2 detail status chip (#29): Failed / Deferred / Unsupported or Ready age.
+        if unsupported_reason.is_some() || item.detail_status == DetailFetchStatus::Unsupported {
+            let tip = unsupported_reason
+                .as_deref()
+                .unwrap_or("Detail refresh is not supported in this mode");
+            sub_row = sub_row.child(
+                el().key("detail-status-chip")
+                    .role("status")
+                    .label(format!("Unsupported: {tip}"))
+                    .child(
+                        Badge::new("Unsupported")
+                            .variant(BadgeVariant::Subtle)
+                            .build(k),
+                    ),
+            );
+        } else {
+            match item.detail_status {
+                DetailFetchStatus::Failed => {
+                    let tip = item
+                        .detail_error
+                        .as_deref()
+                        .unwrap_or("Initial detail fetch failed");
+                    sub_row = sub_row.child(
+                        el().key("detail-status-chip")
+                            .role("status")
+                            .label(format!("Details failed: {tip}"))
+                            .child(
+                                Badge::new("Details failed")
+                                    .variant(BadgeVariant::Danger)
+                                    .build(k),
+                            ),
+                    );
+                }
+                DetailFetchStatus::Deferred => {
+                    let tip = item
+                        .detail_error
+                        .as_deref()
+                        .unwrap_or("Detail refresh deferred");
+                    sub_row = sub_row.child(
+                        el().key("detail-status-chip")
+                            .role("status")
+                            .label(format!("Deferred: {tip}"))
+                            .child(
+                                Badge::new("Deferred")
+                                    .variant(BadgeVariant::Warning)
+                                    .build(k),
+                            ),
+                    );
+                }
+                DetailFetchStatus::Ready => {
+                    if let Some(fetched_at) = item.detail_fetched_at {
+                        let (age, wake_at) = format_relative_time(fetched_at, now_ms);
+                        if let Some(deadline) = wake_at {
+                            next_wake_ms =
+                                Some(next_wake_ms.map_or(deadline, |cur| cur.min(deadline)));
+                        }
+                        sub_row = sub_row.child(
+                            text(format!("· Details {age}"))
+                                .key("detail-fetched-age")
+                                .font(k.ty.small.mono())
+                                .color(k.c.text_faint)
+                                .single_line(),
+                        );
+                    }
+                }
+                DetailFetchStatus::Unsupported => {}
+            }
         }
 
         let (schedule_label, schedule_value) =
@@ -966,6 +1066,10 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>, k: &Kit, compact: bool, integra
                 k,
             ))
     };
+
+    if let Some(deadline_ms) = next_wake_ms {
+        cx.wake_at_unix(deadline_ms);
+    }
 
     row()
         .key("view-inbox")

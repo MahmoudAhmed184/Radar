@@ -274,6 +274,28 @@ fn main() {
                 s.settings_open = false;
                 s.filter_form_open = false;
             }),
+            ("inbox-detail-failed", |s: &mut AppState| {
+                s.seed_demo_data();
+                if let Some(j) = s.jobs.iter_mut().find(|j| j.id == 1) {
+                    j.detail_status = radar_core::DetailFetchStatus::Failed;
+                    j.detail_error = Some("HTTP 502 upstream timeout".to_string());
+                }
+            }),
+            ("inbox-detail-failed-light", |s: &mut AppState| {
+                s.seed_demo_data();
+                s.theme_mode = ThemeMode::Light;
+                if let Some(j) = s.jobs.iter_mut().find(|j| j.id == 1) {
+                    j.detail_status = radar_core::DetailFetchStatus::Failed;
+                    j.detail_error = Some("HTTP 502 upstream timeout".to_string());
+                }
+            }),
+            ("inbox-detail-deferred", |s: &mut AppState| {
+                s.seed_demo_data();
+                if let Some(j) = s.jobs.iter_mut().find(|j| j.id == 1) {
+                    j.detail_status = radar_core::DetailFetchStatus::Deferred;
+                    j.detail_error = Some("Deferred during quiet hours".to_string());
+                }
+            }),
             ("settings", |s: &mut AppState| {
                 s.seed_demo_data();
                 s.open_settings(SettingsTab::Appearance);

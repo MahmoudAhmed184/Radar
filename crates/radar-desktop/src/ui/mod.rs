@@ -97,11 +97,12 @@ fn platform_row_status(plat: Platform, st: HealthStatus, k: &Kit) -> RowStatus {
 
 pub fn poll(s: &mut AppState, now: f64, tx: &mut Tx) -> bool {
     let drained = s.drain_test_notification_result();
+    let detail_drained = s.drain_detail_refresh_results();
     let ai_drained = s.drain_ai_async_result();
     let bridge_drained = s.drain_bridge_async_result();
     let test_drained = s.drain_gemini_test_async_result();
     let toasts_dirty = s.poll_toasts(now, tx);
-    drained || ai_drained || bridge_drained || test_drained || toasts_dirty
+    drained || detail_drained || ai_drained || bridge_drained || test_drained || toasts_dirty
 }
 
 fn build_delete_confirm_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {

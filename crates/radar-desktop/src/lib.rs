@@ -17,7 +17,8 @@ pub use bridge::{
 };
 pub use desktop_sink::RuneNotificationTraySink;
 pub use engine::{
-    DesktopEngine, PlatformSyncOutcome, ServerConnectionState, desired_server_platform_enabled,
+    DesktopEngine, DesktopRefreshOutcome, DetailRefreshRoute, PlatformSyncOutcome,
+    ServerConnectionState, desired_server_platform_enabled, resolve_detail_refresh_route,
 };
 pub use secrets::{BRIDGE_TOKEN_SLOT, GEMINI_API_KEY_SLOT, SecretStore, generate_bridge_token};
 pub use signalr_client::{

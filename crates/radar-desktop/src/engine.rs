@@ -9,17 +9,19 @@ use chrono::{DateTime, Utc};
 use eventsource_stream::Eventsource;
 use futures_util::StreamExt;
 use radar_core::{
-    Clock, DesktopJob, HealthWarning, HttpTransport, JobSource, MonitoringMode,
-    NotificationDispatchMode, NotificationState, NotificationTraySink, Platform, PlatformHealth,
+    Clock, DesktopJob, DetailFetchMeta, DetailFetchStatus, DetailRefreshOutcome, HealthWarning,
+    HttpTransport, JobSource, MonitoringMode, NotificationDispatchMode, NotificationState,
+    NotificationTraySink, Platform, PlatformHealth, RefreshCooldown, RefreshCooldownReason,
     ScrapedJob, ScraperEngine, ScraperStore, ServerConfig, ServerEvent, ServerHealthSnapshot,
-    evaluate_profiles, is_within_cairo_window, next_jittered_poll_interval,
-    resolve_notification_state,
+    WreqTransport, apply_detail_block_to_health, check_detail_refresh_cooldown,
+    check_detail_refresh_deferral, evaluate_profiles, is_within_cairo_window,
+    next_jittered_poll_interval, resolve_notification_state,
 };
 use radar_storage::DesktopStore;
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::sync::watch;
+use tokio::sync::{Semaphore, watch};
 use tokio::task::JoinSet;
 use tracing::{info, warn};
 use wreq::ws::message::Message as WsMessage;
@@ -32,6 +34,45 @@ pub type UiWake = Arc<dyn Fn() + Send + Sync>;
 pub enum PlatformSyncOutcome {
     Synced(ServerConfig),
     SavedLocallyOffline(String),
+}
+
+/// Routing decision for a manual Stage 2 detail refresh under the active monitoring mode (#29).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DetailRefreshRoute {
+    Server,
+    Local,
+    Unsupported(String),
+}
+
+/// Resolves where a manual Stage 2 detail refresh should execute for `(mode, local_ip_enabled)` (#29).
+pub fn resolve_detail_refresh_route(
+    mode: MonitoringMode,
+    local_ip_enabled: bool,
+) -> DetailRefreshRoute {
+    match mode {
+        MonitoringMode::Local => DetailRefreshRoute::Local,
+        MonitoringMode::Radar if local_ip_enabled => DetailRefreshRoute::Local,
+        MonitoringMode::Radar => DetailRefreshRoute::Server,
+        MonitoringMode::SignalR if local_ip_enabled => DetailRefreshRoute::Local,
+        MonitoringMode::SignalR => DetailRefreshRoute::Unsupported(
+            "SignalR server manages details externally. Enable Local IP for this platform to refresh details locally."
+                .to_string(),
+        ),
+    }
+}
+
+/// Outcome of a desktop-initiated manual Stage 2 detail refresh (#29).
+#[derive(Debug, Clone, PartialEq)]
+pub enum DesktopRefreshOutcome {
+    Refreshed(DesktopJob),
+    Deferred(DesktopJob),
+    Throttled(RefreshCooldown),
+    Unsupported(String),
+    Failed {
+        status: Option<u16>,
+        error: String,
+        job: Option<DesktopJob>,
+    },
 }
 
 /// Single rule deriving desired remote server scraping state in Tailscale server mode.
@@ -101,6 +142,7 @@ pub struct DesktopEngine {
     tracker: Arc<Mutex<ConnectionTracker>>,
     quiet_seed: Arc<Mutex<BTreeSet<Platform>>>,
     pending_toasts: Arc<Mutex<Vec<String>>>,
+    detail_gate: Arc<Semaphore>,
     url_changed_tx: Arc<watch::Sender<u64>>,
     ui_wake: Arc<Mutex<Option<UiWake>>>,
 }
@@ -122,14 +164,12 @@ impl DesktopEngine {
             .as_ref()
             .map(|s| s.signalr_server_url.as_str())
             .unwrap_or("");
-        // Build shared `wreq::Client` pools once instead of allocating a new BoringSSL
-        // context and connection pool per HTTP request, SSE reconnect, or SignalR WS.
-        let api_client = wreq::Client::builder()
-            .connect_timeout(Duration::from_secs(10))
-            .timeout(Duration::from_secs(15))
-            .build()
-            .ok();
+        // Reuse `WreqTransport::plain_local()` (`.no_proxy()`) for Tailscale API requests so
+        // system HTTP proxy env vars can never hijack desktop <-> server traffic (#29).
+        // SSE/SignalR keep a separate no-proxy client without a total request timeout.
+        let api_client = WreqTransport::plain_local().ok().map(|t| t.client());
         let sse_client = wreq::Client::builder()
+            .no_proxy()
             .connect_timeout(Duration::from_secs(10))
             .build()
             .ok();
@@ -148,6 +188,7 @@ impl DesktopEngine {
             ))),
             quiet_seed: Arc::new(Mutex::new(BTreeSet::new())),
             pending_toasts: Arc::new(Mutex::new(Vec::new())),
+            detail_gate: Arc::new(Semaphore::new(1)),
             url_changed_tx: Arc::new(url_changed_tx),
             ui_wake: Arc::new(Mutex::new(None)),
         }
@@ -498,6 +539,7 @@ impl DesktopEngine {
             server_seq_id,
             mode,
             mode != NotificationDispatchMode::BatchDeferred,
+            None,
         )
     }
 
@@ -508,6 +550,7 @@ impl DesktopEngine {
         server_seq_id: Option<i64>,
         mode: NotificationDispatchMode,
         notify_immediately: bool,
+        detail_meta: Option<&DetailFetchMeta>,
     ) -> Result<Option<DesktopJob>, String> {
         if !self
             .store
@@ -552,10 +595,23 @@ impl DesktopEngine {
             resolve_notification_state(sync.alerts_paused, in_quiet, platform_alerts_muted)
         };
 
-        let inserted = self
-            .store
-            .insert_incoming_job(job, source, server_seq_id, &matched_ids, notif_state)
-            .map_err(|e| e.to_string())?;
+        let inserted = match detail_meta {
+            Some(meta) => self
+                .store
+                .insert_incoming_job_with_detail(
+                    job,
+                    source,
+                    server_seq_id,
+                    &matched_ids,
+                    notif_state,
+                    meta,
+                )
+                .map_err(|e| e.to_string())?,
+            None => self
+                .store
+                .insert_incoming_job(job, source, server_seq_id, &matched_ids, notif_state)
+                .map_err(|e| e.to_string())?,
+        };
 
         if let Some(mut dj) = inserted {
             if mode == NotificationDispatchMode::Live
@@ -639,6 +695,12 @@ impl DesktopEngine {
                     Some(sj.seq_id),
                     NotificationDispatchMode::CatchUp,
                     false,
+                    Some(&DetailFetchMeta {
+                        status: sj.detail_status,
+                        fetched_at: sj.detail_fetched_at,
+                        last_attempt_at: sj.detail_last_attempt_at,
+                        error: sj.detail_error.clone(),
+                    }),
                 ) {
                     total_inserted += 1;
                     page_inserted += 1;
@@ -813,6 +875,7 @@ impl DesktopEngine {
             let sse_client = match &self.sse_client {
                 Some(c) => c.clone(),
                 None => match wreq::Client::builder()
+                    .no_proxy()
                     .connect_timeout(Duration::from_secs(10))
                     .build()
                 {
@@ -957,6 +1020,27 @@ impl DesktopEngine {
         };
         match event {
             ServerEvent::Job { job } => {
+                // If this job already exists locally (e.g. server re-emitted it after a manual
+                // detail refresh), upsert non-destructively even when `seq_id <= last_seq`,
+                // without duplicating notifications or touching user triage/notes (#29).
+                if let Ok(Some(_)) = self
+                    .store
+                    .get_job_by_composite_key(job.job.platform, &job.job.external_id)
+                {
+                    if self
+                        .store
+                        .upsert_server_job(
+                            &job,
+                            JobSource::Server,
+                            &[],
+                            NotificationState::NotMatched,
+                        )
+                        .is_ok()
+                    {
+                        self.notify_ui();
+                    }
+                    return;
+                }
                 let last_seq = self
                     .store
                     .get_sync_state()
@@ -965,11 +1049,18 @@ impl DesktopEngine {
                 if job.seq_id <= last_seq {
                     return;
                 }
-                let _ = self.ingest_job_with_mode(
+                let _ = self.ingest_job_inner(
                     &job.job,
                     JobSource::Server,
                     Some(job.seq_id),
                     NotificationDispatchMode::Live,
+                    true,
+                    Some(&DetailFetchMeta {
+                        status: job.detail_status,
+                        fetched_at: job.detail_fetched_at,
+                        last_attempt_at: job.detail_last_attempt_at,
+                        error: job.detail_error.clone(),
+                    }),
                 );
             }
             ServerEvent::Health { health, warning } => {
@@ -1092,8 +1183,10 @@ impl DesktopEngine {
             .map_err(|e| e.to_string())?;
         let mut inserted = 0usize;
         let mut dispatch_candidates: Vec<(i64, ScrapedJob, Vec<String>)> = Vec::new();
-        for job in &result.inserted_jobs {
-            if let Ok(Some(dj)) = self.ingest_job_inner(job, job_source, None, dispatch_mode, false)
+        for (idx, job) in result.inserted_jobs.iter().enumerate() {
+            let meta = result.inserted_details.get(idx);
+            if let Ok(Some(dj)) =
+                self.ingest_job_inner(job, job_source, None, dispatch_mode, false, meta)
             {
                 inserted += 1;
                 if !quiet_seed && dj.notification_state == NotificationState::Dispatched {
@@ -1383,6 +1476,7 @@ impl DesktopEngine {
             let client = match &self.sse_client {
                 Some(c) => c.clone(),
                 None => match wreq::Client::builder()
+                    .no_proxy()
                     .connect_timeout(cfg.connect_timeout)
                     .build()
                 {
@@ -2052,6 +2146,277 @@ impl DesktopEngine {
         self.apply_config_if_current(generation, cfg.clone());
         Ok(cfg)
     }
+    /// Computes the Stage 2 detail-refresh route for `platform` under the current mode (#29).
+    pub fn detail_refresh_route(&self, platform: Platform) -> DetailRefreshRoute {
+        let mode = self.monitoring_mode();
+        let local_ip = self.is_local_ip_enabled(mode, platform);
+        resolve_detail_refresh_route(mode, local_ip)
+    }
+
+    /// Runs a one-shot manual Stage 2 detail refresh following the source-mode matrix (#29):
+    /// - `Radar` (no Local IP): `POST /jobs/{platform}/{external_id}/refresh-detail` + upsert
+    /// - `Radar` (Local IP on) / `Local`: local `ScraperEngine` with cooldown/backoff/deferral
+    /// - `SignalR` (Local IP on): local `ScraperEngine`
+    /// - `SignalR` (Local IP off): `Unsupported` with zero outbound request
+    pub async fn refresh_job_detail(
+        &self,
+        platform: Platform,
+        external_id: &str,
+    ) -> DesktopRefreshOutcome {
+        if !platform.supports_detail_refresh() {
+            return DesktopRefreshOutcome::Unsupported(format!(
+                "Detail refresh is unsupported for {}",
+                platform.display_name()
+            ));
+        }
+
+        let mode = self.monitoring_mode();
+        let local_ip_enabled = self.is_local_ip_enabled(mode, platform);
+        match resolve_detail_refresh_route(mode, local_ip_enabled) {
+            DetailRefreshRoute::Unsupported(reason) => DesktopRefreshOutcome::Unsupported(reason),
+            DetailRefreshRoute::Server => {
+                self.refresh_job_detail_via_server(platform, external_id)
+                    .await
+            }
+            DetailRefreshRoute::Local => {
+                self.refresh_job_detail_locally(mode, platform, external_id)
+                    .await
+            }
+        }
+    }
+
+    async fn refresh_job_detail_via_server(
+        &self,
+        platform: Platform,
+        external_id: &str,
+    ) -> DesktopRefreshOutcome {
+        let (_, url) = match self.capture_target() {
+            Ok(pair) => pair,
+            Err(err) => {
+                return DesktopRefreshOutcome::Failed {
+                    status: None,
+                    error: err.to_string(),
+                    job: None,
+                };
+            }
+        };
+        let client = match self.server_client(url) {
+            Ok(c) => c,
+            Err(err) => {
+                return DesktopRefreshOutcome::Failed {
+                    status: None,
+                    error: err.to_string(),
+                    job: None,
+                };
+            }
+        };
+
+        match client.refresh_job_detail(platform, external_id).await {
+            Ok(sj) => {
+                let upserted = match self.store.upsert_server_job(
+                    &sj,
+                    JobSource::Server,
+                    &[],
+                    NotificationState::NotMatched,
+                ) {
+                    Ok((job, _)) => job,
+                    Err(err) => {
+                        return DesktopRefreshOutcome::Failed {
+                            status: None,
+                            error: err.to_string(),
+                            job: None,
+                        };
+                    }
+                };
+                self.notify_ui();
+                if upserted.detail_status == DetailFetchStatus::Deferred {
+                    DesktopRefreshOutcome::Deferred(upserted)
+                } else {
+                    DesktopRefreshOutcome::Refreshed(upserted)
+                }
+            }
+            Err(SyncClientError::ServerStatus {
+                status: 429,
+                body,
+                retry_after_secs,
+            }) => {
+                let parsed: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
+                let reason = match parsed.get("reason").and_then(|v| v.as_str()) {
+                    Some("platform_backoff") => RefreshCooldownReason::PlatformBackoff,
+                    _ => RefreshCooldownReason::JobCooldown,
+                };
+                let wait = parsed
+                    .get("retry_after_secs")
+                    .and_then(|v| v.as_u64())
+                    .or(retry_after_secs)
+                    .unwrap_or(60)
+                    .max(1);
+                DesktopRefreshOutcome::Throttled(RefreshCooldown {
+                    reason,
+                    retry_after_secs: wait,
+                })
+            }
+            Err(SyncClientError::ServerStatus { status, body, .. }) => {
+                let error = serde_json::from_str::<serde_json::Value>(&body)
+                    .ok()
+                    .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(str::to_owned))
+                    .unwrap_or(body);
+                let job = self
+                    .store
+                    .get_job_by_composite_key(platform, external_id)
+                    .ok()
+                    .flatten();
+                DesktopRefreshOutcome::Failed {
+                    status: Some(status),
+                    error,
+                    job,
+                }
+            }
+            Err(err) => {
+                let job = self
+                    .store
+                    .get_job_by_composite_key(platform, external_id)
+                    .ok()
+                    .flatten();
+                DesktopRefreshOutcome::Failed {
+                    status: None,
+                    error: err.to_string(),
+                    job,
+                }
+            }
+        }
+    }
+
+    async fn refresh_job_detail_locally(
+        &self,
+        mode: MonitoringMode,
+        platform: Platform,
+        external_id: &str,
+    ) -> DesktopRefreshOutcome {
+        let existing = match self.store.get_job_by_composite_key(platform, external_id) {
+            Ok(Some(job)) => job,
+            Ok(None) => {
+                return DesktopRefreshOutcome::Failed {
+                    status: Some(404),
+                    error: format!("job {platform}:{external_id} not found"),
+                    job: None,
+                };
+            }
+            Err(err) => {
+                return DesktopRefreshOutcome::Failed {
+                    status: None,
+                    error: err.to_string(),
+                    job: None,
+                };
+            }
+        };
+
+        let mut health = self
+            .store
+            .list_local_scraper_state(mode)
+            .ok()
+            .and_then(|entries| entries.into_iter().find(|e| e.platform == platform))
+            .map(|e| e.health)
+            .unwrap_or_else(|| PlatformHealth::new(platform));
+        let now = self.clock.now_utc();
+        if let Err(cd) =
+            check_detail_refresh_cooldown(&health, existing.detail_last_attempt_at, now)
+        {
+            return DesktopRefreshOutcome::Throttled(cd);
+        }
+
+        let in_quiet = self.is_quiet_hours_active().unwrap_or(false);
+        let permit = self.detail_gate.try_acquire();
+        if let Some(reason) = check_detail_refresh_deferral(in_quiet, permit.is_err()) {
+            drop(permit);
+            let meta = DetailFetchMeta::deferred_at(now, reason);
+            if let Ok(Some(updated)) =
+                self.store
+                    .update_job_detail(platform, external_id, None, &meta)
+            {
+                self.notify_ui();
+                return DesktopRefreshOutcome::Deferred(updated);
+            }
+            return DesktopRefreshOutcome::Deferred(existing);
+        }
+
+        let scraper =
+            ScraperEngine::for_local_fallback(Arc::clone(&self.transport), Arc::clone(&self.clock));
+        let outcome = scraper.fetch_job_detail(platform, &existing.job.url).await;
+        drop(permit);
+
+        match outcome {
+            DetailRefreshOutcome::Success { detail, fetched_at } => {
+                let meta = DetailFetchMeta::ready_at(fetched_at);
+                match self.store.update_job_detail(
+                    platform,
+                    external_id,
+                    Some(detail.as_ref()),
+                    &meta,
+                ) {
+                    Ok(Some(updated)) => {
+                        self.notify_ui();
+                        DesktopRefreshOutcome::Refreshed(updated)
+                    }
+                    Ok(None) => DesktopRefreshOutcome::Failed {
+                        status: Some(404),
+                        error: format!("job {platform}:{external_id} not found"),
+                        job: None,
+                    },
+                    Err(err) => DesktopRefreshOutcome::Failed {
+                        status: None,
+                        error: err.to_string(),
+                        job: Some(existing),
+                    },
+                }
+            }
+            DetailRefreshOutcome::Blocked {
+                http_status,
+                retry_after_secs,
+                error,
+            } => {
+                let attempt_at = self.clock.now_utc();
+                let (backoff, warning) = apply_detail_block_to_health(
+                    &mut health,
+                    http_status,
+                    retry_after_secs,
+                    attempt_at,
+                    true,
+                );
+                let _ = self.store.save_local_scraper_health(mode, &health);
+                let meta = DetailFetchMeta::failed_at(attempt_at, error);
+                let _ = self
+                    .store
+                    .update_job_detail(platform, external_id, None, &meta);
+                if let Some(w) = warning
+                    && !self.is_quiet_hours_active().unwrap_or(false)
+                {
+                    let _ = self.sink.notify_health_warning(&w);
+                }
+                self.notify_ui();
+                DesktopRefreshOutcome::Throttled(RefreshCooldown {
+                    reason: RefreshCooldownReason::PlatformBackoff,
+                    retry_after_secs: backoff.as_secs().max(1),
+                })
+            }
+            DetailRefreshOutcome::TransientError { error } => {
+                let attempt_at = self.clock.now_utc();
+                let meta = DetailFetchMeta::failed_at(attempt_at, error.clone());
+                let updated = self
+                    .store
+                    .update_job_detail(platform, external_id, None, &meta)
+                    .ok()
+                    .flatten();
+                self.notify_ui();
+                DesktopRefreshOutcome::Failed {
+                    status: Some(502),
+                    error,
+                    job: updated.or(Some(existing)),
+                }
+            }
+        }
+    }
+
     pub fn emit_warning_direct(&self, warning: &HealthWarning) {
         if !self.is_platform_enabled(warning.platform) {
             return;

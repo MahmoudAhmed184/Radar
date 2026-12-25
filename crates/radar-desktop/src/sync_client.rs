@@ -1,6 +1,6 @@
 use radar_core::{
     JobsPage, Platform, PlatformToggleRequest, ScheduleUpdateRequest, ServerConfig,
-    ServerHealthSnapshot,
+    ServerHealthSnapshot, ServerJob, WreqTransport,
 };
 use std::time::Duration;
 use thiserror::Error;
@@ -32,7 +32,11 @@ pub enum SyncClientError {
     #[error("HTTP error contacting Radar server: {0}")]
     Http(String),
     #[error("server returned status {status}: {body}")]
-    ServerStatus { status: u16, body: String },
+    ServerStatus {
+        status: u16,
+        body: String,
+        retry_after_secs: Option<u64>,
+    },
     #[error("failed to decode server response: {0}")]
     Decode(String),
 }
@@ -45,13 +49,11 @@ pub struct ServerClient {
 }
 
 impl ServerClient {
+    /// Builds a direct Tailscale client reusing `WreqTransport::plain_local()` (`.no_proxy()`).
     pub fn new(base_url: impl Into<String>) -> Result<Self, SyncClientError> {
-        let client = Client::builder()
-            .connect_timeout(Duration::from_secs(10))
-            .timeout(Duration::from_secs(15))
-            .build()
-            .map_err(|e| SyncClientError::Http(e.to_string()))?;
-        Ok(Self::with_client(client, base_url))
+        let transport =
+            WreqTransport::plain_local().map_err(|e| SyncClientError::Http(e.to_string()))?;
+        Ok(Self::with_client(transport.client(), base_url))
     }
 
     /// Reuses an existing `wreq::Client` connection pool and TLS context (wreq/reqwest docs).
@@ -143,18 +145,50 @@ impl ServerClient {
             .map_err(|e| SyncClientError::Http(e.to_string()))?;
         parse_json_response(resp).await
     }
+
+    /// Triggers a one-shot Stage 2 detail refresh on `radar-server` (#29).
+    /// Accepts HTTP `200 OK` (refreshed) and `202 Accepted` (deferred).
+    pub async fn refresh_job_detail(
+        &self,
+        platform: Platform,
+        external_id: &str,
+    ) -> Result<ServerJob, SyncClientError> {
+        let url = format!(
+            "{}/jobs/{}/{}/refresh-detail",
+            self.base_url,
+            platform.as_str(),
+            external_id
+        );
+        let resp = self
+            .client
+            .post(&url)
+            .timeout(Duration::from_secs(25))
+            .send()
+            .await
+            .map_err(|e| SyncClientError::Http(e.to_string()))?;
+        parse_json_response(resp).await
+    }
 }
 
 async fn parse_json_response<T: serde::de::DeserializeOwned>(
     resp: wreq::Response,
 ) -> Result<T, SyncClientError> {
     let status = resp.status().as_u16();
+    let retry_after_secs = resp
+        .headers()
+        .get("retry-after")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok());
     let text = resp
         .text()
         .await
         .map_err(|e| SyncClientError::Http(e.to_string()))?;
     if !(200..300).contains(&status) {
-        return Err(SyncClientError::ServerStatus { status, body: text });
+        return Err(SyncClientError::ServerStatus {
+            status,
+            body: text,
+            retry_after_secs,
+        });
     }
     serde_json::from_str(&text).map_err(|e| SyncClientError::Decode(e.to_string()))
 }

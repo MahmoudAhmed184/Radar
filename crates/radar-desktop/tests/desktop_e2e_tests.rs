@@ -688,6 +688,10 @@ fn zero_active_profiles_notifies_live_sse_with_empty_names_and_truthful_is_match
         job: Box::new(radar_core::ServerJob {
             seq_id: 1,
             job: job1.clone(),
+            detail_status: radar_core::DetailFetchStatus::Ready,
+            detail_fetched_at: None,
+            detail_last_attempt_at: None,
+            detail_error: None,
         }),
     })
     .unwrap();
@@ -721,6 +725,10 @@ fn zero_active_profiles_notifies_live_sse_with_empty_names_and_truthful_is_match
         job: Box::new(radar_core::ServerJob {
             seq_id: 2,
             job: job2,
+            detail_status: radar_core::DetailFetchStatus::Ready,
+            detail_fetched_at: None,
+            detail_last_attempt_at: None,
+            detail_error: None,
         }),
     })
     .unwrap();
@@ -922,6 +930,10 @@ async fn sink_errors_record_failed_without_mutating_is_read_or_badge() {
         job: Box::new(radar_core::ServerJob {
             seq_id: 1,
             job: make_sample_scraped_job(Platform::Mostaql, "99", "SSE job"),
+            detail_status: radar_core::DetailFetchStatus::Ready,
+            detail_fetched_at: None,
+            detail_last_attempt_at: None,
+            detail_error: None,
         }),
     })
     .unwrap();
@@ -1126,6 +1138,10 @@ async fn disabled_platform_drops_sse_and_catchup_jobs_advances_cursor_and_suppre
         job: Box::new(radar_core::ServerJob {
             seq_id: 4,
             job: make_sample_scraped_job(Platform::Mostaql, "4", "SSE dropped"),
+            detail_status: radar_core::DetailFetchStatus::Ready,
+            detail_fetched_at: None,
+            detail_last_attempt_at: None,
+            detail_error: None,
         }),
     })
     .unwrap();
@@ -1596,6 +1612,10 @@ async fn per_platform_alert_mute_suppresses_live_and_local_popups_without_droppi
             posted_raw: Some("now".into()),
             scraped_at: day_clock.now_utc(),
         },
+        detail_status: radar_core::DetailFetchStatus::Ready,
+        detail_fetched_at: None,
+        detail_last_attempt_at: None,
+        detail_error: None,
     };
     let sse_kh = serde_json::to_string(&radar_core::ServerEvent::Job {
         job: Box::new(khamsat_job),
@@ -1644,6 +1664,10 @@ async fn per_platform_alert_mute_suppresses_live_and_local_popups_without_droppi
             posted_raw: Some("now".into()),
             scraped_at: day_clock.now_utc(),
         },
+        detail_status: radar_core::DetailFetchStatus::Ready,
+        detail_fetched_at: None,
+        detail_last_attempt_at: None,
+        detail_error: None,
     };
     let sse_mo = serde_json::to_string(&radar_core::ServerEvent::Job {
         job: Box::new(mostaql_job),
@@ -1716,6 +1740,10 @@ async fn per_platform_alert_mute_suppresses_live_and_local_popups_without_droppi
             posted_raw: Some("now".into()),
             scraped_at: day_clock.now_utc(),
         },
+        detail_status: radar_core::DetailFetchStatus::Ready,
+        detail_fetched_at: None,
+        detail_last_attempt_at: None,
+        detail_error: None,
     };
     engine.handle_sse_data(
         &serde_json::to_string(&radar_core::ServerEvent::Job {
@@ -1763,6 +1791,10 @@ async fn per_platform_alert_mute_suppresses_live_and_local_popups_without_droppi
             posted_raw: None,
             scraped_at: day_clock.now_utc(),
         },
+        detail_status: radar_core::DetailFetchStatus::Ready,
+        detail_fetched_at: None,
+        detail_last_attempt_at: None,
+        detail_error: None,
     };
     engine.handle_sse_data(
         &serde_json::to_string(&radar_core::ServerEvent::Job {
@@ -1833,6 +1865,10 @@ async fn per_platform_alert_mute_suppresses_live_and_local_popups_without_droppi
             posted_raw: None,
             scraped_at: day_clock.now_utc(),
         },
+        detail_status: radar_core::DetailFetchStatus::Ready,
+        detail_fetched_at: None,
+        detail_last_attempt_at: None,
+        detail_error: None,
     };
     engine.handle_sse_data(
         &serde_json::to_string(&radar_core::ServerEvent::Job {
@@ -1867,4 +1903,189 @@ async fn per_platform_alert_mute_suppresses_live_and_local_popups_without_droppi
             .notification_state,
         NotificationState::SuppressedPlatformMuted
     );
+}
+
+#[tokio::test]
+async fn detail_refresh_source_mode_matrix_and_sse_upsert_preserve_state() {
+    use chrono::TimeZone;
+    use radar_core::{DetailFetchMeta, DetailFetchStatus, RefreshCooldownReason, ServerJob};
+    use radar_desktop::{DesktopRefreshOutcome, DetailRefreshRoute, resolve_detail_refresh_route};
+    use radar_server::{AppState as ServerAppState, build_router};
+    use radar_storage::ServerStore;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // Pure route matrix checks (#29).
+    assert_eq!(
+        resolve_detail_refresh_route(MonitoringMode::Radar, false),
+        DetailRefreshRoute::Server
+    );
+    assert_eq!(
+        resolve_detail_refresh_route(MonitoringMode::Radar, true),
+        DetailRefreshRoute::Local
+    );
+    assert_eq!(
+        resolve_detail_refresh_route(MonitoringMode::Local, false),
+        DetailRefreshRoute::Local
+    );
+    assert_eq!(
+        resolve_detail_refresh_route(MonitoringMode::Local, true),
+        DetailRefreshRoute::Local
+    );
+    assert_eq!(
+        resolve_detail_refresh_route(MonitoringMode::SignalR, true),
+        DetailRefreshRoute::Local
+    );
+    assert!(matches!(
+        resolve_detail_refresh_route(MonitoringMode::SignalR, false),
+        DetailRefreshRoute::Unsupported(_)
+    ));
+
+    struct CountingDetailTransport(AtomicUsize);
+    impl HttpTransport for CountingDetailTransport {
+        fn get(&self, req: HttpRequest) -> BoxFuture<'_, Result<HttpResponse, TransportError>> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            let mut headers = BTreeMap::new();
+            headers.insert("content-type".into(), "text/html; charset=UTF-8".into());
+            Box::pin(async move {
+                Ok(HttpResponse {
+                    status: 200,
+                    url: req.url,
+                    headers,
+                    body: NAFEZLY_DETAIL.to_string(),
+                })
+            })
+        }
+    }
+
+    let dir = tempdir().unwrap();
+    let day = Utc.with_ymd_and_hms(2026, 12, 23, 10, 0, 0).unwrap(); // 12:00 Cairo time
+    let clock = FakeClock::new(day);
+    let server_transport = Arc::new(CountingDetailTransport(AtomicUsize::new(0)));
+    let local_transport = Arc::new(CountingDetailTransport(AtomicUsize::new(0)));
+
+    let server_store = ServerStore::open(dir.path().join("server.db")).unwrap();
+    let mut seed = make_sample_scraped_job(Platform::Nafezly, "902", "Nafezly Refresh");
+    seed.description = "Initial excerpt".into();
+    seed.url = "https://nafezly.com/project/902-demo".into();
+    server_store
+        .insert_job_if_unseen_with_detail(
+            &seed,
+            &DetailFetchMeta::failed_at(day - chrono::Duration::minutes(5), "init fail"),
+        )
+        .unwrap();
+    let server_state = Arc::new(ServerAppState::new(
+        server_store,
+        server_transport.clone(),
+        clock.clone(),
+    ));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    let server_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, build_router(server_state)).await;
+    });
+
+    let desk_store = DesktopStore::open(dir.path().join("desktop.db")).unwrap();
+    desk_store.set_server_base_url(&base_url).unwrap();
+    let sink = Arc::new(RecordingSink::default());
+    let engine = DesktopEngine::new(
+        desk_store.clone(),
+        local_transport.clone(),
+        clock.clone(),
+        sink.clone(),
+    );
+
+    let inserted = desk_store
+        .insert_incoming_job_with_detail(
+            &seed,
+            JobSource::Server,
+            Some(1),
+            &[],
+            NotificationState::Dispatched,
+            &DetailFetchMeta::failed_at(day - chrono::Duration::minutes(5), "init fail"),
+        )
+        .unwrap()
+        .unwrap();
+    desk_store.set_job_read(inserted.id, true).unwrap();
+    desk_store.set_job_bookmarked(inserted.id, true).unwrap();
+
+    // 1. Radar mode (Local IP off) routes to radar-server and upserts locally.
+    match engine.refresh_job_detail(Platform::Nafezly, "902").await {
+        DesktopRefreshOutcome::Refreshed(job) => {
+            assert_eq!(job.detail_status, DetailFetchStatus::Ready);
+            assert!(job.is_read && job.is_bookmarked);
+            assert_eq!(job.job.budget_raw.as_deref(), Some("$100"));
+        }
+        other => panic!("expected Refreshed from server, got {other:?}"),
+    }
+    assert_eq!(server_transport.0.load(Ordering::SeqCst), 1);
+    assert_eq!(local_transport.0.load(Ordering::SeqCst), 0);
+
+    // Repeating immediately returns Throttled(JobCooldown) with zero extra HTTP calls.
+    match engine.refresh_job_detail(Platform::Nafezly, "902").await {
+        DesktopRefreshOutcome::Throttled(cd) => {
+            assert_eq!(cd.reason, RefreshCooldownReason::JobCooldown);
+            assert_eq!(cd.retry_after_secs, 60);
+        }
+        other => panic!("expected Throttled, got {other:?}"),
+    }
+    assert_eq!(server_transport.0.load(Ordering::SeqCst), 1);
+
+    // 2. SignalR mode without Local IP returns Unsupported with zero outbound requests.
+    engine.set_monitoring_mode(MonitoringMode::SignalR).unwrap();
+    match engine.refresh_job_detail(Platform::Nafezly, "902").await {
+        DesktopRefreshOutcome::Unsupported(_) => {}
+        other => panic!("expected Unsupported in SignalR without Local IP, got {other:?}"),
+    }
+    assert_eq!(server_transport.0.load(Ordering::SeqCst), 1);
+    assert_eq!(local_transport.0.load(Ordering::SeqCst), 0);
+
+    // 3. SignalR mode WITH Local IP enabled runs locally after cooldown expires.
+    clock.set(day + chrono::Duration::seconds(90));
+    desk_store
+        .set_local_scraper_enabled(MonitoringMode::SignalR, Platform::Nafezly, true)
+        .unwrap();
+    match engine.refresh_job_detail(Platform::Nafezly, "902").await {
+        DesktopRefreshOutcome::Refreshed(job) => {
+            assert_eq!(job.detail_status, DetailFetchStatus::Ready);
+        }
+        other => panic!("expected local Refreshed in SignalR with Local IP, got {other:?}"),
+    }
+    assert_eq!(local_transport.0.load(Ordering::SeqCst), 1);
+
+    // 4. Local-only mode runs locally and respects quiet hours -> Deferred.
+    engine.set_monitoring_mode(MonitoringMode::Local).unwrap();
+    clock.set(Utc.with_ymd_and_hms(2026, 12, 23, 22, 30, 0).unwrap()); // 00:30 Cairo quiet hours
+    match engine.refresh_job_detail(Platform::Nafezly, "902").await {
+        DesktopRefreshOutcome::Deferred(job) => {
+            assert_eq!(job.detail_status, DetailFetchStatus::Deferred);
+        }
+        other => panic!("expected Deferred during quiet hours, got {other:?}"),
+    }
+    assert_eq!(local_transport.0.load(Ordering::SeqCst), 1);
+
+    // 5. ServerEvent::Job upsert with seq_id <= last_seq updates description & FTS5 without
+    //    clobbering triage flags or sending duplicate notifications.
+    let mut refreshed_payload = seed.clone();
+    refreshed_payload.description = "Updated via SSE with zephyrdbtoken".into();
+    let sse_upsert = serde_json::to_string(&radar_core::ServerEvent::Job {
+        job: Box::new(ServerJob {
+            seq_id: 1,
+            job: refreshed_payload,
+            detail_status: DetailFetchStatus::Ready,
+            detail_fetched_at: Some(day + chrono::Duration::minutes(5)),
+            detail_last_attempt_at: Some(day + chrono::Duration::minutes(5)),
+            detail_error: None,
+        }),
+    })
+    .unwrap();
+    engine.handle_sse_data(&sse_upsert);
+    assert!(sink.job_notifications.lock().unwrap().is_empty());
+    let hits = desk_store
+        .search_jobs(JobListFilter::AllVisible, None, "zephyrdbtoken", 20)
+        .unwrap();
+    assert_eq!(hits.len(), 1);
+    assert!(hits[0].is_read && hits[0].is_bookmarked);
+    assert_eq!(hits[0].detail_status, DetailFetchStatus::Ready);
+
+    server_task.abort();
 }

@@ -3,7 +3,10 @@ use crate::actions::{
     UrlLauncher,
 };
 use crate::bridge::{BridgeServer, BridgeServerStatus};
-use crate::engine::{DesktopEngine, ServerConnectionState};
+use crate::engine::{
+    DesktopEngine, DesktopRefreshOutcome, DetailRefreshRoute, ServerConnectionState,
+    resolve_detail_refresh_route,
+};
 use crate::secrets::SecretStore;
 use crate::signalr_client::SignalRConnectionState;
 use crate::sync_client::validate_server_url;
@@ -13,12 +16,13 @@ use radar_core::{
     DEFAULT_CLARIFYING_TEMPLATE_BODY, DEFAULT_CLARIFYING_TEMPLATE_NAME, DEFAULT_GEMINI_MODEL_ID,
     DEFAULT_SHORT_TEMPLATE_BODY, DEFAULT_SHORT_TEMPLATE_NAME, DEFAULT_SYSTEM_PROMPT_NAME,
     DEFAULT_SYSTEM_PROMPT_TEXT, DEFAULT_TEMPLATE_BODY, DEFAULT_TEMPLATE_NAME, DesktopJob,
-    DraftStatus, DryRunReport, ExecutionMode, FilterProfile, GEMINI_DEFAULT_MAX_OUTPUT_TOKENS,
-    HealthStatus, HttpTransport, JobCategory, JobSource, KeywordMode, LocalScraperEntry,
-    MonitoringMode, NotificationState, Platform, PlatformHealth, ProjectType, ProjectTypeFilter,
-    PromptTemplate, ProposalDraft, ProposalOrigin, ProposalOutcome, ProposalRecord, ProposalStatus,
-    QuietHoursConfig, ScrapedJob, ServerConfig, ServerHealthSnapshot, SystemPrompt, ThemeMode,
-    dry_run_profile, evaluate_profiles, is_within_cairo_window, validate_hhmm_pair,
+    DetailFetchStatus, DraftStatus, DryRunReport, ExecutionMode, FilterProfile,
+    GEMINI_DEFAULT_MAX_OUTPUT_TOKENS, HealthStatus, HttpTransport, JobCategory, JobSource,
+    KeywordMode, LocalScraperEntry, MonitoringMode, NotificationState, Platform, PlatformHealth,
+    ProjectType, ProjectTypeFilter, PromptTemplate, ProposalDraft, ProposalOrigin, ProposalOutcome,
+    ProposalRecord, ProposalStatus, QuietHoursConfig, ScrapedJob, ServerConfig,
+    ServerHealthSnapshot, SystemPrompt, ThemeMode, dry_run_profile, evaluate_profiles,
+    is_within_cairo_window, validate_hhmm_pair,
 };
 use radar_storage::{
     JobListFilter, PlatformPreference, build_search_text_norm, parse_search_query,
@@ -26,7 +30,7 @@ use radar_storage::{
 use rune::{TextEdit, Tx, WakeKey};
 use rune_kit::shell::PaneState;
 use rune_kit::{SelectState, ToastEffect, ToastEvent, ToastStack};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, Ordering},
@@ -328,6 +332,10 @@ pub struct AppState {
     pub test_notification_sending: bool,
     test_notification_result: Arc<Mutex<Option<Result<(), String>>>>,
 
+    // On-demand Stage 2 detail refresh state (#29)
+    pub refreshing_job_ids: BTreeSet<i64>,
+    detail_refresh_results: Arc<Mutex<Vec<(i64, DesktopRefreshOutcome)>>>,
+
     // Toast stack state
     pub toasts: ToastStack<ToastItem>,
     last_clock: f64,
@@ -468,6 +476,8 @@ impl AppState {
             last_engine_status_seq: 0,
             test_notification_sending: false,
             test_notification_result: Arc::new(Mutex::new(None)),
+            refreshing_job_ids: BTreeSet::new(),
+            detail_refresh_results: Arc::new(Mutex::new(Vec::new())),
             toasts: ToastStack::default(),
             last_clock: 0.0,
             pending_toasts: Vec::new(),
@@ -602,6 +612,10 @@ impl AppState {
                 is_matched: true,
                 matched_profile_ids: vec![1],
                 notification_state: NotificationState::Dispatched,
+                detail_status: DetailFetchStatus::Ready,
+                detail_fetched_at: Some(now - Duration::minutes(12)),
+                detail_last_attempt_at: Some(now - Duration::minutes(12)),
+                detail_error: None,
             },
             DesktopJob {
                 id: 2,
@@ -638,6 +652,10 @@ impl AppState {
                 is_matched: true,
                 matched_profile_ids: vec![2],
                 notification_state: NotificationState::SuppressedQuietHours,
+                detail_status: DetailFetchStatus::Ready,
+                detail_fetched_at: Some(now - Duration::minutes(18)),
+                detail_last_attempt_at: Some(now - Duration::minutes(18)),
+                detail_error: None,
             },
             DesktopJob {
                 id: 3,
@@ -674,6 +692,10 @@ impl AppState {
                 is_matched: true,
                 matched_profile_ids: vec![1],
                 notification_state: NotificationState::Dispatched,
+                detail_status: DetailFetchStatus::Ready,
+                detail_fetched_at: Some(now - Duration::minutes(35)),
+                detail_last_attempt_at: Some(now - Duration::minutes(35)),
+                detail_error: None,
             },
             DesktopJob {
                 id: 4,
@@ -710,6 +732,10 @@ impl AppState {
                 is_matched: false,
                 matched_profile_ids: vec![],
                 notification_state: NotificationState::NotMatched,
+                detail_status: DetailFetchStatus::Ready,
+                detail_fetched_at: Some(now - Duration::hours(4)),
+                detail_last_attempt_at: Some(now - Duration::hours(4)),
+                detail_error: None,
             },
         ];
 
@@ -1040,6 +1066,7 @@ impl AppState {
             self.synced_schedule_url = Some(url.clone());
         }
         self.drain_test_notification_result();
+        self.drain_detail_refresh_results();
         self.drain_ai_async_result();
         self.drain_bridge_async_result();
         self.drain_gemini_test_async_result();
@@ -1089,6 +1116,120 @@ impl AppState {
             Err(err) => self.push_toast(format!("Test notification failed: {err}"), None),
         }
         true
+    }
+
+    /// Returns the Stage 2 detail refresh routing decision for `platform` under current mode (#29).
+    pub fn detail_refresh_route(&self, platform: Platform) -> DetailRefreshRoute {
+        if !platform.supports_detail_refresh() {
+            return DetailRefreshRoute::Unsupported(format!(
+                "Detail refresh is unsupported for {}",
+                platform.display_name()
+            ));
+        }
+        let local_ip = self
+            .local_scrapers
+            .iter()
+            .find(|e| e.platform == platform)
+            .is_some_and(|e| e.enabled);
+        resolve_detail_refresh_route(self.monitoring_mode, local_ip)
+    }
+
+    fn apply_refreshed_job(&mut self, updated: DesktopJob) {
+        if let Some(slot) = self.jobs.iter_mut().find(|j| j.id == updated.id) {
+            *slot = updated.clone();
+        }
+        if let Some(results) = &mut self.search_results
+            && let Some(slot) = results.iter_mut().find(|j| j.id == updated.id)
+        {
+            *slot = updated;
+        }
+    }
+
+    /// Drains completed background Stage 2 detail refresh outcomes into UI state (#29).
+    pub fn drain_detail_refresh_results(&mut self) -> bool {
+        let batch = {
+            let mut guard = self
+                .detail_refresh_results
+                .lock()
+                .expect("detail refresh results mutex");
+            std::mem::take(&mut *guard)
+        };
+        if batch.is_empty() {
+            return false;
+        }
+        for (job_id, outcome) in batch {
+            self.refreshing_job_ids.remove(&job_id);
+            match outcome {
+                DesktopRefreshOutcome::Refreshed(updated) => {
+                    self.apply_refreshed_job(updated);
+                    self.push_toast("Details refreshed", None);
+                }
+                DesktopRefreshOutcome::Deferred(updated) => {
+                    let msg = updated
+                        .detail_error
+                        .clone()
+                        .unwrap_or_else(|| "Detail refresh deferred".to_string());
+                    self.apply_refreshed_job(updated);
+                    self.push_toast(msg, None);
+                }
+                DesktopRefreshOutcome::Throttled(cd) => {
+                    self.push_toast(
+                        format!(
+                            "Wait {}s before refreshing details ({})",
+                            cd.retry_after_secs,
+                            cd.reason.display_name()
+                        ),
+                        None,
+                    );
+                }
+                DesktopRefreshOutcome::Unsupported(reason) => {
+                    self.push_toast(reason, None);
+                }
+                DesktopRefreshOutcome::Failed { error, job, .. } => {
+                    if let Some(updated) = job {
+                        self.apply_refreshed_job(updated);
+                    }
+                    self.push_toast(format!("Refresh failed: {error}"), None);
+                }
+            }
+        }
+        true
+    }
+
+    /// Triggers a one-shot manual Stage 2 detail refresh for `job_id` (#29).
+    pub fn refresh_job_detail(&mut self, job_id: i64) {
+        if self.refreshing_job_ids.contains(&job_id) {
+            return;
+        }
+        let Some((platform, external_id)) = self
+            .jobs
+            .iter()
+            .chain(self.search_results.iter().flatten())
+            .find(|j| j.id == job_id)
+            .map(|j| (j.job.platform, j.job.external_id.clone()))
+        else {
+            return;
+        };
+
+        if let DetailRefreshRoute::Unsupported(reason) = self.detail_refresh_route(platform) {
+            self.push_toast(reason, None);
+            return;
+        }
+
+        let (Some(engine), Some(rt)) = (self.engine.clone(), self.tokio_handle.clone()) else {
+            self.push_toast("Detail refresh unavailable in preview mode", None);
+            return;
+        };
+
+        self.refreshing_job_ids.insert(job_id);
+        let slot = Arc::clone(&self.detail_refresh_results);
+        rt.spawn(async move {
+            let outcome = engine.refresh_job_detail(platform, &external_id).await;
+            slot.lock()
+                .expect("detail refresh results mutex")
+                .push((job_id, outcome));
+            engine.notify_ui();
+        });
     }
 
     /// Dispatches a test notification off the UI thread through the real sink, bypassing

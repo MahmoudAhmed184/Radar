@@ -534,6 +534,10 @@ fn inbox_rows_format_live_timestamps_for_nafezly_and_mostaql_and_refresh_on_wall
             is_matched: true,
             matched_profile_ids: Vec::new(),
             notification_state: NotificationState::NotMatched,
+            detail_status: radar_core::DetailFetchStatus::Ready,
+            detail_fetched_at: None,
+            detail_last_attempt_at: None,
+            detail_error: None,
         },
         DesktopJob {
             id: 2,
@@ -547,6 +551,10 @@ fn inbox_rows_format_live_timestamps_for_nafezly_and_mostaql_and_refresh_on_wall
             is_matched: true,
             matched_profile_ids: Vec::new(),
             notification_state: NotificationState::NotMatched,
+            detail_status: radar_core::DetailFetchStatus::Ready,
+            detail_fetched_at: None,
+            detail_last_attempt_at: None,
+            detail_error: None,
         },
         DesktopJob {
             id: 3,
@@ -560,6 +568,10 @@ fn inbox_rows_format_live_timestamps_for_nafezly_and_mostaql_and_refresh_on_wall
             is_matched: true,
             matched_profile_ids: Vec::new(),
             notification_state: NotificationState::NotMatched,
+            detail_status: radar_core::DetailFetchStatus::Ready,
+            detail_fetched_at: None,
+            detail_last_attempt_at: None,
+            detail_error: None,
         },
     ];
     state.selected_job_id = Some(1);
@@ -1849,6 +1861,10 @@ fn inbox_and_filter_dialog_render_recurring_badge_budget_raw_raw_timestamp_and_h
             is_matched: true,
             matched_profile_ids: Vec::new(),
             notification_state: NotificationState::NotMatched,
+            detail_status: radar_core::DetailFetchStatus::Ready,
+            detail_fetched_at: None,
+            detail_last_attempt_at: None,
+            detail_error: None,
         },
         DesktopJob {
             id: 11,
@@ -1885,6 +1901,10 @@ fn inbox_and_filter_dialog_render_recurring_badge_budget_raw_raw_timestamp_and_h
             is_matched: true,
             matched_profile_ids: Vec::new(),
             notification_state: NotificationState::NotMatched,
+            detail_status: radar_core::DetailFetchStatus::Ready,
+            detail_fetched_at: None,
+            detail_last_attempt_at: None,
+            detail_error: None,
         },
     ];
     state.selected_job_id = Some(10);
@@ -2142,4 +2162,64 @@ fn inbox_search_shows_error_callout_separately_from_empty_state_and_wires_applic
     tap(&mut rt, "applications-search-clear");
     assert_eq!(rt.state.applications_search_query.text, "");
     assert!(has_elem(&rt, "applications-drafts-list"));
+}
+
+#[test]
+fn inbox_detail_renders_refresh_button_and_status_chips_without_clipping() {
+    use radar_core::{DetailFetchStatus, MonitoringMode};
+
+    let env = Env {
+        system_dark: true,
+        scale: 1.0,
+    };
+
+    for (status, expected_text) in [
+        (DetailFetchStatus::Failed, "Details failed"),
+        (DetailFetchStatus::Deferred, "Deferred"),
+        (DetailFetchStatus::Unsupported, "Unsupported"),
+    ] {
+        let mut s = init_demo();
+        if let Some(job) = s.jobs.iter_mut().find(|j| j.id == 1) {
+            job.detail_status = status;
+            job.detail_error = Some("test reason".to_string());
+        }
+        let mut rt = Runtime::new(s, view, (960.0, 620.0), env);
+        rt.poll = Some(poll);
+        rt.frame(0.0);
+
+        assert!(has_elem_inside(&rt, "detail-top-bar", "refresh-detail-btn"));
+        let btn = rect_of(&rt, "refresh-detail-btn");
+        assert!(btn[2] > 0.0 && btn[3] > 0.0);
+        assert!(btn[0] >= 0.0 && btn[0] + btn[2] <= 960.0);
+
+        assert!(has_elem(&rt, "detail-status-chip"));
+        let chip_text = text_inside(&rt, "detail-status-chip");
+        assert!(
+            chip_text.contains(expected_text),
+            "expected {expected_text:?}, got {chip_text:?}"
+        );
+        let chip = rect_of(&rt, "detail-status-chip");
+        assert!(chip[2] > 0.0 && chip[3] > 0.0);
+        assert!(chip[0] >= 0.0 && chip[0] + chip[2] <= 960.0);
+    }
+
+    // SignalR mode without Local IP dynamically renders Unsupported chip and disables refresh button.
+    let mut s = init_demo();
+    s.set_monitoring_mode(MonitoringMode::SignalR);
+    s.dismiss_all_toasts();
+    let mut rt = Runtime::new(s, view, (1280.0, 800.0), env);
+    rt.poll = Some(poll);
+    rt.frame(0.0);
+    assert!(has_elem(&rt, "detail-status-chip"));
+    assert!(text_inside(&rt, "detail-status-chip").contains("Unsupported"));
+    assert!(elem_of(&rt, "refresh-detail-btn").disabled);
+
+    // Ready state renders compact last-fetched age and no failure/deferred chip.
+    let s = init_demo();
+    let mut rt = Runtime::new(s, view, (1280.0, 800.0), env);
+    rt.poll = Some(poll);
+    rt.frame(0.0);
+    assert!(!has_elem(&rt, "detail-status-chip"));
+    assert!(has_elem(&rt, "detail-fetched-age"));
+    assert!(has_elem_inside(&rt, "detail-top-bar", "refresh-detail-btn"));
 }
