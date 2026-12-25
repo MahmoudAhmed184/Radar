@@ -32,10 +32,12 @@ fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
     match ev.key {
         Key::Command('w') => {
+            s.flush_active_note();
             tx.close_window();
             return true;
         }
         Key::Command('q') => {
+            s.flush_active_note();
             tx.quit();
             return true;
         }
@@ -56,7 +58,12 @@ fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
 
     // Single-key reading shortcuts apply only when no modal/input is capturing typing.
-    if s.has_open_modal() || s.search_query.focused || s.applications_search_query.focused {
+    if s.has_open_modal()
+        || s.search_query.focused
+        || s.applications_search_query.focused
+        || s.inline_editor_focused
+        || s.note_editor.focused
+    {
         return false;
     }
     match &ev.key {
@@ -277,6 +284,60 @@ fn main() {
                 s.theme_mode = ThemeMode::Light;
                 s.settings_open = false;
                 s.filter_form_open = false;
+            }),
+            ("inbox-notes", |s: &mut AppState| {
+                s.seed_demo_data();
+                let note = "Ask client about WASM bundle size target and Manifest V3 review timeline.\nاسأل العميل عن دعم RTL في نافذة الإضافة وموعد التسليم النهائي.";
+                if let Some(j) = s.jobs.iter_mut().find(|j| j.id == 1) {
+                    j.notes = Some(note.to_string());
+                }
+                if let Some(j) = s.jobs.iter_mut().find(|j| j.id == 3) {
+                    j.notes = Some("Budget confirmed at $450. Linked proposal note.".to_string());
+                }
+                s.selected_job_id = Some(1);
+                s.note_job_id = None;
+                s.sync_note_editor_for_selection();
+                s.notes_expanded = true;
+            }),
+            ("inbox-notes-light", |s: &mut AppState| {
+                s.seed_demo_data();
+                s.theme_mode = ThemeMode::Light;
+                let note = "Ask client about WASM bundle size target and Manifest V3 review timeline.\nاسأل العميل عن دعم RTL في نافذة الإضافة وموعد التسليم النهائي.";
+                if let Some(j) = s.jobs.iter_mut().find(|j| j.id == 1) {
+                    j.notes = Some(note.to_string());
+                }
+                if let Some(j) = s.jobs.iter_mut().find(|j| j.id == 3) {
+                    j.notes = Some("Budget confirmed at $450. Linked proposal note.".to_string());
+                }
+                s.selected_job_id = Some(1);
+                s.note_job_id = None;
+                s.sync_note_editor_for_selection();
+                s.notes_expanded = true;
+            }),
+            ("bookmarked-notes", |s: &mut AppState| {
+                s.seed_demo_data();
+                let note = "ملاحظة خاصة: مراجعة المتطلبات الفنية قبل إرسال العرض.\nVerify REST API auth flow and rate limits.";
+                if let Some(j) = s.jobs.iter_mut().find(|j| j.id == 3) {
+                    j.notes = Some(note.to_string());
+                }
+                s.sidebar_view = radar_desktop::ui::state::SidebarView::Bookmarked;
+                s.selected_job_id = Some(3);
+                s.note_job_id = None;
+                s.sync_note_editor_for_selection();
+                s.notes_expanded = true;
+            }),
+            ("bookmarked-notes-light", |s: &mut AppState| {
+                s.seed_demo_data();
+                s.theme_mode = ThemeMode::Light;
+                let note = "ملاحظة خاصة: مراجعة المتطلبات الفنية قبل إرسال العرض.\nVerify REST API auth flow and rate limits.";
+                if let Some(j) = s.jobs.iter_mut().find(|j| j.id == 3) {
+                    j.notes = Some(note.to_string());
+                }
+                s.sidebar_view = radar_desktop::ui::state::SidebarView::Bookmarked;
+                s.selected_job_id = Some(3);
+                s.note_job_id = None;
+                s.sync_note_editor_for_selection();
+                s.notes_expanded = true;
             }),
             ("inbox-detail-failed", |s: &mut AppState| {
                 s.seed_demo_data();
@@ -864,7 +925,12 @@ fn main() {
                         }
                     }
                 }
-                "quit" => tray_app.quit(),
+                "quit" => {
+                    tray_app.update(|s: &mut AppState, _| {
+                        s.flush_active_note();
+                    });
+                    tray_app.quit();
+                }
                 _ => {}
             },
             _ => {}

@@ -11,8 +11,9 @@ use radar_core::{
 };
 use rune::{Cx, Direction, El, ScrollPos, ScrollSpec, Tx, col, el, icon, row, spacer, text};
 use rune_kit::{
-    Badge, BadgeVariant, Button, ButtonVariant, Callout, ControlSize, Divider, IconButton,
-    IconButtonVariant, Keybind, Kit, ScrollBar, SegmentedControl, Spinner, TextInput,
+    Badge, BadgeVariant, Button, ButtonVariant, Callout, Collapsible, ControlSize, Divider,
+    IconButton, IconButtonVariant, Keybind, Kit, ScrollBar, SegmentedControl, Spinner, TextArea,
+    TextInput,
 };
 use rune_theme_opencode::icons as ic;
 
@@ -390,6 +391,14 @@ fn job_card(
                 .variant(BadgeVariant::Subtle)
                 .build(k)
                 .key(format!("job-recurring-badge-{job_id}")),
+        );
+    }
+    if item.notes.is_some() {
+        top = top.child(
+            el().key(format!("job-note-indicator-{job_id}"))
+                .role("img")
+                .label("Has private note")
+                .child(icon(&ic::FILE_DOCUMENT, 12.0).color(k.c.icon_muted)),
         );
     }
     top = top.child(spacer()).child(
@@ -1230,6 +1239,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>, k: &Kit, compact: bool, integra
         if let Some(sec) = tracking_history_section {
             detail_stack = detail_stack.child(sec);
         }
+        detail_stack = detail_stack.child(build_private_notes_section(s, item, k));
 
         let body_scroll = col()
             .key(format!("inbox-detail-scroll-{item_id}"))
@@ -1545,4 +1555,108 @@ fn build_tracking_history_section(
         }
     }
     sec
+}
+
+/// Renders the shared, collapsible Private notes section backed by `jobs.notes` (#30).
+/// Uses OpenCode desktop (Rune) `Collapsible` + `TextArea` styling on the same card surface as
+/// `detail-client-meta` and `tracked-change-history`. Debounced auto-save and inline status
+/// indicators will land in #35.
+fn build_private_notes_section(s: &AppState, item: &DesktopJob, k: &Kit) -> El {
+    let has_saved_note = item.notes.is_some();
+    let mut header_trailing = row().gap(6.0).center_y();
+    if !s.notes_expanded && has_saved_note {
+        header_trailing = header_trailing.child(
+            Badge::new("Has note")
+                .variant(BadgeVariant::Subtle)
+                .build(k)
+                .key("detail-private-notes-badge"),
+        );
+    } else {
+        header_trailing = header_trailing.child(
+            text("Local only")
+                .font(k.ty.small)
+                .color(k.c.text_faint)
+                .single_line(),
+        );
+    }
+
+    let editor = TextArea::new(&s.note_editor)
+        .label("Private notes")
+        .placeholder("Write private notes for this job (questions, red flags, pricing ideas)…")
+        .width(None)
+        .auto_grow(3, 8)
+        .max_height(220.0)
+        .scroll_bar(true)
+        .return_inserts_newline(true)
+        .on_edit(|st: &mut AppState| &mut st.note_editor)
+        .on_change(|st: &mut AppState, _| st.on_note_editor_changed())
+        .on_submit(|st: &mut AppState, _| {
+            st.flush_active_note();
+        })
+        .on_blur(|st: &mut AppState, _| {
+            st.flush_active_note();
+        })
+        .on_focus_change(|st: &mut AppState, focused, _| {
+            st.inline_editor_focused = focused;
+        })
+        .build(k)
+        .dir(Direction::Auto)
+        .key("detail-private-notes-input");
+
+    let body = col()
+        .w_full()
+        .min_w(0.0)
+        .pt(6.0)
+        .gap(6.0)
+        .child(editor)
+        .child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(8.0)
+                .center_y()
+                .child(
+                    text("Excluded from search, server sync, and AI prompts")
+                        .font(k.ty.small)
+                        .color(k.c.text_faint)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .wrap(),
+                )
+                .child(
+                    row()
+                        .gap(4.0)
+                        .center_y()
+                        .child(Keybind::new(&["Ctrl", "Enter"]).build(k))
+                        .child(
+                            text("save")
+                                .font(k.ty.small)
+                                .color(k.c.text_faint)
+                                .single_line(),
+                        ),
+                ),
+        );
+
+    let collapsible = Collapsible::new("Private notes", s.notes_expanded)
+        .key("detail-private-notes-toggle")
+        .ghost()
+        .arrow_start()
+        .arrow_always()
+        .control_size(ControlSize::Small)
+        .leading(icon(&ic::FILE_DOCUMENT, 13.0).color(k.c.icon_muted))
+        .trailing(header_trailing)
+        .on_toggle(|st: &mut AppState| st.toggle_notes_expanded())
+        .child(body)
+        .build(k);
+
+    col()
+        .key("detail-private-notes")
+        .w_full()
+        .min_w(0.0)
+        .px(12.0)
+        .py(8.0)
+        .radius(k.radius.lg)
+        .fill(k.c.layer_01)
+        .border(0.5, k.c.border_muted)
+        .child(collapsible)
 }

@@ -29,7 +29,7 @@ use radar_core::{
 use radar_storage::{
     AnalyticsQuery, AnalyticsReport, AnalyticsScope, AnalyticsTimeRange, JobListFilter,
     PlatformPreference, PostingTimeMode, ProfilePipelineRow, TrendMode,
-    build_analytics_report_in_memory, build_search_text_norm, parse_search_query,
+    build_analytics_report_in_memory, build_search_text_norm, normalize_note, parse_search_query,
 };
 use rune::{TextEdit, Tx, WakeKey};
 use rune_kit::shell::PaneState;
@@ -442,6 +442,10 @@ pub struct AppState {
     pub list_at_top: bool,
     pub inline_editor_focused: bool,
     pub note_save_state: NoteSaveState,
+    // Single shared private-notes editor state across Inbox, Bookmarked, and Tracked (#30).
+    pub note_editor: TextEdit,
+    pub note_job_id: Option<i64>,
+    pub notes_expanded: bool,
     has_loaded_initial_jobs: bool,
 
     // Appearance
@@ -610,6 +614,9 @@ impl AppState {
             list_at_top: true,
             inline_editor_focused: false,
             note_save_state: NoteSaveState::Clean,
+            note_editor: TextEdit::new(""),
+            note_job_id: None,
+            notes_expanded: false,
             has_loaded_initial_jobs: false,
             theme_mode: ThemeMode::Auto,
             reduce_motion: false,
@@ -804,6 +811,7 @@ impl AppState {
                 detail_fetched_at: Some(now - Duration::minutes(12)),
                 detail_last_attempt_at: Some(now - Duration::minutes(12)),
                 detail_error: None,
+                notes: None,
             },
             DesktopJob {
                 id: 2,
@@ -844,6 +852,7 @@ impl AppState {
                 detail_fetched_at: Some(now - Duration::minutes(18)),
                 detail_last_attempt_at: Some(now - Duration::minutes(18)),
                 detail_error: None,
+                notes: None,
             },
             DesktopJob {
                 id: 3,
@@ -884,6 +893,7 @@ impl AppState {
                 detail_fetched_at: Some(now - Duration::minutes(35)),
                 detail_last_attempt_at: Some(now - Duration::minutes(35)),
                 detail_error: None,
+                notes: None,
             },
             DesktopJob {
                 id: 4,
@@ -924,12 +934,14 @@ impl AppState {
                 detail_fetched_at: Some(now - Duration::hours(4)),
                 detail_last_attempt_at: Some(now - Duration::hours(4)),
                 detail_error: None,
+                notes: None,
             },
         ];
 
         self.all_jobs_archive = demo_jobs.iter().map(|d| d.job.clone()).collect();
         self.jobs = demo_jobs;
         self.selected_job_id = Some(1);
+        self.sync_note_editor_for_selection();
         self.refresh_unread_count();
         self.last_synced_seq_id = 42;
         self.connection_state = ServerConnectionState::Connected {
@@ -1260,6 +1272,7 @@ impl AppState {
         }
         if let Ok(jobs) = engine.store.list_jobs(JobListFilter::AllVisible, None, 500) {
             if flush_pending {
+                self.flush_active_note();
                 self.has_loaded_initial_jobs = true;
                 self.pending_new_job_ids.clear();
                 self.deferred_jobs.clear();
@@ -1451,8 +1464,10 @@ impl AppState {
     }
 
     /// Updates an already-loaded job in place without reordering the list or raising the
-    /// deferred-arrivals banner. When #30 adds an in-memory note draft buffer, preserve it here.
+    /// deferred-arrivals banner. Preserves any active unsaved note buffer (#30, #34).
     fn apply_refreshed_job(&mut self, updated: DesktopJob) {
+        let preserve_active_note = self.note_job_id == Some(updated.id)
+            && (self.is_note_dirty() || self.note_save_state != NoteSaveState::Clean);
         if let Some(slot) = self.jobs.iter_mut().find(|j| j.id == updated.id) {
             *slot = updated.clone();
         }
@@ -1462,7 +1477,13 @@ impl AppState {
             *slot = updated.clone();
         }
         if let Some(slot) = self.deferred_jobs.get_mut(&updated.id) {
-            *slot = updated;
+            *slot = updated.clone();
+        }
+        if !preserve_active_note && self.note_job_id == Some(updated.id) {
+            let next_text = updated.notes.as_deref().unwrap_or("");
+            if self.note_editor.text != next_text {
+                self.note_editor = TextEdit::new(next_text);
+            }
         }
     }
 
@@ -1593,6 +1614,7 @@ impl AppState {
 
     /// Switches the primary sidebar view and flushes any deferred arrivals cleanly (#34).
     pub fn set_sidebar_view(&mut self, view: SidebarView) {
+        self.flush_active_note();
         self.sidebar_view = view;
         self.flush_pending_new_jobs();
         if view == SidebarView::Applications {
@@ -1602,12 +1624,14 @@ impl AppState {
 
     /// Switches the active Inbox tab and flushes any deferred arrivals cleanly (#34).
     pub fn set_inbox_tab(&mut self, tab: InboxTab) {
+        self.flush_active_note();
         self.inbox_tab = tab;
         self.flush_pending_new_jobs();
     }
 
     /// Toggles the sidebar platform filter and flushes any deferred arrivals cleanly (#34).
     pub fn toggle_platform_filter(&mut self, platform: Platform) {
+        self.flush_active_note();
         self.platform_filter = if self.platform_filter == Some(platform) {
             None
         } else {
@@ -1619,6 +1643,7 @@ impl AppState {
 
     /// Updates the Inbox project type filter and flushes any deferred arrivals cleanly (#34).
     pub fn set_project_type_filter(&mut self, filter: ProjectTypeFilter) {
+        self.flush_active_note();
         self.project_type_filter = filter;
         self.flush_pending_new_jobs();
     }
@@ -2189,6 +2214,7 @@ impl AppState {
 
     /// Clears the Inbox/Bookmarked search box and immediately restores normal view ordering.
     pub fn clear_search(&mut self) {
+        self.flush_active_note();
         self.search_query = TextEdit::new("");
         self.search_results = None;
         self.search_error = None;
@@ -2301,8 +2327,12 @@ impl AppState {
             .selected_job_id
             .is_some_and(|id| visible.iter().any(|j| j.id == id));
         if !valid {
+            if self.note_job_id != first_id {
+                self.flush_active_note();
+            }
             self.selected_job_id = first_id;
         }
+        self.sync_note_editor_for_selection();
     }
 
     pub fn selected_job(&self) -> Option<&DesktopJob> {
@@ -2310,9 +2340,106 @@ impl AppState {
         self.visible_jobs().into_iter().find(|j| j.id == id)
     }
 
-    /// Selects a job card, marks it Read if unread, and clears any high-signal tracked unread badge.
+    fn stored_note_for_job(&self, job_id: i64) -> Option<String> {
+        self.jobs
+            .iter()
+            .chain(self.search_results.iter().flatten())
+            .chain(self.deferred_jobs.values())
+            .find(|j| j.id == job_id)
+            .and_then(|j| j.notes.clone())
+    }
+
+    /// Returns `true` when the shared private-notes editor differs from the persisted `jobs.notes`.
+    pub fn is_note_dirty(&self) -> bool {
+        let Some(job_id) = self.note_job_id else {
+            return false;
+        };
+        normalize_note(&self.note_editor.text) != self.stored_note_for_job(job_id)
+    }
+
+    /// Synchronizes the single shared private-notes buffer to `self.selected_job_id` (#30).
+    pub fn sync_note_editor_for_selection(&mut self) {
+        if self.note_job_id == self.selected_job_id {
+            return;
+        }
+        self.note_job_id = self.selected_job_id;
+        let saved = self.note_job_id.and_then(|id| self.stored_note_for_job(id));
+        self.notes_expanded = saved.is_some();
+        self.note_editor = TextEdit::new(saved.as_deref().unwrap_or(""));
+        self.note_save_state = NoteSaveState::Clean;
+    }
+
+    /// Updates `note_save_state` when the user edits text inside the shared private-notes editor.
+    /// Debounced auto-save and inline status indicators are deferred to #35.
+    pub fn on_note_editor_changed(&mut self) {
+        self.note_save_state = if self.is_note_dirty() {
+            NoteSaveState::Unsaved
+        } else {
+            NoteSaveState::Clean
+        };
+    }
+
+    /// Toggles the collapsible Private notes section on the reading pane (#30).
+    pub fn toggle_notes_expanded(&mut self) {
+        self.notes_expanded = !self.notes_expanded;
+    }
+
+    /// Persists the shared private-notes editor immediately to `jobs.notes` (normalized via
+    /// `normalize_note`) and propagates the saved value to linked in-memory `sent_applications`.
+    /// Returns `true` on success or when there is nothing to save.
+    pub fn flush_active_note(&mut self) -> bool {
+        let Some(job_id) = self.note_job_id else {
+            self.note_save_state = NoteSaveState::Clean;
+            return true;
+        };
+        let normalized = normalize_note(&self.note_editor.text);
+        let current = self.stored_note_for_job(job_id);
+        if normalized == current && self.note_save_state != NoteSaveState::SaveFailed {
+            self.note_save_state = NoteSaveState::Clean;
+            return true;
+        }
+
+        let saved = if let Some(engine) = &self.engine {
+            match engine.store.set_job_note(job_id, &self.note_editor.text) {
+                Ok(val) => val,
+                Err(err) => {
+                    self.note_save_state = NoteSaveState::SaveFailed;
+                    self.push_toast(format!("Failed to save note: {err}"), None);
+                    return false;
+                }
+            }
+        } else {
+            normalized
+        };
+
+        if let Some(job) = self.jobs.iter_mut().find(|j| j.id == job_id) {
+            job.notes = saved.clone();
+        }
+        if let Some(results) = &mut self.search_results
+            && let Some(job) = results.iter_mut().find(|j| j.id == job_id)
+        {
+            job.notes = saved.clone();
+        }
+        if let Some(job) = self.deferred_jobs.get_mut(&job_id) {
+            job.notes = saved.clone();
+        }
+        for app in &mut self.sent_applications {
+            if app.job_id == Some(job_id) {
+                app.notes = saved.clone();
+            }
+        }
+        self.note_save_state = NoteSaveState::Clean;
+        true
+    }
+
+    /// Selects a job card, flushes any active note edit, marks it Read if unread,
+    /// and clears any high-signal tracked unread badge.
     pub fn select_job(&mut self, job_id: i64) {
+        if self.selected_job_id != Some(job_id) {
+            self.flush_active_note();
+        }
         self.selected_job_id = Some(job_id);
+        self.sync_note_editor_for_selection();
         let found = self
             .jobs
             .iter()
@@ -2438,6 +2565,9 @@ impl AppState {
     }
 
     pub fn hide_job(&mut self, job_id: i64) {
+        if self.note_job_id == Some(job_id) {
+            self.flush_active_note();
+        }
         if let Some(job) = self.jobs.iter_mut().find(|j| j.id == job_id) {
             job.is_hidden = true;
         }
@@ -2558,6 +2688,7 @@ impl AppState {
             && let Some(job) = self.jobs.iter().find(|j| j.job.composite_key() == key)
         {
             self.selected_job_id = Some(job.id);
+            self.sync_note_editor_for_selection();
         }
     }
 
@@ -3611,6 +3742,7 @@ impl AppState {
                 detail_fetched_at: Some(ts),
                 detail_last_attempt_at: None,
                 detail_error: None,
+                notes: None,
             });
         }
         self.open_analytics();
