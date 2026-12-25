@@ -266,6 +266,10 @@ impl DesktopEngine {
         self.sink.notify_test()
     }
 
+    pub fn now_utc(&self) -> DateTime<Utc> {
+        self.clock.now_utc()
+    }
+
     pub fn cached_server_health(&self) -> Option<ServerHealthSnapshot> {
         self.tracker
             .lock()

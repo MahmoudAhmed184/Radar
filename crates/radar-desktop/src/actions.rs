@@ -1,4 +1,4 @@
-use radar_core::{AiGenerateStatus, BridgeTarget};
+use radar_core::{AiGenerateStatus, AutofillStatus, BridgeTarget, QuickApplyRequest};
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -276,6 +276,39 @@ pub enum BridgeDispatchResult {
         reason: String,
         tab_url: Option<String>,
     },
+}
+
+/// Outcome returned when dispatching a `#19` Quick Apply `autofill_proposal` request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AutofillDispatchOutcome {
+    /// Extension confirmed the proposal form was prefilled (`prefilled`).
+    Prefilled {
+        request_id: String,
+        tab_url: Option<String>,
+    },
+    /// Extension filled only a subset of fields (`prefilled` with user notice).
+    Partial {
+        request_id: String,
+        summary: String,
+        tab_url: Option<String>,
+    },
+    /// Companion extension is not installed or not connected (`failed` with Copy & Open fallback).
+    Disconnected { request_id: String, reason: String },
+    /// Request exceeded the 5-minute TTL before completion (`expired`).
+    Expired { request_id: String, reason: String },
+    /// Extension explicitly rejected or could not prefill the form (`failed`).
+    Rejected {
+        request_id: String,
+        status: AutofillStatus,
+        reason: String,
+        tab_url: Option<String>,
+    },
+}
+
+/// Seam 4d: Companion extension prefill transport boundary for `#19` Quick Apply.
+pub trait QuickApplyTransportPort: Send + Sync {
+    fn is_connected(&self) -> bool;
+    fn dispatch_autofill(&self, req: &QuickApplyRequest) -> AutofillDispatchOutcome;
 }
 
 /// Seam 4c: Web bridge dispatch port wrapping `#14`'s loopback WebSocket bridge.

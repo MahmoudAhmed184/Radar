@@ -8,12 +8,13 @@ pub mod sync_client;
 pub mod ui;
 
 pub use actions::{
-    BridgeDispatchPort, BridgeDispatchResult, BridgeFallbackOutcome, ClipboardPort,
-    MemoryClipboard, RecordingUrlLauncher, SystemClipboard, SystemUrlLauncher, UrlLauncher,
-    dispatch_bridge_with_fallback, validate_external_url,
+    AutofillDispatchOutcome, BridgeDispatchPort, BridgeDispatchResult, BridgeFallbackOutcome,
+    ClipboardPort, MemoryClipboard, QuickApplyTransportPort, RecordingUrlLauncher, SystemClipboard,
+    SystemUrlLauncher, UrlLauncher, dispatch_bridge_with_fallback, validate_external_url,
 };
 pub use bridge::{
     AuthFetchDispatchResult, AutofillDispatchResult, BridgeServer, BridgeServerStatus,
+    map_autofill_dispatch_result,
 };
 pub use desktop_sink::RuneNotificationTraySink;
 pub use engine::{

@@ -1,4 +1,6 @@
-use crate::actions::{BridgeDispatchPort, BridgeDispatchResult};
+use crate::actions::{
+    AutofillDispatchOutcome, BridgeDispatchPort, BridgeDispatchResult, QuickApplyTransportPort,
+};
 use crate::secrets::SecretStore;
 use chrono::Utc;
 use radar_core::{
@@ -895,6 +897,125 @@ impl BridgeDispatchPort for BridgeServer {
             });
         }
         BridgeDispatchResult::Offline
+    }
+}
+
+/// Maps a `#14` bridge `AutofillDispatchResult` to the `#19` UI/engine outcome enum.
+pub fn map_autofill_dispatch_result(
+    request_id: &str,
+    result: AutofillDispatchResult,
+) -> AutofillDispatchOutcome {
+    match result {
+        AutofillDispatchResult::Offline => AutofillDispatchOutcome::Disconnected {
+            request_id: request_id.to_string(),
+            reason: "Companion extension is not connected. Open your browser with Radar Companion enabled.".to_string(),
+        },
+        AutofillDispatchResult::Expired => AutofillDispatchOutcome::Expired {
+            request_id: request_id.to_string(),
+            reason: "Prefill request expired after 5 minutes.".to_string(),
+        },
+        AutofillDispatchResult::Result {
+            request_id,
+            status: AutofillStatus::Applied,
+            tab_url,
+            ..
+        } => AutofillDispatchOutcome::Prefilled {
+            request_id,
+            tab_url,
+        },
+        AutofillDispatchResult::Result {
+            request_id,
+            status: AutofillStatus::Partial,
+            fields,
+            tab_url,
+            error,
+        } => {
+            let skipped: Vec<&str> = fields
+                .iter()
+                .filter(|f| f.outcome != radar_core::AutofillFieldOutcome::Filled)
+                .map(|f| f.field.as_str())
+                .collect();
+            let summary = if let Some(err) = error.filter(|e| !e.trim().is_empty()) {
+                err
+            } else if !skipped.is_empty() {
+                format!("Skipped or missing fields: {}", skipped.join(", "))
+            } else {
+                "Partially filled proposal form.".to_string()
+            };
+            AutofillDispatchOutcome::Partial {
+                request_id,
+                summary,
+                tab_url,
+            }
+        }
+        AutofillDispatchResult::Result {
+            request_id,
+            status: AutofillStatus::Expired,
+            error,
+            ..
+        } => AutofillDispatchOutcome::Expired {
+            request_id,
+            reason: error.unwrap_or_else(|| "Extension rejected expired prefill request.".to_string()),
+        },
+        AutofillDispatchResult::Result {
+            request_id,
+            status,
+            error,
+            tab_url,
+            ..
+        } => {
+            let reason = error.unwrap_or_else(|| match status {
+                AutofillStatus::LoginRequired => "Sign in to the marketplace in your browser and try again.".to_string(),
+                AutofillStatus::AlreadyBid => "You have already submitted a proposal on this project.".to_string(),
+                AutofillStatus::FormNotFound => "Could not find the proposal form on this project page.".to_string(),
+                AutofillStatus::PermissionRequired => "Grant site access for this marketplace in Radar Companion.".to_string(),
+                AutofillStatus::Unsupported => "Autofill is not supported on this page.".to_string(),
+                AutofillStatus::Applied | AutofillStatus::Partial | AutofillStatus::Expired => unreachable!(),
+            });
+            AutofillDispatchOutcome::Rejected {
+                request_id,
+                status,
+                reason,
+                tab_url,
+            }
+        }
+    }
+}
+
+impl QuickApplyTransportPort for BridgeServer {
+    fn is_connected(&self) -> bool {
+        BridgeServer::is_connected(self)
+    }
+
+    fn dispatch_autofill(&self, req: &radar_core::QuickApplyRequest) -> AutofillDispatchOutcome {
+        let payload = match req.to_autofill_payload(false) {
+            Ok(p) => p,
+            Err(err) => {
+                return AutofillDispatchOutcome::Rejected {
+                    request_id: req.request_id.clone(),
+                    status: AutofillStatus::Unsupported,
+                    reason: err.to_string(),
+                    tab_url: None,
+                };
+            }
+        };
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let server = self.clone();
+            let req_id = req.request_id.clone();
+            let req_id_fallback = req_id.clone();
+            let res = std::thread::scope(|s| {
+                s.spawn(move || {
+                    handle.block_on(server.dispatch_autofill_proposal_async(&req_id, payload))
+                })
+                .join()
+                .unwrap_or(AutofillDispatchResult::Offline)
+            });
+            return map_autofill_dispatch_result(&req_id_fallback, res);
+        }
+        AutofillDispatchOutcome::Disconnected {
+            request_id: req.request_id.clone(),
+            reason: "Companion extension bridge runtime is not active.".to_string(),
+        }
     }
 }
 
