@@ -183,7 +183,7 @@ pub fn pane(s: &AppState, k: &Kit) -> El {
     let personas_card = group_card(
         k,
         vec![setting_row(
-            "Pricing, delivery & personas",
+            "Pricing, delivery, and personas",
             Some(
                 "Saved pricing/delivery defaults and freelancer personas will appear in this tab.",
             ),
@@ -219,7 +219,7 @@ pub fn pane(s: &AppState, k: &Kit) -> El {
             col()
                 .w_full()
                 .gap(8.0)
-                .child(section_header("Defaults & personas", None, k))
+                .child(section_header("Planned defaults", None, k))
                 .child(personas_card),
         )
 }
@@ -699,7 +699,10 @@ impl AppState {
 
     fn delete_default_template_force(&mut self, id: i64) {
         if let Some(engine) = &self.engine {
-            let _ = engine.store.delete_default_template(id);
+            if let Err(err) = engine.store.delete_default_template(id) {
+                self.push_toast(format!("Failed to delete template: {err}"), None);
+                return;
+            }
             if let Ok(list) = engine.store.list_default_templates() {
                 self.default_templates = list;
             }

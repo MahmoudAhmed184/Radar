@@ -47,13 +47,12 @@ pub struct QuickApplyOverwriteDialog {
 /// Background completion event delivered from the `#14` bridge transport.
 pub(crate) struct QuickApplyAsyncResult {
     pub request_id: String,
-    pub job_id: i64,
     pub job_url: String,
     pub proposal_text: String,
     pub outcome: AutofillDispatchOutcome,
 }
 
-/// Applies the subtle green button skin inspired by Rasid's green Fast button while fitting OpenCode Rune.
+/// Applies the subtle green OpenCode-matched button skin for Quick Apply.
 fn apply_quick_apply_skin(mut skin: ButtonSkin, k: &Kit, enabled: bool) -> ButtonSkin {
     let base = success_color(k);
     if !enabled {
@@ -744,7 +743,6 @@ impl AppState {
                 if let Ok(mut q) = slot.lock() {
                     q.push(QuickApplyAsyncResult {
                         request_id: req_id,
-                        job_id,
                         job_url,
                         proposal_text,
                         outcome,
@@ -776,7 +774,6 @@ impl AppState {
             return false;
         }
         for item in batch {
-            let _ = item.job_id;
             self.handle_quick_apply_outcome(
                 &item.request_id,
                 &item.job_url,

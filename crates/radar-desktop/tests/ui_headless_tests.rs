@@ -275,7 +275,7 @@ fn settings_modal_theme_modes_server_errors_and_local_fallback() {
     assert!(has_elem(&rt, "quiet-start"));
     assert!(has_elem(&rt, "quiet-end"));
 
-    // Server & Sync tab rejects invalid URL with inline alert callout.
+    // Server tab rejects invalid URL with inline alert callout.
     tap(&mut rt, "settings-tab-server");
     rt.state.server_url_input = TextEdit::new("ftp://bad.example");
     tap(&mut rt, "server-url-save");
@@ -306,7 +306,7 @@ fn settings_modal_theme_modes_server_errors_and_local_fallback() {
     tap(&mut rt, "settings-close-btn");
     assert!(!rt.state.settings_open);
 
-    // Error state shows Retry callout in Server & Sync tab.
+    // Error state shows Retry callout in Server tab.
     let mut err_state = init_demo();
     err_state.server_url_error = None;
     err_state.server_health = None;

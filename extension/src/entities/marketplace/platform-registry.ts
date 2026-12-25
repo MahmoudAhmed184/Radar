@@ -148,7 +148,8 @@ const mostaqlAdapter = createBasePlatformAdapter({
 
 /**
  * Khamsat buyer request offer form baseline selectors.
- * Verify against a live authenticated session during manual QA.
+ * Live form verification is tracked in #48 (blocked on passing the Khamsat basics exam:
+ * https://khbra.com/exams/khamsat-basics).
  */
 const khamsatAdapter = createBasePlatformAdapter({
   id: 'khamsat',

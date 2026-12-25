@@ -46,7 +46,7 @@ cargo run -p radar-desktop -- --snap /tmp/radar_snaps/settings.png --tree /tmp/r
 - Starts silently at login via `systemd --user` into a `StatusNotifierItem` tray icon showing the unread matched count.
 - Uses `App::keep_running()` and `App::release_gpu_when_closed()` so closing the window tears down the GPU device and window surfaces while keeping sync, filtering, optional local scraping, tray updates, and `org.freedesktop.Notifications` active.
 - Mirrors synced jobs in a local SQLite database (WAL mode) for offline browsing and instant filter testing, with credentials stored in KWallet via Linux Secret Service.
-- Includes views for **Inbox** (with **Propose** drafting modal), **Bookmarked**, **Applications** (`Sent` / `Drafts`), **Filters** (named profile CRUD with live dry-run preview), and **Settings** (including **Appearance**, **Notifications**, **Server & Sync**, **Sources**, **Storage**, and **Drafting**).
+- Includes views for **Inbox** (with **Propose** drafting modal), **Bookmarked**, **Applications** (`Sent` / `Drafts`), **Filters** (named profile CRUD with live dry-run preview), and **Settings** (**Appearance**, **Notifications**, **Server**, **Sources**, **Storage**, **Templates**, and **Drafting**).
 
 ### Desktop integration (KDE Plasma Wayland)
 
