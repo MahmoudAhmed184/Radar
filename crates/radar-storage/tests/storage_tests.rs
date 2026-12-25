@@ -1490,7 +1490,11 @@ fn detail_refresh_migrations_update_job_detail_and_fts_sync() {
         .unwrap();
     }
     let srv = ServerStore::open(&server_db).unwrap();
-    assert_eq!(srv.user_version().unwrap(), 3);
+    assert!(
+        srv.user_version().unwrap() >= 4,
+        "expected ServerStore user_version >= 4, got {}",
+        srv.user_version().unwrap()
+    );
     let j1 = srv
         .get_job_by_composite_key(Platform::Mostaql, "1")
         .unwrap()
@@ -1602,4 +1606,91 @@ fn detail_refresh_migrations_update_job_detail_and_fts_sync() {
     assert_eq!(failed.detail_last_attempt_at, Some(t2));
     assert_eq!(failed.detail_error.as_deref(), Some("HTTP 502"));
     assert!(failed.job.description.contains("quantumgraph"));
+}
+
+#[test]
+fn coverage_warning_and_listing_ids_round_trip_and_reset_on_mode_switch() {
+    use chrono::TimeZone;
+    use radar_core::{CoverageGapKind, CoverageWarning};
+
+    let dir = tempdir().unwrap();
+    let now = Utc.with_ymd_and_hms(2026, 12, 25, 10, 0, 0).unwrap();
+    let warning = CoverageWarning {
+        kind: CoverageGapKind::OutageGap,
+        platform: Platform::Mostaql,
+        detected_at: now,
+        previous_success_at: Some(now - chrono::Duration::minutes(10)),
+        gap_secs: Some(600),
+        message: "Possible gap on Mostaql: 10m".into(),
+        acknowledged: false,
+    };
+
+    // ServerStore persistence & acknowledgement across reopen.
+    let srv_path = dir.path().join("srv_cov.db");
+    {
+        let srv = ServerStore::open(&srv_path).unwrap();
+        let mut h = PlatformHealth::new(Platform::Mostaql);
+        h.last_new_job_at = Some(now);
+        h.coverage_warning = Some(warning.clone());
+        h.last_listing_ids = vec!["1".into(), "2".into(), "3".into()];
+        srv.save_platform_health(&h).unwrap();
+    }
+    {
+        let srv = ServerStore::open(&srv_path).unwrap();
+        let h = srv.get_platform_health(Platform::Mostaql).unwrap();
+        assert_eq!(h.last_new_job_at, Some(now));
+        assert_eq!(h.last_listing_ids, vec!["1", "2", "3"]);
+        assert!(!h.coverage_warning.as_ref().unwrap().acknowledged);
+        let ack = srv.acknowledge_coverage_gap(Platform::Mostaql).unwrap();
+        assert!(ack.coverage_warning.as_ref().unwrap().acknowledged);
+    }
+    {
+        let srv = ServerStore::open(&srv_path).unwrap();
+        let h = srv.get_platform_health(Platform::Mostaql).unwrap();
+        assert!(h.coverage_warning.as_ref().unwrap().acknowledged);
+        assert!(h.unacknowledged_coverage_warning().is_none());
+    }
+
+    // DesktopStore local_scraper_state persistence, acknowledgement, and mode-switch baseline reset.
+    let desk_path = dir.path().join("desk_cov.db");
+    {
+        let desk = DesktopStore::open(&desk_path).unwrap();
+        let mut h = PlatformHealth::new(Platform::Khamsat);
+        h.last_new_job_at = Some(now);
+        h.coverage_warning = Some(CoverageWarning {
+            platform: Platform::Khamsat,
+            ..warning.clone()
+        });
+        h.last_listing_ids = vec!["10".into(), "11".into()];
+        desk.save_local_scraper_health(MonitoringMode::Local, &h)
+            .unwrap();
+        let saved = desk
+            .list_local_scraper_state(MonitoringMode::Local)
+            .unwrap()
+            .into_iter()
+            .find(|e| e.platform == Platform::Khamsat)
+            .unwrap();
+        assert_eq!(saved.health.last_new_job_at, Some(now));
+        assert_eq!(saved.health.last_listing_ids, vec!["10", "11"]);
+        assert!(saved.health.unacknowledged_coverage_warning().is_some());
+
+        desk.acknowledge_local_coverage_gap(MonitoringMode::Local, Platform::Khamsat)
+            .unwrap();
+        let acked = desk
+            .list_local_scraper_state(MonitoringMode::Local)
+            .unwrap()
+            .into_iter()
+            .find(|e| e.platform == Platform::Khamsat)
+            .unwrap();
+        assert!(acked.health.unacknowledged_coverage_warning().is_none());
+
+        desk.set_monitoring_mode(MonitoringMode::Radar).unwrap();
+        let after_switch = desk
+            .list_local_scraper_state(MonitoringMode::Local)
+            .unwrap()
+            .into_iter()
+            .find(|e| e.platform == Platform::Khamsat)
+            .unwrap();
+        assert!(after_switch.health.last_listing_ids.is_empty());
+    }
 }

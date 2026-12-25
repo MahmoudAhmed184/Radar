@@ -431,6 +431,8 @@ pub struct ListingStub {
     pub project_status: Option<ProjectStatus>,
     #[serde(default)]
     pub client_metrics_json: Option<String>,
+    #[serde(default)]
+    pub is_pinned: bool,
     pub posted_at: Option<DateTime<Utc>>,
     pub posted_raw: Option<String>,
 }
@@ -654,7 +656,9 @@ pub fn resolve_nullable_posted_at(
 }
 
 /// Active desktop monitoring source mode (mutually exclusive).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default, Hash, Serialize, Deserialize,
+)]
 #[serde(rename_all = "lowercase")]
 pub enum MonitoringMode {
     #[default]
@@ -1459,6 +1463,57 @@ impl FromStr for HealthStatus {
     }
 }
 
+/// Classification for a possible scraper coverage gap (#27).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CoverageGapKind {
+    OutageGap,
+    ZeroOverlap,
+}
+
+impl CoverageGapKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            CoverageGapKind::OutageGap => "outage_gap",
+            CoverageGapKind::ZeroOverlap => "zero_overlap",
+        }
+    }
+
+    pub fn display_label(self) -> &'static str {
+        match self {
+            CoverageGapKind::OutageGap => "Outage gap",
+            CoverageGapKind::ZeroOverlap => "Zero overlap",
+        }
+    }
+}
+
+impl FromStr for CoverageGapKind {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "outage_gap" => Ok(CoverageGapKind::OutageGap),
+            "zero_overlap" => Ok(CoverageGapKind::ZeroOverlap),
+            other => Err(format!("unknown coverage gap kind: {other}")),
+        }
+    }
+}
+
+/// Persistent possible-gap warning stored on `PlatformHealth` until acknowledged (#27).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CoverageWarning {
+    pub kind: CoverageGapKind,
+    pub platform: Platform,
+    pub detected_at: DateTime<Utc>,
+    #[serde(default)]
+    pub previous_success_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub gap_secs: Option<u64>,
+    pub message: String,
+    #[serde(default)]
+    pub acknowledged: bool,
+}
+
 /// Per-platform scraper telemetry and conditional-fetch state.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlatformHealth {
@@ -1466,6 +1521,8 @@ pub struct PlatformHealth {
     pub status: HealthStatus,
     pub last_check_at: Option<DateTime<Utc>>,
     pub last_success_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub last_new_job_at: Option<DateTime<Utc>>,
     pub last_http_status: Option<u16>,
     pub consecutive_http_failures: u32,
     pub consecutive_zero_parses: u32,
@@ -1474,6 +1531,10 @@ pub struct PlatformHealth {
     pub last_modified: Option<String>,
     pub last_error: Option<String>,
     pub total_inserted: u64,
+    #[serde(default)]
+    pub coverage_warning: Option<CoverageWarning>,
+    #[serde(default)]
+    pub last_listing_ids: Vec<String>,
 }
 
 impl PlatformHealth {
@@ -1483,6 +1544,7 @@ impl PlatformHealth {
             status: HealthStatus::Idle,
             last_check_at: None,
             last_success_at: None,
+            last_new_job_at: None,
             last_http_status: None,
             consecutive_http_failures: 0,
             consecutive_zero_parses: 0,
@@ -1491,7 +1553,14 @@ impl PlatformHealth {
             last_modified: None,
             last_error: None,
             total_inserted: 0,
+            coverage_warning: None,
+            last_listing_ids: Vec::new(),
         }
+    }
+
+    /// Returns the active coverage warning when it exists and has not been dismissed.
+    pub fn unacknowledged_coverage_warning(&self) -> Option<&CoverageWarning> {
+        self.coverage_warning.as_ref().filter(|w| !w.acknowledged)
     }
 }
 
@@ -1541,7 +1610,7 @@ pub enum ServerEvent {
         job: Box<ServerJob>,
     },
     Health {
-        health: PlatformHealth,
+        health: Box<PlatformHealth>,
         warning: Option<HealthWarning>,
     },
     Config {

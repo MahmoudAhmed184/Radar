@@ -1,9 +1,9 @@
 use crate::{StorageError, ensure_column, fmt_dt, open_wal_connection, parse_dt};
 use chrono::{DateTime, Utc};
 use radar_core::{
-    DetailFetchMeta, DetailFetchStatus, HealthStatus, JobDetailData, Platform, PlatformHealth,
-    ProjectStatus, ProjectType, RenewalPeriod, ScrapedJob, ScraperStore, ServerConfig,
-    ServerHealthSnapshot, ServerJob, format_utc_secs, merge_detail_non_destructive,
+    CoverageWarning, DetailFetchMeta, DetailFetchStatus, HealthStatus, JobDetailData, Platform,
+    PlatformHealth, ProjectStatus, ProjectType, RenewalPeriod, ScrapedJob, ScraperStore,
+    ServerConfig, ServerHealthSnapshot, ServerJob, format_utc_secs, merge_detail_non_destructive,
     truncate_utc_secs,
 };
 use rusqlite::{Connection, OptionalExtension, params};
@@ -363,16 +363,7 @@ impl ServerStore {
 
     pub fn get_platform_health(&self, platform: Platform) -> Result<PlatformHealth, StorageError> {
         let conn = self.conn.lock().expect("server db mutex poisoned");
-        let mut stmt = conn.prepare_cached(
-            "SELECT platform, status, last_check_at, last_success_at, last_http_status,
-                    consecutive_http_failures, consecutive_zero_parses, backoff_until,
-                    last_etag, last_modified, last_error, total_inserted
-             FROM platform_health WHERE platform = ?1",
-        )?;
-        let health = stmt
-            .query_row(params![platform.as_str()], row_to_health)
-            .optional()?;
-        Ok(health.unwrap_or_else(|| PlatformHealth::new(platform)))
+        get_platform_health_conn(&conn, platform)
     }
 
     pub fn list_platform_health(&self) -> Result<Vec<PlatformHealth>, StorageError> {
@@ -382,40 +373,23 @@ impl ServerStore {
 
     pub fn save_platform_health(&self, h: &PlatformHealth) -> Result<(), StorageError> {
         let conn = self.conn.lock().expect("server db mutex poisoned");
-        conn.execute(
-            "INSERT INTO platform_health (
-                platform, status, last_check_at, last_success_at, last_http_status,
-                consecutive_http_failures, consecutive_zero_parses, backoff_until,
-                last_etag, last_modified, last_error, total_inserted
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
-             ON CONFLICT(platform) DO UPDATE SET
-                status = excluded.status,
-                last_check_at = excluded.last_check_at,
-                last_success_at = excluded.last_success_at,
-                last_http_status = excluded.last_http_status,
-                consecutive_http_failures = excluded.consecutive_http_failures,
-                consecutive_zero_parses = excluded.consecutive_zero_parses,
-                backoff_until = excluded.backoff_until,
-                last_etag = excluded.last_etag,
-                last_modified = excluded.last_modified,
-                last_error = excluded.last_error,
-                total_inserted = excluded.total_inserted",
-            params![
-                h.platform.as_str(),
-                h.status.as_str(),
-                fmt_dt(h.last_check_at),
-                fmt_dt(h.last_success_at),
-                h.last_http_status.map(i64::from),
-                i64::from(h.consecutive_http_failures),
-                i64::from(h.consecutive_zero_parses),
-                fmt_dt(h.backoff_until),
-                h.last_etag,
-                h.last_modified,
-                h.last_error,
-                h.total_inserted as i64,
-            ],
-        )?;
-        Ok(())
+        save_platform_health_conn(&conn, h)
+    }
+
+    /// Persists dismissal of any active coverage warning for `platform` (#27).
+    pub fn acknowledge_coverage_gap(
+        &self,
+        platform: Platform,
+    ) -> Result<PlatformHealth, StorageError> {
+        let mut conn = self.conn.lock().expect("server db mutex poisoned");
+        let tx = conn.transaction()?;
+        let mut health = get_platform_health_conn(&tx, platform)?;
+        if let Some(warning) = health.coverage_warning.as_mut() {
+            warning.acknowledged = true;
+            save_platform_health_conn(&tx, &health)?;
+        }
+        tx.commit()?;
+        Ok(health)
     }
 }
 
@@ -479,11 +453,83 @@ fn get_config_conn(conn: &Connection) -> Result<ServerConfig, StorageError> {
     .map_err(StorageError::from)
 }
 
+fn get_platform_health_conn(
+    conn: &Connection,
+    platform: Platform,
+) -> Result<PlatformHealth, StorageError> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT platform, status, last_check_at, last_success_at, last_new_job_at,
+                last_http_status, consecutive_http_failures, consecutive_zero_parses,
+                backoff_until, last_etag, last_modified, last_error, total_inserted,
+                coverage_warning_json, last_listing_ids_json
+         FROM platform_health WHERE platform = ?1",
+    )?;
+    let health = stmt
+        .query_row(params![platform.as_str()], row_to_health)
+        .optional()?;
+    Ok(health.unwrap_or_else(|| PlatformHealth::new(platform)))
+}
+
+fn save_platform_health_conn(conn: &Connection, h: &PlatformHealth) -> Result<(), StorageError> {
+    let coverage_warning_json = h
+        .coverage_warning
+        .as_ref()
+        .map(serde_json::to_string)
+        .transpose()?;
+    let last_listing_ids_json = if h.last_listing_ids.is_empty() {
+        None
+    } else {
+        Some(serde_json::to_string(&h.last_listing_ids)?)
+    };
+    conn.execute(
+        "INSERT INTO platform_health (
+            platform, status, last_check_at, last_success_at, last_new_job_at,
+            last_http_status, consecutive_http_failures, consecutive_zero_parses,
+            backoff_until, last_etag, last_modified, last_error, total_inserted,
+            coverage_warning_json, last_listing_ids_json
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+         ON CONFLICT(platform) DO UPDATE SET
+            status = excluded.status,
+            last_check_at = excluded.last_check_at,
+            last_success_at = excluded.last_success_at,
+            last_new_job_at = excluded.last_new_job_at,
+            last_http_status = excluded.last_http_status,
+            consecutive_http_failures = excluded.consecutive_http_failures,
+            consecutive_zero_parses = excluded.consecutive_zero_parses,
+            backoff_until = excluded.backoff_until,
+            last_etag = excluded.last_etag,
+            last_modified = excluded.last_modified,
+            last_error = excluded.last_error,
+            total_inserted = excluded.total_inserted,
+            coverage_warning_json = excluded.coverage_warning_json,
+            last_listing_ids_json = excluded.last_listing_ids_json",
+        params![
+            h.platform.as_str(),
+            h.status.as_str(),
+            fmt_dt(h.last_check_at),
+            fmt_dt(h.last_success_at),
+            fmt_dt(h.last_new_job_at),
+            h.last_http_status.map(i64::from),
+            i64::from(h.consecutive_http_failures),
+            i64::from(h.consecutive_zero_parses),
+            fmt_dt(h.backoff_until),
+            h.last_etag,
+            h.last_modified,
+            h.last_error,
+            h.total_inserted as i64,
+            coverage_warning_json,
+            last_listing_ids_json,
+        ],
+    )?;
+    Ok(())
+}
+
 fn list_platform_health_conn(conn: &Connection) -> Result<Vec<PlatformHealth>, StorageError> {
     let mut stmt = conn.prepare_cached(
-        "SELECT platform, status, last_check_at, last_success_at, last_http_status,
-                consecutive_http_failures, consecutive_zero_parses, backoff_until,
-                last_etag, last_modified, last_error, total_inserted
+        "SELECT platform, status, last_check_at, last_success_at, last_new_job_at,
+                last_http_status, consecutive_http_failures, consecutive_zero_parses,
+                backoff_until, last_etag, last_modified, last_error, total_inserted,
+                coverage_warning_json, last_listing_ids_json
          FROM platform_health",
     )?;
     let stored = stmt
@@ -579,24 +625,34 @@ fn row_to_server_job(r: &rusqlite::Row<'_>) -> rusqlite::Result<ServerJob> {
 fn row_to_health(r: &rusqlite::Row<'_>) -> rusqlite::Result<PlatformHealth> {
     let platform_str: String = r.get(0)?;
     let status_str: String = r.get(1)?;
-    let http_status: Option<i64> = r.get(4)?;
-    let failures: i64 = r.get(5)?;
-    let zeros: i64 = r.get(6)?;
-    let inserted: i64 = r.get(11)?;
+    let http_status: Option<i64> = r.get(5)?;
+    let failures: i64 = r.get(6)?;
+    let zeros: i64 = r.get(7)?;
+    let inserted: i64 = r.get(12)?;
+    let warning_json: Option<String> = r.get(13)?;
+    let listing_ids_json: Option<String> = r.get(14)?;
 
     Ok(PlatformHealth {
         platform: Platform::from_str(&platform_str).unwrap_or(Platform::Mostaql),
         status: HealthStatus::from_str(&status_str).unwrap_or(HealthStatus::Idle),
         last_check_at: parse_dt(r.get(2)?),
         last_success_at: parse_dt(r.get(3)?),
+        last_new_job_at: parse_dt(r.get(4)?),
         last_http_status: http_status.and_then(|s| u16::try_from(s).ok()),
         consecutive_http_failures: u32::try_from(failures.max(0)).unwrap_or(0),
         consecutive_zero_parses: u32::try_from(zeros.max(0)).unwrap_or(0),
-        backoff_until: parse_dt(r.get(7)?),
-        last_etag: r.get(8)?,
-        last_modified: r.get(9)?,
-        last_error: r.get(10)?,
+        backoff_until: parse_dt(r.get(8)?),
+        last_etag: r.get(9)?,
+        last_modified: r.get(10)?,
+        last_error: r.get(11)?,
         total_inserted: inserted.max(0) as u64,
+        coverage_warning: warning_json
+            .as_deref()
+            .and_then(|s| serde_json::from_str::<CoverageWarning>(s).ok()),
+        last_listing_ids: listing_ids_json
+            .as_deref()
+            .and_then(|s| serde_json::from_str::<Vec<String>>(s).ok())
+            .unwrap_or_default(),
     })
 }
 
@@ -615,6 +671,35 @@ fn migrate_server_store(conn: &mut Connection) -> Result<(), StorageError> {
     if version < 3 {
         migrate_v2_to_v3(conn)?;
     }
+    let version: i64 = conn.query_row("PRAGMA user_version;", [], |r| r.get(0))?;
+    if version < 4 {
+        migrate_v3_to_v4(conn)?;
+    }
+    Ok(())
+}
+
+/// Additive transactional migration `v3 -> v4` (#27, ADR 0001 Shared Contract #5).
+/// Adds `last_new_job_at`, `coverage_warning_json`, and `last_listing_ids_json` to `platform_health`.
+fn migrate_v3_to_v4(conn: &mut Connection) -> Result<(), StorageError> {
+    let tx = conn.transaction()?;
+    for (col, sql) in [
+        (
+            "last_new_job_at",
+            "ALTER TABLE platform_health ADD COLUMN last_new_job_at TEXT",
+        ),
+        (
+            "coverage_warning_json",
+            "ALTER TABLE platform_health ADD COLUMN coverage_warning_json TEXT",
+        ),
+        (
+            "last_listing_ids_json",
+            "ALTER TABLE platform_health ADD COLUMN last_listing_ids_json TEXT",
+        ),
+    ] {
+        ensure_column(&tx, "platform_health", col, sql)?;
+    }
+    tx.pragma_update(None, "user_version", 4_i64)?;
+    tx.commit()?;
     Ok(())
 }
 

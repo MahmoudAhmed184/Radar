@@ -1,5 +1,6 @@
 use crate::engine::ServerConnectionState;
 use crate::signalr_client::SignalRConnectionState;
+use crate::ui::inbox::format_relative_time;
 use crate::ui::state::{AppState, SettingsTab};
 use crate::ui::theme::{
     danger_color, health_dot_color, pill_kit, platform_status_indicator, platform_tile, status_dot,
@@ -10,8 +11,8 @@ use radar_core::{
 };
 use rune::{El, ScrollSpec, TextEdit, Tx, col, el, icon, row, spacer, text};
 use rune_kit::{
-    Button, ButtonVariant, Callout, ControlSize, Dialog, Divider, IconButton, IconButtonVariant,
-    Keybind, Kit, ScrollBar, SegmentedControl, Spinner, Switch, TextInput,
+    Badge, BadgeVariant, Button, ButtonVariant, Callout, ControlSize, Dialog, Divider, IconButton,
+    IconButtonVariant, Keybind, Kit, ScrollBar, SegmentedControl, Spinner, Switch, TextInput,
 };
 use rune_theme_opencode::icons as ic;
 
@@ -233,44 +234,15 @@ fn format_source_line(
 }
 
 fn any_source_issue(s: &AppState) -> Option<HealthStatus> {
+    if !s.unacknowledged_coverage_warnings(None).is_empty() {
+        return Some(HealthStatus::Warning);
+    }
     let mut backoff = false;
     for plat in Platform::ALL {
         if !s.is_platform_enabled(plat) {
             continue;
         }
-        let local_entry = s.local_scrapers.iter().find(|e| e.platform == plat);
-        let st = match s.monitoring_mode {
-            MonitoringMode::Local => local_entry
-                .filter(|e| e.enabled)
-                .map(|e| e.health.status)
-                .unwrap_or(HealthStatus::Idle),
-            MonitoringMode::SignalR => {
-                if local_entry.is_some_and(|e| e.enabled) {
-                    local_entry
-                        .map(|e| e.health.status)
-                        .unwrap_or(HealthStatus::Idle)
-                } else {
-                    match &s.signalr_state {
-                        SignalRConnectionState::Error { .. } => HealthStatus::Warning,
-                        _ => HealthStatus::Idle,
-                    }
-                }
-            }
-            MonitoringMode::Radar => {
-                if local_entry.is_some_and(|e| e.enabled) {
-                    local_entry
-                        .map(|e| e.health.status)
-                        .unwrap_or(HealthStatus::Idle)
-                } else {
-                    s.server_health
-                        .as_ref()
-                        .and_then(|snap| snap.platforms.iter().find(|h| h.platform == plat))
-                        .map(|h| h.status)
-                        .unwrap_or(HealthStatus::Idle)
-                }
-            }
-        };
-        match st {
+        match s.platform_effective_health(plat) {
             HealthStatus::Warning => return Some(HealthStatus::Warning),
             HealthStatus::Backoff => backoff = true,
             _ => {}
@@ -843,58 +815,32 @@ fn local_mode_section(s: &AppState, k: &Kit) -> El {
     )
 }
 
-fn sources_pane(s: &AppState, k: &Kit) -> El {
+fn format_opt_rel_time(ts: Option<chrono::DateTime<chrono::Utc>>, now_ms: i64) -> String {
+    ts.map(|dt| format_relative_time(dt, now_ms).0)
+        .unwrap_or_else(|| "Never".to_string())
+}
+
+fn sources_pane(s: &AppState, k: &Kit, now_ms: i64) -> El {
     let rows = Platform::ALL
         .into_iter()
         .map(|plat| {
             let platform_enabled = s.is_platform_enabled(plat);
             let alerts_muted = s.is_platform_alerts_muted(plat);
-            let local_entry = s.local_scrapers.iter().find(|e| e.platform == plat);
-            let local_on = local_entry.is_some_and(|e| e.enabled);
-            let health = if s.monitoring_mode == MonitoringMode::Local || local_on {
-                local_entry.map(|e| &e.health)
-            } else {
-                s.server_health
-                    .as_ref()
-                    .and_then(|snap| snap.platforms.iter().find(|h| h.platform == plat))
-            };
-            let status = if !platform_enabled {
-                HealthStatus::Disabled
-            } else if s.monitoring_mode == MonitoringMode::SignalR && !local_on {
-                match &s.signalr_state {
-                    SignalRConnectionState::Connected { providers, .. } => {
-                        if providers.contains(&plat) {
-                            HealthStatus::Healthy
-                        } else {
-                            HealthStatus::Disabled
-                        }
-                    }
-                    SignalRConnectionState::Error { .. } => HealthStatus::Warning,
-                    _ => HealthStatus::Idle,
-                }
-            } else if s.monitoring_mode == MonitoringMode::Local {
-                if !local_on {
-                    HealthStatus::Disabled
-                } else if s.local_paused {
-                    HealthStatus::Idle
-                } else {
-                    health.map(|h| h.status).unwrap_or(HealthStatus::Idle)
-                }
-            } else if !local_on
-                && matches!(s.connection_state, ServerConnectionState::Connected { .. })
-                && s.server_health
-                    .as_ref()
-                    .is_some_and(|snap| !snap.config.is_platform_enabled(plat))
-            {
-                HealthStatus::Disabled
-            } else {
-                health.map(|h| h.status).unwrap_or(HealthStatus::Idle)
-            };
+            let (health, local_on) = s.platform_health_record(plat);
+            let status = s.platform_effective_health(plat);
             let (code, mut detail) =
                 format_source_line(s, plat, platform_enabled, local_on, health, status);
             if platform_enabled && alerts_muted {
                 detail.push_str(" · Alerts muted");
             }
+            let last_check = format_opt_rel_time(health.and_then(|h| h.last_check_at), now_ms);
+            let last_new_job = format_opt_rel_time(health.and_then(|h| h.last_new_job_at), now_ms);
+            let timing_line = format!("Last check {last_check} · Last new job {last_new_job}");
+            let active_gap = if platform_enabled {
+                health.and_then(|h| h.unacknowledged_coverage_warning())
+            } else {
+                None
+            };
             let dot_color = health_dot_color(status, k);
             let indicator_key = if status == HealthStatus::Disabled {
                 format!("status-ring-{}", plat.as_str())
@@ -908,6 +854,35 @@ fn sources_pane(s: &AppState, k: &Kit) -> El {
                 Platform::Kafiil => ("src-alerts-kafiil", "fb-kafiil", "src-enabled-kafiil"),
             };
 
+            let mut title_row = row()
+                .gap(6.0)
+                .center_y()
+                .child(
+                    text(plat.display_name())
+                        .font(k.ty.ui_medium)
+                        .color(if platform_enabled {
+                            k.c.text_base
+                        } else {
+                            k.c.text_muted
+                        })
+                        .single_line(),
+                )
+                .child(platform_status_indicator(status, k, 7.0).key(indicator_key))
+                .child(
+                    text(code)
+                        .font(k.ty.small.mono())
+                        .color(dot_color)
+                        .single_line(),
+                );
+            if let Some(gap) = active_gap {
+                title_row = title_row.child(
+                    Badge::new(gap.kind.display_label())
+                        .variant(BadgeVariant::Warning)
+                        .build(k)
+                        .key(format!("src-gap-badge-{}", plat.as_str())),
+                );
+            }
+
             let info_cluster = row()
                 .grow(1.0)
                 .min_w(0.0)
@@ -917,34 +892,19 @@ fn sources_pane(s: &AppState, k: &Kit) -> El {
                 .child(platform_tile(plat, 18.0, k))
                 .child(
                     col()
-                        .gap(1.0)
+                        .gap(2.0)
                         .grow(1.0)
                         .min_w(0.0)
-                        .child(
-                            row()
-                                .gap(6.0)
-                                .center_y()
-                                .child(
-                                    text(plat.display_name())
-                                        .font(k.ty.ui_medium)
-                                        .color(if platform_enabled {
-                                            k.c.text_base
-                                        } else {
-                                            k.c.text_muted
-                                        })
-                                        .single_line(),
-                                )
-                                .child(platform_status_indicator(status, k, 7.0).key(indicator_key))
-                                .child(
-                                    text(code)
-                                        .font(k.ty.small.mono())
-                                        .color(dot_color)
-                                        .single_line(),
-                                ),
-                        )
+                        .child(title_row)
                         .child(
                             text(detail)
                                 .font(k.ty.small)
+                                .color(k.c.text_faint)
+                                .truncate(),
+                        )
+                        .child(
+                            text(timing_line)
+                                .font(k.ty.caption())
                                 .color(k.c.text_faint)
                                 .truncate(),
                         ),
@@ -1038,20 +998,70 @@ fn sources_pane(s: &AppState, k: &Kit) -> El {
                     .child(enabled_control)
             };
 
-            row()
+            let mut item = col()
                 .key(format!("health-row-{}", plat.as_str()))
                 .w_full()
                 .min_w(0.0)
                 .px(16.0)
                 .py(14.0)
-                .gap(12.0)
-                .center_y()
-                .child(info_cluster)
-                .child(trailing_controls)
+                .gap(10.0)
+                .child(
+                    row()
+                        .w_full()
+                        .min_w(0.0)
+                        .gap(12.0)
+                        .center_y()
+                        .child(info_cluster)
+                        .child(trailing_controls),
+                );
+
+            if let Some(gap) = active_gap {
+                let dismiss_btn = Button::new("Dismiss")
+                    .variant(ButtonVariant::Neutral)
+                    .control_size(ControlSize::Small)
+                    .on_press(move |st: &mut AppState| st.dismiss_coverage_warning(plat))
+                    .build(k)
+                    .key(format!("src-dismiss-gap-{}", plat.as_str()));
+                item = item.child(
+                    Callout::warning()
+                        .child(
+                            row()
+                                .w_full()
+                                .min_w(0.0)
+                                .gap(12.0)
+                                .center_y()
+                                .child(
+                                    text(gap.message.clone())
+                                        .font(k.ty.small)
+                                        .color(k.c.warning.fg)
+                                        .grow(1.0)
+                                        .min_w(0.0)
+                                        .wrap(),
+                                )
+                                .child(dismiss_btn),
+                        )
+                        .build(k)
+                        .key(format!("src-gap-callout-{}", plat.as_str())),
+                );
+            }
+
+            item
         })
         .collect();
 
-    group_card(k, rows)
+    let copy_report_btn = Button::new("Copy health report")
+        .variant(ButtonVariant::Neutral)
+        .control_size(ControlSize::Small)
+        .on_press(|st: &mut AppState| st.copy_health_report())
+        .build(k)
+        .key("sources-copy-health-report");
+
+    col()
+        .w_full()
+        .min_w(0.0)
+        .gap(12.0)
+        .child(section_header("Platforms", Some(copy_report_btn), k))
+        .child(group_card(k, rows))
 }
 
 fn storage_pane(s: &AppState, k: &Kit) -> El {
@@ -1087,7 +1097,14 @@ fn storage_pane(s: &AppState, k: &Kit) -> El {
 }
 
 /// Builds the T3 Code–style 2-pane modal Settings dialog (`rune_kit::Dialog`).
-pub fn build_dialog(s: &AppState, k: &Kit, win_w: f32, win_h: f32, layer: &mut Vec<El>) {
+pub fn build_dialog(
+    s: &AppState,
+    k: &Kit,
+    win_w: f32,
+    win_h: f32,
+    now_ms: i64,
+    layer: &mut Vec<El>,
+) {
     if !s.settings_open {
         return;
     }
@@ -1197,7 +1214,7 @@ pub fn build_dialog(s: &AppState, k: &Kit, win_w: f32, win_h: f32, layer: &mut V
         SettingsTab::Appearance => appearance_pane(s, k).key("settings-pane-appearance"),
         SettingsTab::Notifications => notifications_pane(s, k).key("settings-pane-notifications"),
         SettingsTab::Server => server_pane(s, k).key("settings-pane-server"),
-        SettingsTab::Sources => sources_pane(s, k).key("settings-pane-sources"),
+        SettingsTab::Sources => sources_pane(s, k, now_ms).key("settings-pane-sources"),
         SettingsTab::Storage => storage_pane(s, k).key("settings-pane-storage"),
         SettingsTab::Drafting => {
             crate::ui::settings_ai::pane(s, k, layer).key("settings-pane-drafting")

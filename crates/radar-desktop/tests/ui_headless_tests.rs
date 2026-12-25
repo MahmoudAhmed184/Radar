@@ -2224,6 +2224,81 @@ fn inbox_detail_renders_refresh_button_and_status_chips_without_clipping() {
     assert!(has_elem_inside(&rt, "detail-top-bar", "refresh-detail-btn"));
 }
 
+#[test]
+fn coverage_warning_strip_sources_last_new_job_and_copy_health_report() {
+    let env = Env {
+        system_dark: true,
+        scale: 1.0,
+    };
+    let mut s = init_demo();
+    let mem = std::sync::Arc::new(radar_desktop::MemoryClipboard::default());
+    s.clipboard = mem.clone();
+    let now = Utc::now();
+    if let Some(snap) = s.server_health.as_mut()
+        && let Some(h) = snap
+            .platforms
+            .iter_mut()
+            .find(|h| h.platform == Platform::Khamsat)
+    {
+        h.last_error = Some("Bearer super-secret-token https://khamsat.com/?k=1 100.64.0.9".into());
+        h.coverage_warning = Some(radar_core::CoverageWarning {
+            kind: radar_core::CoverageGapKind::OutageGap,
+            platform: Platform::Khamsat,
+            detected_at: now,
+            previous_success_at: Some(now - chrono::Duration::minutes(12)),
+            gap_secs: Some(720),
+            message: "Possible gap on Khamsat: 12m elapsed between successful polls.".into(),
+            acknowledged: false,
+        });
+    }
+
+    let mut rt = Runtime::new(s, view, (1280.0, 800.0), env);
+    rt.poll = Some(poll);
+    rt.frame(0.0);
+
+    // Collapsed strip appears above Inbox list.
+    assert!(has_elem(&rt, "coverage-warning-strip"));
+    assert!(text_inside(&rt, "coverage-warning-strip").contains("1 coverage warning"));
+    assert!(!has_elem(&rt, "coverage-warning-dismiss-khamsat"));
+
+    // Expanding shows Dismiss; collapsing does NOT dismiss.
+    tap(&mut rt, "coverage-warning-toggle");
+    assert!(has_elem(&rt, "coverage-warning-dismiss-khamsat"));
+    tap(&mut rt, "coverage-warning-toggle");
+    assert!(!has_elem(&rt, "coverage-warning-dismiss-khamsat"));
+    assert!(has_elem(&rt, "coverage-warning-strip"));
+
+    // Scoped to platform filter.
+    tap(&mut rt, "plat-kafiil");
+    assert!(!has_elem(&rt, "coverage-warning-strip"));
+    tap(&mut rt, "plat-kafiil");
+    assert!(has_elem(&rt, "coverage-warning-strip"));
+
+    // Open Settings -> Sources: verify Last new job, warning callout, and Copy health report.
+    tap(&mut rt, "btn-settings");
+    tap(&mut rt, "settings-tab-sources");
+    assert!(text_inside(&rt, "health-row-khamsat").contains("Last new job"));
+    assert!(has_elem(&rt, "src-gap-callout-khamsat"));
+    assert!(has_elem(&rt, "sources-copy-health-report"));
+
+    tap(&mut rt, "sources-copy-health-report");
+    let copied = mem.snapshot();
+    assert!(copied.contains("\"last_new_job_at\""));
+    assert!(!copied.contains("super-secret-token"));
+    assert!(!copied.contains("100.64.0.9"));
+    assert!(!copied.contains("khamsat.com/?k=1"));
+    assert_eq!(
+        rt.state.toasts.entries()[0].options.message,
+        "Sanitized health report copied"
+    );
+
+    // Dismissing from Sources clears both the callout and the Inbox notice strip.
+    tap(&mut rt, "src-dismiss-gap-khamsat");
+    assert!(!has_elem(&rt, "src-gap-callout-khamsat"));
+    tap(&mut rt, "settings-close-btn");
+    assert!(!has_elem(&rt, "coverage-warning-strip"));
+}
+
 fn make_live_job(
     id: i64,
     platform: Platform,

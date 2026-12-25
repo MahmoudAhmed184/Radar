@@ -250,6 +250,7 @@ fn parse_modern_topics(doc: &Html) -> Vec<ListingStub> {
             duration_days: None,
             project_status: None,
             client_metrics_json: None,
+            is_pinned: false,
             posted_at,
             posted_raw,
         });
@@ -309,6 +310,7 @@ fn parse_legacy_forum_rows(doc: &Html) -> Vec<ListingStub> {
             duration_days: None,
             project_status: None,
             client_metrics_json: None,
+            is_pinned: false,
             posted_at,
             posted_raw,
         });
