@@ -1,6 +1,7 @@
 pub mod analytics;
 pub mod data_management;
 pub mod desktop_store;
+mod persona_store;
 mod prefill_store;
 mod proposal_store;
 pub mod search;
@@ -21,6 +22,7 @@ pub use data_management::{
 pub use desktop_store::{
     DesktopStore, JobListFilter, PlatformPreference, SyncState, merge_linked_note, normalize_note,
 };
+pub use persona_store::PersonaError;
 pub use prefill_store::{PrefillProposalLookup, QueuePrefillDraftParams, QueuePrefillResult};
 pub use search::{
     Fts5TableSpec, ParsedSearchQuery, append_fts5_search_predicates, build_search_text_norm,
@@ -53,6 +55,8 @@ pub enum StorageError {
     NotFound(String),
     #[error("{0}")]
     Validation(String),
+    #[error(transparent)]
+    Persona(#[from] PersonaError),
     #[error("{0}")]
     SettingsImport(String),
     #[error("backup destination already exists: {}", .0.display())]

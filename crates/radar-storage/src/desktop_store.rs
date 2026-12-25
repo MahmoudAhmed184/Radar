@@ -350,6 +350,7 @@ impl DesktopStore {
         crate::prefill_store::migrate_v12_to_v13(&mut conn)?;
         crate::proposal_store::migrate_v13_to_v14(&mut conn)?;
         crate::proposal_store::migrate_v14_to_v15(&mut conn)?;
+        crate::persona_store::migrate_v15_to_v16(&mut conn)?;
         crate::analytics::normalize_job_timestamps(&mut conn)?;
 
         Ok(Self {

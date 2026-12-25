@@ -1,14 +1,16 @@
 use crate::desktop_store::{
     get_quiet_hours_conn, get_sync_state_conn, list_filter_profiles_conn, reevaluate_all_jobs_conn,
 };
+use crate::persona_store::list_personas_conn;
 use crate::prefill_store::{get_prefill_settings_conn, set_prefill_settings_conn};
 use crate::{DesktopStore, ServerStore, StorageError};
 use chrono::{DateTime, Duration, Utc};
 use radar_core::{
-    AutoVacuumMode, BackupResult, CleanupPreview, CleanupResult, FilterProfile,
-    MAX_SETTINGS_IMPORT_BYTES, Platform, PlatformPreferenceExport, PrefillPricingConfig,
-    SETTINGS_EXPORT_SCHEMA_VERSION, SettingsExport, SettingsImportMode, SettingsImportPreview,
-    SettingsImportResult, format_utc_secs, truncate_utc_secs, validate_hhmm_pair,
+    AutoVacuumMode, BackupResult, CleanupPreview, CleanupResult, FilterProfile, FreelancerPersona,
+    MAX_SETTINGS_IMPORT_BYTES, PERSONA_MAX_COUNT, Platform, PlatformPreferenceExport,
+    PrefillPricingConfig, SETTINGS_EXPORT_SCHEMA_VERSION, SettingsExport, SettingsImportMode,
+    SettingsImportPreview, SettingsImportResult, format_utc_secs, truncate_utc_secs,
+    validate_hhmm_pair, validate_persona_export,
 };
 use rusqlite::{Connection, params};
 use std::collections::HashSet;
@@ -64,12 +66,15 @@ fn validate_settings_export(export: &SettingsExport) -> Result<(), StorageError>
             )));
         }
     }
+    validate_persona_export(&export.personas, export.default_persona_id.as_deref())
+        .map_err(StorageError::SettingsImport)?;
     Ok(())
 }
 
 fn compute_import_preview(
     export: &SettingsExport,
     existing_profiles: &[FilterProfile],
+    existing_personas: &[FreelancerPersona],
 ) -> SettingsImportPreview {
     let existing_ids: HashSet<i64> = existing_profiles.iter().map(|p| p.id).collect();
     let incoming_ids: HashSet<i64> = export
@@ -94,6 +99,25 @@ fn compute_import_preview(
         .filter(|p| !incoming_ids.contains(&p.id))
         .count();
 
+    let existing_persona_ids: HashSet<&str> =
+        existing_personas.iter().map(|p| p.id.as_str()).collect();
+    let incoming_persona_ids: HashSet<&str> = export.personas.iter().map(|p| p.id.trim()).collect();
+
+    let mut persona_merge_replaced_count = 0usize;
+    let mut persona_merge_added_count = 0usize;
+    for p in &export.personas {
+        if existing_persona_ids.contains(p.id.trim()) {
+            persona_merge_replaced_count += 1;
+        } else {
+            persona_merge_added_count += 1;
+        }
+    }
+    let persona_replace_removed_count = existing_personas
+        .iter()
+        .filter(|p| !incoming_persona_ids.contains(p.id.as_str()))
+        .count();
+    let merged_persona_total = existing_personas.len() + persona_merge_added_count;
+
     SettingsImportPreview {
         schema_version: export.schema_version,
         exported_at: export.exported_at,
@@ -102,7 +126,157 @@ fn compute_import_preview(
         merge_added_count,
         replace_added_count: export.filter_profiles.len(),
         replace_removed_count,
+        incoming_persona_count: export.personas.len(),
+        persona_merge_replaced_count,
+        persona_merge_added_count,
+        persona_replace_added_count: export.personas.len(),
+        persona_replace_removed_count,
+        persona_merge_exceeds_limit: merged_persona_total > PERSONA_MAX_COUNT,
     }
+}
+
+fn import_personas_conn(
+    conn: &Connection,
+    existing: &[FreelancerPersona],
+    incoming: &[FreelancerPersona],
+    default_persona_id: &str,
+    mode: SettingsImportMode,
+) -> Result<(), StorageError> {
+    let incoming_ids: HashSet<&str> = incoming.iter().map(|p| p.id.trim()).collect();
+    match mode {
+        SettingsImportMode::Merge => {
+            let existing_ids: HashSet<&str> = existing.iter().map(|p| p.id.as_str()).collect();
+            let added_count = incoming
+                .iter()
+                .filter(|p| !existing_ids.contains(p.id.trim()))
+                .count();
+            let merged_total = existing.len() + added_count;
+            if merged_total > PERSONA_MAX_COUNT {
+                return Err(StorageError::SettingsImport(format!(
+                    "merging personas would result in {merged_total} rows (maximum is {PERSONA_MAX_COUNT})"
+                )));
+            }
+
+            // Reject case-insensitive name collisions against kept local rows.
+            let mut resulting_names: HashSet<String> = existing
+                .iter()
+                .filter(|p| !incoming_ids.contains(p.id.as_str()))
+                .map(|p| p.name.trim().to_lowercase())
+                .collect();
+            for p in incoming {
+                let norm = p.name.trim().to_lowercase();
+                if !resulting_names.insert(norm) {
+                    return Err(StorageError::SettingsImport(format!(
+                        "persona name '{}' conflicts with an existing local persona",
+                        p.name.trim()
+                    )));
+                }
+            }
+
+            // Temporarily disambiguate names of matched existing rows to allow clean swaps.
+            for p in incoming {
+                let pid = p.id.trim();
+                if existing_ids.contains(pid) {
+                    conn.execute(
+                        "UPDATE freelancer_personas SET name = ?1 WHERE id = ?2",
+                        params![format!("__radar_merge__{pid}"), pid],
+                    )?;
+                }
+            }
+
+            // Preserve the local default strictly in Merge mode.
+            for p in incoming {
+                let pid = p.id.trim();
+                let name = p.name.trim();
+                let exp = p.experience.trim();
+                let portfolio = p.portfolio.trim();
+                let tone = p.tone.trim();
+                let created = format_utc_secs(truncate_utc_secs(p.created_at));
+                let updated = format_utc_secs(truncate_utc_secs(p.updated_at));
+                if existing_ids.contains(pid) {
+                    conn.execute(
+                        "UPDATE freelancer_personas
+                         SET name = ?1, experience = ?2, portfolio = ?3, tone = ?4,
+                             language = ?5, updated_at = ?6
+                         WHERE id = ?7",
+                        params![
+                            name,
+                            exp,
+                            portfolio,
+                            tone,
+                            p.language.as_str(),
+                            updated,
+                            pid
+                        ],
+                    )?;
+                } else {
+                    conn.execute(
+                        "INSERT INTO freelancer_personas (
+                            id, name, experience, portfolio, tone, language, is_default, created_at, updated_at
+                         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7, ?8)",
+                        params![pid, name, exp, portfolio, tone, p.language.as_str(), created, updated],
+                    )?;
+                }
+            }
+        }
+        SettingsImportMode::Replace => {
+            // Delete only local personas omitted from the import so matching IDs keep their
+            // `drafts.persona_id` FK intact while removed IDs trigger `ON DELETE SET NULL`.
+            for p in existing {
+                if !incoming_ids.contains(p.id.as_str()) {
+                    conn.execute(
+                        "DELETE FROM freelancer_personas WHERE id = ?1",
+                        params![p.id],
+                    )?;
+                }
+            }
+            // Clear defaults and disambiguate names so swaps never trip unique indexes.
+            conn.execute("UPDATE freelancer_personas SET is_default = 0", [])?;
+            for p in existing {
+                if incoming_ids.contains(p.id.as_str()) {
+                    conn.execute(
+                        "UPDATE freelancer_personas SET name = ?1 WHERE id = ?2",
+                        params![format!("__radar_replace__{}", p.id), p.id],
+                    )?;
+                }
+            }
+            for p in incoming {
+                let pid = p.id.trim();
+                let name = p.name.trim();
+                let exp = p.experience.trim();
+                let portfolio = p.portfolio.trim();
+                let tone = p.tone.trim();
+                let is_default = i64::from(pid == default_persona_id.trim());
+                let created = format_utc_secs(truncate_utc_secs(p.created_at));
+                let updated = format_utc_secs(truncate_utc_secs(p.updated_at));
+                conn.execute(
+                    "INSERT INTO freelancer_personas (
+                        id, name, experience, portfolio, tone, language, is_default, created_at, updated_at
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                     ON CONFLICT(id) DO UPDATE SET
+                        name = excluded.name,
+                        experience = excluded.experience,
+                        portfolio = excluded.portfolio,
+                        tone = excluded.tone,
+                        language = excluded.language,
+                        is_default = excluded.is_default,
+                        updated_at = excluded.updated_at",
+                    params![
+                        pid,
+                        name,
+                        exp,
+                        portfolio,
+                        tone,
+                        p.language.as_str(),
+                        is_default,
+                        created,
+                        updated,
+                    ],
+                )?;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn insert_filter_profile_conn(
@@ -455,6 +629,8 @@ impl DesktopStore {
         let quiet_hours_config = get_quiet_hours_conn(&conn)?;
         let filter_profiles = list_filter_profiles_conn(&conn)?;
         let prefill_cfg = get_prefill_settings_conn(&conn)?;
+        let personas = list_personas_conn(&conn)?;
+        let default_persona_id = personas.iter().find(|p| p.is_default).map(|p| p.id.clone());
 
         let mut stmt = conn.prepare_cached(
             "SELECT platform, enabled, alerts_muted FROM platform_preferences ORDER BY platform ASC",
@@ -486,6 +662,8 @@ impl DesktopStore {
             filter_profiles,
             price_position_pct: prefill_cfg.price_position_pct,
             extra_days: prefill_cfg.extra_days,
+            personas,
+            default_persona_id,
         })
     }
 
@@ -503,7 +681,12 @@ impl DesktopStore {
         validate_settings_export(export)?;
         let conn = self.conn.lock().expect("desktop db mutex poisoned");
         let existing = list_filter_profiles_conn(&conn)?;
-        Ok(compute_import_preview(export, &existing))
+        let existing_personas = list_personas_conn(&conn)?;
+        Ok(compute_import_preview(
+            export,
+            &existing,
+            &existing_personas,
+        ))
     }
 
     /// Applies `export` in a single SQLite transaction (#28, ADR 0001):
@@ -524,7 +707,8 @@ impl DesktopStore {
         let tx = conn.transaction()?;
 
         let existing = list_filter_profiles_conn(&tx)?;
-        let preview = compute_import_preview(export, &existing);
+        let existing_personas = list_personas_conn(&tx)?;
+        let preview = compute_import_preview(export, &existing, &existing_personas);
         let existing_ids: HashSet<i64> = existing.iter().map(|p| p.id).collect();
 
         match mode {
@@ -582,6 +766,15 @@ impl DesktopStore {
                 price_position_pct: export.price_position_pct,
                 extra_days: export.extra_days,
             },
+        )?;
+
+        // Merge or replace freelancer personas inside the same transaction (#31).
+        import_personas_conn(
+            &tx,
+            &existing_personas,
+            &export.personas,
+            export.default_persona_id.as_deref().unwrap_or(""),
+            mode,
         )?;
 
         // Reset `proposal_sync_state` on import so stale cursors cannot break #13 syncing.
