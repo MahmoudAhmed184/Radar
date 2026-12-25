@@ -7,19 +7,20 @@ use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use futures_util::Stream;
 use radar_core::{
-    BrowserFallback, Clock, DetailFetchMeta, DetailRefreshOutcome, HttpTransport, JobsPage,
-    Platform, PlatformToggleRequest, ScheduleUpdateRequest, ScraperEngine, ServerConfig,
-    ServerEvent, apply_detail_block_to_health, check_detail_refresh_cooldown,
+    BrowserFallback, Clock, CoverageCheckConfig, DetailFetchMeta, DetailRefreshOutcome,
+    HttpTransport, JobsPage, Platform, PlatformToggleRequest, ScheduleUpdateRequest, ScraperEngine,
+    ServerConfig, ServerEvent, apply_detail_block_to_health, check_detail_refresh_cooldown,
     check_detail_refresh_deferral, is_within_cairo_window, next_jittered_poll_interval,
     validate_hhmm_pair,
 };
 use radar_storage::ServerStore;
 use serde::Deserialize;
+use std::collections::HashSet;
 use std::convert::Infallible;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::process::Command;
 use std::str::FromStr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use thiserror::Error;
 use tokio::sync::{Semaphore, broadcast, watch};
@@ -89,6 +90,9 @@ pub struct AppState {
     pub clock: Arc<dyn Clock>,
     pub detail_gate: Arc<Semaphore>,
     browser_fallback: Option<BrowserFallback>,
+    /// Platforms that should skip outage-gap detection on their next successful poll
+    /// (set after global resume or re-enabling a platform).
+    outage_grace: Mutex<HashSet<Platform>>,
 }
 
 impl AppState {
@@ -105,7 +109,29 @@ impl AppState {
             clock,
             detail_gate: Arc::new(Semaphore::new(1)),
             browser_fallback: None,
+            outage_grace: Mutex::new(HashSet::new()),
         }
+    }
+
+    pub fn grant_outage_grace(&self, platform: Platform) {
+        self.outage_grace
+            .lock()
+            .expect("outage_grace mutex")
+            .insert(platform);
+    }
+
+    pub fn grant_outage_grace_all(&self) {
+        let mut set = self.outage_grace.lock().expect("outage_grace mutex");
+        for p in Platform::ALL {
+            set.insert(p);
+        }
+    }
+
+    fn take_outage_grace(&self, platform: Platform) -> bool {
+        self.outage_grace
+            .lock()
+            .expect("outage_grace mutex")
+            .remove(&platform)
     }
 
     pub fn with_browser_fallback(mut self, fallback: Option<BrowserFallback>) -> Self {
@@ -125,9 +151,14 @@ impl AppState {
 
         // Capture latest seq_id before poll so we can fetch assigned seq_ids for newly inserted rows.
         let before_seq = self.store.latest_seq_id().map_err(|e| e.to_string())?;
+        let skip_outage = self.take_outage_grace(platform);
+        let coverage_cfg = CoverageCheckConfig {
+            configured_poll_interval: Duration::from_secs(45),
+            check_outage_gap: !skip_outage,
+        };
 
         let result = engine
-            .poll_platform(
+            .poll_platform_with_coverage(
                 platform,
                 health,
                 &self.store,
@@ -135,8 +166,15 @@ impl AppState {
                 config.global_paused,
                 &config.window_start_eet,
                 &config.window_end_eet,
+                coverage_cfg,
             )
             .await;
+
+        // If the poll was skipped (still paused/outside window/disabled/backoff), restore grace so
+        // the first actual poll after resuming still suppresses false outage warnings.
+        if skip_outage && result.skipped_reason.is_some() {
+            self.grant_outage_grace(platform);
+        }
 
         if !result.inserted_jobs.is_empty()
             && let Ok(newly_persisted) = self
@@ -152,7 +190,7 @@ impl AppState {
 
         if result.skipped_reason.is_none() || result.warning.is_some() {
             let _ = self.events_tx.send(ServerEvent::Health {
-                health: result.health,
+                health: Box::new(result.health),
                 warning: result.warning,
             });
         }
@@ -214,6 +252,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         )
         .route("/events", get(sse_events))
         .route("/health", get(get_health))
+        .route(
+            "/health/{platform}/acknowledge-gap",
+            post(post_acknowledge_gap),
+        )
         .route("/config/schedule", put(put_schedule))
         .route("/control/pause", post(post_pause))
         .route("/control/resume", post(post_resume))
@@ -305,6 +347,28 @@ async fn get_health(State(state): State<Arc<AppState>>) -> Response {
     }
 }
 
+async fn post_acknowledge_gap(
+    State(state): State<Arc<AppState>>,
+    Path(platform_raw): Path<String>,
+) -> Response {
+    let Ok(platform) = Platform::from_str(&platform_raw) else {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            format!("unknown platform: {platform_raw}"),
+        );
+    };
+    match state.store.acknowledge_coverage_gap(platform) {
+        Ok(health) => {
+            let _ = state.events_tx.send(ServerEvent::Health {
+                health: Box::new(health.clone()),
+                warning: None,
+            });
+            (StatusCode::OK, Json(health)).into_response()
+        }
+        Err(err) => api_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+    }
+}
+
 async fn put_schedule(
     State(state): State<Arc<AppState>>,
     Json(body): Json<ScheduleUpdateRequest>,
@@ -337,6 +401,7 @@ async fn post_pause(State(state): State<Arc<AppState>>) -> Response {
 async fn post_resume(State(state): State<Arc<AppState>>) -> Response {
     match state.store.set_global_paused(false) {
         Ok(cfg) => {
+            state.grant_outage_grace_all();
             state.broadcast_config(&cfg);
             (StatusCode::OK, Json(cfg)).into_response()
         }
@@ -357,6 +422,9 @@ async fn put_platform_toggle(
     };
     match state.store.set_platform_enabled(platform, body.enabled) {
         Ok(cfg) => {
+            if body.enabled {
+                state.grant_outage_grace(platform);
+            }
             state.broadcast_config(&cfg);
             (StatusCode::OK, Json(cfg)).into_response()
         }
@@ -494,7 +562,7 @@ async fn post_refresh_job_detail(
             );
             let _ = state.store.save_platform_health(&health);
             let _ = state.events_tx.send(ServerEvent::Health {
-                health: health.clone(),
+                health: Box::new(health.clone()),
                 warning,
             });
             let meta = DetailFetchMeta::failed_at(attempt_at, error.clone());

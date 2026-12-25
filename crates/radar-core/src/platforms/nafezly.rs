@@ -141,6 +141,7 @@ impl PlatformParser for NafezlyParser {
                 duration_days: None,
                 project_status: None,
                 client_metrics_json: None,
+                is_pinned: false,
                 posted_at: None,
                 posted_raw,
             });

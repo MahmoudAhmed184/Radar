@@ -389,6 +389,53 @@ fn main() {
                 s.theme_mode = ThemeMode::Light;
                 s.open_settings(SettingsTab::Sources);
             }),
+            ("settings-sources-warning", |s: &mut AppState| {
+                s.seed_demo_data();
+                if let Some(snap) = s.server_health.as_mut()
+                    && let Some(h) = snap
+                        .platforms
+                        .iter_mut()
+                        .find(|h| h.platform == radar_core::Platform::Khamsat)
+                {
+                    let now = chrono::Utc::now();
+                    h.coverage_warning = Some(radar_core::CoverageWarning {
+                        kind: radar_core::CoverageGapKind::OutageGap,
+                        platform: radar_core::Platform::Khamsat,
+                        detected_at: now,
+                        previous_success_at: Some(now - chrono::Duration::minutes(12)),
+                        gap_secs: Some(720),
+                        message: "Possible gap on Khamsat: 12m elapsed between successful polls."
+                            .into(),
+                        acknowledged: false,
+                    });
+                }
+                s.dismiss_all_toasts();
+                s.open_settings(SettingsTab::Sources);
+            }),
+            ("settings-sources-warning-light", |s: &mut AppState| {
+                s.seed_demo_data();
+                s.theme_mode = ThemeMode::Light;
+                if let Some(snap) = s.server_health.as_mut()
+                    && let Some(h) = snap
+                        .platforms
+                        .iter_mut()
+                        .find(|h| h.platform == radar_core::Platform::Khamsat)
+                {
+                    let now = chrono::Utc::now();
+                    h.coverage_warning = Some(radar_core::CoverageWarning {
+                        kind: radar_core::CoverageGapKind::OutageGap,
+                        platform: radar_core::Platform::Khamsat,
+                        detected_at: now,
+                        previous_success_at: Some(now - chrono::Duration::minutes(12)),
+                        gap_secs: Some(720),
+                        message: "Possible gap on Khamsat: 12m elapsed between successful polls."
+                            .into(),
+                        acknowledged: false,
+                    });
+                }
+                s.dismiss_all_toasts();
+                s.open_settings(SettingsTab::Sources);
+            }),
             ("settings-sources-muted", |s: &mut AppState| {
                 s.seed_demo_data();
                 s.toggle_platform_alerts_muted(radar_core::Platform::Khamsat);

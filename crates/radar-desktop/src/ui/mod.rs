@@ -30,58 +30,6 @@ use rune_kit::{
 use rune_theme_opencode::icons as ic;
 use std::time::Duration;
 
-fn platform_effective_health(s: &AppState, plat: Platform) -> HealthStatus {
-    if !s.is_platform_enabled(plat) {
-        return HealthStatus::Disabled;
-    }
-    let local_entry = s.local_scrapers.iter().find(|e| e.platform == plat);
-    match s.monitoring_mode {
-        MonitoringMode::Local => local_entry
-            .filter(|e| e.enabled)
-            .map(|e| {
-                if s.local_paused {
-                    HealthStatus::Idle
-                } else {
-                    e.health.status
-                }
-            })
-            .unwrap_or(HealthStatus::Disabled),
-        MonitoringMode::SignalR => {
-            if local_entry.is_some_and(|e| e.enabled) {
-                return local_entry
-                    .map(|e| e.health.status)
-                    .unwrap_or(HealthStatus::Idle);
-            }
-            match &s.signalr_state {
-                SignalRConnectionState::Connected { providers, .. } => {
-                    if providers.contains(&plat) {
-                        HealthStatus::Healthy
-                    } else {
-                        HealthStatus::Disabled
-                    }
-                }
-                SignalRConnectionState::Connecting { .. } => HealthStatus::Idle,
-                SignalRConnectionState::Error { .. } => HealthStatus::Warning,
-                SignalRConnectionState::NotConfigured | SignalRConnectionState::Disconnected => {
-                    HealthStatus::Idle
-                }
-            }
-        }
-        MonitoringMode::Radar => {
-            if local_entry.is_some_and(|e| e.enabled) {
-                return local_entry
-                    .map(|e| e.health.status)
-                    .unwrap_or(HealthStatus::Idle);
-            }
-            s.server_health
-                .as_ref()
-                .and_then(|snap| snap.platforms.iter().find(|h| h.platform == plat))
-                .map(|h| h.status)
-                .unwrap_or(HealthStatus::Idle)
-        }
-    }
-}
-
 fn platform_row_status(plat: Platform, st: HealthStatus, k: &Kit) -> RowStatus {
     match st {
         HealthStatus::Backoff => RowStatus::Attention,
@@ -588,7 +536,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
             Platform::Kafiil => "plat-kafiil",
         };
         let enabled = s.is_platform_enabled(plat);
-        let st = platform_effective_health(s, plat);
+        let st = s.platform_effective_health(plat);
         let tile = platform_tile(plat, 16.0, k);
         let row_el = SidebarRow::new(plat.display_name())
             .avatar(if enabled { tile } else { tile.opacity(0.45) })
@@ -853,7 +801,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
 
     // Mount modal dialogs, confirm alert, command palette, and toast stack at the window root.
     let (win_w, win_h) = cx.window_size();
-    settings::build_dialog(s, k, win_w, win_h, &mut layer);
+    settings::build_dialog(s, k, win_w, win_h, cx.unix_ms(), &mut layer);
     settings_ai::build_system_prompt_editor(s, k, &mut layer);
     settings_ai::build_template_editor(s, k, &mut layer);
     filters::build_dialog(s, k, &mut layer);

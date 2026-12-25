@@ -1,14 +1,158 @@
 use crate::model::{
-    DetailFetchMeta, HealthStatus, HealthWarning, JobDetailData, Platform, PlatformHealth,
-    ScrapedJob, WarningKind, has_usable_detail,
+    CoverageGapKind, CoverageWarning, DetailFetchMeta, HealthStatus, HealthWarning, JobDetailData,
+    Platform, PlatformHealth, ScrapedJob, WarningKind, has_usable_detail,
 };
 use crate::platforms::{PlatformParser, is_anti_bot_block, parser_for};
 use crate::schedule::{compute_backoff, is_within_cairo_window};
 use crate::seams::{Clock, HttpRequest, HttpTransport};
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 use tracing::{debug, warn};
+
+/// Minimum outage gap threshold in seconds (5 minutes) per issue #27.
+pub const DEFAULT_COVERAGE_GAP_MIN_SECS: u64 = 300;
+/// Minimum non-pinned listing count required in both consecutive polls before firing `ZeroOverlap`.
+pub const MIN_ZERO_OVERLAP_LISTINGS: usize = 10;
+/// Cap on persisted listing IDs used for zero-overlap detection.
+const MAX_LISTING_IDS_BASELINE: usize = 200;
+
+/// Computes the outage-gap threshold: `max(5 minutes, 3 * configured_poll_interval)`.
+pub fn coverage_gap_threshold_secs(configured_poll_interval: Duration) -> u64 {
+    configured_poll_interval
+        .as_secs()
+        .saturating_mul(3)
+        .max(DEFAULT_COVERAGE_GAP_MIN_SECS)
+}
+
+/// Per-poll configuration controlling coverage-gap detection (#27).
+#[derive(Debug, Clone, Copy)]
+pub struct CoverageCheckConfig {
+    pub configured_poll_interval: Duration,
+    /// Set to `false` in `SignalR` mode, immediately after global resume / platform re-enable,
+    /// or on the first poll after a desktop restart in `Local` mode.
+    pub check_outage_gap: bool,
+}
+
+impl Default for CoverageCheckConfig {
+    fn default() -> Self {
+        Self {
+            configured_poll_interval: Duration::from_secs(45),
+            check_outage_gap: true,
+        }
+    }
+}
+
+fn format_gap_duration(secs: u64) -> String {
+    if secs >= 3600 {
+        let hrs = secs / 3600;
+        let mins = (secs % 3600) / 60;
+        if mins > 0 {
+            format!("{hrs}h {mins}m")
+        } else {
+            format!("{hrs}h")
+        }
+    } else if secs >= 60 {
+        format!("{}m", secs / 60)
+    } else {
+        format!("{secs}s")
+    }
+}
+
+fn evaluate_outage_gap(
+    health: &mut PlatformHealth,
+    prev_status: HealthStatus,
+    prev_success_at: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+    cfg: CoverageCheckConfig,
+) -> Option<CoverageWarning> {
+    if !cfg.check_outage_gap {
+        return None;
+    }
+    // Suppress false alarms on first poll, coming out of quiet hours (`Idle`),
+    // or coming out of a `#11` disabled period (`Disabled`).
+    if matches!(prev_status, HealthStatus::Idle | HealthStatus::Disabled) {
+        return None;
+    }
+    let prev = prev_success_at?;
+    let elapsed = now.signed_duration_since(prev);
+    let gap_secs = u64::try_from(elapsed.num_seconds()).ok()?;
+    let threshold_secs = coverage_gap_threshold_secs(cfg.configured_poll_interval);
+    if gap_secs <= threshold_secs {
+        return None;
+    }
+    let warning = CoverageWarning {
+        kind: CoverageGapKind::OutageGap,
+        platform: health.platform,
+        detected_at: now,
+        previous_success_at: Some(prev),
+        gap_secs: Some(gap_secs),
+        message: format!(
+            "Possible gap on {}: {} elapsed between successful polls.",
+            health.platform.display_name(),
+            format_gap_duration(gap_secs)
+        ),
+        acknowledged: false,
+    };
+    health.coverage_warning = Some(warning.clone());
+    Some(warning)
+}
+
+fn collect_non_pinned_ids(stubs: &[crate::model::ListingStub]) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut ids = Vec::new();
+    for stub in stubs {
+        if stub.is_pinned {
+            continue;
+        }
+        if seen.insert(stub.external_id.as_str()) {
+            ids.push(stub.external_id.clone());
+            if ids.len() >= MAX_LISTING_IDS_BASELINE {
+                break;
+            }
+        }
+    }
+    ids
+}
+
+fn evaluate_zero_overlap(
+    health: &mut PlatformHealth,
+    current_ids: &[String],
+    prev_success_at: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+    already_raised_outage: bool,
+) -> Option<CoverageWarning> {
+    let prev_ids = &health.last_listing_ids;
+    if already_raised_outage
+        || prev_ids.len() < MIN_ZERO_OVERLAP_LISTINGS
+        || current_ids.len() < MIN_ZERO_OVERLAP_LISTINGS
+    {
+        return None;
+    }
+    let prev_set: HashSet<&str> = prev_ids.iter().map(String::as_str).collect();
+    let has_overlap = current_ids.iter().any(|id| prev_set.contains(id.as_str()));
+    if has_overlap {
+        return None;
+    }
+    let gap_secs = prev_success_at
+        .and_then(|prev| u64::try_from(now.signed_duration_since(prev).num_seconds()).ok());
+    let warning = CoverageWarning {
+        kind: CoverageGapKind::ZeroOverlap,
+        platform: health.platform,
+        detected_at: now,
+        previous_success_at: prev_success_at,
+        gap_secs,
+        message: format!(
+            "Possible gap on {}: entire listing page turned over with 0 shared IDs ({} listings).",
+            health.platform.display_name(),
+            current_ids.len()
+        ),
+        acknowledged: false,
+    };
+    health.coverage_warning = Some(warning.clone());
+    Some(warning)
+}
 
 /// Storage callback interface satisfied by `ServerStore` and `DesktopStore` (local fallback).
 /// Kept minimal so the exact same scraper engine powers both server and local desktop fallback.
@@ -103,6 +247,7 @@ pub struct PollCycleResult {
     pub inserted_details: Vec<DetailFetchMeta>,
     pub health: PlatformHealth,
     pub warning: Option<HealthWarning>,
+    pub coverage_warning: Option<CoverageWarning>,
 }
 
 /// Shared two-stage HTTP-only scraper engine using injected `HttpTransport` and `Clock` seams.
@@ -179,9 +324,35 @@ impl ScraperEngine {
     }
 
     /// Runs a single poll cycle for `platform`, respecting pause, enabled flag, active Cairo time window,
-    /// backoff timestamp, conditional `ETag`/`If-Modified-Since`, and two-stage detail fetching.
+    /// backoff timestamp, conditional `ETag`/`If-Modified-Since`, two-stage detail fetching,
+    /// and default coverage-gap detection.
     #[allow(clippy::too_many_arguments)]
     pub async fn poll_platform(
+        &self,
+        platform: Platform,
+        health: PlatformHealth,
+        store: &dyn ScraperStore,
+        enabled: bool,
+        global_paused: bool,
+        window_start_eet: &str,
+        window_end_eet: &str,
+    ) -> PollCycleResult {
+        self.poll_platform_with_coverage(
+            platform,
+            health,
+            store,
+            enabled,
+            global_paused,
+            window_start_eet,
+            window_end_eet,
+            CoverageCheckConfig::default(),
+        )
+        .await
+    }
+
+    /// Runs a single poll cycle with explicit coverage-gap check configuration (#27).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn poll_platform_with_coverage(
         &self,
         platform: Platform,
         mut health: PlatformHealth,
@@ -190,6 +361,7 @@ impl ScraperEngine {
         global_paused: bool,
         window_start_eet: &str,
         window_end_eet: &str,
+        coverage_cfg: CoverageCheckConfig,
     ) -> PollCycleResult {
         let parser = parser_for(platform);
         self.poll_with_parser(
@@ -200,6 +372,7 @@ impl ScraperEngine {
             global_paused,
             window_start_eet,
             window_end_eet,
+            coverage_cfg,
         )
         .await
     }
@@ -214,12 +387,16 @@ impl ScraperEngine {
         global_paused: bool,
         window_start_eet: &str,
         window_end_eet: &str,
+        coverage_cfg: CoverageCheckConfig,
     ) -> PollCycleResult {
         let platform = parser.platform();
         let now = self.clock.now_utc();
+        let prev_status = health.status;
+        let prev_success_at = health.last_success_at;
 
         if !enabled {
             health.status = HealthStatus::Disabled;
+            health.last_listing_ids.clear();
             let _ = store.save_health(health);
             return PollCycleResult {
                 platform,
@@ -228,6 +405,7 @@ impl ScraperEngine {
                 inserted_details: Vec::new(),
                 health: health.clone(),
                 warning: None,
+                coverage_warning: None,
             };
         }
 
@@ -240,6 +418,7 @@ impl ScraperEngine {
                 inserted_details: Vec::new(),
                 health: health.clone(),
                 warning: None,
+                coverage_warning: None,
             };
         }
 
@@ -253,6 +432,7 @@ impl ScraperEngine {
                 inserted_details: Vec::new(),
                 health: health.clone(),
                 warning: None,
+                coverage_warning: None,
             };
         }
 
@@ -268,6 +448,7 @@ impl ScraperEngine {
                 inserted_details: Vec::new(),
                 health: health.clone(),
                 warning: None,
+                coverage_warning: None,
             };
         }
 
@@ -290,6 +471,7 @@ impl ScraperEngine {
                     inserted_details: Vec::new(),
                     health: health.clone(),
                     warning: None,
+                    coverage_warning: None,
                 };
             }
         };
@@ -297,6 +479,8 @@ impl ScraperEngine {
         health.last_http_status = Some(resp.status);
 
         if resp.status == 304 {
+            let coverage_warning =
+                evaluate_outage_gap(health, prev_status, prev_success_at, now, coverage_cfg);
             health.last_success_at = Some(now);
             health.consecutive_http_failures = 0;
             health.backoff_until = None;
@@ -316,6 +500,7 @@ impl ScraperEngine {
                 inserted_details: Vec::new(),
                 health: health.clone(),
                 warning: None,
+                coverage_warning,
             };
         }
 
@@ -338,6 +523,7 @@ impl ScraperEngine {
                 inserted_details: Vec::new(),
                 health: health.clone(),
                 warning,
+                coverage_warning: None,
             };
         }
 
@@ -352,6 +538,7 @@ impl ScraperEngine {
                 inserted_details: Vec::new(),
                 health: health.clone(),
                 warning: None,
+                coverage_warning: None,
             };
         }
 
@@ -401,8 +588,25 @@ impl ScraperEngine {
                 inserted_details: Vec::new(),
                 health: health.clone(),
                 warning,
+                coverage_warning: None,
             };
         }
+
+        let current_ids = collect_non_pinned_ids(&stubs);
+        let outage_warning =
+            evaluate_outage_gap(health, prev_status, prev_success_at, now, coverage_cfg);
+        let zero_overlap_warning = evaluate_zero_overlap(
+            health,
+            &current_ids,
+            prev_success_at,
+            now,
+            outage_warning.is_some(),
+        );
+        let coverage_warning = outage_warning.or(zero_overlap_warning);
+        if let Some(cw) = &coverage_warning {
+            warn!(platform = %platform, kind = %cw.kind.as_str(), "{}", cw.message);
+        }
+        health.last_listing_ids = current_ids;
 
         health.consecutive_zero_parses = 0;
         health.last_success_at = Some(now);
@@ -480,6 +684,10 @@ impl ScraperEngine {
             }
         }
 
+        if !inserted_jobs.is_empty() {
+            health.last_new_job_at = Some(now);
+        }
+
         let _ = store.save_health(health);
         PollCycleResult {
             platform,
@@ -488,6 +696,7 @@ impl ScraperEngine {
             inserted_details,
             health: health.clone(),
             warning: None,
+            coverage_warning,
         }
     }
 }

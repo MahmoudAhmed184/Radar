@@ -917,6 +917,7 @@ fn scraped_job_merge_resolves_relative_times_prefers_relative_over_date_only_and
         duration_days: None,
         project_status: None,
         client_metrics_json: None,
+        is_pinned: false,
         posted_at: None,
         posted_raw: Some("تاريخ غير معروف".into()),
     };
@@ -1214,4 +1215,268 @@ fn cairo_dst_gap_and_fold_resolve_safely_without_panic() {
         next_cairo_window_start_utc(inside, "09:00", "21:00"),
         Some(inside)
     );
+}
+
+fn make_mostaql_listing_html(ids: &[u64]) -> String {
+    let rows: String = ids
+        .iter()
+        .map(|id| {
+            format!(
+                r#"<tr class="project-row">
+                    <td class="details-td">
+                        <h2 class="mrg--bt-reset"><a href="https://mostaql.com/project/{id}-test">Project {id}</a></h2>
+                    </td>
+                </tr>"#
+            )
+        })
+        .collect();
+    format!("<html><body><table><tbody>{rows}</tbody></table></body></html>")
+}
+
+#[tokio::test]
+async fn coverage_gap_outage_threshold_and_suppression_rules() {
+    use radar_core::{CoverageCheckConfig, CoverageGapKind, coverage_gap_threshold_secs};
+    use std::time::Duration;
+
+    assert_eq!(coverage_gap_threshold_secs(Duration::from_secs(45)), 300);
+    assert_eq!(coverage_gap_threshold_secs(Duration::from_secs(120)), 360);
+
+    let t0 = Utc.with_ymd_and_hms(2026, 12, 22, 10, 0, 0).unwrap(); // 12:00 Cairo
+    let clock = FakeClock::new(t0);
+    let url = Platform::Mostaql.listing_url();
+    let store = MemoryScraperStore::default();
+    let html = make_mostaql_listing_html(&[101]);
+    let transport = FakeTransport::new();
+    transport.push_response(url, html_resp(url, 200, &html, &[]));
+    transport.push_response(
+        "https://mostaql.com/project/101-test",
+        html_resp(
+            "https://mostaql.com/project/101-test",
+            200,
+            "<html><body><div id=\"projectDetailsTab\">desc</div></body></html>",
+            &[],
+        ),
+    );
+    transport.set_default(url, html_resp(url, 304, "", &[]));
+    let engine = ScraperEngine::new(transport, clock.clone());
+
+    // 1. First poll: sets last_new_job_at and last_success_at, no outage warning.
+    let r1 = engine
+        .poll_platform(
+            Platform::Mostaql,
+            PlatformHealth::new(Platform::Mostaql),
+            &store,
+            true,
+            false,
+            "09:00",
+            "21:00",
+        )
+        .await;
+    assert_eq!(r1.health.last_new_job_at, Some(t0));
+    assert_eq!(r1.health.last_success_at, Some(t0));
+    assert!(r1.coverage_warning.is_none());
+
+    // 2. 304 after 299s (within 300s threshold): no warning, last_new_job_at unchanged.
+    clock.advance(ChronoDuration::seconds(299));
+    let r2 = engine
+        .poll_platform(
+            Platform::Mostaql,
+            r1.health,
+            &store,
+            true,
+            false,
+            "09:00",
+            "21:00",
+        )
+        .await;
+    assert!(r2.coverage_warning.is_none());
+    assert_eq!(r2.health.last_new_job_at, Some(t0));
+
+    // 3. 304 after 6m gap while active (e.g., server restart after downtime): fires OutageGap!
+    clock.advance(ChronoDuration::seconds(360));
+    let r3 = engine
+        .poll_platform(
+            Platform::Mostaql,
+            r2.health,
+            &store,
+            true,
+            false,
+            "09:00",
+            "21:00",
+        )
+        .await;
+    let cw = r3.coverage_warning.expect("expected OutageGap warning");
+    assert_eq!(cw.kind, CoverageGapKind::OutageGap);
+    assert_eq!(cw.gap_secs, Some(360));
+    assert!(!cw.acknowledged);
+    assert_eq!(r3.health.last_new_job_at, Some(t0));
+
+    // 4. Disabled period clears overlap baseline and suppresses outage warning on recovery.
+    let mut disabled_health = r3.health.clone();
+    disabled_health.coverage_warning = None;
+    disabled_health.last_listing_ids = vec!["101".into()];
+    let r_dis = engine
+        .poll_platform(
+            Platform::Mostaql,
+            disabled_health,
+            &store,
+            false,
+            false,
+            "09:00",
+            "21:00",
+        )
+        .await;
+    assert_eq!(r_dis.health.status, HealthStatus::Disabled);
+    assert!(r_dis.health.last_listing_ids.is_empty());
+
+    clock.advance(ChronoDuration::hours(2));
+    let r_after_dis = engine
+        .poll_platform_with_coverage(
+            Platform::Mostaql,
+            r_dis.health,
+            &store,
+            true,
+            false,
+            "09:00",
+            "21:00",
+            CoverageCheckConfig::default(),
+        )
+        .await;
+    assert!(r_after_dis.coverage_warning.is_none());
+
+    // 5. Explicit check_outage_gap = false (SignalR / local restart) suppresses outage warning.
+    clock.advance(ChronoDuration::hours(3));
+    let r_suppressed = engine
+        .poll_platform_with_coverage(
+            Platform::Mostaql,
+            r_after_dis.health,
+            &store,
+            true,
+            false,
+            "09:00",
+            "21:00",
+            CoverageCheckConfig {
+                configured_poll_interval: Duration::from_secs(45),
+                check_outage_gap: false,
+            },
+        )
+        .await;
+    assert!(r_suppressed.coverage_warning.is_none());
+}
+
+#[tokio::test]
+async fn zero_overlap_requires_ten_non_pinned_ids_and_plain_202_triggers_three_strike() {
+    use radar_core::CoverageGapKind;
+
+    let t0 = Utc.with_ymd_and_hms(2026, 12, 22, 10, 0, 0).unwrap();
+    let clock = FakeClock::new(t0);
+    let url = Platform::Mostaql.listing_url();
+    let store = MemoryScraperStore::default();
+
+    let first_ten: Vec<u64> = (1..=10).collect();
+    let second_ten: Vec<u64> = (101..=110).collect();
+    let nine_ids: Vec<u64> = (201..=209).collect();
+    let transport = FakeTransport::new();
+    transport.push_response(
+        url,
+        html_resp(url, 200, &make_mostaql_listing_html(&first_ten), &[]),
+    );
+    transport.push_response(
+        url,
+        html_resp(url, 200, &make_mostaql_listing_html(&second_ten), &[]),
+    );
+    transport.push_response(
+        url,
+        html_resp(url, 200, &make_mostaql_listing_html(&nine_ids), &[]),
+    );
+    for id in first_ten
+        .iter()
+        .chain(second_ten.iter())
+        .chain(nine_ids.iter())
+    {
+        let durl = format!("https://mostaql.com/project/{id}-test");
+        transport.set_default(
+            &durl,
+            html_resp(
+                &durl,
+                200,
+                "<html><body><div id=\"projectDetailsTab\">d</div></body></html>",
+                &[],
+            ),
+        );
+    }
+
+    let engine = ScraperEngine::new(transport, clock.clone());
+    let r1 = engine
+        .poll_platform(
+            Platform::Mostaql,
+            PlatformHealth::new(Platform::Mostaql),
+            &store,
+            true,
+            false,
+            "09:00",
+            "21:00",
+        )
+        .await;
+    assert_eq!(r1.health.last_listing_ids.len(), 10);
+    assert!(r1.coverage_warning.is_none());
+
+    // Zero overlap across two polls of 10 non-pinned IDs -> ZeroOverlap warning!
+    clock.advance(ChronoDuration::seconds(35));
+    let r2 = engine
+        .poll_platform(
+            Platform::Mostaql,
+            r1.health,
+            &store,
+            true,
+            false,
+            "09:00",
+            "21:00",
+        )
+        .await;
+    let cw = r2.coverage_warning.expect("expected ZeroOverlap warning");
+    assert_eq!(cw.kind, CoverageGapKind::ZeroOverlap);
+
+    // Fewer than 10 non-pinned listings -> must NOT raise ZeroOverlap.
+    let mut h_cleared = r2.health;
+    h_cleared.coverage_warning = None;
+    clock.advance(ChronoDuration::seconds(35));
+    let r3 = engine
+        .poll_platform(
+            Platform::Mostaql,
+            h_cleared,
+            &store,
+            true,
+            false,
+            "09:00",
+            "21:00",
+        )
+        .await;
+    assert!(r3.coverage_warning.is_none());
+
+    // Plain HTTP 202 (even without WAF header or known markers) triggers 3-strike warning.
+    let plain_202_transport = FakeTransport::new();
+    plain_202_transport.set_default(url, html_resp(url, 202, "accepted challenge page", &[]));
+    let block_engine = ScraperEngine::new(plain_202_transport, clock.clone());
+    let mut h_block = PlatformHealth::new(Platform::Mostaql);
+    let mut last_warning = None;
+    for _ in 0..3 {
+        clock.advance(ChronoDuration::minutes(10));
+        let res = block_engine
+            .poll_platform(
+                Platform::Mostaql,
+                h_block,
+                &store,
+                true,
+                false,
+                "09:00",
+                "21:00",
+            )
+            .await;
+        h_block = res.health;
+        last_warning = res.warning;
+    }
+    assert_eq!(h_block.consecutive_http_failures, 3);
+    assert_eq!(h_block.status, HealthStatus::Warning);
+    assert!(last_warning.is_some());
 }

@@ -12,7 +12,7 @@ use crate::signalr_client::SignalRConnectionState;
 use crate::sync_client::validate_server_url;
 use chrono::{DateTime, Duration, Utc};
 use radar_core::{
-    AiSettings, BridgeTarget, BrowserFallback, BrowserFallbackStatus,
+    AiSettings, BridgeTarget, BrowserFallback, BrowserFallbackStatus, CoverageWarning,
     DEFAULT_CLARIFYING_TEMPLATE_BODY, DEFAULT_CLARIFYING_TEMPLATE_NAME, DEFAULT_GEMINI_MODEL_ID,
     DEFAULT_SHORT_TEMPLATE_BODY, DEFAULT_SHORT_TEMPLATE_NAME, DEFAULT_SYSTEM_PROMPT_NAME,
     DEFAULT_SYSTEM_PROMPT_TEXT, DEFAULT_TEMPLATE_BODY, DEFAULT_TEMPLATE_NAME, DesktopJob,
@@ -22,7 +22,7 @@ use radar_core::{
     ProjectType, ProjectTypeFilter, PromptTemplate, ProposalDraft, ProposalOrigin, ProposalOutcome,
     ProposalRecord, ProposalStatus, QuietHoursConfig, ScrapedJob, ServerConfig,
     ServerHealthSnapshot, SystemPrompt, ThemeMode, dry_run_profile, evaluate_profiles,
-    is_within_cairo_window, validate_hhmm_pair,
+    is_within_cairo_window, render_sanitized_health_report_json, validate_hhmm_pair,
 };
 use radar_storage::{
     AnalyticsQuery, AnalyticsReport, AnalyticsScope, AnalyticsTimeRange, JobListFilter,
@@ -430,6 +430,7 @@ pub struct AppState {
     pub local_end_input: TextEdit,
     pub browser_fallback_status: BrowserFallbackStatus,
     pub local_scrapers: Vec<LocalScraperEntry>,
+    pub coverage_strip_expanded: bool,
     pub platform_preferences: Vec<PlatformPreference>,
     pub kwallet_ready: bool,
     pub last_synced_seq_id: i64,
@@ -580,6 +581,7 @@ impl AppState {
             local_end_input: TextEdit::new("00:00"),
             browser_fallback_status: BrowserFallback::env_status(),
             local_scrapers,
+            coverage_strip_expanded: false,
             platform_preferences,
             kwallet_ready: true,
             last_synced_seq_id: 0,
@@ -977,6 +979,7 @@ impl AppState {
                     status: HealthStatus::Warning,
                     last_check_at: Some(now - Duration::seconds(42)),
                     last_success_at: None,
+                    last_new_job_at: Some(now - Duration::minutes(46)),
                     last_http_status: Some(202),
                     consecutive_http_failures: 3,
                     consecutive_zero_parses: 0,
@@ -985,12 +988,15 @@ impl AppState {
                     last_modified: None,
                     last_error: Some("AWS WAF challenge".into()),
                     total_inserted: 18,
+                    coverage_warning: None,
+                    last_listing_ids: Vec::new(),
                 },
                 PlatformHealth {
                     platform: Platform::Khamsat,
                     status: HealthStatus::Backoff,
                     last_check_at: Some(now - Duration::seconds(28)),
                     last_success_at: Some(now - Duration::minutes(12)),
+                    last_new_job_at: Some(now - Duration::minutes(18)),
                     last_http_status: Some(202),
                     consecutive_http_failures: 1,
                     consecutive_zero_parses: 0,
@@ -999,12 +1005,15 @@ impl AppState {
                     last_modified: None,
                     last_error: Some("Backoff 60s".into()),
                     total_inserted: 14,
+                    coverage_warning: None,
+                    last_listing_ids: Vec::new(),
                 },
                 PlatformHealth {
                     platform: Platform::Nafezly,
                     status: HealthStatus::Disabled,
                     last_check_at: Some(now - Duration::minutes(8)),
                     last_success_at: Some(now - Duration::minutes(9)),
+                    last_new_job_at: Some(now - Duration::minutes(15)),
                     last_http_status: Some(403),
                     consecutive_http_failures: 3,
                     consecutive_zero_parses: 0,
@@ -1013,12 +1022,15 @@ impl AppState {
                     last_modified: None,
                     last_error: Some("Local residential IP".into()),
                     total_inserted: 10,
+                    coverage_warning: None,
+                    last_listing_ids: Vec::new(),
                 },
                 PlatformHealth {
                     platform: Platform::Kafiil,
                     status: HealthStatus::Healthy,
                     last_check_at: Some(now - Duration::seconds(11)),
                     last_success_at: Some(now - Duration::seconds(11)),
+                    last_new_job_at: Some(now - Duration::minutes(4)),
                     last_http_status: Some(200),
                     consecutive_http_failures: 0,
                     consecutive_zero_parses: 0,
@@ -1027,6 +1039,8 @@ impl AppState {
                     last_modified: None,
                     last_error: None,
                     total_inserted: 31,
+                    coverage_warning: None,
+                    last_listing_ids: Vec::new(),
                 },
             ],
             latest_seq_id: 42,
@@ -1056,6 +1070,7 @@ impl AppState {
                     status: HealthStatus::Healthy,
                     last_check_at: Some(now - Duration::seconds(19)),
                     last_success_at: Some(now - Duration::seconds(19)),
+                    last_new_job_at: Some(now - Duration::minutes(7)),
                     last_http_status: Some(200),
                     consecutive_http_failures: 0,
                     consecutive_zero_parses: 0,
@@ -1064,6 +1079,8 @@ impl AppState {
                     last_modified: None,
                     last_error: None,
                     total_inserted: 6,
+                    coverage_warning: None,
+                    last_listing_ids: Vec::new(),
                 },
             },
             LocalScraperEntry {
@@ -2959,5 +2976,150 @@ impl AppState {
             });
         }
         self.open_analytics();
+    }
+
+    /// Returns the active `PlatformHealth` record for `plat` and whether local scraping owns it.
+    /// Single source of truth shared by the sidebar, Sources tab, notice strip, and health report.
+    pub fn platform_health_record(&self, plat: Platform) -> (Option<&PlatformHealth>, bool) {
+        let local_entry = self.local_scrapers.iter().find(|e| e.platform == plat);
+        let local_on = local_entry.is_some_and(|e| e.enabled);
+        let health = if self.monitoring_mode == MonitoringMode::Local || local_on {
+            local_entry.map(|e| &e.health)
+        } else {
+            self.server_health
+                .as_ref()
+                .and_then(|snap| snap.platforms.iter().find(|h| h.platform == plat))
+        };
+        (health, local_on)
+    }
+
+    /// Resolves the effective `HealthStatus` for `plat` across all monitoring modes.
+    /// Single source of truth replacing duplicate logic in `ui/mod.rs` and `ui/settings.rs`.
+    pub fn platform_effective_health(&self, plat: Platform) -> HealthStatus {
+        if !self.is_platform_enabled(plat) {
+            return HealthStatus::Disabled;
+        }
+        let (health, local_on) = self.platform_health_record(plat);
+        match self.monitoring_mode {
+            MonitoringMode::Local => {
+                if !local_on {
+                    HealthStatus::Disabled
+                } else if self.local_paused {
+                    HealthStatus::Idle
+                } else {
+                    health.map(|h| h.status).unwrap_or(HealthStatus::Idle)
+                }
+            }
+            MonitoringMode::SignalR => {
+                if local_on {
+                    return health.map(|h| h.status).unwrap_or(HealthStatus::Idle);
+                }
+                match &self.signalr_state {
+                    SignalRConnectionState::Connected { providers, .. } => {
+                        if providers.contains(&plat) {
+                            HealthStatus::Healthy
+                        } else {
+                            HealthStatus::Disabled
+                        }
+                    }
+                    SignalRConnectionState::Error { .. } => HealthStatus::Warning,
+                    SignalRConnectionState::Connecting { .. }
+                    | SignalRConnectionState::NotConfigured
+                    | SignalRConnectionState::Disconnected => HealthStatus::Idle,
+                }
+            }
+            MonitoringMode::Radar => {
+                if !local_on
+                    && matches!(
+                        self.connection_state,
+                        ServerConnectionState::Connected { .. }
+                    )
+                    && self
+                        .server_health
+                        .as_ref()
+                        .is_some_and(|snap| !snap.config.is_platform_enabled(plat))
+                {
+                    return HealthStatus::Disabled;
+                }
+                health.map(|h| h.status).unwrap_or(HealthStatus::Idle)
+            }
+        }
+    }
+
+    /// Returns unacknowledged coverage warnings, optionally scoped to the active platform filter.
+    pub fn unacknowledged_coverage_warnings(
+        &self,
+        platform_filter: Option<Platform>,
+    ) -> Vec<CoverageWarning> {
+        Platform::ALL
+            .into_iter()
+            .filter(|p| platform_filter.is_none_or(|f| f == *p))
+            .filter(|p| self.is_platform_enabled(*p))
+            .filter_map(|p| {
+                self.platform_health_record(p)
+                    .0
+                    .and_then(|h| h.unacknowledged_coverage_warning())
+                    .cloned()
+            })
+            .collect()
+    }
+
+    /// Dismisses the active coverage warning for `platform` immediately in UI state and persists
+    /// the acknowledgement to SQLite / `radar-server`.
+    pub fn dismiss_coverage_warning(&mut self, platform: Platform) {
+        let (_, local_on) = self.platform_health_record(platform);
+        if self.monitoring_mode == MonitoringMode::Local || local_on {
+            if let Some(entry) = self
+                .local_scrapers
+                .iter_mut()
+                .find(|e| e.platform == platform)
+                && let Some(w) = entry.health.coverage_warning.as_mut()
+            {
+                w.acknowledged = true;
+            }
+        } else if let Some(snap) = self.server_health.as_mut()
+            && let Some(h) = snap.platforms.iter_mut().find(|h| h.platform == platform)
+            && let Some(w) = h.coverage_warning.as_mut()
+        {
+            w.acknowledged = true;
+        }
+        if self.unacknowledged_coverage_warnings(None).is_empty() {
+            self.coverage_strip_expanded = false;
+        }
+        if let (Some(engine), Some(rt)) = (&self.engine, &self.tokio_handle) {
+            let eng = engine.clone();
+            rt.spawn(async move {
+                let _ = eng.acknowledge_coverage_gap(platform).await;
+            });
+        }
+        self.push_toast(
+            format!("{} coverage warning dismissed", platform.display_name()),
+            None,
+        );
+    }
+
+    /// Builds an allowlisted, sanitized health report JSON and copies it via `ClipboardPort`.
+    pub fn copy_health_report(&mut self) {
+        let platforms: Vec<PlatformHealth> = Platform::ALL
+            .into_iter()
+            .map(|p| {
+                self.platform_health_record(p)
+                    .0
+                    .cloned()
+                    .unwrap_or_else(|| PlatformHealth::new(p))
+            })
+            .collect();
+        match render_sanitized_health_report_json(
+            env!("CARGO_PKG_VERSION"),
+            self.monitoring_mode,
+            Utc::now(),
+            &platforms,
+        ) {
+            Ok(json) => match self.clipboard.copy_text(&json) {
+                Ok(()) => self.push_toast("Sanitized health report copied", None),
+                Err(err) => self.push_toast(format!("Copy failed: {err}"), None),
+            },
+            Err(err) => self.push_toast(format!("Health report failed: {err}"), None),
+        }
     }
 }

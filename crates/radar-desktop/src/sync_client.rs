@@ -1,5 +1,5 @@
 use radar_core::{
-    JobsPage, Platform, PlatformToggleRequest, ScheduleUpdateRequest, ServerConfig,
+    JobsPage, Platform, PlatformHealth, PlatformToggleRequest, ScheduleUpdateRequest, ServerConfig,
     ServerHealthSnapshot, ServerJob, WreqTransport,
 };
 use std::time::Duration;
@@ -88,6 +88,24 @@ impl ServerClient {
         let resp = self
             .client
             .get(&url)
+            .send()
+            .await
+            .map_err(|e| SyncClientError::Http(e.to_string()))?;
+        parse_json_response(resp).await
+    }
+
+    pub async fn acknowledge_coverage_gap(
+        &self,
+        platform: Platform,
+    ) -> Result<PlatformHealth, SyncClientError> {
+        let url = format!(
+            "{}/health/{}/acknowledge-gap",
+            self.base_url,
+            platform.as_str()
+        );
+        let resp = self
+            .client
+            .post(&url)
             .send()
             .await
             .map_err(|e| SyncClientError::Http(e.to_string()))?;

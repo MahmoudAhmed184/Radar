@@ -157,6 +157,7 @@ impl PlatformParser for KafiilParser {
                 duration_days: None,
                 project_status,
                 client_metrics_json: metrics.to_json_if_non_empty(),
+                is_pinned: false,
                 posted_at: None,
                 posted_raw,
             });

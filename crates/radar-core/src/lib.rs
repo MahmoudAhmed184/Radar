@@ -2,6 +2,7 @@ pub mod bridge_protocol;
 pub mod browser_fallback;
 pub mod filter;
 pub mod gemini;
+pub mod health_report;
 pub mod model;
 pub mod platforms;
 pub mod proposal;
@@ -26,6 +27,11 @@ pub use gemini::{
     GeminiError, GeminiErrorCategory, GeminiRequest, GeminiResponse, build_gemini_body,
     gemini_endpoint_url, generate_with_gemini, parse_gemini_response, test_gemini_connection,
 };
+pub use health_report::{
+    ErrorCategory, SanitizedCoverageWarning, SanitizedHealthReport, SanitizedPlatformHealth,
+    build_sanitized_health_report, classify_error_category, render_sanitized_health_report_json,
+    sanitize_error_summary,
+};
 pub use model::*;
 pub use platforms::{PlatformParser, is_anti_bot_block, parser_for};
 pub use proposal::*;
@@ -35,8 +41,9 @@ pub use schedule::{
     validate_hhmm_pair,
 };
 pub use scraper_engine::{
-    DetailRefreshOutcome, PollCycleResult, ScraperEngine, ScraperStore,
-    apply_detail_block_to_health,
+    CoverageCheckConfig, DEFAULT_COVERAGE_GAP_MIN_SECS, DetailRefreshOutcome,
+    MIN_ZERO_OVERLAP_LISTINGS, PollCycleResult, ScraperEngine, ScraperStore,
+    apply_detail_block_to_health, coverage_gap_threshold_secs,
 };
 pub use seams::*;
 pub use text::{
