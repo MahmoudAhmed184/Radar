@@ -3,7 +3,8 @@ use radar_core::{
     Platform, ProposalOrigin, ProposalRecord, ProposalStatus, ProposalSyncAuthStatus,
     ProposalSyncState, compute_applications_summary, compute_mostaql_quota_summary,
     extract_job_id_from_url, format_countdown_minutes, normalize_proposal_status,
-    parse_mostaql_bids_page, parse_mostaql_homepage_quota, parser_for,
+    parse_kafiil_my_bids_page, parse_khamsat_logged_in_username, parse_khamsat_request_my_proposal,
+    parse_mostaql_bids_page, parse_mostaql_homepage_quota, parse_nafezly_offers_page, parser_for,
 };
 use std::fs;
 use std::path::PathBuf;
@@ -396,4 +397,167 @@ fn quota_summary_and_applications_summary_follow_exact_window_rules() {
     assert_eq!(mostaql_summary.total, 4);
     assert_eq!(mostaql_summary.last_24h, 1);
     assert_eq!(mostaql_summary.counts.get("pending"), Some(&2));
+}
+
+#[test]
+fn parses_live_mostaql_html_row_bid_id_duration_body_and_active_projects() {
+    let html = r#"
+    <table><tbody>
+      <tr class="bid-row">
+        <td class="info-td row-td">
+          <h2 class="mrg--bt-reset">
+            <span class="text-zeta"><bdi class="label label-prj-closed">مُغلق</bdi></span>
+            <a href="https://mostaql.com/project/1243465-law-office-site?bid=9863502">تصميم صفحة ويب لمكتب محاماة</a>
+          </h2>
+          <ul class="project__meta list-meta-items">
+            <li class="text-muted"><i class="fa fa-money"></i> <span dir="rtl">$100.00</span></li>
+            <li class="text-muted"><i class="fa fa-clock-o"></i> أضيف منذ <time datetime="2026-05-24 14:45:51">7 أشهر</time></li>
+            <li class="text-muted"><i class="fa fa-calendar"></i> مدة التنفيذ 10 أيام</li>
+          </ul>
+          <div class="mrg--tt">
+            <p class="text-wrapper-div project__brief ">
+              <a href="https://mostaql.com/project/1243465-law-office-site?bid=9863502" class="details-url">
+                وعليكم السلام، أستطيع تنفيذ الصفحة بتصميم متجاوب وواضح.
+              </a>
+            </p>
+          </div>
+        </td>
+      </tr>
+      <tr class="bid-row">
+        <td class="info-td row-td">
+          <h2>
+            <bdi class="label label-prj-pending">بانتظار الموافقة</bdi>
+            <a href="https://mostaql.com/project/1225680-notion-templates?bid=9719503">تصميم قوالب Notion</a>
+          </h2>
+          <ul class="project__meta">
+            <li><i class="fa fa-money"></i> <span>$75.00</span></li>
+            <li><i class="fa fa-calendar"></i> مدة التنفيذ يوم</li>
+          </ul>
+          <p class="project__brief"><a href="https://mostaql.com/project/1225680-notion-templates?bid=9719503">خبرة عملية في بناء قوالب Notion.</a></p>
+        </td>
+      </tr>
+    </tbody></table>
+    "#;
+
+    let page = parse_mostaql_bids_page(html).expect("parse live html");
+    assert_eq!(page.proposals.len(), 2);
+
+    let first = &page.proposals[0];
+    assert_eq!(first.external_bid_id.as_deref(), Some("9863502"));
+    assert_eq!(first.external_job_id.as_deref(), Some("1243465"));
+    assert_eq!(first.duration_days, Some(10));
+    assert_eq!(first.bid_amount, Some(100.0));
+    assert_eq!(first.status, ProposalStatus::Closed);
+    assert!(
+        first
+            .body
+            .as_deref()
+            .is_some_and(|b| b.contains("أستطيع تنفيذ الصفحة"))
+    );
+
+    let second = &page.proposals[1];
+    assert_eq!(second.external_bid_id.as_deref(), Some("9719503"));
+    assert_eq!(second.duration_days, Some(1));
+    assert!(
+        second
+            .body
+            .as_deref()
+            .is_some_and(|b| b.contains("قوالب Notion"))
+    );
+
+    let home = r#"
+      <a href="https://mostaql.com/dashboard/bids"><span class="text-alpha">30</span></a>
+      <a href="https://mostaql.com/dashboard/bids?status=processing"><div>2 قيد التنفيذ</div></a>
+    "#;
+    let quota = parse_mostaql_homepage_quota(home, utc("2026-12-25T16:00:00Z")).unwrap();
+    assert_eq!(quota.available_bids, 30);
+    assert_eq!(quota.active_projects_count, Some(2));
+}
+
+#[test]
+fn parses_nafezly_kafiil_and_khamsat_fixtures() {
+    let now = utc("2026-12-25T16:00:00Z");
+
+    // Nafezly populated + empty
+    let naf_html = read_fixture("nafezly_my_offers.html");
+    let naf_page = parse_nafezly_offers_page(&naf_html, ProposalStatus::Pending).unwrap();
+    assert_eq!(naf_page.proposals.len(), 1);
+    let np = &naf_page.proposals[0];
+    assert_eq!(np.external_bid_id.as_deref(), Some("554411"));
+    assert_eq!(np.external_job_id.as_deref(), Some("60658"));
+    assert_eq!(np.status, ProposalStatus::Pending);
+    assert_eq!(np.bid_amount, Some(180.0));
+    assert_eq!(np.duration_days, Some(6));
+    assert!(
+        np.body
+            .as_deref()
+            .is_some_and(|b| b.contains("بوابات الدفع"))
+    );
+
+    let naf_empty = parse_nafezly_offers_page(
+        "<div id=\"main-content\"><div class=\"col-lg-9\"><h5>عروض علي مشاريع</h5></div></div>",
+        ProposalStatus::Completed,
+    )
+    .unwrap();
+    assert!(naf_empty.proposals.is_empty());
+
+    // Kafiil populated + quota
+    let kaf_html = read_fixture("kafiil_my_bids.html");
+    let kaf_page = parse_kafiil_my_bids_page(&kaf_html, now).unwrap();
+    let kaf_q = kaf_page.quota.expect("kafiil quota present");
+    assert_eq!(kaf_q.available_bids, 8);
+    assert_eq!(kaf_q.active_projects_count, Some(1));
+    assert_eq!(kaf_page.proposals.len(), 1);
+    let kp = &kaf_page.proposals[0];
+    assert_eq!(kp.external_bid_id.as_deref(), Some("123993"));
+    assert_eq!(kp.external_job_id.as_deref(), Some("26974"));
+    assert_eq!(
+        kp.project_title.as_deref(),
+        Some("تطوير مساعد ذكي للتحاليل الطبية")
+    );
+    assert_eq!(kp.status, ProposalStatus::Pending);
+    assert_eq!(kp.bid_amount, Some(320.0));
+    assert_eq!(kp.duration_days, Some(5));
+    assert!(kp.body.as_deref().is_some_and(|b| b.contains("Rust")));
+
+    // Khamsat username + request proposal detection
+    let kh_html = read_fixture("khamsat_request_proposals.html");
+    let username = parse_khamsat_logged_in_username(&kh_html).expect("logged in khamsat user");
+    assert_eq!(username, "demo_freelancer");
+    assert_eq!(
+        parse_khamsat_logged_in_username("<html><body><a href=\"/login\">دخول</a></body></html>"),
+        None
+    );
+
+    let kh_prop = parse_khamsat_request_my_proposal(
+        &kh_html,
+        "https://khamsat.com/requests/612776-logo-design",
+        &username,
+    )
+    .expect("matched own proposal note");
+    assert_eq!(kh_prop.external_bid_id.as_deref(), Some("9634435"));
+    assert_eq!(kh_prop.external_job_id.as_deref(), Some("612776"));
+    assert_eq!(
+        kh_prop.project_title.as_deref(),
+        Some("تصميم شعار وهوية بصرية لعيادة طبية")
+    );
+    assert_eq!(kh_prop.bid_amount, Some(15.0));
+    assert_eq!(kh_prop.status, ProposalStatus::Pending);
+    assert!(
+        kh_prop
+            .body
+            .as_deref()
+            .is_some_and(|b| b.contains("تصميم الشعار"))
+    );
+    assert!(kh_prop.submitted_at.is_some());
+
+    // Non-matching user returns None.
+    assert!(
+        parse_khamsat_request_my_proposal(
+            &kh_html,
+            "https://khamsat.com/requests/612776-logo-design",
+            "someone_else"
+        )
+        .is_none()
+    );
 }

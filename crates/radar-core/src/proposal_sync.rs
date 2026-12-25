@@ -16,6 +16,12 @@ use url::Url;
 
 static MOSTAQL_BASE_URL: LazyLock<Url> =
     LazyLock::new(|| Url::parse("https://mostaql.com").expect("valid mostaql base url"));
+static KHAMSAT_BASE_URL: LazyLock<Url> =
+    LazyLock::new(|| Url::parse("https://khamsat.com").expect("valid khamsat base url"));
+static NAFEZLY_BASE_URL: LazyLock<Url> =
+    LazyLock::new(|| Url::parse("https://nafezly.com").expect("valid nafezly base url"));
+static KAFIIL_BASE_URL: LazyLock<Url> =
+    LazyLock::new(|| Url::parse("https://kafiil.com").expect("valid kafiil base url"));
 static MOSTAQL_JOB_ID_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"/projects?/(\d+)").expect("valid mostaql job id regex"));
 static KHAMSAT_JOB_ID_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -25,6 +31,9 @@ static NAFEZLY_JOB_ID_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"/project/(\d+)").expect("valid nafezly job id regex"));
 static KAFIIL_JOB_ID_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"/project/(\d+)").expect("valid kafiil job id regex"));
+static KHAMSAT_USER_HANDLE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)^/user/([a-z0-9_.-]+)(?:/|$)").expect("valid khamsat user regex")
+});
 static FIRST_UINT_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(\d+)").expect("valid uint regex"));
 static FIRST_NUMBER_RE: LazyLock<Regex> =
@@ -34,19 +43,65 @@ static BID_ROW_SEL: LazyLock<Selector> = LazyLock::new(|| selector("tr.bid-row")
 static TR_SEL: LazyLock<Selector> = LazyLock::new(|| selector("tr"));
 static TITLE_LINK_SEL: LazyLock<Selector> =
     LazyLock::new(|| selector("h2 a, a[href*='/project/']:not([href*='create'])"));
-static STATUS_SEL: LazyLock<Selector> =
-    LazyLock::new(|| selector("[class*='label-prj-'], [class*='label-bid-'], .label, .badge"));
+static STATUS_SEL: LazyLock<Selector> = LazyLock::new(|| {
+    selector("[class*='label-prj-'], [class*='label-bid-'], .label, .badge, .tag")
+});
 static TIME_DT_SEL: LazyLock<Selector> = LazyLock::new(|| selector("time[datetime]"));
 static META_LI_SEL: LazyLock<Selector> = LazyLock::new(|| selector(".project__meta li"));
 static MONEY_ICON_SEL: LazyLock<Selector> =
     LazyLock::new(|| selector(".fa-money, .fa-dollar, [data-type='bid-amount']"));
 static TIME_SEL: LazyLock<Selector> = LazyLock::new(|| selector("time"));
-static BID_BODY_SEL: LazyLock<Selector> =
-    LazyLock::new(|| selector(".bid__brief, .bid-details, p.bid-text"));
+static BID_BODY_SEL: LazyLock<Selector> = LazyLock::new(|| {
+    selector(".bid__brief, .bid-details, p.bid-text, p.project__brief, .project__brief")
+});
 static NEXT_PAGE_SEL: LazyLock<Selector> =
     LazyLock::new(|| selector("a[rel='next'], a[href*='dashboard/bids'][href*='page=']"));
+static GENERIC_NEXT_PAGE_SEL: LazyLock<Selector> =
+    LazyLock::new(|| selector("a[rel='next'], .pagination li.next a[href]"));
 static QUOTA_SEL: LazyLock<Selector> =
     LazyLock::new(|| selector("a[href*='dashboard/bids'] .text-alpha"));
+static MOSTAQL_ACTIVE_PROJECTS_SEL: LazyLock<Selector> =
+    LazyLock::new(|| selector("a[href*='dashboard/bids?status=processing']"));
+
+static NAFEZLY_MAIN_SEL: LazyLock<Selector> =
+    LazyLock::new(|| selector(".col-lg-9, .col-md-8, #main-content"));
+static NAFEZLY_CARD_SEL: LazyLock<Selector> = LazyLock::new(|| {
+    selector(".project-box, .offer-box, .deal-box, tr.offer-row, .card, .main-nafez-box-styles")
+});
+static NAFEZLY_PROJECT_LINK_SEL: LazyLock<Selector> =
+    LazyLock::new(|| selector("a[href*='/project/']:not([href*='create']):not([href*='my/'])"));
+static NAFEZLY_BODY_SEL: LazyLock<Selector> =
+    LazyLock::new(|| selector(".offer-description, .offer-body, .bid-text, h3.naskh, p"));
+
+static KAFIIL_STAT_BOX_SEL: LazyLock<Selector> =
+    LazyLock::new(|| selector(".services-percentage-box"));
+static KAFIIL_STAT_NUM_SEL: LazyLock<Selector> = LazyLock::new(|| selector(".number"));
+static KAFIIL_STAT_TITLE_SEL: LazyLock<Selector> = LazyLock::new(|| selector(".title"));
+static KAFIIL_PROJECTS_CONTAINER_SEL: LazyLock<Selector> = LazyLock::new(|| selector("#projects"));
+static KAFIIL_CARD_SEL: LazyLock<Selector> =
+    LazyLock::new(|| selector(".project-box, .bid-box, .offer-box, tr"));
+static KAFIIL_PROJECT_LINK_SEL: LazyLock<Selector> = LazyLock::new(|| {
+    selector(
+        "a[href*='/project/']:not([href*='create']):not([href*='my-projects']):not([href*='my-bids'])",
+    )
+});
+static KAFIIL_REPORT_BID_SEL: LazyLock<Selector> =
+    LazyLock::new(|| selector("[reportable_type='projectBid'][reportable_id]"));
+static KAFIIL_PRICE_SEL: LazyLock<Selector> =
+    LazyLock::new(|| selector(".price, .bid-price, [class*='price']"));
+static KAFIIL_BODY_SEL: LazyLock<Selector> =
+    LazyLock::new(|| selector(".info-content, .offer-body, .bid-description, p"));
+
+static KHAMSAT_USER_LINK_SEL: LazyLock<Selector> = LazyLock::new(|| selector("a[href*='/user/']"));
+static KHAMSAT_PROPOSAL_NOTE_SEL: LazyLock<Selector> =
+    LazyLock::new(|| selector("#proposals li.note, .replies li.note, li[id^='proposal-']"));
+static KHAMSAT_NOTE_USER_SEL: LazyLock<Selector> =
+    LazyLock::new(|| selector("a.user-link[href*='/user/'], .note-head a[href*='/user/']"));
+static KHAMSAT_NOTE_PRICE_SEL: LazyLock<Selector> =
+    LazyLock::new(|| selector(".proposed-service .price, .price"));
+static KHAMSAT_NOTE_BODY_SEL: LazyLock<Selector> =
+    LazyLock::new(|| selector(".post-text .folded-text, .post-text"));
+static KHAMSAT_H1_SEL: LazyLock<Selector> = LazyLock::new(|| selector("h1"));
 
 /// Persisted authentication/sync status for `proposal_sync_state` (`#13`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -187,6 +242,23 @@ pub struct MostaqlBidsPage {
     pub warnings: Vec<String>,
 }
 
+/// Result of parsing a Nafezly `/my/offers/{tab}` page.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct NafezlyOffersPage {
+    pub proposals: Vec<SyncedProposal>,
+    pub has_next_page_hint: bool,
+    pub warnings: Vec<String>,
+}
+
+/// Result of parsing a Kafiil `/project/my-bids` page (including inline quota summary boxes).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct KafiilBidsPage {
+    pub proposals: Vec<SyncedProposal>,
+    pub quota: Option<PlatformQuota>,
+    pub has_next_page_hint: bool,
+    pub warnings: Vec<String>,
+}
+
 /// Computed Mostaql 30-day rolling quota metrics for Applications UI (`#13`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MostaqlQuotaSummary {
@@ -304,24 +376,86 @@ pub fn normalize_proposal_status(raw: Option<&str>, active_default: bool) -> Pro
         ProposalStatus::Withdrawn
     } else if norm.contains("ملغي") || norm.contains("cancel") {
         ProposalStatus::Cancelled
-    } else if norm.contains("مستبعد") || norm.contains("excluded") {
+    } else if norm.contains("مستبعد")
+        || norm.contains("مرفوض")
+        || norm.contains("excluded")
+        || norm.contains("rejected")
+    {
         ProposalStatus::Excluded
-    } else if norm.contains("مكتمل") || norm.contains("completed") {
+    } else if norm.contains("مكتمل")
+        || norm.contains("منجز")
+        || norm.contains("انجزتها")
+        || norm.contains("completed")
+        || norm.contains("finished")
+    {
         ProposalStatus::Completed
-    } else if norm.contains("قيد التنفيذ") || norm.contains("جاري") || norm.contains("in progress")
+    } else if norm.contains("قيد التنفيذ")
+        || norm.contains("تحت التنفيذ")
+        || norm.contains("قيد الانجاز")
+        || norm.contains("تقوم بتنفيذ")
+        || norm.contains("جاري")
+        || norm.contains("مقبول")
+        || norm.contains("accepted")
+        || norm.contains("underway")
+        || norm.contains("in progress")
     {
         ProposalStatus::InProgress
     } else if norm.contains("مغلق") || norm.contains("closed") {
         ProposalStatus::Closed
     } else if norm.contains("انتظار")
         || norm.contains("موافقه")
+        || norm.contains("مفتوح")
         || norm.contains("pending")
         || norm.contains("awaiting")
+        || norm.contains("waiting")
     {
         ProposalStatus::Pending
     } else {
         ProposalStatus::Unknown
     }
+}
+
+/// Parses proposal execution duration from metadata labels like
+/// `"مدة التنفيذ 10 أيام"`, `"مدة التنفيذ يوم"`, `"مدة التسليم: 5 أيام"`, or `"7 days"`.
+fn parse_proposal_duration_days(raw: &str) -> Option<u32> {
+    let cleaned = clean_display_text(raw);
+    if cleaned.is_empty() {
+        return None;
+    }
+    if let Some(days) = parse_duration_days(&cleaned) {
+        return Some(days);
+    }
+    let norm = normalize_text(&cleaned);
+    for prefix in [
+        "مده التنفيذ",
+        "مده التسليم",
+        "التنفيذ",
+        "التسليم",
+        "المده",
+        "duration",
+        "delivery time",
+        "delivery",
+    ] {
+        if let Some(rest) = norm.strip_prefix(prefix) {
+            let trimmed = rest.trim_start_matches([':', '-', ' ']);
+            if let Some(days) = parse_duration_days(trimmed) {
+                return Some(days);
+            }
+        }
+    }
+    None
+}
+
+fn extract_numeric_query_param(url: &Url, key: &str) -> Option<String> {
+    url.query_pairs().find_map(|(k, v)| {
+        if k.eq_ignore_ascii_case(key) {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() && trimmed.chars().all(|c| c.is_ascii_digit()) {
+                return Some(trimmed.to_string());
+            }
+        }
+        None
+    })
 }
 
 fn value_to_id_string(val: Option<&Value>) -> Option<String> {
@@ -400,8 +534,6 @@ fn parse_mostaql_bid_row(
     json_bid_id: Option<String>,
     row_label: &str,
 ) -> Result<SyncedProposal, String> {
-    let external_bid_id = json_bid_id.or_else(|| extract_bid_id_from_row(row));
-
     let link = row
         .select(&TITLE_LINK_SEL)
         .next()
@@ -425,6 +557,9 @@ fn parse_mostaql_bid_row(
     }
     let external_job_id = extract_job_id_from_url(Platform::Mostaql, &project_url)
         .ok_or_else(|| format!("{row_label}: could not extract job ID from '{project_url}'"))?;
+    let external_bid_id = json_bid_id
+        .or_else(|| extract_bid_id_from_row(row))
+        .or_else(|| extract_numeric_query_param(&parsed_url, "bid"));
 
     let title_clean = clean_display_text(&element_text(link));
     let project_title = (!title_clean.is_empty()).then_some(title_clean);
@@ -453,7 +588,7 @@ fn parse_mostaql_bid_row(
         }
         if duration_days.is_none() && li.select(&TIME_SEL).next().is_none() {
             let txt = element_text(li);
-            if let Some(days) = parse_duration_days(&txt) {
+            if let Some(days) = parse_proposal_duration_days(&txt) {
                 duration_days = Some(days);
             }
         }
@@ -568,7 +703,8 @@ pub fn parse_mostaql_bids_page(body: &str) -> Result<MostaqlBidsPage, String> {
     Ok(page)
 }
 
-/// Pure parser for Mostaql's homepage HTML quota indicator (`a[href*="dashboard/bids"] .text-alpha`).
+/// Pure parser for Mostaql's homepage HTML quota indicator (`a[href*="dashboard/bids"] .text-alpha`)
+/// and optional active projects counter (`a[href*="dashboard/bids?status=processing"]`).
 pub fn parse_mostaql_homepage_quota(
     html: &str,
     fetched_at: DateTime<Utc>,
@@ -578,11 +714,448 @@ pub fn parse_mostaql_homepage_quota(
     let folded = fold_digits(&element_text(el));
     let caps = FIRST_UINT_RE.captures(&folded)?;
     let available_bids = caps[1].parse::<u32>().ok()?;
+    let active_projects_count =
+        doc.select(&MOSTAQL_ACTIVE_PROJECTS_SEL)
+            .next()
+            .and_then(|active_el| {
+                let f = fold_digits(&element_text(active_el));
+                FIRST_UINT_RE
+                    .captures(&f)?
+                    .get(1)?
+                    .as_str()
+                    .parse::<u32>()
+                    .ok()
+            });
     Some(PlatformQuota {
         available_bids,
         fetched_at,
-        active_projects_count: None,
+        active_projects_count,
     })
+}
+
+fn extract_bid_id_from_attrs(el: ElementRef<'_>, url: &Url) -> Option<String> {
+    for attr in [
+        "data-offer-id",
+        "data-bid-id",
+        "data-bid",
+        "data-id",
+        "reportable_id",
+    ] {
+        if let Some(val) = el.value().attr(attr).map(str::trim)
+            && !val.is_empty()
+        {
+            return Some(val.to_string());
+        }
+    }
+    if let Some(id_attr) = el.value().attr("id").map(str::trim) {
+        for prefix in ["offer-", "bid-", "proposal-"] {
+            if let Some(rest) = id_attr.strip_prefix(prefix) {
+                let t = rest.trim();
+                if !t.is_empty() {
+                    return Some(t.to_string());
+                }
+            }
+        }
+    }
+    extract_numeric_query_param(url, "bid").or_else(|| extract_numeric_query_param(url, "offer"))
+}
+
+fn extract_duration_from_card(card: ElementRef<'_>) -> Option<u32> {
+    for raw_node in card.text() {
+        for segment in raw_node.split(['\n', '|', '•', '·', '،']) {
+            let trimmed = segment.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let norm = normalize_text(trimmed);
+            if norm.starts_with("منذ") || norm.contains("ago") {
+                continue;
+            }
+            if let Some(days) = parse_proposal_duration_days(trimmed) {
+                return Some(days);
+            }
+        }
+    }
+    None
+}
+
+/// Pure parser for Nafezly's authenticated `/my/offers/{waiting,underway,rejected,finished}` HTML.
+pub fn parse_nafezly_offers_page(
+    html: &str,
+    default_status: ProposalStatus,
+) -> Result<NafezlyOffersPage, String> {
+    let trimmed = html.trim();
+    if trimmed.is_empty() {
+        return Err("Nafezly offers response body is empty".into());
+    }
+    let doc = Html::parse_document(trimmed);
+    let has_next_page_hint = doc.select(&GENERIC_NEXT_PAGE_SEL).next().is_some();
+
+    let scope = doc
+        .select(&NAFEZLY_MAIN_SEL)
+        .next()
+        .unwrap_or_else(|| doc.root_element());
+
+    let mut page = NafezlyOffersPage {
+        has_next_page_hint,
+        ..NafezlyOffersPage::default()
+    };
+    let mut seen_keys = std::collections::HashSet::new();
+
+    // Inspect structured cards first; skip outer wrapper containers that hold multiple cards.
+    let cards: Vec<_> = scope
+        .select(&NAFEZLY_CARD_SEL)
+        .filter(|card| {
+            let link_count = card
+                .select(&NAFEZLY_PROJECT_LINK_SEL)
+                .filter_map(|a| a.value().attr("href"))
+                .filter_map(|h| resolve_platform_url(&NAFEZLY_BASE_URL, "nafezly.com", Some(h)))
+                .filter_map(|u| extract_job_id_from_url(Platform::Nafezly, &u))
+                .collect::<std::collections::HashSet<_>>()
+                .len();
+            link_count == 1
+        })
+        .collect();
+
+    for card in cards {
+        let Some(link) = card.select(&NAFEZLY_PROJECT_LINK_SEL).next() else {
+            continue;
+        };
+        let Some(href) = link.value().attr("href") else {
+            continue;
+        };
+        let Some(project_url) = resolve_platform_url(&NAFEZLY_BASE_URL, "nafezly.com", Some(href))
+        else {
+            continue;
+        };
+        let Ok(parsed_url) = Url::parse(&project_url) else {
+            continue;
+        };
+        let Some(external_job_id) = extract_job_id_from_url(Platform::Nafezly, &project_url) else {
+            continue;
+        };
+        let external_bid_id = extract_bid_id_from_attrs(card, &parsed_url);
+        let dedup_key = (external_bid_id.clone(), external_job_id.clone());
+        if !seen_keys.insert(dedup_key) {
+            continue;
+        }
+
+        let title_clean = clean_display_text(&element_text(link));
+        let project_title = (!title_clean.is_empty()).then_some(title_clean);
+        let raw_status = card
+            .select(&STATUS_SEL)
+            .next()
+            .map(|el| clean_display_text(&element_text(el)))
+            .filter(|s| !s.is_empty());
+        let status = match raw_status.as_deref() {
+            Some(raw) => {
+                let norm = normalize_proposal_status(Some(raw), false);
+                if norm == ProposalStatus::Unknown {
+                    default_status
+                } else {
+                    norm
+                }
+            }
+            None => default_status,
+        };
+        let card_text = element_text(card);
+        let (bid_amount, currency) = parse_mostaql_bid_amount(&card_text);
+        let duration_days = extract_duration_from_card(card);
+        let submitted_at = card
+            .select(&TIME_DT_SEL)
+            .next()
+            .and_then(|el| parse_datetime_opt(el.value().attr("datetime")));
+        let body = card
+            .select(&NAFEZLY_BODY_SEL)
+            .filter_map(|el| {
+                let t = clean_display_text(&element_text(el));
+                (t.len() >= 12 && project_title.as_deref() != Some(t.as_str())).then_some(t)
+            })
+            .next();
+
+        page.proposals.push(SyncedProposal {
+            external_bid_id,
+            external_job_id: Some(external_job_id),
+            project_title,
+            project_url: Some(project_url),
+            status,
+            raw_status,
+            bid_amount,
+            currency,
+            duration_days,
+            body,
+            submitted_at,
+        });
+    }
+
+    Ok(page)
+}
+
+/// Pure parser for Kafiil's authenticated `/project/my-bids` HTML (bid list + inline quota boxes).
+pub fn parse_kafiil_my_bids_page(
+    html: &str,
+    fetched_at: DateTime<Utc>,
+) -> Result<KafiilBidsPage, String> {
+    let trimmed = html.trim();
+    if trimmed.is_empty() {
+        return Err("Kafiil /project/my-bids response body is empty".into());
+    }
+    let doc = Html::parse_document(trimmed);
+    let has_next_page_hint = doc.select(&GENERIC_NEXT_PAGE_SEL).next().is_some();
+
+    let mut available_bids: Option<u32> = None;
+    let mut active_projects_count: Option<u32> = None;
+    for box_el in doc.select(&KAFIIL_STAT_BOX_SEL) {
+        let num_txt = box_el
+            .select(&KAFIIL_STAT_NUM_SEL)
+            .next()
+            .map(|el| fold_digits(&element_text(el)))
+            .unwrap_or_default();
+        let title_norm = box_el
+            .select(&KAFIIL_STAT_TITLE_SEL)
+            .next()
+            .map(|el| normalize_text(&element_text(el)))
+            .unwrap_or_default();
+        let parsed_num = FIRST_UINT_RE
+            .captures(&num_txt)
+            .and_then(|c| c[1].parse::<u32>().ok());
+        if let Some(n) = parsed_num {
+            if title_norm.contains("العروض المتبقيه") || title_norm.contains("remaining")
+            {
+                available_bids = Some(n);
+            } else if title_norm == "مقبول"
+                || title_norm.contains("قيد التنفيذ")
+                || title_norm.contains("accepted")
+            {
+                active_projects_count = Some(n);
+            }
+        }
+    }
+    let quota = available_bids.map(|avail| PlatformQuota {
+        available_bids: avail,
+        fetched_at,
+        active_projects_count,
+    });
+
+    let mut page = KafiilBidsPage {
+        quota,
+        has_next_page_hint,
+        ..KafiilBidsPage::default()
+    };
+
+    let Some(container) = doc.select(&KAFIIL_PROJECTS_CONTAINER_SEL).next() else {
+        return Ok(page);
+    };
+
+    let mut seen_keys = std::collections::HashSet::new();
+    for card in container.select(&KAFIIL_CARD_SEL) {
+        let Some(link) = card.select(&KAFIIL_PROJECT_LINK_SEL).next() else {
+            continue;
+        };
+        let Some(href) = link.value().attr("href") else {
+            continue;
+        };
+        let Some(project_url) = resolve_platform_url(&KAFIIL_BASE_URL, "kafiil.com", Some(href))
+        else {
+            continue;
+        };
+        let Ok(parsed_url) = Url::parse(&project_url) else {
+            continue;
+        };
+        let Some(external_job_id) = extract_job_id_from_url(Platform::Kafiil, &project_url) else {
+            continue;
+        };
+        let external_bid_id = card
+            .select(&KAFIIL_REPORT_BID_SEL)
+            .next()
+            .and_then(|el| el.value().attr("reportable_id").map(str::trim))
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .or_else(|| extract_bid_id_from_attrs(card, &parsed_url));
+        let dedup_key = (external_bid_id.clone(), external_job_id.clone());
+        if !seen_keys.insert(dedup_key) {
+            continue;
+        }
+
+        let raw_status = card
+            .select(&STATUS_SEL)
+            .next()
+            .map(|el| clean_display_text(&element_text(el)))
+            .filter(|s| !s.is_empty());
+        let status = normalize_proposal_status(raw_status.as_deref(), true);
+
+        // Strip inline status badge text if it sits inside the title anchor (Kafiil `.name` wraps `.tag`).
+        let mut title_raw = clean_display_text(&element_text(link));
+        if let Some(ref badge) = raw_status
+            && let Some(stripped) = title_raw.strip_prefix(badge.as_str())
+        {
+            title_raw = stripped.trim().to_string();
+        }
+        let project_title = (!title_raw.is_empty()).then_some(title_raw);
+
+        let (bid_amount, currency) = card
+            .select(&KAFIIL_PRICE_SEL)
+            .next()
+            .map(|el| parse_mostaql_bid_amount(&element_text(el)))
+            .unwrap_or((None, None));
+        let duration_days = extract_duration_from_card(card);
+        let submitted_at = card
+            .select(&TIME_DT_SEL)
+            .next()
+            .and_then(|el| parse_datetime_opt(el.value().attr("datetime")));
+        let body = card
+            .select(&KAFIIL_BODY_SEL)
+            .filter_map(|el| {
+                let t = clean_display_text(&element_text(el));
+                (t.len() >= 10 && project_title.as_deref() != Some(t.as_str())).then_some(t)
+            })
+            .next();
+
+        page.proposals.push(SyncedProposal {
+            external_bid_id,
+            external_job_id: Some(external_job_id),
+            project_title,
+            project_url: Some(project_url),
+            status,
+            raw_status,
+            bid_amount,
+            currency,
+            duration_days,
+            body,
+            submitted_at,
+        });
+    }
+
+    Ok(page)
+}
+
+fn extract_khamsat_handle_from_href(href: &str) -> Option<String> {
+    let trimmed = href.trim();
+    let path = if trimmed.starts_with('/') {
+        trimmed.split(['?', '#']).next().unwrap_or(trimmed)
+    } else {
+        let parsed = Url::parse(trimmed).ok()?;
+        if !parsed
+            .host_str()
+            .is_some_and(|h| host_matches_platform(h, "khamsat.com"))
+        {
+            return None;
+        }
+        return KHAMSAT_USER_HANDLE_RE
+            .captures(parsed.path())
+            .map(|c| c[1].to_string());
+    };
+    KHAMSAT_USER_HANDLE_RE
+        .captures(path)
+        .map(|c| c[1].to_string())
+}
+
+/// Extracts the currently authenticated Khamsat user handle from an authenticated Khamsat page
+/// (e.g. `https://khamsat.com/requests`). Returns `None` if the page is not signed in.
+pub fn parse_khamsat_logged_in_username(html: &str) -> Option<String> {
+    let doc = Html::parse_document(html);
+    // Priority 1: own services link `/user/<handle>/services` labeled "خدماتي".
+    for a in doc.select(&KHAMSAT_USER_LINK_SEL) {
+        let Some(href) = a.value().attr("href") else {
+            continue;
+        };
+        let norm_text = normalize_text(&element_text(a));
+        if ((href.contains("/services") && norm_text.contains("خدماتي"))
+            || norm_text.contains("صفحتك في خمسات"))
+            && let Some(handle) = extract_khamsat_handle_from_href(href)
+        {
+            return Some(handle);
+        }
+    }
+    None
+}
+
+/// Pure parser that scans a Khamsat service request page (`https://khamsat.com/requests/<id>-...`)
+/// for a submitted proposal comment authored by `username` inside `#proposals li.note`.
+pub fn parse_khamsat_request_my_proposal(
+    html: &str,
+    request_url: &str,
+    username: &str,
+) -> Option<SyncedProposal> {
+    let target_user = username.trim();
+    if target_user.is_empty() || html.trim().is_empty() {
+        return None;
+    }
+    let project_url = resolve_platform_url(&KHAMSAT_BASE_URL, "khamsat.com", Some(request_url))?;
+    let external_job_id = extract_job_id_from_url(Platform::Khamsat, &project_url)?;
+    let doc = Html::parse_document(html);
+
+    let project_title = doc
+        .select(&KHAMSAT_H1_SEL)
+        .next()
+        .map(|el| {
+            let raw = clean_display_text(&element_text(el));
+            raw.strip_suffix("- خمسات")
+                .or_else(|| raw.strip_suffix("| خمسات"))
+                .unwrap_or(&raw)
+                .trim()
+                .to_string()
+        })
+        .filter(|s| !s.is_empty());
+
+    let request_closed = doc.select(&STATUS_SEL).any(|el| {
+        normalize_proposal_status(Some(&element_text(el)), false) == ProposalStatus::Closed
+    });
+
+    for note in doc.select(&KHAMSAT_PROPOSAL_NOTE_SEL) {
+        let authored_by_me = note.select(&KHAMSAT_NOTE_USER_SEL).any(|a| {
+            a.value()
+                .attr("href")
+                .and_then(extract_khamsat_handle_from_href)
+                .is_some_and(|h| h.eq_ignore_ascii_case(target_user))
+        });
+        if !authored_by_me {
+            continue;
+        }
+        let external_bid_id = note
+            .value()
+            .attr("id")
+            .and_then(|id| id.strip_prefix("proposal-"))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let submitted_at = note
+            .select(&TIME_DT_SEL)
+            .next()
+            .and_then(|el| parse_datetime_opt(el.value().attr("datetime")));
+        let (bid_amount, currency) = note
+            .select(&KHAMSAT_NOTE_PRICE_SEL)
+            .next()
+            .map(|el| parse_mostaql_bid_amount(&element_text(el)))
+            .unwrap_or((None, None));
+        let body = note
+            .select(&KHAMSAT_NOTE_BODY_SEL)
+            .next()
+            .map(|el| clean_display_text(&element_text(el)))
+            .filter(|s| !s.is_empty());
+
+        let (status, raw_status) = if request_closed {
+            (ProposalStatus::Closed, Some("مغلق".to_string()))
+        } else {
+            (ProposalStatus::Pending, Some("تم التقديم".to_string()))
+        };
+
+        return Some(SyncedProposal {
+            external_bid_id,
+            external_job_id: Some(external_job_id),
+            project_title,
+            project_url: Some(project_url),
+            status,
+            raw_status,
+            bid_amount,
+            currency,
+            duration_days: None,
+            body,
+            submitted_at,
+        });
+    }
+
+    None
 }
 
 /// Computes Mostaql's 30-day rolling quota strictly from all local Mostaql proposals
