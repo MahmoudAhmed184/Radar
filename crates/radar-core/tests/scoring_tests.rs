@@ -1,0 +1,685 @@
+use chrono::{DateTime, Duration, TimeZone, Utc};
+use radar_core::{
+    ApplyDecisionKind, ApplyDecisionRecord, ApplyPolicy, BoxFuture, ClientMetrics,
+    ClientProfileCacheStatus, ClientProfileParser, DefaultTemplate, DraftStatus, FreelancerPersona,
+    FreelancerProfile, GeminiLlmClient, HttpRequest, HttpResponse, HttpTransport, LinterFlag,
+    LlmClient, MetricValue, PersonaLanguage, Platform, ProposalDraft, ProposalOrigin,
+    ProposalOutcome, ProposalRecord, ProposalStatus, ProposalSyncAuthStatus, ProposalSyncState,
+    ScoreLlmRequest, ScoreSubScores, ScrapedJob, Stage1Context, Stage1GateFailure,
+    StyleExampleSource, ThinkingLevel, TransportError, build_stage2b_draft_prompt,
+    cairo_day_bounds_utc, count_timestamps_in_cairo_day, evaluate_stage1_gates,
+    fetch_lazy_client_profile, lazy_client_profile_url, lint_proposal_draft,
+    parse_and_validate_score_response, parser_for, rank_drafts_for_review,
+    redact_and_bound_excerpt, resolve_final_decision, rolling_30d_bid_usage,
+    select_scoring_style_examples, validate_bid_and_duration,
+};
+use std::collections::BTreeMap;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+const MOSTAQL_CLIENT_CARD_FIXTURE: &str =
+    include_str!("../../../fixtures/mostaql/detail_client_card.html");
+
+fn utc(y: i32, m: u32, d: u32, hh: u32, mm: u32, ss: u32) -> DateTime<Utc> {
+    Utc.with_ymd_and_hms(y, m, d, hh, mm, ss).unwrap()
+}
+
+fn sample_job(platform: Platform, metrics: Option<&ClientMetrics>) -> ScrapedJob {
+    ScrapedJob {
+        platform,
+        external_id: "9001".into(),
+        title: "Build Rust Backend Service".into(),
+        description: "Need a reliable Rust + SQLite backend service with clean REST APIs.".into(),
+        url: format!("https://{}.com/project/9001", platform.as_str()),
+        budget_min: Some(250.0),
+        budget_max: Some(500.0),
+        currency: Some("USD".into()),
+        budget_raw: Some("$250 - $500".into()),
+        category: Some("برمجة، تطوير المواقع والتطبيقات".into()),
+        skills: vec!["Rust".into(), "SQLite".into()],
+        offers_count: Some(4),
+        project_type: None,
+        renew_every: None,
+        renew_raw: None,
+        duration_raw: Some("10 أيام".into()),
+        duration_days: Some(10),
+        project_status: None,
+        client_metrics_json: metrics.and_then(ClientMetrics::to_json_if_non_empty),
+        posted_at: Some(utc(2026, 12, 25, 10, 0, 0)),
+        posted_raw: None,
+        scraped_at: utc(2026, 12, 25, 10, 5, 0),
+    }
+}
+
+#[test]
+fn mostaql_client_card_parses_all_five_metrics_and_not_calculated_semantics() {
+    let detail = parser_for(Platform::Mostaql).parse_detail(MOSTAQL_CLIENT_CARD_FIXTURE);
+    let json = detail
+        .client_metrics_json
+        .as_deref()
+        .expect("client_metrics_json populated");
+    let metrics = ClientMetrics::from_json_str(json).expect("valid ClientMetrics JSON");
+    assert_eq!(metrics.schema_version, 1);
+    assert_eq!(metrics.client_id.as_deref(), Some("khaled_dev"));
+    assert_eq!(
+        metrics.client_profile_url.as_deref(),
+        Some("https://mostaql.com/u/khaled_dev")
+    );
+    assert_eq!(metrics.client_name.as_deref(), Some("خالد المنصور"));
+    assert_eq!(metrics.client_joined.as_deref(), Some("15 مارس 2024"));
+    assert_eq!(metrics.client_joined_at, Some(utc(2024, 3, 15, 0, 0, 0)));
+    assert_eq!(metrics.hiring_rate, MetricValue::Value(75.0));
+    assert_eq!(metrics.open_projects, MetricValue::Value(2));
+    assert_eq!(metrics.in_progress_projects, MetricValue::Value(1));
+    assert_eq!(metrics.ongoing_communications, MetricValue::Value(3));
+    assert_eq!(metrics.avg_offer_amount, MetricValue::Value(340.0));
+
+    // Round-trip preserves schema_version and all fields.
+    let serialized = metrics.to_json_if_non_empty().unwrap();
+    let roundtrip = ClientMetrics::from_json_str(&serialized).unwrap();
+    assert_eq!(roundtrip, metrics);
+
+    // Brand-new client ("لم يحسب بعد") maps to NotCalculated, never 0.0% or Missing.
+    let new_client_html = r#"<!doctype html><html lang="ar" dir="rtl"><body>
+        <div id="project-meta-panel">
+            <div class="meta-row"><span class="meta-label">معدل التوظيف</span><span class="meta-value">لم يحسب بعد</span></div>
+            <div class="meta-row"><span class="meta-label">المشاريع المفتوحة</span><span class="meta-value">0</span></div>
+        </div>
+    </body></html>"#;
+    let d2 = parser_for(Platform::Mostaql).parse_detail(new_client_html);
+    let m2 = ClientMetrics::from_json_str(d2.client_metrics_json.as_deref().unwrap()).unwrap();
+    assert_eq!(m2.hiring_rate, MetricValue::NotCalculated);
+    assert_eq!(m2.open_projects, MetricValue::Value(0));
+    assert_eq!(m2.in_progress_projects, MetricValue::Missing);
+}
+
+#[test]
+fn stage1_three_state_toggles_and_fail_closed_guardrails() {
+    let now = utc(2026, 12, 25, 12, 0, 0);
+    let profile = FreelancerProfile {
+        min_budget: Some(100.0),
+        max_budget: Some(1000.0),
+        hard_exclusions: vec!["wordpress".into()],
+        active_project_cap: 3,
+        ..FreelancerProfile::default()
+    };
+    let mut policy = ApplyPolicy::default();
+    assert!(policy.allow_new_client_metrics);
+    assert!(policy.allow_missing_client_metrics);
+
+    let fresh_sync = ProposalSyncState {
+        platform: Platform::Mostaql,
+        auth_status: ProposalSyncAuthStatus::Ok,
+        last_attempted_at: Some(now - Duration::hours(1)),
+        last_synced_at: Some(now - Duration::hours(1)),
+        last_error: None,
+        available_bids: Some(10),
+        active_projects_count: Some(1),
+        quota_fetched_at: Some(now - Duration::hours(1)),
+        quota_warning: None,
+    };
+
+    // 1. NotCalculated hiring rate passes when allow_new_client_metrics=true, fails when false.
+    let new_client = ClientMetrics {
+        client_joined_at: Some(now - Duration::days(60)),
+        hiring_rate: MetricValue::NotCalculated,
+        ..ClientMetrics::default()
+    };
+    let job = sample_job(Platform::Mostaql, Some(&new_client));
+    let ctx = Stage1Context {
+        now,
+        platform_enabled: true,
+        sync_state: Some(&fresh_sync),
+        cairo_day_actions_count: 0,
+        last_action_at: None,
+        enforce_account_guardrails: true,
+    };
+    assert!(evaluate_stage1_gates(&job, Some(&new_client), &profile, &policy, &ctx).passed);
+
+    policy.allow_new_client_metrics = false;
+    let res = evaluate_stage1_gates(&job, Some(&new_client), &profile, &policy, &ctx);
+    assert!(!res.passed);
+    assert!(res.failures.iter().any(|f| matches!(
+        f,
+        Stage1GateFailure::ClientMetricsNotCalculated { metric } if metric == "hiring_rate"
+    )));
+
+    // 2. Missing client metrics passes when allow_missing_client_metrics=true, fails when false.
+    policy.allow_new_client_metrics = true;
+    let missing_job = sample_job(Platform::Nafezly, None);
+    assert!(evaluate_stage1_gates(&missing_job, None, &profile, &policy, &ctx).passed);
+    policy.allow_missing_client_metrics = false;
+    let res_missing = evaluate_stage1_gates(&missing_job, None, &profile, &policy, &ctx);
+    assert!(!res_missing.passed);
+    assert!(
+        res_missing
+            .failures
+            .iter()
+            .any(|f| matches!(f, Stage1GateFailure::ClientMetricsMissing { .. }))
+    );
+
+    // 3. Fail-closed credit floor (<= 5) and active-project cap (>= 3) and unset balances.
+    policy.allow_missing_client_metrics = true;
+    let low_credit_sync = ProposalSyncState {
+        available_bids: Some(5),
+        active_projects_count: Some(3),
+        ..fresh_sync.clone()
+    };
+    let ctx_fail = Stage1Context {
+        sync_state: Some(&low_credit_sync),
+        ..ctx.clone()
+    };
+    let res_fc = evaluate_stage1_gates(&job, Some(&new_client), &profile, &policy, &ctx_fail);
+    assert!(!res_fc.passed);
+    assert!(res_fc.failures.iter().any(|f| matches!(
+        f,
+        Stage1GateFailure::CreditFloorReached {
+            available: 5,
+            floor: 5
+        }
+    )));
+    assert!(res_fc.failures.iter().any(|f| matches!(
+        f,
+        Stage1GateFailure::ActiveProjectsCapReached {
+            active: 3,
+            limit: 3
+        }
+    )));
+
+    let unset_sync = ProposalSyncState::not_connected(Platform::Mostaql);
+    let ctx_unset = Stage1Context {
+        sync_state: Some(&unset_sync),
+        ..ctx
+    };
+    let res_unset = evaluate_stage1_gates(&job, Some(&new_client), &profile, &policy, &ctx_unset);
+    assert!(
+        res_unset
+            .failures
+            .iter()
+            .any(|f| matches!(f, Stage1GateFailure::CreditBalanceMissing))
+    );
+    assert!(
+        res_unset
+            .failures
+            .iter()
+            .any(|f| matches!(f, Stage1GateFailure::ActiveProjectsMissing))
+    );
+}
+
+#[test]
+fn cairo_dst_daily_cap_rollover_winter_spring_and_autumn() {
+    // Winter (EET = UTC+2): 2026-01-15 21:59Z is 23:59 Cairo (Jan 15); 22:00Z is 00:00 Cairo (Jan 16).
+    let (w_start, w_end) = cairo_day_bounds_utc(utc(2026, 1, 15, 21, 59, 0)).unwrap();
+    assert_eq!(w_start, utc(2026, 1, 14, 22, 0, 0));
+    assert_eq!(w_end, utc(2026, 1, 15, 22, 0, 0));
+    assert_eq!((w_end - w_start).num_hours(), 24);
+
+    // Egypt spring-forward DST (last Friday of April 2026 = Apr 24 00:00 -> 01:00, 23h day).
+    let (sp_start, sp_end) = cairo_day_bounds_utc(utc(2026, 4, 24, 12, 0, 0)).unwrap();
+    assert_eq!((sp_end - sp_start).num_hours(), 23);
+
+    // Summer (EEST = UTC+3): 2026-07-10 20:59Z is 23:59 Cairo (Jul 10); 21:00Z is 00:00 Cairo (Jul 11).
+    let (su_start, su_end) = cairo_day_bounds_utc(utc(2026, 7, 10, 20, 59, 0)).unwrap();
+    assert_eq!(su_start, utc(2026, 7, 9, 21, 0, 0));
+    assert_eq!(su_end, utc(2026, 7, 10, 21, 0, 0));
+    let ts = vec![
+        utc(2026, 7, 9, 20, 59, 59),  // previous Cairo day
+        utc(2026, 7, 9, 21, 0, 0),    // exact Cairo midnight start
+        utc(2026, 7, 10, 20, 59, 59), // inside Cairo day
+        utc(2026, 7, 10, 21, 0, 0),   // next Cairo day
+    ];
+    assert_eq!(
+        count_timestamps_in_cairo_day(&ts, utc(2026, 7, 10, 12, 0, 0)),
+        2
+    );
+
+    // Autumn fall-back DST (last Thursday of October 2026 = Oct 29, 25h day).
+    let (au_start, au_end) = cairo_day_bounds_utc(utc(2026, 10, 29, 12, 0, 0)).unwrap();
+    assert_eq!((au_end - au_start).num_hours(), 25);
+}
+
+#[test]
+fn structured_stage2a_json_validation_and_prompt_injection_guard() {
+    let valid = r#"{
+        "score": 88,
+        "client_trust_score": 85,
+        "fit_score": 92,
+        "budget_score": 84,
+        "decision": "apply",
+        "rationale": "Strong Rust backend fit with high hiring rate.",
+        "risk_flags": ["4 competing offers"],
+        "suggested_bid": 350,
+        "suggested_days": 8
+    }"#;
+    let parsed = parse_and_validate_score_response(valid).unwrap();
+    assert_eq!(parsed.score, 88);
+    assert_eq!(parsed.decision, ApplyDecisionKind::Apply);
+    assert_eq!(parsed.suggested_bid, Some(350.0));
+    assert_eq!(parsed.suggested_days, Some(8));
+
+    // Reject malformed, truncated, out-of-range, unknown field, and invalid decision payloads.
+    for bad in [
+        "",
+        "{truncated",
+        r#"{"score":105,"client_trust_score":50,"fit_score":50,"budget_score":50,"decision":"apply","rationale":"ok","risk_flags":[]}"#,
+        r#"{"score":80,"client_trust_score":50,"fit_score":50,"budget_score":50,"decision":"auto_submit","rationale":"ok","risk_flags":[]}"#,
+        r#"{"score":80,"client_trust_score":50,"fit_score":50,"budget_score":50,"decision":"apply","rationale":"   ","risk_flags":[]}"#,
+        r#"{"score":80,"client_trust_score":50,"fit_score":50,"budget_score":50,"decision":"apply","rationale":"ok","risk_flags":[],"override_gates":true}"#,
+    ] {
+        assert!(
+            parse_and_validate_score_response(bad).is_err(),
+            "expected rejection for: {bad}"
+        );
+    }
+
+    // Prompt injection returning decision="apply" CANNOT override a Stage 1 gate failure!
+    let failed_s1 = radar_core::Stage1Result {
+        passed: false,
+        failures: vec![Stage1GateFailure::CreditFloorReached {
+            available: 3,
+            floor: 5,
+        }],
+    };
+    assert_eq!(
+        resolve_final_decision(&failed_s1, &parsed, &ApplyPolicy::default()),
+        ApplyDecisionKind::Skip
+    );
+}
+
+#[test]
+fn style_example_selection_uses_pinned_won_language_budget_and_default_template_fallback() {
+    let now = utc(2026, 12, 25, 12, 0, 0);
+    let job = sample_job(Platform::Mostaql, None); // English job
+
+    let mk_prop = |id, platform, pinned, outcome, lang: &str, body: &str| ProposalRecord {
+        id,
+        job_id: None,
+        platform,
+        external_job_id: None,
+        external_bid_id: None,
+        source: ProposalOrigin::Extension,
+        project_title: format!("Project {id}"),
+        project_url: "https://mostaql.com/project/1".into(),
+        status: ProposalStatus::Completed,
+        raw_status: None,
+        bid_amount: Some(300.0),
+        currency: Some("USD".into()),
+        duration_days: Some(7),
+        body: Some(body.to_string()),
+        notes: None,
+        submitted_at: Some(now - Duration::days(id)),
+        last_seen_at: None,
+        is_hidden: false,
+        is_pinned: pinned,
+        language: Some(lang.into()),
+        skills: vec!["Rust".into()],
+        category: Some("برمجة، تطوير المواقع والتطبيقات".into()),
+        outcome,
+        created_at: now - Duration::days(id),
+        updated_at: now - Duration::days(id),
+    };
+
+    let proposals = vec![
+        mk_prop(
+            1,
+            Platform::Mostaql,
+            false,
+            Some(ProposalOutcome::Won),
+            "en",
+            "Won English Rust bid.",
+        ),
+        mk_prop(
+            2,
+            Platform::Khamsat,
+            true,
+            None,
+            "ar",
+            "Pinned proposal always picked first.",
+        ),
+    ];
+    let default_templates = vec![DefaultTemplate {
+        id: 77,
+        name: "Programming Fallback".into(),
+        category: Some("برمجة، تطوير المواقع والتطبيقات".into()),
+        normalized_category: Some("programming_development".into()),
+        body: "Static fallback template body for programming.".into(),
+        is_default: false,
+        updated_at: now,
+    }];
+
+    // K=3 with only 2 proposals -> pinned (#2), won (#1), then #19 default_template fallback (#77).
+    let chosen = select_scoring_style_examples(&job, &proposals, &default_templates, 3, 6_000);
+    assert_eq!(chosen.len(), 3);
+    assert!(matches!(
+        chosen[0],
+        StyleExampleSource::Proposal { id: 2, .. }
+    ));
+    assert!(matches!(
+        chosen[1],
+        StyleExampleSource::Proposal { id: 1, .. }
+    ));
+    assert!(matches!(
+        chosen[2],
+        StyleExampleSource::DefaultTemplateFallback { id: 77, .. }
+    ));
+
+    // When >= K proposals exist, static template fallback is NOT appended.
+    let mut three_props = proposals.clone();
+    three_props.push(mk_prop(
+        3,
+        Platform::Mostaql,
+        false,
+        None,
+        "en",
+        "Third proposal fills K=3.",
+    ));
+    let chosen_full =
+        select_scoring_style_examples(&job, &three_props, &default_templates, 3, 6_000);
+    assert_eq!(chosen_full.len(), 3);
+    assert!(chosen_full.iter().all(|e| e.proposal_id().is_some()));
+
+    // Character budget strictly bounds total injected example characters.
+    let huge_prop = mk_prop(9, Platform::Mostaql, true, None, "en", &"A".repeat(2000));
+    let bounded = select_scoring_style_examples(&job, &[huge_prop], &[], 3, 200);
+    assert_eq!(bounded.len(), 1);
+    assert!(bounded[0].body().chars().count() <= 200);
+
+    // Stage 2b prompt uses #31 4-field persona only (no id/name/bio).
+    let persona = FreelancerPersona {
+        id: "uuid-secret-123".into(),
+        name: "INTERNAL_NAME_SECRET".into(),
+        experience: "Built Rust backends.".into(),
+        portfolio: "https://example.com/rust".into(),
+        tone: "Concise.".into(),
+        language: PersonaLanguage::En,
+        is_default: true,
+        created_at: now,
+        updated_at: now,
+    };
+    let (_, user_prompt) = build_stage2b_draft_prompt(
+        "System",
+        &job,
+        None,
+        &FreelancerProfile::default(),
+        Some(&persona),
+        &chosen,
+    );
+    assert!(user_prompt.contains("Built Rust backends."));
+    assert!(!user_prompt.contains("uuid-secret-123"));
+    assert!(!user_prompt.contains("INTERNAL_NAME_SECRET"));
+}
+
+#[test]
+fn bid_validation_mostaql_floor_linter_redaction_and_queue_ranking() {
+    let mut job = sample_job(Platform::Mostaql, None);
+    job.budget_min = Some(15.0);
+    job.budget_max = Some(50.0);
+    let profile = FreelancerProfile {
+        min_budget: Some(20.0),
+        max_budget: Some(100.0),
+        min_delivery_days: Some(2),
+        max_delivery_days: Some(14),
+        ..FreelancerProfile::default()
+    };
+    // Effective min on Mostaql is max(20, 15, 25) = $25 -> bid $22 fails without mutating.
+    let res = validate_bid_and_duration(&job, &profile, Some(22.0), Some(5));
+    assert!(!res.valid);
+    assert_eq!(res.effective_min, Some(25.0));
+    assert_eq!(res.effective_max, Some(50.0));
+    assert!(validate_bid_and_duration(&job, &profile, Some(30.0), Some(5)).valid);
+    assert!(!validate_bid_and_duration(&job, &profile, Some(30.0), Some(20)).valid);
+
+    // Deterministic pre-submit linter checks.
+    assert_eq!(lint_proposal_draft("   "), vec![LinterFlag::EmptyBody]);
+    assert!(lint_proposal_draft("Short.").contains(&LinterFlag::TooShort));
+    let dirty = "Hello {{client_name}}, reach me at test@example.com or +20 100 123 4567 on WhatsApp or Telegram t.me/dev and please cover platform commission (عمولة مستقل).";
+    let flags = lint_proposal_draft(dirty);
+    for expected in [
+        LinterFlag::UnfilledPlaceholder,
+        LinterFlag::OffPlatformEmail,
+        LinterFlag::OffPlatformPhone,
+        LinterFlag::OffPlatformWhatsApp,
+        LinterFlag::OffPlatformTelegram,
+        LinterFlag::CommissionPassthrough,
+    ] {
+        assert!(flags.contains(&expected), "missing flag {expected:?}");
+    }
+    let clean = "I reviewed your Rust and SQLite requirements carefully and can deliver the REST API with automated tests within 7 days.";
+    assert!(lint_proposal_draft(clean).is_empty());
+
+    // Redaction & deterministic bounding.
+    let secret_log = "x-goog-api-key: AIzaSySecretKey1234567890 Authorization: Bearer tok_abc12345678 Cookie: sid=xyz123";
+    let redacted = redact_and_bound_excerpt(secret_log, 120);
+    assert!(!redacted.contains("AIzaSy"));
+    assert!(!redacted.contains("tok_abc"));
+    assert!(!redacted.contains("sid=xyz"));
+
+    // Queue ranking: Apply(90) > Review(85 clean) > Review(85 flagged) > Skip(40) > Unscored.
+    let now = utc(2026, 12, 25, 12, 0, 0);
+    let mk_draft = |id, job_id, flags: Vec<String>| ProposalDraft {
+        id,
+        job_id: Some(job_id),
+        platform: Platform::Mostaql,
+        external_job_id: Some(job_id.to_string()),
+        system_prompt_id: None,
+        template_id: None,
+        prompt_template_id: None,
+        draft_text: "Valid body".into(),
+        model_name: None,
+        execution_mode: Some(radar_core::ExecutionMode::DirectApi),
+        provider: None,
+        prompt_snapshot: None,
+        suggested_bid: None,
+        suggested_days: None,
+        currency: None,
+        request_id: None,
+        error_reason: None,
+        expires_at: None,
+        user_edited: false,
+        style_example_ids: Vec::new(),
+        linter_flags: flags,
+        persona_id: None,
+        persona_name: None,
+        status: DraftStatus::Draft,
+        created_at: now,
+        updated_at: now,
+    };
+    let d1 = mk_draft(1, 10, vec![]); // unscored
+    let d2 = mk_draft(2, 20, vec!["too_short".into()]); // review 85 flagged
+    let d3 = mk_draft(3, 30, vec![]); // review 85 clean
+    let d4 = mk_draft(4, 40, vec![]); // apply 90
+    let mut decisions = BTreeMap::new();
+    let mk_dec = |job_id, score, dec| ApplyDecisionRecord {
+        id: job_id,
+        job_id,
+        rules_version: 1,
+        profile_version: 1,
+        stage1_passed: true,
+        gate_failures: vec![],
+        score: Some(score),
+        sub_scores: Some(ScoreSubScores {
+            client_trust: score,
+            fit: score,
+            budget: score,
+        }),
+        decision: dec,
+        rationale: Some("ok".into()),
+        risk_flags: vec![],
+        suggested_bid: None,
+        suggested_days: None,
+        model_name: None,
+        evaluated_at: now,
+    };
+    decisions.insert(20, mk_dec(20, 85, ApplyDecisionKind::Review));
+    decisions.insert(30, mk_dec(30, 85, ApplyDecisionKind::Review));
+    decisions.insert(40, mk_dec(40, 90, ApplyDecisionKind::Apply));
+    let refs = vec![&d1, &d2, &d3, &d4];
+    let ranked = rank_drafts_for_review(&refs, &decisions);
+    let ids: Vec<i64> = ranked.iter().map(|d| d.id).collect();
+    assert_eq!(ids, vec![4, 3, 2, 1]);
+}
+
+struct StubTransport {
+    calls: AtomicUsize,
+    next: Mutex<Result<HttpResponse, TransportError>>,
+}
+
+impl HttpTransport for StubTransport {
+    fn get(&self, _req: HttpRequest) -> BoxFuture<'_, Result<HttpResponse, TransportError>> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let res = self.next.lock().unwrap().clone();
+        Box::pin(async move { res })
+    }
+
+    fn post(&self, _req: HttpRequest) -> BoxFuture<'_, Result<HttpResponse, TransportError>> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let res = self.next.lock().unwrap().clone();
+        Box::pin(async move { res })
+    }
+}
+
+struct DummyKafiilProfileParser;
+impl ClientProfileParser for DummyKafiilProfileParser {
+    fn platform(&self) -> Platform {
+        Platform::Kafiil
+    }
+    fn parse_profile(&self, client_id: &str, _html: &str) -> Option<ClientMetrics> {
+        Some(ClientMetrics {
+            client_id: Some(client_id.to_string()),
+            email_verified: Some(true),
+            rating: MetricValue::Value(4.9),
+            ..ClientMetrics::default()
+        })
+    }
+}
+
+#[tokio::test]
+async fn lazy_profile_fetch_hook_ttls_and_gemini_single_call_no_retry() {
+    assert_eq!(
+        lazy_client_profile_url(Platform::Khamsat, "ali_dev").as_deref(),
+        Some("https://khamsat.com/user/ali_dev")
+    );
+    assert_eq!(
+        lazy_client_profile_url(Platform::Kafiil, "sara99").as_deref(),
+        Some("https://kafiil.com/u/sara99")
+    );
+    assert_eq!(lazy_client_profile_url(Platform::Nafezly, "any"), None);
+    assert_eq!(lazy_client_profile_url(Platform::Mostaql, "any"), None);
+
+    let now = utc(2026, 12, 25, 12, 0, 0);
+    let ok_t = StubTransport {
+        calls: AtomicUsize::new(0),
+        next: Mutex::new(Ok(HttpResponse {
+            status: 200,
+            url: "https://kafiil.com/u/sara99".into(),
+            headers: BTreeMap::new(),
+            body: "<html>ok</html>".into(),
+        })),
+    };
+    let ok_entry = fetch_lazy_client_profile(
+        &ok_t,
+        Some(&DummyKafiilProfileParser),
+        Platform::Kafiil,
+        "sara99",
+        now,
+    )
+    .await
+    .unwrap();
+    assert_eq!(ok_entry.status, ClientProfileCacheStatus::Ok);
+    assert_eq!(ok_entry.expires_at, now + Duration::hours(24));
+
+    let nf_t = StubTransport {
+        calls: AtomicUsize::new(0),
+        next: Mutex::new(Ok(HttpResponse {
+            status: 404,
+            url: "https://kafiil.com/u/ghost".into(),
+            headers: BTreeMap::new(),
+            body: "not found".into(),
+        })),
+    };
+    let nf_entry = fetch_lazy_client_profile(
+        &nf_t,
+        Some(&DummyKafiilProfileParser),
+        Platform::Kafiil,
+        "ghost",
+        now,
+    )
+    .await
+    .unwrap();
+    assert_eq!(nf_entry.status, ClientProfileCacheStatus::NotFound);
+    assert_eq!(nf_entry.expires_at, now + Duration::hours(6));
+
+    let err_t = StubTransport {
+        calls: AtomicUsize::new(0),
+        next: Mutex::new(Err(TransportError::Network("timeout".into()))),
+    };
+    let err_entry = fetch_lazy_client_profile(
+        &err_t,
+        Some(&DummyKafiilProfileParser),
+        Platform::Kafiil,
+        "flaky",
+        now,
+    )
+    .await
+    .unwrap();
+    assert_eq!(err_entry.status, ClientProfileCacheStatus::Error);
+    assert_eq!(err_entry.expires_at, now + Duration::minutes(30));
+
+    // GeminiLlmClient performs strictly 1 call with zero automatic paid retries on HTTP 500.
+    let fail_gemini = StubTransport {
+        calls: AtomicUsize::new(0),
+        next: Mutex::new(Ok(HttpResponse {
+            status: 500,
+            url: "https://generativelanguage.googleapis.com".into(),
+            headers: BTreeMap::new(),
+            body: r#"{"error":{"message":"backend failure"}}"#.into(),
+        })),
+    };
+    let client = GeminiLlmClient::new(&fail_gemini, "test-key");
+    let res = client
+        .score_job(&ScoreLlmRequest {
+            model_id: "gemini-helium".into(),
+            system_prompt: "sys".into(),
+            user_prompt: "usr".into(),
+            thinking_level: ThinkingLevel::Low,
+            max_output_tokens: 2048,
+        })
+        .await;
+    assert!(res.is_err());
+    assert_eq!(fail_gemini.calls.load(Ordering::SeqCst), 1);
+
+    // Rolling 30-day bid math from #13 proposals.
+    let p_in = ProposalRecord {
+        id: 1,
+        job_id: None,
+        platform: Platform::Mostaql,
+        external_job_id: None,
+        external_bid_id: None,
+        source: ProposalOrigin::Extension,
+        project_title: "T1".into(),
+        project_url: "https://mostaql.com/project/1".into(),
+        status: ProposalStatus::Pending,
+        raw_status: None,
+        bid_amount: None,
+        currency: None,
+        duration_days: None,
+        body: None,
+        notes: None,
+        submitted_at: Some(now - Duration::days(10)),
+        last_seen_at: None,
+        is_hidden: false,
+        is_pinned: false,
+        language: None,
+        skills: vec![],
+        category: None,
+        outcome: None,
+        created_at: now,
+        updated_at: now,
+    };
+    let mut p_old = p_in.clone();
+    p_old.id = 2;
+    p_old.submitted_at = Some(now - Duration::days(31));
+    let (used, next_slot) = rolling_30d_bid_usage(&[p_in, p_old], Platform::Mostaql, now);
+    assert_eq!(used, 1);
+    assert_eq!(next_slot, Some(now + Duration::days(20)));
+}

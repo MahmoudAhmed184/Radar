@@ -524,6 +524,72 @@ pub fn parse_metric_percent(raw: &str) -> MetricValue<f64> {
     MetricValue::Missing
 }
 
+/// Parses an Arabic or English calendar date (e.g. `"1 يناير 2025"`, `"15 مارس 2024"`,
+/// `"January 1, 2025"`, `"2025-01-01"`) into midnight UTC.
+pub fn parse_client_joined_date(raw: &str) -> Option<DateTime<Utc>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(dt) = DateTime::parse_from_rfc3339(trimmed) {
+        return Some(dt.with_timezone(&Utc));
+    }
+    let norm = normalize_text(trimmed).replace([',', '،'], " ");
+    if let Ok(date) = chrono::NaiveDate::parse_from_str(&norm, "%Y-%m-%d") {
+        return date.and_hms_opt(0, 0, 0).map(|d| d.and_utc());
+    }
+    if let Ok(date) = chrono::NaiveDate::parse_from_str(&norm, "%Y/%m/%d") {
+        return date.and_hms_opt(0, 0, 0).map(|d| d.and_utc());
+    }
+    if let Ok(date) = chrono::NaiveDate::parse_from_str(&norm, "%d/%m/%Y") {
+        return date.and_hms_opt(0, 0, 0).map(|d| d.and_utc());
+    }
+
+    let tokens: Vec<&str> = norm.split_whitespace().collect();
+    if tokens.len() < 3 {
+        return None;
+    }
+    let month_for = |tok: &str| -> Option<u32> {
+        match tok {
+            "يناير" | "كانون الثاني" | "january" | "jan" => Some(1),
+            "فبراير" | "شباط" | "february" | "feb" => Some(2),
+            "مارس" | "اذار" | "march" | "mar" => Some(3),
+            "ابريل" | "نيسان" | "april" | "apr" => Some(4),
+            "مايو" | "ايار" | "may" => Some(5),
+            "يونيو" | "حزيران" | "june" | "jun" => Some(6),
+            "يوليو" | "تموز" | "july" | "jul" => Some(7),
+            "اغسطس" | "اب" | "august" | "aug" => Some(8),
+            "سبتمبر" | "ايلول" | "september" | "sep" | "sept" => Some(9),
+            "اكتوبر" | "تشرين الاول" | "october" | "oct" => Some(10),
+            "نوفمبر" | "تشرين الثاني" | "november" | "nov" => Some(11),
+            "ديسمبر" | "كانون الاول" | "december" | "dec" => Some(12),
+            _ => None,
+        }
+    };
+
+    // Form 1: "<day> <month> <year>" (e.g. "1 يناير 2025")
+    if let (Ok(day), Some(month), Ok(year)) = (
+        tokens[0].parse::<u32>(),
+        month_for(tokens[1]),
+        tokens[2].parse::<i32>(),
+    ) {
+        return chrono::NaiveDate::from_ymd_opt(year, month, day)
+            .and_then(|d| d.and_hms_opt(0, 0, 0))
+            .map(|d| d.and_utc());
+    }
+    // Form 2: "<month> <day> <year>" (e.g. "january 1 2025")
+    if let (Some(month), Ok(day), Ok(year)) = (
+        month_for(tokens[0]),
+        tokens[1].parse::<u32>(),
+        tokens[2].parse::<i32>(),
+    ) {
+        return chrono::NaiveDate::from_ymd_opt(year, month, day)
+            .and_then(|d| d.and_hms_opt(0, 0, 0))
+            .map(|d| d.and_utc());
+    }
+    None
+}
+
 /// Parses existing bid/offer/comment counts from Arabic or English labels such as:
 /// `93 عروض`, `3 عروض`, `70 تعليقًا`, `عرض واحد`, `عرضان`, `أضف أول عرض`, `لا توجد عروض`.
 pub fn parse_offers_count(raw: &str) -> Option<u32> {

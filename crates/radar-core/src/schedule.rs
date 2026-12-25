@@ -141,6 +141,23 @@ pub fn compute_backoff(consecutive_failures: u32, retry_after_secs: Option<u64>)
     Duration::from_secs(final_secs)
 }
 
+/// Computes the `[start_utc, end_utc)` half-open interval for the `Africa/Cairo` calendar day
+/// containing `now_utc`, safely handling EET/EEST DST transitions (23h spring-forward and 25h
+/// fall-back days) without `.unwrap()` or `.single()` (ADR 0001 C7).
+pub fn cairo_calendar_day(now_utc: DateTime<Utc>) -> NaiveDate {
+    now_utc.with_timezone(&Cairo).date_naive()
+}
+
+/// Returns `(day_start_utc, next_day_start_utc)` for `now_utc`'s `Africa/Cairo` calendar date.
+pub fn cairo_day_bounds_utc(now_utc: DateTime<Utc>) -> Option<(DateTime<Utc>, DateTime<Utc>)> {
+    let today = cairo_calendar_day(now_utc);
+    let tomorrow = today.checked_add_signed(ChronoDuration::days(1))?;
+    let midnight = NaiveTime::from_hms_opt(0, 0, 0)?;
+    let start = resolve_cairo_local_datetime(today, midnight)?;
+    let end = resolve_cairo_local_datetime(tomorrow, midnight)?;
+    Some((start, end))
+}
+
 /// Validates that a server schedule string has valid `HH:MM` bounds and spans 12 hours or any valid non-empty range.
 /// Note: allows any valid distinct `HH:MM` pair so users can adjust windows freely while recommending 12 hours in UI.
 pub fn validate_hhmm_pair(start_hhmm: &str, end_hhmm: &str) -> Result<(), TimeParseError> {

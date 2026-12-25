@@ -1,11 +1,11 @@
-use crate::model::{ClientMetrics, JobDetailData, ListingStub, Platform, ProjectType};
+use crate::model::{ClientMetrics, JobDetailData, ListingStub, MetricValue, Platform, ProjectType};
 use crate::platforms::{
     PlatformParser, element_text, parse_datetime_opt, resolve_platform_url, selector,
 };
 use crate::text::{
-    normalize_text, parse_budget_details, parse_duration_days, parse_metric_percent,
-    parse_metric_u32, parse_offers_count, parse_project_status, parse_project_type_label,
-    parse_renewal_period,
+    normalize_text, parse_budget_details, parse_client_joined_date, parse_duration_days,
+    parse_metric_percent, parse_metric_u32, parse_offers_count, parse_project_status,
+    parse_project_type_label, parse_renewal_period,
 };
 use regex::Regex;
 use scraper::{ElementRef, Html, Selector};
@@ -59,6 +59,11 @@ static STATUS_BADGE_SEL: LazyLock<Selector> = LazyLock::new(|| {
 });
 static CLIENT_LINK_SEL: LazyLock<Selector> =
     LazyLock::new(|| selector("h5.profile__name, .carda__body a[href*='/u/']"));
+static CLIENT_PROFILE_ANCHOR_SEL: LazyLock<Selector> = LazyLock::new(|| {
+    selector(".profile_card a[href*='/u/'], .carda__body a[href*='/u/'], a[href*='/u/']")
+});
+static CLIENT_ID_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"/u/([^/?#]+)").expect("valid mostaql client id regex"));
 static CLIENT_TYPE_SEL: LazyLock<Selector> =
     LazyLock::new(|| selector(".profile_card ul.meta_items li"));
 static BREADCRUMB_CAT_SEL: LazyLock<Selector> = LazyLock::new(|| {
@@ -207,7 +212,12 @@ impl PlatformParser for MostaqlParser {
             } else if (norm_label.contains("تاريخ التسجيل") || norm_label.contains("joined"))
                 && !value.is_empty()
             {
+                metrics.client_joined_at = parse_client_joined_date(&value);
                 metrics.client_joined = Some(value);
+            } else if (norm_label.contains("الدوله") || norm_label.contains("country"))
+                && !value.is_empty()
+            {
+                metrics.client_country = Some(value);
             } else if norm_label.contains("معدل التوظيف") || norm_label.contains("hiring rate")
             {
                 metrics.hiring_rate = parse_metric_percent(&value);
@@ -223,6 +233,12 @@ impl PlatformParser for MostaqlParser {
                 || norm_label.contains("ongoing communications")
             {
                 metrics.ongoing_communications = parse_metric_u32(&value);
+            } else if norm_label.contains("متوسط العروض") || norm_label.contains("average bid")
+            {
+                let parsed = parse_budget_details(&value);
+                if let Some(avg) = parsed.min.or(parsed.max) {
+                    metrics.avg_offer_amount = MetricValue::Value(avg);
+                }
             }
         }
 
@@ -279,7 +295,16 @@ impl PlatformParser for MostaqlParser {
             }
         }
 
-        // Client name & role fallback from profile card.
+        // Client name, profile URL/ID, & role fallback from profile card.
+        if let Some(el) = doc.select(&CLIENT_PROFILE_ANCHOR_SEL).next()
+            && let Some(href) = el.value().attr("href")
+            && let Some(profile_url) = resolve_platform_url(&BASE_URL, "mostaql.com", Some(href))
+        {
+            if let Some(caps) = CLIENT_ID_RE.captures(&profile_url) {
+                metrics.client_id = Some(caps[1].to_string());
+            }
+            metrics.client_profile_url = Some(profile_url);
+        }
         if metrics.client_name.is_none()
             && let Some(el) = doc.select(&CLIENT_LINK_SEL).next()
         {

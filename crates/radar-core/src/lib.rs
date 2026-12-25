@@ -11,6 +11,7 @@ pub mod prefill;
 pub mod proposal;
 pub mod proposal_sync;
 pub mod schedule;
+pub mod scoring;
 pub mod scraper_engine;
 pub mod seams;
 pub mod text;
@@ -45,10 +46,11 @@ pub use prefill::*;
 pub use proposal::*;
 pub use proposal_sync::*;
 pub use schedule::{
-    compute_backoff, is_within_cairo_window, next_cairo_window_start_utc,
-    next_jittered_poll_interval, parse_hhmm_minutes, resolve_cairo_local_datetime,
-    validate_hhmm_pair,
+    cairo_calendar_day, cairo_day_bounds_utc, compute_backoff, is_within_cairo_window,
+    next_cairo_window_start_utc, next_jittered_poll_interval, parse_hhmm_minutes,
+    resolve_cairo_local_datetime, validate_hhmm_pair,
 };
+pub use scoring::*;
 pub use scraper_engine::{
     CoverageCheckConfig, DEFAULT_COVERAGE_GAP_MIN_SECS, DetailRefreshOutcome,
     MIN_ZERO_OVERLAP_LISTINGS, PollCycleResult, ScraperEngine, ScraperStore,
@@ -57,9 +59,9 @@ pub use scraper_engine::{
 pub use seams::*;
 pub use text::{
     ParsedBudget, clean_display_text, fold_digits, normalize_text, parse_budget,
-    parse_budget_details, parse_duration_days, parse_metric_percent, parse_metric_u32,
-    parse_offers_count, parse_project_status, parse_project_type_label, parse_relative_datetime,
-    parse_renewal_period,
+    parse_budget_details, parse_client_joined_date, parse_duration_days, parse_metric_percent,
+    parse_metric_u32, parse_offers_count, parse_project_status, parse_project_type_label,
+    parse_relative_datetime, parse_renewal_period,
 };
 pub use tracking::*;
 pub use transport::WreqTransport;

@@ -251,6 +251,10 @@ impl<T> MetricValue<T> {
         matches!(self, MetricValue::Missing)
     }
 
+    pub fn is_not_calculated(&self) -> bool {
+        matches!(self, MetricValue::NotCalculated)
+    }
+
     pub fn as_value(&self) -> Option<&T> {
         match self {
             MetricValue::Value(v) => Some(v),
@@ -261,15 +265,26 @@ impl<T> MetricValue<T> {
 
 /// Versioned Stage 2 client/project metadata persisted in `jobs.client_metrics_json`
 /// (ADR 0001 Shared Contract #3, shared by #18, #21, #23, and #29).
+///
+/// Includes both inline project-card metrics and optional profile-level trust signals so
+/// future Khamsat/Kafiil profile parsers plug in without schema migrations.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ClientMetrics {
     pub schema_version: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_profile_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_type: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_joined: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_joined_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_country: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_status_raw: Option<String>,
     #[serde(default, skip_serializing_if = "MetricValue::is_missing")]
@@ -282,36 +297,73 @@ pub struct ClientMetrics {
     pub ongoing_communications: MetricValue<u32>,
     #[serde(default, skip_serializing_if = "MetricValue::is_missing")]
     pub avg_offer_amount: MetricValue<f64>,
+    // Optional profile-level trust signals for lazy client-profile fetches (#23).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub email_verified: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phone_verified: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity_verified: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub buyer_level: Option<String>,
+    #[serde(default, skip_serializing_if = "MetricValue::is_missing")]
+    pub rating: MetricValue<f64>,
+    #[serde(default, skip_serializing_if = "MetricValue::is_missing")]
+    pub rating_count: MetricValue<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_seen_at: Option<DateTime<Utc>>,
 }
 
 impl Default for ClientMetrics {
     fn default() -> Self {
         Self {
             schema_version: CLIENT_METRICS_SCHEMA_VERSION,
+            client_id: None,
             client_name: None,
+            client_profile_url: None,
             client_type: None,
             client_joined: None,
+            client_joined_at: None,
+            client_country: None,
             project_status_raw: None,
             hiring_rate: MetricValue::Missing,
             open_projects: MetricValue::Missing,
             in_progress_projects: MetricValue::Missing,
             ongoing_communications: MetricValue::Missing,
             avg_offer_amount: MetricValue::Missing,
+            email_verified: None,
+            phone_verified: None,
+            identity_verified: None,
+            buyer_level: None,
+            rating: MetricValue::Missing,
+            rating_count: MetricValue::Missing,
+            last_seen_at: None,
         }
     }
 }
 
 impl ClientMetrics {
     pub fn is_empty(&self) -> bool {
-        self.client_name.is_none()
+        self.client_id.is_none()
+            && self.client_name.is_none()
+            && self.client_profile_url.is_none()
             && self.client_type.is_none()
             && self.client_joined.is_none()
+            && self.client_joined_at.is_none()
+            && self.client_country.is_none()
             && self.project_status_raw.is_none()
             && self.hiring_rate.is_missing()
             && self.open_projects.is_missing()
             && self.in_progress_projects.is_missing()
             && self.ongoing_communications.is_missing()
             && self.avg_offer_amount.is_missing()
+            && self.email_verified.is_none()
+            && self.phone_verified.is_none()
+            && self.identity_verified.is_none()
+            && self.buyer_level.is_none()
+            && self.rating.is_missing()
+            && self.rating_count.is_missing()
+            && self.last_seen_at.is_none()
     }
 
     pub fn to_json_if_non_empty(&self) -> Option<String> {

@@ -56,6 +56,8 @@ pub struct GeminiRequest {
     pub thinking_level: Option<ThinkingLevel>,
     pub temperature: Option<f64>,
     pub max_output_tokens: Option<u32>,
+    pub response_mime_type: Option<String>,
+    pub response_schema: Option<serde_json::Value>,
     pub timeout: Duration,
 }
 
@@ -74,6 +76,8 @@ impl GeminiRequest {
             thinking_level: Some(ThinkingLevel::Low),
             temperature: GEMINI_DEFAULT_TEMPERATURE,
             max_output_tokens: Some(GEMINI_DEFAULT_MAX_OUTPUT_TOKENS),
+            response_mime_type: None,
+            response_schema: None,
             timeout: Duration::from_secs(GEMINI_TIMEOUT_SECS),
         }
     }
@@ -109,6 +113,17 @@ pub fn build_gemini_body(req: &GeminiRequest) -> serde_json::Value {
     }
     if let Some(max_tok) = req.max_output_tokens {
         gen_cfg.insert("maxOutputTokens".to_string(), serde_json::json!(max_tok));
+    }
+    if let Some(mime) = req
+        .response_mime_type
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        gen_cfg.insert("responseMimeType".to_string(), serde_json::json!(mime));
+    }
+    if let Some(schema) = &req.response_schema {
+        gen_cfg.insert("responseSchema".to_string(), schema.clone());
     }
 
     let mut body = serde_json::json!({
