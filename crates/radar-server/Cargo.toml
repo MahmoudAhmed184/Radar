@@ -8,6 +8,7 @@ rust-version.workspace = true
 [dependencies]
 async-stream.workspace = true
 axum.workspace = true
+chrono.workspace = true
 clap.workspace = true
 futures-util.workspace = true
 radar-core.workspace = true
@@ -21,7 +22,6 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 
 [dev-dependencies]
-chrono.workspace = true
 eventsource-stream.workspace = true
 tempfile.workspace = true
 wreq.workspace = true

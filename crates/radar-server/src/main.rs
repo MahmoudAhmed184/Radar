@@ -1,7 +1,8 @@
 use clap::Parser;
-use radar_core::{BrowserFallback, SystemClock, WreqTransport};
+use radar_core::{BrowserFallback, PriorityGate, SystemClock, WreqTransport};
 use radar_server::{
-    AppState, build_router, detect_tailscale_ip, spawn_scraper_loops, validate_tailscale_ip,
+    AppState, build_router, detect_tailscale_ip, spawn_scraper_loops, spawn_tracking_loop,
+    validate_tailscale_ip,
 };
 use radar_storage::ServerStore;
 use std::net::{IpAddr, SocketAddr};
@@ -54,7 +55,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     validate_tailscale_ip(bind_ip).inspect_err(|err| error!("{err}"))?;
 
     let store = ServerStore::open(&args.db)?;
-    let browser_fallback = BrowserFallback::from_env();
+    let moli_gate = PriorityGate::new();
+    let browser_fallback =
+        BrowserFallback::from_env().map(|fb| fb.with_priority_gate(moli_gate.clone()));
     if let Some(fallback) = &browser_fallback {
         info!(
             moli = %fallback.moli_path().display(),
@@ -64,12 +67,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         info!("on-demand headless browser fallback disabled");
     }
     let transport =
-        Arc::new(WreqTransport::chrome_default()?.with_browser_fallback(browser_fallback));
+        Arc::new(WreqTransport::chrome_default()?.with_browser_fallback(browser_fallback.clone()));
     let clock = Arc::new(SystemClock);
-    let state = Arc::new(AppState::new(store, transport, clock));
+    let state = Arc::new(
+        AppState::new(store, transport, clock)
+            .with_moli_gate(moli_gate)
+            .with_browser_fallback(browser_fallback),
+    );
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
-    let handles = spawn_scraper_loops(Arc::clone(&state), shutdown_rx);
+    let mut handles = spawn_scraper_loops(Arc::clone(&state), shutdown_rx.clone());
+    handles.push(spawn_tracking_loop(Arc::clone(&state), shutdown_rx));
 
     let addr = SocketAddr::new(bind_ip, args.port);
     let listener = TcpListener::bind(addr).await?;

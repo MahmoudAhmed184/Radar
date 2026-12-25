@@ -1,19 +1,24 @@
 use async_stream::stream;
 use axum::extract::{Path, Query, State};
-use axum::http::{HeaderValue, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
+use chrono::{Duration as ChronoDuration, Utc};
 use futures_util::Stream;
 use radar_core::{
-    BrowserFallback, Clock, CoverageCheckConfig, DetailFetchMeta, DetailRefreshOutcome,
-    HttpTransport, JobsPage, Platform, PlatformToggleRequest, ScheduleUpdateRequest, ScraperEngine,
-    ServerConfig, ServerEvent, apply_detail_block_to_health, check_detail_refresh_cooldown,
-    check_detail_refresh_deferral, is_within_cairo_window, next_jittered_poll_interval,
+    BrowserFallback, Clock, CoverageCheckConfig, CursorExpiredPayload, DeleteTrackedRequest,
+    DetailFetchMeta, DetailRefreshOutcome, HttpTransport, JobsPage, MoliPriority, Platform,
+    PlatformToggleRequest, PriorityGate, ScheduleUpdateRequest, ScraperEngine, ServerConfig,
+    ServerEvent, TRACKED_EVENT_RETENTION_DAYS, TrackedCheckResponse, TrackedEventsResponse,
+    TrackedJob, TrackedSnapshot, TrackingFetchOutcome, UpsertTrackedRequest,
+    apply_detail_block_to_health, check_detail_refresh_cooldown, check_detail_refresh_deferral,
+    check_tracking_manual_cooldown, evaluate_tracking_age_caps, evaluate_tracking_poll_outcome,
+    is_within_cairo_window, next_jittered_poll_interval, next_tracked_poll_interval,
     validate_hhmm_pair,
 };
-use radar_storage::ServerStore;
+use radar_storage::{ServerStore, StorageError};
 use serde::Deserialize;
 use std::collections::HashSet;
 use std::convert::Infallible;
@@ -23,7 +28,7 @@ use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use thiserror::Error;
-use tokio::sync::{Semaphore, broadcast, watch};
+use tokio::sync::{broadcast, watch};
 use tracing::{info, warn};
 
 const DEFAULT_JOBS_LIMIT: usize = 200;
@@ -82,13 +87,15 @@ pub fn detect_tailscale_ip() -> Result<IpAddr, BindError> {
     Err(BindError::DetectionFailed)
 }
 
-/// Shared state for the Axum server and background scraper tasks.
+/// Shared state for the Axum server and background scraper/tracking tasks.
 pub struct AppState {
     pub store: ServerStore,
     pub events_tx: broadcast::Sender<ServerEvent>,
     pub transport: Arc<dyn HttpTransport>,
     pub clock: Arc<dyn Clock>,
-    pub detail_gate: Arc<Semaphore>,
+    /// Single-flight priority gate shared across discovery, Check now, Refresh details, and
+    /// background tracked-project polling (#18, #29).
+    pub moli_gate: PriorityGate,
     browser_fallback: Option<BrowserFallback>,
     /// Platforms that should skip outage-gap detection on their next successful poll
     /// (set after global resume or re-enabling a platform).
@@ -107,10 +114,15 @@ impl AppState {
             events_tx,
             transport,
             clock,
-            detail_gate: Arc::new(Semaphore::new(1)),
+            moli_gate: PriorityGate::new(),
             browser_fallback: None,
             outage_grace: Mutex::new(HashSet::new()),
         }
+    }
+
+    pub fn with_moli_gate(mut self, gate: PriorityGate) -> Self {
+        self.moli_gate = gate;
+        self
     }
 
     pub fn grant_outage_grace(&self, platform: Platform) {
@@ -203,6 +215,229 @@ impl AppState {
             config: config.clone(),
         });
     }
+
+    /// Runs a single tracked-project poll cycle and broadcasts any state/event updates over SSE.
+    pub async fn poll_tracked_job(
+        &self,
+        tracked: &TrackedJob,
+        priority: MoliPriority,
+    ) -> Result<TrackedCheckResponse, String> {
+        let now = self.clock.now_utc();
+        let existing_job = self
+            .store
+            .get_job_by_composite_key(tracked.platform, &tracked.external_id)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("job {}:{} not found", tracked.platform, tracked.external_id))?;
+
+        // Fast-path age/inactivity caps before hitting the network.
+        if priority == MoliPriority::BackgroundTrack
+            && let Some(cap_reason) =
+                evaluate_tracking_age_caps(tracked, existing_job.job.posted_at, now)
+        {
+            let mut stopped = tracked.clone();
+            stopped.tracking_state = radar_core::TrackingState::Stopped;
+            stopped.stop_reason = Some(cap_reason);
+            stopped.next_poll_at = None;
+            stopped.last_poll_at = Some(now);
+            let ev = radar_core::TrackedEvent {
+                event_seq_id: 0,
+                platform: stopped.platform,
+                external_id: stopped.external_id.clone(),
+                event_kind: radar_core::TrackedEventKind::AutoStopped,
+                changed_fields: Vec::new(),
+                is_high_signal: false,
+                snapshot: stopped.latest_snapshot.clone().unwrap_or_default(),
+                recorded_at: now,
+                job_title: Some(existing_job.job.title.clone()),
+            };
+            let stored_ev = self
+                .store
+                .record_tracked_poll_result(&stopped, Some(&ev), None)
+                .map_err(|e| e.to_string())?;
+            let _ = self.events_tx.send(ServerEvent::Tracked {
+                tracked: Box::new(stopped.clone()),
+                event: stored_ev.clone().map(Box::new),
+            });
+            return Ok(TrackedCheckResponse {
+                tracked: stopped,
+                event: stored_ev,
+            });
+        }
+
+        let engine = ScraperEngine::new(Arc::clone(&self.transport), Arc::clone(&self.clock));
+        let outcome = engine
+            .fetch_tracked_detail(tracked.platform, &existing_job.job.url, priority)
+            .await;
+
+        if let TrackingFetchOutcome::Blocked {
+            http_status,
+            retry_after_secs,
+            ..
+        } = &outcome
+        {
+            let mut health = self
+                .store
+                .get_platform_health(tracked.platform)
+                .map_err(|e| e.to_string())?;
+            let (_, warning) = apply_detail_block_to_health(
+                &mut health,
+                *http_status,
+                *retry_after_secs,
+                self.clock.now_utc(),
+                false,
+            );
+            let _ = self.store.save_platform_health(&health);
+            let _ = self.events_tx.send(ServerEvent::Health {
+                health: Box::new(health),
+                warning,
+            });
+        }
+
+        let next_interval = {
+            let mut rng = rand::rng();
+            next_tracked_poll_interval(tracked.tracking_state, &mut rng)
+        };
+        let poll_now = self.clock.now_utc();
+        let transition = evaluate_tracking_poll_outcome(
+            tracked,
+            existing_job.job.posted_at,
+            Some(&existing_job.job.title),
+            outcome,
+            poll_now,
+            next_interval,
+        );
+
+        let stored_ev = self
+            .store
+            .record_tracked_poll_result(
+                &transition.updated,
+                transition.event.as_ref(),
+                transition.merged_detail.as_ref(),
+            )
+            .map_err(|e| e.to_string())?;
+
+        if let Some(detail) = &transition.merged_detail {
+            let meta = DetailFetchMeta::ready_at(poll_now);
+            if let Ok(Some(updated_job)) = self.store.update_job_detail(
+                tracked.platform,
+                &tracked.external_id,
+                Some(detail),
+                &meta,
+            ) {
+                let _ = self.events_tx.send(ServerEvent::Job {
+                    job: Box::new(updated_job),
+                });
+            }
+        }
+
+        let _ = self.events_tx.send(ServerEvent::Tracked {
+            tracked: Box::new(transition.updated.clone()),
+            event: stored_ev.clone().map(Box::new),
+        });
+
+        Ok(TrackedCheckResponse {
+            tracked: transition.updated,
+            event: stored_ev,
+        })
+    }
+
+    /// Runs one pass of the background tracking poll loop for due watches on server-enabled platforms.
+    pub async fn run_tracking_pass_once(&self) -> Result<usize, String> {
+        let config = self.store.get_config().map_err(|e| e.to_string())?;
+        let now = self.clock.now_utc();
+        if config.global_paused
+            || !is_within_cairo_window(now, &config.window_start_eet, &config.window_end_eet)
+        {
+            return Ok(0);
+        }
+        let due = self
+            .store
+            .list_due_tracked(now, 10)
+            .map_err(|e| e.to_string())?;
+        let mut polled = 0usize;
+        for tracked in due {
+            // Single-owner rule: skip platforms disabled on server (e.g. desktop Local IP fallback).
+            if !config.is_platform_enabled(tracked.platform) {
+                continue;
+            }
+            // Skip platforms currently backed off.
+            if let Ok(health) = self.store.get_platform_health(tracked.platform)
+                && health.backoff_until.is_some_and(|until| now < until)
+            {
+                continue;
+            }
+            if let Err(err) = self
+                .poll_tracked_job(&tracked, MoliPriority::BackgroundTrack)
+                .await
+            {
+                warn!(
+                    platform = %tracked.platform,
+                    external_id = %tracked.external_id,
+                    error = %err,
+                    "tracked project poll error"
+                );
+            }
+            polled += 1;
+        }
+        Ok(polled)
+    }
+}
+
+/// Spawns the dedicated slower jittered tracking poll loop (#18), separate from Stage 1/2
+/// discovery loops. Staggers `next_poll_at` on startup and whenever the `Africa/Cairo` active
+/// window resumes, and periodically prunes events older than 90 days.
+pub fn spawn_tracking_loop(
+    state: Arc<AppState>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let startup_now = state.clock.now_utc();
+        if let Err(err) = state.store.stagger_tracked_next_polls(startup_now) {
+            warn!(error = %err, "failed to stagger initial tracked poll schedule");
+        }
+        let mut was_in_window = false;
+        let mut last_prune = startup_now - ChronoDuration::hours(2);
+
+        loop {
+            if *shutdown_rx.borrow() {
+                break;
+            }
+            let now = state.clock.now_utc();
+            if let Ok(cfg) = state.store.get_config() {
+                let in_window = !cfg.global_paused
+                    && is_within_cairo_window(now, &cfg.window_start_eet, &cfg.window_end_eet);
+                if in_window && !was_in_window {
+                    let _ = state.store.stagger_tracked_next_polls(now);
+                }
+                was_in_window = in_window;
+            }
+
+            if now.signed_duration_since(last_prune) >= ChronoDuration::hours(1) {
+                let cutoff = now - ChronoDuration::days(TRACKED_EVENT_RETENTION_DAYS);
+                match state.store.prune_tracked_events(cutoff) {
+                    Ok(watermark) => {
+                        info!(pruned_through_seq = watermark, "pruned old tracked events");
+                    }
+                    Err(err) => warn!(error = %err, "failed to prune old tracked events"),
+                }
+                last_prune = now;
+            }
+
+            if let Err(err) = state.run_tracking_pass_once().await {
+                warn!(error = %err, "tracking loop pass error");
+            }
+
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs(30)) => {}
+                _ = shutdown_rx.changed() => {
+                    if *shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+            }
+        }
+        info!("tracking loop stopped");
+    })
 }
 
 /// Spawns one independent jittered (30–45s, ~35s avg) scraper loop per marketplace so a slow or
@@ -249,6 +484,16 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route(
             "/jobs/{platform}/{external_id}/refresh-detail",
             post(post_refresh_job_detail),
+        )
+        .route("/tracked", get(get_tracked))
+        .route("/tracked/events", get(get_tracked_events))
+        .route(
+            "/tracked/{platform}/{external_id}",
+            put(put_tracked).delete(delete_tracked),
+        )
+        .route(
+            "/tracked/{platform}/{external_id}/check",
+            post(post_check_tracked),
         )
         .route("/events", get(sse_events))
         .route("/health", get(get_health))
@@ -302,9 +547,53 @@ async fn get_jobs(State(state): State<Arc<AppState>>, Query(query): Query<JobsQu
 
 async fn sse_events(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
 ) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+    let last_event_id = headers
+        .get("last-event-id")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<i64>().ok());
+    // Subscribe BEFORE replaying so live events emitted during catch-up are never lost.
     let mut rx = state.events_tx.subscribe();
     let s = stream! {
+        let mut replayed_max_tracked_seq: i64 = 0;
+
+        if let Some(since_seq) = last_event_id {
+            match state.store.list_tracked_events_since(since_seq, 500) {
+                Ok((events, _latest, _pruned)) => {
+                    for ev in events {
+                        replayed_max_tracked_seq = replayed_max_tracked_seq.max(ev.event_seq_id);
+                        if let Ok(Some(tracked)) =
+                            state.store.get_tracked(ev.platform, &ev.external_id)
+                        {
+                            let payload = ServerEvent::Tracked {
+                                tracked: Box::new(tracked),
+                                event: Some(Box::new(ev.clone())),
+                            };
+                            if let Ok(json) = serde_json::to_string(&payload) {
+                                yield Ok(Event::default()
+                                    .event("tracked")
+                                    .id(ev.event_seq_id.to_string())
+                                    .data(json));
+                            }
+                        }
+                    }
+                }
+                Err(StorageError::CursorExpired {
+                    pruned_through_seq,
+                    latest_seq_id,
+                }) => {
+                    let payload = CursorExpiredPayload::new(pruned_through_seq, latest_seq_id);
+                    if let Ok(json) = serde_json::to_string(&payload) {
+                        yield Ok(Event::default().event("cursor_expired").data(json));
+                    }
+                }
+                Err(err) => {
+                    warn!(error = %err, "failed to replay tracked events for Last-Event-ID");
+                }
+            }
+        }
+
         loop {
             match rx.recv().await {
                 Ok(event) => {
@@ -324,11 +613,26 @@ async fn sse_events(
                             let Ok(json) = serde_json::to_string(&event) else { continue };
                             Event::default().event("config").data(json)
                         }
+                        ServerEvent::Tracked { event: ev_opt, .. } => {
+                            if let Some(ev) = ev_opt
+                                && ev.event_seq_id > 0
+                                && ev.event_seq_id <= replayed_max_tracked_seq
+                            {
+                                continue;
+                            }
+                            let Ok(json) = serde_json::to_string(&event) else { continue };
+                            let builder = Event::default().event("tracked").data(json);
+                            if let Some(ev) = ev_opt && ev.event_seq_id > 0 {
+                                builder.id(ev.event_seq_id.to_string())
+                            } else {
+                                builder
+                            }
+                        }
                     };
                     yield Ok(sse_ev);
                 }
                 Err(broadcast::error::RecvError::Lagged(skipped)) => {
-                    warn!(skipped, "SSE subscriber lagged; client should catch up via /jobs?since_seq");
+                    warn!(skipped, "SSE subscriber lagged; client should catch up via /jobs?since_seq and /tracked/events?since_seq");
                     continue;
                 }
                 Err(broadcast::error::RecvError::Closed) => {
@@ -338,6 +642,209 @@ async fn sse_events(
         }
     };
     Sse::new(s).keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
+}
+
+#[derive(Debug, Deserialize)]
+struct TrackedEventsQuery {
+    since_seq: Option<i64>,
+    limit: Option<usize>,
+}
+
+async fn get_tracked(State(state): State<Arc<AppState>>) -> Response {
+    match state.store.list_tracked_snapshot() {
+        Ok(snapshot) => (StatusCode::OK, Json(snapshot)).into_response(),
+        Err(err) => api_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+    }
+}
+
+async fn get_tracked_events(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<TrackedEventsQuery>,
+) -> Response {
+    let since_seq = query.since_seq.unwrap_or(0).max(0);
+    let limit = query.limit.unwrap_or(200).clamp(1, 500);
+    match state.store.list_tracked_events_since(since_seq, limit) {
+        Ok((events, latest_seq_id, pruned_through_seq)) => (
+            StatusCode::OK,
+            Json(TrackedEventsResponse {
+                events,
+                latest_seq_id,
+                pruned_through_seq,
+            }),
+        )
+            .into_response(),
+        Err(StorageError::CursorExpired {
+            pruned_through_seq,
+            latest_seq_id,
+        }) => (
+            StatusCode::GONE,
+            Json(CursorExpiredPayload::new(pruned_through_seq, latest_seq_id)),
+        )
+            .into_response(),
+        Err(err) => api_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+    }
+}
+
+async fn put_tracked(
+    State(state): State<Arc<AppState>>,
+    Path((platform_raw, external_id)): Path<(String, String)>,
+    Json(mut body): Json<UpsertTrackedRequest>,
+) -> Response {
+    let Ok(platform) = Platform::from_str(&platform_raw) else {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            format!("unknown platform: {platform_raw}"),
+        );
+    };
+    if body.baseline_snapshot.is_none()
+        && let Ok(Some(job)) = state.store.get_job_by_composite_key(platform, &external_id)
+    {
+        body.baseline_snapshot = Some(TrackedSnapshot::from_job(&job.job));
+    }
+    let now = state.clock.now_utc();
+    match state
+        .store
+        .upsert_tracked(platform, &external_id, &body, now)
+    {
+        Ok((tracked, event, rejected_stale)) => {
+            if !rejected_stale {
+                let _ = state.events_tx.send(ServerEvent::Tracked {
+                    tracked: Box::new(tracked.clone()),
+                    event: event.map(Box::new),
+                });
+            }
+            (StatusCode::OK, Json(tracked)).into_response()
+        }
+        Err(StorageError::TrackCapExceeded(msg)) => api_error(StatusCode::CONFLICT, msg),
+        Err(StorageError::NotFound(msg)) => api_error(StatusCode::NOT_FOUND, msg),
+        Err(err) => api_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct DeleteTrackedQuery {
+    client_updated_at: Option<String>,
+    ownership_epoch: Option<i64>,
+}
+
+async fn delete_tracked(
+    State(state): State<Arc<AppState>>,
+    Path((platform_raw, external_id)): Path<(String, String)>,
+    Query(query): Query<DeleteTrackedQuery>,
+    body: Option<Json<DeleteTrackedRequest>>,
+) -> Response {
+    let Ok(platform) = Platform::from_str(&platform_raw) else {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            format!("unknown platform: {platform_raw}"),
+        );
+    };
+    let (client_updated_at, ownership_epoch) = if let Some(Json(req)) = body {
+        (req.client_updated_at, req.ownership_epoch)
+    } else if let Some(raw_ts) = query.client_updated_at {
+        match chrono::DateTime::parse_from_rfc3339(&raw_ts) {
+            Ok(dt) => (dt.with_timezone(&Utc), query.ownership_epoch),
+            Err(err) => {
+                return api_error(
+                    StatusCode::BAD_REQUEST,
+                    format!("invalid client_updated_at: {err}"),
+                );
+            }
+        }
+    } else {
+        (state.clock.now_utc(), query.ownership_epoch)
+    };
+
+    match state
+        .store
+        .delete_tracked(platform, &external_id, client_updated_at, ownership_epoch)
+    {
+        Ok((Some(tracked), rejected_stale)) => {
+            if !rejected_stale {
+                let _ = state.events_tx.send(ServerEvent::Tracked {
+                    tracked: Box::new(tracked.clone()),
+                    event: None,
+                });
+            }
+            (StatusCode::OK, Json(tracked)).into_response()
+        }
+        Ok((None, _)) => StatusCode::NO_CONTENT.into_response(),
+        Err(err) => api_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+    }
+}
+
+async fn post_check_tracked(
+    State(state): State<Arc<AppState>>,
+    Path((platform_raw, external_id)): Path<(String, String)>,
+) -> Response {
+    let Ok(platform) = Platform::from_str(&platform_raw) else {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            format!("unknown platform: {platform_raw}"),
+        );
+    };
+    let tracked = match state.store.get_tracked(platform, &external_id) {
+        Ok(Some(t)) => t,
+        Ok(None) => {
+            return api_error(
+                StatusCode::NOT_FOUND,
+                format!("tracked job {platform}:{external_id} not found"),
+            );
+        }
+        Err(err) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+    };
+    let config = match state.store.get_config() {
+        Ok(cfg) => cfg,
+        Err(err) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+    };
+    if !config.is_platform_enabled(platform) {
+        return (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "error": format!("{} is disabled on the server", platform.display_name()),
+                "reason": "platform_disabled",
+            })),
+        )
+            .into_response();
+    }
+    let health = match state.store.get_platform_health(platform) {
+        Ok(h) => h,
+        Err(err) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+    };
+    let now = state.clock.now_utc();
+    if let Err(cooldown) =
+        check_tracking_manual_cooldown(tracked.last_manual_check_at, health.backoff_until, now)
+    {
+        return throttled_response(
+            cooldown.to_string(),
+            cooldown.reason.as_str(),
+            cooldown.retry_after_secs,
+        );
+    }
+
+    let tracked = match state
+        .store
+        .set_tracked_manual_check_at(platform, &external_id, now)
+    {
+        Ok(Some(t)) => t,
+        Ok(None) => {
+            return api_error(
+                StatusCode::NOT_FOUND,
+                format!("tracked job {platform}:{external_id} not found"),
+            );
+        }
+        Err(err) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+    };
+
+    // Note: Check now intentionally bypasses the sleeping schedule window, while still obeying
+    // backoff, 60-second cooldown, and `MoliPriority::CheckNow` on the priority gate.
+    match state
+        .poll_tracked_job(&tracked, MoliPriority::CheckNow)
+        .await
+    {
+        Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
+        Err(err) => api_error(StatusCode::BAD_GATEWAY, err),
+    }
 }
 
 async fn get_health(State(state): State<Arc<AppState>>) -> Response {
@@ -497,11 +1004,9 @@ async fn post_refresh_job_detail(
     let moli_busy = state
         .browser_fallback
         .as_ref()
-        .is_some_and(BrowserFallback::is_busy);
-    let permit = state.detail_gate.try_acquire();
-    let under_load = moli_busy || permit.is_err();
-    if let Some(reason) = check_detail_refresh_deferral(in_quiet_hours, under_load) {
-        drop(permit);
+        .is_some_and(BrowserFallback::is_busy)
+        || state.moli_gate.is_busy();
+    if let Some(reason) = check_detail_refresh_deferral(in_quiet_hours, moli_busy) {
         let meta = DetailFetchMeta::deferred_at(now, reason);
         return match state
             .store
@@ -522,8 +1027,9 @@ async fn post_refresh_job_detail(
     }
 
     let engine = ScraperEngine::new(Arc::clone(&state.transport), Arc::clone(&state.clock));
-    let outcome = engine.fetch_job_detail(platform, &existing.job.url).await;
-    drop(permit);
+    let outcome = engine
+        .fetch_job_detail_with_priority(platform, &existing.job.url, MoliPriority::CheckNow)
+        .await;
 
     match outcome {
         DetailRefreshOutcome::Success { detail, fetched_at } => {
