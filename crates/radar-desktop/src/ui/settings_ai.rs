@@ -1,27 +1,254 @@
 use crate::ui::settings::{group_card, section_header, setting_row};
-use crate::ui::state::AppState;
+use crate::ui::state::{AppState, SettingsTab};
 use crate::ui::theme::{pill_kit, status_dot, success_color, warning_color};
-use radar_core::{BridgeTarget, DEFAULT_GEMINI_MODEL_ID, ExecutionMode, ThinkingLevel};
-use rune::{El, Tx, col, row, spacer};
+use radar_core::{
+    ACTIVE_PROMPT_PLACEHOLDERS, BridgeTarget, COMPAT_PROMPT_PLACEHOLDERS, DEFAULT_GEMINI_MODEL_ID,
+    ExecutionMode, ThinkingLevel,
+};
+use rune::{Direction, El, Tx, col, el, icon, row, spacer, text};
 use rune_kit::{
-    Badge, BadgeVariant, Button, ButtonVariant, Callout, Checkbox, ControlSize, Dialog, Field,
-    IconButton, IconButtonVariant, Kit, SegmentedControl, Select, SelectAppearance, SelectOption,
-    Switch, TextArea, TextInput,
+    Badge, BadgeVariant, Button, ButtonSkin, ButtonVariant, Callout, Checkbox, ControlSize, Dialog,
+    Divider, Field, IconButton, IconButtonVariant, Kit, Placement, Popover, SegmentedControl,
+    Select, SelectAppearance, SelectOption, Switch, TextArea, TextInput,
 };
 use rune_theme_opencode::icons as ic;
 
-const QUICK_PLACEHOLDERS: [&str; 10] = [
-    "title",
-    "description",
-    "budget",
-    "platform",
-    "offers_count",
-    "tags",
-    "category",
-    "publish_date",
-    "project_id",
-    "url",
-];
+fn apply_ai_split_skin(mut skin: ButtonSkin, k: &Kit) -> ButtonSkin {
+    skin.fill = rune::Color::TRANSPARENT;
+    skin.hover = k.c.hover;
+    skin.pressed = k.c.layer_03;
+    skin.ink = k.c.text_base;
+    skin.icon = k.c.icon_base;
+    skin.ring = None;
+    skin
+}
+
+/// Secondary **AI** split button in the Inbox reading pane top bar next to **Open** (#21, ADR 0001).
+///
+/// - Main segment runs the active prompt template (copying rendered prompt via `PromptActionSink`),
+///   or opens Add template when zero templates exist.
+/// - Permanent vertical divider separates main action and chevron menu toggle.
+/// - Dropdown lists saved prompt templates (checkmark on active, inline edit icon without running),
+///   followed by **Open Propose…**, **Add template**, and **Manage prompts…**.
+pub fn ai_split_button(s: &AppState, job_id: i64, k: &Kit, layer: &mut Vec<El>) -> El {
+    let active_tpl = s.active_prompt_template();
+    let active_id = active_tpl.map(|t| t.id);
+    let main_help = match active_tpl {
+        Some(t) => format!("Copy rendered prompt: {}", t.name),
+        None => "Add a prompt template".to_string(),
+    };
+    let menu_open = s.ai_menu_open;
+
+    let k_main = k.clone();
+    let main_btn = Button::new("AI")
+        .icon(&ic::PROMPT)
+        .variant(ButtonVariant::Ghost)
+        .control_size(ControlSize::Regular)
+        .help(main_help.clone())
+        .skin_with(move |skin| apply_ai_split_skin(skin, &k_main))
+        .on_press(move |st: &mut AppState| st.trigger_active_ai_prompt(job_id))
+        .build(k)
+        .key("ai-split-btn")
+        .label(main_help)
+        .radius(0.0);
+
+    let k_chev = k.clone();
+    let chev_btn = Button::new("")
+        .icon(&ic::CHEVRON_DOWN)
+        .variant(ButtonVariant::Ghost)
+        .control_size(ControlSize::Regular)
+        .help("AI prompt options")
+        .skin_with(move |skin| apply_ai_split_skin(skin, &k_chev))
+        .on_press(|st: &mut AppState| {
+            st.prefill_menu_open = false;
+            st.ai_menu_open = !st.ai_menu_open;
+        })
+        .build(k)
+        .key("ai-menu-btn")
+        .label("AI prompt options")
+        .expanded(menu_open)
+        .w(26.0)
+        .px(0.0)
+        .radius(0.0);
+
+    // Permanent vertical divider between main AI action and chevron segment (#21).
+    let divider = el()
+        .key("ai-split-divider")
+        .w(1.0)
+        .h(18.0)
+        .fill(k.c.border_muted)
+        .a11y_hidden();
+
+    let split_el = row()
+        .key("ai-split")
+        .gap(0.0)
+        .center_y()
+        .radius(k.radius.md)
+        .fill(k.c.layer_02)
+        .border(0.75, k.c.border_muted)
+        .clip_x()
+        .child(main_btn)
+        .child(divider)
+        .child(chev_btn);
+
+    let mut menu_body = col().key("ai-menu-list").w_full().gap(2.0);
+    if s.prompt_templates.is_empty() {
+        menu_body = menu_body.child(
+            text("No saved prompt templates yet")
+                .font(k.ty.small)
+                .color(k.c.text_faint)
+                .px(10.0)
+                .py(6.0),
+        );
+    } else {
+        for tpl in &s.prompt_templates {
+            let tid = tpl.id;
+            let is_active = active_id == Some(tid);
+            let check_slot = el()
+                .size(14.0, 14.0)
+                .center()
+                .a11y_hidden()
+                .child(if is_active {
+                    icon(&ic::CHECK, 13.0).color(k.c.text_base)
+                } else {
+                    el().size(0.0, 0.0)
+                });
+            let mut label_col = row().grow(1.0).min_w(0.0).gap(6.0).center_y().child(
+                text(tpl.name.clone())
+                    .font(if is_active { k.ty.ui_medium } else { k.ty.ui })
+                    .color(k.c.text_base)
+                    .min_w(0.0)
+                    .shrink()
+                    .nowrap()
+                    .truncate()
+                    .dir(Direction::Auto),
+            );
+            if let Some(cat) = tpl.category.as_deref().filter(|c| !c.trim().is_empty()) {
+                label_col = label_col.child(Badge::new(cat).variant(BadgeVariant::Subtle).build(k));
+            }
+            let run_area = k.hover_surface(
+                row()
+                    .key(format!("ai-menu-tpl-{tid}"))
+                    .role("menuitem")
+                    .label(tpl.name.clone())
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .h(30.0)
+                    .px(8.0)
+                    .gap(6.0)
+                    .center_y()
+                    .radius(k.radius.sm)
+                    .cursor(rune::Cursor::Pointer)
+                    .on_press(move |st: &mut AppState| {
+                        st.run_prompt_template_for_job(job_id, tid);
+                    })
+                    .child(check_slot)
+                    .child(label_col),
+                rune::Color::TRANSPARENT,
+                k.c.hover,
+                false,
+                true,
+            );
+            let edit_btn = IconButton::new(&ic::EDIT_SMALL_2)
+                .variant(IconButtonVariant::Ghost)
+                .control_size(ControlSize::Mini)
+                .side(24.0)
+                .label(format!("Edit {}", tpl.name))
+                .help("Edit template without running")
+                .on_press(move |st: &mut AppState| {
+                    st.ai_menu_open = false;
+                    st.open_edit_template_editor(tid);
+                })
+                .build(k)
+                .key(format!("ai-menu-tpl-edit-{tid}"));
+
+            menu_body = menu_body.child(
+                row()
+                    .key(format!("ai-menu-tpl-row-{tid}"))
+                    .w_full()
+                    .min_w(0.0)
+                    .pr(2.0)
+                    .gap(2.0)
+                    .center_y()
+                    .child(run_area)
+                    .child(edit_btn),
+            );
+        }
+    }
+
+    let menu_item_row = |key: &'static str,
+                         label: &'static str,
+                         glyph: &'static rune::Icon,
+                         on_press: Box<dyn Fn(&mut AppState) + 'static>| {
+        k.hover_surface(
+            row()
+                .key(key)
+                .role("menuitem")
+                .label(label)
+                .w_full()
+                .h(30.0)
+                .px(8.0)
+                .gap(8.0)
+                .center_y()
+                .radius(k.radius.sm)
+                .cursor(rune::Cursor::Pointer)
+                .on_press(move |st: &mut AppState| on_press(st))
+                .child(icon(glyph, 14.0).color(k.c.icon_muted))
+                .child(text(label).font(k.ty.ui).color(k.c.text_base).single_line()),
+            rune::Color::TRANSPARENT,
+            k.c.hover,
+            false,
+            true,
+        )
+    };
+
+    menu_body = menu_body
+        .child(el().py(2.0).child(Divider::horizontal().build(k)))
+        .child(menu_item_row(
+            "ai-menu-propose",
+            "Open Propose…",
+            &ic::PENCIL_LINE,
+            Box::new(move |st: &mut AppState| {
+                st.ai_menu_open = false;
+                st.open_composer_for_job(job_id);
+            }),
+        ))
+        .child(menu_item_row(
+            "ai-menu-add-template",
+            "Add template",
+            &ic::PLUS,
+            Box::new(|st: &mut AppState| {
+                st.ai_menu_open = false;
+                st.open_new_template_editor();
+            }),
+        ))
+        .child(menu_item_row(
+            "ai-menu-manage",
+            "Manage prompts…",
+            &ic::SLIDERS,
+            Box::new(|st: &mut AppState| {
+                st.ai_menu_open = false;
+                st.open_settings(SettingsTab::Drafting);
+            }),
+        ));
+
+    Popover::new("ai-menu")
+        .open(menu_open)
+        .anchor_key("ai-split")
+        .placement(Placement::BottomEnd)
+        .gutter(4.0)
+        .padding(4.0)
+        .min_width(260.0)
+        .max_width(340.0)
+        .label("AI prompt options")
+        .close_on_escape(true)
+        .exclude_dismiss_key("ai-menu-btn")
+        .on_close(|st: &mut AppState| st.ai_menu_open = false)
+        .child(menu_body)
+        .build_overlay(k, layer);
+
+    split_el
+}
 
 /// Settings -> Drafting pane (`#12`, `#14`, `#21`) matching the exact grouped-row layout
 /// of every other Settings tab by reusing `settings::{group_card, setting_row, section_header}`.
@@ -407,6 +634,7 @@ pub fn pane(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
                             .key(format!("sp-default-{sid}")),
                     );
                 }
+                let is_def = sp.is_default;
                 trailing = trailing
                     .child(
                         Button::new("Edit")
@@ -423,7 +651,13 @@ pub fn pane(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
                             .variant(IconButtonVariant::GhostDanger)
                             .control_size(ControlSize::Small)
                             .label("Delete system prompt")
-                            .on_press(move |st: &mut AppState| st.delete_system_prompt(sid))
+                            .help(if is_def {
+                                "Mark another system prompt as default before deleting"
+                            } else {
+                                "Delete system prompt"
+                            })
+                            .disabled(is_def)
+                            .on_press(move |st: &mut AppState| st.request_delete_system_prompt(sid))
                             .build(k)
                             .key(format!("sp-delete-{sid}")),
                     );
@@ -475,7 +709,9 @@ pub fn pane(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
                             .variant(IconButtonVariant::GhostDanger)
                             .control_size(ControlSize::Small)
                             .label("Delete prompt template")
-                            .on_press(move |st: &mut AppState| st.delete_prompt_template(tid))
+                            .on_press(move |st: &mut AppState| {
+                                st.request_delete_prompt_template(tid)
+                            })
                             .build(k)
                             .key(format!("tpl-delete-{tid}")),
                     );
@@ -682,7 +918,8 @@ pub fn build_system_prompt_editor(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
         .build(k, layer);
 }
 
-/// Focused modal dialog for creating or editing a `PromptTemplate` with clickable placeholders.
+/// Focused modal dialog for creating or editing a `PromptTemplate` with system prompt override
+/// and clickable placeholder chips split into Active (10) and Compatibility (10) groups (#21).
 pub fn build_template_editor(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
     let Some(ref ed) = s.tpl_editor else {
         return;
@@ -693,11 +930,60 @@ pub fn build_template_editor(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
         "New Prompt Template"
     };
 
-    let mut chips = row().w_full().gap(4.0).flex_wrap();
-    for ph in QUICK_PLACEHOLDERS {
-        chips = chips.child(
+    let active_default_name = s
+        .system_prompts
+        .iter()
+        .find(|p| p.is_default)
+        .map(|p| p.name.as_str())
+        .unwrap_or("none");
+    let mut sys_opts = vec![SelectOption::new(
+        "default",
+        format!("Default ({active_default_name})"),
+    )];
+    for sp in &s.system_prompts {
+        sys_opts.push(SelectOption::new(sp.id.to_string(), sp.name.clone()));
+    }
+    let sys_current = ed
+        .system_prompt_id
+        .map(|id| id.to_string())
+        .unwrap_or_else(|| "default".to_string());
+    let sys_select = Select::options("tpl-editor-sys-select", sys_opts)
+        .label("System prompt override")
+        .appearance(SelectAppearance::Field)
+        .control_size(ControlSize::Regular)
+        .fill()
+        .current(Some(sys_current.as_str()))
+        .open_state(&s.tpl_editor_sys_select, |st: &mut AppState| {
+            &mut st.tpl_editor_sys_select
+        })
+        .on_choose(|st: &mut AppState, id, _: &mut Tx| {
+            if let Some(e) = st.tpl_editor.as_mut() {
+                e.system_prompt_id = if id == "default" {
+                    None
+                } else {
+                    id.parse::<i64>().ok()
+                };
+            }
+        })
+        .build(k, layer);
+
+    let mut active_chips = row().w_full().gap(4.0).flex_wrap();
+    for ph in ACTIVE_PROMPT_PLACEHOLDERS {
+        active_chips = active_chips.child(
             Button::new(format!("{{{ph}}}"))
-                .variant(ButtonVariant::Ghost)
+                .variant(ButtonVariant::Neutral)
+                .control_size(ControlSize::Small)
+                .on_press(move |st: &mut AppState| st.insert_template_placeholder(ph))
+                .build(k)
+                .key(format!("tpl-chip-{ph}")),
+        );
+    }
+
+    let mut compat_chips = row().w_full().gap(4.0).flex_wrap();
+    for ph in COMPAT_PROMPT_PLACEHOLDERS {
+        compat_chips = compat_chips.child(
+            Button::new(format!("{{{ph}}}"))
+                .variant(ButtonVariant::GhostMuted)
                 .control_size(ControlSize::Small)
                 .on_press(move |st: &mut AppState| st.insert_template_placeholder(ph))
                 .build(k)
@@ -759,9 +1045,27 @@ pub fn build_template_editor(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
         )
         .child(
             Field::new()
-                .label("Insert placeholder")
-                .control(chips)
+                .label("System prompt")
+                .control(sys_select)
                 .build(k),
+        )
+        .child(
+            col()
+                .w_full()
+                .gap(6.0)
+                .child(
+                    text("Active fields (10)")
+                        .font(k.ty.small_medium)
+                        .color(k.c.text_muted),
+                )
+                .child(active_chips)
+                .child(
+                    text("Compatibility / Stage 2 fields (10)")
+                        .font(k.ty.small_medium)
+                        .color(k.c.text_faint)
+                        .pt(2.0),
+                )
+                .child(compat_chips),
         )
         .child(
             Field::new()
@@ -771,12 +1075,13 @@ pub fn build_template_editor(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
                         .label("Prompt template body")
                         .placeholder("Write your prompt using {title}, {description}, {budget}...")
                         .width(None)
-                        .rows(9)
-                        .max_height(280.0)
+                        .rows(8)
+                        .max_height(250.0)
                         .on_edit(|st: &mut AppState| {
                             &mut st.tpl_editor.as_mut().expect("template editor open").body
                         })
                         .build(k)
+                        .dir(Direction::Auto)
                         .key("tpl-editor-body"),
                 )
                 .build(k),
@@ -820,4 +1125,100 @@ pub fn build_template_editor(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
         .child(body)
         .footer(footer)
         .build(k, layer);
+}
+
+/// Confirmation alert before deleting a custom (non-default) system prompt (#21).
+pub fn build_delete_system_prompt_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
+    let Some((_, ref name)) = s.confirm_delete_system_prompt else {
+        return;
+    };
+    let body = text(format!(
+        "Delete system prompt \"{name}\"? Any prompt templates linked to it will fall back to your active default system prompt."
+    ))
+    .font(k.ty.ui)
+    .color(k.c.text_muted)
+    .w_full()
+    .wrap()
+    .dir(Direction::Auto);
+
+    let footer = row()
+        .w_full()
+        .gap(8.0)
+        .child(spacer())
+        .child(
+            Button::new("Cancel")
+                .variant(ButtonVariant::Neutral)
+                .on_press(|st: &mut AppState| st.confirm_delete_system_prompt = None)
+                .build(k)
+                .key("confirm-delete-sp-cancel"),
+        )
+        .child(
+            Button::new("Delete")
+                .icon(&ic::TRASH)
+                .variant(ButtonVariant::Danger)
+                .on_press(|st: &mut AppState| st.confirm_delete_system_prompt_now())
+                .build(k)
+                .key("confirm-delete-sp-ok"),
+        );
+
+    Dialog::alert(
+        "confirm-delete-system-prompt",
+        format!("Delete \"{name}\"?"),
+    )
+    .open(true)
+    .width(420.0)
+    .fit()
+    .body_padded(true)
+    .on_close(|st: &mut AppState| st.confirm_delete_system_prompt = None)
+    .child(body)
+    .footer(footer)
+    .build(k, layer);
+}
+
+/// Confirmation alert before deleting a prompt template (#21).
+pub fn build_delete_prompt_template_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
+    let Some((_, ref name)) = s.confirm_delete_prompt_template else {
+        return;
+    };
+    let body = text(format!(
+        "Permanently delete prompt template \"{name}\"? Existing drafts remain preserved."
+    ))
+    .font(k.ty.ui)
+    .color(k.c.text_muted)
+    .w_full()
+    .wrap()
+    .dir(Direction::Auto);
+
+    let footer = row()
+        .w_full()
+        .gap(8.0)
+        .child(spacer())
+        .child(
+            Button::new("Cancel")
+                .variant(ButtonVariant::Neutral)
+                .on_press(|st: &mut AppState| st.confirm_delete_prompt_template = None)
+                .build(k)
+                .key("confirm-delete-tpl-cancel"),
+        )
+        .child(
+            Button::new("Delete")
+                .icon(&ic::TRASH)
+                .variant(ButtonVariant::Danger)
+                .on_press(|st: &mut AppState| st.confirm_delete_prompt_template_now())
+                .build(k)
+                .key("confirm-delete-tpl-ok"),
+        );
+
+    Dialog::alert(
+        "confirm-delete-prompt-template",
+        format!("Delete \"{name}\"?"),
+    )
+    .open(true)
+    .width(420.0)
+    .fit()
+    .body_padded(true)
+    .on_close(|st: &mut AppState| st.confirm_delete_prompt_template = None)
+    .child(body)
+    .footer(footer)
+    .build(k, layer);
 }

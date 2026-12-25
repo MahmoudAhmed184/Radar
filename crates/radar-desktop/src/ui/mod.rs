@@ -21,7 +21,7 @@ use crate::ui::theme::{
 };
 use chrono::{DateTime, Utc};
 use radar_core::{HealthStatus, MonitoringMode, Platform};
-use rune::{Cx, El, Spring, Tx, col, el, row, spacer, text};
+use rune::{Cx, El, Key, KeyEvent, Spring, Tx, col, el, row, spacer, text};
 use rune_kit::shell::{
     PaneMotion, RowStatus, SIDEBAR, Sidebar, SidebarPeek, SidebarRow, SidebarSection,
     SidebarToggle, SplitView, WindowTitlebar,
@@ -32,6 +32,109 @@ use rune_kit::{
 };
 use rune_theme_opencode::icons as ic;
 use std::time::Duration;
+
+/// Handles single-key reading shortcuts (`J`, `K`, `B`, `O`, `A`, `T`) and `Escape`
+/// overlay dismissal without needing a window `Tx` handle (#21).
+pub fn handle_shortcut_key(s: &mut AppState, ev: &KeyEvent) -> bool {
+    if matches!(ev.key, Key::Escape) {
+        if ev.mods.ctrl || ev.mods.alt || ev.mods.cmd || ev.mods.logo || ev.mods.shift {
+            return false;
+        }
+        return s.dismiss_topmost_overlay();
+    }
+
+    // Single-key reading shortcuts apply only when no modal/menu/input is capturing typing.
+    if s.should_block_single_key_shortcuts() {
+        return false;
+    }
+    if ev.mods.ctrl || ev.mods.alt || ev.mods.cmd || ev.mods.logo {
+        return false;
+    }
+    match &ev.key {
+        Key::Text(ch) if ch.eq_ignore_ascii_case("a") => {
+            if ev.mods.shift {
+                return false;
+            }
+            if !matches!(
+                s.sidebar_view,
+                SidebarView::Inbox | SidebarView::Bookmarked | SidebarView::Tracked
+            ) {
+                return false;
+            }
+            if let Some(id) = s.selected_job_id {
+                s.trigger_prefill(id);
+                return true;
+            }
+            false
+        }
+        Key::Text(ch) if ch.eq_ignore_ascii_case("j") => {
+            s.move_selection(1);
+            true
+        }
+        Key::Text(ch) if ch.eq_ignore_ascii_case("k") => {
+            s.move_selection(-1);
+            true
+        }
+        Key::Text(ch) if ch.eq_ignore_ascii_case("b") => {
+            if let Some(id) = s.selected_job_id {
+                s.toggle_job_bookmarked(id);
+                return true;
+            }
+            false
+        }
+        Key::Text(ch) if ch.eq_ignore_ascii_case("t") => {
+            // Ignore `T` when Shift is held or no job is selected (#18).
+            if ev.mods.shift {
+                return false;
+            }
+            if let Some(id) = s.selected_job_id {
+                s.toggle_job_tracked(id);
+                return true;
+            }
+            false
+        }
+        Key::Text(ch) if ch.eq_ignore_ascii_case("o") => {
+            s.open_selected_job();
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Top-level window key handler combining command chords with `handle_shortcut_key`.
+pub fn handle_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if rune_kit::shell::is_sidebar_toggle(ev) {
+        s.toggle_sidebar();
+        return true;
+    }
+    match ev.key {
+        Key::Command('w') => {
+            s.flush_active_note();
+            tx.close_window();
+            return true;
+        }
+        Key::Command('q') => {
+            tx.request_quit();
+            return true;
+        }
+        Key::Command('k') => {
+            s.cmd_query = rune::TextEdit::new("");
+            s.cmd_palette_open = !s.cmd_palette_open;
+            return true;
+        }
+        Key::Command(',') => {
+            s.open_settings(SettingsTab::Appearance);
+            return true;
+        }
+        Key::Command('n') => {
+            s.open_new_filter();
+            return true;
+        }
+        _ => {}
+    }
+
+    handle_shortcut_key(s, ev)
+}
 
 fn platform_row_status(plat: Platform, st: HealthStatus, k: &Kit) -> RowStatus {
     match st {
@@ -151,6 +254,16 @@ fn build_command_palette(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
             glyph: &ic::PLUS,
             keys: &["⌘N"],
             action: |st| st.open_new_filter(),
+        },
+        CmdEntry {
+            key: "cmd-manage-prompts",
+            label: "Manage prompts…",
+            glyph: &ic::SLIDERS,
+            keys: &[],
+            action: |st| {
+                st.cmd_palette_open = false;
+                st.open_settings(SettingsTab::Drafting);
+            },
         },
         CmdEntry {
             key: "cmd-open-settings",
@@ -868,6 +981,8 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     settings::build_cleanup_history_dialog(s, k, &mut layer);
     settings_ai::build_system_prompt_editor(s, k, &mut layer);
     settings_ai::build_template_editor(s, k, &mut layer);
+    settings_ai::build_delete_system_prompt_dialog(s, k, &mut layer);
+    settings_ai::build_delete_prompt_template_dialog(s, k, &mut layer);
     settings_templates::build_editor_dialog(s, k, &mut layer);
     settings_templates::build_delete_default_dialog(s, k, &mut layer);
     prefill::build_preview_dialog(s, k, &mut layer);

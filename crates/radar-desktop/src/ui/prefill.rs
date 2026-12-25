@@ -144,6 +144,7 @@ pub fn split_button(
         .control_size(ControlSize::Regular)
         .skin_with(move |skin| apply_prefill_skin(skin, &k_chev, enabled))
         .on_press(move |st: &mut AppState| {
+            st.ai_menu_open = false;
             st.prefill_menu_open = !st.prefill_menu_open;
         });
     if let Some(reason) = disabled_reason {

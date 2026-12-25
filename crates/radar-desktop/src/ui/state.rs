@@ -1,6 +1,6 @@
 use crate::actions::{
     BridgeDispatchPort, BridgeDispatchResult, ClipboardPort, FileDialogPort, MemoryClipboard,
-    PrefillTransportPort, RecordingUrlLauncher, SystemFileDialog, UrlLauncher,
+    PrefillTransportPort, PromptActionSink, RecordingUrlLauncher, SystemFileDialog, UrlLauncher,
 };
 use crate::bridge::{BridgeServer, BridgeServerStatus};
 use crate::engine::{
@@ -314,6 +314,7 @@ pub struct PromptTemplateEditorState {
     pub id: Option<i64>,
     pub name: TextEdit,
     pub category: TextEdit,
+    pub system_prompt_id: Option<i64>,
     pub body: TextEdit,
     pub error: Option<String>,
     pub dirty: DirtyEditor<PromptTemplateSnapshot>,
@@ -324,6 +325,7 @@ impl PromptTemplateEditorState {
         PromptTemplateSnapshot {
             name: self.name.text.trim().to_string(),
             category: self.category.text.trim().to_string(),
+            system_prompt_id: self.system_prompt_id,
             body: self.body.text.trim().to_string(),
         }
     }
@@ -336,6 +338,7 @@ impl PromptTemplateEditorState {
         let saved = self.dirty.saved().clone();
         self.name = TextEdit::new(&saved.name);
         self.category = TextEdit::new(&saved.category);
+        self.system_prompt_id = saved.system_prompt_id;
         self.body = TextEdit::new(&saved.body);
         self.error = None;
         self.dirty.discard();
@@ -698,6 +701,11 @@ pub struct AppState {
     pub bridge_status: BridgeServerStatus,
     pub sys_prompt_editor: Option<SystemPromptEditorState>,
     pub tpl_editor: Option<PromptTemplateEditorState>,
+    pub tpl_editor_sys_select: SelectState,
+    pub confirm_delete_system_prompt: Option<(i64, String)>,
+    pub confirm_delete_prompt_template: Option<(i64, String)>,
+    pub ai_menu_open: bool,
+    pub prompt_action_sink: Option<Arc<dyn PromptActionSink>>,
     pub secrets: SecretStore,
     pub clipboard: Arc<dyn ClipboardPort>,
     pub url_launcher: Arc<dyn UrlLauncher>,
@@ -900,6 +908,11 @@ impl AppState {
             bridge_status: BridgeServerStatus::default(),
             sys_prompt_editor: None,
             tpl_editor: None,
+            tpl_editor_sys_select: SelectState::default(),
+            confirm_delete_system_prompt: None,
+            confirm_delete_prompt_template: None,
+            ai_menu_open: false,
+            prompt_action_sink: None,
             secrets: SecretStore::in_memory(),
             clipboard: Arc::new(MemoryClipboard::new("")),
             url_launcher: Arc::new(RecordingUrlLauncher::default()),
@@ -1713,6 +1726,8 @@ impl AppState {
             || self.gemini_privacy_dialog_open
             || self.sys_prompt_editor.is_some()
             || self.tpl_editor.is_some()
+            || self.confirm_delete_system_prompt.is_some()
+            || self.confirm_delete_prompt_template.is_some()
             || self.default_tpl_editor.is_some()
             || self.confirm_delete_default_template.is_some()
             || self.prefill_preview.is_some()
@@ -1722,6 +1737,91 @@ impl AppState {
             || self.unsaved_dialog.is_some()
             || self.pending_settings_import.is_some()
             || self.pending_cleanup_preview.is_some()
+    }
+
+    /// Returns `true` when single-key reading shortcuts (`J`, `K`, `B`, `O`, `A`, `T`)
+    /// must be suppressed because a modal, dropdown menu, delete dialog, or text input is active (#21).
+    pub fn should_block_single_key_shortcuts(&self) -> bool {
+        self.has_open_modal()
+            || self.ai_menu_open
+            || self.prefill_menu_open
+            || self.filter_menu_id.is_some()
+            || self.search_query.focused
+            || self.applications_search_query.focused
+            || self.inline_editor_focused
+            || self.note_editor.focused
+    }
+
+    /// Dismisses only the topmost open overlay (delete confirm before editor modal,
+    /// editor modal before Settings, dropdown menu before background view). Returns `true`
+    /// if an overlay was dismissed (#21).
+    pub fn dismiss_topmost_overlay(&mut self) -> bool {
+        if self.unsaved_dialog.is_some() {
+            self.cancel_unsaved_dialog();
+            return true;
+        }
+        if self.confirm_delete_system_prompt.take().is_some()
+            || self.confirm_delete_prompt_template.take().is_some()
+            || self.confirm_delete_default_template.take().is_some()
+            || self.confirm_delete_filter.take().is_some()
+        {
+            return true;
+        }
+        if self.gemini_privacy_dialog_open {
+            self.cancel_gemini_privacy_dialog();
+            return true;
+        }
+        if self.prefill_overwrite_confirm.take().is_some()
+            || self.prefill_already_applied.take().is_some()
+            || self.prefill_preview.take().is_some()
+        {
+            return true;
+        }
+        if self.pending_settings_import.take().is_some()
+            || self.pending_cleanup_preview.take().is_some()
+        {
+            return true;
+        }
+        if self.sys_prompt_editor.is_some() {
+            self.request_close_system_prompt_editor();
+            return true;
+        }
+        if self.tpl_editor.is_some() {
+            self.request_close_template_editor();
+            return true;
+        }
+        if self.default_tpl_editor.is_some() {
+            self.request_close_default_template_editor();
+            return true;
+        }
+        if self.composer.is_some() {
+            self.close_composer();
+            return true;
+        }
+        if self.filter_form_open {
+            self.close_filter_form();
+            return true;
+        }
+        if self.cmd_palette_open {
+            self.cmd_palette_open = false;
+            return true;
+        }
+        if self.ai_menu_open {
+            self.ai_menu_open = false;
+            return true;
+        }
+        if self.prefill_menu_open {
+            self.prefill_menu_open = false;
+            return true;
+        }
+        if self.filter_menu_id.take().is_some() {
+            return true;
+        }
+        if self.settings_open {
+            self.request_close_settings();
+            return true;
+        }
+        false
     }
 
     // --- Unsaved changes guard for explicit-save editors (#35) ---

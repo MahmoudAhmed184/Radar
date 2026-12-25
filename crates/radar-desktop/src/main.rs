@@ -5,7 +5,7 @@ use radar_desktop::ui::theme::tray_icon_rgba;
 use radar_desktop::{DesktopEngine, RuneNotificationTraySink, SecretStore};
 use radar_storage::DesktopStore;
 use rune::{
-    App, AppSpec, Key, KeyEvent, QuitReason, QuitResponse, Titlebar, Tray, TrayEvent, TrayItem,
+    App, AppSpec, KeyEvent, QuitReason, QuitResponse, Titlebar, Tray, TrayEvent, TrayItem,
     TraySpec, Tx,
 };
 use rune_notify::{Click, Identity};
@@ -29,98 +29,7 @@ fn init_app_state() -> AppState {
 }
 
 fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
-    if rune_kit::shell::is_sidebar_toggle(ev) {
-        s.toggle_sidebar();
-        return true;
-    }
-    match ev.key {
-        Key::Command('w') => {
-            s.flush_active_note();
-            tx.close_window();
-            return true;
-        }
-        Key::Command('q') => {
-            tx.request_quit();
-            return true;
-        }
-        Key::Command('k') => {
-            s.cmd_query = rune::TextEdit::new("");
-            s.cmd_palette_open = !s.cmd_palette_open;
-            return true;
-        }
-        Key::Command(',') => {
-            s.open_settings(SettingsTab::Appearance);
-            return true;
-        }
-        Key::Command('n') => {
-            s.open_new_filter();
-            return true;
-        }
-        _ => {}
-    }
-
-    // Single-key reading shortcuts apply only when no modal/menu/input is capturing typing.
-    if s.has_open_modal()
-        || s.prefill_menu_open
-        || s.filter_menu_id.is_some()
-        || s.search_query.focused
-        || s.applications_search_query.focused
-        || s.inline_editor_focused
-        || s.note_editor.focused
-    {
-        return false;
-    }
-    match &ev.key {
-        Key::Text(ch) if ch.eq_ignore_ascii_case("a") => {
-            if ev.mods.ctrl || ev.mods.alt || ev.mods.cmd || ev.mods.logo || ev.mods.shift {
-                return false;
-            }
-            if !matches!(
-                s.sidebar_view,
-                radar_desktop::ui::state::SidebarView::Inbox
-                    | radar_desktop::ui::state::SidebarView::Bookmarked
-                    | radar_desktop::ui::state::SidebarView::Tracked
-            ) {
-                return false;
-            }
-            if let Some(id) = s.selected_job_id {
-                s.trigger_prefill(id);
-                return true;
-            }
-            false
-        }
-        Key::Text(ch) if ch.eq_ignore_ascii_case("j") => {
-            s.move_selection(1);
-            true
-        }
-        Key::Text(ch) if ch.eq_ignore_ascii_case("k") => {
-            s.move_selection(-1);
-            true
-        }
-        Key::Text(ch) if ch.eq_ignore_ascii_case("b") => {
-            if let Some(id) = s.selected_job_id {
-                s.toggle_job_bookmarked(id);
-                return true;
-            }
-            false
-        }
-        Key::Text(ch) if ch.eq_ignore_ascii_case("t") => {
-            // Ignore `T` when any modifier key is held or no job is selected (#18).
-            if ev.mods.ctrl || ev.mods.alt || ev.mods.cmd || ev.mods.logo || ev.mods.shift {
-                return false;
-            }
-            if let Some(id) = s.selected_job_id {
-                s.toggle_job_tracked(id);
-                return true;
-            }
-            false
-        }
-        Key::Text(ch) if ch.eq_ignore_ascii_case("o") => {
-            s.open_selected_job();
-            true
-        }
-        _ => false,
-    }
+    radar_desktop::ui::handle_key(s, ev, tx)
 }
 
 fn on_quit_request(s: &mut AppState, reason: QuitReason, _: &mut Tx) -> QuitResponse {
@@ -323,6 +232,21 @@ fn main() {
                 s.theme_mode = ThemeMode::Light;
                 s.settings_open = false;
                 s.filter_form_open = false;
+            }),
+            ("inbox-ai-menu", |s: &mut AppState| {
+                s.seed_demo_data();
+                s.settings_open = false;
+                s.filter_form_open = false;
+                s.cmd_palette_open = false;
+                s.ai_menu_open = true;
+            }),
+            ("inbox-ai-menu-light", |s: &mut AppState| {
+                s.seed_demo_data();
+                s.theme_mode = ThemeMode::Light;
+                s.settings_open = false;
+                s.filter_form_open = false;
+                s.cmd_palette_open = false;
+                s.ai_menu_open = true;
             }),
             ("inbox-notes", |s: &mut AppState| {
                 s.seed_demo_data();
@@ -764,6 +688,21 @@ fn main() {
                 s.seed_demo_data();
                 s.theme_mode = ThemeMode::Light;
                 s.open_settings(SettingsTab::Drafting);
+            }),
+            ("settings-tpl-editor", |s: &mut AppState| {
+                s.seed_demo_data();
+                s.open_settings(SettingsTab::Drafting);
+                if let Some(id) = s.prompt_templates.first().map(|t| t.id) {
+                    s.open_edit_template_editor(id);
+                }
+            }),
+            ("settings-tpl-editor-light", |s: &mut AppState| {
+                s.seed_demo_data();
+                s.theme_mode = ThemeMode::Light;
+                s.open_settings(SettingsTab::Drafting);
+                if let Some(id) = s.prompt_templates.first().map(|t| t.id) {
+                    s.open_edit_template_editor(id);
+                }
             }),
             ("settings-templates", |s: &mut AppState| {
                 s.seed_demo_data();

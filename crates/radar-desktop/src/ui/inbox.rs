@@ -924,7 +924,7 @@ pub fn view(
                 .key("track-job-btn")
         };
 
-        // Reading pane top bar: [tile] Platform on left + optional draft badge + Track + Refresh details + Propose + Open on right.
+        // Reading pane top bar: [tile] Platform on left + optional draft badge + Track + Refresh details + Prefill + AI + Open on right.
         let mut detail_top = row()
             .key("detail-top-bar")
             .w_full()
@@ -993,20 +993,15 @@ pub fn view(
                 k,
                 layer,
             ))
+            .child(crate::ui::settings_ai::ai_split_button(
+                s, item_id, k, layer,
+            ))
             .child(
-                Button::new("Propose")
-                    .icon(&ic::PENCIL_LINE)
-                    .variant(ButtonVariant::Neutral)
+                IconButton::new(&ic::SQUARE_ARROW_TOP_RIGHT)
+                    .variant(IconButtonVariant::Ghost)
                     .control_size(ControlSize::Regular)
-                    .on_press(move |st: &mut AppState| st.open_composer_for_job(item_id))
-                    .build(k)
-                    .key("draft-proposal-btn"),
-            )
-            .child(
-                Button::new("Open")
-                    .icon(&ic::SQUARE_ARROW_TOP_RIGHT)
-                    .variant(ButtonVariant::Contrast)
-                    .control_size(ControlSize::Regular)
+                    .label("Open in browser")
+                    .help("Open in browser (O)")
                     .on_press(move |st: &mut AppState| {
                         if let Err(err) = st.url_launcher.open_url(&open_url) {
                             st.push_toast(err, None);

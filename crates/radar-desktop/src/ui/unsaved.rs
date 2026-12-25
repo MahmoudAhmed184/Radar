@@ -138,6 +138,7 @@ pub struct SystemPromptSnapshot {
 pub struct PromptTemplateSnapshot {
     pub name: String,
     pub category: String,
+    pub system_prompt_id: Option<i64>,
     pub body: String,
 }
 

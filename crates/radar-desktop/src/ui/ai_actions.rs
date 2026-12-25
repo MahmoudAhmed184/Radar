@@ -1,4 +1,7 @@
-use crate::actions::{BridgeDispatchResult, apply_bridge_fallback, dispatch_bridge_with_fallback};
+use crate::actions::{
+    BridgeDispatchResult, ClipboardPromptActionSink, PromptActionRequest, PromptActionSink,
+    apply_bridge_fallback, dispatch_bridge_with_fallback,
+};
 use crate::ui::state::{
     AppState, InFlightDraftMeta, PromptTemplateEditorState, ProposalComposerState,
     SystemPromptEditorState,
@@ -9,8 +12,9 @@ use crate::ui::unsaved::{
 use chrono::Utc;
 use radar_core::{
     BridgeTarget, DEFAULT_GEMINI_MODEL_ID, DraftStatus, ExecutionMode, GeminiRequest,
-    MAX_STYLE_EXAMPLES, ProposalDraft, ProposalRecord, build_bridge_prompt, generate_with_gemini,
-    render_prompt_with_examples, select_style_examples, test_gemini_connection,
+    MAX_STYLE_EXAMPLES, PromptTemplate, ProposalDraft, ProposalRecord, build_bridge_prompt,
+    generate_with_gemini, render_prompt, render_prompt_with_examples, select_style_examples,
+    test_gemini_connection,
 };
 use rune::TextEdit;
 
@@ -277,37 +281,93 @@ impl AppState {
         self.recompute_composer_preview();
     }
 
-    pub fn recompute_composer_preview(&mut self) {
-        let Some(ref comp) = self.composer else {
+    pub fn active_prompt_template(&self) -> Option<&PromptTemplate> {
+        self.last_used_template_id
+            .and_then(|tid| self.prompt_templates.iter().find(|t| t.id == tid))
+            .or_else(|| self.prompt_templates.first())
+    }
+
+    /// Resolves `(effective_system_prompt_id, prompt_text)` for `tpl`:
+    /// uses `tpl.system_prompt_id` if present and still valid, else falls back to the active
+    /// default system prompt (`is_default == true`), else `(None, "")` (#21).
+    pub fn resolve_effective_system_prompt(&self, tpl: &PromptTemplate) -> (Option<i64>, String) {
+        if let Some(sid) = tpl.system_prompt_id
+            && let Some(sp) = self.system_prompts.iter().find(|p| p.id == sid)
+        {
+            return (Some(sp.id), sp.prompt_text.clone());
+        }
+        if let Some(sp) = self.system_prompts.iter().find(|p| p.is_default) {
+            return (Some(sp.id), sp.prompt_text.clone());
+        }
+        (None, String::new())
+    }
+
+    /// Runs the active prompt template (or opens Add template if zero templates exist) (#21).
+    pub fn trigger_active_ai_prompt(&mut self, job_id: i64) {
+        self.ai_menu_open = false;
+        let Some(tid) = self.active_prompt_template().map(|t| t.id) else {
+            self.open_new_template_editor();
             return;
         };
-        let Some(job) = self.jobs.iter().find(|j| j.id == comp.job_id) else {
+        self.run_prompt_template_for_job(job_id, tid);
+    }
+
+    /// Selects `template_id` as active (persisting `sync_state.last_used_template_id`), renders
+    /// via `radar_core::render_prompt`, and hands `{ system, user }` + effective `system_prompt_id`
+    /// to `PromptActionSink`. Leaves `is_read`, `is_bookmarked`, and `is_applied` untouched (#21).
+    pub fn run_prompt_template_for_job(&mut self, job_id: i64, template_id: i64) {
+        self.ai_menu_open = false;
+        let Some(tpl) = self
+            .prompt_templates
+            .iter()
+            .find(|t| t.id == template_id)
+            .cloned()
+        else {
+            self.push_toast("Prompt template not found", None);
             return;
         };
-        let sys_text = comp
-            .system_prompt_id
-            .and_then(|id| self.system_prompts.iter().find(|p| p.id == id))
-            .map(|p| p.prompt_text.as_str())
-            .unwrap_or("");
-        let tpl_body = comp
-            .template_id
-            .and_then(|id| self.prompt_templates.iter().find(|t| t.id == id))
-            .map(|t| t.body.as_str())
-            .unwrap_or("{title}\n\n{description}");
-        let examples: Vec<&ProposalRecord> = if comp.include_past_proposals {
-            comp.selected_example_ids
-                .iter()
-                .filter_map(|id| self.sent_applications.iter().find(|p| p.id == *id))
-                .collect()
+        let Some(job) = self.jobs.iter().find(|j| j.id == job_id).cloned() else {
+            return;
+        };
+
+        // Persist last-used template selection.
+        self.last_used_template_id = Some(template_id);
+        if let Some(engine) = &self.engine
+            && let Err(err) = engine.store.set_last_used_template_id(Some(template_id))
+        {
+            tracing::warn!(template_id, error = %err, "failed to persist last_used_template_id");
+        }
+
+        let (effective_sys_id, sys_text) = self.resolve_effective_system_prompt(&tpl);
+        let rendered = render_prompt(&sys_text, &tpl.body, &job.job);
+        let req = PromptActionRequest {
+            job_id,
+            template_id,
+            system_prompt_id: effective_sys_id,
+            rendered: &rendered,
+        };
+        let outcome = if let Some(sink) = self.prompt_action_sink.clone() {
+            sink.execute(&req)
         } else {
-            Vec::new()
+            let sink = ClipboardPromptActionSink::new(self.clipboard.as_ref());
+            sink.execute(&req)
         };
-        let rendered = render_prompt_with_examples(sys_text, tpl_body, &job.job, &examples);
-        let bridge_payload = build_bridge_prompt(&rendered);
+        match outcome {
+            Ok(()) => self.push_toast(format!("Copied rendered prompt: {}", tpl.name), None),
+            Err(err) => self.push_toast(format!("Failed to copy prompt: {err}"), None),
+        }
+    }
+
+    pub fn recompute_composer_preview(&mut self) {
+        let Some((_, _, bridge_text, original_chars, was_truncated)) =
+            self.current_composer_rendered()
+        else {
+            return;
+        };
         if let Some(c) = self.composer.as_mut() {
-            c.preview_prompt = bridge_payload.text;
-            c.preview_original_chars = bridge_payload.original_chars;
-            c.preview_was_truncated = bridge_payload.was_truncated;
+            c.preview_prompt = bridge_text;
+            c.preview_original_chars = original_chars;
+            c.preview_was_truncated = was_truncated;
         }
     }
 
@@ -1162,8 +1222,27 @@ impl AppState {
         let name = ed.name.text.trim().to_string();
         let body = ed.body.text.trim().to_string();
         let is_default = ed.is_default;
-        if name.is_empty() || body.is_empty() {
-            let msg = "Both name and instructions are required.".to_string();
+        if name.is_empty() {
+            let msg = "System prompt name is required.".to_string();
+            if let Some(e) = self.sys_prompt_editor.as_mut() {
+                e.error = Some(msg.clone());
+            }
+            return Err(msg);
+        }
+        if body.is_empty() {
+            let msg = "System prompt instructions are required.".to_string();
+            if let Some(e) = self.sys_prompt_editor.as_mut() {
+                e.error = Some(msg.clone());
+            }
+            return Err(msg);
+        }
+        // Case-insensitive duplicate check ignoring the edited row's own ID (recasing succeeds).
+        if self
+            .system_prompts
+            .iter()
+            .any(|sp| Some(sp.id) != id && sp.name.eq_ignore_ascii_case(&name))
+        {
+            let msg = "A system prompt with that name already exists.".to_string();
             if let Some(e) = self.sys_prompt_editor.as_mut() {
                 e.error = Some(msg.clone());
             }
@@ -1225,22 +1304,66 @@ impl AppState {
 
     pub fn set_default_system_prompt(&mut self, id: i64) {
         if let Some(engine) = &self.engine {
-            let _ = engine.store.set_default_system_prompt(id);
+            if let Err(err) = engine.store.set_default_system_prompt(id) {
+                self.push_toast(err.to_string(), None);
+                return;
+            }
             self.reload_ai_from_store();
-        } else {
+        } else if self.system_prompts.iter().any(|sp| sp.id == id) {
             for sp in &mut self.system_prompts {
                 sp.is_default = sp.id == id;
             }
         }
     }
 
+    pub fn request_delete_system_prompt(&mut self, id: i64) {
+        let Some(sp) = self.system_prompts.iter().find(|p| p.id == id) else {
+            return;
+        };
+        if sp.is_default {
+            self.push_toast(
+                "Mark another system prompt as default before deleting this one.",
+                None,
+            );
+            return;
+        }
+        self.confirm_delete_system_prompt = Some((id, sp.name.clone()));
+    }
+
+    pub fn confirm_delete_system_prompt_now(&mut self) {
+        let Some((id, _)) = self.confirm_delete_system_prompt.take() else {
+            return;
+        };
+        self.delete_system_prompt(id);
+    }
+
     pub fn delete_system_prompt(&mut self, id: i64) {
+        if self
+            .system_prompts
+            .iter()
+            .any(|p| p.id == id && p.is_default)
+        {
+            self.push_toast(
+                "Cannot delete the active default system prompt. Mark another system prompt as default first.",
+                None,
+            );
+            return;
+        }
         if let Some(engine) = &self.engine {
-            let _ = engine.store.delete_system_prompt(id);
+            if let Err(err) = engine.store.delete_system_prompt(id) {
+                self.push_toast(err.to_string(), None);
+                return;
+            }
             self.reload_ai_from_store();
         } else {
             self.system_prompts.retain(|s| s.id != id);
+            for tpl in &mut self.prompt_templates {
+                if tpl.system_prompt_id == Some(id) {
+                    tpl.system_prompt_id = None;
+                }
+            }
         }
+        self.push_toast("System prompt deleted", None);
     }
 
     pub fn request_close_template_editor(&mut self) {
@@ -1269,12 +1392,15 @@ impl AppState {
         let snap = PromptTemplateSnapshot {
             name: String::new(),
             category: String::new(),
+            system_prompt_id: None,
             body: String::new(),
         };
+        self.tpl_editor_sys_select = rune_kit::SelectState::default();
         self.tpl_editor = Some(PromptTemplateEditorState {
             id: None,
             name: TextEdit::new(""),
             category: TextEdit::new(""),
+            system_prompt_id: None,
             body: TextEdit::new(""),
             error: None,
             dirty: DirtyEditor::new(snap),
@@ -1297,15 +1423,21 @@ impl AppState {
             return;
         };
         let cat = tpl.category.as_deref().unwrap_or("");
+        let sys_id = tpl
+            .system_prompt_id
+            .filter(|sid| self.system_prompts.iter().any(|p| p.id == *sid));
         let snap = PromptTemplateSnapshot {
             name: tpl.name.trim().to_string(),
             category: cat.trim().to_string(),
+            system_prompt_id: sys_id,
             body: tpl.body.trim().to_string(),
         };
+        self.tpl_editor_sys_select = rune_kit::SelectState::default();
         self.tpl_editor = Some(PromptTemplateEditorState {
             id: Some(tpl.id),
             name: TextEdit::new(&tpl.name),
             category: TextEdit::new(cat),
+            system_prompt_id: sys_id,
             body: TextEdit::new(&tpl.body),
             error: None,
             dirty: DirtyEditor::new(snap),
@@ -1317,12 +1449,8 @@ impl AppState {
             return;
         };
         let token = format!("{{{placeholder}}}");
-        let mut next = ed.body.text.clone();
-        if !next.is_empty() && !next.ends_with([' ', '\n']) {
-            next.push(' ');
-        }
-        next.push_str(&token);
-        ed.body = TextEdit::new(&next);
+        // Insert at the active cursor or replace selection when Rune exposes caret state (#21).
+        ed.body.insert(&token);
     }
 
     pub fn save_template_editor(&mut self) {
@@ -1337,9 +1465,29 @@ impl AppState {
         let name = ed.name.text.trim().to_string();
         let category = ed.category.text.trim().to_string();
         let cat_opt = (!category.is_empty()).then_some(category.as_str());
+        let sys_prompt_id = ed.system_prompt_id;
         let body = ed.body.text.trim().to_string();
-        if name.is_empty() || body.is_empty() {
-            let msg = "Both template name and body are required.".to_string();
+        if name.is_empty() {
+            let msg = "Template name is required.".to_string();
+            if let Some(e) = self.tpl_editor.as_mut() {
+                e.error = Some(msg.clone());
+            }
+            return Err(msg);
+        }
+        if body.is_empty() {
+            let msg = "Template body is required.".to_string();
+            if let Some(e) = self.tpl_editor.as_mut() {
+                e.error = Some(msg.clone());
+            }
+            return Err(msg);
+        }
+        // Case-insensitive duplicate check ignoring the edited row's own ID (recasing succeeds).
+        if self
+            .prompt_templates
+            .iter()
+            .any(|t| Some(t.id) != id && t.name.eq_ignore_ascii_case(&name))
+        {
+            let msg = "A prompt template with that name already exists.".to_string();
             if let Some(e) = self.tpl_editor.as_mut() {
                 e.error = Some(msg.clone());
             }
@@ -1347,12 +1495,16 @@ impl AppState {
         }
         if let Some(engine) = &self.engine {
             let res = match id {
-                Some(existing) => engine
-                    .store
-                    .update_prompt_template(existing, &name, cat_opt, &body, None),
+                Some(existing) => engine.store.update_prompt_template(
+                    existing,
+                    &name,
+                    cat_opt,
+                    &body,
+                    sys_prompt_id,
+                ),
                 None => engine
                     .store
-                    .create_prompt_template(&name, cat_opt, &body, None)
+                    .create_prompt_template(&name, cat_opt, &body, sys_prompt_id)
                     .map(|_| ()),
             };
             if let Err(err) = res {
@@ -1369,6 +1521,7 @@ impl AppState {
             slot.name = name;
             slot.category = cat_opt.map(ToOwned::to_owned);
             slot.body = body;
+            slot.system_prompt_id = sys_prompt_id;
             slot.updated_at = Utc::now();
         } else {
             let next_id = self
@@ -1383,7 +1536,7 @@ impl AppState {
                 name,
                 category: cat_opt.map(ToOwned::to_owned),
                 body,
-                system_prompt_id: None,
+                system_prompt_id: sys_prompt_id,
                 updated_at: Utc::now(),
             });
         }
@@ -1399,20 +1552,50 @@ impl AppState {
         Ok(())
     }
 
+    pub fn request_delete_prompt_template(&mut self, id: i64) {
+        let Some(tpl) = self.prompt_templates.iter().find(|t| t.id == id) else {
+            return;
+        };
+        self.confirm_delete_prompt_template = Some((id, tpl.name.clone()));
+    }
+
+    pub fn confirm_delete_prompt_template_now(&mut self) {
+        let Some((id, _)) = self.confirm_delete_prompt_template.take() else {
+            return;
+        };
+        self.delete_prompt_template(id);
+    }
+
     pub fn delete_prompt_template(&mut self, id: i64) {
         if let Some(engine) = &self.engine {
-            let _ = engine.store.delete_prompt_template(id);
+            if let Err(err) = engine.store.delete_prompt_template(id) {
+                self.push_toast(err.to_string(), None);
+                return;
+            }
             self.reload_ai_from_store();
         } else {
             self.prompt_templates.retain(|t| t.id != id);
+            if self.last_used_template_id == Some(id) {
+                self.last_used_template_id = None;
+            }
         }
+        self.push_toast("Prompt template deleted", None);
     }
 
     pub fn restore_default_prompts_now(&mut self) {
         if let Some(engine) = &self.engine {
-            let count = engine.store.restore_default_prompts().unwrap_or(0);
-            self.reload_ai_from_store();
-            self.push_toast(format!("Restored {count} default prompt item(s)"), None);
+            match engine.store.restore_default_prompts() {
+                Ok(0) => {
+                    self.push_toast("All default prompts are already present", None);
+                }
+                Ok(count) => {
+                    self.reload_ai_from_store();
+                    self.push_toast(format!("Restored {count} default prompt item(s)"), None);
+                }
+                Err(err) => {
+                    self.push_toast(format!("Failed to restore defaults: {err}"), None);
+                }
+            }
         }
     }
 }
