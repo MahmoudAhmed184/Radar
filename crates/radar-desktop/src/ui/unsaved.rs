@@ -85,6 +85,7 @@ pub enum UnsavedEditorKind {
     PromptTemplate,
     DefaultTemplate,
     PrefillSettings,
+    Persona,
 }
 
 impl UnsavedEditorKind {
@@ -95,6 +96,7 @@ impl UnsavedEditorKind {
             UnsavedEditorKind::PromptTemplate => "this prompt template",
             UnsavedEditorKind::DefaultTemplate => "this Prefill template",
             UnsavedEditorKind::PrefillSettings => "Prefill pricing & delivery settings",
+            UnsavedEditorKind::Persona => "this persona",
         }
     }
 }
@@ -242,6 +244,8 @@ mod tests {
             prompt_template_id: Some(1),
             prompt_snapshot: Some("prompt".into()),
             style_example_ids: vec![],
+            persona_id: None,
+            persona_name: None,
             user_edited: false,
         });
         s.composer.as_mut().unwrap().generating = true;
@@ -277,6 +281,8 @@ mod tests {
             prompt_template_id: Some(1),
             prompt_snapshot: Some("prompt".into()),
             style_example_ids: vec![],
+            persona_id: None,
+            persona_name: None,
             user_edited: false,
         });
         *s.bridge_async_result.lock().unwrap() = Some((

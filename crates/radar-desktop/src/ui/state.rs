@@ -13,7 +13,9 @@ use crate::sync_client::validate_server_url;
 use crate::ui::prefill::{
     PrefillAlreadyAppliedDialog, PrefillAsyncResult, PrefillOverwriteDialog, PrefillPreviewState,
 };
-use crate::ui::settings_templates::{DefaultTemplateEditorState, PrefillPricingSnapshot};
+use crate::ui::settings_templates::{
+    DefaultTemplateEditorState, PersonaEditorState, PrefillPricingSnapshot,
+};
 use crate::ui::unsaved::{
     DirtyEditor, PendingAction, ProfileSnapshot, PromptTemplateSnapshot, SystemPromptSnapshot,
     UnsavedChangesDialog, UnsavedEditorKind,
@@ -245,6 +247,7 @@ pub struct ProposalComposerState {
     pub bridge_target: BridgeTarget,
     pub system_prompt_id: Option<i64>,
     pub template_id: Option<i64>,
+    pub persona_id: Option<String>,
     pub include_style_examples: bool,
     pub selected_example_ids: Vec<i64>,
     pub body: TextEdit,
@@ -273,6 +276,8 @@ pub struct InFlightDraftMeta {
     pub prompt_template_id: Option<i64>,
     pub prompt_snapshot: Option<String>,
     pub style_example_ids: Vec<i64>,
+    pub persona_id: Option<String>,
+    pub persona_name: Option<String>,
     pub user_edited: bool,
 }
 
@@ -685,6 +690,7 @@ pub struct AppState {
     pub composer: Option<ProposalComposerState>,
     pub composer_sys_select: SelectState,
     pub composer_tpl_select: SelectState,
+    pub composer_persona_select: SelectState,
     pub gemini_privacy_dialog_open: bool,
     pub pending_gemini_key_save: Option<String>,
     pub gemini_key_configured: bool,
@@ -733,6 +739,11 @@ pub struct AppState {
     pub file_dialog: Arc<dyn FileDialogPort>,
     storage_async_results: Arc<Mutex<Vec<StorageAsyncEvent>>>,
 
+    // Named freelancer personas (#31)
+    pub personas: Vec<radar_core::FreelancerPersona>,
+    pub persona_editor: Option<PersonaEditorState>,
+    pub persona_error: Option<String>,
+
     // Prefill & static default templates (#19, #32, ADR 0001 C2/C3/C5/C9)
     pub default_templates: Vec<DefaultTemplate>,
     pub default_tpl_editor: Option<DefaultTemplateEditorState>,
@@ -753,7 +764,7 @@ pub struct AppState {
 /// Completed background task results for Settings -> Storage Data actions (#28).
 pub(crate) enum StorageAsyncEvent {
     ExportSettingsResult(Result<std::path::PathBuf, String>),
-    ImportFileLoaded(Result<Option<(SettingsExport, SettingsImportPreview)>, String>),
+    ImportFileLoaded(Box<Result<Option<(SettingsExport, SettingsImportPreview)>, String>>),
     DesktopBackupFinished(Result<(std::path::PathBuf, u64), String>),
     ServerBackupFinished(Result<(std::path::PathBuf, u64), String>),
 }
@@ -892,6 +903,7 @@ impl AppState {
             composer: None,
             composer_sys_select: SelectState::default(),
             composer_tpl_select: SelectState::default(),
+            composer_persona_select: SelectState::default(),
             gemini_privacy_dialog_open: false,
             pending_gemini_key_save: None,
             gemini_key_configured: false,
@@ -935,6 +947,9 @@ impl AppState {
             server_backup_in_flight: false,
             file_dialog: Arc::new(SystemFileDialog),
             storage_async_results: Arc::new(Mutex::new(Vec::new())),
+            personas: Vec::new(),
+            persona_editor: None,
+            persona_error: None,
             default_templates: Vec::new(),
             default_tpl_editor: None,
             confirm_delete_default_template: None,
@@ -1250,6 +1265,32 @@ impl AppState {
                 created_at: now - Duration::days(3),
                 updated_at: now - Duration::days(3),
             });
+        }
+        if self.personas.is_empty() {
+            self.personas = vec![
+                radar_core::FreelancerPersona {
+                    id: "11111111-1111-4111-8111-111111111111".into(),
+                    name: "Default".into(),
+                    experience: "مهندس برمجيات متخصص في Rust وقواعد البيانات وبناء إضافات المتصفح.".into(),
+                    portfolio: "https://github.com/MahmoudAhmed184".into(),
+                    tone: "مباشر وواضح وعملي دون حشو.".into(),
+                    language: radar_core::PersonaLanguage::Ar,
+                    is_default: true,
+                    created_at: now - Duration::days(3),
+                    updated_at: now - Duration::days(1),
+                },
+                radar_core::FreelancerPersona {
+                    id: "22222222-2222-4222-8222-222222222222".into(),
+                    name: "Rust & Extensions".into(),
+                    experience: "Built production Rust CLI/API tools, SQLite FTS5 apps, and MV3 browser extensions.".into(),
+                    portfolio: "https://github.com/MahmoudAhmed184/Radar".into(),
+                    tone: "Concise, technical, and milestone-focused.".into(),
+                    language: radar_core::PersonaLanguage::En,
+                    is_default: false,
+                    created_at: now - Duration::days(2),
+                    updated_at: now - Duration::hours(6),
+                },
+            ];
         }
         if self.all_drafts.is_empty() {
             self.all_drafts.push(ProposalDraft {
@@ -1729,6 +1770,7 @@ impl AppState {
             || self.confirm_delete_system_prompt.is_some()
             || self.confirm_delete_prompt_template.is_some()
             || self.default_tpl_editor.is_some()
+            || self.persona_editor.is_some()
             || self.confirm_delete_default_template.is_some()
             || self.prefill_preview.is_some()
             || self.prefill_already_applied.is_some()
@@ -1794,6 +1836,10 @@ impl AppState {
             self.request_close_default_template_editor();
             return true;
         }
+        if self.persona_editor.is_some() {
+            self.request_close_persona_editor();
+            return true;
+        }
         if self.composer.is_some() {
             self.close_composer();
             return true;
@@ -1851,6 +1897,8 @@ impl AppState {
             Some(UnsavedEditorKind::PromptTemplate)
         } else if self.is_default_template_dirty() {
             Some(UnsavedEditorKind::DefaultTemplate)
+        } else if self.is_persona_editor_dirty() {
+            Some(UnsavedEditorKind::Persona)
         } else if self.is_prefill_settings_dirty() {
             Some(UnsavedEditorKind::PrefillSettings)
         } else if self.is_filter_draft_dirty() {
@@ -1899,6 +1947,11 @@ impl AppState {
                     ed.discard_to_snapshot();
                 }
             }
+            UnsavedEditorKind::Persona => {
+                if let Some(ed) = self.persona_editor.as_mut() {
+                    ed.discard_to_snapshot();
+                }
+            }
             UnsavedEditorKind::PrefillSettings => {
                 self.discard_prefill_settings();
             }
@@ -1917,6 +1970,7 @@ impl AppState {
             UnsavedEditorKind::SystemPrompt => self.try_save_system_prompt_editor(),
             UnsavedEditorKind::PromptTemplate => self.try_save_template_editor(),
             UnsavedEditorKind::DefaultTemplate => self.try_save_default_template_editor(),
+            UnsavedEditorKind::Persona => self.try_save_persona_editor(),
             UnsavedEditorKind::PrefillSettings => self.try_save_prefill_settings(),
         };
         match result {
@@ -1938,6 +1992,11 @@ impl AppState {
                         ed.error = Some(msg);
                     }
                 }
+                UnsavedEditorKind::Persona => {
+                    if let Some(ed) = self.persona_editor.as_mut() {
+                        ed.error = Some(msg);
+                    }
+                }
                 UnsavedEditorKind::PrefillSettings => {
                     self.prefill_settings_error = Some(msg);
                 }
@@ -1952,6 +2011,7 @@ impl AppState {
                 UnsavedEditorKind::SystemPrompt => self.sys_prompt_editor = None,
                 UnsavedEditorKind::PromptTemplate => self.tpl_editor = None,
                 UnsavedEditorKind::DefaultTemplate => self.default_tpl_editor = None,
+                UnsavedEditorKind::Persona => self.persona_editor = None,
                 UnsavedEditorKind::PrefillSettings => self.settings_open = false,
             },
             PendingAction::SwitchSettingsTab(tab) => {
@@ -1959,6 +2019,7 @@ impl AppState {
                     UnsavedEditorKind::SystemPrompt => self.sys_prompt_editor = None,
                     UnsavedEditorKind::PromptTemplate => self.tpl_editor = None,
                     UnsavedEditorKind::DefaultTemplate => self.default_tpl_editor = None,
+                    UnsavedEditorKind::Persona => self.persona_editor = None,
                     UnsavedEditorKind::PrefillSettings => {}
                     UnsavedEditorKind::FilterProfile => self.close_filter_form_force(),
                 }
@@ -1978,6 +2039,10 @@ impl AppState {
                     }
                     UnsavedEditorKind::DefaultTemplate => {
                         self.default_tpl_editor = None;
+                        self.settings_open = false;
+                    }
+                    UnsavedEditorKind::Persona => {
+                        self.persona_editor = None;
                         self.settings_open = false;
                     }
                     UnsavedEditorKind::PrefillSettings => {
@@ -2015,6 +2080,13 @@ impl AppState {
                         self.open_edit_default_template_editor_force(tid);
                     }
                 }
+                UnsavedEditorKind::Persona => {
+                    if id == "new" {
+                        self.open_new_persona_editor_force();
+                    } else {
+                        self.open_edit_persona_editor_force(&id);
+                    }
+                }
                 UnsavedEditorKind::PrefillSettings => {}
             },
             PendingAction::QuitApp => {
@@ -2031,6 +2103,7 @@ impl AppState {
                 UnsavedEditorKind::SystemPrompt
                 | UnsavedEditorKind::PromptTemplate
                 | UnsavedEditorKind::DefaultTemplate
+                | UnsavedEditorKind::Persona
                 | UnsavedEditorKind::PrefillSettings => {
                     self.open_unsaved_dialog(editor, PendingAction::CloseModal);
                     return;
@@ -2051,6 +2124,7 @@ impl AppState {
                 UnsavedEditorKind::SystemPrompt
                     | UnsavedEditorKind::PromptTemplate
                     | UnsavedEditorKind::DefaultTemplate
+                    | UnsavedEditorKind::Persona
                     | UnsavedEditorKind::PrefillSettings
             )
         {
@@ -3716,23 +3790,25 @@ impl AppState {
             .spawn(move || {
                 let picked = dialog.pick_open_file("Import Radar settings", "JSON files", "json");
                 let ev = match picked {
-                    Ok(None) => StorageAsyncEvent::ImportFileLoaded(Ok(None)),
-                    Err(err) => StorageAsyncEvent::ImportFileLoaded(Err(err)),
+                    Ok(None) => StorageAsyncEvent::ImportFileLoaded(Box::new(Ok(None))),
+                    Err(err) => StorageAsyncEvent::ImportFileLoaded(Box::new(Err(err))),
                     Ok(Some(path)) => match std::fs::read(&path) {
                         Ok(bytes) => match parse_settings_import_json(&bytes) {
                             Ok(export) => match engine.store.preview_settings_import(&export) {
-                                Ok(preview) => {
-                                    StorageAsyncEvent::ImportFileLoaded(Ok(Some((export, preview))))
-                                }
-                                Err(err) => {
-                                    StorageAsyncEvent::ImportFileLoaded(Err(err.to_string()))
-                                }
+                                Ok(preview) => StorageAsyncEvent::ImportFileLoaded(Box::new(Ok(
+                                    Some((export, preview)),
+                                ))),
+                                Err(err) => StorageAsyncEvent::ImportFileLoaded(Box::new(Err(
+                                    err.to_string()
+                                ))),
                             },
-                            Err(err) => StorageAsyncEvent::ImportFileLoaded(Err(err.to_string())),
+                            Err(err) => {
+                                StorageAsyncEvent::ImportFileLoaded(Box::new(Err(err.to_string())))
+                            }
                         },
-                        Err(err) => StorageAsyncEvent::ImportFileLoaded(Err(format!(
+                        Err(err) => StorageAsyncEvent::ImportFileLoaded(Box::new(Err(format!(
                             "Failed to read settings file: {err}"
-                        ))),
+                        )))),
                     },
                 };
                 slot.lock().expect("storage async mutex").push(ev);
@@ -3761,6 +3837,7 @@ impl AppState {
                     self.sync_prefill_settings_from_store(prefill_cfg, true);
                 }
                 self.reload_from_store_immediate();
+                self.reload_ai_from_store();
                 let mode_label = match mode {
                     SettingsImportMode::Merge => "merged",
                     SettingsImportMode::Replace => "replaced",
@@ -3952,14 +4029,16 @@ impl AppState {
                 StorageAsyncEvent::ExportSettingsResult(Err(err)) => {
                     self.push_toast(format!("Settings export failed: {err}"), None);
                 }
-                StorageAsyncEvent::ImportFileLoaded(Ok(Some((export, preview)))) => {
-                    self.import_settings_mode = SettingsImportMode::Merge;
-                    self.pending_settings_import = Some((export, preview));
-                }
-                StorageAsyncEvent::ImportFileLoaded(Ok(None)) => {}
-                StorageAsyncEvent::ImportFileLoaded(Err(err)) => {
-                    self.push_toast(format!("Settings import failed: {err}"), None);
-                }
+                StorageAsyncEvent::ImportFileLoaded(res) => match *res {
+                    Ok(Some((export, preview))) => {
+                        self.import_settings_mode = SettingsImportMode::Merge;
+                        self.pending_settings_import = Some((export, preview));
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        self.push_toast(format!("Settings import failed: {err}"), None);
+                    }
+                },
                 StorageAsyncEvent::DesktopBackupFinished(Ok((path, _))) => {
                     self.desktop_backup_in_flight = false;
                     if !path.as_os_str().is_empty() {

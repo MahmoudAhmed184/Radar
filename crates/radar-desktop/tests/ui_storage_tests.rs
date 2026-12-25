@@ -150,6 +150,8 @@ fn import_settings_and_cleanup_dialogs_render_counts_and_modes() {
         filter_profiles: Vec::new(),
         price_position_pct: 0,
         extra_days: 0,
+        personas: Vec::new(),
+        default_persona_id: None,
     };
     s.pending_settings_import = Some((
         export,
@@ -161,6 +163,12 @@ fn import_settings_and_cleanup_dialogs_render_counts_and_modes() {
             merge_added_count: 2,
             replace_added_count: 3,
             replace_removed_count: 4,
+            incoming_persona_count: 2,
+            persona_merge_replaced_count: 1,
+            persona_merge_added_count: 1,
+            persona_replace_added_count: 2,
+            persona_replace_removed_count: 1,
+            persona_merge_exceeds_limit: false,
         },
     ));
     s.import_settings_mode = SettingsImportMode::Merge;
@@ -174,7 +182,7 @@ fn import_settings_and_cleanup_dialogs_render_counts_and_modes() {
     assert!(merge_txt.contains("2 added, 1 replaced"));
     tap(&mut rt, "import-mode-replace");
     let replace_txt = text_inside(&rt, "import-settings-dialog-body");
-    assert!(replace_txt.contains("3 imported, 4 local profiles removed"));
+    assert!(replace_txt.contains("3 profiles imported (4 removed)"));
     tap(&mut rt, "import-settings-cancel");
     assert!(rt.state.pending_settings_import.is_none());
 

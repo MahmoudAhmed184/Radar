@@ -70,6 +70,36 @@ fn template_select(s: &AppState, comp: &ProposalComposerState, k: &Kit, layer: &
         .build(k, layer)
 }
 
+fn persona_select(s: &AppState, comp: &ProposalComposerState, k: &Kit, layer: &mut Vec<El>) -> El {
+    let opts: Vec<SelectOption> = s
+        .personas
+        .iter()
+        .map(|p| {
+            let lang = p.language.as_str().to_ascii_uppercase();
+            let label = if p.is_default && !p.name.eq_ignore_ascii_case("default") {
+                format!("{} (Default · {lang})", p.name)
+            } else {
+                format!("{} ({lang})", p.name)
+            };
+            SelectOption::new(p.id.clone(), label)
+        })
+        .collect();
+    Select::options("composer-persona-select", opts)
+        .label("Persona")
+        .placeholder("Default persona")
+        .appearance(SelectAppearance::Field)
+        .control_size(ControlSize::Regular)
+        .fill()
+        .current(comp.persona_id.as_deref())
+        .open_state(&s.composer_persona_select, |st: &mut AppState| {
+            &mut st.composer_persona_select
+        })
+        .on_choose(|st: &mut AppState, id, _: &mut Tx| {
+            st.set_composer_persona(id.to_string());
+        })
+        .build(k, layer)
+}
+
 /// Renders the Propose modal bound to a single job.
 /// Non-empty drafts auto-save on close; errors surface as toast notifications.
 pub fn build_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
@@ -189,6 +219,17 @@ pub fn build_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
                     .build(k),
             ),
         );
+
+    let persona_row = (!s.personas.is_empty()).then(|| {
+        row().key("composer-persona-row").w_full().gap(12.0).child(
+            col().grow(1.0).min_w(0.0).child(
+                Field::new()
+                    .label("Persona (this draft only)")
+                    .control(persona_select(s, comp, k, layer))
+                    .build(k),
+            ),
+        )
+    });
 
     // Draft switcher when multiple drafts exist for this job.
     let job_drafts = s.drafts_for_job(comp.job_id);
@@ -418,6 +459,9 @@ pub fn build_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
         );
     }
     content = content.child(prompt_fields);
+    if let Some(p_row) = persona_row {
+        content = content.child(p_row);
+    }
     if let Some(sw) = switcher_row {
         content = content.child(sw);
     }

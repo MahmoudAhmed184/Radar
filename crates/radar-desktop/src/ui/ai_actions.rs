@@ -13,8 +13,8 @@ use chrono::Utc;
 use radar_core::{
     BridgeTarget, DEFAULT_GEMINI_MODEL_ID, DraftStatus, ExecutionMode, GeminiRequest,
     MAX_STYLE_EXAMPLES, PromptTemplate, ProposalDraft, ProposalRecord, build_bridge_prompt,
-    generate_with_gemini, render_prompt, render_prompt_with_examples, select_style_examples,
-    test_gemini_connection,
+    generate_with_gemini, render_prompt, render_prompt_with_examples_and_persona,
+    select_style_examples, test_gemini_connection,
 };
 use rune::TextEdit;
 
@@ -50,6 +50,10 @@ impl AppState {
         if let Ok(default_tpls) = engine.store.list_default_templates() {
             self.default_templates = default_tpls;
         }
+        if let Ok(personas) = engine.store.list_personas() {
+            self.personas = personas;
+        }
+        self.reconcile_composer_persona_selection();
         if let Ok(last_tpl) = engine.store.get_last_used_template_id() {
             self.last_used_template_id = last_tpl;
         }
@@ -116,32 +120,41 @@ impl AppState {
             .filter(|tid| self.prompt_templates.iter().any(|t| t.id == *tid))
             .or_else(|| self.prompt_templates.first().map(|t| t.id));
 
-        let (mode, bridge_target, sys_id, tpl_id, body_text, style_ids) = if let Some(ref d) = draft
-        {
-            let target = d
-                .provider
-                .as_deref()
-                .and_then(|p| p.parse::<BridgeTarget>().ok())
-                .unwrap_or(self.ai_settings.default_bridge_target);
-            (
-                d.execution_mode
-                    .unwrap_or(self.ai_settings.default_execution_mode),
-                target,
-                d.system_prompt_id.or(default_sys),
-                d.prompt_template_id.or(default_tpl),
-                d.draft_text.clone(),
-                d.style_example_ids.clone(),
-            )
-        } else {
-            (
-                self.ai_settings.default_execution_mode,
-                self.ai_settings.default_bridge_target,
-                default_sys,
-                default_tpl,
-                String::new(),
-                Vec::new(),
-            )
-        };
+        let default_persona_id = self.default_persona().map(|p| p.id.clone());
+        let (mode, bridge_target, sys_id, tpl_id, persona_id, body_text, style_ids) =
+            if let Some(ref d) = draft {
+                let target = d
+                    .provider
+                    .as_deref()
+                    .and_then(|p| p.parse::<BridgeTarget>().ok())
+                    .unwrap_or(self.ai_settings.default_bridge_target);
+                let resolved_persona = d
+                    .persona_id
+                    .as_deref()
+                    .filter(|pid| self.personas.iter().any(|p| p.id == *pid))
+                    .map(str::to_string)
+                    .or_else(|| default_persona_id.clone());
+                (
+                    d.execution_mode
+                        .unwrap_or(self.ai_settings.default_execution_mode),
+                    target,
+                    d.system_prompt_id.or(default_sys),
+                    d.prompt_template_id.or(default_tpl),
+                    resolved_persona,
+                    d.draft_text.clone(),
+                    d.style_example_ids.clone(),
+                )
+            } else {
+                (
+                    self.ai_settings.default_execution_mode,
+                    self.ai_settings.default_bridge_target,
+                    default_sys,
+                    default_tpl,
+                    default_persona_id,
+                    String::new(),
+                    Vec::new(),
+                )
+            };
 
         self.cmd_palette_open = false;
         self.settings_open = false;
@@ -156,6 +169,7 @@ impl AppState {
             bridge_target,
             system_prompt_id: sys_id,
             template_id: tpl_id,
+            persona_id,
             include_style_examples: !style_ids.is_empty(),
             selected_example_ids: style_ids,
             body: TextEdit::new(&body_text),
@@ -176,6 +190,17 @@ impl AppState {
         self.last_used_template_id = Some(template_id);
         if let Some(engine) = &self.engine {
             let _ = engine.store.set_last_used_template_id(Some(template_id));
+        }
+        self.recompute_composer_preview();
+    }
+
+    /// Selects a persona for the current draft only without mutating the global default (#31).
+    pub fn set_composer_persona(&mut self, persona_id: String) {
+        if !self.personas.iter().any(|p| p.id == persona_id) {
+            return;
+        }
+        if let Some(c) = self.composer.as_mut() {
+            c.persona_id = Some(persona_id);
         }
         self.recompute_composer_preview();
     }
@@ -392,7 +417,18 @@ impl AppState {
         } else {
             Vec::new()
         };
-        let rendered = render_prompt_with_examples(sys_text, tpl_body, &job.job, &examples);
+        let selected_persona = comp
+            .persona_id
+            .as_deref()
+            .and_then(|id| self.personas.iter().find(|p| p.id == id))
+            .or_else(|| self.default_persona());
+        let rendered = render_prompt_with_examples_and_persona(
+            sys_text,
+            tpl_body,
+            &job.job,
+            &examples,
+            selected_persona,
+        );
         let bridge = build_bridge_prompt(&rendered);
         Some((
             rendered.system,
@@ -430,6 +466,13 @@ impl AppState {
     fn persist_composer_draft(&mut self) -> Option<i64> {
         self.recompute_composer_preview();
         let comp = self.composer.as_ref()?;
+        let persona_snapshot = comp
+            .persona_id
+            .as_deref()
+            .and_then(|id| self.personas.iter().find(|p| p.id == id))
+            .or_else(|| self.default_persona());
+        let persona_id = persona_snapshot.map(|p| p.id.clone());
+        let persona_name = persona_snapshot.map(|p| p.name.clone());
         let now = Utc::now();
         let existing_id = comp.draft_id;
         let model_name = (comp.mode == ExecutionMode::DirectApi)
@@ -465,8 +508,8 @@ impl AppState {
                 Vec::new()
             },
             linter_flags: Vec::new(),
-            persona_id: None,
-            persona_name: None,
+            persona_id,
+            persona_name,
             status: DraftStatus::Draft,
             created_at: now,
             updated_at: now,
@@ -550,8 +593,8 @@ impl AppState {
             user_edited: meta.user_edited,
             style_example_ids: meta.style_example_ids.clone(),
             linter_flags: Vec::new(),
-            persona_id: None,
-            persona_name: None,
+            persona_id: meta.persona_id.clone(),
+            persona_name: meta.persona_name.clone(),
             status: DraftStatus::Draft,
             created_at: now,
             updated_at: now,
@@ -603,6 +646,13 @@ impl AppState {
         let seq = self.next_in_flight_seq;
         self.next_in_flight_seq = self.next_in_flight_seq.wrapping_add(1);
         let comp = self.composer.as_ref().expect("composer open for generate");
+        let persona_snapshot = comp
+            .persona_id
+            .as_deref()
+            .and_then(|id| self.personas.iter().find(|p| p.id == id))
+            .or_else(|| self.default_persona());
+        let persona_id = persona_snapshot.map(|p| p.id.clone());
+        let persona_name = persona_snapshot.map(|p| p.name.clone());
         let model_name =
             (mode == ExecutionMode::DirectApi).then(|| self.ai_settings.gemini_model_id.clone());
         let provider = match mode {
@@ -627,6 +677,8 @@ impl AppState {
             } else {
                 Vec::new()
             },
+            persona_id,
+            persona_name,
             user_edited: comp.user_edited,
         }
     }

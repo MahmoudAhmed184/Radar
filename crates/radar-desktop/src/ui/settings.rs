@@ -1282,23 +1282,28 @@ pub fn build_import_settings_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) 
     let (added, replaced, removed) = preview.counts_for_mode(s.import_settings_mode);
     let summary_text = match s.import_settings_mode {
         SettingsImportMode::Merge => format!(
-            "Merge matches profiles by ID: {added} added, {replaced} replaced, unmatched local profiles preserved."
+            "Merge matches profiles by ID ({added} added, {replaced} replaced) and personas by ID ({} added, {} replaced; local default preserved).",
+            preview.persona_merge_added_count, preview.persona_merge_replaced_count
         ),
         SettingsImportMode::Replace => format!(
-            "Replace clears existing profiles first: {added} imported, {removed} local profiles removed."
+            "Replace clears unmatched items: {added} profiles imported ({removed} removed) and {} personas imported ({} removed).",
+            preview.persona_replace_added_count, preview.persona_replace_removed_count
         ),
     };
+    let merge_blocked =
+        s.import_settings_mode == SettingsImportMode::Merge && preview.persona_merge_exceeds_limit;
 
-    let body = col()
+    let mut body = col()
         .key("import-settings-dialog-body")
         .w_full()
         .gap(12.0)
         .child(
             text(format!(
-                "Schema v{} · Exported {} · {} incoming profiles",
+                "Schema v{} · Exported {} · {} profiles · {} personas",
                 preview.schema_version,
                 preview.exported_at.format("%Y-%m-%d %H:%M UTC"),
-                preview.incoming_profile_count
+                preview.incoming_profile_count,
+                preview.incoming_persona_count
             ))
             .font(k.ty.small)
             .color(k.c.text_faint)
@@ -1308,7 +1313,7 @@ pub fn build_import_settings_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) 
             row()
                 .w_full()
                 .center_y()
-                .child(text("Profile import mode").font(k.ty.ui_medium).color(k.c.text_base))
+                .child(text("Import mode").font(k.ty.ui_medium).color(k.c.text_base))
                 .child(spacer())
                 .child(mode_seg),
         )
@@ -1326,6 +1331,16 @@ pub fn build_import_settings_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) 
                 .w_full()
                 .wrap(),
         );
+    if merge_blocked {
+        body = body.child(
+            Callout::warning()
+                .role("alert")
+                .title("Persona limit exceeded in Merge mode")
+                .description("Merging these personas would exceed the 10-persona cap. Choose Replace mode instead.")
+                .build(k)
+                .key("import-settings-persona-limit-warning"),
+        );
+    }
 
     let footer = row()
         .w_full()
@@ -1349,6 +1364,7 @@ pub fn build_import_settings_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) 
             } else {
                 ButtonVariant::Contrast
             })
+            .disabled(merge_blocked)
             .on_press(|st: &mut AppState| st.confirm_import_settings_now())
             .build(k)
             .key("import-settings-confirm"),

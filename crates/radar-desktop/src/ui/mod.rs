@@ -985,6 +985,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     settings_ai::build_delete_prompt_template_dialog(s, k, &mut layer);
     settings_templates::build_editor_dialog(s, k, &mut layer);
     settings_templates::build_delete_default_dialog(s, k, &mut layer);
+    settings_templates::build_persona_editor_dialog(s, k, &mut layer);
     prefill::build_preview_dialog(s, k, &mut layer);
     prefill::build_already_applied_dialog(s, k, &mut layer);
     prefill::build_overwrite_user_edited_dialog(s, k, &mut layer);
