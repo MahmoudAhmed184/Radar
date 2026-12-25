@@ -181,9 +181,8 @@ fn build_command_palette(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
             glyph: &ic::BULLET_LIST,
             keys: &["G", "I"],
             action: |st| {
-                st.sidebar_view = SidebarView::Inbox;
                 st.cmd_palette_open = false;
-                st.refresh_search();
+                st.set_sidebar_view(SidebarView::Inbox);
             },
         },
         CmdEntry {
@@ -192,9 +191,8 @@ fn build_command_palette(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
             glyph: bookmark_icon(false),
             keys: &["G", "B"],
             action: |st| {
-                st.sidebar_view = SidebarView::Bookmarked;
                 st.cmd_palette_open = false;
-                st.refresh_search();
+                st.set_sidebar_view(SidebarView::Bookmarked);
             },
         },
         CmdEntry {
@@ -203,9 +201,8 @@ fn build_command_palette(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
             glyph: &ic::CIRCLE_CHECK,
             keys: &["G", "A"],
             action: |st| {
-                st.sidebar_view = SidebarView::Applications;
                 st.cmd_palette_open = false;
-                st.refresh_applications_search();
+                st.set_sidebar_view(SidebarView::Applications);
             },
         },
     ];
@@ -379,9 +376,8 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         .icon(&ic::BULLET_LIST)
         .selected(s.sidebar_view == SidebarView::Inbox && s.platform_filter.is_none())
         .on_select(|st: &mut AppState, _| {
-            st.sidebar_view = SidebarView::Inbox;
             st.platform_filter = None;
-            st.refresh_search();
+            st.set_sidebar_view(SidebarView::Inbox);
         });
     if s.unread_inbox_count > 0 {
         inbox_row = inbox_row.status(RowStatus::Other(
@@ -399,8 +395,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         .selected(s.sidebar_view == SidebarView::Bookmarked)
         .status(count_badge(bookmarked_count))
         .on_select(|st: &mut AppState, _| {
-            st.sidebar_view = SidebarView::Bookmarked;
-            st.refresh_search();
+            st.set_sidebar_view(SidebarView::Bookmarked);
         });
 
     let applications_row = SidebarRow::new("Applications")
@@ -408,8 +403,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         .selected(s.sidebar_view == SidebarView::Applications)
         .status(count_badge(applications_count))
         .on_select(|st: &mut AppState, _| {
-            st.sidebar_view = SidebarView::Applications;
-            st.refresh_applications_search();
+            st.set_sidebar_view(SidebarView::Applications);
         });
 
     // Collapsible Filters section with + button and per-row ⋯ native Menu.
@@ -571,13 +565,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
             .selected(s.platform_filter == Some(plat))
             .status(platform_row_status(plat, st, k))
             .on_select(move |app: &mut AppState, _| {
-                app.platform_filter = if app.platform_filter == Some(plat) {
-                    None
-                } else {
-                    Some(plat)
-                };
-                app.refresh_search();
-                app.refresh_applications_search();
+                app.toggle_platform_filter(plat);
             })
             .build(k)
             .key(key);
