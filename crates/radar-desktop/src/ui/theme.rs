@@ -401,3 +401,33 @@ pub fn split_button_shell(
         .child(divider)
         .child(chev_el)
 }
+
+/// Shared menu row used inside split-button `Popover` dropdowns (**Prefill** and **Prompt**).
+pub fn split_menu_item<S: 'static>(
+    key: &'static str,
+    label: &'static str,
+    glyph: &'static Icon,
+    k: &Kit,
+    on_press: impl Fn(&mut S) + 'static,
+) -> El {
+    k.hover_surface(
+        row()
+            .key(key)
+            .role("menuitem")
+            .label(label)
+            .w_full()
+            .h(30.0)
+            .px(8.0)
+            .gap(8.0)
+            .center_y()
+            .radius(k.radius.sm)
+            .cursor(rune::Cursor::Pointer)
+            .on_press(on_press)
+            .child(icon(glyph, 14.0).color(k.c.icon_muted))
+            .child(text(label).font(k.ty.ui).color(k.c.text_base).single_line()),
+        Color::TRANSPARENT,
+        k.c.hover,
+        false,
+        true,
+    )
+}

@@ -233,6 +233,13 @@ fn main() {
                 s.settings_open = false;
                 s.filter_form_open = false;
             }),
+            ("inbox-prefill-menu", |s: &mut AppState| {
+                s.seed_demo_data();
+                s.settings_open = false;
+                s.filter_form_open = false;
+                s.cmd_palette_open = false;
+                s.prefill_menu_open = true;
+            }),
             ("inbox-prompt-menu", |s: &mut AppState| {
                 s.seed_demo_data();
                 s.settings_open = false;

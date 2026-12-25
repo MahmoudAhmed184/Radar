@@ -1,8 +1,8 @@
 use crate::ui::settings::{group_card, section_header, setting_row};
 use crate::ui::state::{AppState, SettingsTab};
 use crate::ui::theme::{
-    SplitButtonPalette, apply_split_segment_skin, pill_kit, split_button_shell, status_dot,
-    success_color, warning_color,
+    SplitButtonPalette, apply_split_segment_skin, pill_kit, split_button_shell, split_menu_item,
+    status_dot, success_color, warning_color,
 };
 use radar_core::{
     ACTIVE_PROMPT_PLACEHOLDERS, BridgeTarget, DEFAULT_GEMINI_MODEL_ID, DETAIL_PROMPT_PLACEHOLDERS,
@@ -157,60 +157,37 @@ pub fn prompt_split_button(s: &AppState, job_id: i64, k: &Kit, layer: &mut Vec<E
         }
     }
 
-    let menu_item_row = |key: &'static str,
-                         label: &'static str,
-                         glyph: &'static rune::Icon,
-                         on_press: Box<dyn Fn(&mut AppState) + 'static>| {
-        k.hover_surface(
-            row()
-                .key(key)
-                .role("menuitem")
-                .label(label)
-                .w_full()
-                .h(30.0)
-                .px(8.0)
-                .gap(8.0)
-                .center_y()
-                .radius(k.radius.sm)
-                .cursor(rune::Cursor::Pointer)
-                .on_press(move |st: &mut AppState| on_press(st))
-                .child(icon(glyph, 14.0).color(k.c.icon_muted))
-                .child(text(label).font(k.ty.ui).color(k.c.text_base).single_line()),
-            rune::Color::TRANSPARENT,
-            k.c.hover,
-            false,
-            true,
-        )
-    };
-
     menu_body = menu_body
         .child(el().py(2.0).child(Divider::horizontal().build(k)))
-        .child(menu_item_row(
+        .child(split_menu_item(
             "prompt-menu-propose",
             "Open Propose…",
             &ic::PENCIL_LINE,
-            Box::new(move |st: &mut AppState| {
+            k,
+            move |st: &mut AppState| {
                 st.prompt_menu_open = false;
                 st.open_composer_for_job(job_id);
-            }),
+            },
         ))
-        .child(menu_item_row(
+        .child(split_menu_item(
             "prompt-menu-add-template",
             "Add template",
             &ic::PLUS,
-            Box::new(|st: &mut AppState| {
+            k,
+            |st: &mut AppState| {
                 st.prompt_menu_open = false;
                 st.open_new_template_editor();
-            }),
+            },
         ))
-        .child(menu_item_row(
+        .child(split_menu_item(
             "prompt-menu-manage",
             "Manage prompts…",
             &ic::SLIDERS,
-            Box::new(|st: &mut AppState| {
+            k,
+            |st: &mut AppState| {
                 st.prompt_menu_open = false;
                 st.open_settings(SettingsTab::Drafting);
-            }),
+            },
         ));
 
     Popover::new("prompt-menu")

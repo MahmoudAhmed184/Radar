@@ -1,6 +1,8 @@
 use crate::actions::AutofillDispatchOutcome;
 use crate::ui::state::{AppState, SettingsTab, ToastItem};
-use crate::ui::theme::{SplitButtonPalette, apply_split_segment_skin, split_button_shell};
+use crate::ui::theme::{
+    SplitButtonPalette, apply_split_segment_skin, split_button_shell, split_menu_item,
+};
 use chrono::{Duration, Utc};
 use radar_core::{
     DEFAULT_TEMPLATE_MAX_CHARS, DraftStatus, ExecutionMode, PREFILL_TTL_SECS, PrefillCapability,
@@ -11,8 +13,8 @@ use radar_core::{
 use radar_storage::{QueuePrefillDraftParams, QueuePrefillResult};
 use rune::{Direction, El, ScrollSpec, col, el, icon, row, spacer, text};
 use rune_kit::{
-    Badge, BadgeVariant, Button, ButtonVariant, Callout, ControlSize, Dialog, Divider, Kit, Menu,
-    MenuItem, ScrollBar,
+    Badge, BadgeVariant, Button, ButtonVariant, Callout, ControlSize, Dialog, Divider, Kit,
+    Placement, Popover, ScrollBar,
 };
 use rune_theme_opencode::icons as ic;
 
@@ -133,59 +135,71 @@ pub fn split_button(
         .px(0.0)
         .radius(0.0);
 
-    let make_menu = || {
-        let mut menu = Menu::new("prefill-menu")
-            .label("Prefill options")
-            .open(menu_open)
-            .min_width(188.0)
-            .on_close(|st: &mut AppState| st.prefill_menu_open = false);
-        if enabled {
-            menu = menu
-                .item(
-                    MenuItem::new("Preview template…")
-                        .key("prefill-menu-preview")
-                        .icon(&ic::OUTLINE_EYE)
-                        .on_select(move |st: &mut AppState| {
-                            st.prefill_menu_open = false;
-                            st.open_prefill_preview(job_id);
-                        }),
-                )
-                .item(
-                    MenuItem::new("Prefill now")
-                        .key("prefill-menu-apply")
-                        .icon(&ic::CIRCLE_CHECK)
-                        .on_select(move |st: &mut AppState| {
-                            st.prefill_menu_open = false;
-                            st.trigger_prefill(job_id);
-                        }),
-                )
-                .separator();
-        } else if let Some(reason) = disabled_reason {
-            menu = menu.item(
-                MenuItem::new(reason)
-                    .key("prefill-menu-disabled-reason")
-                    .disabled(true),
-            );
-        }
-        menu.item(
-            MenuItem::new("Manage templates…")
-                .key("prefill-menu-manage")
-                .icon(&ic::SLIDERS)
-                .on_select(|st: &mut AppState| {
+    let mut menu_body = col().key("prefill-menu-list").w_full().gap(2.0);
+    if enabled {
+        menu_body = menu_body
+            .child(split_menu_item(
+                "prefill-menu-preview",
+                "Preview template…",
+                &ic::OUTLINE_EYE,
+                k,
+                move |st: &mut AppState| {
                     st.prefill_menu_open = false;
-                    st.open_settings(SettingsTab::Templates);
-                }),
-        )
-    };
-    let chev_trigger = make_menu().trigger(chev_el).build_trigger(k);
-    if menu_open {
-        make_menu().build_overlay(k, layer);
+                    st.open_prefill_preview(job_id);
+                },
+            ))
+            .child(split_menu_item(
+                "prefill-menu-apply",
+                "Prefill now",
+                &ic::CIRCLE_CHECK,
+                k,
+                move |st: &mut AppState| {
+                    st.prefill_menu_open = false;
+                    st.trigger_prefill(job_id);
+                },
+            ))
+            .child(el().py(2.0).child(Divider::horizontal().build(k)));
+    } else if let Some(reason) = disabled_reason {
+        menu_body = menu_body.child(
+            text(reason)
+                .key("prefill-menu-disabled-reason")
+                .font(k.ty.small)
+                .color(k.c.text_faint)
+                .px(8.0)
+                .py(6.0),
+        );
     }
+    menu_body = menu_body.child(split_menu_item(
+        "prefill-menu-manage",
+        "Manage templates…",
+        &ic::SLIDERS,
+        k,
+        |st: &mut AppState| {
+            st.prefill_menu_open = false;
+            st.open_settings(SettingsTab::Templates);
+        },
+    ));
+
+    Popover::new("prefill-menu")
+        .open(menu_open)
+        .anchor_key("prefill-split")
+        .placement(Placement::BottomEnd)
+        .gutter(4.0)
+        .padding(4.0)
+        .min_width(188.0)
+        .max_width(280.0)
+        .label("Prefill options")
+        .close_on_escape(true)
+        .exclude_dismiss_key("prefill-menu-btn")
+        .on_close(|st: &mut AppState| st.prefill_menu_open = false)
+        .child(menu_body)
+        .build_overlay(k, layer);
+
     split_button_shell(
         "prefill-split",
         main_el,
         "prefill-split-divider",
-        chev_trigger,
+        chev_el,
         palette,
         k,
     )
