@@ -1,0 +1,515 @@
+use chrono::{DateTime, TimeZone, Utc};
+use radar_core::{
+    AutofillStatus, Clock, DetailFetchStatus, HealthWarning, JobSource, NotificationState,
+    NotificationTraySink, Platform, QUICK_APPLY_NOTIFICATION_ACTION_ID,
+    QUICK_APPLY_NOTIFICATION_ACTION_LABEL, QuickApplyPricingConfig, QuickApplyRequest, ScrapedJob,
+    ServerJob,
+};
+use radar_desktop::{
+    AutofillDispatchOutcome, MemoryClipboard, NotificationClickRoute, NotificationQuickApplyDeps,
+    NotificationQuickApplyOutcome, QuickApplyTransportPort, RecordingUrlLauncher,
+    build_job_notification, classify_notification_click, handle_notification_quick_apply,
+};
+use radar_storage::DesktopStore;
+use std::sync::{Arc, Mutex};
+use tempfile::tempdir;
+
+#[derive(Clone)]
+struct FixedClock(DateTime<Utc>);
+
+impl Clock for FixedClock {
+    fn now_utc(&self) -> DateTime<Utc> {
+        self.0
+    }
+}
+
+type FailureRecord = (String, String, String, Option<String>);
+
+#[derive(Default)]
+struct RecordingSink {
+    badges: Mutex<Vec<u32>>,
+    qa_failures: Mutex<Vec<FailureRecord>>,
+}
+
+impl NotificationTraySink for RecordingSink {
+    fn notify_job(&self, _: &ScrapedJob, _: &[String]) -> Result<(), String> {
+        Ok(())
+    }
+    fn notify_job_summary(&self, _: Platform, _: usize) -> Result<(), String> {
+        Ok(())
+    }
+    fn notify_health_warning(&self, _: &HealthWarning) -> Result<(), String> {
+        Ok(())
+    }
+    fn notify_admin_message(&self, _: &str, _: &str, _: Option<&str>) -> Result<(), String> {
+        Ok(())
+    }
+    fn notify_quick_apply_failure(
+        &self,
+        job_key: &str,
+        title: &str,
+        body: &str,
+        job_url: Option<&str>,
+    ) -> Result<(), String> {
+        self.qa_failures.lock().unwrap().push((
+            job_key.to_string(),
+            title.to_string(),
+            body.to_string(),
+            job_url.map(ToOwned::to_owned),
+        ));
+        Ok(())
+    }
+    fn notify_test(&self) -> Result<(), String> {
+        Ok(())
+    }
+    fn set_unread_badge(&self, count: u32) {
+        self.badges.lock().unwrap().push(count);
+    }
+}
+
+struct ScriptedTransport {
+    outcome: AutofillDispatchOutcome,
+    calls: Arc<Mutex<Vec<QuickApplyRequest>>>,
+}
+
+impl ScriptedTransport {
+    fn new(outcome: AutofillDispatchOutcome) -> Self {
+        Self {
+            outcome,
+            calls: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+}
+
+impl QuickApplyTransportPort for ScriptedTransport {
+    fn is_connected(&self) -> bool {
+        !matches!(self.outcome, AutofillDispatchOutcome::Disconnected { .. })
+    }
+
+    fn dispatch_autofill(&self, req: &QuickApplyRequest) -> AutofillDispatchOutcome {
+        self.calls.lock().unwrap().push(req.clone());
+        self.outcome.clone()
+    }
+}
+
+fn sample_job(platform: Platform, external_id: &str, url: &str) -> ScrapedJob {
+    ScrapedJob {
+        platform,
+        external_id: external_id.to_string(),
+        title: "Build Rust API".to_string(),
+        description: "Need backend developer".to_string(),
+        url: url.to_string(),
+        budget_min: Some(100.0),
+        budget_max: Some(300.0),
+        currency: Some("USD".to_string()),
+        budget_raw: None,
+        category: Some("برمجة، تطوير المواقع والتطبيقات".to_string()),
+        skills: vec!["Rust".to_string()],
+        offers_count: Some(2),
+        project_type: None,
+        renew_every: None,
+        renew_raw: None,
+        duration_raw: Some("5 أيام".to_string()),
+        duration_days: Some(5),
+        project_status: None,
+        client_metrics_json: None,
+        posted_at: Some(Utc.with_ymd_and_hms(2026, 12, 25, 9, 0, 0).unwrap()),
+        posted_raw: None,
+        scraped_at: Utc.with_ymd_and_hms(2026, 12, 25, 9, 5, 0).unwrap(),
+    }
+}
+
+fn insert_job(store: &DesktopStore, seq: i64, job: ScrapedJob) -> i64 {
+    let sj = ServerJob {
+        seq_id: seq,
+        job,
+        detail_status: DetailFetchStatus::Ready,
+        detail_fetched_at: None,
+        detail_last_attempt_at: None,
+        detail_error: None,
+    };
+    let (saved, _) = store
+        .upsert_server_job(&sj, JobSource::Server, &[], NotificationState::NotMatched)
+        .unwrap();
+    saved.id
+}
+
+#[test]
+fn build_job_notification_attaches_quick_apply_action_for_all_four_platforms() {
+    for (platform, url) in [
+        (Platform::Mostaql, "https://mostaql.com/project/101"),
+        (
+            Platform::Khamsat,
+            "https://khamsat.com/community/requests/1",
+        ),
+        (Platform::Nafezly, "https://nafezly.com/project/60652"),
+        (Platform::Kafiil, "https://kafiil.com/project/26974"),
+    ] {
+        let job = sample_job(platform, "101", url);
+        let note = build_job_notification(&job, &["Rust".to_string()]);
+        let dbg = format!("{note:?}");
+        assert!(
+            dbg.contains(QUICK_APPLY_NOTIFICATION_ACTION_ID)
+                && dbg.contains(QUICK_APPLY_NOTIFICATION_ACTION_LABEL),
+            "expected Quick Apply button for {platform}: {dbg}"
+        );
+    }
+
+    let bad = sample_job(Platform::Mostaql, "102", "http://mostaql.com/project/102");
+    let dbg_bad = format!("{:?}", build_job_notification(&bad, &[]));
+    assert!(
+        !dbg_bad.contains(QUICK_APPLY_NOTIFICATION_ACTION_ID),
+        "must omit Quick Apply action for invalid URL: {dbg_bad}"
+    );
+}
+
+#[test]
+fn classify_notification_click_routes_body_quick_apply_external_and_unknown() {
+    // Body click (`default` mapped to None by rune-notify).
+    assert_eq!(
+        classify_notification_click(None, Some("mostaql:1"), None, None, Some("tok-1")),
+        NotificationClickRoute::OpenWindow {
+            job_key: Some("mostaql:1".into()),
+            view: None,
+            activation_token: Some("tok-1".into()),
+        }
+    );
+
+    // Quick Apply action button.
+    assert_eq!(
+        classify_notification_click(
+            Some("quick_apply"),
+            Some("kafiil:26974"),
+            None,
+            None,
+            Some("tok-qa"),
+        ),
+        NotificationClickRoute::QuickApply {
+            job_key: "kafiil:26974".into(),
+            activation_token: Some("tok-qa".into()),
+        }
+    );
+
+    // Quick Apply action with missing job_key degrades safely to no-op.
+    assert_eq!(
+        classify_notification_click(Some("quick_apply"), None, None, None, None),
+        NotificationClickRoute::IgnoreUnknownAction {
+            action: "quick_apply".into(),
+        }
+    );
+
+    // Unknown action is ignored without opening window or browser.
+    assert_eq!(
+        classify_notification_click(
+            Some("mark_read"),
+            Some("mostaql:1"),
+            None,
+            Some("https://mostaql.com/project/1"),
+            Some("tok-x"),
+        ),
+        NotificationClickRoute::IgnoreUnknownAction {
+            action: "mark_read".into(),
+        }
+    );
+
+    // Body click with external_url forwards activation token.
+    assert_eq!(
+        classify_notification_click(
+            None,
+            None,
+            Some("inbox"),
+            Some("https://mostaql.com/project/1"),
+            Some("tok-ext"),
+        ),
+        NotificationClickRoute::OpenExternalUrl {
+            url: "https://mostaql.com/project/1".into(),
+            activation_token: Some("tok-ext".into()),
+        }
+    );
+}
+
+#[test]
+fn quick_apply_handler_marks_read_dispatches_pricing_and_preserves_applied_and_hidden() {
+    let dir = tempdir().unwrap();
+    let store = DesktopStore::open(dir.path().join("desktop.db")).unwrap();
+    let clock = FixedClock(Utc.with_ymd_and_hms(2026, 12, 25, 10, 0, 0).unwrap());
+    let sink = RecordingSink::default();
+    let clipboard = MemoryClipboard::default();
+    let launcher = RecordingUrlLauncher::default();
+
+    store
+        .set_quick_apply_settings(QuickApplyPricingConfig {
+            price_position_pct: 50,
+            extra_days: 2,
+        })
+        .unwrap();
+    store
+        .create_default_template("Default", None, "Fallback proposal body", true)
+        .unwrap();
+
+    let job_id = insert_job(
+        &store,
+        1,
+        sample_job(
+            Platform::Kafiil,
+            "26974",
+            "https://kafiil.com/project/26974",
+        ),
+    );
+    // Test already-applied + hidden job stays executable and unchanged.
+    store.set_job_applied(job_id, true).unwrap();
+    store.set_job_hidden(job_id, true).unwrap();
+
+    let transport = ScriptedTransport::new(AutofillDispatchOutcome::Prefilled {
+        request_id: "ignored".into(),
+        tab_url: Some("https://kafiil.com/project/26974".into()),
+    });
+    let deps = NotificationQuickApplyDeps {
+        store: &store,
+        clock: &clock,
+        sink: &sink,
+        transport: &transport,
+        clipboard: &clipboard,
+        launcher: &launcher,
+        bridge_enabled: true,
+    };
+
+    let outcome = handle_notification_quick_apply(&deps, "kafiil:26974", Some("wayland-tok-1"));
+    assert!(matches!(
+        outcome,
+        NotificationQuickApplyOutcome::Dispatched {
+            proposal_source: "template",
+            ..
+        }
+    ));
+
+    let after = store.get_job_by_id(job_id).unwrap().unwrap();
+    assert!(after.is_read);
+    assert!(after.is_applied);
+    assert!(after.is_hidden);
+    assert_eq!(*sink.badges.lock().unwrap(), vec![0]);
+    assert!(sink.qa_failures.lock().unwrap().is_empty());
+    assert!(launcher.opened().is_empty());
+    assert!(clipboard.snapshot().is_empty());
+
+    let calls = transport.calls.lock().unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].platform, "kafiil");
+    assert_eq!(calls[0].external_job_id, "26974");
+    assert_eq!(calls[0].proposal_text, "Fallback proposal body");
+    // #32 math: min=100, max=300, pct=50 -> 200; duration=5 + extra_days=2 -> 7.
+    assert_eq!(calls[0].amount, Some(200.0));
+    assert_eq!(calls[0].delivery_days, Some(7));
+}
+
+#[test]
+fn quick_apply_handler_no_ops_on_missing_job_and_invalid_url() {
+    let dir = tempdir().unwrap();
+    let store = DesktopStore::open(dir.path().join("desktop.db")).unwrap();
+    let clock = FixedClock(Utc.with_ymd_and_hms(2026, 12, 25, 10, 0, 0).unwrap());
+    let sink = RecordingSink::default();
+    let clipboard = MemoryClipboard::default();
+    let launcher = RecordingUrlLauncher::default();
+    let transport = ScriptedTransport::new(AutofillDispatchOutcome::Prefilled {
+        request_id: "r".into(),
+        tab_url: None,
+    });
+    let deps = NotificationQuickApplyDeps {
+        store: &store,
+        clock: &clock,
+        sink: &sink,
+        transport: &transport,
+        clipboard: &clipboard,
+        launcher: &launcher,
+        bridge_enabled: true,
+    };
+
+    assert!(matches!(
+        handle_notification_quick_apply(&deps, "mostaql:missing", Some("tok")),
+        NotificationQuickApplyOutcome::NoOp { .. }
+    ));
+
+    let bad_id = insert_job(
+        &store,
+        1,
+        sample_job(Platform::Mostaql, "555", "http://mostaql.com/project/555"),
+    );
+    assert!(matches!(
+        handle_notification_quick_apply(&deps, "mostaql:555", Some("tok")),
+        NotificationQuickApplyOutcome::NoOp { .. }
+    ));
+
+    assert!(!store.get_job_by_id(bad_id).unwrap().unwrap().is_read);
+    assert!(sink.badges.lock().unwrap().is_empty());
+    assert!(sink.qa_failures.lock().unwrap().is_empty());
+    assert!(transport.calls.lock().unwrap().is_empty());
+    assert!(launcher.opened().is_empty());
+}
+
+#[test]
+fn quick_apply_handler_opens_browser_silently_when_no_proposal_exists() {
+    let dir = tempdir().unwrap();
+    let store = DesktopStore::open(dir.path().join("desktop.db")).unwrap();
+    let clock = FixedClock(Utc.with_ymd_and_hms(2026, 12, 25, 10, 0, 0).unwrap());
+    let sink = RecordingSink::default();
+    let clipboard = MemoryClipboard::new("existing clipboard");
+    let launcher = RecordingUrlLauncher::default();
+    let transport = ScriptedTransport::new(AutofillDispatchOutcome::Prefilled {
+        request_id: "r".into(),
+        tab_url: None,
+    });
+    let job_id = insert_job(
+        &store,
+        1,
+        sample_job(Platform::Mostaql, "777", "https://mostaql.com/project/777"),
+    );
+    let deps = NotificationQuickApplyDeps {
+        store: &store,
+        clock: &clock,
+        sink: &sink,
+        transport: &transport,
+        clipboard: &clipboard,
+        launcher: &launcher,
+        bridge_enabled: true,
+    };
+
+    let outcome = handle_notification_quick_apply(&deps, "mostaql:777", Some("tok-wayland"));
+    assert_eq!(
+        outcome,
+        NotificationQuickApplyOutcome::NoProposalOpenedBrowser {
+            job_id,
+            job_url: "https://mostaql.com/project/777".into(),
+        }
+    );
+    assert!(store.get_job_by_id(job_id).unwrap().unwrap().is_read);
+    assert_eq!(*sink.badges.lock().unwrap(), vec![0]);
+    assert!(transport.calls.lock().unwrap().is_empty());
+    assert_eq!(clipboard.snapshot(), "existing clipboard");
+    assert_eq!(
+        launcher.opened_with_tokens(),
+        vec![(
+            "https://mostaql.com/project/777".into(),
+            Some("tok-wayland".into())
+        )]
+    );
+    assert!(sink.qa_failures.lock().unwrap().is_empty());
+}
+
+#[test]
+fn quick_apply_handler_surfaces_actionable_notifications_and_fallbacks_on_bridge_failures() {
+    let cases = [
+        (
+            "disconnected",
+            AutofillDispatchOutcome::Disconnected {
+                request_id: "r1".into(),
+                reason: "Extension offline.".into(),
+            },
+            true,
+            "bridge disconnected",
+            "Settings → Drafting",
+        ),
+        (
+            "expired",
+            AutofillDispatchOutcome::Expired {
+                request_id: "r2".into(),
+                reason: "Timed out waiting for extension.".into(),
+            },
+            true,
+            "timed out",
+            "Settings → Drafting",
+        ),
+        (
+            "permission_required_tab_already_open",
+            AutofillDispatchOutcome::Rejected {
+                request_id: "r3".into(),
+                status: AutofillStatus::PermissionRequired,
+                reason: "Missing host access.".into(),
+                tab_url: Some("https://nafezly.com/project/60652".into()),
+            },
+            false,
+            "site permission",
+            "Nafezly",
+        ),
+        (
+            "unsupported",
+            AutofillDispatchOutcome::Rejected {
+                request_id: "r4".into(),
+                status: AutofillStatus::Unsupported,
+                reason: "Unsupported bid form layout.".into(),
+                tab_url: None,
+            },
+            true,
+            "unsupported",
+            "Unsupported bid form layout.",
+        ),
+    ];
+
+    for (label, dispatch_outcome, should_open_browser, expected_title, expected_body) in cases {
+        let dir = tempdir().unwrap();
+        let store = DesktopStore::open(dir.path().join("desktop.db")).unwrap();
+        let clock = FixedClock(Utc.with_ymd_and_hms(2026, 12, 25, 10, 0, 0).unwrap());
+        let sink = RecordingSink::default();
+        let clipboard = MemoryClipboard::default();
+        let launcher = RecordingUrlLauncher::default();
+        store
+            .create_default_template("Default", None, "My proposal text", true)
+            .unwrap();
+        insert_job(
+            &store,
+            1,
+            sample_job(
+                Platform::Nafezly,
+                "60652",
+                "https://nafezly.com/project/60652",
+            ),
+        );
+        let transport = ScriptedTransport::new(dispatch_outcome);
+        let deps = NotificationQuickApplyDeps {
+            store: &store,
+            clock: &clock,
+            sink: &sink,
+            transport: &transport,
+            clipboard: &clipboard,
+            launcher: &launcher,
+            bridge_enabled: true,
+        };
+
+        let outcome = handle_notification_quick_apply(&deps, "nafezly:60652", Some("tok-fail"));
+        assert!(
+            matches!(
+                outcome,
+                NotificationQuickApplyOutcome::Failed {
+                    copied_to_clipboard: true,
+                    opened_browser,
+                    ..
+                } if opened_browser == should_open_browser
+            ),
+            "unexpected outcome for {label}: {outcome:?}"
+        );
+        assert_eq!(clipboard.snapshot(), "My proposal text", "case {label}");
+        if should_open_browser {
+            assert_eq!(
+                launcher.opened_with_tokens(),
+                vec![(
+                    "https://nafezly.com/project/60652".into(),
+                    Some("tok-fail".into())
+                )],
+                "case {label}"
+            );
+        } else {
+            assert!(launcher.opened().is_empty(), "case {label}");
+        }
+        let failures = sink.qa_failures.lock().unwrap();
+        assert_eq!(failures.len(), 1, "case {label}");
+        assert!(
+            failures[0].1.to_lowercase().contains(expected_title),
+            "case {label}: title {:?} missing {expected_title:?}",
+            failures[0].1
+        );
+        assert!(
+            failures[0].2.contains(expected_body),
+            "case {label}: body {:?} missing {expected_body:?}",
+            failures[0].2
+        );
+    }
+}
