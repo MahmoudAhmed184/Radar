@@ -4,12 +4,12 @@ use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::process::Stdio;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 use thiserror::Error;
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
-use tokio::sync::Mutex;
+use tokio::sync::oneshot;
 use tracing::debug;
 
 use crate::transport::{CHROME149_USER_AGENT, MOLI_ACCEPT_LANG};
@@ -91,17 +91,163 @@ impl BrowserFallbackStatus {
     }
 }
 
+/// Priority tiers for the single-flight headless `moli` browser gate (#18, #29).
+/// Listing discovery always preempts manual `Check now` / `Refresh details`, which preempt
+/// scheduled background tracked polls.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum MoliPriority {
+    BackgroundTrack = 0,
+    CheckNow = 1,
+    #[default]
+    Discovery = 2,
+}
+
+struct PriorityWaiter {
+    priority: MoliPriority,
+    seq: u64,
+    tx: oneshot::Sender<()>,
+}
+
+struct PriorityGateInner {
+    held: bool,
+    next_seq: u64,
+    waiters: Vec<PriorityWaiter>,
+}
+
+impl PriorityGateInner {
+    fn wake_next(&mut self) {
+        // Pick highest priority; break ties FIFO (smallest `seq`).
+        while !self.waiters.is_empty() {
+            let best_idx = self
+                .waiters
+                .iter()
+                .enumerate()
+                .max_by(|(_, a), (_, b)| {
+                    a.priority.cmp(&b.priority).then_with(|| b.seq.cmp(&a.seq))
+                })
+                .map(|(idx, _)| idx)
+                .unwrap();
+            let waiter = self.waiters.remove(best_idx);
+            if waiter.tx.send(()).is_ok() {
+                self.held = true;
+                return;
+            }
+            // Waiter dropped before waking; skip to next live waiter.
+        }
+        self.held = false;
+    }
+}
+
+/// Cancellation-safe, single-flight priority gate for headless `moli` launches and detail fetches.
+/// Unit-testable deterministically without spawning a browser process.
+#[derive(Clone)]
+pub struct PriorityGate {
+    inner: Arc<StdMutex<PriorityGateInner>>,
+}
+
+impl Default for PriorityGate {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PriorityGate {
+    pub fn new() -> Self {
+        Self {
+            inner: Arc::new(StdMutex::new(PriorityGateInner {
+                held: false,
+                next_seq: 0,
+                waiters: Vec::new(),
+            })),
+        }
+    }
+
+    /// Returns `true` when the single-flight gate is currently held.
+    pub fn is_busy(&self) -> bool {
+        self.inner.lock().expect("priority gate mutex").held
+    }
+
+    /// Non-blocking acquire attempt for immediate deferral checks.
+    pub fn try_acquire(&self) -> Option<PriorityPermit> {
+        let mut inner = self.inner.lock().expect("priority gate mutex");
+        if inner.held {
+            return None;
+        }
+        inner.held = true;
+        Some(PriorityPermit { gate: self.clone() })
+    }
+
+    /// Acquires the gate in strict priority order (`Discovery` > `CheckNow` > `BackgroundTrack`),
+    /// FIFO within the same priority tier.
+    pub async fn acquire(&self, priority: MoliPriority) -> PriorityPermit {
+        let rx = {
+            let mut inner = self.inner.lock().expect("priority gate mutex");
+            if !inner.held && inner.waiters.is_empty() {
+                inner.held = true;
+                return PriorityPermit { gate: self.clone() };
+            }
+            let seq = inner.next_seq;
+            inner.next_seq = inner.next_seq.wrapping_add(1);
+            let (tx, rx) = oneshot::channel();
+            inner.waiters.push(PriorityWaiter { priority, seq, tx });
+            rx
+        };
+
+        let mut drop_guard = WaiterDropGuard {
+            gate: self.clone(),
+            armed: true,
+        };
+        let _ = rx.await;
+        drop_guard.armed = false;
+        PriorityPermit { gate: self.clone() }
+    }
+
+    fn release(&self) {
+        let mut inner = self.inner.lock().expect("priority gate mutex");
+        inner.wake_next();
+    }
+}
+
+struct WaiterDropGuard {
+    gate: PriorityGate,
+    armed: bool,
+}
+
+impl Drop for WaiterDropGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let mut inner = self.gate.inner.lock().expect("priority gate mutex");
+            inner.waiters.retain(|w| !w.tx.is_closed());
+            if !inner.held && !inner.waiters.is_empty() {
+                inner.wake_next();
+            }
+        }
+    }
+}
+
+/// RAII permit released when dropped, waking the highest-priority waiter next.
+pub struct PriorityPermit {
+    gate: PriorityGate,
+}
+
+impl Drop for PriorityPermit {
+    fn drop(&mut self) {
+        self.gate.release();
+    }
+}
+
 /// On-demand headless browser fallback backed by the lightweight `moli` binary.
 ///
-/// Launches are serialized by a single shared lock so a 1 GiB server never runs more than one
-/// browser process at a time. The process is killed on timeout/drop and only real HTTP 200
-/// marketplace HTML is accepted (HTTP 202 challenge responses are never treated as success).
+/// Launches are serialized by a single shared priority-aware gate so a 1 GiB server never runs
+/// more than one browser process at a time and listing discovery always preempts background polls.
+/// The process is killed on timeout/drop and only real HTTP 200 marketplace HTML is accepted
+/// (HTTP 202 challenge responses are never treated as success).
 #[derive(Clone)]
 pub struct BrowserFallback {
     moli_path: PathBuf,
     readiness_timeout: Duration,
     process_timeout: Duration,
-    launch_lock: Arc<Mutex<()>>,
+    launch_gate: PriorityGate,
 }
 
 impl BrowserFallback {
@@ -111,8 +257,20 @@ impl BrowserFallback {
             moli_path: moli_path.into(),
             readiness_timeout: DEFAULT_READINESS_TIMEOUT,
             process_timeout: DEFAULT_PROCESS_TIMEOUT,
-            launch_lock: Arc::new(Mutex::new(())),
+            launch_gate: PriorityGate::new(),
         }
+    }
+
+    /// Reuses an externally shared [`PriorityGate`] so discovery, Check now, and tracking polls
+    /// coordinate under one browser lock.
+    pub fn with_priority_gate(mut self, gate: PriorityGate) -> Self {
+        self.launch_gate = gate;
+        self
+    }
+
+    /// Returns a handle to the underlying priority gate.
+    pub fn priority_gate(&self) -> PriorityGate {
+        self.launch_gate.clone()
     }
 
     /// Builds the fallback from server environment:
@@ -172,15 +330,24 @@ impl BrowserFallback {
         }
     }
 
-    /// Returns `true` when the single-flight `moli` browser fallback lock is currently held.
+    /// Returns `true` when the single-flight `moli` browser fallback gate is currently held.
     pub fn is_busy(&self) -> bool {
-        self.launch_lock.try_lock().is_err()
+        self.launch_gate.is_busy()
     }
 
-    /// Fetches `url` with Moli, serialized behind the shared single-flight launch lock.
+    /// Fetches `url` with Moli at `Discovery` priority (preempting Check now and background polls).
     pub async fn fetch(&self, url: &str) -> Result<BrowserPage, BrowserFallbackError> {
+        self.fetch_with_priority(url, MoliPriority::Discovery).await
+    }
+
+    /// Fetches `url` with Moli, serialized behind the shared priority-aware gate.
+    pub async fn fetch_with_priority(
+        &self,
+        url: &str,
+        priority: MoliPriority,
+    ) -> Result<BrowserPage, BrowserFallbackError> {
         validate_fallback_url(url)?;
-        let _guard = self.launch_lock.lock().await;
+        let _guard = self.launch_gate.acquire(priority).await;
         self.fetch_locked(url).await
     }
 
@@ -439,5 +606,41 @@ mod tests {
         assert!(validate_fallback_url("http://127.0.0.1:8080/projects").is_ok());
         assert!(validate_fallback_url("file:///etc/passwd").is_err());
         assert!(validate_fallback_url("not a url").is_err());
+    }
+
+    #[tokio::test]
+    async fn priority_gate_preempts_background_with_check_now_and_discovery() {
+        let gate = PriorityGate::new();
+        let initial = gate.acquire(MoliPriority::Discovery).await;
+
+        let order = Arc::new(StdMutex::new(Vec::new()));
+        let spawn_waiter = |label: &'static str, prio: MoliPriority| {
+            let g = gate.clone();
+            let o = Arc::clone(&order);
+            tokio::spawn(async move {
+                let _permit = g.acquire(prio).await;
+                o.lock().unwrap().push(label);
+            })
+        };
+
+        let bg1 = spawn_waiter("bg-1", MoliPriority::BackgroundTrack);
+        tokio::task::yield_now().await;
+        let check1 = spawn_waiter("check-1", MoliPriority::CheckNow);
+        tokio::task::yield_now().await;
+        let disc1 = spawn_waiter("disc-1", MoliPriority::Discovery);
+        tokio::task::yield_now().await;
+        let bg2 = spawn_waiter("bg-2", MoliPriority::BackgroundTrack);
+        tokio::task::yield_now().await;
+        let disc2 = spawn_waiter("disc-2", MoliPriority::Discovery);
+        tokio::task::yield_now().await;
+
+        drop(initial);
+        let _ = tokio::join!(bg1, check1, disc1, bg2, disc2);
+
+        let recorded = order.lock().unwrap().clone();
+        assert_eq!(
+            recorded,
+            vec!["disc-1", "disc-2", "check-1", "bg-1", "bg-2"]
+        );
     }
 }

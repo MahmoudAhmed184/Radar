@@ -1616,6 +1616,11 @@ pub enum ServerEvent {
     Config {
         config: ServerConfig,
     },
+    Tracked {
+        tracked: Box<crate::tracking::TrackedJob>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        event: Option<Box<crate::tracking::TrackedEvent>>,
+    },
 }
 
 /// Mode-scoped local scraper toggle and telemetry persisted in `local_scraper_state` (ADR 0001).

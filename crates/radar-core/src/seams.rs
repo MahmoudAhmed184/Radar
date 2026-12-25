@@ -1,4 +1,6 @@
+use crate::browser_fallback::MoliPriority;
 use crate::model::{HealthWarning, Platform, ScrapedJob};
+use crate::tracking::TrackedEvent;
 use chrono::{DateTime, Utc};
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -30,6 +32,8 @@ pub struct HttpRequest {
     pub extra_headers: BTreeMap<String, String>,
     pub body: Option<String>,
     pub timeout: Duration,
+    /// Priority tier if this request falls back to headless `moli` (#18).
+    pub moli_priority: MoliPriority,
 }
 
 impl HttpRequest {
@@ -41,6 +45,7 @@ impl HttpRequest {
             extra_headers: BTreeMap::new(),
             body: None,
             timeout: Duration::from_secs(20),
+            moli_priority: MoliPriority::Discovery,
         }
     }
 
@@ -52,7 +57,13 @@ impl HttpRequest {
             extra_headers: BTreeMap::new(),
             body: Some(body.into()),
             timeout: Duration::from_secs(45),
+            moli_priority: MoliPriority::Discovery,
         }
+    }
+
+    pub fn with_moli_priority(mut self, priority: MoliPriority) -> Self {
+        self.moli_priority = priority;
+        self
     }
 
     pub fn with_header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
@@ -157,6 +168,15 @@ pub trait NotificationTraySink: Send + Sync {
         body: &str,
         url: Option<&str>,
     ) -> Result<(), String>;
+    fn notify_tracked_event(&self, _event: &TrackedEvent, _title: &str) -> Result<(), String> {
+        Ok(())
+    }
+    fn notify_tracked_summary(&self, _events: &[TrackedEvent]) -> Result<(), String> {
+        Ok(())
+    }
+    fn notification_capabilities(&self) -> Vec<String> {
+        Vec::new()
+    }
     fn notify_test(&self) -> Result<(), String>;
     fn set_unread_badge(&self, count: u32);
 }

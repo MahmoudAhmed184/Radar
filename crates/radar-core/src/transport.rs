@@ -189,7 +189,10 @@ impl HttpTransport for WreqTransport {
                     status = response.status,
                     "plain HTTP hit anti-bot challenge; invoking headless browser fallback"
                 );
-                match fallback.fetch(&request_url).await {
+                match fallback
+                    .fetch_with_priority(&request_url, req.moli_priority)
+                    .await
+                {
                     Ok(page) => {
                         let imported = import_netscape_cookies_into(&cookie_jar, &page.cookie_jar);
                         info!(

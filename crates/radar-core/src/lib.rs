@@ -10,14 +10,15 @@ pub mod schedule;
 pub mod scraper_engine;
 pub mod seams;
 pub mod text;
+pub mod tracking;
 pub mod transport;
 
 pub(crate) const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
 
 pub use bridge_protocol::*;
 pub use browser_fallback::{
-    BrowserFallback, BrowserFallbackError, BrowserFallbackStatus, BrowserPage,
-    check_detail_refresh_deferral,
+    BrowserFallback, BrowserFallbackError, BrowserFallbackStatus, BrowserPage, MoliPriority,
+    PriorityGate, PriorityPermit, check_detail_refresh_deferral,
 };
 pub use filter::{
     CompiledProfile, dry_run_profile, evaluate_compiled_profiles, evaluate_profile,
@@ -52,4 +53,5 @@ pub use text::{
     parse_offers_count, parse_project_status, parse_project_type_label, parse_relative_datetime,
     parse_renewal_period,
 };
+pub use tracking::*;
 pub use transport::WreqTransport;

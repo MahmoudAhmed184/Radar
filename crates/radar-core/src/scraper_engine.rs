@@ -1,3 +1,4 @@
+use crate::browser_fallback::MoliPriority;
 use crate::model::{
     CoverageGapKind, CoverageWarning, DetailFetchMeta, HealthStatus, HealthWarning, JobDetailData,
     Platform, PlatformHealth, ScrapedJob, WarningKind, has_usable_detail,
@@ -5,6 +6,7 @@ use crate::model::{
 use crate::platforms::{PlatformParser, is_anti_bot_block, parser_for};
 use crate::schedule::{compute_backoff, is_within_cairo_window};
 use crate::seams::{Clock, HttpRequest, HttpTransport};
+use crate::tracking::{TrackingFetchOutcome, is_soft_404_or_login_redirect};
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -278,8 +280,20 @@ impl ScraperEngine {
     /// Runs a single Stage 2 detail fetch for an existing job using the configured
     /// `HttpTransport`, `Clock`, and platform parser (#29). Raw HTML is discarded immediately.
     pub async fn fetch_job_detail(&self, platform: Platform, url: &str) -> DetailRefreshOutcome {
+        self.fetch_job_detail_with_priority(platform, url, MoliPriority::CheckNow)
+            .await
+    }
+
+    /// Runs a single Stage 2 detail fetch with explicit `moli` priority tier (#18, #29).
+    pub async fn fetch_job_detail_with_priority(
+        &self,
+        platform: Platform,
+        url: &str,
+        priority: MoliPriority,
+    ) -> DetailRefreshOutcome {
         let now = self.clock.now_utc();
-        let resp = match self.transport.get(HttpRequest::get(url)).await {
+        let req = HttpRequest::get(url).with_moli_priority(priority);
+        let resp = match self.transport.get(req).await {
             Ok(r) => r,
             Err(err) => {
                 return DetailRefreshOutcome::TransientError {
@@ -321,6 +335,55 @@ impl ScraperEngine {
             detail: Box::new(detail),
             fetched_at: self.clock.now_utc(),
         }
+    }
+
+    /// Runs a single tracked-project detail poll using the shared `HttpTransport`, `Clock`,
+    /// platform parser, and soft-404 / redirect / anti-bot classification (#18).
+    pub async fn fetch_tracked_detail(
+        &self,
+        platform: Platform,
+        url: &str,
+        priority: MoliPriority,
+    ) -> TrackingFetchOutcome {
+        let now = self.clock.now_utc();
+        let req = HttpRequest::get(url).with_moli_priority(priority);
+        let resp = match self.transport.get(req).await {
+            Ok(r) => r,
+            Err(err) => return TrackingFetchOutcome::SoftWarning(err.to_string()),
+        };
+
+        if matches!(resp.status, 404 | 410) {
+            return TrackingFetchOutcome::NotFound(resp.status);
+        }
+        if is_anti_bot_block(&resp) {
+            let retry_after_secs = resp.retry_after_secs(now);
+            let status = resp.status;
+            drop(resp);
+            return TrackingFetchOutcome::Blocked {
+                http_status: status,
+                retry_after_secs,
+                error: format!("HTTP {status} anti-bot/rate-limit block"),
+            };
+        }
+        if let Some(reason) = is_soft_404_or_login_redirect(platform, &resp) {
+            return TrackingFetchOutcome::SoftWarning(reason.to_string());
+        }
+        if !(200..300).contains(&resp.status) {
+            return TrackingFetchOutcome::SoftWarning(format!(
+                "unexpected HTTP status {}",
+                resp.status
+            ));
+        }
+
+        let parser = parser_for(platform);
+        let detail = parser.parse_detail(&resp.body);
+        drop(resp);
+        if !has_usable_detail(&detail) {
+            return TrackingFetchOutcome::SoftWarning(
+                "parsed empty detail page (possible soft-404 or challenge)".to_string(),
+            );
+        }
+        TrackingFetchOutcome::Detail(Box::new(detail))
     }
 
     /// Runs a single poll cycle for `platform`, respecting pause, enabled flag, active Cairo time window,
