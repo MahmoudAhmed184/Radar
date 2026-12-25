@@ -1,0 +1,153 @@
+use crate::model::{FilterProfile, MonitoringMode, Platform, QuietHoursConfig, ThemeMode};
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+
+/// Current schema version for desktop settings JSON export/import (#28).
+pub const SETTINGS_EXPORT_SCHEMA_VERSION: u32 = 1;
+
+/// Maximum permitted settings import JSON payload size (1 MiB, #28).
+pub const MAX_SETTINGS_IMPORT_BYTES: usize = 1024 * 1024;
+
+/// Preset cutoff windows (in days, evaluated against `scraped_at`) for safe history cleanup (#28).
+pub const HISTORY_CLEANUP_PRESETS: [u32; 4] = [30, 60, 90, 180];
+
+/// Per-platform desktop preferences included in `SettingsExport` (#11, #26, #28).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlatformPreferenceExport {
+    pub platform: Platform,
+    pub enabled: bool,
+    #[serde(default)]
+    pub alerts_muted: bool,
+}
+
+/// Versioned desktop settings JSON payload (#28, ADR 0001).
+///
+/// Strictly omits all credentials, `SecretStore` entries, API keys, cookies, browser pairing
+/// state, `server_base_url`, `signalr_server_url`, window geometry, `#33` standing consent,
+/// and `proposal_sync_state`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SettingsExport {
+    pub schema_version: u32,
+    pub exported_at: DateTime<Utc>,
+    pub theme_mode: ThemeMode,
+    pub alerts_paused: bool,
+    pub quiet_hours_config: QuietHoursConfig,
+    pub monitoring_mode: MonitoringMode,
+    pub platform_preferences: Vec<PlatformPreferenceExport>,
+    pub filter_profiles: Vec<FilterProfile>,
+}
+
+/// Strategy for applying incoming `filter_profiles` during settings import (#28).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SettingsImportMode {
+    #[default]
+    Merge,
+    Replace,
+}
+
+/// Dry-run preview summary computed before committing a settings import (#28).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SettingsImportPreview {
+    pub schema_version: u32,
+    pub exported_at: DateTime<Utc>,
+    pub incoming_profile_count: usize,
+    pub merge_replaced_count: usize,
+    pub merge_added_count: usize,
+    pub replace_added_count: usize,
+    pub replace_removed_count: usize,
+}
+
+impl SettingsImportPreview {
+    /// Returns `(added, replaced, removed)` counts for the selected mode.
+    pub fn counts_for_mode(&self, mode: SettingsImportMode) -> (usize, usize, usize) {
+        match mode {
+            SettingsImportMode::Merge => (self.merge_added_count, self.merge_replaced_count, 0),
+            SettingsImportMode::Replace => {
+                (self.replace_added_count, 0, self.replace_removed_count)
+            }
+        }
+    }
+}
+
+/// Result returned after committing a settings import transaction (#28).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SettingsImportResult {
+    pub mode: SettingsImportMode,
+    pub preview: SettingsImportPreview,
+    pub reevaluated_jobs: usize,
+    pub proposal_sync_reset: bool,
+}
+
+/// Result returned after creating a WAL-safe `VACUUM INTO` backup snapshot (#28).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackupResult {
+    pub path: PathBuf,
+    pub size_bytes: u64,
+}
+
+/// SQLite `PRAGMA auto_vacuum` mode reported by `DesktopStore` (#28).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AutoVacuumMode {
+    #[default]
+    None,
+    Full,
+    Incremental,
+}
+
+impl AutoVacuumMode {
+    pub fn from_pragma_value(v: i64) -> Self {
+        match v {
+            1 => Self::Full,
+            2 => Self::Incremental,
+            _ => Self::None,
+        }
+    }
+
+    pub fn display_label(self) -> &'static str {
+        match self {
+            Self::None => "Standard mode",
+            Self::Full => "Full auto-vacuum",
+            Self::Incremental => "Incremental vacuum",
+        }
+    }
+
+    pub fn cleanup_space_note(self) -> &'static str {
+        match self {
+            Self::Incremental => {
+                "Freed pages are reclaimed incrementally without blocking full rewrites."
+            }
+            Self::Full => "Freed pages are reclaimed automatically when rows are removed.",
+            Self::None => {
+                "This older database reuses freed space internally; the file size may not shrink immediately."
+            }
+        }
+    }
+}
+
+/// Dry-run summary for desktop job history cleanup (#28).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CleanupPreview {
+    pub cutoff_days: u32,
+    pub cutoff_at: DateTime<Utc>,
+    pub total_jobs: usize,
+    pub eligible_to_delete: usize,
+    pub protected_old_count: usize,
+    pub protected_bookmarked: usize,
+    pub protected_applied: usize,
+    pub protected_noted: usize,
+    pub protected_tracked: usize,
+    pub protected_proposal_linked: usize,
+    pub protected_active_draft: usize,
+    pub auto_vacuum: AutoVacuumMode,
+}
+
+/// Outcome returned after executing desktop job history cleanup (#28).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CleanupResult {
+    pub cutoff_days: u32,
+    pub cutoff_at: DateTime<Utc>,
+    pub deleted_count: usize,
+    pub protected_count: usize,
+    pub auto_vacuum: AutoVacuumMode,
+}
