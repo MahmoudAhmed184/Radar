@@ -119,13 +119,14 @@ fn inbox_draft_button_composer_switcher_examples_and_save_to_submitted_dialog() 
     tap(&mut rt, "composer-mode-direct");
     assert!(has_elem(&rt, "composer-gemini-privacy-note"));
 
-    // Include past proposals toggle defaults to OFF; enabling pre-selects style example #1.
+    // Include past proposals toggle defaults to OFF; enabling pre-selects style example #1 first
+    // (alongside the other demo proposals up to MAX_STYLE_EXAMPLES = 3).
     assert!(!rt.state.composer.as_ref().unwrap().include_style_examples);
     tap(&mut rt, "composer-include-examples");
     assert!(rt.state.composer.as_ref().unwrap().include_style_examples);
     assert_eq!(
         rt.state.composer.as_ref().unwrap().selected_example_ids,
-        vec![1]
+        vec![1, 2, 3]
     );
 
     // Starting generation with an empty textbox must not toast "Draft saved"
