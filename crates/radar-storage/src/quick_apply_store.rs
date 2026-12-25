@@ -2,9 +2,9 @@ use crate::proposal_store::row_to_draft;
 use crate::{DesktopStore, StorageError, ensure_column, parse_dt};
 use chrono::{DateTime, Utc};
 use radar_core::{
-    DefaultTemplate, DraftStatus, ExecutionMode, Platform, ProposalDraft, QuickApplyPricingConfig,
-    ResolvedDefaultTemplate, TemplateMatchReason, format_utc_secs, job_category_lookup_keys,
-    normalize_template_category, validate_default_template,
+    DefaultTemplate, DesktopJob, DraftStatus, ExecutionMode, Platform, ProposalDraft,
+    QuickApplyPricingConfig, ResolvedDefaultTemplate, TemplateMatchReason, format_utc_secs,
+    job_category_lookup_keys, normalize_template_category, validate_default_template,
 };
 use rusqlite::{Connection, ErrorCode, OptionalExtension, TransactionBehavior, params};
 use std::collections::HashSet;
@@ -25,6 +25,47 @@ pub struct QueueQuickApplyDraftParams {
     pub expires_at: DateTime<Utc>,
     pub allow_overwrite_user_edited: bool,
     pub mark_job_read: bool,
+}
+
+/// Result of looking up the best existing proposal text for a notification Quick Apply (`#16`,
+/// ADR 0001 C5).
+#[derive(Debug, Clone, PartialEq)]
+pub enum QuickApplyProposalLookup {
+    Draft(Box<ProposalDraft>),
+    Template(ResolvedDefaultTemplate),
+    None,
+}
+
+impl QuickApplyProposalLookup {
+    pub fn proposal_source(&self) -> &'static str {
+        match self {
+            QuickApplyProposalLookup::Draft(_) => "draft",
+            QuickApplyProposalLookup::Template(_) => "template",
+            QuickApplyProposalLookup::None => "none",
+        }
+    }
+
+    pub fn proposal_text(&self) -> Option<&str> {
+        match self {
+            QuickApplyProposalLookup::Draft(d) => Some(d.draft_text.trim()),
+            QuickApplyProposalLookup::Template(r) => Some(r.template.body.trim()),
+            QuickApplyProposalLookup::None => None,
+        }
+    }
+
+    pub fn draft_id(&self) -> Option<i64> {
+        match self {
+            QuickApplyProposalLookup::Draft(d) => Some(d.id),
+            QuickApplyProposalLookup::Template(_) | QuickApplyProposalLookup::None => None,
+        }
+    }
+
+    pub fn template_id(&self) -> Option<i64> {
+        match self {
+            QuickApplyProposalLookup::Template(r) => Some(r.template.id),
+            QuickApplyProposalLookup::Draft(_) | QuickApplyProposalLookup::None => None,
+        }
+    }
 }
 
 /// Outcome of attempting to atomically supersede/queue a Quick Apply draft.
@@ -430,6 +471,7 @@ impl DesktopStore {
                     row_to_default_template,
                 )
                 .optional()?
+                .filter(|tpl| !tpl.body.trim().is_empty())
             {
                 return Ok(Some(ResolvedDefaultTemplate {
                     template: tpl,
@@ -446,11 +488,71 @@ impl DesktopStore {
                 [],
                 row_to_default_template,
             )
-            .optional()?;
+            .optional()?
+            .filter(|tpl| !tpl.body.trim().is_empty());
         Ok(default_tpl.map(|template| ResolvedDefaultTemplate {
             template,
             reason: TemplateMatchReason::GlobalDefault,
         }))
+    }
+
+    /// Read-only proposal lookup for notification Quick Apply (`#16`, ADR 0001 C5):
+    /// 1. Non-blank `drafts` matching `job_id` or `(job_id IS NULL AND platform AND external_job_id)`,
+    ///    ordered strictly by status `queued` -> `final` -> `draft`, then `job_id` match before
+    ///    `(platform, external_job_id)` match, then newest `updated_at DESC, id DESC`.
+    /// 2. Falls back to `#19`'s static `default_templates` via `normalized_category` -> `is_default = 1`.
+    /// 3. Returns `QuickApplyProposalLookup::None` when neither yields non-blank text.
+    pub fn lookup_quick_apply_proposal(
+        &self,
+        job: &DesktopJob,
+    ) -> Result<QuickApplyProposalLookup, StorageError> {
+        let draft = {
+            let conn = self.conn.lock().expect("desktop db mutex poisoned");
+            // Filter blank text in Rust via `str::trim()` so tabs, newlines, CRs, and Unicode
+            // whitespace are all treated as blank (SQLite's single-arg `trim()` strips only ' ').
+            let mut stmt = conn.prepare(
+                "SELECT id, job_id, platform, external_job_id, system_prompt_id, template_id,
+                        prompt_template_id, draft_text, model_name, execution_mode, provider,
+                        prompt_snapshot, suggested_bid, suggested_days, currency, request_id,
+                        error_reason, expires_at, user_edited, past_proposal_ids_json,
+                        linter_flags_json, persona_id, persona_name, status, created_at, updated_at
+                 FROM drafts
+                 WHERE (job_id = ?1 OR (job_id IS NULL AND platform = ?2 AND external_job_id = ?3))
+                   AND status IN ('queued', 'final', 'draft')
+                   AND trim(draft_text, char(9, 10, 11, 12, 13, 32)) != ''
+                 ORDER BY
+                     CASE status
+                         WHEN 'queued' THEN 0
+                         WHEN 'final' THEN 1
+                         WHEN 'draft' THEN 2
+                     END ASC,
+                     CASE WHEN job_id = ?1 THEN 0 ELSE 1 END ASC,
+                     updated_at DESC,
+                     id DESC",
+            )?;
+            let mut rows = stmt.query_map(
+                params![job.id, job.job.platform.as_str(), job.job.external_id],
+                row_to_draft,
+            )?;
+            let mut matched = None;
+            for row in rows.by_ref() {
+                let d = row?;
+                if !d.draft_text.trim().is_empty() {
+                    matched = Some(d);
+                    break;
+                }
+            }
+            matched
+        };
+        if let Some(d) = draft {
+            return Ok(QuickApplyProposalLookup::Draft(Box::new(d)));
+        }
+        if let Some(tpl) =
+            self.resolve_default_template_for_job(job.job.platform, job.job.category.as_deref())?
+        {
+            return Ok(QuickApplyProposalLookup::Template(tpl));
+        }
+        Ok(QuickApplyProposalLookup::None)
     }
 
     // --- `#19` Quick Apply Draft Lifecycle ---

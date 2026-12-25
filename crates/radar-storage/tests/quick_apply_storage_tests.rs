@@ -419,3 +419,160 @@ fn v11_to_v12_quick_apply_settings_defaults_and_clamping() {
         }
     );
 }
+
+#[test]
+fn notification_proposal_lookup_honors_status_job_id_and_template_priority() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("desktop.db");
+    let store = DesktopStore::open(&db_path).unwrap();
+
+    let job_id = insert_job(
+        &store,
+        Platform::Mostaql,
+        "901",
+        Some("برمجة، تطوير المواقع والتطبيقات"),
+    );
+    let job = store.get_job_by_id(job_id).unwrap().unwrap();
+
+    // 1. Empty DB returns None.
+    assert_eq!(
+        store.lookup_quick_apply_proposal(&job).unwrap(),
+        radar_storage::QuickApplyProposalLookup::None
+    );
+
+    // 2. Global default template used when no draft or category template matches.
+    let global_tpl = store
+        .create_default_template("Global", None, "Global fallback body", true)
+        .unwrap();
+    let found = store.lookup_quick_apply_proposal(&job).unwrap();
+    assert_eq!(found.proposal_source(), "template");
+    assert_eq!(found.proposal_text(), Some("Global fallback body"));
+    assert_eq!(found.template_id(), Some(global_tpl.id));
+    assert_eq!(found.draft_id(), None);
+
+    // 3. Unrelated category template does not shadow global default; matching normalized category wins.
+    let _unrelated = store
+        .create_default_template("Design", Some("تصميم"), "Design body", false)
+        .unwrap();
+    let found_still_global = store.lookup_quick_apply_proposal(&job).unwrap();
+    assert_eq!(found_still_global.template_id(), Some(global_tpl.id));
+
+    let dev_tpl = store
+        .create_default_template(
+            "Dev",
+            Some("برمجة، تطوير المواقع والتطبيقات"),
+            "Dev category body",
+            false,
+        )
+        .unwrap();
+    let found_cat = store.lookup_quick_apply_proposal(&job).unwrap();
+    assert_eq!(found_cat.proposal_source(), "template");
+    assert_eq!(found_cat.template_id(), Some(dev_tpl.id));
+    assert_eq!(found_cat.proposal_text(), Some("Dev category body"));
+
+    // Blank body in default_templates is ignored (simulate legacy direct SQLite row).
+    let conn = Connection::open(&db_path).unwrap();
+    conn.execute(
+        "UPDATE default_templates SET body = '   ' WHERE id = ?1",
+        [dev_tpl.id],
+    )
+    .unwrap();
+    let found_after_blank_cat = store.lookup_quick_apply_proposal(&job).unwrap();
+    assert_eq!(found_after_blank_cat.template_id(), Some(global_tpl.id));
+
+    // 4. Draft lookup priority: queued -> final -> draft; within same status job_id beats external_job_id;
+    //    blank draft_text is skipped.
+    let insert_draft =
+        |j_id: Option<i64>, ext_id: &str, status: &str, body: &str, updated_at: &str| -> i64 {
+            conn.execute(
+                "INSERT INTO drafts (
+                job_id, platform, external_job_id, draft_text, status, created_at, updated_at
+             ) VALUES (?1, 'mostaql', ?2, ?3, ?4, ?5, ?5)",
+                rusqlite::params![j_id, ext_id, body, status, updated_at],
+            )
+            .unwrap();
+            conn.last_insert_rowid()
+        };
+
+    // Blank queued draft must be ignored.
+    insert_draft(
+        Some(job_id),
+        "901",
+        "queued",
+        "   \n  ",
+        "2026-12-25T10:10:00Z",
+    );
+
+    // Draft beats template.
+    let draft_ext = insert_draft(
+        None,
+        "901",
+        "draft",
+        "Draft by external id",
+        "2026-12-25T10:01:00Z",
+    );
+    let found = store.lookup_quick_apply_proposal(&job).unwrap();
+    assert_eq!(found.proposal_source(), "draft");
+    assert_eq!(found.draft_id(), Some(draft_ext));
+
+    // Within same status (`draft`), job_id match beats newer external_job_id match.
+    let draft_job = insert_draft(
+        Some(job_id),
+        "901",
+        "draft",
+        "Draft by job id",
+        "2026-12-25T10:00:00Z",
+    );
+    let found = store.lookup_quick_apply_proposal(&job).unwrap();
+    assert_eq!(found.draft_id(), Some(draft_job));
+
+    // `final` beats `draft` even when matched by external_job_id and older.
+    let final_ext = insert_draft(
+        None,
+        "901",
+        "final",
+        "Final by external id",
+        "2026-12-25T09:50:00Z",
+    );
+    let found = store.lookup_quick_apply_proposal(&job).unwrap();
+    assert_eq!(found.draft_id(), Some(final_ext));
+
+    // `final` matched by job_id beats `final` matched by external_job_id.
+    let final_job = insert_draft(
+        Some(job_id),
+        "901",
+        "final",
+        "Final by job id",
+        "2026-12-25T09:40:00Z",
+    );
+    let found = store.lookup_quick_apply_proposal(&job).unwrap();
+    assert_eq!(found.draft_id(), Some(final_job));
+
+    // `queued` beats `final` even when matched by external_job_id and older.
+    let queued_ext = insert_draft(
+        None,
+        "901",
+        "queued",
+        "Queued by external id",
+        "2026-12-25T09:30:00Z",
+    );
+    let found = store.lookup_quick_apply_proposal(&job).unwrap();
+    assert_eq!(found.draft_id(), Some(queued_ext));
+
+    // Non-blank `queued` matched by job_id wins above all (replace the blank queued row).
+    conn.execute(
+        "DELETE FROM drafts WHERE job_id = ?1 AND status = 'queued'",
+        [job_id],
+    )
+    .unwrap();
+    let queued_job = insert_draft(
+        Some(job_id),
+        "901",
+        "queued",
+        "Queued by job id",
+        "2026-12-25T09:20:00Z",
+    );
+    let found = store.lookup_quick_apply_proposal(&job).unwrap();
+    assert_eq!(found.draft_id(), Some(queued_job));
+    assert_eq!(found.proposal_text(), Some("Queued by job id"));
+}
