@@ -620,8 +620,8 @@ impl AppState {
                         )
                         .await
                     } else {
-                        // Reuse shared browser-launch + reconnect-grace helper so ChatBridge and
-                        // Quick Apply behave identically when the browser is closed.
+                        // Reuse shared browser-launch + reconnect-grace helper so Browser bridge
+                        // and Quick Apply behave identically when the browser is closed.
                         let (connected, launched_tab) = srv
                             .ensure_connected_or_launch(target.fresh_chat_url())
                             .await;
