@@ -121,10 +121,10 @@ fn quick_apply_button_enabled_at_960x620_including_kafiil() {
     }
     assert!(kafiil_rt.find("quick-apply-btn").is_some());
     assert!(
-        !kafiil_rt
+        kafiil_rt
             .elements()
             .iter()
-            .any(|e| !e.exiting && e.key.as_deref() == Some("quick-apply-disabled-reason"))
+            .any(|e| !e.exiting && e.key.as_deref() == Some("quick-apply-btn") && !e.disabled)
     );
 
     // Kafiil Quick Apply dispatches cleanly over the bridge and leaves is_applied unchanged.

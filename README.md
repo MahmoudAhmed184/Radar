@@ -102,7 +102,7 @@ To regenerate the pre-rendered PNG icons from `deploy/desktop/hicolor/scalable/a
 The v1 design keeps tests centered on external contracts using real SQLite WAL databases, the real Axum router/SSE stream, recorded HTML fixtures, and the real filter engine across three boundary seams:
 
 1. **Outbound HTTP transport:** wraps `wreq` so fixture HTML and simulated `304`/`403`/`429` responses cover two-stage fetching, parsing, deduplication, backoff, and health warnings offline.
-2. **Clock:** drives the 12-hour EET scrape window, jitter/backoff timing, and overnight quiet-hours transitions deterministically.
+2. **Clock:** drives the 12-hour Cairo time scrape window, jitter/backoff timing, and overnight quiet-hours transitions deterministically.
 3. **OS notification and tray sink:** captures `org.freedesktop.Notifications` calls and tray badge updates during end-to-end tests from scrape to desktop dispatch.
 
 Thin UI rendering, VRAM drop on close, KWallet integration, `systemd --user` autostart, and KDE Plasma tray/notification click handling are verified manually on CachyOS KDE Plasma.

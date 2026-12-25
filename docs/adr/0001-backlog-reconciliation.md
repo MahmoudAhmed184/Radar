@@ -147,8 +147,8 @@ Standardize on **`#14`**: a single loopback WebSocket bridge inside `radar-deskt
 
 ## Shared Schema & Cross-Cutting Contracts
 
-### 1. Numbered Migration Runner (`user_version = 3` live in `v0.4.0`)
-`PRAGMA user_version` migrations are **already live at version `3`** on `DesktopStore` (`v1→v2`: `proposals`, `proposal_sync_state`, `prompt_templates`, `ai_settings`, `drafts` extensions, `sync_state.prompts_seeded` / `last_used_template_id`, drop `past_proposals`; `v2→v3`: `gemini_thinking_level`, `gemini_temperature_enabled`, `gemini_max_tokens_enabled`, `gemini-helium` and `8192` token defaults). All subsequent feature migrations must be ordered, idempotent, transactional steps starting from **`v3 → v4+`**. `ServerStore` still needs the `PRAGMA user_version` runner before its next migration.
+### 1. Numbered Migration Runner (`user_version = 11` live on `#19` branch)
+`PRAGMA user_version` migrations are **live at version `11`** on `DesktopStore` (through `v10→v11` in `#19` / PR `#60`, adding `default_templates.is_default`, `default_templates.normalized_category`, and partial unique indexes; earlier steps include `v1→v2`: `proposals`, `proposal_sync_state`, `prompt_templates`, `ai_settings`, `drafts` extensions, `sync_state.prompts_seeded` / `last_used_template_id`, drop `past_proposals`; `v2→v3`: `gemini_thinking_level`, `gemini_temperature_enabled`, `gemini_max_tokens_enabled`, `gemini-helium` and `8192` token defaults). All subsequent feature migrations must be ordered, idempotent, transactional steps starting from **`v11 → v12+`**. `ServerStore` has its own `PRAGMA user_version` runner.
 
 ### 2. Unified `drafts` Table Schema (`#12`, `#14`, `#16`, `#19`, `#23`, `#31`, `#33`)
 Single additive migration over existing `drafts` ([desktop_store.rs](file:///home/mahmoud-ahmed/Projects/Radar/crates/radar-storage/src/desktop_store.rs#L159-L171)):

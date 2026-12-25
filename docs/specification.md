@@ -1,4 +1,4 @@
-> **Note:** This is the original v1 baseline specification. For current `v0.4.0` architecture, schema (`proposals` replacing `past_proposals`, `PRAGMA user_version = 3`), UI naming (`Applications` / `Sent` / `Drafts`, `Settings → Drafting`, `Propose`), `Cairo time`, and reconciled backlog decisions, [docs/adr/0001-backlog-reconciliation.md](adr/0001-backlog-reconciliation.md) is the superseding source of truth.
+> **Note:** This is the original v1 baseline specification. For current architecture, schema (`proposals` replacing `past_proposals`, `PRAGMA user_version = 11` on `DesktopStore`), UI naming (`Applications` / `Sent` / `Drafts`, `Settings → Server`, `Settings → Templates`, `Settings → Drafting`, `Propose`), `Cairo time`, and reconciled backlog decisions, [docs/adr/0001-backlog-reconciliation.md](adr/0001-backlog-reconciliation.md) is the superseding source of truth.
 
 ## Problem Statement
 
@@ -22,7 +22,7 @@ Build a personal, two-part Rust system in a single shared Cargo workspace:
 5. As a freelancer, I want each job to be deduplicated by `(platform, external_id)` and inserted once by listing discovery (with explicit opt-in re-polling available only for tracked projects under issue #18 / ADR 0001), so that I never receive duplicate alerts or waste requests refreshing stale postings.
 6. As a freelancer, I want the server to discard raw HTML immediately after extracting structured job fields, so that disk usage stays small while preserving structured history indefinitely for future analytics.
 7. As a freelancer, I want the server to store every scraped job raw before any filtering is applied, so that I can refine filter rules later and analyze full market trends in v2 without data loss.
-8. As a freelancer, I want the server to only scrape during my configured 12-hour daily window in EET, so that I stay within safe daily request volumes and monitor only when I am active.
+8. As a freelancer, I want the server to only scrape during my configured 12-hour daily window in Cairo time, so that I stay within safe daily request volumes and monitor only when I am active.
 
 ### Synchronization, Connectivity & Security
 
@@ -46,7 +46,7 @@ Build a personal, two-part Rust system in a single shared Cargo workspace:
 20. As a freelancer on CachyOS KDE Plasma, I want matched jobs outside quiet hours to trigger native `org.freedesktop.Notifications` alerts, so that notifications integrate seamlessly with my desktop environment.
 21. As a freelancer, I want clicking a desktop notification to open the Rune desktop window directly to that job's detail pane, so that I can evaluate the project immediately without searching the inbox.
 22. As a freelancer, I want a one-click "Open in Browser" button in the job detail pane, so that I can jump straight to the live posting on the platform when I decide to bid.
-23. As a freelancer, I want to configure desktop Quiet Hours in EET independently of the server's 12-hour scraping window, so that I can keep collecting jobs during sleep or deep work without being interrupted.
+23. As a freelancer, I want to configure desktop Quiet Hours in Cairo time independently of the server's 12-hour scraping window, so that I can keep collecting jobs during sleep or deep work without being interrupted.
 24. As a freelancer, I want matched jobs arriving during Quiet Hours to save silently to my unread inbox and increment the system tray badge count without popping up notifications, so that I can review them calmly later.
 25. As a freelancer, I want ending Quiet Hours to never trigger a burst of backlogged desktop notifications, so that I am not hit by a popup storm when I return to work.
 26. As a freelancer, I want the desktop app to autostart silently into the KDE Plasma system tray at login via `systemd --user`, so that monitoring begins automatically without cluttering my workspace.
@@ -87,7 +87,7 @@ Build a personal, two-part Rust system in a single shared Cargo workspace:
   - Nafezly: `nafezly.com/projects`
   - Kafiil: `kafiil.com/projects`
 - **Per-Platform Isolation:** Each target platform implements a common parser interface isolated into its own module, mapping platform-specific markup into a unified job schema with optional structured fields (budget, currency, skills/tags, category, offers count) so platforms without structured budgets (such as Khamsat) normalize cleanly.
-- **Two-Stage HTTP-Only Fetch:** Poll each active platform's list endpoint on a randomized 30 to 45 second jitter interval (~35s average) during the active 12-hour EET window using `ETag` / `If-Modified-Since`. Only fetch individual detail pages for `(platform, external_id)` pairs not already present in SQLite. Discard raw HTML immediately after parsing.
+- **Two-Stage HTTP-Only Fetch:** Poll each active platform's list endpoint on a randomized 30 to 45 second jitter interval (~35s average) during the active 12-hour Cairo time window using `ETag` / `If-Modified-Since`. Only fetch individual detail pages for `(platform, external_id)` pairs not already present in SQLite. Discard raw HTML immediately after parsing.
 - **Immutability & Retention:** Deduplicate strictly by `(platform, external_id)`. Listing discovery never re-polls existing listings; explicit opt-in tracked-project monitoring and manual detail refresh are governed by [ADR 0001](adr/0001-backlog-reconciliation.md) and issues `#18` / `#29`. Retain all parsed job records indefinitely (~20–50 MB/year expected) to power v2 analytics.
 - **Health Tracking & Exponential Backoff:** Track consecutive failures per platform. On HTTP 403 or 429, apply exponential backoff per platform without stalling healthy platforms. Emit a structured health-warning event after 3 consecutive HTTP 403/429 responses or 3 consecutive zero-parsed-job responses.
 - **Local Residential-IP Fallback:** Because the scraping and parsing modules live in shared workspace crates, the desktop binary can execute the same scraper loop locally for any platform toggled to local fallback mode in Settings & Health, automatically pausing server scraping for that platform over the control API while local mode is active.
@@ -96,7 +96,7 @@ Build a personal, two-part Rust system in a single shared Cargo workspace:
 
 - **Server SQLite (WAL Mode):**
   - Stores raw parsed jobs with a monotonic integer `seq_id`, unique constraint on `(platform, external_id)`, platform, title, description, URL, optional budget min/max/currency, category, skills/tags, offers count, posted timestamp, and scraped timestamp.
-  - Stores server scraper configuration (12-hour EET start/end window, global pause state, per-platform enabled/disabled state) and per-platform health telemetry (last success, last HTTP status, consecutive failure/zero-parse counts, active backoff until timestamp).
+  - Stores server scraper configuration (12-hour Cairo time start/end window, global pause state, per-platform enabled/disabled state) and per-platform health telemetry (last success, last HTTP status, consecutive failure/zero-parse counts, active backoff until timestamp).
 - **Local Desktop SQLite (WAL Mode):**
   - Mirrors synced jobs along with the local `last_synced_seq_id` cursor and per-job user triage state (`Unread`, `Saved`, `Applied`, `Dismissed`) plus matched filter profile IDs.
   - Stores named Filter Profiles, desktop Quiet Hours configuration, and per-platform local fallback preferences.
@@ -105,13 +105,13 @@ Build a personal, two-part Rust system in a single shared Cargo workspace:
   - Bind the Axum HTTP server exclusively to the VM's Tailscale interface IP (no public bind, no reverse proxy, no public TLS management).
   - **Catch-up Endpoint:** `GET /jobs?since_seq={N}` returns ordered jobs with `seq_id > N` so the client catches up reliably after startup or disconnect.
   - **Real-Time Stream:** `GET /events` (SSE) pushes newly inserted job events and scraper health-warning/status events in real time; client initiates catch-up first and deduplicates any overlap by `seq_id` when subscribing.
-  - **Control & Health Endpoints:** Authenticated implicitly by Tailscale ACLs/network boundary; expose endpoints to inspect per-platform health status, update the 12-hour EET scraping window, toggle global pause/resume, and enable/disable individual platforms on the server (used when switching a platform to local desktop fallback).
+  - **Control & Health Endpoints:** Authenticated implicitly by Tailscale ACLs/network boundary; expose endpoints to inspect per-platform health status, update the 12-hour Cairo time scraping window, toggle global pause/resume, and enable/disable individual platforms on the server (used when switching a platform to local desktop fallback).
 
 ### Filtering, Quiet Hours & Desktop Lifecycle
 
 - **Deterministic Local Filtering:** Evaluate incoming jobs locally against all active named Filter Profiles (logical OR across profiles). Each profile supports: platform whitelist, include keywords (configurable ANY/ALL mode), exclude keywords, case-insensitive matching with basic Arabic/English normalization (stripping diacritics, unifying alef/hamza/teh marbuta/alef maksura forms, and normalizing whitespace), category/skill tags, min/max budget bounds with an `allow_missing_budget` flag, and max existing offers count.
 - **Dry-Run Testing:** Evaluating a draft Filter Profile runs the exact same deterministic filter engine against the local SQLite job archive and returns match counts and sample matched rows without modifying job states or triggering notifications.
-- **Quiet Hours Isolation:** Desktop Quiet Hours (configured in EET, supporting overnight ranges such as 23:00–07:00) gate only notification dispatch. Matched jobs arriving during quiet hours are still inserted into local SQLite as `Unread` and increment the tray unread badge, and are marked so that exiting quiet hours never replays suppressed popups.
+- **Quiet Hours Isolation:** Desktop Quiet Hours (configured in Cairo time, supporting overnight ranges such as 23:00–07:00) gate only notification dispatch. Matched jobs arriving during quiet hours are still inserted into local SQLite as `Unread` and increment the tray unread badge, and are marked so that exiting quiet hours never replays suppressed popups.
 - **Rune Zero-GPU Tray Architecture:** Enable Rune's `App::keep_running()` and `App::release_gpu_when_closed()` lifecycle hooks so closing the window destroys the GPU context and window surfaces while keeping the async background Tokio runtime (SSE client, optional local fallback scraper, filter engine, tray badge updater, and notification dispatcher) alive.
 - **KDE Plasma Integration:**
   - Autostart via a `systemd --user` service launching the desktop app minimized directly into the tray (zero GPU initialized at boot).
@@ -120,7 +120,7 @@ Build a personal, two-part Rust system in a single shared Cargo workspace:
 - **V1 Rune UI Scope (Exactly 3 Views):**
   1. **Inbox:** Filterable job list (All / Matched / Unread / Saved / Applied / Dismissed), detail pane with full description/metadata, status action buttons, and one-click "Open in Browser".
   2. **Filters:** CRUD interface for named Filter Profiles with instant dry-run preview against locally stored jobs.
-  3. **Settings & Health:** Quiet hours schedule, per-platform health indicators (status, last check, consecutive errors), per-platform local fallback toggles, and remote server controls (12-hour EET schedule editor and global pause/resume).
+  3. **Settings & Health:** Quiet hours schedule, per-platform health indicators (status, last check, consecutive errors), per-platform local fallback toggles, and remote server controls (12-hour Cairo time schedule editor and global pause/resume).
 
 ### Hosting, Networking & Deployment
 
@@ -142,7 +142,7 @@ Build a personal, two-part Rust system in a single shared Cargo workspace:
 Because this is a greenfield project with no existing seams or prior art, introduce exactly **three** top-level boundary seams:
 
 1. **Outbound HTTP Transport Seam:** A single trait boundary wrapping `wreq` HTTP fetches (taking request URL + conditional headers, returning HTTP status, response headers, and body). Injecting recorded HTML fixtures from Mostaql, Khamsat, Nafezly, and Kafiil plus simulated HTTP `304`, `403`, and `429` responses lets integration tests drive the entire scraping pipeline—two-stage list/detail fetching, parsing, deduplication, raw HTML disposal, SQLite persistence, exponential backoff, and 3-failure health warning emission—without touching live websites.
-2. **Clock Seam:** A single injected time source used by the 12-hour EET scrape window scheduler, jitter/backoff calculations, and desktop Quiet Hours gate. Controlling the clock makes overnight quiet-hours transitions, post-quiet-hours non-replay guarantees, active scrape window boundaries, and exponential backoff windows 100% deterministic and instantaneous to test.
+2. **Clock Seam:** A single injected time source used by the 12-hour Cairo time scrape window scheduler, jitter/backoff calculations, and desktop Quiet Hours gate. Controlling the clock makes overnight quiet-hours transitions, post-quiet-hours non-replay guarantees, active scrape window boundaries, and exponential backoff windows 100% deterministic and instantaneous to test.
 3. **OS Notification & Tray Sink Seam:** A single trait boundary on the desktop background engine wrapping `org.freedesktop.Notifications` dispatch and `StatusNotifierItem` badge updates. Pairing a real in-process Axum test server (backed by a temporary SQLite WAL database) with the real desktop sync/filter engine and this recording sink lets one high-level integration test verify the full end-to-end flow: HTML scrape -> server SQLite -> SSE push & `since_seq` reconnect catch-up -> local SQLite -> multi-profile filtering -> quiet-hours gating -> exact notification dispatch or silent unread badge increment.
 
 ### Modules to Test
@@ -160,7 +160,7 @@ Because this is a greenfield project with no existing seams or prior art, introd
 ## Out of Scope
 
 - **Unattended Auto-Apply:** Automatically submitting proposals without explicit human approval is permanently excluded due to platform ToS violations, account ban risk, wasted bidding credits, and heavy browser automation overhead.
-- **V2 Assisted Apply Implementation:** Calling the `gemini-helium` API to draft proposals from past proposals/templates/system prompts and building the Manifest V3 companion browser extension to pre-fill platform forms for manual submission are deferred to v2 (only the local SQLite tables and KWallet secret-storage readiness are included in v1).
+- **V2 Assisted Apply Implementation:** *(Historically out of scope for v1; now implemented across `v0.4.0` + `#14` + `#19` — see [ADR 0001](adr/0001-backlog-reconciliation.md).)* Calling the `gemini-helium` API to draft proposals from proposals/templates/system prompts and building the Manifest V3 companion browser extension to pre-fill platform forms for manual submission.
 - **V2 Analytics Dashboard:** Charts, market trends, budget distributions, and bid-volume analytics UI are deferred to v2 (v1 only collects and retains the raw structured job history).
 - **Additional Freelance Platforms:** Upwork and any platforms beyond Mostaql, Khamsat, Nafezly, and Kafiil are out of scope for v1.
 - **Re-Polling Existing Jobs:** Automatic discovery re-polling of all listings remains out of scope. Explicit opt-in Track Project monitoring (`#18`) and manual Stage 2 Refresh details (`#29`) are implemented per [ADR 0001](adr/0001-backlog-reconciliation.md).
