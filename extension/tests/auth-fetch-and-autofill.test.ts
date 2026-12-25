@@ -417,10 +417,10 @@ describe('autofill_proposal adapters and pending store', () => {
       expect(durationField.value).toBe('5');
       expect(durationField.events).toEqual(['input', 'change']);
 
-      // Out-of-range duration option is safely reported as missing.
-      const partial = runAutofillInDocument(
+      // Out-of-range duration clamps to the select's valid numeric range (e.g. Kafiil 1..90).
+      const clampedHigh = runAutofillInDocument(
         {
-          id: 'auto-kafiil-bad-days',
+          id: 'auto-kafiil-high-days',
           payload: {
             platform: 'kafiil',
             project_url: 'https://kafiil.com/project/26974',
@@ -432,18 +432,221 @@ describe('autofill_proposal adapters and pending store', () => {
         },
         fakeDoc
       );
+      expect(clampedHigh.status).toBe('applied');
+      expect(durationField.value).toBe('10');
+
+      const clampedLow = runAutofillInDocument(
+        {
+          id: 'auto-kafiil-low-days',
+          payload: {
+            platform: 'kafiil',
+            project_url: 'https://kafiil.com/project/26974',
+            body: 'Proposal details',
+            bid_usd: 150,
+            delivery_days: 0,
+            force_overwrite: true,
+          },
+        },
+        fakeDoc
+      );
+      expect(clampedLow.status).toBe('applied');
+      expect(durationField.value).toBe('1');
+
+      // Select with no integer options safely leaves duration untouched and reports missing.
+      const nonNumericSelect = new FakeSelect(['', 'week', 'month'], '');
+      const nonNumericDoc = {
+        location: {
+          hostname: 'kafiil.com',
+          href: 'https://kafiil.com/project/26974',
+        },
+        querySelector: () => null,
+        querySelectorAll(sel: string) {
+          if (sel === 'form[action*="/projectBid"] textarea[name="description"]') {
+            return [descField];
+          }
+          if (sel === 'form[action*="/projectBid"] input[name="price"]') {
+            return [priceField];
+          }
+          if (sel === 'form[action*="/projectBid"] select[name="duration"]') {
+            return [nonNumericSelect];
+          }
+          return [];
+        },
+        body: { textContent: '' },
+      } as unknown as Document;
+      const partial = runAutofillInDocument(
+        {
+          id: 'auto-kafiil-non-numeric-select',
+          payload: {
+            platform: 'kafiil',
+            project_url: 'https://kafiil.com/project/26974',
+            body: 'Proposal details',
+            bid_usd: 150,
+            delivery_days: 5,
+            force_overwrite: true,
+          },
+        },
+        nonNumericDoc
+      );
       expect(partial.status).toBe('partial');
       expect(partial.fields).toEqual([
         { field: 'body', outcome: 'filled' },
         { field: 'bid_usd', outcome: 'filled' },
         { field: 'delivery_days', outcome: 'missing' },
       ]);
-      expect(durationField.value).toBe('5');
+      expect(nonNumericSelect.value).toBe('');
     } finally {
       (globalThis as any).HTMLElement = prevHtmlEl;
       (globalThis as any).HTMLTextAreaElement = prevTextArea;
       (globalThis as any).HTMLInputElement = prevInput;
       (globalThis as any).HTMLSelectElement = prevSelect;
+    }
+  });
+
+  it('clamps bid_usd and delivery_days to live DOM min/max attributes and skips invalid ranges', () => {
+    const prevHtmlEl = (globalThis as any).HTMLElement;
+    const prevTextArea = (globalThis as any).HTMLTextAreaElement;
+    const prevInput = (globalThis as any).HTMLInputElement;
+    (globalThis as any).HTMLElement = FakeInput;
+    (globalThis as any).HTMLTextAreaElement = FakeInput;
+    (globalThis as any).HTMLInputElement = FakeInput;
+    try {
+      // Nafezly live bounds: #cost min=10 max=100, #period min=1 max=90.
+      const descField = new FakeInput('');
+      const costField = new FakeInput('', { min: '10', max: '100' });
+      const periodField = new FakeInput('', { min: '1', max: '90' });
+      const nafezlyDoc = {
+        location: {
+          hostname: 'nafezly.com',
+          href: 'https://nafezly.com/project/60655',
+        },
+        querySelector: () => null,
+        querySelectorAll(sel: string) {
+          if (sel === '#offer_description') return [descField];
+          if (sel === '#cost') return [costField];
+          if (sel === '#period') return [periodField];
+          return [];
+        },
+        body: { textContent: '' },
+      } as unknown as Document;
+
+      const high = runAutofillInDocument(
+        {
+          id: 'auto-nafezly-clamp-high',
+          payload: {
+            platform: 'nafezly',
+            project_url: 'https://nafezly.com/project/60655',
+            body: 'Proposal',
+            bid_usd: 250,
+            delivery_days: 95,
+            force_overwrite: true,
+          },
+        },
+        nafezlyDoc
+      );
+      expect(high.status).toBe('applied');
+      expect(costField.value).toBe('100');
+      expect(periodField.value).toBe('90');
+
+      const low = runAutofillInDocument(
+        {
+          id: 'auto-nafezly-clamp-low',
+          payload: {
+            platform: 'nafezly',
+            project_url: 'https://nafezly.com/project/60655',
+            body: 'Proposal',
+            bid_usd: 5,
+            delivery_days: 0,
+            force_overwrite: true,
+          },
+        },
+        nafezlyDoc
+      );
+      expect(low.status).toBe('applied');
+      expect(costField.value).toBe('10');
+      expect(periodField.value).toBe('1');
+
+      // Mostaql data-min="25" with no max.
+      const mBody = new FakeInput('');
+      const mCost = new FakeInput('', { 'data-min': '25' });
+      const mDays = new FakeInput('', { min: '1' });
+      const mostaqlDoc = {
+        location: {
+          hostname: 'mostaql.com',
+          href: 'https://mostaql.com/project/1300847',
+        },
+        querySelector: () => null,
+        querySelectorAll(sel: string) {
+          if (sel === '#bid__details') return [mBody];
+          if (sel === '#bid__cost') return [mCost];
+          if (sel === '#bid__period') return [mDays];
+          return [];
+        },
+        body: { textContent: '' },
+      } as unknown as Document;
+
+      const mostaqlRes = runAutofillInDocument(
+        {
+          id: 'auto-mostaql-min',
+          payload: {
+            platform: 'mostaql',
+            project_url: 'https://mostaql.com/project/1300847',
+            body: 'Proposal',
+            bid_usd: 15,
+            delivery_days: 0,
+            force_overwrite: true,
+          },
+        },
+        mostaqlDoc
+      );
+      expect(mostaqlRes.status).toBe('applied');
+      expect(mCost.value).toBe('25');
+      expect(mDays.value).toBe('1');
+
+      // Invalid DOM range (min > max) skips filling instead of writing invalid values.
+      const badCost = new FakeInput('', { min: '200', max: '100' });
+      const badDays = new FakeInput('', { min: '30', max: '10' });
+      const badDoc = {
+        location: {
+          hostname: 'nafezly.com',
+          href: 'https://nafezly.com/project/999',
+        },
+        querySelector: () => null,
+        querySelectorAll(sel: string) {
+          if (sel === '#offer_description') return [new FakeInput('')];
+          if (sel === '#cost') return [badCost];
+          if (sel === '#period') return [badDays];
+          return [];
+        },
+        body: { textContent: '' },
+      } as unknown as Document;
+
+      const badRes = runAutofillInDocument(
+        {
+          id: 'auto-invalid-range',
+          payload: {
+            platform: 'nafezly',
+            project_url: 'https://nafezly.com/project/999',
+            body: 'Proposal',
+            bid_usd: 150,
+            delivery_days: 20,
+            force_overwrite: true,
+          },
+        },
+        badDoc
+      );
+      expect(badRes.status).toBe('partial');
+      expect(badCost.value).toBe('');
+      expect(badDays.value).toBe('');
+      expect(badRes.fields).toEqual([
+        { field: 'body', outcome: 'filled' },
+        { field: 'bid_usd', outcome: 'missing' },
+        { field: 'delivery_days', outcome: 'missing' },
+      ]);
+    } finally {
+      (globalThis as any).HTMLElement = prevHtmlEl;
+      (globalThis as any).HTMLTextAreaElement = prevTextArea;
+      (globalThis as any).HTMLInputElement = prevInput;
     }
   });
 

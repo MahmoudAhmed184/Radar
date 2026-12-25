@@ -99,6 +99,132 @@ function writeFieldValue(element: HTMLElement, value: string): boolean {
   return true;
 }
 
+function parseFiniteAttr(
+  element: HTMLElement,
+  ...names: string[]
+): number | null {
+  for (const name of names) {
+    const raw = element.getAttribute?.(name);
+    if (typeof raw !== 'string') continue;
+    const trimmed = raw.trim();
+    if (trimmed.length === 0) continue;
+    const n = Number(trimmed);
+    if (Number.isFinite(n)) {
+      return n;
+    }
+  }
+  return null;
+}
+
+function readNumericBounds(element: HTMLElement): {
+  min: number | null;
+  max: number | null;
+} {
+  return {
+    min: parseFiniteAttr(element, 'min', 'data-min'),
+    max: parseFiniteAttr(element, 'max', 'data-max'),
+  };
+}
+
+function clampIntegerToBounds(
+  raw: number,
+  min: number | null,
+  max: number | null
+): number | null {
+  if (min !== null && max !== null && min > max) {
+    return null;
+  }
+  const minInt = min !== null ? Math.ceil(min) : null;
+  const maxInt = max !== null ? Math.floor(max) : null;
+  if (minInt !== null && maxInt !== null && minInt > maxInt) {
+    return null;
+  }
+  let value = raw;
+  if (minInt !== null && value < minInt) {
+    value = minInt;
+  }
+  if (maxInt !== null && value > maxInt) {
+    value = maxInt;
+  }
+  return value;
+}
+
+function clampBidForForm(
+  rawBid: number,
+  element: HTMLElement | null
+): number | null {
+  if (!element) return rawBid;
+  const { min, max } = readNumericBounds(element);
+  return clampIntegerToBounds(Math.round(rawBid), min, max);
+}
+
+function resolveDeliveryDaysForForm(
+  rawDays: number,
+  element: HTMLElement | null
+): number | null {
+  const rounded = Math.round(rawDays);
+  if (!element) return rounded;
+  const { min, max } = readNumericBounds(element);
+  const clamped = clampIntegerToBounds(rounded, min, max);
+  if (clamped === null) {
+    return null;
+  }
+
+  if (
+    typeof HTMLSelectElement !== 'undefined' &&
+    element instanceof HTMLSelectElement
+  ) {
+    const validOptions = Array.from(element.options ?? [])
+      .filter((opt) => !opt.disabled)
+      .map((opt) => {
+        const trimmed = opt.value.trim();
+        if (!/^-?\d+$/.test(trimmed)) return null;
+        const parsed = Number(trimmed);
+        return Number.isSafeInteger(parsed) ? parsed : null;
+      })
+      .filter((n): n is number => n !== null);
+    if (validOptions.length === 0) {
+      return null;
+    }
+    if (validOptions.includes(clamped)) {
+      return clamped;
+    }
+    // Clamp to the select's actual integer options (e.g. Kafiil 1..90).
+    let best = validOptions[0];
+    let bestDist = Math.abs(best - clamped);
+    for (const candidate of validOptions.slice(1)) {
+      const dist = Math.abs(candidate - clamped);
+      if (dist < bestDist || (dist === bestDist && candidate > best)) {
+        best = candidate;
+        bestDist = dist;
+      }
+    }
+    return best;
+  }
+
+  return clamped;
+}
+
+function fillNumericField(
+  element: HTMLElement | null,
+  rawValue: number,
+  forceOverwrite: boolean,
+  resolveValue: (raw: number, el: HTMLElement | null) => number | null
+): AutofillFieldOutcome {
+  if (!element) {
+    return 'missing';
+  }
+  const existing = readFieldValue(element).trim();
+  if (existing.length > 0 && !forceOverwrite) {
+    return 'skipped_non_empty';
+  }
+  const resolved = resolveValue(rawValue, element);
+  if (resolved === null) {
+    return 'missing';
+  }
+  return writeFieldValue(element, String(resolved)) ? 'filled' : 'missing';
+}
+
 function fillField(
   element: HTMLElement | null,
   value: string,
@@ -184,10 +310,11 @@ export function runAutofillInDocument(
   ) {
     fields.push({
       field: 'bid_usd',
-      outcome: fillField(
+      outcome: fillNumericField(
         form.bid,
-        String(task.payload.bid_usd),
-        task.payload.force_overwrite
+        task.payload.bid_usd,
+        task.payload.force_overwrite,
+        clampBidForForm
       ),
     });
   }
@@ -198,10 +325,11 @@ export function runAutofillInDocument(
   ) {
     fields.push({
       field: 'delivery_days',
-      outcome: fillField(
+      outcome: fillNumericField(
         form.days,
-        String(Math.round(task.payload.delivery_days)),
-        task.payload.force_overwrite
+        task.payload.delivery_days,
+        task.payload.force_overwrite,
+        resolveDeliveryDaysForForm
       ),
     });
   }
