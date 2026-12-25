@@ -1027,11 +1027,32 @@ fn ingest_merge_rules_skip_guards_manual_promotion_hidden_and_user_owned_fields(
         platform: Platform::Mostaql,
         proposals: vec![
             // Missing both IDs -> skipped with warning.
-            synced_item(None, None, Some("No IDs"), Some("https://mostaql.com/x"), ProposalStatus::Pending, None),
+            synced_item(
+                None,
+                None,
+                Some("No IDs"),
+                Some("https://mostaql.com/x"),
+                ProposalStatus::Pending,
+                None,
+            ),
             // Missing project_url on insert -> skipped with warning.
-            synced_item(Some("no_url_bid"), Some("999"), Some("No URL"), None, ProposalStatus::Pending, None),
+            synced_item(
+                Some("no_url_bid"),
+                Some("999"),
+                Some("No URL"),
+                None,
+                ProposalStatus::Pending,
+                None,
+            ),
             // Missing project_title on insert -> "Untitled proposal".
-            synced_item(Some("untitled_bid"), Some("777"), None, Some("https://mostaql.com/project/777"), ProposalStatus::Pending, Some("بانتظار الموافقة")),
+            synced_item(
+                Some("untitled_bid"),
+                Some("777"),
+                None,
+                Some("https://mostaql.com/project/777"),
+                ProposalStatus::Pending,
+                Some("بانتظار الموافقة"),
+            ),
             // Matches manual_first via external_job_id (external_bid_id IS NULL), promotes manual -> both,
             // preserves user-owned notes/duration_days/body/is_hidden/is_pinned/outcome,
             // does NOT overwrite non-null with NULL, does NOT downgrade Completed -> Unknown on empty raw_status.

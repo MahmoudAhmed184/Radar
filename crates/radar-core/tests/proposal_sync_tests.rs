@@ -208,8 +208,14 @@ fn normalizes_arabic_and_english_proposal_statuses() {
         normalize_proposal_status(Some("حالة جديدة غير معروفة"), false),
         ProposalStatus::Unknown
     );
-    assert_eq!(normalize_proposal_status(None, false), ProposalStatus::Unknown);
-    assert_eq!(normalize_proposal_status(Some("   "), true), ProposalStatus::Pending);
+    assert_eq!(
+        normalize_proposal_status(None, false),
+        ProposalStatus::Unknown
+    );
+    assert_eq!(
+        normalize_proposal_status(Some("   "), true),
+        ProposalStatus::Pending
+    );
 }
 
 #[test]

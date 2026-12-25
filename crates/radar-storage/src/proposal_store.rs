@@ -1415,9 +1415,7 @@ impl DesktopStore {
             let raw_status = trim_non_empty(incoming.raw_status.as_deref());
             let currency = trim_non_empty(incoming.currency.as_deref());
             let body = trim_non_empty(incoming.body.as_deref());
-            let bid_amount = incoming
-                .bid_amount
-                .filter(|v| v.is_finite() && *v >= 0.0);
+            let bid_amount = incoming.bid_amount.filter(|v| v.is_finite() && *v >= 0.0);
             let submitted_at_str = fmt_dt(incoming.submitted_at);
 
             // 1. Match by (platform, external_bid_id).

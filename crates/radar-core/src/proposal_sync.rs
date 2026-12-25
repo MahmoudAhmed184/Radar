@@ -34,9 +34,8 @@ static BID_ROW_SEL: LazyLock<Selector> = LazyLock::new(|| selector("tr.bid-row")
 static TR_SEL: LazyLock<Selector> = LazyLock::new(|| selector("tr"));
 static TITLE_LINK_SEL: LazyLock<Selector> =
     LazyLock::new(|| selector("h2 a, a[href*='/project/']:not([href*='create'])"));
-static STATUS_SEL: LazyLock<Selector> = LazyLock::new(|| {
-    selector("[class*='label-prj-'], [class*='label-bid-'], .label, .badge")
-});
+static STATUS_SEL: LazyLock<Selector> =
+    LazyLock::new(|| selector("[class*='label-prj-'], [class*='label-bid-'], .label, .badge"));
 static TIME_DT_SEL: LazyLock<Selector> = LazyLock::new(|| selector("time[datetime]"));
 static META_LI_SEL: LazyLock<Selector> = LazyLock::new(|| selector(".project__meta li"));
 static MONEY_ICON_SEL: LazyLock<Selector> =
@@ -570,7 +569,10 @@ pub fn parse_mostaql_bids_page(body: &str) -> Result<MostaqlBidsPage, String> {
 }
 
 /// Pure parser for Mostaql's homepage HTML quota indicator (`a[href*="dashboard/bids"] .text-alpha`).
-pub fn parse_mostaql_homepage_quota(html: &str, fetched_at: DateTime<Utc>) -> Option<PlatformQuota> {
+pub fn parse_mostaql_homepage_quota(
+    html: &str,
+    fetched_at: DateTime<Utc>,
+) -> Option<PlatformQuota> {
     let doc = Html::parse_document(html);
     let el = doc.select(&QUOTA_SEL).next()?;
     let folded = fold_digits(&element_text(el));
