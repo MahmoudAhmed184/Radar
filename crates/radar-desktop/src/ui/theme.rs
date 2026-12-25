@@ -42,6 +42,13 @@ pub fn track_icon(active: bool) -> &'static Icon {
     if active { &TRACK_FILLED } else { &TRACK }
 }
 
+/// Crisp 16×16 monochrome calculator icon for the Propose modal Estimate action.
+pub static CALCULATOR: Icon = Icon {
+    name: "calculator",
+    view: 16.0,
+    body: r#"<rect x="2.75" y="1.75" width="10.5" height="12.5" rx="1.5" stroke-width="1.3" stroke="currentColor" fill="none"/><path d="M5.25 4.75H10.75M5.5 8H6.5M9.5 8H10.5M5.5 11H6.5M9.5 11H10.5" stroke-width="1.3" stroke-linecap="round" stroke="currentColor"/>"#,
+};
+
 /// Resolves effective dark/light polarity from persisted `ThemeMode` and OS appearance.
 pub fn resolve_dark(mode: ThemeMode, system_dark: bool) -> bool {
     match mode {

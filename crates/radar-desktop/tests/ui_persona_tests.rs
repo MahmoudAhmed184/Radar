@@ -225,7 +225,6 @@ fn composer_persona_picker_is_per_draft_and_keeps_prompt_private() {
     for _ in 0..4 {
         rt.frame(1.0 / 60.0);
     }
-    assert!(has_elem(&rt, "composer-persona-row"));
     assert!(has_elem(&rt, "composer-persona-select-trigger"));
     assert_no_oob_or_zero_interactive(&rt, 960.0, 620.0);
     tap(&mut rt, "composer-close-btn");

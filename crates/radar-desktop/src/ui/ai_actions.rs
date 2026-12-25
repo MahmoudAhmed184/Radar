@@ -1,21 +1,19 @@
-use crate::actions::{
-    BridgeDispatchResult, ClipboardPromptActionSink, PromptActionRequest, PromptActionSink,
-    apply_bridge_fallback, dispatch_bridge_with_fallback,
-};
+use crate::actions::{BridgeDispatchResult, apply_bridge_fallback, dispatch_bridge_with_fallback};
 use crate::ui::state::{
     AppState, ApplicationsTab, InFlightDraftMeta, NOTE_AUTOSAVE_DEBOUNCE_SECS, NoteSaveState,
     PromptTemplateEditorState, ProposalComposerState, ProposalSyncAsyncEvent,
     SystemPromptEditorState, ToastItem,
 };
 use crate::ui::unsaved::{DirtyEditor, PromptTemplateSnapshot, SystemPromptSnapshot};
-use chrono::Utc;
+use chrono::{Duration, Utc};
 use radar_core::{
     BridgeTarget, DEFAULT_GEMINI_MODEL_ID, DraftStatus, ExecutionMode, GeminiRequest,
-    MAX_STYLE_EXAMPLES, Platform, PromptTemplate, ProposalDraft, ProposalOutcome, ProposalRecord,
-    ProposalStatus, ProposalSyncOutcome, ProposalSyncState, build_bridge_prompt,
-    generate_with_gemini, render_prompt, render_prompt_with_examples_and_persona,
-    select_style_examples, standing_consent_base_url, standing_consent_model,
-    standing_consent_provider_id, test_gemini_connection_with_base, validate_custom_base_url,
+    MAX_STYLE_EXAMPLES, PREFILL_TTL_SECS, Platform, PrefillFormLimits, PrefillRequest,
+    ProposalDraft, ProposalOutcome, ProposalRecord, ProposalStatus, ProposalSyncOutcome,
+    ProposalSyncState, build_bridge_prompt, compute_prefill_numbers, generate_uuid_v4,
+    generate_with_gemini, prefill_capability, render_prompt_with_examples_and_persona,
+    select_style_examples, test_gemini_connection_with_base, truncate_utc_secs,
+    validate_custom_base_url,
 };
 use radar_storage::normalize_note;
 use rune::TextEdit;
@@ -26,8 +24,34 @@ pub(crate) struct RenderedJobPrompt {
     pub bridge_text: String,
     pub bridge_original_chars: usize,
     pub bridge_was_truncated: bool,
-    pub persona_id: Option<String>,
-    pub persona_name: Option<String>,
+}
+
+fn parse_composer_opt_bid(raw: &str) -> Result<Option<f64>, String> {
+    let trimmed = raw.trim().trim_start_matches('$').trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let val = trimmed
+        .parse::<f64>()
+        .map_err(|_| "Bid amount must be a valid number.".to_string())?;
+    if !val.is_finite() || val <= 0.0 {
+        return Err("Bid amount must be greater than zero.".to_string());
+    }
+    Ok(Some(val))
+}
+
+fn parse_composer_opt_days(raw: &str) -> Result<Option<u32>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let val = trimmed
+        .parse::<u32>()
+        .map_err(|_| "Delivery days must be a whole number.".to_string())?;
+    if val == 0 {
+        return Err("Delivery days must be at least 1.".to_string());
+    }
+    Ok(Some(val))
 }
 
 impl AppState {
@@ -76,8 +100,6 @@ impl AppState {
             bridge_text: bridge.text,
             bridge_original_chars: bridge.original_chars,
             bridge_was_truncated: bridge.was_truncated,
-            persona_id: persona.map(|p| p.id.clone()),
-            persona_name: persona.map(|p| p.name.clone()),
         }
     }
 
@@ -145,9 +167,6 @@ impl AppState {
             self.bridge_port_input = TextEdit::new(settings.bridge_port.to_string());
             self.ai_settings = settings;
         }
-        if let Ok(consent) = engine.store.get_ai_standing_consent() {
-            self.standing_consent = consent;
-        }
         if let Ok(sps) = engine.store.list_system_prompts() {
             self.system_prompts = sps;
         }
@@ -161,7 +180,6 @@ impl AppState {
             self.personas = personas;
         }
         self.reconcile_composer_persona_selection();
-        self.reconcile_active_persona_override();
         if let Ok(last_tpl) = engine.store.get_last_used_template_id() {
             self.last_used_template_id = last_tpl;
         }
@@ -191,7 +209,6 @@ impl AppState {
             self.bridge_status = srv.status();
         }
         self.gemini_key_configured = self.secrets.has_gemini_api_key().unwrap_or(false);
-        self.invalidate_standing_consent_if_stale();
         self.reload_scoring_from_store();
     }
 
@@ -273,6 +290,37 @@ impl AppState {
                 )
             };
 
+        let computed = compute_prefill_numbers(
+            &job.job,
+            self.prefill_settings,
+            PrefillFormLimits::default(),
+        );
+        let formula_bid_hint = computed.bid_usd.map(|b| format!("formula ${b}"));
+        let formula_days_hint = computed.delivery_days.map(|d| match job.job.duration_days {
+            Some(base) if d > base => format!("{base} + {} extra", d - base),
+            _ => format!("{d} days"),
+        });
+        let init_bid = draft
+            .as_ref()
+            .and_then(|d| d.suggested_bid)
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .map(|v| {
+                if (v - v.round()).abs() < 1e-6 {
+                    format!("{:.0}", v.round())
+                } else {
+                    format!("{v:.2}")
+                }
+            })
+            .or_else(|| computed.bid_usd.map(|b| b.to_string()))
+            .unwrap_or_default();
+        let init_days = draft
+            .as_ref()
+            .and_then(|d| d.suggested_days)
+            .filter(|d| *d > 0)
+            .or(computed.delivery_days)
+            .map(|d| d.to_string())
+            .unwrap_or_default();
+
         self.cmd_palette_open = false;
         self.settings_open = false;
         self.filter_form_open = false;
@@ -290,13 +338,16 @@ impl AppState {
             include_style_examples: !style_ids.is_empty(),
             selected_example_ids: style_ids,
             body: TextEdit::new(&body_text),
+            bid_input: TextEdit::new(&init_bid),
+            days_input: TextEdit::new(&init_days),
+            formula_bid_hint,
+            formula_days_hint,
             user_edited: false,
             generating: false,
             in_flight_seq: None,
             preview_prompt: String::new(),
             preview_original_chars: 0,
             preview_was_truncated: false,
-            preview_required_reason: None,
         });
         self.recompute_composer_preview();
     }
@@ -312,17 +363,143 @@ impl AppState {
         self.recompute_composer_preview();
     }
 
-    /// Selects a persona for the current draft and in-session `#33` assistant override without
-    /// mutating the global default (#31, #33).
+    /// Selects a persona for the current draft without mutating the global default (#31).
     pub fn set_composer_persona(&mut self, persona_id: String) {
         if !self.personas.iter().any(|p| p.id == persona_id) {
             return;
         }
-        self.active_persona_override_id = Some(persona_id.clone());
         if let Some(c) = self.composer.as_mut() {
             c.persona_id = Some(persona_id);
         }
         self.recompute_composer_preview();
+    }
+
+    /// Computes and fills Bid (USD) and Delivery (days) inside the open Propose modal.
+    pub fn estimate_composer_offer(&mut self) {
+        let Some(job_id) = self.composer.as_ref().map(|c| c.job_id) else {
+            return;
+        };
+        let Some(job) = self.jobs.iter().find(|j| j.id == job_id).cloned() else {
+            return;
+        };
+        let computed = compute_prefill_numbers(
+            &job.job,
+            self.prefill_settings,
+            PrefillFormLimits::default(),
+        );
+        let fallback_bid = computed.bid_usd.map(|v| v as f64).or_else(|| {
+            match (job.job.budget_min, job.job.budget_max) {
+                (Some(lo), Some(hi)) if lo > 0.0 && hi >= lo => Some(((lo + hi) * 0.5).round()),
+                (Some(lo), _) if lo > 0.0 => Some(lo.round()),
+                (_, Some(hi)) if hi > 0.0 => Some(hi.round()),
+                _ => None,
+            }
+        });
+        let fallback_days = computed.delivery_days.or(job.job.duration_days);
+
+        let mut updated = false;
+        if let Some(comp) = self.composer.as_mut() {
+            if let Some(bid) = fallback_bid {
+                comp.bid_input = TextEdit::new(format!("{bid:.0}"));
+                updated = true;
+            }
+            if let Some(days) = fallback_days {
+                comp.days_input = TextEdit::new(days.to_string());
+                updated = true;
+            }
+        }
+        self.push_toast(
+            if updated {
+                "Offer estimated"
+            } else {
+                "No budget or duration found to estimate"
+            },
+            None,
+        );
+    }
+
+    /// Saves the unified Propose draft (proposal text, bid, delivery days) and dispatches
+    /// it to the companion browser extension for prefill. Manual submit stays required.
+    pub fn prefill_from_composer(&mut self) {
+        let (job_id, platform, body_text, bid_raw, days_raw) = match self.composer.as_ref() {
+            Some(c) => (
+                c.job_id,
+                c.platform,
+                c.body.text.clone(),
+                c.bid_input.text.clone(),
+                c.days_input.text.clone(),
+            ),
+            None => return,
+        };
+        if body_text.trim().is_empty() {
+            self.push_toast("Write or generate a proposal first.", None);
+            return;
+        }
+        let bid = match parse_composer_opt_bid(&bid_raw) {
+            Ok(v) => v,
+            Err(err) => {
+                self.push_toast(err, None);
+                return;
+            }
+        };
+        let days = match parse_composer_opt_days(&days_raw) {
+            Ok(v) => v,
+            Err(err) => {
+                self.push_toast(err, None);
+                return;
+            }
+        };
+        if let radar_core::PrefillCapability::Disabled { reason } = prefill_capability(platform) {
+            self.push_toast(reason, None);
+            return;
+        }
+        let Some(job) = self.jobs.iter().find(|j| j.id == job_id).cloned() else {
+            self.push_toast("Job not found in local archive.", None);
+            return;
+        };
+        let Some(saved_id) = self.persist_composer_draft() else {
+            return;
+        };
+        let now = self
+            .engine
+            .as_ref()
+            .map(|e| e.now_utc())
+            .unwrap_or_else(Utc::now);
+        let request_id = generate_uuid_v4();
+        let mut req = match PrefillRequest::build(
+            &job.job,
+            &body_text,
+            self.prefill_settings,
+            PrefillFormLimits::default(),
+            now,
+            request_id.clone(),
+        ) {
+            Ok(r) => r,
+            Err(err) => {
+                self.push_toast(err.to_string(), None);
+                return;
+            }
+        };
+        if bid.is_some() {
+            req.amount = bid;
+        }
+        if days.is_some() {
+            req.delivery_days = days;
+        }
+        let expires_at = truncate_utc_secs(now) + Duration::seconds(PREFILL_TTL_SECS);
+        if let Some(d) = self.all_drafts.iter_mut().find(|d| d.id == saved_id) {
+            d.request_id = Some(request_id);
+            d.expires_at = Some(expires_at);
+            d.suggested_bid = bid;
+            d.suggested_days = days;
+            d.updated_at = truncate_utc_secs(now);
+            let clone = d.clone();
+            if let Some(engine) = &self.engine {
+                let _ = engine.store.update_draft(&clone);
+            }
+        }
+        self.composer = None;
+        self.dispatch_prefill_request(req, Some(saved_id), true, "Prefilling browser…");
     }
 
     /// Closes the `Propose` modal without ever showing the Unsaved changes dialog (#35, ADR 0001).
@@ -426,83 +603,6 @@ impl AppState {
         self.recompute_composer_preview();
     }
 
-    pub fn active_prompt_template(&self) -> Option<&PromptTemplate> {
-        self.last_used_template_id
-            .and_then(|tid| self.prompt_templates.iter().find(|t| t.id == tid))
-            .or_else(|| self.prompt_templates.first())
-    }
-
-    /// Resolves `(effective_system_prompt_id, prompt_text)` for `tpl`:
-    /// uses `tpl.system_prompt_id` if present and still valid, else falls back to the active
-    /// default system prompt (`is_default == true`), else `(None, "")` (#21).
-    pub fn resolve_effective_system_prompt(&self, tpl: &PromptTemplate) -> (Option<i64>, String) {
-        if let Some(sid) = tpl.system_prompt_id
-            && let Some(sp) = self.system_prompts.iter().find(|p| p.id == sid)
-        {
-            return (Some(sp.id), sp.prompt_text.clone());
-        }
-        if let Some(sp) = self.system_prompts.iter().find(|p| p.is_default) {
-            return (Some(sp.id), sp.prompt_text.clone());
-        }
-        (None, String::new())
-    }
-
-    /// Runs the active prompt template (or opens Add prompt if zero templates exist) (#21).
-    pub fn trigger_active_prompt(&mut self, job_id: i64) {
-        self.prompt_menu_open = false;
-        let Some(tid) = self.active_prompt_template().map(|t| t.id) else {
-            self.open_new_template_editor();
-            return;
-        };
-        self.run_prompt_template_for_job(job_id, tid);
-    }
-
-    /// Selects `template_id` as active (persisting `sync_state.last_used_template_id`), renders
-    /// via `radar_core::render_prompt`, and hands `{ system, user }` + effective `system_prompt_id`
-    /// to `PromptActionSink`. Leaves `is_read`, `is_bookmarked`, and `is_applied` untouched (#21).
-    pub fn run_prompt_template_for_job(&mut self, job_id: i64, template_id: i64) {
-        self.prompt_menu_open = false;
-        let Some(tpl) = self
-            .prompt_templates
-            .iter()
-            .find(|t| t.id == template_id)
-            .cloned()
-        else {
-            self.push_toast("Prompt template not found", None);
-            return;
-        };
-        let Some(job) = self.jobs.iter().find(|j| j.id == job_id).cloned() else {
-            return;
-        };
-
-        // Persist last-used template selection.
-        self.last_used_template_id = Some(template_id);
-        if let Some(engine) = &self.engine
-            && let Err(err) = engine.store.set_last_used_template_id(Some(template_id))
-        {
-            tracing::warn!(template_id, error = %err, "failed to persist last_used_template_id");
-        }
-
-        let (effective_sys_id, sys_text) = self.resolve_effective_system_prompt(&tpl);
-        let rendered = render_prompt(&sys_text, &tpl.body, &job.job);
-        let req = PromptActionRequest {
-            job_id,
-            template_id,
-            system_prompt_id: effective_sys_id,
-            rendered: &rendered,
-        };
-        let outcome = if let Some(sink) = self.prompt_action_sink.clone() {
-            sink.execute(&req)
-        } else {
-            let sink = ClipboardPromptActionSink::new(self.clipboard.as_ref());
-            sink.execute(&req)
-        };
-        match outcome {
-            Ok(()) => self.push_toast(format!("Copied rendered prompt: {}", tpl.name), None),
-            Err(err) => self.push_toast(format!("Failed to copy prompt: {err}"), None),
-        }
-    }
-
     pub fn recompute_composer_preview(&mut self) {
         let Some(rendered) = self.current_composer_rendered() else {
             return;
@@ -545,20 +645,6 @@ impl AppState {
         }
     }
 
-    pub fn paste_composer_from_clipboard(&mut self) {
-        match self.clipboard.read_text() {
-            Ok(txt) if !txt.is_empty() => {
-                if let Some(c) = self.composer.as_mut() {
-                    c.body = TextEdit::new(&txt);
-                    c.user_edited = true;
-                }
-                self.push_toast("Pasted from clipboard", None);
-            }
-            Ok(_) => self.push_toast("Clipboard is empty", None),
-            Err(err) => self.push_toast(format!("Paste failed: {err}"), None),
-        }
-    }
-
     fn persist_composer_draft(&mut self) -> Option<i64> {
         self.recompute_composer_preview();
         let comp = self.composer.as_ref()?;
@@ -578,6 +664,10 @@ impl AppState {
             ExecutionMode::WebBridge => Some(comp.bridge_target.as_str().to_string()),
             ExecutionMode::Prefill => None,
         };
+        let suggested_bid = parse_composer_opt_bid(&comp.bid_input.text).ok().flatten();
+        let suggested_days = parse_composer_opt_days(&comp.days_input.text)
+            .ok()
+            .flatten();
         let draft = ProposalDraft {
             id: existing_id.unwrap_or(0),
             job_id: Some(comp.job_id),
@@ -591,8 +681,8 @@ impl AppState {
             execution_mode: Some(comp.mode),
             provider,
             prompt_snapshot: Some(comp.preview_prompt.clone()),
-            suggested_bid: None,
-            suggested_days: None,
+            suggested_bid,
+            suggested_days,
             currency: Some("USD".into()),
             request_id: None,
             error_reason: None,
@@ -1522,12 +1612,7 @@ impl AppState {
         self.gemini_privacy_dialog_open = false;
         self.ai_settings.gemini_privacy_confirmed = true;
         if let Some(engine) = &self.engine {
-            let key_rev = self
-                .secrets
-                .provider_key_revision(&standing_consent_provider_id(&self.ai_settings));
-            let _ = engine
-                .store
-                .update_ai_settings_and_invalidate_consent(&self.ai_settings, key_rev);
+            let _ = engine.store.update_ai_settings(&self.ai_settings);
         }
         if let Some(key) = self.pending_gemini_key_save.take() {
             self.commit_gemini_api_key(&key);
@@ -1544,15 +1629,7 @@ impl AppState {
             Ok(()) => {
                 self.gemini_key_configured = true;
                 self.gemini_key_input = TextEdit::new("").secure();
-                let cleared = self.clear_standing_consent_internal();
-                self.push_toast(
-                    if cleared {
-                        "Gemini API key saved — standing consent cleared"
-                    } else {
-                        "Gemini API key saved to KWallet"
-                    },
-                    None,
-                );
+                self.push_toast("Gemini API key saved to KWallet", None);
             }
             Err(err) => self.push_toast(format!("Failed to save key: {err}"), None),
         }
@@ -1562,23 +1639,10 @@ impl AppState {
         let _ = self.secrets.delete_gemini_api_key();
         self.gemini_key_configured = false;
         self.gemini_test_status = None;
-        let cleared = self.clear_standing_consent_internal();
-        self.push_toast(
-            if cleared {
-                "Gemini API key removed — standing consent cleared"
-            } else {
-                "Gemini API key removed from KWallet"
-            },
-            None,
-        );
+        self.push_toast("Gemini API key removed from KWallet", None);
     }
 
     pub fn save_ai_settings_inputs(&mut self) {
-        let prev_binding = (
-            standing_consent_provider_id(&self.ai_settings),
-            standing_consent_model(&self.ai_settings),
-            standing_consent_base_url(&self.ai_settings),
-        );
         match validate_custom_base_url(&self.gemini_base_url_input.text) {
             Ok(normalized) => {
                 self.gemini_base_url_error = None;
@@ -1616,42 +1680,13 @@ impl AppState {
         {
             self.ai_settings.bridge_port = p;
         }
-        let next_provider = standing_consent_provider_id(&self.ai_settings);
-        let next_model = standing_consent_model(&self.ai_settings);
-        let next_base = standing_consent_base_url(&self.ai_settings);
-        let next_binding = (next_provider.clone(), next_model, next_base);
-        let key_rev = self.secrets.provider_key_revision(&next_provider);
-
-        let consent_cleared = if let Some(engine) = &self.engine {
-            match engine
-                .store
-                .update_ai_settings_and_invalidate_consent(&self.ai_settings, key_rev)
-            {
-                Ok(cleared) => {
-                    if cleared || !self.is_active_standing_consent_valid() {
-                        self.standing_consent = radar_core::AiStandingConsent::cleared();
-                    }
-                    cleared
-                }
-                Err(err) => {
-                    self.push_toast(format!("Failed to save drafting settings: {err}"), None);
-                    return;
-                }
-            }
-        } else if prev_binding != next_binding {
-            self.clear_standing_consent_internal()
-        } else {
-            self.invalidate_standing_consent_if_stale()
-        };
-
-        self.push_toast(
-            if consent_cleared {
-                "Drafting settings saved — standing consent cleared"
-            } else {
-                "Drafting settings saved"
-            },
-            None,
-        );
+        if let Some(engine) = &self.engine
+            && let Err(err) = engine.store.update_ai_settings(&self.ai_settings)
+        {
+            self.push_toast(format!("Failed to save connection settings: {err}"), None);
+            return;
+        }
+        self.push_toast("Connection settings saved", None);
     }
 
     pub fn test_gemini_connection_now(&mut self) {

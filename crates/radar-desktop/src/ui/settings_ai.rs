@@ -1,212 +1,20 @@
 use crate::ui::settings::{group_card, section_header, setting_row};
-use crate::ui::state::{AppState, SettingsTab};
-use crate::ui::theme::{
-    SplitButtonPalette, apply_split_segment_skin, empty_state_card, pill_kit, split_button_shell,
-    split_menu_item, status_dot, success_color, warning_color,
-};
+use crate::ui::state::AppState;
+use crate::ui::theme::{empty_state_card, pill_kit, status_dot, success_color, warning_color};
 use chrono::Utc;
 use radar_core::{
     ACTIVE_PROMPT_PLACEHOLDERS, BridgeTarget, DEFAULT_GEMINI_BASE_URL, DEFAULT_GEMINI_MODEL_ID,
     DETAIL_PROMPT_PLACEHOLDERS, ExecutionMode, Platform, ThinkingLevel, rolling_30d_bid_usage,
 };
-use rune::{Direction, El, Tx, col, el, icon, row, spacer, text};
+use rune::{Direction, El, Tx, col, row, spacer, text};
 use rune_kit::{
-    Badge, BadgeVariant, Button, ButtonVariant, Checkbox, ControlSize, Dialog, Divider, Field,
-    IconButton, IconButtonVariant, Kit, Placement, Popover, SegmentedControl, Select,
-    SelectAppearance, SelectOption, Switch, TextArea, TextInput,
+    Badge, BadgeVariant, Button, ButtonVariant, Checkbox, ControlSize, Dialog, Field, IconButton,
+    IconButtonVariant, Kit, SegmentedControl, Select, SelectAppearance, SelectOption, Switch,
+    TextArea, TextInput,
 };
 use rune_theme_opencode::icons as ic;
 
-/// Compact icon-only **Prompt** split button in the Inbox reading pane top bar (#21).
-///
-/// - Main segment runs the active prompt template (copying rendered prompt via `PromptActionSink`),
-///   or opens Add prompt when zero templates exist.
-/// - Permanent vertical divider separates main action and chevron menu toggle.
-/// - Dropdown lists saved prompt templates (checkmark on active, inline edit icon without running),
-///   followed by **Add prompt** and **Manage prompts…**.
-pub fn prompt_split_button(s: &AppState, job_id: i64, k: &Kit, layer: &mut Vec<El>) -> El {
-    let active_tpl = s.active_prompt_template();
-    let active_id = active_tpl.map(|t| t.id);
-    let main_help = match active_tpl {
-        Some(t) => format!("Copy rendered prompt: {}", t.name),
-        None => "Add a prompt template".to_string(),
-    };
-    let menu_open = s.prompt_menu_open;
-
-    let palette = SplitButtonPalette::neutral(k);
-    let main_btn = k.hover_surface(
-        row()
-            .key("prompt-split-btn")
-            .role("button")
-            .label(main_help.clone())
-            .help(main_help)
-            .w(32.0)
-            .h(24.0)
-            .center()
-            .cursor(rune::Cursor::Pointer)
-            .on_press(move |st: &mut AppState| st.trigger_active_prompt(job_id))
-            .child(icon(&ic::PROMPT, 14.0).color(palette.icon).a11y_hidden()),
-        rune::Color::TRANSPARENT,
-        palette.hover,
-        false,
-        true,
-    );
-
-    let chev_btn = Button::new("")
-        .icon(&ic::CHEVRON_DOWN)
-        .variant(ButtonVariant::Ghost)
-        .control_size(ControlSize::Regular)
-        .help("Prompt options")
-        .skin_with(move |skin| apply_split_segment_skin(skin, palette))
-        .on_press(|st: &mut AppState| {
-            st.prefill_menu_open = false;
-            st.prompt_menu_open = !st.prompt_menu_open;
-        })
-        .build(k)
-        .key("prompt-menu-btn")
-        .label("Prompt options")
-        .expanded(menu_open)
-        .w(26.0)
-        .px(0.0)
-        .radius(0.0);
-
-    let split_el = split_button_shell(
-        "prompt-split",
-        main_btn,
-        "prompt-split-divider",
-        chev_btn,
-        palette,
-        k,
-    );
-
-    let mut menu_body = col().key("prompt-menu-list").w_full().gap(2.0);
-    if s.prompt_templates.is_empty() {
-        menu_body = menu_body.child(
-            text("No saved prompt templates yet")
-                .font(k.ty.small)
-                .color(k.c.text_faint)
-                .px(10.0)
-                .py(6.0),
-        );
-    } else {
-        for tpl in &s.prompt_templates {
-            let tid = tpl.id;
-            let is_active = active_id == Some(tid);
-            let check_slot = el()
-                .size(14.0, 14.0)
-                .center()
-                .a11y_hidden()
-                .child(if is_active {
-                    icon(&ic::CHECK, 13.0).color(k.c.text_base)
-                } else {
-                    el().size(0.0, 0.0)
-                });
-            let mut label_col = row().grow(1.0).min_w(0.0).gap(6.0).center_y().child(
-                text(tpl.name.clone())
-                    .font(if is_active { k.ty.ui_medium } else { k.ty.ui })
-                    .color(k.c.text_base)
-                    .min_w(0.0)
-                    .shrink()
-                    .nowrap()
-                    .truncate()
-                    .dir(Direction::Auto),
-            );
-            if let Some(cat) = tpl.category.as_deref().filter(|c| !c.trim().is_empty()) {
-                label_col = label_col.child(Badge::new(cat).variant(BadgeVariant::Subtle).build(k));
-            }
-            let run_area = k.hover_surface(
-                row()
-                    .key(format!("prompt-menu-tpl-{tid}"))
-                    .role("menuitem")
-                    .label(tpl.name.clone())
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .h(30.0)
-                    .px(8.0)
-                    .gap(6.0)
-                    .center_y()
-                    .radius(k.radius.sm)
-                    .cursor(rune::Cursor::Pointer)
-                    .on_press(move |st: &mut AppState| {
-                        st.run_prompt_template_for_job(job_id, tid);
-                    })
-                    .child(check_slot)
-                    .child(label_col),
-                rune::Color::TRANSPARENT,
-                k.c.hover,
-                false,
-                true,
-            );
-            let edit_btn = IconButton::new(&ic::EDIT_SMALL_2)
-                .variant(IconButtonVariant::Ghost)
-                .control_size(ControlSize::Mini)
-                .side(24.0)
-                .label(format!("Edit {}", tpl.name))
-                .help("Edit template without running")
-                .on_press(move |st: &mut AppState| {
-                    st.prompt_menu_open = false;
-                    st.open_edit_template_editor(tid);
-                })
-                .build(k)
-                .key(format!("prompt-menu-tpl-edit-{tid}"));
-
-            menu_body = menu_body.child(
-                row()
-                    .key(format!("prompt-menu-tpl-row-{tid}"))
-                    .w_full()
-                    .min_w(0.0)
-                    .pr(2.0)
-                    .gap(2.0)
-                    .center_y()
-                    .child(run_area)
-                    .child(edit_btn),
-            );
-        }
-    }
-
-    menu_body = menu_body
-        .child(el().py(2.0).child(Divider::horizontal().build(k)))
-        .child(split_menu_item(
-            "prompt-menu-add-template",
-            "Add prompt",
-            &ic::PLUS,
-            k,
-            |st: &mut AppState| {
-                st.prompt_menu_open = false;
-                st.open_new_template_editor();
-            },
-        ))
-        .child(split_menu_item(
-            "prompt-menu-manage",
-            "Manage prompts…",
-            &ic::SLIDERS,
-            k,
-            |st: &mut AppState| {
-                st.prompt_menu_open = false;
-                st.open_settings(SettingsTab::Prompts);
-            },
-        ));
-
-    Popover::new("prompt-menu")
-        .open(menu_open)
-        .anchor_key("prompt-split")
-        .placement(Placement::BottomEnd)
-        .gutter(4.0)
-        .padding(4.0)
-        .min_width(260.0)
-        .max_width(340.0)
-        .label("Prompt options")
-        .close_on_escape(true)
-        .exclude_dismiss_key("prompt-menu-btn")
-        .on_close(|st: &mut AppState| st.prompt_menu_open = false)
-        .child(menu_body)
-        .build_overlay(k, layer);
-
-    split_el
-}
-
-/// Settings -> Connections pane (`#12`, `#14`, `#33`): default drafting mode, Gemini API,
-/// browser bridge, and standing consent.
+/// Settings -> Connections pane (`#12`, `#14`): default drafting mode, Gemini API, and browser bridge.
 pub fn connections_pane(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
     let pill_k = pill_kit(k, 26.0, 12.0);
 
@@ -573,81 +381,6 @@ pub fn connections_pane(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
         ],
     );
 
-    // --- Standing consent (#33, local-only opt-in) ---
-    let (consent_provider_id, consent_model, consent_key_rev, consent_base_url) =
-        s.active_standing_consent_binding();
-    let consent_provider_label = s.active_standing_consent_provider_label();
-    let consent_valid = s.is_active_standing_consent_valid();
-    let consent_base_display = consent_base_url
-        .as_deref()
-        .unwrap_or(DEFAULT_GEMINI_BASE_URL);
-    let consent_endpoint_label = if consent_provider_id == "gemini" {
-        if consent_base_url.is_some() {
-            format!("Custom base URL: {consent_base_display}")
-        } else {
-            format!("Base URL: Default ({DEFAULT_GEMINI_BASE_URL})")
-        }
-    } else {
-        "Base URL: Browser session (no API endpoint)".to_string()
-    };
-    let binding_prefix = if consent_valid {
-        "Bound to"
-    } else {
-        "Will bind to"
-    };
-    let consent_desc = format!(
-        "{binding_prefix}: {consent_provider_label} · model {consent_model} · {consent_endpoint_label} · key rev {consent_key_rev}. \
-         When enabled, qualifying jobs without a saved draft send public project text and your selected persona without a preview step and may incur provider charges. Manual submission stays required."
-    );
-    let mut consent_controls = row().gap(8.0).center_y();
-    if consent_valid {
-        consent_controls = consent_controls.child(
-            Button::new("Withdraw consent")
-                .variant(ButtonVariant::Danger)
-                .control_size(ControlSize::Small)
-                .on_press(|st: &mut AppState| st.withdraw_standing_consent_now())
-                .build(k)
-                .key("standing-consent-withdraw-btn"),
-        );
-    }
-    consent_controls = consent_controls.child(
-        Switch::new(consent_valid)
-            .key("standing-consent-toggle")
-            .label("Standing consent")
-            .hide_label()
-            .on_toggle(|st: &mut AppState| st.toggle_standing_consent())
-            .build(k),
-    );
-    let consent_status_note = if consent_valid {
-        "Active for this exact provider, model, key revision, and base URL. Cleared automatically on any change or settings import."
-    } else {
-        "Off by default. Cleared automatically if provider, model, key revision, or custom base URL changes, and never enabled by settings import."
-    };
-    let consent_card = group_card(
-        k,
-        vec![
-            setting_row(
-                "One-click generation without preview",
-                Some(consent_status_note),
-                consent_controls,
-                k,
-            ),
-            setting_row(
-                "Bound provider disclosure",
-                Some(&consent_desc),
-                Badge::new(if consent_valid { "Active" } else { "Off" })
-                    .variant(if consent_valid {
-                        BadgeVariant::Warning
-                    } else {
-                        BadgeVariant::Subtle
-                    })
-                    .build(k)
-                    .key("standing-consent-status-badge"),
-                k,
-            ),
-        ],
-    );
-
     col()
         .w_full()
         .gap(18.0)
@@ -657,14 +390,6 @@ pub fn connections_pane(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
                 .gap(8.0)
                 .child(section_header("Defaults", None, k))
                 .child(defaults_card),
-        )
-        .child(
-            col()
-                .key("settings-standing-consent-section")
-                .w_full()
-                .gap(8.0)
-                .child(section_header("Standing consent", None, k))
-                .child(consent_card),
         )
         .child(
             col()

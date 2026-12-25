@@ -1,6 +1,6 @@
 use crate::actions::{
     BridgeDispatchPort, BridgeDispatchResult, ClipboardPort, FileDialogPort, MemoryClipboard,
-    PrefillTransportPort, PromptActionSink, RecordingUrlLauncher, SystemFileDialog, UrlLauncher,
+    PrefillTransportPort, RecordingUrlLauncher, SystemFileDialog, UrlLauncher,
 };
 use crate::bridge::{BridgeServer, BridgeServerStatus};
 use crate::engine::{
@@ -10,10 +10,6 @@ use crate::engine::{
 use crate::proposal_sync::{AuthFetchPort, ProposalSyncRunResult};
 use crate::secrets::SecretStore;
 use crate::sync_client::validate_server_url;
-use crate::ui::assistant_prefill::{
-    AssistantGenAsyncResult, AssistantHardGateDialog, AssistantPrefillFailure,
-    AssistantPrefillStage,
-};
 use crate::ui::prefill::{
     PrefillAlreadyAppliedDialog, PrefillAsyncResult, PrefillOverwriteDialog, PrefillPreviewState,
 };
@@ -265,13 +261,16 @@ pub struct ProposalComposerState {
     pub include_style_examples: bool,
     pub selected_example_ids: Vec<i64>,
     pub body: TextEdit,
+    pub bid_input: TextEdit,
+    pub days_input: TextEdit,
+    pub formula_bid_hint: Option<String>,
+    pub formula_days_hint: Option<String>,
     pub user_edited: bool,
     pub generating: bool,
     pub in_flight_seq: Option<u64>,
     pub preview_prompt: String,
     pub preview_original_chars: usize,
     pub preview_was_truncated: bool,
-    pub preview_required_reason: Option<String>,
 }
 
 /// Captured metadata for an active `Propose` generation (#35, ADR 0001).
@@ -743,12 +742,6 @@ pub struct AppState {
     pub gemini_model_input: TextEdit,
     pub gemini_base_url_input: TextEdit,
     pub gemini_base_url_error: Option<String>,
-    pub standing_consent: radar_core::AiStandingConsent,
-    pub active_persona_override_id: Option<String>,
-    pub assistant_in_flight: BTreeMap<i64, AssistantPrefillStage>,
-    pub assistant_hard_gate_dialog: Option<AssistantHardGateDialog>,
-    pub assistant_prefill_error: Option<AssistantPrefillFailure>,
-    pub(crate) assistant_async_results: Arc<Mutex<Vec<AssistantGenAsyncResult>>>,
     pub gemini_temperature_enabled: bool,
     pub gemini_temp_input: TextEdit,
     pub gemini_max_tokens_input: TextEdit,
@@ -763,8 +756,6 @@ pub struct AppState {
     pub tpl_editor_sys_select: SelectState,
     pub confirm_delete_system_prompt: Option<(i64, String)>,
     pub confirm_delete_prompt_template: Option<(i64, String)>,
-    pub prompt_menu_open: bool,
-    pub prompt_action_sink: Option<Arc<dyn PromptActionSink>>,
     pub secrets: SecretStore,
     pub clipboard: Arc<dyn ClipboardPort>,
     pub url_launcher: Arc<dyn UrlLauncher>,
@@ -1021,12 +1012,6 @@ impl AppState {
             gemini_model_input: TextEdit::new(DEFAULT_GEMINI_MODEL_ID),
             gemini_base_url_input: TextEdit::new(""),
             gemini_base_url_error: None,
-            standing_consent: radar_core::AiStandingConsent::default(),
-            active_persona_override_id: None,
-            assistant_in_flight: BTreeMap::new(),
-            assistant_hard_gate_dialog: None,
-            assistant_prefill_error: None,
-            assistant_async_results: Arc::new(Mutex::new(Vec::new())),
             gemini_temperature_enabled: false,
             gemini_temp_input: TextEdit::new(""),
             gemini_max_tokens_input: TextEdit::new(GEMINI_DEFAULT_MAX_OUTPUT_TOKENS.to_string()),
@@ -1041,8 +1026,6 @@ impl AppState {
             tpl_editor_sys_select: SelectState::default(),
             confirm_delete_system_prompt: None,
             confirm_delete_prompt_template: None,
-            prompt_menu_open: false,
-            prompt_action_sink: None,
             secrets: SecretStore::in_memory(),
             clipboard: Arc::new(MemoryClipboard::new("")),
             url_launcher: Arc::new(RecordingUrlLauncher::default()),
@@ -2029,7 +2012,6 @@ impl AppState {
             || self.prefill_preview.is_some()
             || self.prefill_already_applied.is_some()
             || self.prefill_overwrite_confirm.is_some()
-            || self.assistant_hard_gate_dialog.is_some()
             || self.draft_regenerate_confirm.is_some()
             || self.confirm_delete_filter.is_some()
             || self.unsaved_dialog.is_some()
@@ -2041,7 +2023,6 @@ impl AppState {
     /// must be suppressed because a modal, dropdown menu, delete dialog, or text input is active (#21).
     pub fn should_block_single_key_shortcuts(&self) -> bool {
         self.has_open_modal()
-            || self.prompt_menu_open
             || self.prefill_menu_open
             || self.filter_menu_id.is_some()
             || self.search_query.focused
@@ -2072,7 +2053,6 @@ impl AppState {
             return true;
         }
         if self.prefill_overwrite_confirm.take().is_some()
-            || self.assistant_hard_gate_dialog.take().is_some()
             || self.draft_regenerate_confirm.take().is_some()
             || self.prefill_already_applied.take().is_some()
             || self.prefill_preview.take().is_some()
@@ -2110,10 +2090,6 @@ impl AppState {
         }
         if self.cmd_palette_open {
             self.cmd_palette_open = false;
-            return true;
-        }
-        if self.prompt_menu_open {
-            self.prompt_menu_open = false;
             return true;
         }
         if self.prefill_menu_open {

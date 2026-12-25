@@ -857,7 +857,6 @@ impl AppState {
 
         self.dispatch_prefill_request(
             req,
-            None,
             Some(draft_id),
             false,
             "Sending draft to browser for prefill…",

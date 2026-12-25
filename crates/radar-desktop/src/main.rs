@@ -266,113 +266,6 @@ fn main() {
                 s.cmd_palette_open = false;
                 s.prefill_menu_open = true;
             }),
-            ("inbox-assistant-provenance", |s: &mut AppState| {
-                s.seed_demo_data();
-                s.selected_job_id = Some(1);
-                if let Some(d) = s.all_drafts.iter_mut().find(|d| d.job_id == Some(1)) {
-                    d.persona_name = Some("Rust Systems Lead".to_string());
-                    d.updated_at = chrono::Utc::now() - chrono::Duration::minutes(12);
-                }
-                s.assistant_prefill_error = Some(
-                    radar_desktop::ui::assistant_prefill::AssistantPrefillFailure {
-                        job_id: 1,
-                        draft_id: s
-                            .all_drafts
-                            .iter()
-                            .find(|d| d.job_id == Some(1))
-                            .map(|d| d.id)
-                            .unwrap_or(1),
-                        proposal_text: "Saved draft body".to_string(),
-                        job_url: "https://mostaql.com/project/1293010-design".to_string(),
-                        reason: "Companion extension disconnected. Your generated draft is preserved locally.".to_string(),
-                    },
-                );
-            }),
-            ("inbox-assistant-provenance-light", |s: &mut AppState| {
-                s.seed_demo_data();
-                s.theme_mode = ThemeMode::Light;
-                s.selected_job_id = Some(1);
-                if let Some(d) = s.all_drafts.iter_mut().find(|d| d.job_id == Some(1)) {
-                    d.persona_name = Some("Rust Systems Lead".to_string());
-                    d.updated_at = chrono::Utc::now() - chrono::Duration::minutes(12);
-                }
-                s.assistant_prefill_error = Some(
-                    radar_desktop::ui::assistant_prefill::AssistantPrefillFailure {
-                        job_id: 1,
-                        draft_id: s
-                            .all_drafts
-                            .iter()
-                            .find(|d| d.job_id == Some(1))
-                            .map(|d| d.id)
-                            .unwrap_or(1),
-                        proposal_text: "Saved draft body".to_string(),
-                        job_url: "https://mostaql.com/project/1293010-design".to_string(),
-                        reason: "Companion extension disconnected. Your generated draft is preserved locally.".to_string(),
-                    },
-                );
-            }),
-            ("assistant-hard-gate", |s: &mut AppState| {
-                s.seed_demo_data();
-                s.assistant_hard_gate_dialog = Some(
-                    radar_desktop::ui::assistant_prefill::AssistantHardGateDialog {
-                        job_id: 1,
-                        job_title: "Build Browser Extension with Rust & TypeScript (RTL Support)"
-                            .to_string(),
-                        failures: vec![
-                            radar_core::Stage1GateFailure::ClientHiringRateTooLow {
-                                actual: "22.0".to_string(),
-                                min_required: "40.0".to_string(),
-                            },
-                            radar_core::Stage1GateFailure::HardExclusionMatched {
-                                keyword: "wordpress".to_string(),
-                            },
-                        ],
-                        action: radar_desktop::ui::assistant_prefill::AssistantHardGateAction::ReuseDraft {
-                            draft_id: 1,
-                            is_user_written: true,
-                        },
-                    },
-                );
-            }),
-            ("assistant-hard-gate-light", |s: &mut AppState| {
-                s.seed_demo_data();
-                s.theme_mode = ThemeMode::Light;
-                s.assistant_hard_gate_dialog = Some(
-                    radar_desktop::ui::assistant_prefill::AssistantHardGateDialog {
-                        job_id: 1,
-                        job_title: "Build Browser Extension with Rust & TypeScript (RTL Support)"
-                            .to_string(),
-                        failures: vec![
-                            radar_core::Stage1GateFailure::ClientHiringRateTooLow {
-                                actual: "22.0".to_string(),
-                                min_required: "40.0".to_string(),
-                            },
-                            radar_core::Stage1GateFailure::HardExclusionMatched {
-                                keyword: "wordpress".to_string(),
-                            },
-                        ],
-                        action: radar_desktop::ui::assistant_prefill::AssistantHardGateAction::ReuseDraft {
-                            draft_id: 1,
-                            is_user_written: true,
-                        },
-                    },
-                );
-            }),
-            ("inbox-prompt-menu", |s: &mut AppState| {
-                s.seed_demo_data();
-                s.settings_open = false;
-                s.filter_form_open = false;
-                s.cmd_palette_open = false;
-                s.prompt_menu_open = true;
-            }),
-            ("inbox-prompt-menu-light", |s: &mut AppState| {
-                s.seed_demo_data();
-                s.theme_mode = ThemeMode::Light;
-                s.settings_open = false;
-                s.filter_form_open = false;
-                s.cmd_palette_open = false;
-                s.prompt_menu_open = true;
-            }),
             ("inbox-notes", |s: &mut AppState| {
                 s.seed_demo_data();
                 let note = "Ask client about WASM bundle size target and Manifest V3 review timeline.\nاسأل العميل عن دعم RTL في نافذة الإضافة وموعد التسليم النهائي.";
@@ -803,16 +696,6 @@ fn main() {
                 s.ai_settings.gemini_base_url =
                     Some("https://proxy.example.com/gemini".to_string());
                 s.gemini_base_url_input = rune::TextEdit::new("https://proxy.example.com/gemini");
-                s.dismiss_all_toasts();
-                s.open_settings(SettingsTab::Connections);
-            }),
-            ("settings-connections-consent", |s: &mut AppState| {
-                s.seed_demo_data();
-                s.ai_settings.default_execution_mode = radar_core::ExecutionMode::DirectApi;
-                s.ai_settings.gemini_base_url =
-                    Some("https://proxy.example.com/gemini".to_string());
-                s.gemini_base_url_input = rune::TextEdit::new("https://proxy.example.com/gemini");
-                s.enable_standing_consent_now();
                 s.dismiss_all_toasts();
                 s.open_settings(SettingsTab::Connections);
             }),

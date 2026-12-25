@@ -1015,9 +1015,6 @@ pub fn view(
                     .key("propose-btn")
                     .label("Propose"),
             )
-            .child(crate::ui::settings_ai::prompt_split_button(
-                s, item_id, k, layer,
-            ))
             .child(
                 IconButton::new(&ic::SQUARE_ARROW_TOP_RIGHT)
                     .variant(IconButtonVariant::Ghost)
@@ -1241,11 +1238,6 @@ pub fn view(
         );
 
         let client_meta_section = build_client_metadata_section(item, tracked_row, k);
-        let assistant_draft_section =
-            crate::ui::assistant_prefill::build_draft_provenance_bar(s, item, now_ms, k);
-        if let Some((_, Some(deadline))) = assistant_draft_section {
-            next_wake_ms = Some(next_wake_ms.map_or(deadline, |cur| cur.min(deadline)));
-        }
         let scoring_section = build_decision_score_section(
             item_id,
             s.apply_decisions.get(&item_id),
@@ -1291,9 +1283,6 @@ pub fn view(
                     .child(meta_strip)
                     .child(Divider::horizontal().build(k)),
             );
-        if let Some((sec, _)) = assistant_draft_section {
-            detail_stack = detail_stack.child(sec);
-        }
         if let Some(sec) = client_meta_section {
             detail_stack = detail_stack.child(sec);
         }

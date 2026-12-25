@@ -101,23 +101,43 @@ fn inbox_draft_button_composer_switcher_examples_and_save_to_submitted_dialog() 
     rt.poll = Some(poll);
     rt.frame(0.0);
 
-    // Subtle draft indicator, Propose button, and Prompt split button appear in Inbox detail bar.
+    // Subtle draft indicator and Propose button appear in Inbox detail bar; Prompt button is gone.
     assert!(has_elem(&rt, "detail-draft-indicator"));
     assert!(has_elem(&rt, "propose-btn"));
-    assert!(has_elem(&rt, "prompt-split-btn"));
-    assert!(has_elem(&rt, "prompt-menu-btn"));
+    assert!(!has_elem(&rt, "prompt-split-btn"));
+    assert!(!has_elem(&rt, "prompt-menu-btn"));
 
-    // Clicking Propose opens the composer modal directly with the latest draft first (#2).
+    // Clicking Propose opens the unified R2 modal directly with the latest draft first (#2).
     tap(&mut rt, "propose-btn");
     assert!(rt.state.composer.is_some());
     assert_eq!(rt.state.composer.as_ref().unwrap().draft_id, Some(2));
     assert!(has_elem(&rt, "composer-draft-switcher"));
     assert!(has_elem(&rt, "composer-draft-tab-1"));
     assert!(has_elem(&rt, "composer-draft-tab-2"));
+    assert!(has_elem(&rt, "composer-bid-input"));
+    assert!(has_elem(&rt, "composer-days-input"));
+    assert!(has_elem(&rt, "composer-estimate-btn"));
+    assert!(has_elem(&rt, "composer-generate-btn"));
+    assert!(has_elem(&rt, "composer-prefill-btn"));
 
-    // Switching mode to Direct Gemini API surfaces muted Free Tier privacy reminder.
+    // Estimate fills Bid & Days cleanly.
+    tap(&mut rt, "composer-estimate-btn");
+    assert!(
+        !rt.state
+            .composer
+            .as_ref()
+            .unwrap()
+            .bid_input
+            .text
+            .is_empty()
+    );
+
+    // Switching mode to Direct Gemini API updates the composer mode cleanly.
     tap(&mut rt, "composer-mode-direct");
-    assert!(has_elem(&rt, "composer-gemini-privacy-note"));
+    assert_eq!(
+        rt.state.composer.as_ref().unwrap().mode,
+        ExecutionMode::DirectApi
+    );
 
     // Include past proposals toggle defaults to OFF; enabling pre-selects style example #1 first
     // (alongside the other demo proposals up to MAX_STYLE_EXAMPLES = 3).

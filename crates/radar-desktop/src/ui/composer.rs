@@ -1,49 +1,13 @@
 use crate::ui::state::{AppState, ProposalComposerState};
-use crate::ui::theme::{pill_kit, platform_tile};
+use crate::ui::theme::{CALCULATOR, pill_kit, platform_tile};
 use radar_core::{BridgeTarget, ExecutionMode};
-use rune::{Direction, El, ScrollSpec, Tx, col, row, spacer, text};
+use rune::{Direction, El, ScrollSpec, Tx, col, el, row, spacer, text};
 use rune_kit::{
-    Button, ButtonVariant, Checkbox, ControlSize, Dialog, Divider, Field, IconButton,
-    IconButtonVariant, Kit, ScrollBar, SegmentedControl, Select, SelectAppearance, SelectOption,
-    Spinner, Switch, TextArea,
+    Button, ButtonVariant, Checkbox, ControlSize, Dialog, Divider, IconButton, IconButtonVariant,
+    Kit, ScrollBar, SegmentedControl, Select, SelectAppearance, SelectOption, Spinner, Switch,
+    TextArea, TextInput,
 };
 use rune_theme_opencode::icons as ic;
-
-const GEMINI_PRIVACY_SHORT: &str =
-    "Gemini Free Tier may use prompts to improve Google products. Avoid client NDAs or secrets.";
-
-fn system_prompt_select(
-    s: &AppState,
-    comp: &ProposalComposerState,
-    k: &Kit,
-    layer: &mut Vec<El>,
-) -> El {
-    let opts: Vec<SelectOption> = s
-        .system_prompts
-        .iter()
-        .map(|sp| SelectOption::new(sp.id.to_string(), sp.name.clone()))
-        .collect();
-    let current = comp.system_prompt_id.map(|id| id.to_string());
-    Select::options("composer-sys-select", opts)
-        .label("System prompt")
-        .placeholder("No system prompt")
-        .appearance(SelectAppearance::Field)
-        .control_size(ControlSize::Regular)
-        .fill()
-        .current(current.as_deref())
-        .open_state(&s.composer_sys_select, |st: &mut AppState| {
-            &mut st.composer_sys_select
-        })
-        .on_choose(|st: &mut AppState, id, _: &mut Tx| {
-            if let Ok(sid) = id.parse::<i64>() {
-                if let Some(c) = st.composer.as_mut() {
-                    c.system_prompt_id = Some(sid);
-                }
-                st.recompute_composer_preview();
-            }
-        })
-        .build(k, layer)
-}
 
 fn template_select(s: &AppState, comp: &ProposalComposerState, k: &Kit, layer: &mut Vec<El>) -> El {
     let opts: Vec<SelectOption> = s
@@ -53,11 +17,11 @@ fn template_select(s: &AppState, comp: &ProposalComposerState, k: &Kit, layer: &
         .collect();
     let current = comp.template_id.map(|id| id.to_string());
     Select::options("composer-tpl-select", opts)
-        .label("Prompt template")
-        .placeholder("No template")
+        .label("Template")
+        .placeholder("Template")
         .appearance(SelectAppearance::Field)
-        .control_size(ControlSize::Regular)
-        .fill()
+        .control_size(ControlSize::Small)
+        .width(150.0)
         .current(current.as_deref())
         .open_state(&s.composer_tpl_select, |st: &mut AppState| {
             &mut st.composer_tpl_select
@@ -76,20 +40,16 @@ fn persona_select(s: &AppState, comp: &ProposalComposerState, k: &Kit, layer: &m
         .iter()
         .map(|p| {
             let lang = p.language.as_str().to_ascii_uppercase();
-            let label = if p.is_default && !p.name.eq_ignore_ascii_case("default") {
-                format!("{} (Default · {lang})", p.name)
-            } else {
-                format!("{} ({lang})", p.name)
-            };
+            let label = format!("{} ({lang})", p.name);
             SelectOption::new(p.id.clone(), label)
         })
         .collect();
     Select::options("composer-persona-select", opts)
         .label("Persona")
-        .placeholder("Default persona")
+        .placeholder("Persona")
         .appearance(SelectAppearance::Field)
-        .control_size(ControlSize::Regular)
-        .fill()
+        .control_size(ControlSize::Small)
+        .width(142.0)
         .current(comp.persona_id.as_deref())
         .open_state(&s.composer_persona_select, |st: &mut AppState| {
             &mut st.composer_persona_select
@@ -100,19 +60,25 @@ fn persona_select(s: &AppState, comp: &ProposalComposerState, k: &Kit, layer: &m
         .build(k, layer)
 }
 
-/// Renders the Propose modal bound to a single job.
-/// Non-empty drafts auto-save on close; errors surface as toast notifications.
+/// Unified **Propose** modal (R2 layout):
+/// - Header: platform badge + `Propose` + compact draft switcher pills + top-right close `×`.
+/// - Job title strip (`Direction::Auto`).
+/// - Offer row: editable `Bid (USD)`, `Delivery (days)`, and `Estimate` button.
+/// - Source bar: `Gemini API | Browser bridge` toggle left, `Template` & `Persona` dropdowns right.
+/// - Unified editor box: borderless `TextArea` + thin bottom bar with icon-only Copy, char count,
+///   and **icon-only Generate** button.
+/// - Footer: `Style bids` toggle switch left, green `Prefill` primary CTA right.
+/// - Non-empty drafts auto-save silently on close or prefill.
 pub fn build_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
     let Some(ref comp) = s.composer else {
         return;
     };
-    let pill_k = pill_kit(k, 26.0, 12.0);
+    let pill_k = pill_kit(k, 26.0, 11.0);
+    let job_drafts = s.drafts_for_job(comp.job_id);
 
-    let header = row()
-        .w_full()
-        .px(20.0)
-        .py(12.0)
-        .gap(10.0)
+    // Header with compact draft switcher and top-right close button.
+    let mut title_row = row()
+        .gap(8.0)
         .center_y()
         .child(platform_tile(comp.platform, 18.0, k))
         .child(
@@ -120,7 +86,51 @@ pub fn build_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
                 .font(k.ty.body_medium)
                 .color(k.c.text_base)
                 .single_line(),
-        )
+        );
+    if !job_drafts.is_empty() {
+        let mut pills = row()
+            .key("composer-draft-switcher")
+            .pl(4.0)
+            .gap(4.0)
+            .center_y();
+        for (idx, d) in job_drafts.iter().enumerate() {
+            let did = d.id;
+            let active = comp.draft_id == Some(did);
+            pills = pills.child(
+                Button::new(format!("Draft #{}", idx + 1))
+                    .variant(if active {
+                        ButtonVariant::Neutral
+                    } else {
+                        ButtonVariant::GhostMuted
+                    })
+                    .control_size(ControlSize::Mini)
+                    .pressed(active)
+                    .on_press(move |st: &mut AppState| st.select_composer_draft(did))
+                    .build(k)
+                    .key(format!("composer-draft-tab-{did}")),
+            );
+        }
+        pills = pills.child(
+            IconButton::new(&ic::PLUS)
+                .variant(IconButtonVariant::Ghost)
+                .control_size(ControlSize::Mini)
+                .side(22.0)
+                .label("New draft")
+                .help("Start a new draft")
+                .on_press(|st: &mut AppState| st.start_new_composer_draft())
+                .build(k)
+                .key("composer-new-draft-btn"),
+        );
+        title_row = title_row.child(pills);
+    }
+
+    let header = row()
+        .w_full()
+        .px(18.0)
+        .py(11.0)
+        .gap(10.0)
+        .center_y()
+        .child(title_row)
         .child(spacer())
         .child(
             IconButton::new(&ic::CLOSE)
@@ -132,7 +142,7 @@ pub fn build_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
                 .key("composer-close-btn"),
         );
 
-    let job_strip = row().w_full().px(20.0).py(10.0).child(
+    let job_strip = row().w_full().px(18.0).py(10.0).child(
         text(comp.job_title.clone())
             .font(k.ty.ui_medium)
             .color(k.c.text_base)
@@ -143,7 +153,107 @@ pub fn build_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
             .dir(Direction::Auto),
     );
 
-    // Mode bar full width, with provider pills directly below (left-aligned, separate control).
+    // Row 1: Editable Bid (USD), Delivery (days), and Estimate button.
+    let bid_label_row = row()
+        .w_full()
+        .center_y()
+        .child(
+            text("Bid (USD)")
+                .font(k.ty.small_medium)
+                .color(k.c.text_muted),
+        )
+        .child(spacer())
+        .child(if let Some(ref hint) = comp.formula_bid_hint {
+            text(hint.clone())
+                .font(k.ty.small.mono())
+                .color(k.c.text_faint)
+        } else {
+            el().size(0.0, 0.0)
+        });
+    let days_label_row = row()
+        .w_full()
+        .center_y()
+        .child(
+            text("Delivery")
+                .font(k.ty.small_medium)
+                .color(k.c.text_muted),
+        )
+        .child(spacer())
+        .child(if let Some(ref hint) = comp.formula_days_hint {
+            text(hint.clone())
+                .font(k.ty.small.mono())
+                .color(k.c.text_faint)
+        } else {
+            el().size(0.0, 0.0)
+        });
+
+    let offer_row = row()
+        .key("composer-offer-row")
+        .w_full()
+        .gap(10.0)
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(5.0)
+                .child(bid_label_row)
+                .child(
+                    TextInput::new(&comp.bid_input)
+                        .label("Bid amount in USD")
+                        .placeholder("150")
+                        .width(None)
+                        .trailing(text("USD").font(k.ty.small).color(k.c.text_faint).pr(4.0))
+                        .on_edit(|st: &mut AppState| {
+                            &mut st
+                                .composer
+                                .as_mut()
+                                .expect("composer open during edit")
+                                .bid_input
+                        })
+                        .build(k)
+                        .key("composer-bid-input"),
+                ),
+        )
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(5.0)
+                .child(days_label_row)
+                .child(
+                    TextInput::new(&comp.days_input)
+                        .label("Delivery days")
+                        .placeholder("7")
+                        .width(None)
+                        .trailing(text("days").font(k.ty.small).color(k.c.text_faint).pr(4.0))
+                        .on_edit(|st: &mut AppState| {
+                            &mut st
+                                .composer
+                                .as_mut()
+                                .expect("composer open during edit")
+                                .days_input
+                        })
+                        .build(k)
+                        .key("composer-days-input"),
+                ),
+        )
+        .child(
+            col()
+                .gap(5.0)
+                .child(text(" ").font(k.ty.small_medium))
+                .child(
+                    Button::new("Estimate")
+                        .icon(&CALCULATOR)
+                        .variant(ButtonVariant::Neutral)
+                        .control_size(ControlSize::Regular)
+                        .help("Fill bid and delivery days from job budget and duration")
+                        .on_press(|st: &mut AppState| st.estimate_composer_offer())
+                        .build(k)
+                        .key("composer-estimate-btn"),
+                ),
+        );
+
+    // Row 2: Mode pill on the left, Template & Persona dropdowns on the right.
     let mode_idx = match comp.mode {
         ExecutionMode::WebBridge | ExecutionMode::Prefill => 0,
         ExecutionMode::DirectApi => 1,
@@ -153,7 +263,7 @@ pub fn build_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
         .label("Drafting mode")
         .segment_key(0, "composer-mode-bridge")
         .segment_key(1, "composer-mode-direct")
-        .width(None)
+        .fit()
         .on_pick(|st: &mut AppState, i: usize, _: &mut Tx| {
             let next = if i == 1 {
                 ExecutionMode::DirectApi
@@ -164,11 +274,33 @@ pub fn build_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
         })
         .build(&pill_k);
 
-    let mut delivery_strip = col()
+    let mut selectors = row()
+        .gap(6.0)
+        .center_y()
+        .child(template_select(s, comp, k, layer));
+    if !s.personas.is_empty() {
+        selectors = selectors.child(persona_select(s, comp, k, layer));
+    }
+
+    let mut source_bar = col()
         .key("composer-delivery-strip")
         .w_full()
-        .gap(8.0)
-        .child(mode_seg);
+        .px(9.0)
+        .py(7.0)
+        .gap(7.0)
+        .radius(k.radius.lg)
+        .fill(k.c.bg_base)
+        .border(0.5, k.c.border_muted)
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .flex_wrap()
+                .child(mode_seg)
+                .child(spacer())
+                .child(selectors),
+        );
 
     if comp.mode != ExecutionMode::DirectApi {
         let target_idx = match comp.bridge_target {
@@ -189,304 +321,216 @@ pub fn build_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
                 }
             })
             .build(&pill_k);
-        delivery_strip = delivery_strip.child(
-            row()
-                .w_full()
-                .child(spacer())
-                .child(target_seg)
-                .child(spacer()),
-        );
+        source_bar = source_bar.child(row().w_full().center_y().child(target_seg).child(spacer()));
     }
 
-    // Row 2: Equal-width bordered Select fields for System prompt and Template.
-    let prompt_fields = row()
-        .key("composer-prompt-fields")
-        .w_full()
-        .gap(12.0)
-        .child(
-            col().grow(1.0).min_w(0.0).child(
-                Field::new()
-                    .label("System prompt")
-                    .control(system_prompt_select(s, comp, k, layer))
-                    .build(k),
-            ),
-        )
-        .child(
-            col().grow(1.0).min_w(0.0).child(
-                Field::new()
-                    .label("Template")
-                    .control(template_select(s, comp, k, layer))
-                    .build(k),
-            ),
-        );
-
-    let persona_row = (!s.personas.is_empty()).then(|| {
-        row().key("composer-persona-row").w_full().gap(12.0).child(
-            col().grow(1.0).min_w(0.0).child(
-                Field::new()
-                    .label("Persona (this draft only)")
-                    .control(persona_select(s, comp, k, layer))
-                    .build(k),
-            ),
-        )
-    });
-
-    // Draft switcher when multiple drafts exist for this job.
-    let job_drafts = s.drafts_for_job(comp.job_id);
-    let switcher_row = if job_drafts.len() > 1 {
-        let mut r = row()
-            .key("composer-draft-switcher")
-            .w_full()
-            .gap(6.0)
-            .center_y()
-            .flex_wrap()
-            .child(
-                text(format!("Drafts ({})", job_drafts.len()))
-                    .font(k.ty.small_medium)
-                    .color(k.c.text_faint),
-            );
-        for (idx, d) in job_drafts.iter().enumerate() {
-            let did = d.id;
-            let active = comp.draft_id == Some(did);
-            r = r.child(
-                Button::new(format!("Draft #{}", idx + 1))
-                    .variant(if active {
-                        ButtonVariant::Neutral
-                    } else {
-                        ButtonVariant::GhostMuted
-                    })
-                    .control_size(ControlSize::Small)
-                    .pressed(active)
-                    .on_press(move |st: &mut AppState| st.select_composer_draft(did))
-                    .build(k)
-                    .key(format!("composer-draft-tab-{did}")),
-            );
-        }
-        r = r.child(
-            Button::new("New draft")
-                .icon(&ic::PLUS)
-                .variant(ButtonVariant::Ghost)
-                .control_size(ControlSize::Small)
-                .on_press(|st: &mut AppState| st.start_new_composer_draft())
-                .build(k)
-                .key("composer-new-draft-btn"),
-        );
-        Some(r)
-    } else {
-        None
-    };
-
-    // Alerts: only live prompt truncation notice appears inline.
-    // Generation errors and truncation notices are shown via toast notifications so the composer layout never shifts.
-
-    // Proposal editor: compact while empty so Generate/Paste comes first clearly.
+    // Row 3: Unified proposal editor box with thin docked footer bar (Copy icon, char count, icon-only Generate).
     let has_body = !comp.body.text.trim().is_empty();
     let placeholder = if comp.mode == ExecutionMode::DirectApi {
-        "Click Generate with Gemini below to draft your proposal here, or paste a reply."
-            .to_string()
+        "Write your proposal or click Generate below.".to_string()
     } else {
         format!(
-            "Click Send to {} below (or Copy prompt / Paste reply) to fill this proposal.",
+            "Write your proposal or send to {}.",
             comp.bridge_target.display_name()
         )
     };
-    let editor_header = row()
+    let gen_help = if comp.generating {
+        "Generating proposal…".to_string()
+    } else if comp.mode == ExecutionMode::DirectApi {
+        "Generate with Gemini".to_string()
+    } else {
+        format!("Send to {}", comp.bridge_target.display_name())
+    };
+    let gen_control = if comp.generating {
+        el().key("composer-generate-btn")
+            .size(26.0, 26.0)
+            .radius(k.radius.sm)
+            .fill(k.c.layer_03)
+            .center()
+            .label(gen_help.clone())
+            .help(gen_help)
+            .child(Spinner::new().size(12.0).color(k.c.text_muted).build(k))
+    } else {
+        Button::new("")
+            .icon(&ic::ARROW_UP)
+            .variant(ButtonVariant::Contrast)
+            .control_size(ControlSize::Small)
+            .help(gen_help.clone())
+            .on_press(|st: &mut AppState| st.run_composer_generate())
+            .build(k)
+            .key("composer-generate-btn")
+            .label(gen_help)
+            .w(26.0)
+            .h(26.0)
+            .px(0.0)
+    };
+
+    let editor_footer = row()
         .w_full()
+        .px(8.0)
+        .py(6.0)
+        .gap(8.0)
         .center_y()
-        .gap(6.0)
+        .fill(k.c.layer_01)
         .child(
-            text("Generated proposal")
-                .font(k.ty.small_medium)
-                .color(k.c.text_muted),
-        )
-        .child(spacer())
-        .child(
-            Button::new("Copy prompt")
-                .icon(&ic::COPY)
-                .variant(ButtonVariant::Ghost)
-                .control_size(ControlSize::Small)
+            IconButton::new(&ic::COPY)
+                .variant(IconButtonVariant::Ghost)
+                .control_size(ControlSize::Mini)
+                .side(24.0)
+                .label("Copy prompt")
+                .help("Copy prompt")
                 .on_press(|st: &mut AppState| st.copy_composer_prompt())
                 .build(k)
                 .key("composer-copy-prompt-btn"),
         )
         .child(
-            Button::new("Paste reply")
-                .variant(ButtonVariant::Ghost)
-                .control_size(ControlSize::Small)
-                .on_press(|st: &mut AppState| st.paste_composer_from_clipboard())
-                .build(k)
-                .key("composer-paste-btn"),
-        )
-        .child(Divider::vertical().build(k))
-        .child(
             text(format!("{} chars", comp.body.text.chars().count()))
                 .font(k.ty.small.mono())
                 .color(k.c.text_faint),
-        );
+        )
+        .child(spacer())
+        .child(gen_control);
 
-    let editor = col().w_full().gap(6.0).child(editor_header).child(
-        TextArea::new(&comp.body)
-            .label("Generated proposal body")
-            .placeholder(placeholder)
-            .width(None)
-            .rows(if has_body { 11 } else { 5 })
-            .max_height(if has_body { 300.0 } else { 150.0 })
-            .on_edit(|st: &mut AppState| {
-                &mut st
-                    .composer
-                    .as_mut()
-                    .expect("composer open during edit")
-                    .body
-            })
-            .on_change(|st: &mut AppState, _| {
-                if let Some(c) = st.composer.as_mut() {
-                    c.user_edited = true;
-                }
-            })
-            .build(k)
-            .dir(Direction::Auto)
-            .key("composer-body-input"),
-    );
+    let editor_box = col()
+        .key("composer-editor-box")
+        .w_full()
+        .radius(k.radius.lg)
+        .fill(k.c.bg_base)
+        .border(0.5, k.c.border_muted)
+        .clip_rounded(k.radius.lg)
+        .child(
+            el().w_full().px(4.0).py(4.0).child(
+                TextArea::new(&comp.body)
+                    .label("Proposal body")
+                    .placeholder(placeholder)
+                    .plain()
+                    .width(None)
+                    .rows(if has_body { 9 } else { 5 })
+                    .max_height(260.0)
+                    .on_edit(|st: &mut AppState| {
+                        &mut st
+                            .composer
+                            .as_mut()
+                            .expect("composer open during edit")
+                            .body
+                    })
+                    .on_change(|st: &mut AppState, _| {
+                        if let Some(c) = st.composer.as_mut() {
+                            c.user_edited = true;
+                        }
+                    })
+                    .build(k)
+                    .dir(Direction::Auto)
+                    .key("composer-body-input"),
+            ),
+        )
+        .child(Divider::horizontal().build(k))
+        .child(editor_footer);
 
-    // Style examples: hidden completely when zero sent proposals have body text.
+    // Optional expandable past-winning-bids picker when Style bids toggle is on.
     let eligible_examples: Vec<_> = s
         .sent_applications
         .iter()
         .filter(|p| !p.is_hidden && p.body.as_deref().is_some_and(|b| !b.trim().is_empty()))
         .collect();
 
-    let examples_box = (!eligible_examples.is_empty()).then(|| {
-        let mut box_el = col()
+    let examples_list = (comp.include_style_examples && !eligible_examples.is_empty()).then(|| {
+        let mut list = col()
+            .key("composer-examples-list")
             .w_full()
             .px(12.0)
-            .py(9.0)
-            .gap(8.0)
-            .radius(k.radius.lg)
+            .py(8.0)
+            .gap(5.0)
+            .radius(k.radius.md)
             .fill(k.c.bg_base)
-            .border(0.5, k.c.border_muted)
-            .child(
-                row()
-                    .w_full()
-                    .gap(8.0)
-                    .center_y()
-                    .child(
-                        Switch::new(comp.include_style_examples)
-                            .key("composer-include-examples")
-                            .label("Use past winning bids as style")
-                            .hide_label()
-                            .on_toggle(|st: &mut AppState| st.toggle_composer_include_examples())
-                            .build(k),
-                    )
-                    .child(
-                        text("Use past winning bids as style")
-                            .font(k.ty.small_medium)
-                            .color(k.c.text_muted),
-                    )
-                    .child(spacer())
-                    .child(
-                        text(if comp.include_style_examples {
-                            format!("{}/3", comp.selected_example_ids.len())
-                        } else {
-                            "Off".to_string()
-                        })
-                        .font(k.ty.small.mono())
-                        .color(k.c.text_faint),
-                    ),
+            .border(0.5, k.c.border_muted);
+        for ex in eligible_examples.iter().take(6) {
+            let ex_id = ex.id;
+            let checked = comp.selected_example_ids.contains(&ex_id);
+            let outcome = ex
+                .outcome
+                .map(|o| format!(" · {}", o.display_name()))
+                .unwrap_or_default();
+            let label = format!(
+                "{}: {}{outcome}",
+                ex.platform.display_name(),
+                ex.project_title
             );
-
-        if comp.include_style_examples {
-            let mut list = col()
-                .key("composer-examples-list")
-                .w_full()
-                .gap(5.0)
-                .pl(2.0);
-            for ex in eligible_examples.iter().take(6) {
-                let ex_id = ex.id;
-                let checked = comp.selected_example_ids.contains(&ex_id);
-                let outcome = ex
-                    .outcome
-                    .map(|o| format!(" · {}", o.display_name()))
-                    .unwrap_or_default();
-                let label = format!(
-                    "{}: {}{outcome}",
-                    ex.platform.display_name(),
-                    ex.project_title
-                );
-                list = list.child(
-                    Checkbox::new(checked)
-                        .label(label)
-                        .on_toggle(move |st: &mut AppState| st.toggle_composer_example(ex_id))
-                        .build(k)
-                        .key(format!("composer-ex-{ex_id}")),
-                );
-            }
-            box_el = box_el.child(list);
+            list = list.child(
+                Checkbox::new(checked)
+                    .label(label)
+                    .on_toggle(move |st: &mut AppState| st.toggle_composer_example(ex_id))
+                    .build(k)
+                    .key(format!("composer-ex-{ex_id}")),
+            );
         }
-        box_el
+        list
     });
 
     let mut content = col()
         .w_full()
         .min_w(0.0)
-        .px(20.0)
+        .px(18.0)
         .py(14.0)
         .gap(12.0)
-        .child(delivery_strip);
-    if let Some(ref reason) = comp.preview_required_reason {
-        content = content.child(
-            text(format!("Preview required: {reason}"))
-                .font(k.ty.small)
-                .color(k.c.text_faint)
-                .w_full()
-                .wrap()
-                .key("composer-preview-required-notice"),
-        );
-    }
-    if comp.mode == ExecutionMode::DirectApi {
-        content = content.child(
-            text(GEMINI_PRIVACY_SHORT)
-                .key("composer-gemini-privacy-note")
-                .font(k.ty.small)
-                .color(k.c.text_faint)
-                .wrap(),
-        );
-    }
-    content = content.child(prompt_fields);
-    if let Some(p_row) = persona_row {
-        content = content.child(p_row);
-    }
-    if let Some(sw) = switcher_row {
-        content = content.child(sw);
-    }
-    content = content.child(editor);
-    if let Some(ex_box) = examples_box {
-        content = content.child(ex_box);
+        .child(offer_row)
+        .child(source_bar)
+        .child(editor_box);
+    if let Some(list) = examples_list {
+        content = content.child(list);
     }
 
-    let gen_label = if comp.generating {
-        "Generating...".to_string()
-    } else if comp.mode == ExecutionMode::DirectApi {
-        "Generate with Gemini".to_string()
-    } else {
-        format!("Send to {}", comp.bridge_target.display_name())
-    };
-    let mut gen_btn = Button::new(gen_label)
-        .variant(ButtonVariant::Contrast)
+    // Modal footer: Style bids toggle on left, Prefill primary CTA on right.
+    let style_toggle =
+        row()
+            .gap(8.0)
+            .center_y()
+            .child(
+                Switch::new(comp.include_style_examples)
+                    .key("composer-include-examples")
+                    .label("Style bids")
+                    .hide_label()
+                    .disabled(eligible_examples.is_empty())
+                    .on_toggle(|st: &mut AppState| st.toggle_composer_include_examples())
+                    .build(k),
+            )
+            .child(text("Style bids").font(k.ty.small_medium).color(
+                if eligible_examples.is_empty() {
+                    k.c.text_faint
+                } else {
+                    k.c.text_muted
+                },
+            ));
+
+    let prefill_palette = crate::ui::theme::SplitButtonPalette::success(k, true);
+    let prefill_btn = Button::new("Prefill")
+        .icon(&ic::CHECK)
+        .variant(ButtonVariant::Ghost)
         .control_size(ControlSize::Regular)
-        .disabled(comp.generating)
-        .on_press(|st: &mut AppState| st.run_composer_generate());
-    if comp.generating {
-        gen_btn = gen_btn.leading(Spinner::new().size(11.0).color(k.c.text_muted).build(k));
-    }
+        .skin_with(move |mut skin| {
+            skin.fill = prefill_palette.fill;
+            skin.hover = prefill_palette.hover;
+            skin.pressed = prefill_palette.pressed;
+            skin.ink = prefill_palette.ink;
+            skin.icon = prefill_palette.icon;
+            skin.ring = Some((prefill_palette.border_width, prefill_palette.border));
+            skin
+        })
+        .help("Save draft and prefill in browser")
+        .on_press(|st: &mut AppState| st.prefill_from_composer())
+        .build(k)
+        .key("composer-prefill-btn")
+        .label("Prefill in browser");
 
     let footer = row()
         .w_full()
-        .px(20.0)
-        .py(12.0)
-        .gap(8.0)
+        .px(18.0)
+        .py(11.0)
+        .gap(10.0)
         .center_y()
+        .child(style_toggle)
         .child(spacer())
-        .child(gen_btn.build(k).key("composer-generate-btn"));
+        .child(prefill_btn);
 
     let shell = col()
         .key("composer-modal-body")
@@ -514,10 +558,12 @@ pub fn build_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
         .child(Divider::horizontal().build(k))
         .child(footer);
 
+    let show_examples = comp.include_style_examples && !eligible_examples.is_empty();
+    let dialog_h = if show_examples { 640.0 } else { 500.0 };
     Dialog::new("composer", "Propose")
         .open(true)
-        .width(840.0)
-        .height(640.0)
+        .width(740.0)
+        .height(dialog_h)
         .header(false)
         .on_close(|st: &mut AppState| st.close_composer())
         .child(shell)

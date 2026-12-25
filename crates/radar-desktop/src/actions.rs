@@ -4,45 +4,10 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 
-/// Seam 4a: Shared system clipboard port (used by `#12`, `#14`, `#21`).
+/// Seam 4a: Shared system clipboard port (used by `#12`, `#14`).
 pub trait ClipboardPort: Send + Sync {
     fn copy_text(&self, text: &str) -> Result<(), String>;
     fn read_text(&self) -> Result<String, String>;
-}
-
-/// Structured handoff payload passed to [`PromptActionSink`] when running an AI prompt (#21).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PromptActionRequest<'a> {
-    pub job_id: i64,
-    pub template_id: i64,
-    /// Resolved effective system prompt ID (`template.system_prompt_id` or active default's ID).
-    pub system_prompt_id: Option<i64>,
-    pub rendered: &'a radar_core::RenderedPrompt,
-}
-
-/// Seam 4e: Boundary invoked when executing a rendered AI prompt template (#21).
-/// Keeps clipboard formatting and future AI execution interchangeable and testable.
-pub trait PromptActionSink: Send + Sync {
-    fn execute(&self, req: &PromptActionRequest<'_>) -> Result<(), String>;
-}
-
-/// Production/test [`PromptActionSink`] that formats `{ system, user }` for single-box pasting
-/// and delegates writes to the shared [`ClipboardPort`].
-pub struct ClipboardPromptActionSink<'a> {
-    clipboard: &'a dyn ClipboardPort,
-}
-
-impl<'a> ClipboardPromptActionSink<'a> {
-    pub fn new(clipboard: &'a dyn ClipboardPort) -> Self {
-        Self { clipboard }
-    }
-}
-
-impl PromptActionSink for ClipboardPromptActionSink<'_> {
-    fn execute(&self, req: &PromptActionRequest<'_>) -> Result<(), String> {
-        let formatted = req.rendered.format_for_clipboard();
-        self.clipboard.copy_text(&formatted)
-    }
 }
 
 /// Linux clipboard implementation using `wl-copy`/`wl-paste` on Wayland with `xclip` fallback.
