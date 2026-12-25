@@ -101,12 +101,15 @@ fn inbox_draft_button_composer_switcher_examples_and_save_to_submitted_dialog() 
     rt.poll = Some(poll);
     rt.frame(0.0);
 
-    // Subtle draft indicator + Propose button appear in Inbox detail bar.
+    // Subtle draft indicator + AI split button appear in Inbox detail bar.
     assert!(has_elem(&rt, "detail-draft-indicator"));
-    assert!(has_elem(&rt, "draft-proposal-btn"));
+    assert!(has_elem(&rt, "ai-split-btn"));
+    assert!(has_elem(&rt, "ai-menu-btn"));
 
-    // Clicking Propose opens modal with latest draft first (#2) and switcher.
-    tap(&mut rt, "draft-proposal-btn");
+    // Opening the AI menu and clicking Open Propose… opens modal with latest draft first (#2).
+    tap(&mut rt, "ai-menu-btn");
+    assert!(has_elem(&rt, "ai-menu-propose"));
+    tap(&mut rt, "ai-menu-propose");
     assert!(rt.state.composer.is_some());
     assert_eq!(rt.state.composer.as_ref().unwrap().draft_id, Some(2));
     assert!(has_elem(&rt, "composer-draft-switcher"));
