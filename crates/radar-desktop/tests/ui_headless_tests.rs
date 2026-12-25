@@ -538,6 +538,7 @@ fn inbox_rows_format_live_timestamps_for_nafezly_and_mostaql_and_refresh_on_wall
             detail_fetched_at: None,
             detail_last_attempt_at: None,
             detail_error: None,
+            notes: None,
         },
         DesktopJob {
             id: 2,
@@ -555,6 +556,7 @@ fn inbox_rows_format_live_timestamps_for_nafezly_and_mostaql_and_refresh_on_wall
             detail_fetched_at: None,
             detail_last_attempt_at: None,
             detail_error: None,
+            notes: None,
         },
         DesktopJob {
             id: 3,
@@ -572,6 +574,7 @@ fn inbox_rows_format_live_timestamps_for_nafezly_and_mostaql_and_refresh_on_wall
             detail_fetched_at: None,
             detail_last_attempt_at: None,
             detail_error: None,
+            notes: None,
         },
     ];
     state.selected_job_id = Some(1);
@@ -1865,6 +1868,7 @@ fn inbox_and_filter_dialog_render_recurring_badge_budget_raw_raw_timestamp_and_h
             detail_fetched_at: None,
             detail_last_attempt_at: None,
             detail_error: None,
+            notes: None,
         },
         DesktopJob {
             id: 11,
@@ -1905,6 +1909,7 @@ fn inbox_and_filter_dialog_render_recurring_badge_budget_raw_raw_timestamp_and_h
             detail_fetched_at: None,
             detail_last_attempt_at: None,
             detail_error: None,
+            notes: None,
         },
     ];
     state.selected_job_id = Some(10);
@@ -2345,6 +2350,7 @@ fn make_live_job(
         detail_fetched_at: Some(now),
         detail_last_attempt_at: Some(now),
         detail_error: None,
+        notes: None,
     }
 }
 
@@ -2798,4 +2804,98 @@ fn inbox_new_jobs_banner_layout_and_scroll_tracking_at_960x620_and_1280x800() {
     assert!(!has_elem(&rt, "inbox-new-jobs-banner"));
     assert!(rt.state.list_at_top);
     assert_eq!(rt.state.visible_jobs()[0].id, 999);
+}
+
+#[test]
+fn private_notes_shared_editor_inbox_and_bookmarked_rtl_ltr() {
+    let mut state = AppState::empty();
+    state.seed_demo_data();
+    // Job 3 is bookmarked and linked to `sent_applications[0]` in demo data.
+    if let Some(j) = state.jobs.iter_mut().find(|j| j.id == 3) {
+        j.notes = Some("ملاحظة محفوظة مسبقا".into());
+    }
+    state.sync_note_editor_for_selection();
+
+    let mut rt = Runtime::new(state, view, (1220.0, 760.0), Env::default());
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+
+    // Card indicator appears only on job 3 (which has a saved note).
+    assert!(rt.find("job-note-indicator-1").is_none());
+    assert!(rt.find("job-note-indicator-3").is_some());
+    // Private notes collapsible starts collapsed for job 1 (no note).
+    assert!(rt.find("detail-private-notes").is_some());
+    assert!(rt.find("detail-private-notes-toggle-trigger").is_some());
+    assert!(!rt.state.notes_expanded);
+
+    // Expanding shows the RTL/LTR editor.
+    let (tx, ty) = rt.find("detail-private-notes-toggle-trigger").unwrap();
+    rt.pointer_down(tx, ty);
+    rt.pointer_up(tx, ty);
+    for _ in 0..4 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(rt.state.notes_expanded);
+    assert!(rt.find("detail-private-notes-input").is_some());
+
+    // Editing marks Unsaved; switching to Bookmarked flushes the note and loads job 3's note
+    // into the SAME shared `note_editor` buffer (zero duplicate per-view note state).
+    rt.state.note_editor = rune::TextEdit::new("  Ask about WASM budget\nاسأل عن المدة  ");
+    rt.state.on_note_editor_changed();
+    assert_eq!(
+        rt.state.note_save_state,
+        radar_desktop::ui::state::NoteSaveState::Unsaved
+    );
+
+    rt.state.set_sidebar_view(SidebarView::Bookmarked);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        rt.state
+            .jobs
+            .iter()
+            .find(|j| j.id == 1)
+            .unwrap()
+            .notes
+            .as_deref(),
+        Some("Ask about WASM budget\nاسأل عن المدة")
+    );
+    assert_eq!(rt.state.selected_job_id, Some(3));
+    assert_eq!(rt.state.note_job_id, Some(3));
+    assert_eq!(rt.state.note_editor.text, "ملاحظة محفوظة مسبقا");
+    assert!(rt.state.notes_expanded);
+    assert!(rt.find("job-note-indicator-3").is_some());
+
+    // Updating job 3's note updates linked `sent_applications` in memory too.
+    rt.update(|s, _| {
+        s.note_editor = rune::TextEdit::new("Updated bookmarked note");
+        s.on_note_editor_changed();
+        assert!(s.flush_active_note());
+    });
+    assert_eq!(
+        rt.state.sent_applications[0].notes.as_deref(),
+        Some("Updated bookmarked note")
+    );
+
+    // Clearing to whitespace normalizes to None and removes the card indicator.
+    rt.update(|s, _| {
+        s.note_editor = rune::TextEdit::new("   \n\t  ");
+        s.on_note_editor_changed();
+        assert!(s.flush_active_note());
+    });
+    assert_eq!(
+        rt.state.jobs.iter().find(|j| j.id == 3).unwrap().notes,
+        None
+    );
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(rt.find("job-note-indicator-3").is_none());
+
+    // Refreshing an active job in place preserves an unsaved note buffer.
+    rt.state.note_editor = rune::TextEdit::new("Unsaved typing during refresh");
+    rt.state.on_note_editor_changed();
+    let refreshed = rt.state.jobs.iter().find(|j| j.id == 3).unwrap().clone();
+    rt.state.ingest_ui_job(refreshed);
+    assert_eq!(rt.state.note_editor.text, "Unsaved typing during refresh");
 }
