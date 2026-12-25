@@ -4109,14 +4109,14 @@ impl AppState {
         }
         if self.monitoring_mode != MonitoringMode::Radar {
             self.push_toast(
-                "Server backup export is only available in Radar server mode.",
+                "Server backup export is only available in Remote mode.",
                 None,
             );
             return;
         }
         let (Some(engine), Some(handle)) = (self.engine.clone(), self.tokio_handle.clone()) else {
             self.push_toast(
-                "Server backup requires a live Radar server connection.",
+                "Server backup requires a live Remote connection.",
                 None,
             );
             return;

@@ -1666,7 +1666,7 @@ fn monitoring_mode_selector_switches_between_radar_server_and_local() {
     rt.poll = Some(poll);
     rt.frame(0.0);
 
-    // 2-way Monitoring mode control starts on Radar server with Cairo time label and Local IP toggles.
+    // 2-way Monitoring mode control starts on Remote with Cairo time label and Local IP toggles.
     assert!(has_elem(&rt, "monitoring-mode-seg"));
     assert!(has_elem(&rt, "mode-radar"));
     assert!(has_elem(&rt, "mode-local"));

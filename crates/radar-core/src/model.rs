@@ -730,7 +730,7 @@ impl MonitoringMode {
 
     pub fn display_name(self) -> &'static str {
         match self {
-            MonitoringMode::Radar => "Radar server",
+            MonitoringMode::Radar => "Remote",
             MonitoringMode::Local => "Local",
         }
     }

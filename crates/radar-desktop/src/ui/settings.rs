@@ -456,7 +456,7 @@ fn notifications_pane(s: &AppState, k: &Kit) -> El {
 fn server_pane(s: &AppState, k: &Kit) -> El {
     let mode_pill_k = pill_kit(k, 28.0, 12.0);
     let mode_seg = SegmentedControl::new(
-        &["Radar server", "Local"],
+        &["Remote", "Local"],
         Some(s.monitoring_mode.index()),
     )
     .key("monitoring-mode-seg")
@@ -596,7 +596,7 @@ fn radar_server_section(s: &AppState, k: &Kit) -> El {
             } else if local_on {
                 "Scraping via local residential IP"
             } else {
-                "Using Radar server"
+                "Using Remote"
             };
             row()
                 .key(format!("server-local-ip-row-{}", plat.as_str()))
@@ -1028,9 +1028,9 @@ fn storage_pane(s: &AppState, k: &Kit) -> El {
 
     let server_backup_enabled = s.monitoring_mode == MonitoringMode::Radar;
     let server_backup_desc = if server_backup_enabled {
-        "Stream a consistent offline snapshot from the Radar server. Backups are unencrypted."
+        "Stream a consistent offline snapshot from the remote server. Backups are unencrypted."
     } else {
-        "Available only in Radar server mode."
+        "Available only in Remote mode."
     };
     let server_backup_btn = Button::new(if s.server_backup_in_flight {
         "Exporting…"
