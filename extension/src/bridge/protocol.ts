@@ -7,6 +7,11 @@ export const BRIDGE_CLOSE_AUTH_FAILED = 4002;
 export const BRIDGE_KEEPALIVE_MS = 20_000;
 export const BRIDGE_PROMPT_MAX_CHARS = 20_000;
 export const COMPLETED_RESULT_TTL_MS = 5 * 60 * 1000;
+export const AUTH_FETCH_MAX_BYTES = 2 * 1024 * 1024;
+export const AUTH_FETCH_TIMEOUT_MS = 15_000;
+export const AUTOFILL_TTL_MS = 5 * 60 * 1000;
+
+export type MarketplacePlatform = 'mostaql' | 'khamsat' | 'nafezly' | 'kafiil';
 
 export type BridgeCommandKind =
   | 'ai_generate'
@@ -27,12 +32,60 @@ export type AiGenerateStatus =
   | 'cancelled'
   | 'interrupted';
 
+export type AutofillStatus =
+  | 'applied'
+  | 'partial'
+  | 'login_required'
+  | 'already_bid'
+  | 'form_not_found'
+  | 'permission_required'
+  | 'unsupported'
+  | 'expired';
+
+export type AutofillFieldOutcome =
+  | 'filled'
+  | 'skipped_non_empty'
+  | 'missing'
+  | 'unsupported';
+
+export type AuthFetchStatus =
+  | 'ok'
+  | 'login_required'
+  | 'redirect_blocked'
+  | 'challenge_required'
+  | 'permission_required'
+  | 'rate_limited'
+  | 'too_large'
+  | 'timeout'
+  | 'forbidden_url'
+  | 'error';
+
 export interface AiGeneratePayload {
   provider: BridgeAiProvider;
   chat_url: string;
   prompt: string;
   auto_click: boolean;
   launched_tab?: boolean;
+}
+
+export interface AuthFetchPayload {
+  platform: MarketplacePlatform;
+  url: string;
+  method?: string;
+}
+
+export interface AutofillProposalPayload {
+  platform: MarketplacePlatform;
+  project_url: string;
+  body: string;
+  bid_usd?: number;
+  delivery_days?: number;
+  force_overwrite: boolean;
+}
+
+export interface AutofillFieldResult {
+  field: string;
+  outcome: AutofillFieldOutcome;
 }
 
 export type BridgeMessage =
@@ -53,6 +106,8 @@ export type BridgeMessage =
       command: BridgeCommandKind;
       timeout_ms: number;
       ai_generate?: AiGeneratePayload;
+      auth_fetch?: AuthFetchPayload;
+      autofill_proposal?: AutofillProposalPayload;
     }
   | { kind: 'cancel'; id: string; protocol_version: number }
   | {
@@ -63,7 +118,40 @@ export type BridgeMessage =
       output?: string;
       tab_url?: string;
       error?: string;
+    }
+  | {
+      kind: 'auth_fetch_result';
+      id: string;
+      protocol_version: number;
+      status: AuthFetchStatus;
+      http_status?: number;
+      content_type?: string;
+      final_url?: string;
+      body?: string;
+      login_detected: boolean;
+      challenge_detected: boolean;
+      retry_after_ms?: number;
+      error?: string;
+    }
+  | {
+      kind: 'autofill_proposal_result';
+      id: string;
+      protocol_version: number;
+      status: AutofillStatus;
+      fields?: AutofillFieldResult[];
+      tab_url?: string;
+      error?: string;
     };
+
+export type BridgeResultMessage = Extract<
+  BridgeMessage,
+  {
+    kind:
+      | 'ai_generate_result'
+      | 'auth_fetch_result'
+      | 'autofill_proposal_result';
+  }
+>;
 
 export type BridgeConnectionState =
   | 'disconnected'

@@ -11,7 +11,9 @@ pub use actions::{
     MemoryClipboard, RecordingUrlLauncher, SystemClipboard, SystemUrlLauncher, UrlLauncher,
     dispatch_bridge_with_fallback, validate_external_url,
 };
-pub use bridge::{BridgeServer, BridgeServerStatus};
+pub use bridge::{
+    AuthFetchDispatchResult, AutofillDispatchResult, BridgeServer, BridgeServerStatus,
+};
 pub use desktop_sink::RuneNotificationTraySink;
 pub use engine::{
     DesktopEngine, PlatformSyncOutcome, ServerConnectionState, desired_server_platform_enabled,

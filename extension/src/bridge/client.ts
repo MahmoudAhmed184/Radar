@@ -7,10 +7,11 @@ import {
   type BridgeConfig,
   type BridgeConnectionState,
   type BridgeMessage,
+  type BridgeResultMessage,
 } from './protocol';
 
 export interface BufferedResult {
-  message: Extract<BridgeMessage, { kind: 'ai_generate_result' }>;
+  message: BridgeResultMessage;
   storedAt: number;
 }
 
@@ -133,9 +134,7 @@ export class RadarBridgeClient {
     this.setState('disconnected', '');
   }
 
-  async sendResult(
-    msg: Extract<BridgeMessage, { kind: 'ai_generate_result' }>
-  ): Promise<boolean> {
+  async sendResult(msg: BridgeResultMessage): Promise<boolean> {
     if (this.ws && this.state === 'connected') {
       try {
         this.ws.send(JSON.stringify(msg));

@@ -2,9 +2,12 @@ use crate::actions::{BridgeDispatchPort, BridgeDispatchResult};
 use crate::secrets::SecretStore;
 use chrono::Utc;
 use radar_core::{
-    AiGeneratePayload, AiGenerateStatus, BRIDGE_AUTH_TIMEOUT_SECS, BRIDGE_CLOSE_AUTH_FAILED,
-    BRIDGE_CLOSE_DISPLACED, BRIDGE_KEEPALIVE_SECS, BRIDGE_PROTOCOL_VERSION, BridgeCommandKind,
-    BridgeMessage, BridgeTarget, constant_time_eq, is_allowed_extension_origin, is_loopback_bind,
+    AUTH_FETCH_TIMEOUT_MS, AUTOFILL_TTL_MS, AiGeneratePayload, AiGenerateStatus, AuthFetchPayload,
+    AuthFetchStatus, AutofillFieldResult, AutofillProposalPayload, AutofillStatus,
+    BRIDGE_AUTH_TIMEOUT_SECS, BRIDGE_CLOSE_AUTH_FAILED, BRIDGE_CLOSE_DISPLACED,
+    BRIDGE_KEEPALIVE_SECS, BRIDGE_PROTOCOL_VERSION, BridgeCommandKind, BridgeMessage, BridgeTarget,
+    Platform, constant_time_eq, is_allowed_auth_fetch, is_allowed_extension_origin,
+    is_loopback_bind,
 };
 use radar_storage::DesktopStore;
 use std::collections::HashMap;
@@ -40,10 +43,51 @@ enum OutboundFrame {
     Close(u16, String),
 }
 
-struct PendingBridgeJob {
-    tx: oneshot::Sender<BridgeDispatchResult>,
-    target: BridgeTarget,
-    auto_click: bool,
+/// Outcome returned when dispatching an `auth_fetch` command through the bridge.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AuthFetchDispatchResult {
+    Response {
+        request_id: String,
+        status: AuthFetchStatus,
+        http_status: Option<u16>,
+        content_type: Option<String>,
+        final_url: Option<String>,
+        body: Option<String>,
+        login_detected: bool,
+        challenge_detected: bool,
+        retry_after_ms: Option<u64>,
+        error: Option<String>,
+    },
+    Offline,
+    Expired,
+}
+
+/// Outcome returned when dispatching an `autofill_proposal` command through the bridge.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AutofillDispatchResult {
+    Result {
+        request_id: String,
+        status: AutofillStatus,
+        fields: Vec<AutofillFieldResult>,
+        tab_url: Option<String>,
+        error: Option<String>,
+    },
+    Offline,
+    Expired,
+}
+
+enum PendingBridgeJob {
+    AiGenerate {
+        tx: oneshot::Sender<BridgeDispatchResult>,
+        target: BridgeTarget,
+        auto_click: bool,
+    },
+    AuthFetch {
+        tx: oneshot::Sender<AuthFetchDispatchResult>,
+    },
+    AutofillProposal {
+        tx: oneshot::Sender<AutofillDispatchResult>,
+    },
 }
 
 struct BridgeInner {
@@ -256,7 +300,7 @@ impl BridgeServer {
             let (tx, rx) = oneshot::channel();
             inner.pending.insert(
                 request_id.to_string(),
-                PendingBridgeJob {
+                PendingBridgeJob::AiGenerate {
                     tx,
                     target,
                     auto_click,
@@ -277,6 +321,8 @@ impl BridgeServer {
                 auto_click,
                 launched_tab,
             }),
+            auth_fetch: None,
+            autofill_proposal: None,
         };
         let Ok(json) = serde_json::to_string(&msg) else {
             self.inner
@@ -309,6 +355,161 @@ impl BridgeServer {
                     .pending
                     .remove(request_id);
                 BridgeDispatchResult::Expired
+            }
+        }
+    }
+
+    /// Dispatches a read-only allowlisted HTTPS GET `auth_fetch` command to the companion extension.
+    /// Non-allowlisted URLs are rejected locally with `AuthFetchStatus::ForbiddenUrl`.
+    pub async fn dispatch_auth_fetch_async(
+        &self,
+        request_id: &str,
+        platform: Platform,
+        url: &str,
+    ) -> AuthFetchDispatchResult {
+        if !is_allowed_auth_fetch(platform, url, "GET") {
+            return AuthFetchDispatchResult::Response {
+                request_id: request_id.to_string(),
+                status: AuthFetchStatus::ForbiddenUrl,
+                http_status: None,
+                content_type: None,
+                final_url: None,
+                body: None,
+                login_detected: false,
+                challenge_detected: false,
+                retry_after_ms: None,
+                error: Some("URL is not in the auth_fetch allowlist".into()),
+            };
+        }
+
+        let (outbound, rx) = {
+            let mut inner = self.inner.lock().expect("bridge mutex");
+            let Some(outbound) = inner.active.as_ref().map(|a| a.outbound.clone()) else {
+                return AuthFetchDispatchResult::Offline;
+            };
+            let (tx, rx) = oneshot::channel();
+            inner
+                .pending
+                .insert(request_id.to_string(), PendingBridgeJob::AuthFetch { tx });
+            (outbound, rx)
+        };
+
+        let msg = BridgeMessage::Command {
+            id: request_id.to_string(),
+            protocol_version: BRIDGE_PROTOCOL_VERSION,
+            command: BridgeCommandKind::AuthFetch,
+            timeout_ms: AUTH_FETCH_TIMEOUT_MS,
+            ai_generate: None,
+            auth_fetch: Some(AuthFetchPayload {
+                platform,
+                url: url.to_string(),
+                method: "GET".to_string(),
+            }),
+            autofill_proposal: None,
+        };
+        let Ok(json) = serde_json::to_string(&msg) else {
+            self.inner
+                .lock()
+                .expect("bridge mutex")
+                .pending
+                .remove(request_id);
+            return AuthFetchDispatchResult::Response {
+                request_id: request_id.to_string(),
+                status: AuthFetchStatus::Error,
+                http_status: None,
+                content_type: None,
+                final_url: None,
+                body: None,
+                login_detected: false,
+                challenge_detected: false,
+                retry_after_ms: None,
+                error: Some("Failed to encode auth_fetch command".into()),
+            };
+        };
+
+        if outbound.send(OutboundFrame::Text(json)).is_err() {
+            self.inner
+                .lock()
+                .expect("bridge mutex")
+                .pending
+                .remove(request_id);
+            return AuthFetchDispatchResult::Offline;
+        }
+
+        match tokio::time::timeout(Duration::from_millis(AUTH_FETCH_TIMEOUT_MS), rx).await {
+            Ok(Ok(result)) => result,
+            _ => {
+                self.inner
+                    .lock()
+                    .expect("bridge mutex")
+                    .pending
+                    .remove(request_id);
+                AuthFetchDispatchResult::Expired
+            }
+        }
+    }
+
+    /// Dispatches a prefill-only `autofill_proposal` command to the companion extension.
+    pub async fn dispatch_autofill_proposal_async(
+        &self,
+        request_id: &str,
+        payload: AutofillProposalPayload,
+    ) -> AutofillDispatchResult {
+        let (outbound, rx) = {
+            let mut inner = self.inner.lock().expect("bridge mutex");
+            let Some(outbound) = inner.active.as_ref().map(|a| a.outbound.clone()) else {
+                return AutofillDispatchResult::Offline;
+            };
+            let (tx, rx) = oneshot::channel();
+            inner.pending.insert(
+                request_id.to_string(),
+                PendingBridgeJob::AutofillProposal { tx },
+            );
+            (outbound, rx)
+        };
+
+        let msg = BridgeMessage::Command {
+            id: request_id.to_string(),
+            protocol_version: BRIDGE_PROTOCOL_VERSION,
+            command: BridgeCommandKind::AutofillProposal,
+            timeout_ms: AUTOFILL_TTL_MS,
+            ai_generate: None,
+            auth_fetch: None,
+            autofill_proposal: Some(payload),
+        };
+        let Ok(json) = serde_json::to_string(&msg) else {
+            self.inner
+                .lock()
+                .expect("bridge mutex")
+                .pending
+                .remove(request_id);
+            return AutofillDispatchResult::Result {
+                request_id: request_id.to_string(),
+                status: AutofillStatus::Unsupported,
+                fields: Vec::new(),
+                tab_url: None,
+                error: Some("Failed to encode autofill_proposal command".into()),
+            };
+        };
+
+        if outbound.send(OutboundFrame::Text(json)).is_err() {
+            self.inner
+                .lock()
+                .expect("bridge mutex")
+                .pending
+                .remove(request_id);
+            return AutofillDispatchResult::Offline;
+        }
+
+        match tokio::time::timeout(Duration::from_millis(AUTOFILL_TTL_MS), rx).await {
+            Ok(Ok(result)) => result,
+            _ => {
+                self.inner
+                    .lock()
+                    .expect("bridge mutex")
+                    .pending
+                    .remove(request_id);
+                AutofillDispatchResult::Expired
             }
         }
     }
@@ -558,13 +759,16 @@ impl BridgeServer {
             } => {
                 let (requested_provider, is_terminal) = {
                     let inner = self.inner.lock().expect("bridge mutex");
-                    if let Some(job) = inner.pending.get(&id) {
+                    if let Some(PendingBridgeJob::AiGenerate {
+                        target, auto_click, ..
+                    }) = inner.pending.get(&id)
+                    {
                         let terminal = match status {
-                            AiGenerateStatus::Injected => !job.auto_click,
+                            AiGenerateStatus::Injected => !auto_click,
                             AiGenerateStatus::Clicked => false,
                             _ => true,
                         };
-                        (job.target, terminal)
+                        (*target, terminal)
                     } else {
                         (BridgeTarget::Claude, true)
                     }
@@ -601,9 +805,60 @@ impl BridgeServer {
                 // Only resolve the waiting oneshot on terminal status so `injected`/`clicked`
                 // progress frames do not abort waiting for the final `completed` reply.
                 if is_terminal
-                    && let Some(job) = self.inner.lock().expect("bridge mutex").pending.remove(&id)
+                    && let Some(PendingBridgeJob::AiGenerate { tx, .. }) =
+                        self.inner.lock().expect("bridge mutex").pending.remove(&id)
                 {
-                    let _ = job.tx.send(mapped);
+                    let _ = tx.send(mapped);
+                }
+            }
+            BridgeMessage::AuthFetchResult {
+                id,
+                status,
+                http_status,
+                content_type,
+                final_url,
+                body,
+                login_detected,
+                challenge_detected,
+                retry_after_ms,
+                error,
+                ..
+            } => {
+                if let Some(PendingBridgeJob::AuthFetch { tx }) =
+                    self.inner.lock().expect("bridge mutex").pending.remove(&id)
+                {
+                    let _ = tx.send(AuthFetchDispatchResult::Response {
+                        request_id: id,
+                        status,
+                        http_status,
+                        content_type,
+                        final_url,
+                        body,
+                        login_detected,
+                        challenge_detected,
+                        retry_after_ms,
+                        error,
+                    });
+                }
+            }
+            BridgeMessage::AutofillProposalResult {
+                id,
+                status,
+                fields,
+                tab_url,
+                error,
+                ..
+            } => {
+                if let Some(PendingBridgeJob::AutofillProposal { tx }) =
+                    self.inner.lock().expect("bridge mutex").pending.remove(&id)
+                {
+                    let _ = tx.send(AutofillDispatchResult::Result {
+                        request_id: id,
+                        status,
+                        fields,
+                        tab_url,
+                        error,
+                    });
                 }
             }
             _ => {}

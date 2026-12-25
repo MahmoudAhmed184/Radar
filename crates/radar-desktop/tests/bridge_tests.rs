@@ -1,10 +1,12 @@
 use radar_core::{
-    AiGenerateStatus, BRIDGE_CLOSE_AUTH_FAILED, BRIDGE_CLOSE_DISPLACED, BRIDGE_PROTOCOL_VERSION,
-    BridgeMessage, BridgeTarget,
+    AiGenerateStatus, AuthFetchStatus, AutofillFieldOutcome, AutofillFieldResult,
+    AutofillProposalPayload, AutofillStatus, BRIDGE_CLOSE_AUTH_FAILED, BRIDGE_CLOSE_DISPLACED,
+    BRIDGE_PROTOCOL_VERSION, BridgeCommandKind, BridgeMessage, BridgeTarget, Platform,
 };
 use radar_desktop::{
-    BridgeDispatchPort, BridgeDispatchResult, BridgeServer, MemoryClipboard, RecordingUrlLauncher,
-    SecretStore, dispatch_bridge_with_fallback,
+    AuthFetchDispatchResult, AutofillDispatchResult, BridgeDispatchPort, BridgeDispatchResult,
+    BridgeServer, MemoryClipboard, RecordingUrlLauncher, SecretStore,
+    dispatch_bridge_with_fallback,
 };
 use radar_storage::DesktopStore;
 use std::net::{IpAddr, Ipv4Addr};
@@ -278,7 +280,155 @@ async fn bridge_enforces_loopback_origin_auth_pinning_displacement_rotation_and_
         }
     );
 
-    // 9. Token rotation disconnects active client with 4002.
+    // 9. Round-trip auth_fetch: disallowed URL rejected locally with forbidden_url.
+    assert!(matches!(
+        server
+            .dispatch_auth_fetch_async("af-bad", Platform::Mostaql, "https://mostaql.com/settings")
+            .await,
+        AuthFetchDispatchResult::Response {
+            status: AuthFetchStatus::ForbiddenUrl,
+            ..
+        }
+    ));
+
+    // Allowlisted auth_fetch round-trips cleanly over the loopback WebSocket.
+    let af_task = {
+        let s = server.clone();
+        tokio::spawn(async move {
+            s.dispatch_auth_fetch_async(
+                "af-1",
+                Platform::Mostaql,
+                "https://mostaql.com/dashboard/bids",
+            )
+            .await
+        })
+    };
+    let (op, af_cmd_bytes) = ws_read_frame(&mut ws2).await;
+    assert_eq!(op, 0x1);
+    let af_cmd: BridgeMessage = serde_json::from_slice(&af_cmd_bytes).unwrap();
+    assert!(matches!(
+        af_cmd,
+        BridgeMessage::Command {
+            ref id,
+            command: BridgeCommandKind::AuthFetch,
+            auth_fetch: Some(ref payload),
+            ..
+        } if id == "af-1"
+            && payload.platform == Platform::Mostaql
+            && payload.url == "https://mostaql.com/dashboard/bids"
+            && payload.method == "GET"
+    ));
+    ws_send_text(
+        &mut ws2,
+        &serde_json::to_string(&BridgeMessage::AuthFetchResult {
+            id: "af-1".into(),
+            protocol_version: BRIDGE_PROTOCOL_VERSION,
+            status: AuthFetchStatus::Ok,
+            http_status: Some(200),
+            content_type: Some("text/html".into()),
+            final_url: Some("https://mostaql.com/dashboard/bids".into()),
+            body: Some("<html>bids</html>".into()),
+            login_detected: false,
+            challenge_detected: false,
+            retry_after_ms: None,
+            error: None,
+        })
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(
+        af_task.await.unwrap(),
+        AuthFetchDispatchResult::Response {
+            request_id: "af-1".into(),
+            status: AuthFetchStatus::Ok,
+            http_status: Some(200),
+            content_type: Some("text/html".into()),
+            final_url: Some("https://mostaql.com/dashboard/bids".into()),
+            body: Some("<html>bids</html>".into()),
+            login_detected: false,
+            challenge_detected: false,
+            retry_after_ms: None,
+            error: None,
+        }
+    );
+
+    // 10. Round-trip autofill_proposal command with bid_usd and delivery_days.
+    let auto_task = {
+        let s = server.clone();
+        tokio::spawn(async move {
+            s.dispatch_autofill_proposal_async(
+                "auto-1",
+                AutofillProposalPayload {
+                    platform: Platform::Mostaql,
+                    project_url: "https://mostaql.com/project/99".into(),
+                    body: "Proposal body".into(),
+                    bid_usd: Some(150.5),
+                    delivery_days: Some(4),
+                    force_overwrite: false,
+                },
+            )
+            .await
+        })
+    };
+    let (op, auto_cmd_bytes) = ws_read_frame(&mut ws2).await;
+    assert_eq!(op, 0x1);
+    let auto_cmd: BridgeMessage = serde_json::from_slice(&auto_cmd_bytes).unwrap();
+    assert!(matches!(
+        auto_cmd,
+        BridgeMessage::Command {
+            ref id,
+            command: BridgeCommandKind::AutofillProposal,
+            autofill_proposal: Some(ref payload),
+            ..
+        } if id == "auto-1"
+            && payload.platform == Platform::Mostaql
+            && payload.bid_usd == Some(150.5)
+            && payload.delivery_days == Some(4)
+            && !payload.force_overwrite
+    ));
+    ws_send_text(
+        &mut ws2,
+        &serde_json::to_string(&BridgeMessage::AutofillProposalResult {
+            id: "auto-1".into(),
+            protocol_version: BRIDGE_PROTOCOL_VERSION,
+            status: AutofillStatus::Partial,
+            fields: vec![
+                AutofillFieldResult {
+                    field: "body".into(),
+                    outcome: AutofillFieldOutcome::Filled,
+                },
+                AutofillFieldResult {
+                    field: "bid_usd".into(),
+                    outcome: AutofillFieldOutcome::SkippedNonEmpty,
+                },
+            ],
+            tab_url: Some("https://mostaql.com/project/99".into()),
+            error: None,
+        })
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(
+        auto_task.await.unwrap(),
+        AutofillDispatchResult::Result {
+            request_id: "auto-1".into(),
+            status: AutofillStatus::Partial,
+            fields: vec![
+                AutofillFieldResult {
+                    field: "body".into(),
+                    outcome: AutofillFieldOutcome::Filled,
+                },
+                AutofillFieldResult {
+                    field: "bid_usd".into(),
+                    outcome: AutofillFieldOutcome::SkippedNonEmpty,
+                },
+            ],
+            tab_url: Some("https://mostaql.com/project/99".into()),
+            error: None,
+        }
+    );
+
+    // 11. Token rotation disconnects active client with 4002.
     let new_token = server.rotate_token().unwrap();
     assert_ne!(new_token, token);
     assert_eq!(read_close_code(&mut ws2).await, BRIDGE_CLOSE_AUTH_FAILED);

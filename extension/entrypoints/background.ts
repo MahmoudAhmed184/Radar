@@ -17,10 +17,26 @@ import {
   type BridgeMessage,
 } from '../src/bridge/protocol';
 import type { AiTaskOutcome } from '../src/ai-bridge';
+import type { AutofillTaskOutcome } from '../src/autofill-bridge';
+import { createAuthFetchProxy } from '../src/entities/marketplace/auth-fetch';
+import {
+  MARKETPLACE_HOSTS,
+  MARKETPLACE_HOST_PATTERNS,
+  isKnownLoginRedirectUrl,
+} from '../src/entities/marketplace/hosts';
+import { getMarketplacePlatformAdapter } from '../src/entities/marketplace/platform-registry';
+import {
+  isSameProjectPage,
+  pruneExpiredAutofill,
+  shouldClearPendingAutofill,
+  upsertPendingAutofill,
+  type PendingAutofillDraft,
+} from '../src/entities/marketplace/autofill-store';
 
 const STORAGE_CONFIG = 'radar_bridge_config';
 const STORAGE_BUFFERED = 'radar_buffered_results';
 const STORAGE_INFLIGHT = 'radar_inflight_tasks';
+const STORAGE_PENDING_AUTOFILL = 'radar_pending_autofill';
 
 interface PersistedInFlight {
   id: string;
@@ -47,6 +63,11 @@ let client: RadarBridgeClient | null = null;
 const activeTabs = new Map<string, number>();
 const activeTasks = new Map<string, InFlightTask>();
 const injectingIds = new Set<string>();
+const injectingAutofillIds = new Set<string>();
+
+const authFetchProxy = createAuthFetchProxy({
+  hasPermission: (origins) => browser.permissions.contains({ origins }),
+});
 
 async function loadConfig(): Promise<BridgeConfig> {
   const data = await browser.storage.local.get(STORAGE_CONFIG);
@@ -84,6 +105,266 @@ async function loadInFlight(): Promise<PersistedInFlight[]> {
 
 async function saveInFlight(items: PersistedInFlight[]): Promise<void> {
   await browser.storage.local.set({ [STORAGE_INFLIGHT]: items });
+}
+
+async function loadPendingAutofill(): Promise<PendingAutofillDraft[]> {
+  const data = await browser.storage.local.get(STORAGE_PENDING_AUTOFILL);
+  return Array.isArray(data[STORAGE_PENDING_AUTOFILL])
+    ? (data[STORAGE_PENDING_AUTOFILL] as PendingAutofillDraft[])
+    : [];
+}
+
+async function savePendingAutofill(
+  items: PendingAutofillDraft[]
+): Promise<void> {
+  await browser.storage.local.set({ [STORAGE_PENDING_AUTOFILL]: items });
+}
+
+async function sendAutofillResult(outcome: AutofillTaskOutcome): Promise<void> {
+  const msg: Extract<BridgeMessage, { kind: 'autofill_proposal_result' }> = {
+    kind: 'autofill_proposal_result',
+    id: outcome.id,
+    protocol_version: BRIDGE_PROTOCOL_VERSION,
+    status: outcome.status,
+    ...(outcome.fields.length > 0 ? { fields: outcome.fields } : {}),
+    ...(outcome.tabUrl !== undefined ? { tab_url: outcome.tabUrl } : {}),
+    ...(outcome.error !== undefined ? { error: outcome.error } : {}),
+  };
+  await client?.sendResult(msg);
+
+  if (shouldClearPendingAutofill(outcome.status)) {
+    const remaining = (await loadPendingAutofill()).filter(
+      (item) => item.id !== outcome.id
+    );
+    await savePendingAutofill(remaining);
+  }
+}
+
+async function pruneAndExpireAutofill(): Promise<PendingAutofillDraft[]> {
+  const items = await loadPendingAutofill();
+  const { active, expired } = pruneExpiredAutofill(items, Date.now());
+  if (expired.length > 0) {
+    await savePendingAutofill(active);
+    for (const item of expired) {
+      await client?.sendResult({
+        kind: 'autofill_proposal_result',
+        id: item.id,
+        protocol_version: BRIDGE_PROTOCOL_VERSION,
+        status: 'expired',
+        tab_url: item.payload.project_url,
+        error: 'Pending autofill draft expired after 5 minutes',
+      });
+    }
+  }
+  return active;
+}
+
+async function handleAuthFetch(
+  cmd: Extract<BridgeMessage, { kind: 'command' }>
+): Promise<void> {
+  if (!cmd.auth_fetch) {
+    await client?.sendResult({
+      kind: 'auth_fetch_result',
+      id: cmd.id,
+      protocol_version: BRIDGE_PROTOCOL_VERSION,
+      status: 'error',
+      login_detected: false,
+      challenge_detected: false,
+      error: 'Missing auth_fetch payload',
+    });
+    return;
+  }
+  const result = await authFetchProxy.execute(
+    cmd.id,
+    cmd.auth_fetch,
+    cmd.timeout_ms
+  );
+  await client?.sendResult(result);
+}
+
+async function injectAndDispatchAutofill(
+  entry: PendingAutofillDraft,
+  tabId: number
+): Promise<void> {
+  if (injectingAutofillIds.has(entry.id)) return;
+  injectingAutofillIds.add(entry.id);
+  try {
+    let tabUrl: string | undefined;
+    try {
+      const tab = await browser.tabs.get(tabId);
+      tabUrl = tab.url || tab.pendingUrl;
+    } catch {
+      return;
+    }
+
+    // Check cross-host login redirects (e.g. accounts.hsoub.com) BEFORE executeScript
+    // so login redirects return `login_required` without throwing a host-permission error.
+    // Keep the pending draft stored so signing in triggers autofill on return.
+    if (isKnownLoginRedirectUrl(tabUrl)) {
+      await sendAutofillResult({
+        id: entry.id,
+        status: 'login_required',
+        fields: [],
+        tabUrl,
+        error: `Please sign in to ${entry.payload.platform}`,
+      });
+      return;
+    }
+
+    if (Date.now() >= entry.expiresAt) {
+      await pruneAndExpireAutofill();
+      return;
+    }
+
+    const origins = [...MARKETPLACE_HOST_PATTERNS[entry.payload.platform]];
+    const hasPermission = await browser.permissions.contains({ origins });
+    if (!hasPermission) {
+      await sendAutofillResult({
+        id: entry.id,
+        status: 'permission_required',
+        fields: [],
+        tabUrl,
+        error: `Grant ${entry.payload.platform} host permission in the Radar Companion popup`,
+      });
+      return;
+    }
+
+    await browser.scripting.executeScript({
+      target: { tabId },
+      files: ['autofill-bridge.js'],
+    });
+    await browser.tabs.sendMessage(tabId, {
+      type: 'radar:run_autofill_task',
+      task: {
+        id: entry.id,
+        payload: entry.payload,
+      },
+    });
+  } catch (err) {
+    await sendAutofillResult({
+      id: entry.id,
+      status: 'form_not_found',
+      fields: [],
+      tabUrl: entry.payload.project_url,
+      error: err instanceof Error ? err.message : String(err),
+    });
+  } finally {
+    injectingAutofillIds.delete(entry.id);
+  }
+}
+
+function validateAutofillProjectUrl(
+  platform: keyof typeof MARKETPLACE_HOSTS,
+  rawUrl: string
+): boolean {
+  if (!rawUrl || !rawUrl.trim() || rawUrl.includes('#')) return false;
+  try {
+    const parsed = new URL(rawUrl.trim());
+    return (
+      parsed.protocol === 'https:' &&
+      !parsed.username &&
+      !parsed.password &&
+      parsed.port === '' &&
+      parsed.hostname.toLowerCase() === MARKETPLACE_HOSTS[platform]
+    );
+  } catch {
+    return false;
+  }
+}
+
+async function handleAutofillProposal(
+  cmd: Extract<BridgeMessage, { kind: 'command' }>
+): Promise<void> {
+  const payload = cmd.autofill_proposal;
+  if (!payload) {
+    await sendAutofillResult({
+      id: cmd.id,
+      status: 'form_not_found',
+      fields: [],
+      error: 'Missing autofill_proposal payload',
+    });
+    return;
+  }
+
+  const adapter = getMarketplacePlatformAdapter(payload.platform);
+  if (!adapter.selectorsVerified) {
+    await sendAutofillResult({
+      id: cmd.id,
+      status: 'unsupported',
+      fields: [{ field: 'body', outcome: 'unsupported' }],
+      tabUrl: payload.project_url,
+      error: `${payload.platform} selectors are not yet verified against a live logged-in session`,
+    });
+    return;
+  }
+
+  if (!validateAutofillProjectUrl(payload.platform, payload.project_url)) {
+    await sendAutofillResult({
+      id: cmd.id,
+      status: 'unsupported',
+      fields: [],
+      tabUrl: payload.project_url,
+      error: `Invalid project URL for ${payload.platform}`,
+    });
+    return;
+  }
+
+  const origins = [...MARKETPLACE_HOST_PATTERNS[payload.platform]];
+  const hasPermission = await browser.permissions.contains({ origins });
+  if (!hasPermission) {
+    await sendAutofillResult({
+      id: cmd.id,
+      status: 'permission_required',
+      fields: [],
+      tabUrl: payload.project_url,
+      error: `Grant ${payload.platform} host permission in the Radar Companion popup`,
+    });
+    return;
+  }
+
+  const existing = await pruneAndExpireAutofill();
+  const upserted = upsertPendingAutofill(
+    existing,
+    cmd.id,
+    payload,
+    Date.now()
+  );
+  if (upserted.duplicate) {
+    return;
+  }
+  await savePendingAutofill(upserted.active);
+
+  const openTabs = await browser.tabs.query({});
+  const existingTab = openTabs.find(
+    (t) =>
+      typeof t.id === 'number' &&
+      isSameProjectPage(t.url || t.pendingUrl, payload.project_url)
+  );
+  const tab = existingTab?.id
+    ? await browser.tabs.update(existingTab.id, { active: true })
+    : await browser.tabs.create({ url: payload.project_url, active: true });
+  if (!tab?.id) {
+    await sendAutofillResult({
+      id: cmd.id,
+      status: 'form_not_found',
+      fields: [],
+      tabUrl: payload.project_url,
+      error: 'Browser did not return a tab ID',
+    });
+    return;
+  }
+
+  const updated = upserted.active.map((item) =>
+    item.id === cmd.id ? { ...item, tabId: tab.id } : item
+  );
+  await savePendingAutofill(updated);
+
+  await waitForTabComplete(tab.id);
+  const liveEntry = (await loadPendingAutofill()).find(
+    (item) => item.id === cmd.id
+  );
+  if (!liveEntry) return;
+  await injectAndDispatchAutofill(liveEntry, tab.id);
 }
 
 async function sendAiResult(
@@ -312,9 +593,18 @@ export default defineBackground(() => {
       async onCommand(cmd) {
         if (cmd.command === 'ai_generate') {
           await handleAiGenerate(cmd);
+        } else if (cmd.command === 'auth_fetch') {
+          await handleAuthFetch(cmd);
+        } else if (cmd.command === 'autofill_proposal') {
+          await handleAutofillProposal(cmd);
         }
       },
       async onCancel(id) {
+        const pendingAutofill = await loadPendingAutofill();
+        const filteredAutofill = pendingAutofill.filter((item) => item.id !== id);
+        if (filteredAutofill.length !== pendingAutofill.length) {
+          await savePendingAutofill(filteredAutofill);
+        }
         const tabId = activeTabs.get(id);
         if (tabId !== undefined) {
           try {
@@ -335,6 +625,7 @@ export default defineBackground(() => {
     if (orphaned.length > 0) {
       await saveInFlight([]);
     }
+    await pruneAndExpireAutofill();
 
     // Wake and reconnect automatically after browser launch or MV3 worker suspension.
     try {
@@ -347,6 +638,7 @@ export default defineBackground(() => {
     browser.alarms?.onAlarm?.addListener((alarm) => {
       if (alarm.name === 'radar-bridge-keepalive') {
         client?.ensureConnected();
+        void pruneAndExpireAutofill();
       }
     });
     browser.runtime.onStartup?.addListener(() => {
@@ -354,12 +646,24 @@ export default defineBackground(() => {
     });
 
     // If an AI page redirects/reloads before the prompt was injected, re-inject automatically.
-    browser.tabs.onUpdated.addListener((tabId, info) => {
+    // Also resume pending autofill drafts when a user finishes signing in and returns to the project page.
+    browser.tabs.onUpdated.addListener((tabId, info, tab) => {
       if (info.status !== 'complete') return;
       for (const task of activeTasks.values()) {
         if (task.tabId === tabId && task.state === 'launching') {
           void injectAndDispatch(task);
         }
+      }
+      const tabUrl = tab?.url ?? info.url;
+      if (tabUrl && !isKnownLoginRedirectUrl(tabUrl)) {
+        void (async () => {
+          const pending = await pruneAndExpireAutofill();
+          for (const entry of pending) {
+            if (isSameProjectPage(tabUrl, entry.payload.project_url)) {
+              await injectAndDispatchAutofill(entry, tabId);
+            }
+          }
+        })();
       }
     });
 
@@ -379,13 +683,20 @@ export default defineBackground(() => {
       return false;
     }
 
+    if (msg?.type === 'radar:autofill_task_result' && msg.outcome) {
+      void sendAutofillResult(msg.outcome as AutofillTaskOutcome);
+      sendResponse({ ok: true });
+      return false;
+    }
+
     if (msg?.type === 'radar:popup_status') {
       void (async () => {
         const cfg = await loadConfig();
+        const pendingAutofill = await loadPendingAutofill();
         sendResponse({
           state: bridgeState,
           lastError,
-          pendingTasks: activeTabs.size,
+          pendingTasks: activeTabs.size + pendingAutofill.length,
           port: cfg.port,
           token: cfg.token,
         });

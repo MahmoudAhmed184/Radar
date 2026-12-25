@@ -439,3 +439,32 @@ jobs:
           name: radar-ui-snapshots
           path: /tmp/ui-snapshots/
           retention-days: 14
+
+  extension-suite:
+    name: Companion Extension (typecheck, test & MV3 builds)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: extension
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          package_json_file: extension/package.json
+          run_install: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: pnpm
+          cache-dependency-path: extension/pnpm-lock.yaml
+      - name: Install extension dependencies
+        run: pnpm install --frozen-lockfile
+      - name: Typecheck extension
+        run: pnpm run typecheck
+      - name: Run extension unit tests
+        run: pnpm test
+      - name: Build Chrome MV3 extension
+        run: pnpm run build
+      - name: Build Firefox MV3 extension
+        run: pnpm run build:firefox

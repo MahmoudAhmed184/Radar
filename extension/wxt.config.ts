@@ -1,5 +1,7 @@
 import { defineConfig } from 'wxt';
 import packageJson from './package.json';
+import { AI_HOST_PATTERNS } from './src/entities/ai/chat-url';
+import { MARKETPLACE_HOST_PATTERNS } from './src/entities/marketplace/hosts';
 
 const icons = {
   16: 'icons/icon16.png',
@@ -8,17 +10,16 @@ const icons = {
 } as const;
 
 export const AI_OPTIONAL_HOST_PERMISSIONS = [
-  'https://claude.ai/*',
-  'https://chatgpt.com/*',
-  'https://chat.openai.com/*',
-  'https://gemini.google.com/*',
+  ...AI_HOST_PATTERNS.claude,
+  ...AI_HOST_PATTERNS.chatgpt,
+  ...AI_HOST_PATTERNS.gemini,
 ] as const;
 
 export const MARKETPLACE_OPTIONAL_HOST_PERMISSIONS = [
-  'https://mostaql.com/*',
-  'https://khamsat.com/*',
-  'https://nafezly.com/*',
-  'https://kafiil.com/*',
+  ...MARKETPLACE_HOST_PATTERNS.mostaql,
+  ...MARKETPLACE_HOST_PATTERNS.khamsat,
+  ...MARKETPLACE_HOST_PATTERNS.nafezly,
+  ...MARKETPLACE_HOST_PATTERNS.kafiil,
 ] as const;
 
 export function createRadarManifest(browser: string) {

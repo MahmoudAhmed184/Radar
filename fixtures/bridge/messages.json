@@ -57,5 +57,82 @@
     "status": "selector_failed",
     "tab_url": "https://chatgpt.com/",
     "error": "Could not locate prompt editor"
+  },
+  {
+    "kind": "command",
+    "id": "cmd-003",
+    "protocol_version": 1,
+    "command": "auth_fetch",
+    "timeout_ms": 15000,
+    "auth_fetch": {
+      "platform": "mostaql",
+      "url": "https://mostaql.com/dashboard/bids",
+      "method": "GET"
+    }
+  },
+  {
+    "kind": "auth_fetch_result",
+    "id": "cmd-003",
+    "protocol_version": 1,
+    "status": "ok",
+    "http_status": 200,
+    "content_type": "text/html; charset=utf-8",
+    "final_url": "https://mostaql.com/dashboard/bids",
+    "body": "<html><body>bids</body></html>",
+    "login_detected": false,
+    "challenge_detected": false
+  },
+  {
+    "kind": "auth_fetch_result",
+    "id": "cmd-004",
+    "protocol_version": 1,
+    "status": "forbidden_url",
+    "login_detected": false,
+    "challenge_detected": false,
+    "error": "URL path not allowlisted"
+  },
+  {
+    "kind": "command",
+    "id": "cmd-005",
+    "protocol_version": 1,
+    "command": "autofill_proposal",
+    "timeout_ms": 300000,
+    "autofill_proposal": {
+      "platform": "mostaql",
+      "project_url": "https://mostaql.com/project/12345",
+      "body": "Experienced Rust and TypeScript engineer.",
+      "bid_usd": 125.5,
+      "delivery_days": 5,
+      "force_overwrite": false
+    }
+  },
+  {
+    "kind": "autofill_proposal_result",
+    "id": "cmd-005",
+    "protocol_version": 1,
+    "status": "partial",
+    "fields": [
+      {
+        "field": "body",
+        "outcome": "filled"
+      },
+      {
+        "field": "bid_usd",
+        "outcome": "skipped_non_empty"
+      },
+      {
+        "field": "delivery_days",
+        "outcome": "missing"
+      }
+    ],
+    "tab_url": "https://mostaql.com/project/12345"
+  },
+  {
+    "kind": "autofill_proposal_result",
+    "id": "cmd-006",
+    "protocol_version": 1,
+    "status": "unsupported",
+    "tab_url": "https://kafiil.com/project/99",
+    "error": "Kafiil selectors are not yet verified against a live logged-in session"
   }
 ]

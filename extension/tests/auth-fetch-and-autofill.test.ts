@@ -1,0 +1,601 @@
+import { describe, expect, it } from 'vitest';
+import {
+  isKnownLoginRedirectUrl,
+  validateAuthFetchUrl,
+} from '../src/entities/marketplace/hosts';
+import {
+  createAuthFetchProxy,
+  parseRetryAfterMs,
+} from '../src/entities/marketplace/auth-fetch';
+import {
+  isSameProjectPage,
+  pruneExpiredAutofill,
+  shouldClearPendingAutofill,
+  upsertPendingAutofill,
+} from '../src/entities/marketplace/autofill-store';
+import { runAutofillInDocument } from '../src/autofill-bridge';
+import { AUTOFILL_TTL_MS } from '../src/bridge/protocol';
+
+describe('auth_fetch allowlist and URL guards', () => {
+  it('accepts only explicit per-platform HTTPS GET path prefixes', () => {
+    expect(validateAuthFetchUrl('mostaql', 'https://mostaql.com/').ok).toBe(true);
+    expect(
+      validateAuthFetchUrl('mostaql', 'https://mostaql.com/dashboard/bids?page=2').ok
+    ).toBe(true);
+    expect(
+      validateAuthFetchUrl('mostaql', 'https://mostaql.com/project/123-app').ok
+    ).toBe(true);
+    expect(
+      validateAuthFetchUrl('mostaql', 'https://mostaql.com/projects/web').ok
+    ).toBe(true);
+    expect(
+      validateAuthFetchUrl('khamsat', 'https://khamsat.com/user/alice').ok
+    ).toBe(true);
+    expect(
+      validateAuthFetchUrl('khamsat', 'https://khamsat.com/requests/55').ok
+    ).toBe(true);
+    expect(
+      validateAuthFetchUrl('nafezly', 'https://nafezly.com/project/77').ok
+    ).toBe(true);
+    expect(validateAuthFetchUrl('kafiil', 'https://kafiil.com/u/bob').ok).toBe(true);
+
+    // Exact "/" must NOT act as an open-ended wildcard.
+    expect(validateAuthFetchUrl('mostaql', 'https://mostaql.com/settings').ok).toBe(
+      false
+    );
+    expect(
+      validateAuthFetchUrl('mostaql', 'https://mostaql.com/dashboard/bids-extra').ok
+    ).toBe(false);
+    // Reject non-GET, non-HTTPS, credentials, fragments (including bare #), explicit ports, traversal.
+    expect(
+      validateAuthFetchUrl('mostaql', 'https://mostaql.com/dashboard/bids', 'POST')
+        .ok
+    ).toBe(false);
+    expect(
+      validateAuthFetchUrl('mostaql', 'http://mostaql.com/dashboard/bids').ok
+    ).toBe(false);
+    expect(
+      validateAuthFetchUrl(
+        'mostaql',
+        'https://user:pass@mostaql.com/dashboard/bids'
+      ).ok
+    ).toBe(false);
+    expect(
+      validateAuthFetchUrl('mostaql', 'https://mostaql.com/dashboard/bids#sec').ok
+    ).toBe(false);
+    expect(
+      validateAuthFetchUrl('mostaql', 'https://mostaql.com/dashboard/bids#').ok
+    ).toBe(false);
+    expect(
+      validateAuthFetchUrl('mostaql', 'https://mostaql.com:8443/dashboard/bids').ok
+    ).toBe(false);
+    expect(
+      validateAuthFetchUrl('mostaql', 'https://sub.mostaql.com/project/1').ok
+    ).toBe(false);
+    expect(
+      validateAuthFetchUrl('mostaql', 'https://mostaql.com/project/../account').ok
+    ).toBe(false);
+    expect(
+      validateAuthFetchUrl('mostaql', 'https://mostaql.com/project/%2e%2e/account')
+        .ok
+    ).toBe(false);
+  });
+
+  it('rejects forbidden URLs and missing permissions before issuing fetch', async () => {
+    let called = false;
+    const proxy = createAuthFetchProxy({
+      hasPermission: async () => false,
+      fetchImpl: async () => {
+        called = true;
+        return new Response('ok');
+      },
+    });
+
+    const forbidden = await proxy.execute('af-1', {
+      platform: 'mostaql',
+      url: 'https://mostaql.com/settings',
+      method: 'GET',
+    });
+    expect(forbidden.status).toBe('forbidden_url');
+    expect(called).toBe(false);
+
+    const noPerm = await proxy.execute('af-2', {
+      platform: 'mostaql',
+      url: 'https://mostaql.com/dashboard/bids',
+      method: 'GET',
+    });
+    expect(noPerm.status).toBe('permission_required');
+    expect(called).toBe(false);
+  });
+
+  it('handles opaqueredirect, login redirects, challenges, streaming 2MB abort, and timeout', async () => {
+    // 1. opaqueredirect
+    const opaqueProxy = createAuthFetchProxy({
+      hasPermission: async () => true,
+      fetchImpl: async (_url, init) => {
+        expect(init?.method).toBe('GET');
+        expect(init?.credentials).toBe('include');
+        expect(init?.redirect).toBe('manual');
+        return {
+          type: 'opaqueredirect',
+          status: 0,
+          headers: new Headers(),
+          url: '',
+        } as Response;
+      },
+    });
+    const opaque = await opaqueProxy.execute('af-opaque', {
+      platform: 'mostaql',
+      url: 'https://mostaql.com/dashboard/bids',
+    });
+    expect(opaque.status).toBe('redirect_blocked');
+
+    // 2. 302 to accounts.hsoub.com -> login_required
+    const loginRedirectProxy = createAuthFetchProxy({
+      hasPermission: async () => true,
+      fetchImpl: async () =>
+        new Response(null, {
+          status: 302,
+          headers: { location: 'https://accounts.hsoub.com/login' },
+        }),
+    });
+    const loginRedirect = await loginRedirectProxy.execute('af-login-redir', {
+      platform: 'mostaql',
+      url: 'https://mostaql.com/dashboard/bids',
+    });
+    expect(loginRedirect.status).toBe('login_required');
+    expect(loginRedirect.login_detected).toBe(true);
+
+    // 3. AWS WAF / Cloudflare challenge
+    const wafProxy = createAuthFetchProxy({
+      hasPermission: async () => true,
+      fetchImpl: async () =>
+        new Response('', {
+          status: 202,
+          headers: { 'x-amzn-waf-action': 'challenge' },
+        }),
+    });
+    const waf = await wafProxy.execute('af-waf', {
+      platform: 'khamsat',
+      url: 'https://khamsat.com/requests/1',
+    });
+    expect(waf.status).toBe('challenge_required');
+    expect(waf.challenge_detected).toBe(true);
+
+    // 4. Streaming 2MB abort via getReader()
+    let cancelled = false;
+    const chunk = new Uint8Array(64);
+    let reads = 0;
+    const stream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        reads += 1;
+        controller.enqueue(chunk);
+        if (reads > 5) controller.close();
+      },
+      cancel() {
+        cancelled = true;
+      },
+    });
+    const bigProxy = createAuthFetchProxy({
+      hasPermission: async () => true,
+      maxBytes: 100,
+      fetchImpl: async () => new Response(stream, { status: 200 }),
+    });
+    const big = await bigProxy.execute('af-big', {
+      platform: 'mostaql',
+      url: 'https://mostaql.com/project/1',
+    });
+    expect(big.status).toBe('too_large');
+    expect(cancelled).toBe(true);
+
+    // 5. Timeout
+    const timeoutProxy = createAuthFetchProxy({
+      hasPermission: async () => true,
+      defaultTimeoutMs: 25,
+      fetchImpl: async (_url, init) =>
+        new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => {
+            reject(new DOMException('Aborted', 'AbortError'));
+          });
+        }),
+    });
+    const timedOut = await timeoutProxy.execute('af-to', {
+      platform: 'nafezly',
+      url: 'https://nafezly.com/project/1',
+    });
+    expect(timedOut.status).toBe('timeout');
+  });
+
+  it('enforces per-host concurrency 1, 2s+jitter spacing, and Retry-After on HTTP 429', async () => {
+    let clock = 10_000;
+    const sleeps: number[] = [];
+    let inFlight = 0;
+    let maxInFlight = 0;
+    let calls = 0;
+
+    const proxy = createAuthFetchProxy({
+      hasPermission: async () => true,
+      now: () => clock,
+      random: () => 0.5, // +250ms jitter on 500ms max
+      sleep: async (ms) => {
+        sleeps.push(ms);
+        clock += ms;
+      },
+      fetchImpl: async () => {
+        calls += 1;
+        inFlight += 1;
+        maxInFlight = Math.max(maxInFlight, inFlight);
+        await Promise.resolve();
+        inFlight -= 1;
+        if (calls === 2) {
+          return new Response('slow down', {
+            status: 429,
+            headers: { 'retry-after': '5' },
+          });
+        }
+        return new Response('<html>ok</html>', { status: 200 });
+      },
+    });
+
+    const [r1, r2, r3] = await Promise.all([
+      proxy.execute('c-1', {
+        platform: 'mostaql',
+        url: 'https://mostaql.com/dashboard/bids',
+      }),
+      proxy.execute('c-2', {
+        platform: 'mostaql',
+        url: 'https://mostaql.com/project/1',
+      }),
+      proxy.execute('c-3', {
+        platform: 'mostaql',
+        url: 'https://mostaql.com/project/2',
+      }),
+    ]);
+
+    expect(maxInFlight).toBe(1);
+    expect(r1.status).toBe('ok');
+    expect(r1.body).toBe('<html>ok</html>');
+    expect(r2.status).toBe('rate_limited');
+    expect(r2.retry_after_ms).toBe(5_000);
+    expect(r3.status).toBe('ok');
+    expect(sleeps[0]).toBe(2_250);
+    expect(sleeps[1]).toBe(5_000);
+
+    expect(parseRetryAfterMs('12', 1_000)).toBe(12_000);
+    expect(
+      parseRetryAfterMs(new Date(20_000).toUTCString(), 15_000)
+    ).toBe(5_000);
+  });
+});
+
+class FakeInput {
+  value: string;
+  hidden = false;
+  disabled = false;
+  readOnly = false;
+  isConnected = true;
+  isContentEditable = false;
+  style: Record<string, string> = {};
+  events: string[] = [];
+  scrolled = false;
+  constructor(
+    initialValue = '',
+    public attrs: Record<string, string> = {}
+  ) {
+    this.value = initialValue;
+  }
+  hasAttribute(k: string) {
+    return k in this.attrs;
+  }
+  getAttribute(k: string) {
+    return this.attrs[k] ?? null;
+  }
+  dispatchEvent(ev: Event) {
+    this.events.push(ev.type);
+    return true;
+  }
+  scrollIntoView() {
+    this.scrolled = true;
+  }
+  closest() {
+    return null;
+  }
+}
+
+describe('autofill_proposal adapters and pending store', () => {
+  it('autofills verified Kafiil form fields including select[name="duration"]', () => {
+    class FakeSelect extends FakeInput {
+      options: Array<{ value: string }>;
+      constructor(values: string[], initialValue = '') {
+        super(initialValue);
+        this.options = values.map((value) => ({ value }));
+      }
+    }
+
+    const prevHtmlEl = (globalThis as any).HTMLElement;
+    const prevTextArea = (globalThis as any).HTMLTextAreaElement;
+    const prevInput = (globalThis as any).HTMLInputElement;
+    const prevSelect = (globalThis as any).HTMLSelectElement;
+    (globalThis as any).HTMLElement = FakeInput;
+    (globalThis as any).HTMLTextAreaElement = FakeInput;
+    (globalThis as any).HTMLInputElement = FakeInput;
+    (globalThis as any).HTMLSelectElement = FakeSelect;
+    try {
+      const descField = new FakeInput('');
+      const priceField = new FakeInput('');
+      const durationField = new FakeSelect(['', '1', '5', '10'], '');
+      const fakeDoc = {
+        location: {
+          hostname: 'kafiil.com',
+          href: 'https://kafiil.com/project/26974',
+        },
+        querySelector: () => null,
+        querySelectorAll(sel: string) {
+          if (sel === 'form[action*="/projectBid"] textarea[name="description"]') {
+            return [descField];
+          }
+          if (sel === 'form[action*="/projectBid"] input[name="price"]') {
+            return [priceField];
+          }
+          if (sel === 'form[action*="/projectBid"] select[name="duration"]') {
+            return [durationField];
+          }
+          return [];
+        },
+        body: { textContent: '' },
+      } as unknown as Document;
+
+      const applied = runAutofillInDocument(
+        {
+          id: 'auto-kafiil',
+          payload: {
+            platform: 'kafiil',
+            project_url: 'https://kafiil.com/project/26974',
+            body: 'Proposal details',
+            bid_usd: 150,
+            delivery_days: 5,
+            force_overwrite: false,
+          },
+        },
+        fakeDoc
+      );
+      expect(applied.status).toBe('applied');
+      expect(descField.value).toBe('Proposal details');
+      expect(priceField.value).toBe('150');
+      expect(durationField.value).toBe('5');
+      expect(durationField.events).toEqual(['input', 'change']);
+
+      // Out-of-range duration option is safely reported as missing.
+      const partial = runAutofillInDocument(
+        {
+          id: 'auto-kafiil-bad-days',
+          payload: {
+            platform: 'kafiil',
+            project_url: 'https://kafiil.com/project/26974',
+            body: 'Proposal details',
+            bid_usd: 150,
+            delivery_days: 120,
+            force_overwrite: true,
+          },
+        },
+        fakeDoc
+      );
+      expect(partial.status).toBe('partial');
+      expect(partial.fields).toEqual([
+        { field: 'body', outcome: 'filled' },
+        { field: 'bid_usd', outcome: 'filled' },
+        { field: 'delivery_days', outcome: 'missing' },
+      ]);
+      expect(durationField.value).toBe('5');
+    } finally {
+      (globalThis as any).HTMLElement = prevHtmlEl;
+      (globalThis as any).HTMLTextAreaElement = prevTextArea;
+      (globalThis as any).HTMLInputElement = prevInput;
+      (globalThis as any).HTMLSelectElement = prevSelect;
+    }
+  });
+
+  it('respects force_overwrite, dispatches input/change events, and never submits', () => {
+    const prevHtmlEl = (globalThis as any).HTMLElement;
+    const prevTextArea = (globalThis as any).HTMLTextAreaElement;
+    const prevInput = (globalThis as any).HTMLInputElement;
+    (globalThis as any).HTMLElement = FakeInput;
+    (globalThis as any).HTMLTextAreaElement = FakeInput;
+    (globalThis as any).HTMLInputElement = FakeInput;
+    try {
+      const bodyField = new FakeInput('');
+      const bidField = new FakeInput('999');
+      const daysField = new FakeInput('');
+      const fakeDoc = {
+        location: {
+          hostname: 'mostaql.com',
+          href: 'https://mostaql.com/project/123',
+        },
+        querySelector: () => null,
+        querySelectorAll(sel: string) {
+          if (sel === '#bid__details') return [bodyField];
+          if (sel === '#bid__cost') return [bidField];
+          if (sel === '#bid__period') return [daysField];
+          return [];
+        },
+        body: { textContent: '' },
+      } as unknown as Document;
+
+      // force_overwrite: false skips non-empty bid field -> partial
+      const partial = runAutofillInDocument(
+        {
+          id: 'auto-1',
+          payload: {
+            platform: 'mostaql',
+            project_url: 'https://mostaql.com/project/123',
+            body: 'New proposal text',
+            bid_usd: 200,
+            delivery_days: 7,
+            force_overwrite: false,
+          },
+        },
+        fakeDoc
+      );
+      expect(partial.status).toBe('partial');
+      expect(bodyField.value).toBe('New proposal text');
+      expect(bodyField.events).toEqual(['input', 'change']);
+      expect(bidField.value).toBe('999');
+      expect(daysField.value).toBe('7');
+      expect(daysField.events).toEqual(['input', 'change']);
+      expect(partial.fields).toEqual([
+        { field: 'body', outcome: 'filled' },
+        { field: 'bid_usd', outcome: 'skipped_non_empty' },
+        { field: 'delivery_days', outcome: 'filled' },
+      ]);
+
+      // force_overwrite: true overwrites bid field -> applied
+      const applied = runAutofillInDocument(
+        {
+          id: 'auto-2',
+          payload: {
+            platform: 'mostaql',
+            project_url: 'https://mostaql.com/project/123',
+            body: 'Updated proposal text',
+            bid_usd: 250,
+            delivery_days: 5,
+            force_overwrite: true,
+          },
+        },
+        fakeDoc
+      );
+      expect(applied.status).toBe('applied');
+      expect(bidField.value).toBe('250');
+    } finally {
+      (globalThis as any).HTMLElement = prevHtmlEl;
+      (globalThis as any).HTMLTextAreaElement = prevTextArea;
+      (globalThis as any).HTMLInputElement = prevInput;
+    }
+  });
+
+  it('detects login_required, already_bid, form_not_found, and cross-host login redirects', () => {
+    const prevHtmlEl = (globalThis as any).HTMLElement;
+    (globalThis as any).HTMLElement = FakeInput;
+    try {
+      expect(
+        isKnownLoginRedirectUrl('https://accounts.hsoub.com/login?next=/foo')
+      ).toBe(true);
+      expect(isKnownLoginRedirectUrl('https://mostaql.com/project/1')).toBe(false);
+
+      const loginDoc = {
+        location: {
+          hostname: 'mostaql.com',
+          href: 'https://accounts.hsoub.com/login',
+        },
+        querySelector: () => null,
+        querySelectorAll: () => [],
+        body: { textContent: '' },
+      } as unknown as Document;
+      expect(
+        runAutofillInDocument(
+          {
+            id: 'a-login',
+            payload: {
+              platform: 'mostaql',
+              project_url: 'https://mostaql.com/project/1',
+              body: 'Hi',
+              force_overwrite: false,
+            },
+          },
+          loginDoc
+        ).status
+      ).toBe('login_required');
+
+      const alreadyBidMarker = new FakeInput('');
+      const bidDoc = {
+        location: {
+          hostname: 'mostaql.com',
+          href: 'https://mostaql.com/project/1',
+        },
+        querySelector: (sel: string) =>
+          sel === '.already-bid' ? alreadyBidMarker : null,
+        querySelectorAll: () => [],
+        body: { textContent: '' },
+      } as unknown as Document;
+      expect(
+        runAutofillInDocument(
+          {
+            id: 'a-bid',
+            payload: {
+              platform: 'mostaql',
+              project_url: 'https://mostaql.com/project/1',
+              body: 'Hi',
+              force_overwrite: false,
+            },
+          },
+          bidDoc
+        ).status
+      ).toBe('already_bid');
+
+      const emptyDoc = {
+        location: {
+          hostname: 'nafezly.com',
+          href: 'https://nafezly.com/project/1',
+        },
+        querySelector: () => null,
+        querySelectorAll: () => [],
+        body: { textContent: 'Project details' },
+      } as unknown as Document;
+      expect(
+        runAutofillInDocument(
+          {
+            id: 'a-empty',
+            payload: {
+              platform: 'nafezly',
+              project_url: 'https://nafezly.com/project/1',
+              body: 'Hi',
+              force_overwrite: false,
+            },
+          },
+          emptyDoc
+        ).status
+      ).toBe('form_not_found');
+    } finally {
+      (globalThis as any).HTMLElement = prevHtmlEl;
+    }
+  });
+
+  it('deduplicates pending drafts by id, enforces 5-min TTL, and retains on login_required', () => {
+    const payload = {
+      platform: 'mostaql' as const,
+      project_url: 'https://mostaql.com/project/42',
+      body: 'Draft',
+      force_overwrite: false,
+    };
+    const first = upsertPendingAutofill([], 'req-1', payload, 1_000);
+    expect(first.duplicate).toBe(false);
+    expect(first.active).toHaveLength(1);
+    expect(first.entry.expiresAt).toBe(1_000 + AUTOFILL_TTL_MS);
+
+    const dup = upsertPendingAutofill(first.active, 'req-1', payload, 2_000);
+    expect(dup.duplicate).toBe(true);
+    expect(dup.active).toHaveLength(1);
+
+    const pruned = pruneExpiredAutofill(first.active, 1_000 + AUTOFILL_TTL_MS);
+    expect(pruned.active).toHaveLength(0);
+    expect(pruned.expired).toHaveLength(1);
+
+    expect(shouldClearPendingAutofill('applied')).toBe(true);
+    expect(shouldClearPendingAutofill('already_bid')).toBe(true);
+    expect(shouldClearPendingAutofill('login_required')).toBe(false);
+    expect(shouldClearPendingAutofill('form_not_found')).toBe(false);
+    expect(shouldClearPendingAutofill('permission_required')).toBe(false);
+
+    expect(
+      isSameProjectPage(
+        'https://mostaql.com/project/42/?ref=notif',
+        'https://mostaql.com/project/42'
+      )
+    ).toBe(true);
+    expect(
+      isSameProjectPage(
+        'https://mostaql.com/project/99',
+        'https://mostaql.com/project/42'
+      )
+    ).toBe(false);
+  });
+});

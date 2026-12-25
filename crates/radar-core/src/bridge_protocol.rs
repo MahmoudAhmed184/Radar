@@ -1,6 +1,8 @@
+use crate::model::Platform;
 use crate::proposal::BridgeTarget;
 use serde::{Deserialize, Serialize};
 use std::net::IpAddr;
+use url::Url;
 
 /// Canonical `#14` loopback WebSocket bridge defaults and close codes.
 pub const BRIDGE_DEFAULT_PORT: u16 = 8788;
@@ -9,6 +11,90 @@ pub const BRIDGE_CLOSE_DISPLACED: u16 = 4001;
 pub const BRIDGE_CLOSE_AUTH_FAILED: u16 = 4002;
 pub const BRIDGE_KEEPALIVE_SECS: u64 = 20;
 pub const BRIDGE_AUTH_TIMEOUT_SECS: u64 = 2;
+pub const AUTH_FETCH_MAX_BYTES: usize = 2 * 1024 * 1024;
+pub const AUTH_FETCH_TIMEOUT_MS: u64 = 15_000;
+pub const AUTOFILL_TTL_MS: u64 = 5 * 60 * 1000;
+
+/// Canonical per-platform read-only HTTPS GET path prefixes for `#14` `auth_fetch`
+/// (ADR 0001 C1). Note: `"/"` matches exact root path only, never as an open wildcard.
+pub fn auth_fetch_host(platform: Platform) -> &'static str {
+    match platform {
+        Platform::Mostaql => "mostaql.com",
+        Platform::Khamsat => "khamsat.com",
+        Platform::Nafezly => "nafezly.com",
+        Platform::Kafiil => "kafiil.com",
+    }
+}
+
+pub fn auth_fetch_allowed_prefixes(platform: Platform) -> &'static [&'static str] {
+    match platform {
+        Platform::Mostaql => &["/", "/dashboard/bids", "/project/", "/projects/"],
+        Platform::Khamsat => &["/user/", "/requests/"],
+        Platform::Nafezly => &["/project/", "/projects/"],
+        Platform::Kafiil => &["/u/", "/project/", "/projects/"],
+    }
+}
+
+/// Validates an `auth_fetch` URL and HTTP method against the strict `#14` allowlist.
+pub fn is_allowed_auth_fetch(platform: Platform, raw_url: &str, method: &str) -> bool {
+    if !method.trim().eq_ignore_ascii_case("GET") {
+        return false;
+    }
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty() || trimmed.contains('#') {
+        return false;
+    }
+    let Ok(parsed) = Url::parse(trimmed) else {
+        return false;
+    };
+    if parsed.scheme() != "https"
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.port().is_some()
+        || parsed.fragment().is_some()
+    {
+        return false;
+    }
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    if !host.eq_ignore_ascii_case(auth_fetch_host(platform)) {
+        return false;
+    }
+
+    let raw_after_scheme = trimmed.split_once("://").map(|(_, r)| r).unwrap_or("");
+    let raw_path = raw_after_scheme
+        .split_once('/')
+        .map(|(_, p)| p)
+        .unwrap_or("")
+        .split('?')
+        .next()
+        .unwrap_or("");
+    let raw_path_lower = raw_path.to_ascii_lowercase();
+    if raw_path_lower.contains("..")
+        || raw_path_lower.contains('\\')
+        || raw_path_lower.contains("//")
+        || raw_path_lower.contains("%2e")
+        || raw_path_lower.contains("%2f")
+        || raw_path_lower.contains("%5c")
+    {
+        return false;
+    }
+
+    let path = parsed.path();
+    auth_fetch_allowed_prefixes(platform).iter().any(|prefix| {
+        if *prefix == "/" {
+            path == "/"
+        } else if prefix.ends_with('/') {
+            path.starts_with(prefix)
+        } else {
+            path == *prefix
+                || path
+                    .strip_prefix(prefix)
+                    .is_some_and(|rest| rest.starts_with('/'))
+        }
+    })
+}
 
 /// Returns `true` only for valid browser-extension origins (`chrome-extension://<id>` or `moz-extension://<id>`).
 pub fn is_allowed_extension_origin(origin: &str) -> bool {
@@ -125,8 +211,41 @@ pub struct AiGeneratePayload {
     pub launched_tab: bool,
 }
 
-/// Envelope exchanged over the authenticated loopback WebSocket bridge (`protocol_version: 1`).
+/// Payload for an `auth_fetch` bridge command.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuthFetchPayload {
+    pub platform: Platform,
+    pub url: String,
+    #[serde(default = "default_get_method")]
+    pub method: String,
+}
+
+fn default_get_method() -> String {
+    "GET".to_string()
+}
+
+/// Payload for an `autofill_proposal` bridge command (`#14` + ADR 0001 C5).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AutofillProposalPayload {
+    pub platform: Platform,
+    pub project_url: String,
+    pub body: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bid_usd: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub delivery_days: Option<u32>,
+    pub force_overwrite: bool,
+}
+
+/// Per-field outcome reported by `autofill_proposal_result`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AutofillFieldResult {
+    pub field: String,
+    pub outcome: AutofillFieldOutcome,
+}
+
+/// Envelope exchanged over the authenticated loopback WebSocket bridge (`protocol_version: 1`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum BridgeMessage {
     Auth {
@@ -156,6 +275,10 @@ pub enum BridgeMessage {
         timeout_ms: u64,
         #[serde(skip_serializing_if = "Option::is_none")]
         ai_generate: Option<AiGeneratePayload>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        auth_fetch: Option<AuthFetchPayload>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        autofill_proposal: Option<AutofillProposalPayload>,
     },
     Cancel {
         id: String,
@@ -167,6 +290,36 @@ pub enum BridgeMessage {
         status: AiGenerateStatus,
         #[serde(skip_serializing_if = "Option::is_none")]
         output: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        tab_url: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
+    AuthFetchResult {
+        id: String,
+        protocol_version: u32,
+        status: AuthFetchStatus,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        http_status: Option<u16>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        content_type: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        final_url: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        body: Option<String>,
+        login_detected: bool,
+        challenge_detected: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        retry_after_ms: Option<u64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
+    AutofillProposalResult {
+        id: String,
+        protocol_version: u32,
+        status: AutofillStatus,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        fields: Vec<AutofillFieldResult>,
         #[serde(skip_serializing_if = "Option::is_none")]
         tab_url: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -198,6 +351,12 @@ impl BridgeMessage {
             }
             | BridgeMessage::AiGenerateResult {
                 protocol_version, ..
+            }
+            | BridgeMessage::AuthFetchResult {
+                protocol_version, ..
+            }
+            | BridgeMessage::AutofillProposalResult {
+                protocol_version, ..
             } => *protocol_version,
         }
     }
@@ -212,6 +371,8 @@ impl BridgeMessage {
             BridgeMessage::Command { .. } => "command",
             BridgeMessage::Cancel { .. } => "cancel",
             BridgeMessage::AiGenerateResult { .. } => "ai_generate_result",
+            BridgeMessage::AuthFetchResult { .. } => "auth_fetch_result",
+            BridgeMessage::AutofillProposalResult { .. } => "autofill_proposal_result",
         }
     }
 }
@@ -252,5 +413,97 @@ mod tests {
             token: "super-secret-value".into(),
         };
         assert!(!auth.redacted_summary().contains("super-secret-value"));
+    }
+
+    #[test]
+    fn auth_fetch_allowlist_enforces_https_get_host_and_exact_prefixes() {
+        assert!(is_allowed_auth_fetch(
+            Platform::Mostaql,
+            "https://mostaql.com/",
+            "GET"
+        ));
+        assert!(is_allowed_auth_fetch(
+            Platform::Mostaql,
+            "https://mostaql.com/dashboard/bids?page=2",
+            "GET"
+        ));
+        assert!(is_allowed_auth_fetch(
+            Platform::Mostaql,
+            "https://mostaql.com/project/12345-test",
+            "GET"
+        ));
+        assert!(is_allowed_auth_fetch(
+            Platform::Khamsat,
+            "https://khamsat.com/user/alice",
+            "GET"
+        ));
+        assert!(is_allowed_auth_fetch(
+            Platform::Nafezly,
+            "https://nafezly.com/projects/web",
+            "GET"
+        ));
+        assert!(is_allowed_auth_fetch(
+            Platform::Kafiil,
+            "https://kafiil.com/u/bob",
+            "GET"
+        ));
+
+        // Reject root prefix acting as wildcard on non-allowlisted paths.
+        assert!(!is_allowed_auth_fetch(
+            Platform::Mostaql,
+            "https://mostaql.com/settings",
+            "GET"
+        ));
+        assert!(!is_allowed_auth_fetch(
+            Platform::Mostaql,
+            "https://mostaql.com/dashboard/bids-evil",
+            "GET"
+        ));
+        // Reject non-GET, non-HTTPS, credentials, fragments (including bare #), port, wrong host, traversal.
+        assert!(!is_allowed_auth_fetch(
+            Platform::Mostaql,
+            "https://mostaql.com/dashboard/bids",
+            "POST"
+        ));
+        assert!(!is_allowed_auth_fetch(
+            Platform::Mostaql,
+            "http://mostaql.com/dashboard/bids",
+            "GET"
+        ));
+        assert!(!is_allowed_auth_fetch(
+            Platform::Mostaql,
+            "https://user:pass@mostaql.com/dashboard/bids",
+            "GET"
+        ));
+        assert!(!is_allowed_auth_fetch(
+            Platform::Mostaql,
+            "https://mostaql.com/dashboard/bids#frag",
+            "GET"
+        ));
+        assert!(!is_allowed_auth_fetch(
+            Platform::Mostaql,
+            "https://mostaql.com/dashboard/bids#",
+            "GET"
+        ));
+        assert!(!is_allowed_auth_fetch(
+            Platform::Mostaql,
+            "https://mostaql.com:8443/dashboard/bids",
+            "GET"
+        ));
+        assert!(!is_allowed_auth_fetch(
+            Platform::Mostaql,
+            "https://sub.mostaql.com/project/1",
+            "GET"
+        ));
+        assert!(!is_allowed_auth_fetch(
+            Platform::Mostaql,
+            "https://mostaql.com/project/../account",
+            "GET"
+        ));
+        assert!(!is_allowed_auth_fetch(
+            Platform::Mostaql,
+            "https://mostaql.com/project/%2e%2e/account",
+            "GET"
+        ));
     }
 }

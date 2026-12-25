@@ -1,18 +1,22 @@
 import { browser } from 'wxt/browser';
+import { AI_HOST_PATTERNS } from '../../src/entities/ai/chat-url';
+import {
+  ALL_MARKETPLACE_PLATFORMS,
+  MARKETPLACE_HOSTS,
+  MARKETPLACE_HOST_PATTERNS,
+} from '../../src/entities/marketplace/hosts';
 
 const AI_SITES = [
-  { label: 'claude.ai', pattern: 'https://claude.ai/*' },
-  { label: 'chatgpt.com', pattern: 'https://chatgpt.com/*' },
-  { label: 'chat.openai.com', pattern: 'https://chat.openai.com/*' },
-  { label: 'gemini.google.com', pattern: 'https://gemini.google.com/*' },
+  { label: 'claude.ai', pattern: AI_HOST_PATTERNS.claude[0] },
+  { label: 'chatgpt.com', pattern: AI_HOST_PATTERNS.chatgpt[0] },
+  { label: 'chat.openai.com', pattern: AI_HOST_PATTERNS.chatgpt[1] },
+  { label: 'gemini.google.com', pattern: AI_HOST_PATTERNS.gemini[0] },
 ] as const;
 
-const MARKETPLACE_SITES = [
-  { label: 'mostaql.com', pattern: 'https://mostaql.com/*' },
-  { label: 'khamsat.com', pattern: 'https://khamsat.com/*' },
-  { label: 'nafezly.com', pattern: 'https://nafezly.com/*' },
-  { label: 'kafiil.com', pattern: 'https://kafiil.com/*' },
-] as const;
+const MARKETPLACE_SITES = ALL_MARKETPLACE_PLATFORMS.map((platform) => ({
+  label: MARKETPLACE_HOSTS[platform],
+  pattern: MARKETPLACE_HOST_PATTERNS[platform][0],
+}));
 
 const ALL_SITES = [...AI_SITES, ...MARKETPLACE_SITES];
 
@@ -100,6 +104,13 @@ byId('retry-btn').addEventListener('click', async () => {
 
 byId('grant-chats-btn').addEventListener('click', async () => {
   await browser.permissions.request({ origins: AI_SITES.map((s) => s.pattern) });
+  await renderPermissions();
+});
+
+byId('grant-marketplaces-btn').addEventListener('click', async () => {
+  await browser.permissions.request({
+    origins: MARKETPLACE_SITES.map((s) => s.pattern),
+  });
   await renderPermissions();
 });
 
