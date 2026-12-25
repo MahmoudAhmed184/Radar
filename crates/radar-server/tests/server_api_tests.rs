@@ -231,3 +231,235 @@ async fn axum_server_exposes_catchup_sse_stream_and_control_endpoints() {
 
     server_task.abort();
 }
+
+#[tokio::test]
+async fn refresh_detail_enforces_cooldowns_status_codes_deferral_and_sse_upsert() {
+    use chrono::Duration as ChronoDuration;
+    use radar_core::{DetailFetchMeta, DetailFetchStatus, ScrapedJob, ServerJob};
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct MutableClock(Mutex<DateTime<Utc>>);
+    impl Clock for MutableClock {
+        fn now_utc(&self) -> DateTime<Utc> {
+            *self.0.lock().unwrap()
+        }
+    }
+
+    enum ScriptedResp {
+        Ok {
+            status: u16,
+            body: &'static str,
+            retry_after: Option<&'static str>,
+        },
+        Err(&'static str),
+    }
+
+    struct ScriptedTransport {
+        calls: AtomicUsize,
+        next: Mutex<ScriptedResp>,
+    }
+    impl HttpTransport for ScriptedTransport {
+        fn get(&self, req: HttpRequest) -> BoxFuture<'_, Result<HttpResponse, TransportError>> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let mut guard = self.next.lock().unwrap();
+            let resp = std::mem::replace(
+                &mut *guard,
+                ScriptedResp::Ok {
+                    status: 200,
+                    body: NAFEZLY_DETAIL,
+                    retry_after: None,
+                },
+            );
+            drop(guard);
+            Box::pin(async move {
+                match resp {
+                    ScriptedResp::Ok {
+                        status,
+                        body,
+                        retry_after,
+                    } => {
+                        let mut headers = BTreeMap::new();
+                        headers.insert("content-type".into(), "text/html; charset=UTF-8".into());
+                        if let Some(ra) = retry_after {
+                            headers.insert("retry-after".into(), ra.into());
+                        }
+                        if status == 202 {
+                            headers.insert("x-amzn-waf-action".into(), "challenge".into());
+                        }
+                        Ok(HttpResponse {
+                            status,
+                            url: req.url,
+                            headers,
+                            body: body.to_string(),
+                        })
+                    }
+                    ScriptedResp::Err(msg) => Err(TransportError::Network(msg.into())),
+                }
+            })
+        }
+    }
+
+    let dir = tempdir().unwrap();
+    let store = ServerStore::open(dir.path().join("server.db")).unwrap();
+    // 10:00 UTC == 12:00 Cairo time (inside default 09:00..21:00 active window).
+    let start_time = Utc.with_ymd_and_hms(2026, 12, 22, 10, 0, 0).unwrap();
+    let clock = Arc::new(MutableClock(Mutex::new(start_time)));
+    let transport = Arc::new(ScriptedTransport {
+        calls: AtomicUsize::new(0),
+        next: Mutex::new(ScriptedResp::Ok {
+            status: 200,
+            body: NAFEZLY_DETAIL,
+            retry_after: None,
+        }),
+    });
+
+    let seed = ScrapedJob {
+        platform: Platform::Nafezly,
+        external_id: "902".into(),
+        title: "Nafezly seed".into(),
+        description: "Short excerpt".into(),
+        url: "https://nafezly.com/project/902-demo".into(),
+        budget_min: None,
+        budget_max: None,
+        currency: None,
+        budget_raw: None,
+        category: None,
+        skills: vec!["Rust".into()],
+        offers_count: None,
+        project_type: None,
+        renew_every: None,
+        renew_raw: None,
+        duration_raw: None,
+        duration_days: None,
+        project_status: None,
+        client_metrics_json: None,
+        posted_at: None,
+        posted_raw: None,
+        scraped_at: start_time,
+    };
+    store
+        .insert_job_if_unseen_with_detail(
+            &seed,
+            &DetailFetchMeta::failed_at(start_time - ChronoDuration::minutes(5), "init timeout"),
+        )
+        .unwrap();
+
+    let state = Arc::new(AppState::new(
+        store.clone(),
+        transport.clone(),
+        clock.clone(),
+    ));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, build_router(state)).await;
+    });
+    let client = wreq::Client::builder().no_proxy().build().unwrap();
+    let endpoint = format!("{base}/jobs/nafezly/902/refresh-detail");
+
+    // 404 for unknown job.
+    let miss = client
+        .post(format!("{base}/jobs/nafezly/missing/refresh-detail"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(miss.status().as_u16(), 404);
+
+    // 409 Conflict when platform is disabled on server.
+    store
+        .set_platform_enabled(Platform::Nafezly, false)
+        .unwrap();
+    let disabled = client.post(&endpoint).send().await.unwrap();
+    assert_eq!(disabled.status().as_u16(), 409);
+    assert_eq!(transport.calls.load(Ordering::SeqCst), 0);
+    store.set_platform_enabled(Platform::Nafezly, true).unwrap();
+
+    // 200 OK refreshes job, preserves existing skill "Rust", and emits ServerEvent::Job.
+    let ok_resp = client.post(&endpoint).send().await.unwrap();
+    assert_eq!(ok_resp.status().as_u16(), 200);
+    let refreshed: ServerJob = ok_resp.json().await.unwrap();
+    assert_eq!(refreshed.detail_status, DetailFetchStatus::Ready);
+    assert_eq!(refreshed.job.budget_raw.as_deref(), Some("$100"));
+    assert_eq!(refreshed.job.duration_days, Some(7));
+    assert!(refreshed.job.skills.iter().any(|s| s == "Rust"));
+    assert_eq!(transport.calls.load(Ordering::SeqCst), 1);
+
+    // Repeating immediately within 60s returns 429 job_cooldown with ZERO extra transport calls.
+    *clock.0.lock().unwrap() = start_time + ChronoDuration::seconds(20);
+    let cd_resp = client.post(&endpoint).send().await.unwrap();
+    assert_eq!(cd_resp.status().as_u16(), 429);
+    assert_eq!(
+        cd_resp
+            .headers()
+            .get("retry-after")
+            .and_then(|v| v.to_str().ok()),
+        Some("40")
+    );
+    let cd_json: serde_json::Value = cd_resp.json().await.unwrap();
+    assert_eq!(cd_json["reason"], "job_cooldown");
+    assert_eq!(cd_json["retry_after_secs"], 40);
+    assert_eq!(transport.calls.load(Ordering::SeqCst), 1);
+
+    // After 60s, transient network error returns 502 Bad Gateway and keeps cached fields intact.
+    *clock.0.lock().unwrap() = start_time + ChronoDuration::seconds(65);
+    *transport.next.lock().unwrap() = ScriptedResp::Err("connection reset");
+    let bad_gw = client.post(&endpoint).send().await.unwrap();
+    assert_eq!(bad_gw.status().as_u16(), 502);
+    let after_err = store
+        .get_job_by_composite_key(Platform::Nafezly, "902")
+        .unwrap()
+        .unwrap();
+    assert_eq!(after_err.detail_status, DetailFetchStatus::Failed);
+    assert_eq!(after_err.job.budget_raw.as_deref(), Some("$100"));
+
+    // Empty HTML parse also returns 502 Bad Gateway.
+    *clock.0.lock().unwrap() = start_time + ChronoDuration::seconds(130);
+    *transport.next.lock().unwrap() = ScriptedResp::Ok {
+        status: 200,
+        body: "<html><body></body></html>",
+        retry_after: None,
+    };
+    let empty_resp = client.post(&endpoint).send().await.unwrap();
+    assert_eq!(empty_resp.status().as_u16(), 502);
+
+    // HTTP 202 anti-bot challenge updates platform backoff, sets detail_status=failed, returns 429.
+    *clock.0.lock().unwrap() = start_time + ChronoDuration::seconds(200);
+    *transport.next.lock().unwrap() = ScriptedResp::Ok {
+        status: 202,
+        body: "",
+        retry_after: Some("180"),
+    };
+    let challenge = client.post(&endpoint).send().await.unwrap();
+    assert_eq!(challenge.status().as_u16(), 429);
+    let ch_json: serde_json::Value = challenge.json().await.unwrap();
+    assert_eq!(ch_json["reason"], "platform_backoff");
+    assert_eq!(ch_json["retry_after_secs"], 180);
+    let calls_after_challenge = transport.calls.load(Ordering::SeqCst);
+
+    // Subsequent call 90s later (past job cooldown, still in platform backoff) returns 429 platform_backoff.
+    *clock.0.lock().unwrap() = start_time + ChronoDuration::seconds(290);
+    let backoff_resp = client.post(&endpoint).send().await.unwrap();
+    assert_eq!(backoff_resp.status().as_u16(), 429);
+    let bo_json: serde_json::Value = backoff_resp.json().await.unwrap();
+    assert_eq!(bo_json["reason"], "platform_backoff");
+    assert_eq!(bo_json["retry_after_secs"], 90);
+    assert_eq!(
+        transport.calls.load(Ordering::SeqCst),
+        calls_after_challenge
+    );
+
+    // Quiet hours (outside 09:00..21:00 Cairo time) returns 202 Deferred.
+    let quiet_time = Utc.with_ymd_and_hms(2026, 12, 22, 22, 0, 0).unwrap(); // 00:00 Cairo
+    *clock.0.lock().unwrap() = quiet_time;
+    let deferred_resp = client.post(&endpoint).send().await.unwrap();
+    assert_eq!(deferred_resp.status().as_u16(), 202);
+    let deferred_job: ServerJob = deferred_resp.json().await.unwrap();
+    assert_eq!(deferred_job.detail_status, DetailFetchStatus::Deferred);
+    assert_eq!(
+        transport.calls.load(Ordering::SeqCst),
+        calls_after_challenge
+    );
+
+    server_task.abort();
+}

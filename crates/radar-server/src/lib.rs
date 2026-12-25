@@ -1,14 +1,17 @@
 use async_stream::stream;
 use axum::extract::{Path, Query, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use futures_util::Stream;
 use radar_core::{
-    Clock, HttpTransport, JobsPage, Platform, PlatformToggleRequest, ScheduleUpdateRequest,
-    ScraperEngine, ServerConfig, ServerEvent, next_jittered_poll_interval, validate_hhmm_pair,
+    BrowserFallback, Clock, DetailFetchMeta, DetailRefreshOutcome, HttpTransport, JobsPage,
+    Platform, PlatformToggleRequest, ScheduleUpdateRequest, ScraperEngine, ServerConfig,
+    ServerEvent, apply_detail_block_to_health, check_detail_refresh_cooldown,
+    check_detail_refresh_deferral, is_within_cairo_window, next_jittered_poll_interval,
+    validate_hhmm_pair,
 };
 use radar_storage::ServerStore;
 use serde::Deserialize;
@@ -19,7 +22,7 @@ use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
 use thiserror::Error;
-use tokio::sync::{broadcast, watch};
+use tokio::sync::{Semaphore, broadcast, watch};
 use tracing::{info, warn};
 
 const DEFAULT_JOBS_LIMIT: usize = 200;
@@ -84,6 +87,8 @@ pub struct AppState {
     pub events_tx: broadcast::Sender<ServerEvent>,
     pub transport: Arc<dyn HttpTransport>,
     pub clock: Arc<dyn Clock>,
+    pub detail_gate: Arc<Semaphore>,
+    browser_fallback: Option<BrowserFallback>,
 }
 
 impl AppState {
@@ -98,7 +103,14 @@ impl AppState {
             events_tx,
             transport,
             clock,
+            detail_gate: Arc::new(Semaphore::new(1)),
+            browser_fallback: None,
         }
+    }
+
+    pub fn with_browser_fallback(mut self, fallback: Option<BrowserFallback>) -> Self {
+        self.browser_fallback = fallback;
+        self
     }
 
     /// Runs a single scrape cycle for one platform, broadcasting newly inserted jobs (with their
@@ -196,6 +208,10 @@ pub fn spawn_scraper_loops(
 pub fn build_router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/jobs", get(get_jobs))
+        .route(
+            "/jobs/{platform}/{external_id}/refresh-detail",
+            post(post_refresh_job_detail),
+        )
         .route("/events", get(sse_events))
         .route("/health", get(get_health))
         .route("/config/schedule", put(put_schedule))
@@ -346,6 +362,184 @@ async fn put_platform_toggle(
         }
         Err(err) => api_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
     }
+}
+
+async fn post_refresh_job_detail(
+    State(state): State<Arc<AppState>>,
+    Path((platform_raw, external_id)): Path<(String, String)>,
+) -> Response {
+    let Ok(platform) = Platform::from_str(&platform_raw) else {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            format!("unknown platform: {platform_raw}"),
+        );
+    };
+    let existing = match state.store.get_job_by_composite_key(platform, &external_id) {
+        Ok(Some(job)) => job,
+        Ok(None) => {
+            return api_error(
+                StatusCode::NOT_FOUND,
+                format!("job {platform}:{external_id} not found"),
+            );
+        }
+        Err(err) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+    };
+
+    let config = match state.store.get_config() {
+        Ok(cfg) => cfg,
+        Err(err) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+    };
+    if !config.is_platform_enabled(platform) {
+        return (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "error": format!("{} is disabled on the server", platform.display_name()),
+                "reason": "platform_disabled",
+            })),
+        )
+            .into_response();
+    }
+    if !platform.supports_detail_refresh() {
+        return api_error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            format!(
+                "detail refresh is unsupported for {}",
+                platform.display_name()
+            ),
+        );
+    }
+
+    let mut health = match state.store.get_platform_health(platform) {
+        Ok(h) => h,
+        Err(err) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+    };
+    let now = state.clock.now_utc();
+    if let Err(cooldown) =
+        check_detail_refresh_cooldown(&health, existing.detail_last_attempt_at, now)
+    {
+        return throttled_response(
+            cooldown.to_string(),
+            cooldown.reason.as_str(),
+            cooldown.retry_after_secs,
+        );
+    }
+
+    let in_quiet_hours =
+        !is_within_cairo_window(now, &config.window_start_eet, &config.window_end_eet);
+    let moli_busy = state
+        .browser_fallback
+        .as_ref()
+        .is_some_and(BrowserFallback::is_busy);
+    let permit = state.detail_gate.try_acquire();
+    let under_load = moli_busy || permit.is_err();
+    if let Some(reason) = check_detail_refresh_deferral(in_quiet_hours, under_load) {
+        drop(permit);
+        let meta = DetailFetchMeta::deferred_at(now, reason);
+        return match state
+            .store
+            .update_job_detail(platform, &external_id, None, &meta)
+        {
+            Ok(Some(updated)) => {
+                let _ = state.events_tx.send(ServerEvent::Job {
+                    job: Box::new(updated.clone()),
+                });
+                (StatusCode::ACCEPTED, Json(updated)).into_response()
+            }
+            Ok(None) => api_error(
+                StatusCode::NOT_FOUND,
+                format!("job {platform}:{external_id} not found"),
+            ),
+            Err(err) => api_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+        };
+    }
+
+    let engine = ScraperEngine::new(Arc::clone(&state.transport), Arc::clone(&state.clock));
+    let outcome = engine.fetch_job_detail(platform, &existing.job.url).await;
+    drop(permit);
+
+    match outcome {
+        DetailRefreshOutcome::Success { detail, fetched_at } => {
+            let meta = DetailFetchMeta::ready_at(fetched_at);
+            match state.store.update_job_detail(
+                platform,
+                &external_id,
+                Some(detail.as_ref()),
+                &meta,
+            ) {
+                Ok(Some(updated)) => {
+                    let _ = state.events_tx.send(ServerEvent::Job {
+                        job: Box::new(updated.clone()),
+                    });
+                    (StatusCode::OK, Json(updated)).into_response()
+                }
+                Ok(None) => api_error(
+                    StatusCode::NOT_FOUND,
+                    format!("job {platform}:{external_id} not found"),
+                ),
+                Err(err) => api_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+            }
+        }
+        DetailRefreshOutcome::Blocked {
+            http_status,
+            retry_after_secs,
+            error,
+        } => {
+            let attempt_at = state.clock.now_utc();
+            let (backoff, warning) = apply_detail_block_to_health(
+                &mut health,
+                http_status,
+                retry_after_secs,
+                attempt_at,
+                false,
+            );
+            let _ = state.store.save_platform_health(&health);
+            let _ = state.events_tx.send(ServerEvent::Health {
+                health: health.clone(),
+                warning,
+            });
+            let meta = DetailFetchMeta::failed_at(attempt_at, error.clone());
+            if let Ok(Some(updated)) =
+                state
+                    .store
+                    .update_job_detail(platform, &external_id, None, &meta)
+            {
+                let _ = state.events_tx.send(ServerEvent::Job {
+                    job: Box::new(updated),
+                });
+            }
+            throttled_response(error, "platform_backoff", backoff.as_secs().max(1))
+        }
+        DetailRefreshOutcome::TransientError { error } => {
+            let attempt_at = state.clock.now_utc();
+            let meta = DetailFetchMeta::failed_at(attempt_at, error.clone());
+            if let Ok(Some(updated)) =
+                state
+                    .store
+                    .update_job_detail(platform, &external_id, None, &meta)
+            {
+                let _ = state.events_tx.send(ServerEvent::Job {
+                    job: Box::new(updated),
+                });
+            }
+            api_error(StatusCode::BAD_GATEWAY, error)
+        }
+    }
+}
+
+fn throttled_response(message: String, reason: &str, retry_after_secs: u64) -> Response {
+    let mut resp = (
+        StatusCode::TOO_MANY_REQUESTS,
+        Json(serde_json::json!({
+            "error": message,
+            "reason": reason,
+            "retry_after_secs": retry_after_secs,
+        })),
+    )
+        .into_response();
+    if let Ok(val) = HeaderValue::from_str(&retry_after_secs.to_string()) {
+        resp.headers_mut().insert(header::RETRY_AFTER, val);
+    }
+    resp
 }
 
 fn api_error(status: StatusCode, message: String) -> Response {
