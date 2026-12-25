@@ -1,8 +1,13 @@
 pub mod desktop_store;
 mod proposal_store;
+pub mod search;
 pub mod server_store;
 
 pub use desktop_store::{DesktopStore, JobListFilter, PlatformPreference, SyncState};
+pub use search::{
+    Fts5TableSpec, ParsedSearchQuery, append_fts5_search_predicates, build_search_text_norm,
+    escape_fts5_literal, escape_like_literal, parse_search_query,
+};
 pub use server_store::ServerStore;
 
 use rusqlite::Connection;
