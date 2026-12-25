@@ -83,12 +83,11 @@ Standardize on **`#14`**: a single loopback WebSocket bridge inside `radar-deskt
 - Derive `jobs.is_applied` strictly as `EXISTS(SELECT 1 FROM proposals WHERE job_id = jobs.id)` (including `is_hidden = 1` rows).
 - Update `#12` and `#23` to read/write `proposals` (replacing all `past_proposals` references).
 
-### C5. Notification Quick Apply & Kafiil Capability Gate (`#14`, `#16`, `#19`, `#32`)
+### C5. Notification Quick Apply & Platform Capability Gate (`#14`, `#16`, `#19`, `#32`)
 
 - Adopt `#16`'s **tray-preserving flow** (clicking **Quick Apply** keeps Radar closed in the tray, marks read, refreshes badge, triggers prefill via `#14` bridge).
 - Use `#19`'s centralized platform capability check everywhere (reading pane, `A` shortcut, command palette, notification button):
-  - Enabled: `mostaql`, `khamsat`, `nafezly`.
-  - Disabled: `kafiil` (explicit reason string; omit the **Quick Apply** button on `kafiil` OS notifications).
+  - Enabled: `mostaql`, `khamsat`, `nafezly`, and `kafiil` (`kafiil` bid form selectors verified live in `#46` and re-verified on project `26974` in `#60`; `nafezly` `form#offer-form` / `#offer_description` verified live on project `60652` in `#60`).
 - Send `#19`/`#32`'s `bid_usd` and `delivery_days` through `#14`'s `autofill_proposal` command.
 - **Draft lookup priority in `drafts`:** `queued` → `final` → `draft` (each matching `job_id` first, then `(platform, external_job_id)` with `job_id IS NULL`, newest `updated_at DESC, id DESC`), then fall back to `#19`'s `default_templates`.
 - **Failure behavior:** On `#14` bridge failure (disconnected, timeout, `permission_required`, `unsupported`), show an OS notification or toast with actionable guidance instead of failing silently.
@@ -124,10 +123,10 @@ Standardize on **`#14`**: a single loopback WebSocket bridge inside `radar-deskt
 - **Settings dialog** (`#15`'s 5-tab cap lifted in `v0.4.0`; 7 tabs total):
   1. **Appearance** (existing)
   2. **Notifications** (existing + `#10`/`#26` diagnostics & test button)
-  3. **Server & Sync** (existing + `#15` `MonitoringMode` selector)
+  3. **Server** (existing + `#15` `MonitoringMode` selector)
   4. **Sources** (existing + `#11` Enabled, `#26` Alerts mute, `#27` Last new job / warning / Copy health report)
   5. **Storage** (existing + `#28` Data section; no raw table names)
-  6. **Templates & Personas** *(planned)* — `#19` static Quick Apply templates, `#32` pricing/delivery defaults, `#31` freelancer personas.
+  6. **Templates** *(implemented in `#19`)* — `#19` static Quick Apply templates, `#32` pricing/delivery defaults, `#31` freelancer personas.
   7. **Drafting** *(shipped in `v0.4.0`)* — `#12` Gemini settings, `#21` prompt templates & system prompts, `#33` Standing Consent, `#14` WS bridge settings, `#23` scoring & prefill rules.
 - **Internal naming alignment:** Keep SQLite table names `proposals` / `proposal_sync_state` and `proposal_store.rs` at the storage layer only. Track a standalone refactor PR ([`#44`](https://github.com/MahmoudAhmed184/Radar/issues/44)) to rename the UI symbols (`SidebarView::Proposals` → `SidebarView::Applications`, `ProposalsTab::Submitted` → `ApplicationsTab::Sent`, `nav-proposals` → `nav-applications`, `cmd-go-proposals` → `cmd-go-applications`, `proposals.rs` → `applications.rs`, `proposals-*` widget keys, `proposals_tab` / `submitted_proposals` / `selected_submitted_id` / `proposals_count()`, `main.rs` snapshot scenes `proposals*` → `applications*`, associated tests, and `.github/workflows/ci.yml` snapshot scenes) to match the shipped UI labels.
 
@@ -245,7 +244,7 @@ CREATE TABLE IF NOT EXISTS local_scraper_state (
 - Existing `local_fallback_config` rows migrate into `local_scraper_state` under `mode = 'radar'`; `signalr` rows seed with `local_ip = 0`; `local` rows seed with `local_ip = 1` (all four enabled locally).
 
 ### 6. Shared Desktop Ports & Top Bar Layout
-- **`NotificationTraySink` (`#10` base):** Returns `Result<(), String>`; extended sequentially by `#15` (`notify_admin_message`), `#16` (`quick_apply` action on non-Kafiil jobs), and `#18` (coalesced tracking summary).
+- **`NotificationTraySink` (`#10` base):** Returns `Result<(), String>`; extended sequentially by `#15` (`notify_admin_message`), `#16` (`quick_apply` action on all four supported platforms), and `#18` (coalesced tracking summary).
 - **`ClipboardPort`:** One persistent `arboard::Clipboard` handle (Linux `wayland-data-control`) shared by `#12`, `#14`, `#19`, `#21`.
 - **`UrlLauncher`:** Single `xdg-open` wrapper forwarding `XDG_ACTIVATION_TOKEN` (no shell, validated `http`/`https` URL).
 - **Job detail pane top bar (verified at `960x620`):**
