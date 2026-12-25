@@ -1,27 +1,20 @@
 use crate::ui::settings::{group_card, section_header, setting_row};
 use crate::ui::state::{AppState, SettingsTab};
-use crate::ui::theme::{pill_kit, status_dot, success_color, warning_color};
+use crate::ui::theme::{
+    SplitButtonPalette, apply_split_segment_skin, pill_kit, split_button_shell, status_dot,
+    success_color, warning_color,
+};
 use radar_core::{
     ACTIVE_PROMPT_PLACEHOLDERS, BridgeTarget, DEFAULT_GEMINI_MODEL_ID, DETAIL_PROMPT_PLACEHOLDERS,
     ExecutionMode, ThinkingLevel,
 };
 use rune::{Direction, El, Tx, col, el, icon, row, spacer, text};
 use rune_kit::{
-    Badge, BadgeVariant, Button, ButtonSkin, ButtonVariant, Callout, Checkbox, ControlSize, Dialog,
-    Divider, Field, IconButton, IconButtonVariant, Kit, Placement, Popover, SegmentedControl,
-    Select, SelectAppearance, SelectOption, Switch, TextArea, TextInput,
+    Badge, BadgeVariant, Button, ButtonVariant, Callout, Checkbox, ControlSize, Dialog, Divider,
+    Field, IconButton, IconButtonVariant, Kit, Placement, Popover, SegmentedControl, Select,
+    SelectAppearance, SelectOption, Switch, TextArea, TextInput,
 };
 use rune_theme_opencode::icons as ic;
-
-fn apply_prompt_split_skin(mut skin: ButtonSkin, k: &Kit) -> ButtonSkin {
-    skin.fill = rune::Color::TRANSPARENT;
-    skin.hover = k.c.hover;
-    skin.pressed = k.c.layer_03;
-    skin.ink = k.c.text_base;
-    skin.icon = k.c.icon_base;
-    skin.ring = None;
-    skin
-}
 
 /// Secondary **Prompt** split button in the Inbox reading pane top bar next to **Open** (#21, ADR 0001).
 ///
@@ -39,26 +32,25 @@ pub fn prompt_split_button(s: &AppState, job_id: i64, k: &Kit, layer: &mut Vec<E
     };
     let menu_open = s.prompt_menu_open;
 
-    let k_main = k.clone();
+    let palette = SplitButtonPalette::neutral(k);
     let main_btn = Button::new("Prompt")
         .icon(&ic::PROMPT)
         .variant(ButtonVariant::Ghost)
         .control_size(ControlSize::Regular)
         .help(main_help.clone())
-        .skin_with(move |skin| apply_prompt_split_skin(skin, &k_main))
+        .skin_with(move |skin| apply_split_segment_skin(skin, palette))
         .on_press(move |st: &mut AppState| st.trigger_active_prompt(job_id))
         .build(k)
         .key("prompt-split-btn")
         .label(main_help)
         .radius(0.0);
 
-    let k_chev = k.clone();
     let chev_btn = Button::new("")
         .icon(&ic::CHEVRON_DOWN)
         .variant(ButtonVariant::Ghost)
         .control_size(ControlSize::Regular)
         .help("Prompt options")
-        .skin_with(move |skin| apply_prompt_split_skin(skin, &k_chev))
+        .skin_with(move |skin| apply_split_segment_skin(skin, palette))
         .on_press(|st: &mut AppState| {
             st.prefill_menu_open = false;
             st.prompt_menu_open = !st.prompt_menu_open;
@@ -71,25 +63,14 @@ pub fn prompt_split_button(s: &AppState, job_id: i64, k: &Kit, layer: &mut Vec<E
         .px(0.0)
         .radius(0.0);
 
-    // Permanent vertical divider between main Prompt action and chevron segment (#21).
-    let divider = el()
-        .key("prompt-split-divider")
-        .w(1.0)
-        .h(18.0)
-        .fill(k.c.border_muted)
-        .a11y_hidden();
-
-    let split_el = row()
-        .key("prompt-split")
-        .gap(0.0)
-        .center_y()
-        .radius(k.radius.md)
-        .fill(k.c.layer_02)
-        .border(0.75, k.c.border_muted)
-        .clip_x()
-        .child(main_btn)
-        .child(divider)
-        .child(chev_btn);
+    let split_el = split_button_shell(
+        "prompt-split",
+        main_btn,
+        "prompt-split-divider",
+        chev_btn,
+        palette,
+        k,
+    );
 
     let mut menu_body = col().key("prompt-menu-list").w_full().gap(2.0);
     if s.prompt_templates.is_empty() {

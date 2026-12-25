@@ -1,6 +1,6 @@
 use radar_core::{HealthStatus, Platform, ThemeMode};
-use rune::{Align, Color, El, Icon, TextStyle, TrayIcon, col, el, icon, text};
-use rune_kit::{DialogMetrics, Kit, SegmentedLook, SegmentedMetrics};
+use rune::{Align, Color, El, Icon, TextStyle, TrayIcon, col, el, icon, row, text};
+use rune_kit::{ButtonSkin, DialogMetrics, Kit, SegmentedLook, SegmentedMetrics};
 use std::sync::OnceLock;
 
 /// Reading pane title (`16 / 24` medium-semibold, comfortable for mixed Arabic/English lines).
@@ -302,4 +302,102 @@ pub fn tray_icon_rgba(has_unread: bool) -> TrayIcon {
     }
 
     TrayIcon::rgba(SIZE, SIZE, pixels)
+}
+
+/// Color tokens for the unified split button shell (`[ main | chevron ]`).
+#[derive(Debug, Clone, Copy)]
+pub struct SplitButtonPalette {
+    pub fill: Color,
+    pub hover: Color,
+    pub pressed: Color,
+    pub border: Color,
+    pub border_width: f32,
+    pub divider: Color,
+    pub ink: Color,
+    pub icon: Color,
+}
+
+impl SplitButtonPalette {
+    pub fn neutral(k: &Kit) -> Self {
+        Self {
+            fill: k.c.layer_02,
+            hover: k.c.hover,
+            pressed: k.c.layer_03,
+            border: k.c.border_muted,
+            border_width: 0.75,
+            divider: k.c.border_muted,
+            ink: k.c.text_base,
+            icon: k.c.icon_base,
+        }
+    }
+
+    pub fn success(k: &Kit, enabled: bool) -> Self {
+        if !enabled {
+            return Self {
+                fill: k.c.layer_03,
+                hover: k.c.layer_03,
+                pressed: k.c.layer_03,
+                border: k.c.border_muted,
+                border_width: 0.5,
+                divider: k.c.border_muted,
+                ink: k.c.text_faint,
+                icon: k.c.icon_faint,
+            };
+        }
+        let base = success_color(k);
+        let border = k.alpha(base, if k.dark { 0.45 } else { 0.38 });
+        let ink = rune_theme_opencode::scale("mint", k.dark, 11);
+        Self {
+            fill: k.alpha(base, if k.dark { 0.22 } else { 0.14 }),
+            hover: k.alpha(base, if k.dark { 0.30 } else { 0.21 }),
+            pressed: k.alpha(base, if k.dark { 0.36 } else { 0.26 }),
+            border,
+            border_width: 0.75,
+            divider: border,
+            ink,
+            icon: ink,
+        }
+    }
+}
+
+/// Applies `SplitButtonPalette` to an inner split-button segment so it sits seamlessly inside
+/// the outer rounded container without double borders or inner corner radii.
+pub fn apply_split_segment_skin(mut skin: ButtonSkin, palette: SplitButtonPalette) -> ButtonSkin {
+    skin.fill = Color::TRANSPARENT;
+    skin.hover = palette.hover;
+    skin.pressed = palette.pressed;
+    skin.ink = palette.ink;
+    skin.icon = palette.icon;
+    skin.ring = None;
+    skin
+}
+
+/// Shared unified split button shell (`[ main | chevron ]`) inside one rounded container.
+/// Reused by **Prefill** (`SplitButtonPalette::success`) and **Prompt** (`SplitButtonPalette::neutral`).
+pub fn split_button_shell(
+    container_key: &'static str,
+    main_el: El,
+    divider_key: &'static str,
+    chev_el: El,
+    palette: SplitButtonPalette,
+    k: &Kit,
+) -> El {
+    let divider = el()
+        .key(divider_key)
+        .w(1.0)
+        .h(18.0)
+        .fill(palette.divider)
+        .a11y_hidden();
+
+    row()
+        .key(container_key)
+        .gap(0.0)
+        .center_y()
+        .radius(k.radius.md)
+        .fill(palette.fill)
+        .border(palette.border_width, palette.border)
+        .clip_x()
+        .child(main_el)
+        .child(divider)
+        .child(chev_el)
 }

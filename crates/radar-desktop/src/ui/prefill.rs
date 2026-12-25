@@ -1,6 +1,6 @@
 use crate::actions::AutofillDispatchOutcome;
 use crate::ui::state::{AppState, SettingsTab, ToastItem};
-use crate::ui::theme::success_color;
+use crate::ui::theme::{SplitButtonPalette, apply_split_segment_skin, split_button_shell};
 use chrono::{Duration, Utc};
 use radar_core::{
     DEFAULT_TEMPLATE_MAX_CHARS, DraftStatus, ExecutionMode, PREFILL_TTL_SECS, PrefillCapability,
@@ -11,8 +11,8 @@ use radar_core::{
 use radar_storage::{QueuePrefillDraftParams, QueuePrefillResult};
 use rune::{Direction, El, ScrollSpec, col, el, icon, row, spacer, text};
 use rune_kit::{
-    Badge, BadgeVariant, Button, ButtonSkin, ButtonVariant, Callout, ControlSize, Dialog, Divider,
-    Kit, Menu, MenuItem, ScrollBar,
+    Badge, BadgeVariant, Button, ButtonVariant, Callout, ControlSize, Dialog, Divider, Kit, Menu,
+    MenuItem, ScrollBar,
 };
 use rune_theme_opencode::icons as ic;
 
@@ -47,32 +47,6 @@ pub(crate) struct PrefillAsyncResult {
     pub job_url: String,
     pub proposal_text: String,
     pub outcome: AutofillDispatchOutcome,
-}
-
-/// Applies the subtle green OpenCode-matched button skin for Prefill.
-fn apply_prefill_skin(mut skin: ButtonSkin, k: &Kit, enabled: bool) -> ButtonSkin {
-    let base = success_color(k);
-    if !enabled {
-        skin.fill = k.c.layer_03;
-        skin.hover = k.c.layer_03;
-        skin.pressed = k.c.layer_03;
-        skin.ink = k.c.text_faint;
-        skin.icon = k.c.icon_faint;
-        skin.ring = Some((0.5, k.c.border_muted));
-        return skin;
-    }
-    let fill = k.alpha(base, if k.dark { 0.22 } else { 0.14 });
-    let hover = k.alpha(base, if k.dark { 0.30 } else { 0.21 });
-    let pressed = k.alpha(base, if k.dark { 0.36 } else { 0.26 });
-    let ring = k.alpha(base, if k.dark { 0.45 } else { 0.38 });
-    let ink = rune_theme_opencode::scale("mint", k.dark, 11);
-    skin.fill = fill;
-    skin.hover = hover;
-    skin.pressed = pressed;
-    skin.ink = ink;
-    skin.icon = ink;
-    skin.ring = Some((0.75, ring));
-    skin
 }
 
 /// Resolves the best matching static `DefaultTemplate` from the in-memory list when no engine
@@ -115,34 +89,34 @@ pub fn split_button(
     let enabled = cap.is_enabled();
     let disabled_reason = cap.disabled_reason();
 
-    let k_main = k.clone();
+    let palette = SplitButtonPalette::success(k, enabled);
+
     let mut main_btn = Button::new("Prefill")
         .icon(&ic::CIRCLE_CHECK)
-        .variant(ButtonVariant::Outline)
+        .variant(ButtonVariant::Ghost)
         .control_size(ControlSize::Regular)
-        .skin_with(move |skin| apply_prefill_skin(skin, &k_main, enabled))
+        .skin_with(move |skin| apply_split_segment_skin(skin, palette))
         .disabled(!enabled)
         .on_press(move |st: &mut AppState| st.trigger_prefill(job_id));
     if let Some(reason) = disabled_reason {
         main_btn = main_btn.help(reason);
     }
-    let main_el =
-        main_btn
-            .build(k)
-            .key("prefill-btn")
-            .label(if let Some(reason) = disabled_reason {
-                format!("Prefill unavailable: {reason}")
-            } else {
-                "Prefill".to_string()
-            });
+    let main_el = main_btn
+        .build(k)
+        .key("prefill-btn")
+        .label(if let Some(reason) = disabled_reason {
+            format!("Prefill unavailable: {reason}")
+        } else {
+            "Prefill".to_string()
+        })
+        .radius(0.0);
 
     let menu_open = s.prefill_menu_open;
-    let k_chev = k.clone();
     let mut chev_btn = Button::new("")
         .icon(&ic::CHEVRON_DOWN)
-        .variant(ButtonVariant::Outline)
+        .variant(ButtonVariant::Ghost)
         .control_size(ControlSize::Regular)
-        .skin_with(move |skin| apply_prefill_skin(skin, &k_chev, enabled))
+        .skin_with(move |skin| apply_split_segment_skin(skin, palette))
         .on_press(move |st: &mut AppState| {
             st.prompt_menu_open = false;
             st.prefill_menu_open = !st.prefill_menu_open;
@@ -156,7 +130,8 @@ pub fn split_button(
         .label("Prefill options")
         .expanded(menu_open)
         .w(26.0)
-        .px(0.0);
+        .px(0.0)
+        .radius(0.0);
 
     let make_menu = || {
         let mut menu = Menu::new("prefill-menu")
@@ -206,12 +181,14 @@ pub fn split_button(
     if menu_open {
         make_menu().build_overlay(k, layer);
     }
-    row()
-        .key("prefill-split")
-        .gap(1.0)
-        .center_y()
-        .child(main_el)
-        .child(chev_trigger)
+    split_button_shell(
+        "prefill-split",
+        main_el,
+        "prefill-split-divider",
+        chev_trigger,
+        palette,
+        k,
+    )
 }
 
 /// Renders the **Prefill Preview** modal showing the resolved static template,
