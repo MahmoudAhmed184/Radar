@@ -241,7 +241,7 @@ mod tests {
             system_prompt_id: Some(1),
             prompt_template_id: Some(1),
             prompt_snapshot: Some("prompt".into()),
-            past_proposal_ids: vec![],
+            style_example_ids: vec![],
             user_edited: false,
         });
         s.composer.as_mut().unwrap().generating = true;
@@ -276,7 +276,7 @@ mod tests {
             system_prompt_id: Some(1),
             prompt_template_id: Some(1),
             prompt_snapshot: Some("prompt".into()),
-            past_proposal_ids: vec![],
+            style_example_ids: vec![],
             user_edited: false,
         });
         *s.bridge_async_result.lock().unwrap() = Some((

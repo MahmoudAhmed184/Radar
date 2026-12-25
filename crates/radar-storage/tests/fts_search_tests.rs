@@ -710,7 +710,7 @@ fn applications_search_uses_normalized_matching_without_polluting_jobs_fts() {
             error_reason: None,
             expires_at: None,
             user_edited: false,
-            past_proposal_ids: vec![],
+            style_example_ids: vec![],
             linter_flags: vec![],
             persona_id: None,
             persona_name: None,

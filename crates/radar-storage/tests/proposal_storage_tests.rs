@@ -257,7 +257,7 @@ fn multiple_drafts_per_job_do_not_toggle_is_applied_until_saved_to_proposals() {
             error_reason: None,
             expires_at: None,
             user_edited: false,
-            past_proposal_ids: vec![],
+            style_example_ids: vec![],
             linter_flags: vec![],
             persona_id: None,
             persona_name: None,

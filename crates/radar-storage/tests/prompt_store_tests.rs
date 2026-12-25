@@ -158,3 +158,40 @@ fn prompt_templates_and_system_prompts_crud_uniqueness_delete_and_seeding() {
     assert_eq!(restored, 3);
     assert_eq!(reopened.restore_default_prompts().unwrap(), 0);
 }
+
+#[test]
+fn migrate_v14_to_v15_renames_drafts_style_example_ids_column_preserving_data() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("drafts_v15.db");
+    {
+        let store = DesktopStore::open(&db_path).unwrap();
+        drop(store);
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "ALTER TABLE drafts RENAME COLUMN style_example_ids_json TO past_proposal_ids_json;
+             INSERT INTO drafts (platform, external_job_id, draft_text, status, past_proposal_ids_json, created_at, updated_at)
+             VALUES ('mostaql', '42', 'Saved draft', 'draft', '[7,11]', '2026-12-25T10:00:00Z', '2026-12-25T10:00:00Z');
+             PRAGMA user_version = 14;",
+        )
+        .unwrap();
+    }
+
+    let store = DesktopStore::open(&db_path).unwrap();
+    let drafts = store.list_drafts().unwrap();
+    assert_eq!(drafts.len(), 1);
+    assert_eq!(drafts[0].style_example_ids, vec![7, 11]);
+
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    let version: i64 = conn
+        .query_row("PRAGMA user_version;", [], |r| r.get(0))
+        .unwrap();
+    assert!(version >= 15, "expected user_version >= 15, got {version}");
+    let mut stmt = conn.prepare("PRAGMA table_info(drafts)").unwrap();
+    let cols: Vec<String> = stmt
+        .query_map([], |r| r.get::<_, String>(1))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert!(cols.iter().any(|c| c == "style_example_ids_json"));
+    assert!(!cols.iter().any(|c| c == "past_proposal_ids_json"));
+}

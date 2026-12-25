@@ -378,6 +378,31 @@ pub(crate) fn migrate_v13_to_v14(conn: &mut Connection) -> Result<(), StorageErr
     Ok(())
 }
 
+/// Renames `drafts.past_proposal_ids_json` to `style_example_ids_json` and advances
+/// `PRAGMA user_version` to 15 so storage naming matches `proposals` / style examples.
+pub(crate) fn migrate_v14_to_v15(conn: &mut Connection) -> Result<(), StorageError> {
+    let version: i64 = conn.query_row("PRAGMA user_version;", [], |r| r.get(0))?;
+    if version >= 15 {
+        return Ok(());
+    }
+    let tx = conn.transaction()?;
+    let mut stmt = tx.prepare("PRAGMA table_info(drafts)")?;
+    let cols: Vec<String> = stmt
+        .query_map([], |r| r.get::<_, String>(1))?
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(stmt);
+    if cols.iter().any(|c| c == "past_proposal_ids_json")
+        && !cols.iter().any(|c| c == "style_example_ids_json")
+    {
+        tx.execute_batch(
+            "ALTER TABLE drafts RENAME COLUMN past_proposal_ids_json TO style_example_ids_json;",
+        )?;
+    }
+    tx.pragma_update(None, "user_version", 15_i64)?;
+    tx.commit()?;
+    Ok(())
+}
+
 fn seed_default_prompts_conn(conn: &Connection) -> Result<usize, StorageError> {
     let now = now_utc_str();
     let mut inserted = 0usize;
@@ -1136,7 +1161,7 @@ impl DesktopStore {
             "SELECT id, job_id, platform, external_job_id, system_prompt_id, template_id,
                     prompt_template_id, draft_text, model_name, execution_mode, provider,
                     prompt_snapshot, suggested_bid, suggested_days, currency, request_id,
-                    error_reason, expires_at, user_edited, past_proposal_ids_json,
+                    error_reason, expires_at, user_edited, style_example_ids_json,
                     linter_flags_json, persona_id, persona_name, status, created_at, updated_at
              FROM drafts ORDER BY updated_at DESC, id DESC",
         )?;
@@ -1151,7 +1176,7 @@ impl DesktopStore {
             "SELECT id, job_id, platform, external_job_id, system_prompt_id, template_id,
                     prompt_template_id, draft_text, model_name, execution_mode, provider,
                     prompt_snapshot, suggested_bid, suggested_days, currency, request_id,
-                    error_reason, expires_at, user_edited, past_proposal_ids_json,
+                    error_reason, expires_at, user_edited, style_example_ids_json,
                     linter_flags_json, persona_id, persona_name, status, created_at, updated_at
              FROM drafts WHERE job_id = ?1 ORDER BY updated_at DESC, id DESC",
         )?;
@@ -1163,14 +1188,14 @@ impl DesktopStore {
     pub fn create_draft(&self, d: &ProposalDraft) -> Result<ProposalDraft, StorageError> {
         let conn = self.conn.lock().expect("desktop db mutex poisoned");
         let now = now_utc_str();
-        let past_json = serde_json::to_string(&d.past_proposal_ids)?;
+        let style_json = serde_json::to_string(&d.style_example_ids)?;
         let flags_json = serde_json::to_string(&d.linter_flags)?;
         conn.execute(
             "INSERT INTO drafts (
                 job_id, platform, external_job_id, system_prompt_id, template_id,
                 prompt_template_id, draft_text, model_name, execution_mode, provider,
                 prompt_snapshot, suggested_bid, suggested_days, currency, request_id,
-                error_reason, expires_at, user_edited, past_proposal_ids_json,
+                error_reason, expires_at, user_edited, style_example_ids_json,
                 linter_flags_json, persona_id, persona_name, status, created_at, updated_at
              ) VALUES (
                 ?1, ?2, ?3, ?4, ?5,
@@ -1198,7 +1223,7 @@ impl DesktopStore {
                 d.error_reason,
                 fmt_dt_secs(d.expires_at),
                 d.user_edited as i64,
-                past_json,
+                style_json,
                 flags_json,
                 d.persona_id,
                 d.persona_name,
@@ -1216,13 +1241,13 @@ impl DesktopStore {
 
     pub fn update_draft(&self, d: &ProposalDraft) -> Result<(), StorageError> {
         let conn = self.conn.lock().expect("desktop db mutex poisoned");
-        let past_json = serde_json::to_string(&d.past_proposal_ids)?;
+        let style_json = serde_json::to_string(&d.style_example_ids)?;
         let flags_json = serde_json::to_string(&d.linter_flags)?;
         conn.execute(
             "UPDATE drafts SET
                 draft_text = ?1, status = ?2, user_edited = ?3,
                 error_reason = ?4, suggested_bid = ?5, suggested_days = ?6,
-                currency = ?7, past_proposal_ids_json = ?8, linter_flags_json = ?9,
+                currency = ?7, style_example_ids_json = ?8, linter_flags_json = ?9,
                 updated_at = ?10
              WHERE id = ?11",
             params![
@@ -1233,7 +1258,7 @@ impl DesktopStore {
                 d.suggested_bid,
                 d.suggested_days.map(i64::from),
                 d.currency,
-                past_json,
+                style_json,
                 flags_json,
                 now_utc_str(),
                 d.id,
@@ -1286,7 +1311,7 @@ impl DesktopStore {
             "SELECT d.id, d.job_id, d.platform, d.external_job_id, d.system_prompt_id, d.template_id,
                     d.prompt_template_id, d.draft_text, d.model_name, d.execution_mode, d.provider,
                     d.prompt_snapshot, d.suggested_bid, d.suggested_days, d.currency, d.request_id,
-                    d.error_reason, d.expires_at, d.user_edited, d.past_proposal_ids_json,
+                    d.error_reason, d.expires_at, d.user_edited, d.style_example_ids_json,
                     d.linter_flags_json, d.persona_id, d.persona_name, d.status, d.created_at,
                     d.updated_at, j.title
              FROM drafts d
@@ -1370,7 +1395,7 @@ pub(crate) fn row_to_draft(r: &rusqlite::Row<'_>) -> rusqlite::Result<ProposalDr
     let platform_raw: String = r.get(2)?;
     let exec_raw: Option<String> = r.get(9)?;
     let suggested_days: Option<i64> = r.get(13)?;
-    let past_json: String = r.get(19)?;
+    let style_json: String = r.get(19)?;
     let flags_json: String = r.get(20)?;
     let status_raw: String = r.get(23)?;
     let created_raw: String = r.get(24)?;
@@ -1396,7 +1421,7 @@ pub(crate) fn row_to_draft(r: &rusqlite::Row<'_>) -> rusqlite::Result<ProposalDr
         error_reason: r.get(16)?,
         expires_at: parse_dt(r.get(17)?),
         user_edited: r.get::<_, i64>(18)? != 0,
-        past_proposal_ids: serde_json::from_str(&past_json).unwrap_or_default(),
+        style_example_ids: serde_json::from_str(&style_json).unwrap_or_default(),
         linter_flags: serde_json::from_str(&flags_json).unwrap_or_default(),
         persona_id: r.get(21)?,
         persona_name: r.get(22)?,

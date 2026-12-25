@@ -558,7 +558,7 @@ pub struct ProposalDraft {
     pub error_reason: Option<String>,
     pub expires_at: Option<DateTime<Utc>>,
     pub user_edited: bool,
-    pub past_proposal_ids: Vec<i64>,
+    pub style_example_ids: Vec<i64>,
     pub linter_flags: Vec<String>,
     pub persona_id: Option<String>,
     pub persona_name: Option<String>,

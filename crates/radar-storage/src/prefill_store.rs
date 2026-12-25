@@ -550,7 +550,7 @@ impl DesktopStore {
                 "SELECT id, job_id, platform, external_job_id, system_prompt_id, template_id,
                         prompt_template_id, draft_text, model_name, execution_mode, provider,
                         prompt_snapshot, suggested_bid, suggested_days, currency, request_id,
-                        error_reason, expires_at, user_edited, past_proposal_ids_json,
+                        error_reason, expires_at, user_edited, style_example_ids_json,
                         linter_flags_json, persona_id, persona_name, status, created_at, updated_at
                  FROM drafts
                  WHERE (job_id = ?1 OR (job_id IS NULL AND platform = ?2 AND external_job_id = ?3))
@@ -635,7 +635,7 @@ impl DesktopStore {
                 "SELECT id, job_id, platform, external_job_id, system_prompt_id, template_id,
                         prompt_template_id, draft_text, model_name, execution_mode, provider,
                         prompt_snapshot, suggested_bid, suggested_days, currency, request_id,
-                        error_reason, expires_at, user_edited, past_proposal_ids_json,
+                        error_reason, expires_at, user_edited, style_example_ids_json,
                         linter_flags_json, persona_id, persona_name, status, created_at, updated_at
                  FROM drafts
                  WHERE job_id = ?1 AND status = 'queued'
@@ -660,7 +660,7 @@ impl DesktopStore {
                 job_id, platform, external_job_id, system_prompt_id, template_id,
                 prompt_template_id, draft_text, model_name, execution_mode, provider,
                 prompt_snapshot, suggested_bid, suggested_days, currency, request_id,
-                error_reason, expires_at, user_edited, past_proposal_ids_json,
+                error_reason, expires_at, user_edited, style_example_ids_json,
                 linter_flags_json, persona_id, persona_name, status, created_at, updated_at
              ) VALUES (
                 ?1, ?2, ?3, NULL, ?4,
@@ -697,7 +697,7 @@ impl DesktopStore {
             "SELECT id, job_id, platform, external_job_id, system_prompt_id, template_id,
                     prompt_template_id, draft_text, model_name, execution_mode, provider,
                     prompt_snapshot, suggested_bid, suggested_days, currency, request_id,
-                    error_reason, expires_at, user_edited, past_proposal_ids_json,
+                    error_reason, expires_at, user_edited, style_example_ids_json,
                     linter_flags_json, persona_id, persona_name, status, created_at, updated_at
              FROM drafts WHERE id = ?1",
             params![id],

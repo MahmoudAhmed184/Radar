@@ -346,7 +346,7 @@ pub fn build_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
                     .gap(8.0)
                     .center_y()
                     .child(
-                        Switch::new(comp.include_past_proposals)
+                        Switch::new(comp.include_style_examples)
                             .key("composer-include-examples")
                             .label("Use past winning bids as style")
                             .hide_label()
@@ -360,7 +360,7 @@ pub fn build_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
                     )
                     .child(spacer())
                     .child(
-                        text(if comp.include_past_proposals {
+                        text(if comp.include_style_examples {
                             format!("{}/3", comp.selected_example_ids.len())
                         } else {
                             "Off".to_string()
@@ -370,7 +370,7 @@ pub fn build_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
                     ),
             );
 
-        if comp.include_past_proposals {
+        if comp.include_style_examples {
             let mut list = col()
                 .key("composer-examples-list")
                 .w_full()
