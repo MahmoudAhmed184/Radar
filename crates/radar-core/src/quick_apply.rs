@@ -1,6 +1,6 @@
 use crate::bridge_protocol::AutofillProposalPayload;
 use crate::filter::{map_job_categories, normalize_category};
-use crate::model::{JobCategory, Platform, ScrapedJob, format_utc_secs};
+use crate::model::{JobCategory, Platform, ProjectType, ScrapedJob, format_utc_secs};
 use chrono::{DateTime, Duration, Utc};
 use rand::RngExt;
 use serde::{Deserialize, Serialize};
@@ -16,6 +16,233 @@ pub const QUICK_APPLY_SCHEMA_VERSION: u32 = 1;
 
 /// Time-to-live in seconds for a queued Quick Apply prefill request (`5 minutes`).
 pub const QUICK_APPLY_TTL_SECS: i64 = 300;
+
+/// Maximum configurable price position percentage (`#32`).
+pub const PRICE_POSITION_PCT_MAX: u8 = 100;
+
+/// Maximum configurable extra delivery days buffer (`#32`).
+pub const EXTRA_DAYS_MAX: u16 = 90;
+
+/// Desktop-owned pricing and delivery buffer defaults for Quick Apply (`#32`, ADR 0001).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct QuickApplyPricingConfig {
+    /// Percentage position (`0..=100`) between `budget_min` and `budget_max`.
+    #[serde(default)]
+    pub price_position_pct: u8,
+    /// Extra delivery days (`0..=90`) added to `#24`'s parsed `duration_days` on non-recurring jobs.
+    #[serde(default)]
+    pub extra_days: u16,
+}
+
+impl QuickApplyPricingConfig {
+    /// Returns a copy with `price_position_pct` clamped to `0..=100` and `extra_days` clamped to `0..=90`.
+    pub fn clamped(self) -> Self {
+        Self {
+            price_position_pct: self.price_position_pct.min(PRICE_POSITION_PCT_MAX),
+            extra_days: self.extra_days.min(EXTRA_DAYS_MAX),
+        }
+    }
+}
+
+/// Optional platform bid-form bounds used to clamp computed USD bids (`#32`).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct QuickApplyFormLimits {
+    pub form_min: Option<f64>,
+    pub form_max: Option<f64>,
+}
+
+/// Explicit reason why Quick Apply left the USD bid amount blank (`#32`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BidSkipReason {
+    MissingBudget,
+    NonUsd,
+    NonPositive,
+    InvertedBounds,
+    InvalidFormBudgetRange,
+}
+
+impl BidSkipReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            BidSkipReason::MissingBudget => "missing_budget",
+            BidSkipReason::NonUsd => "non_usd",
+            BidSkipReason::NonPositive => "non_positive",
+            BidSkipReason::InvertedBounds => "inverted_bounds",
+            BidSkipReason::InvalidFormBudgetRange => "invalid_form_budget_range",
+        }
+    }
+
+    pub fn display_label(self) -> &'static str {
+        match self {
+            BidSkipReason::MissingBudget => "missing budget",
+            BidSkipReason::NonUsd => "non-USD budget",
+            BidSkipReason::NonPositive => "non-positive budget",
+            BidSkipReason::InvertedBounds => "inverted budget range",
+            BidSkipReason::InvalidFormBudgetRange => "invalid form budget range",
+        }
+    }
+}
+
+impl std::fmt::Display for BidSkipReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Explicit reason why Quick Apply left delivery days blank (`#32`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DurationSkipReason {
+    RecurringContract,
+    MissingDuration,
+}
+
+impl DurationSkipReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            DurationSkipReason::RecurringContract => "recurring_contract",
+            DurationSkipReason::MissingDuration => "missing_duration",
+        }
+    }
+
+    pub fn display_label(self) -> &'static str {
+        match self {
+            DurationSkipReason::RecurringContract => "recurring contract",
+            DurationSkipReason::MissingDuration => "missing duration",
+        }
+    }
+}
+
+impl std::fmt::Display for DurationSkipReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Computed numeric prefill values and skip reasons for Quick Apply (`#32`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct QuickApplyNumbers {
+    pub bid_usd: Option<i64>,
+    pub delivery_days: Option<u32>,
+    pub bid_skip_reason: Option<BidSkipReason>,
+    pub duration_skip_reason: Option<DurationSkipReason>,
+}
+
+/// Computes the rounded whole-USD bid amount and buffered delivery days for a job (`#32`).
+///
+/// Uses integer arithmetic scaled to cents to avoid float drift and rounds half-up to whole USD:
+/// `(min_cents * 100 + (max_cents - min_cents) * pct + 5_000) / 10_000`
+/// (equivalent to `(min * 100 + (max - min) * pct + 50) / 100` for whole-dollar inputs).
+pub fn compute_quick_apply_prefill_numbers(
+    job: &ScrapedJob,
+    cfg: QuickApplyPricingConfig,
+    form_limits: QuickApplyFormLimits,
+) -> QuickApplyNumbers {
+    let cfg = cfg.clamped();
+    let (bid_usd, bid_skip_reason) = compute_bid_usd(job, cfg.price_position_pct, form_limits);
+    let (delivery_days, duration_skip_reason) = compute_delivery_days(job, cfg.extra_days);
+    QuickApplyNumbers {
+        bid_usd,
+        delivery_days,
+        bid_skip_reason,
+        duration_skip_reason,
+    }
+}
+
+fn compute_bid_usd(
+    job: &ScrapedJob,
+    price_position_pct: u8,
+    form_limits: QuickApplyFormLimits,
+) -> (Option<i64>, Option<BidSkipReason>) {
+    // Reject explicit non-USD currencies before inspecting bounds.
+    let currency_norm = job
+        .currency
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(cur) = currency_norm
+        && !cur.eq_ignore_ascii_case("USD")
+    {
+        return (None, Some(BidSkipReason::NonUsd));
+    }
+
+    let Some(budget_min) = job.budget_min.filter(|v| v.is_finite()) else {
+        return (None, Some(BidSkipReason::MissingBudget));
+    };
+    if currency_norm.is_none() {
+        return (None, Some(BidSkipReason::NonUsd));
+    }
+    if budget_min <= 0.0 {
+        return (None, Some(BidSkipReason::NonPositive));
+    }
+
+    let budget_max = job.budget_max.filter(|v| v.is_finite());
+    if let Some(max_val) = budget_max
+        && max_val < budget_min
+    {
+        return (None, Some(BidSkipReason::InvertedBounds));
+    }
+
+    let form_min = form_limits.form_min.filter(|v| v.is_finite());
+    let form_max = form_limits.form_max.filter(|v| v.is_finite());
+    if let (Some(fmin), Some(fmax)) = (form_min, form_max)
+        && fmin > fmax
+    {
+        return (None, Some(BidSkipReason::InvalidFormBudgetRange));
+    }
+
+    // Scale USD bounds to integer cents so fractional inputs (e.g. 100.50) stay exact.
+    // Guard against extreme magnitudes that would overflow i64 during cent scaling.
+    const MAX_USD: f64 = 1.0e12;
+    let effective_max = budget_max.unwrap_or(budget_min);
+    if budget_min > MAX_USD || effective_max > MAX_USD {
+        return (None, Some(BidSkipReason::MissingBudget));
+    }
+
+    let min_cents = (budget_min * 100.0).round() as i128;
+    let max_cents = (effective_max * 100.0).round() as i128;
+    let pct = i128::from(price_position_pct);
+    // Exact half-up rounding to whole USD from USD * 10_000.
+    let raw_scaled = min_cents * 100 + (max_cents - min_cents) * pct;
+    let rounded_usd = (raw_scaled + 5_000) / 10_000;
+    let Ok(mut bid) = i64::try_from(rounded_usd) else {
+        return (None, Some(BidSkipReason::MissingBudget));
+    };
+
+    if let Some(fmin) = form_min {
+        let min_int = fmin.ceil() as i64;
+        if let Some(fmax) = form_max {
+            let max_int = fmax.floor() as i64;
+            if min_int > max_int {
+                return (None, Some(BidSkipReason::InvalidFormBudgetRange));
+            }
+            bid = bid.clamp(min_int, max_int);
+        } else if bid < min_int {
+            bid = min_int;
+        }
+    } else if let Some(fmax) = form_max {
+        let max_int = fmax.floor() as i64;
+        if bid > max_int {
+            bid = max_int;
+        }
+    }
+
+    (Some(bid), None)
+}
+
+fn compute_delivery_days(
+    job: &ScrapedJob,
+    extra_days: u16,
+) -> (Option<u32>, Option<DurationSkipReason>) {
+    if job.project_type == Some(ProjectType::Recurring) {
+        return (None, Some(DurationSkipReason::RecurringContract));
+    }
+    match job.duration_days.filter(|d| *d > 0) {
+        Some(days) => (Some(days.saturating_add(u32::from(extra_days))), None),
+        None => (None, Some(DurationSkipReason::MissingDuration)),
+    }
+}
 
 /// Centralized platform capability gate for Quick Apply (`#19`, ADR 0001 C5).
 ///
@@ -232,11 +459,6 @@ pub fn validate_quick_apply_url(
     Ok(parsed.to_string())
 }
 
-/// Returns `Some(value)` only when `value` is finite and strictly greater than zero.
-pub fn sanitize_quick_apply_amount(raw: Option<f64>) -> Option<f64> {
-    raw.filter(|v| v.is_finite() && *v > 0.0)
-}
-
 /// Generates a random RFC 4122 UUID v4 string (`xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx`).
 pub fn generate_uuid_v4() -> String {
     let mut bytes = [0u8; 16];
@@ -275,16 +497,21 @@ pub struct QuickApplyRequest {
     pub proposal_text: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub amount: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub delivery_days: Option<u32>,
     pub created_at: String,
     pub expires_at: String,
 }
 
 impl QuickApplyRequest {
-    /// Validates platform capability, URL allowlist, static proposal text, and optional amount,
-    /// constructing a schema version `1` request with a fixed whole-second UTC `Z` 300s TTL.
+    /// Validates platform capability, URL allowlist, static proposal text, and computes
+    /// pricing/duration fields using [`compute_quick_apply_prefill_numbers`], constructing a
+    /// schema version `1` request with a fixed whole-second UTC `Z` 300s TTL.
     pub fn build(
         job: &ScrapedJob,
         proposal_text: &str,
+        pricing: QuickApplyPricingConfig,
+        form_limits: QuickApplyFormLimits,
         now: DateTime<Utc>,
         request_id: String,
     ) -> Result<Self, QuickApplyError> {
@@ -308,6 +535,7 @@ impl QuickApplyRequest {
                 "Template text is {char_count} characters; maximum allowed is {DEFAULT_TEMPLATE_MAX_CHARS}."
             )));
         }
+        let numbers = compute_quick_apply_prefill_numbers(job, pricing, form_limits);
         let created = DateTime::from_timestamp(now.timestamp(), 0).unwrap_or(now);
         let expires = created + Duration::seconds(QUICK_APPLY_TTL_SECS);
         Ok(Self {
@@ -317,7 +545,8 @@ impl QuickApplyRequest {
             external_job_id: external_job_id.to_string(),
             job_url,
             proposal_text: trimmed_body.to_string(),
-            amount: sanitize_quick_apply_amount(job.budget_min),
+            amount: numbers.bid_usd.map(|v| v as f64),
+            delivery_days: numbers.delivery_days,
             created_at: format_utc_secs(created),
             expires_at: format_utc_secs(expires),
         })
@@ -335,7 +564,7 @@ impl QuickApplyRequest {
             project_url: self.job_url.clone(),
             body: self.proposal_text.clone(),
             bid_usd: self.amount,
-            delivery_days: None,
+            delivery_days: self.delivery_days,
             force_overwrite,
         })
     }
@@ -465,35 +694,337 @@ mod tests {
     }
 
     #[test]
-    fn quick_apply_request_contract_and_amount_sanitization() {
+    fn quick_apply_request_contract_uses_computed_pricing_and_delivery() {
         let now = Utc.with_ymd_and_hms(2026, 12, 25, 12, 30, 45).unwrap();
         let req_id = generate_uuid_v4();
         assert_eq!(req_id.len(), 36);
         assert_eq!(&req_id[14..15], "4");
 
-        let job = sample_job(
+        let mut job = sample_job(
             Platform::Mostaql,
             "https://mostaql.com/project/1#frag",
             Some(150.0),
         );
-        let req = QuickApplyRequest::build(&job, "  Hello {title}  ", now, req_id.clone()).unwrap();
+        job.duration_days = Some(7);
+        let cfg = QuickApplyPricingConfig {
+            price_position_pct: 50,
+            extra_days: 3,
+        };
+        let req = QuickApplyRequest::build(
+            &job,
+            "  Hello {title}  ",
+            cfg,
+            QuickApplyFormLimits::default(),
+            now,
+            req_id.clone(),
+        )
+        .unwrap();
         assert_eq!(req.schema_version, 1);
         assert_eq!(req.request_id, req_id);
         assert_eq!(req.platform, "mostaql");
         assert_eq!(req.job_url, "https://mostaql.com/project/1");
         assert_eq!(req.proposal_text, "Hello {title}");
-        assert_eq!(req.amount, Some(150.0));
+        assert_eq!(req.amount, Some(225.0));
+        assert_eq!(req.delivery_days, Some(10));
         assert_eq!(req.created_at, "2026-12-25T12:30:45Z");
         assert_eq!(req.expires_at, "2026-12-25T12:35:45Z");
+        let payload = req.to_autofill_payload(false).unwrap();
+        assert_eq!(payload.bid_usd, Some(225.0));
+        assert_eq!(payload.delivery_days, Some(10));
+    }
 
-        for invalid_amt in [
-            None,
-            Some(0.0),
-            Some(-10.0),
-            Some(f64::NAN),
-            Some(f64::INFINITY),
-        ] {
-            assert_eq!(sanitize_quick_apply_amount(invalid_amt), None);
+    #[test]
+    fn pricing_formula_rounding_single_bound_clamping_and_skip_reasons() {
+        let mut job = sample_job(
+            Platform::Mostaql,
+            "https://mostaql.com/project/1",
+            Some(100.0),
+        );
+        job.budget_max = Some(250.0);
+        let no_limits = QuickApplyFormLimits::default();
+
+        // 0%, 50%, 100%
+        assert_eq!(
+            compute_quick_apply_prefill_numbers(
+                &job,
+                QuickApplyPricingConfig {
+                    price_position_pct: 0,
+                    extra_days: 0
+                },
+                no_limits
+            )
+            .bid_usd,
+            Some(100)
+        );
+        assert_eq!(
+            compute_quick_apply_prefill_numbers(
+                &job,
+                QuickApplyPricingConfig {
+                    price_position_pct: 50,
+                    extra_days: 0
+                },
+                no_limits
+            )
+            .bid_usd,
+            Some(175)
+        );
+        assert_eq!(
+            compute_quick_apply_prefill_numbers(
+                &job,
+                QuickApplyPricingConfig {
+                    price_position_pct: 100,
+                    extra_days: 0
+                },
+                no_limits
+            )
+            .bid_usd,
+            Some(250)
+        );
+
+        // Half-up rounding: 100..101 at 50% => 100.5 => 101
+        job.budget_max = Some(101.0);
+        assert_eq!(
+            compute_quick_apply_prefill_numbers(
+                &job,
+                QuickApplyPricingConfig {
+                    price_position_pct: 50,
+                    extra_days: 0
+                },
+                no_limits
+            )
+            .bid_usd,
+            Some(101)
+        );
+
+        // Fractional fixed bound: 100.5 => 101, 100.49 => 100
+        job.budget_min = Some(100.5);
+        job.budget_max = None;
+        assert_eq!(
+            compute_quick_apply_prefill_numbers(
+                &job,
+                QuickApplyPricingConfig {
+                    price_position_pct: 75,
+                    extra_days: 0
+                },
+                no_limits
+            )
+            .bid_usd,
+            Some(101)
+        );
+        job.budget_min = Some(100.49);
+        assert_eq!(
+            compute_quick_apply_prefill_numbers(
+                &job,
+                QuickApplyPricingConfig {
+                    price_position_pct: 0,
+                    extra_days: 0
+                },
+                no_limits
+            )
+            .bid_usd,
+            Some(100)
+        );
+
+        // Single positive USD budget_min without budget_max stays fixed at any pct.
+        job.budget_min = Some(300.0);
+        job.budget_max = None;
+        for pct in [0, 75, 100, 200] {
+            assert_eq!(
+                compute_quick_apply_prefill_numbers(
+                    &job,
+                    QuickApplyPricingConfig {
+                        price_position_pct: pct,
+                        extra_days: 0
+                    },
+                    no_limits
+                )
+                .bid_usd,
+                Some(300)
+            );
         }
+
+        // Clamping to platform form limits and invalid form range.
+        job.budget_min = Some(100.0);
+        job.budget_max = Some(500.0);
+        assert_eq!(
+            compute_quick_apply_prefill_numbers(
+                &job,
+                QuickApplyPricingConfig {
+                    price_position_pct: 0,
+                    extra_days: 0
+                },
+                QuickApplyFormLimits {
+                    form_min: Some(150.0),
+                    form_max: Some(400.0)
+                }
+            )
+            .bid_usd,
+            Some(150)
+        );
+        assert_eq!(
+            compute_quick_apply_prefill_numbers(
+                &job,
+                QuickApplyPricingConfig {
+                    price_position_pct: 100,
+                    extra_days: 0
+                },
+                QuickApplyFormLimits {
+                    form_min: Some(150.0),
+                    form_max: Some(400.0)
+                }
+            )
+            .bid_usd,
+            Some(400)
+        );
+        let bad_form = compute_quick_apply_prefill_numbers(
+            &job,
+            QuickApplyPricingConfig {
+                price_position_pct: 50,
+                extra_days: 0,
+            },
+            QuickApplyFormLimits {
+                form_min: Some(250.0),
+                form_max: Some(150.0),
+            },
+        );
+        assert_eq!(bad_form.bid_usd, None);
+        assert_eq!(
+            bad_form.bid_skip_reason.map(BidSkipReason::as_str),
+            Some("invalid_form_budget_range")
+        );
+
+        // Missing, non-USD, zero/negative, non-finite, and inverted bounds.
+        let mut missing = job.clone();
+        missing.budget_min = None;
+        assert_eq!(
+            compute_quick_apply_prefill_numbers(
+                &missing,
+                QuickApplyPricingConfig::default(),
+                no_limits
+            )
+            .bid_skip_reason,
+            Some(BidSkipReason::MissingBudget)
+        );
+
+        let mut non_usd = job.clone();
+        non_usd.currency = Some("EUR".into());
+        assert_eq!(
+            compute_quick_apply_prefill_numbers(
+                &non_usd,
+                QuickApplyPricingConfig::default(),
+                no_limits
+            )
+            .bid_skip_reason,
+            Some(BidSkipReason::NonUsd)
+        );
+
+        let mut no_cur = job.clone();
+        no_cur.currency = None;
+        assert_eq!(
+            compute_quick_apply_prefill_numbers(
+                &no_cur,
+                QuickApplyPricingConfig::default(),
+                no_limits
+            )
+            .bid_skip_reason,
+            Some(BidSkipReason::NonUsd)
+        );
+
+        for invalid in [0.0, -25.0] {
+            let mut non_pos = job.clone();
+            non_pos.budget_min = Some(invalid);
+            assert_eq!(
+                compute_quick_apply_prefill_numbers(
+                    &non_pos,
+                    QuickApplyPricingConfig::default(),
+                    no_limits
+                )
+                .bid_skip_reason,
+                Some(BidSkipReason::NonPositive)
+            );
+        }
+
+        let mut nan_min = job.clone();
+        nan_min.budget_min = Some(f64::NAN);
+        assert_eq!(
+            compute_quick_apply_prefill_numbers(
+                &nan_min,
+                QuickApplyPricingConfig::default(),
+                no_limits
+            )
+            .bid_skip_reason,
+            Some(BidSkipReason::MissingBudget)
+        );
+
+        let mut inverted = job.clone();
+        inverted.budget_min = Some(400.0);
+        inverted.budget_max = Some(200.0);
+        assert_eq!(
+            compute_quick_apply_prefill_numbers(
+                &inverted,
+                QuickApplyPricingConfig::default(),
+                no_limits
+            )
+            .bid_skip_reason,
+            Some(BidSkipReason::InvertedBounds)
+        );
+    }
+
+    #[test]
+    fn delivery_duration_respects_project_type_and_clamps_extra_days() {
+        let mut job = sample_job(
+            Platform::Mostaql,
+            "https://mostaql.com/project/1",
+            Some(200.0),
+        );
+        job.duration_days = Some(7);
+        job.project_type = Some(ProjectType::Fixed);
+        let cfg = QuickApplyPricingConfig {
+            price_position_pct: 50,
+            extra_days: 150, // clamped to 90
+        };
+        let fixed = compute_quick_apply_prefill_numbers(&job, cfg, QuickApplyFormLimits::default());
+        assert_eq!(fixed.delivery_days, Some(97));
+        assert_eq!(fixed.duration_skip_reason, None);
+
+        job.project_type = None;
+        let unknown = compute_quick_apply_prefill_numbers(
+            &job,
+            QuickApplyPricingConfig {
+                price_position_pct: 0,
+                extra_days: 2,
+            },
+            QuickApplyFormLimits::default(),
+        );
+        assert_eq!(unknown.delivery_days, Some(9));
+
+        job.project_type = Some(ProjectType::Recurring);
+        let recurring = compute_quick_apply_prefill_numbers(
+            &job,
+            QuickApplyPricingConfig {
+                price_position_pct: 50,
+                extra_days: 5,
+            },
+            QuickApplyFormLimits::default(),
+        );
+        assert_eq!(recurring.bid_usd, Some(300));
+        assert_eq!(recurring.delivery_days, None);
+        assert_eq!(
+            recurring.duration_skip_reason,
+            Some(DurationSkipReason::RecurringContract)
+        );
+
+        job.project_type = Some(ProjectType::Fixed);
+        job.duration_days = None;
+        let missing = compute_quick_apply_prefill_numbers(
+            &job,
+            QuickApplyPricingConfig::default(),
+            QuickApplyFormLimits::default(),
+        );
+        assert_eq!(missing.delivery_days, None);
+        assert_eq!(
+            missing.duration_skip_reason,
+            Some(DurationSkipReason::MissingDuration)
+        );
     }
 }

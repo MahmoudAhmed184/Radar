@@ -36,6 +36,10 @@ pub struct SettingsExport {
     pub monitoring_mode: MonitoringMode,
     pub platform_preferences: Vec<PlatformPreferenceExport>,
     pub filter_profiles: Vec<FilterProfile>,
+    #[serde(default)]
+    pub price_position_pct: u8,
+    #[serde(default)]
+    pub extra_days: u16,
 }
 
 /// Strategy for applying incoming `filter_profiles` during settings import (#28).
