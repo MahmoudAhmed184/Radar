@@ -44,11 +44,13 @@ impl QuickApplyPricingConfig {
     }
 }
 
-/// Optional platform bid-form bounds used to clamp computed USD bids (`#32`).
+/// Optional platform bid-form and duration bounds used to clamp computed prefill values (`#32`).
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct QuickApplyFormLimits {
     pub form_min: Option<f64>,
     pub form_max: Option<f64>,
+    pub days_min: Option<u32>,
+    pub days_max: Option<u32>,
 }
 
 /// Explicit reason why Quick Apply left the USD bid amount blank (`#32`).
@@ -96,6 +98,7 @@ impl std::fmt::Display for BidSkipReason {
 pub enum DurationSkipReason {
     RecurringContract,
     MissingDuration,
+    InvalidFormDurationRange,
 }
 
 impl DurationSkipReason {
@@ -103,6 +106,7 @@ impl DurationSkipReason {
         match self {
             DurationSkipReason::RecurringContract => "recurring_contract",
             DurationSkipReason::MissingDuration => "missing_duration",
+            DurationSkipReason::InvalidFormDurationRange => "invalid_form_duration_range",
         }
     }
 
@@ -110,6 +114,7 @@ impl DurationSkipReason {
         match self {
             DurationSkipReason::RecurringContract => "recurring contract",
             DurationSkipReason::MissingDuration => "missing duration",
+            DurationSkipReason::InvalidFormDurationRange => "invalid form duration range",
         }
     }
 }
@@ -141,7 +146,8 @@ pub fn compute_quick_apply_prefill_numbers(
 ) -> QuickApplyNumbers {
     let cfg = cfg.clamped();
     let (bid_usd, bid_skip_reason) = compute_bid_usd(job, cfg.price_position_pct, form_limits);
-    let (delivery_days, duration_skip_reason) = compute_delivery_days(job, cfg.extra_days);
+    let (delivery_days, duration_skip_reason) =
+        compute_delivery_days(job, cfg.extra_days, form_limits);
     QuickApplyNumbers {
         bid_usd,
         delivery_days,
@@ -234,12 +240,27 @@ fn compute_bid_usd(
 fn compute_delivery_days(
     job: &ScrapedJob,
     extra_days: u16,
+    form_limits: QuickApplyFormLimits,
 ) -> (Option<u32>, Option<DurationSkipReason>) {
     if job.project_type == Some(ProjectType::Recurring) {
         return (None, Some(DurationSkipReason::RecurringContract));
     }
+    if let (Some(dmin), Some(dmax)) = (form_limits.days_min, form_limits.days_max)
+        && dmin > dmax
+    {
+        return (None, Some(DurationSkipReason::InvalidFormDurationRange));
+    }
     match job.duration_days.filter(|d| *d > 0) {
-        Some(days) => (Some(days.saturating_add(u32::from(extra_days))), None),
+        Some(days) => {
+            let mut computed = days.saturating_add(u32::from(extra_days));
+            if let Some(dmin) = form_limits.days_min {
+                computed = computed.max(dmin);
+            }
+            if let Some(dmax) = form_limits.days_max {
+                computed = computed.min(dmax);
+            }
+            (Some(computed), None)
+        }
         None => (None, Some(DurationSkipReason::MissingDuration)),
     }
 }
@@ -855,7 +876,8 @@ mod tests {
                 },
                 QuickApplyFormLimits {
                     form_min: Some(150.0),
-                    form_max: Some(400.0)
+                    form_max: Some(400.0),
+                    ..Default::default()
                 }
             )
             .bid_usd,
@@ -870,7 +892,8 @@ mod tests {
                 },
                 QuickApplyFormLimits {
                     form_min: Some(150.0),
-                    form_max: Some(400.0)
+                    form_max: Some(400.0),
+                    ..Default::default()
                 }
             )
             .bid_usd,
@@ -885,6 +908,7 @@ mod tests {
             QuickApplyFormLimits {
                 form_min: Some(250.0),
                 form_max: Some(150.0),
+                ..Default::default()
             },
         );
         assert_eq!(bad_form.bid_usd, None);
@@ -1025,6 +1049,52 @@ mod tests {
         assert_eq!(
             missing.duration_skip_reason,
             Some(DurationSkipReason::MissingDuration)
+        );
+
+        // Live platform duration bounds (e.g. Nafezly/Kafiil 1..=90).
+        job.duration_days = Some(85);
+        let capped_high = compute_quick_apply_prefill_numbers(
+            &job,
+            QuickApplyPricingConfig {
+                price_position_pct: 0,
+                extra_days: 10,
+            },
+            QuickApplyFormLimits {
+                days_min: Some(1),
+                days_max: Some(90),
+                ..Default::default()
+            },
+        );
+        assert_eq!(capped_high.delivery_days, Some(90));
+        assert_eq!(capped_high.duration_skip_reason, None);
+
+        job.duration_days = Some(1);
+        let capped_low = compute_quick_apply_prefill_numbers(
+            &job,
+            QuickApplyPricingConfig::default(),
+            QuickApplyFormLimits {
+                days_min: Some(3),
+                days_max: Some(90),
+                ..Default::default()
+            },
+        );
+        assert_eq!(capped_low.delivery_days, Some(3));
+
+        let bad_days = compute_quick_apply_prefill_numbers(
+            &job,
+            QuickApplyPricingConfig::default(),
+            QuickApplyFormLimits {
+                days_min: Some(10),
+                days_max: Some(5),
+                ..Default::default()
+            },
+        );
+        assert_eq!(bad_days.delivery_days, None);
+        assert_eq!(
+            bad_days
+                .duration_skip_reason
+                .map(DurationSkipReason::as_str),
+            Some("invalid_form_duration_range")
         );
     }
 }
