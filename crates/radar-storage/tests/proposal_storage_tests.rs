@@ -1,7 +1,8 @@
 use chrono::Utc;
 use radar_core::{
     DEFAULT_GEMINI_MODEL_ID, DraftStatus, ExecutionMode, JobSource, NotificationState, Platform,
-    ProposalDraft, ProposalOrigin, ProposalOutcome, ProposalRecord, ProposalStatus, ScrapedJob,
+    PlatformQuota, ProposalDraft, ProposalOrigin, ProposalOutcome, ProposalRecord, ProposalStatus,
+    ProposalSyncAuthStatus, ProposalSyncOutcome, ProposalSyncPayload, ScrapedJob, SyncedProposal,
     ThinkingLevel,
 };
 use radar_storage::{DesktopStore, JobListFilter, ServerStore, merge_linked_note, normalize_note};
@@ -779,4 +780,487 @@ fn migrate_v9_to_v10_reconciles_legacy_linked_proposal_notes() {
         .query_row("SELECT notes FROM proposals LIMIT 1", [], |r| r.get(0))
         .unwrap();
     assert_eq!(raw_p_note, None);
+}
+
+fn synced_item(
+    bid_id: Option<&str>,
+    job_id: Option<&str>,
+    title: Option<&str>,
+    url: Option<&str>,
+    status: ProposalStatus,
+    raw_status: Option<&str>,
+) -> SyncedProposal {
+    SyncedProposal {
+        external_bid_id: bid_id.map(ToOwned::to_owned),
+        external_job_id: job_id.map(ToOwned::to_owned),
+        project_title: title.map(ToOwned::to_owned),
+        project_url: url.map(ToOwned::to_owned),
+        status,
+        raw_status: raw_status.map(ToOwned::to_owned),
+        bid_amount: Some(350.0),
+        currency: Some("USD".into()),
+        duration_days: Some(7),
+        body: Some("Synced proposal text".into()),
+        submitted_at: Some(Utc::now() - chrono::Duration::hours(6)),
+    }
+}
+
+#[test]
+fn ingest_synced_proposals_outcomes_quota_and_sticky_expired() {
+    let dir = tempdir().unwrap();
+    let store = DesktopStore::open(dir.path().join("desktop.db")).unwrap();
+
+    // 1. Partial sync on initial not_connected preserves not_connected and does not advance last_synced_at.
+    let partial = ProposalSyncPayload {
+        platform: Platform::Mostaql,
+        proposals: vec![synced_item(
+            Some("b1"),
+            Some("j1"),
+            Some("First bid"),
+            Some("https://mostaql.com/project/j1"),
+            ProposalStatus::Pending,
+            Some("بانتظار الموافقة"),
+        )],
+        quota: None,
+        outcome: ProposalSyncOutcome::Partial {
+            warning: "page 2 failed".into(),
+        },
+        quota_warning: Some("homepage unavailable".into()),
+    };
+    let r1 = store.ingest_synced_proposals(&partial).unwrap();
+    assert_eq!(r1.inserted, 1);
+    let s1 = store.get_proposal_sync_state(Platform::Mostaql).unwrap();
+    assert_eq!(s1.auth_status, ProposalSyncAuthStatus::NotConnected);
+    assert!(s1.last_attempted_at.is_some());
+    assert!(s1.last_synced_at.is_none());
+    assert_eq!(s1.last_error.as_deref(), Some("page 2 failed"));
+    assert_eq!(s1.quota_warning.as_deref(), Some("homepage unavailable"));
+
+    // 2. Full sync advances last_synced_at, clears last_error, sets ok, writes quota.
+    let qtime = Utc::now() - chrono::Duration::minutes(1);
+    let full = ProposalSyncPayload {
+        platform: Platform::Mostaql,
+        proposals: vec![synced_item(
+            Some("b1"),
+            Some("j1"),
+            Some("First bid"),
+            Some("https://mostaql.com/project/j1"),
+            ProposalStatus::InProgress,
+            Some("قيد التنفيذ"),
+        )],
+        quota: Some(PlatformQuota {
+            available_bids: 9,
+            fetched_at: qtime,
+            active_projects_count: Some(2),
+        }),
+        outcome: ProposalSyncOutcome::Full,
+        quota_warning: None,
+    };
+    let r2 = store.ingest_synced_proposals(&full).unwrap();
+    assert_eq!(r2.inserted, 0);
+    assert_eq!(r2.updated, 1);
+    let s2 = store.get_proposal_sync_state(Platform::Mostaql).unwrap();
+    assert_eq!(s2.auth_status, ProposalSyncAuthStatus::Ok);
+    assert!(s2.last_synced_at.is_some());
+    assert_eq!(s2.last_error, None);
+    assert_eq!(s2.available_bids, Some(9));
+    assert_eq!(s2.active_projects_count, Some(2));
+    assert_eq!(s2.quota_warning, None);
+    let prev_synced = s2.last_synced_at;
+    let prev_quota_at = s2.quota_fetched_at;
+
+    // 3. Failed commits ZERO rows unconditionally and preserves quota/last_synced_at.
+    let failed = ProposalSyncPayload {
+        platform: Platform::Mostaql,
+        proposals: vec![synced_item(
+            Some("b_should_not_commit"),
+            Some("j99"),
+            Some("Ghost bid"),
+            Some("https://mostaql.com/project/j99"),
+            ProposalStatus::Pending,
+            Some("بانتظار الموافقة"),
+        )],
+        quota: None,
+        outcome: ProposalSyncOutcome::Failed {
+            error: "network error".into(),
+        },
+        quota_warning: Some("quota fetch skipped".into()),
+    };
+    let r3 = store.ingest_synced_proposals(&failed).unwrap();
+    assert_eq!(r3.inserted, 0);
+    assert_eq!(r3.updated, 0);
+    assert_eq!(store.list_proposals(true).unwrap().len(), 1);
+    let s3 = store.get_proposal_sync_state(Platform::Mostaql).unwrap();
+    assert_eq!(s3.auth_status, ProposalSyncAuthStatus::Error);
+    assert_eq!(s3.last_synced_at, prev_synced);
+    assert_eq!(s3.last_error.as_deref(), Some("network error"));
+    assert_eq!(s3.available_bids, Some(9));
+    assert_eq!(s3.quota_fetched_at, prev_quota_at);
+    assert_eq!(s3.quota_warning.as_deref(), Some("quota fetch skipped"));
+
+    // 4. Partial after error never promotes error to ok.
+    let partial2 = ProposalSyncPayload {
+        platform: Platform::Mostaql,
+        proposals: vec![],
+        quota: None,
+        outcome: ProposalSyncOutcome::Partial {
+            warning: "still partial".into(),
+        },
+        quota_warning: None,
+    };
+    store.ingest_synced_proposals(&partial2).unwrap();
+    assert_eq!(
+        store
+            .get_proposal_sync_state(Platform::Mostaql)
+            .unwrap()
+            .auth_status,
+        ProposalSyncAuthStatus::Error
+    );
+
+    // 5. AuthExpired commits present rows and sets sticky expired; Failed keeps expired sticky.
+    let expired = ProposalSyncPayload {
+        platform: Platform::Mostaql,
+        proposals: vec![synced_item(
+            Some("b2"),
+            Some("j2"),
+            Some("Before expiry"),
+            Some("https://mostaql.com/project/j2"),
+            ProposalStatus::Pending,
+            Some("بانتظار الموافقة"),
+        )],
+        quota: None,
+        outcome: ProposalSyncOutcome::AuthExpired {
+            reason: "redirected to login".into(),
+        },
+        quota_warning: None,
+    };
+    let r5 = store.ingest_synced_proposals(&expired).unwrap();
+    assert_eq!(r5.inserted, 1);
+    assert_eq!(
+        store
+            .get_proposal_sync_state(Platform::Mostaql)
+            .unwrap()
+            .auth_status,
+        ProposalSyncAuthStatus::Expired
+    );
+    store.ingest_synced_proposals(&failed).unwrap();
+    assert_eq!(
+        store
+            .get_proposal_sync_state(Platform::Mostaql)
+            .unwrap()
+            .auth_status,
+        ProposalSyncAuthStatus::Expired
+    );
+    // Older rows absent from incoming batch are retained when Full sync runs.
+    let full2 = ProposalSyncPayload {
+        platform: Platform::Mostaql,
+        proposals: vec![],
+        quota: None,
+        outcome: ProposalSyncOutcome::Full,
+        quota_warning: None,
+    };
+    store.ingest_synced_proposals(&full2).unwrap();
+    assert_eq!(store.list_proposals(true).unwrap().len(), 2);
+    assert_eq!(
+        store
+            .get_proposal_sync_state(Platform::Mostaql)
+            .unwrap()
+            .auth_status,
+        ProposalSyncAuthStatus::Ok
+    );
+}
+
+#[test]
+fn ingest_merge_rules_skip_guards_manual_promotion_hidden_and_user_owned_fields() {
+    let dir = tempdir().unwrap();
+    let store = DesktopStore::open(dir.path().join("desktop.db")).unwrap();
+
+    // Seed an existing manual row (ORDER BY id ASC should pick this one) with user-owned fields.
+    let manual_first = store
+        .create_proposal(&ProposalRecord {
+            id: 0,
+            job_id: None,
+            platform: Platform::Mostaql,
+            external_job_id: Some("500".into()),
+            external_bid_id: None,
+            source: ProposalOrigin::Manual,
+            project_title: "Original Manual Title".into(),
+            project_url: "https://mostaql.com/project/500".into(),
+            status: ProposalStatus::Completed,
+            raw_status: Some("مكتمل".into()),
+            bid_amount: Some(400.0),
+            currency: Some("USD".into()),
+            duration_days: Some(12),
+            body: Some("My hand-written body".into()),
+            notes: Some("My private note".into()),
+            submitted_at: Some(Utc::now() - chrono::Duration::days(4)),
+            last_seen_at: None,
+            is_hidden: false,
+            is_pinned: true,
+            language: Some("en".into()),
+            skills: vec!["Rust".into()],
+            category: Some("Dev".into()),
+            outcome: Some(ProposalOutcome::Won),
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        })
+        .unwrap();
+    // Second manual row with same external_job_id and external_bid_id = NULL stays untouched.
+    let manual_second = store
+        .create_proposal(&ProposalRecord {
+            project_title: "Duplicate Manual".into(),
+            notes: None,
+            ..manual_first.clone()
+        })
+        .unwrap();
+
+    // Hide the first row and verify sync never unhides it.
+    assert!(store.set_proposal_hidden(manual_first.id, true).unwrap());
+    assert!(store.set_proposal_pinned(manual_first.id, true).unwrap());
+    assert!(
+        store
+            .set_proposal_outcome(manual_first.id, Some(ProposalOutcome::Won))
+            .unwrap()
+    );
+
+    let payload = ProposalSyncPayload {
+        platform: Platform::Mostaql,
+        proposals: vec![
+            // Missing both IDs -> skipped with warning.
+            synced_item(None, None, Some("No IDs"), Some("https://mostaql.com/x"), ProposalStatus::Pending, None),
+            // Missing project_url on insert -> skipped with warning.
+            synced_item(Some("no_url_bid"), Some("999"), Some("No URL"), None, ProposalStatus::Pending, None),
+            // Missing project_title on insert -> "Untitled proposal".
+            synced_item(Some("untitled_bid"), Some("777"), None, Some("https://mostaql.com/project/777"), ProposalStatus::Pending, Some("بانتظار الموافقة")),
+            // Matches manual_first via external_job_id (external_bid_id IS NULL), promotes manual -> both,
+            // preserves user-owned notes/duration_days/body/is_hidden/is_pinned/outcome,
+            // does NOT overwrite non-null with NULL, does NOT downgrade Completed -> Unknown on empty raw_status.
+            SyncedProposal {
+                external_bid_id: Some("promoted_bid".into()),
+                external_job_id: Some("500".into()),
+                project_title: None,
+                project_url: None,
+                status: ProposalStatus::Unknown,
+                raw_status: None,
+                bid_amount: None,
+                currency: None,
+                duration_days: Some(3),
+                body: Some("Should not overwrite".into()),
+                submitted_at: None,
+            },
+            // Different external_bid_id on same job_id 500 in a separate row with existing bid below.
+            synced_item(
+                Some("existing_bid_501"),
+                Some("501"),
+                Some("Existing bid 501"),
+                Some("https://mostaql.com/project/501"),
+                ProposalStatus::Pending,
+                Some("بانتظار الموافقة"),
+            ),
+            // Row with external_bid_id = None, external_job_id = Some("600") re-ingested idempotently below.
+            synced_item(
+                None,
+                Some("600"),
+                Some("Job-keyed bid"),
+                Some("https://mostaql.com/project/600"),
+                ProposalStatus::Pending,
+                Some("بانتظار الموافقة"),
+            ),
+        ],
+        quota: None,
+        outcome: ProposalSyncOutcome::Full,
+        quota_warning: None,
+    };
+    let res = store.ingest_synced_proposals(&payload).unwrap();
+    assert_eq!(res.skipped, 2);
+    assert_eq!(res.warnings.len(), 2);
+    assert_eq!(res.inserted, 3);
+    assert_eq!(res.updated, 1);
+
+    // Different external_bid_id on job_id 501 (which only has a row with a different external_bid_id)
+    // must NOT collide and inserts as a distinct row.
+    let non_collide = store
+        .ingest_synced_proposals(&ProposalSyncPayload {
+            platform: Platform::Mostaql,
+            proposals: vec![synced_item(
+                Some("second_bid_501"),
+                Some("501"),
+                Some("Second bid 501"),
+                Some("https://mostaql.com/project/501"),
+                ProposalStatus::Pending,
+                Some("بانتظار الموافقة"),
+            )],
+            quota: None,
+            outcome: ProposalSyncOutcome::Full,
+            quota_warning: None,
+        })
+        .unwrap();
+    assert_eq!(non_collide.inserted, 1);
+    assert_eq!(non_collide.updated, 0);
+
+    // Re-ingest same job-keyed row (external_bid_id = None) -> zero duplicates, stays extension.
+    let reingest = store
+        .ingest_synced_proposals(&ProposalSyncPayload {
+            platform: Platform::Mostaql,
+            proposals: vec![synced_item(
+                None,
+                Some("600"),
+                Some("Job-keyed bid updated"),
+                Some("https://mostaql.com/project/600"),
+                ProposalStatus::Unknown,
+                Some("حالة غريبة"),
+            )],
+            quota: None,
+            outcome: ProposalSyncOutcome::Full,
+            quota_warning: None,
+        })
+        .unwrap();
+    assert_eq!(reingest.inserted, 0);
+    assert_eq!(reingest.updated, 1);
+
+    let all = store.list_proposals(true).unwrap();
+    let promoted = all.iter().find(|p| p.id == manual_first.id).unwrap();
+    assert_eq!(promoted.source, ProposalOrigin::Both);
+    assert_eq!(promoted.external_bid_id.as_deref(), Some("promoted_bid"));
+    assert_eq!(promoted.project_title, "Original Manual Title");
+    assert_eq!(promoted.project_url, "https://mostaql.com/project/500");
+    assert_eq!(promoted.status, ProposalStatus::Completed);
+    assert_eq!(promoted.raw_status.as_deref(), Some("مكتمل"));
+    assert_eq!(promoted.bid_amount, Some(400.0));
+    assert_eq!(promoted.currency.as_deref(), Some("USD"));
+    assert_eq!(promoted.duration_days, Some(12));
+    assert_eq!(promoted.body.as_deref(), Some("My hand-written body"));
+    assert_eq!(promoted.notes.as_deref(), Some("My private note"));
+    assert!(promoted.is_hidden);
+    assert!(promoted.is_pinned);
+    assert_eq!(promoted.outcome, Some(ProposalOutcome::Won));
+
+    let untouched = all.iter().find(|p| p.id == manual_second.id).unwrap();
+    assert_eq!(untouched.source, ProposalOrigin::Manual);
+    assert_eq!(untouched.external_bid_id, None);
+
+    let untitled = all
+        .iter()
+        .find(|p| p.external_bid_id.as_deref() == Some("untitled_bid"))
+        .unwrap();
+    assert_eq!(untitled.project_title, "Untitled proposal");
+
+    let job_keyed = all
+        .iter()
+        .find(|p| p.external_job_id.as_deref() == Some("600"))
+        .unwrap();
+    assert_eq!(job_keyed.source, ProposalOrigin::Extension);
+    assert_eq!(job_keyed.status, ProposalStatus::Unknown);
+    assert_eq!(job_keyed.raw_status.as_deref(), Some("حالة غريبة"));
+
+    // Search includes notes and raw_status.
+    assert_eq!(
+        store
+            .search_proposals(true, Some(Platform::Mostaql), "حالة غريبة")
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        store
+            .search_proposals(true, Some(Platform::Mostaql), "private note")
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn late_scraped_jobs_auto_link_proposals_merge_notes_and_keep_is_applied_when_hidden() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("desktop.db");
+    let store = DesktopStore::open(&db_path).unwrap();
+
+    // Unlinked proposal for job "late-1" with note, and unlinked proposal for job "late-2".
+    let p1 = store
+        .create_proposal(&ProposalRecord {
+            id: 0,
+            job_id: None,
+            platform: Platform::Mostaql,
+            external_job_id: Some("late-1".into()),
+            external_bid_id: Some("b-late-1".into()),
+            source: ProposalOrigin::Extension,
+            project_title: "Late 1".into(),
+            project_url: "https://mostaql.com/project/late-1".into(),
+            status: ProposalStatus::Pending,
+            raw_status: None,
+            bid_amount: Some(200.0),
+            currency: Some("USD".into()),
+            duration_days: None,
+            body: None,
+            notes: Some("Pre-scrape note".into()),
+            submitted_at: Some(Utc::now()),
+            last_seen_at: None,
+            is_hidden: false,
+            is_pinned: false,
+            language: None,
+            skills: vec![],
+            category: None,
+            outcome: None,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        })
+        .unwrap();
+    store
+        .create_proposal(&ProposalRecord {
+            external_job_id: Some("late-2".into()),
+            external_bid_id: Some("b-late-2".into()),
+            notes: Some("Server upsert note".into()),
+            ..p1.clone()
+        })
+        .unwrap();
+
+    // 1. Late scrape via insert_incoming_job links p1, moves note to jobs.notes, sets is_applied=1.
+    let job1 = store
+        .insert_incoming_job(
+            &make_job(Platform::Mostaql, "late-1"),
+            JobSource::Server,
+            Some(10),
+            &[],
+            NotificationState::NotMatched,
+        )
+        .unwrap()
+        .unwrap();
+    assert!(job1.is_applied);
+    assert_eq!(job1.notes.as_deref(), Some("Pre-scrape note"));
+
+    let p1_after = store.get_proposal(p1.id).unwrap().unwrap();
+    assert_eq!(p1_after.job_id, Some(job1.id));
+    assert_eq!(p1_after.notes.as_deref(), Some("Pre-scrape note"));
+
+    // Raw proposals.notes is cleared to NULL on link.
+    let conn = Connection::open(&db_path).unwrap();
+    let raw_p1_note: Option<String> = conn
+        .query_row(
+            "SELECT notes FROM proposals WHERE id = ?1",
+            rusqlite::params![p1.id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(raw_p1_note, None);
+
+    // Hiding the linked proposal keeps jobs.is_applied = true!
+    assert!(store.set_proposal_hidden(p1.id, true).unwrap());
+    assert!(store.get_job_by_id(job1.id).unwrap().unwrap().is_applied);
+
+    // 2. Late scrape via upsert_server_job links p2, moves note, sets is_applied=1.
+    let sj = radar_core::ServerJob {
+        seq_id: 11,
+        job: make_job(Platform::Mostaql, "late-2"),
+        detail_status: radar_core::DetailFetchStatus::Ready,
+        detail_fetched_at: Some(Utc::now()),
+        detail_last_attempt_at: Some(Utc::now()),
+        detail_error: None,
+    };
+    let (job2, inserted) = store
+        .upsert_server_job(&sj, JobSource::Server, &[], NotificationState::NotMatched)
+        .unwrap();
+    assert!(inserted);
+    assert!(job2.is_applied);
+    assert_eq!(job2.notes.as_deref(), Some("Server upsert note"));
 }

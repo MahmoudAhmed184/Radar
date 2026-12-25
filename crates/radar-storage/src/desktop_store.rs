@@ -519,6 +519,12 @@ impl DesktopStore {
         }
 
         let id = tx.last_insert_rowid();
+        let (is_applied, notes) = crate::proposal_store::auto_link_proposals_for_new_job(
+            &tx,
+            id,
+            persisted_job.platform,
+            &persisted_job.external_id,
+        )?;
         tx.commit()?;
 
         Ok(Some(DesktopJob {
@@ -528,7 +534,7 @@ impl DesktopStore {
             job: persisted_job,
             is_read: false,
             is_bookmarked: false,
-            is_applied: false,
+            is_applied,
             is_hidden: false,
             is_matched,
             matched_profile_ids: matched_profile_ids.to_vec(),
@@ -537,7 +543,7 @@ impl DesktopStore {
             detail_fetched_at,
             detail_last_attempt_at,
             detail_error: detail.error.clone(),
-            notes: None,
+            notes,
         }))
     }
 
@@ -817,6 +823,12 @@ impl DesktopStore {
             ],
         )?;
         let id = tx.last_insert_rowid();
+        let (is_applied, notes) = crate::proposal_store::auto_link_proposals_for_new_job(
+            &tx,
+            id,
+            persisted_job.platform,
+            &persisted_job.external_id,
+        )?;
         tx.commit()?;
 
         Ok((
@@ -827,7 +839,7 @@ impl DesktopStore {
                 job: persisted_job,
                 is_read: false,
                 is_bookmarked: false,
-                is_applied: false,
+                is_applied,
                 is_hidden: false,
                 is_matched,
                 matched_profile_ids: matched_profile_ids.to_vec(),
@@ -836,7 +848,7 @@ impl DesktopStore {
                 detail_fetched_at,
                 detail_last_attempt_at,
                 detail_error: sj.detail_error.clone(),
-                notes: None,
+                notes,
             },
             true,
         ))

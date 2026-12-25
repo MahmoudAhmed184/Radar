@@ -7,9 +7,11 @@ use radar_core::{
     AiSettings, BridgeTarget, DEFAULT_CLARIFYING_TEMPLATE_BODY, DEFAULT_CLARIFYING_TEMPLATE_NAME,
     DEFAULT_GEMINI_MODEL_ID, DEFAULT_SHORT_TEMPLATE_BODY, DEFAULT_SHORT_TEMPLATE_NAME,
     DEFAULT_SYSTEM_PROMPT_NAME, DEFAULT_SYSTEM_PROMPT_TEXT, DEFAULT_TEMPLATE_BODY,
-    DEFAULT_TEMPLATE_NAME, DraftStatus, ExecutionMode, GEMINI_DEFAULT_MAX_OUTPUT_TOKENS, Platform,
-    PromptTemplate, ProposalDraft, ProposalOrigin, ProposalOutcome, ProposalRecord, ProposalStatus,
-    SystemPrompt, ThinkingLevel,
+    DEFAULT_TEMPLATE_NAME, DraftStatus, ExecutionMode, GEMINI_DEFAULT_MAX_OUTPUT_TOKENS,
+    IngestResult, Platform, PromptTemplate, ProposalDraft, ProposalOrigin, ProposalOutcome,
+    ProposalRecord, ProposalStatus, ProposalSyncAuthStatus, ProposalSyncOutcome,
+    ProposalSyncPayload, ProposalSyncState, SystemPrompt, ThinkingLevel, format_utc_secs,
+    truncate_utc_secs,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use std::str::FromStr;
@@ -477,6 +479,125 @@ fn recompute_job_is_applied(conn: &Connection, job_id: i64) -> Result<(), Storag
         params![job_id],
     )?;
     Ok(())
+}
+
+/// Automatically links any unlinked proposals matching `(platform, external_id)` when a new job
+/// row is inserted into `jobs` (server sync, local fallback, or SignalR). Merges any non-empty
+/// `proposals.notes` into `jobs.notes` per ADR 0001 C11 and clears `proposals.notes = NULL`.
+/// Returns `(is_applied, merged_job_notes)`.
+pub(crate) fn auto_link_proposals_for_new_job(
+    tx: &Connection,
+    job_id: i64,
+    platform: Platform,
+    external_id: &str,
+) -> Result<(bool, Option<String>), StorageError> {
+    let ext_id = external_id.trim();
+    if ext_id.is_empty() || !table_exists(tx, "proposals")? {
+        return Ok((false, None));
+    }
+    let mut stmt = tx.prepare(
+        "SELECT id, notes FROM proposals
+         WHERE platform = ?1 AND external_job_id = ?2 AND job_id IS NULL
+         ORDER BY id ASC",
+    )?;
+    let matches: Vec<(i64, Option<String>)> = stmt
+        .query_map(params![platform.as_str(), ext_id], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(stmt);
+
+    let mut job_notes: Option<String> = tx
+        .query_row(
+            "SELECT notes FROM jobs WHERE id = ?1",
+            params![job_id],
+            |r| r.get(0),
+        )
+        .optional()?
+        .flatten();
+
+    if matches.is_empty() {
+        let is_applied: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM proposals WHERE job_id = ?1)",
+            params![job_id],
+            |r| r.get::<_, i64>(0).map(|v| v != 0),
+        )?;
+        return Ok((is_applied, job_notes));
+    }
+
+    let orig_notes = job_notes.clone();
+    let now = now_utc_str();
+    for (pid, p_notes) in matches {
+        job_notes = merge_linked_note(job_notes.as_deref(), p_notes.as_deref());
+        tx.execute(
+            "UPDATE proposals SET job_id = ?1, notes = NULL, updated_at = ?2 WHERE id = ?3",
+            params![job_id, now, pid],
+        )?;
+    }
+    if job_notes != orig_notes {
+        tx.execute(
+            "UPDATE jobs SET notes = ?1 WHERE id = ?2",
+            params![job_notes, job_id],
+        )?;
+    }
+    recompute_job_is_applied(tx, job_id)?;
+    Ok((true, job_notes))
+}
+
+fn trim_non_empty(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+fn apply_quota_update(
+    tx: &Connection,
+    platform_str: &str,
+    quota: Option<&radar_core::PlatformQuota>,
+    quota_warning: Option<&str>,
+) -> Result<(), StorageError> {
+    if let Some(q) = quota {
+        let fetched = format_utc_secs(truncate_utc_secs(q.fetched_at));
+        tx.execute(
+            "UPDATE proposal_sync_state
+             SET available_bids = ?1,
+                 quota_fetched_at = ?2,
+                 active_projects_count = COALESCE(?3, active_projects_count),
+                 quota_warning = NULL
+             WHERE platform = ?4",
+            params![
+                i64::from(q.available_bids),
+                fetched,
+                q.active_projects_count.map(i64::from),
+                platform_str,
+            ],
+        )?;
+    } else if let Some(warning) = trim_non_empty(quota_warning) {
+        tx.execute(
+            "UPDATE proposal_sync_state SET quota_warning = ?1 WHERE platform = ?2",
+            params![warning, platform_str],
+        )?;
+    }
+    Ok(())
+}
+
+fn row_to_sync_state(r: &rusqlite::Row<'_>) -> rusqlite::Result<ProposalSyncState> {
+    let platform_raw: String = r.get(0)?;
+    let auth_raw: String = r.get(1)?;
+    let avail: Option<i64> = r.get(5)?;
+    let active: Option<i64> = r.get(6)?;
+    Ok(ProposalSyncState {
+        platform: Platform::from_str(&platform_raw).unwrap_or(Platform::Mostaql),
+        auth_status: ProposalSyncAuthStatus::from_str(&auth_raw)
+            .unwrap_or(ProposalSyncAuthStatus::NotConnected),
+        last_attempted_at: parse_dt(r.get(2)?),
+        last_synced_at: parse_dt(r.get(3)?),
+        last_error: r.get(4)?,
+        available_bids: avail.and_then(|v| u32::try_from(v).ok()),
+        active_projects_count: active.and_then(|v| u32::try_from(v).ok()),
+        quota_fetched_at: parse_dt(r.get(7)?),
+        quota_warning: r.get(8)?,
+    })
 }
 
 impl DesktopStore {
@@ -1153,6 +1274,420 @@ impl DesktopStore {
         Ok(())
     }
 
+    pub fn set_proposal_hidden(&self, id: i64, hidden: bool) -> Result<bool, StorageError> {
+        let mut conn = self.conn.lock().expect("desktop db mutex poisoned");
+        let tx = conn.transaction()?;
+        let job_id: Option<i64> = tx
+            .query_row(
+                "SELECT job_id FROM proposals WHERE id = ?1",
+                params![id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
+        let changed = tx.execute(
+            "UPDATE proposals SET is_hidden = ?1, updated_at = ?2 WHERE id = ?3",
+            params![i64::from(hidden), now_utc_str(), id],
+        )?;
+        // `jobs.is_applied` stays true even when a linked proposal is soft-hidden (ADR 0001 C4).
+        if changed > 0
+            && let Some(jid) = job_id
+        {
+            recompute_job_is_applied(&tx, jid)?;
+        }
+        tx.commit()?;
+        Ok(changed > 0)
+    }
+
+    pub fn set_proposal_pinned(&self, id: i64, pinned: bool) -> Result<bool, StorageError> {
+        let conn = self.conn.lock().expect("desktop db mutex poisoned");
+        let changed = conn.execute(
+            "UPDATE proposals SET is_pinned = ?1, updated_at = ?2 WHERE id = ?3",
+            params![i64::from(pinned), now_utc_str(), id],
+        )?;
+        Ok(changed > 0)
+    }
+
+    pub fn set_proposal_outcome(
+        &self,
+        id: i64,
+        outcome: Option<ProposalOutcome>,
+    ) -> Result<bool, StorageError> {
+        let conn = self.conn.lock().expect("desktop db mutex poisoned");
+        let changed = conn.execute(
+            "UPDATE proposals SET outcome = ?1, updated_at = ?2 WHERE id = ?3",
+            params![outcome.map(|o| o.as_str()), now_utc_str(), id],
+        )?;
+        Ok(changed > 0)
+    }
+
+    pub fn list_proposal_sync_states(&self) -> Result<Vec<ProposalSyncState>, StorageError> {
+        let conn = self.conn.lock().expect("desktop db mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT platform, auth_status, last_attempted_at, last_synced_at, last_error,
+                    available_bids, active_projects_count, quota_fetched_at, quota_warning
+             FROM proposal_sync_state",
+        )?;
+        let rows = stmt
+            .query_map([], row_to_sync_state)?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn get_proposal_sync_state(
+        &self,
+        platform: Platform,
+    ) -> Result<ProposalSyncState, StorageError> {
+        let conn = self.conn.lock().expect("desktop db mutex poisoned");
+        let state = conn
+            .query_row(
+                "SELECT platform, auth_status, last_attempted_at, last_synced_at, last_error,
+                        available_bids, active_projects_count, quota_fetched_at, quota_warning
+                 FROM proposal_sync_state WHERE platform = ?1",
+                params![platform.as_str()],
+                row_to_sync_state,
+            )
+            .optional()?;
+        Ok(state.unwrap_or_else(|| ProposalSyncState::not_connected(platform)))
+    }
+
+    /// Transport-agnostic transactional ingestion for auto-detected submitted proposals (`#13`,
+    /// ADR 0001 C4/C11). Commits all proposal updates and `proposal_sync_state` changes atomically.
+    pub fn ingest_synced_proposals(
+        &self,
+        payload: &ProposalSyncPayload,
+    ) -> Result<IngestResult, StorageError> {
+        let mut conn = self.conn.lock().expect("desktop db mutex poisoned");
+        let tx = conn.transaction()?;
+        let platform_str = payload.platform.as_str();
+        let now_str = now_utc_str();
+
+        tx.execute(
+            "INSERT OR IGNORE INTO proposal_sync_state (platform, auth_status) VALUES (?1, 'not_connected')",
+            params![platform_str],
+        )?;
+        let prev_auth_raw: String = tx.query_row(
+            "SELECT auth_status FROM proposal_sync_state WHERE platform = ?1",
+            params![platform_str],
+            |r| r.get(0),
+        )?;
+        let prev_auth = ProposalSyncAuthStatus::from_str(&prev_auth_raw)
+            .unwrap_or(ProposalSyncAuthStatus::NotConnected);
+
+        if let ProposalSyncOutcome::Failed { error } = &payload.outcome {
+            // Failed commits zero proposal rows unconditionally and keeps `expired` sticky.
+            let next_auth = if prev_auth == ProposalSyncAuthStatus::Expired {
+                ProposalSyncAuthStatus::Expired
+            } else {
+                ProposalSyncAuthStatus::Error
+            };
+            tx.execute(
+                "UPDATE proposal_sync_state
+                 SET auth_status = ?1, last_attempted_at = ?2, last_error = ?3
+                 WHERE platform = ?4",
+                params![next_auth.as_str(), now_str, error, platform_str],
+            )?;
+            apply_quota_update(
+                &tx,
+                platform_str,
+                payload.quota.as_ref(),
+                payload.quota_warning.as_deref(),
+            )?;
+            tx.commit()?;
+            return Ok(IngestResult::default());
+        }
+
+        let mut result = IngestResult::default();
+
+        for (idx, incoming) in payload.proposals.iter().enumerate() {
+            let ext_bid_id = trim_non_empty(incoming.external_bid_id.as_deref());
+            let ext_job_id = trim_non_empty(incoming.external_job_id.as_deref());
+            if ext_bid_id.is_none() && ext_job_id.is_none() {
+                result.skipped += 1;
+                result.warnings.push(format!(
+                    "row {idx}: skipped proposal missing both external_bid_id and external_job_id"
+                ));
+                continue;
+            }
+
+            let project_title = trim_non_empty(incoming.project_title.as_deref());
+            let project_url = trim_non_empty(incoming.project_url.as_deref());
+            let raw_status = trim_non_empty(incoming.raw_status.as_deref());
+            let currency = trim_non_empty(incoming.currency.as_deref());
+            let body = trim_non_empty(incoming.body.as_deref());
+            let bid_amount = incoming
+                .bid_amount
+                .filter(|v| v.is_finite() && *v >= 0.0);
+            let submitted_at_str = fmt_dt(incoming.submitted_at);
+
+            // 1. Match by (platform, external_bid_id).
+            let mut matched_id: Option<i64> = None;
+            if let Some(ref bid_id) = ext_bid_id {
+                matched_id = tx
+                    .query_row(
+                        "SELECT id FROM proposals
+                         WHERE platform = ?1 AND external_bid_id = ?2
+                         LIMIT 1",
+                        params![platform_str, bid_id],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+            }
+            // 2. Fallback match by (platform, external_job_id) ONLY when external_bid_id IS NULL.
+            if matched_id.is_none()
+                && let Some(ref job_ext_id) = ext_job_id
+            {
+                matched_id = tx
+                    .query_row(
+                        "SELECT id FROM proposals
+                         WHERE platform = ?1 AND external_job_id = ?2 AND external_bid_id IS NULL
+                         ORDER BY id ASC LIMIT 1",
+                        params![platform_str, job_ext_id],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+            }
+
+            if let Some(pid) = matched_id {
+                struct ExistingRow {
+                    job_id: Option<i64>,
+                    external_job_id: Option<String>,
+                    external_bid_id: Option<String>,
+                    source: ProposalOrigin,
+                    project_title: String,
+                    project_url: String,
+                    status: ProposalStatus,
+                    raw_status: Option<String>,
+                    bid_amount: Option<f64>,
+                    currency: Option<String>,
+                    duration_days: Option<u32>,
+                    body: Option<String>,
+                    notes: Option<String>,
+                    submitted_at: Option<String>,
+                }
+                let existing: ExistingRow = tx.query_row(
+                    "SELECT job_id, external_job_id, external_bid_id, source,
+                            project_title, project_url, status, raw_status,
+                            bid_amount, currency, duration_days, body, notes, submitted_at
+                     FROM proposals WHERE id = ?1",
+                    params![pid],
+                    |r| {
+                        let source_raw: String = r.get(3)?;
+                        let status_raw: String = r.get(6)?;
+                        let dur: Option<i64> = r.get(10)?;
+                        Ok(ExistingRow {
+                            job_id: r.get(0)?,
+                            external_job_id: r.get(1)?,
+                            external_bid_id: r.get(2)?,
+                            source: ProposalOrigin::from_str(&source_raw)
+                                .unwrap_or(ProposalOrigin::Manual),
+                            project_title: r.get(4)?,
+                            project_url: r.get(5)?,
+                            status: ProposalStatus::from_str(&status_raw)
+                                .unwrap_or(ProposalStatus::Unknown),
+                            raw_status: r.get(7)?,
+                            bid_amount: r.get(8)?,
+                            currency: r.get(9)?,
+                            duration_days: dur.and_then(|d| u32::try_from(d).ok()),
+                            body: r.get(11)?,
+                            notes: r.get(12)?,
+                            submitted_at: r.get(13)?,
+                        })
+                    },
+                )?;
+
+                let new_source = if existing.source == ProposalOrigin::Manual {
+                    ProposalOrigin::Both
+                } else {
+                    existing.source
+                };
+                let new_bid_id = ext_bid_id.or(existing.external_bid_id);
+                let new_ext_job_id = ext_job_id.or(existing.external_job_id);
+                let new_title = project_title.unwrap_or(existing.project_title);
+                let new_url = project_url.unwrap_or(existing.project_url);
+                let (new_status, new_raw_status) = if let Some(raw) = raw_status {
+                    (incoming.status, Some(raw))
+                } else if incoming.status != ProposalStatus::Unknown {
+                    (incoming.status, existing.raw_status)
+                } else {
+                    (existing.status, existing.raw_status)
+                };
+                let new_bid_amount = bid_amount.or(existing.bid_amount);
+                let new_currency = currency.or(existing.currency);
+                let new_duration_days = existing.duration_days.or(incoming.duration_days);
+                let new_body = if existing
+                    .body
+                    .as_deref()
+                    .is_some_and(|b| !b.trim().is_empty())
+                {
+                    existing.body
+                } else {
+                    body.or(existing.body)
+                };
+                let new_submitted_at = submitted_at_str.or(existing.submitted_at);
+
+                // Auto-link when previously unlinked and matching job exists (ADR 0001 C11).
+                let mut linked_job_id = existing.job_id;
+                let mut next_proposal_notes = existing.notes.clone();
+                if linked_job_id.is_none()
+                    && let Some(ref ejid) = new_ext_job_id
+                    && let Some((jid, job_notes)) = tx
+                        .query_row(
+                            "SELECT id, notes FROM jobs WHERE platform = ?1 AND external_id = ?2 LIMIT 1",
+                            params![platform_str, ejid],
+                            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<String>>(1)?)),
+                        )
+                        .optional()?
+                {
+                    let merged =
+                        merge_linked_note(job_notes.as_deref(), existing.notes.as_deref());
+                    if merged != job_notes {
+                        tx.execute(
+                            "UPDATE jobs SET notes = ?1 WHERE id = ?2",
+                            params![merged, jid],
+                        )?;
+                    }
+                    linked_job_id = Some(jid);
+                    next_proposal_notes = None;
+                }
+
+                tx.execute(
+                    "UPDATE proposals SET
+                        job_id = ?1,
+                        external_job_id = ?2,
+                        external_bid_id = ?3,
+                        source = ?4,
+                        project_title = ?5,
+                        project_url = ?6,
+                        status = ?7,
+                        raw_status = ?8,
+                        bid_amount = ?9,
+                        currency = ?10,
+                        duration_days = ?11,
+                        body = ?12,
+                        notes = ?13,
+                        submitted_at = ?14,
+                        last_seen_at = ?15,
+                        updated_at = ?15
+                     WHERE id = ?16",
+                    params![
+                        linked_job_id,
+                        new_ext_job_id,
+                        new_bid_id,
+                        new_source.as_str(),
+                        new_title,
+                        new_url,
+                        new_status.as_str(),
+                        new_raw_status,
+                        new_bid_amount,
+                        new_currency,
+                        new_duration_days.map(i64::from),
+                        new_body,
+                        next_proposal_notes,
+                        new_submitted_at,
+                        now_str,
+                        pid,
+                    ],
+                )?;
+                if let Some(jid) = linked_job_id {
+                    recompute_job_is_applied(&tx, jid)?;
+                }
+                result.updated += 1;
+            } else {
+                let Some(url) = project_url else {
+                    result.skipped += 1;
+                    result.warnings.push(format!(
+                        "row {idx}: skipped insert missing project_url (bid={ext_bid_id:?}, job={ext_job_id:?})"
+                    ));
+                    continue;
+                };
+                let title = project_title.unwrap_or_else(|| "Untitled proposal".to_string());
+                let linked_job_id: Option<i64> = if let Some(ref ejid) = ext_job_id {
+                    tx.query_row(
+                        "SELECT id FROM jobs WHERE platform = ?1 AND external_id = ?2 LIMIT 1",
+                        params![platform_str, ejid],
+                        |r| r.get(0),
+                    )
+                    .optional()?
+                } else {
+                    None
+                };
+
+                tx.execute(
+                    "INSERT INTO proposals (
+                        job_id, platform, external_job_id, external_bid_id, source,
+                        project_title, project_url, status, raw_status, bid_amount, currency,
+                        duration_days, body, notes, submitted_at, last_seen_at, is_hidden,
+                        is_pinned, language, skills_json, category, outcome, created_at, updated_at
+                     ) VALUES (
+                        ?1, ?2, ?3, ?4, 'extension',
+                        ?5, ?6, ?7, ?8, ?9, ?10,
+                        ?11, ?12, NULL, ?13, ?14, 0,
+                        0, NULL, '[]', NULL, NULL, ?14, ?14
+                     )",
+                    params![
+                        linked_job_id,
+                        platform_str,
+                        ext_job_id,
+                        ext_bid_id,
+                        title,
+                        url,
+                        incoming.status.as_str(),
+                        raw_status,
+                        bid_amount,
+                        currency,
+                        incoming.duration_days.map(i64::from),
+                        body,
+                        submitted_at_str,
+                        now_str,
+                    ],
+                )?;
+                if let Some(jid) = linked_job_id {
+                    recompute_job_is_applied(&tx, jid)?;
+                }
+                result.inserted += 1;
+            }
+        }
+
+        match &payload.outcome {
+            ProposalSyncOutcome::Full => {
+                tx.execute(
+                    "UPDATE proposal_sync_state
+                     SET auth_status = 'ok', last_attempted_at = ?1, last_synced_at = ?1, last_error = NULL
+                     WHERE platform = ?2",
+                    params![now_str, platform_str],
+                )?;
+            }
+            ProposalSyncOutcome::Partial { warning } => {
+                // Preserve current auth_status (never promote not_connected/error/expired to ok).
+                tx.execute(
+                    "UPDATE proposal_sync_state
+                     SET auth_status = ?1, last_attempted_at = ?2, last_error = ?3
+                     WHERE platform = ?4",
+                    params![prev_auth.as_str(), now_str, warning, platform_str],
+                )?;
+            }
+            ProposalSyncOutcome::AuthExpired { reason } => {
+                tx.execute(
+                    "UPDATE proposal_sync_state
+                     SET auth_status = 'expired', last_attempted_at = ?1, last_error = ?2
+                     WHERE platform = ?3",
+                    params![now_str, reason, platform_str],
+                )?;
+            }
+            ProposalSyncOutcome::Failed { .. } => unreachable!("handled above"),
+        }
+
+        apply_quota_update(
+            &tx,
+            platform_str,
+            payload.quota.as_ref(),
+            payload.quota_warning.as_deref(),
+        )?;
+        tx.commit()?;
+        Ok(result)
+    }
+
     // --- Unified `drafts` CRUD (ADR 0001) ---
 
     pub fn list_drafts(&self) -> Result<Vec<ProposalDraft>, StorageError> {
@@ -1289,6 +1824,12 @@ impl DesktopStore {
                 let mut extra = p.skills.clone();
                 if let Some(ext) = &p.external_job_id {
                     extra.push(ext.clone());
+                }
+                if let Some(notes) = &p.notes {
+                    extra.push(notes.clone());
+                }
+                if let Some(raw_status) = &p.raw_status {
+                    extra.push(raw_status.clone());
                 }
                 let hay = build_search_text_norm(
                     &p.project_title,
