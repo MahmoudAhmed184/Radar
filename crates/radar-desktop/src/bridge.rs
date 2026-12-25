@@ -480,7 +480,9 @@ impl BridgeServer {
             return AuthFetchDispatchResult::Offline;
         }
 
-        match tokio::time::timeout(Duration::from_millis(AUTH_FETCH_TIMEOUT_MS), rx).await {
+        // Add 5s headroom above `AUTH_FETCH_TIMEOUT_MS` so the extension's 2–2.5s per-host
+        // spacing sleep + WebSocket RTT never causes Rust to time out before the extension does.
+        match tokio::time::timeout(Duration::from_millis(AUTH_FETCH_TIMEOUT_MS + 5_000), rx).await {
             Ok(Ok(result)) => result,
             _ => {
                 self.inner

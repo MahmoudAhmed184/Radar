@@ -4,7 +4,8 @@ use radar_core::{
     ProposalSyncState, compute_applications_summary, compute_mostaql_quota_summary,
     extract_job_id_from_url, format_countdown_minutes, normalize_proposal_status,
     parse_kafiil_my_bids_page, parse_khamsat_logged_in_username, parse_khamsat_request_my_proposal,
-    parse_mostaql_bids_page, parse_mostaql_homepage_quota, parse_nafezly_offers_page, parser_for,
+    parse_mostaql_bids_page, parse_mostaql_homepage_quota, parse_nafezly_dashboard_offer_counts,
+    parse_nafezly_offers_page, parser_for,
 };
 use std::fs;
 use std::path::PathBuf;
@@ -500,6 +501,18 @@ fn parses_nafezly_kafiil_and_khamsat_fixtures() {
     )
     .unwrap();
     assert!(naf_empty.proposals.is_empty());
+
+    let naf_dash = r#"
+      <a href="https://nafezly.com/my/offers/waiting">بإنتظار الموافقة 2</a>
+      <a href="https://nafezly.com/my/offers/underway">تقوم بتنفيذ 0</a>
+      <a href="https://nafezly.com/my/offers/rejected">مستبعد 1</a>
+      <a href="https://nafezly.com/my/offers/finished">انجزتها 0</a>
+    "#;
+    let naf_counts = parse_nafezly_dashboard_offer_counts(naf_dash).expect("dashboard counts");
+    assert_eq!(naf_counts.waiting, 2);
+    assert_eq!(naf_counts.underway, 0);
+    assert_eq!(naf_counts.rejected, 1);
+    assert_eq!(naf_counts.finished, 0);
 
     // Kafiil populated + quota
     let kaf_html = read_fixture("kafiil_my_bids.html");

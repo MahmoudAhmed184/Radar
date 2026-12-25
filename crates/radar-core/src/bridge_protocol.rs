@@ -30,7 +30,7 @@ pub fn auth_fetch_allowed_prefixes(platform: Platform) -> &'static [&'static str
     match platform {
         Platform::Mostaql => &["/", "/dashboard/bids", "/project/", "/projects", "/u/"],
         Platform::Khamsat => &["/user/", "/requests"],
-        Platform::Nafezly => &["/project/", "/projects", "/u/", "/my/", "/deals/"],
+        Platform::Nafezly => &["/", "/project/", "/projects", "/u/", "/my/", "/deals/"],
         Platform::Kafiil => &["/u/", "/user/", "/project/", "/projects"],
     }
 }

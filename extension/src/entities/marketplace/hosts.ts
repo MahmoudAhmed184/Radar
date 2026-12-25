@@ -34,7 +34,7 @@ export const AUTH_FETCH_ALLOWED_PREFIXES: Record<
 > = {
   mostaql: ['/', '/dashboard/bids', '/project/', '/projects', '/u/'],
   khamsat: ['/user/', '/requests'],
-  nafezly: ['/project/', '/projects', '/u/', '/my/', '/deals/'],
+  nafezly: ['/', '/project/', '/projects', '/u/', '/my/', '/deals/'],
   kafiil: ['/u/', '/user/', '/project/', '/projects'],
 };
 

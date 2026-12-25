@@ -5,7 +5,7 @@ use radar_core::{
     AuthFetchStatus, IngestResult, Platform, ProposalStatus, ProposalSyncAuthStatus,
     ProposalSyncOutcome, ProposalSyncPayload, ProposalSyncState, parse_kafiil_my_bids_page,
     parse_khamsat_logged_in_username, parse_khamsat_request_my_proposal, parse_mostaql_bids_page,
-    parse_mostaql_homepage_quota, parse_nafezly_offers_page,
+    parse_mostaql_homepage_quota, parse_nafezly_dashboard_offer_counts, parse_nafezly_offers_page,
 };
 use radar_storage::{DesktopStore, JobListFilter};
 use std::collections::HashSet;
@@ -285,14 +285,15 @@ pub async fn sync_mostaql_proposals(
     })
 }
 
-/// Fetches Nafezly submitted offers across `/my/offers/{waiting,underway,rejected,finished}`
-/// via `#14`'s `auth_fetch`, parses responses in pure Rust, and ingests atomically.
+/// Fetches Nafezly submitted offers via `#14`'s `auth_fetch`, checking the dashboard
+/// (`https://nafezly.com/`) first so empty `/my/offers/{waiting,underway,rejected,finished}`
+/// buckets are skipped cleanly, then parses responses in pure Rust and ingests atomically.
 pub async fn sync_nafezly_proposals(
     port: &dyn AuthFetchPort,
     store: &DesktopStore,
     now: DateTime<Utc>,
 ) -> Result<ProposalSyncRunResult, String> {
-    const BUCKETS: [(&str, ProposalStatus); 4] = [
+    const ALL_BUCKETS: [(&str, ProposalStatus); 4] = [
         ("waiting", ProposalStatus::Pending),
         ("underway", ProposalStatus::InProgress),
         ("rejected", ProposalStatus::Excluded),
@@ -305,7 +306,46 @@ pub async fn sync_nafezly_proposals(
     let mut parse_warnings: Vec<String> = Vec::new();
     let mut any_page_succeeded = false;
 
-    'buckets: for (bucket, default_status) in BUCKETS {
+    // Fast path: fetch Nafezly's authenticated dashboard (1 request) to read exact offer counts
+    // per bucket and skip empty `/my/offers/*` pages entirely.
+    let mut buckets_to_fetch: Vec<(&str, ProposalStatus)> = ALL_BUCKETS.to_vec();
+    let dash_req_id = format!("nafezly-dash-{ts}");
+    match port
+        .auth_fetch(&dash_req_id, Platform::Nafezly, "https://nafezly.com/")
+        .await
+    {
+        AuthFetchDispatchResult::Response {
+            status: AuthFetchStatus::Ok,
+            login_detected: false,
+            challenge_detected: false,
+            body: Some(dash_html),
+            ..
+        } => {
+            if let Some(counts) = parse_nafezly_dashboard_offer_counts(&dash_html) {
+                any_page_succeeded = true;
+                buckets_to_fetch = [
+                    ("waiting", ProposalStatus::Pending, counts.waiting),
+                    ("underway", ProposalStatus::InProgress, counts.underway),
+                    ("rejected", ProposalStatus::Excluded, counts.rejected),
+                    ("finished", ProposalStatus::Completed, counts.finished),
+                ]
+                .into_iter()
+                .filter(|(_, _, count)| *count > 0)
+                .map(|(bucket, status, _)| (bucket, status))
+                .collect();
+            }
+        }
+        other => {
+            let (is_auth_expired, reason) = classify_auth_fetch_error(Platform::Nafezly, other);
+            if is_auth_expired {
+                outcome = ProposalSyncOutcome::AuthExpired { reason };
+                buckets_to_fetch.clear();
+            }
+            // On non-auth dashboard errors, fall back to fetching `/my/offers/*` directly.
+        }
+    }
+
+    'buckets: for (bucket, default_status) in buckets_to_fetch {
         for page_num in 1..=NAFEZLY_OFFERS_MAX_PAGES {
             let req_id = format!("nafezly-offers-{ts}-{bucket}-p{page_num}");
             let url = if page_num == 1 {

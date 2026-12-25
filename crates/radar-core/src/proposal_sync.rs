@@ -63,6 +63,8 @@ static QUOTA_SEL: LazyLock<Selector> =
 static MOSTAQL_ACTIVE_PROJECTS_SEL: LazyLock<Selector> =
     LazyLock::new(|| selector("a[href*='dashboard/bids?status=processing']"));
 
+static NAFEZLY_OFFER_COUNT_LINK_SEL: LazyLock<Selector> =
+    LazyLock::new(|| selector("a[href*='/my/offers/']"));
 static NAFEZLY_MAIN_SEL: LazyLock<Selector> =
     LazyLock::new(|| selector(".col-lg-9, .col-md-8, #main-content"));
 static NAFEZLY_CARD_SEL: LazyLock<Selector> = LazyLock::new(|| {
@@ -248,6 +250,15 @@ pub struct NafezlyOffersPage {
     pub proposals: Vec<SyncedProposal>,
     pub has_next_page_hint: bool,
     pub warnings: Vec<String>,
+}
+
+/// Per-bucket offer counts extracted from the authenticated Nafezly dashboard (`https://nafezly.com/`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct NafezlyDashboardOfferCounts {
+    pub waiting: u32,
+    pub underway: u32,
+    pub rejected: u32,
+    pub finished: u32,
 }
 
 /// Result of parsing a Kafiil `/project/my-bids` page (including inline quota summary boxes).
@@ -777,6 +788,40 @@ fn extract_duration_from_card(card: ElementRef<'_>) -> Option<u32> {
         }
     }
     None
+}
+
+/// Pure parser for Nafezly's authenticated dashboard (`https://nafezly.com/`) offer count links
+/// (`/my/offers/{waiting,underway,rejected,finished}`), allowing sync to skip empty buckets.
+pub fn parse_nafezly_dashboard_offer_counts(html: &str) -> Option<NafezlyDashboardOfferCounts> {
+    let doc = Html::parse_document(html);
+    let mut counts = NafezlyDashboardOfferCounts::default();
+    let mut found_any = false;
+    for a in doc.select(&NAFEZLY_OFFER_COUNT_LINK_SEL) {
+        let Some(href) = a.value().attr("href") else {
+            continue;
+        };
+        let folded = fold_digits(&element_text(a));
+        let Some(num) = FIRST_UINT_RE
+            .captures(&folded)
+            .and_then(|c| c[1].parse::<u32>().ok())
+        else {
+            continue;
+        };
+        if href.contains("/my/offers/waiting") {
+            counts.waiting = num;
+            found_any = true;
+        } else if href.contains("/my/offers/underway") {
+            counts.underway = num;
+            found_any = true;
+        } else if href.contains("/my/offers/rejected") {
+            counts.rejected = num;
+            found_any = true;
+        } else if href.contains("/my/offers/finished") {
+            counts.finished = num;
+            found_any = true;
+        }
+    }
+    found_any.then_some(counts)
 }
 
 /// Pure parser for Nafezly's authenticated `/my/offers/{waiting,underway,rejected,finished}` HTML.

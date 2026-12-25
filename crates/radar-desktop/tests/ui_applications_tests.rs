@@ -536,6 +536,18 @@ fn sync_now_executes_real_auth_fetch_ingest_into_sqlite_and_updates_ui_states() 
         ok_html("q1", "https://mostaql.com/", quota_fixture),
     );
     responses.insert(
+        "https://nafezly.com/".to_string(),
+        ok_html(
+            "n0",
+            "https://nafezly.com/",
+            r#"<a href="https://nafezly.com/my/offers/waiting">بإنتظار الموافقة 1</a>
+               <a href="https://nafezly.com/my/offers/underway">تقوم بتنفيذ 0</a>
+               <a href="https://nafezly.com/my/offers/rejected">مستبعد 0</a>
+               <a href="https://nafezly.com/my/offers/finished">انجزتها 0</a>"#
+                .into(),
+        ),
+    );
+    responses.insert(
         "https://nafezly.com/my/offers/waiting".to_string(),
         ok_html(
             "n1",
@@ -543,17 +555,6 @@ fn sync_now_executes_real_auth_fetch_ingest_into_sqlite_and_updates_ui_states() 
             nafezly_fixture,
         ),
     );
-    for empty_bucket in ["underway", "rejected", "finished"] {
-        let u = format!("https://nafezly.com/my/offers/{empty_bucket}");
-        responses.insert(
-            u.clone(),
-            ok_html(
-                empty_bucket,
-                &u,
-                "<div id=\"main-content\"><div class=\"col-lg-9\"></div></div>".into(),
-            ),
-        );
-    }
     responses.insert(
         "https://kafiil.com/project/my-bids".to_string(),
         ok_html("k1", "https://kafiil.com/project/my-bids", kafiil_fixture),
