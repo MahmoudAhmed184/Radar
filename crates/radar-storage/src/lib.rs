@@ -3,6 +3,7 @@ pub mod desktop_store;
 mod proposal_store;
 pub mod search;
 pub mod server_store;
+mod tracking_store;
 
 pub use analytics::{
     ANALYTICS_TZ_LABEL, AnalyticsKpi, AnalyticsQuery, AnalyticsReport, AnalyticsScope,
@@ -30,6 +31,17 @@ pub enum StorageError {
     Json(#[from] serde_json::Error),
     #[error("IO error creating database directory: {0}")]
     Io(#[from] std::io::Error),
+    #[error("{0}")]
+    TrackCapExceeded(String),
+    #[error(
+        "tracking cursor expired (pruned_through_seq={pruned_through_seq}, latest_seq_id={latest_seq_id})"
+    )]
+    CursorExpired {
+        pruned_through_seq: i64,
+        latest_seq_id: i64,
+    },
+    #[error("{0}")]
+    NotFound(String),
 }
 
 pub(crate) fn open_wal_connection(path: &Path) -> Result<Connection, StorageError> {

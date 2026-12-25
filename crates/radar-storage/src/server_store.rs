@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex};
 /// server schedule/pause configuration, and per-platform scraper health telemetry.
 #[derive(Clone)]
 pub struct ServerStore {
-    conn: Arc<Mutex<Connection>>,
+    pub(crate) conn: Arc<Mutex<Connection>>,
 }
 
 impl ServerStore {
@@ -674,6 +674,10 @@ fn migrate_server_store(conn: &mut Connection) -> Result<(), StorageError> {
     let version: i64 = conn.query_row("PRAGMA user_version;", [], |r| r.get(0))?;
     if version < 4 {
         migrate_v3_to_v4(conn)?;
+    }
+    let version: i64 = conn.query_row("PRAGMA user_version;", [], |r| r.get(0))?;
+    if version < 5 {
+        crate::tracking_store::migrate_server_tracking_v4_to_v5(conn)?;
     }
     Ok(())
 }

@@ -303,6 +303,7 @@ impl DesktopStore {
         migrate_v5_to_v6(&mut conn)?;
         migrate_v6_to_v7(&mut conn)?;
         migrate_v7_to_v8(&mut conn)?;
+        crate::tracking_store::migrate_desktop_tracking_v8_to_v9(&mut conn)?;
         crate::analytics::normalize_job_timestamps(&mut conn)?;
 
         Ok(Self {
