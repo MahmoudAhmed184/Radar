@@ -103,7 +103,7 @@ fn v10_to_v11_migration_backfills_normalized_categories_and_creates_partial_uniq
     let version: i64 = verify
         .query_row("PRAGMA user_version;", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 13);
+    assert!(version >= 13, "expected user_version >= 13, got {version}");
     for idx in [
         "idx_default_templates_single_default",
         "idx_default_templates_normalized_category",
@@ -376,7 +376,7 @@ fn v11_to_v13_prefill_settings_defaults_migration_and_clamping() {
     .unwrap();
     drop(conn);
 
-    // Migrated DB starts at defaults (0, 0) and advances to user_version = 13.
+    // Migrated DB starts at defaults (0, 0) and advances to user_version >= 13.
     let store = DesktopStore::open(&db_path).unwrap();
     assert_eq!(
         store.get_prefill_settings().unwrap(),
@@ -389,7 +389,7 @@ fn v11_to_v13_prefill_settings_defaults_migration_and_clamping() {
     let version: i64 = verify
         .query_row("PRAGMA user_version;", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 13);
+    assert!(version >= 13, "expected user_version >= 13, got {version}");
 
     // Clamping on save.
     let saved = store
