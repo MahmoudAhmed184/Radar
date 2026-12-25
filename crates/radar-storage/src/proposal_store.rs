@@ -1183,7 +1183,7 @@ fn row_to_proposal(r: &rusqlite::Row<'_>) -> rusqlite::Result<ProposalRecord> {
     })
 }
 
-fn row_to_draft(r: &rusqlite::Row<'_>) -> rusqlite::Result<ProposalDraft> {
+pub(crate) fn row_to_draft(r: &rusqlite::Row<'_>) -> rusqlite::Result<ProposalDraft> {
     let platform_raw: String = r.get(2)?;
     let exec_raw: Option<String> = r.get(9)?;
     let suggested_days: Option<i64> = r.get(13)?;

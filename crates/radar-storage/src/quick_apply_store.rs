@@ -1,0 +1,529 @@
+use crate::proposal_store::row_to_draft;
+use crate::{DesktopStore, StorageError, ensure_column, parse_dt};
+use chrono::{DateTime, Utc};
+use radar_core::{
+    DefaultTemplate, DraftStatus, ExecutionMode, Platform, ProposalDraft, ResolvedDefaultTemplate,
+    TemplateMatchReason, format_utc_secs, job_category_lookup_keys, normalize_template_category,
+    validate_default_template,
+};
+use rusqlite::{Connection, ErrorCode, OptionalExtension, TransactionBehavior, params};
+use std::collections::HashSet;
+
+/// Parameters for atomically queueing a Quick Apply draft (`#19`, ADR 0001 C2/C3).
+#[derive(Debug, Clone)]
+pub struct QueueQuickApplyDraftParams {
+    pub job_id: i64,
+    pub platform: Platform,
+    pub external_job_id: String,
+    pub template_id: Option<i64>,
+    pub proposal_text: String,
+    pub suggested_bid: Option<f64>,
+    pub currency: Option<String>,
+    pub request_id: String,
+    pub now: DateTime<Utc>,
+    pub expires_at: DateTime<Utc>,
+    pub allow_overwrite_user_edited: bool,
+    pub mark_job_read: bool,
+}
+
+/// Outcome of attempting to atomically supersede/queue a Quick Apply draft.
+#[derive(Debug, Clone)]
+pub enum QueueQuickApplyResult {
+    Queued(ProposalDraft),
+    /// Existing active `queued` draft on this job has `user_edited = 1` and overwrite was not confirmed.
+    BlockedByUserEdit(ProposalDraft),
+}
+
+/// Additive `v10 -> v11` migration for `#19` static Quick Apply `default_templates`
+/// and defensive idempotency checks on `drafts` partial unique indexes (ADR 0001 C3).
+pub(crate) fn migrate_v10_to_v11(conn: &mut Connection) -> Result<(), StorageError> {
+    let version: i64 = conn.query_row("PRAGMA user_version;", [], |r| r.get(0))?;
+    if version >= 11 {
+        return Ok(());
+    }
+    let tx = conn.transaction()?;
+
+    ensure_column(
+        &tx,
+        "default_templates",
+        "is_default",
+        "ALTER TABLE default_templates ADD COLUMN is_default INTEGER NOT NULL DEFAULT 0",
+    )?;
+    ensure_column(
+        &tx,
+        "default_templates",
+        "normalized_category",
+        "ALTER TABLE default_templates ADD COLUMN normalized_category TEXT",
+    )?;
+
+    // Backfill `normalized_category` using `#22`'s comma-aware normalizer & `JobCategory` keys.
+    // Convert empty/whitespace categories to SQL NULL. If legacy rows collapse to the same key,
+    // keep the earliest row's normalized key and leave later duplicates NULL so the partial unique
+    // index always succeeds cleanly without silent data loss.
+    let existing_rows: Vec<(i64, Option<String>)> = {
+        let mut stmt = tx.prepare("SELECT id, category FROM default_templates ORDER BY id ASC")?;
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<Vec<_>, _>>()?
+    };
+    let mut seen_norm = HashSet::new();
+    for (id, cat) in existing_rows {
+        let norm =
+            normalize_template_category(cat.as_deref()).filter(|n| seen_norm.insert(n.clone()));
+        tx.execute(
+            "UPDATE default_templates SET normalized_category = ?1 WHERE id = ?2",
+            params![norm, id],
+        )?;
+    }
+
+    // Create partial unique indexes in separate statements after `ALTER TABLE`.
+    tx.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_default_templates_single_default
+            ON default_templates(is_default) WHERE is_default = 1",
+        [],
+    )?;
+    tx.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_default_templates_normalized_category
+            ON default_templates(normalized_category) WHERE normalized_category IS NOT NULL",
+        [],
+    )?;
+
+    // Ensure `drafts` Quick Apply columns and partial unique indexes exist (idempotent with v1->v2).
+    for (col, sql) in [
+        (
+            "request_id",
+            "ALTER TABLE drafts ADD COLUMN request_id TEXT",
+        ),
+        (
+            "suggested_bid",
+            "ALTER TABLE drafts ADD COLUMN suggested_bid REAL",
+        ),
+        (
+            "error_reason",
+            "ALTER TABLE drafts ADD COLUMN error_reason TEXT",
+        ),
+        (
+            "expires_at",
+            "ALTER TABLE drafts ADD COLUMN expires_at TEXT",
+        ),
+        (
+            "user_edited",
+            "ALTER TABLE drafts ADD COLUMN user_edited INTEGER NOT NULL DEFAULT 0",
+        ),
+    ] {
+        ensure_column(&tx, "drafts", col, sql)?;
+    }
+    tx.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_drafts_request_id
+            ON drafts(request_id) WHERE request_id IS NOT NULL",
+        [],
+    )?;
+    tx.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_drafts_queued_job
+            ON drafts(job_id) WHERE status = 'queued' AND job_id IS NOT NULL",
+        [],
+    )?;
+
+    tx.pragma_update(None, "user_version", 11_i64)?;
+    tx.commit()?;
+    Ok(())
+}
+
+fn map_template_sqlite_err(err: rusqlite::Error) -> StorageError {
+    if let rusqlite::Error::SqliteFailure(sqlite_err, ref msg) = err
+        && sqlite_err.code == ErrorCode::ConstraintViolation
+    {
+        let detail = msg.as_deref().unwrap_or("");
+        if detail.contains("normalized_category") {
+            return StorageError::Validation(
+                "Another template is already assigned to this category.".to_string(),
+            );
+        }
+        if detail.contains("default_templates.name") {
+            return StorageError::Validation(
+                "A template with this name already exists.".to_string(),
+            );
+        }
+        if detail.contains("is_default") {
+            return StorageError::Validation(
+                "Only one template can be set as the global default.".to_string(),
+            );
+        }
+    }
+    StorageError::Sqlite(err)
+}
+
+fn row_to_default_template(r: &rusqlite::Row<'_>) -> rusqlite::Result<DefaultTemplate> {
+    let updated_raw: String = r.get(6)?;
+    Ok(DefaultTemplate {
+        id: r.get(0)?,
+        name: r.get(1)?,
+        category: r.get(2)?,
+        normalized_category: r.get(3)?,
+        body: r.get(4)?,
+        is_default: r.get::<_, i64>(5)? != 0,
+        updated_at: parse_dt(Some(updated_raw)).unwrap_or_else(Utc::now),
+    })
+}
+
+fn clean_optional_category(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+impl DesktopStore {
+    // --- `#19` Static Quick Apply Templates (`default_templates`) CRUD ---
+
+    pub fn list_default_templates(&self) -> Result<Vec<DefaultTemplate>, StorageError> {
+        let conn = self.conn.lock().expect("desktop db mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT id, name, category, normalized_category, body, is_default, updated_at
+             FROM default_templates
+             ORDER BY is_default DESC, id ASC",
+        )?;
+        let rows = stmt.query_map([], row_to_default_template)?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(StorageError::from)
+    }
+
+    pub fn get_default_template(&self, id: i64) -> Result<Option<DefaultTemplate>, StorageError> {
+        let conn = self.conn.lock().expect("desktop db mutex poisoned");
+        conn.query_row(
+            "SELECT id, name, category, normalized_category, body, is_default, updated_at
+             FROM default_templates WHERE id = ?1",
+            params![id],
+            row_to_default_template,
+        )
+        .optional()
+        .map_err(StorageError::from)
+    }
+
+    pub fn create_default_template(
+        &self,
+        name: &str,
+        category: Option<&str>,
+        body: &str,
+        is_default: bool,
+    ) -> Result<DefaultTemplate, StorageError> {
+        let (clean_name, clean_body) =
+            validate_default_template(name, body).map_err(StorageError::Validation)?;
+        let clean_cat = clean_optional_category(category);
+        let norm_cat = normalize_template_category(clean_cat.as_deref());
+        let now = format_utc_secs(Utc::now());
+
+        let mut conn = self.conn.lock().expect("desktop db mutex poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let existing_count: i64 =
+            tx.query_row("SELECT COUNT(*) FROM default_templates", [], |r| r.get(0))?;
+        let effective_default = is_default || existing_count == 0;
+        if effective_default {
+            tx.execute(
+                "UPDATE default_templates SET is_default = 0 WHERE is_default = 1",
+                [],
+            )?;
+        }
+        tx.execute(
+            "INSERT INTO default_templates (name, category, normalized_category, body, is_default, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                clean_name,
+                clean_cat,
+                norm_cat,
+                clean_body,
+                effective_default as i64,
+                now,
+            ],
+        )
+        .map_err(map_template_sqlite_err)?;
+        let id = tx.last_insert_rowid();
+        tx.commit()?;
+
+        Ok(DefaultTemplate {
+            id,
+            name: clean_name,
+            category: clean_cat,
+            normalized_category: norm_cat,
+            body: clean_body,
+            is_default: effective_default,
+            updated_at: parse_dt(Some(now)).unwrap_or_else(Utc::now),
+        })
+    }
+
+    pub fn update_default_template(
+        &self,
+        id: i64,
+        name: &str,
+        category: Option<&str>,
+        body: &str,
+        is_default: bool,
+    ) -> Result<DefaultTemplate, StorageError> {
+        let (clean_name, clean_body) =
+            validate_default_template(name, body).map_err(StorageError::Validation)?;
+        let clean_cat = clean_optional_category(category);
+        let norm_cat = normalize_template_category(clean_cat.as_deref());
+        let now = format_utc_secs(Utc::now());
+
+        let mut conn = self.conn.lock().expect("desktop db mutex poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if is_default {
+            tx.execute(
+                "UPDATE default_templates SET is_default = 0 WHERE is_default = 1 AND id != ?1",
+                params![id],
+            )?;
+        }
+        let changed = tx
+            .execute(
+                "UPDATE default_templates
+                 SET name = ?1, category = ?2, normalized_category = ?3, body = ?4, is_default = ?5, updated_at = ?6
+                 WHERE id = ?7",
+                params![
+                    clean_name,
+                    clean_cat,
+                    norm_cat,
+                    clean_body,
+                    is_default as i64,
+                    now,
+                    id,
+                ],
+            )
+            .map_err(map_template_sqlite_err)?;
+        if changed == 0 {
+            return Err(StorageError::NotFound(format!("Template {id} not found")));
+        }
+        tx.commit()?;
+
+        Ok(DefaultTemplate {
+            id,
+            name: clean_name,
+            category: clean_cat,
+            normalized_category: norm_cat,
+            body: clean_body,
+            is_default,
+            updated_at: parse_dt(Some(now)).unwrap_or_else(Utc::now),
+        })
+    }
+
+    pub fn set_default_template(&self, id: i64) -> Result<(), StorageError> {
+        let now = format_utc_secs(Utc::now());
+        let mut conn = self.conn.lock().expect("desktop db mutex poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let exists: Option<i64> = tx
+            .query_row(
+                "SELECT id FROM default_templates WHERE id = ?1",
+                params![id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if exists.is_none() {
+            return Err(StorageError::NotFound(format!("Template {id} not found")));
+        }
+        tx.execute(
+            "UPDATE default_templates SET is_default = 0 WHERE is_default = 1 AND id != ?1",
+            params![id],
+        )?;
+        tx.execute(
+            "UPDATE default_templates SET is_default = 1, updated_at = ?1 WHERE id = ?2",
+            params![now, id],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Deletes a static template. Deleting the global default leaves zero defaults selected
+    /// (never auto-promotes another template). Existing `drafts.template_id` rows become `NULL`
+    /// via `ON DELETE SET NULL`.
+    pub fn delete_default_template(&self, id: i64) -> Result<(), StorageError> {
+        let conn = self.conn.lock().expect("desktop db mutex poisoned");
+        conn.execute("DELETE FROM default_templates WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    /// Resolves the best static template for a job (`#19`, ADR 0001 C3):
+    /// 1. Exact match on `normalized_category` using `#22` canonical `JobCategory` / comma-aware norm.
+    /// 2. Single global fallback where `is_default = 1`.
+    /// 3. `None` if neither exists.
+    pub fn resolve_default_template_for_job(
+        &self,
+        platform: Platform,
+        raw_category: Option<&str>,
+    ) -> Result<Option<ResolvedDefaultTemplate>, StorageError> {
+        let conn = self.conn.lock().expect("desktop db mutex poisoned");
+        for key in job_category_lookup_keys(platform, raw_category) {
+            if let Some(tpl) = conn
+                .query_row(
+                    "SELECT id, name, category, normalized_category, body, is_default, updated_at
+                     FROM default_templates
+                     WHERE normalized_category = ?1
+                     LIMIT 1",
+                    params![key],
+                    row_to_default_template,
+                )
+                .optional()?
+            {
+                return Ok(Some(ResolvedDefaultTemplate {
+                    template: tpl,
+                    reason: TemplateMatchReason::CategoryMatch,
+                }));
+            }
+        }
+        let default_tpl = conn
+            .query_row(
+                "SELECT id, name, category, normalized_category, body, is_default, updated_at
+                 FROM default_templates
+                 WHERE is_default = 1
+                 LIMIT 1",
+                [],
+                row_to_default_template,
+            )
+            .optional()?;
+        Ok(default_tpl.map(|template| ResolvedDefaultTemplate {
+            template,
+            reason: TemplateMatchReason::GlobalDefault,
+        }))
+    }
+
+    // --- `#19` Quick Apply Draft Lifecycle ---
+
+    /// Lazily transitions overdue `queued` drafts to `expired` using fixed whole-second UTC `Z`
+    /// string comparison (`status = 'queued' AND expires_at IS NOT NULL AND expires_at < ?now`).
+    pub fn expire_overdue_queued_drafts(&self, now: DateTime<Utc>) -> Result<usize, StorageError> {
+        let now_str = format_utc_secs(now);
+        let conn = self.conn.lock().expect("desktop db mutex poisoned");
+        let changed = conn.execute(
+            "UPDATE drafts
+             SET status = 'expired', updated_at = ?1
+             WHERE status = 'queued' AND expires_at IS NOT NULL AND expires_at < ?1",
+            params![now_str],
+        )?;
+        Ok(changed)
+    }
+
+    /// Atomically (`BEGIN IMMEDIATE`):
+    /// 1. Expires overdue `queued` drafts.
+    /// 2. Checks for an existing `queued` draft on `job_id`; refuses to supersede if `user_edited = 1`
+    ///    and `!allow_overwrite_user_edited`.
+    /// 3. Marks any remaining `queued` draft on `job_id` as `superseded`.
+    /// 4. Inserts the new `queued` draft row with `execution_mode = 'quick_apply'`.
+    /// 5. Marks `jobs.is_read = 1` when `mark_job_read` is true, leaving `jobs.is_applied` unchanged.
+    pub fn queue_quick_apply_draft(
+        &self,
+        p: QueueQuickApplyDraftParams,
+    ) -> Result<QueueQuickApplyResult, StorageError> {
+        let now_str = format_utc_secs(p.now);
+        let expires_str = format_utc_secs(p.expires_at);
+        let mut conn = self.conn.lock().expect("desktop db mutex poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        tx.execute(
+            "UPDATE drafts
+             SET status = 'expired', updated_at = ?1
+             WHERE status = 'queued' AND expires_at IS NOT NULL AND expires_at < ?1",
+            params![now_str],
+        )?;
+
+        let existing: Option<ProposalDraft> = tx
+            .query_row(
+                "SELECT id, job_id, platform, external_job_id, system_prompt_id, template_id,
+                        prompt_template_id, draft_text, model_name, execution_mode, provider,
+                        prompt_snapshot, suggested_bid, suggested_days, currency, request_id,
+                        error_reason, expires_at, user_edited, past_proposal_ids_json,
+                        linter_flags_json, persona_id, persona_name, status, created_at, updated_at
+                 FROM drafts
+                 WHERE job_id = ?1 AND status = 'queued'
+                 LIMIT 1",
+                params![p.job_id],
+                row_to_draft,
+            )
+            .optional()?;
+
+        if let Some(prev) = existing {
+            if prev.user_edited && !p.allow_overwrite_user_edited {
+                return Ok(QueueQuickApplyResult::BlockedByUserEdit(prev));
+            }
+            tx.execute(
+                "UPDATE drafts SET status = 'superseded', updated_at = ?1 WHERE id = ?2 AND status = 'queued'",
+                params![now_str, prev.id],
+            )?;
+        }
+
+        tx.execute(
+            "INSERT INTO drafts (
+                job_id, platform, external_job_id, system_prompt_id, template_id,
+                prompt_template_id, draft_text, model_name, execution_mode, provider,
+                prompt_snapshot, suggested_bid, suggested_days, currency, request_id,
+                error_reason, expires_at, user_edited, past_proposal_ids_json,
+                linter_flags_json, persona_id, persona_name, status, created_at, updated_at
+             ) VALUES (
+                ?1, ?2, ?3, NULL, ?4,
+                NULL, ?5, NULL, ?6, 'extension',
+                NULL, ?7, NULL, ?8, ?9,
+                NULL, ?10, 0, '[]',
+                '[]', NULL, NULL, 'queued', ?11, ?11
+             )",
+            params![
+                p.job_id,
+                p.platform.as_str(),
+                p.external_job_id,
+                p.template_id,
+                p.proposal_text,
+                ExecutionMode::QuickApply.as_str(),
+                p.suggested_bid,
+                p.currency,
+                p.request_id,
+                expires_str,
+                now_str,
+            ],
+        )?;
+        let id = tx.last_insert_rowid();
+
+        if p.mark_job_read {
+            tx.execute(
+                "UPDATE jobs SET is_read = 1 WHERE id = ?1",
+                params![p.job_id],
+            )?;
+        }
+
+        let created = tx.query_row(
+            "SELECT id, job_id, platform, external_job_id, system_prompt_id, template_id,
+                    prompt_template_id, draft_text, model_name, execution_mode, provider,
+                    prompt_snapshot, suggested_bid, suggested_days, currency, request_id,
+                    error_reason, expires_at, user_edited, past_proposal_ids_json,
+                    linter_flags_json, persona_id, persona_name, status, created_at, updated_at
+             FROM drafts WHERE id = ?1",
+            params![id],
+            row_to_draft,
+        )?;
+        tx.commit()?;
+        Ok(QueueQuickApplyResult::Queued(created))
+    }
+
+    /// Transitions a `queued` draft to a terminal Quick Apply outcome (`prefilled`, `failed`, or
+    /// `expired`). Never overwrites already-terminal `superseded`, `expired`, `prefilled`, or
+    /// `failed` rows. Returns `true` if a row was updated.
+    pub fn apply_quick_apply_outcome(
+        &self,
+        request_id: &str,
+        status: DraftStatus,
+        error_reason: Option<&str>,
+        now: DateTime<Utc>,
+    ) -> Result<bool, StorageError> {
+        if !matches!(
+            status,
+            DraftStatus::Prefilled | DraftStatus::Failed | DraftStatus::Expired
+        ) {
+            return Err(StorageError::Validation(format!(
+                "Invalid Quick Apply terminal status: {}",
+                status.as_str()
+            )));
+        }
+        let now_str = format_utc_secs(now);
+        let conn = self.conn.lock().expect("desktop db mutex poisoned");
+        let changed = conn.execute(
+            "UPDATE drafts
+             SET status = ?1, error_reason = ?2, updated_at = ?3
+             WHERE request_id = ?4 AND status = 'queued'",
+            params![status.as_str(), error_reason, now_str, request_id],
+        )?;
+        Ok(changed > 0)
+    }
+}
