@@ -1,13 +1,14 @@
 use crate::desktop_store::{
     get_quiet_hours_conn, get_sync_state_conn, list_filter_profiles_conn, reevaluate_all_jobs_conn,
 };
+use crate::quick_apply_store::{get_quick_apply_settings_conn, set_quick_apply_settings_conn};
 use crate::{DesktopStore, ServerStore, StorageError};
 use chrono::{DateTime, Duration, Utc};
 use radar_core::{
     AutoVacuumMode, BackupResult, CleanupPreview, CleanupResult, FilterProfile,
-    MAX_SETTINGS_IMPORT_BYTES, Platform, PlatformPreferenceExport, SETTINGS_EXPORT_SCHEMA_VERSION,
-    SettingsExport, SettingsImportMode, SettingsImportPreview, SettingsImportResult,
-    format_utc_secs, truncate_utc_secs, validate_hhmm_pair,
+    MAX_SETTINGS_IMPORT_BYTES, Platform, PlatformPreferenceExport, QuickApplyPricingConfig,
+    SETTINGS_EXPORT_SCHEMA_VERSION, SettingsExport, SettingsImportMode, SettingsImportPreview,
+    SettingsImportResult, format_utc_secs, truncate_utc_secs, validate_hhmm_pair,
 };
 use rusqlite::{Connection, params};
 use std::collections::HashSet;
@@ -453,6 +454,7 @@ impl DesktopStore {
         let sync = get_sync_state_conn(&conn)?;
         let quiet_hours_config = get_quiet_hours_conn(&conn)?;
         let filter_profiles = list_filter_profiles_conn(&conn)?;
+        let quick_apply_cfg = get_quick_apply_settings_conn(&conn)?;
 
         let mut stmt = conn.prepare_cached(
             "SELECT platform, enabled, alerts_muted FROM platform_preferences ORDER BY platform ASC",
@@ -482,6 +484,8 @@ impl DesktopStore {
             monitoring_mode: sync.monitoring_mode,
             platform_preferences,
             filter_profiles,
+            price_position_pct: quick_apply_cfg.price_position_pct,
+            extra_days: quick_apply_cfg.extra_days,
         })
     }
 
@@ -570,6 +574,15 @@ impl DesktopStore {
                 ],
             )?;
         }
+
+        // Persist Quick Apply pricing/delivery defaults clamped to 0..=100 and 0..=90 (#32).
+        set_quick_apply_settings_conn(
+            &tx,
+            QuickApplyPricingConfig {
+                price_position_pct: export.price_position_pct,
+                extra_days: export.extra_days,
+            },
+        )?;
 
         // Reset `proposal_sync_state` on import so stale cursors cannot break #13 syncing.
         reset_proposal_sync_state_conn(&tx)?;

@@ -1,7 +1,7 @@
 use chrono::{Duration, TimeZone, Utc};
 use radar_core::{
     DEFAULT_TEMPLATE_MAX_CHARS, DetailFetchStatus, DraftStatus, JobSource, NotificationState,
-    Platform, ScrapedJob, ServerJob, TemplateMatchReason,
+    Platform, QuickApplyPricingConfig, ScrapedJob, ServerJob, TemplateMatchReason,
 };
 use radar_storage::{
     DesktopStore, QueueQuickApplyDraftParams, QueueQuickApplyResult, StorageError,
@@ -105,7 +105,7 @@ fn v10_to_v11_migration_backfills_normalized_categories_and_creates_partial_uniq
     let version: i64 = verify
         .query_row("PRAGMA user_version;", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 11);
+    assert_eq!(version, 12);
     for idx in [
         "idx_default_templates_single_default",
         "idx_default_templates_normalized_category",
@@ -214,6 +214,7 @@ fn template_crud_auto_default_uniqueness_resolution_and_delete_behavior() {
             template_id: Some(t2.id),
             proposal_text: t2.body.clone(),
             suggested_bid: Some(120.0),
+            suggested_days: Some(9),
             currency: Some("USD".into()),
             request_id: "req-del-tpl".into(),
             now,
@@ -226,6 +227,7 @@ fn template_crud_auto_default_uniqueness_resolution_and_delete_behavior() {
         panic!("expected queued draft");
     };
     assert_eq!(draft.template_id, Some(t2.id));
+    assert_eq!(draft.suggested_days, Some(9));
 
     store.delete_default_template(t2.id).unwrap();
     let remaining = store.list_default_templates().unwrap();
@@ -255,6 +257,7 @@ fn begin_immediate_supersede_respects_user_edited_leaves_is_applied_and_guards_t
             template_id: None,
             proposal_text: "First text".into(),
             suggested_bid: Some(120.0),
+            suggested_days: Some(9),
             currency: Some("USD".into()),
             request_id: "req-1".into(),
             now: t0,
@@ -280,6 +283,7 @@ fn begin_immediate_supersede_respects_user_edited_leaves_is_applied_and_guards_t
             template_id: None,
             proposal_text: "Second text".into(),
             suggested_bid: Some(120.0),
+            suggested_days: Some(9),
             currency: Some("USD".into()),
             request_id: "req-2".into(),
             now: t1,
@@ -332,6 +336,7 @@ fn begin_immediate_supersede_respects_user_edited_leaves_is_applied_and_guards_t
             template_id: None,
             proposal_text: "Overwrite text".into(),
             suggested_bid: Some(120.0),
+            suggested_days: Some(9),
             currency: Some("USD".into()),
             request_id: "req-3".into(),
             now: t1 + Duration::seconds(30),
@@ -355,5 +360,62 @@ fn begin_immediate_supersede_respects_user_edited_leaves_is_applied_and_guards_t
     assert_eq!(
         all.iter().find(|d| d.id == d2.id).unwrap().status,
         DraftStatus::Expired
+    );
+}
+
+#[test]
+fn v11_to_v12_quick_apply_settings_defaults_and_clamping() {
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("legacy_v11.db");
+    {
+        let _store = DesktopStore::open(&db_path).unwrap();
+    }
+    let conn = Connection::open(&db_path).unwrap();
+    conn.execute_batch(
+        "DROP TABLE IF EXISTS quick_apply_settings;
+         PRAGMA user_version = 11;",
+    )
+    .unwrap();
+    drop(conn);
+
+    // Migrated DB starts at defaults (0, 0) and advances to user_version = 12.
+    let store = DesktopStore::open(&db_path).unwrap();
+    assert_eq!(
+        store.get_quick_apply_settings().unwrap(),
+        QuickApplyPricingConfig {
+            price_position_pct: 0,
+            extra_days: 0,
+        }
+    );
+    let verify = Connection::open(&db_path).unwrap();
+    let version: i64 = verify
+        .query_row("PRAGMA user_version;", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(version, 12);
+
+    // Clamping on save.
+    let saved = store
+        .set_quick_apply_settings(QuickApplyPricingConfig {
+            price_position_pct: 180,
+            extra_days: 200,
+        })
+        .unwrap();
+    assert_eq!(saved.price_position_pct, 100);
+    assert_eq!(saved.extra_days, 90);
+    assert_eq!(store.get_quick_apply_settings().unwrap(), saved);
+
+    // Clamping on load if raw out-of-range values were written directly to SQLite.
+    verify
+        .execute(
+            "UPDATE quick_apply_settings SET price_position_pct = -15, extra_days = 999 WHERE id = 1",
+            [],
+        )
+        .unwrap();
+    assert_eq!(
+        store.get_quick_apply_settings().unwrap(),
+        QuickApplyPricingConfig {
+            price_position_pct: 0,
+            extra_days: 90,
+        }
     );
 }

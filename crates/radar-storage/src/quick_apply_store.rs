@@ -2,9 +2,9 @@ use crate::proposal_store::row_to_draft;
 use crate::{DesktopStore, StorageError, ensure_column, parse_dt};
 use chrono::{DateTime, Utc};
 use radar_core::{
-    DefaultTemplate, DraftStatus, ExecutionMode, Platform, ProposalDraft, ResolvedDefaultTemplate,
-    TemplateMatchReason, format_utc_secs, job_category_lookup_keys, normalize_template_category,
-    validate_default_template,
+    DefaultTemplate, DraftStatus, ExecutionMode, Platform, ProposalDraft, QuickApplyPricingConfig,
+    ResolvedDefaultTemplate, TemplateMatchReason, format_utc_secs, job_category_lookup_keys,
+    normalize_template_category, validate_default_template,
 };
 use rusqlite::{Connection, ErrorCode, OptionalExtension, TransactionBehavior, params};
 use std::collections::HashSet;
@@ -18,6 +18,7 @@ pub struct QueueQuickApplyDraftParams {
     pub template_id: Option<i64>,
     pub proposal_text: String,
     pub suggested_bid: Option<f64>,
+    pub suggested_days: Option<u32>,
     pub currency: Option<String>,
     pub request_id: String,
     pub now: DateTime<Utc>,
@@ -128,6 +129,61 @@ pub(crate) fn migrate_v10_to_v11(conn: &mut Connection) -> Result<(), StorageErr
     Ok(())
 }
 
+/// Additive `v11 -> v12` migration creating the singleton `quick_apply_settings` table (`#32`, ADR 0001).
+pub(crate) fn migrate_v11_to_v12(conn: &mut Connection) -> Result<(), StorageError> {
+    let version: i64 = conn.query_row("PRAGMA user_version;", [], |r| r.get(0))?;
+    if version >= 12 {
+        return Ok(());
+    }
+    let tx = conn.transaction()?;
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS quick_apply_settings (
+             id INTEGER PRIMARY KEY CHECK (id = 1),
+             price_position_pct INTEGER NOT NULL DEFAULT 0,
+             extra_days INTEGER NOT NULL DEFAULT 0
+         );
+         INSERT OR IGNORE INTO quick_apply_settings (id, price_position_pct, extra_days)
+         VALUES (1, 0, 0);",
+    )?;
+    tx.pragma_update(None, "user_version", 12_i64)?;
+    tx.commit()?;
+    Ok(())
+}
+
+pub(crate) fn get_quick_apply_settings_conn(
+    conn: &Connection,
+) -> Result<QuickApplyPricingConfig, StorageError> {
+    let row: Option<(i64, i64)> = conn
+        .query_row(
+            "SELECT price_position_pct, extra_days FROM quick_apply_settings WHERE id = 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let (pct, extra) = row.unwrap_or((0, 0));
+    Ok(QuickApplyPricingConfig {
+        price_position_pct: pct.clamp(0, i64::from(radar_core::PRICE_POSITION_PCT_MAX)) as u8,
+        extra_days: extra.clamp(0, i64::from(radar_core::EXTRA_DAYS_MAX)) as u16,
+    })
+}
+
+pub(crate) fn set_quick_apply_settings_conn(
+    conn: &Connection,
+    cfg: QuickApplyPricingConfig,
+) -> Result<QuickApplyPricingConfig, StorageError> {
+    let clamped = cfg.clamped();
+    conn.execute(
+        "INSERT INTO quick_apply_settings (id, price_position_pct, extra_days)
+         VALUES (1, ?1, ?2)
+         ON CONFLICT(id) DO UPDATE SET price_position_pct = ?1, extra_days = ?2",
+        params![
+            i64::from(clamped.price_position_pct),
+            i64::from(clamped.extra_days)
+        ],
+    )?;
+    Ok(clamped)
+}
+
 fn map_template_sqlite_err(err: rusqlite::Error) -> StorageError {
     if let rusqlite::Error::SqliteFailure(sqlite_err, ref msg) = err
         && sqlite_err.code == ErrorCode::ConstraintViolation
@@ -172,6 +228,21 @@ fn clean_optional_category(raw: Option<&str>) -> Option<String> {
 }
 
 impl DesktopStore {
+    // --- `#32` Singleton Quick Apply Pricing & Delivery Settings ---
+
+    pub fn get_quick_apply_settings(&self) -> Result<QuickApplyPricingConfig, StorageError> {
+        let conn = self.conn.lock().expect("desktop db mutex poisoned");
+        get_quick_apply_settings_conn(&conn)
+    }
+
+    pub fn set_quick_apply_settings(
+        &self,
+        cfg: QuickApplyPricingConfig,
+    ) -> Result<QuickApplyPricingConfig, StorageError> {
+        let conn = self.conn.lock().expect("desktop db mutex poisoned");
+        set_quick_apply_settings_conn(&conn, cfg)
+    }
+
     // --- `#19` Static Quick Apply Templates (`default_templates`) CRUD ---
 
     pub fn list_default_templates(&self) -> Result<Vec<DefaultTemplate>, StorageError> {
@@ -456,9 +527,9 @@ impl DesktopStore {
              ) VALUES (
                 ?1, ?2, ?3, NULL, ?4,
                 NULL, ?5, NULL, ?6, 'extension',
-                NULL, ?7, NULL, ?8, ?9,
-                NULL, ?10, 0, '[]',
-                '[]', NULL, NULL, 'queued', ?11, ?11
+                NULL, ?7, ?8, ?9, ?10,
+                NULL, ?11, 0, '[]',
+                '[]', NULL, NULL, 'queued', ?12, ?12
              )",
             params![
                 p.job_id,
@@ -468,6 +539,7 @@ impl DesktopStore {
                 p.proposal_text,
                 ExecutionMode::QuickApply.as_str(),
                 p.suggested_bid,
+                p.suggested_days.map(i64::from),
                 p.currency,
                 p.request_id,
                 expires_str,

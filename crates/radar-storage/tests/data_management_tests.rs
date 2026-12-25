@@ -79,6 +79,11 @@ fn settings_export_import_omits_secrets_server_url_and_resets_proposal_sync_stat
         end_eet: "06:30".into(),
     })
     .unwrap();
+    src.set_quick_apply_settings(radar_core::QuickApplyPricingConfig {
+        price_position_pct: 50,
+        extra_days: 4,
+    })
+    .unwrap();
     src.create_filter_profile(&make_profile(0, "Rust Jobs", "rust"))
         .unwrap();
 
@@ -159,6 +164,28 @@ fn settings_export_import_omits_secrets_server_url_and_resets_proposal_sync_stat
         .unwrap();
     assert!(!khamsat.enabled);
     assert!(nafezly.alerts_muted);
+
+    assert_eq!(
+        dst.get_quick_apply_settings().unwrap(),
+        radar_core::QuickApplyPricingConfig {
+            price_position_pct: 50,
+            extra_days: 4,
+        }
+    );
+
+    // Out-of-range imported values clamp cleanly to 0..=100 and 0..=90.
+    let mut unclamped = parsed;
+    unclamped.price_position_pct = 150;
+    unclamped.extra_days = 120;
+    dst.import_settings(&unclamped, SettingsImportMode::Merge)
+        .unwrap();
+    assert_eq!(
+        dst.get_quick_apply_settings().unwrap(),
+        radar_core::QuickApplyPricingConfig {
+            price_position_pct: 100,
+            extra_days: 90,
+        }
+    );
 
     // Verify proposal_sync_state was completely reset so stale cursors cannot break #13.
     let conn = Connection::open(&dst_path).unwrap();
