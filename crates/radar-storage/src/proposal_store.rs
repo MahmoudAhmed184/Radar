@@ -482,7 +482,7 @@ fn recompute_job_is_applied(conn: &Connection, job_id: i64) -> Result<(), Storag
 }
 
 /// Automatically links any unlinked proposals matching `(platform, external_id)` when a new job
-/// row is inserted into `jobs` (server sync, local fallback, or SignalR). Merges any non-empty
+/// row is inserted into `jobs` (server sync or local fallback). Merges any non-empty
 /// `proposals.notes` into `jobs.notes` per ADR 0001 C11 and clears `proposals.notes = NULL`.
 /// Returns `(is_applied, merged_job_notes)`.
 pub(crate) fn auto_link_proposals_for_new_job(

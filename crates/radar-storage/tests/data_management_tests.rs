@@ -63,8 +63,6 @@ fn settings_export_import_omits_secrets_server_url_and_resets_proposal_sync_stat
     let dir = tempdir().unwrap();
     let src = DesktopStore::open(dir.path().join("src.db")).unwrap();
     src.set_server_base_url("http://100.64.9.9:8787").unwrap();
-    src.set_signalr_server_url("http://100.64.9.8:9999")
-        .unwrap();
     src.set_bridge_pinned_origin(Some("chrome-extension://secret-origin"))
         .unwrap();
     src.set_theme_mode(ThemeMode::Dark).unwrap();
@@ -104,8 +102,6 @@ fn settings_export_import_omits_secrets_server_url_and_resets_proposal_sync_stat
     for forbidden in [
         "server_base_url",
         "100.64.9.9",
-        "signalr_server_url",
-        "100.64.9.8",
         "bridge_pinned_origin",
         "secret-origin",
         "proposal_sync_state",

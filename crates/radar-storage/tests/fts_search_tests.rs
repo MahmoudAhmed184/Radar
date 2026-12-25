@@ -533,7 +533,6 @@ fn pre_migration_v4_database_backfills_and_triggers_stay_in_sync() {
             CREATE TABLE sync_state (
                 id INTEGER PRIMARY KEY CHECK (id = 1),
                 server_base_url TEXT NOT NULL DEFAULT 'http://100.64.0.1:8787',
-                signalr_server_url TEXT NOT NULL DEFAULT '',
                 monitoring_mode TEXT NOT NULL DEFAULT 'radar',
                 local_paused INTEGER NOT NULL DEFAULT 0,
                 local_window_start_eet TEXT NOT NULL DEFAULT '00:00',

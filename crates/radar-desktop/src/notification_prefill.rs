@@ -139,13 +139,13 @@ fn format_prefill_failure_guidance(
         AutofillDispatchOutcome::Disconnected { reason, .. } => (
             "Prefill failed — bridge disconnected".to_string(),
             format!(
-                "{reason} Check Settings → Drafting to reconnect the browser bridge.{fallback_suffix}"
+                "{reason} Check Settings → Connections to reconnect the browser bridge.{fallback_suffix}"
             ),
         ),
         AutofillDispatchOutcome::Expired { reason, .. } => (
             "Prefill timed out".to_string(),
             format!(
-                "{reason} Confirm Radar Companion is connected in Settings → Drafting.{fallback_suffix}"
+                "{reason} Confirm Radar Companion is connected in Settings → Connections.{fallback_suffix}"
             ),
         ),
         AutofillDispatchOutcome::Rejected {
@@ -358,7 +358,7 @@ pub fn handle_notification_prefill(
     let outcome = if !deps.bridge_enabled {
         AutofillDispatchOutcome::Disconnected {
             request_id: req.request_id.clone(),
-            reason: "Browser bridge is disabled in Settings → Drafting.".to_string(),
+            reason: "Browser bridge is disabled in Settings → Connections.".to_string(),
         }
     } else {
         deps.transport.dispatch_autofill(&req)

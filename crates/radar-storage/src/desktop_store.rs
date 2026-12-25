@@ -63,7 +63,6 @@ pub struct PlatformPreference {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SyncState {
     pub server_base_url: String,
-    pub signalr_server_url: String,
     pub monitoring_mode: MonitoringMode,
     pub local_paused: bool,
     pub local_window_start_eet: String,
@@ -353,6 +352,7 @@ impl DesktopStore {
         crate::persona_store::migrate_v15_to_v16(&mut conn)?;
         crate::scoring_store::migrate_v16_to_v17(&mut conn)?;
         crate::consent_store::migrate_v17_to_v18(&mut conn)?;
+        migrate_v18_to_v19(&mut conn)?;
         crate::analytics::normalize_job_timestamps(&mut conn)?;
 
         Ok(Self {
@@ -1060,15 +1060,6 @@ impl DesktopStore {
         Ok(())
     }
 
-    pub fn set_signalr_server_url(&self, url: &str) -> Result<(), StorageError> {
-        let conn = self.conn.lock().expect("desktop db mutex poisoned");
-        conn.execute(
-            "UPDATE sync_state SET signalr_server_url = ?1 WHERE id = 1",
-            params![url.trim().trim_end_matches('/')],
-        )?;
-        Ok(())
-    }
-
     pub fn set_monitoring_mode(&self, mode: MonitoringMode) -> Result<(), StorageError> {
         let mut conn = self.conn.lock().expect("desktop db mutex poisoned");
         let tx = conn.transaction()?;
@@ -1523,11 +1514,11 @@ impl DesktopStore {
 }
 
 /// Additive transactional migration `v3 -> v4` (ADR 0001 Shared Contract #5 & issue #15):
-/// - Adds `monitoring_mode`, `signalr_server_url`, `local_paused`, `local_window_start_eet`,
+/// - Adds `monitoring_mode`, `local_paused`, `local_window_start_eet`,
 ///   `local_window_end_eet`, and `last_event_seq_id` to `sync_state`.
 /// - Splits legacy `local_fallback_config` into global `platform_preferences` and mode-scoped
-///   `local_scraper_state`, copying existing rows under `mode = 'radar'`, seeding `signalr` with
-///   `local_ip = 0`, and seeding `local` with `local_ip = 1` for all four platforms.
+///   `local_scraper_state`, copying existing rows under `mode = 'radar'` and seeding `local` with
+///   `local_ip = 1` for all four platforms.
 /// - Drops superseded `local_fallback_config`.
 fn migrate_v3_to_v4(conn: &mut Connection) -> Result<(), StorageError> {
     let version: i64 = conn.query_row("PRAGMA user_version;", [], |r| r.get(0))?;
@@ -1540,10 +1531,6 @@ fn migrate_v3_to_v4(conn: &mut Connection) -> Result<(), StorageError> {
         (
             "monitoring_mode",
             "ALTER TABLE sync_state ADD COLUMN monitoring_mode TEXT NOT NULL DEFAULT 'radar'",
-        ),
-        (
-            "signalr_server_url",
-            "ALTER TABLE sync_state ADD COLUMN signalr_server_url TEXT NOT NULL DEFAULT ''",
         ),
         (
             "local_paused",
@@ -1618,7 +1605,6 @@ fn migrate_v3_to_v4(conn: &mut Connection) -> Result<(), StorageError> {
         )?;
         for (mode, default_local_ip) in [
             (MonitoringMode::Radar, 0_i64),
-            (MonitoringMode::SignalR, 0_i64),
             (MonitoringMode::Local, 1_i64),
         ] {
             tx.execute(
@@ -1918,6 +1904,46 @@ fn migrate_v9_to_v10(conn: &mut Connection) -> Result<(), StorageError> {
     Ok(())
 }
 
+/// Drops the removed remote-hub monitoring mode column and rows from existing v4–v18 databases.
+fn migrate_v18_to_v19(conn: &mut Connection) -> Result<(), StorageError> {
+    let version: i64 = conn.query_row("PRAGMA user_version;", [], |r| r.get(0))?;
+    if version >= 19 {
+        return Ok(());
+    }
+
+    let tx = conn.transaction()?;
+    let legacy_col = "signalr_server_url";
+    let legacy_mode = "signalr";
+    let has_legacy_col: bool = {
+        let mut stmt = tx.prepare("PRAGMA table_info(sync_state)")?;
+        let cols: Vec<String> = stmt
+            .query_map([], |r| r.get::<_, String>(1))?
+            .collect::<Result<_, _>>()?;
+        cols.iter().any(|c| c == legacy_col)
+    };
+    if has_legacy_col {
+        tx.execute(
+            &format!("ALTER TABLE sync_state DROP COLUMN {legacy_col}"),
+            [],
+        )?;
+    }
+    tx.execute(
+        "UPDATE sync_state SET monitoring_mode = 'radar' WHERE monitoring_mode = ?1",
+        params![legacy_mode],
+    )?;
+    tx.execute(
+        "DELETE FROM local_scraper_state WHERE mode = ?1",
+        params![legacy_mode],
+    )?;
+    tx.execute(
+        "UPDATE jobs SET source = 'server' WHERE source = ?1",
+        params![legacy_mode],
+    )?;
+    tx.pragma_update(None, "user_version", 19_i64)?;
+    tx.commit()?;
+    Ok(())
+}
+
 fn update_job_searchable_text_conn(
     conn: &Connection,
     job_id: i64,
@@ -2052,25 +2078,24 @@ fn query_jobs_conn(
 }
 pub(crate) fn get_sync_state_conn(conn: &Connection) -> Result<SyncState, StorageError> {
     let mut stmt = conn.prepare_cached(
-        "SELECT server_base_url, signalr_server_url, monitoring_mode, local_paused,
+        "SELECT server_base_url, monitoring_mode, local_paused,
                 local_window_start_eet, local_window_end_eet,
                 last_synced_seq_id, last_event_seq_id, alerts_paused, sidebar_collapsed, theme_mode
          FROM sync_state WHERE id = 1",
     )?;
     stmt.query_row([], |r| {
-        let mode_raw: String = r.get(2)?;
-        let theme_raw: String = r.get(10)?;
+        let mode_raw: String = r.get(1)?;
+        let theme_raw: String = r.get(9)?;
         Ok(SyncState {
             server_base_url: r.get(0)?,
-            signalr_server_url: r.get(1)?,
             monitoring_mode: MonitoringMode::from_str(&mode_raw).unwrap_or(MonitoringMode::Radar),
-            local_paused: r.get::<_, i64>(3)? != 0,
-            local_window_start_eet: r.get(4)?,
-            local_window_end_eet: r.get(5)?,
-            last_synced_seq_id: r.get(6)?,
-            last_event_seq_id: r.get(7)?,
-            alerts_paused: r.get::<_, i64>(8)? != 0,
-            sidebar_collapsed: r.get::<_, i64>(9)? != 0,
+            local_paused: r.get::<_, i64>(2)? != 0,
+            local_window_start_eet: r.get(3)?,
+            local_window_end_eet: r.get(4)?,
+            last_synced_seq_id: r.get(5)?,
+            last_event_seq_id: r.get(6)?,
+            alerts_paused: r.get::<_, i64>(7)? != 0,
+            sidebar_collapsed: r.get::<_, i64>(8)? != 0,
             theme_mode: ThemeMode::from_str(&theme_raw).unwrap_or(ThemeMode::Auto),
         })
     })

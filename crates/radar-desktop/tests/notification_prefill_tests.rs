@@ -415,7 +415,7 @@ fn prefill_handler_surfaces_actionable_notifications_and_fallbacks_on_bridge_fai
             },
             true,
             "bridge disconnected",
-            "Settings → Drafting",
+            "Settings → Connections",
         ),
         (
             "expired",
@@ -425,7 +425,7 @@ fn prefill_handler_surfaces_actionable_notifications_and_fallbacks_on_bridge_fai
             },
             true,
             "timed out",
-            "Settings → Drafting",
+            "Settings → Connections",
         ),
         (
             "permission_required_tab_already_open",

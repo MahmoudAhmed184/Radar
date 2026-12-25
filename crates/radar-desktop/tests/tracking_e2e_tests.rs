@@ -218,7 +218,6 @@ async fn reconnect_coalesces_missed_high_signal_events_and_respects_quiet_hours(
         seq_before
     );
     assert!(engine.should_poll_tracked_locally(MonitoringMode::Local, Platform::Mostaql));
-    assert!(engine.should_poll_tracked_locally(MonitoringMode::SignalR, Platform::Mostaql));
     assert!(!engine.should_poll_tracked_locally(MonitoringMode::Radar, Platform::Mostaql));
 
     // Quiet Hours suppress popup with no replay.

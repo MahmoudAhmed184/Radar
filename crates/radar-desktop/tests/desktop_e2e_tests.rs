@@ -1931,14 +1931,6 @@ async fn detail_refresh_source_mode_matrix_and_sse_upsert_preserve_state() {
         resolve_detail_refresh_route(MonitoringMode::Local, true),
         DetailRefreshRoute::Local
     );
-    assert_eq!(
-        resolve_detail_refresh_route(MonitoringMode::SignalR, true),
-        DetailRefreshRoute::Local
-    );
-    assert!(matches!(
-        resolve_detail_refresh_route(MonitoringMode::SignalR, false),
-        DetailRefreshRoute::Unsupported(_)
-    ));
 
     struct CountingDetailTransport(AtomicUsize);
     impl HttpTransport for CountingDetailTransport {
@@ -2030,29 +2022,20 @@ async fn detail_refresh_source_mode_matrix_and_sse_upsert_preserve_state() {
     }
     assert_eq!(server_transport.0.load(Ordering::SeqCst), 1);
 
-    // 2. SignalR mode without Local IP returns Unsupported with zero outbound requests.
-    engine.set_monitoring_mode(MonitoringMode::SignalR).unwrap();
-    match engine.refresh_job_detail(Platform::Nafezly, "902").await {
-        DesktopRefreshOutcome::Unsupported(_) => {}
-        other => panic!("expected Unsupported in SignalR without Local IP, got {other:?}"),
-    }
-    assert_eq!(server_transport.0.load(Ordering::SeqCst), 1);
-    assert_eq!(local_transport.0.load(Ordering::SeqCst), 0);
-
-    // 3. SignalR mode WITH Local IP enabled runs locally after cooldown expires.
+    // 2. Radar mode WITH Local IP enabled runs locally after cooldown expires.
     clock.set(day + chrono::Duration::seconds(90));
     desk_store
-        .set_local_scraper_enabled(MonitoringMode::SignalR, Platform::Nafezly, true)
+        .set_local_scraper_enabled(MonitoringMode::Radar, Platform::Nafezly, true)
         .unwrap();
     match engine.refresh_job_detail(Platform::Nafezly, "902").await {
         DesktopRefreshOutcome::Refreshed(job) => {
             assert_eq!(job.detail_status, DetailFetchStatus::Ready);
         }
-        other => panic!("expected local Refreshed in SignalR with Local IP, got {other:?}"),
+        other => panic!("expected local Refreshed in Radar with Local IP, got {other:?}"),
     }
     assert_eq!(local_transport.0.load(Ordering::SeqCst), 1);
 
-    // 4. Local-only mode runs locally and respects quiet hours -> Deferred.
+    // 3. Local-only mode runs locally and respects quiet hours -> Deferred.
     engine.set_monitoring_mode(MonitoringMode::Local).unwrap();
     clock.set(Utc.with_ymd_and_hms(2026, 12, 23, 22, 30, 0).unwrap()); // 00:30 Cairo quiet hours
     match engine.refresh_job_detail(Platform::Nafezly, "902").await {
@@ -2091,7 +2074,7 @@ async fn detail_refresh_source_mode_matrix_and_sse_upsert_preserve_state() {
 }
 
 #[tokio::test]
-async fn local_mode_restart_suppresses_outage_gap_while_in_session_stall_warns_and_signalr_disables_it()
+async fn local_mode_restart_suppresses_outage_gap_while_in_session_stall_warns()
  {
     struct Repeat304Transport;
     impl HttpTransport for Repeat304Transport {
@@ -2167,32 +2150,4 @@ async fn local_mode_restart_suppresses_outage_gap_while_in_session_stall_warns_a
             .kind,
         radar_core::CoverageGapKind::OutageGap
     );
-
-    // 3. SignalR mode disables outage gap check even after a multi-hour stall.
-    engine.set_monitoring_mode(MonitoringMode::SignalR).unwrap();
-    store
-        .set_local_scraper_enabled(MonitoringMode::SignalR, Platform::Khamsat, true)
-        .unwrap();
-    let mut sig_prior = radar_core::PlatformHealth::new(Platform::Khamsat);
-    sig_prior.status = radar_core::HealthStatus::Healthy;
-    sig_prior.last_success_at = Some(t0 - chrono::Duration::hours(4));
-    store
-        .save_local_scraper_health(MonitoringMode::SignalR, &sig_prior)
-        .unwrap();
-    engine
-        .poll_local_scraper_once(MonitoringMode::SignalR, Platform::Khamsat)
-        .await
-        .unwrap();
-    clock.set(t0 + chrono::Duration::hours(1));
-    engine
-        .poll_local_scraper_once(MonitoringMode::SignalR, Platform::Khamsat)
-        .await
-        .unwrap();
-    let after_sig = store
-        .list_local_scraper_state(MonitoringMode::SignalR)
-        .unwrap()
-        .into_iter()
-        .find(|e| e.platform == Platform::Khamsat)
-        .unwrap();
-    assert!(after_sig.health.unacknowledged_coverage_warning().is_none());
 }

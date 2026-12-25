@@ -286,7 +286,7 @@ pub fn parse_gemini_response(body: &str) -> Result<GeminiResponse, GeminiError> 
                 GeminiErrorCategory::MaxTokens,
                 Some(200),
                 Some(upper),
-                "Gemini hit maxOutputTokens before producing proposal text. Increase maxOutputTokens in Settings -> Drafting.",
+                "Gemini hit maxOutputTokens before producing proposal text. Increase maxOutputTokens in Settings -> Connections.",
             ));
         }
         if upper == "MAX_TOKENS" && !output.is_empty() {
@@ -294,7 +294,7 @@ pub fn parse_gemini_response(body: &str) -> Result<GeminiResponse, GeminiError> 
                 GeminiErrorCategory::MaxTokens,
                 Some(200),
                 Some(upper),
-                "Gemini hit maxOutputTokens and stopped early. Increase maxOutputTokens in Settings -> Drafting.",
+                "Gemini hit maxOutputTokens and stopped early. Increase maxOutputTokens in Settings -> Connections.",
             ));
         }
     }
@@ -324,7 +324,7 @@ pub async fn generate_with_gemini(
             GeminiErrorCategory::Authentication,
             None,
             None,
-            "Gemini API key is missing. Add it in Settings -> Drafting.",
+            "Gemini API key is missing. Add it in Settings -> Connections.",
         ));
     }
     if req.model_id.trim().is_empty() {

@@ -1344,7 +1344,7 @@ async fn coverage_gap_outage_threshold_and_suppression_rules() {
         .await;
     assert!(r_after_dis.coverage_warning.is_none());
 
-    // 5. Explicit check_outage_gap = false (SignalR / local restart) suppresses outage warning.
+    // 5. Explicit check_outage_gap = false (local restart) suppresses outage warning.
     clock.advance(ChronoDuration::hours(3));
     let r_suppressed = engine
         .poll_platform_with_coverage(

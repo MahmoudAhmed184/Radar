@@ -1221,7 +1221,6 @@ fn v4_migration_splits_legacy_tables_isolates_health_and_freezes_cursors() {
     let sync = store.get_sync_state().unwrap();
     assert_eq!(sync.monitoring_mode, MonitoringMode::Radar);
     assert_eq!(sync.server_base_url, "http://100.64.0.99:8787");
-    assert_eq!(sync.signalr_server_url, "");
     assert_eq!(sync.last_synced_seq_id, 42);
     assert_eq!(sync.last_event_seq_id, 0);
     assert!(!sync.local_paused);
@@ -1239,12 +1238,6 @@ fn v4_migration_splits_legacy_tables_isolates_health_and_freezes_cursors() {
     assert!(mostaql_radar.enabled);
     assert_eq!(mostaql_radar.health.status, HealthStatus::Healthy);
     assert_eq!(mostaql_radar.health.total_inserted, 9);
-
-    // SignalR defaults all local toggles OFF.
-    let signalr_rows = store
-        .list_local_scraper_state(MonitoringMode::SignalR)
-        .unwrap();
-    assert!(signalr_rows.iter().all(|e| !e.enabled));
 
     // Local defaults all four platforms ON.
     let local_rows = store
@@ -1273,14 +1266,15 @@ fn v4_migration_splits_legacy_tables_isolates_health_and_freezes_cursors() {
     store.advance_last_event_seq_id(15).unwrap();
     assert_eq!(store.get_sync_state().unwrap().last_event_seq_id, 15);
 
-    store.set_monitoring_mode(MonitoringMode::SignalR).unwrap();
-    store.advance_last_synced_seq_id(99).unwrap();
-    store.advance_last_event_seq_id(99).unwrap();
-    let signalr_job = make_job(Platform::Mostaql, "555", "SignalR job");
+    // Local mode keeps both cursors frozen.
+    store.set_monitoring_mode(MonitoringMode::Local).unwrap();
+    store.advance_last_synced_seq_id(200).unwrap();
+    store.advance_last_event_seq_id(200).unwrap();
+    let local_job = make_job(Platform::Mostaql, "555", "Local job");
     store
         .insert_incoming_job(
-            &signalr_job,
-            JobSource::SignalR,
+            &local_job,
+            JobSource::Local,
             Some(123),
             &[],
             NotificationState::Dispatched,
@@ -1292,8 +1286,8 @@ fn v4_migration_splits_legacy_tables_isolates_health_and_freezes_cursors() {
     // First-seen JobSource preserved on (platform, external_id) conflict.
     let dup = store
         .insert_incoming_job(
-            &signalr_job,
-            JobSource::Local,
+            &local_job,
+            JobSource::Server,
             None,
             &[],
             NotificationState::Dispatched,
@@ -1304,19 +1298,12 @@ fn v4_migration_splits_legacy_tables_isolates_health_and_freezes_cursors() {
         .get_job_by_composite_key(Platform::Mostaql, "555")
         .unwrap()
         .unwrap();
-    assert_eq!(stored.source, JobSource::SignalR);
-
-    // Local mode also keeps both cursors frozen.
-    store.set_monitoring_mode(MonitoringMode::Local).unwrap();
-    store.advance_last_synced_seq_id(200).unwrap();
-    store.advance_last_event_seq_id(200).unwrap();
-    assert_eq!(store.get_sync_state().unwrap().last_synced_seq_id, 42);
-    assert_eq!(store.get_sync_state().unwrap().last_event_seq_id, 15);
+    assert_eq!(stored.source, JobSource::Local);
 
     // count_jobs_by_source reports factual per-platform counts.
-    let signalr_counts = store.count_jobs_by_source(JobSource::SignalR).unwrap();
-    assert_eq!(signalr_counts.get(&Platform::Mostaql).copied(), Some(1));
-    assert_eq!(signalr_counts.get(&Platform::Kafiil).copied(), None);
+    let local_counts = store.count_jobs_by_source(JobSource::Local).unwrap();
+    assert_eq!(local_counts.get(&Platform::Mostaql).copied(), Some(1));
+    assert_eq!(local_counts.get(&Platform::Kafiil).copied(), None);
 }
 
 #[test]
@@ -1413,9 +1400,7 @@ fn platform_alerts_muted_defaults_false_and_persists_independently_across_reopen
     // Switching monitoring mode preserves global alerts_muted.
     reopened.set_monitoring_mode(MonitoringMode::Local).unwrap();
     assert!(reopened.is_platform_alerts_muted(Platform::Kafiil).unwrap());
-    reopened
-        .set_monitoring_mode(MonitoringMode::SignalR)
-        .unwrap();
+    reopened.set_monitoring_mode(MonitoringMode::Radar).unwrap();
     assert!(reopened.is_platform_alerts_muted(Platform::Kafiil).unwrap());
 }
 

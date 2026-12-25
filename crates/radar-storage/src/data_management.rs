@@ -621,7 +621,7 @@ fn query_cleanup_preview_conn(
 impl DesktopStore {
     /// Exports non-secret desktop preferences and filter profiles as a versioned `SettingsExport` (#28).
     ///
-    /// Strictly omits `server_base_url`, `signalr_server_url`, all `SecretStore` secrets,
+    /// Strictly omits `server_base_url`, all `SecretStore` secrets,
     /// browser pairing state, `#33` standing consent, and `proposal_sync_state`.
     pub fn export_settings(&self) -> Result<SettingsExport, StorageError> {
         let conn = self.conn.lock().expect("desktop db mutex poisoned");
@@ -694,7 +694,7 @@ impl DesktopStore {
     /// - Replace wipes `filter_profiles` and inserts incoming profiles.
     /// - Overwrites scalar preferences (`theme_mode`, `alerts_paused`, `quiet_hours_config`,
     ///   `monitoring_mode`, `platform_preferences`).
-    /// - Never modifies `server_base_url`, `signalr_server_url`, or any secret/pairing state.
+    /// - Never modifies `server_base_url` or any secret/pairing state.
     /// - Resets `proposal_sync_state` so stale sync cursors cannot break `#13` syncing.
     /// - Atomically re-evaluates `jobs.is_matched` without dispatching notifications.
     pub fn import_settings(
@@ -729,7 +729,7 @@ impl DesktopStore {
             }
         }
 
-        // Update only included scalar preferences (never `server_base_url` / `signalr_server_url`).
+        // Update only included scalar preferences (never `server_base_url`).
         tx.execute(
             "UPDATE sync_state SET theme_mode = ?1, alerts_paused = ?2, monitoring_mode = ?3 WHERE id = 1",
             params![

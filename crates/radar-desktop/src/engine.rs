@@ -1,9 +1,3 @@
-use crate::actions::validate_external_url;
-use crate::signalr_client::{
-    SignalRClientConfig, SignalRConnectionState, SignalRError, SignalREvent, SignalRRecord,
-    connect_and_handshake, fetch_health_hub_path, fetch_providers, jittered_backoff_duration,
-    map_signalr_job_value, negotiate_signalr, parse_signalr_record, split_signalr_records,
-};
 use crate::sync_client::{ServerClient, SyncClientError, validate_server_url};
 use chrono::{DateTime, Utc};
 use eventsource_stream::Eventsource;
@@ -27,7 +21,6 @@ use std::time::Duration;
 use tokio::sync::watch;
 use tokio::task::JoinSet;
 use tracing::{info, warn};
-use wreq::ws::message::Message as WsMessage;
 
 /// Optional UI wake callback notified whenever background sync or local fallback changes state.
 pub type UiWake = Arc<dyn Fn() + Send + Sync>;
@@ -56,11 +49,6 @@ pub fn resolve_detail_refresh_route(
         MonitoringMode::Local => DetailRefreshRoute::Local,
         MonitoringMode::Radar if local_ip_enabled => DetailRefreshRoute::Local,
         MonitoringMode::Radar => DetailRefreshRoute::Server,
-        MonitoringMode::SignalR if local_ip_enabled => DetailRefreshRoute::Local,
-        MonitoringMode::SignalR => DetailRefreshRoute::Unsupported(
-            "SignalR server manages details externally. Enable Local IP for this platform to refresh details locally."
-                .to_string(),
-        ),
     }
 }
 
@@ -97,24 +85,17 @@ struct ConnectionTracker {
     generation: u64,
     monitoring_mode: MonitoringMode,
     state: ServerConnectionState,
-    signalr_state: SignalRConnectionState,
     last_health: Option<ServerHealthSnapshot>,
     status_seq: u64,
     status_message: Option<String>,
 }
 
 impl ConnectionTracker {
-    fn new(monitoring_mode: MonitoringMode, signalr_url: &str) -> Self {
-        let signalr_state = if signalr_url.trim().is_empty() {
-            SignalRConnectionState::NotConfigured
-        } else {
-            SignalRConnectionState::Disconnected
-        };
+    fn new(monitoring_mode: MonitoringMode) -> Self {
         Self {
             generation: 0,
             monitoring_mode,
             state: ServerConnectionState::Disconnected,
-            signalr_state,
             last_health: None,
             status_seq: 0,
             status_message: None,
@@ -128,9 +109,8 @@ impl ConnectionTracker {
 }
 
 /// Desktop background engine coordinating:
-/// - A single active [`MonitoringMode`] (`radar`, `signalr`, or `local`) at any time
+/// - A single active [`MonitoringMode`] (`radar` or `local`) at any time
 /// - `radar`: Catch-up sync, live SSE, remote controls, and optional Local IP fallback
-/// - `signalr`: ASP.NET Core SignalR JSON-v1 over WebSocket and optional Local IP fallback
 /// - `local`: Direct scraping for all four platforms with local pause & Cairo time window
 #[derive(Clone)]
 pub struct DesktopEngine {
@@ -140,7 +120,6 @@ pub struct DesktopEngine {
     sink: Arc<dyn NotificationTraySink>,
     api_client: Option<wreq::Client>,
     sse_client: Option<wreq::Client>,
-    signalr_config: Arc<Mutex<SignalRClientConfig>>,
     local_stagger_step: Arc<Mutex<Duration>>,
     tracker: Arc<Mutex<ConnectionTracker>>,
     quiet_seed: Arc<Mutex<BTreeSet<Platform>>>,
@@ -166,13 +145,9 @@ impl DesktopEngine {
             .as_ref()
             .map(|s| s.monitoring_mode)
             .unwrap_or(MonitoringMode::Radar);
-        let initial_signalr_url = sync
-            .as_ref()
-            .map(|s| s.signalr_server_url.as_str())
-            .unwrap_or("");
         // Reuse `WreqTransport::plain_local()` (`.no_proxy()`) for Tailscale API requests so
         // system HTTP proxy env vars can never hijack desktop <-> server traffic (#29).
-        // SSE/SignalR keep a separate no-proxy client without a total request timeout.
+        // SSE keeps a separate no-proxy client without a total request timeout.
         let api_client = WreqTransport::plain_local().ok().map(|t| t.client());
         let sse_client = wreq::Client::builder()
             .no_proxy()
@@ -186,12 +161,8 @@ impl DesktopEngine {
             sink,
             api_client,
             sse_client,
-            signalr_config: Arc::new(Mutex::new(SignalRClientConfig::default())),
             local_stagger_step: Arc::new(Mutex::new(Duration::from_secs(3))),
-            tracker: Arc::new(Mutex::new(ConnectionTracker::new(
-                initial_mode,
-                initial_signalr_url,
-            ))),
+            tracker: Arc::new(Mutex::new(ConnectionTracker::new(initial_mode))),
             quiet_seed: Arc::new(Mutex::new(BTreeSet::new())),
             local_session_polled: Arc::new(Mutex::new(BTreeSet::new())),
             pending_toasts: Arc::new(Mutex::new(Vec::new())),
@@ -199,17 +170,6 @@ impl DesktopEngine {
             url_changed_tx: Arc::new(url_changed_tx),
             ui_wake: Arc::new(Mutex::new(None)),
         }
-    }
-
-    pub fn set_signalr_client_config(&self, cfg: SignalRClientConfig) {
-        *self.signalr_config.lock().expect("signalr_config mutex") = cfg;
-    }
-
-    pub fn signalr_client_config(&self) -> SignalRClientConfig {
-        self.signalr_config
-            .lock()
-            .expect("signalr_config mutex")
-            .clone()
     }
 
     pub fn set_local_stagger_step(&self, step: Duration) {
@@ -221,14 +181,6 @@ impl DesktopEngine {
             .lock()
             .expect("connection tracker mutex")
             .monitoring_mode
-    }
-
-    pub fn signalr_state(&self) -> SignalRConnectionState {
-        self.tracker
-            .lock()
-            .expect("connection tracker mutex")
-            .signalr_state
-            .clone()
     }
 
     fn server_client(&self, url: impl Into<String>) -> Result<ServerClient, SyncClientError> {
@@ -395,71 +347,18 @@ impl DesktopEngine {
             .lock()
             .expect("local_session_polled mutex")
             .clear();
-        let signalr_url = self
-            .store
-            .get_sync_state()
-            .map(|s| s.signalr_server_url)
-            .unwrap_or_default();
-
         let generation = {
             let mut t = self.tracker.lock().expect("connection tracker mutex");
             t.generation = t.generation.wrapping_add(1);
             t.monitoring_mode = mode;
             t.last_health = None;
             t.state = ServerConnectionState::Disconnected;
-            t.signalr_state = if signalr_url.trim().is_empty() {
-                SignalRConnectionState::NotConfigured
-            } else if mode == MonitoringMode::SignalR {
-                SignalRConnectionState::Connecting { url: signalr_url }
-            } else {
-                SignalRConnectionState::Disconnected
-            };
             t.set_status(format!("Switched mode to {}", mode.display_name()));
             t.generation
         };
         let _ = self.url_changed_tx.send(generation);
         self.notify_ui();
         Ok(generation)
-    }
-
-    /// Validates and persists the SignalR server base URL. An empty URL transitions cleanly to
-    /// `SignalRConnectionState::NotConfigured` with no error callout or reconnect loop.
-    pub fn set_signalr_server_url(&self, raw_url: &str) -> Result<(u64, String), String> {
-        let trimmed = raw_url.trim();
-        if trimmed.is_empty() {
-            self.store
-                .set_signalr_server_url("")
-                .map_err(|e| e.to_string())?;
-            let generation = {
-                let mut t = self.tracker.lock().expect("connection tracker mutex");
-                t.generation = t.generation.wrapping_add(1);
-                t.signalr_state = SignalRConnectionState::NotConfigured;
-                t.set_status("SignalR server not configured".to_string());
-                t.generation
-            };
-            let _ = self.url_changed_tx.send(generation);
-            self.notify_ui();
-            return Ok((generation, String::new()));
-        }
-
-        let url = validate_server_url(trimmed)?;
-        self.store
-            .set_signalr_server_url(&url)
-            .map_err(|e| e.to_string())?;
-        let generation = {
-            let mut t = self.tracker.lock().expect("connection tracker mutex");
-            t.generation = t.generation.wrapping_add(1);
-            t.signalr_state = if t.monitoring_mode == MonitoringMode::SignalR {
-                SignalRConnectionState::Connecting { url: url.clone() }
-            } else {
-                SignalRConnectionState::Disconnected
-            };
-            t.set_status(format!("Connecting to SignalR {url}…"));
-            t.generation
-        };
-        let _ = self.url_changed_tx.send(generation);
-        self.notify_ui();
-        Ok((generation, url))
     }
 
     pub fn set_local_paused(&self, paused: bool) -> Result<(), String> {
@@ -1210,7 +1109,7 @@ impl DesktopEngine {
 
     /// Runs one local scrape cycle for `(mode, platform)`.
     /// In `MonitoringMode::Local`, respects `local_paused` and the local Cairo time window and
-    /// tags inserted jobs as `JobSource::Local`. In `Radar` and `SignalR` modes, scrapes 24/7
+    /// tags inserted jobs as `JobSource::Local`. In `Radar` mode, scrapes 24/7
     /// when Local IP is toggled on and tags inserted jobs as `JobSource::LocalFallback`.
     pub async fn poll_local_scraper_once(
         &self,
@@ -1254,9 +1153,9 @@ impl DesktopEngine {
             .lock()
             .expect("local_session_polled mutex")
             .contains(&(mode, platform));
-        // Disable outage gap check in SignalR mode (ADR 0001 #27) and on the first poll of a
-        // desktop session in Local/fallback mode so normal app restarts stay quiet.
-        let check_outage_gap = mode != MonitoringMode::SignalR && already_polled_this_session;
+        // Disable outage gap check on the first poll of a desktop session in Local/fallback mode
+        // so normal app restarts stay quiet.
+        let check_outage_gap = already_polled_this_session;
         let coverage_cfg = CoverageCheckConfig {
             configured_poll_interval: Duration::from_secs(45),
             check_outage_gap,
@@ -1280,7 +1179,7 @@ impl DesktopEngine {
             )
             .await;
 
-        if result.skipped_reason.is_none() && mode != MonitoringMode::SignalR {
+        if result.skipped_reason.is_none() {
             self.local_session_polled
                 .lock()
                 .expect("local_session_polled mutex")
@@ -1425,7 +1324,7 @@ impl DesktopEngine {
     }
 
     /// Runs the single active monitoring mode coordinator.
-    /// Switching modes cancels all running tasks, closes SSE/SignalR sockets, stops poll timers,
+    /// Switching modes cancels all running tasks, closes SSE sockets, stops poll timers,
     /// and awaits teardown (dropping any active `moli` child with `kill_on_drop(true)`) before
     /// starting the next mode.
     pub async fn run_mode_coordinator(&self, mut shutdown_rx: watch::Receiver<bool>) {
@@ -1445,13 +1344,6 @@ impl DesktopEngine {
                     let rx = mode_stop_rx.clone();
                     tasks.spawn(async move {
                         eng.run_sse_loop(rx).await;
-                    });
-                }
-                MonitoringMode::SignalR => {
-                    let eng = self.clone();
-                    let rx = mode_stop_rx.clone();
-                    tasks.spawn(async move {
-                        eng.run_signalr_loop(rx).await;
                     });
                 }
                 MonitoringMode::Local => {}
@@ -1559,407 +1451,6 @@ impl DesktopEngine {
 
             if should_exit {
                 break;
-            }
-        }
-    }
-
-    /// Connects to a SignalR ASP.NET Core SignalR hub over WebSocket JSON-v1, checking `/health`
-    /// and `/api/providers` first, enforcing inactivity timeout, and reconnecting with jittered
-    /// exponential backoff (2s..30s) reset only after a valid `{}` handshake succeeds.
-    pub async fn run_signalr_loop(&self, mut shutdown_rx: watch::Receiver<bool>) {
-        let mut url_changed = self.url_changed_tx.subscribe();
-        let mut backoff_attempt = 0_u32;
-
-        'outer: loop {
-            if *shutdown_rx.borrow() || self.monitoring_mode() != MonitoringMode::SignalR {
-                break;
-            }
-            let generation = *url_changed.borrow_and_update();
-            let cfg = self.signalr_client_config();
-
-            let target_url = match self.store.get_sync_state() {
-                Ok(sync) => {
-                    let raw = sync.signalr_server_url.trim().to_string();
-                    if raw.is_empty() {
-                        self.set_signalr_state(generation, SignalRConnectionState::NotConfigured);
-                        tokio::select! {
-                            res = url_changed.changed() => {
-                                if res.is_err() {
-                                    break 'outer;
-                                }
-                                backoff_attempt = 0;
-                                continue 'outer;
-                            }
-                            _ = shutdown_rx.changed() => {
-                                if *shutdown_rx.borrow() {
-                                    break 'outer;
-                                }
-                            }
-                        }
-                        continue 'outer;
-                    }
-                    match validate_server_url(&raw) {
-                        Ok(valid) => valid,
-                        Err(err) => {
-                            self.set_signalr_state(
-                                generation,
-                                SignalRConnectionState::Error {
-                                    url: raw,
-                                    message: err,
-                                },
-                            );
-                            tokio::select! {
-                                res = url_changed.changed() => {
-                                    if res.is_err() {
-                                        break 'outer;
-                                    }
-                                    backoff_attempt = 0;
-                                    continue 'outer;
-                                }
-                                _ = shutdown_rx.changed() => {
-                                    if *shutdown_rx.borrow() {
-                                        break 'outer;
-                                    }
-                                }
-                            }
-                            continue 'outer;
-                        }
-                    }
-                }
-                Err(err) => {
-                    self.set_signalr_state(
-                        generation,
-                        SignalRConnectionState::Error {
-                            url: String::new(),
-                            message: err.to_string(),
-                        },
-                    );
-                    if self
-                        .wait_signalr_backoff(
-                            &cfg,
-                            &mut backoff_attempt,
-                            &mut url_changed,
-                            &mut shutdown_rx,
-                        )
-                        .await
-                    {
-                        break 'outer;
-                    }
-                    continue 'outer;
-                }
-            };
-
-            self.set_signalr_state(
-                generation,
-                SignalRConnectionState::Connecting {
-                    url: target_url.clone(),
-                },
-            );
-
-            let client = match &self.sse_client {
-                Some(c) => c.clone(),
-                None => match wreq::Client::builder()
-                    .no_proxy()
-                    .connect_timeout(cfg.connect_timeout)
-                    .build()
-                {
-                    Ok(c) => c,
-                    Err(err) => {
-                        self.set_signalr_state(
-                            generation,
-                            SignalRConnectionState::Error {
-                                url: target_url,
-                                message: format!("HTTP client error: {err}"),
-                            },
-                        );
-                        if self
-                            .wait_signalr_backoff(
-                                &cfg,
-                                &mut backoff_attempt,
-                                &mut url_changed,
-                                &mut shutdown_rx,
-                            )
-                            .await
-                        {
-                            break 'outer;
-                        }
-                        continue 'outer;
-                    }
-                },
-            };
-
-            let connect_res: Result<
-                (wreq::ws::WebSocket, Vec<SignalREvent>, BTreeSet<Platform>),
-                SignalRError,
-            > = tokio::select! {
-                res = async {
-                    let hub_path = fetch_health_hub_path(&client, &target_url, cfg.request_timeout).await?;
-                    let providers = fetch_providers(&client, &target_url, cfg.request_timeout).await;
-                    let ws_url = negotiate_signalr(&client, &target_url, &hub_path, cfg.request_timeout).await?;
-                    let (ws, trailing) = connect_and_handshake(&client, &ws_url, cfg.inactivity_timeout).await?;
-                    Ok((ws, trailing, providers))
-                } => res,
-                res = url_changed.changed() => {
-                    if res.is_err() {
-                        break 'outer;
-                    }
-                    backoff_attempt = 0;
-                    continue 'outer;
-                }
-                _ = shutdown_rx.changed() => {
-                    if *shutdown_rx.borrow() {
-                        break 'outer;
-                    }
-                    continue 'outer;
-                }
-            };
-
-            let (mut ws, trailing, providers) = match connect_res {
-                Ok(tuple) => tuple,
-                Err(err) => {
-                    warn!(url = %target_url, error = %err, "SignalR connect failed");
-                    self.set_signalr_state(
-                        generation,
-                        SignalRConnectionState::Error {
-                            url: target_url,
-                            message: err.to_string(),
-                        },
-                    );
-                    if self
-                        .wait_signalr_backoff(
-                            &cfg,
-                            &mut backoff_attempt,
-                            &mut url_changed,
-                            &mut shutdown_rx,
-                        )
-                        .await
-                    {
-                        break 'outer;
-                    }
-                    continue 'outer;
-                }
-            };
-
-            // Reset exponential backoff strictly after a valid `{}` handshake succeeds.
-            backoff_attempt = 0;
-            self.set_signalr_state(
-                generation,
-                SignalRConnectionState::Connected {
-                    url: target_url.clone(),
-                    providers,
-                },
-            );
-
-            let mut should_reconnect = false;
-            for ev in trailing {
-                if self.handle_signalr_event(generation, ev) {
-                    should_reconnect = true;
-                    break;
-                }
-            }
-
-            while !should_reconnect {
-                let next = tokio::select! {
-                    res = tokio::time::timeout(cfg.inactivity_timeout, ws.recv()) => res,
-                    res = url_changed.changed() => {
-                        if res.is_err() {
-                            break 'outer;
-                        }
-                        backoff_attempt = 0;
-                        continue 'outer;
-                    }
-                    _ = shutdown_rx.changed() => {
-                        if *shutdown_rx.borrow() {
-                            break 'outer;
-                        }
-                        continue;
-                    }
-                };
-
-                match next {
-                    Err(_) => {
-                        warn!(
-                            url = %target_url,
-                            timeout = ?cfg.inactivity_timeout,
-                            "SignalR inactivity timeout; reconnecting"
-                        );
-                        self.set_signalr_state(
-                            generation,
-                            SignalRConnectionState::Error {
-                                url: target_url.clone(),
-                                message: format!(
-                                    "Inactivity timeout after {:?}",
-                                    cfg.inactivity_timeout
-                                ),
-                            },
-                        );
-                        break;
-                    }
-                    Ok(None) => {
-                        warn!(url = %target_url, "SignalR socket closed; reconnecting");
-                        break;
-                    }
-                    Ok(Some(Err(err))) => {
-                        warn!(url = %target_url, error = %err, "SignalR read error; reconnecting");
-                        self.set_signalr_state(
-                            generation,
-                            SignalRConnectionState::Error {
-                                url: target_url.clone(),
-                                message: err.to_string(),
-                            },
-                        );
-                        break;
-                    }
-                    Ok(Some(Ok(msg))) => match msg {
-                        WsMessage::Text(text) => {
-                            for rec in split_signalr_records(&text) {
-                                if let SignalRRecord::Event(ev) = parse_signalr_record(rec, false)
-                                    && self.handle_signalr_event(generation, ev)
-                                {
-                                    should_reconnect = true;
-                                    break;
-                                }
-                            }
-                        }
-                        WsMessage::Ping(data) => {
-                            let _ = ws.send(WsMessage::Pong(data)).await;
-                        }
-                        WsMessage::Pong(_) | WsMessage::Binary(_) => {}
-                        WsMessage::Close(_) => {
-                            warn!(url = %target_url, "SignalR received close frame; reconnecting");
-                            break;
-                        }
-                    },
-                }
-            }
-
-            if self
-                .wait_signalr_backoff(
-                    &cfg,
-                    &mut backoff_attempt,
-                    &mut url_changed,
-                    &mut shutdown_rx,
-                )
-                .await
-            {
-                break 'outer;
-            }
-        }
-    }
-
-    async fn wait_signalr_backoff(
-        &self,
-        cfg: &SignalRClientConfig,
-        attempt: &mut u32,
-        url_changed: &mut watch::Receiver<u64>,
-        shutdown_rx: &mut watch::Receiver<bool>,
-    ) -> bool {
-        let wait = jittered_backoff_duration(*attempt, cfg.min_backoff, cfg.max_backoff);
-        *attempt = attempt.saturating_add(1);
-        tokio::select! {
-            _ = tokio::time::sleep(wait) => false,
-            res = url_changed.changed() => {
-                if res.is_err() {
-                    true
-                } else {
-                    *attempt = 0;
-                    false
-                }
-            }
-            _ = shutdown_rx.changed() => *shutdown_rx.borrow(),
-        }
-    }
-
-    fn set_signalr_state(&self, generation: u64, state: SignalRConnectionState) {
-        let changed = {
-            let mut t = self.tracker.lock().expect("connection tracker mutex");
-            if t.generation != generation {
-                return;
-            }
-            if t.signalr_state == state {
-                return;
-            }
-            match &state {
-                SignalRConnectionState::NotConfigured => {
-                    t.set_status("SignalR server not configured".to_string());
-                }
-                SignalRConnectionState::Connecting { url } => {
-                    t.set_status(format!("Connecting to SignalR {url}…"));
-                }
-                SignalRConnectionState::Connected { url, .. } => {
-                    t.set_status(format!("Connected to SignalR {url}"));
-                }
-                SignalRConnectionState::Error { url, message } => {
-                    t.set_status(format!("SignalR error ({url}): {message}"));
-                }
-                SignalRConnectionState::Disconnected => {}
-            }
-            t.signalr_state = state;
-            true
-        };
-        if changed {
-            self.notify_ui();
-        }
-    }
-
-    /// Handles a decoded SignalR event. Returns `true` when the hub requested close (type 7).
-    pub fn handle_signalr_event(&self, generation: u64, event: SignalREvent) -> bool {
-        if self.current_generation() != generation
-            || self.monitoring_mode() != MonitoringMode::SignalR
-        {
-            return true;
-        }
-        match event {
-            SignalREvent::Connected | SignalREvent::Ping | SignalREvent::Other => false,
-            SignalREvent::Close { error, .. } => {
-                if let Some(err) = error {
-                    warn!(error = %err, "SignalR close frame carried error");
-                }
-                true
-            }
-            SignalREvent::NewJobsDetected { timestamp, jobs } => {
-                let batch_scraped_at = timestamp
-                    .as_deref()
-                    .and_then(|ts| DateTime::parse_from_rfc3339(ts).ok())
-                    .map(|dt| dt.with_timezone(&Utc))
-                    .unwrap_or_else(|| self.clock.now_utc());
-                for raw_job in &jobs {
-                    let Some(job) = map_signalr_job_value(raw_job, batch_scraped_at) else {
-                        continue;
-                    };
-                    let _ = self.ingest_job_with_mode(
-                        &job,
-                        JobSource::SignalR,
-                        None,
-                        NotificationDispatchMode::Live,
-                    );
-                }
-                false
-            }
-            SignalREvent::AdminMessageReceived { title, body, url } => {
-                if title.trim().is_empty() && body.trim().is_empty() {
-                    warn!("ignoring blank SignalR AdminMessageReceived notification");
-                    return false;
-                }
-                let alerts_paused = self
-                    .store
-                    .get_sync_state()
-                    .map(|s| s.alerts_paused)
-                    .unwrap_or(false);
-                if alerts_paused || self.is_quiet_hours_active().unwrap_or(false) {
-                    info!("suppressing SignalR AdminMessageReceived (paused or quiet hours)");
-                    return false;
-                }
-                let safe_url = url
-                    .as_deref()
-                    .and_then(|raw| validate_external_url(raw).ok());
-                if let Err(err) =
-                    self.sink
-                        .notify_admin_message(title.trim(), body.trim(), safe_url.as_deref())
-                {
-                    warn!(error = %err, "failed to dispatch SignalR admin notification");
-                }
-                false
             }
         }
     }
@@ -2113,8 +1604,8 @@ impl DesktopEngine {
     }
 
     /// Switches a platform's saved local scraper toggle for `mode`.
-    /// Only syncs `platform_enabled && !local_ip_enabled` to the Tailscale server in `Radar` mode;
-    /// never sends control requests to SignalR and never mutates another mode's toggles.
+    /// Only syncs `platform_enabled && !local_ip_enabled` to the Tailscale server in `Radar` mode
+    /// and never mutates another mode's toggles.
     pub async fn set_platform_local_scraper(
         &self,
         mode: MonitoringMode,
@@ -2353,8 +1844,6 @@ impl DesktopEngine {
     /// Runs a one-shot manual Stage 2 detail refresh following the source-mode matrix (#29):
     /// - `Radar` (no Local IP): `POST /jobs/{platform}/{external_id}/refresh-detail` + upsert
     /// - `Radar` (Local IP on) / `Local`: local `ScraperEngine` with cooldown/backoff/deferral
-    /// - `SignalR` (Local IP on): local `ScraperEngine`
-    /// - `SignalR` (Local IP off): `Unsupported` with zero outbound request
     pub async fn refresh_job_detail(
         &self,
         platform: Platform,
@@ -2624,14 +2113,14 @@ impl DesktopEngine {
     }
 
     /// Returns `true` when the desktop owns tracking polls for `(mode, platform)`:
-    /// - `local` and `signalr` modes are always desktop-driven (never mutating server cursors)
+    /// - `local` mode is always desktop-driven (never mutating server cursors)
     /// - `radar` mode is server-driven EXCEPT for platforms with Local IP fallback enabled.
     pub fn should_poll_tracked_locally(&self, mode: MonitoringMode, platform: Platform) -> bool {
         if !self.is_platform_enabled(platform) {
             return false;
         }
         match mode {
-            MonitoringMode::Local | MonitoringMode::SignalR => true,
+            MonitoringMode::Local => true,
             MonitoringMode::Radar => self.is_local_ip_enabled(mode, platform),
         }
     }

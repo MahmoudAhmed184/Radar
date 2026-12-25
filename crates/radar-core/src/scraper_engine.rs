@@ -32,7 +32,7 @@ pub fn coverage_gap_threshold_secs(configured_poll_interval: Duration) -> u64 {
 #[derive(Debug, Clone, Copy)]
 pub struct CoverageCheckConfig {
     pub configured_poll_interval: Duration,
-    /// Set to `false` in `SignalR` mode, immediately after global resume / platform re-enable,
+    /// Set to `false` immediately after global resume / platform re-enable,
     /// or on the first poll after a desktop restart in `Local` mode.
     pub check_outage_gap: bool,
 }

@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use std::str::FromStr;
 use std::sync::LazyLock;
 
-/// Valid non-empty default Google AI Studio model ID (editable in Settings -> Drafting).
+/// Valid non-empty default Google AI Studio model ID (editable in Settings -> Connections).
 /// `gemini-helium` is the current December 2026 default model (replacing deprecated `gemini-2.5-flash`).
 pub const DEFAULT_GEMINI_MODEL_ID: &str = "gemini-helium";
 pub const GEMINI_DEFAULT_TEMPERATURE: Option<f64> = None;
