@@ -14,12 +14,15 @@ const MOSTAQL_DETAIL_RECURRING: &str =
     include_str!("../../../fixtures/mostaql/detail_recurring.html");
 const KHAMSAT_LIST: &str = include_str!("../../../fixtures/khamsat/list.html");
 const KHAMSAT_DETAIL: &str = include_str!("../../../fixtures/khamsat/detail.html");
+const KHAMSAT_DETAIL_CLOSED: &str = include_str!("../../../fixtures/khamsat/detail_closed.html");
 const NAFEZLY_LIST: &str = include_str!("../../../fixtures/nafezly/list.html");
 const NAFEZLY_DETAIL: &str = include_str!("../../../fixtures/nafezly/detail.html");
 const KAFIIL_LIST: &str = include_str!("../../../fixtures/kafiil/list.html");
 const KAFIIL_DETAIL: &str = include_str!("../../../fixtures/kafiil/detail.html");
 const KAFIIL_DETAIL_COMPLETED: &str =
     include_str!("../../../fixtures/kafiil/detail_completed.html");
+const KAFIIL_DETAIL_IN_PROGRESS: &str =
+    include_str!("../../../fixtures/kafiil/detail_in_progress.html");
 
 struct FakeClock(Mutex<DateTime<Utc>>);
 impl FakeClock {
@@ -1087,6 +1090,48 @@ fn parsers_extract_contract_types_status_duration_and_client_metrics() {
         n_owner_metrics.client_name.as_deref(),
         Some("صاحب المشروع التجريبي")
     );
+
+    // Live-captured sanitized Kafiil in-progress detail page (`تم بدأ العمل` without `إكتمل فى`).
+    let k_prog = parser_for(Platform::Kafiil).parse_detail(KAFIIL_DETAIL_IN_PROGRESS);
+    assert_eq!(k_prog.project_status, Some(ProjectStatus::InProgress));
+    assert_eq!(k_prog.duration_days, Some(2));
+    assert_eq!(k_prog.offers_count, Some(15));
+
+    // Live-captured sanitized Khamsat closed detail page (`p.topic-facts span.row-label` = `مغلق`,
+    // `p.topic-facts a.user-link` avoids logged-in header nav `/user/` link).
+    let kh_closed = parser_for(Platform::Khamsat).parse_detail(KHAMSAT_DETAIL_CLOSED);
+    assert_eq!(kh_closed.project_status, Some(ProjectStatus::Closed));
+    assert_eq!(kh_closed.offers_count, Some(16));
+    let kh_closed_metrics =
+        ClientMetrics::from_json_str(kh_closed.client_metrics_json.as_deref().unwrap())
+            .expect("khamsat closed metrics");
+    assert_eq!(
+        kh_closed_metrics.client_name.as_deref(),
+        Some("عميل خمسات التجريبي")
+    );
+    assert_eq!(
+        kh_closed_metrics.project_status_raw.as_deref(),
+        Some("مغلق")
+    );
+
+    // Mostaql live `مُغلق` (with dammah diacritic) and `label-prj-completed` (`مكتمل`).
+    let m_closed = parser_for(Platform::Mostaql).parse_detail(
+        r#"<div id="project-meta-panel"><div class="meta-row"><div class="meta-label">حالة المشروع</div><div class="meta-value"><bdi class="label label-prj-closed">مُغلق</bdi></div></div></div>"#,
+    );
+    assert_eq!(m_closed.project_status, Some(ProjectStatus::Closed));
+    let m_done = parser_for(Platform::Mostaql).parse_detail(
+        r#"<div id="project-meta-panel"><div class="meta-row"><div class="meta-label">حالة المشروع</div><div class="meta-value"><bdi class="label label-prj-completed">مكتمل</bdi></div></div></div>"#,
+    );
+    assert_eq!(m_done.project_status, Some(ProjectStatus::Completed));
+
+    // Live Mostaql `project/create` `#project__duration_cycle` options (`أسبوع`, `شهر`, `3 أشهر`).
+    for (label, expected) in [
+        ("أسبوع", RenewalPeriod::Week),
+        ("شهر", RenewalPeriod::Month),
+        ("3 أشهر", RenewalPeriod::Quarter),
+    ] {
+        assert_eq!(radar_core::parse_renewal_period(label), Some(expected));
+    }
 }
 
 #[test]

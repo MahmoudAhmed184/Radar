@@ -169,6 +169,8 @@ impl PlatformParser for KafiilParser {
         // Bound project description to the block headed by "تفاصيل المشروع"
         // so competing bids/comments never leak into the description.
         let mut table_date: Option<String> = None;
+        let mut has_started_work = false;
+        let mut has_completed = false;
 
         for block in doc.select(&BLOCK_SEL) {
             let heading = block
@@ -219,11 +221,14 @@ impl PlatformParser for KafiilParser {
                     } else if label.contains("حاله المشروع") && !value.is_empty() {
                         detail.project_status = Some(parse_project_status(&value));
                         metrics.project_status_raw = Some(value);
-                    } else if label.contains("اكتمل في") && detail.project_status.is_none() {
+                    } else if label.contains("اكتمل في") {
                         // Live Kafiil completed detail pages omit `<span class="tag">` and instead
                         // emit `إكتمل فى` in `table.info-table`.
-                        detail.project_status = Some(ProjectStatus::Completed);
-                        metrics.project_status_raw = Some("مكتمل".to_string());
+                        has_completed = true;
+                    } else if label.contains("تم بدا العمل") {
+                        // Live Kafiil in-progress detail pages omit `<span class="tag">` and emit
+                        // `تم بدأ العمل` without `إكتمل فى` in `table.info-table`.
+                        has_started_work = true;
                     } else if label.contains("تاريخ النشر") && !value.is_empty() {
                         table_date = Some(value);
                     }
@@ -231,7 +236,8 @@ impl PlatformParser for KafiilParser {
             }
         }
 
-        // Opportunistic status badge extraction on Kafiil detail pages.
+        // Opportunistic status badge extraction on Kafiil detail pages, falling back to
+        // live `table.info-table` lifecycle timestamps (`إكتمل فى` > `تم بدأ العمل`).
         if detail.project_status.is_none()
             && let Some(el) = doc.select(&STATUS_TAG_SEL).next()
         {
@@ -239,6 +245,15 @@ impl PlatformParser for KafiilParser {
             if !raw.is_empty() {
                 detail.project_status = Some(parse_project_status(&raw));
                 metrics.project_status_raw = Some(raw);
+            }
+        }
+        if detail.project_status.is_none() {
+            if has_completed {
+                detail.project_status = Some(ProjectStatus::Completed);
+                metrics.project_status_raw = Some("مكتمل".to_string());
+            } else if has_started_work {
+                detail.project_status = Some(ProjectStatus::InProgress);
+                metrics.project_status_raw = Some("قيد التنفيذ".to_string());
             }
         }
 

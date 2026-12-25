@@ -33,9 +33,10 @@ static DETAIL_TIME_SEL: LazyLock<Selector> = LazyLock::new(|| {
     selector("p.topic-facts time[datetime], time[datetime], time, .meta time, .comment-time")
 });
 static CLIENT_LINK_SEL: LazyLock<Selector> =
-    LazyLock::new(|| selector("a.username, a[href*='/user/']"));
-static STATUS_BADGE_SEL: LazyLock<Selector> =
-    LazyLock::new(|| selector("span.badge, span.label, .topic-status"));
+    LazyLock::new(|| selector("p.topic-facts a.user-link, a.username"));
+static STATUS_BADGE_SEL: LazyLock<Selector> = LazyLock::new(|| {
+    selector("p.topic-facts span.row-label, span.badge, span.label, .topic-status")
+});
 static MODERN_ROW_SEL: LazyLock<Selector> =
     LazyLock::new(|| selector("ol#requests li[id^='request-'], ol#topics li[id^='topic-']"));
 static MODERN_TITLE_SEL: LazyLock<Selector> = LazyLock::new(|| {
@@ -116,11 +117,12 @@ impl PlatformParser for KhamsatParser {
         detail.currency = None;
 
         let mut metrics = ClientMetrics::default();
-        if let Some(el) = doc.select(&CLIENT_LINK_SEL).next() {
-            let name = element_text(el);
-            if !name.is_empty() {
-                metrics.client_name = Some(name);
-            }
+        if let Some(name) = doc
+            .select(&CLIENT_LINK_SEL)
+            .map(element_text)
+            .find(|t| !t.is_empty())
+        {
+            metrics.client_name = Some(name);
         }
         for el in doc.select(&STATUS_BADGE_SEL) {
             let raw = element_text(el);
