@@ -1,8 +1,9 @@
 use crate::actions::validate_external_url;
 use crate::ui::theme::tray_icon_rgba;
 use radar_core::{
-    HealthWarning, NotificationTraySink, Platform, ScrapedJob, TrackedEvent,
-    format_coalesced_tracking_summary,
+    HealthWarning, NotificationTraySink, Platform, QUICK_APPLY_NOTIFICATION_ACTION_ID,
+    QUICK_APPLY_NOTIFICATION_ACTION_LABEL, ScrapedJob, TrackedEvent,
+    format_coalesced_tracking_summary, should_attach_quick_apply_notification_action,
 };
 use rune::Tray;
 use rune_notify::{Notification, Urgency};
@@ -54,30 +55,45 @@ fn post_notification(kind: &'static str, key: &str, note: &Notification) -> Resu
     Err(err)
 }
 
+/// Builds the OS notification payload for a matched job (`#10`, `#16`).
+/// Attaches the **Quick Apply** button only when `#19`'s centralized platform capability gate and
+/// HTTPS URL allowlist pass.
+pub fn build_job_notification(job: &ScrapedJob, matched_profile_names: &[String]) -> Notification {
+    let profile_label = if matched_profile_names.is_empty() {
+        "New job".to_string()
+    } else {
+        matched_profile_names.join(", ")
+    };
+    let budget = match (job.budget_min, job.budget_max) {
+        (Some(lo), Some(hi)) if (lo - hi).abs() < 0.01 => format!(" · ${lo:.0}"),
+        (Some(lo), Some(hi)) => format!(" · ${lo:.0}–${hi:.0}"),
+        _ => String::new(),
+    };
+    let body = format!(
+        "[{}]{} — {}",
+        job.platform.display_name(),
+        budget,
+        profile_label
+    );
+    let key = format!("job-{}", job.composite_key());
+    let mut note = Notification::new(&key, &job.title)
+        .body(body)
+        .info("job_key", job.composite_key())
+        .urgency(Urgency::Normal)
+        .sound(true);
+    if should_attach_quick_apply_notification_action(job) {
+        note = note.action(
+            QUICK_APPLY_NOTIFICATION_ACTION_ID,
+            QUICK_APPLY_NOTIFICATION_ACTION_LABEL,
+        );
+    }
+    note
+}
+
 impl NotificationTraySink for RuneNotificationTraySink {
     fn notify_job(&self, job: &ScrapedJob, matched_profile_names: &[String]) -> Result<(), String> {
-        let profile_label = if matched_profile_names.is_empty() {
-            "New job".to_string()
-        } else {
-            matched_profile_names.join(", ")
-        };
-        let budget = match (job.budget_min, job.budget_max) {
-            (Some(lo), Some(hi)) if (lo - hi).abs() < 0.01 => format!(" · ${lo:.0}"),
-            (Some(lo), Some(hi)) => format!(" · ${lo:.0}–${hi:.0}"),
-            _ => String::new(),
-        };
-        let body = format!(
-            "[{}]{} — {}",
-            job.platform.display_name(),
-            budget,
-            profile_label
-        );
         let key = format!("job-{}", job.composite_key());
-        let note = Notification::new(&key, &job.title)
-            .body(body)
-            .info("job_key", job.composite_key())
-            .urgency(Urgency::Normal)
-            .sound(true);
+        let note = build_job_notification(job, matched_profile_names);
         post_notification("job", &key, &note)
     }
 
@@ -181,6 +197,28 @@ impl NotificationTraySink for RuneNotificationTraySink {
             .urgency(Urgency::Normal)
             .sound(true);
         post_notification("tracked_summary", key, &note)
+    }
+
+    fn notify_quick_apply_failure(
+        &self,
+        job_key: &str,
+        title: &str,
+        body: &str,
+        job_url: Option<&str>,
+    ) -> Result<(), String> {
+        let key = format!("quick-apply-error-{job_key}");
+        let mut note = Notification::new(&key, title)
+            .body(body)
+            .info("job_key", job_key)
+            .info("view", "inbox")
+            .urgency(Urgency::Normal)
+            .sound(false);
+        if let Some(raw_url) = job_url
+            && let Ok(valid) = validate_external_url(raw_url)
+        {
+            note = note.info("external_url", valid);
+        }
+        post_notification("quick_apply_failure", &key, &note)
     }
 
     fn notification_capabilities(&self) -> Vec<String> {

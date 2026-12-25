@@ -206,6 +206,7 @@ fn main() {
     let mut rt_opt: Option<tokio::runtime::Runtime> = None;
     let mut shutdown_tx_opt: Option<watch::Sender<bool>> = None;
     let mut live_engine_opt: Option<DesktopEngine> = None;
+    let mut bridge_server_opt: Option<radar_desktop::BridgeServer> = None;
     let tray_slot: Arc<Mutex<Option<Tray>>> = Arc::new(Mutex::new(None));
 
     if !headless {
@@ -290,11 +291,12 @@ fn main() {
         app_state.url_launcher = Arc::new(radar_desktop::SystemUrlLauncher);
         app_state.bridge_dispatch = Some(Arc::new(bridge_server.clone()));
         app_state.quick_apply_transport = Some(Arc::new(bridge_server.clone()));
-        app_state.bridge_server = Some(bridge_server);
+        app_state.bridge_server = Some(bridge_server.clone());
         app_state.ai_http_transport = Some(transport);
         app_state.reload_ai_from_store();
         init_state_cell = Some(app_state);
         live_engine_opt = Some(engine);
+        bridge_server_opt = Some(bridge_server);
         shutdown_tx_opt = Some(shutdown_tx);
         rt_opt = Some(rt);
     }
@@ -918,26 +920,122 @@ fn main() {
         }
 
         let click_handle = handle.clone();
+        let click_engine = live_engine_opt.clone();
+        let click_bridge = bridge_server_opt.clone();
+        let click_rt_handle = rt_opt.as_ref().map(|r| r.handle().clone());
         rune_notify::on_click(move |click: Click| {
-            if let Some(raw_url) = click.get("external_url")
-                && let Ok(valid) = radar_desktop::validate_external_url(raw_url)
-            {
-                let launcher = radar_desktop::SystemUrlLauncher;
-                if let Err(err) = radar_desktop::UrlLauncher::open_url(&launcher, &valid) {
-                    tracing::warn!(url = %valid, error = %err, "failed to open notification URL");
+            let route = radar_desktop::classify_notification_click(
+                click.action(),
+                click.get("job_key"),
+                click.get("view"),
+                click.get("external_url"),
+                click.activation_token(),
+            );
+            match route {
+                radar_desktop::NotificationClickRoute::OpenExternalUrl {
+                    url,
+                    activation_token,
+                } => {
+                    let launcher = radar_desktop::SystemUrlLauncher;
+                    if let Err(err) = radar_desktop::UrlLauncher::open_url_with_token(
+                        &launcher,
+                        &url,
+                        activation_token.as_deref(),
+                    ) {
+                        tracing::warn!(url = %url, error = %err, "failed to open notification URL");
+                    }
                 }
-                return;
-            }
-            let job_key = click.get("job_key").map(str::to_owned);
-            let view = click.get("view").map(str::to_owned);
-            let token = click.activation_token().map(str::to_owned);
-            click_handle.update(move |s: &mut AppState, _: &mut Tx| {
-                s.open_from_notification(job_key.as_deref(), view.as_deref());
-            });
-            if let Some(tok) = token {
-                click_handle.activate(tok);
-            } else {
-                click_handle.open();
+                radar_desktop::NotificationClickRoute::QuickApply {
+                    job_key,
+                    activation_token,
+                } => {
+                    let (Some(engine), Some(bridge), Some(rt_handle)) = (
+                        click_engine.clone(),
+                        click_bridge.clone(),
+                        click_rt_handle.clone(),
+                    ) else {
+                        tracing::warn!(
+                            job_key = %job_key,
+                            "cannot run Quick Apply notification action without live engine/bridge"
+                        );
+                        return;
+                    };
+                    let ui_handle = click_handle.clone();
+                    rt_handle.spawn_blocking(move || {
+                        let clock = engine.clock();
+                        let sink = engine.sink();
+                        let clipboard = radar_desktop::SystemClipboard;
+                        let launcher = radar_desktop::SystemUrlLauncher;
+                        let bridge_enabled = engine
+                            .store
+                            .get_ai_settings()
+                            .map(|cfg| cfg.bridge_enabled)
+                            .unwrap_or(true);
+                        let deps = radar_desktop::NotificationQuickApplyDeps {
+                            store: &engine.store,
+                            clock: clock.as_ref(),
+                            sink: sink.as_ref(),
+                            transport: &bridge,
+                            clipboard: &clipboard,
+                            launcher: &launcher,
+                            bridge_enabled,
+                        };
+                        let outcome = radar_desktop::handle_notification_quick_apply(
+                            &deps,
+                            &job_key,
+                            activation_token.as_deref(),
+                        );
+                        // Keep Radar closed in tray: update state silently without open()/activate().
+                        match outcome {
+                            radar_desktop::NotificationQuickApplyOutcome::NoOp { .. } => {}
+                            radar_desktop::NotificationQuickApplyOutcome::NoProposalOpenedBrowser {
+                                ..
+                            }
+                            | radar_desktop::NotificationQuickApplyOutcome::Dispatched { .. } => {
+                                ui_handle.update(|s: &mut AppState, _: &mut Tx| {
+                                    s.reload_from_store();
+                                });
+                            }
+                            radar_desktop::NotificationQuickApplyOutcome::Failed {
+                                job_url,
+                                proposal_text,
+                                message,
+                                ..
+                            } => {
+                                ui_handle.update(move |s: &mut AppState, _: &mut Tx| {
+                                    s.reload_from_store();
+                                    s.push_toast_item(radar_desktop::ui::state::ToastItem {
+                                        message,
+                                        undo_job_id: None,
+                                        persistent: true,
+                                        copy_and_open: Some((proposal_text, job_url)),
+                                        open_templates_tab: false,
+                                    });
+                                });
+                            }
+                        }
+                    });
+                }
+                radar_desktop::NotificationClickRoute::IgnoreUnknownAction { action } => {
+                    tracing::warn!(
+                        action = %action,
+                        "ignoring unknown notification action"
+                    );
+                }
+                radar_desktop::NotificationClickRoute::OpenWindow {
+                    job_key,
+                    view,
+                    activation_token,
+                } => {
+                    click_handle.update(move |s: &mut AppState, _: &mut Tx| {
+                        s.open_from_notification(job_key.as_deref(), view.as_deref());
+                    });
+                    if let Some(tok) = activation_token {
+                        click_handle.activate(tok);
+                    } else {
+                        click_handle.open();
+                    }
+                }
             }
         });
 

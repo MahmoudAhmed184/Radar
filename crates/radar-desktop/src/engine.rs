@@ -270,6 +270,14 @@ impl DesktopEngine {
         self.clock.now_utc()
     }
 
+    pub fn clock(&self) -> Arc<dyn Clock> {
+        Arc::clone(&self.clock)
+    }
+
+    pub fn sink(&self) -> Arc<dyn NotificationTraySink> {
+        Arc::clone(&self.sink)
+    }
+
     pub fn cached_server_health(&self) -> Option<ServerHealthSnapshot> {
         self.tracker
             .lock()

@@ -3209,7 +3209,7 @@ impl AppState {
         });
     }
 
-    pub(crate) fn push_toast_item(&mut self, item: ToastItem) {
+    pub fn push_toast_item(&mut self, item: ToastItem) {
         self.pending_toasts.push(item);
     }
 

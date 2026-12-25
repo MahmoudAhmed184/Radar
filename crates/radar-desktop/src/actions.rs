@@ -107,6 +107,12 @@ impl ClipboardPort for MemoryClipboard {
 /// Seam 4b: Shared safe URL launcher (only `http://` and `https://`).
 pub trait UrlLauncher: Send + Sync {
     fn open_url(&self, url: &str) -> Result<(), String>;
+
+    /// Launches a validated URL forwarding an optional Wayland `XDG_ACTIVATION_TOKEN`.
+    fn open_url_with_token(&self, url: &str, activation_token: Option<&str>) -> Result<(), String> {
+        let _ = activation_token;
+        self.open_url(url)
+    }
 }
 
 pub fn validate_external_url(raw: &str) -> Result<String, String> {
@@ -198,50 +204,87 @@ pub fn launch_browser_window(initial_url: Option<&str>) -> Result<(), String> {
     Err("No supported browser found to launch Radar Companion".to_string())
 }
 
+fn spawn_xdg_open(url: &str, activation_token: Option<&str>) -> Result<(), String> {
+    let valid = validate_external_url(url)?;
+    if rune::is_headless() {
+        return Ok(());
+    }
+    let mut cmd = Command::new("xdg-open");
+    cmd.arg(&valid)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let token = activation_token
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .map(ToOwned::to_owned)
+        .or_else(|| {
+            std::env::var("XDG_ACTIVATION_TOKEN")
+                .ok()
+                .filter(|t| !t.is_empty())
+        });
+    if let Some(tok) = token {
+        cmd.env("XDG_ACTIVATION_TOKEN", tok);
+    }
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Failed to open browser: {e}"))?;
+    let _ = std::thread::Builder::new()
+        .name("url-reaper".into())
+        .spawn(move || {
+            let _ = child.wait();
+        });
+    Ok(())
+}
+
 impl UrlLauncher for SystemUrlLauncher {
     fn open_url(&self, url: &str) -> Result<(), String> {
-        let valid = validate_external_url(url)?;
-        if rune::is_headless() {
-            return Ok(());
-        }
-        let mut cmd = Command::new("xdg-open");
-        cmd.arg(&valid)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        if let Ok(token) = std::env::var("XDG_ACTIVATION_TOKEN")
-            && !token.is_empty()
-        {
-            cmd.env("XDG_ACTIVATION_TOKEN", token);
-        }
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| format!("Failed to open browser: {e}"))?;
-        let _ = std::thread::Builder::new()
-            .name("url-reaper".into())
-            .spawn(move || {
-                let _ = child.wait();
-            });
-        Ok(())
+        spawn_xdg_open(url, None)
+    }
+
+    fn open_url_with_token(&self, url: &str, activation_token: Option<&str>) -> Result<(), String> {
+        spawn_xdg_open(url, activation_token)
     }
 }
+
+type RecordedUrlCall = (String, Option<String>);
 
 /// Recording URL launcher for unit/e2e tests.
 #[derive(Debug, Default, Clone)]
 pub struct RecordingUrlLauncher {
-    urls: Arc<Mutex<Vec<String>>>,
+    calls: Arc<Mutex<Vec<RecordedUrlCall>>>,
 }
 
 impl RecordingUrlLauncher {
     pub fn opened(&self) -> Vec<String> {
-        self.urls.lock().expect("url launcher mutex").clone()
+        self.calls
+            .lock()
+            .expect("url launcher mutex")
+            .iter()
+            .map(|(url, _)| url.clone())
+            .collect()
+    }
+
+    pub fn opened_with_tokens(&self) -> Vec<RecordedUrlCall> {
+        self.calls.lock().expect("url launcher mutex").clone()
     }
 }
 
 impl UrlLauncher for RecordingUrlLauncher {
     fn open_url(&self, url: &str) -> Result<(), String> {
+        self.open_url_with_token(url, None)
+    }
+
+    fn open_url_with_token(&self, url: &str, activation_token: Option<&str>) -> Result<(), String> {
         let valid = validate_external_url(url)?;
-        self.urls.lock().expect("url launcher mutex").push(valid);
+        let token = activation_token
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(ToOwned::to_owned);
+        self.calls
+            .lock()
+            .expect("url launcher mutex")
+            .push((valid, token));
         Ok(())
     }
 }

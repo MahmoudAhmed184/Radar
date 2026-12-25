@@ -1,0 +1,453 @@
+use crate::actions::{
+    AutofillDispatchOutcome, ClipboardPort, QuickApplyTransportPort, UrlLauncher,
+    validate_external_url,
+};
+use radar_core::{
+    AutofillStatus, Clock, NotificationTraySink, Platform, QUICK_APPLY_NOTIFICATION_ACTION_ID,
+    QuickApplyCapability, QuickApplyFormLimits, QuickApplyRequest, generate_uuid_v4,
+    quick_apply_capability, validate_quick_apply_url,
+};
+use radar_storage::{DesktopStore, QuickApplyProposalLookup};
+use std::str::FromStr;
+
+/// Dependencies injected into [`handle_notification_quick_apply`].
+pub struct NotificationQuickApplyDeps<'a> {
+    pub store: &'a DesktopStore,
+    pub clock: &'a dyn Clock,
+    pub sink: &'a dyn NotificationTraySink,
+    pub transport: &'a dyn QuickApplyTransportPort,
+    pub clipboard: &'a dyn ClipboardPort,
+    pub launcher: &'a dyn UrlLauncher,
+    pub bridge_enabled: bool,
+}
+
+/// Pure routing decision derived from a `rune_notify::Click`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NotificationClickRoute {
+    OpenWindow {
+        job_key: Option<String>,
+        view: Option<String>,
+        activation_token: Option<String>,
+    },
+    OpenExternalUrl {
+        url: String,
+        activation_token: Option<String>,
+    },
+    QuickApply {
+        job_key: String,
+        activation_token: Option<String>,
+    },
+    IgnoreUnknownAction {
+        action: String,
+    },
+}
+
+/// Outcome returned by [`handle_notification_quick_apply`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NotificationQuickApplyOutcome {
+    /// Job was missing, invalid key, disabled platform, or failed URL validation; no side effects.
+    NoOp { reason: String },
+    /// No draft or default template existed; marked read, refreshed badge, opened job URL directly.
+    NoProposalOpenedBrowser { job_id: i64, job_url: String },
+    /// Dispatched to the `#14` bridge and completed (`Prefilled` or `Partial`).
+    Dispatched {
+        job_id: i64,
+        proposal_source: &'static str,
+        request_id: String,
+        outcome: AutofillDispatchOutcome,
+    },
+    /// Request building or `#14` bridge failed; actionable OS notification emitted and fallback run.
+    Failed {
+        job_id: i64,
+        job_url: String,
+        proposal_text: String,
+        proposal_source: &'static str,
+        request_id: Option<String>,
+        title: String,
+        message: String,
+        copied_to_clipboard: bool,
+        opened_browser: bool,
+    },
+}
+
+/// Parses a `platform:external_id` composite job key used in notification user info.
+pub fn parse_job_composite_key(job_key: &str) -> Option<(Platform, &str)> {
+    let (plat_raw, ext_raw) = job_key.trim().split_once(':')?;
+    let platform = Platform::from_str(plat_raw.trim()).ok()?;
+    let external_id = ext_raw.trim();
+    if external_id.is_empty() {
+        return None;
+    }
+    Some((platform, external_id))
+}
+
+/// Routes a notification click strictly per ADR 0001 C5 & issue `#16`:
+/// - `None` (body click / `"default"` mapped by `rune-notify`): opens Radar (or external URL).
+/// - `Some("quick_apply")`: runs tray-preserving Quick Apply without raising Radar.
+/// - Any other `Some(action)`: logs and ignores (no window raise, no browser launch).
+pub fn classify_notification_click(
+    action: Option<&str>,
+    job_key: Option<&str>,
+    view: Option<&str>,
+    external_url: Option<&str>,
+    activation_token: Option<&str>,
+) -> NotificationClickRoute {
+    match action {
+        Some(QUICK_APPLY_NOTIFICATION_ACTION_ID) => match job_key {
+            Some(key) if !key.trim().is_empty() => NotificationClickRoute::QuickApply {
+                job_key: key.trim().to_string(),
+                activation_token: activation_token.map(str::to_owned),
+            },
+            _ => NotificationClickRoute::IgnoreUnknownAction {
+                action: QUICK_APPLY_NOTIFICATION_ACTION_ID.to_string(),
+            },
+        },
+        Some(other) => NotificationClickRoute::IgnoreUnknownAction {
+            action: other.to_string(),
+        },
+        None => {
+            if let Some(raw_url) = external_url
+                && let Ok(valid) = validate_external_url(raw_url)
+            {
+                return NotificationClickRoute::OpenExternalUrl {
+                    url: valid,
+                    activation_token: activation_token.map(str::to_owned),
+                };
+            }
+            NotificationClickRoute::OpenWindow {
+                job_key: job_key.map(str::to_owned),
+                view: view.map(str::to_owned),
+                activation_token: activation_token.map(str::to_owned),
+            }
+        }
+    }
+}
+
+/// Formats an actionable OS notification / toast title and body for a `#14` bridge failure.
+pub fn format_quick_apply_failure_guidance(
+    platform: Platform,
+    outcome: &AutofillDispatchOutcome,
+    copied_to_clipboard: bool,
+    opened_browser: bool,
+) -> (String, String) {
+    let fallback_suffix = match (copied_to_clipboard, opened_browser) {
+        (true, true) => " Proposal copied to clipboard and opened in your browser.",
+        (true, false) => " Proposal copied to clipboard.",
+        (false, true) => " Opened the project in your browser.",
+        (false, false) => "",
+    };
+
+    match outcome {
+        AutofillDispatchOutcome::Disconnected { reason, .. } => (
+            "Quick Apply failed — bridge disconnected".to_string(),
+            format!(
+                "{reason} Check Settings → Drafting to reconnect the browser bridge.{fallback_suffix}"
+            ),
+        ),
+        AutofillDispatchOutcome::Expired { reason, .. } => (
+            "Quick Apply timed out".to_string(),
+            format!(
+                "{reason} Confirm Radar Companion is connected in Settings → Drafting.{fallback_suffix}"
+            ),
+        ),
+        AutofillDispatchOutcome::Rejected {
+            status: AutofillStatus::PermissionRequired,
+            ..
+        } => (
+            "Quick Apply needs site permission".to_string(),
+            format!(
+                "Grant {} access in the Radar Companion extension popup.{fallback_suffix}",
+                platform.display_name()
+            ),
+        ),
+        AutofillDispatchOutcome::Rejected {
+            status: AutofillStatus::Unsupported,
+            reason,
+            ..
+        } => (
+            "Quick Apply unsupported on this page".to_string(),
+            format!("{reason}{fallback_suffix}"),
+        ),
+        AutofillDispatchOutcome::Rejected {
+            status: AutofillStatus::LoginRequired,
+            reason,
+            ..
+        } => (
+            "Quick Apply needs sign-in".to_string(),
+            format!("{reason}{fallback_suffix}"),
+        ),
+        AutofillDispatchOutcome::Rejected {
+            status: AutofillStatus::AlreadyBid,
+            reason,
+            ..
+        } => (
+            "Already submitted a bid".to_string(),
+            format!("{reason}{fallback_suffix}"),
+        ),
+        AutofillDispatchOutcome::Rejected {
+            status: AutofillStatus::FormNotFound,
+            reason,
+            ..
+        } => (
+            "Quick Apply form not found".to_string(),
+            format!("{reason}{fallback_suffix}"),
+        ),
+        AutofillDispatchOutcome::Rejected { reason, .. } => (
+            "Quick Apply failed".to_string(),
+            format!("{reason}{fallback_suffix}"),
+        ),
+        AutofillDispatchOutcome::Partial { summary, .. } => (
+            "Quick Apply partially filled".to_string(),
+            format!("{summary} Review and submit manually."),
+        ),
+        AutofillDispatchOutcome::Prefilled { .. } => (
+            "Quick Apply completed".to_string(),
+            "Proposal form prefilled — review and submit manually.".to_string(),
+        ),
+    }
+}
+
+/// Reusable tray-preserving Quick Apply handler invoked by the OS notification **Quick Apply**
+/// action button (`#16`, ADR 0001 C5).
+///
+/// Never raises the Radar window, leaves `is_applied` and `is_hidden` untouched, marks the job
+/// read and refreshes the unread badge idempotently, resolves proposals in order
+/// `queued -> final -> draft -> #19 default_templates`, computes `#19/#32` `bid_usd` and
+/// `delivery_days`, dispatches via `#14` `autofill_proposal`, and surfaces an actionable OS
+/// notification + clipboard/browser fallback on bridge failure.
+pub fn handle_notification_quick_apply(
+    deps: &NotificationQuickApplyDeps<'_>,
+    job_key: &str,
+    activation_token: Option<&str>,
+) -> NotificationQuickApplyOutcome {
+    let Some((platform, external_id)) = parse_job_composite_key(job_key) else {
+        tracing::warn!(job_key = %job_key, "ignoring Quick Apply notification with invalid job_key");
+        return NotificationQuickApplyOutcome::NoOp {
+            reason: format!("Invalid job_key: {job_key}"),
+        };
+    };
+
+    let job = match deps.store.get_job_by_composite_key(platform, external_id) {
+        Ok(Some(j)) => j,
+        Ok(None) => {
+            tracing::warn!(job_key = %job_key, "ignoring Quick Apply notification for missing job");
+            return NotificationQuickApplyOutcome::NoOp {
+                reason: format!("Missing job: {job_key}"),
+            };
+        }
+        Err(err) => {
+            tracing::warn!(job_key = %job_key, error = %err, "failed to load job for Quick Apply");
+            return NotificationQuickApplyOutcome::NoOp {
+                reason: format!("Database error loading {job_key}: {err}"),
+            };
+        }
+    };
+
+    if let QuickApplyCapability::Disabled { reason } = quick_apply_capability(job.job.platform) {
+        tracing::warn!(
+            job_key = %job_key,
+            platform = %job.job.platform,
+            reason,
+            "ignoring Quick Apply notification for disabled platform"
+        );
+        return NotificationQuickApplyOutcome::NoOp {
+            reason: reason.to_string(),
+        };
+    }
+
+    let valid_url = match validate_quick_apply_url(job.job.platform, &job.job.url) {
+        Ok(url) => url,
+        Err(err) => {
+            tracing::warn!(
+                job_key = %job_key,
+                url = %job.job.url,
+                error = %err,
+                "ignoring Quick Apply notification with invalid URL"
+            );
+            return NotificationQuickApplyOutcome::NoOp {
+                reason: err.to_string(),
+            };
+        }
+    };
+
+    // Valid jobs remain actionable even when already read, hidden, or applied.
+    // Leave `is_applied` and `is_hidden` untouched.
+    if let Err(err) = deps.store.set_job_read(job.id, true) {
+        tracing::warn!(job_id = job.id, error = %err, "failed to mark job read on Quick Apply");
+    }
+    if let Ok(unread) = deps.store.unread_inbox_count() {
+        deps.sink.set_unread_badge(unread);
+    }
+
+    let lookup = match deps.store.lookup_quick_apply_proposal(&job) {
+        Ok(found) => found,
+        Err(err) => {
+            tracing::warn!(
+                job_key = %job_key,
+                error = %err,
+                "proposal lookup failed during notification Quick Apply"
+            );
+            QuickApplyProposalLookup::None
+        }
+    };
+    let proposal_source = lookup.proposal_source();
+    let Some(proposal_text) = lookup.proposal_text().map(ToOwned::to_owned) else {
+        tracing::info!(
+            job_key = %job_key,
+            "no draft or default template found for notification Quick Apply; opening project URL"
+        );
+        if let Err(err) = deps
+            .launcher
+            .open_url_with_token(&valid_url, activation_token)
+        {
+            tracing::warn!(
+                job_key = %job_key,
+                url = %valid_url,
+                error = %err,
+                "failed to open project URL on Quick Apply"
+            );
+        }
+        return NotificationQuickApplyOutcome::NoProposalOpenedBrowser {
+            job_id: job.id,
+            job_url: valid_url,
+        };
+    };
+
+    let pricing = deps.store.get_quick_apply_settings().unwrap_or_default();
+    let now = deps.clock.now_utc();
+    let request_id = generate_uuid_v4();
+    let req = match QuickApplyRequest::build(
+        &job.job,
+        &proposal_text,
+        pricing,
+        QuickApplyFormLimits::default(),
+        now,
+        request_id,
+    ) {
+        Ok(r) => r,
+        Err(err) => {
+            let copied = deps.clipboard.copy_text(&proposal_text).is_ok();
+            let opened = deps
+                .launcher
+                .open_url_with_token(&valid_url, activation_token)
+                .is_ok();
+            let title = "Quick Apply failed".to_string();
+            let suffix = match (copied, opened) {
+                (true, true) => " Proposal copied to clipboard and opened in your browser.",
+                (true, false) => " Proposal copied to clipboard.",
+                (false, true) => " Opened the project in your browser.",
+                (false, false) => "",
+            };
+            let message = format!("{err}{suffix}");
+            tracing::warn!(job_key = %job_key, error = %err, "Quick Apply request build failed");
+            let _ = deps
+                .sink
+                .notify_quick_apply_failure(job_key, &title, &message, None);
+            return NotificationQuickApplyOutcome::Failed {
+                job_id: job.id,
+                job_url: valid_url,
+                proposal_text,
+                proposal_source,
+                request_id: None,
+                title,
+                message,
+                copied_to_clipboard: copied,
+                opened_browser: opened,
+            };
+        }
+    };
+
+    let outcome = if !deps.bridge_enabled {
+        AutofillDispatchOutcome::Disconnected {
+            request_id: req.request_id.clone(),
+            reason: "Browser bridge is disabled in Settings → Drafting.".to_string(),
+        }
+    } else {
+        deps.transport.dispatch_autofill(&req)
+    };
+
+    match &outcome {
+        AutofillDispatchOutcome::Prefilled { .. } => {
+            tracing::info!(
+                job_key = %job_key,
+                proposal_source,
+                request_id = %req.request_id,
+                "notification Quick Apply prefilled via browser bridge"
+            );
+            NotificationQuickApplyOutcome::Dispatched {
+                job_id: job.id,
+                proposal_source,
+                request_id: req.request_id,
+                outcome,
+            }
+        }
+        AutofillDispatchOutcome::Partial { .. } => {
+            let (title, message) =
+                format_quick_apply_failure_guidance(job.job.platform, &outcome, false, false);
+            let _ =
+                deps.sink
+                    .notify_quick_apply_failure(job_key, &title, &message, Some(&valid_url));
+            NotificationQuickApplyOutcome::Dispatched {
+                job_id: job.id,
+                proposal_source,
+                request_id: req.request_id,
+                outcome,
+            }
+        }
+        AutofillDispatchOutcome::Disconnected { .. }
+        | AutofillDispatchOutcome::Expired { .. }
+        | AutofillDispatchOutcome::Rejected { .. } => {
+            let copied = deps.clipboard.copy_text(&req.proposal_text).is_ok();
+            // Do not open a duplicate browser tab if the extension already opened one.
+            let already_opened_tab = matches!(
+                &outcome,
+                AutofillDispatchOutcome::Rejected {
+                    tab_url: Some(_),
+                    ..
+                }
+            );
+            let opened = if already_opened_tab {
+                false
+            } else {
+                match deps
+                    .launcher
+                    .open_url_with_token(&valid_url, activation_token)
+                {
+                    Ok(()) => true,
+                    Err(err) => {
+                        tracing::warn!(
+                            job_key = %job_key,
+                            url = %valid_url,
+                            error = %err,
+                            "failed to open fallback browser URL after bridge failure"
+                        );
+                        false
+                    }
+                }
+            };
+            let (title, message) =
+                format_quick_apply_failure_guidance(job.job.platform, &outcome, copied, opened);
+            tracing::warn!(
+                job_key = %job_key,
+                proposal_source,
+                request_id = %req.request_id,
+                error = %message,
+                "notification Quick Apply bridge dispatch failed"
+            );
+            let _ = deps
+                .sink
+                .notify_quick_apply_failure(job_key, &title, &message, None);
+            NotificationQuickApplyOutcome::Failed {
+                job_id: job.id,
+                job_url: valid_url,
+                proposal_text: req.proposal_text,
+                proposal_source,
+                request_id: Some(req.request_id),
+                title,
+                message,
+                copied_to_clipboard: copied,
+                opened_browser: opened,
+            }
+        }
+    }
+}
