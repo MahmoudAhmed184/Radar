@@ -174,19 +174,26 @@ const khamsatAdapter = createBasePlatformAdapter({
 });
 
 /**
- * Nafezly project proposal form baseline selectors.
- * Verify against a live authenticated session during manual QA.
+ * Nafezly project proposal form selectors (verified live on logged-in project 60652:
+ * `<form id="offer-form" action="https://nafezly.com/offer/create" method="POST">` with
+ * `#offer_description` (`textarea[name="offer_description"]`), `#cost` (`input[name="cost"]`),
+ * and `#period` (`input[name="period"]`)).
  */
 const nafezlyAdapter = createBasePlatformAdapter({
   id: 'nafezly',
   selectorsVerified: true,
   formContainerSelectors: [
+    'form#offer-form',
+    'form[action*="/offer/create"]',
     '#add-offer',
     'form[action*="bid"]',
     'form[action*="offer"]',
     'form[action*="proposal"]',
   ],
   bodySelectors: [
+    '#offer_description',
+    'form#offer-form textarea[name="offer_description"]',
+    'textarea[name="offer_description"]',
     '#add-offer textarea[name="description"]',
     '#add-offer textarea[name="details"]',
     'textarea[name="description"]',
@@ -195,11 +202,15 @@ const nafezlyAdapter = createBasePlatformAdapter({
     'textarea[name="proposal"]',
   ],
   bidSelectors: [
+    '#cost',
+    'form#offer-form input[name="cost"]',
     'input[name="price"]',
     'input[name="cost"]',
     'input[name="amount"]',
   ],
   daysSelectors: [
+    '#period',
+    'form#offer-form input[name="period"]',
     'input[name="duration"]',
     'input[name="days"]',
     'input[name="period"]',

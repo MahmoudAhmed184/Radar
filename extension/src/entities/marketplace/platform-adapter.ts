@@ -11,8 +11,8 @@ export interface PlatformAdapter {
   readonly id: MarketplacePlatform;
   readonly host: string;
   /**
-   * False when selectors have not been verified against a live logged-in session
-   * (e.g. Kafiil). Unverified adapters immediately return `unsupported`.
+   * False when selectors have not been verified against a live logged-in session.
+   * Unverified adapters immediately return `unsupported`.
    */
   readonly selectorsVerified: boolean;
   readonly bodySelectors: readonly string[];

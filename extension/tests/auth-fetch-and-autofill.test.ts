@@ -303,6 +303,58 @@ class FakeInput {
 }
 
 describe('autofill_proposal adapters and pending store', () => {
+  it('autofills verified Nafezly form#offer-form fields', () => {
+    const prevHtmlEl = (globalThis as any).HTMLElement;
+    const prevTextArea = (globalThis as any).HTMLTextAreaElement;
+    const prevInput = (globalThis as any).HTMLInputElement;
+    (globalThis as any).HTMLElement = FakeInput;
+    (globalThis as any).HTMLTextAreaElement = FakeInput;
+    (globalThis as any).HTMLInputElement = FakeInput;
+    try {
+      const descField = new FakeInput('');
+      const costField = new FakeInput('');
+      const periodField = new FakeInput('');
+      const fakeDoc = {
+        location: {
+          hostname: 'nafezly.com',
+          href: 'https://nafezly.com/project/60652',
+        },
+        querySelector: () => null,
+        querySelectorAll(sel: string) {
+          if (sel === '#offer_description') return [descField];
+          if (sel === '#cost') return [costField];
+          if (sel === '#period') return [periodField];
+          return [];
+        },
+        body: { textContent: '' },
+      } as unknown as Document;
+
+      const applied = runAutofillInDocument(
+        {
+          id: 'auto-nafezly',
+          payload: {
+            platform: 'nafezly',
+            project_url: 'https://nafezly.com/project/60652',
+            body: 'Nafezly offer details',
+            bid_usd: 120,
+            delivery_days: 4,
+            force_overwrite: false,
+          },
+        },
+        fakeDoc
+      );
+      expect(applied.status).toBe('applied');
+      expect(descField.value).toBe('Nafezly offer details');
+      expect(costField.value).toBe('120');
+      expect(periodField.value).toBe('4');
+      expect(descField.events).toEqual(['input', 'change']);
+    } finally {
+      (globalThis as any).HTMLElement = prevHtmlEl;
+      (globalThis as any).HTMLTextAreaElement = prevTextArea;
+      (globalThis as any).HTMLInputElement = prevInput;
+    }
+  });
+
   it('autofills verified Kafiil form fields including select[name="duration"]', () => {
     class FakeSelect extends FakeInput {
       options: Array<{ value: string }>;
