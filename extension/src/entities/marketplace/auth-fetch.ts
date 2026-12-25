@@ -16,9 +16,29 @@ export type AuthFetchResultMessage = Extract<
   { kind: 'auth_fetch_result' }
 >;
 
+export interface TabFetchFallbackResult {
+  status: number;
+  finalUrl: string;
+  contentType?: string;
+  body: string;
+}
+
 export interface AuthFetchDeps {
   fetchImpl?: typeof fetch;
   hasPermission: (origins: string[]) => Promise<boolean>;
+  /**
+   * Optional browser-tab fallback invoked only when a service-worker `fetch`
+   * hits a non-navigation challenge (e.g. Cloudflare `cf-mitigated` on Kafiil
+   * because service workers lack `Sec-Fetch-Site: same-origin` / navigation
+   * document headers). The returned HTML is still checked for login/challenge
+   * pages and byte caps.
+   */
+  fetchViaTab?: (
+    platform: AuthFetchPayload['platform'],
+    url: string,
+    timeoutMs: number,
+    maxBytes: number
+  ) => Promise<TabFetchFallbackResult | null>;
   now?: () => number;
   sleep?: (ms: number) => Promise<void>;
   random?: () => number;
@@ -297,6 +317,10 @@ export function createAuthFetchProxy(deps: AuthFetchDeps) {
           method: 'GET',
           credentials: 'include',
           redirect: 'manual',
+          headers: {
+            Accept:
+              'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+          },
           signal: controller.signal,
         });
 
@@ -380,6 +404,90 @@ export function createAuthFetchProxy(deps: AuthFetchDeps) {
         );
 
         if (challengeDetected) {
+          // If the service-worker fetch lacked navigation/same-origin headers (e.g. Cloudflare
+          // rejecting `Sec-Fetch-Dest: empty` on Kafiil), retry once using the user's real browser
+          // tab context while still enforcing byte limits and honest login/challenge detection.
+          if (deps.fetchViaTab) {
+            try {
+              const tabResp = await deps.fetchViaTab(
+                payload.platform,
+                targetUrl,
+                timeoutMs,
+                maxBytes
+              );
+              if (tabResp) {
+                const tabBytes = new TextEncoder().encode(tabResp.body).byteLength;
+                if (tabBytes > maxBytes) {
+                  return makeResult(id, {
+                    status: 'too_large',
+                    http_status: tabResp.status,
+                    content_type: tabResp.contentType,
+                    final_url: tabResp.finalUrl,
+                    login_detected: false,
+                    challenge_detected: false,
+                    error: `Response exceeded ${maxBytes} bytes limit`,
+                  });
+                }
+                const tabChallenge = detectChallengeResponse(
+                  tabResp.status,
+                  new Headers(),
+                  tabResp.body
+                );
+                const tabLogin = detectLoginResponse(
+                  tabResp.status,
+                  tabResp.finalUrl,
+                  tabResp.body
+                );
+                if (tabChallenge) {
+                  return makeResult(id, {
+                    status: 'challenge_required',
+                    http_status: tabResp.status,
+                    content_type: tabResp.contentType,
+                    final_url: tabResp.finalUrl,
+                    body: tabResp.body,
+                    login_detected: tabLogin,
+                    challenge_detected: true,
+                    error: 'Challenge / anti-bot page detected',
+                  });
+                }
+                if (tabLogin) {
+                  return makeResult(id, {
+                    status: 'login_required',
+                    http_status: tabResp.status,
+                    content_type: tabResp.contentType,
+                    final_url: tabResp.finalUrl,
+                    body: tabResp.body,
+                    login_detected: true,
+                    challenge_detected: false,
+                    error: `Please sign in to ${payload.platform}`,
+                  });
+                }
+                if (tabResp.status >= 400) {
+                  return makeResult(id, {
+                    status: 'error',
+                    http_status: tabResp.status,
+                    content_type: tabResp.contentType,
+                    final_url: tabResp.finalUrl,
+                    body: tabResp.body,
+                    login_detected: false,
+                    challenge_detected: false,
+                    error: `HTTP ${tabResp.status}`,
+                  });
+                }
+                return makeResult(id, {
+                  status: 'ok',
+                  http_status: tabResp.status,
+                  content_type: tabResp.contentType,
+                  final_url: tabResp.finalUrl,
+                  body: tabResp.body,
+                  login_detected: false,
+                  challenge_detected: false,
+                });
+              }
+            } catch {
+              // Fall through to reporting the original challenge_required result.
+            }
+          }
           return makeResult(id, {
             status: 'challenge_required',
             http_status: response.status,

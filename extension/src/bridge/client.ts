@@ -21,6 +21,7 @@ export interface BridgeClientCallbacks {
     cmd: Extract<BridgeMessage, { kind: 'command' }>
   ): Promise<void> | void;
   onCancel?(id: string): Promise<void> | void;
+  onCloseLaunchedTab?(url: string): Promise<void> | void;
   loadBufferedResults?(): Promise<BufferedResult[]>;
   saveBufferedResults?(items: BufferedResult[]): Promise<void>;
 }
@@ -177,6 +178,9 @@ export class RadarBridgeClient {
         break;
       case 'cancel':
         await this.callbacks.onCancel?.(msg.id);
+        break;
+      case 'close_launched_tab':
+        await this.callbacks.onCloseLaunchedTab?.(msg.url);
         break;
       default:
         break;

@@ -110,6 +110,7 @@ export type BridgeMessage =
       autofill_proposal?: AutofillProposalPayload;
     }
   | { kind: 'cancel'; id: string; protocol_version: number }
+  | { kind: 'close_launched_tab'; protocol_version: number; url: string }
   | {
       kind: 'ai_generate_result';
       id: string;

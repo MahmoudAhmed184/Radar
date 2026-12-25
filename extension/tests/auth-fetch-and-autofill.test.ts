@@ -254,6 +254,58 @@ describe('auth_fetch allowlist and URL guards', () => {
     expect(timedOut.status).toBe('timeout');
   });
 
+  it('uses fetchViaTab fallback when service-worker fetch hits a non-navigation challenge and still reports real challenges', async () => {
+    let fallbackCalls = 0;
+    const recoveredProxy = createAuthFetchProxy({
+      hasPermission: async () => true,
+      fetchImpl: async () =>
+        new Response('<html>Just a moment...</html>', {
+          status: 403,
+          headers: { 'cf-mitigated': 'challenge' },
+        }),
+      fetchViaTab: async (platform, url) => {
+        fallbackCalls += 1;
+        expect(platform).toBe('kafiil');
+        expect(url).toBe('https://kafiil.com/project/my-bids');
+        return {
+          status: 200,
+          finalUrl: url,
+          contentType: 'text/html',
+          body: '<html><title>عروضي</title><div id="projects"></div></html>',
+        };
+      },
+    });
+    const ok = await recoveredProxy.execute('af-kafiil-tab', {
+      platform: 'kafiil',
+      url: 'https://kafiil.com/project/my-bids',
+    });
+    expect(fallbackCalls).toBe(1);
+    expect(ok.status).toBe('ok');
+    expect(ok.body).toContain('عروضي');
+
+    // If the real tab STILL renders a challenge page, report challenge_required honestly.
+    const stillChallenged = createAuthFetchProxy({
+      hasPermission: async () => true,
+      fetchImpl: async () =>
+        new Response('<html>Just a moment...</html>', {
+          status: 403,
+          headers: { 'cf-mitigated': 'challenge' },
+        }),
+      fetchViaTab: async (_platform, url) => ({
+        status: 200,
+        finalUrl: url,
+        contentType: 'text/html',
+        body: '<html><body><div class="cf-turnstile">Verify you are human</div></body></html>',
+      }),
+    });
+    const ch = await stillChallenged.execute('af-kafiil-still-ch', {
+      platform: 'kafiil',
+      url: 'https://kafiil.com/project/my-bids',
+    });
+    expect(ch.status).toBe('challenge_required');
+    expect(ch.challenge_detected).toBe(true);
+  });
+
   it('enforces per-host concurrency 1, 2s+jitter spacing, and Retry-After on HTTP 429', async () => {
     let clock = 10_000;
     const sleeps: number[] = [];
