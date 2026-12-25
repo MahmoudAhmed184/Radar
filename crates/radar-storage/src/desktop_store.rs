@@ -1,14 +1,24 @@
-use crate::{StorageError, fmt_dt, open_wal_connection, parse_dt};
-use chrono::Utc;
+use crate::proposal_store::{ensure_column, table_exists};
+use crate::{StorageError, open_wal_connection, parse_dt};
+use chrono::{DateTime, SecondsFormat, Utc};
 use radar_core::{
     CompiledProfile, DesktopJob, FilterProfile, HealthStatus, JobCategory, JobSource, KeywordMode,
-    LocalFallbackEntry, NotificationState, Platform, PlatformHealth, QuietHoursConfig, ScrapedJob,
-    ThemeMode, evaluate_compiled_profiles,
+    LocalScraperEntry, MonitoringMode, NotificationState, Platform, PlatformHealth,
+    QuietHoursConfig, ScrapedJob, ThemeMode, evaluate_compiled_profiles,
 };
 use rusqlite::{Connection, OptionalExtension, params};
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::str::FromStr;
 use std::sync::{Arc, Mutex};
+
+fn fmt_dt_utc_secs(dt: Option<DateTime<Utc>>) -> Option<String> {
+    dt.map(|d| d.to_rfc3339_opts(SecondsFormat::Secs, true))
+}
+
+fn truncate_utc_secs(dt: DateTime<Utc>) -> DateTime<Utc> {
+    DateTime::from_timestamp(dt.timestamp(), 0).unwrap_or(dt)
+}
 
 /// Desktop-owned per-platform preferences, kept separate from Local IP fallback and server config.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -18,11 +28,17 @@ pub struct PlatformPreference {
     pub alerts_muted: bool,
 }
 
-/// Persistent synchronization metadata on the desktop client.
+/// Persistent synchronization and monitoring-mode metadata on the desktop client.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SyncState {
     pub server_base_url: String,
+    pub rasid_server_url: String,
+    pub monitoring_mode: MonitoringMode,
+    pub local_paused: bool,
+    pub local_window_start_eet: String,
+    pub local_window_end_eet: String,
     pub last_synced_seq_id: i64,
+    pub last_event_seq_id: i64,
     pub alerts_paused: bool,
     pub sidebar_collapsed: bool,
     pub theme_mode: ThemeMode,
@@ -121,12 +137,22 @@ impl DesktopStore {
                 end_eet TEXT NOT NULL DEFAULT '07:00'
             );
 
-            CREATE TABLE IF NOT EXISTS local_fallback_config (
+            -- Global per-platform preferences (survive MonitoringMode switches)
+            CREATE TABLE IF NOT EXISTS platform_preferences (
                 platform TEXT PRIMARY KEY,
-                enabled INTEGER NOT NULL DEFAULT 0,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                alerts_muted INTEGER NOT NULL DEFAULT 0
+            );
+
+            -- Mode-scoped local scraping state & health telemetry (ADR 0001 #15, #27)
+            CREATE TABLE IF NOT EXISTS local_scraper_state (
+                mode TEXT NOT NULL,
+                platform TEXT NOT NULL,
+                local_ip INTEGER NOT NULL DEFAULT 0,
                 status TEXT NOT NULL DEFAULT 'idle',
                 last_check_at TEXT,
                 last_success_at TEXT,
+                last_new_job_at TEXT,
                 last_http_status INTEGER,
                 consecutive_http_failures INTEGER NOT NULL DEFAULT 0,
                 consecutive_zero_parses INTEGER NOT NULL DEFAULT 0,
@@ -134,13 +160,10 @@ impl DesktopStore {
                 last_etag TEXT,
                 last_modified TEXT,
                 last_error TEXT,
-                total_inserted INTEGER NOT NULL DEFAULT 0
-            );
-
-            CREATE TABLE IF NOT EXISTS platform_preferences (
-                platform TEXT PRIMARY KEY,
-                enabled INTEGER NOT NULL DEFAULT 1,
-                alerts_muted INTEGER NOT NULL DEFAULT 0
+                total_inserted INTEGER NOT NULL DEFAULT 0,
+                coverage_warning_json TEXT,
+                last_listing_ids_json TEXT,
+                PRIMARY KEY (mode, platform)
             );
 
             -- Reserved v2 tables (ADR 0001: `past_proposals` replaced by `proposals`)
@@ -256,11 +279,6 @@ impl DesktopStore {
             [],
         )?;
         for platform in Platform::ALL {
-            conn.execute(
-                "INSERT OR IGNORE INTO local_fallback_config (platform, enabled, status)
-                 VALUES (?1, 0, ?2)",
-                params![platform.as_str(), HealthStatus::Idle.as_str()],
-            )?;
             // Seed desktop-owned enabled flags strictly to 1 without reading server_config.
             conn.execute(
                 "INSERT OR IGNORE INTO platform_preferences (platform, enabled, alerts_muted)
@@ -271,6 +289,7 @@ impl DesktopStore {
 
         let mut conn = conn;
         crate::proposal_store::migrate_proposals_and_ai(&mut conn)?;
+        migrate_v3_to_v4(&mut conn)?;
 
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
@@ -323,8 +342,11 @@ impl DesktopStore {
         let tx = conn.transaction()?;
 
         if let Some(seq_id) = server_seq_id {
+            // Freeze `last_synced_seq_id` outside `radar` mode (ADR 0001).
             tx.execute(
-                "UPDATE sync_state SET last_synced_seq_id = MAX(last_synced_seq_id, ?1) WHERE id = 1",
+                "UPDATE sync_state
+                 SET last_synced_seq_id = MAX(last_synced_seq_id, ?1)
+                 WHERE id = 1 AND monitoring_mode = 'radar'",
                 params![seq_id],
             )?;
         }
@@ -332,6 +354,10 @@ impl DesktopStore {
         let skills_json = serde_json::to_string(&job.skills)?;
         let matched_json = serde_json::to_string(matched_profile_ids)?;
         let is_matched = !matched_profile_ids.is_empty();
+
+        let mut persisted_job = job.clone();
+        persisted_job.posted_at = job.posted_at.map(truncate_utc_secs);
+        persisted_job.scraped_at = truncate_utc_secs(job.scraped_at);
 
         let changed = tx.execute(
             "INSERT OR IGNORE INTO jobs (
@@ -344,20 +370,20 @@ impl DesktopStore {
             params![
                 server_seq_id,
                 source.as_str(),
-                job.platform.as_str(),
-                job.external_id,
-                job.title,
-                job.description,
-                job.url,
-                job.budget_min,
-                job.budget_max,
-                job.currency,
-                job.category,
+                persisted_job.platform.as_str(),
+                persisted_job.external_id,
+                persisted_job.title,
+                persisted_job.description,
+                persisted_job.url,
+                persisted_job.budget_min,
+                persisted_job.budget_max,
+                persisted_job.currency,
+                persisted_job.category,
                 skills_json,
-                job.offers_count.map(i64::from),
-                fmt_dt(job.posted_at),
-                job.posted_raw,
-                job.scraped_at.to_rfc3339(),
+                persisted_job.offers_count.map(i64::from),
+                fmt_dt_utc_secs(persisted_job.posted_at),
+                persisted_job.posted_raw,
+                persisted_job.scraped_at.to_rfc3339_opts(SecondsFormat::Secs, true),
                 is_matched as i64,
                 matched_json,
                 notification_state.as_str(),
@@ -376,7 +402,7 @@ impl DesktopStore {
             id,
             server_seq_id,
             source,
-            job: job.clone(),
+            job: persisted_job,
             is_read: false,
             is_bookmarked: false,
             is_applied: false,
@@ -618,6 +644,46 @@ impl DesktopStore {
         Ok(())
     }
 
+    pub fn set_rasid_server_url(&self, url: &str) -> Result<(), StorageError> {
+        let conn = self.conn.lock().expect("desktop db mutex poisoned");
+        conn.execute(
+            "UPDATE sync_state SET rasid_server_url = ?1 WHERE id = 1",
+            params![url.trim().trim_end_matches('/')],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_monitoring_mode(&self, mode: MonitoringMode) -> Result<(), StorageError> {
+        let conn = self.conn.lock().expect("desktop db mutex poisoned");
+        conn.execute(
+            "UPDATE sync_state SET monitoring_mode = ?1 WHERE id = 1",
+            params![mode.as_str()],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_local_paused(&self, paused: bool) -> Result<(), StorageError> {
+        let conn = self.conn.lock().expect("desktop db mutex poisoned");
+        conn.execute(
+            "UPDATE sync_state SET local_paused = ?1 WHERE id = 1",
+            params![paused as i64],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_local_window(
+        &self,
+        window_start_eet: &str,
+        window_end_eet: &str,
+    ) -> Result<(), StorageError> {
+        let conn = self.conn.lock().expect("desktop db mutex poisoned");
+        conn.execute(
+            "UPDATE sync_state SET local_window_start_eet = ?1, local_window_end_eet = ?2 WHERE id = 1",
+            params![window_start_eet, window_end_eet],
+        )?;
+        Ok(())
+    }
+
     pub fn set_alerts_paused(&self, paused: bool) -> Result<(), StorageError> {
         let conn = self.conn.lock().expect("desktop db mutex poisoned");
         conn.execute(
@@ -638,10 +704,26 @@ impl DesktopStore {
 
     /// Advances `last_synced_seq_id` monotonically without inserting a job row
     /// (used when dropping incoming jobs for disabled platforms).
+    /// Frozen outside `MonitoringMode::Radar` per ADR 0001.
     pub fn advance_last_synced_seq_id(&self, seq_id: i64) -> Result<(), StorageError> {
         let conn = self.conn.lock().expect("desktop db mutex poisoned");
         conn.execute(
-            "UPDATE sync_state SET last_synced_seq_id = MAX(last_synced_seq_id, ?1) WHERE id = 1",
+            "UPDATE sync_state
+             SET last_synced_seq_id = MAX(last_synced_seq_id, ?1)
+             WHERE id = 1 AND monitoring_mode = 'radar'",
+            params![seq_id],
+        )?;
+        Ok(())
+    }
+
+    /// Advances `last_event_seq_id` monotonically.
+    /// Frozen outside `MonitoringMode::Radar` per ADR 0001.
+    pub fn advance_last_event_seq_id(&self, seq_id: i64) -> Result<(), StorageError> {
+        let conn = self.conn.lock().expect("desktop db mutex poisoned");
+        conn.execute(
+            "UPDATE sync_state
+             SET last_event_seq_id = MAX(last_event_seq_id, ?1)
+             WHERE id = 1 AND monitoring_mode = 'radar'",
             params![seq_id],
         )?;
         Ok(())
@@ -804,25 +886,31 @@ impl DesktopStore {
         Ok(())
     }
 
-    pub fn list_local_fallback(&self) -> Result<Vec<LocalFallbackEntry>, StorageError> {
+    pub fn list_local_scraper_state(
+        &self,
+        mode: MonitoringMode,
+    ) -> Result<Vec<LocalScraperEntry>, StorageError> {
         let conn = self.conn.lock().expect("desktop db mutex poisoned");
         let mut stmt = conn.prepare_cached(
-            "SELECT platform, enabled, status, last_check_at, last_success_at,
+            "SELECT mode, platform, local_ip, status, last_check_at, last_success_at,
                     last_http_status, consecutive_http_failures, consecutive_zero_parses,
                     backoff_until, last_etag, last_modified, last_error, total_inserted
-             FROM local_fallback_config",
+             FROM local_scraper_state
+             WHERE mode = ?1",
         )?;
         let stored = stmt
-            .query_map([], row_to_local_fallback)?
+            .query_map(params![mode.as_str()], row_to_local_scraper)?
             .collect::<Result<Vec<_>, _>>()?;
+        let default_enabled = mode == MonitoringMode::Local;
         let mut out = Vec::with_capacity(Platform::ALL.len());
         for platform in Platform::ALL {
             if let Some(entry) = stored.iter().find(|e| e.platform == platform).cloned() {
                 out.push(entry);
             } else {
-                out.push(LocalFallbackEntry {
+                out.push(LocalScraperEntry {
+                    mode,
                     platform,
-                    enabled: false,
+                    enabled: default_enabled,
                     health: PlatformHealth::new(platform),
                 });
             }
@@ -830,58 +918,232 @@ impl DesktopStore {
         Ok(out)
     }
 
-    pub fn set_local_fallback(
+    pub fn set_local_scraper_enabled(
         &self,
+        mode: MonitoringMode,
         platform: Platform,
         enabled: bool,
     ) -> Result<(), StorageError> {
         let conn = self.conn.lock().expect("desktop db mutex poisoned");
         conn.execute(
-            "UPDATE local_fallback_config SET enabled = ?1 WHERE platform = ?2",
-            params![enabled as i64, platform.as_str()],
+            "INSERT INTO local_scraper_state (mode, platform, local_ip, status)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(mode, platform) DO UPDATE SET local_ip = excluded.local_ip",
+            params![
+                mode.as_str(),
+                platform.as_str(),
+                enabled as i64,
+                HealthStatus::Idle.as_str(),
+            ],
         )?;
         Ok(())
     }
 
-    pub fn save_local_fallback_health(&self, h: &PlatformHealth) -> Result<(), StorageError> {
+    pub fn save_local_scraper_health(
+        &self,
+        mode: MonitoringMode,
+        h: &PlatformHealth,
+    ) -> Result<(), StorageError> {
         let conn = self.conn.lock().expect("desktop db mutex poisoned");
         conn.execute(
-            "UPDATE local_fallback_config SET
+            "UPDATE local_scraper_state SET
                 status = ?1, last_check_at = ?2, last_success_at = ?3,
                 last_http_status = ?4, consecutive_http_failures = ?5,
                 consecutive_zero_parses = ?6, backoff_until = ?7,
                 last_etag = ?8, last_modified = ?9, last_error = ?10, total_inserted = ?11
-             WHERE platform = ?12",
+             WHERE mode = ?12 AND platform = ?13",
             params![
                 h.status.as_str(),
-                fmt_dt(h.last_check_at),
-                fmt_dt(h.last_success_at),
+                fmt_dt_utc_secs(h.last_check_at),
+                fmt_dt_utc_secs(h.last_success_at),
                 h.last_http_status.map(i64::from),
                 i64::from(h.consecutive_http_failures),
                 i64::from(h.consecutive_zero_parses),
-                fmt_dt(h.backoff_until),
+                fmt_dt_utc_secs(h.backoff_until),
                 h.last_etag,
                 h.last_modified,
                 h.last_error,
                 h.total_inserted as i64,
+                mode.as_str(),
                 h.platform.as_str(),
             ],
         )?;
         Ok(())
     }
+
+    /// Resets `last_listing_ids_json` for a mode on mode switch (ADR 0001 #27).
+    pub fn reset_last_listing_ids(&self, mode: MonitoringMode) -> Result<(), StorageError> {
+        let conn = self.conn.lock().expect("desktop db mutex poisoned");
+        conn.execute(
+            "UPDATE local_scraper_state SET last_listing_ids_json = NULL WHERE mode = ?1",
+            params![mode.as_str()],
+        )?;
+        Ok(())
+    }
+
+    /// Returns stored job counts per platform for a given `JobSource`.
+    pub fn count_jobs_by_source(
+        &self,
+        source: JobSource,
+    ) -> Result<BTreeMap<Platform, u64>, StorageError> {
+        let conn = self.conn.lock().expect("desktop db mutex poisoned");
+        let mut stmt = conn.prepare_cached(
+            "SELECT platform, COUNT(*) FROM jobs WHERE source = ?1 GROUP BY platform",
+        )?;
+        let rows = stmt.query_map(params![source.as_str()], |r| {
+            let p_str: String = r.get(0)?;
+            let count: i64 = r.get(1)?;
+            Ok((p_str, count.max(0) as u64))
+        })?;
+        let mut map = BTreeMap::new();
+        for row in rows {
+            let (p_str, count) = row?;
+            if let Ok(plat) = Platform::from_str(&p_str) {
+                map.insert(plat, count);
+            }
+        }
+        Ok(map)
+    }
+}
+
+/// Additive transactional migration `v3 -> v4` (ADR 0001 Shared Contract #5 & issue #15):
+/// - Adds `monitoring_mode`, `rasid_server_url`, `local_paused`, `local_window_start_eet`,
+///   `local_window_end_eet`, and `last_event_seq_id` to `sync_state`.
+/// - Splits legacy `local_fallback_config` into global `platform_preferences` and mode-scoped
+///   `local_scraper_state`, copying existing rows under `mode = 'radar'`, seeding `rasid` with
+///   `local_ip = 0`, and seeding `local` with `local_ip = 1` for all four platforms.
+/// - Drops superseded `local_fallback_config`.
+fn migrate_v3_to_v4(conn: &mut Connection) -> Result<(), StorageError> {
+    let version: i64 = conn.query_row("PRAGMA user_version;", [], |r| r.get(0))?;
+    if version >= 4 {
+        return Ok(());
+    }
+
+    let tx = conn.transaction()?;
+    for (col, sql) in [
+        (
+            "monitoring_mode",
+            "ALTER TABLE sync_state ADD COLUMN monitoring_mode TEXT NOT NULL DEFAULT 'radar'",
+        ),
+        (
+            "rasid_server_url",
+            "ALTER TABLE sync_state ADD COLUMN rasid_server_url TEXT NOT NULL DEFAULT ''",
+        ),
+        (
+            "local_paused",
+            "ALTER TABLE sync_state ADD COLUMN local_paused INTEGER NOT NULL DEFAULT 0",
+        ),
+        (
+            "local_window_start_eet",
+            "ALTER TABLE sync_state ADD COLUMN local_window_start_eet TEXT NOT NULL DEFAULT '00:00'",
+        ),
+        (
+            "local_window_end_eet",
+            "ALTER TABLE sync_state ADD COLUMN local_window_end_eet TEXT NOT NULL DEFAULT '00:00'",
+        ),
+        (
+            "last_event_seq_id",
+            "ALTER TABLE sync_state ADD COLUMN last_event_seq_id INTEGER NOT NULL DEFAULT 0",
+        ),
+    ] {
+        ensure_column(&tx, "sync_state", col, sql)?;
+    }
+
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS platform_preferences (
+            platform TEXT PRIMARY KEY,
+            enabled INTEGER NOT NULL DEFAULT 1,
+            alerts_muted INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE IF NOT EXISTS local_scraper_state (
+            mode TEXT NOT NULL,
+            platform TEXT NOT NULL,
+            local_ip INTEGER NOT NULL DEFAULT 0,
+            status TEXT NOT NULL DEFAULT 'idle',
+            last_check_at TEXT,
+            last_success_at TEXT,
+            last_new_job_at TEXT,
+            last_http_status INTEGER,
+            consecutive_http_failures INTEGER NOT NULL DEFAULT 0,
+            consecutive_zero_parses INTEGER NOT NULL DEFAULT 0,
+            backoff_until TEXT,
+            last_etag TEXT,
+            last_modified TEXT,
+            last_error TEXT,
+            total_inserted INTEGER NOT NULL DEFAULT 0,
+            coverage_warning_json TEXT,
+            last_listing_ids_json TEXT,
+            PRIMARY KEY (mode, platform)
+        );",
+    )?;
+
+    if table_exists(&tx, "local_fallback_config")? {
+        tx.execute(
+            "INSERT OR IGNORE INTO local_scraper_state (
+                mode, platform, local_ip, status, last_check_at, last_success_at,
+                last_http_status, consecutive_http_failures, consecutive_zero_parses,
+                backoff_until, last_etag, last_modified, last_error, total_inserted
+             )
+             SELECT
+                'radar', platform, enabled, status, last_check_at, last_success_at,
+                last_http_status, consecutive_http_failures, consecutive_zero_parses,
+                backoff_until, last_etag, last_modified, last_error, total_inserted
+             FROM local_fallback_config",
+            [],
+        )?;
+        tx.execute("DROP TABLE local_fallback_config", [])?;
+    }
+
+    for platform in Platform::ALL {
+        tx.execute(
+            "INSERT OR IGNORE INTO platform_preferences (platform, enabled, alerts_muted)
+             VALUES (?1, 1, 0)",
+            params![platform.as_str()],
+        )?;
+        for (mode, default_local_ip) in [
+            (MonitoringMode::Radar, 0_i64),
+            (MonitoringMode::Rasid, 0_i64),
+            (MonitoringMode::Local, 1_i64),
+        ] {
+            tx.execute(
+                "INSERT OR IGNORE INTO local_scraper_state (mode, platform, local_ip, status)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![
+                    mode.as_str(),
+                    platform.as_str(),
+                    default_local_ip,
+                    HealthStatus::Idle.as_str(),
+                ],
+            )?;
+        }
+    }
+
+    tx.pragma_update(None, "user_version", 4_i64)?;
+    tx.commit()?;
+    Ok(())
 }
 
 fn get_sync_state_conn(conn: &Connection) -> Result<SyncState, StorageError> {
     let mut stmt = conn.prepare_cached(
-        "SELECT server_base_url, last_synced_seq_id, alerts_paused, sidebar_collapsed, theme_mode FROM sync_state WHERE id = 1",
+        "SELECT server_base_url, rasid_server_url, monitoring_mode, local_paused,
+                local_window_start_eet, local_window_end_eet,
+                last_synced_seq_id, last_event_seq_id, alerts_paused, sidebar_collapsed, theme_mode
+         FROM sync_state WHERE id = 1",
     )?;
     stmt.query_row([], |r| {
-        let theme_raw: String = r.get(4)?;
+        let mode_raw: String = r.get(2)?;
+        let theme_raw: String = r.get(10)?;
         Ok(SyncState {
             server_base_url: r.get(0)?,
-            last_synced_seq_id: r.get(1)?,
-            alerts_paused: r.get::<_, i64>(2)? != 0,
-            sidebar_collapsed: r.get::<_, i64>(3)? != 0,
+            rasid_server_url: r.get(1)?,
+            monitoring_mode: MonitoringMode::from_str(&mode_raw).unwrap_or(MonitoringMode::Radar),
+            local_paused: r.get::<_, i64>(3)? != 0,
+            local_window_start_eet: r.get(4)?,
+            local_window_end_eet: r.get(5)?,
+            last_synced_seq_id: r.get(6)?,
+            last_event_seq_id: r.get(7)?,
+            alerts_paused: r.get::<_, i64>(8)? != 0,
+            sidebar_collapsed: r.get::<_, i64>(9)? != 0,
             theme_mode: ThemeMode::from_str(&theme_raw).unwrap_or(ThemeMode::Auto),
         })
     })
@@ -1082,31 +1344,34 @@ fn row_to_filter_profile(r: &rusqlite::Row<'_>) -> rusqlite::Result<FilterProfil
     })
 }
 
-fn row_to_local_fallback(r: &rusqlite::Row<'_>) -> rusqlite::Result<LocalFallbackEntry> {
-    let platform_str: String = r.get(0)?;
-    let enabled: i64 = r.get(1)?;
-    let status_str: String = r.get(2)?;
-    let http_status: Option<i64> = r.get(5)?;
-    let failures: i64 = r.get(6)?;
-    let zeros: i64 = r.get(7)?;
-    let inserted: i64 = r.get(12)?;
+fn row_to_local_scraper(r: &rusqlite::Row<'_>) -> rusqlite::Result<LocalScraperEntry> {
+    let mode_str: String = r.get(0)?;
+    let platform_str: String = r.get(1)?;
+    let local_ip: i64 = r.get(2)?;
+    let status_str: String = r.get(3)?;
+    let http_status: Option<i64> = r.get(6)?;
+    let failures: i64 = r.get(7)?;
+    let zeros: i64 = r.get(8)?;
+    let inserted: i64 = r.get(13)?;
 
+    let mode = MonitoringMode::from_str(&mode_str).unwrap_or(MonitoringMode::Radar);
     let platform = Platform::from_str(&platform_str).unwrap_or(Platform::Mostaql);
-    Ok(LocalFallbackEntry {
+    Ok(LocalScraperEntry {
+        mode,
         platform,
-        enabled: enabled != 0,
+        enabled: local_ip != 0,
         health: PlatformHealth {
             platform,
             status: HealthStatus::from_str(&status_str).unwrap_or(HealthStatus::Idle),
-            last_check_at: parse_dt(r.get(3)?),
-            last_success_at: parse_dt(r.get(4)?),
+            last_check_at: parse_dt(r.get(4)?),
+            last_success_at: parse_dt(r.get(5)?),
             last_http_status: http_status.and_then(|s| u16::try_from(s).ok()),
             consecutive_http_failures: u32::try_from(failures.max(0)).unwrap_or(0),
             consecutive_zero_parses: u32::try_from(zeros.max(0)).unwrap_or(0),
-            backoff_until: parse_dt(r.get(8)?),
-            last_etag: r.get(9)?,
-            last_modified: r.get(10)?,
-            last_error: r.get(11)?,
+            backoff_until: parse_dt(r.get(9)?),
+            last_etag: r.get(10)?,
+            last_modified: r.get(11)?,
+            last_error: r.get(12)?,
             total_inserted: inserted.max(0) as u64,
         },
     })

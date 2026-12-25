@@ -1,7 +1,7 @@
 use chrono::Utc;
 use radar_core::{
-    FilterProfile, JobCategory, JobSource, KeywordMode, NotificationState, Platform,
-    QuietHoursConfig, ScrapedJob, ThemeMode,
+    FilterProfile, HealthStatus, JobCategory, JobSource, KeywordMode, MonitoringMode,
+    NotificationState, Platform, PlatformHealth, QuietHoursConfig, ScrapedJob, ThemeMode,
 };
 use radar_storage::{DesktopStore, JobListFilter, ServerStore};
 use tempfile::tempdir;
@@ -204,8 +204,12 @@ fn desktop_store_uses_wal_creates_reserved_v2_tables_and_tracks_triage_and_curso
         .unwrap();
     assert_eq!(store.get_quiet_hours().unwrap().start_eet, "22:30");
 
-    store.set_local_fallback(Platform::Nafezly, true).unwrap();
-    let fallbacks = store.list_local_fallback().unwrap();
+    store
+        .set_local_scraper_enabled(MonitoringMode::Radar, Platform::Nafezly, true)
+        .unwrap();
+    let fallbacks = store
+        .list_local_scraper_state(MonitoringMode::Radar)
+        .unwrap();
     assert!(
         fallbacks
             .iter()
@@ -896,7 +900,7 @@ fn platform_preferences_migration_seeds_all_enabled_ignoring_server_config_and_p
     assert!(!store.is_platform_enabled(Platform::Mostaql).unwrap());
     assert!(
         store
-            .list_local_fallback()
+            .list_local_scraper_state(MonitoringMode::Radar)
             .unwrap()
             .into_iter()
             .find(|e| e.platform == Platform::Mostaql)
@@ -912,9 +916,13 @@ fn platform_preferences_migration_seeds_all_enabled_ignoring_server_config_and_p
     assert_eq!(store.list_filter_profiles().unwrap(), vec![profile.clone()]);
 
     // Toggle Local IP independently while Mostaql stays disabled.
-    store.set_local_fallback(Platform::Mostaql, false).unwrap();
+    store
+        .set_local_scraper_enabled(MonitoringMode::Radar, Platform::Mostaql, false)
+        .unwrap();
     assert!(!store.is_platform_enabled(Platform::Mostaql).unwrap());
-    store.set_local_fallback(Platform::Mostaql, true).unwrap();
+    store
+        .set_local_scraper_enabled(MonitoringMode::Radar, Platform::Mostaql, true)
+        .unwrap();
     assert!(!store.is_platform_enabled(Platform::Mostaql).unwrap());
 
     // Monotonic cursor advancement works without inserting jobs.
@@ -946,11 +954,159 @@ fn platform_preferences_migration_seeds_all_enabled_ignoring_server_config_and_p
     assert!(mostaql_pref.alerts_muted);
     assert!(
         reopened
-            .list_local_fallback()
+            .list_local_scraper_state(MonitoringMode::Radar)
             .unwrap()
             .into_iter()
             .find(|e| e.platform == Platform::Mostaql)
             .unwrap()
             .enabled
     );
+}
+
+#[test]
+fn v4_migration_splits_legacy_tables_isolates_health_and_freezes_cursors() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("v3_legacy.db");
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE sync_state (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                server_base_url TEXT NOT NULL DEFAULT 'http://100.64.0.99:8787',
+                last_synced_seq_id INTEGER NOT NULL DEFAULT 0,
+                alerts_paused INTEGER NOT NULL DEFAULT 0
+            );
+            INSERT INTO sync_state (id, server_base_url, last_synced_seq_id, alerts_paused)
+            VALUES (1, 'http://100.64.0.99:8787', 42, 0);
+
+            CREATE TABLE local_fallback_config (
+                platform TEXT PRIMARY KEY,
+                enabled INTEGER NOT NULL DEFAULT 0,
+                status TEXT NOT NULL DEFAULT 'idle',
+                last_check_at TEXT,
+                last_success_at TEXT,
+                last_http_status INTEGER,
+                consecutive_http_failures INTEGER NOT NULL DEFAULT 0,
+                consecutive_zero_parses INTEGER NOT NULL DEFAULT 0,
+                backoff_until TEXT,
+                last_etag TEXT,
+                last_modified TEXT,
+                last_error TEXT,
+                total_inserted INTEGER NOT NULL DEFAULT 0
+            );
+            INSERT INTO local_fallback_config (platform, enabled, status, total_inserted) VALUES
+                ('mostaql', 1, 'healthy', 9),
+                ('khamsat', 0, 'idle', 0),
+                ('nafezly', 1, 'warning', 4),
+                ('kafiil', 0, 'idle', 0);",
+        )
+        .unwrap();
+    }
+
+    let store = DesktopStore::open(&db_path).unwrap();
+    // Legacy table removed after migration.
+    let tables = store.table_names().unwrap();
+    assert!(!tables.iter().any(|t| t == "local_fallback_config"));
+    assert!(tables.iter().any(|t| t == "platform_preferences"));
+    assert!(tables.iter().any(|t| t == "local_scraper_state"));
+
+    let sync = store.get_sync_state().unwrap();
+    assert_eq!(sync.monitoring_mode, MonitoringMode::Radar);
+    assert_eq!(sync.server_base_url, "http://100.64.0.99:8787");
+    assert_eq!(sync.rasid_server_url, "");
+    assert_eq!(sync.last_synced_seq_id, 42);
+    assert_eq!(sync.last_event_seq_id, 0);
+    assert!(!sync.local_paused);
+    assert_eq!(sync.local_window_start_eet, "00:00");
+    assert_eq!(sync.local_window_end_eet, "00:00");
+
+    // Migrated rows under radar preserve enabled + health counters.
+    let radar_rows = store
+        .list_local_scraper_state(MonitoringMode::Radar)
+        .unwrap();
+    let mostaql_radar = radar_rows
+        .iter()
+        .find(|e| e.platform == Platform::Mostaql)
+        .unwrap();
+    assert!(mostaql_radar.enabled);
+    assert_eq!(mostaql_radar.health.status, HealthStatus::Healthy);
+    assert_eq!(mostaql_radar.health.total_inserted, 9);
+
+    // Rasid defaults all local toggles OFF.
+    let rasid_rows = store
+        .list_local_scraper_state(MonitoringMode::Rasid)
+        .unwrap();
+    assert!(rasid_rows.iter().all(|e| !e.enabled));
+
+    // Local defaults all four platforms ON.
+    let local_rows = store
+        .list_local_scraper_state(MonitoringMode::Local)
+        .unwrap();
+    assert_eq!(local_rows.len(), 4);
+    assert!(local_rows.iter().all(|e| e.enabled));
+
+    // (mode, platform) PlatformHealth isolation.
+    let mut local_health = PlatformHealth::new(Platform::Mostaql);
+    local_health.status = HealthStatus::Backoff;
+    local_health.total_inserted = 77;
+    store
+        .save_local_scraper_health(MonitoringMode::Local, &local_health)
+        .unwrap();
+    let radar_after = store
+        .list_local_scraper_state(MonitoringMode::Radar)
+        .unwrap()
+        .into_iter()
+        .find(|e| e.platform == Platform::Mostaql)
+        .unwrap();
+    assert_eq!(radar_after.health.status, HealthStatus::Healthy);
+    assert_eq!(radar_after.health.total_inserted, 9);
+
+    // Freeze both last_synced_seq_id and last_event_seq_id outside radar mode.
+    store.advance_last_event_seq_id(15).unwrap();
+    assert_eq!(store.get_sync_state().unwrap().last_event_seq_id, 15);
+
+    store.set_monitoring_mode(MonitoringMode::Rasid).unwrap();
+    store.advance_last_synced_seq_id(99).unwrap();
+    store.advance_last_event_seq_id(99).unwrap();
+    let rasid_job = make_job(Platform::Mostaql, "555", "Rasid job");
+    store
+        .insert_incoming_job(
+            &rasid_job,
+            JobSource::Rasid,
+            Some(123),
+            &[],
+            NotificationState::Dispatched,
+        )
+        .unwrap();
+    assert_eq!(store.get_sync_state().unwrap().last_synced_seq_id, 42);
+    assert_eq!(store.get_sync_state().unwrap().last_event_seq_id, 15);
+
+    // First-seen JobSource preserved on (platform, external_id) conflict.
+    let dup = store
+        .insert_incoming_job(
+            &rasid_job,
+            JobSource::Local,
+            None,
+            &[],
+            NotificationState::Dispatched,
+        )
+        .unwrap();
+    assert!(dup.is_none());
+    let stored = store
+        .get_job_by_composite_key(Platform::Mostaql, "555")
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.source, JobSource::Rasid);
+
+    // Local mode also keeps both cursors frozen.
+    store.set_monitoring_mode(MonitoringMode::Local).unwrap();
+    store.advance_last_synced_seq_id(200).unwrap();
+    store.advance_last_event_seq_id(200).unwrap();
+    assert_eq!(store.get_sync_state().unwrap().last_synced_seq_id, 42);
+    assert_eq!(store.get_sync_state().unwrap().last_event_seq_id, 15);
+
+    // count_jobs_by_source reports factual per-platform counts.
+    let rasid_counts = store.count_jobs_by_source(JobSource::Rasid).unwrap();
+    assert_eq!(rasid_counts.get(&Platform::Mostaql).copied(), Some(1));
+    assert_eq!(rasid_counts.get(&Platform::Kafiil).copied(), None);
 }

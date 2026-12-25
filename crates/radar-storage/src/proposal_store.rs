@@ -19,7 +19,7 @@ fn fmt_dt_secs(dt: Option<DateTime<Utc>>) -> Option<String> {
     dt.map(|d| d.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
 }
 
-fn ensure_column(
+pub(crate) fn ensure_column(
     conn: &Connection,
     table: &str,
     col: &str,
@@ -35,7 +35,7 @@ fn ensure_column(
     Ok(())
 }
 
-fn table_exists(conn: &Connection, table: &str) -> Result<bool, StorageError> {
+pub(crate) fn table_exists(conn: &Connection, table: &str) -> Result<bool, StorageError> {
     let found: Option<i64> = conn
         .query_row(
             "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1 LIMIT 1",
