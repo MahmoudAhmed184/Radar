@@ -424,6 +424,7 @@ pub enum NotificationState {
     Dispatched,
     SuppressedQuietHours,
     SuppressedPaused,
+    SuppressedPlatformMuted,
     SuppressedCatchUp,
     Failed,
 }
@@ -435,6 +436,7 @@ impl NotificationState {
             NotificationState::Dispatched => "dispatched",
             NotificationState::SuppressedQuietHours => "suppressed_quiet_hours",
             NotificationState::SuppressedPaused => "suppressed_paused",
+            NotificationState::SuppressedPlatformMuted => "suppressed_platform_muted",
             NotificationState::SuppressedCatchUp => "suppressed_catch_up",
             NotificationState::Failed => "failed",
         }
@@ -450,10 +452,31 @@ impl FromStr for NotificationState {
             "dispatched" => Ok(NotificationState::Dispatched),
             "suppressed_quiet_hours" => Ok(NotificationState::SuppressedQuietHours),
             "suppressed_paused" => Ok(NotificationState::SuppressedPaused),
+            "suppressed_platform_muted" => Ok(NotificationState::SuppressedPlatformMuted),
             "suppressed_catch_up" => Ok(NotificationState::SuppressedCatchUp),
             "failed" => Ok(NotificationState::Failed),
             other => Err(format!("unknown notification state: {other}")),
         }
+    }
+}
+
+/// Resolves the [`NotificationState`] for an alert-eligible incoming job in strict
+/// precedence order: global pause > quiet hours > per-platform mute > dispatched.
+///
+/// Disabled platforms (`#11`) are dropped prior to ingestion/notification evaluation.
+pub fn resolve_notification_state(
+    alerts_paused: bool,
+    in_quiet_hours: bool,
+    platform_alerts_muted: bool,
+) -> NotificationState {
+    if alerts_paused {
+        NotificationState::SuppressedPaused
+    } else if in_quiet_hours {
+        NotificationState::SuppressedQuietHours
+    } else if platform_alerts_muted {
+        NotificationState::SuppressedPlatformMuted
+    } else {
+        NotificationState::Dispatched
     }
 }
 
@@ -839,4 +862,50 @@ pub struct ScheduleUpdateRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlatformToggleRequest {
     pub enabled: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn notification_state_suppressed_platform_muted_round_trips() {
+        let state = NotificationState::SuppressedPlatformMuted;
+        assert_eq!(state.as_str(), "suppressed_platform_muted");
+        assert_eq!(
+            NotificationState::from_str("suppressed_platform_muted").unwrap(),
+            state
+        );
+        let json = serde_json::to_string(&state).unwrap();
+        assert_eq!(json, "\"suppressed_platform_muted\"");
+        let parsed: NotificationState = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed, state);
+    }
+
+    #[test]
+    fn resolve_notification_state_enforces_strict_precedence() {
+        // Exact precedence: global paused > quiet hours > platform muted > dispatched.
+        let cases = [
+            (false, false, false, NotificationState::Dispatched),
+            (
+                false,
+                false,
+                true,
+                NotificationState::SuppressedPlatformMuted,
+            ),
+            (false, true, false, NotificationState::SuppressedQuietHours),
+            (false, true, true, NotificationState::SuppressedQuietHours),
+            (true, false, false, NotificationState::SuppressedPaused),
+            (true, false, true, NotificationState::SuppressedPaused),
+            (true, true, false, NotificationState::SuppressedPaused),
+            (true, true, true, NotificationState::SuppressedPaused),
+        ];
+        for (paused, quiet, muted, expected) in cases {
+            assert_eq!(
+                resolve_notification_state(paused, quiet, muted),
+                expected,
+                "paused={paused} quiet={quiet} muted={muted}"
+            );
+        }
+    }
 }
