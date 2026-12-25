@@ -3,7 +3,7 @@ use crate::ui::theme::{
     DETAIL_TITLE, accent_amber, accent_blue, bookmark_icon, empty_state, platform_tile, status_dot,
 };
 use chrono::{DateTime, Utc};
-use radar_core::{DesktopJob, JobSource};
+use radar_core::DesktopJob;
 use rune::{Cx, Direction, El, ScrollSpec, col, el, icon, row, spacer, text};
 use rune_kit::{
     Badge, BadgeVariant, Button, ButtonVariant, ControlSize, Divider, IconButton,
@@ -527,10 +527,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>, k: &Kit, compact: bool, integra
         let open_url = item.job.url.clone();
         let ts = item.job.posted_at.unwrap_or(item.job.scraped_at);
         let (posted, _) = format_relative_time(ts, now_ms);
-        let source_label = match item.source {
-            JobSource::Server => "Server sync",
-            JobSource::LocalFallback => "Local IP",
-        };
+        let source_label = item.source.display_name();
         let matched_profile = s
             .profiles
             .iter()

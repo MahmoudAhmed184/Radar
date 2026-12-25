@@ -1,10 +1,13 @@
 use crate::engine::ServerConnectionState;
+use crate::rasid_client::RasidConnectionState;
 use crate::ui::state::{AppState, SettingsTab};
 use crate::ui::theme::{
     danger_color, health_dot_color, pill_kit, platform_status_indicator, platform_tile, status_dot,
     success_color, warning_color,
 };
-use radar_core::{HealthStatus, Platform, PlatformHealth, ThemeMode, is_within_eet_window};
+use radar_core::{
+    HealthStatus, MonitoringMode, Platform, PlatformHealth, ThemeMode, is_within_cairo_window,
+};
 use rune::{El, ScrollSpec, TextEdit, Tx, col, el, icon, row, spacer, text};
 use rune_kit::{
     Button, ButtonVariant, Callout, ControlSize, Dialog, Divider, IconButton, IconButtonVariant,
@@ -105,6 +108,55 @@ fn format_source_line(
         };
         return ("Disabled".into(), detail.into());
     }
+    if s.monitoring_mode == MonitoringMode::Rasid && !local_on {
+        return match &s.rasid_state {
+            RasidConnectionState::NotConfigured => (
+                "Not configured".into(),
+                "Set a Rasid server URL in Server & Sync".into(),
+            ),
+            RasidConnectionState::Disconnected => (
+                "Disconnected".into(),
+                "Waiting to connect to Rasid server".into(),
+            ),
+            RasidConnectionState::Connecting { .. } => {
+                ("Connecting…".into(), "Awaiting SignalR handshake".into())
+            }
+            RasidConnectionState::Error { .. } => {
+                ("Unavailable".into(), "Rasid SignalR unreachable".into())
+            }
+            RasidConnectionState::Connected { providers, .. } => {
+                if !providers.contains(&plat) {
+                    (
+                        "Not provided".into(),
+                        "Not provided by Rasid · enable Local IP to scrape".into(),
+                    )
+                } else {
+                    let count = s.rasid_job_counts.get(&plat).copied().unwrap_or(0);
+                    (
+                        "SignalR live".into(),
+                        format!("Provided by Rasid · {count} stored"),
+                    )
+                }
+            }
+        };
+    }
+    if s.monitoring_mode == MonitoringMode::Local {
+        if !local_on {
+            return ("Paused".into(), "Disabled in Local only mode".into());
+        }
+        if s.local_paused {
+            return ("Paused".into(), "Local scraping paused".into());
+        }
+        let code = health
+            .and_then(|h| h.last_http_status)
+            .map(|c| format!("HTTP {c}"))
+            .unwrap_or_else(|| "Ready".into());
+        let saved = health.map(|h| h.total_inserted).unwrap_or(0);
+        let detail = health
+            .and_then(|h| h.last_error.clone())
+            .unwrap_or_else(|| "Local scraping (Cairo time)".into());
+        return (code, format!("{detail} · {saved} saved"));
+    }
     if local_on {
         let code = health
             .and_then(|h| h.last_http_status)
@@ -140,7 +192,7 @@ fn format_source_line(
                     return ("Paused".into(), "Global scraping paused".into());
                 }
                 if status == HealthStatus::Idle
-                    && !is_within_eet_window(
+                    && !is_within_cairo_window(
                         snap.server_time,
                         &snap.config.window_start_eet,
                         &snap.config.window_end_eet,
@@ -149,7 +201,7 @@ fn format_source_line(
                     return (
                         "Idle".into(),
                         format!(
-                            "Waiting for {}–{} EET",
+                            "Waiting for {}–{} Cairo time",
                             snap.config.window_start_eet, snap.config.window_end_eet
                         ),
                     );
@@ -186,17 +238,37 @@ fn any_source_issue(s: &AppState) -> Option<HealthStatus> {
         if !s.is_platform_enabled(plat) {
             continue;
         }
-        let local_entry = s.local_fallbacks.iter().find(|e| e.platform == plat);
-        let st = if local_entry.is_some_and(|e| e.enabled) {
-            local_entry
+        let local_entry = s.local_scrapers.iter().find(|e| e.platform == plat);
+        let st = match s.monitoring_mode {
+            MonitoringMode::Local => local_entry
+                .filter(|e| e.enabled)
                 .map(|e| e.health.status)
-                .unwrap_or(HealthStatus::Idle)
-        } else {
-            s.server_health
-                .as_ref()
-                .and_then(|snap| snap.platforms.iter().find(|h| h.platform == plat))
-                .map(|h| h.status)
-                .unwrap_or(HealthStatus::Idle)
+                .unwrap_or(HealthStatus::Idle),
+            MonitoringMode::Rasid => {
+                if local_entry.is_some_and(|e| e.enabled) {
+                    local_entry
+                        .map(|e| e.health.status)
+                        .unwrap_or(HealthStatus::Idle)
+                } else {
+                    match &s.rasid_state {
+                        RasidConnectionState::Error { .. } => HealthStatus::Warning,
+                        _ => HealthStatus::Idle,
+                    }
+                }
+            }
+            MonitoringMode::Radar => {
+                if local_entry.is_some_and(|e| e.enabled) {
+                    local_entry
+                        .map(|e| e.health.status)
+                        .unwrap_or(HealthStatus::Idle)
+                } else {
+                    s.server_health
+                        .as_ref()
+                        .and_then(|snap| snap.platforms.iter().find(|h| h.platform == plat))
+                        .map(|h| h.status)
+                        .unwrap_or(HealthStatus::Idle)
+                }
+            }
         };
         match st {
             HealthStatus::Warning => return Some(HealthStatus::Warning),
@@ -317,7 +389,7 @@ fn notifications_pane(s: &AppState, k: &Kit) -> El {
                 k,
             ),
             setting_row(
-                "Quiet hours (EET)",
+                "Quiet hours (Cairo time)",
                 Some("Mute popups overnight; never replay"),
                 Switch::new(s.quiet_hours.enabled)
                     .key("quiet-toggle")
@@ -342,6 +414,41 @@ fn notifications_pane(s: &AppState, k: &Kit) -> El {
 }
 
 fn server_pane(s: &AppState, k: &Kit) -> El {
+    let mode_pill_k = pill_kit(k, 28.0, 12.0);
+    let mode_seg = SegmentedControl::new(
+        &["Radar server", "Rasid server", "Local only"],
+        Some(s.monitoring_mode.index()),
+    )
+    .key("monitoring-mode-seg")
+    .label("Monitoring mode")
+    .segment_key(0, "mode-radar")
+    .segment_key(1, "mode-rasid")
+    .segment_key(2, "mode-local")
+    .fit()
+    .on_pick(|st: &mut AppState, i: usize, _: &mut Tx| {
+        st.set_monitoring_mode(MonitoringMode::from_index(i));
+    })
+    .build(&mode_pill_k);
+
+    let mut stack = col().w_full().gap(12.0).child(group_card(
+        k,
+        vec![setting_row(
+            "Monitoring mode",
+            Some("Only one monitoring mode runs at a time"),
+            mode_seg,
+            k,
+        )],
+    ));
+
+    match s.monitoring_mode {
+        MonitoringMode::Radar => stack = stack.child(radar_server_section(s, k)),
+        MonitoringMode::Rasid => stack = stack.child(rasid_server_section(s, k)),
+        MonitoringMode::Local => stack = stack.child(local_mode_section(s, k)),
+    }
+    stack
+}
+
+fn radar_server_section(s: &AppState, k: &Kit) -> El {
     let is_connecting = matches!(s.connection_state, ServerConnectionState::Connecting { .. });
     let server_paused = s
         .server_health
@@ -398,7 +505,7 @@ fn server_pane(s: &AppState, k: &Kit) -> El {
         .center_y()
         .child(time_input(
             "server-start",
-            "Window start (EET)",
+            "Window start (Cairo time)",
             &s.server_start_input,
             k,
             |st| &mut st.server_start_input,
@@ -407,7 +514,7 @@ fn server_pane(s: &AppState, k: &Kit) -> El {
         .child(text("–").font(k.ty.ui).color(k.c.text_faint))
         .child(time_input(
             "server-end",
-            "Window end (EET)",
+            "Window end (Cairo time)",
             &s.server_end_input,
             k,
             |st| &mut st.server_end_input,
@@ -458,7 +565,7 @@ fn server_pane(s: &AppState, k: &Kit) -> El {
     } else if let (ServerConnectionState::Connected { .. }, Some(snap)) =
         (&s.connection_state, &s.server_health)
         && !snap.config.global_paused
-        && !is_within_eet_window(
+        && !is_within_cairo_window(
             snap.server_time,
             &snap.config.window_start_eet,
             &snap.config.window_end_eet,
@@ -469,7 +576,7 @@ fn server_pane(s: &AppState, k: &Kit) -> El {
                 .role("status")
                 .title("Outside server scrape window")
                 .description(format!(
-                    "Scheduled for {}–{} EET",
+                    "Scheduled for {}–{} Cairo time",
                     snap.config.window_start_eet, snap.config.window_end_eet
                 ))
                 .build(k)
@@ -504,9 +611,226 @@ fn server_pane(s: &AppState, k: &Kit) -> El {
                 .key("server-pause-toggle"),
                 k,
             ),
-            setting_row("12h EET window", None, schedule_controls, k),
+            setting_row("12h Cairo time window", None, schedule_controls, k),
         ],
     ))
+}
+
+fn rasid_server_section(s: &AppState, k: &Kit) -> El {
+    let is_connecting = matches!(s.rasid_state, RasidConnectionState::Connecting { .. });
+    let (status_text, provider_summary) = match &s.rasid_state {
+        RasidConnectionState::NotConfigured => (
+            "Not configured".to_string(),
+            "Enter a Rasid base URL to connect".to_string(),
+        ),
+        RasidConnectionState::Disconnected => (
+            "Disconnected".to_string(),
+            "Not yet connected to Rasid".to_string(),
+        ),
+        RasidConnectionState::Connecting { .. } => (
+            "Connecting…".to_string(),
+            "Checking /health and negotiating SignalR".to_string(),
+        ),
+        RasidConnectionState::Error { .. } => (
+            "Connection error".to_string(),
+            "Will retry automatically with backoff".to_string(),
+        ),
+        RasidConnectionState::Connected { providers, .. } => {
+            let names: Vec<&'static str> = Platform::ALL
+                .into_iter()
+                .filter(|p| providers.contains(p))
+                .map(Platform::display_name)
+                .collect();
+            let summary = if names.is_empty() {
+                "None advertised".to_string()
+            } else {
+                names.join(", ")
+            };
+            ("Connected (SignalR WebSocket)".to_string(), summary)
+        }
+    };
+
+    let url_controls = row()
+        .gap(6.0)
+        .center_y()
+        .child(
+            TextInput::new(&s.rasid_url_input)
+                .label("Rasid server base URL")
+                .placeholder("http://100.64.0.2:5000")
+                .width(Some(240.0))
+                .invalid(s.rasid_url_error.is_some())
+                .on_edit(|st: &mut AppState| &mut st.rasid_url_input)
+                .on_change(|st: &mut AppState, _| st.rasid_url_error = None)
+                .on_submit(|st: &mut AppState, _| st.save_rasid_url())
+                .build(k)
+                .key("rasid-url"),
+        )
+        .child(
+            Button::new(if is_connecting {
+                "Connecting"
+            } else {
+                "Connect"
+            })
+            .variant(ButtonVariant::Neutral)
+            .control_size(ControlSize::Regular)
+            .disabled(is_connecting)
+            .leading(if is_connecting {
+                Spinner::new().size(11.0).color(k.c.text_muted).build(k)
+            } else {
+                el().size(0.0, 0.0).a11y_hidden()
+            })
+            .on_press(|st: &mut AppState| st.save_rasid_url())
+            .build(k)
+            .key("rasid-url-save"),
+        );
+
+    let mut stack = col().w_full().gap(12.0);
+    if let Some(err) = &s.rasid_url_error {
+        stack = stack.child(
+            Callout::danger()
+                .role("alert")
+                .title("Invalid Rasid server URL")
+                .description(err.clone())
+                .wrap_anywhere()
+                .build(k)
+                .key("rasid-url-error-callout"),
+        );
+    } else if let RasidConnectionState::Error { url, message } = &s.rasid_state {
+        stack = stack.child(
+            Callout::danger()
+                .role("alert")
+                .title(if url.is_empty() {
+                    "Cannot reach Rasid server".to_string()
+                } else {
+                    format!("Cannot reach {url}")
+                })
+                .description(message.clone())
+                .wrap_anywhere()
+                .trailing(
+                    Button::new("Retry")
+                        .icon(&ic::REFRESH)
+                        .variant(ButtonVariant::Neutral)
+                        .on_press(|st: &mut AppState| st.save_rasid_url())
+                        .build(k)
+                        .key("rasid-retry-btn"),
+                )
+                .build(k)
+                .key("rasid-error-callout"),
+        );
+    }
+
+    stack
+        .child(group_card(
+            k,
+            vec![
+                setting_row(
+                    "Rasid server URL",
+                    Some("Base server URL only — do not append /jobNotificationHub"),
+                    url_controls,
+                    k,
+                ),
+                setting_row(
+                    "SignalR status",
+                    Some(&status_text),
+                    text(provider_summary)
+                        .font(k.ty.small)
+                        .color(k.c.text_muted)
+                        .wrap(),
+                    k,
+                ),
+            ],
+        ))
+        .child(
+            Callout::info()
+                .role("status")
+                .title("Rasid feature scope")
+                .description(
+                    "Offline job catch-up, remote pause, and remote schedule controls are not supported by Rasid. Your Radar server sync cursor stays frozen while in Rasid mode.",
+                )
+                .build(k)
+                .key("rasid-scope-callout"),
+        )
+}
+
+fn local_mode_section(s: &AppState, k: &Kit) -> El {
+    let window_controls = row()
+        .gap(6.0)
+        .center_y()
+        .child(time_input(
+            "local-start",
+            "Local window start (Cairo time)",
+            &s.local_start_input,
+            k,
+            |st| &mut st.local_start_input,
+            |st, _| st.save_local_window(),
+        ))
+        .child(text("–").font(k.ty.ui).color(k.c.text_faint))
+        .child(time_input(
+            "local-end",
+            "Local window end (Cairo time)",
+            &s.local_end_input,
+            k,
+            |st| &mut st.local_end_input,
+            |st, _| st.save_local_window(),
+        ))
+        .child(
+            Button::new("Save")
+                .variant(ButtonVariant::Contrast)
+                .control_size(ControlSize::Regular)
+                .on_press(|st: &mut AppState| st.save_local_window())
+                .build(k)
+                .key("local-window-save"),
+        );
+
+    let fallback_color = if s.browser_fallback_status.is_available() {
+        success_color(k)
+    } else {
+        k.c.text_faint
+    };
+
+    group_card(
+        k,
+        vec![
+            setting_row(
+                "Local scraping",
+                Some(if s.local_paused {
+                    "Paused — no local marketplace requests will run"
+                } else {
+                    "Polling directly from this computer (30–45s jittered)"
+                }),
+                Button::new(if s.local_paused {
+                    "Resume local"
+                } else {
+                    "Pause local"
+                })
+                .variant(if s.local_paused {
+                    ButtonVariant::Contrast
+                } else {
+                    ButtonVariant::Neutral
+                })
+                .control_size(ControlSize::Regular)
+                .on_press(|st: &mut AppState| st.toggle_local_pause())
+                .build(k)
+                .key("local-pause-toggle"),
+                k,
+            ),
+            setting_row(
+                "Cairo time window",
+                Some("00:00–00:00 spans all 24 hours"),
+                window_controls,
+                k,
+            ),
+            setting_row(
+                "Headless browser fallback",
+                Some("Used automatically when AWS WAF challenges appear"),
+                text(s.browser_fallback_status.summary())
+                    .font(k.ty.small.mono())
+                    .color(fallback_color)
+                    .wrap(),
+                k,
+            ),
+        ],
+    )
 }
 
 fn sources_pane(s: &AppState, k: &Kit) -> El {
@@ -514,21 +838,42 @@ fn sources_pane(s: &AppState, k: &Kit) -> El {
         .into_iter()
         .map(|plat| {
             let platform_enabled = s.is_platform_enabled(plat);
-            let local_entry = s.local_fallbacks.iter().find(|e| e.platform == plat);
+            let local_entry = s.local_scrapers.iter().find(|e| e.platform == plat);
             let local_on = local_entry.is_some_and(|e| e.enabled);
-            let health = if local_on {
+            let health = if s.monitoring_mode == MonitoringMode::Local || local_on {
                 local_entry.map(|e| &e.health)
             } else {
                 s.server_health
                     .as_ref()
                     .and_then(|snap| snap.platforms.iter().find(|h| h.platform == plat))
             };
-            let status = if !platform_enabled
-                || (!local_on
-                    && matches!(s.connection_state, ServerConnectionState::Connected { .. })
-                    && s.server_health
-                        .as_ref()
-                        .is_some_and(|snap| !snap.config.is_platform_enabled(plat)))
+            let status = if !platform_enabled {
+                HealthStatus::Disabled
+            } else if s.monitoring_mode == MonitoringMode::Rasid && !local_on {
+                match &s.rasid_state {
+                    RasidConnectionState::Connected { providers, .. } => {
+                        if providers.contains(&plat) {
+                            HealthStatus::Healthy
+                        } else {
+                            HealthStatus::Disabled
+                        }
+                    }
+                    RasidConnectionState::Error { .. } => HealthStatus::Warning,
+                    _ => HealthStatus::Idle,
+                }
+            } else if s.monitoring_mode == MonitoringMode::Local {
+                if !local_on {
+                    HealthStatus::Disabled
+                } else if s.local_paused {
+                    HealthStatus::Idle
+                } else {
+                    health.map(|h| h.status).unwrap_or(HealthStatus::Idle)
+                }
+            } else if !local_on
+                && matches!(s.connection_state, ServerConnectionState::Connected { .. })
+                && s.server_health
+                    .as_ref()
+                    .is_some_and(|snap| !snap.config.is_platform_enabled(plat))
             {
                 HealthStatus::Disabled
             } else {
@@ -611,7 +956,7 @@ fn sources_pane(s: &AppState, k: &Kit) -> El {
                         .label(format!("{} local IP fallback", plat.display_name()))
                         .hide_label()
                         .disabled(!platform_enabled)
-                        .on_toggle(move |st: &mut AppState| st.toggle_local_fallback(plat))
+                        .on_toggle(move |st: &mut AppState| st.toggle_local_scraper(plat))
                         .build(k),
                 );
 
@@ -637,6 +982,17 @@ fn sources_pane(s: &AppState, k: &Kit) -> El {
                         .build(k),
                 );
 
+            let trailing_controls = if s.monitoring_mode == MonitoringMode::Local {
+                row().gap(12.0).center_y().child(enabled_control)
+            } else {
+                row()
+                    .gap(12.0)
+                    .center_y()
+                    .child(local_ip_control)
+                    .child(el().w(1.0).h(16.0).fill(k.c.border_muted).a11y_hidden())
+                    .child(enabled_control)
+            };
+
             row()
                 .key(format!("health-row-{}", plat.as_str()))
                 .w_full()
@@ -646,14 +1002,7 @@ fn sources_pane(s: &AppState, k: &Kit) -> El {
                 .gap(12.0)
                 .center_y()
                 .child(info_cluster)
-                .child(
-                    row()
-                        .gap(12.0)
-                        .center_y()
-                        .child(local_ip_control)
-                        .child(el().w(1.0).h(16.0).fill(k.c.border_muted).a11y_hidden())
-                        .child(enabled_control),
-                )
+                .child(trailing_controls)
         })
         .collect();
 
@@ -700,11 +1049,28 @@ pub fn build_dialog(s: &AppState, k: &Kit, win_w: f32, win_h: f32, layer: &mut V
     let modal_w = (win_w - 48.0).clamp(780.0, 960.0);
     let modal_h = (win_h - 48.0).clamp(540.0, 680.0);
 
-    let conn_dot = match &s.connection_state {
-        ServerConnectionState::Connected { .. } => success_color(k),
-        ServerConnectionState::Connecting { .. } => warning_color(k),
-        ServerConnectionState::Error { .. } | ServerConnectionState::Disconnected => {
-            danger_color(k)
+    let conn_dot = match s.monitoring_mode {
+        MonitoringMode::Radar => match &s.connection_state {
+            ServerConnectionState::Connected { .. } => success_color(k),
+            ServerConnectionState::Connecting { .. } => warning_color(k),
+            ServerConnectionState::Error { .. } | ServerConnectionState::Disconnected => {
+                danger_color(k)
+            }
+        },
+        MonitoringMode::Rasid => match &s.rasid_state {
+            RasidConnectionState::Connected { .. } => success_color(k),
+            RasidConnectionState::Connecting { .. } => warning_color(k),
+            RasidConnectionState::Error { .. } => danger_color(k),
+            RasidConnectionState::NotConfigured | RasidConnectionState::Disconnected => {
+                k.c.icon_faint
+            }
+        },
+        MonitoringMode::Local => {
+            if s.local_paused {
+                k.c.icon_faint
+            } else {
+                success_color(k)
+            }
         }
     };
     let source_issue = any_source_issue(s).map(|st| health_dot_color(st, k));

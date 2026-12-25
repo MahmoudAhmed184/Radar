@@ -4,24 +4,27 @@ use crate::actions::{
 };
 use crate::bridge::{BridgeServer, BridgeServerStatus};
 use crate::engine::{DesktopEngine, ServerConnectionState};
+use crate::rasid_client::RasidConnectionState;
 use crate::secrets::SecretStore;
 use crate::sync_client::validate_server_url;
 use chrono::{DateTime, Duration, Utc};
 use radar_core::{
-    AiSettings, BridgeTarget, DEFAULT_CLARIFYING_TEMPLATE_BODY, DEFAULT_CLARIFYING_TEMPLATE_NAME,
-    DEFAULT_GEMINI_MODEL_ID, DEFAULT_SHORT_TEMPLATE_BODY, DEFAULT_SHORT_TEMPLATE_NAME,
-    DEFAULT_SYSTEM_PROMPT_NAME, DEFAULT_SYSTEM_PROMPT_TEXT, DEFAULT_TEMPLATE_BODY,
-    DEFAULT_TEMPLATE_NAME, DesktopJob, DraftStatus, DryRunReport, ExecutionMode, FilterProfile,
-    GEMINI_DEFAULT_MAX_OUTPUT_TOKENS, HealthStatus, HttpTransport, JobCategory, JobSource,
-    KeywordMode, LocalFallbackEntry, NotificationState, Platform, PlatformHealth, PromptTemplate,
-    ProposalDraft, ProposalOrigin, ProposalOutcome, ProposalRecord, ProposalStatus,
-    QuietHoursConfig, ScrapedJob, ServerConfig, ServerHealthSnapshot, SystemPrompt, ThemeMode,
-    dry_run_profile, evaluate_profiles, is_within_eet_window, validate_hhmm_pair,
+    AiSettings, BridgeTarget, BrowserFallback, BrowserFallbackStatus,
+    DEFAULT_CLARIFYING_TEMPLATE_BODY, DEFAULT_CLARIFYING_TEMPLATE_NAME, DEFAULT_GEMINI_MODEL_ID,
+    DEFAULT_SHORT_TEMPLATE_BODY, DEFAULT_SHORT_TEMPLATE_NAME, DEFAULT_SYSTEM_PROMPT_NAME,
+    DEFAULT_SYSTEM_PROMPT_TEXT, DEFAULT_TEMPLATE_BODY, DEFAULT_TEMPLATE_NAME, DesktopJob,
+    DraftStatus, DryRunReport, ExecutionMode, FilterProfile, GEMINI_DEFAULT_MAX_OUTPUT_TOKENS,
+    HealthStatus, HttpTransport, JobCategory, JobSource, KeywordMode, LocalScraperEntry,
+    MonitoringMode, NotificationState, Platform, PlatformHealth, PromptTemplate, ProposalDraft,
+    ProposalOrigin, ProposalOutcome, ProposalRecord, ProposalStatus, QuietHoursConfig, ScrapedJob,
+    ServerConfig, ServerHealthSnapshot, SystemPrompt, ThemeMode, dry_run_profile,
+    evaluate_profiles, is_within_cairo_window, validate_hhmm_pair,
 };
 use radar_storage::{JobListFilter, PlatformPreference};
 use rune::{TextEdit, Tx, WakeKey};
 use rune_kit::shell::PaneState;
 use rune_kit::{SelectState, ToastEffect, ToastEvent, ToastStack};
+use std::collections::BTreeMap;
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, Ordering},
@@ -142,7 +145,7 @@ impl SettingsTab {
         match self {
             SettingsTab::Appearance => "Theme follows your KDE Plasma preference by default",
             SettingsTab::Notifications => "Desktop alerts, quiet hours, and delivery test",
-            SettingsTab::Server => "Tailscale endpoint, pause toggle, and 12h scrape window",
+            SettingsTab::Server => "Monitoring mode, server endpoint, pause, and Cairo time window",
             SettingsTab::Sources => "Per-marketplace status and local residential IP",
             SettingsTab::Storage => "Offline SQLite WAL cache and KWallet status",
             SettingsTab::Drafting => "Gemini API, browser bridge, templates, and system prompts",
@@ -276,6 +279,7 @@ pub struct AppState {
     pub dry_run: DryRunReport,
 
     // Settings & Health state
+    pub monitoring_mode: MonitoringMode,
     pub quiet_hours: QuietHoursConfig,
     pub quiet_start_input: TextEdit,
     pub quiet_end_input: TextEdit,
@@ -285,11 +289,22 @@ pub struct AppState {
     pub server_end_input: TextEdit,
     pub server_health: Option<ServerHealthSnapshot>,
     pub connection_state: ServerConnectionState,
-    pub local_fallbacks: Vec<LocalFallbackEntry>,
+    pub rasid_url_input: TextEdit,
+    pub rasid_url_error: Option<String>,
+    pub rasid_state: RasidConnectionState,
+    pub rasid_job_counts: BTreeMap<Platform, u64>,
+    pub local_paused: bool,
+    pub local_start_input: TextEdit,
+    pub local_end_input: TextEdit,
+    pub browser_fallback_status: BrowserFallbackStatus,
+    pub local_scrapers: Vec<LocalScraperEntry>,
     pub platform_preferences: Vec<PlatformPreference>,
     pub kwallet_ready: bool,
     pub last_synced_seq_id: i64,
     synced_server_url: String,
+    synced_rasid_url: String,
+    synced_local_start: String,
+    synced_local_end: String,
     synced_schedule_url: Option<String>,
     last_synced_server_start: String,
     last_synced_server_end: String,
@@ -352,9 +367,10 @@ impl AppState {
     pub fn empty() -> Self {
         let default_profile = FilterProfile::default();
         let draft = ProfileDraft::from_profile(&default_profile);
-        let local_fallbacks = Platform::ALL
+        let local_scrapers = Platform::ALL
             .into_iter()
-            .map(|platform| LocalFallbackEntry {
+            .map(|platform| LocalScraperEntry {
+                mode: MonitoringMode::Radar,
                 platform,
                 enabled: false,
                 health: PlatformHealth::new(platform),
@@ -399,6 +415,7 @@ impl AppState {
                 matched_count: 0,
                 samples: Vec::new(),
             },
+            monitoring_mode: MonitoringMode::Radar,
             quiet_hours: quiet.clone(),
             quiet_start_input: TextEdit::new(&quiet.start_eet),
             quiet_end_input: TextEdit::new(&quiet.end_eet),
@@ -408,11 +425,22 @@ impl AppState {
             server_end_input: TextEdit::new("21:00"),
             server_health: None,
             connection_state: ServerConnectionState::Disconnected,
-            local_fallbacks,
+            rasid_url_input: TextEdit::new(""),
+            rasid_url_error: None,
+            rasid_state: RasidConnectionState::NotConfigured,
+            rasid_job_counts: BTreeMap::new(),
+            local_paused: false,
+            local_start_input: TextEdit::new("00:00"),
+            local_end_input: TextEdit::new("00:00"),
+            browser_fallback_status: BrowserFallback::env_status(),
+            local_scrapers,
             platform_preferences,
             kwallet_ready: true,
             last_synced_seq_id: 0,
             synced_server_url: "http://100.64.0.1:8787".to_string(),
+            synced_rasid_url: String::new(),
+            synced_local_start: "00:00".to_string(),
+            synced_local_end: "00:00".to_string(),
             synced_schedule_url: None,
             last_synced_server_start: "09:00".to_string(),
             last_synced_server_end: "21:00".to_string(),
@@ -807,18 +835,21 @@ impl AppState {
             server_time: now,
         });
 
-        self.local_fallbacks = vec![
-            LocalFallbackEntry {
+        self.local_scrapers = vec![
+            LocalScraperEntry {
+                mode: MonitoringMode::Radar,
                 platform: Platform::Mostaql,
                 enabled: false,
                 health: PlatformHealth::new(Platform::Mostaql),
             },
-            LocalFallbackEntry {
+            LocalScraperEntry {
+                mode: MonitoringMode::Radar,
                 platform: Platform::Khamsat,
                 enabled: false,
                 health: PlatformHealth::new(Platform::Khamsat),
             },
-            LocalFallbackEntry {
+            LocalScraperEntry {
+                mode: MonitoringMode::Radar,
                 platform: Platform::Nafezly,
                 enabled: true,
                 health: PlatformHealth {
@@ -836,7 +867,8 @@ impl AppState {
                     total_inserted: 6,
                 },
             },
-            LocalFallbackEntry {
+            LocalScraperEntry {
+                mode: MonitoringMode::Radar,
                 platform: Platform::Kafiil,
                 enabled: false,
                 health: PlatformHealth::new(Platform::Kafiil),
@@ -868,8 +900,10 @@ impl AppState {
             self.unread_inbox_count = count;
         }
         if let Ok(sync) = engine.store.get_sync_state() {
+            self.monitoring_mode = sync.monitoring_mode;
             self.last_synced_seq_id = sync.last_synced_seq_id;
             self.alerts_paused = sync.alerts_paused;
+            self.local_paused = sync.local_paused;
             self.theme_mode = sync.theme_mode;
             self.sidebar.set_open(!sync.sidebar_collapsed);
             self.last_persisted_sidebar_collapsed
@@ -880,26 +914,53 @@ impl AppState {
                 self.server_url_input = TextEdit::new(&sync.server_base_url);
                 self.synced_server_url = sync.server_base_url;
             }
+            if sync.rasid_server_url != self.synced_rasid_url
+                && self.rasid_url_input.text == self.synced_rasid_url
+            {
+                self.rasid_url_input = TextEdit::new(&sync.rasid_server_url);
+                self.synced_rasid_url = sync.rasid_server_url;
+            }
+            if sync.local_window_start_eet != self.synced_local_start
+                && self.local_start_input.text == self.synced_local_start
+            {
+                self.local_start_input = TextEdit::new(&sync.local_window_start_eet);
+                self.synced_local_start = sync.local_window_start_eet;
+            }
+            if sync.local_window_end_eet != self.synced_local_end
+                && self.local_end_input.text == self.synced_local_end
+            {
+                self.local_end_input = TextEdit::new(&sync.local_window_end_eet);
+                self.synced_local_end = sync.local_window_end_eet;
+            }
         }
         if let Ok(quiet) = engine.store.get_quiet_hours() {
             self.quiet_hours = quiet;
         }
-        if let Ok(fallbacks) = engine.store.list_local_fallback() {
-            self.local_fallbacks = fallbacks;
+        if let Ok(scrapers) = engine.store.list_local_scraper_state(self.monitoring_mode) {
+            self.local_scrapers = scrapers;
+        }
+        if let Ok(counts) = engine.store.count_jobs_by_source(JobSource::Rasid) {
+            self.rasid_job_counts = counts;
         }
         if let Ok(prefs) = engine.store.list_platform_preferences() {
             self.platform_preferences = prefs;
         }
+        self.browser_fallback_status = BrowserFallback::env_status();
         for msg in engine.drain_pending_toasts() {
             self.push_toast(msg, None);
         }
         self.server_health = engine.cached_server_health();
         self.connection_state = engine.connection_state();
+        self.rasid_state = engine.rasid_state();
         if let Some((seq, msg)) = engine.latest_status_message()
             && seq != self.last_engine_status_seq
         {
             self.last_engine_status_seq = seq;
-            if matches!(self.connection_state, ServerConnectionState::Error { .. }) {
+            if (self.monitoring_mode == MonitoringMode::Radar
+                && matches!(self.connection_state, ServerConnectionState::Error { .. }))
+                || (self.monitoring_mode == MonitoringMode::Rasid
+                    && matches!(self.rasid_state, RasidConnectionState::Error { .. }))
+            {
                 self.push_toast(msg, None);
             }
         }
@@ -930,7 +991,7 @@ impl AppState {
     /// Returns whether quiet hours currently silence live job alerts and health popups.
     pub fn is_quiet_hours_active(&self, now_utc: DateTime<Utc>) -> bool {
         self.quiet_hours.enabled
-            && is_within_eet_window(
+            && is_within_cairo_window(
                 now_utc,
                 &self.quiet_hours.start_eet,
                 &self.quiet_hours.end_eet,
@@ -1495,7 +1556,7 @@ impl AppState {
         }
         self.push_toast(
             format!(
-                "Quiet Hours saved ({}–{} EET)",
+                "Quiet Hours saved ({}–{} Cairo time)",
                 self.quiet_hours.start_eet, self.quiet_hours.end_eet
             ),
             None,
@@ -1618,7 +1679,120 @@ impl AppState {
                 let _ = eng.update_server_schedule(&s, &e).await;
             });
         }
-        self.push_toast(format!("Scrape window updated ({start}–{end} EET)"), None);
+        self.push_toast(
+            format!("Scrape window updated ({start}–{end} Cairo time)"),
+            None,
+        );
+    }
+
+    pub fn set_monitoring_mode(&mut self, mode: MonitoringMode) {
+        if self.monitoring_mode == mode {
+            return;
+        }
+        self.monitoring_mode = mode;
+        self.server_url_error = None;
+        self.rasid_url_error = None;
+        if let Some(engine) = &self.engine {
+            if let Err(err) = engine.set_monitoring_mode(mode) {
+                self.push_toast(format!("Failed to switch mode: {err}"), None);
+                return;
+            }
+            if let Ok(scrapers) = engine.store.list_local_scraper_state(mode) {
+                self.local_scrapers = scrapers;
+            }
+            self.rasid_state = engine.rasid_state();
+            self.connection_state = engine.connection_state();
+            self.server_health = engine.cached_server_health();
+        } else {
+            // Headless preview mode: update mode-scoped local defaults cleanly.
+            let default_enabled = mode == MonitoringMode::Local;
+            self.local_scrapers = Platform::ALL
+                .into_iter()
+                .map(|platform| LocalScraperEntry {
+                    mode,
+                    platform,
+                    enabled: default_enabled,
+                    health: PlatformHealth::new(platform),
+                })
+                .collect();
+            if mode == MonitoringMode::Rasid && self.rasid_url_input.text.trim().is_empty() {
+                self.rasid_state = RasidConnectionState::NotConfigured;
+            }
+        }
+        self.push_toast(format!("Switched to {}", mode.display_name()), None);
+    }
+
+    pub fn save_rasid_url(&mut self) {
+        let raw = self.rasid_url_input.text.trim().to_string();
+        if raw.is_empty() {
+            self.rasid_url_error = None;
+            self.rasid_url_input = TextEdit::new("");
+            self.synced_rasid_url.clear();
+            self.rasid_state = RasidConnectionState::NotConfigured;
+            if let Some(engine) = &self.engine {
+                let _ = engine.set_rasid_server_url("");
+            }
+            self.push_toast("Rasid server cleared (Not configured)", None);
+            return;
+        }
+        let url = match validate_server_url(&raw) {
+            Ok(valid) => valid,
+            Err(err) => {
+                self.rasid_url_error = Some(err.clone());
+                self.push_toast(err, None);
+                return;
+            }
+        };
+        self.rasid_url_error = None;
+        self.rasid_url_input = TextEdit::new(&url);
+        self.synced_rasid_url = url.clone();
+        self.rasid_state = RasidConnectionState::Connecting { url: url.clone() };
+        if let Some(engine) = &self.engine
+            && let Err(err) = engine.set_rasid_server_url(&url)
+        {
+            self.rasid_url_error = Some(err.clone());
+            self.rasid_state = RasidConnectionState::Error {
+                url,
+                message: err.clone(),
+            };
+            self.push_toast(err, None);
+        }
+    }
+
+    pub fn toggle_local_pause(&mut self) {
+        let next = !self.local_paused;
+        self.local_paused = next;
+        if let Some(engine) = &self.engine {
+            let _ = engine.set_local_paused(next);
+        }
+        self.push_toast(
+            if next {
+                "Local scraping paused"
+            } else {
+                "Local scraping resumed"
+            },
+            None,
+        );
+    }
+
+    pub fn save_local_window(&mut self) {
+        let start = self.local_start_input.text.trim().to_string();
+        let end = self.local_end_input.text.trim().to_string();
+        if let Err(err) = validate_hhmm_pair(&start, &end) {
+            self.push_toast(err.to_string(), None);
+            return;
+        }
+        self.synced_local_start = start.clone();
+        self.synced_local_end = end.clone();
+        if let Some(engine) = &self.engine {
+            let _ = engine.set_local_window(&start, &end);
+        }
+        let desc = if start == end {
+            "24 hours (Cairo time)".to_string()
+        } else {
+            format!("{start}–{end} Cairo time")
+        };
+        self.push_toast(format!("Local scrape window updated ({desc})"), None);
     }
 
     pub fn toggle_server_pause(&mut self) {
@@ -1683,18 +1857,19 @@ impl AppState {
         );
     }
 
-    pub fn toggle_local_fallback(&mut self, platform: Platform) {
+    pub fn toggle_local_scraper(&mut self, platform: Platform) {
         if !self.is_platform_enabled(platform) {
             return;
         }
+        let mode = self.monitoring_mode;
         let next = self
-            .local_fallbacks
+            .local_scrapers
             .iter()
             .find(|e| e.platform == platform)
             .map(|e| !e.enabled)
             .unwrap_or(true);
         if let Some(entry) = self
-            .local_fallbacks
+            .local_scrapers
             .iter_mut()
             .find(|e| e.platform == platform)
         {
@@ -1703,19 +1878,25 @@ impl AppState {
         if let (Some(engine), Some(rt)) = (&self.engine, &self.tokio_handle) {
             let eng = engine.clone();
             rt.spawn(async move {
-                let _ = eng.set_platform_local_fallback(platform, next).await;
+                let _ = eng.set_platform_local_scraper(mode, platform, next).await;
                 if next {
-                    let _ = eng.poll_local_fallback_once(platform).await;
+                    let _ = eng.poll_local_scraper_once(mode, platform).await;
                 }
             });
         }
-        self.push_toast(
+        let msg = if mode == MonitoringMode::Local {
             if next {
-                format!("{} switched to local IP", platform.display_name())
+                format!("{} enabled locally", platform.display_name())
             } else {
-                format!("{} restored to server", platform.display_name())
-            },
-            None,
-        );
+                format!("{} paused locally", platform.display_name())
+            }
+        } else if next {
+            format!("{} switched to local IP", platform.display_name())
+        } else if mode == MonitoringMode::Rasid {
+            format!("{} local IP disabled", platform.display_name())
+        } else {
+            format!("{} restored to server", platform.display_name())
+        };
+        self.push_toast(msg, None);
     }
 }

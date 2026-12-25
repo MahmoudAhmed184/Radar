@@ -1,5 +1,5 @@
 use directories::ProjectDirs;
-use radar_core::{SystemClock, ThemeMode, WreqTransport};
+use radar_core::{BrowserFallback, MonitoringMode, SystemClock, ThemeMode, WreqTransport};
 use radar_desktop::ui::state::{AppState, SettingsTab};
 use radar_desktop::ui::theme::tray_icon_rgba;
 use radar_desktop::{DesktopEngine, RuneNotificationTraySink, SecretStore};
@@ -97,18 +97,42 @@ fn default_db_path() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("desktop.db"))
 }
 
-fn tray_menu(alerts_paused: bool) -> Vec<TrayItem> {
+fn tray_menu(mode: MonitoringMode, scraper_paused: bool, alerts_paused: bool) -> Vec<TrayItem> {
     let alerts_label = if alerts_paused {
         "Resume Alerts"
     } else {
         "Pause Alerts"
     };
-    vec![
+    let mut items = vec![
         TrayItem::action("open", "Open Inbox"),
         TrayItem::action("toggle-alerts", alerts_label),
-        TrayItem::Separator,
-        TrayItem::action("quit", "Quit"),
-    ]
+    ];
+    match mode {
+        MonitoringMode::Radar => {
+            items.push(TrayItem::action(
+                "toggle-scraper",
+                if scraper_paused {
+                    "Resume Server Scraping"
+                } else {
+                    "Pause Server Scraping"
+                },
+            ));
+        }
+        MonitoringMode::Local => {
+            items.push(TrayItem::action(
+                "toggle-scraper",
+                if scraper_paused {
+                    "Resume Local Scraping"
+                } else {
+                    "Pause Local Scraping"
+                },
+            ));
+        }
+        MonitoringMode::Rasid => {}
+    }
+    items.push(TrayItem::Separator);
+    items.push(TrayItem::action("quit", "Quit"));
+    items
 }
 
 fn main() {
@@ -170,8 +194,12 @@ fn main() {
             }
         }
 
-        let transport =
-            Arc::new(WreqTransport::chrome_default().expect("failed to init wreq transport"));
+        let browser_fallback = BrowserFallback::from_env();
+        let transport = Arc::new(
+            WreqTransport::chrome_default()
+                .expect("failed to init wreq transport")
+                .with_browser_fallback(browser_fallback),
+        );
         let clock = Arc::new(SystemClock);
         let sink = Arc::new(RuneNotificationTraySink::new(Arc::clone(&tray_slot)));
         let engine = DesktopEngine::new(store.clone(), transport.clone(), clock, sink);
@@ -203,12 +231,11 @@ fn main() {
                 }
             });
         }
-        let sse_engine = engine.clone();
-        let sse_rx = shutdown_rx.clone();
+        let coord_engine = engine.clone();
+        let coord_rx = shutdown_rx.clone();
         rt.spawn(async move {
-            sse_engine.run_sse_loop(sse_rx).await;
+            coord_engine.run_mode_coordinator(coord_rx).await;
         });
-        engine.spawn_local_fallback_loops(rt.handle(), shutdown_rx);
 
         let mut app_state =
             AppState::from_engine(engine.clone(), rt.handle().clone(), kwallet_ready);
@@ -258,6 +285,71 @@ fn main() {
             ("settings-notifications", |s: &mut AppState| {
                 s.seed_demo_data();
                 s.open_settings(SettingsTab::Notifications);
+            }),
+            ("settings-server", |s: &mut AppState| {
+                s.seed_demo_data();
+                s.open_settings(SettingsTab::Server);
+            }),
+            ("settings-server-light", |s: &mut AppState| {
+                s.seed_demo_data();
+                s.theme_mode = ThemeMode::Light;
+                s.open_settings(SettingsTab::Server);
+            }),
+            ("settings-server-rasid", |s: &mut AppState| {
+                s.seed_demo_data();
+                s.set_monitoring_mode(MonitoringMode::Rasid);
+                s.dismiss_all_toasts();
+                s.open_settings(SettingsTab::Server);
+            }),
+            ("settings-server-rasid-light", |s: &mut AppState| {
+                s.seed_demo_data();
+                s.theme_mode = ThemeMode::Light;
+                s.set_monitoring_mode(MonitoringMode::Rasid);
+                s.dismiss_all_toasts();
+                s.open_settings(SettingsTab::Server);
+            }),
+            ("settings-server-local", |s: &mut AppState| {
+                s.seed_demo_data();
+                s.set_monitoring_mode(MonitoringMode::Local);
+                s.dismiss_all_toasts();
+                s.open_settings(SettingsTab::Server);
+            }),
+            ("settings-server-local-light", |s: &mut AppState| {
+                s.seed_demo_data();
+                s.theme_mode = ThemeMode::Light;
+                s.set_monitoring_mode(MonitoringMode::Local);
+                s.dismiss_all_toasts();
+                s.open_settings(SettingsTab::Server);
+            }),
+            ("settings-sources-rasid", |s: &mut AppState| {
+                s.seed_demo_data();
+                s.set_monitoring_mode(MonitoringMode::Rasid);
+                let providers = [
+                    radar_core::Platform::Mostaql,
+                    radar_core::Platform::Khamsat,
+                    radar_core::Platform::Nafezly,
+                ]
+                .into_iter()
+                .collect();
+                s.rasid_state = radar_desktop::RasidConnectionState::Connected {
+                    url: "http://100.64.0.2:5000".into(),
+                    providers,
+                };
+                s.rasid_job_counts.insert(radar_core::Platform::Mostaql, 14);
+                s.rasid_job_counts.insert(radar_core::Platform::Khamsat, 8);
+                s.rasid_job_counts.insert(radar_core::Platform::Nafezly, 5);
+                if let Some(entry) = s
+                    .local_scrapers
+                    .iter_mut()
+                    .find(|e| e.platform == radar_core::Platform::Kafiil)
+                {
+                    entry.enabled = true;
+                    entry.health.status = radar_core::HealthStatus::Healthy;
+                    entry.health.last_http_status = Some(200);
+                    entry.health.total_inserted = 3;
+                }
+                s.dismiss_all_toasts();
+                s.open_settings(SettingsTab::Sources);
             }),
             ("settings-sources", |s: &mut AppState| {
                 s.seed_demo_data();
@@ -437,6 +529,15 @@ fn main() {
 
         let click_handle = handle.clone();
         rune_notify::on_click(move |click: Click| {
+            if let Some(raw_url) = click.get("external_url")
+                && let Ok(valid) = radar_desktop::validate_external_url(raw_url)
+            {
+                let launcher = radar_desktop::SystemUrlLauncher;
+                if let Err(err) = radar_desktop::UrlLauncher::open_url(&launcher, &valid) {
+                    tracing::warn!(url = %valid, error = %err, "failed to open notification URL");
+                }
+                return;
+            }
             let job_key = click.get("job_key").map(str::to_owned);
             let view = click.get("view").map(str::to_owned);
             let token = click.activation_token().map(str::to_owned);
@@ -452,15 +553,24 @@ fn main() {
 
         let tray_app = handle.clone();
         let tray_engine = live_engine_opt.clone();
+        let tray_rt_handle = rt_opt.as_ref().map(|r| r.handle().clone());
         let tray_ref = Arc::clone(&tray_slot);
         let initial_unread = live_engine_opt
             .as_ref()
             .and_then(|e| e.store.unread_inbox_count().ok())
             .unwrap_or(0);
-        let initial_paused = live_engine_opt
+        let initial_sync = live_engine_opt
             .as_ref()
-            .and_then(|e| e.store.get_sync_state().ok().map(|s| s.alerts_paused))
-            .unwrap_or(false);
+            .and_then(|e| e.store.get_sync_state().ok());
+        let initial_paused = initial_sync.as_ref().is_some_and(|s| s.alerts_paused);
+        let initial_mode = initial_sync
+            .as_ref()
+            .map(|s| s.monitoring_mode)
+            .unwrap_or(MonitoringMode::Radar);
+        let initial_scraper_paused = match initial_mode {
+            MonitoringMode::Local => initial_sync.as_ref().is_some_and(|s| s.local_paused),
+            _ => false,
+        };
 
         let tray_spec = TraySpec::new(APP_ID, "Radar", tray_icon_rgba(initial_unread > 0))
             .tooltip(match initial_unread {
@@ -468,7 +578,11 @@ fn main() {
                 1 => "Radar: 1 unread job".to_string(),
                 n => format!("Radar: {n} unread jobs"),
             })
-            .menu(tray_menu(initial_paused));
+            .menu(tray_menu(
+                initial_mode,
+                initial_scraper_paused,
+                initial_paused,
+            ));
 
         match Tray::new(tray_spec, move |event| match event {
             TrayEvent::Activate { token } => {
@@ -486,10 +600,17 @@ fn main() {
                     {
                         let next = !sync.alerts_paused;
                         let _ = eng.store.set_alerts_paused(next);
+                        let scraper_paused = match sync.monitoring_mode {
+                            MonitoringMode::Local => sync.local_paused,
+                            MonitoringMode::Radar => eng
+                                .cached_server_health()
+                                .is_some_and(|h| h.config.global_paused),
+                            MonitoringMode::Rasid => false,
+                        };
                         if let Ok(guard) = tray_ref.lock()
                             && let Some(tray) = guard.as_ref()
                         {
-                            tray.set_menu(tray_menu(next));
+                            tray.set_menu(tray_menu(sync.monitoring_mode, scraper_paused, next));
                         }
                         tray_app.update(move |s: &mut AppState, tx: &mut Tx| {
                             s.alerts_paused = next;
@@ -503,6 +624,74 @@ fn main() {
                             );
                             tx.request_poll();
                         });
+                    }
+                }
+                "toggle-scraper" => {
+                    if let Some(eng) = &tray_engine
+                        && let Ok(sync) = eng.store.get_sync_state()
+                    {
+                        match sync.monitoring_mode {
+                            MonitoringMode::Local => {
+                                let next = !sync.local_paused;
+                                let _ = eng.set_local_paused(next);
+                                if let Ok(guard) = tray_ref.lock()
+                                    && let Some(tray) = guard.as_ref()
+                                {
+                                    tray.set_menu(tray_menu(
+                                        MonitoringMode::Local,
+                                        next,
+                                        sync.alerts_paused,
+                                    ));
+                                }
+                                tray_app.update(move |s: &mut AppState, tx: &mut Tx| {
+                                    s.local_paused = next;
+                                    s.push_toast(
+                                        if next {
+                                            "Local scraping paused from tray"
+                                        } else {
+                                            "Local scraping resumed from tray"
+                                        },
+                                        None,
+                                    );
+                                    tx.request_poll();
+                                });
+                            }
+                            MonitoringMode::Radar => {
+                                let next = !eng
+                                    .cached_server_health()
+                                    .is_some_and(|h| h.config.global_paused);
+                                let eng_bg = eng.clone();
+                                if let Some(handle) = &tray_rt_handle {
+                                    handle.spawn(async move {
+                                        let _ = eng_bg.set_server_paused(next).await;
+                                    });
+                                }
+                                if let Ok(guard) = tray_ref.lock()
+                                    && let Some(tray) = guard.as_ref()
+                                {
+                                    tray.set_menu(tray_menu(
+                                        MonitoringMode::Radar,
+                                        next,
+                                        sync.alerts_paused,
+                                    ));
+                                }
+                                tray_app.update(move |s: &mut AppState, tx: &mut Tx| {
+                                    if let Some(snap) = s.server_health.as_mut() {
+                                        snap.config.global_paused = next;
+                                    }
+                                    s.push_toast(
+                                        if next {
+                                            "Server scraping paused from tray"
+                                        } else {
+                                            "Server scraping resumed from tray"
+                                        },
+                                        None,
+                                    );
+                                    tx.request_poll();
+                                });
+                            }
+                            MonitoringMode::Rasid => {}
+                        }
                     }
                 }
                 "quit" => tray_app.quit(),

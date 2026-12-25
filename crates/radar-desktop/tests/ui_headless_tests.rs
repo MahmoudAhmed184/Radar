@@ -287,7 +287,7 @@ fn settings_modal_theme_modes_server_errors_and_local_fallback() {
     tap(&mut rt, "fb-mostaql");
     assert!(
         rt.state
-            .local_fallbacks
+            .local_scrapers
             .iter()
             .find(|e| e.platform == Platform::Mostaql)
             .unwrap()
@@ -368,6 +368,9 @@ impl radar_core::NotificationTraySink for StubSink {
         Ok(())
     }
     fn notify_health_warning(&self, _: &radar_core::HealthWarning) -> Result<(), String> {
+        Ok(())
+    }
+    fn notify_admin_message(&self, _: &str, _: &str, _: Option<&str>) -> Result<(), String> {
         Ok(())
     }
     fn notify_test(&self) -> Result<(), String> {
@@ -614,7 +617,7 @@ fn settings_sources_idle_window_callout_and_accurate_status() {
         rt.frame(1.0 / 60.0);
     }
     assert_eq!(elem_of(&rt, "server-window-callout").role, "status");
-    assert!(text_inside(&rt, "server-window-callout").contains("09:00–21:00 EET"));
+    assert!(text_inside(&rt, "server-window-callout").contains("09:00–21:00 Cairo time"));
 
     let mut rt = Runtime::new(base_idle_state(10, false), view, (1220.0, 760.0), env);
     for _ in 0..3 {
@@ -745,6 +748,9 @@ fn zero_active_filters_shows_all_jobs_and_unread_and_updates_tray_badge() {
             Ok(())
         }
         fn notify_health_warning(&self, _: &radar_core::HealthWarning) -> Result<(), String> {
+            Ok(())
+        }
+        fn notify_admin_message(&self, _: &str, _: &str, _: Option<&str>) -> Result<(), String> {
             Ok(())
         }
         fn notify_test(&self) -> Result<(), String> {
@@ -928,6 +934,9 @@ fn send_test_notification_bypasses_pause_and_quiet_hours_and_reports_via_toast()
             Ok(())
         }
         fn notify_health_warning(&self, _: &radar_core::HealthWarning) -> Result<(), String> {
+            Ok(())
+        }
+        fn notify_admin_message(&self, _: &str, _: &str, _: Option<&str>) -> Result<(), String> {
             Ok(())
         }
         fn notify_test(&self) -> Result<(), String> {
@@ -1539,7 +1548,7 @@ fn sources_enabled_toggle_disabled_state_precedence_warnings_and_sidebar_hollow_
     // while preserving its saved true value across disable and re-enable.
     assert!(
         rt.state
-            .local_fallbacks
+            .local_scrapers
             .iter()
             .find(|e| e.platform == Platform::Nafezly)
             .unwrap()
@@ -1552,7 +1561,7 @@ fn sources_enabled_toggle_disabled_state_precedence_warnings_and_sidebar_hollow_
     tap(&mut rt, "fb-nafezly");
     assert!(
         rt.state
-            .local_fallbacks
+            .local_scrapers
             .iter()
             .find(|e| e.platform == Platform::Nafezly)
             .unwrap()
@@ -1590,7 +1599,7 @@ fn sources_enabled_toggle_disabled_state_precedence_warnings_and_sidebar_hollow_
     assert!(!elem_of(&rt, "fb-nafezly").disabled);
     assert!(
         rt.state
-            .local_fallbacks
+            .local_scrapers
             .iter()
             .find(|e| e.platform == Platform::Nafezly)
             .unwrap()
@@ -1603,4 +1612,73 @@ fn sources_enabled_toggle_disabled_state_precedence_warnings_and_sidebar_hollow_
     assert_eq!(rt.state.platform_filter, Some(Platform::Mostaql));
     assert!(has_elem(&rt, "job-row-1"));
     assert!(!has_elem(&rt, "job-row-2"));
+}
+
+#[test]
+fn monitoring_mode_selector_switches_server_sync_and_rasid_sources_views() {
+    let env = Env {
+        system_dark: true,
+        scale: 1.0,
+    };
+    let mut s = init_demo();
+    s.open_settings(SettingsTab::Server);
+    let mut rt = Runtime::new(s, view, (1280.0, 800.0), env);
+    rt.poll = Some(poll);
+    rt.frame(0.0);
+
+    // 3-way Monitoring mode control starts on Radar server with Cairo time label.
+    assert!(has_elem(&rt, "monitoring-mode-seg"));
+    assert!(has_elem(&rt, "mode-radar"));
+    assert!(has_elem(&rt, "mode-rasid"));
+    assert!(has_elem(&rt, "mode-local"));
+    assert!(text_inside(&rt, "settings-pane-server").contains("Cairo time"));
+    assert!(!text_inside(&rt, "settings-pane-server").contains("EET"));
+    assert!(text_inside(&rt, "sidebar-conn-status").contains("Live · seq 42"));
+
+    // Switch to Rasid server with empty URL -> Not configured idle state & helper copy.
+    tap(&mut rt, "mode-rasid");
+    assert_eq!(rt.state.monitoring_mode, radar_core::MonitoringMode::Rasid);
+    assert!(text_inside(&rt, "settings-pane-server").contains("/jobNotificationHub"));
+    assert!(text_inside(&rt, "settings-pane-server").contains("Not configured"));
+    assert!(text_inside(&rt, "settings-pane-server").contains("not supported by Rasid"));
+    assert!(text_inside(&rt, "sidebar-conn-status").contains("Not configured"));
+
+    // Populate connected Rasid state with Mostaql/Khamsat/Nafezly + Local IP Kafiil.
+    rt.state.rasid_state = radar_desktop::RasidConnectionState::Connected {
+        url: "http://100.64.0.2:5000".into(),
+        providers: [
+            radar_core::Platform::Mostaql,
+            radar_core::Platform::Khamsat,
+            radar_core::Platform::Nafezly,
+        ]
+        .into_iter()
+        .collect(),
+    };
+    rt.state.rasid_job_counts.insert(Platform::Mostaql, 7);
+    tap(&mut rt, "settings-tab-sources");
+    assert!(text_inside(&rt, "health-row-mostaql").contains("SignalR live"));
+    assert!(text_inside(&rt, "health-row-mostaql").contains("7 stored"));
+    assert!(text_inside(&rt, "health-row-kafiil").contains("Not provided by Rasid"));
+
+    // Enable Local IP on Kafiil -> switches to real local scraper telemetry.
+    tap(&mut rt, "fb-kafiil");
+    assert!(text_inside(&rt, "health-row-kafiil").contains("Local IP"));
+    assert!(
+        !text_inside(&rt, "health-row-kafiil").contains("Not provided by Rasid"),
+        "enabled Local IP row should show local telemetry"
+    );
+
+    // Switch to Local only -> shows local pause, Cairo time window, browser fallback status.
+    tap(&mut rt, "settings-tab-server");
+    tap(&mut rt, "mode-local");
+    assert_eq!(rt.state.monitoring_mode, radar_core::MonitoringMode::Local);
+    assert!(has_elem(&rt, "local-pause-toggle"));
+    assert!(has_elem(&rt, "local-start"));
+    assert!(has_elem(&rt, "local-end"));
+    assert!(text_inside(&rt, "settings-pane-server").contains("00:00–00:00 spans all 24 hours"));
+    assert!(text_inside(&rt, "sidebar-conn-status").contains("Local only · Active"));
+
+    tap(&mut rt, "local-pause-toggle");
+    assert!(rt.state.local_paused);
+    assert!(text_inside(&rt, "sidebar-conn-status").contains("Local only · Paused"));
 }

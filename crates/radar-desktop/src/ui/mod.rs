@@ -9,13 +9,14 @@ pub mod state;
 pub mod theme;
 
 use crate::engine::ServerConnectionState;
+use crate::rasid_client::RasidConnectionState;
 use crate::ui::state::{AlertDeliveryStatus, AppState, SettingsTab, SidebarView};
 use crate::ui::theme::{
     bookmark_icon, danger_color, health_dot_color, hollow_status_ring, platform_tile, resolve_dark,
     status_dot, success_color, warning_color,
 };
 use chrono::{DateTime, Utc};
-use radar_core::{HealthStatus, Platform};
+use radar_core::{HealthStatus, MonitoringMode, Platform};
 use rune::{Cx, El, Spring, Tx, col, el, row, spacer, text};
 use rune_kit::shell::{
     PaneMotion, RowStatus, SIDEBAR, Sidebar, SidebarPeek, SidebarRow, SidebarSection,
@@ -32,17 +33,52 @@ fn platform_effective_health(s: &AppState, plat: Platform) -> HealthStatus {
     if !s.is_platform_enabled(plat) {
         return HealthStatus::Disabled;
     }
-    let local_entry = s.local_fallbacks.iter().find(|e| e.platform == plat);
-    if local_entry.is_some_and(|e| e.enabled) {
-        return local_entry
-            .map(|e| e.health.status)
-            .unwrap_or(HealthStatus::Idle);
+    let local_entry = s.local_scrapers.iter().find(|e| e.platform == plat);
+    match s.monitoring_mode {
+        MonitoringMode::Local => local_entry
+            .filter(|e| e.enabled)
+            .map(|e| {
+                if s.local_paused {
+                    HealthStatus::Idle
+                } else {
+                    e.health.status
+                }
+            })
+            .unwrap_or(HealthStatus::Disabled),
+        MonitoringMode::Rasid => {
+            if local_entry.is_some_and(|e| e.enabled) {
+                return local_entry
+                    .map(|e| e.health.status)
+                    .unwrap_or(HealthStatus::Idle);
+            }
+            match &s.rasid_state {
+                RasidConnectionState::Connected { providers, .. } => {
+                    if providers.contains(&plat) {
+                        HealthStatus::Healthy
+                    } else {
+                        HealthStatus::Disabled
+                    }
+                }
+                RasidConnectionState::Connecting { .. } => HealthStatus::Idle,
+                RasidConnectionState::Error { .. } => HealthStatus::Warning,
+                RasidConnectionState::NotConfigured | RasidConnectionState::Disconnected => {
+                    HealthStatus::Idle
+                }
+            }
+        }
+        MonitoringMode::Radar => {
+            if local_entry.is_some_and(|e| e.enabled) {
+                return local_entry
+                    .map(|e| e.health.status)
+                    .unwrap_or(HealthStatus::Idle);
+            }
+            s.server_health
+                .as_ref()
+                .and_then(|snap| snap.platforms.iter().find(|h| h.platform == plat))
+                .map(|h| h.status)
+                .unwrap_or(HealthStatus::Idle)
+        }
     }
-    s.server_health
-        .as_ref()
-        .and_then(|snap| snap.platforms.iter().find(|h| h.platform == plat))
-        .map(|h| h.status)
-        .unwrap_or(HealthStatus::Idle)
 }
 
 fn platform_row_status(plat: Platform, st: HealthStatus, k: &Kit) -> RowStatus {
@@ -551,17 +587,48 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         .rows(source_rows);
 
     // Single connection indicator + Settings button + Alerts mute bell in sidebar footer.
-    let (conn_label, conn_color) = match &s.connection_state {
-        ServerConnectionState::Connected { sse_live: true, .. } => ("Live", success_color(k)),
-        ServerConnectionState::Connected { .. } => ("Connected", success_color(k)),
-        ServerConnectionState::Connecting { .. } => ("Connecting", warning_color(k)),
-        ServerConnectionState::Error { .. } => ("Unreachable", danger_color(k)),
-        ServerConnectionState::Disconnected => ("Offline", k.c.icon_faint),
+    let (conn_label, conn_color) = match s.monitoring_mode {
+        MonitoringMode::Radar => match &s.connection_state {
+            ServerConnectionState::Connected { sse_live: true, .. } => (
+                format!("Live · seq {}", s.last_synced_seq_id),
+                success_color(k),
+            ),
+            ServerConnectionState::Connected { .. } => (
+                format!("Connected · seq {}", s.last_synced_seq_id),
+                success_color(k),
+            ),
+            ServerConnectionState::Connecting { .. } => {
+                ("Connecting".to_string(), warning_color(k))
+            }
+            ServerConnectionState::Error { .. } => ("Unreachable".to_string(), danger_color(k)),
+            ServerConnectionState::Disconnected => ("Offline".to_string(), k.c.icon_faint),
+        },
+        MonitoringMode::Rasid => match &s.rasid_state {
+            RasidConnectionState::Connected { .. } => {
+                ("Rasid · Connected".to_string(), success_color(k))
+            }
+            RasidConnectionState::Connecting { .. } => {
+                ("Rasid · Connecting".to_string(), warning_color(k))
+            }
+            RasidConnectionState::Error { .. } => ("Rasid · Error".to_string(), danger_color(k)),
+            RasidConnectionState::NotConfigured => ("Not configured".to_string(), k.c.icon_faint),
+            RasidConnectionState::Disconnected => ("Rasid · Offline".to_string(), k.c.icon_faint),
+        },
+        MonitoringMode::Local => {
+            if s.local_paused {
+                ("Local only · Paused".to_string(), k.c.icon_faint)
+            } else {
+                ("Local only · Active".to_string(), success_color(k))
+            }
+        }
     };
 
     let now_utc = DateTime::from_timestamp_millis(cx.unix_ms()).unwrap_or_else(Utc::now);
     let alert_status = s.alert_delivery_status(now_utc);
-    let quiet_window = format!("{}–{} EET", s.quiet_hours.start_eet, s.quiet_hours.end_eet);
+    let quiet_window = format!(
+        "{}–{} Cairo time",
+        s.quiet_hours.start_eet, s.quiet_hours.end_eet
+    );
     let (alert_icon, alert_variant, alert_label, alert_help) = match alert_status {
         AlertDeliveryStatus::Active => (
             &ic::NOTIFICATIONS,
@@ -629,7 +696,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
                 .center_y()
                 .child(status_dot(conn_color, 6.0))
                 .child(
-                    text(format!("{conn_label} · seq {}", s.last_synced_seq_id))
+                    text(conn_label)
                         .font(mono_meta)
                         .color(k.c.text_faint)
                         .single_line(),
