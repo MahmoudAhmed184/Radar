@@ -303,6 +303,19 @@ pub fn is_quick_apply_supported(platform: Platform) -> bool {
     quick_apply_capability(platform).is_enabled()
 }
 
+/// D-Bus / `rune-notify` action ID for the matched job notification Quick Apply button (`#16`).
+pub const QUICK_APPLY_NOTIFICATION_ACTION_ID: &str = "quick_apply";
+
+/// Human-readable button label for the matched job notification Quick Apply action (`#16`).
+pub const QUICK_APPLY_NOTIFICATION_ACTION_LABEL: &str = "Quick Apply";
+
+/// Returns whether a matched job notification should attach the Quick Apply action button (`#16`,
+/// ADR 0001 C5). Reuses `#19`'s centralized platform capability gate and HTTPS URL allowlist.
+pub fn should_attach_quick_apply_notification_action(job: &ScrapedJob) -> bool {
+    is_quick_apply_supported(job.platform)
+        && validate_quick_apply_url(job.platform, &job.url).is_ok()
+}
+
 /// Exact HTTPS `Host::Domain` allowlist for Quick Apply prefill dispatch (`#19`).
 pub fn quick_apply_allowed_host(platform: Platform) -> Option<&'static str> {
     match platform {
@@ -1096,5 +1109,45 @@ mod tests {
                 .map(DurationSkipReason::as_str),
             Some("invalid_form_duration_range")
         );
+    }
+
+    #[test]
+    fn notification_quick_apply_gate_allows_all_four_platforms_and_valid_urls_only() {
+        let valid_urls = [
+            (Platform::Mostaql, "https://mostaql.com/project/123-demo"),
+            (
+                Platform::Khamsat,
+                "https://khamsat.com/community/requests/1",
+            ),
+            (Platform::Nafezly, "https://nafezly.com/project/60652"),
+            (Platform::Kafiil, "https://kafiil.com/project/26974"),
+        ];
+        for (platform, url) in valid_urls {
+            let job = sample_job(platform, url, Some(100.0));
+            assert!(
+                should_attach_quick_apply_notification_action(&job),
+                "expected Quick Apply action enabled for {platform} ({url})"
+            );
+        }
+
+        let invalid_urls = [
+            (Platform::Mostaql, ""),
+            (Platform::Mostaql, "http://mostaql.com/project/123"),
+            (Platform::Khamsat, "https://evil.example/project/1"),
+            (Platform::Nafezly, "https://sub.nafezly.com/project/1"),
+            (Platform::Kafiil, "https://kafiil.com:8443/project/1"),
+            (
+                Platform::Kafiil,
+                "https://user:pass@kafiil.com/project/26974",
+            ),
+            (Platform::Mostaql, "javascript:alert(1)"),
+        ];
+        for (platform, url) in invalid_urls {
+            let job = sample_job(platform, url, Some(100.0));
+            assert!(
+                !should_attach_quick_apply_notification_action(&job),
+                "expected Quick Apply action omitted for {platform} ({url})"
+            );
+        }
     }
 }

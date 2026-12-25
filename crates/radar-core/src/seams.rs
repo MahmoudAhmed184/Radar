@@ -174,6 +174,15 @@ pub trait NotificationTraySink: Send + Sync {
     fn notify_tracked_summary(&self, _events: &[TrackedEvent]) -> Result<(), String> {
         Ok(())
     }
+    fn notify_quick_apply_failure(
+        &self,
+        _job_key: &str,
+        _title: &str,
+        _body: &str,
+        _job_url: Option<&str>,
+    ) -> Result<(), String> {
+        Ok(())
+    }
     fn notification_capabilities(&self) -> Vec<String> {
         Vec::new()
     }
