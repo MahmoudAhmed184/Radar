@@ -9,6 +9,7 @@ pub mod persona;
 pub mod platforms;
 pub mod prefill;
 pub mod proposal;
+pub mod proposal_sync;
 pub mod schedule;
 pub mod scraper_engine;
 pub mod seams;
@@ -42,6 +43,7 @@ pub use persona::*;
 pub use platforms::{PlatformParser, is_anti_bot_block, parser_for};
 pub use prefill::*;
 pub use proposal::*;
+pub use proposal_sync::*;
 pub use schedule::{
     compute_backoff, is_within_cairo_window, next_cairo_window_start_utc,
     next_jittered_poll_interval, parse_hhmm_minutes, resolve_cairo_local_datetime,
