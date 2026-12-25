@@ -1,4 +1,5 @@
 pub(crate) use crate::ensure_column;
+use crate::search::{build_search_text_norm, parse_search_query};
 use crate::{DesktopStore, StorageError, fmt_dt, parse_dt};
 use chrono::{DateTime, Utc};
 use radar_core::{
@@ -890,6 +891,84 @@ impl DesktopStore {
             ],
         )?;
         Ok(())
+    }
+
+    /// Searches submitted `proposals` using the shared normalized query tokenizer without
+    /// duplicating proposal text into `jobs_fts`.
+    pub fn search_proposals(
+        &self,
+        include_hidden: bool,
+        platform_filter: Option<Platform>,
+        query: &str,
+    ) -> Result<Vec<ProposalRecord>, StorageError> {
+        let parsed = parse_search_query(query);
+        let all = self.list_proposals(include_hidden)?;
+        Ok(all
+            .into_iter()
+            .filter(|p| platform_filter.is_none_or(|pf| pf == p.platform))
+            .filter(|p| {
+                if parsed.is_empty() {
+                    return true;
+                }
+                let mut extra = p.skills.clone();
+                if let Some(ext) = &p.external_job_id {
+                    extra.push(ext.clone());
+                }
+                let hay = build_search_text_norm(
+                    &p.project_title,
+                    p.body.as_deref().unwrap_or(""),
+                    &extra,
+                );
+                parsed.matches_normalized(&hay, p.platform)
+            })
+            .collect())
+    }
+
+    /// Searches `drafts` using the shared normalized query tokenizer (matching draft text,
+    /// external job ID, platform, and linked job title) without duplicating draft text into `jobs_fts`.
+    pub fn search_drafts(
+        &self,
+        platform_filter: Option<Platform>,
+        query: &str,
+    ) -> Result<Vec<ProposalDraft>, StorageError> {
+        let parsed = parse_search_query(query);
+        let conn = self.conn.lock().expect("desktop db mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT d.id, d.job_id, d.platform, d.external_job_id, d.system_prompt_id, d.template_id,
+                    d.prompt_template_id, d.draft_text, d.model_name, d.execution_mode, d.provider,
+                    d.prompt_snapshot, d.suggested_bid, d.suggested_days, d.currency, d.request_id,
+                    d.error_reason, d.expires_at, d.user_edited, d.past_proposal_ids_json,
+                    d.linter_flags_json, d.persona_id, d.persona_name, d.status, d.created_at,
+                    d.updated_at, j.title
+             FROM drafts d
+             LEFT JOIN jobs j ON j.id = d.job_id
+             ORDER BY d.updated_at DESC, d.id DESC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            let draft = row_to_draft(r)?;
+            let job_title: Option<String> = r.get(26)?;
+            Ok((draft, job_title))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (draft, job_title) = row?;
+            if !platform_filter.is_none_or(|pf| pf == draft.platform) {
+                continue;
+            }
+            if !parsed.is_empty() {
+                let extra: Vec<String> = draft.external_job_id.iter().cloned().collect();
+                let hay = build_search_text_norm(
+                    job_title.as_deref().unwrap_or(""),
+                    &draft.draft_text,
+                    &extra,
+                );
+                if !parsed.matches_normalized(&hay, draft.platform) {
+                    continue;
+                }
+            }
+            out.push(draft);
+        }
+        Ok(out)
     }
 
     pub fn delete_draft(&self, id: i64) -> Result<(), StorageError> {

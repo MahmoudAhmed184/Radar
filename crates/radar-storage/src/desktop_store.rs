@@ -1,4 +1,7 @@
 use crate::proposal_store::table_exists;
+use crate::search::{
+    Fts5TableSpec, append_fts5_search_predicates, build_search_text_norm, parse_search_query,
+};
 use crate::{StorageError, ensure_column, fmt_dt, open_wal_connection, parse_dt};
 use chrono::Utc;
 use radar_core::{
@@ -51,6 +54,16 @@ pub enum JobListFilter {
     All,
 }
 
+const JOBS_FTS_SPEC: Fts5TableSpec<'static> = Fts5TableSpec {
+    table_prefix: "",
+    rowid_col: "id",
+    norm_col: "search_text_norm",
+    platform_col: "platform",
+    fts_table: "jobs_fts",
+};
+
+const FTS_BACKFILL_BATCH_SIZE: usize = 200;
+
 /// Local desktop SQLite (WAL mode) repository mirroring synced/fallback jobs,
 /// filter profiles, quiet hours, local fallback config, and v2 drafting tables:
 /// `proposals`, `prompt_templates`, `system_prompts`, `drafts`, and `ai_settings`.
@@ -92,6 +105,7 @@ impl DesktopStore {
                 is_matched INTEGER NOT NULL DEFAULT 0,
                 matched_profile_ids_json TEXT NOT NULL DEFAULT '[]',
                 notification_state TEXT NOT NULL DEFAULT 'not_matched',
+                search_text_norm TEXT NOT NULL DEFAULT '',
                 UNIQUE(platform, external_id)
             );
             CREATE INDEX IF NOT EXISTS idx_desktop_jobs_seq
@@ -284,6 +298,7 @@ impl DesktopStore {
         crate::proposal_store::migrate_proposals_and_ai(&mut conn)?;
         migrate_v3_to_v4(&mut conn)?;
         migrate_v4_to_v5(&mut conn)?;
+        migrate_v5_to_v6(&mut conn)?;
 
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
@@ -348,6 +363,7 @@ impl DesktopStore {
         let skills_json = serde_json::to_string(&job.skills)?;
         let matched_json = serde_json::to_string(matched_profile_ids)?;
         let is_matched = !matched_profile_ids.is_empty();
+        let search_text_norm = build_search_text_norm(&job.title, &job.description, &job.skills);
 
         let mut persisted_job = job.clone();
         persisted_job.posted_at = job.posted_at.map(truncate_utc_secs);
@@ -361,7 +377,7 @@ impl DesktopStore {
                 duration_raw, duration_days, project_status, client_metrics_json,
                 posted_at, posted_raw, scraped_at,
                 is_read, is_bookmarked, is_applied, is_hidden,
-                is_matched, matched_profile_ids_json, notification_state
+                is_matched, matched_profile_ids_json, notification_state, search_text_norm
              ) VALUES (
                 ?1, ?2, ?3, ?4, ?5, ?6, ?7,
                 ?8, ?9, ?10, ?11, ?12, ?13,
@@ -369,7 +385,7 @@ impl DesktopStore {
                 ?18, ?19, ?20, ?21,
                 ?22, ?23, ?24,
                 0, 0, 0, 0,
-                ?25, ?26, ?27
+                ?25, ?26, ?27, ?28
              )",
             params![
                 server_seq_id,
@@ -399,6 +415,7 @@ impl DesktopStore {
                 is_matched as i64,
                 matched_json,
                 notification_state.as_str(),
+                search_text_norm,
             ],
         )?;
 
@@ -425,6 +442,20 @@ impl DesktopStore {
         }))
     }
 
+    /// Single mandated `DesktopStore` write helper that recomputes `search_text_norm` whenever
+    /// `title`, `description`, or `skills` changes so `jobs_fts` stays in sync via triggers
+    /// (ADR 0001 #25 / #29).
+    pub fn update_job_searchable_text(
+        &self,
+        job_id: i64,
+        title: &str,
+        description: &str,
+        skills: &[String],
+    ) -> Result<bool, StorageError> {
+        let conn = self.conn.lock().expect("desktop db mutex poisoned");
+        update_job_searchable_text_conn(&conn, job_id, title, description, skills)
+    }
+
     pub fn list_jobs(
         &self,
         filter: JobListFilter,
@@ -432,66 +463,23 @@ impl DesktopStore {
         limit: usize,
     ) -> Result<Vec<DesktopJob>, StorageError> {
         let conn = self.conn.lock().expect("desktop db mutex poisoned");
-        let mut clauses = Vec::new();
-        let mut bind_params: Vec<rusqlite::types::Value> = Vec::new();
+        query_jobs_conn(&conn, filter, platform_filter, None, limit)
+    }
 
-        let has_active_filters = has_active_filter_profiles_conn(&conn)?;
-        match filter {
-            JobListFilter::Inbox => {
-                if has_active_filters {
-                    clauses.push("is_hidden = 0 AND is_matched = 1".to_string());
-                } else {
-                    clauses.push("is_hidden = 0".to_string());
-                }
-            }
-            JobListFilter::Unread => {
-                if has_active_filters {
-                    clauses.push("is_hidden = 0 AND is_matched = 1 AND is_read = 0".to_string());
-                } else {
-                    clauses.push("is_hidden = 0 AND is_read = 0".to_string());
-                }
-            }
-            JobListFilter::Bookmarked => {
-                clauses.push("is_hidden = 0 AND is_bookmarked = 1".to_string())
-            }
-            JobListFilter::Proposals => {
-                clauses.push("is_hidden = 0 AND is_applied = 1".to_string())
-            }
-            JobListFilter::AllVisible => clauses.push("is_hidden = 0".to_string()),
-            JobListFilter::All => {}
-        }
-        if let Some(p) = platform_filter {
-            clauses.push("platform = ?".to_string());
-            bind_params.push(rusqlite::types::Value::Text(p.as_str().to_string()));
-        }
-
-        let where_sql = if clauses.is_empty() {
-            String::new()
-        } else {
-            format!("WHERE {}", clauses.join(" AND "))
-        };
-        bind_params.push(rusqlite::types::Value::Integer(limit.clamp(1, 2000) as i64));
-
-        let sql = format!(
-            "SELECT id, server_seq_id, source, platform, external_id, title, description, url,
-                    budget_min, budget_max, currency, budget_raw, category, skills_json,
-                    offers_count, project_type, renew_every, renew_raw,
-                    duration_raw, duration_days, project_status, client_metrics_json,
-                    posted_at, posted_raw, scraped_at,
-                    is_read, is_bookmarked, is_applied, is_hidden,
-                    is_matched, matched_profile_ids_json, notification_state
-             FROM jobs
-             {where_sql}
-             ORDER BY COALESCE(posted_at, scraped_at) DESC, id DESC
-             LIMIT ?"
-        );
-        let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt.query_map(rusqlite::params_from_iter(bind_params), row_to_desktop_job)?;
-        let mut out = Vec::new();
-        for row in rows {
-            out.push(row?);
-        }
-        Ok(out)
+    /// Searches the full local desktop archive using external-content FTS5 trigram matching
+    /// for 3+ character tokens and escaped `LIKE` filtering for 1-2 character tokens.
+    /// Empty normalized queries omit search predicates and return normal view ordering.
+    pub fn search_jobs(
+        &self,
+        filter: JobListFilter,
+        platform_filter: Option<Platform>,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<DesktopJob>, StorageError> {
+        let parsed = parse_search_query(query);
+        let conn = self.conn.lock().expect("desktop db mutex poisoned");
+        let search_opt = (!parsed.is_empty()).then_some(&parsed);
+        query_jobs_conn(&conn, filter, platform_filter, search_opt, limit)
     }
 
     pub fn get_job_by_composite_key(
@@ -1228,6 +1216,182 @@ fn migrate_v4_to_v5(conn: &mut Connection) -> Result<(), StorageError> {
     Ok(())
 }
 
+/// Additive migration `v5 -> v6` (ADR 0001 & issue #25):
+/// - Adds `jobs.search_text_norm` when missing.
+/// - Creates external-content FTS5 trigram virtual table `jobs_fts` backed by `jobs.search_text_norm`.
+/// - Drops triggers before backfilling (safe for interrupted/resumed migrations), backfills
+///   existing rows in bounded batched transactions, rebuilds `jobs_fts`, installs
+///   `AFTER INSERT`, `AFTER UPDATE OF search_text_norm`, and `AFTER DELETE` triggers, and
+///   advances `user_version` to `6`.
+fn migrate_v5_to_v6(conn: &mut Connection) -> Result<(), StorageError> {
+    let version: i64 = conn.query_row("PRAGMA user_version;", [], |r| r.get(0))?;
+    if version >= 6 {
+        return Ok(());
+    }
+
+    {
+        let tx = conn.transaction()?;
+        ensure_column(
+            &tx,
+            "jobs",
+            "search_text_norm",
+            "ALTER TABLE jobs ADD COLUMN search_text_norm TEXT NOT NULL DEFAULT ''",
+        )?;
+        tx.execute_batch(
+            "DROP TRIGGER IF EXISTS jobs_fts_ai;
+             DROP TRIGGER IF EXISTS jobs_fts_au;
+             DROP TRIGGER IF EXISTS jobs_fts_ad;
+             CREATE VIRTUAL TABLE IF NOT EXISTS jobs_fts USING fts5(
+                 search_text_norm,
+                 content='jobs',
+                 content_rowid='id',
+                 tokenize='trigram'
+             );",
+        )?;
+        tx.commit()?;
+    }
+
+    // Backfill `search_text_norm` in bounded batched transactions using an `id` cursor so
+    // rows that legitimately normalize to empty string are visited once.
+    let mut last_id = 0_i64;
+    loop {
+        let batch: Vec<(i64, String, String, String)> = {
+            let mut stmt = conn.prepare_cached(
+                "SELECT id, title, description, skills_json
+                 FROM jobs
+                 WHERE id > ?1
+                 ORDER BY id ASC
+                 LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(params![last_id, FTS_BACKFILL_BATCH_SIZE as i64], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+        if batch.is_empty() {
+            break;
+        }
+        last_id = batch.last().expect("non-empty batch").0;
+
+        let tx = conn.transaction()?;
+        {
+            let mut update_stmt =
+                tx.prepare_cached("UPDATE jobs SET search_text_norm = ?1 WHERE id = ?2")?;
+            for (id, title, description, skills_json) in &batch {
+                let skills: Vec<String> = serde_json::from_str(skills_json).unwrap_or_default();
+                let norm = build_search_text_norm(title, description, &skills);
+                update_stmt.execute(params![norm, id])?;
+            }
+        }
+        tx.commit()?;
+    }
+
+    let tx = conn.transaction()?;
+    tx.execute("INSERT INTO jobs_fts(jobs_fts) VALUES('rebuild')", [])?;
+    tx.execute_batch(
+        "CREATE TRIGGER jobs_fts_ai AFTER INSERT ON jobs BEGIN
+            INSERT INTO jobs_fts(rowid, search_text_norm) VALUES (new.id, new.search_text_norm);
+        END;
+        CREATE TRIGGER jobs_fts_ad AFTER DELETE ON jobs BEGIN
+            INSERT INTO jobs_fts(jobs_fts, rowid, search_text_norm)
+            VALUES ('delete', old.id, old.search_text_norm);
+        END;
+        CREATE TRIGGER jobs_fts_au AFTER UPDATE OF search_text_norm ON jobs BEGIN
+            INSERT INTO jobs_fts(jobs_fts, rowid, search_text_norm)
+            VALUES ('delete', old.id, old.search_text_norm);
+            INSERT INTO jobs_fts(rowid, search_text_norm) VALUES (new.id, new.search_text_norm);
+        END;",
+    )?;
+    tx.pragma_update(None, "user_version", 6_i64)?;
+    tx.commit()?;
+    Ok(())
+}
+
+fn update_job_searchable_text_conn(
+    conn: &Connection,
+    job_id: i64,
+    title: &str,
+    description: &str,
+    skills: &[String],
+) -> Result<bool, StorageError> {
+    let skills_json = serde_json::to_string(skills)?;
+    let search_text_norm = build_search_text_norm(title, description, skills);
+    let changed = conn.execute(
+        "UPDATE jobs SET title = ?1, description = ?2, skills_json = ?3, search_text_norm = ?4 WHERE id = ?5",
+        params![title, description, skills_json, search_text_norm, job_id],
+    )?;
+    Ok(changed > 0)
+}
+
+fn query_jobs_conn(
+    conn: &Connection,
+    filter: JobListFilter,
+    platform_filter: Option<Platform>,
+    search: Option<&crate::search::ParsedSearchQuery>,
+    limit: usize,
+) -> Result<Vec<DesktopJob>, StorageError> {
+    let mut clauses = Vec::new();
+    let mut bind_params: Vec<rusqlite::types::Value> = Vec::new();
+
+    let has_active_filters = has_active_filter_profiles_conn(conn)?;
+    match filter {
+        JobListFilter::Inbox => {
+            if has_active_filters {
+                clauses.push("is_hidden = 0 AND is_matched = 1".to_string());
+            } else {
+                clauses.push("is_hidden = 0".to_string());
+            }
+        }
+        JobListFilter::Unread => {
+            if has_active_filters {
+                clauses.push("is_hidden = 0 AND is_matched = 1 AND is_read = 0".to_string());
+            } else {
+                clauses.push("is_hidden = 0 AND is_read = 0".to_string());
+            }
+        }
+        JobListFilter::Bookmarked => {
+            clauses.push("is_hidden = 0 AND is_bookmarked = 1".to_string())
+        }
+        JobListFilter::Proposals => clauses.push("is_hidden = 0 AND is_applied = 1".to_string()),
+        JobListFilter::AllVisible => clauses.push("is_hidden = 0".to_string()),
+        JobListFilter::All => {}
+    }
+    if let Some(p) = platform_filter {
+        clauses.push("platform = ?".to_string());
+        bind_params.push(rusqlite::types::Value::Text(p.as_str().to_string()));
+    }
+    if let Some(parsed) = search {
+        append_fts5_search_predicates(JOBS_FTS_SPEC, parsed, &mut clauses, &mut bind_params);
+    }
+
+    let where_sql = if clauses.is_empty() {
+        String::new()
+    } else {
+        format!("WHERE {}", clauses.join(" AND "))
+    };
+    bind_params.push(rusqlite::types::Value::Integer(limit.clamp(1, 2000) as i64));
+
+    let sql = format!(
+        "SELECT id, server_seq_id, source, platform, external_id, title, description, url,
+                budget_min, budget_max, currency, budget_raw, category, skills_json,
+                offers_count, project_type, renew_every, renew_raw,
+                duration_raw, duration_days, project_status, client_metrics_json,
+                posted_at, posted_raw, scraped_at,
+                is_read, is_bookmarked, is_applied, is_hidden,
+                is_matched, matched_profile_ids_json, notification_state
+         FROM jobs
+         {where_sql}
+         ORDER BY COALESCE(posted_at, scraped_at) DESC, id DESC
+         LIMIT ?"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(rusqlite::params_from_iter(bind_params), row_to_desktop_job)?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row?);
+    }
+    Ok(out)
+}
 fn get_sync_state_conn(conn: &Connection) -> Result<SyncState, StorageError> {
     let mut stmt = conn.prepare_cached(
         "SELECT server_base_url, signalr_server_url, monitoring_mode, local_paused,

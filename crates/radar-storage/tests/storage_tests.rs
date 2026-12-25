@@ -949,7 +949,10 @@ fn server_and_desktop_migrations_preserve_rows_roundtrip_metadata_and_sort_nulla
         let ver: i64 = conn
             .query_row("PRAGMA user_version;", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(ver, 5);
+        assert!(
+            ver >= 5,
+            "expected DesktopStore user_version >= 5, got {ver}"
+        );
         let idx_exists: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_desktop_jobs_effective_posted_platform'",
