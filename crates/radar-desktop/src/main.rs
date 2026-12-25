@@ -59,8 +59,10 @@ fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         _ => {}
     }
 
-    // Single-key reading shortcuts apply only when no modal/input is capturing typing.
+    // Single-key reading shortcuts apply only when no modal/menu/input is capturing typing.
     if s.has_open_modal()
+        || s.quick_apply_menu_open
+        || s.filter_menu_id.is_some()
         || s.search_query.focused
         || s.applications_search_query.focused
         || s.inline_editor_focused
@@ -69,6 +71,24 @@ fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return false;
     }
     match &ev.key {
+        Key::Text(ch) if ch.eq_ignore_ascii_case("a") => {
+            if ev.mods.ctrl || ev.mods.alt || ev.mods.cmd || ev.mods.logo || ev.mods.shift {
+                return false;
+            }
+            if !matches!(
+                s.sidebar_view,
+                radar_desktop::ui::state::SidebarView::Inbox
+                    | radar_desktop::ui::state::SidebarView::Bookmarked
+                    | radar_desktop::ui::state::SidebarView::Tracked
+            ) {
+                return false;
+            }
+            if let Some(id) = s.selected_job_id {
+                s.trigger_quick_apply(id);
+                return true;
+            }
+            false
+        }
         Key::Text(ch) if ch.eq_ignore_ascii_case("j") => {
             s.move_selection(1);
             true
@@ -199,6 +219,8 @@ fn main() {
             .map(PathBuf::from)
             .unwrap_or_else(|_| default_db_path());
         let store = DesktopStore::open(&db_path).expect("failed to open local SQLite WAL database");
+        // Lazily expire overdue queued Quick Apply drafts on startup (#19).
+        let _ = store.expire_overdue_queued_drafts(chrono::Utc::now());
         if let Ok(url) = std::env::var("RADAR_SERVER_URL")
             && !url.trim().is_empty()
         {
@@ -267,6 +289,7 @@ fn main() {
         app_state.clipboard = Arc::new(radar_desktop::SystemClipboard);
         app_state.url_launcher = Arc::new(radar_desktop::SystemUrlLauncher);
         app_state.bridge_dispatch = Some(Arc::new(bridge_server.clone()));
+        app_state.quick_apply_transport = Some(Arc::new(bridge_server.clone()));
         app_state.bridge_server = Some(bridge_server);
         app_state.ai_http_transport = Some(transport);
         app_state.reload_ai_from_store();
@@ -739,6 +762,24 @@ fn main() {
                 s.seed_demo_data();
                 s.theme_mode = ThemeMode::Light;
                 s.open_settings(SettingsTab::Drafting);
+            }),
+            ("settings-templates", |s: &mut AppState| {
+                s.seed_demo_data();
+                s.open_settings(SettingsTab::Templates);
+            }),
+            ("settings-templates-light", |s: &mut AppState| {
+                s.seed_demo_data();
+                s.theme_mode = ThemeMode::Light;
+                s.open_settings(SettingsTab::Templates);
+            }),
+            ("quick-apply-preview", |s: &mut AppState| {
+                s.seed_demo_data();
+                s.open_quick_apply_preview(1);
+            }),
+            ("quick-apply-preview-light", |s: &mut AppState| {
+                s.seed_demo_data();
+                s.theme_mode = ThemeMode::Light;
+                s.open_quick_apply_preview(1);
             }),
             ("settings-storage", |s: &mut AppState| {
                 s.seed_demo_data();

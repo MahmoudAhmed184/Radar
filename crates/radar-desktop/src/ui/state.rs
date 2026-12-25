@@ -1,6 +1,6 @@
 use crate::actions::{
     BridgeDispatchPort, BridgeDispatchResult, ClipboardPort, FileDialogPort, MemoryClipboard,
-    RecordingUrlLauncher, SystemFileDialog, UrlLauncher,
+    QuickApplyTransportPort, RecordingUrlLauncher, SystemFileDialog, UrlLauncher,
 };
 use crate::bridge::{BridgeServer, BridgeServerStatus};
 use crate::engine::{
@@ -10,6 +10,11 @@ use crate::engine::{
 use crate::secrets::SecretStore;
 use crate::signalr_client::SignalRConnectionState;
 use crate::sync_client::validate_server_url;
+use crate::ui::quick_apply::{
+    QuickApplyAlreadyAppliedDialog, QuickApplyAsyncResult, QuickApplyOverwriteDialog,
+    QuickApplyPreviewState,
+};
+use crate::ui::settings_templates::DefaultTemplateEditorState;
 use crate::ui::unsaved::{
     DirtyEditor, PendingAction, ProfileSnapshot, PromptTemplateSnapshot, SystemPromptSnapshot,
     UnsavedChangesDialog, UnsavedEditorKind,
@@ -20,8 +25,8 @@ use radar_core::{
     CleanupPreview, CoverageWarning, DEFAULT_CLARIFYING_TEMPLATE_BODY,
     DEFAULT_CLARIFYING_TEMPLATE_NAME, DEFAULT_GEMINI_MODEL_ID, DEFAULT_SHORT_TEMPLATE_BODY,
     DEFAULT_SHORT_TEMPLATE_NAME, DEFAULT_SYSTEM_PROMPT_NAME, DEFAULT_SYSTEM_PROMPT_TEXT,
-    DEFAULT_TEMPLATE_BODY, DEFAULT_TEMPLATE_NAME, DesktopJob, DetailFetchStatus, DraftStatus,
-    DryRunReport, ExecutionMode, FilterProfile, GEMINI_DEFAULT_MAX_OUTPUT_TOKENS,
+    DEFAULT_TEMPLATE_BODY, DEFAULT_TEMPLATE_NAME, DefaultTemplate, DesktopJob, DetailFetchStatus,
+    DraftStatus, DryRunReport, ExecutionMode, FilterProfile, GEMINI_DEFAULT_MAX_OUTPUT_TOKENS,
     HISTORY_CLEANUP_PRESETS, HealthStatus, HttpTransport, JobCategory, JobSource, KeywordMode,
     LocalScraperEntry, MonitoringMode, NotificationState, Platform, PlatformHealth, ProjectType,
     ProjectTypeFilter, PromptTemplate, ProposalDraft, ProposalOrigin, ProposalOutcome,
@@ -346,16 +351,18 @@ pub enum SettingsTab {
     Server,
     Sources,
     Storage,
+    Templates,
     Drafting,
 }
 
 impl SettingsTab {
-    pub const ALL: [SettingsTab; 6] = [
+    pub const ALL: [SettingsTab; 7] = [
         SettingsTab::Appearance,
         SettingsTab::Notifications,
         SettingsTab::Server,
         SettingsTab::Sources,
         SettingsTab::Storage,
+        SettingsTab::Templates,
         SettingsTab::Drafting,
     ];
 
@@ -366,6 +373,7 @@ impl SettingsTab {
             SettingsTab::Server => "Server & Sync",
             SettingsTab::Sources => "Sources",
             SettingsTab::Storage => "Storage",
+            SettingsTab::Templates => "Templates & Personas",
             SettingsTab::Drafting => "Drafting",
         }
     }
@@ -377,6 +385,7 @@ impl SettingsTab {
             SettingsTab::Server => "Server & sync",
             SettingsTab::Sources => "Sources & fallback",
             SettingsTab::Storage => "Storage",
+            SettingsTab::Templates => "Templates & Personas",
             SettingsTab::Drafting => "Drafting",
         }
     }
@@ -390,7 +399,10 @@ impl SettingsTab {
             SettingsTab::Storage => {
                 "Local archive, backups, settings transfer, and history cleanup"
             }
-            SettingsTab::Drafting => "Gemini API, browser bridge, templates, and system prompts",
+            SettingsTab::Templates => {
+                "Static plain-text Quick Apply templates, defaults, and personas"
+            }
+            SettingsTab::Drafting => "Gemini API, browser bridge, prompts, and AI templates",
         }
     }
 }
@@ -409,6 +421,9 @@ pub enum AlertDeliveryStatus {
 pub struct ToastItem {
     pub message: String,
     pub undo_job_id: Option<i64>,
+    pub persistent: bool,
+    pub copy_and_open: Option<(String, String)>,
+    pub open_templates_tab: bool,
 }
 
 /// Editable draft form state backing the Filter Profile modal dialog.
@@ -712,6 +727,17 @@ pub struct AppState {
     pub server_backup_in_flight: bool,
     pub file_dialog: Arc<dyn FileDialogPort>,
     storage_async_results: Arc<Mutex<Vec<StorageAsyncEvent>>>,
+
+    // Quick Apply & static default templates (#19, ADR 0001 C2/C3/C5/C9)
+    pub default_templates: Vec<DefaultTemplate>,
+    pub default_tpl_editor: Option<DefaultTemplateEditorState>,
+    pub confirm_delete_default_template: Option<(i64, String)>,
+    pub quick_apply_menu_open: bool,
+    pub quick_apply_preview: Option<QuickApplyPreviewState>,
+    pub quick_apply_already_applied: Option<QuickApplyAlreadyAppliedDialog>,
+    pub quick_apply_overwrite_confirm: Option<QuickApplyOverwriteDialog>,
+    pub quick_apply_transport: Option<Arc<dyn QuickApplyTransportPort>>,
+    pub(crate) quick_apply_async_results: Arc<Mutex<Vec<QuickApplyAsyncResult>>>,
 }
 
 /// Completed background task results for Settings -> Storage Data actions (#28).
@@ -894,6 +920,15 @@ impl AppState {
             server_backup_in_flight: false,
             file_dialog: Arc::new(SystemFileDialog),
             storage_async_results: Arc::new(Mutex::new(Vec::new())),
+            default_templates: Vec::new(),
+            default_tpl_editor: None,
+            confirm_delete_default_template: None,
+            quick_apply_menu_open: false,
+            quick_apply_preview: None,
+            quick_apply_already_applied: None,
+            quick_apply_overwrite_confirm: None,
+            quick_apply_transport: None,
+            quick_apply_async_results: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
@@ -1432,6 +1467,27 @@ impl AppState {
                 health: PlatformHealth::new(Platform::Kafiil),
             },
         ];
+
+        self.default_templates = vec![
+            DefaultTemplate {
+                id: 1,
+                name: "Rust & Web Development".to_string(),
+                category: Some("برمجة، تطوير المواقع والتطبيقات".to_string()),
+                normalized_category: Some("programming_development".to_string()),
+                body: "مرحباً، قرأت تفاصيل المشروع بعناية ولدي خبرة عملية في بناء تطبيقات Rust وTypeScript وإضافات المتصفح مع دعم كامل للغة العربية وRTL.\n\nأستطيع البدء فوراً وتسليم نسخة أولية قابلة للاختبار مع توثيق واضح.".to_string(),
+                is_default: false,
+                updated_at: now - Duration::minutes(40),
+            },
+            DefaultTemplate {
+                id: 2,
+                name: "General Fallback Proposal".to_string(),
+                category: None,
+                normalized_category: None,
+                body: "Hello! I reviewed your project requirements carefully and would be glad to help deliver a clean, well-tested solution on time.\n\nPlease share any extra technical constraints or preferred milestones so we can get started quickly.".to_string(),
+                is_default: true,
+                updated_at: now - Duration::hours(2),
+            },
+        ];
     }
 
     pub fn reload_from_store(&mut self) {
@@ -1567,6 +1623,9 @@ impl AppState {
         self.drain_gemini_test_async_result();
         self.sanitize_analytics_profile_selection();
         self.reload_ai_from_store();
+        if let Ok(tpls) = engine.store.list_default_templates() {
+            self.default_templates = tpls;
+        }
         if let Ok(mode) = engine.store.auto_vacuum_mode() {
             self.auto_vacuum_mode = mode;
         }
@@ -1642,6 +1701,11 @@ impl AppState {
             || self.gemini_privacy_dialog_open
             || self.sys_prompt_editor.is_some()
             || self.tpl_editor.is_some()
+            || self.default_tpl_editor.is_some()
+            || self.confirm_delete_default_template.is_some()
+            || self.quick_apply_preview.is_some()
+            || self.quick_apply_already_applied.is_some()
+            || self.quick_apply_overwrite_confirm.is_some()
             || self.confirm_delete_filter.is_some()
             || self.unsaved_dialog.is_some()
             || self.pending_settings_import.is_some()
@@ -1673,6 +1737,8 @@ impl AppState {
             Some(UnsavedEditorKind::SystemPrompt)
         } else if self.is_template_dirty() {
             Some(UnsavedEditorKind::PromptTemplate)
+        } else if self.is_default_template_dirty() {
+            Some(UnsavedEditorKind::DefaultTemplate)
         } else if self.is_filter_draft_dirty() {
             Some(UnsavedEditorKind::FilterProfile)
         } else {
@@ -1680,7 +1746,11 @@ impl AppState {
         }
     }
 
-    fn open_unsaved_dialog(&mut self, editor: UnsavedEditorKind, pending: PendingAction) {
+    pub(crate) fn open_unsaved_dialog(
+        &mut self,
+        editor: UnsavedEditorKind,
+        pending: PendingAction,
+    ) {
         self.unsaved_dialog = Some(UnsavedChangesDialog { editor, pending });
     }
 
@@ -1710,6 +1780,11 @@ impl AppState {
                     ed.discard_to_snapshot();
                 }
             }
+            UnsavedEditorKind::DefaultTemplate => {
+                if let Some(ed) = self.default_tpl_editor.as_mut() {
+                    ed.discard_to_snapshot();
+                }
+            }
         }
         self.execute_pending_action(dialog.editor, dialog.pending);
     }
@@ -1724,6 +1799,7 @@ impl AppState {
             UnsavedEditorKind::FilterProfile => self.try_save_draft_profile(),
             UnsavedEditorKind::SystemPrompt => self.try_save_system_prompt_editor(),
             UnsavedEditorKind::PromptTemplate => self.try_save_template_editor(),
+            UnsavedEditorKind::DefaultTemplate => self.try_save_default_template_editor(),
         };
         match result {
             Ok(()) => self.execute_pending_action(dialog.editor, dialog.pending),
@@ -1739,6 +1815,11 @@ impl AppState {
                         ed.error = Some(msg);
                     }
                 }
+                UnsavedEditorKind::DefaultTemplate => {
+                    if let Some(ed) = self.default_tpl_editor.as_mut() {
+                        ed.error = Some(msg);
+                    }
+                }
             },
         }
     }
@@ -1749,11 +1830,13 @@ impl AppState {
                 UnsavedEditorKind::FilterProfile => self.close_filter_form_force(),
                 UnsavedEditorKind::SystemPrompt => self.sys_prompt_editor = None,
                 UnsavedEditorKind::PromptTemplate => self.tpl_editor = None,
+                UnsavedEditorKind::DefaultTemplate => self.default_tpl_editor = None,
             },
             PendingAction::SwitchSettingsTab(tab) => {
                 match editor {
                     UnsavedEditorKind::SystemPrompt => self.sys_prompt_editor = None,
                     UnsavedEditorKind::PromptTemplate => self.tpl_editor = None,
+                    UnsavedEditorKind::DefaultTemplate => self.default_tpl_editor = None,
                     UnsavedEditorKind::FilterProfile => self.close_filter_form_force(),
                 }
                 self.settings_tab = tab;
@@ -1768,6 +1851,10 @@ impl AppState {
                     }
                     UnsavedEditorKind::PromptTemplate => {
                         self.tpl_editor = None;
+                        self.settings_open = false;
+                    }
+                    UnsavedEditorKind::DefaultTemplate => {
+                        self.default_tpl_editor = None;
                         self.settings_open = false;
                     }
                 }
@@ -1795,6 +1882,13 @@ impl AppState {
                         self.open_edit_template_editor_force(tid);
                     }
                 }
+                UnsavedEditorKind::DefaultTemplate => {
+                    if id == "new" {
+                        self.open_new_default_template_editor_force();
+                    } else if let Ok(tid) = id.parse::<i64>() {
+                        self.open_edit_default_template_editor_force(tid);
+                    }
+                }
             },
             PendingAction::QuitApp => {
                 if self.prepare_quit() {
@@ -1807,7 +1901,9 @@ impl AppState {
     pub fn request_close_settings(&mut self) {
         if let Some(editor) = self.any_explicit_editor_dirty() {
             match editor {
-                UnsavedEditorKind::SystemPrompt | UnsavedEditorKind::PromptTemplate => {
+                UnsavedEditorKind::SystemPrompt
+                | UnsavedEditorKind::PromptTemplate
+                | UnsavedEditorKind::DefaultTemplate => {
                     self.open_unsaved_dialog(editor, PendingAction::CloseModal);
                     return;
                 }
@@ -1824,7 +1920,9 @@ impl AppState {
         if let Some(editor) = self.any_explicit_editor_dirty()
             && matches!(
                 editor,
-                UnsavedEditorKind::SystemPrompt | UnsavedEditorKind::PromptTemplate
+                UnsavedEditorKind::SystemPrompt
+                    | UnsavedEditorKind::PromptTemplate
+                    | UnsavedEditorKind::DefaultTemplate
             )
         {
             self.open_unsaved_dialog(editor, PendingAction::SwitchSettingsTab(tab));
@@ -3073,7 +3171,18 @@ impl AppState {
         self.pending_toasts.push(ToastItem {
             message: message.into(),
             undo_job_id,
+            persistent: false,
+            copy_and_open: None,
+            open_templates_tab: false,
         });
+    }
+
+    pub(crate) fn push_toast_item(&mut self, item: ToastItem) {
+        self.pending_toasts.push(item);
+    }
+
+    pub fn pending_toasts_snapshot(&self) -> &[ToastItem] {
+        &self.pending_toasts
     }
 
     pub fn dismiss_toast(&mut self, id: u64) {
@@ -3106,11 +3215,17 @@ impl AppState {
                     id: None,
                     now: self.last_clock,
                 });
-                let key = format!("{}:{}", latest.message, latest.undo_job_id.unwrap_or(0));
+                let key = format!(
+                    "{}:{}:{}",
+                    latest.message,
+                    latest.undo_job_id.unwrap_or(0),
+                    latest.persistent as u8
+                );
+                let secs = (!latest.persistent).then_some(TOAST_TIMEOUT_SECS);
                 let effects = self.toasts.step(ToastEvent::Shown {
                     key,
                     options: latest,
-                    secs: Some(TOAST_TIMEOUT_SECS),
+                    secs,
                     now: self.last_clock,
                 });
                 for eff in effects {

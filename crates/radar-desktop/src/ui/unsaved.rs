@@ -83,6 +83,7 @@ pub enum UnsavedEditorKind {
     FilterProfile,
     SystemPrompt,
     PromptTemplate,
+    DefaultTemplate,
 }
 
 impl UnsavedEditorKind {
@@ -91,6 +92,7 @@ impl UnsavedEditorKind {
             UnsavedEditorKind::FilterProfile => "this filter profile",
             UnsavedEditorKind::SystemPrompt => "this system prompt",
             UnsavedEditorKind::PromptTemplate => "this prompt template",
+            UnsavedEditorKind::DefaultTemplate => "this Quick Apply template",
         }
     }
 }

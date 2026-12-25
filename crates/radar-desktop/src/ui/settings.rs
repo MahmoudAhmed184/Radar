@@ -259,6 +259,7 @@ fn tab_icon(tab: SettingsTab) -> &'static rune::Icon {
         SettingsTab::Server => &ic::SERVER,
         SettingsTab::Sources => &ic::GLOBE,
         SettingsTab::Storage => &ic::LOCK,
+        SettingsTab::Templates => &ic::FILE_DOCUMENT,
         SettingsTab::Drafting => &ic::SLIDERS,
     }
 }
@@ -1516,6 +1517,7 @@ pub fn build_dialog(
             SettingsTab::Server => "settings-tab-server",
             SettingsTab::Sources => "settings-tab-sources",
             SettingsTab::Storage => "settings-tab-storage",
+            SettingsTab::Templates => "settings-tab-templates",
             SettingsTab::Drafting => "settings-tab-drafting",
         };
         let mut r = row()
@@ -1568,6 +1570,9 @@ pub fn build_dialog(
         SettingsTab::Server => server_pane(s, k).key("settings-pane-server"),
         SettingsTab::Sources => sources_pane(s, k, now_ms).key("settings-pane-sources"),
         SettingsTab::Storage => storage_pane(s, k).key("settings-pane-storage"),
+        SettingsTab::Templates => {
+            crate::ui::settings_templates::pane(s, k).key("settings-pane-templates")
+        }
         SettingsTab::Drafting => {
             crate::ui::settings_ai::pane(s, k, layer).key("settings-pane-drafting")
         }

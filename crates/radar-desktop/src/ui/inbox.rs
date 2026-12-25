@@ -522,7 +522,14 @@ fn job_card(
     }
 }
 
-pub fn view(s: &AppState, cx: &mut Cx<AppState>, k: &Kit, compact: bool, integrated: bool) -> El {
+pub fn view(
+    s: &AppState,
+    cx: &mut Cx<AppState>,
+    k: &Kit,
+    compact: bool,
+    integrated: bool,
+    layer: &mut Vec<El>,
+) -> El {
     let visible = s.visible_jobs();
     let list_w = if compact { 280.0 } else { 324.0 };
     let now_ms = cx.unix_ms();
@@ -979,6 +986,14 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>, k: &Kit, compact: bool, integra
         let detail_top = detail_top
             .child(track_btn)
             .child(refresh_btn)
+            .child(crate::ui::quick_apply::split_button(
+                s,
+                item_id,
+                item.job.platform,
+                compact,
+                k,
+                layer,
+            ))
             .child(
                 Button::new("Propose")
                     .icon(&ic::PENCIL_LINE)
@@ -1032,6 +1047,12 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>, k: &Kit, compact: bool, integra
                             .build(k),
                     ),
             );
+        }
+        // Accessible non-hover reason when Quick Apply is disabled on this platform (Kafiil, #19).
+        if let Some(reason) =
+            radar_core::quick_apply_capability(item.job.platform).disabled_reason()
+        {
+            sub_row = sub_row.child(crate::ui::quick_apply::kafiil_helper_chip(reason, k));
         }
         // Compact Stage 2 detail status chip (#29): Failed / Deferred / Unsupported or Ready age.
         if unsupported_reason.is_some() || item.detail_status == DetailFetchStatus::Unsupported {

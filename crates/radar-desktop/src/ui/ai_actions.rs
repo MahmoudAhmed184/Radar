@@ -43,6 +43,9 @@ impl AppState {
         if let Ok(tpls) = engine.store.list_prompt_templates() {
             self.prompt_templates = tpls;
         }
+        if let Ok(default_tpls) = engine.store.list_default_templates() {
+            self.default_templates = default_tpls;
+        }
         if let Ok(last_tpl) = engine.store.get_last_used_template_id() {
             self.last_used_template_id = last_tpl;
         }

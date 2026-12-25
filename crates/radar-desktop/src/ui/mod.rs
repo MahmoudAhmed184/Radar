@@ -4,8 +4,10 @@ pub mod applications;
 pub mod composer;
 pub mod filters;
 pub mod inbox;
+pub mod quick_apply;
 pub mod settings;
 pub mod settings_ai;
+pub mod settings_templates;
 pub mod state;
 pub mod theme;
 pub mod unsaved;
@@ -52,6 +54,7 @@ pub fn poll(s: &mut AppState, now: f64, tx: &mut Tx) -> bool {
     let ai_drained = s.drain_ai_async_result();
     let analytics_drained = s.drain_analytics_async_result();
     let bridge_drained = s.drain_bridge_async_result();
+    let qa_drained = s.drain_quick_apply_async_results();
     let test_drained = s.drain_gemini_test_async_result();
     let storage_drained = s.drain_storage_async_results();
     let toasts_dirty = s.poll_toasts(now, tx);
@@ -65,6 +68,7 @@ pub fn poll(s: &mut AppState, now: f64, tx: &mut Tx) -> bool {
         || ai_drained
         || analytics_drained
         || bridge_drained
+        || qa_drained
         || test_drained
         || storage_drained
         || toasts_dirty
@@ -127,6 +131,20 @@ fn build_command_palette(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
         action: fn(&mut AppState),
     }
     let entries = [
+        CmdEntry {
+            key: "cmd-quick-apply",
+            label: "Quick Apply",
+            glyph: &ic::CIRCLE_CHECK,
+            keys: &["A"],
+            action: |st| {
+                st.cmd_palette_open = false;
+                if let Some(id) = st.selected_job_id {
+                    st.trigger_quick_apply(id);
+                } else {
+                    st.push_toast("Select a job to run Quick Apply.", None);
+                }
+            },
+        },
         CmdEntry {
             key: "cmd-new-filter",
             label: "New filter profile",
@@ -274,6 +292,19 @@ fn build_toasts(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
         if let Some(undo_id) = entry.options.undo_job_id {
             toast = toast.action(k, "Undo", true, move |st: &mut AppState, _| {
                 st.undo_hide_job(undo_id);
+            });
+        }
+        if let Some((ref body, ref url)) = entry.options.copy_and_open {
+            let body_c = body.clone();
+            let url_c = url.clone();
+            toast = toast.action(k, "Copy & Open", true, move |st: &mut AppState, _| {
+                st.copy_and_open_fallback(&body_c, &url_c);
+            });
+        }
+        if entry.options.open_templates_tab {
+            toast = toast.action(k, "Open Templates", true, move |st: &mut AppState, _| {
+                st.dismiss_all_toasts();
+                st.open_settings(SettingsTab::Templates);
             });
         }
         region = region.toast(toast.build(k));
@@ -741,7 +772,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         SidebarView::Applications => applications::view(s, k, compact),
         SidebarView::Analytics => analytics::view(s, k, compact, &mut layer),
         SidebarView::Inbox | SidebarView::Bookmarked | SidebarView::Tracked => {
-            inbox::view(s, cx, k, compact, integrated)
+            inbox::view(s, cx, k, compact, integrated, &mut layer)
         }
     };
 
@@ -837,6 +868,11 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     settings::build_cleanup_history_dialog(s, k, &mut layer);
     settings_ai::build_system_prompt_editor(s, k, &mut layer);
     settings_ai::build_template_editor(s, k, &mut layer);
+    settings_templates::build_editor_dialog(s, k, &mut layer);
+    settings_templates::build_delete_default_dialog(s, k, &mut layer);
+    quick_apply::build_preview_dialog(s, k, &mut layer);
+    quick_apply::build_already_applied_dialog(s, k, &mut layer);
+    quick_apply::build_overwrite_user_edited_dialog(s, k, &mut layer);
     filters::build_dialog(s, k, &mut layer);
     composer::build_dialog(s, k, &mut layer);
     composer::build_privacy_dialog(s, k, &mut layer);
