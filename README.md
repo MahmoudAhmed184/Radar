@@ -117,6 +117,29 @@ Thin UI rendering, VRAM drop on close, KWallet integration, `systemd --user` aut
 - Arabic RTL UI localization and non-CachyOS/KDE desktop targets.
 - v2 analytics UI, `auth_fetch` / `autofill_proposal` extension handlers (`#14`), and auto-detected `Applications → Sent` syncing (`#13`). Keep confidential client material out of Free Tier AI prompts.
 
+## Offline Server Backup Restore
+
+Radar intentionally avoids in-app live SQLite restore so a restore can never race open WAL connections. All exported settings JSON files and SQLite backup snapshots are local and **unencrypted**.
+
+To restore a `radar-server` backup snapshot created via `POST /backup/export` (or **Settings → Storage → Export server backup**):
+
+```sh
+# 1. Stop radar-server cleanly
+sudo systemctl stop radar-server.service
+
+# 2. Replace the database file and remove stale WAL/SHM sidecar files
+sudo cp /path/to/radar-server-backup.db /var/lib/radar/server.db
+sudo rm -f /var/lib/radar/server.db-wal /var/lib/radar/server.db-shm
+
+# 3. Verify ownership and permissions match the service user
+sudo chown radar:radar /var/lib/radar/server.db
+sudo chmod 640 /var/lib/radar/server.db
+
+# 4. Start radar-server (it automatically re-enables WAL mode on startup)
+sudo systemctl start radar-server.service
+sudo systemctl status radar-server.service
+```
+
 ## Documentation
 
 - [docs/adr/0001-backlog-reconciliation.md](docs/adr/0001-backlog-reconciliation.md): authoritative post-`v0.4.0` backlog reconciliation (supersedes stale v1 details in `specification.md`).
