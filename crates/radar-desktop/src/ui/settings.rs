@@ -374,12 +374,22 @@ fn notifications_pane(s: &AppState, k: &Kit) -> El {
     }
     let test_btn = test_btn_builder.build(k).key("send-test-notification-btn");
 
+    let muted_count = s.muted_enabled_platforms_count();
+    let desktop_alerts_desc = match muted_count {
+        0 => "OS popups for new jobs (or matched jobs when filters are active)".to_string(),
+        1 => "OS popups for new jobs (or matched jobs when filters are active) · 1 platform muted"
+            .to_string(),
+        n => format!(
+            "OS popups for new jobs (or matched jobs when filters are active) · {n} platforms muted"
+        ),
+    };
+
     group_card(
         k,
         vec![
             setting_row(
                 "Desktop alerts",
-                Some("OS popups for new jobs (or matched jobs when filters are active)"),
+                Some(&desktop_alerts_desc),
                 Switch::new(!s.alerts_paused)
                     .key("settings-alerts-toggle")
                     .label("Desktop alerts")
@@ -838,6 +848,7 @@ fn sources_pane(s: &AppState, k: &Kit) -> El {
         .into_iter()
         .map(|plat| {
             let platform_enabled = s.is_platform_enabled(plat);
+            let alerts_muted = s.is_platform_alerts_muted(plat);
             let local_entry = s.local_scrapers.iter().find(|e| e.platform == plat);
             let local_on = local_entry.is_some_and(|e| e.enabled);
             let health = if s.monitoring_mode == MonitoringMode::Local || local_on {
@@ -879,19 +890,22 @@ fn sources_pane(s: &AppState, k: &Kit) -> El {
             } else {
                 health.map(|h| h.status).unwrap_or(HealthStatus::Idle)
             };
-            let (code, detail) =
+            let (code, mut detail) =
                 format_source_line(s, plat, platform_enabled, local_on, health, status);
+            if platform_enabled && alerts_muted {
+                detail.push_str(" · Alerts muted");
+            }
             let dot_color = health_dot_color(status, k);
             let indicator_key = if status == HealthStatus::Disabled {
                 format!("status-ring-{}", plat.as_str())
             } else {
                 format!("status-dot-{}", plat.as_str())
             };
-            let (local_toggle_key, enabled_toggle_key) = match plat {
-                Platform::Mostaql => ("fb-mostaql", "src-enabled-mostaql"),
-                Platform::Khamsat => ("fb-khamsat", "src-enabled-khamsat"),
-                Platform::Nafezly => ("fb-nafezly", "src-enabled-nafezly"),
-                Platform::Kafiil => ("fb-kafiil", "src-enabled-kafiil"),
+            let (alerts_toggle_key, local_toggle_key, enabled_toggle_key) = match plat {
+                Platform::Mostaql => ("src-alerts-mostaql", "fb-mostaql", "src-enabled-mostaql"),
+                Platform::Khamsat => ("src-alerts-khamsat", "fb-khamsat", "src-enabled-khamsat"),
+                Platform::Nafezly => ("src-alerts-nafezly", "fb-nafezly", "src-enabled-nafezly"),
+                Platform::Kafiil => ("src-alerts-kafiil", "fb-kafiil", "src-enabled-kafiil"),
             };
 
             let info_cluster = row()
@@ -934,6 +948,30 @@ fn sources_pane(s: &AppState, k: &Kit) -> El {
                                 .color(k.c.text_faint)
                                 .truncate(),
                         ),
+                );
+
+            let alerts_control = row()
+                .gap(6.0)
+                .center_y()
+                .opacity(if platform_enabled { 1.0 } else { 0.45 })
+                .child(
+                    text("Alerts")
+                        .font(k.ty.small)
+                        .color(if platform_enabled && !alerts_muted {
+                            k.c.text_muted
+                        } else {
+                            k.c.text_faint
+                        })
+                        .single_line(),
+                )
+                .child(
+                    Switch::new(!alerts_muted)
+                        .key(alerts_toggle_key)
+                        .label(format!("{} alerts", plat.display_name()))
+                        .hide_label()
+                        .disabled(!platform_enabled)
+                        .on_toggle(move |st: &mut AppState| st.toggle_platform_alerts_muted(plat))
+                        .build(k),
                 );
 
             let local_ip_control = row()
@@ -983,11 +1021,18 @@ fn sources_pane(s: &AppState, k: &Kit) -> El {
                 );
 
             let trailing_controls = if s.monitoring_mode == MonitoringMode::Local {
-                row().gap(12.0).center_y().child(enabled_control)
+                row()
+                    .gap(12.0)
+                    .center_y()
+                    .child(alerts_control)
+                    .child(el().w(1.0).h(16.0).fill(k.c.border_muted).a11y_hidden())
+                    .child(enabled_control)
             } else {
                 row()
                     .gap(12.0)
                     .center_y()
+                    .child(alerts_control)
+                    .child(el().w(1.0).h(16.0).fill(k.c.border_muted).a11y_hidden())
                     .child(local_ip_control)
                     .child(el().w(1.0).h(16.0).fill(k.c.border_muted).a11y_hidden())
                     .child(enabled_control)

@@ -363,6 +363,21 @@ fn main() {
                 s.theme_mode = ThemeMode::Light;
                 s.open_settings(SettingsTab::Sources);
             }),
+            ("settings-sources-muted", |s: &mut AppState| {
+                s.seed_demo_data();
+                s.toggle_platform_alerts_muted(radar_core::Platform::Khamsat);
+                s.toggle_platform_alerts_muted(radar_core::Platform::Kafiil);
+                s.dismiss_all_toasts();
+                s.open_settings(SettingsTab::Sources);
+            }),
+            ("settings-sources-muted-light", |s: &mut AppState| {
+                s.seed_demo_data();
+                s.theme_mode = ThemeMode::Light;
+                s.toggle_platform_alerts_muted(radar_core::Platform::Khamsat);
+                s.toggle_platform_alerts_muted(radar_core::Platform::Kafiil);
+                s.dismiss_all_toasts();
+                s.open_settings(SettingsTab::Sources);
+            }),
             ("settings-sources-disabled", |s: &mut AppState| {
                 s.seed_demo_data();
                 if let Some(snap) = s.server_health.as_mut() {

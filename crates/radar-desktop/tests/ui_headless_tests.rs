@@ -1685,3 +1685,106 @@ fn monitoring_mode_selector_switches_server_sync_and_signalr_sources_views() {
     assert!(rt.state.local_paused);
     assert!(text_inside(&rt, "sidebar-conn-status").contains("Local · Paused"));
 }
+
+#[test]
+fn settings_sources_alert_mute_switches_fit_at_960x620_and_1280x800_and_update_notifications_desc()
+{
+    let env = Env {
+        system_dark: true,
+        scale: 1.0,
+    };
+
+    for (w, h) in [(960.0, 620.0), (1280.0, 800.0)] {
+        let mut s = init_demo();
+        s.open_settings(SettingsTab::Sources);
+        let mut rt = Runtime::new(s, view, (w, h), env);
+        rt.poll = Some(poll);
+        rt.frame(0.0);
+
+        for plat in Platform::ALL {
+            let key = format!("src-alerts-{}", plat.as_str());
+            assert!(has_elem(&rt, &key), "missing {key} at {w}x{h}");
+            let r = rect_of(&rt, &key);
+            assert!(
+                r[2] > 0.0 && r[3] > 0.0,
+                "{key} zero-size at {w}x{h}: {r:?}"
+            );
+            assert!(
+                r[0] >= 0.0 && r[0] + r[2] <= w + 0.5,
+                "{key} overflows horizontally at {w}x{h}: {r:?}"
+            );
+        }
+        assert!(
+            rt.key_warnings().is_none_or(<[String]>::is_empty),
+            "key warnings at {w}x{h}: {:?}",
+            rt.key_warnings()
+        );
+    }
+
+    let mut s = init_demo();
+    s.open_settings(SettingsTab::Sources);
+    let mut rt = Runtime::new(s, view, (1280.0, 800.0), env);
+    rt.poll = Some(poll);
+    rt.frame(0.0);
+
+    // Muting Khamsat shows toast, marks row detail, and keeps platform enabled.
+    tap(&mut rt, "src-alerts-khamsat");
+    assert!(rt.state.is_platform_alerts_muted(Platform::Khamsat));
+    assert!(rt.state.is_platform_enabled(Platform::Khamsat));
+    assert!(
+        text_inside(&rt, "health-row-khamsat").contains("Alerts muted"),
+        "{}",
+        text_inside(&rt, "health-row-khamsat")
+    );
+    assert!(
+        rt.state
+            .toasts
+            .entries()
+            .iter()
+            .any(|t| t.options.message == "Khamsat alerts muted")
+    );
+
+    // Notifications pane shows 1 enabled platform muted, with no status callout banner.
+    tap(&mut rt, "settings-tab-notifications");
+    assert!(!has_elem(&rt, "notifications-status-callout"));
+    assert!(
+        text_inside(&rt, "settings-pane-notifications").contains("1 platform muted"),
+        "{}",
+        text_inside(&rt, "settings-pane-notifications")
+    );
+
+    // Muting Kafiil shows 2 platforms muted; disabling Kafiil drops enabled muted count to 1
+    // while keeping Kafiil's saved alerts_muted flag intact and disabling its Alerts switch.
+    tap(&mut rt, "settings-tab-sources");
+    tap(&mut rt, "src-alerts-kafiil");
+    tap(&mut rt, "settings-tab-notifications");
+    assert!(
+        text_inside(&rt, "settings-pane-notifications").contains("2 platforms muted"),
+        "{}",
+        text_inside(&rt, "settings-pane-notifications")
+    );
+
+    tap(&mut rt, "settings-tab-sources");
+    tap(&mut rt, "src-enabled-kafiil");
+    assert!(rt.state.is_platform_alerts_muted(Platform::Kafiil));
+    assert!(elem_of(&rt, "src-alerts-kafiil").disabled);
+    tap(&mut rt, "settings-tab-notifications");
+    assert!(
+        text_inside(&rt, "settings-pane-notifications").contains("1 platform muted"),
+        "{}",
+        text_inside(&rt, "settings-pane-notifications")
+    );
+
+    // Unmuting Khamsat shows toast and clears row marker.
+    tap(&mut rt, "settings-tab-sources");
+    tap(&mut rt, "src-alerts-khamsat");
+    assert!(!rt.state.is_platform_alerts_muted(Platform::Khamsat));
+    assert!(!text_inside(&rt, "health-row-khamsat").contains("Alerts muted"));
+    assert!(
+        rt.state
+            .toasts
+            .entries()
+            .iter()
+            .any(|t| t.options.message == "Khamsat alerts unmuted")
+    );
+}

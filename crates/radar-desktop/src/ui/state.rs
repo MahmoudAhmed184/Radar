@@ -1826,6 +1826,48 @@ impl AppState {
             .is_none_or(|p| p.enabled)
     }
 
+    pub fn is_platform_alerts_muted(&self, platform: Platform) -> bool {
+        self.platform_preferences
+            .iter()
+            .find(|p| p.platform == platform)
+            .is_some_and(|p| p.alerts_muted)
+    }
+
+    pub fn muted_enabled_platforms_count(&self) -> usize {
+        Platform::ALL
+            .into_iter()
+            .filter(|&p| self.is_platform_enabled(p) && self.is_platform_alerts_muted(p))
+            .count()
+    }
+
+    pub fn toggle_platform_alerts_muted(&mut self, platform: Platform) {
+        let next_muted = !self.is_platform_alerts_muted(platform);
+        if let Some(pref) = self
+            .platform_preferences
+            .iter_mut()
+            .find(|p| p.platform == platform)
+        {
+            pref.alerts_muted = next_muted;
+        } else {
+            self.platform_preferences.push(PlatformPreference {
+                platform,
+                enabled: true,
+                alerts_muted: next_muted,
+            });
+        }
+        if let Some(eng) = &self.engine {
+            let _ = eng.set_platform_alerts_muted(platform, next_muted);
+        }
+        self.push_toast(
+            format!(
+                "{} alerts {}",
+                platform.display_name(),
+                if next_muted { "muted" } else { "unmuted" }
+            ),
+            None,
+        );
+    }
+
     pub fn toggle_platform_enabled(&mut self, platform: Platform) {
         let next = !self.is_platform_enabled(platform);
         if let Some(pref) = self
