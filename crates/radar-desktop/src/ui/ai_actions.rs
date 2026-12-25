@@ -22,7 +22,106 @@ use radar_core::{
 use radar_storage::normalize_note;
 use rune::TextEdit;
 
+pub(crate) struct RenderedJobPrompt {
+    pub system: String,
+    pub user: String,
+    pub bridge_text: String,
+    pub bridge_original_chars: usize,
+    pub bridge_was_truncated: bool,
+    pub persona_id: Option<String>,
+    pub persona_name: Option<String>,
+}
+
 impl AppState {
+    pub(crate) fn default_system_and_template_ids(&self) -> (Option<i64>, Option<i64>) {
+        let default_sys = self
+            .system_prompts
+            .iter()
+            .find(|p| p.is_default)
+            .or_else(|| self.system_prompts.first())
+            .map(|p| p.id);
+        let default_tpl = self
+            .last_used_template_id
+            .filter(|tid| self.prompt_templates.iter().any(|t| t.id == *tid))
+            .or_else(|| self.prompt_templates.first().map(|t| t.id));
+        (default_sys, default_tpl)
+    }
+
+    pub(crate) fn render_job_prompt(
+        &self,
+        job: &radar_core::DesktopJob,
+        system_prompt_id: Option<i64>,
+        template_id: Option<i64>,
+        persona_override: Option<&radar_core::FreelancerPersona>,
+        style_example_ids: &[i64],
+    ) -> RenderedJobPrompt {
+        let sys_text = system_prompt_id
+            .and_then(|id| self.system_prompts.iter().find(|p| p.id == id))
+            .map(|p| p.prompt_text.as_str())
+            .unwrap_or("");
+        let tpl_body = template_id
+            .and_then(|id| self.prompt_templates.iter().find(|t| t.id == id))
+            .map(|t| t.body.as_str())
+            .unwrap_or("{title}\n\n{description}");
+        let examples: Vec<&ProposalRecord> = style_example_ids
+            .iter()
+            .filter_map(|id| self.sent_applications.iter().find(|p| p.id == *id))
+            .collect();
+        let persona = persona_override.or_else(|| self.default_persona());
+        let rendered = render_prompt_with_examples_and_persona(
+            sys_text, tpl_body, &job.job, &examples, persona,
+        );
+        let bridge = build_bridge_prompt(&rendered);
+        RenderedJobPrompt {
+            system: rendered.system,
+            user: rendered.user,
+            bridge_text: bridge.text,
+            bridge_original_chars: bridge.original_chars,
+            bridge_was_truncated: bridge.was_truncated,
+            persona_id: persona.map(|p| p.id.clone()),
+            persona_name: persona.map(|p| p.name.clone()),
+        }
+    }
+
+    /// Single shared draft persistence helper (SQLite create/update or in-memory demo fallback).
+    pub(crate) fn save_draft_record(&mut self, draft: ProposalDraft) -> Option<ProposalDraft> {
+        let saved = if let Some(engine) = &self.engine {
+            if draft.id > 0 {
+                if let Err(err) = engine.store.update_draft(&draft) {
+                    self.push_toast(format!("Failed to save draft: {err}"), None);
+                    return None;
+                }
+                draft
+            } else {
+                match engine.store.create_draft(&draft) {
+                    Ok(created) => created,
+                    Err(err) => {
+                        self.push_toast(format!("Failed to create draft: {err}"), None);
+                        return None;
+                    }
+                }
+            }
+        } else if draft.id > 0
+            && let Some(slot) = self.all_drafts.iter_mut().find(|d| d.id == draft.id)
+        {
+            *slot = draft.clone();
+            draft
+        } else {
+            let next_id = self.all_drafts.iter().map(|d| d.id).max().unwrap_or(0) + 1;
+            let mut created = draft;
+            created.id = next_id;
+            self.all_drafts.insert(0, created.clone());
+            created
+        };
+
+        if let Some(engine) = &self.engine
+            && let Ok(list) = engine.store.list_drafts()
+        {
+            self.all_drafts = list;
+        }
+        Some(saved)
+    }
+
     pub fn reload_ai_from_store(&mut self) {
         let Some(engine) = self.engine.clone() else {
             return;
@@ -138,16 +237,7 @@ impl AppState {
                 .find(|d| d.id == did && d.job_id == Some(job_id))
                 .cloned()
         });
-        let default_sys = self
-            .system_prompts
-            .iter()
-            .find(|p| p.is_default)
-            .or_else(|| self.system_prompts.first())
-            .map(|p| p.id);
-        let default_tpl = self
-            .last_used_template_id
-            .filter(|tid| self.prompt_templates.iter().any(|t| t.id == *tid))
-            .or_else(|| self.prompt_templates.first().map(|t| t.id));
+        let (default_sys, default_tpl) = self.default_system_and_template_ids();
 
         let default_persona_id = self.default_persona().map(|p| p.id.clone());
         let (mode, bridge_target, sys_id, tpl_id, persona_id, body_text, style_ids) =
@@ -416,66 +506,42 @@ impl AppState {
     }
 
     pub fn recompute_composer_preview(&mut self) {
-        let Some((_, _, bridge_text, original_chars, was_truncated)) =
-            self.current_composer_rendered()
-        else {
+        let Some(rendered) = self.current_composer_rendered() else {
             return;
         };
         if let Some(c) = self.composer.as_mut() {
-            c.preview_prompt = bridge_text;
-            c.preview_original_chars = original_chars;
-            c.preview_was_truncated = was_truncated;
+            c.preview_prompt = rendered.bridge_text;
+            c.preview_original_chars = rendered.bridge_original_chars;
+            c.preview_was_truncated = rendered.bridge_was_truncated;
         }
     }
 
-    fn current_composer_rendered(&self) -> Option<(String, String, String, usize, bool)> {
+    fn current_composer_rendered(&self) -> Option<RenderedJobPrompt> {
         let comp = self.composer.as_ref()?;
         let job = self.jobs.iter().find(|j| j.id == comp.job_id)?;
-        let sys_text = comp
-            .system_prompt_id
-            .and_then(|id| self.system_prompts.iter().find(|p| p.id == id))
-            .map(|p| p.prompt_text.as_str())
-            .unwrap_or("");
-        let tpl_body = comp
-            .template_id
-            .and_then(|id| self.prompt_templates.iter().find(|t| t.id == id))
-            .map(|t| t.body.as_str())
-            .unwrap_or("{title}\n\n{description}");
-        let examples: Vec<&ProposalRecord> = if comp.include_style_examples {
-            comp.selected_example_ids
-                .iter()
-                .filter_map(|id| self.sent_applications.iter().find(|p| p.id == *id))
-                .collect()
-        } else {
-            Vec::new()
-        };
         let selected_persona = comp
             .persona_id
             .as_deref()
-            .and_then(|id| self.personas.iter().find(|p| p.id == id))
-            .or_else(|| self.default_persona());
-        let rendered = render_prompt_with_examples_and_persona(
-            sys_text,
-            tpl_body,
-            &job.job,
-            &examples,
+            .and_then(|id| self.personas.iter().find(|p| p.id == id));
+        let style_ids: &[i64] = if comp.include_style_examples {
+            &comp.selected_example_ids
+        } else {
+            &[]
+        };
+        Some(self.render_job_prompt(
+            job,
+            comp.system_prompt_id,
+            comp.template_id,
             selected_persona,
-        );
-        let bridge = build_bridge_prompt(&rendered);
-        Some((
-            rendered.system,
-            rendered.user,
-            bridge.text,
-            bridge.original_chars,
-            bridge.was_truncated,
+            style_ids,
         ))
     }
 
     pub fn copy_composer_prompt(&mut self) {
-        let Some((_, _, bridge_text, _, _)) = self.current_composer_rendered() else {
+        let Some(rendered) = self.current_composer_rendered() else {
             return;
         };
-        match self.clipboard.copy_text(&bridge_text) {
+        match self.clipboard.copy_text(&rendered.bridge_text) {
             Ok(()) => self.push_toast("Prompt copied to clipboard", None),
             Err(err) => self.push_toast(format!("Copy failed: {err}"), None),
         }
@@ -547,64 +613,17 @@ impl AppState {
             updated_at: now,
         };
 
-        let saved_id = if let Some(engine) = &self.engine {
-            if existing_id.is_some() {
-                if let Err(err) = engine.store.update_draft(&draft) {
-                    self.push_toast(format!("Failed to save draft: {err}"), None);
-                    return None;
-                }
-                draft.id
-            } else {
-                match engine.store.create_draft(&draft) {
-                    Ok(saved) => saved.id,
-                    Err(err) => {
-                        self.push_toast(format!("Failed to create draft: {err}"), None);
-                        return None;
-                    }
-                }
-            }
-        } else if let Some(eid) = existing_id
-            && let Some(slot) = self.all_drafts.iter_mut().find(|d| d.id == eid)
-        {
-            *slot = draft;
-            eid
-        } else {
-            let next_id = self.all_drafts.iter().map(|d| d.id).max().unwrap_or(0) + 1;
-            let mut saved = draft;
-            saved.id = next_id;
-            self.all_drafts.insert(0, saved);
-            next_id
-        };
-
-        if let Some(engine) = &self.engine
-            && let Ok(list) = engine.store.list_drafts()
-        {
-            self.all_drafts = list;
-        }
+        let saved = self.save_draft_record(draft)?;
         if let Some(c) = self.composer.as_mut() {
-            c.draft_id = Some(saved_id);
+            c.draft_id = Some(saved.id);
         }
-        Some(saved_id)
-    }
-
-    pub fn save_composer_draft(&mut self) -> Option<i64> {
-        let has_text = self
-            .composer
-            .as_ref()
-            .is_some_and(|c| !c.body.text.trim().is_empty());
-        if !has_text {
-            return None;
-        }
-        let saved_id = self.persist_composer_draft()?;
-        self.push_toast("Draft saved", None);
-        Some(saved_id)
+        Some(saved.id)
     }
 
     fn persist_draft_from_meta(&mut self, meta: &InFlightDraftMeta, text: &str) -> Option<i64> {
         let now = Utc::now();
-        let existing_id = meta.draft_id;
         let draft = ProposalDraft {
-            id: existing_id.unwrap_or(0),
+            id: meta.draft_id.unwrap_or(0),
             job_id: Some(meta.job_id),
             platform: meta.platform,
             external_job_id: Some(meta.external_job_id.clone()),
@@ -631,42 +650,7 @@ impl AppState {
             created_at: now,
             updated_at: now,
         };
-
-        let saved_id = if let Some(engine) = &self.engine {
-            if existing_id.is_some() {
-                if let Err(err) = engine.store.update_draft(&draft) {
-                    self.push_toast(format!("Failed to save draft: {err}"), None);
-                    return None;
-                }
-                draft.id
-            } else {
-                match engine.store.create_draft(&draft) {
-                    Ok(saved) => saved.id,
-                    Err(err) => {
-                        self.push_toast(format!("Failed to create draft: {err}"), None);
-                        return None;
-                    }
-                }
-            }
-        } else if let Some(eid) = existing_id
-            && let Some(slot) = self.all_drafts.iter_mut().find(|d| d.id == eid)
-        {
-            *slot = draft;
-            eid
-        } else {
-            let next_id = self.all_drafts.iter().map(|d| d.id).max().unwrap_or(0) + 1;
-            let mut saved = draft;
-            saved.id = next_id;
-            self.all_drafts.insert(0, saved);
-            next_id
-        };
-
-        if let Some(engine) = &self.engine
-            && let Ok(list) = engine.store.list_drafts()
-        {
-            self.all_drafts = list;
-        }
-        Some(saved_id)
+        self.save_draft_record(draft).map(|d| d.id)
     }
 
     fn capture_in_flight_meta(
@@ -716,11 +700,12 @@ impl AppState {
     }
 
     pub fn run_composer_generate(&mut self) {
-        let Some((system_prompt, user_prompt, bridge_prompt, _, _)) =
-            self.current_composer_rendered()
-        else {
+        let Some(rendered) = self.current_composer_rendered() else {
             return;
         };
+        let system_prompt = rendered.system;
+        let user_prompt = rendered.user;
+        let bridge_prompt = rendered.bridge_text;
         let Some(mode) = self.composer.as_ref().map(|c| c.mode) else {
             return;
         };
@@ -754,34 +739,14 @@ impl AppState {
                 let engine_opt = self.engine.clone();
                 let prompt_owned = bridge_prompt.clone();
                 rt.spawn(async move {
-                    let result = if srv.is_connected() {
-                        srv.dispatch_ai_generate_async(
+                    let result = srv
+                        .dispatch_ai_generate_with_launch(
                             &req_id,
                             target,
                             &prompt_owned,
                             auto_click,
-                            false,
                         )
-                        .await
-                    } else {
-                        // Reuse shared browser-launch + reconnect-grace helper so Browser bridge
-                        // and Prefill behave identically when the browser is closed.
-                        let (connected, launched_tab) = srv
-                            .ensure_connected_or_launch(target.fresh_chat_url())
-                            .await;
-                        if connected {
-                            srv.dispatch_ai_generate_async(
-                                &req_id,
-                                target,
-                                &prompt_owned,
-                                auto_click,
-                                launched_tab,
-                            )
-                            .await
-                        } else {
-                            BridgeDispatchResult::Offline
-                        }
-                    };
+                        .await;
                     *slot.lock().expect("bridge async result mutex") =
                         Some((saved_id, target, prompt_owned, result));
                     if let Some(eng) = engine_opt {
@@ -1559,7 +1524,12 @@ impl AppState {
         self.gemini_privacy_dialog_open = false;
         self.ai_settings.gemini_privacy_confirmed = true;
         if let Some(engine) = &self.engine {
-            let _ = engine.store.update_ai_settings(&self.ai_settings);
+            let key_rev = self
+                .secrets
+                .provider_key_revision(&standing_consent_provider_id(&self.ai_settings));
+            let _ = engine
+                .store
+                .update_ai_settings_and_invalidate_consent(&self.ai_settings, key_rev);
         }
         if let Some(key) = self.pending_gemini_key_save.take() {
             self.commit_gemini_api_key(&key);

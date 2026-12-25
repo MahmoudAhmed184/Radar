@@ -941,16 +941,6 @@ pub fn format_style_examples_block(examples: &[&ProposalRecord]) -> String {
     }
 }
 
-/// Appends formatted style examples to a rendered user prompt when any examples are provided.
-pub fn render_prompt_with_examples(
-    system_prompt: &str,
-    template_body: &str,
-    job: &ScrapedJob,
-    examples: &[&ProposalRecord],
-) -> RenderedPrompt {
-    render_prompt_with_examples_and_persona(system_prompt, template_body, job, examples, None)
-}
-
 /// Renders a prompt with optional style examples and an optional `#31` freelancer persona.
 ///
 /// Only the persona's `language`, `experience`, `portfolio`, and `tone` fields are included;

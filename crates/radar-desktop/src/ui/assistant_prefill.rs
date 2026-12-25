@@ -7,10 +7,9 @@ use radar_core::{
     FreelancerPersona, GeminiRequest, PrefillCapability, PrefillFormLimits, PrefillRequest,
     ProposalDraft, Stage1Context, Stage1GateFailure, compute_prefill_numbers,
     evaluate_stage1_gates, generate_uuid_v4, generate_with_gemini, is_standing_consent_valid,
-    lint_proposal_draft, normalize_custom_base_url, prefill_capability,
-    render_prompt_with_examples_and_persona, standing_consent_base_url, standing_consent_model,
-    standing_consent_provider_id, standing_consent_provider_label, truncate_utc_secs,
-    validate_prefill_url,
+    lint_proposal_draft, normalize_custom_base_url, prefill_capability, standing_consent_base_url,
+    standing_consent_model, standing_consent_provider_id, standing_consent_provider_label,
+    truncate_utc_secs, validate_prefill_url,
 };
 use rune::{Direction, El, col, icon, row, spacer, text};
 use rune_kit::{
@@ -244,7 +243,7 @@ pub fn build_draft_provenance_bar(
 
         bar = bar.child(spacer());
 
-        if let Some(ref draft) = saved_draft {
+        if saved_draft.is_some() {
             let draft_busy = in_flight.is_some();
             bar = bar
                 .child(
@@ -271,7 +270,6 @@ pub fn build_draft_provenance_bar(
                         .build(k)
                         .key("assistant-reuse-prefill-btn"),
                 );
-            let _ = draft;
         }
         stack = stack.child(bar);
     }
@@ -769,51 +767,6 @@ impl AppState {
         // 4. Acquire lock and run EXACTLY ONE AI generation call (zero automatic retries).
         self.start_assistant_generation(&job);
     }
-}
-
-struct AssistantPromptInputs {
-    system_prompt_id: Option<i64>,
-    prompt_template_id: Option<i64>,
-    system_prompt: String,
-    user_prompt: String,
-    bridge_prompt: String,
-    persona_id: Option<String>,
-    persona_name: Option<String>,
-}
-
-impl AppState {
-    fn build_assistant_prompt_inputs(&self, job: &DesktopJob) -> AssistantPromptInputs {
-        let sys = self
-            .system_prompts
-            .iter()
-            .find(|p| p.is_default)
-            .or_else(|| self.system_prompts.first());
-        let sys_id = sys.map(|p| p.id);
-        let sys_text = sys.map(|p| p.prompt_text.as_str()).unwrap_or("");
-        let tpl = self
-            .last_used_template_id
-            .and_then(|tid| self.prompt_templates.iter().find(|t| t.id == tid))
-            .or_else(|| self.prompt_templates.first());
-        let tpl_id = tpl.map(|t| t.id);
-        let tpl_body = tpl
-            .map(|t| t.body.as_str())
-            .unwrap_or("{title}\n\n{description}");
-        let persona = self.active_assistant_persona();
-        let persona_id = persona.map(|p| p.id.clone());
-        let persona_name = persona.map(|p| p.name.clone());
-        let rendered =
-            render_prompt_with_examples_and_persona(sys_text, tpl_body, &job.job, &[], persona);
-        let bridge_prompt = radar_core::build_bridge_prompt(&rendered).text;
-        AssistantPromptInputs {
-            system_prompt_id: sys_id,
-            prompt_template_id: tpl_id,
-            system_prompt: rendered.system,
-            user_prompt: rendered.user,
-            bridge_prompt,
-            persona_id,
-            persona_name,
-        }
-    }
 
     fn start_assistant_generation(&mut self, job: &DesktopJob) {
         let job_id = job.id;
@@ -821,7 +774,9 @@ impl AppState {
             ExecutionMode::DirectApi => ExecutionMode::DirectApi,
             ExecutionMode::WebBridge | ExecutionMode::Prefill => ExecutionMode::WebBridge,
         };
-        let inputs = self.build_assistant_prompt_inputs(job);
+        let (sys_id, tpl_id) = self.default_system_and_template_ids();
+        let rendered =
+            self.render_job_prompt(job, sys_id, tpl_id, self.active_assistant_persona(), &[]);
 
         if mode == ExecutionMode::DirectApi {
             let api_key = match self.secrets.read_gemini_api_key().ok().flatten() {
@@ -843,12 +798,8 @@ impl AppState {
                 return;
             };
             let model_id = standing_consent_model(&self.ai_settings);
-            let mut req = GeminiRequest::new(
-                api_key,
-                &model_id,
-                inputs.system_prompt,
-                inputs.user_prompt.clone(),
-            );
+            let mut req =
+                GeminiRequest::new(api_key, &model_id, rendered.system, rendered.user.clone());
             req.base_url = normalize_custom_base_url(self.ai_settings.gemini_base_url.as_deref());
             req.thinking_level = Some(self.ai_settings.gemini_thinking_level);
             req.temperature = self.ai_settings.gemini_temperature;
@@ -859,11 +810,11 @@ impl AppState {
                 mode: ExecutionMode::DirectApi,
                 provider: radar_core::STANDING_CONSENT_GEMINI_PROVIDER.to_string(),
                 model_name: Some(model_id),
-                system_prompt_id: inputs.system_prompt_id,
-                prompt_template_id: inputs.prompt_template_id,
-                prompt_snapshot: inputs.user_prompt,
-                persona_id: inputs.persona_id,
-                persona_name: inputs.persona_name,
+                system_prompt_id: sys_id,
+                prompt_template_id: tpl_id,
+                prompt_snapshot: rendered.user,
+                persona_id: rendered.persona_id,
+                persona_name: rendered.persona_name,
             };
 
             self.assistant_prefill_error = None;
@@ -892,17 +843,17 @@ impl AppState {
         let target: BridgeTarget = self.ai_settings.default_bridge_target;
         let auto_click = self.ai_settings.auto_click_generate;
         let req_id = generate_uuid_v4();
-        let bridge_prompt = inputs.bridge_prompt;
+        let bridge_prompt = rendered.bridge_text;
         let meta = AssistantGenMeta {
             job_id,
             mode: ExecutionMode::WebBridge,
             provider: target.as_str().to_string(),
             model_name: None,
-            system_prompt_id: inputs.system_prompt_id,
-            prompt_template_id: inputs.prompt_template_id,
+            system_prompt_id: sys_id,
+            prompt_template_id: tpl_id,
             prompt_snapshot: bridge_prompt.clone(),
-            persona_id: inputs.persona_id,
-            persona_name: inputs.persona_name,
+            persona_id: rendered.persona_id,
+            persona_name: rendered.persona_name,
         };
 
         if let (Some(srv), Some(rt)) = (self.bridge_server.clone(), self.tokio_handle.clone()) {
@@ -917,32 +868,9 @@ impl AppState {
             );
             // Single bridge call; zero automatic retries.
             rt.spawn(async move {
-                let result = if srv.is_connected() {
-                    srv.dispatch_ai_generate_async(
-                        &req_id,
-                        target,
-                        &bridge_prompt,
-                        auto_click,
-                        false,
-                    )
-                    .await
-                } else {
-                    let (connected, launched_tab) = srv
-                        .ensure_connected_or_launch(target.fresh_chat_url())
-                        .await;
-                    if connected {
-                        srv.dispatch_ai_generate_async(
-                            &req_id,
-                            target,
-                            &bridge_prompt,
-                            auto_click,
-                            launched_tab,
-                        )
-                        .await
-                    } else {
-                        BridgeDispatchResult::Offline
-                    }
-                };
+                let result = srv
+                    .dispatch_ai_generate_with_launch(&req_id, target, &bridge_prompt, auto_click)
+                    .await;
                 let outcome = bridge_result_to_text(result);
                 if let Ok(mut q) = slot.lock() {
                     q.push(AssistantGenAsyncResult { meta, outcome });
@@ -1078,26 +1006,9 @@ impl AppState {
             updated_at: now,
         };
 
-        let saved = if let Some(engine) = &self.engine {
-            match engine.store.create_draft(&draft) {
-                Ok(created) => {
-                    if let Ok(list) = engine.store.list_drafts() {
-                        self.all_drafts = list;
-                    }
-                    created
-                }
-                Err(err) => {
-                    self.assistant_in_flight.remove(&meta.job_id);
-                    self.push_toast(format!("Failed to save generated draft: {err}"), None);
-                    return;
-                }
-            }
-        } else {
-            let next_id = self.all_drafts.iter().map(|d| d.id).max().unwrap_or(0) + 1;
-            let mut created = draft;
-            created.id = next_id;
-            self.all_drafts.insert(0, created.clone());
-            created
+        let Some(saved) = self.save_draft_record(draft) else {
+            self.assistant_in_flight.remove(&meta.job_id);
+            return;
         };
 
         // Transition lock to Prefilling and hand off to `#14`/`#19` browser prefill with `#32` numbers.

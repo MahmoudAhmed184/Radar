@@ -101,11 +101,6 @@ pub fn gemini_endpoint_url_with_base(model_id: &str, base_url: Option<&str>) -> 
     format!("{base}/v1beta/models/{encoded}:generateContent")
 }
 
-/// Builds the Gemini `generateContent` endpoint URL for the given model ID on Google AI Studio.
-pub fn gemini_endpoint_url(model_id: &str) -> String {
-    gemini_endpoint_url_with_base(model_id, None)
-}
-
 /// Serializes a `GeminiRequest` into the official `generateContent` JSON body.
 /// Only sends `temperature` and `maxOutputTokens` when configured. Uses
 /// `generationConfig.thinkingConfig.thinkingLevel` (never legacy `thinking_budget`).
@@ -352,17 +347,8 @@ pub async fn generate_with_gemini(
     parse_gemini_response(&resp.body)
 }
 
-/// Sends a minimal `generateContent` ping using the configured model ID on Google AI Studio.
-/// HTTP 200 is treated as verified even if thinking consumes all output tokens.
-pub async fn test_gemini_connection(
-    transport: &dyn HttpTransport,
-    api_key: &str,
-    model_id: &str,
-) -> Result<(), GeminiError> {
-    test_gemini_connection_with_base(transport, api_key, model_id, None).await
-}
-
 /// Sends a minimal `generateContent` ping using the configured model ID and optional custom base URL.
+/// HTTP 200 is treated as verified even if thinking consumes all output tokens.
 pub async fn test_gemini_connection_with_base(
     transport: &dyn HttpTransport,
     api_key: &str,
@@ -572,7 +558,7 @@ mod tests {
             r#"{"candidates":[{"finishReason":"MAX_TOKENS","content":{"parts":[{"thought":true,"text":"thinking"}]}}]}"#,
         );
         assert!(
-            test_gemini_connection(&transport, "ok-key", "gemini-helium")
+            test_gemini_connection_with_base(&transport, "ok-key", "gemini-helium", None)
                 .await
                 .is_ok()
         );

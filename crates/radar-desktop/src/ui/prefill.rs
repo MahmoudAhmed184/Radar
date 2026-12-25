@@ -765,7 +765,7 @@ impl AppState {
         pending_toast: &str,
     ) {
         if self.bridge_server.is_some() && !self.ai_settings.bridge_enabled {
-            self.handle_prefill_outcome_ctx(
+            self.handle_prefill_outcome(
                 &req.request_id,
                 &req.job_url,
                 &req.proposal_text,
@@ -780,7 +780,7 @@ impl AppState {
             return;
         }
         let Some(transport) = self.prefill_transport.clone() else {
-            self.handle_prefill_outcome_ctx(
+            self.handle_prefill_outcome(
                 &req.request_id,
                 &req.job_url,
                 &req.proposal_text,
@@ -821,7 +821,7 @@ impl AppState {
             });
         } else {
             let outcome = transport.dispatch_autofill(&req);
-            self.handle_prefill_outcome_ctx(
+            self.handle_prefill_outcome(
                 &req.request_id,
                 &req.job_url,
                 &req.proposal_text,
@@ -844,7 +844,7 @@ impl AppState {
             return false;
         }
         for item in batch {
-            self.handle_prefill_outcome_ctx(
+            self.handle_prefill_outcome(
                 &item.request_id,
                 &item.job_url,
                 &item.proposal_text,
@@ -858,27 +858,9 @@ impl AppState {
     }
 
     /// Applies an extension callback/dispatch outcome, honoring terminal-state protection
-    /// (`WHERE request_id = ? AND status = 'queued'`).
-    pub fn handle_prefill_outcome(
-        &mut self,
-        request_id: &str,
-        job_url: &str,
-        proposal_text: &str,
-        outcome: AutofillDispatchOutcome,
-    ) {
-        self.handle_prefill_outcome_ctx(
-            request_id,
-            job_url,
-            proposal_text,
-            outcome,
-            None,
-            None,
-            false,
-        );
-    }
-
+    /// (`WHERE request_id = ? AND status = 'queued'`) and preserving `#33` saved drafts on failure.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn handle_prefill_outcome_ctx(
+    pub(crate) fn handle_prefill_outcome(
         &mut self,
         request_id: &str,
         job_url: &str,

@@ -328,6 +328,31 @@ impl BridgeServer {
         Ok(())
     }
 
+    /// Connects (or cold-launches the browser straight onto `target`'s fresh chat tab) and
+    /// dispatches a single `ai_generate` command with no automatic retries.
+    pub async fn dispatch_ai_generate_with_launch(
+        &self,
+        request_id: &str,
+        target: BridgeTarget,
+        prompt: &str,
+        auto_click: bool,
+    ) -> BridgeDispatchResult {
+        if self.is_connected() {
+            return self
+                .dispatch_ai_generate_async(request_id, target, prompt, auto_click, false)
+                .await;
+        }
+        let (connected, launched_tab) = self
+            .ensure_connected_or_launch(target.fresh_chat_url())
+            .await;
+        if connected {
+            self.dispatch_ai_generate_async(request_id, target, prompt, auto_click, launched_tab)
+                .await
+        } else {
+            BridgeDispatchResult::Offline
+        }
+    }
+
     pub async fn dispatch_ai_generate_async(
         &self,
         request_id: &str,

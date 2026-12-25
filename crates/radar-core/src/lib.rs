@@ -34,8 +34,8 @@ pub use filter::{
 };
 pub use gemini::{
     GeminiError, GeminiErrorCategory, GeminiRequest, GeminiResponse, build_gemini_body,
-    gemini_endpoint_url, gemini_endpoint_url_with_base, generate_with_gemini,
-    parse_gemini_response, test_gemini_connection, test_gemini_connection_with_base,
+    gemini_endpoint_url_with_base, generate_with_gemini, parse_gemini_response,
+    test_gemini_connection_with_base,
 };
 pub use health_report::{
     ErrorCategory, SanitizedCoverageWarning, SanitizedHealthReport, SanitizedPlatformHealth,
