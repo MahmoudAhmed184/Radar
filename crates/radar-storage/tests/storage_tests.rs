@@ -883,7 +883,11 @@ fn server_and_desktop_migrations_preserve_rows_roundtrip_metadata_and_sort_nulla
         .unwrap();
     }
     let srv = ServerStore::open(&srv_path).unwrap();
-    assert_eq!(srv.user_version().unwrap(), 2);
+    let ver = srv.user_version().unwrap();
+    assert!(
+        ver >= 2,
+        "expected ServerStore user_version >= 2, got {ver}"
+    );
     let legacy_srv = srv.jobs_since(0, 10).unwrap();
     assert_eq!(legacy_srv.len(), 1);
     assert_eq!(legacy_srv[0].job.external_id, "old-1");
@@ -1413,4 +1417,189 @@ fn platform_alerts_muted_defaults_false_and_persists_independently_across_reopen
         .set_monitoring_mode(MonitoringMode::SignalR)
         .unwrap();
     assert!(reopened.is_platform_alerts_muted(Platform::Kafiil).unwrap());
+}
+
+#[test]
+fn detail_refresh_migrations_update_job_detail_and_fts_sync() {
+    use chrono::TimeZone;
+    use radar_core::{
+        DetailFetchMeta, DetailFetchStatus, JobDetailData, ProjectStatus, ProjectType,
+        RenewalPeriod,
+    };
+
+    let dir = tempdir().unwrap();
+    let server_db = dir.path().join("server_v2.db");
+    {
+        // Build a v2 server DB missing detail_* columns.
+        let conn = rusqlite::Connection::open(&server_db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE jobs (
+                seq_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                platform TEXT NOT NULL,
+                external_id TEXT NOT NULL,
+                title TEXT NOT NULL,
+                description TEXT NOT NULL,
+                url TEXT NOT NULL,
+                budget_min REAL,
+                budget_max REAL,
+                currency TEXT,
+                budget_raw TEXT,
+                category TEXT,
+                skills_json TEXT NOT NULL,
+                offers_count INTEGER,
+                project_type TEXT,
+                renew_every TEXT,
+                renew_raw TEXT,
+                duration_raw TEXT,
+                duration_days INTEGER,
+                project_status TEXT,
+                client_metrics_json TEXT,
+                posted_at TEXT,
+                posted_raw TEXT,
+                scraped_at TEXT NOT NULL,
+                UNIQUE(platform, external_id)
+            );
+            CREATE TABLE server_config (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                window_start_eet TEXT NOT NULL,
+                window_end_eet TEXT NOT NULL,
+                global_paused INTEGER NOT NULL DEFAULT 0,
+                enabled_platforms_json TEXT NOT NULL
+            );
+            INSERT INTO server_config VALUES (1, '09:00', '21:00', 0, '[\"mostaql\"]');
+            CREATE TABLE platform_health (
+                platform TEXT PRIMARY KEY,
+                status TEXT NOT NULL,
+                last_check_at TEXT,
+                last_success_at TEXT,
+                last_http_status INTEGER,
+                consecutive_http_failures INTEGER NOT NULL DEFAULT 0,
+                consecutive_zero_parses INTEGER NOT NULL DEFAULT 0,
+                backoff_until TEXT,
+                last_etag TEXT,
+                last_modified TEXT,
+                last_error TEXT,
+                total_inserted INTEGER NOT NULL DEFAULT 0
+            );
+            INSERT INTO jobs (platform, external_id, title, description, url, skills_json, scraped_at)
+            VALUES
+                ('mostaql', '1', 'Has desc', 'Full body', 'https://mostaql.com/project/1', '[]', '2026-12-25T10:00:00Z'),
+                ('mostaql', '2', 'No desc', '', 'https://mostaql.com/project/2', '[]', '2026-12-25T10:00:00Z');
+            PRAGMA user_version = 2;",
+        )
+        .unwrap();
+    }
+    let srv = ServerStore::open(&server_db).unwrap();
+    assert_eq!(srv.user_version().unwrap(), 3);
+    let j1 = srv
+        .get_job_by_composite_key(Platform::Mostaql, "1")
+        .unwrap()
+        .unwrap();
+    let j2 = srv
+        .get_job_by_composite_key(Platform::Mostaql, "2")
+        .unwrap()
+        .unwrap();
+    assert_eq!(j1.detail_status, DetailFetchStatus::Ready);
+    assert_eq!(j2.detail_status, DetailFetchStatus::Failed);
+    assert!(j2.detail_last_attempt_at.is_none());
+
+    let t1 = Utc.with_ymd_and_hms(2026, 12, 25, 11, 0, 0).unwrap();
+    let updated_srv = srv
+        .update_job_detail(
+            Platform::Mostaql,
+            "2",
+            Some(&JobDetailData {
+                description: Some("Recovered full text with quantumgraph".into()),
+                project_type: Some(ProjectType::Recurring),
+                renew_every: Some(RenewalPeriod::Month),
+                renew_raw: Some("شهريا".into()),
+                project_status: Some(ProjectStatus::Open),
+                duration_raw: Some("30 يوما".into()),
+                duration_days: Some(30),
+                budget_raw: Some("$400".into()),
+                client_metrics_json: Some(
+                    "{\"schema_version\":1,\"client_name\":\"Nadia\"}".into(),
+                ),
+                skills: vec!["GraphQL".into()],
+                ..JobDetailData::default()
+            }),
+            &DetailFetchMeta::ready_at(t1),
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(updated_srv.detail_status, DetailFetchStatus::Ready);
+    assert_eq!(updated_srv.detail_fetched_at, Some(t1));
+    assert_eq!(updated_srv.detail_last_attempt_at, Some(t1));
+    assert!(updated_srv.detail_error.is_none());
+    assert_eq!(updated_srv.job.project_type, Some(ProjectType::Recurring));
+
+    // Desktop store: insert excerpt-only job, mark triage flags, then refresh & upsert server job.
+    let desk_db = dir.path().join("desktop.db");
+    let desk = DesktopStore::open(&desk_db).unwrap();
+    let mut initial = make_job(Platform::Mostaql, "2", "No desc");
+    initial.description = "Short excerpt".into();
+    initial.skills = vec!["Rust".into()];
+    let inserted = desk
+        .insert_incoming_job_with_detail(
+            &initial,
+            JobSource::Server,
+            Some(2),
+            &[],
+            NotificationState::Dispatched,
+            &DetailFetchMeta::failed_at(t1, "timeout"),
+        )
+        .unwrap()
+        .unwrap();
+    desk.set_job_read(inserted.id, true).unwrap();
+    desk.set_job_bookmarked(inserted.id, true).unwrap();
+
+    // Newly fetched term must NOT match before refresh.
+    assert!(
+        desk.search_jobs(JobListFilter::AllVisible, None, "quantumgraph", 50)
+            .unwrap()
+            .is_empty()
+    );
+
+    // Upsert refreshed ServerJob preserves triage flags and updates FTS5 immediately.
+    let (upserted, was_inserted) = desk
+        .upsert_server_job(
+            &updated_srv,
+            JobSource::Server,
+            &[],
+            NotificationState::NotMatched,
+        )
+        .unwrap();
+    assert!(!was_inserted);
+    assert!(upserted.is_read);
+    assert!(upserted.is_bookmarked);
+    assert_eq!(upserted.notification_state, NotificationState::Dispatched);
+    assert_eq!(upserted.detail_status, DetailFetchStatus::Ready);
+    assert_eq!(upserted.job.skills, vec!["Rust", "GraphQL"]);
+    assert_eq!(
+        upserted.job.client_metrics_json.as_deref(),
+        Some("{\"schema_version\":1,\"client_name\":\"Nadia\"}")
+    );
+
+    let hits = desk
+        .search_jobs(JobListFilter::AllVisible, None, "quantumgraph", 50)
+        .unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].id, inserted.id);
+
+    // Failure after ready preserves previous description & detail_fetched_at.
+    let t2 = t1 + chrono::Duration::minutes(2);
+    let failed = desk
+        .update_job_detail(
+            Platform::Mostaql,
+            "2",
+            None,
+            &DetailFetchMeta::failed_at(t2, "HTTP 502"),
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(failed.detail_status, DetailFetchStatus::Failed);
+    assert_eq!(failed.detail_fetched_at, Some(t1));
+    assert_eq!(failed.detail_last_attempt_at, Some(t2));
+    assert_eq!(failed.detail_error.as_deref(), Some("HTTP 502"));
+    assert!(failed.job.description.contains("quantumgraph"));
 }

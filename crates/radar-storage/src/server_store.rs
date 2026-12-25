@@ -1,8 +1,9 @@
 use crate::{StorageError, ensure_column, fmt_dt, open_wal_connection, parse_dt};
 use chrono::{DateTime, Utc};
 use radar_core::{
-    HealthStatus, Platform, PlatformHealth, ProjectStatus, ProjectType, RenewalPeriod, ScrapedJob,
-    ScraperStore, ServerConfig, ServerHealthSnapshot, ServerJob, format_utc_secs,
+    DetailFetchMeta, DetailFetchStatus, HealthStatus, JobDetailData, Platform, PlatformHealth,
+    ProjectStatus, ProjectType, RenewalPeriod, ScrapedJob, ScraperStore, ServerConfig,
+    ServerHealthSnapshot, ServerJob, format_utc_secs, merge_detail_non_destructive,
     truncate_utc_secs,
 };
 use rusqlite::{Connection, OptionalExtension, params};
@@ -58,24 +59,49 @@ impl ServerStore {
         &self,
         job: &ScrapedJob,
     ) -> Result<Option<ServerJob>, StorageError> {
+        let status = if job.description.trim().is_empty() {
+            DetailFetchStatus::Failed
+        } else {
+            DetailFetchStatus::Ready
+        };
+        let meta = DetailFetchMeta {
+            status,
+            fetched_at: (status == DetailFetchStatus::Ready).then_some(job.scraped_at),
+            last_attempt_at: None,
+            error: None,
+        };
+        self.insert_job_if_unseen_with_detail(job, &meta)
+    }
+
+    /// Inserts a job iff `(platform, external_id)` is unseen, persisting explicit Stage 2 detail
+    /// tracking metadata (#29).
+    pub fn insert_job_if_unseen_with_detail(
+        &self,
+        job: &ScrapedJob,
+        detail: &DetailFetchMeta,
+    ) -> Result<Option<ServerJob>, StorageError> {
         let conn = self.conn.lock().expect("server db mutex poisoned");
         let skills_json = serde_json::to_string(&job.skills)?;
         let mut persisted_job = job.clone();
         persisted_job.posted_at = job.posted_at.map(truncate_utc_secs);
         persisted_job.scraped_at = truncate_utc_secs(job.scraped_at);
+        let detail_fetched_at = detail.fetched_at.map(truncate_utc_secs);
+        let detail_last_attempt_at = detail.last_attempt_at.map(truncate_utc_secs);
         let changed = conn.execute(
             "INSERT OR IGNORE INTO jobs (
                 platform, external_id, title, description, url,
                 budget_min, budget_max, currency, budget_raw, category, skills_json,
                 offers_count, project_type, renew_every, renew_raw,
                 duration_raw, duration_days, project_status, client_metrics_json,
-                posted_at, posted_raw, scraped_at
+                posted_at, posted_raw, scraped_at,
+                detail_status, detail_fetched_at, detail_last_attempt_at, detail_error
              ) VALUES (
                 ?1, ?2, ?3, ?4, ?5,
                 ?6, ?7, ?8, ?9, ?10, ?11,
                 ?12, ?13, ?14, ?15,
                 ?16, ?17, ?18, ?19,
-                ?20, ?21, ?22
+                ?20, ?21, ?22,
+                ?23, ?24, ?25, ?26
              )",
             params![
                 persisted_job.platform.as_str(),
@@ -100,6 +126,10 @@ impl ServerStore {
                 fmt_dt(persisted_job.posted_at),
                 persisted_job.posted_raw,
                 format_utc_secs(persisted_job.scraped_at),
+                detail.status.as_str(),
+                fmt_dt(detail_fetched_at),
+                fmt_dt(detail_last_attempt_at),
+                detail.error,
             ],
         )?;
         if changed == 0 {
@@ -109,7 +139,101 @@ impl ServerStore {
         Ok(Some(ServerJob {
             seq_id,
             job: persisted_job,
+            detail_status: detail.status,
+            detail_fetched_at,
+            detail_last_attempt_at,
+            detail_error: detail.error.clone(),
         }))
+    }
+
+    /// Looks up a single stored server job by `(platform, external_id)`.
+    pub fn get_job_by_composite_key(
+        &self,
+        platform: Platform,
+        external_id: &str,
+    ) -> Result<Option<ServerJob>, StorageError> {
+        let conn = self.conn.lock().expect("server db mutex poisoned");
+        get_server_job_conn(&conn, platform, external_id)
+    }
+
+    /// Applies non-destructive Stage 2 detail merge rules and updates `detail_*` tracking columns
+    /// in a single transaction (#29). Preserves `detail_fetched_at` on failure/deferral and clears
+    /// `detail_error` on `Ready`.
+    pub fn update_job_detail(
+        &self,
+        platform: Platform,
+        external_id: &str,
+        incoming: Option<&JobDetailData>,
+        meta: &DetailFetchMeta,
+    ) -> Result<Option<ServerJob>, StorageError> {
+        let mut conn = self.conn.lock().expect("server db mutex poisoned");
+        let tx = conn.transaction()?;
+        let Some(mut current) = get_server_job_conn(&tx, platform, external_id)? else {
+            return Ok(None);
+        };
+
+        if let Some(detail) = incoming {
+            merge_detail_non_destructive(&mut current.job, detail.clone());
+        }
+        let detail_fetched_at = if meta.status == DetailFetchStatus::Ready {
+            meta.fetched_at.map(truncate_utc_secs)
+        } else {
+            current.detail_fetched_at
+        };
+        let detail_last_attempt_at = meta
+            .last_attempt_at
+            .map(truncate_utc_secs)
+            .or(current.detail_last_attempt_at);
+        let detail_error = if meta.status == DetailFetchStatus::Ready {
+            None
+        } else {
+            meta.error.clone()
+        };
+        let skills_json = serde_json::to_string(&current.job.skills)?;
+
+        tx.execute(
+            "UPDATE jobs SET
+                description = ?1, budget_min = ?2, budget_max = ?3, currency = ?4,
+                budget_raw = ?5, category = ?6, skills_json = ?7, offers_count = ?8,
+                project_type = ?9, renew_every = ?10, renew_raw = ?11,
+                duration_raw = ?12, duration_days = ?13, project_status = ?14,
+                client_metrics_json = ?15, posted_at = ?16, posted_raw = ?17,
+                detail_status = ?18, detail_fetched_at = ?19,
+                detail_last_attempt_at = ?20, detail_error = ?21
+             WHERE platform = ?22 AND external_id = ?23",
+            params![
+                current.job.description,
+                current.job.budget_min,
+                current.job.budget_max,
+                current.job.currency,
+                current.job.budget_raw,
+                current.job.category,
+                skills_json,
+                current.job.offers_count.map(i64::from),
+                current.job.project_type.map(ProjectType::as_str),
+                current.job.renew_every.map(RenewalPeriod::as_str),
+                current.job.renew_raw,
+                current.job.duration_raw,
+                current.job.duration_days.map(i64::from),
+                current.job.project_status.map(ProjectStatus::as_str),
+                current.job.client_metrics_json,
+                fmt_dt(current.job.posted_at),
+                current.job.posted_raw,
+                meta.status.as_str(),
+                fmt_dt(detail_fetched_at),
+                fmt_dt(detail_last_attempt_at),
+                detail_error,
+                platform.as_str(),
+                external_id,
+            ],
+        )?;
+        tx.commit()?;
+
+        current.detail_status = meta.status;
+        current.detail_fetched_at = detail_fetched_at;
+        current.detail_last_attempt_at = detail_last_attempt_at;
+        current.detail_error = detail_error;
+        Ok(Some(current))
     }
 
     /// Returns ordered jobs with `seq_id > since_seq`, capped at `limit`.
@@ -121,7 +245,8 @@ impl ServerStore {
                     budget_min, budget_max, currency, budget_raw, category, skills_json,
                     offers_count, project_type, renew_every, renew_raw,
                     duration_raw, duration_days, project_status, client_metrics_json,
-                    posted_at, posted_raw, scraped_at
+                    posted_at, posted_raw, scraped_at,
+                    detail_status, detail_fetched_at, detail_last_attempt_at, detail_error
              FROM jobs
              WHERE seq_id > ?1
              ORDER BY seq_id ASC
@@ -173,7 +298,8 @@ impl ServerStore {
                     budget_min, budget_max, currency, budget_raw, category, skills_json,
                     offers_count, project_type, renew_every, renew_raw,
                     duration_raw, duration_days, project_status, client_metrics_json,
-                    posted_at, posted_raw, scraped_at
+                    posted_at, posted_raw, scraped_at,
+                    detail_status, detail_fetched_at, detail_last_attempt_at, detail_error
              FROM jobs
              WHERE seq_id > ?1
              ORDER BY seq_id ASC
@@ -304,6 +430,16 @@ impl ScraperStore for ServerStore {
             .map_err(|e| e.to_string())
     }
 
+    fn insert_job_with_detail(
+        &self,
+        job: &ScrapedJob,
+        detail: &DetailFetchMeta,
+    ) -> Result<bool, String> {
+        self.insert_job_if_unseen_with_detail(job, detail)
+            .map(|opt| opt.is_some())
+            .map_err(|e| e.to_string())
+    }
+
     fn save_health(&self, health: &PlatformHealth) -> Result<(), String> {
         self.save_platform_health(health).map_err(|e| e.to_string())
     }
@@ -364,6 +500,26 @@ fn list_platform_health_conn(conn: &Connection) -> Result<Vec<PlatformHealth>, S
     Ok(out)
 }
 
+fn get_server_job_conn(
+    conn: &Connection,
+    platform: Platform,
+    external_id: &str,
+) -> Result<Option<ServerJob>, StorageError> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT seq_id, platform, external_id, title, description, url,
+                budget_min, budget_max, currency, budget_raw, category, skills_json,
+                offers_count, project_type, renew_every, renew_raw,
+                duration_raw, duration_days, project_status, client_metrics_json,
+                posted_at, posted_raw, scraped_at,
+                detail_status, detail_fetched_at, detail_last_attempt_at, detail_error
+         FROM jobs
+         WHERE platform = ?1 AND external_id = ?2",
+    )?;
+    stmt.query_row(params![platform.as_str(), external_id], row_to_server_job)
+        .optional()
+        .map_err(StorageError::from)
+}
+
 fn row_to_server_job(r: &rusqlite::Row<'_>) -> rusqlite::Result<ServerJob> {
     let platform_str: String = r.get(1)?;
     let platform = Platform::from_str(&platform_str).unwrap_or(Platform::Mostaql);
@@ -376,6 +532,16 @@ fn row_to_server_job(r: &rusqlite::Row<'_>) -> rusqlite::Result<ServerJob> {
     let project_status_raw: Option<String> = r.get(18)?;
     let scraped_raw: String = r.get(22)?;
     let scraped_at = parse_dt(Some(scraped_raw)).unwrap_or_else(Utc::now);
+    let detail_status_raw: Option<String> = r.get(23)?;
+    let description: String = r.get(4)?;
+    let detail_status = detail_status_raw
+        .as_deref()
+        .and_then(|s| DetailFetchStatus::from_str(s).ok())
+        .unwrap_or(if description.trim().is_empty() {
+            DetailFetchStatus::Failed
+        } else {
+            DetailFetchStatus::Ready
+        });
 
     Ok(ServerJob {
         seq_id: r.get(0)?,
@@ -383,7 +549,7 @@ fn row_to_server_job(r: &rusqlite::Row<'_>) -> rusqlite::Result<ServerJob> {
             platform,
             external_id: r.get(2)?,
             title: r.get(3)?,
-            description: r.get(4)?,
+            description,
             url: r.get(5)?,
             budget_min: r.get(6)?,
             budget_max: r.get(7)?,
@@ -403,6 +569,10 @@ fn row_to_server_job(r: &rusqlite::Row<'_>) -> rusqlite::Result<ServerJob> {
             posted_raw: r.get(21)?,
             scraped_at,
         },
+        detail_status,
+        detail_fetched_at: parse_dt(r.get(24)?),
+        detail_last_attempt_at: parse_dt(r.get(25)?),
+        detail_error: r.get(26)?,
     })
 }
 
@@ -441,6 +611,48 @@ fn migrate_server_store(conn: &mut Connection) -> Result<(), StorageError> {
     if version < 2 {
         migrate_v1_to_v2(conn)?;
     }
+    let version: i64 = conn.query_row("PRAGMA user_version;", [], |r| r.get(0))?;
+    if version < 3 {
+        migrate_v2_to_v3(conn)?;
+    }
+    Ok(())
+}
+
+/// Additive transactional migration `v2 -> v3` (#29, ADR 0001 Shared Contract #3).
+/// Backfills existing rows with `'ready'` when `description` is non-empty, or `'failed'` when
+/// empty/uncertain, keeping `detail_last_attempt_at = NULL` so manual retry is never blocked.
+fn migrate_v2_to_v3(conn: &mut Connection) -> Result<(), StorageError> {
+    let tx = conn.transaction()?;
+    for (col, sql) in [
+        (
+            "detail_status",
+            "ALTER TABLE jobs ADD COLUMN detail_status TEXT NOT NULL DEFAULT 'ready'",
+        ),
+        (
+            "detail_fetched_at",
+            "ALTER TABLE jobs ADD COLUMN detail_fetched_at TEXT",
+        ),
+        (
+            "detail_last_attempt_at",
+            "ALTER TABLE jobs ADD COLUMN detail_last_attempt_at TEXT",
+        ),
+        (
+            "detail_error",
+            "ALTER TABLE jobs ADD COLUMN detail_error TEXT",
+        ),
+    ] {
+        ensure_column(&tx, "jobs", col, sql)?;
+    }
+    tx.execute(
+        "UPDATE jobs
+         SET detail_status = CASE
+             WHEN TRIM(COALESCE(description, '')) <> '' THEN 'ready'
+             ELSE 'failed'
+         END",
+        [],
+    )?;
+    tx.pragma_update(None, "user_version", 3_i64)?;
+    tx.commit()?;
     Ok(())
 }
 

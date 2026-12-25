@@ -5,10 +5,11 @@ use crate::search::{
 use crate::{StorageError, ensure_column, fmt_dt, open_wal_connection, parse_dt};
 use chrono::Utc;
 use radar_core::{
-    CompiledProfile, DesktopJob, FilterProfile, HealthStatus, JobCategory, JobSource, KeywordMode,
-    LocalScraperEntry, MonitoringMode, NotificationState, Platform, PlatformHealth, ProjectStatus,
-    ProjectType, ProjectTypeFilter, QuietHoursConfig, RenewalPeriod, ScrapedJob, ThemeMode,
-    evaluate_compiled_profiles, format_utc_secs, truncate_utc_secs,
+    CompiledProfile, DesktopJob, DetailFetchMeta, DetailFetchStatus, FilterProfile, HealthStatus,
+    JobCategory, JobDetailData, JobSource, KeywordMode, LocalScraperEntry, MonitoringMode,
+    NotificationState, Platform, PlatformHealth, ProjectStatus, ProjectType, ProjectTypeFilter,
+    QuietHoursConfig, RenewalPeriod, ScrapedJob, ServerJob, ThemeMode, evaluate_compiled_profiles,
+    format_utc_secs, merge_detail_non_destructive, truncate_utc_secs,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::BTreeMap;
@@ -299,6 +300,7 @@ impl DesktopStore {
         migrate_v3_to_v4(&mut conn)?;
         migrate_v4_to_v5(&mut conn)?;
         migrate_v5_to_v6(&mut conn)?;
+        migrate_v6_to_v7(&mut conn)?;
 
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
@@ -347,6 +349,38 @@ impl DesktopStore {
         matched_profile_ids: &[i64],
         notification_state: NotificationState,
     ) -> Result<Option<DesktopJob>, StorageError> {
+        let status = if job.description.trim().is_empty() {
+            DetailFetchStatus::Failed
+        } else {
+            DetailFetchStatus::Ready
+        };
+        let meta = DetailFetchMeta {
+            status,
+            fetched_at: (status == DetailFetchStatus::Ready).then_some(job.scraped_at),
+            last_attempt_at: None,
+            error: None,
+        };
+        self.insert_incoming_job_with_detail(
+            job,
+            source,
+            server_seq_id,
+            matched_profile_ids,
+            notification_state,
+            &meta,
+        )
+    }
+
+    /// Inserts an unseen incoming job along with explicit Stage 2 detail-fetch metadata (#29).
+    #[allow(clippy::too_many_arguments)]
+    pub fn insert_incoming_job_with_detail(
+        &self,
+        job: &ScrapedJob,
+        source: JobSource,
+        server_seq_id: Option<i64>,
+        matched_profile_ids: &[i64],
+        notification_state: NotificationState,
+        detail: &DetailFetchMeta,
+    ) -> Result<Option<DesktopJob>, StorageError> {
         let mut conn = self.conn.lock().expect("desktop db mutex poisoned");
         let tx = conn.transaction()?;
 
@@ -368,6 +402,8 @@ impl DesktopStore {
         let mut persisted_job = job.clone();
         persisted_job.posted_at = job.posted_at.map(truncate_utc_secs);
         persisted_job.scraped_at = truncate_utc_secs(job.scraped_at);
+        let detail_fetched_at = detail.fetched_at.map(truncate_utc_secs);
+        let detail_last_attempt_at = detail.last_attempt_at.map(truncate_utc_secs);
 
         let changed = tx.execute(
             "INSERT OR IGNORE INTO jobs (
@@ -377,7 +413,8 @@ impl DesktopStore {
                 duration_raw, duration_days, project_status, client_metrics_json,
                 posted_at, posted_raw, scraped_at,
                 is_read, is_bookmarked, is_applied, is_hidden,
-                is_matched, matched_profile_ids_json, notification_state, search_text_norm
+                is_matched, matched_profile_ids_json, notification_state, search_text_norm,
+                detail_status, detail_fetched_at, detail_last_attempt_at, detail_error
              ) VALUES (
                 ?1, ?2, ?3, ?4, ?5, ?6, ?7,
                 ?8, ?9, ?10, ?11, ?12, ?13,
@@ -385,7 +422,8 @@ impl DesktopStore {
                 ?18, ?19, ?20, ?21,
                 ?22, ?23, ?24,
                 0, 0, 0, 0,
-                ?25, ?26, ?27, ?28
+                ?25, ?26, ?27, ?28,
+                ?29, ?30, ?31, ?32
              )",
             params![
                 server_seq_id,
@@ -416,6 +454,10 @@ impl DesktopStore {
                 matched_json,
                 notification_state.as_str(),
                 search_text_norm,
+                detail.status.as_str(),
+                fmt_dt(detail_fetched_at),
+                fmt_dt(detail_last_attempt_at),
+                detail.error,
             ],
         )?;
 
@@ -439,7 +481,311 @@ impl DesktopStore {
             is_matched,
             matched_profile_ids: matched_profile_ids.to_vec(),
             notification_state,
+            detail_status: detail.status,
+            detail_fetched_at,
+            detail_last_attempt_at,
+            detail_error: detail.error.clone(),
         }))
+    }
+
+    /// Applies non-destructive Stage 2 detail merge rules, updates `detail_*` tracking columns,
+    /// and recomputes `search_text_norm` inside the same transaction so `jobs_fts` stays in sync
+    /// automatically (#29, #25, ADR 0001). Never touches triage flags or notes.
+    pub fn update_job_detail(
+        &self,
+        platform: Platform,
+        external_id: &str,
+        incoming: Option<&JobDetailData>,
+        meta: &DetailFetchMeta,
+    ) -> Result<Option<DesktopJob>, StorageError> {
+        let mut conn = self.conn.lock().expect("desktop db mutex poisoned");
+        let tx = conn.transaction()?;
+        let Some(mut current) = get_desktop_job_conn(&tx, platform, external_id)? else {
+            return Ok(None);
+        };
+
+        if let Some(detail) = incoming {
+            merge_detail_non_destructive(&mut current.job, detail.clone());
+        }
+        let detail_fetched_at = if meta.status == DetailFetchStatus::Ready {
+            meta.fetched_at.map(truncate_utc_secs)
+        } else {
+            current.detail_fetched_at
+        };
+        let detail_last_attempt_at = meta
+            .last_attempt_at
+            .map(truncate_utc_secs)
+            .or(current.detail_last_attempt_at);
+        let detail_error = if meta.status == DetailFetchStatus::Ready {
+            None
+        } else {
+            meta.error.clone()
+        };
+        let skills_json = serde_json::to_string(&current.job.skills)?;
+        let search_text_norm = build_search_text_norm(
+            &current.job.title,
+            &current.job.description,
+            &current.job.skills,
+        );
+
+        tx.execute(
+            "UPDATE jobs SET
+                description = ?1, budget_min = ?2, budget_max = ?3, currency = ?4,
+                budget_raw = ?5, category = ?6, skills_json = ?7, offers_count = ?8,
+                project_type = ?9, renew_every = ?10, renew_raw = ?11,
+                duration_raw = ?12, duration_days = ?13, project_status = ?14,
+                client_metrics_json = ?15, posted_at = ?16, posted_raw = ?17,
+                search_text_norm = ?18,
+                detail_status = ?19, detail_fetched_at = ?20,
+                detail_last_attempt_at = ?21, detail_error = ?22
+             WHERE id = ?23",
+            params![
+                current.job.description,
+                current.job.budget_min,
+                current.job.budget_max,
+                current.job.currency,
+                current.job.budget_raw,
+                current.job.category,
+                skills_json,
+                current.job.offers_count.map(i64::from),
+                current.job.project_type.map(ProjectType::as_str),
+                current.job.renew_every.map(RenewalPeriod::as_str),
+                current.job.renew_raw,
+                current.job.duration_raw,
+                current.job.duration_days.map(i64::from),
+                current.job.project_status.map(ProjectStatus::as_str),
+                current.job.client_metrics_json,
+                fmt_dt(current.job.posted_at),
+                current.job.posted_raw,
+                search_text_norm,
+                meta.status.as_str(),
+                fmt_dt(detail_fetched_at),
+                fmt_dt(detail_last_attempt_at),
+                detail_error,
+                current.id,
+            ],
+        )?;
+        tx.commit()?;
+
+        current.detail_status = meta.status;
+        current.detail_fetched_at = detail_fetched_at;
+        current.detail_last_attempt_at = detail_last_attempt_at;
+        current.detail_error = detail_error;
+        Ok(Some(current))
+    }
+
+    /// Upserts a `ServerJob` (from `ServerEvent::Job` or `POST /refresh-detail`) into desktop
+    /// SQLite without overwriting triage flags, match state, or active note edits (#29, #30/#35).
+    /// Returns `(job, was_inserted)`.
+    pub fn upsert_server_job(
+        &self,
+        sj: &ServerJob,
+        source: JobSource,
+        matched_profile_ids: &[i64],
+        notification_state: NotificationState,
+    ) -> Result<(DesktopJob, bool), StorageError> {
+        let mut conn = self.conn.lock().expect("desktop db mutex poisoned");
+        let tx = conn.transaction()?;
+
+        if let Some(mut existing) = get_desktop_job_conn(&tx, sj.job.platform, &sj.job.external_id)?
+        {
+            let incoming = JobDetailData {
+                description: (!sj.job.description.trim().is_empty())
+                    .then(|| sj.job.description.clone()),
+                budget_min: sj.job.budget_min,
+                budget_max: sj.job.budget_max,
+                currency: sj.job.currency.clone(),
+                budget_raw: sj.job.budget_raw.clone(),
+                category: sj.job.category.clone(),
+                skills: sj.job.skills.clone(),
+                offers_count: sj.job.offers_count,
+                project_type: sj.job.project_type,
+                renew_every: sj.job.renew_every,
+                renew_raw: sj.job.renew_raw.clone(),
+                duration_raw: sj.job.duration_raw.clone(),
+                duration_days: sj.job.duration_days,
+                project_status: sj.job.project_status,
+                client_metrics_json: sj.job.client_metrics_json.clone(),
+                posted_at: sj.job.posted_at,
+                posted_raw: sj.job.posted_raw.clone(),
+            };
+            merge_detail_non_destructive(&mut existing.job, incoming);
+            let detail_fetched_at = if sj.detail_status == DetailFetchStatus::Ready {
+                sj.detail_fetched_at
+                    .map(truncate_utc_secs)
+                    .or(existing.detail_fetched_at)
+            } else {
+                existing.detail_fetched_at
+            };
+            let detail_last_attempt_at = match (
+                existing.detail_last_attempt_at,
+                sj.detail_last_attempt_at.map(truncate_utc_secs),
+            ) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (a, b) => a.or(b),
+            };
+            let detail_error = if sj.detail_status == DetailFetchStatus::Ready {
+                None
+            } else {
+                sj.detail_error.clone()
+            };
+            let server_seq_id = existing.server_seq_id.or(Some(sj.seq_id));
+            let skills_json = serde_json::to_string(&existing.job.skills)?;
+            let search_text_norm = build_search_text_norm(
+                &existing.job.title,
+                &existing.job.description,
+                &existing.job.skills,
+            );
+
+            // Note: explicitly omit `is_read`, `is_bookmarked`, `is_applied`, `is_hidden`,
+            // `is_matched`, `matched_profile_ids_json`, `notification_state`, and any future
+            // `notes` column so server refreshes never clobber user state (#29, #30/#35).
+            tx.execute(
+                "UPDATE jobs SET
+                    server_seq_id = ?1,
+                    description = ?2, budget_min = ?3, budget_max = ?4, currency = ?5,
+                    budget_raw = ?6, category = ?7, skills_json = ?8, offers_count = ?9,
+                    project_type = ?10, renew_every = ?11, renew_raw = ?12,
+                    duration_raw = ?13, duration_days = ?14, project_status = ?15,
+                    client_metrics_json = ?16, posted_at = ?17, posted_raw = ?18,
+                    search_text_norm = ?19,
+                    detail_status = ?20, detail_fetched_at = ?21,
+                    detail_last_attempt_at = ?22, detail_error = ?23
+                 WHERE id = ?24",
+                params![
+                    server_seq_id,
+                    existing.job.description,
+                    existing.job.budget_min,
+                    existing.job.budget_max,
+                    existing.job.currency,
+                    existing.job.budget_raw,
+                    existing.job.category,
+                    skills_json,
+                    existing.job.offers_count.map(i64::from),
+                    existing.job.project_type.map(ProjectType::as_str),
+                    existing.job.renew_every.map(RenewalPeriod::as_str),
+                    existing.job.renew_raw,
+                    existing.job.duration_raw,
+                    existing.job.duration_days.map(i64::from),
+                    existing.job.project_status.map(ProjectStatus::as_str),
+                    existing.job.client_metrics_json,
+                    fmt_dt(existing.job.posted_at),
+                    existing.job.posted_raw,
+                    search_text_norm,
+                    sj.detail_status.as_str(),
+                    fmt_dt(detail_fetched_at),
+                    fmt_dt(detail_last_attempt_at),
+                    detail_error,
+                    existing.id,
+                ],
+            )?;
+            tx.commit()?;
+
+            existing.server_seq_id = server_seq_id;
+            existing.detail_status = sj.detail_status;
+            existing.detail_fetched_at = detail_fetched_at;
+            existing.detail_last_attempt_at = detail_last_attempt_at;
+            existing.detail_error = detail_error;
+            return Ok((existing, false));
+        }
+
+        // Freeze `last_synced_seq_id` outside `radar` mode (ADR 0001).
+        tx.execute(
+            "UPDATE sync_state
+             SET last_synced_seq_id = MAX(last_synced_seq_id, ?1)
+             WHERE id = 1 AND monitoring_mode = 'radar'",
+            params![sj.seq_id],
+        )?;
+
+        let skills_json = serde_json::to_string(&sj.job.skills)?;
+        let matched_json = serde_json::to_string(matched_profile_ids)?;
+        let is_matched = !matched_profile_ids.is_empty();
+        let search_text_norm =
+            build_search_text_norm(&sj.job.title, &sj.job.description, &sj.job.skills);
+        let mut persisted_job = sj.job.clone();
+        persisted_job.posted_at = sj.job.posted_at.map(truncate_utc_secs);
+        persisted_job.scraped_at = truncate_utc_secs(sj.job.scraped_at);
+        let detail_fetched_at = sj.detail_fetched_at.map(truncate_utc_secs);
+        let detail_last_attempt_at = sj.detail_last_attempt_at.map(truncate_utc_secs);
+
+        tx.execute(
+            "INSERT INTO jobs (
+                server_seq_id, source, platform, external_id, title, description, url,
+                budget_min, budget_max, currency, budget_raw, category, skills_json,
+                offers_count, project_type, renew_every, renew_raw,
+                duration_raw, duration_days, project_status, client_metrics_json,
+                posted_at, posted_raw, scraped_at,
+                is_read, is_bookmarked, is_applied, is_hidden,
+                is_matched, matched_profile_ids_json, notification_state, search_text_norm,
+                detail_status, detail_fetched_at, detail_last_attempt_at, detail_error
+             ) VALUES (
+                ?1, ?2, ?3, ?4, ?5, ?6, ?7,
+                ?8, ?9, ?10, ?11, ?12, ?13,
+                ?14, ?15, ?16, ?17,
+                ?18, ?19, ?20, ?21,
+                ?22, ?23, ?24,
+                0, 0, 0, 0,
+                ?25, ?26, ?27, ?28,
+                ?29, ?30, ?31, ?32
+             )",
+            params![
+                sj.seq_id,
+                source.as_str(),
+                persisted_job.platform.as_str(),
+                persisted_job.external_id,
+                persisted_job.title,
+                persisted_job.description,
+                persisted_job.url,
+                persisted_job.budget_min,
+                persisted_job.budget_max,
+                persisted_job.currency,
+                persisted_job.budget_raw,
+                persisted_job.category,
+                skills_json,
+                persisted_job.offers_count.map(i64::from),
+                persisted_job.project_type.map(ProjectType::as_str),
+                persisted_job.renew_every.map(RenewalPeriod::as_str),
+                persisted_job.renew_raw,
+                persisted_job.duration_raw,
+                persisted_job.duration_days.map(i64::from),
+                persisted_job.project_status.map(ProjectStatus::as_str),
+                persisted_job.client_metrics_json,
+                fmt_dt(persisted_job.posted_at),
+                persisted_job.posted_raw,
+                format_utc_secs(persisted_job.scraped_at),
+                is_matched as i64,
+                matched_json,
+                notification_state.as_str(),
+                search_text_norm,
+                sj.detail_status.as_str(),
+                fmt_dt(detail_fetched_at),
+                fmt_dt(detail_last_attempt_at),
+                sj.detail_error,
+            ],
+        )?;
+        let id = tx.last_insert_rowid();
+        tx.commit()?;
+
+        Ok((
+            DesktopJob {
+                id,
+                server_seq_id: Some(sj.seq_id),
+                source,
+                job: persisted_job,
+                is_read: false,
+                is_bookmarked: false,
+                is_applied: false,
+                is_hidden: false,
+                is_matched,
+                matched_profile_ids: matched_profile_ids.to_vec(),
+                notification_state,
+                detail_status: sj.detail_status,
+                detail_fetched_at,
+                detail_last_attempt_at,
+                detail_error: sj.detail_error.clone(),
+            },
+            true,
+        ))
     }
 
     /// Single mandated `DesktopStore` write helper that recomputes `search_text_norm` whenever
@@ -488,20 +834,7 @@ impl DesktopStore {
         external_id: &str,
     ) -> Result<Option<DesktopJob>, StorageError> {
         let conn = self.conn.lock().expect("desktop db mutex poisoned");
-        conn.query_row(
-            "SELECT id, server_seq_id, source, platform, external_id, title, description, url,
-                    budget_min, budget_max, currency, budget_raw, category, skills_json,
-                    offers_count, project_type, renew_every, renew_raw,
-                    duration_raw, duration_days, project_status, client_metrics_json,
-                    posted_at, posted_raw, scraped_at,
-                    is_read, is_bookmarked, is_applied, is_hidden,
-                    is_matched, matched_profile_ids_json, notification_state
-             FROM jobs WHERE platform = ?1 AND external_id = ?2",
-            params![platform.as_str(), external_id],
-            row_to_desktop_job,
-        )
-        .optional()
-        .map_err(StorageError::from)
+        get_desktop_job_conn(&conn, platform, external_id)
     }
 
     pub fn all_jobs_for_dry_run(&self) -> Result<Vec<ScrapedJob>, StorageError> {
@@ -1307,6 +1640,50 @@ fn migrate_v5_to_v6(conn: &mut Connection) -> Result<(), StorageError> {
     Ok(())
 }
 
+/// Additive transactional migration `v6 -> v7` (#29, ADR 0001 Shared Contract #3).
+/// Adds `detail_status`, `detail_fetched_at`, `detail_last_attempt_at`, and `detail_error`
+/// to `jobs`, backfilling non-empty descriptions as `'ready'` and empty/uncertain rows as
+/// `'failed'` without setting `detail_last_attempt_at` (so manual retry is never blocked).
+fn migrate_v6_to_v7(conn: &mut Connection) -> Result<(), StorageError> {
+    let version: i64 = conn.query_row("PRAGMA user_version;", [], |r| r.get(0))?;
+    if version >= 7 {
+        return Ok(());
+    }
+
+    let tx = conn.transaction()?;
+    for (col, sql) in [
+        (
+            "detail_status",
+            "ALTER TABLE jobs ADD COLUMN detail_status TEXT NOT NULL DEFAULT 'ready'",
+        ),
+        (
+            "detail_fetched_at",
+            "ALTER TABLE jobs ADD COLUMN detail_fetched_at TEXT",
+        ),
+        (
+            "detail_last_attempt_at",
+            "ALTER TABLE jobs ADD COLUMN detail_last_attempt_at TEXT",
+        ),
+        (
+            "detail_error",
+            "ALTER TABLE jobs ADD COLUMN detail_error TEXT",
+        ),
+    ] {
+        ensure_column(&tx, "jobs", col, sql)?;
+    }
+    tx.execute(
+        "UPDATE jobs
+         SET detail_status = CASE
+             WHEN TRIM(COALESCE(description, '')) <> '' THEN 'ready'
+             ELSE 'failed'
+         END",
+        [],
+    )?;
+    tx.pragma_update(None, "user_version", 7_i64)?;
+    tx.commit()?;
+    Ok(())
+}
+
 fn update_job_searchable_text_conn(
     conn: &Connection,
     job_id: i64,
@@ -1321,6 +1698,28 @@ fn update_job_searchable_text_conn(
         params![title, description, skills_json, search_text_norm, job_id],
     )?;
     Ok(changed > 0)
+}
+
+fn get_desktop_job_conn(
+    conn: &Connection,
+    platform: Platform,
+    external_id: &str,
+) -> Result<Option<DesktopJob>, StorageError> {
+    conn.query_row(
+        "SELECT id, server_seq_id, source, platform, external_id, title, description, url,
+                budget_min, budget_max, currency, budget_raw, category, skills_json,
+                offers_count, project_type, renew_every, renew_raw,
+                duration_raw, duration_days, project_status, client_metrics_json,
+                posted_at, posted_raw, scraped_at,
+                is_read, is_bookmarked, is_applied, is_hidden,
+                is_matched, matched_profile_ids_json, notification_state,
+                detail_status, detail_fetched_at, detail_last_attempt_at, detail_error
+         FROM jobs WHERE platform = ?1 AND external_id = ?2",
+        params![platform.as_str(), external_id],
+        row_to_desktop_job,
+    )
+    .optional()
+    .map_err(StorageError::from)
 }
 
 fn query_jobs_conn(
@@ -1378,7 +1777,8 @@ fn query_jobs_conn(
                 duration_raw, duration_days, project_status, client_metrics_json,
                 posted_at, posted_raw, scraped_at,
                 is_read, is_bookmarked, is_applied, is_hidden,
-                is_matched, matched_profile_ids_json, notification_state
+                is_matched, matched_profile_ids_json, notification_state,
+                detail_status, detail_fetched_at, detail_last_attempt_at, detail_error
          FROM jobs
          {where_sql}
          ORDER BY COALESCE(posted_at, scraped_at) DESC, id DESC
@@ -1552,6 +1952,16 @@ fn row_to_desktop_job(r: &rusqlite::Row<'_>) -> rusqlite::Result<DesktopJob> {
     let is_matched: i64 = r.get(29)?;
     let matched_json: String = r.get(30)?;
     let notif_str: String = r.get(31)?;
+    let description: String = r.get(6)?;
+    let detail_status_raw: Option<String> = r.get(32)?;
+    let detail_status = detail_status_raw
+        .as_deref()
+        .and_then(|s| DetailFetchStatus::from_str(s).ok())
+        .unwrap_or(if description.trim().is_empty() {
+            DetailFetchStatus::Failed
+        } else {
+            DetailFetchStatus::Ready
+        });
 
     Ok(DesktopJob {
         id: r.get(0)?,
@@ -1561,7 +1971,7 @@ fn row_to_desktop_job(r: &rusqlite::Row<'_>) -> rusqlite::Result<DesktopJob> {
             platform: Platform::from_str(&platform_str).unwrap_or(Platform::Mostaql),
             external_id: r.get(4)?,
             title: r.get(5)?,
-            description: r.get(6)?,
+            description,
             url: r.get(7)?,
             budget_min: r.get(8)?,
             budget_max: r.get(9)?,
@@ -1589,6 +1999,10 @@ fn row_to_desktop_job(r: &rusqlite::Row<'_>) -> rusqlite::Result<DesktopJob> {
         matched_profile_ids: serde_json::from_str(&matched_json).unwrap_or_default(),
         notification_state: NotificationState::from_str(&notif_str)
             .unwrap_or(NotificationState::NotMatched),
+        detail_status,
+        detail_fetched_at: parse_dt(r.get(33)?),
+        detail_last_attempt_at: parse_dt(r.get(34)?),
+        detail_error: r.get(35)?,
     })
 }
 

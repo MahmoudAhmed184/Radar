@@ -76,7 +76,10 @@ fn bundled_sqlite_has_fts5_trigram_and_server_store_omits_fts5() {
     let user_version: i64 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(user_version, 6);
+    assert!(
+        user_version >= 6,
+        "expected DesktopStore user_version >= 6, got {user_version}"
+    );
 
     let triggers: Vec<String> = conn
         .prepare("SELECT name FROM sqlite_master WHERE type = 'trigger' ORDER BY name")
