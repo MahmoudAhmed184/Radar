@@ -418,7 +418,7 @@ pub fn apply_split_segment_skin(mut skin: ButtonSkin, palette: SplitButtonPalett
 }
 
 /// Shared unified split button shell (`[ main | chevron ]`) inside one rounded container.
-/// Reused by **Prefill** (`SplitButtonPalette::success`) and **Prompt** (`SplitButtonPalette::neutral`).
+/// Used by **Prefill** (`SplitButtonPalette::success`).
 pub fn split_button_shell(
     container_key: &'static str,
     main_el: El,

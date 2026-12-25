@@ -67,7 +67,7 @@ fn inbox_draft_button_composer_switcher_examples_and_save_to_submitted_dialog() 
     };
     let mut state = init_demo();
     let now = Utc::now();
-    // Add a second draft on job 1 so the draft switcher renders.
+    // Add a second draft on job 1 to verify Propose opens the latest draft without showing a draft switcher.
     state.all_drafts.push(ProposalDraft {
         id: 2,
         job_id: Some(1),
@@ -111,12 +111,15 @@ fn inbox_draft_button_composer_switcher_examples_and_save_to_submitted_dialog() 
     tap(&mut rt, "propose-btn");
     assert!(rt.state.composer.is_some());
     assert_eq!(rt.state.composer.as_ref().unwrap().draft_id, Some(2));
-    assert!(has_elem(&rt, "composer-draft-switcher"));
-    assert!(has_elem(&rt, "composer-draft-tab-1"));
-    assert!(has_elem(&rt, "composer-draft-tab-2"));
+    assert!(!has_elem(&rt, "composer-draft-switcher"));
+    assert!(!has_elem(&rt, "composer-draft-tab-1"));
+    assert!(!has_elem(&rt, "composer-draft-tab-2"));
+    assert!(!has_elem(&rt, "composer-new-draft-btn"));
     assert!(has_elem(&rt, "composer-bid-input"));
     assert!(has_elem(&rt, "composer-days-input"));
     assert!(has_elem(&rt, "composer-estimate-btn"));
+    assert!(has_elem(&rt, "composer-calculate-btn"));
+    assert!(has_elem(&rt, "composer-target-select-trigger"));
     assert!(has_elem(&rt, "composer-generate-btn"));
     assert!(has_elem(&rt, "composer-prefill-btn"));
 
@@ -130,6 +133,32 @@ fn inbox_draft_button_composer_switcher_examples_and_save_to_submitted_dialog() 
             .bid_input
             .text
             .is_empty()
+    );
+
+    // Calculate uses Settings -> Prefill formula strictly.
+    let job_snapshot = rt
+        .state
+        .jobs
+        .iter()
+        .find(|j| j.id == 1)
+        .unwrap()
+        .job
+        .clone();
+    rt.state.prefill_settings.price_position_pct = 100;
+    rt.state.prefill_settings.extra_days = 5;
+    let expected = radar_core::compute_prefill_numbers(
+        &job_snapshot,
+        rt.state.prefill_settings,
+        radar_core::PrefillFormLimits::default(),
+    );
+    tap(&mut rt, "composer-calculate-btn");
+    assert_eq!(
+        rt.state.composer.as_ref().unwrap().bid_input.text,
+        expected.bid_usd.unwrap().to_string()
+    );
+    assert_eq!(
+        rt.state.composer.as_ref().unwrap().days_input.text,
+        expected.delivery_days.unwrap().to_string()
     );
 
     // Switching mode to Direct Gemini API updates the composer mode cleanly.

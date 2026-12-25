@@ -22,8 +22,6 @@ pub(crate) struct RenderedJobPrompt {
     pub system: String,
     pub user: String,
     pub bridge_text: String,
-    pub bridge_original_chars: usize,
-    pub bridge_was_truncated: bool,
 }
 
 fn parse_composer_opt_bid(raw: &str) -> Result<Option<f64>, String> {
@@ -98,8 +96,6 @@ impl AppState {
             system: rendered.system,
             user: rendered.user,
             bridge_text: bridge.text,
-            bridge_original_chars: bridge.original_chars,
-            bridge_was_truncated: bridge.was_truncated,
         }
     }
 
@@ -346,8 +342,6 @@ impl AppState {
             generating: false,
             in_flight_seq: None,
             preview_prompt: String::new(),
-            preview_original_chars: 0,
-            preview_was_truncated: false,
         });
         self.recompute_composer_preview();
     }
@@ -416,6 +410,50 @@ impl AppState {
             },
             None,
         );
+    }
+
+    /// Calculates Bid (USD) and Delivery (days) using the exact formula from Settings → Prefill
+    /// (with no midpoint or raw-duration fallback).
+    pub fn calculate_composer_offer(&mut self) {
+        let Some(job_id) = self.composer.as_ref().map(|c| c.job_id) else {
+            return;
+        };
+        let Some(job) = self.jobs.iter().find(|j| j.id == job_id).cloned() else {
+            return;
+        };
+        let computed = compute_prefill_numbers(
+            &job.job,
+            self.prefill_settings,
+            PrefillFormLimits::default(),
+        );
+        let mut updated = false;
+        if let Some(comp) = self.composer.as_mut() {
+            if let Some(bid) = computed.bid_usd {
+                comp.bid_input = TextEdit::new(bid.to_string());
+                updated = true;
+            }
+            if let Some(days) = computed.delivery_days {
+                comp.days_input = TextEdit::new(days.to_string());
+                updated = true;
+            }
+        }
+        let msg = if updated {
+            "Calculated from Prefill settings".to_string()
+        } else {
+            let mut reasons = Vec::new();
+            if let Some(r) = computed.bid_skip_reason {
+                reasons.push(r.to_string());
+            }
+            if let Some(r) = computed.duration_skip_reason {
+                reasons.push(r.to_string());
+            }
+            if reasons.is_empty() {
+                "Nothing to calculate with Prefill formula".to_string()
+            } else {
+                format!("Cannot calculate: {}", reasons.join("; "))
+            }
+        };
+        self.push_toast(msg, None);
     }
 
     /// Saves the unified Propose draft (proposal text, bid, delivery days) and dispatches
@@ -549,18 +587,6 @@ impl AppState {
         self.composer = None;
     }
 
-    pub fn select_composer_draft(&mut self, draft_id: i64) {
-        if let Some(job_id) = self.composer.as_ref().map(|c| c.job_id) {
-            self.open_composer_inner(job_id, Some(draft_id));
-        }
-    }
-
-    pub fn start_new_composer_draft(&mut self) {
-        if let Some(job_id) = self.composer.as_ref().map(|c| c.job_id) {
-            self.open_composer_inner(job_id, None);
-        }
-    }
-
     pub fn set_composer_mode(&mut self, mode: ExecutionMode) {
         if let Some(c) = self.composer.as_mut() {
             c.mode = mode;
@@ -609,8 +635,6 @@ impl AppState {
         };
         if let Some(c) = self.composer.as_mut() {
             c.preview_prompt = rendered.bridge_text;
-            c.preview_original_chars = rendered.bridge_original_chars;
-            c.preview_was_truncated = rendered.bridge_was_truncated;
         }
     }
 

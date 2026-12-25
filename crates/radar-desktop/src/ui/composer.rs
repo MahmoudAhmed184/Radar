@@ -4,8 +4,8 @@ use radar_core::{BridgeTarget, ExecutionMode};
 use rune::{Direction, El, ScrollSpec, Tx, col, el, icon, row, spacer, text};
 use rune_kit::{
     Button, ButtonVariant, Checkbox, ControlSize, Dialog, Divider, IconButton, IconButtonVariant,
-    Kit, ScrollBar, SegmentedControl, Select, SelectAppearance, SelectOption, Spinner, Switch,
-    TextArea, TextInput,
+    Kit, Placement, ScrollBar, SegmentedControl, Select, SelectAppearance, SelectOption, Spinner,
+    Switch, TextArea, TextInput,
 };
 use rune_theme_opencode::icons as ic;
 
@@ -66,9 +66,9 @@ fn target_select(s: &AppState, comp: &ProposalComposerState, k: &Kit, layer: &mu
         .map(|t| SelectOption::new(t.as_str(), t.display_name()));
     Select::options("composer-target-select", opts)
         .label("Chat provider")
-        .appearance(SelectAppearance::Field)
-        .control_size(ControlSize::Small)
-        .width(104.0)
+        .appearance(SelectAppearance::Inline)
+        .control_size(ControlSize::Regular)
+        .placement(Placement::TopEnd)
         .current(Some(comp.bridge_target.as_str()))
         .open_state(&s.composer_target_select, |st: &mut AppState| {
             &mut st.composer_target_select
@@ -84,12 +84,12 @@ fn target_select(s: &AppState, comp: &ProposalComposerState, k: &Kit, layer: &mu
 }
 
 /// Unified **Propose** modal (R2 layout, sized identically to Settings & Filter profile modals):
-/// - Header: platform badge + `Propose` + compact draft switcher pills + top-right close `×`.
+/// - Header: platform badge + `Propose` + top-right close `×`.
 /// - Job title strip (`Direction::Auto`).
-/// - Offer row: editable `Bid (USD)`, `Delivery (days)`, and plain `Estimate` button.
+/// - Offer row: editable `Bid (USD)`, `Delivery (days)`, plain `Estimate`, and `Calculate` (Prefill formula).
 /// - Single-row source bar: `Browser bridge | Gemini API` toggle left, `Template` & `Persona` right.
 /// - Growing unified editor box: borderless `TextArea` + thin bottom bar with icon-only Copy,
-///   char count, IDE-style provider dropdown (in Browser bridge mode), and dead-centered icon-only Generate button.
+///   char count, inline borderless provider selector (in Browser bridge mode), and dead-centered icon-only Generate button.
 /// - Footer: `Style bids` toggle switch left, clean `Prefill` CTA right (consistent `CIRCLE_CHECK` icon).
 /// - Non-empty drafts auto-save silently on close or prefill.
 pub fn build_dialog(s: &AppState, k: &Kit, win_w: f32, win_h: f32, layer: &mut Vec<El>) {
@@ -98,10 +98,8 @@ pub fn build_dialog(s: &AppState, k: &Kit, win_w: f32, win_h: f32, layer: &mut V
     };
     let (modal_w, modal_h) = primary_modal_size(win_w, win_h);
     let pill_k = pill_kit(k, 26.0, 11.0);
-    let job_drafts = s.drafts_for_job(comp.job_id);
 
-    // Header with compact draft switcher and top-right close button.
-    let mut title_row = row()
+    let title_row = row()
         .gap(8.0)
         .center_y()
         .child(platform_tile(comp.platform, 18.0, k))
@@ -111,42 +109,6 @@ pub fn build_dialog(s: &AppState, k: &Kit, win_w: f32, win_h: f32, layer: &mut V
                 .color(k.c.text_base)
                 .single_line(),
         );
-    if !job_drafts.is_empty() {
-        let mut pills = row()
-            .key("composer-draft-switcher")
-            .pl(4.0)
-            .gap(4.0)
-            .center_y();
-        for (idx, d) in job_drafts.iter().enumerate() {
-            let did = d.id;
-            let active = comp.draft_id == Some(did);
-            pills = pills.child(
-                Button::new(format!("Draft #{}", idx + 1))
-                    .variant(if active {
-                        ButtonVariant::Neutral
-                    } else {
-                        ButtonVariant::GhostMuted
-                    })
-                    .control_size(ControlSize::Mini)
-                    .pressed(active)
-                    .on_press(move |st: &mut AppState| st.select_composer_draft(did))
-                    .build(k)
-                    .key(format!("composer-draft-tab-{did}")),
-            );
-        }
-        pills = pills.child(
-            IconButton::new(&ic::PLUS)
-                .variant(IconButtonVariant::Ghost)
-                .control_size(ControlSize::Mini)
-                .side(22.0)
-                .label("New draft")
-                .help("Start a new draft")
-                .on_press(|st: &mut AppState| st.start_new_composer_draft())
-                .build(k)
-                .key("composer-new-draft-btn"),
-        );
-        title_row = title_row.child(pills);
-    }
 
     let header = row()
         .w_full()
@@ -266,14 +228,28 @@ pub fn build_dialog(s: &AppState, k: &Kit, win_w: f32, win_h: f32, layer: &mut V
                 .gap(5.0)
                 .child(text(" ").font(k.ty.small_medium))
                 .child(
-                    Button::new("Estimate")
-                        .variant(ButtonVariant::Neutral)
-                        .control_size(ControlSize::Regular)
-                        .help("Fill bid and delivery days from job budget and duration")
-                        .on_press(|st: &mut AppState| st.estimate_composer_offer())
-                        .build(k)
-                        .key("composer-estimate-btn"),
-                ),
+                row()
+                    .gap(8.0)
+                    .center_y()
+                    .child(
+                        Button::new("Estimate")
+                            .variant(ButtonVariant::Neutral)
+                            .control_size(ControlSize::Regular)
+                            .help("Fill bid and delivery days from job budget and duration")
+                            .on_press(|st: &mut AppState| st.estimate_composer_offer())
+                            .build(k)
+                            .key("composer-estimate-btn"),
+                    )
+                    .child(
+                        Button::new("Calculate")
+                            .variant(ButtonVariant::Neutral)
+                            .control_size(ControlSize::Regular)
+                            .help("Calculate bid and delivery days from Settings → Prefill formula")
+                            .on_press(|st: &mut AppState| st.calculate_composer_offer())
+                            .build(k)
+                            .key("composer-calculate-btn"),
+                    ),
+            ),
         );
 
     // Row 2: Single-row source bar — Mode pill left, Template & Persona dropdowns right.

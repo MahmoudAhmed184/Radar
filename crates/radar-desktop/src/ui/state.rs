@@ -269,8 +269,6 @@ pub struct ProposalComposerState {
     pub generating: bool,
     pub in_flight_seq: Option<u64>,
     pub preview_prompt: String,
-    pub preview_original_chars: usize,
-    pub preview_was_truncated: bool,
 }
 
 /// Captured metadata for an active `Propose` generation (#35, ADR 0001).
