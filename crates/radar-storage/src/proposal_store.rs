@@ -329,18 +329,91 @@ fn migrate_v1_to_v2(conn: &mut Connection) -> Result<(), StorageError> {
     Ok(())
 }
 
+fn is_unique_constraint(err: &rusqlite::Error) -> bool {
+    matches!(
+        err,
+        rusqlite::Error::SqliteFailure(inner, _)
+            if inner.extended_code.get() == rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE
+                || inner.code == rusqlite::ErrorCode::ConstraintViolation
+    )
+}
+
+fn map_prompt_unique_err(err: rusqlite::Error, msg: &'static str) -> StorageError {
+    if is_unique_constraint(&err) {
+        StorageError::Validation(msg.to_string())
+    } else {
+        StorageError::Sqlite(err)
+    }
+}
+
+/// Ensures `idx_system_prompts_name_nocase` and `idx_system_prompts_single_default` exist (#21).
+pub(crate) fn migrate_v13_to_v14(conn: &mut Connection) -> Result<(), StorageError> {
+    let version: i64 = conn.query_row("PRAGMA user_version;", [], |r| r.get(0))?;
+    if version >= 14 {
+        return Ok(());
+    }
+    let tx = conn.transaction()?;
+    // Guard against legacy multi-default rows before adding the partial unique index.
+    let first_default: Option<i64> = tx
+        .query_row(
+            "SELECT id FROM system_prompts WHERE is_default = 1 ORDER BY id ASC LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(keep_id) = first_default {
+        tx.execute(
+            "UPDATE system_prompts SET is_default = 0 WHERE is_default = 1 AND id != ?1",
+            params![keep_id],
+        )?;
+    }
+    tx.execute_batch(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_system_prompts_single_default
+             ON system_prompts(is_default) WHERE is_default = 1;
+         CREATE UNIQUE INDEX IF NOT EXISTS idx_system_prompts_name_nocase
+             ON system_prompts(name COLLATE NOCASE);",
+    )?;
+    tx.pragma_update(None, "user_version", 14_i64)?;
+    tx.commit()?;
+    Ok(())
+}
+
 fn seed_default_prompts_conn(conn: &Connection) -> Result<usize, StorageError> {
     let now = now_utc_str();
     let mut inserted = 0usize;
 
-    inserted += conn.execute(
-        "INSERT OR IGNORE INTO system_prompts (name, prompt_text, is_default, updated_at)
-         VALUES (?1, ?2, 1, ?3)",
-        params![DEFAULT_SYSTEM_PROMPT_NAME, DEFAULT_SYSTEM_PROMPT_TEXT, now],
-    )?;
+    // Only set the starter system prompt as default if no default currently exists (#21).
+    let has_default: bool = conn
+        .query_row(
+            "SELECT 1 FROM system_prompts WHERE is_default = 1 LIMIT 1",
+            [],
+            |r| r.get::<_, i64>(0),
+        )
+        .optional()?
+        .is_some();
+    let sys_exists: bool = conn
+        .query_row(
+            "SELECT 1 FROM system_prompts WHERE name = ?1 COLLATE NOCASE LIMIT 1",
+            params![DEFAULT_SYSTEM_PROMPT_NAME],
+            |r| r.get::<_, i64>(0),
+        )
+        .optional()?
+        .is_some();
+    if !sys_exists {
+        inserted += conn.execute(
+            "INSERT INTO system_prompts (name, prompt_text, is_default, updated_at)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![
+                DEFAULT_SYSTEM_PROMPT_NAME,
+                DEFAULT_SYSTEM_PROMPT_TEXT,
+                i64::from(!has_default),
+                now
+            ],
+        )?;
+    }
     let sys_id: Option<i64> = conn
         .query_row(
-            "SELECT id FROM system_prompts WHERE name = ?1 LIMIT 1",
+            "SELECT id FROM system_prompts WHERE name = ?1 COLLATE NOCASE LIMIT 1",
             params![DEFAULT_SYSTEM_PROMPT_NAME],
             |r| r.get(0),
         )
@@ -354,11 +427,21 @@ fn seed_default_prompts_conn(conn: &Connection) -> Result<usize, StorageError> {
             DEFAULT_CLARIFYING_TEMPLATE_BODY,
         ),
     ] {
-        inserted += conn.execute(
-            "INSERT OR IGNORE INTO prompt_templates (name, category, body, system_prompt_id, updated_at)
-             VALUES (?1, NULL, ?2, ?3, ?4)",
-            params![name, body, sys_id, now],
-        )?;
+        let tpl_exists: bool = conn
+            .query_row(
+                "SELECT 1 FROM prompt_templates WHERE name = ?1 COLLATE NOCASE LIMIT 1",
+                params![name],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()?
+            .is_some();
+        if !tpl_exists {
+            inserted += conn.execute(
+                "INSERT INTO prompt_templates (name, category, body, system_prompt_id, updated_at)
+                 VALUES (?1, NULL, ?2, ?3, ?4)",
+                params![name, body, sys_id, now],
+            )?;
+        }
     }
     Ok(inserted)
 }
@@ -527,23 +610,39 @@ impl DesktopStore {
         prompt_text: &str,
         is_default: bool,
     ) -> Result<SystemPrompt, StorageError> {
+        let name = name.trim();
+        let prompt_text = prompt_text.trim();
+        if name.is_empty() {
+            return Err(StorageError::Validation(
+                "System prompt name is required.".into(),
+            ));
+        }
+        if prompt_text.is_empty() {
+            return Err(StorageError::Validation(
+                "System prompt instructions are required.".into(),
+            ));
+        }
         let mut conn = self.conn.lock().expect("desktop db mutex poisoned");
         let tx = conn.transaction()?;
         if is_default {
-            tx.execute("UPDATE system_prompts SET is_default = 0", [])?;
+            tx.execute(
+                "UPDATE system_prompts SET is_default = 0 WHERE is_default = 1",
+                [],
+            )?;
         }
         let now = now_utc_str();
         tx.execute(
             "INSERT INTO system_prompts (name, prompt_text, is_default, updated_at)
              VALUES (?1, ?2, ?3, ?4)",
-            params![name.trim(), prompt_text.trim(), is_default as i64, now],
-        )?;
+            params![name, prompt_text, is_default as i64, now],
+        )
+        .map_err(|e| map_prompt_unique_err(e, "A system prompt with that name already exists."))?;
         let id = tx.last_insert_rowid();
         tx.commit()?;
         Ok(SystemPrompt {
             id,
-            name: name.trim().to_string(),
-            prompt_text: prompt_text.trim().to_string(),
+            name: name.to_string(),
+            prompt_text: prompt_text.to_string(),
             is_default,
             updated_at: parse_dt(Some(now)).unwrap_or_else(Utc::now),
         })
@@ -556,16 +655,40 @@ impl DesktopStore {
         prompt_text: &str,
         is_default: bool,
     ) -> Result<(), StorageError> {
+        let name = name.trim();
+        let prompt_text = prompt_text.trim();
+        if name.is_empty() {
+            return Err(StorageError::Validation(
+                "System prompt name is required.".into(),
+            ));
+        }
+        if prompt_text.is_empty() {
+            return Err(StorageError::Validation(
+                "System prompt instructions are required.".into(),
+            ));
+        }
         let mut conn = self.conn.lock().expect("desktop db mutex poisoned");
         let tx = conn.transaction()?;
         if is_default {
-            tx.execute("UPDATE system_prompts SET is_default = 0", [])?;
+            tx.execute(
+                "UPDATE system_prompts SET is_default = 0 WHERE is_default = 1 AND id != ?1",
+                params![id],
+            )?;
         }
         let now = now_utc_str();
-        tx.execute(
-            "UPDATE system_prompts SET name = ?1, prompt_text = ?2, is_default = ?3, updated_at = ?4 WHERE id = ?5",
-            params![name.trim(), prompt_text.trim(), is_default as i64, now, id],
-        )?;
+        let changed = tx
+            .execute(
+                "UPDATE system_prompts SET name = ?1, prompt_text = ?2, is_default = ?3, updated_at = ?4 WHERE id = ?5",
+                params![name, prompt_text, is_default as i64, now, id],
+            )
+            .map_err(|e| {
+                map_prompt_unique_err(e, "A system prompt with that name already exists.")
+            })?;
+        if changed == 0 {
+            return Err(StorageError::NotFound(format!(
+                "System prompt {id} not found."
+            )));
+        }
         tx.commit()?;
         Ok(())
     }
@@ -573,17 +696,48 @@ impl DesktopStore {
     pub fn set_default_system_prompt(&self, id: i64) -> Result<(), StorageError> {
         let mut conn = self.conn.lock().expect("desktop db mutex poisoned");
         let tx = conn.transaction()?;
-        tx.execute("UPDATE system_prompts SET is_default = 0", [])?;
+        // Two-step update avoids partial unique index violations during row scan (#21).
         tx.execute(
+            "UPDATE system_prompts SET is_default = 0 WHERE is_default = 1",
+            [],
+        )?;
+        let updated = tx.execute(
             "UPDATE system_prompts SET is_default = 1, updated_at = ?1 WHERE id = ?2",
             params![now_utc_str(), id],
         )?;
+        if updated == 0 {
+            // Returning without commit rolls back clearing the existing default.
+            return Err(StorageError::NotFound(format!(
+                "System prompt {id} not found."
+            )));
+        }
         tx.commit()?;
         Ok(())
     }
 
     pub fn delete_system_prompt(&self, id: i64) -> Result<(), StorageError> {
         let conn = self.conn.lock().expect("desktop db mutex poisoned");
+        let is_default: Option<bool> = conn
+            .query_row(
+                "SELECT is_default != 0 FROM system_prompts WHERE id = ?1",
+                params![id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match is_default {
+            None => {
+                return Err(StorageError::NotFound(format!(
+                    "System prompt {id} not found."
+                )));
+            }
+            Some(true) => {
+                return Err(StorageError::Validation(
+                    "Cannot delete the active default system prompt. Mark another system prompt as default first."
+                        .into(),
+                ));
+            }
+            Some(false) => {}
+        }
         conn.execute("DELETE FROM system_prompts WHERE id = ?1", params![id])?;
         Ok(())
     }
@@ -618,18 +772,33 @@ impl DesktopStore {
         body: &str,
         system_prompt_id: Option<i64>,
     ) -> Result<PromptTemplate, StorageError> {
+        let name = name.trim();
+        let body = body.trim();
+        if name.is_empty() {
+            return Err(StorageError::Validation(
+                "Template name is required.".into(),
+            ));
+        }
+        if body.is_empty() {
+            return Err(StorageError::Validation(
+                "Template body is required.".into(),
+            ));
+        }
         let conn = self.conn.lock().expect("desktop db mutex poisoned");
         let norm_cat = category.map(str::trim).filter(|c| !c.is_empty());
         let now = now_utc_str();
         conn.execute(
             "INSERT INTO prompt_templates (name, category, body, system_prompt_id, updated_at)
              VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![name.trim(), norm_cat, body, system_prompt_id, now],
-        )?;
+            params![name, norm_cat, body, system_prompt_id, now],
+        )
+        .map_err(|e| {
+            map_prompt_unique_err(e, "A prompt template with that name already exists.")
+        })?;
         let id = conn.last_insert_rowid();
         Ok(PromptTemplate {
             id,
-            name: name.trim().to_string(),
+            name: name.to_string(),
             category: norm_cat.map(ToOwned::to_owned),
             body: body.to_string(),
             system_prompt_id,
@@ -645,21 +814,35 @@ impl DesktopStore {
         body: &str,
         system_prompt_id: Option<i64>,
     ) -> Result<(), StorageError> {
+        let name = name.trim();
+        let body = body.trim();
+        if name.is_empty() {
+            return Err(StorageError::Validation(
+                "Template name is required.".into(),
+            ));
+        }
+        if body.is_empty() {
+            return Err(StorageError::Validation(
+                "Template body is required.".into(),
+            ));
+        }
         let conn = self.conn.lock().expect("desktop db mutex poisoned");
         let norm_cat = category.map(str::trim).filter(|c| !c.is_empty());
-        conn.execute(
-            "UPDATE prompt_templates
-             SET name = ?1, category = ?2, body = ?3, system_prompt_id = ?4, updated_at = ?5
-             WHERE id = ?6",
-            params![
-                name.trim(),
-                norm_cat,
-                body,
-                system_prompt_id,
-                now_utc_str(),
-                id
-            ],
-        )?;
+        let changed = conn
+            .execute(
+                "UPDATE prompt_templates
+                 SET name = ?1, category = ?2, body = ?3, system_prompt_id = ?4, updated_at = ?5
+                 WHERE id = ?6",
+                params![name, norm_cat, body, system_prompt_id, now_utc_str(), id],
+            )
+            .map_err(|e| {
+                map_prompt_unique_err(e, "A prompt template with that name already exists.")
+            })?;
+        if changed == 0 {
+            return Err(StorageError::NotFound(format!(
+                "Prompt template {id} not found."
+            )));
+        }
         Ok(())
     }
 
