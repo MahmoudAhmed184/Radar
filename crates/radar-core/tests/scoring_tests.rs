@@ -94,6 +94,39 @@ fn mostaql_client_card_parses_all_five_metrics_and_not_calculated_semantics() {
 }
 
 #[test]
+fn mostaql_detail_counts_rendered_bids_below_public_cap() {
+    let mut bids_html = String::new();
+    for id in 1..=12 {
+        bids_html.push_str(&format!(
+            r#"<div class="bid list-group-item" data-bid-item="{id}"></div>"#
+        ));
+    }
+    // Duplicate ID must not double-count.
+    bids_html.push_str(r#"<div class="bid list-group-item" data-bid-item="1"></div>"#);
+    let html = format!(
+        r#"<!doctype html><html lang="ar" dir="rtl"><body>
+            <div id="project-meta-panel">
+                <div class="meta-row"><div class="meta-label">حالة المشروع</div><div class="meta-value"><bdi class="label label-prj-open">مفتوح</bdi></div></div>
+            </div>
+            <div id="bidsCollection-panel">{bids_html}</div>
+        </body></html>"#
+    );
+    let detail = parser_for(Platform::Mostaql).parse_detail(&html);
+    assert_eq!(detail.offers_count, Some(12));
+
+    // At the 50-bid public DOM cap, leave offers_count None so >50-bid jobs are never lowered to 50.
+    let mut capped_html = String::new();
+    for id in 1..=50 {
+        capped_html.push_str(&format!(
+            r#"<div class="bid list-group-item" data-bid-item="{id}"></div>"#
+        ));
+    }
+    let capped = format!(r#"<div id="bidsCollection-panel">{capped_html}</div>"#);
+    let capped_detail = parser_for(Platform::Mostaql).parse_detail(&capped);
+    assert_eq!(capped_detail.offers_count, None);
+}
+
+#[test]
 fn stage1_three_state_toggles_and_fail_closed_guardrails() {
     let now = utc(2026, 12, 25, 12, 0, 0);
     let profile = FreelancerProfile {

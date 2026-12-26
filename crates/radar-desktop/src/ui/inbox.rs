@@ -1760,6 +1760,25 @@ fn build_tracking_history_section(
             .key("tracked-check-now-btn")
     };
 
+    let last_poll_label = tracked
+        .last_poll_at
+        .map(|ts| format_relative_time(ts, now_ms).0);
+
+    let mut status_row = row()
+        .w_full()
+        .min_w(0.0)
+        .gap(6.0)
+        .center_y()
+        .child(state_badge);
+    if let Some(when) = last_poll_label {
+        status_row = status_row.child(spacer()).child(
+            text(when)
+                .font(k.ty.small.mono())
+                .color(k.c.text_faint)
+                .single_line(),
+        );
+    }
+
     let mut sec = col()
         .key("tracked-change-history")
         .w_full()
@@ -1771,9 +1790,10 @@ fn build_tracking_history_section(
                 .color(k.c.text_faint)
                 .single_line(),
         )
-        .child(row().w_full().min_w(0.0).center_y().child(state_badge));
+        .child(status_row);
 
-    if events.is_empty() {
+    let visible_events: Vec<&TrackedEvent> = events.iter().take(20).collect();
+    if visible_events.is_empty() {
         sec = sec.child(
             text("No recorded changes yet.")
                 .font(k.ty.small)
@@ -1782,35 +1802,76 @@ fn build_tracking_history_section(
                 .wrap(),
         );
     } else {
-        for (idx, ev) in events.iter().take(20).enumerate() {
+        let mut timeline = col().key("tracked-timeline").w_full().min_w(0.0).pt(2.0);
+        let total = visible_events.len();
+        for (idx, ev) in visible_events.into_iter().enumerate() {
+            let is_last = idx + 1 == total;
+            let is_baseline = ev.event_kind == radar_core::TrackedEventKind::Baseline;
             let (when, _) = format_relative_time(ev.recorded_at, now_ms);
             let line_color = if ev.is_high_signal {
                 accent_orange(k)
             } else {
                 k.c.text_base
             };
-            sec = sec.child(
-                col()
+            let dot = if ev.is_high_signal {
+                status_dot(accent_orange(k), 7.0)
+            } else if is_baseline {
+                el().size(7.0, 7.0)
+                    .radius(3.5)
+                    .border(1.5, k.c.icon_faint)
+                    .a11y_hidden()
+            } else {
+                status_dot(k.c.icon_faint, 7.0)
+            };
+
+            let mut rail_col = col()
+                .w(11.0)
+                .shrink_by(0.0)
+                .items_center()
+                .child(el().h(5.0))
+                .child(dot);
+            if !is_last {
+                rail_col = rail_col.child(
+                    el().w(1.0)
+                        .grow(1.0)
+                        .min_h(10.0)
+                        .mt(3.0)
+                        .fill(k.c.border_muted)
+                        .a11y_hidden(),
+                );
+            }
+
+            let content_col = col()
+                .grow(1.0)
+                .min_w(0.0)
+                .pb(if is_last { 0.0 } else { 10.0 })
+                .gap(2.0)
+                .child(
+                    text(ev.summary_line())
+                        .font(k.ty.small)
+                        .color(line_color)
+                        .w_full()
+                        .wrap()
+                        .dir(Direction::Auto),
+                )
+                .child(
+                    text(when)
+                        .font(k.ty.small.mono())
+                        .color(k.c.text_faint)
+                        .single_line(),
+                );
+
+            timeline = timeline.child(
+                row()
                     .key(format!("tracked-ev-row-{idx}"))
                     .w_full()
                     .min_w(0.0)
-                    .gap(2.0)
-                    .child(
-                        text(when)
-                            .font(k.ty.small.mono())
-                            .color(k.c.text_faint)
-                            .single_line(),
-                    )
-                    .child(
-                        text(ev.summary_line())
-                            .font(k.ty.small)
-                            .color(line_color)
-                            .w_full()
-                            .wrap()
-                            .dir(Direction::Auto),
-                    ),
+                    .gap(8.0)
+                    .child(rail_col)
+                    .child(content_col),
             );
         }
+        sec = sec.child(timeline);
     }
 
     if tracked.is_tracked && tracked.tracking_state != TrackingState::Stopped {

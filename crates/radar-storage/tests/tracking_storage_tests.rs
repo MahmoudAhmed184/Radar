@@ -255,3 +255,64 @@ fn desktop_store_freezes_event_cursor_outside_radar_and_dedups_by_seq() {
     );
     assert_eq!(store.get_sync_state().unwrap().last_event_seq_id, 43);
 }
+
+#[test]
+fn desktop_server_baseline_replaces_optimistic_local_baseline() {
+    let dir = tempdir().unwrap();
+    let store = DesktopStore::open(dir.path().join("desktop.db")).unwrap();
+    let now = Utc::now();
+    let job = sample_job(Platform::Mostaql, "1300906", now);
+    store
+        .insert_incoming_job(
+            &job,
+            JobSource::Server,
+            Some(1),
+            &[],
+            NotificationState::NotMatched,
+        )
+        .unwrap();
+
+    // Optimistic local toggle inserts a NULL-seq baseline event.
+    let (local_tracked, _) = store
+        .set_tracked_local(
+            Platform::Mostaql,
+            "1300906",
+            true,
+            false,
+            Some(TrackedSnapshot::from_job(&job)),
+            now,
+            now,
+            true,
+        )
+        .unwrap();
+    assert_eq!(
+        store
+            .list_tracked_events(Platform::Mostaql, "1300906", 20)
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // Server echoes back the authoritative numbered baseline event -> only ONE row remains.
+    let srv_baseline = TrackedEvent {
+        event_seq_id: 4,
+        platform: Platform::Mostaql,
+        external_id: "1300906".into(),
+        event_kind: TrackedEventKind::Baseline,
+        changed_fields: Vec::new(),
+        is_high_signal: false,
+        snapshot: TrackedSnapshot::from_job(&job),
+        recorded_at: now,
+        job_title: Some(job.title.clone()),
+    };
+    assert!(
+        store
+            .apply_server_tracked_event(Some(&local_tracked), Some(&srv_baseline), true)
+            .unwrap()
+    );
+    let events = store
+        .list_tracked_events(Platform::Mostaql, "1300906", 20)
+        .unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].event_seq_id, 4);
+}

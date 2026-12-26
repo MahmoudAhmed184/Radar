@@ -440,6 +440,7 @@ fn build_toasts(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
         let tid = entry.id;
         let mut toast = Toast::new(format!("toast-{tid}"), entry.options.message.clone())
             .width(380.0)
+            .wrap_title(true)
             .on_close(move |st: &mut AppState| st.dismiss_toast(tid));
         if let Some(undo_id) = entry.options.undo_job_id {
             toast = toast.action(k, "Undo", true, move |st: &mut AppState, _| {

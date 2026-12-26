@@ -1142,9 +1142,20 @@ impl DesktopStore {
         let mut stmt = conn.prepare_cached(
             "SELECT event_seq_id, platform, external_id, event_kind,
                     changed_fields_json, is_high_signal, snapshot_json, recorded_at
-             FROM tracked_events
-             WHERE platform = ?1 AND external_id = ?2
-             ORDER BY local_id DESC
+             FROM tracked_events e
+             WHERE e.platform = ?1 AND e.external_id = ?2
+               AND NOT (
+                   e.event_seq_id IS NULL
+                   AND e.event_kind = 'baseline'
+                   AND EXISTS (
+                       SELECT 1 FROM tracked_events s
+                       WHERE s.platform = e.platform
+                         AND s.external_id = e.external_id
+                         AND s.event_kind = 'baseline'
+                         AND s.event_seq_id IS NOT NULL
+                   )
+               )
+             ORDER BY e.local_id DESC
              LIMIT ?3",
         )?;
         let rows = stmt
@@ -1164,8 +1175,19 @@ impl DesktopStore {
         let mut stmt = conn.prepare_cached(
             "SELECT event_seq_id, platform, external_id, event_kind,
                     changed_fields_json, is_high_signal, snapshot_json, recorded_at
-             FROM tracked_events
-             ORDER BY local_id DESC",
+             FROM tracked_events e
+             WHERE NOT (
+                 e.event_seq_id IS NULL
+                 AND e.event_kind = 'baseline'
+                 AND EXISTS (
+                     SELECT 1 FROM tracked_events s
+                     WHERE s.platform = e.platform
+                       AND s.external_id = e.external_id
+                       AND s.event_kind = 'baseline'
+                       AND s.event_seq_id IS NOT NULL
+                 )
+             )
+             ORDER BY e.local_id DESC",
         )?;
         let rows = stmt
             .query_map([], row_to_tracked_event)?
@@ -1218,6 +1240,18 @@ impl DesktopStore {
             inserted_new = changed > 0;
             if let Some(s) = seq_opt {
                 seq_to_advance = Some(s);
+                // Replace the optimistic local baseline placeholder once the server's
+                // numbered baseline event arrives so "Tracking started" is never duplicated.
+                if ev.event_kind == TrackedEventKind::Baseline {
+                    tx.execute(
+                        "DELETE FROM tracked_events
+                         WHERE platform = ?1
+                           AND external_id = ?2
+                           AND event_kind = 'baseline'
+                           AND event_seq_id IS NULL",
+                        params![ev.platform.as_str(), ev.external_id],
+                    )?;
+                }
             }
         }
 

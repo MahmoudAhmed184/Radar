@@ -76,6 +76,10 @@ static DETAIL_SKILL_SEL: LazyLock<Selector> =
     LazyLock::new(|| selector("a.skill, a.tag, .tags .tag, .skills .tag, .skills a"));
 static DETAIL_TIME_SEL: LazyLock<Selector> =
     LazyLock::new(|| selector("time[itemprop='datePublished'], #project-meta-panel time, time"));
+static DETAIL_BID_ITEM_SEL: LazyLock<Selector> =
+    LazyLock::new(|| selector("#bidsCollection-panel [data-bid-item]"));
+/// Mostaql's public detail page caps rendered bid rows at 50; larger counts are lower bounds.
+const MOSTAQL_DETAIL_BID_CAP: usize = 50;
 
 pub struct MostaqlParser;
 
@@ -352,6 +356,24 @@ impl PlatformParser for MostaqlParser {
             let text = element_text(el);
             if !text.is_empty() && seen_skills.insert(text.to_lowercase()) {
                 detail.skills.push(text);
+            }
+        }
+
+        // Public Mostaql detail pages omit `عدد العروض` from `#project-meta-panel`, so derive
+        // the exact count from rendered bid cards when fewer than the 50-card public DOM cap.
+        if detail.offers_count.is_none() {
+            let mut seen_bids = HashSet::new();
+            for el in doc.select(&DETAIL_BID_ITEM_SEL) {
+                if let Some(id) = el.value().attr("data-bid-item") {
+                    let id = id.trim();
+                    if !id.is_empty() {
+                        seen_bids.insert(id);
+                    }
+                }
+            }
+            let bid_count = seen_bids.len();
+            if (1..MOSTAQL_DETAIL_BID_CAP).contains(&bid_count) {
+                detail.offers_count = Some(bid_count as u32);
             }
         }
 
