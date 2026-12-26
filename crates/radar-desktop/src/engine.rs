@@ -102,7 +102,6 @@ pub enum PlatformSyncOutcome {
 pub enum DetailRefreshRoute {
     Server,
     Local,
-    Unsupported(String),
 }
 
 /// Resolves where a manual Stage 2 detail refresh should execute for `(mode, local_ip_enabled)` (#29).
@@ -123,7 +122,6 @@ pub enum DesktopRefreshOutcome {
     Refreshed(DesktopJob),
     Deferred(DesktopJob),
     Throttled(RefreshCooldown),
-    Unsupported(String),
     Failed {
         status: Option<u16>,
         error: String,
@@ -2005,7 +2003,6 @@ impl DesktopEngine {
         let mode = self.monitoring_mode();
         let local_ip_enabled = self.is_local_ip_enabled(mode, platform);
         match resolve_detail_refresh_route(mode, local_ip_enabled) {
-            DetailRefreshRoute::Unsupported(reason) => DesktopRefreshOutcome::Unsupported(reason),
             DetailRefreshRoute::Server => {
                 self.refresh_job_detail_via_server(platform, external_id)
                     .await

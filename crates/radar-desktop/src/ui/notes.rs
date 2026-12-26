@@ -1,7 +1,7 @@
 use crate::ui::inbox::{format_relative_time, next_relative_wake_ms};
 use crate::ui::state::{AppState, NoteEntryRef, NoteEntrySummary, NoteSaveState};
 use crate::ui::theme::{
-    DETAIL_TITLE, emit_row_key, empty_state, note_save_status_el, platform_tile,
+    DETAIL_TITLE, emit_row_key, empty_state, list_card_shell, note_save_status_el, platform_tile,
 };
 use rune::{Cx, Direction, El, GrowthSpec, ScrollSpec, col, el, row, spacer, text};
 use rune_kit::{
@@ -20,16 +20,6 @@ fn note_list_row(entry: &NoteEntrySummary, selected: bool, when: &str, k: &Kit) 
         .find(|l| !l.is_empty())
         .unwrap_or("")
         .to_string();
-    let bg = if selected {
-        k.c.layer_03
-    } else {
-        rune::Color::TRANSPARENT
-    };
-    let border_color = if selected {
-        k.c.border_muted
-    } else {
-        rune::Color::TRANSPARENT
-    };
 
     let top = row()
         .w_full()
@@ -51,44 +41,36 @@ fn note_list_row(entry: &NoteEntrySummary, selected: bool, when: &str, k: &Kit) 
                 .build(k),
         );
 
-    let card = col()
-        .key(match entry_id {
-            NoteEntryRef::Job(id) => format!("note-row-job-{id}"),
-            NoteEntryRef::Proposal(id) => format!("note-row-sent-{id}"),
-        })
-        .w_full()
-        .min_w(0.0)
-        .px(12.0)
-        .py(9.0)
-        .gap(4.0)
-        .radius(k.radius.lg)
-        .fill(bg)
-        .border(0.5, border_color)
-        .cursor(rune::Cursor::Pointer)
-        .on_press(move |st: &mut AppState| st.select_note_entry(entry_id))
-        .child(top)
-        .child(
-            text(entry.title.clone())
-                .font(k.ty.text_xsmall_medium)
-                .color(k.c.text_base)
-                .w_full()
-                .truncate()
-                .dir(Direction::Auto),
-        )
-        .child(
-            text(snippet)
-                .font(k.ty.small)
-                .color(k.c.text_muted)
-                .w_full()
-                .truncate()
-                .dir(Direction::Auto),
-        );
-
-    if selected {
-        card
-    } else {
-        k.hover_surface(card, bg, k.c.hover, false, true)
-    }
+    list_card_shell(
+        col()
+            .key(match entry_id {
+                NoteEntryRef::Job(id) => format!("note-row-job-{id}"),
+                NoteEntryRef::Proposal(id) => format!("note-row-sent-{id}"),
+            })
+            .px(12.0)
+            .py(9.0)
+            .gap(4.0)
+            .on_press(move |st: &mut AppState| st.select_note_entry(entry_id))
+            .child(top)
+            .child(
+                text(entry.title.clone())
+                    .font(k.ty.text_xsmall_medium)
+                    .color(k.c.text_base)
+                    .w_full()
+                    .truncate()
+                    .dir(Direction::Auto),
+            )
+            .child(
+                text(snippet)
+                    .font(k.ty.small)
+                    .color(k.c.text_muted)
+                    .w_full()
+                    .truncate()
+                    .dir(Direction::Auto),
+            ),
+        selected,
+        k,
+    )
 }
 
 fn save_state_indicator(state: NoteSaveState, is_job: bool, k: &Kit) -> El {
@@ -292,13 +274,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>, k: &Kit, compact: bool) -> El {
                     .control_size(ControlSize::Regular)
                     .label("Open in browser")
                     .help("Open in browser")
-                    .on_press(move |st: &mut AppState| {
-                        if let Err(err) = st.url_launcher.open_url(&url) {
-                            st.push_toast(err, None);
-                        } else {
-                            st.push_toast("Opened in browser", None);
-                        }
-                    })
+                    .on_press(move |st: &mut AppState| st.open_url_with_toast(&url))
                     .build(k)
                     .key("notes-open-external-btn"),
             );

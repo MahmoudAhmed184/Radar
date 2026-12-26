@@ -1,6 +1,9 @@
 use crate::ui::settings::{group_card, section_header, setting_row};
 use crate::ui::state::AppState;
-use crate::ui::theme::{empty_state_card, pill_kit, status_dot, success_color, warning_color};
+use crate::ui::theme::{
+    ConfirmDeleteSpec, confirm_delete_dialog, empty_state_card, pill_kit, status_dot,
+    success_color, warning_color,
+};
 use chrono::{DateTime, Utc};
 use radar_core::{
     ACTIVE_PROMPT_PLACEHOLDERS, BridgeTarget, DEFAULT_GEMINI_BASE_URL, DEFAULT_GEMINI_MODEL_ID,
@@ -1641,39 +1644,22 @@ pub fn build_delete_system_prompt_dialog(s: &AppState, k: &Kit, layer: &mut Vec<
     .w_full()
     .wrap()
     .dir(Direction::Auto);
-
-    let footer = row()
-        .w_full()
-        .gap(8.0)
-        .child(spacer())
-        .child(
-            Button::new("Cancel")
-                .variant(ButtonVariant::Neutral)
-                .on_press(|st: &mut AppState| st.confirm_delete_system_prompt = None)
-                .build(k)
-                .key("confirm-delete-sp-cancel"),
-        )
-        .child(
-            Button::new("Delete")
-                .icon(&ic::TRASH)
-                .variant(ButtonVariant::Danger)
-                .on_press(|st: &mut AppState| st.confirm_delete_system_prompt_now())
-                .build(k)
-                .key("confirm-delete-sp-ok"),
-        );
-
-    Dialog::alert(
-        "confirm-delete-system-prompt",
-        format!("Delete \"{name}\"?"),
-    )
-    .open(true)
-    .width(420.0)
-    .fit()
-    .body_padded(true)
-    .on_close(|st: &mut AppState| st.confirm_delete_system_prompt = None)
-    .child(body)
-    .footer(footer)
-    .build(k, layer);
+    confirm_delete_dialog(
+        ConfirmDeleteSpec {
+            dialog_key: "confirm-delete-system-prompt",
+            title: format!("Delete \"{name}\"?"),
+            width: 420.0,
+            cancel_key: "confirm-delete-sp-cancel",
+            cancel_variant: ButtonVariant::Neutral,
+            confirm_label: "Delete",
+            confirm_key: "confirm-delete-sp-ok",
+        },
+        body,
+        k,
+        layer,
+        |st: &mut AppState| st.confirm_delete_system_prompt = None,
+        |st: &mut AppState| st.confirm_delete_system_prompt_now(),
+    );
 }
 
 /// Confirmation alert before deleting a prompt template (#21).
@@ -1689,37 +1675,20 @@ pub fn build_delete_prompt_template_dialog(s: &AppState, k: &Kit, layer: &mut Ve
     .w_full()
     .wrap()
     .dir(Direction::Auto);
-
-    let footer = row()
-        .w_full()
-        .gap(8.0)
-        .child(spacer())
-        .child(
-            Button::new("Cancel")
-                .variant(ButtonVariant::Neutral)
-                .on_press(|st: &mut AppState| st.confirm_delete_prompt_template = None)
-                .build(k)
-                .key("confirm-delete-tpl-cancel"),
-        )
-        .child(
-            Button::new("Delete")
-                .icon(&ic::TRASH)
-                .variant(ButtonVariant::Danger)
-                .on_press(|st: &mut AppState| st.confirm_delete_prompt_template_now())
-                .build(k)
-                .key("confirm-delete-tpl-ok"),
-        );
-
-    Dialog::alert(
-        "confirm-delete-prompt-template",
-        format!("Delete \"{name}\"?"),
-    )
-    .open(true)
-    .width(420.0)
-    .fit()
-    .body_padded(true)
-    .on_close(|st: &mut AppState| st.confirm_delete_prompt_template = None)
-    .child(body)
-    .footer(footer)
-    .build(k, layer);
+    confirm_delete_dialog(
+        ConfirmDeleteSpec {
+            dialog_key: "confirm-delete-prompt-template",
+            title: format!("Delete \"{name}\"?"),
+            width: 420.0,
+            cancel_key: "confirm-delete-tpl-cancel",
+            cancel_variant: ButtonVariant::Neutral,
+            confirm_label: "Delete",
+            confirm_key: "confirm-delete-tpl-ok",
+        },
+        body,
+        k,
+        layer,
+        |st: &mut AppState| st.confirm_delete_prompt_template = None,
+        |st: &mut AppState| st.confirm_delete_prompt_template_now(),
+    );
 }

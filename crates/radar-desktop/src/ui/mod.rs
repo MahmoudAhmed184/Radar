@@ -17,8 +17,9 @@ pub mod unsaved;
 use crate::engine::ServerConnectionState;
 use crate::ui::state::{AlertDeliveryStatus, AppState, SettingsTab, SidebarView};
 use crate::ui::theme::{
-    bookmark_icon, danger_color, health_dot_color, hollow_status_ring, platform_tile, resolve_dark,
-    status_dot, success_color, track_icon, warning_color,
+    ConfirmDeleteSpec, bookmark_icon, confirm_delete_dialog, danger_color, health_dot_color,
+    hollow_status_ring, platform_tile, resolve_dark, status_dot, success_color, track_icon,
+    warning_color,
 };
 use chrono::{DateTime, Utc};
 use radar_core::{HealthStatus, MonitoringMode, Platform};
@@ -28,7 +29,7 @@ use rune_kit::shell::{
     SidebarToggle, SplitView, WindowTitlebar,
 };
 use rune_kit::{
-    Badge, BadgeVariant, Button, ButtonVariant, ControlSize, Dialog, Divider, IconButton,
+    Badge, BadgeVariant, ButtonVariant, ControlSize, Dialog, Divider, IconButton,
     IconButtonVariant, Keybind, Kit, Menu, MenuItem, Toast, ToastRegion, root,
 };
 use rune_theme_opencode::icons as ic;
@@ -218,36 +219,22 @@ fn build_delete_confirm_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
     .color(k.c.text_muted)
     .w_full()
     .wrap();
-
-    let footer = row()
-        .w_full()
-        .gap(8.0)
-        .child(spacer())
-        .child(
-            Button::new("Cancel")
-                .variant(ButtonVariant::Neutral)
-                .on_press(|st: &mut AppState| st.confirm_delete_filter = None)
-                .build(k)
-                .key("confirm-delete-cancel"),
-        )
-        .child(
-            Button::new("Delete")
-                .icon(&ic::TRASH)
-                .variant(ButtonVariant::Danger)
-                .on_press(|st: &mut AppState| st.confirm_delete_filter_now())
-                .build(k)
-                .key("confirm-delete-ok"),
-        );
-
-    Dialog::alert("confirm-delete-filter", format!("Delete \"{name}\"?"))
-        .open(true)
-        .width(400.0)
-        .fit()
-        .body_padded(true)
-        .on_close(|st: &mut AppState| st.confirm_delete_filter = None)
-        .child(body)
-        .footer(footer)
-        .build(k, layer);
+    confirm_delete_dialog(
+        ConfirmDeleteSpec {
+            dialog_key: "confirm-delete-filter",
+            title: format!("Delete \"{name}\"?"),
+            width: 400.0,
+            cancel_key: "confirm-delete-cancel",
+            cancel_variant: ButtonVariant::Neutral,
+            confirm_label: "Delete",
+            confirm_key: "confirm-delete-ok",
+        },
+        body,
+        k,
+        layer,
+        |st: &mut AppState| st.confirm_delete_filter = None,
+        |st: &mut AppState| st.confirm_delete_filter_now(),
+    );
 }
 
 fn build_command_palette(s: &AppState, k: &Kit, layer: &mut Vec<El>) {

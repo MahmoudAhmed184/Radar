@@ -1,12 +1,12 @@
-use radar_core::{HealthStatus, Platform, ThemeMode};
+use radar_core::{ApplyDecisionKind, ApplyDecisionRecord, HealthStatus, Platform, ThemeMode};
 use rune::{
-    Align, Color, Cursor, Direction, El, Icon, ScrollSpec, TextStyle, TrayIcon, col, el, icon, row,
-    spacer, text,
+    Align, Color, Cursor, Direction, El, Icon, ScrollSpec, TextEdit, TextStyle, TrayIcon, Tx, col,
+    el, icon, row, spacer, text,
 };
 use rune_kit::{
-    Badge, BadgeVariant, Button, ButtonSkin, ButtonVariant, ControlSize, DialogMetrics, Divider,
-    IconButton, IconButtonVariant, Kit, Loader, Placement, Popover, Progress, ScrollBar,
-    SegmentedLook, SegmentedMetrics, Switch,
+    Badge, BadgeVariant, Button, ButtonSkin, ButtonVariant, ControlSize, Dialog, DialogMetrics,
+    Divider, IconButton, IconButtonVariant, Kit, Loader, Placement, Popover, Progress, ScrollBar,
+    SegmentedControl, SegmentedLook, SegmentedMetrics, Switch, TextArea,
 };
 use rune_theme_opencode::icons as ic;
 use std::borrow::Cow;
@@ -181,6 +181,41 @@ pub fn pill_kit(base: &Kit, height: f32, padding_x: f32) -> &'static Kit {
     };
     let idx = usize::from(base.dark) * 4 + variant;
     CACHE[idx].get_or_init(|| build(base.dark, height, padding_x))
+}
+
+/// Returns a statically cached `Kit` configured with compact rounded-rect `SegmentedControl`
+/// metrics for filter popovers and dialogs (zero per-frame `Kit` cloning).
+fn popover_seg_kit(base: &Kit) -> &'static Kit {
+    static DARK: OnceLock<Kit> = OnceLock::new();
+    static LIGHT: OnceLock<Kit> = OnceLock::new();
+    let cell = if base.dark { &DARK } else { &LIGHT };
+    cell.get_or_init(|| {
+        let base = kit(base.dark);
+        let mut k = base.clone();
+        k.metrics.segmented = Some(SegmentedMetrics {
+            height: 28.0,
+            padding_x: 6.0,
+            radius: base.radius.md,
+            inset: 2.0,
+            gap: 2.0,
+        });
+        k.metrics.segmented_look = Some(SegmentedLook {
+            track_fill: base.c.layer_01,
+            track_border_width: 0.5,
+            track_border_color: base.c.border_muted,
+            indicator_fill: if base.dark {
+                base.c.layer_04
+            } else {
+                base.c.bg_base
+            },
+            indicator_border_width: 0.5,
+            indicator_border_color: base.c.border_base,
+            active_ink: base.c.text_base,
+            inactive_ink: base.c.text_muted,
+            flat: false,
+        });
+        k
+    })
 }
 
 /// Platform monogram initial and OpenCode scale colors (`(initial, bg, fg)`).
@@ -757,6 +792,7 @@ pub fn note_icon_button<S: 'static>(
 
 /// Shared T3 Code-style descending-lines filter icon button + anchored `Popover`.
 /// When `active_count > 0`, displays a crisp numeric count badge beside the icon.
+/// `build_menu` is invoked lazily only while `is_open` is true.
 #[allow(clippy::too_many_arguments)]
 pub fn filter_menu_trigger<S: 'static>(
     trigger_key: &'static str,
@@ -769,7 +805,7 @@ pub fn filter_menu_trigger<S: 'static>(
     layer: &mut Vec<El>,
     on_toggle: impl Fn(&mut S) + 'static,
     on_close: impl Fn(&mut S) + Clone + 'static,
-    menu_body: El,
+    build_menu: impl FnOnce() -> El,
 ) -> El {
     let is_filtered = active_count > 0;
     let btn = if is_filtered {
@@ -789,7 +825,7 @@ pub fn filter_menu_trigger<S: 'static>(
             .child(
                 el().px(4.5)
                     .py(1.5)
-                    .radius(4.0)
+                    .radius(k.radius.sm)
                     .fill(if k.dark { k.c.layer_04 } else { k.c.bg_base })
                     .child(
                         text(active_count.to_string())
@@ -829,7 +865,7 @@ pub fn filter_menu_trigger<S: 'static>(
             .close_on_escape(true)
             .exclude_dismiss_key(trigger_key)
             .on_close(on_close)
-            .child(menu_body)
+            .child(build_menu())
             .build_overlay(k, layer);
     }
 
@@ -926,7 +962,7 @@ pub fn filter_platform_tile_grid<S: 'static>(
                 .radius(k.radius.md)
                 .cursor(Cursor::Pointer)
                 .border(
-                    1.0,
+                    0.5,
                     if active {
                         active_border
                     } else {
@@ -988,7 +1024,7 @@ pub fn filter_chip<S: 'static>(
         .center_y()
         .radius(k.radius.sm)
         .border(
-            1.0,
+            0.5,
             if active {
                 active_border
             } else {
@@ -1059,7 +1095,7 @@ pub fn filter_switch_card<S: 'static>(
         .center_y()
         .radius(k.radius.md)
         .fill(k.c.layer_01)
-        .border(1.0, k.c.border_muted)
+        .border(0.5, k.c.border_muted)
         .child(text_col)
         .child(
             Switch::new(checked)
@@ -1071,7 +1107,7 @@ pub fn filter_switch_card<S: 'static>(
         )
 }
 
-/// Full-width equal-column segmented toggle sized cleanly for filter popovers.
+/// Full-width equal-column segmented toggle backed by native `rune_kit::SegmentedControl`.
 pub fn filter_segmented<S: 'static>(
     key: &'static str,
     labels: &'static [&'static str],
@@ -1080,70 +1116,14 @@ pub fn filter_segmented<S: 'static>(
     k: &Kit,
     on_select: impl Fn(&mut S, usize) + Clone + 'static,
 ) -> El {
-    let active_fill = if k.dark { k.c.layer_04 } else { k.c.bg_base };
-    labels.iter().enumerate().fold(
-        row()
-            .key(key)
-            .role("radiogroup")
-            .w_full()
-            .min_w(0.0)
-            .h(28.0)
-            .padding(2.0)
-            .gap(2.0)
-            .radius(k.radius.md)
-            .fill(k.c.layer_01)
-            .border(0.5, k.c.border_muted),
-        |r, (i, &label)| {
-            let active = i == active_idx;
-            let cb = on_select.clone();
-            let seg_key = segment_keys.get(i).copied().unwrap_or(key);
-            let seg = el()
-                .key(seg_key)
-                .role("radio")
-                .label(label)
-                .grow(1.0)
-                .min_w(0.0)
-                .h_full()
-                .px(6.0)
-                .center()
-                .radius(k.radius.sm)
-                .cursor(Cursor::Pointer)
-                .border(
-                    0.5,
-                    if active {
-                        k.c.border_base
-                    } else {
-                        Color::TRANSPARENT
-                    },
-                )
-                .on_press(move |st: &mut S| cb(st, i))
-                .child(
-                    text(label)
-                        .font(if active {
-                            k.ty.small_medium
-                        } else {
-                            k.ty.small
-                        })
-                        .color(if active {
-                            k.c.text_base
-                        } else {
-                            k.c.text_muted
-                        })
-                        .single_line(),
-                );
-            r.child(k.hover_surface(
-                seg,
-                if active {
-                    active_fill
-                } else {
-                    Color::TRANSPARENT
-                },
-                k.c.hover,
-                false,
-                true,
-            ))
-        },
-    )
+    let mut seg = SegmentedControl::new(labels, Some(active_idx))
+        .key(key)
+        .width(None)
+        .on_pick(move |st: &mut S, i: usize, _: &mut Tx| on_select(st, i));
+    for (i, &seg_key) in segment_keys.iter().enumerate() {
+        seg = seg.segment_key(i, seg_key);
+    }
+    seg.build(popover_seg_kit(k))
 }
 
 /// Reusable equal-width horizontal stepper pills modeled after T3 Code's setup wizard.
@@ -1205,7 +1185,7 @@ pub fn stepper_bar<S: 'static>(
                 .radius(k.radius.md)
                 .cursor(Cursor::Pointer)
                 .border(
-                    1.0,
+                    0.5,
                     if is_active {
                         active_border
                     } else {
@@ -1401,4 +1381,360 @@ pub fn card_action_btn<S: 'static>(
         .build(k)
         .key(spec.key)
         .opacity(if spec.bright { 1.0 } else { 0.56 })
+}
+
+/// Wraps a selectable list-row card with unified OpenCode monochrome surface, hairline border,
+/// hover-group context, and press hover treatment across Inbox, Applications, and Notes.
+pub fn list_card_shell(card: El, selected: bool, k: &Kit) -> El {
+    let bg = if selected {
+        k.c.layer_03
+    } else {
+        Color::TRANSPARENT
+    };
+    let border = if selected {
+        k.c.border_muted
+    } else {
+        Color::TRANSPARENT
+    };
+    let styled = card
+        .w_full()
+        .min_w(0.0)
+        .radius(k.radius.lg)
+        .fill(bg)
+        .border(0.5, border)
+        .hover_group()
+        .cursor(Cursor::Pointer);
+    if selected {
+        styled
+    } else {
+        k.hover_surface(styled, bg, k.c.hover, false, true)
+    }
+}
+
+/// Shared list-pane search error panel with a single `Clear search` recovery action.
+pub fn search_error_callout<S: 'static>(
+    container_key: &'static str,
+    clear_btn_key: &'static str,
+    err: &str,
+    k: &Kit,
+    on_clear: impl Fn(&mut S) + 'static,
+) -> El {
+    col()
+        .key(container_key)
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .padding(12.0)
+        .gap(10.0)
+        .child(
+            text(format!("Search failed: {err}"))
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .w_full()
+                .wrap(),
+        )
+        .child(
+            row().w_full().gap(8.0).child(
+                Button::new("Clear search")
+                    .variant(ButtonVariant::Neutral)
+                    .control_size(ControlSize::Small)
+                    .on_press(on_clear)
+                    .build(k)
+                    .key(clear_btn_key),
+            ),
+        )
+}
+
+/// Configuration for a standard destructive confirmation `Dialog::alert`.
+pub struct ConfirmDeleteSpec<'a> {
+    pub dialog_key: &'static str,
+    pub title: String,
+    pub width: f32,
+    pub cancel_key: &'static str,
+    pub cancel_variant: ButtonVariant,
+    pub confirm_label: &'a str,
+    pub confirm_key: &'static str,
+}
+
+/// Renders a standard destructive confirmation `Dialog::alert` with consistent OpenCode footer buttons.
+pub fn confirm_delete_dialog<S: 'static>(
+    spec: ConfirmDeleteSpec<'_>,
+    body: El,
+    k: &Kit,
+    layer: &mut Vec<El>,
+    on_cancel: impl Fn(&mut S) + Clone + 'static,
+    on_confirm: impl Fn(&mut S) + 'static,
+) {
+    let footer = row()
+        .w_full()
+        .gap(8.0)
+        .child(spacer())
+        .child(
+            Button::new("Cancel")
+                .variant(spec.cancel_variant)
+                .on_press(on_cancel.clone())
+                .build(k)
+                .key(spec.cancel_key),
+        )
+        .child(
+            Button::new(spec.confirm_label)
+                .icon(&ic::TRASH)
+                .variant(ButtonVariant::Danger)
+                .on_press(on_confirm)
+                .build(k)
+                .key(spec.confirm_key),
+        );
+
+    Dialog::alert(spec.dialog_key, spec.title)
+        .open(true)
+        .width(spec.width)
+        .fit()
+        .body_padded(true)
+        .on_close(on_cancel)
+        .child(body)
+        .footer(footer)
+        .build(k, layer);
+}
+
+/// Keys and copy for the shared floating sticky-note popover (Inbox & Applications).
+pub struct StickyNotePopoverSpec {
+    pub popover_key: &'static str,
+    pub anchor_key: &'static str,
+    pub body_key: &'static str,
+    pub input_key: &'static str,
+    pub input_label: &'static str,
+    pub placeholder: &'static str,
+    pub clean_label: &'static str,
+    pub status_prefix: &'static str,
+    pub retry_key: &'static str,
+    pub error_key: Option<&'static str>,
+    pub view_all_key: &'static str,
+}
+
+/// Floating sticky-note popover anchored to a detail toolbar note button.
+#[allow(clippy::too_many_arguments)]
+pub fn sticky_note_popover<S: 'static>(
+    spec: StickyNotePopoverSpec,
+    editor_state: &TextEdit,
+    save_state: crate::ui::state::NoteSaveState,
+    save_error: Option<&str>,
+    k: &Kit,
+    layer: &mut Vec<El>,
+    on_edit: impl Fn(&mut S) -> &mut TextEdit + 'static,
+    on_changed: impl Fn(&mut S) + 'static,
+    on_flush: impl Fn(&mut S) + Clone + 'static,
+    on_focus_change: impl Fn(&mut S, bool) + 'static,
+    on_view_all: impl Fn(&mut S) + 'static,
+    on_close: impl Fn(&mut S) + Clone + 'static,
+) {
+    let header_status = note_save_status_el(
+        save_state,
+        spec.clean_label,
+        spec.status_prefix,
+        spec.retry_key,
+        k,
+        on_flush.clone(),
+    );
+    let flush_submit = on_flush.clone();
+    let editor = TextArea::new(editor_state)
+        .label(spec.input_label)
+        .placeholder(spec.placeholder)
+        .width(None)
+        .rows(5)
+        .max_height(200.0)
+        .scroll_bar(true)
+        .return_inserts_newline(true)
+        .on_edit(on_edit)
+        .on_change(move |st: &mut S, tx: &mut Tx| {
+            on_changed(st);
+            tx.request_poll();
+        })
+        .on_submit(move |st: &mut S, _| flush_submit(st))
+        .on_blur(move |st: &mut S, _| on_flush(st))
+        .on_focus_change(move |st: &mut S, focused, _| on_focus_change(st, focused))
+        .build(k)
+        .dir(Direction::Auto)
+        .key(spec.input_key);
+
+    let mut body = col()
+        .key(spec.body_key)
+        .w_full()
+        .min_w(0.0)
+        .gap(8.0)
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .child(
+                    text("Note")
+                        .font(k.ty.ui_medium)
+                        .color(k.c.text_base)
+                        .single_line(),
+                )
+                .child(spacer())
+                .child(header_status),
+        )
+        .child(editor);
+
+    if save_state == crate::ui::state::NoteSaveState::SaveFailed
+        && let Some(err) = save_error
+    {
+        let mut err_el = text(format!("Could not save note: {err}"))
+            .font(k.ty.small)
+            .color(danger_color(k))
+            .w_full()
+            .wrap();
+        if let Some(ek) = spec.error_key {
+            err_el = err_el.key(ek);
+        }
+        body = body.child(err_el);
+    }
+
+    body = body.child(
+        row()
+            .w_full()
+            .center_y()
+            .child(
+                text("Auto-saves on close")
+                    .font(k.ty.small)
+                    .color(k.c.text_faint)
+                    .single_line(),
+            )
+            .child(spacer())
+            .child(
+                Button::new("View all notes")
+                    .variant(ButtonVariant::Ghost)
+                    .control_size(ControlSize::Mini)
+                    .on_press(on_view_all)
+                    .build(k)
+                    .key(spec.view_all_key),
+            ),
+    );
+
+    Popover::new(spec.popover_key)
+        .open(true)
+        .anchor_key(spec.anchor_key)
+        .placement(Placement::BottomEnd)
+        .gutter(6.0)
+        .padding(12.0)
+        .min_width(300.0)
+        .max_width(340.0)
+        .label("Private note")
+        .close_on_escape(true)
+        .exclude_dismiss_key(spec.anchor_key)
+        .on_close(on_close)
+        .child(body)
+        .build_overlay(k, layer);
+}
+
+/// Keys for the shared Stage 2a Score inspector section (Inbox & Applications Drafts).
+pub struct ScoreSectionKeys {
+    pub card: &'static str,
+    pub decision_badge: &'static str,
+    pub score_badge: &'static str,
+    pub rationale: Option<&'static str>,
+}
+
+/// Renders the Stage 2a score badge, sub-scores, rationale, and gate/risk flags in inspector rails.
+pub fn decision_score_section(
+    keys: ScoreSectionKeys,
+    dec: &ApplyDecisionRecord,
+    show_risk_flags: bool,
+    trailing_action: Option<El>,
+    k: &Kit,
+) -> El {
+    let dec_variant = match dec.decision {
+        ApplyDecisionKind::Apply => BadgeVariant::Success,
+        ApplyDecisionKind::Review => BadgeVariant::Warning,
+        ApplyDecisionKind::Skip => BadgeVariant::Danger,
+    };
+    let mut header = row()
+        .w_full()
+        .min_w(0.0)
+        .gap(6.0)
+        .center_y()
+        .flex_wrap()
+        .child(rail_section_label("SCORE", k))
+        .child(spacer())
+        .child(
+            Badge::new(dec.decision.display_name())
+                .variant(dec_variant)
+                .build(k)
+                .key(keys.decision_badge),
+        );
+    if let Some(sc) = dec.score {
+        header = header.child(
+            Badge::new(format!("{sc}/100"))
+                .variant(if sc >= 80 {
+                    BadgeVariant::Success
+                } else if sc >= 65 {
+                    BadgeVariant::Warning
+                } else {
+                    BadgeVariant::Subtle
+                })
+                .build(k)
+                .key(keys.score_badge),
+        );
+    }
+
+    let mut card = col()
+        .key(keys.card)
+        .w_full()
+        .min_w(0.0)
+        .gap(8.0)
+        .child(header);
+    if let Some(sub) = &dec.sub_scores {
+        card = card.child(
+            text(format!(
+                "Client {} · Fit {} · Budget {}",
+                sub.client_trust, sub.fit, sub.budget
+            ))
+            .font(k.ty.small.mono())
+            .color(k.c.text_faint)
+            .w_full()
+            .wrap(),
+        );
+    }
+    if let Some(rat) = dec
+        .rationale
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let mut rat_el = text(rat.to_string())
+            .font(k.ty.small)
+            .color(k.c.text_base)
+            .w_full()
+            .wrap()
+            .dir(Direction::Auto);
+        if let Some(rk) = keys.rationale {
+            rat_el = rat_el.key(rk);
+        }
+        card = card.child(rat_el);
+    }
+    if !dec.gate_failures.is_empty() {
+        let mut gates_row = row().w_full().min_w(0.0).gap(6.0).flex_wrap();
+        for f in &dec.gate_failures {
+            gates_row = gates_row.child(
+                Badge::new(f.summary())
+                    .variant(BadgeVariant::Danger)
+                    .build(k),
+            );
+        }
+        card = card.child(gates_row);
+    } else if show_risk_flags && !dec.risk_flags.is_empty() {
+        let mut flags_row = row().w_full().min_w(0.0).gap(6.0).flex_wrap();
+        for f in &dec.risk_flags {
+            flags_row = flags_row.child(
+                Badge::new(f.clone())
+                    .variant(BadgeVariant::Warning)
+                    .build(k),
+            );
+        }
+        card = card.child(flags_row);
+    }
+    if let Some(act) = trailing_action {
+        card = card.child(act);
+    }
+    card
 }

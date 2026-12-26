@@ -270,6 +270,63 @@ fn appearance_pane(s: &AppState, k: &Kit) -> El {
     )
 }
 
+#[allow(clippy::too_many_arguments)]
+fn platform_switch_row(
+    row_key: String,
+    plat: Platform,
+    desc: &str,
+    enabled: bool,
+    checked: bool,
+    switch_key: &'static str,
+    switch_label: String,
+    k: &Kit,
+    on_toggle: impl Fn(&mut AppState) + 'static,
+) -> El {
+    row()
+        .key(row_key)
+        .w_full()
+        .min_w(0.0)
+        .px(16.0)
+        .py(12.0)
+        .gap(16.0)
+        .center_y()
+        .opacity(if enabled { 1.0 } else { 0.55 })
+        .child(
+            row()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(12.0)
+                .center_y()
+                .child(platform_tile(plat, 18.0, k))
+                .child(
+                    col()
+                        .gap(2.0)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .child(
+                            text(plat.display_name())
+                                .font(k.ty.ui_medium)
+                                .color(if enabled {
+                                    k.c.text_base
+                                } else {
+                                    k.c.text_muted
+                                })
+                                .single_line(),
+                        )
+                        .child(text(desc).font(k.ty.small).color(k.c.text_faint).truncate()),
+                ),
+        )
+        .child(
+            Switch::new(checked)
+                .key(switch_key)
+                .label(switch_label)
+                .hide_label()
+                .disabled(!enabled)
+                .on_toggle(on_toggle)
+                .build(k),
+        )
+}
+
 fn notifications_pane(s: &AppState, k: &Kit) -> El {
     let platform_alert_rows: Vec<El> = Platform::ALL
         .into_iter()
@@ -289,51 +346,17 @@ fn notifications_pane(s: &AppState, k: &Kit) -> El {
             } else {
                 "Alerts active"
             };
-            row()
-                .key(format!("notif-alert-row-{}", plat.as_str()))
-                .w_full()
-                .min_w(0.0)
-                .px(16.0)
-                .py(12.0)
-                .gap(16.0)
-                .center_y()
-                .opacity(if platform_enabled { 1.0 } else { 0.55 })
-                .child(
-                    row()
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .gap(12.0)
-                        .center_y()
-                        .child(platform_tile(plat, 18.0, k))
-                        .child(
-                            col()
-                                .gap(2.0)
-                                .grow(1.0)
-                                .min_w(0.0)
-                                .child(
-                                    text(plat.display_name())
-                                        .font(k.ty.ui_medium)
-                                        .color(if platform_enabled {
-                                            k.c.text_base
-                                        } else {
-                                            k.c.text_muted
-                                        })
-                                        .single_line(),
-                                )
-                                .child(
-                                    text(desc).font(k.ty.small).color(k.c.text_faint).truncate(),
-                                ),
-                        ),
-                )
-                .child(
-                    Switch::new(!alerts_muted)
-                        .key(alerts_toggle_key)
-                        .label(format!("{} alerts", plat.display_name()))
-                        .hide_label()
-                        .disabled(!platform_enabled)
-                        .on_toggle(move |st: &mut AppState| st.toggle_platform_alerts_muted(plat))
-                        .build(k),
-                )
+            platform_switch_row(
+                format!("notif-alert-row-{}", plat.as_str()),
+                plat,
+                desc,
+                platform_enabled,
+                !alerts_muted,
+                alerts_toggle_key,
+                format!("{} alerts", plat.display_name()),
+                k,
+                move |st: &mut AppState| st.toggle_platform_alerts_muted(plat),
+            )
         })
         .collect();
 
@@ -592,51 +615,17 @@ fn radar_server_section(s: &AppState, k: &Kit) -> El {
             } else {
                 "Using Remote"
             };
-            row()
-                .key(format!("server-local-ip-row-{}", plat.as_str()))
-                .w_full()
-                .min_w(0.0)
-                .px(16.0)
-                .py(12.0)
-                .gap(16.0)
-                .center_y()
-                .opacity(if platform_enabled { 1.0 } else { 0.55 })
-                .child(
-                    row()
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .gap(12.0)
-                        .center_y()
-                        .child(platform_tile(plat, 18.0, k))
-                        .child(
-                            col()
-                                .gap(2.0)
-                                .grow(1.0)
-                                .min_w(0.0)
-                                .child(
-                                    text(plat.display_name())
-                                        .font(k.ty.ui_medium)
-                                        .color(if platform_enabled {
-                                            k.c.text_base
-                                        } else {
-                                            k.c.text_muted
-                                        })
-                                        .single_line(),
-                                )
-                                .child(
-                                    text(desc).font(k.ty.small).color(k.c.text_faint).truncate(),
-                                ),
-                        ),
-                )
-                .child(
-                    Switch::new(local_on)
-                        .key(local_toggle_key)
-                        .label(format!("{} local IP fallback", plat.display_name()))
-                        .hide_label()
-                        .disabled(!platform_enabled)
-                        .on_toggle(move |st: &mut AppState| st.toggle_local_scraper(plat))
-                        .build(k),
-                )
+            platform_switch_row(
+                format!("server-local-ip-row-{}", plat.as_str()),
+                plat,
+                desc,
+                platform_enabled,
+                local_on,
+                local_toggle_key,
+                format!("{} local IP fallback", plat.display_name()),
+                k,
+                move |st: &mut AppState| st.toggle_local_scraper(plat),
+            )
         })
         .collect();
 

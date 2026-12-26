@@ -1,13 +1,11 @@
-use crate::engine::DetailRefreshRoute;
-use crate::ui::state::{
-    AppState, InboxTab, LIST_AT_TOP_THRESHOLD_PX, NoteSaveState, SidebarView, TrackedTab,
-};
+use crate::ui::state::{AppState, InboxTab, LIST_AT_TOP_THRESHOLD_PX, SidebarView, TrackedTab};
 use crate::ui::theme::{
-    CardActionSpec, DETAIL_TITLE, accent_amber, accent_blue, accent_orange, bookmark_icon,
-    card_action_btn, danger_color, emit_row_key, empty_state, filter_menu_trigger,
-    filter_popover_shell, filter_section_label, filter_segmented, filter_switch_card, kpi_cell,
-    kpi_strip, meter_bar, note_icon_button, note_save_status_el, paragraph_prose, platform_tile,
-    rail_kv, rail_kv_text, rail_section_label, split_inspector_body, status_dot, success_color,
+    CardActionSpec, DETAIL_TITLE, ScoreSectionKeys, StickyNotePopoverSpec, accent_amber,
+    accent_blue, accent_orange, bookmark_icon, card_action_btn, decision_score_section,
+    emit_row_key, empty_state, filter_menu_trigger, filter_popover_shell, filter_section_label,
+    filter_segmented, filter_switch_card, kpi_cell, kpi_strip, list_card_shell, meter_bar,
+    note_icon_button, paragraph_prose, platform_tile, rail_kv, rail_kv_text, rail_section_label,
+    search_error_callout, split_inspector_body, status_dot, sticky_note_popover, success_color,
     tab_pill, track_icon, warning_color,
 };
 use chrono::{DateTime, Utc};
@@ -21,7 +19,7 @@ use rune::{
 };
 use rune_kit::{
     Badge, BadgeVariant, Button, ButtonVariant, ControlSize, Divider, IconButton,
-    IconButtonVariant, Keybind, Kit, Loader, Placement, Popover, ScrollBar, TextArea, TextInput,
+    IconButtonVariant, Keybind, Kit, Loader, ScrollBar, TextInput,
 };
 use rune_theme_opencode::icons as ic;
 use std::sync::Arc;
@@ -328,17 +326,6 @@ fn job_card(
         k.c.text_muted
     };
 
-    let bg = if selected {
-        k.c.layer_03
-    } else {
-        rune::Color::TRANSPARENT
-    };
-    let border_color = if selected {
-        k.c.border_muted
-    } else {
-        rune::Color::TRANSPARENT
-    };
-
     let mut top = row().w_full().min_w(0.0).gap(5.0).center_y();
     if unread {
         top = top.child(status_dot(blue, 5.0).key(format!("job-unread-dot-{job_id}")));
@@ -473,39 +460,30 @@ fn job_card(
                 .shrink_by(0.0),
         );
 
-    let card = col()
-        .key(format!("job-row-{job_id}"))
-        .w_full()
-        .min_w(0.0)
-        .px(12.0)
-        .pt(10.0)
-        .pb(8.0)
-        .gap(6.0)
-        .radius(k.radius.lg)
-        .fill(bg)
-        .border(0.5, border_color)
-        .hover_group()
-        .cursor(rune::Cursor::Pointer)
-        .on_press(move |s: &mut AppState| {
-            s.select_job(job_id);
-        })
-        .child(top)
-        .child(
-            text(item.job.title.clone())
-                .font(title_style)
-                .color(title_color)
-                .w_full()
-                .wrap()
-                .max_lines(2)
-                .dir(Direction::Auto),
-        )
-        .child(foot);
-
-    if selected {
-        card
-    } else {
-        k.hover_surface(card, bg, k.c.hover, false, true)
-    }
+    list_card_shell(
+        col()
+            .key(format!("job-row-{job_id}"))
+            .px(12.0)
+            .pt(10.0)
+            .pb(8.0)
+            .gap(6.0)
+            .on_press(move |s: &mut AppState| {
+                s.select_job(job_id);
+            })
+            .child(top)
+            .child(
+                text(item.job.title.clone())
+                    .font(title_style)
+                    .color(title_color)
+                    .w_full()
+                    .wrap()
+                    .max_lines(2)
+                    .dir(Direction::Auto),
+            )
+            .child(foot),
+        selected,
+        k,
+    )
 }
 
 pub fn view(
@@ -582,104 +560,14 @@ pub fn view(
         SidebarView::Inbox | SidebarView::Bookmarked | SidebarView::Tracked
     ) {
         let active_count = s.list_active_filter_count();
-        let (popover_label, inner_body) = match s.sidebar_view {
-            SidebarView::Inbox => {
-                let pt_idx = match s.project_type_filter {
-                    ProjectTypeFilter::All => 0,
-                    ProjectTypeFilter::Fixed => 1,
-                    ProjectTypeFilter::Recurring => 2,
-                };
-                let body = col()
-                    .child(
-                        col()
-                            .w_full()
-                            .gap(5.0)
-                            .child(filter_section_label("PROJECT TYPE", false, k))
-                            .child(filter_segmented(
-                                "inbox-pt-seg",
-                                &["All", "Fixed", "Recurring"],
-                                &["inbox-pt-all", "inbox-pt-fixed", "inbox-pt-recurring"],
-                                pt_idx,
-                                k,
-                                |st: &mut AppState, idx| {
-                                    let next = match idx {
-                                        1 => ProjectTypeFilter::Fixed,
-                                        2 => ProjectTypeFilter::Recurring,
-                                        _ => ProjectTypeFilter::All,
-                                    };
-                                    st.set_project_type_filter(next);
-                                },
-                            )),
-                    )
-                    .child(filter_switch_card(
-                        "inbox-filter-has-note",
-                        "Has private note",
-                        None,
-                        s.inbox_has_note_only,
-                        k,
-                        |st: &mut AppState| st.toggle_inbox_has_note_only(),
-                    ))
-                    .child(filter_switch_card(
-                        "inbox-filter-tracked-only",
-                        "Tracked only",
-                        None,
-                        s.inbox_tracked_only,
-                        k,
-                        |st: &mut AppState| st.toggle_inbox_tracked_only(),
-                    ));
-                ("Filter inbox", body)
-            }
-            SidebarView::Bookmarked => {
-                let body = col()
-                    .child(filter_switch_card(
-                        "bookmarked-filter-has-note",
-                        "Has private note",
-                        None,
-                        s.bookmarked_has_note_only,
-                        k,
-                        |st: &mut AppState| st.toggle_bookmarked_has_note_only(),
-                    ))
-                    .child(filter_switch_card(
-                        "bookmarked-filter-not-proposed",
-                        "Not yet proposed",
-                        None,
-                        s.bookmarked_not_proposed_only,
-                        k,
-                        |st: &mut AppState| st.toggle_bookmarked_not_proposed_only(),
-                    ));
-                ("Filter bookmarked", body)
-            }
-            SidebarView::Tracked => {
-                let body = col()
-                    .child(filter_switch_card(
-                        "tracked-filter-with-changes",
-                        "With changes only",
-                        None,
-                        s.tracked_with_changes_only,
-                        k,
-                        |st: &mut AppState| st.toggle_tracked_with_changes_only(),
-                    ))
-                    .child(filter_switch_card(
-                        "tracked-filter-unread-updates",
-                        "Unread updates",
-                        None,
-                        s.tracked_unread_only,
-                        k,
-                        |st: &mut AppState| st.toggle_tracked_unread_only(),
-                    ));
-                ("Filter tracked", body)
-            }
+        let popover_label = match s.sidebar_view {
+            SidebarView::Inbox => "Filter inbox",
+            SidebarView::Bookmarked => "Filter bookmarked",
+            SidebarView::Tracked => "Filter tracked",
             SidebarView::Notes | SidebarView::Applications | SidebarView::Analytics => {
                 unreachable!()
             }
         };
-        let menu_body = filter_popover_shell(
-            inner_body,
-            active_count,
-            "list-filter-clear-btn",
-            k,
-            |st: &mut AppState| st.clear_list_filters_for_current_view(),
-        );
         let filter_btn = filter_menu_trigger(
             "inbox-project-type-trigger",
             "inbox-type-menu",
@@ -691,7 +579,99 @@ pub fn view(
             layer,
             |st: &mut AppState| st.toggle_list_filter_menu(),
             |st: &mut AppState| st.list_filter_menu_open = false,
-            menu_body,
+            || {
+                let inner_body = match s.sidebar_view {
+                    SidebarView::Inbox => {
+                        let pt_idx = match s.project_type_filter {
+                            ProjectTypeFilter::All => 0,
+                            ProjectTypeFilter::Fixed => 1,
+                            ProjectTypeFilter::Recurring => 2,
+                        };
+                        col()
+                            .child(
+                                col()
+                                    .w_full()
+                                    .gap(5.0)
+                                    .child(filter_section_label("PROJECT TYPE", false, k))
+                                    .child(filter_segmented(
+                                        "inbox-pt-seg",
+                                        &["All", "Fixed", "Recurring"],
+                                        &["inbox-pt-all", "inbox-pt-fixed", "inbox-pt-recurring"],
+                                        pt_idx,
+                                        k,
+                                        |st: &mut AppState, idx| {
+                                            let next = match idx {
+                                                1 => ProjectTypeFilter::Fixed,
+                                                2 => ProjectTypeFilter::Recurring,
+                                                _ => ProjectTypeFilter::All,
+                                            };
+                                            st.set_project_type_filter(next);
+                                        },
+                                    )),
+                            )
+                            .child(filter_switch_card(
+                                "inbox-filter-has-note",
+                                "Has private note",
+                                None,
+                                s.inbox_has_note_only,
+                                k,
+                                |st: &mut AppState| st.toggle_inbox_has_note_only(),
+                            ))
+                            .child(filter_switch_card(
+                                "inbox-filter-tracked-only",
+                                "Tracked only",
+                                None,
+                                s.inbox_tracked_only,
+                                k,
+                                |st: &mut AppState| st.toggle_inbox_tracked_only(),
+                            ))
+                    }
+                    SidebarView::Bookmarked => col()
+                        .child(filter_switch_card(
+                            "bookmarked-filter-has-note",
+                            "Has private note",
+                            None,
+                            s.bookmarked_has_note_only,
+                            k,
+                            |st: &mut AppState| st.toggle_bookmarked_has_note_only(),
+                        ))
+                        .child(filter_switch_card(
+                            "bookmarked-filter-not-proposed",
+                            "Not yet proposed",
+                            None,
+                            s.bookmarked_not_proposed_only,
+                            k,
+                            |st: &mut AppState| st.toggle_bookmarked_not_proposed_only(),
+                        )),
+                    SidebarView::Tracked => col()
+                        .child(filter_switch_card(
+                            "tracked-filter-with-changes",
+                            "With changes only",
+                            None,
+                            s.tracked_with_changes_only,
+                            k,
+                            |st: &mut AppState| st.toggle_tracked_with_changes_only(),
+                        ))
+                        .child(filter_switch_card(
+                            "tracked-filter-unread-updates",
+                            "Unread updates",
+                            None,
+                            s.tracked_unread_only,
+                            k,
+                            |st: &mut AppState| st.toggle_tracked_unread_only(),
+                        )),
+                    SidebarView::Notes | SidebarView::Applications | SidebarView::Analytics => {
+                        unreachable!()
+                    }
+                };
+                filter_popover_shell(
+                    inner_body,
+                    active_count,
+                    "list-filter-clear-btn",
+                    k,
+                    |st: &mut AppState| st.clear_list_filters_for_current_view(),
+                )
+            },
         );
         search_row = search_row.child(filter_btn);
     }
@@ -762,30 +742,13 @@ pub fn view(
     }
 
     let list_body = if let Some(err) = &s.search_error {
-        col()
-            .key("inbox-search-error")
-            .w_full()
-            .grow(1.0)
-            .min_h(0.0)
-            .padding(12.0)
-            .gap(10.0)
-            .child(
-                text(format!("Search failed: {err}"))
-                    .font(k.ty.small)
-                    .color(k.c.text_muted)
-                    .w_full()
-                    .wrap(),
-            )
-            .child(
-                row().w_full().gap(8.0).child(
-                    Button::new("Clear search")
-                        .variant(ButtonVariant::Neutral)
-                        .control_size(ControlSize::Small)
-                        .on_press(|st: &mut AppState| st.clear_search())
-                        .build(k)
-                        .key("inbox-search-error-clear"),
-                ),
-            )
+        search_error_callout(
+            "inbox-search-error",
+            "inbox-search-error-clear",
+            err,
+            k,
+            |st: &mut AppState| st.clear_search(),
+        )
     } else if visible_is_empty {
         let is_searching = s.search_results.is_some();
         let (glyph, title, desc) = if is_searching {
@@ -941,12 +904,7 @@ pub fn view(
             .find(|pr| item.matched_profile_ids.contains(&pr.id));
 
         let draft_count = s.draft_count_for_job(item_id);
-        let refresh_route = s.detail_refresh_route(item.job.platform);
         let is_refreshing = s.refreshing_job_ids.contains(&item_id);
-        let unsupported_reason = match &refresh_route {
-            DetailRefreshRoute::Unsupported(reason) => Some(reason.clone()),
-            _ => None,
-        };
         let tracked_row = s.tracked_for_job(item);
         let is_tracked = tracked_row.is_some_and(TrackedJob::is_active_watch);
         let tracked_events = s.tracked_events_for_job(item);
@@ -1021,15 +979,6 @@ pub fn view(
                 .disabled(true)
                 .build(k)
                 .key("refresh-detail-btn")
-        } else if let Some(ref reason) = unsupported_reason {
-            IconButton::new(&ic::REFRESH)
-                .variant(IconButtonVariant::Ghost)
-                .control_size(ControlSize::Regular)
-                .label("Refresh details (unsupported)")
-                .help(reason.clone())
-                .disabled(true)
-                .build(k)
-                .key("refresh-detail-btn")
         } else {
             IconButton::new(&ic::REFRESH)
                 .variant(IconButtonVariant::Ghost)
@@ -1068,13 +1017,7 @@ pub fn view(
                     .control_size(ControlSize::Regular)
                     .label("Open in browser")
                     .help("Open in browser (O)")
-                    .on_press(move |st: &mut AppState| {
-                        if let Err(err) = st.url_launcher.open_url(&open_url) {
-                            st.push_toast(err, None);
-                        } else {
-                            st.push_toast("Opened in browser", None);
-                        }
-                    })
+                    .on_press(move |st: &mut AppState| st.open_url_with_toast(&open_url))
                     .build(k)
                     .key("open-in-browser"),
             );
@@ -1139,71 +1082,65 @@ pub fn view(
             );
         }
         // Compact Stage 2 detail status chip (#29): Failed / Deferred / Unsupported or Ready age.
-        if unsupported_reason.is_some() || item.detail_status == DetailFetchStatus::Unsupported {
-            let tip = unsupported_reason
-                .as_deref()
-                .unwrap_or("Detail refresh is not supported in this mode");
-            sub_row = sub_row.child(
-                el().key("detail-status-chip")
-                    .role("status")
-                    .label(format!("Unsupported: {tip}"))
-                    .child(
-                        Badge::new("Unsupported")
-                            .variant(BadgeVariant::Subtle)
-                            .build(k),
-                    ),
-            );
-        } else {
-            match item.detail_status {
-                DetailFetchStatus::Failed => {
-                    let tip = item
-                        .detail_error
-                        .as_deref()
-                        .unwrap_or("Initial detail fetch failed");
-                    sub_row = sub_row.child(
-                        el().key("detail-status-chip")
-                            .role("status")
-                            .label(format!("Details failed: {tip}"))
-                            .child(
-                                Badge::new("Details failed")
-                                    .variant(BadgeVariant::Danger)
-                                    .build(k),
-                            ),
-                    );
-                }
-                DetailFetchStatus::Deferred => {
-                    let tip = item
-                        .detail_error
-                        .as_deref()
-                        .unwrap_or("Detail refresh deferred");
-                    sub_row = sub_row.child(
-                        el().key("detail-status-chip")
-                            .role("status")
-                            .label(format!("Deferred: {tip}"))
-                            .child(
-                                Badge::new("Deferred")
-                                    .variant(BadgeVariant::Warning)
-                                    .build(k),
-                            ),
-                    );
-                }
-                DetailFetchStatus::Ready => {
-                    if let Some(fetched_at) = item.detail_fetched_at {
-                        let (age, wake_at) = format_relative_time(fetched_at, now_ms);
-                        if let Some(deadline) = wake_at {
-                            next_wake_ms =
-                                Some(next_wake_ms.map_or(deadline, |cur| cur.min(deadline)));
-                        }
-                        sub_row = sub_row.child(
-                            text(format!("Details {age}"))
-                                .key("detail-fetched-age")
-                                .font(k.ty.small.mono())
-                                .color(k.c.text_faint)
-                                .single_line(),
-                        );
+        match item.detail_status {
+            DetailFetchStatus::Unsupported => {
+                sub_row = sub_row.child(
+                    el().key("detail-status-chip")
+                        .role("status")
+                        .label("Unsupported: Detail refresh is not supported in this mode")
+                        .child(
+                            Badge::new("Unsupported")
+                                .variant(BadgeVariant::Subtle)
+                                .build(k),
+                        ),
+                );
+            }
+            DetailFetchStatus::Failed => {
+                let tip = item
+                    .detail_error
+                    .as_deref()
+                    .unwrap_or("Initial detail fetch failed");
+                sub_row = sub_row.child(
+                    el().key("detail-status-chip")
+                        .role("status")
+                        .label(format!("Details failed: {tip}"))
+                        .child(
+                            Badge::new("Details failed")
+                                .variant(BadgeVariant::Danger)
+                                .build(k),
+                        ),
+                );
+            }
+            DetailFetchStatus::Deferred => {
+                let tip = item
+                    .detail_error
+                    .as_deref()
+                    .unwrap_or("Detail refresh deferred");
+                sub_row = sub_row.child(
+                    el().key("detail-status-chip")
+                        .role("status")
+                        .label(format!("Deferred: {tip}"))
+                        .child(
+                            Badge::new("Deferred")
+                                .variant(BadgeVariant::Warning)
+                                .build(k),
+                        ),
+                );
+            }
+            DetailFetchStatus::Ready => {
+                if let Some(fetched_at) = item.detail_fetched_at {
+                    let (age, wake_at) = format_relative_time(fetched_at, now_ms);
+                    if let Some(deadline) = wake_at {
+                        next_wake_ms = Some(next_wake_ms.map_or(deadline, |cur| cur.min(deadline)));
                     }
+                    sub_row = sub_row.child(
+                        text(format!("Details {age}"))
+                            .key("detail-fetched-age")
+                            .font(k.ty.small.mono())
+                            .color(k.c.text_faint)
+                            .single_line(),
+                    );
                 }
-                DetailFetchStatus::Unsupported => {}
             }
         }
 
@@ -1386,7 +1323,6 @@ pub fn view(
         let has_sub_chips = compact
             || matched_profile.is_some()
             || s.apply_decisions.contains_key(&item_id)
-            || unsupported_reason.is_some()
             || item.detail_status != DetailFetchStatus::Ready
             || item.detail_fetched_at.is_some();
 
@@ -1572,7 +1508,8 @@ fn build_decision_score_section(
         .disabled(scoring)
         .on_press(move |st: &mut AppState| st.score_job_now(job_id))
         .build(k)
-        .key("detail-score-job-btn");
+        .key("detail-score-job-btn")
+        .w_full();
 
     let Some(dec) = decision else {
         return col()
@@ -1580,113 +1517,22 @@ fn build_decision_score_section(
             .w_full()
             .min_w(0.0)
             .gap(8.0)
-            .child(
-                text("SCORE")
-                    .font(k.ty.small_medium)
-                    .color(k.c.text_faint)
-                    .single_line(),
-            )
-            .child(score_btn.w_full());
+            .child(rail_section_label("SCORE", k))
+            .child(score_btn);
     };
 
-    let (dec_label, dec_variant) = match dec.decision {
-        ApplyDecisionKind::Apply => ("Apply", BadgeVariant::Success),
-        ApplyDecisionKind::Review => ("Review", BadgeVariant::Warning),
-        ApplyDecisionKind::Skip => ("Skip", BadgeVariant::Danger),
-    };
-    let mut header = row()
-        .w_full()
-        .min_w(0.0)
-        .gap(6.0)
-        .center_y()
-        .flex_wrap()
-        .child(
-            text("SCORE")
-                .font(k.ty.small_medium)
-                .color(k.c.text_faint)
-                .single_line(),
-        )
-        .child(spacer())
-        .child(
-            Badge::new(dec_label)
-                .variant(dec_variant)
-                .build(k)
-                .key("detail-decision-badge"),
-        );
-    if let Some(sc) = dec.score {
-        header = header.child(
-            Badge::new(format!("{sc}/100"))
-                .variant(if sc >= 80 {
-                    BadgeVariant::Success
-                } else if sc >= 65 {
-                    BadgeVariant::Warning
-                } else {
-                    BadgeVariant::Subtle
-                })
-                .build(k)
-                .key("detail-score-badge"),
-        );
-    }
-
-    let mut card = col()
-        .key("detail-decision-card")
-        .w_full()
-        .min_w(0.0)
-        .gap(8.0)
-        .child(header);
-    if let Some(sub) = &dec.sub_scores {
-        card = card.child(
-            text(format!(
-                "Client {} · Fit {} · Budget {}",
-                sub.client_trust, sub.fit, sub.budget
-            ))
-            .font(k.ty.small.mono())
-            .color(k.c.text_faint)
-            .w_full()
-            .wrap(),
-        );
-    }
-
-    if let Some(rat) = dec
-        .rationale
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        card = card.child(
-            text(rat.to_string())
-                .key("detail-decision-rationale")
-                .font(k.ty.small)
-                .color(k.c.text_base)
-                .w_full()
-                .wrap()
-                .dir(Direction::Auto),
-        );
-    }
-    if !dec.gate_failures.is_empty() {
-        let mut gates_row = row().w_full().min_w(0.0).gap(6.0).flex_wrap();
-        for f in &dec.gate_failures {
-            gates_row = gates_row.child(
-                Badge::new(f.summary())
-                    .variant(BadgeVariant::Danger)
-                    .build(k),
-            );
-        }
-        card = card.child(gates_row);
-    } else if !dec.risk_flags.is_empty() {
-        let mut flags_row = row().w_full().min_w(0.0).gap(6.0).flex_wrap();
-        for f in &dec.risk_flags {
-            flags_row = flags_row.child(
-                Badge::new(f.clone())
-                    .variant(BadgeVariant::Warning)
-                    .build(k),
-            );
-        }
-        card = card.child(flags_row);
-    }
-    card = card.child(score_btn.w_full());
-
-    card
+    decision_score_section(
+        ScoreSectionKeys {
+            card: "detail-decision-card",
+            decision_badge: "detail-decision-badge",
+            score_badge: "detail-score-badge",
+            rationale: Some("detail-decision-rationale"),
+        },
+        dec,
+        true,
+        Some(score_btn),
+        k,
+    )
 }
 
 /// Renders the vertical A1 Split Inspector right rail containing Client, Listing, Score,
@@ -1784,12 +1630,11 @@ fn build_inspector_rail(
         has_client_row = true;
     }
 
-    let mut listing_group = col().w_full().min_w(0.0).gap(7.0).child(
-        text("LISTING")
-            .font(k.ty.small_medium)
-            .color(k.c.text_faint)
-            .single_line(),
-    );
+    let mut listing_group = col()
+        .w_full()
+        .min_w(0.0)
+        .gap(7.0)
+        .child(rail_section_label("LISTING", k));
     if let Some(status) = snap.display_status() {
         listing_group = listing_group.child(rail_kv(
             "Status",
@@ -1930,12 +1775,7 @@ fn build_tracking_history_section(
         .w_full()
         .min_w(0.0)
         .gap(8.0)
-        .child(
-            text("CHANGE HISTORY")
-                .font(k.ty.small_medium)
-                .color(k.c.text_faint)
-                .single_line(),
-        )
+        .child(rail_section_label("CHANGE HISTORY", k))
         .child(status_row);
 
     let visible_events: Vec<&TrackedEvent> = events.iter().take(20).collect();
@@ -2031,109 +1871,32 @@ fn build_note_popover(s: &AppState, job_id: i64, k: &Kit, layer: &mut Vec<El>) {
     if !s.note_popover_open {
         return;
     }
-    let header_status = note_save_status_el(
+    sticky_note_popover(
+        StickyNotePopoverSpec {
+            popover_key: "detail-note-popover",
+            anchor_key: "detail-note-btn",
+            body_key: "detail-private-notes",
+            input_key: "detail-private-notes-input",
+            input_label: "Private note",
+            placeholder: "Write a private note for this job…",
+            clean_label: "Saved locally",
+            status_prefix: "note-status",
+            retry_key: "note-retry-btn",
+            error_key: Some("note-save-error-detail"),
+            view_all_key: "detail-view-all-notes-btn",
+        },
+        &s.note_editor,
         s.note_save_state,
-        "Saved locally",
-        "note-status",
-        "note-retry-btn",
+        s.note_save_error.as_deref(),
         k,
+        layer,
+        |st: &mut AppState| &mut st.note_editor,
+        |st: &mut AppState| st.on_note_editor_changed(),
         |st: &mut AppState| {
             st.flush_active_note();
         },
+        |st: &mut AppState, focused| st.inline_editor_focused = focused,
+        move |st: &mut AppState| st.open_notes_for_job(job_id),
+        |st: &mut AppState| st.close_note_popover(),
     );
-
-    let editor = TextArea::new(&s.note_editor)
-        .label("Private note")
-        .placeholder("Write a private note for this job…")
-        .width(None)
-        .rows(5)
-        .max_height(200.0)
-        .scroll_bar(true)
-        .return_inserts_newline(true)
-        .on_edit(|st: &mut AppState| &mut st.note_editor)
-        .on_change(|st: &mut AppState, tx: &mut Tx| {
-            st.on_note_editor_changed();
-            tx.request_poll();
-        })
-        .on_submit(|st: &mut AppState, _| {
-            st.flush_active_note();
-        })
-        .on_blur(|st: &mut AppState, _| {
-            st.flush_active_note();
-        })
-        .on_focus_change(|st: &mut AppState, focused, _| {
-            st.inline_editor_focused = focused;
-        })
-        .build(k)
-        .dir(Direction::Auto)
-        .key("detail-private-notes-input");
-
-    let mut body = col()
-        .key("detail-private-notes")
-        .w_full()
-        .min_w(0.0)
-        .gap(8.0)
-        .child(
-            row()
-                .w_full()
-                .center_y()
-                .child(
-                    text("Note")
-                        .font(k.ty.ui_medium)
-                        .color(k.c.text_base)
-                        .single_line(),
-                )
-                .child(spacer())
-                .child(header_status),
-        )
-        .child(editor);
-
-    if s.note_save_state == NoteSaveState::SaveFailed
-        && let Some(ref err) = s.note_save_error
-    {
-        body = body.child(
-            text(format!("Could not save note: {err}"))
-                .key("note-save-error-detail")
-                .font(k.ty.small)
-                .color(danger_color(k))
-                .w_full()
-                .wrap(),
-        );
-    }
-
-    body = body.child(
-        row()
-            .w_full()
-            .center_y()
-            .child(
-                text("Auto-saves on close")
-                    .font(k.ty.small)
-                    .color(k.c.text_faint)
-                    .single_line(),
-            )
-            .child(spacer())
-            .child(
-                Button::new("View all notes")
-                    .variant(ButtonVariant::Ghost)
-                    .control_size(ControlSize::Mini)
-                    .on_press(move |st: &mut AppState| st.open_notes_for_job(job_id))
-                    .build(k)
-                    .key("detail-view-all-notes-btn"),
-            ),
-    );
-
-    Popover::new("detail-note-popover")
-        .open(true)
-        .anchor_key("detail-note-btn")
-        .placement(Placement::BottomEnd)
-        .gutter(6.0)
-        .padding(12.0)
-        .min_width(300.0)
-        .max_width(340.0)
-        .label("Private note")
-        .close_on_escape(true)
-        .exclude_dismiss_key("detail-note-btn")
-        .on_close(|st: &mut AppState| st.close_note_popover())
-        .child(body)
-        .build_overlay(k, layer);
 }

@@ -1,7 +1,7 @@
 use crate::ui::state::{AppState, ProposalComposerState};
 use crate::ui::theme::{pill_kit, platform_tile};
 use radar_core::{BridgeTarget, ExecutionMode};
-use rune::{Direction, El, ScrollSpec, Tx, col, el, icon, row, spacer, text};
+use rune::{Direction, El, ScrollSpec, Tx, col, el, row, spacer, text};
 use rune_kit::{
     Button, ButtonVariant, Checkbox, ControlSize, Dialog, Divider, IconButton, IconButtonVariant,
     Kit, Placement, ScrollBar, SegmentedControl, Select, SelectAppearance, SelectOption, Spinner,
@@ -329,31 +329,23 @@ pub fn build_dialog(s: &AppState, k: &Kit, win_w: f32, win_h: f32, layer: &mut V
         format!("Send to {}", comp.bridge_target.display_name())
     };
     let gen_control = if comp.generating {
-        el().key("composer-generate-btn")
-            .size(28.0, 28.0)
-            .radius(k.radius.sm)
-            .fill(k.c.layer_03)
-            .center()
+        IconButton::from_el(Spinner::new().size(12.0).color(k.c.text_muted).build(k))
+            .variant(IconButtonVariant::Neutral)
+            .control_size(ControlSize::Regular)
             .label(gen_help.clone())
             .help(gen_help)
-            .child(Spinner::new().size(12.0).color(k.c.text_muted).build(k))
+            .disabled(true)
+            .build(k)
+            .key("composer-generate-btn")
     } else {
-        k.hover_surface(
-            el().key("composer-generate-btn")
-                .role("button")
-                .label(gen_help.clone())
-                .help(gen_help)
-                .size(28.0, 28.0)
-                .radius(k.radius.sm)
-                .center()
-                .cursor(rune::Cursor::Pointer)
-                .on_press(|st: &mut AppState| st.run_composer_generate())
-                .child(icon(&ic::ARROW_UP, 14.0).color(k.c.page).a11y_hidden()),
-            k.c.text_base,
-            k.c.text_strong,
-            false,
-            true,
-        )
+        IconButton::new(&ic::ARROW_UP)
+            .variant(IconButtonVariant::Submit)
+            .control_size(ControlSize::Regular)
+            .label(gen_help.clone())
+            .help(gen_help)
+            .on_press(|st: &mut AppState| st.run_composer_generate())
+            .build(k)
+            .key("composer-generate-btn")
     };
 
     let mut editor_footer_right = row().gap(8.0).center_y();

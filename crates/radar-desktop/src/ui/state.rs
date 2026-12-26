@@ -355,15 +355,6 @@ impl SystemPromptEditorState {
     pub fn is_dirty(&self) -> bool {
         self.normalized_snapshot() != *self.dirty.saved()
     }
-
-    pub fn discard_to_snapshot(&mut self) {
-        let saved = self.dirty.saved().clone();
-        self.name = TextEdit::new(&saved.name);
-        self.body = TextEdit::new(&saved.body);
-        self.is_default = saved.is_default;
-        self.error = None;
-        self.dirty.discard();
-    }
 }
 
 /// Focused editor modal state for creating or editing a `PromptTemplate`.
@@ -389,16 +380,6 @@ impl PromptTemplateEditorState {
 
     pub fn is_dirty(&self) -> bool {
         self.normalized_snapshot() != *self.dirty.saved()
-    }
-
-    pub fn discard_to_snapshot(&mut self) {
-        let saved = self.dirty.saved().clone();
-        self.name = TextEdit::new(&saved.name);
-        self.category = TextEdit::new(&saved.category);
-        self.system_prompt_id = saved.system_prompt_id;
-        self.body = TextEdit::new(&saved.body);
-        self.error = None;
-        self.dirty.discard();
     }
 }
 
@@ -2835,9 +2816,6 @@ impl AppState {
                         None,
                     );
                 }
-                DesktopRefreshOutcome::Unsupported(reason) => {
-                    self.push_toast(reason, None);
-                }
                 DesktopRefreshOutcome::Failed { error, job, .. } => {
                     if let Some(updated) = job {
                         self.apply_refreshed_job(updated);
@@ -3126,11 +3104,6 @@ impl AppState {
         else {
             return;
         };
-
-        if let DetailRefreshRoute::Unsupported(reason) = self.detail_refresh_route(platform) {
-            self.push_toast(reason, None);
-            return;
-        }
 
         let (Some(engine), Some(rt)) = (self.engine.clone(), self.tokio_handle.clone()) else {
             self.push_toast("Detail refresh unavailable in preview mode", None);
@@ -4296,15 +4269,19 @@ impl AppState {
         }
     }
 
-    pub fn open_selected_job(&mut self) {
-        let Some(url) = self.selected_job().map(|j| j.job.url.clone()) else {
-            return;
-        };
-        if let Err(err) = self.url_launcher.open_url(&url) {
+    pub fn open_url_with_toast(&mut self, url: &str) {
+        if let Err(err) = self.url_launcher.open_url(url) {
             self.push_toast(err, None);
         } else {
             self.push_toast("Opened in browser", None);
         }
+    }
+
+    pub fn open_selected_job(&mut self) {
+        let Some(url) = self.selected_job().map(|j| j.job.url.clone()) else {
+            return;
+        };
+        self.open_url_with_toast(&url);
     }
 
     pub fn set_job_read(&mut self, job_id: i64, read: bool, announce: bool) {

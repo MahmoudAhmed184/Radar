@@ -114,27 +114,31 @@ impl AppState {
     }
 
     fn any_scoring_input_focused(&self) -> bool {
-        self.fp_min_budget_input.focused
-            || self.fp_max_budget_input.focused
-            || self.fp_min_days_input.focused
-            || self.fp_max_days_input.focused
-            || self.fp_target_skills_input.focused
-            || self.fp_preferred_langs_input.focused
-            || self.fp_hard_exclusions_input.focused
-            || self.fp_khamsat_cats_input.focused
-            || self.pol_min_score_input.focused
-            || self.pol_draft_threshold_input.focused
-            || self.pol_min_hiring_rate_input.focused
-            || self.pol_min_age_days_input.focused
-            || self.pol_daily_cap_input.focused
-            || self.pol_cooldown_secs_input.focused
-            || self.pol_credit_floor_input.focused
-            || self.pol_active_limit_input.focused
-            || self.pol_max_open_input.focused
-            || self.pol_max_in_progress_input.focused
-            || self.pol_max_comms_input.focused
-            || self.pol_max_offers_input.focused
-            || self.pol_style_limit_input.focused
+        [
+            &self.fp_min_budget_input,
+            &self.fp_max_budget_input,
+            &self.fp_min_days_input,
+            &self.fp_max_days_input,
+            &self.fp_target_skills_input,
+            &self.fp_preferred_langs_input,
+            &self.fp_hard_exclusions_input,
+            &self.fp_khamsat_cats_input,
+            &self.pol_min_score_input,
+            &self.pol_draft_threshold_input,
+            &self.pol_min_hiring_rate_input,
+            &self.pol_min_age_days_input,
+            &self.pol_daily_cap_input,
+            &self.pol_cooldown_secs_input,
+            &self.pol_credit_floor_input,
+            &self.pol_active_limit_input,
+            &self.pol_max_open_input,
+            &self.pol_max_in_progress_input,
+            &self.pol_max_comms_input,
+            &self.pol_max_offers_input,
+            &self.pol_style_limit_input,
+        ]
+        .into_iter()
+        .any(|input| input.focused)
     }
 
     fn sync_scoring_inputs_from_models(&mut self) {
@@ -174,41 +178,77 @@ impl AppState {
     }
 
     fn scoring_inputs_match_models(&self) -> bool {
+        fn eq_csv(raw: &str, items: &[String]) -> bool {
+            let mut actual = raw.trim().split(", ").filter(|s| !s.is_empty());
+            let mut expected = items.iter().map(String::as_str);
+            loop {
+                match (actual.next(), expected.next()) {
+                    (None, None) => return true,
+                    (Some(a), Some(b)) if a == b => continue,
+                    _ => return false,
+                }
+            }
+        }
+        fn eq_u32(raw: &str, expected: u32) -> bool {
+            raw.trim().parse::<u32>().ok() == Some(expected)
+        }
+        fn eq_opt_u32(raw: &str, expected: Option<u32>) -> bool {
+            let t = raw.trim();
+            match expected {
+                None => t.is_empty(),
+                Some(v) => t.parse::<u32>().ok() == Some(v),
+            }
+        }
+        fn eq_opt_f64(raw: &str, expected: Option<f64>) -> bool {
+            let t = raw.trim();
+            match expected {
+                None => t.is_empty(),
+                Some(v) => t.parse::<f64>().ok().is_some_and(|p| (p - v).abs() < 1e-6),
+            }
+        }
         let fp = &self.freelancer_profile;
         let pol = &self.apply_policy;
-        self.fp_min_budget_input.text.trim() == format_opt_f64(fp.min_budget)
-            && self.fp_max_budget_input.text.trim() == format_opt_f64(fp.max_budget)
-            && self.fp_min_days_input.text.trim() == format_opt_u32(fp.min_delivery_days)
-            && self.fp_max_days_input.text.trim() == format_opt_u32(fp.max_delivery_days)
-            && self.fp_target_skills_input.text.trim() == fp.target_skills.join(", ")
-            && self.fp_preferred_langs_input.text.trim() == fp.preferred_languages.join(", ")
-            && self.fp_hard_exclusions_input.text.trim() == fp.hard_exclusions.join(", ")
-            && self.fp_khamsat_cats_input.text.trim() == fp.khamsat_categories.join(", ")
-            && self.fp_available == fp.available
-            && self.pol_min_score_input.text.trim() == pol.min_llm_score.to_string()
-            && self.pol_draft_threshold_input.text.trim() == pol.draft_threshold.to_string()
-            && self.pol_min_hiring_rate_input.text.trim()
-                == format_opt_f64(Some(pol.min_hiring_rate))
-            && self.pol_min_age_days_input.text.trim() == pol.min_account_age_days.to_string()
-            && self.pol_daily_cap_input.text.trim() == pol.daily_cap_cairo.to_string()
-            && self.pol_cooldown_secs_input.text.trim() == pol.cooldown_base_secs.to_string()
-            && self.pol_credit_floor_input.text.trim() == pol.credit_floor.to_string()
-            && self.pol_active_limit_input.text.trim()
-                == pol
-                    .active_project_limit
-                    .min(fp.active_project_cap)
-                    .to_string()
-            && self.pol_max_open_input.text.trim() == format_opt_u32(pol.max_open_projects)
-            && self.pol_max_in_progress_input.text.trim()
-                == format_opt_u32(pol.max_in_progress_projects)
-            && self.pol_max_comms_input.text.trim()
-                == format_opt_u32(pol.max_ongoing_communications)
-            && self.pol_max_offers_input.text.trim() == format_opt_u32(pol.max_offers)
-            && self.pol_style_limit_input.text.trim() == pol.style_example_limit.to_string()
+        self.fp_available == fp.available
             && self.pol_allow_new_client == pol.allow_new_client_metrics
             && self.pol_allow_missing_client == pol.allow_missing_client_metrics
             && self.pol_allow_missing_budget == pol.allow_missing_budget
             && self.pol_system_prompt_id == pol.system_prompt_id
+            && eq_opt_f64(&self.fp_min_budget_input.text, fp.min_budget)
+            && eq_opt_f64(&self.fp_max_budget_input.text, fp.max_budget)
+            && eq_opt_u32(&self.fp_min_days_input.text, fp.min_delivery_days)
+            && eq_opt_u32(&self.fp_max_days_input.text, fp.max_delivery_days)
+            && eq_csv(&self.fp_target_skills_input.text, &fp.target_skills)
+            && eq_csv(&self.fp_preferred_langs_input.text, &fp.preferred_languages)
+            && eq_csv(&self.fp_hard_exclusions_input.text, &fp.hard_exclusions)
+            && eq_csv(&self.fp_khamsat_cats_input.text, &fp.khamsat_categories)
+            && eq_u32(&self.pol_min_score_input.text, u32::from(pol.min_llm_score))
+            && eq_u32(
+                &self.pol_draft_threshold_input.text,
+                u32::from(pol.draft_threshold),
+            )
+            && eq_opt_f64(
+                &self.pol_min_hiring_rate_input.text,
+                Some(pol.min_hiring_rate),
+            )
+            && eq_u32(&self.pol_min_age_days_input.text, pol.min_account_age_days)
+            && eq_u32(&self.pol_daily_cap_input.text, pol.daily_cap_cairo)
+            && eq_u32(&self.pol_cooldown_secs_input.text, pol.cooldown_base_secs)
+            && eq_u32(&self.pol_credit_floor_input.text, pol.credit_floor)
+            && eq_u32(
+                &self.pol_active_limit_input.text,
+                pol.active_project_limit.min(fp.active_project_cap),
+            )
+            && eq_opt_u32(&self.pol_max_open_input.text, pol.max_open_projects)
+            && eq_opt_u32(
+                &self.pol_max_in_progress_input.text,
+                pol.max_in_progress_projects,
+            )
+            && eq_opt_u32(
+                &self.pol_max_comms_input.text,
+                pol.max_ongoing_communications,
+            )
+            && eq_opt_u32(&self.pol_max_offers_input.text, pol.max_offers)
+            && eq_u32(&self.pol_style_limit_input.text, pol.style_example_limit)
     }
 
     fn sync_quota_inputs_from_state(&mut self) {

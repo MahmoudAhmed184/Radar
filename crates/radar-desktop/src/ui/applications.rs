@@ -1,10 +1,12 @@
-use crate::ui::state::{AppState, ApplicationsTab, NoteSaveState};
+use crate::ui::state::{AppState, ApplicationsTab};
 use crate::ui::theme::{
-    CardActionSpec, DETAIL_TITLE, accent_amber, accent_blue, bookmark_icon, card_action_btn,
-    danger_color, emit_row_key, empty_state, empty_state_card, filter_chip, filter_menu_trigger,
-    filter_popover_shell, filter_section_label, filter_switch_card, kpi_cell, kpi_strip, meter_bar,
-    note_icon_button, note_save_status_el, paragraph_prose, platform_tile, rail_kv, rail_kv_text,
-    rail_section_label, split_inspector_body, status_dot, success_color, tab_pill, warning_color,
+    CardActionSpec, DETAIL_TITLE, ScoreSectionKeys, StickyNotePopoverSpec, accent_amber,
+    accent_blue, bookmark_icon, card_action_btn, danger_color, decision_score_section,
+    emit_row_key, empty_state, empty_state_card, filter_chip, filter_menu_trigger,
+    filter_popover_shell, filter_section_label, filter_switch_card, kpi_cell, kpi_strip,
+    list_card_shell, meter_bar, note_icon_button, paragraph_prose, platform_tile, rail_kv,
+    rail_kv_text, rail_section_label, search_error_callout, split_inspector_body, status_dot,
+    sticky_note_popover, success_color, tab_pill, warning_color,
 };
 use chrono::{DateTime, Utc};
 use radar_core::{
@@ -13,10 +15,10 @@ use radar_core::{
     compute_applications_summary, compute_mostaql_quota_summary, compute_prefill_numbers,
     format_countdown_minutes, rank_drafts_for_review,
 };
-use rune::{Cx, Direction, El, GridTrack, GrowthSpec, ScrollSpec, Tx, col, el, row, spacer, text};
+use rune::{Cx, Direction, El, GridTrack, GrowthSpec, ScrollSpec, col, el, row, spacer, text};
 use rune_kit::{
     Badge, BadgeVariant, Button, ButtonVariant, ControlSize, Dialog, Divider, IconButton,
-    IconButtonVariant, Kit, Loader, Placement, Popover, ScrollBar, Spinner, TextArea, TextInput,
+    IconButtonVariant, Kit, Loader, ScrollBar, Spinner, TextArea, TextInput,
 };
 use rune_theme_opencode::icons as ic;
 use std::sync::Arc;
@@ -481,114 +483,38 @@ fn build_proposal_note_popover(s: &AppState, p: &ProposalRecord, k: &Kit, layer:
         return;
     }
     let pid = p.id;
-    let header_status = note_save_status_el(
-        s.proposal_note_save_state,
-        if p.job_id.is_some() {
-            "Linked with job note"
-        } else {
-            "Local only"
+    sticky_note_popover(
+        StickyNotePopoverSpec {
+            popover_key: "submitted-note-popover",
+            anchor_key: "submitted-note-btn",
+            body_key: "submitted-private-notes",
+            input_key: "submitted-private-notes-input",
+            input_label: "Private notes",
+            placeholder: "Write a private note for this application…",
+            clean_label: if p.job_id.is_some() {
+                "Linked with job note"
+            } else {
+                "Local only"
+            },
+            status_prefix: "submitted-note-status",
+            retry_key: "submitted-note-retry-btn",
+            error_key: None,
+            view_all_key: "submitted-view-all-notes-btn",
         },
-        "submitted-note-status",
-        "submitted-note-retry-btn",
+        &s.proposal_note_editor,
+        s.proposal_note_save_state,
+        s.proposal_note_save_error.as_deref(),
         k,
+        layer,
+        |st: &mut AppState| &mut st.proposal_note_editor,
+        |st: &mut AppState| st.on_proposal_note_editor_changed(),
         |st: &mut AppState| {
             st.flush_active_proposal_note();
         },
+        |st: &mut AppState, focused| st.inline_editor_focused = focused,
+        move |st: &mut AppState| st.open_notes_for_proposal(pid),
+        |st: &mut AppState| st.close_proposal_note_popover(),
     );
-
-    let editor = TextArea::new(&s.proposal_note_editor)
-        .label("Private notes")
-        .placeholder("Write a private note for this application…")
-        .width(None)
-        .rows(5)
-        .max_height(200.0)
-        .scroll_bar(true)
-        .return_inserts_newline(true)
-        .on_edit(|st: &mut AppState| &mut st.proposal_note_editor)
-        .on_change(|st: &mut AppState, tx: &mut Tx| {
-            st.on_proposal_note_editor_changed();
-            tx.request_poll();
-        })
-        .on_submit(|st: &mut AppState, _| {
-            st.flush_active_proposal_note();
-        })
-        .on_blur(|st: &mut AppState, _| {
-            st.flush_active_proposal_note();
-        })
-        .on_focus_change(|st: &mut AppState, focused, _| {
-            st.inline_editor_focused = focused;
-        })
-        .build(k)
-        .dir(Direction::Auto)
-        .key("submitted-private-notes-input");
-
-    let mut body = col()
-        .key("submitted-private-notes")
-        .w_full()
-        .min_w(0.0)
-        .gap(8.0)
-        .child(
-            row()
-                .w_full()
-                .center_y()
-                .child(
-                    text("Note")
-                        .font(k.ty.ui_medium)
-                        .color(k.c.text_base)
-                        .single_line(),
-                )
-                .child(spacer())
-                .child(header_status),
-        )
-        .child(editor);
-
-    if s.proposal_note_save_state == NoteSaveState::SaveFailed
-        && let Some(ref err) = s.proposal_note_save_error
-    {
-        body = body.child(
-            text(format!("Could not save note: {err}"))
-                .font(k.ty.small)
-                .color(danger_color(k))
-                .w_full()
-                .wrap(),
-        );
-    }
-
-    body = body.child(
-        row()
-            .w_full()
-            .center_y()
-            .child(
-                text("Auto-saves on close")
-                    .font(k.ty.small)
-                    .color(k.c.text_faint)
-                    .single_line(),
-            )
-            .child(spacer())
-            .child(
-                Button::new("View all notes")
-                    .variant(ButtonVariant::Ghost)
-                    .control_size(ControlSize::Mini)
-                    .on_press(move |st: &mut AppState| st.open_notes_for_proposal(pid))
-                    .build(k)
-                    .key("submitted-view-all-notes-btn"),
-            ),
-    );
-
-    Popover::new("submitted-note-popover")
-        .open(true)
-        .anchor_key("submitted-note-btn")
-        .placement(Placement::BottomEnd)
-        .gutter(6.0)
-        .padding(12.0)
-        .min_width(300.0)
-        .max_width(340.0)
-        .label("Private note")
-        .close_on_escape(true)
-        .exclude_dismiss_key("submitted-note-btn")
-        .on_close(|st: &mut AppState| st.close_proposal_note_popover())
-        .child(body)
-        .build_overlay(k, layer);
 }
 
 fn proposal_status_dot_color(status: ProposalStatus, k: &Kit) -> rune::Color {
@@ -606,69 +532,6 @@ fn proposal_status_dot_color(status: ProposalStatus, k: &Kit) -> rune::Color {
 
 fn build_applications_filter_menu(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
     let active_count = s.applications_active_filter_count();
-    let chip_row = |statuses: &[ProposalStatus]| {
-        statuses.iter().copied().fold(
-            row().w_full().min_w(0.0).gap(5.0).center_y(),
-            |r, status| {
-                let active = s.sent_status_filters.contains(&status);
-                r.child(filter_chip(
-                    format!("applications-status-{}", status.as_str()),
-                    status.display_name(),
-                    Some(proposal_status_dot_color(status, k)),
-                    active,
-                    k,
-                    move |st: &mut AppState| st.toggle_sent_status_filter(status),
-                ))
-            },
-        )
-    };
-    let status_rows = col()
-        .w_full()
-        .min_w(0.0)
-        .gap(5.0)
-        .child(chip_row(&[
-            ProposalStatus::Pending,
-            ProposalStatus::InProgress,
-            ProposalStatus::Completed,
-        ]))
-        .child(chip_row(&[
-            ProposalStatus::Excluded,
-            ProposalStatus::Closed,
-            ProposalStatus::Cancelled,
-            ProposalStatus::Withdrawn,
-        ]));
-    let inner = col()
-        .child(
-            col()
-                .w_full()
-                .gap(6.0)
-                .child(filter_section_label("STATUS", true, k))
-                .child(status_rows),
-        )
-        .child(Divider::horizontal().build(k))
-        .child(filter_switch_card(
-            "applications-show-hidden-toggle",
-            "Show hidden",
-            Some("Proposals you hid from this list"),
-            s.sent_show_hidden,
-            k,
-            |st: &mut AppState| st.toggle_sent_show_hidden(),
-        ))
-        .child(filter_switch_card(
-            "applications-pinned-only-toggle",
-            "Pinned only",
-            Some("Proposals you pinned"),
-            s.sent_pinned_only,
-            k,
-            |st: &mut AppState| st.toggle_sent_pinned_only(),
-        ));
-    let menu_body = filter_popover_shell(
-        inner,
-        active_count,
-        "applications-filter-clear",
-        k,
-        |st: &mut AppState| st.clear_applications_filters(),
-    );
     filter_menu_trigger(
         "applications-filter-trigger",
         "applications-filter-menu",
@@ -680,7 +543,71 @@ fn build_applications_filter_menu(s: &AppState, k: &Kit, layer: &mut Vec<El>) ->
         layer,
         |st: &mut AppState| st.toggle_applications_filter_menu(),
         |st: &mut AppState| st.applications_filter_menu_open = false,
-        menu_body,
+        || {
+            let chip_row = |statuses: &[ProposalStatus]| {
+                statuses.iter().copied().fold(
+                    row().w_full().min_w(0.0).gap(5.0).center_y(),
+                    |r, status| {
+                        let active = s.sent_status_filters.contains(&status);
+                        r.child(filter_chip(
+                            format!("applications-status-{}", status.as_str()),
+                            status.display_name(),
+                            Some(proposal_status_dot_color(status, k)),
+                            active,
+                            k,
+                            move |st: &mut AppState| st.toggle_sent_status_filter(status),
+                        ))
+                    },
+                )
+            };
+            let status_rows = col()
+                .w_full()
+                .min_w(0.0)
+                .gap(5.0)
+                .child(chip_row(&[
+                    ProposalStatus::Pending,
+                    ProposalStatus::InProgress,
+                    ProposalStatus::Completed,
+                ]))
+                .child(chip_row(&[
+                    ProposalStatus::Excluded,
+                    ProposalStatus::Closed,
+                    ProposalStatus::Cancelled,
+                    ProposalStatus::Withdrawn,
+                ]));
+            let inner = col()
+                .child(
+                    col()
+                        .w_full()
+                        .gap(6.0)
+                        .child(filter_section_label("STATUS", true, k))
+                        .child(status_rows),
+                )
+                .child(Divider::horizontal().build(k))
+                .child(filter_switch_card(
+                    "applications-show-hidden-toggle",
+                    "Show hidden",
+                    Some("Proposals you hid from this list"),
+                    s.sent_show_hidden,
+                    k,
+                    |st: &mut AppState| st.toggle_sent_show_hidden(),
+                ))
+                .child(filter_switch_card(
+                    "applications-pinned-only-toggle",
+                    "Pinned only",
+                    Some("Proposals you pinned"),
+                    s.sent_pinned_only,
+                    k,
+                    |st: &mut AppState| st.toggle_sent_pinned_only(),
+                ));
+            filter_popover_shell(
+                inner,
+                active_count,
+                "applications-filter-clear",
+                k,
+                |st: &mut AppState| st.clear_applications_filters(),
+            )
+        },
     )
 }
 
@@ -718,16 +645,6 @@ fn build_draft_card(d: &ProposalDraft, s: &AppState, active: bool, k: &Kit) -> E
     let title = draft_title(d, &s.jobs);
     let mode = draft_mode_label(d);
     let dec = d.job_id.and_then(|jid| s.apply_decisions.get(&jid));
-    let bg = if active {
-        k.c.layer_03
-    } else {
-        rune::Color::TRANSPARENT
-    };
-    let border_color = if active {
-        k.c.border_muted
-    } else {
-        rune::Color::TRANSPARENT
-    };
 
     let mut top_row = row()
         .w_full()
@@ -815,46 +732,38 @@ fn build_draft_card(d: &ProposalDraft, s: &AppState, active: bool, k: &Kit) -> E
     }
     meta_foot = meta_foot.child(spacer()).child(draft_acts);
 
-    let card = col()
-        .key(format!("draft-row-{did}"))
-        .role("button")
-        .label(title.clone())
-        .w_full()
-        .min_w(0.0)
-        .px(12.0)
-        .pt(10.0)
-        .pb(8.0)
-        .gap(6.0)
-        .radius(k.radius.lg)
-        .fill(bg)
-        .border(0.5, border_color)
-        .hover_group()
-        .cursor(rune::Cursor::Pointer)
-        .on_press(move |st: &mut AppState| st.select_draft_in_applications(did))
-        .child(top_row)
-        .child(
-            text(title)
-                .font(if active {
-                    k.ty.text_xsmall_medium
-                } else {
-                    k.ty.text_xsmall
-                })
-                .color(if active {
-                    k.c.text_base
-                } else {
-                    k.c.text_muted
-                })
-                .w_full()
-                .wrap()
-                .max_lines(2)
-                .dir(Direction::Auto),
-        )
-        .child(meta_foot);
-    if active {
-        card
-    } else {
-        k.hover_surface(card, bg, k.c.hover, false, true)
-    }
+    list_card_shell(
+        col()
+            .key(format!("draft-row-{did}"))
+            .role("button")
+            .label(title.clone())
+            .px(12.0)
+            .pt(10.0)
+            .pb(8.0)
+            .gap(6.0)
+            .on_press(move |st: &mut AppState| st.select_draft_in_applications(did))
+            .child(top_row)
+            .child(
+                text(title)
+                    .font(if active {
+                        k.ty.text_xsmall_medium
+                    } else {
+                        k.ty.text_xsmall
+                    })
+                    .color(if active {
+                        k.c.text_base
+                    } else {
+                        k.c.text_muted
+                    })
+                    .w_full()
+                    .wrap()
+                    .max_lines(2)
+                    .dir(Direction::Auto),
+            )
+            .child(meta_foot),
+        active,
+        k,
+    )
 }
 
 pub fn view(
@@ -1036,32 +945,13 @@ pub fn view(
         let selected_sent_id = selected.map(|p| p.id);
 
         if let Some(err) = &s.applications_search_error {
-            list_body = Some(
-                col()
-                    .key("applications-search-error")
-                    .w_full()
-                    .grow(1.0)
-                    .min_h(0.0)
-                    .padding(12.0)
-                    .gap(10.0)
-                    .child(
-                        text(format!("Search failed: {err}"))
-                            .font(k.ty.small)
-                            .color(k.c.text_muted)
-                            .w_full()
-                            .wrap(),
-                    )
-                    .child(
-                        row().w_full().gap(8.0).child(
-                            Button::new("Clear search")
-                                .variant(ButtonVariant::Neutral)
-                                .control_size(ControlSize::Small)
-                                .on_press(|st: &mut AppState| st.clear_applications_search())
-                                .build(k)
-                                .key("applications-search-error-clear"),
-                        ),
-                    ),
-            );
+            list_body = Some(search_error_callout(
+                "applications-search-error",
+                "applications-search-error-clear",
+                err,
+                k,
+                |st: &mut AppState| st.clear_applications_search(),
+            ));
         } else if visible_sent_indices.is_empty() {
             let filtered = is_searching
                 || !s.platform_filters.is_empty()
@@ -1131,16 +1021,6 @@ pub fn view(
                             .submitted_at
                             .map(|ts| format_relative_minutes(ts, now_ms))
                             .unwrap_or_else(|| "—".to_string());
-                        let bg = if active {
-                            k.c.layer_03
-                        } else {
-                            rune::Color::TRANSPARENT
-                        };
-                        let border_color = if active {
-                            k.c.border_muted
-                        } else {
-                            rune::Color::TRANSPARENT
-                        };
 
                         let mut top_row = row()
                             .w_full()
@@ -1243,46 +1123,38 @@ pub fn view(
                                     .shrink_by(0.0),
                             );
 
-                        let card = col()
-                            .key(format!("submitted-row-{pid}"))
-                            .role("button")
-                            .label(p.project_title.clone())
-                            .w_full()
-                            .min_w(0.0)
-                            .px(12.0)
-                            .pt(10.0)
-                            .pb(8.0)
-                            .gap(6.0)
-                            .radius(k.radius.lg)
-                            .fill(bg)
-                            .border(0.5, border_color)
-                            .hover_group()
-                            .cursor(rune::Cursor::Pointer)
-                            .on_press(move |st: &mut AppState| st.select_sent_proposal(pid))
-                            .child(top_row)
-                            .child(
-                                text(p.project_title.clone())
-                                    .font(if active {
-                                        k.ty.text_xsmall_medium
-                                    } else {
-                                        k.ty.text_xsmall
-                                    })
-                                    .color(if active {
-                                        k.c.text_base
-                                    } else {
-                                        k.c.text_muted
-                                    })
-                                    .w_full()
-                                    .wrap()
-                                    .max_lines(2)
-                                    .dir(Direction::Auto),
-                            )
-                            .child(foot_row);
-                        if active {
-                            card
-                        } else {
-                            k.hover_surface(card, bg, k.c.hover, false, true)
-                        }
+                        list_card_shell(
+                            col()
+                                .key(format!("submitted-row-{pid}"))
+                                .role("button")
+                                .label(p.project_title.clone())
+                                .px(12.0)
+                                .pt(10.0)
+                                .pb(8.0)
+                                .gap(6.0)
+                                .on_press(move |st: &mut AppState| st.select_sent_proposal(pid))
+                                .child(top_row)
+                                .child(
+                                    text(p.project_title.clone())
+                                        .font(if active {
+                                            k.ty.text_xsmall_medium
+                                        } else {
+                                            k.ty.text_xsmall
+                                        })
+                                        .color(if active {
+                                            k.c.text_base
+                                        } else {
+                                            k.c.text_muted
+                                        })
+                                        .w_full()
+                                        .wrap()
+                                        .max_lines(2)
+                                        .dir(Direction::Auto),
+                                )
+                                .child(foot_row),
+                            active,
+                            k,
+                        )
                     },
                 );
         }
@@ -1390,13 +1262,7 @@ pub fn view(
                         .control_size(ControlSize::Regular)
                         .label("Open in browser")
                         .help("Open in browser")
-                        .on_press(move |st: &mut AppState| {
-                            if let Err(err) = st.url_launcher.open_url(&open_url) {
-                                st.push_toast(err, None);
-                            } else {
-                                st.push_toast("Opened in browser", None);
-                            }
-                        })
+                        .on_press(move |st: &mut AppState| st.open_url_with_toast(&open_url))
                         .build(k)
                         .key("submitted-open-url"),
                 );
@@ -1607,32 +1473,13 @@ pub fn view(
         let selected_draft_id = selected.map(|d| d.id);
 
         if let Some(err) = &s.applications_search_error {
-            list_body = Some(
-                col()
-                    .key("applications-search-error")
-                    .w_full()
-                    .grow(1.0)
-                    .min_h(0.0)
-                    .padding(12.0)
-                    .gap(10.0)
-                    .child(
-                        text(format!("Search failed: {err}"))
-                            .font(k.ty.small)
-                            .color(k.c.text_muted)
-                            .w_full()
-                            .wrap(),
-                    )
-                    .child(
-                        row().w_full().gap(8.0).child(
-                            Button::new("Clear search")
-                                .variant(ButtonVariant::Neutral)
-                                .control_size(ControlSize::Small)
-                                .on_press(|st: &mut AppState| st.clear_applications_search())
-                                .build(k)
-                                .key("applications-search-error-clear"),
-                        ),
-                    ),
-            );
+            list_body = Some(search_error_callout(
+                "applications-search-error",
+                "applications-search-error-clear",
+                err,
+                k,
+                |st: &mut AppState| st.clear_applications_search(),
+            ));
         } else if visible_draft_indices.is_empty() {
             let (title, desc) = if is_searching {
                 (
@@ -1913,79 +1760,19 @@ pub fn view(
             let rail_content = s.inspector_open.then(|| {
                 let mut rail_content = col().w_full().min_w(0.0).gap(14.0);
                 if let Some(dec) = decision {
-                    let dec_variant = match dec.decision {
-                        ApplyDecisionKind::Apply => BadgeVariant::Success,
-                        ApplyDecisionKind::Review => BadgeVariant::Warning,
-                        ApplyDecisionKind::Skip => BadgeVariant::Danger,
-                    };
-                    let mut dec_header = row()
-                        .w_full()
-                        .gap(6.0)
-                        .center_y()
-                        .flex_wrap()
-                        .child(rail_section_label("SCORE", k))
-                        .child(spacer())
-                        .child(
-                            Badge::new(dec.decision.display_name())
-                                .variant(dec_variant)
-                                .build(k)
-                                .key("draft-detail-decision-badge"),
-                        );
-                    if let Some(sc) = dec.score {
-                        dec_header = dec_header.child(
-                            Badge::new(format!("{sc}/100"))
-                                .variant(if sc >= 80 {
-                                    BadgeVariant::Success
-                                } else if sc >= 65 {
-                                    BadgeVariant::Warning
-                                } else {
-                                    BadgeVariant::Subtle
-                                })
-                                .build(k)
-                                .key("draft-detail-score-badge"),
-                        );
-                    }
-                    let mut score_group = col()
-                        .key("draft-score-breakdown")
-                        .w_full()
-                        .min_w(0.0)
-                        .gap(7.0)
-                        .child(dec_header);
-                    if let Some(sub) = &dec.sub_scores {
-                        score_group = score_group.child(
-                            text(format!(
-                                "Client {} · Fit {} · Budget {}",
-                                sub.client_trust, sub.fit, sub.budget
-                            ))
-                            .font(k.ty.small.mono())
-                            .color(k.c.text_faint)
-                            .w_full()
-                            .wrap(),
-                        );
-                    }
-                    if let Some(rat) = dec.rationale.as_deref().filter(|r| !r.trim().is_empty()) {
-                        score_group = score_group.child(
-                            text(rat.to_string())
-                                .font(k.ty.small)
-                                .color(k.c.text_base)
-                                .w_full()
-                                .wrap()
-                                .dir(Direction::Auto),
-                        );
-                    }
-                    if !dec.gate_failures.is_empty() {
-                        let mut g_row = row().w_full().gap(6.0).flex_wrap();
-                        for f in &dec.gate_failures {
-                            g_row = g_row.child(
-                                Badge::new(f.summary())
-                                    .variant(BadgeVariant::Danger)
-                                    .build(k),
-                            );
-                        }
-                        score_group = score_group.child(g_row);
-                    }
                     rail_content = rail_content
-                        .child(score_group)
+                        .child(decision_score_section(
+                            ScoreSectionKeys {
+                                card: "draft-score-breakdown",
+                                decision_badge: "draft-detail-decision-badge",
+                                score_badge: "draft-detail-score-badge",
+                                rationale: None,
+                            },
+                            dec,
+                            false,
+                            None,
+                            k,
+                        ))
                         .child(Divider::horizontal().build(k));
                 }
                 let details_group = col()

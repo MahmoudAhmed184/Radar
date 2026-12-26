@@ -1,6 +1,8 @@
 use crate::ui::settings::{group_card, section_header, setting_row};
 use crate::ui::state::AppState;
-use crate::ui::theme::{danger_color, empty_state_card, pill_kit};
+use crate::ui::theme::{
+    ConfirmDeleteSpec, confirm_delete_dialog, danger_color, empty_state_card, pill_kit,
+};
 use crate::ui::unsaved::DirtyEditor;
 use chrono::Utc;
 use radar_core::{
@@ -707,39 +709,22 @@ pub fn build_delete_default_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
                 .font(k.ty.small)
                 .color(k.c.text_faint),
         );
-
-    let footer = row()
-        .w_full()
-        .gap(8.0)
-        .child(spacer())
-        .child(
-            Button::new("Cancel")
-                .variant(ButtonVariant::Contrast)
-                .on_press(|st: &mut AppState| st.confirm_delete_default_template = None)
-                .build(k)
-                .key("confirm-delete-default-tpl-cancel"),
-        )
-        .child(
-            Button::new("Delete default")
-                .icon(&ic::TRASH)
-                .variant(ButtonVariant::Danger)
-                .on_press(|st: &mut AppState| st.confirm_delete_default_template_now())
-                .build(k)
-                .key("confirm-delete-default-tpl-ok"),
-        );
-
-    Dialog::alert(
-        "confirm-delete-default-template",
-        format!("Delete default \"{name}\"?"),
-    )
-    .open(true)
-    .width(440.0)
-    .fit()
-    .body_padded(true)
-    .on_close(|st: &mut AppState| st.confirm_delete_default_template = None)
-    .child(body)
-    .footer(footer)
-    .build(k, layer);
+    confirm_delete_dialog(
+        ConfirmDeleteSpec {
+            dialog_key: "confirm-delete-default-template",
+            title: format!("Delete default \"{name}\"?"),
+            width: 440.0,
+            cancel_key: "confirm-delete-default-tpl-cancel",
+            cancel_variant: ButtonVariant::Contrast,
+            confirm_label: "Delete default",
+            confirm_key: "confirm-delete-default-tpl-ok",
+        },
+        body,
+        k,
+        layer,
+        |st: &mut AppState| st.confirm_delete_default_template = None,
+        |st: &mut AppState| st.confirm_delete_default_template_now(),
+    );
 }
 
 impl AppState {
