@@ -111,15 +111,6 @@ impl SecretStore {
         Ok(next)
     }
 
-    /// Returns the `SecretStore` key revision bound by `#33` standing consent for `provider_id`.
-    pub fn provider_key_revision(&self, provider_id: &str) -> u64 {
-        if provider_id == radar_core::STANDING_CONSENT_GEMINI_PROVIDER {
-            self.read_gemini_key_revision()
-        } else {
-            0
-        }
-    }
-
     /// Returns the existing bridge pairing token or creates and stores a new one.
     pub fn get_or_create_bridge_token(&self) -> Result<String, CredentialError> {
         if let Some(existing) = self.read_secret(BRIDGE_TOKEN_SLOT)?

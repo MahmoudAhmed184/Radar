@@ -120,7 +120,6 @@ pub struct DesktopEngine {
     sink: Arc<dyn NotificationTraySink>,
     api_client: Option<wreq::Client>,
     sse_client: Option<wreq::Client>,
-    local_stagger_step: Arc<Mutex<Duration>>,
     tracker: Arc<Mutex<ConnectionTracker>>,
     quiet_seed: Arc<Mutex<BTreeSet<Platform>>>,
     /// Tracks `(mode, platform)` pairs that have completed at least one poll in the current
@@ -161,7 +160,6 @@ impl DesktopEngine {
             sink,
             api_client,
             sse_client,
-            local_stagger_step: Arc::new(Mutex::new(Duration::from_secs(3))),
             tracker: Arc::new(Mutex::new(ConnectionTracker::new(initial_mode))),
             quiet_seed: Arc::new(Mutex::new(BTreeSet::new())),
             local_session_polled: Arc::new(Mutex::new(BTreeSet::new())),
@@ -170,10 +168,6 @@ impl DesktopEngine {
             url_changed_tx: Arc::new(url_changed_tx),
             ui_wake: Arc::new(Mutex::new(None)),
         }
-    }
-
-    pub fn set_local_stagger_step(&self, step: Duration) {
-        *self.local_stagger_step.lock().expect("stagger mutex") = step;
     }
 
     pub fn monitoring_mode(&self) -> MonitoringMode {
@@ -1349,12 +1343,12 @@ impl DesktopEngine {
                 MonitoringMode::Local => {}
             }
 
-            let stagger_step = *self.local_stagger_step.lock().expect("stagger mutex");
+            const LOCAL_STAGGER_STEP: Duration = Duration::from_secs(3);
             for (idx, platform) in Platform::ALL.into_iter().enumerate() {
                 let engine = self.clone();
                 let mut stop = mode_stop_rx.clone();
                 let initial_delay = if active_mode == MonitoringMode::Local {
-                    stagger_step.saturating_mul(idx as u32)
+                    LOCAL_STAGGER_STEP.saturating_mul(idx as u32)
                 } else {
                     Duration::ZERO
                 };

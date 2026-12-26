@@ -447,7 +447,7 @@ impl SettingsTab {
                 "storage sqlite wal kwallet keyring export import settings transfer desktop backup server backup cleanup history prune"
             }
             SettingsTab::Connections => {
-                "connections default drafting mode gemini api key model tokens base url thinking level temperature test connection browser bridge websocket port 8788 claude chatgpt auto-click generate pairing token origin standing consent"
+                "connections default drafting mode gemini api key model tokens base url thinking level temperature test connection browser bridge websocket port 8788 claude chatgpt auto-click generate pairing token origin"
             }
             SettingsTab::Prompts => {
                 "prompts prompt templates system prompts personas writing language tone experience portfolio restore defaults"
@@ -760,7 +760,6 @@ pub struct AppState {
     pub last_used_template_id: Option<i64>,
     pub ai_settings: AiSettings,
     pub composer: Option<ProposalComposerState>,
-    pub composer_sys_select: SelectState,
     pub composer_tpl_select: SelectState,
     pub composer_persona_select: SelectState,
     pub composer_target_select: SelectState,
@@ -1037,7 +1036,6 @@ impl AppState {
             last_used_template_id: None,
             ai_settings: AiSettings::default(),
             composer: None,
-            composer_sys_select: SelectState::default(),
             composer_tpl_select: SelectState::default(),
             composer_persona_select: SelectState::default(),
             composer_target_select: SelectState::default(),

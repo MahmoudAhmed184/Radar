@@ -394,19 +394,6 @@ pub struct SplitButtonPalette {
 }
 
 impl SplitButtonPalette {
-    pub fn neutral(k: &Kit) -> Self {
-        Self {
-            fill: k.c.layer_02,
-            hover: k.c.hover,
-            pressed: k.c.layer_03,
-            border: k.c.border_muted,
-            border_width: 0.75,
-            divider: k.c.border_muted,
-            ink: k.c.text_base,
-            icon: k.c.icon_base,
-        }
-    }
-
     pub fn success(k: &Kit, enabled: bool) -> Self {
         if !enabled {
             return Self {
