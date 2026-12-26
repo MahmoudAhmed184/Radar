@@ -3,6 +3,31 @@
 All notable changes to Radar are documented in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.5.0] - 2026-12-27
+
+Major feature and UI/UX release shipping the redesigned monochrome OpenCode desktop workspace (Inbox, Applications, Notes, Tracked, Analytics, Settings, and 3-step Filter Profile wizard), live job tracking, full-archive FTS5 search, automated multi-platform proposal sync, Prefill with live pricing formula, scoring & personas, settings backup/transfer, and full removal of SignalR and legacy standing-consent code.
+
+### Added
+- **Redesigned Split Inspector workspace & Notes page** (`radar-desktop`): Unified Split Inspector across **Inbox**, **Applications**, and **Tracked** with hover-only card actions, right-rail inspector toggle, toolbar sticky-note popover (`N`), and a dedicated **Notes** sidebar page (`G N`) with borderless auto-saving writing canvas.
+- **Analytics Command Deck** (`radar-storage`, `radar-desktop`, `#17` / `#53`): New **Analytics** view (`G A`) redesigned into a tabbed deck (`Overview`, `Market`, `Profiles`) with time-range, marketplace, matched-only, and collapsible multi-select profile filters.
+- **Multi-select filter popovers & 3-step Filter Profile wizard** (`radar-desktop`): Shared monochrome popover primitives across **Inbox**, **Bookmarked**, **Applications**, **Tracked**, and **Analytics**; multi-select left-sidebar `Sources` filtering; and a compact 3-step **Filter Profile** wizard (`Scope`, `Keywords`, `Limits & Review`) with live match preview.
+- **Live job tracking & detail refresh** (`radar-core`, `radar-storage`, `radar-server`, `radar-desktop`, `#18`, `#29`): Tracked job endpoints, SSE replay/cursor handling, `Active [x/25]` / `Stopped` tabs, vertical change-history timeline, coalesced notifications, priority Moli gate, and on-demand `Refresh details` with cooldowns and non-destructive merge.
+- **Full-archive FTS5 search, new-jobs banner & coverage warnings** (`radar-core`, `radar-storage`, `radar-server`, `radar-desktop`, `#25`, `#27`, `#34`): Normalized FTS5 trigram search across Inbox/Bookmarked/Applications, deferred live Inbox arrival banner (`#55`), coverage-gap detection with HTTP 202 block handling, outage grace, and sanitized health report export.
+- **Automated proposal sync & Prefill workflow** (`radar-core`, `radar-storage`, `radar-desktop`, `extension/`, `#13`, `#14`, `#16`, `#19`, `#32`, `#46`): Read-only `auth_fetch` proposal sync across Mostaql, Khamsat, Nafezly, and Kafiil with quota tracking, parallel browser sync, and launched-tab cleanup; **Prefill** with live pricing formula + **Calculate** button, Kafiil enabled, DOM min/max clamping, and 30s notification **Prefill** action; and `extension/` migration to `pnpm`.
+- **Scoring, personas, private notes, unsaved guard & backups** (`radar-core`, `radar-storage`, `radar-server`, `radar-desktop`, `#21`, `#23`, `#28`, `#30`, `#31`, `#35`): Client-metric scoring & ranked Drafts queue, freelancer Personas CRUD with per-draft picker, shared `jobs.notes` single source of truth with debounced auto-save and quit/unsaved-changes guards, versioned settings export/import, `VACUUM INTO` backups, safe cleanup, and server `POST /backup/export`.
+- **Rich job metadata & per-platform alert mute** (`radar-core`, `radar-storage`, `radar-desktop`, `#24`, `#26`): Recurring/contract types, non-USD budgets, durations, status/client metrics, nullable `posted_at`, Cairo DST helpers, updated live parsers for all four marketplaces, and per-platform alert mute toggles.
+
+### Changed
+- **Settings, Propose & monochrome theme consistency** (`radar-desktop`): Redesigned **Settings** tabs with proportional modal sizing and instant-save rows, simplified **Prefill** settings to single-control groups, renamed `Radar server` → `Remote`, unified the compact **Propose** modal with OpenCode-style inline provider select, moved **Prefill** to the far right in Drafts, shared `tab_pill` badges across subpages, set UI zoom to `1.25`, moved coverage warnings to toasts, and replaced custom blue selection accents with monochrome OpenCode tokens.
+- **Naming & schema alignment**: Renamed `Quick Apply` → `Prefill` (v12→v13 migration), `past_proposal_ids` → `style_example_ids` (v14→v15 migration), and UI proposal symbols → `applications` (`#44`).
+
+### Fixed
+- Fixed Mostaql detail bid counting and baseline event deduplication in live tracking, Notes editor loading when switching jobs, false `ZeroOverlap` warnings after `Idle`/`Disabled`, Applications Drafts top-bar overflow, passive Cloudflare `jsd` false-positive challenges, fragmented WebSocket frame reassembly, and a flaky concurrency lock test.
+
+### Removed
+- **SignalR removal**: Fully removed the SignalR client, mode, storage column, tests, and WebSocket client dependencies.
+- **Legacy & dead-code cleanup**: Removed unused standing-consent / `assistant_prefill` runtime APIs, tests, and leftovers; removed the **Propose** draft switcher, **Notes** filter pills, inline callout banners, and dead UI/core/storage helpers.
+
 ## [0.4.0] - 2026-12-25
 
 Minor release shipping V2 proposal drafting with Direct Gemini API and authenticated loopback WebSocket web bridge (#12 / #43), the MV3 **Radar Companion** browser extension, independent per-platform enable/disable toggles (#11), structured category filtering (#22), integrated client-side window frame (#39), and desktop app icon/installer packaging (#40).
