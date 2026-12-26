@@ -762,11 +762,11 @@ pub fn filter_menu_trigger<S: 'static>(
                 el().px(4.5)
                     .py(1.5)
                     .radius(4.0)
-                    .fill(k.alpha(accent_blue(k), if k.dark { 0.24 } else { 0.14 }))
+                    .fill(if k.dark { k.c.layer_04 } else { k.c.bg_base })
                     .child(
                         text(active_count.to_string())
                             .font(TextStyle::new(10.0, 650.0).lh(12.0).mono())
-                            .color(accent_blue(k))
+                            .color(k.c.text_base)
                             .single_line(),
                     ),
             );
@@ -879,7 +879,7 @@ pub fn filter_platform_tile_grid<S: 'static>(
     k: &Kit,
     on_toggle: impl Fn(&mut S, Platform) + Clone + 'static,
 ) -> El {
-    let active_border = k.alpha(accent_blue(k), 0.75);
+    let active_border = k.c.border_base;
     Platform::ALL
         .into_iter()
         .fold(row().w_full().min_w(0.0).gap(6.0).center_y(), |r, plat| {
@@ -912,7 +912,7 @@ pub fn filter_platform_tile_grid<S: 'static>(
                         .gap(3.0)
                         .center_y()
                         .child(if active {
-                            status_dot(accent_blue(k), 4.0)
+                            status_dot(k.c.text_base, 4.0)
                         } else {
                             el().size(0.0, 0.0).a11y_hidden()
                         })
@@ -949,7 +949,7 @@ pub fn filter_chip<S: 'static>(
     k: &Kit,
     on_press: impl Fn(&mut S) + 'static,
 ) -> El {
-    let active_border = k.alpha(accent_blue(k), 0.70);
+    let active_border = k.c.border_base;
     let mut chip = row()
         .key(key)
         .role("checkbox")
@@ -1126,8 +1126,8 @@ pub fn stepper_bar<S: 'static>(
     k: &Kit,
     on_step: impl Fn(&mut S, usize) + Clone + 'static,
 ) -> El {
-    let active_border = k.alpha(accent_blue(k), 0.65);
-    let active_badge_bg = k.alpha(accent_blue(k), if k.dark { 0.22 } else { 0.14 });
+    let active_border = k.c.border_base;
+    let active_badge_bg = if k.dark { k.c.layer_04 } else { k.c.bg_base };
     let done_badge_bg = k.alpha(success_color(k), if k.dark { 0.20 } else { 0.14 });
     steps.iter().enumerate().fold(
         row()
@@ -1158,7 +1158,7 @@ pub fn stepper_bar<S: 'static>(
                     text((i + 1).to_string())
                         .font(TextStyle::new(10.0, 620.0).lh(12.0).mono())
                         .color(if is_active {
-                            accent_blue(k)
+                            k.c.text_base
                         } else {
                             k.c.text_muted
                         })

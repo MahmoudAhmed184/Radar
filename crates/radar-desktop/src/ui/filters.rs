@@ -1,7 +1,7 @@
 use crate::ui::state::AppState;
 use crate::ui::theme::{
-    accent_blue, filter_section_label, filter_segmented, filter_switch_card, meter_bar,
-    platform_tile, status_dot, stepper_bar, success_color,
+    filter_section_label, filter_segmented, filter_switch_card, meter_bar, platform_tile,
+    status_dot, stepper_bar, success_color,
 };
 use radar_core::{JobCategory, KeywordMode, Platform, ProjectTypeFilter};
 use rune::{Cursor, Direction, El, GridTrack, TextEdit, col, el, icon, row, spacer, text};
@@ -59,8 +59,8 @@ fn marketplace_card<S: 'static>(
         Platform::Nafezly => "ff-plat-nafezly",
         Platform::Kafiil => "ff-plat-kafiil",
     };
-    let active_border = k.alpha(accent_blue(k), 0.78);
-    let active_fill = k.alpha(accent_blue(k), if k.dark { 0.12 } else { 0.08 });
+    let active_border = k.c.border_base;
+    let active_fill = k.c.layer_03;
     let card = row()
         .key(key)
         .role("checkbox")
@@ -109,10 +109,10 @@ fn marketplace_card<S: 'static>(
         .child(if active {
             el().size(18.0, 18.0)
                 .radius(9.0)
-                .fill(accent_blue(k))
+                .fill(k.c.text_base)
                 .center()
                 .a11y_hidden()
-                .child(icon(&ic::CHECK, 10.0).color(k.c.white))
+                .child(icon(&ic::CHECK, 10.0).color(k.c.page))
         } else {
             el().size(18.0, 18.0).a11y_hidden()
         });
@@ -132,7 +132,7 @@ fn category_tile<S: 'static>(
     on_press: impl Fn(&mut S) + 'static,
 ) -> El {
     let key = format!("ff-cat-{}", cat.as_str());
-    let active_border = k.alpha(accent_blue(k), 0.72);
+    let active_border = k.c.border_base;
     let chip = row()
         .key(key)
         .role("checkbox")

@@ -1,6 +1,6 @@
 use crate::ui::state::{AnalyticsTab, AppState};
 use crate::ui::theme::{
-    accent_blue, empty_state, filter_menu_trigger, filter_platform_tile_grid, filter_popover_shell,
+    empty_state, filter_menu_trigger, filter_platform_tile_grid, filter_popover_shell,
     filter_section_label, filter_segmented, filter_switch_card, kpi_cell, kpi_strip, meter_bar,
     platform_meta, platform_tile, success_color, tab_pill,
 };
@@ -230,7 +230,7 @@ fn build_filter_menu(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
             .border(
                 1.0,
                 if s.analytics.profiles_dropdown_open {
-                    k.alpha(accent_blue(k), 0.75)
+                    k.c.border_base
                 } else {
                     k.c.border_muted
                 },
