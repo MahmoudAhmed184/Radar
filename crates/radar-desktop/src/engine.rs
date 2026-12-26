@@ -3,24 +3,89 @@ use chrono::{DateTime, Utc};
 use eventsource_stream::Eventsource;
 use futures_util::StreamExt;
 use radar_core::{
-    Clock, CoverageCheckConfig, CursorExpiredPayload, DeleteTrackedRequest, DesktopJob,
-    DetailFetchMeta, DetailFetchStatus, DetailRefreshOutcome, HealthWarning, HttpTransport,
-    JobSource, MoliPriority, MonitoringMode, NotificationDispatchMode, NotificationState,
-    NotificationTraySink, Platform, PlatformHealth, PriorityGate, RefreshCooldown,
-    RefreshCooldownReason, ScrapedJob, ScraperEngine, ScraperStore, ServerConfig, ServerEvent,
-    ServerHealthSnapshot, TrackedCheckResponse, TrackedEvent, TrackedJob, TrackedSnapshot,
-    UpsertTrackedRequest, WreqTransport, apply_detail_block_to_health,
-    check_detail_refresh_cooldown, check_detail_refresh_deferral, check_tracking_manual_cooldown,
+    Clock, CompiledProfile, CoverageCheckConfig, CursorExpiredPayload, DeleteTrackedRequest,
+    DesktopJob, DetailFetchMeta, DetailFetchStatus, DetailRefreshOutcome, FilterProfile,
+    HealthWarning, HttpTransport, JobSource, MoliPriority, MonitoringMode,
+    NotificationDispatchMode, NotificationState, NotificationTraySink, Platform, PlatformHealth,
+    PriorityGate, QuietHoursConfig, RefreshCooldown, RefreshCooldownReason, ScrapedJob,
+    ScraperEngine, ScraperStore, ServerConfig, ServerEvent, ServerHealthSnapshot,
+    TrackedCheckResponse, TrackedEvent, TrackedJob, TrackedSnapshot, UpsertTrackedRequest,
+    WreqTransport, apply_detail_block_to_health, check_detail_refresh_cooldown,
+    check_detail_refresh_deferral, check_tracking_manual_cooldown, evaluate_compiled_profiles,
     evaluate_profiles, evaluate_tracking_poll_outcome, is_within_cairo_window,
     next_jittered_poll_interval, next_tracked_poll_interval, resolve_notification_state,
 };
-use radar_storage::{DesktopStore, StorageError};
+use radar_storage::{DesktopStore, StorageError, SyncState};
 use std::collections::BTreeSet;
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicU8, Ordering},
+};
 use std::time::Duration;
-use tokio::sync::watch;
+use tokio::sync::{Notify, watch};
 use tokio::task::JoinSet;
 use tracing::{info, warn};
+
+/// Domain bitflags indicating which slices of `AppState` changed on an engine UI wake.
+pub struct UiDirty;
+
+impl UiDirty {
+    pub const JOBS: u8 = 1 << 0;
+    pub const HEALTH: u8 = 1 << 1;
+    pub const TRACKED: u8 = 1 << 2;
+    pub const PROPOSALS: u8 = 1 << 3;
+    pub const CONFIG: u8 = 1 << 4;
+    pub const ALL: u8 = 0xFF;
+}
+
+/// Pre-loaded ingestion context shared across a catch-up page or local poll batch so per-job
+/// ingestion does not re-query SQLite or re-compile filter profiles for every row.
+struct BatchIngestContext {
+    profiles: Vec<FilterProfile>,
+    compiled: Vec<CompiledProfile>,
+    has_active_profiles: bool,
+    sync: SyncState,
+    quiet: QuietHoursConfig,
+    platform_enabled: [bool; 4],
+    platform_alerts_muted: [bool; 4],
+}
+
+impl BatchIngestContext {
+    fn load(store: &DesktopStore) -> Result<Self, String> {
+        let (profiles, sync, quiet) = store.get_ingestion_context().map_err(|e| e.to_string())?;
+        let compiled: Vec<CompiledProfile> =
+            profiles.iter().map(CompiledProfile::compile).collect();
+        let has_active_profiles = profiles.iter().any(|p| p.enabled);
+        let mut platform_enabled = [true; 4];
+        let mut platform_alerts_muted = [false; 4];
+        if let Ok(prefs) = store.list_platform_preferences() {
+            for pref in prefs {
+                let idx = platform_slot(pref.platform);
+                platform_enabled[idx] = pref.enabled;
+                platform_alerts_muted[idx] = pref.alerts_muted;
+            }
+        }
+        Ok(Self {
+            profiles,
+            compiled,
+            has_active_profiles,
+            sync,
+            quiet,
+            platform_enabled,
+            platform_alerts_muted,
+        })
+    }
+}
+
+#[inline]
+fn platform_slot(p: Platform) -> usize {
+    match p {
+        Platform::Mostaql => 0,
+        Platform::Khamsat => 1,
+        Platform::Nafezly => 2,
+        Platform::Kafiil => 3,
+    }
+}
 
 /// Optional UI wake callback notified whenever background sync or local fallback changes state.
 pub type UiWake = Arc<dyn Fn() + Send + Sync>;
@@ -128,6 +193,8 @@ pub struct DesktopEngine {
     pending_toasts: Arc<Mutex<Vec<String>>>,
     moli_gate: PriorityGate,
     url_changed_tx: Arc<watch::Sender<u64>>,
+    local_config_notify: Arc<Notify>,
+    dirty_domains: Arc<AtomicU8>,
     ui_wake: Arc<Mutex<Option<UiWake>>>,
 }
 
@@ -166,6 +233,8 @@ impl DesktopEngine {
             pending_toasts: Arc::new(Mutex::new(Vec::new())),
             moli_gate: PriorityGate::new(),
             url_changed_tx: Arc::new(url_changed_tx),
+            local_config_notify: Arc::new(Notify::new()),
+            dirty_domains: Arc::new(AtomicU8::new(0)),
             ui_wake: Arc::new(Mutex::new(None)),
         }
     }
@@ -194,10 +263,19 @@ impl DesktopEngine {
     }
 
     pub fn notify_ui(&self) {
+        self.notify_ui_domains(UiDirty::ALL);
+    }
+
+    pub fn notify_ui_domains(&self, domains: u8) {
+        self.dirty_domains.fetch_or(domains, Ordering::AcqRel);
         let cb = self.ui_wake.lock().expect("ui_wake mutex").clone();
         if let Some(cb) = cb {
             cb();
         }
+    }
+
+    pub fn take_dirty_domains(&self) -> u8 {
+        self.dirty_domains.swap(0, Ordering::AcqRel)
     }
 
     pub fn is_quiet_hours_active(&self) -> Result<bool, String> {
@@ -250,7 +328,7 @@ impl DesktopEngine {
             .lock()
             .expect("pending_toasts mutex")
             .push(message.into());
-        self.notify_ui();
+        self.notify_ui_domains(UiDirty::HEALTH);
     }
 
     pub fn drain_pending_toasts(&self) -> Vec<String> {
@@ -323,7 +401,7 @@ impl DesktopEngine {
             t.generation
         };
         let _ = self.url_changed_tx.send(generation);
-        self.notify_ui();
+        self.notify_ui_domains(UiDirty::CONFIG | UiDirty::HEALTH);
         Ok((generation, url))
     }
 
@@ -348,7 +426,8 @@ impl DesktopEngine {
             t.generation
         };
         let _ = self.url_changed_tx.send(generation);
-        self.notify_ui();
+        self.local_config_notify.notify_waiters();
+        self.notify_ui_domains(UiDirty::CONFIG | UiDirty::HEALTH);
         Ok(generation)
     }
 
@@ -362,7 +441,8 @@ impl DesktopEngine {
                 .expect("local_session_polled mutex")
                 .retain(|(m, _)| *m != MonitoringMode::Local);
         }
-        self.notify_ui();
+        self.local_config_notify.notify_waiters();
+        self.notify_ui_domains(UiDirty::CONFIG | UiDirty::HEALTH);
         Ok(())
     }
 
@@ -371,7 +451,7 @@ impl DesktopEngine {
         self.store
             .set_local_window(start_eet, end_eet)
             .map_err(|e| e.to_string())?;
-        self.notify_ui();
+        self.notify_ui_domains(UiDirty::CONFIG);
         Ok(())
     }
 
@@ -389,7 +469,7 @@ impl DesktopEngine {
             true
         };
         if changed {
-            self.notify_ui();
+            self.notify_ui_domains(UiDirty::HEALTH);
         }
     }
 
@@ -425,7 +505,7 @@ impl DesktopEngine {
             true
         };
         if changed {
-            self.notify_ui();
+            self.notify_ui_domains(UiDirty::HEALTH);
         }
     }
 
@@ -439,7 +519,7 @@ impl DesktopEngine {
             true
         };
         if changed {
-            self.notify_ui();
+            self.notify_ui_domains(UiDirty::HEALTH);
         }
     }
 
@@ -471,11 +551,36 @@ impl DesktopEngine {
         notify_immediately: bool,
         detail_meta: Option<&DetailFetchMeta>,
     ) -> Result<Option<DesktopJob>, String> {
-        if !self
-            .store
-            .is_platform_enabled(job.platform)
-            .map_err(|e| e.to_string())?
-        {
+        self.ingest_job_with_ctx(
+            job,
+            source,
+            server_seq_id,
+            mode,
+            notify_immediately,
+            detail_meta,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn ingest_job_with_ctx(
+        &self,
+        job: &ScrapedJob,
+        source: JobSource,
+        server_seq_id: Option<i64>,
+        mode: NotificationDispatchMode,
+        notify_immediately: bool,
+        detail_meta: Option<&DetailFetchMeta>,
+        batch_ctx: Option<&BatchIngestContext>,
+    ) -> Result<Option<DesktopJob>, String> {
+        let enabled = match batch_ctx {
+            Some(ctx) => ctx.platform_enabled[platform_slot(job.platform)],
+            None => self
+                .store
+                .is_platform_enabled(job.platform)
+                .map_err(|e| e.to_string())?,
+        };
+        if !enabled {
             // Drop disabled-platform jobs before inserting/notifying, while still advancing cursor.
             if let Some(seq_id) = server_seq_id {
                 self.store
@@ -485,33 +590,74 @@ impl DesktopEngine {
             return Ok(None);
         }
 
-        let (profiles, sync, quiet) = self
-            .store
-            .get_ingestion_context()
-            .map_err(|e| e.to_string())?;
-        let has_active_profiles = profiles.iter().any(|p| p.enabled);
-        let matched_ids = evaluate_profiles(job, &profiles);
-        let matched_names: Vec<String> = profiles
-            .iter()
-            .filter(|p| matched_ids.contains(&p.id))
-            .map(|p| p.name.clone())
-            .collect();
-        let alert_eligible = !has_active_profiles || !matched_ids.is_empty();
-
-        let now = self.clock.now_utc();
-        let in_quiet =
-            quiet.enabled && is_within_cairo_window(now, &quiet.start_eet, &quiet.end_eet);
+        let (matched_ids, matched_names, alert_eligible, alerts_paused, in_quiet, platform_muted) =
+            if let Some(ctx) = batch_ctx {
+                let matched_ids = evaluate_compiled_profiles(job, &ctx.compiled);
+                let matched_names: Vec<String> = if mode == NotificationDispatchMode::Live {
+                    ctx.profiles
+                        .iter()
+                        .filter(|p| matched_ids.contains(&p.id))
+                        .map(|p| p.name.clone())
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                let alert_eligible = !ctx.has_active_profiles || !matched_ids.is_empty();
+                let now = self.clock.now_utc();
+                let in_quiet = ctx.quiet.enabled
+                    && is_within_cairo_window(now, &ctx.quiet.start_eet, &ctx.quiet.end_eet);
+                (
+                    matched_ids,
+                    matched_names,
+                    alert_eligible,
+                    ctx.sync.alerts_paused,
+                    in_quiet,
+                    ctx.platform_alerts_muted[platform_slot(job.platform)],
+                )
+            } else {
+                let (profiles, sync, quiet) = self
+                    .store
+                    .get_ingestion_context()
+                    .map_err(|e| e.to_string())?;
+                let has_active_profiles = profiles.iter().any(|p| p.enabled);
+                let matched_ids = evaluate_profiles(job, &profiles);
+                let matched_names: Vec<String> = if mode == NotificationDispatchMode::Live {
+                    profiles
+                        .iter()
+                        .filter(|p| matched_ids.contains(&p.id))
+                        .map(|p| p.name.clone())
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                let alert_eligible = !has_active_profiles || !matched_ids.is_empty();
+                let now = self.clock.now_utc();
+                let in_quiet =
+                    quiet.enabled && is_within_cairo_window(now, &quiet.start_eet, &quiet.end_eet);
+                let platform_muted = if alert_eligible && mode != NotificationDispatchMode::CatchUp
+                {
+                    self.store
+                        .is_platform_alerts_muted(job.platform)
+                        .map_err(|e| e.to_string())?
+                } else {
+                    false
+                };
+                (
+                    matched_ids,
+                    matched_names,
+                    alert_eligible,
+                    sync.alerts_paused,
+                    in_quiet,
+                    platform_muted,
+                )
+            };
 
         let notif_state = if !alert_eligible {
             NotificationState::NotMatched
         } else if mode == NotificationDispatchMode::CatchUp {
             NotificationState::SuppressedCatchUp
         } else {
-            let platform_alerts_muted = self
-                .store
-                .is_platform_alerts_muted(job.platform)
-                .map_err(|e| e.to_string())?;
-            resolve_notification_state(sync.alerts_paused, in_quiet, platform_alerts_muted)
+            resolve_notification_state(alerts_paused, in_quiet, platform_muted)
         };
 
         let inserted = match detail_meta {
@@ -549,10 +695,8 @@ impl DesktopEngine {
                 dj.notification_state = NotificationState::Failed;
             }
             if notify_immediately {
-                if let Ok(unread) = self.store.unread_inbox_count() {
-                    self.sink.set_unread_badge(unread);
-                }
-                self.notify_ui();
+                self.refresh_unread_badge();
+                self.notify_ui_domains(UiDirty::JOBS);
             }
             return Ok(Some(dj));
         }
@@ -560,11 +704,11 @@ impl DesktopEngine {
         Ok(None)
     }
 
-    /// Refreshes the system tray unread Inbox count badge immediately (e.g. after read/hide/filter changes).
-    pub fn refresh_unread_badge(&self) {
-        if let Ok(unread) = self.store.unread_inbox_count() {
-            self.sink.set_unread_badge(unread);
-        }
+    /// Refreshes the system tray unread Inbox count badge immediately and returns the count.
+    pub fn refresh_unread_badge(&self) -> Option<u32> {
+        let unread = self.store.unread_inbox_count().ok()?;
+        self.sink.set_unread_badge(unread);
+        Some(unread)
     }
 
     /// Catches up all missed server jobs starting from `last_synced_seq_id`.
@@ -598,17 +742,19 @@ impl DesktopEngine {
             if page.jobs.is_empty() {
                 break;
             }
+            // Load ingestion context & compiled filter profiles once per page instead of per job.
+            let batch_ctx = BatchIngestContext::load(&self.store).map_err(SyncClientError::Http)?;
             let mut page_inserted = 0usize;
             for sj in &page.jobs {
                 if self.current_generation() != generation {
                     if page_inserted > 0 {
                         self.refresh_unread_badge();
-                        self.notify_ui();
+                        self.notify_ui_domains(UiDirty::JOBS);
                     }
                     return Ok(total_inserted);
                 }
                 cursor = cursor.max(sj.seq_id);
-                if let Ok(Some(_)) = self.ingest_job_inner(
+                if let Ok(Some(_)) = self.ingest_job_with_ctx(
                     &sj.job,
                     JobSource::Server,
                     Some(sj.seq_id),
@@ -620,6 +766,7 @@ impl DesktopEngine {
                         last_attempt_at: sj.detail_last_attempt_at,
                         error: sj.detail_error.clone(),
                     }),
+                    Some(&batch_ctx),
                 ) {
                     total_inserted += 1;
                     page_inserted += 1;
@@ -627,7 +774,7 @@ impl DesktopEngine {
             }
             if page_inserted > 0 {
                 self.refresh_unread_badge();
-                self.notify_ui();
+                self.notify_ui_domains(UiDirty::JOBS);
             }
             if !page.has_more {
                 break;
@@ -650,7 +797,7 @@ impl DesktopEngine {
             true
         };
         if changed {
-            self.notify_ui();
+            self.notify_ui_domains(UiDirty::HEALTH);
         }
     }
 
@@ -707,22 +854,11 @@ impl DesktopEngine {
                 },
                 Err(err) => {
                     self.record_connection_error(generation, String::new(), err.to_string());
-                    tokio::select! {
-                        _ = tokio::time::sleep(Duration::from_secs(retry_secs)) => {}
-                        res = url_changed.changed() => {
-                            if res.is_err() {
-                                break 'outer;
-                            }
-                            retry_secs = 2;
-                            continue 'outer;
-                        }
-                        _ = shutdown_rx.changed() => {
-                            if *shutdown_rx.borrow() {
-                                break 'outer;
-                            }
-                        }
+                    if !wait_retry_or_cancel(&mut retry_secs, &mut url_changed, &mut shutdown_rx)
+                        .await
+                    {
+                        break 'outer;
                     }
-                    retry_secs = (retry_secs * 2).min(30);
                     continue 'outer;
                 }
             };
@@ -747,22 +883,10 @@ impl DesktopEngine {
             };
             if let Err(SyncClientError::Http(err)) = &health_res {
                 warn!(url = %target_url, error = %err, "server unreachable; backing off");
-                tokio::select! {
-                    _ = tokio::time::sleep(Duration::from_secs(retry_secs)) => {}
-                    res = url_changed.changed() => {
-                        if res.is_err() {
-                            break 'outer;
-                        }
-                        retry_secs = 2;
-                        continue 'outer;
-                    }
-                    _ = shutdown_rx.changed() => {
-                        if *shutdown_rx.borrow() {
-                            break 'outer;
-                        }
-                    }
+                if !wait_retry_or_cancel(&mut retry_secs, &mut url_changed, &mut shutdown_rx).await
+                {
+                    break 'outer;
                 }
-                retry_secs = (retry_secs * 2).min(30);
                 continue 'outer;
             }
 
@@ -821,22 +945,15 @@ impl DesktopEngine {
                             target_url.clone(),
                             format!("SSE client error: {err}"),
                         );
-                        tokio::select! {
-                            _ = tokio::time::sleep(Duration::from_secs(retry_secs)) => {}
-                            res = url_changed.changed() => {
-                                if res.is_err() {
-                                    break 'outer;
-                                }
-                                retry_secs = 2;
-                                continue 'outer;
-                            }
-                            _ = shutdown_rx.changed() => {
-                                if *shutdown_rx.borrow() {
-                                    break 'outer;
-                                }
-                            }
+                        if !wait_retry_or_cancel(
+                            &mut retry_secs,
+                            &mut url_changed,
+                            &mut shutdown_rx,
+                        )
+                        .await
+                        {
+                            break 'outer;
                         }
-                        retry_secs = (retry_secs * 2).min(30);
                         continue 'outer;
                     }
                 },
@@ -934,22 +1051,9 @@ impl DesktopEngine {
                 }
             }
 
-            tokio::select! {
-                _ = tokio::time::sleep(Duration::from_secs(retry_secs)) => {}
-                res = url_changed.changed() => {
-                    if res.is_err() {
-                        break 'outer;
-                    }
-                    retry_secs = 2;
-                    continue 'outer;
-                }
-                _ = shutdown_rx.changed() => {
-                    if *shutdown_rx.borrow() {
-                        break 'outer;
-                    }
-                }
+            if !wait_retry_or_cancel(&mut retry_secs, &mut url_changed, &mut shutdown_rx).await {
+                break 'outer;
             }
-            retry_secs = (retry_secs * 2).min(30);
         }
     }
 
@@ -998,7 +1102,7 @@ impl DesktopEngine {
                         )
                         .is_ok()
                     {
-                        self.notify_ui();
+                        self.notify_ui_domains(UiDirty::JOBS);
                     }
                     return;
                 }
@@ -1051,7 +1155,7 @@ impl DesktopEngine {
                         );
                     }
                 }
-                self.notify_ui();
+                self.notify_ui_domains(UiDirty::HEALTH);
             }
             ServerEvent::Config { config } => {
                 {
@@ -1060,7 +1164,7 @@ impl DesktopEngine {
                         snapshot.config = config;
                     }
                 }
-                self.notify_ui();
+                self.notify_ui_domains(UiDirty::HEALTH);
             }
             ServerEvent::Tracked { tracked, event } => {
                 let advance = self.monitoring_mode() == MonitoringMode::Radar;
@@ -1092,7 +1196,7 @@ impl DesktopEngine {
                             .unwrap_or_else(|| ev.external_id.clone());
                         let _ = self.sink.notify_tracked_event(ev, &title);
                     }
-                    self.notify_ui();
+                    self.notify_ui_domains(UiDirty::TRACKED);
                 }
             }
         }
@@ -1151,6 +1255,9 @@ impl DesktopEngine {
             configured_poll_interval: Duration::from_secs(45),
             check_outage_gap,
         };
+        let prev_status = entry.health.status;
+        let prev_error = entry.health.last_error.clone();
+        let prev_warning_present = entry.health.coverage_warning.is_some();
         let adapter = LocalScraperStoreAdapter {
             store: self.store.clone(),
             mode,
@@ -1191,25 +1298,31 @@ impl DesktopEngine {
         } else {
             NotificationDispatchMode::BatchDeferred
         };
-        let profiles = self
-            .store
-            .list_filter_profiles()
-            .map_err(|e| e.to_string())?;
         let mut inserted = 0usize;
         let mut dispatch_candidates: Vec<(i64, ScrapedJob, Vec<String>)> = Vec::new();
-        for (idx, job) in result.inserted_jobs.iter().enumerate() {
-            let meta = result.inserted_details.get(idx);
-            if let Ok(Some(dj)) =
-                self.ingest_job_inner(job, job_source, None, dispatch_mode, false, meta)
-            {
-                inserted += 1;
-                if !quiet_seed && dj.notification_state == NotificationState::Dispatched {
-                    let matched_names: Vec<String> = profiles
-                        .iter()
-                        .filter(|p| dj.matched_profile_ids.contains(&p.id))
-                        .map(|p| p.name.clone())
-                        .collect();
-                    dispatch_candidates.push((dj.id, job.clone(), matched_names));
+        if !result.inserted_jobs.is_empty() {
+            let batch_ctx = BatchIngestContext::load(&self.store)?;
+            for (idx, job) in result.inserted_jobs.iter().enumerate() {
+                let meta = result.inserted_details.get(idx);
+                if let Ok(Some(dj)) = self.ingest_job_with_ctx(
+                    job,
+                    job_source,
+                    None,
+                    dispatch_mode,
+                    false,
+                    meta,
+                    Some(&batch_ctx),
+                ) {
+                    inserted += 1;
+                    if !quiet_seed && dj.notification_state == NotificationState::Dispatched {
+                        let matched_names: Vec<String> = batch_ctx
+                            .profiles
+                            .iter()
+                            .filter(|p| dj.matched_profile_ids.contains(&p.id))
+                            .map(|p| p.name.clone())
+                            .collect();
+                        dispatch_candidates.push((dj.id, job.clone(), matched_names));
+                    }
                 }
             }
         }
@@ -1271,7 +1384,16 @@ impl DesktopEngine {
                 );
             }
         }
-        self.notify_ui();
+        let health_changed = result.skipped_reason.is_none()
+            || result.warning.is_some()
+            || result.health.status != prev_status
+            || result.health.last_error != prev_error
+            || result.health.coverage_warning.is_some() != prev_warning_present;
+        if inserted > 0 {
+            self.notify_ui_domains(UiDirty::JOBS | UiDirty::HEALTH);
+        } else if health_changed {
+            self.notify_ui_domains(UiDirty::HEALTH);
+        }
         Ok(inserted)
     }
 
@@ -1284,7 +1406,7 @@ impl DesktopEngine {
             self.store
                 .acknowledge_local_coverage_gap(mode, platform)
                 .map_err(|e| e.to_string())?;
-            self.notify_ui();
+            self.notify_ui_domains(UiDirty::HEALTH);
             return Ok(());
         }
         if mode == MonitoringMode::Radar {
@@ -1303,7 +1425,7 @@ impl DesktopEngine {
                     *slot = updated;
                 }
             }
-            self.notify_ui();
+            self.notify_ui_domains(UiDirty::HEALTH);
         }
         Ok(())
     }
@@ -1364,9 +1486,31 @@ impl DesktopEngine {
                         if *stop.borrow() {
                             break;
                         }
-                        if engine.is_platform_enabled(platform)
-                            && let Err(err) =
-                                engine.poll_local_scraper_once(active_mode, platform).await
+                        // Sleep reactively with zero timer wakeups / SQLite polls when local scraping
+                        // is disabled for this platform (e.g. default Radar server mode).
+                        let should_run = engine.is_platform_enabled(platform)
+                            && engine.is_local_ip_enabled(active_mode, platform);
+                        if !should_run {
+                            let notified = engine.local_config_notify.notified();
+                            tokio::pin!(notified);
+                            notified.as_mut().enable();
+                            if engine.is_platform_enabled(platform)
+                                && engine.is_local_ip_enabled(active_mode, platform)
+                            {
+                                continue;
+                            }
+                            tokio::select! {
+                                _ = notified => continue,
+                                _ = stop.changed() => {
+                                    if *stop.borrow() {
+                                        break;
+                                    }
+                                    continue;
+                                }
+                            }
+                        }
+                        if let Err(err) =
+                            engine.poll_local_scraper_once(active_mode, platform).await
                         {
                             warn!(
                                 mode = %active_mode,
@@ -1391,7 +1535,7 @@ impl DesktopEngine {
                 });
             }
 
-            // Lightweight local tracking loop (runs only for desktop-owned platforms).
+            // Lightweight local tracking loop (sleeps reactively until at least one platform is desktop-owned).
             {
                 let engine = self.clone();
                 let mut stop = mode_stop_rx.clone();
@@ -1400,9 +1544,31 @@ impl DesktopEngine {
                         if *stop.borrow() {
                             break;
                         }
+                        let mut any_owned = false;
                         for platform in Platform::ALL {
                             if engine.should_poll_tracked_locally(active_mode, platform) {
+                                any_owned = true;
                                 let _ = engine.poll_local_tracked_once(active_mode, platform).await;
+                            }
+                        }
+                        if !any_owned {
+                            let notified = engine.local_config_notify.notified();
+                            tokio::pin!(notified);
+                            notified.as_mut().enable();
+                            if Platform::ALL
+                                .into_iter()
+                                .any(|p| engine.should_poll_tracked_locally(active_mode, p))
+                            {
+                                continue;
+                            }
+                            tokio::select! {
+                                _ = notified => continue,
+                                _ = stop.changed() => {
+                                    if *stop.borrow() {
+                                        break;
+                                    }
+                                    continue;
+                                }
                             }
                         }
                         tokio::select! {
@@ -1569,7 +1735,8 @@ impl DesktopEngine {
                 .expect("local_session_polled mutex")
                 .retain(|(_, p)| *p != platform);
         }
-        self.notify_ui();
+        self.local_config_notify.notify_waiters();
+        self.notify_ui_domains(UiDirty::CONFIG | UiDirty::HEALTH);
 
         let outcome = if mode == MonitoringMode::Radar {
             let desired = desired_server_platform_enabled(enabled, local_ip_enabled);
@@ -1590,7 +1757,7 @@ impl DesktopEngine {
         self.store
             .set_platform_alerts_muted(platform, muted)
             .map_err(|e| e.to_string())?;
-        self.notify_ui();
+        self.notify_ui_domains(UiDirty::CONFIG);
         Ok(())
     }
 
@@ -1610,7 +1777,8 @@ impl DesktopEngine {
         self.store
             .set_local_scraper_enabled(mode, platform, local_enabled)
             .map_err(|e| e.to_string())?;
-        self.notify_ui();
+        self.local_config_notify.notify_waiters();
+        self.notify_ui_domains(UiDirty::CONFIG | UiDirty::HEALTH);
 
         if mode == MonitoringMode::Radar {
             // Single-owner handoff (#18): when returning a platform from local fallback to the
@@ -1716,7 +1884,7 @@ impl DesktopEngine {
             }
         };
         if updated {
-            self.notify_ui();
+            self.notify_ui_domains(UiDirty::HEALTH);
         }
     }
 
@@ -1774,7 +1942,7 @@ impl DesktopEngine {
                     true
                 };
                 if updated {
-                    self.notify_ui();
+                    self.notify_ui_domains(UiDirty::HEALTH);
                 }
                 Ok(snapshot)
             }
@@ -1802,7 +1970,7 @@ impl DesktopEngine {
             true
         };
         if updated {
-            self.notify_ui();
+            self.notify_ui_domains(UiDirty::HEALTH);
         }
     }
 
@@ -1824,12 +1992,6 @@ impl DesktopEngine {
         let cfg = client.set_paused(paused).await?;
         self.apply_config_if_current(generation, cfg.clone());
         Ok(cfg)
-    }
-    /// Computes the Stage 2 detail-refresh route for `platform` under the current mode (#29).
-    pub fn detail_refresh_route(&self, platform: Platform) -> DetailRefreshRoute {
-        let mode = self.monitoring_mode();
-        let local_ip = self.is_local_ip_enabled(mode, platform);
-        resolve_detail_refresh_route(mode, local_ip)
     }
 
     /// Runs a one-shot manual Stage 2 detail refresh following the source-mode matrix (#29):
@@ -2205,7 +2367,7 @@ impl DesktopEngine {
             let _ = self.sink.notify_tracked_summary(&high_signal_missed);
         }
         if applied > 0 {
-            self.notify_ui();
+            self.notify_ui_domains(UiDirty::TRACKED);
         }
         Ok(applied)
     }
@@ -2231,7 +2393,7 @@ impl DesktopEngine {
         let _ =
             self.store
                 .replace_tracked_snapshot(&snapshot.tracked, snapshot.latest_seq_id, true);
-        self.notify_ui();
+        self.notify_ui_domains(UiDirty::TRACKED);
         Ok(())
     }
 
@@ -2651,8 +2813,10 @@ impl DesktopEngine {
                 Some(detail),
                 &meta,
             );
+            self.notify_ui_domains(UiDirty::TRACKED | UiDirty::JOBS);
+        } else {
+            self.notify_ui_domains(UiDirty::TRACKED);
         }
-        self.notify_ui();
         Ok(TrackedCheckResponse {
             tracked: transition.updated,
             event: transition.event,
@@ -2708,5 +2872,30 @@ impl ScraperStore for LocalScraperStoreAdapter {
         self.store
             .save_local_scraper_health(self.mode, health)
             .map_err(|e| e.to_string())
+    }
+}
+
+/// Sleeps for `*retry_secs` (exponential backoff up to 30s) while reacting immediately to URL
+/// generation changes or shutdown. Returns `false` if the outer SSE loop should exit.
+async fn wait_retry_or_cancel(
+    retry_secs: &mut u64,
+    url_changed: &mut watch::Receiver<u64>,
+    shutdown_rx: &mut watch::Receiver<bool>,
+) -> bool {
+    tokio::select! {
+        _ = tokio::time::sleep(Duration::from_secs(*retry_secs)) => {
+            *retry_secs = (*retry_secs * 2).min(30);
+            true
+        }
+        res = url_changed.changed() => {
+            if res.is_err() {
+                return false;
+            }
+            *retry_secs = 2;
+            true
+        }
+        _ = shutdown_rx.changed() => {
+            !*shutdown_rx.borrow()
+        }
     }
 }

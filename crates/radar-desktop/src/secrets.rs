@@ -1,11 +1,10 @@
 use rand::Rng;
 use rune::credentials::{CredentialError, Credentials};
+use std::fmt::Write as _;
 
 const SERVICE_PREFIX: &str = "dev.radar.desktop";
 /// `SecretStore` slot for Direct Gemini API key (`dev.radar.desktop.gemini-helium`).
 pub const GEMINI_API_KEY_SLOT: &str = "gemini-helium";
-/// `SecretStore` slot storing the monotonic key revision counter for Direct Gemini API.
-pub const GEMINI_KEY_REVISION_SLOT: &str = "gemini-helium-revision";
 /// Canonical `#14` `SecretStore` slot for the loopback bridge bearer token (`dev.radar.desktop.radar-bridge-token`).
 pub const BRIDGE_TOKEN_SLOT: &str = "radar-bridge-token";
 
@@ -16,7 +15,7 @@ pub fn generate_bridge_token() -> String {
     rng.fill_bytes(&mut bytes);
     let mut out = String::with_capacity(64);
     for b in bytes {
-        out.push_str(&format!("{b:02x}"));
+        let _ = write!(out, "{b:02x}");
     }
     out
 }
@@ -81,34 +80,11 @@ impl SecretStore {
     }
 
     pub fn store_gemini_api_key(&self, key: &str) -> Result<(), CredentialError> {
-        self.store_secret(GEMINI_API_KEY_SLOT, "gemini", key.trim())?;
-        let _ = self.bump_gemini_key_revision()?;
-        Ok(())
+        self.store_secret(GEMINI_API_KEY_SLOT, "gemini", key.trim())
     }
 
     pub fn delete_gemini_api_key(&self) -> Result<bool, CredentialError> {
-        let deleted = self.delete_secret(GEMINI_API_KEY_SLOT)?;
-        if deleted {
-            let _ = self.bump_gemini_key_revision()?;
-        }
-        Ok(deleted)
-    }
-
-    /// Reads the monotonic revision counter tracked in `SecretStore` for the Gemini API key.
-    /// Returns `0` when no revision has been recorded yet.
-    pub fn read_gemini_key_revision(&self) -> u64 {
-        self.read_secret(GEMINI_KEY_REVISION_SLOT)
-            .ok()
-            .flatten()
-            .and_then(|s| s.trim().parse::<u64>().ok())
-            .unwrap_or(0)
-    }
-
-    /// Increments the Gemini API key revision stored in `SecretStore` and returns the new value.
-    pub fn bump_gemini_key_revision(&self) -> Result<u64, CredentialError> {
-        let next = self.read_gemini_key_revision().saturating_add(1);
-        self.store_secret(GEMINI_KEY_REVISION_SLOT, "gemini-rev", &next.to_string())?;
-        Ok(next)
+        self.delete_secret(GEMINI_API_KEY_SLOT)
     }
 
     /// Returns the existing bridge pairing token or creates and stores a new one.

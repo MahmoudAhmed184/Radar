@@ -868,6 +868,7 @@ impl AppState {
         if batch.is_empty() {
             return false;
         }
+        let mut reload_scoring = false;
         for item in batch {
             match item {
                 ScoringAsyncResult::Evaluated { job_id, result } => {
@@ -896,11 +897,11 @@ impl AppState {
                                     self.all_drafts.insert(0, d);
                                 }
                             }
-                            self.reload_scoring_from_store();
+                            reload_scoring = true;
                             self.push_toast(label, None);
                         }
                         Err(err) => {
-                            self.reload_scoring_from_store();
+                            reload_scoring = true;
                             self.push_toast_item(ToastItem {
                                 message: format!("Scoring failed: {err}"),
                                 undo_job_id: None,
@@ -933,7 +934,7 @@ impl AppState {
                             if self.draft_editor_id == Some(draft_id) {
                                 self.draft_editor_body = TextEdit::new(&new_text);
                             }
-                            self.reload_scoring_from_store();
+                            reload_scoring = true;
                             self.push_toast("Draft regenerated", None);
                         }
                         Ok(DraftSaveOutcome::BlockedByUserEdit { existing_draft_id }) => {
@@ -945,6 +946,9 @@ impl AppState {
                     }
                 }
             }
+        }
+        if reload_scoring {
+            self.reload_scoring_from_store();
         }
         true
     }

@@ -68,34 +68,18 @@ impl ServerClient {
         }
     }
 
-    pub fn base_url(&self) -> &str {
-        &self.base_url
-    }
-
     pub async fn fetch_jobs_since(
         &self,
         since_seq: i64,
         limit: usize,
     ) -> Result<JobsPage, SyncClientError> {
         let url = format!("{}/jobs?since_seq={since_seq}&limit={limit}", self.base_url);
-        let resp = self
-            .client
-            .get(&url)
-            .send()
-            .await
-            .map_err(|e| SyncClientError::Http(e.to_string()))?;
-        parse_json_response(resp).await
+        send_json(self.client.get(&url)).await
     }
 
     pub async fn fetch_health(&self) -> Result<ServerHealthSnapshot, SyncClientError> {
         let url = format!("{}/health", self.base_url);
-        let resp = self
-            .client
-            .get(&url)
-            .send()
-            .await
-            .map_err(|e| SyncClientError::Http(e.to_string()))?;
-        parse_json_response(resp).await
+        send_json(self.client.get(&url)).await
     }
 
     pub async fn acknowledge_coverage_gap(
@@ -107,13 +91,7 @@ impl ServerClient {
             self.base_url,
             platform.as_str()
         );
-        let resp = self
-            .client
-            .post(&url)
-            .send()
-            .await
-            .map_err(|e| SyncClientError::Http(e.to_string()))?;
-        parse_json_response(resp).await
+        send_json(self.client.post(&url)).await
     }
 
     pub async fn update_schedule(
@@ -126,14 +104,7 @@ impl ServerClient {
             window_start_eet: window_start_eet.to_string(),
             window_end_eet: window_end_eet.to_string(),
         };
-        let resp = self
-            .client
-            .put(&url)
-            .json(&body)
-            .send()
-            .await
-            .map_err(|e| SyncClientError::Http(e.to_string()))?;
-        parse_json_response(resp).await
+        send_json(self.client.put(&url).json(&body)).await
     }
 
     pub async fn set_paused(&self, paused: bool) -> Result<ServerConfig, SyncClientError> {
@@ -143,13 +114,7 @@ impl ServerClient {
             "/control/resume"
         };
         let url = format!("{}{path}", self.base_url);
-        let resp = self
-            .client
-            .post(&url)
-            .send()
-            .await
-            .map_err(|e| SyncClientError::Http(e.to_string()))?;
-        parse_json_response(resp).await
+        send_json(self.client.post(&url)).await
     }
 
     pub async fn set_platform_enabled(
@@ -158,14 +123,12 @@ impl ServerClient {
         enabled: bool,
     ) -> Result<ServerConfig, SyncClientError> {
         let url = format!("{}/control/platforms/{}", self.base_url, platform.as_str());
-        let resp = self
-            .client
-            .put(&url)
-            .json(&PlatformToggleRequest { enabled })
-            .send()
-            .await
-            .map_err(|e| SyncClientError::Http(e.to_string()))?;
-        parse_json_response(resp).await
+        send_json(
+            self.client
+                .put(&url)
+                .json(&PlatformToggleRequest { enabled }),
+        )
+        .await
     }
 
     /// Triggers a one-shot Stage 2 detail refresh on `radar-server` (#29).
@@ -181,25 +144,12 @@ impl ServerClient {
             platform.as_str(),
             external_id
         );
-        let resp = self
-            .client
-            .post(&url)
-            .timeout(Duration::from_secs(25))
-            .send()
-            .await
-            .map_err(|e| SyncClientError::Http(e.to_string()))?;
-        parse_json_response(resp).await
+        send_json(self.client.post(&url).timeout(Duration::from_secs(25))).await
     }
 
     pub async fn fetch_tracked(&self) -> Result<TrackedListResponse, SyncClientError> {
         let url = format!("{}/tracked", self.base_url);
-        let resp = self
-            .client
-            .get(&url)
-            .send()
-            .await
-            .map_err(|e| SyncClientError::Http(e.to_string()))?;
-        parse_json_response(resp).await
+        send_json(self.client.get(&url)).await
     }
 
     pub async fn fetch_tracked_events_since(
@@ -211,13 +161,7 @@ impl ServerClient {
             "{}/tracked/events?since_seq={since_seq}&limit={limit}",
             self.base_url
         );
-        let resp = self
-            .client
-            .get(&url)
-            .send()
-            .await
-            .map_err(|e| SyncClientError::Http(e.to_string()))?;
-        parse_json_response(resp).await
+        send_json(self.client.get(&url)).await
     }
 
     pub async fn upsert_tracked(
@@ -232,14 +176,7 @@ impl ServerClient {
             platform.as_str(),
             external_id
         );
-        let resp = self
-            .client
-            .put(&url)
-            .json(body)
-            .send()
-            .await
-            .map_err(|e| SyncClientError::Http(e.to_string()))?;
-        parse_json_response(resp).await
+        send_json(self.client.put(&url).json(body)).await
     }
 
     pub async fn delete_tracked(
@@ -278,14 +215,7 @@ impl ServerClient {
             platform.as_str(),
             external_id
         );
-        let resp = self
-            .client
-            .post(&url)
-            .timeout(Duration::from_secs(25))
-            .send()
-            .await
-            .map_err(|e| SyncClientError::Http(e.to_string()))?;
-        parse_json_response(resp).await
+        send_json(self.client.post(&url).timeout(Duration::from_secs(25))).await
     }
 
     /// Streams a WAL-safe `VACUUM INTO` snapshot from `POST /backup/export` directly to `dest_path`
@@ -363,6 +293,16 @@ impl ServerClient {
         }
         Ok(total)
     }
+}
+
+async fn send_json<T: serde::de::DeserializeOwned>(
+    req: wreq::RequestBuilder,
+) -> Result<T, SyncClientError> {
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| SyncClientError::Http(e.to_string()))?;
+    parse_json_response(resp).await
 }
 
 async fn parse_json_response<T: serde::de::DeserializeOwned>(

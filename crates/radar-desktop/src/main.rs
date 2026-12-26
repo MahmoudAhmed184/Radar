@@ -160,7 +160,10 @@ fn main() {
         let engine = DesktopEngine::new(store.clone(), transport.clone(), clock, sink);
 
         let secrets = SecretStore::open_default();
-        let kwallet_ready = secrets.has_gemini_api_key().is_ok();
+        let (kwallet_ready, gemini_key_configured) = match secrets.has_gemini_api_key() {
+            Ok(has_key) => (true, has_key),
+            Err(_) => (false, false),
+        };
         let bridge_server = radar_desktop::BridgeServer::new(store.clone(), secrets.clone());
         let bridge_cfg = store.get_ai_settings().unwrap_or_default();
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -210,7 +213,9 @@ fn main() {
 
         let mut app_state =
             AppState::from_engine(engine.clone(), rt.handle().clone(), kwallet_ready);
+        app_state.window_open = !start_minimized;
         app_state.secrets = secrets;
+        app_state.gemini_key_configured = gemini_key_configured;
         app_state.clipboard = Arc::new(radar_desktop::SystemClipboard);
         app_state.url_launcher = Arc::new(radar_desktop::SystemUrlLauncher);
         app_state.bridge_dispatch = Some(Arc::new(bridge_server.clone()));
@@ -218,9 +223,9 @@ fn main() {
         app_state.auth_fetch_port = Some(Arc::new(bridge_server.clone()));
         app_state.proposal_sync_gate = proposal_sync_gate;
         app_state.proposal_sync_trigger = Some(proposal_sync_tx);
+        app_state.bridge_status = bridge_server.status();
         app_state.bridge_server = Some(bridge_server.clone());
         app_state.ai_http_transport = Some(transport);
-        app_state.reload_ai_from_store();
         init_state_cell = Some(app_state);
         live_engine_opt = Some(engine);
         bridge_server_opt = Some(bridge_server);
@@ -938,7 +943,9 @@ fn main() {
         .titlebar(Titlebar::new(38.0).own_frame(true))
         .keep_running()
         .release_gpu_when_closed()
-        .on_close(|_, _| {
+        .release_gpu_when_minimized(std::time::Duration::from_secs(30))
+        .on_close(|s: &mut AppState, _| {
+            s.window_open = false;
             tracing::info!("window closed to tray; GPU context released");
         })
         .on_quit_request_with_reason(on_quit_request);
@@ -952,18 +959,18 @@ fn main() {
         let reopen_handle = handle.clone();
         handle.update(move |s: &mut AppState, _: &mut Tx| {
             let h = reopen_handle.clone();
-            s.reopen_window = Some(Arc::new(move || h.open()));
+            s.reopen_window = Some(Arc::new(move || {
+                h.update(|st: &mut AppState, _: &mut Tx| st.on_window_opened());
+                h.open();
+            }));
         });
         if let Some(engine) = &live_engine_opt {
             let ui_handle = handle.clone();
             engine.set_ui_wake(Arc::new(move || {
                 ui_handle.update(|s: &mut AppState, _: &mut Tx| {
-                    s.reload_from_store();
+                    s.on_engine_wake();
                 });
             }));
-            handle.update(|s: &mut AppState, _: &mut Tx| {
-                s.reload_from_store();
-            });
         }
 
         let click_handle = handle.clone();
@@ -1077,6 +1084,7 @@ fn main() {
                     activation_token,
                 } => {
                     click_handle.update(move |s: &mut AppState, _: &mut Tx| {
+                        s.on_window_opened();
                         s.open_from_notification(job_key.as_deref(), view.as_deref());
                     });
                     if let Some(tok) = activation_token {
@@ -1123,6 +1131,7 @@ fn main() {
 
         match Tray::new(tray_spec, move |event| match event {
             TrayEvent::Activate { token } => {
+                tray_app.update(|s: &mut AppState, _: &mut Tx| s.on_window_opened());
                 if let Some(tok) = token {
                     tray_app.activate(tok);
                 } else {
@@ -1130,7 +1139,10 @@ fn main() {
                 }
             }
             TrayEvent::Menu(id) => match id.as_str() {
-                "open" => tray_app.open(),
+                "open" => {
+                    tray_app.update(|s: &mut AppState, _: &mut Tx| s.on_window_opened());
+                    tray_app.open();
+                }
                 "toggle-alerts" => {
                     if let Some(eng) = &tray_engine
                         && let Ok(sync) = eng.store.get_sync_state()

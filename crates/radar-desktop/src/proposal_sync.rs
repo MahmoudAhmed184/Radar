@@ -3,9 +3,10 @@ use crate::engine::DesktopEngine;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use radar_core::{
     AuthFetchStatus, IngestResult, Platform, ProposalStatus, ProposalSyncAuthStatus,
-    ProposalSyncOutcome, ProposalSyncPayload, ProposalSyncState, parse_kafiil_my_bids_page,
-    parse_khamsat_logged_in_username, parse_khamsat_request_my_proposal, parse_mostaql_bids_page,
-    parse_mostaql_homepage_quota, parse_nafezly_dashboard_offer_counts, parse_nafezly_offers_page,
+    ProposalSyncOutcome, ProposalSyncPayload, ProposalSyncState, SyncedProposal,
+    parse_kafiil_my_bids_page, parse_khamsat_logged_in_username, parse_khamsat_request_my_proposal,
+    parse_mostaql_bids_page, parse_mostaql_homepage_quota, parse_nafezly_dashboard_offer_counts,
+    parse_nafezly_offers_page,
 };
 use radar_storage::{DesktopStore, JobListFilter};
 use std::collections::HashSet;
@@ -154,6 +155,54 @@ fn classify_auth_fetch_error(platform: Platform, res: AuthFetchDispatchResult) -
     }
 }
 
+async fn fetch_ok_body(
+    port: &dyn AuthFetchPort,
+    req_id: &str,
+    platform: Platform,
+    url: &str,
+) -> Result<String, (bool, String)> {
+    match port.auth_fetch(req_id, platform, url).await {
+        AuthFetchDispatchResult::Response {
+            status: AuthFetchStatus::Ok,
+            login_detected: false,
+            challenge_detected: false,
+            body: Some(body),
+            ..
+        } => Ok(body),
+        other => Err(classify_auth_fetch_error(platform, other)),
+    }
+}
+
+fn finalize_sync(
+    store: &DesktopStore,
+    platform: Platform,
+    proposals: Vec<SyncedProposal>,
+    quota: Option<radar_core::PlatformQuota>,
+    outcome: ProposalSyncOutcome,
+    quota_warning: Option<String>,
+    parse_warnings: Vec<String>,
+) -> Result<ProposalSyncRunResult, String> {
+    let payload = ProposalSyncPayload {
+        platform,
+        proposals,
+        quota,
+        outcome: outcome.clone(),
+        quota_warning,
+    };
+    let mut ingest = store
+        .ingest_synced_proposals(&payload)
+        .map_err(|e| e.to_string())?;
+    ingest.warnings.extend(parse_warnings);
+    let sync_state = store
+        .get_proposal_sync_state(platform)
+        .map_err(|e| e.to_string())?;
+    Ok(ProposalSyncRunResult {
+        ingest,
+        sync_state,
+        outcome,
+    })
+}
+
 /// Fetches Mostaql submitted bids (`/dashboard/bids?page=1..=20`) and optional homepage
 /// `available_bids` via `#14`'s `auth_fetch`, parses responses in pure Rust, and ingests
 /// atomically into `DesktopStore`.
@@ -170,18 +219,9 @@ pub async fn sync_mostaql_proposals(
     for page_num in 1..=MOSTAQL_BIDS_MAX_PAGES {
         let req_id = format!("mostaql-bids-{ts}-p{page_num}");
         let url = format!("https://mostaql.com/dashboard/bids?page={page_num}");
-        let resp = port.auth_fetch(&req_id, Platform::Mostaql, &url).await;
-
-        let body = match resp {
-            AuthFetchDispatchResult::Response {
-                status: AuthFetchStatus::Ok,
-                login_detected: false,
-                challenge_detected: false,
-                body: Some(body),
-                ..
-            } => body,
-            other => {
-                let (is_auth_expired, reason) = classify_auth_fetch_error(Platform::Mostaql, other);
+        let body = match fetch_ok_body(port, &req_id, Platform::Mostaql, &url).await {
+            Ok(body) => body,
+            Err((is_auth_expired, reason)) => {
                 outcome = if is_auth_expired {
                     ProposalSyncOutcome::AuthExpired { reason }
                 } else if page_num == 1 {
@@ -215,16 +255,9 @@ pub async fn sync_mostaql_proposals(
         parse_warnings.extend(parsed.warnings);
         collected.extend(parsed.proposals);
 
-        if raw_len == 0 {
-            break;
-        }
-        if let Some(has_next) = next_hint
-            && !has_next
-        {
-            break;
-        }
-        if let Some(total) = total_count
-            && collected.len() >= total as usize
+        if raw_len == 0
+            || next_hint == Some(false)
+            || total_count.is_some_and(|total| collected.len() >= total as usize)
         {
             break;
         }
@@ -237,17 +270,8 @@ pub async fn sync_mostaql_proposals(
         ProposalSyncOutcome::Full | ProposalSyncOutcome::Partial { .. }
     ) {
         let q_req_id = format!("mostaql-quota-{ts}");
-        match port
-            .auth_fetch(&q_req_id, Platform::Mostaql, "https://mostaql.com/")
-            .await
-        {
-            AuthFetchDispatchResult::Response {
-                status: AuthFetchStatus::Ok,
-                login_detected: false,
-                challenge_detected: false,
-                body: Some(html),
-                ..
-            } => {
+        match fetch_ok_body(port, &q_req_id, Platform::Mostaql, "https://mostaql.com/").await {
+            Ok(html) => {
                 if let Some(parsed_q) = parse_mostaql_homepage_quota(&html, now) {
                     quota = Some(parsed_q);
                 } else {
@@ -256,33 +280,21 @@ pub async fn sync_mostaql_proposals(
                     );
                 }
             }
-            other => {
-                let (_, reason) = classify_auth_fetch_error(Platform::Mostaql, other);
+            Err((_, reason)) => {
                 quota_warning = Some(format!("Quota refresh failed: {reason}"));
             }
         }
     }
 
-    let payload = ProposalSyncPayload {
-        platform: Platform::Mostaql,
-        proposals: collected,
+    finalize_sync(
+        store,
+        Platform::Mostaql,
+        collected,
         quota,
-        outcome: outcome.clone(),
-        quota_warning,
-    };
-    let mut ingest = store
-        .ingest_synced_proposals(&payload)
-        .map_err(|e| e.to_string())?;
-    ingest.warnings.extend(parse_warnings);
-    let sync_state = store
-        .get_proposal_sync_state(Platform::Mostaql)
-        .map_err(|e| e.to_string())?;
-
-    Ok(ProposalSyncRunResult {
-        ingest,
-        sync_state,
         outcome,
-    })
+        quota_warning,
+        parse_warnings,
+    )
 }
 
 /// Fetches Nafezly submitted offers via `#14`'s `auth_fetch`, checking the dashboard
@@ -306,21 +318,17 @@ pub async fn sync_nafezly_proposals(
     let mut parse_warnings: Vec<String> = Vec::new();
     let mut any_page_succeeded = false;
 
-    // Fast path: fetch Nafezly's authenticated dashboard (1 request) to read exact offer counts
-    // per bucket and skip empty `/my/offers/*` pages entirely.
     let mut buckets_to_fetch: Vec<(&str, ProposalStatus)> = ALL_BUCKETS.to_vec();
     let dash_req_id = format!("nafezly-dash-{ts}");
-    match port
-        .auth_fetch(&dash_req_id, Platform::Nafezly, "https://nafezly.com/")
-        .await
+    match fetch_ok_body(
+        port,
+        &dash_req_id,
+        Platform::Nafezly,
+        "https://nafezly.com/",
+    )
+    .await
     {
-        AuthFetchDispatchResult::Response {
-            status: AuthFetchStatus::Ok,
-            login_detected: false,
-            challenge_detected: false,
-            body: Some(dash_html),
-            ..
-        } => {
+        Ok(dash_html) => {
             if let Some(counts) = parse_nafezly_dashboard_offer_counts(&dash_html) {
                 any_page_succeeded = true;
                 buckets_to_fetch = [
@@ -335,13 +343,11 @@ pub async fn sync_nafezly_proposals(
                 .collect();
             }
         }
-        other => {
-            let (is_auth_expired, reason) = classify_auth_fetch_error(Platform::Nafezly, other);
+        Err((is_auth_expired, reason)) => {
             if is_auth_expired {
                 outcome = ProposalSyncOutcome::AuthExpired { reason };
                 buckets_to_fetch.clear();
             }
-            // On non-auth dashboard errors, fall back to fetching `/my/offers/*` directly.
         }
     }
 
@@ -353,18 +359,9 @@ pub async fn sync_nafezly_proposals(
             } else {
                 format!("https://nafezly.com/my/offers/{bucket}?page={page_num}")
             };
-            let resp = port.auth_fetch(&req_id, Platform::Nafezly, &url).await;
-            let body = match resp {
-                AuthFetchDispatchResult::Response {
-                    status: AuthFetchStatus::Ok,
-                    login_detected: false,
-                    challenge_detected: false,
-                    body: Some(body),
-                    ..
-                } => body,
-                other => {
-                    let (is_auth_expired, reason) =
-                        classify_auth_fetch_error(Platform::Nafezly, other);
+            let body = match fetch_ok_body(port, &req_id, Platform::Nafezly, &url).await {
+                Ok(body) => body,
+                Err((is_auth_expired, reason)) => {
                     outcome = if is_auth_expired {
                         ProposalSyncOutcome::AuthExpired { reason }
                     } else if !any_page_succeeded {
@@ -406,26 +403,15 @@ pub async fn sync_nafezly_proposals(
         }
     }
 
-    let payload = ProposalSyncPayload {
-        platform: Platform::Nafezly,
-        proposals: collected,
-        quota: None,
-        outcome: outcome.clone(),
-        quota_warning: None,
-    };
-    let mut ingest = store
-        .ingest_synced_proposals(&payload)
-        .map_err(|e| e.to_string())?;
-    ingest.warnings.extend(parse_warnings);
-    let sync_state = store
-        .get_proposal_sync_state(Platform::Nafezly)
-        .map_err(|e| e.to_string())?;
-
-    Ok(ProposalSyncRunResult {
-        ingest,
-        sync_state,
+    finalize_sync(
+        store,
+        Platform::Nafezly,
+        collected,
+        None,
         outcome,
-    })
+        None,
+        parse_warnings,
+    )
 }
 
 /// Fetches Kafiil submitted bids and remaining bid quota from `/project/my-bids`
@@ -448,17 +434,9 @@ pub async fn sync_kafiil_proposals(
         } else {
             format!("https://kafiil.com/project/my-bids?page={page_num}")
         };
-        let resp = port.auth_fetch(&req_id, Platform::Kafiil, &url).await;
-        let body = match resp {
-            AuthFetchDispatchResult::Response {
-                status: AuthFetchStatus::Ok,
-                login_detected: false,
-                challenge_detected: false,
-                body: Some(body),
-                ..
-            } => body,
-            other => {
-                let (is_auth_expired, reason) = classify_auth_fetch_error(Platform::Kafiil, other);
+        let body = match fetch_ok_body(port, &req_id, Platform::Kafiil, &url).await {
+            Ok(body) => body,
+            Err((is_auth_expired, reason)) => {
                 outcome = if is_auth_expired {
                     ProposalSyncOutcome::AuthExpired { reason }
                 } else if page_num == 1 {
@@ -499,26 +477,15 @@ pub async fn sync_kafiil_proposals(
         }
     }
 
-    let payload = ProposalSyncPayload {
-        platform: Platform::Kafiil,
-        proposals: collected,
+    finalize_sync(
+        store,
+        Platform::Kafiil,
+        collected,
         quota,
-        outcome: outcome.clone(),
-        quota_warning: None,
-    };
-    let mut ingest = store
-        .ingest_synced_proposals(&payload)
-        .map_err(|e| e.to_string())?;
-    ingest.warnings.extend(parse_warnings);
-    let sync_state = store
-        .get_proposal_sync_state(Platform::Kafiil)
-        .map_err(|e| e.to_string())?;
-
-    Ok(ProposalSyncRunResult {
-        ingest,
-        sync_state,
         outcome,
-    })
+        None,
+        parse_warnings,
+    )
 }
 
 fn collect_khamsat_candidate_urls(store: &DesktopStore) -> Vec<String> {
@@ -599,68 +566,45 @@ pub async fn sync_khamsat_proposals(
 ) -> Result<ProposalSyncRunResult, String> {
     let ts = now.timestamp_millis();
     let req_id = format!("khamsat-session-{ts}");
-    let session_resp = port
-        .auth_fetch(&req_id, Platform::Khamsat, "https://khamsat.com/requests")
-        .await;
-
-    let session_html = match session_resp {
-        AuthFetchDispatchResult::Response {
-            status: AuthFetchStatus::Ok,
-            login_detected: false,
-            challenge_detected: false,
-            body: Some(body),
-            ..
-        } => body,
-        other => {
-            let (is_auth_expired, reason) = classify_auth_fetch_error(Platform::Khamsat, other);
+    let session_html = match fetch_ok_body(
+        port,
+        &req_id,
+        Platform::Khamsat,
+        "https://khamsat.com/requests",
+    )
+    .await
+    {
+        Ok(body) => body,
+        Err((is_auth_expired, reason)) => {
             let outcome = if is_auth_expired {
                 ProposalSyncOutcome::AuthExpired { reason }
             } else {
                 ProposalSyncOutcome::Failed { error: reason }
             };
-            let payload = ProposalSyncPayload {
-                platform: Platform::Khamsat,
-                proposals: Vec::new(),
-                quota: None,
-                outcome: outcome.clone(),
-                quota_warning: None,
-            };
-            let ingest = store
-                .ingest_synced_proposals(&payload)
-                .map_err(|e| e.to_string())?;
-            let sync_state = store
-                .get_proposal_sync_state(Platform::Khamsat)
-                .map_err(|e| e.to_string())?;
-            return Ok(ProposalSyncRunResult {
-                ingest,
-                sync_state,
+            return finalize_sync(
+                store,
+                Platform::Khamsat,
+                Vec::new(),
+                None,
                 outcome,
-            });
+                None,
+                Vec::new(),
+            );
         }
     };
 
     let Some(username) = parse_khamsat_logged_in_username(&session_html) else {
-        let outcome = ProposalSyncOutcome::AuthExpired {
-            reason: "Khamsat session expired — sign in in your browser".to_string(),
-        };
-        let payload = ProposalSyncPayload {
-            platform: Platform::Khamsat,
-            proposals: Vec::new(),
-            quota: None,
-            outcome: outcome.clone(),
-            quota_warning: None,
-        };
-        let ingest = store
-            .ingest_synced_proposals(&payload)
-            .map_err(|e| e.to_string())?;
-        let sync_state = store
-            .get_proposal_sync_state(Platform::Khamsat)
-            .map_err(|e| e.to_string())?;
-        return Ok(ProposalSyncRunResult {
-            ingest,
-            sync_state,
-            outcome,
-        });
+        return finalize_sync(
+            store,
+            Platform::Khamsat,
+            Vec::new(),
+            None,
+            ProposalSyncOutcome::AuthExpired {
+                reason: "Khamsat session expired — sign in in your browser".to_string(),
+            },
+            None,
+            Vec::new(),
+        );
     };
 
     let candidates = collect_khamsat_candidate_urls(store);
@@ -670,21 +614,13 @@ pub async fn sync_khamsat_proposals(
 
     for (idx, url) in candidates.iter().enumerate() {
         let c_req_id = format!("khamsat-req-{ts}-{idx}");
-        let resp = port.auth_fetch(&c_req_id, Platform::Khamsat, url).await;
-        match resp {
-            AuthFetchDispatchResult::Response {
-                status: AuthFetchStatus::Ok,
-                login_detected: false,
-                challenge_detected: false,
-                body: Some(html),
-                ..
-            } => {
+        match fetch_ok_body(port, &c_req_id, Platform::Khamsat, url).await {
+            Ok(html) => {
                 if let Some(prop) = parse_khamsat_request_my_proposal(&html, url, &username) {
                     collected.push(prop);
                 }
             }
-            other => {
-                let (is_auth_expired, reason) = classify_auth_fetch_error(Platform::Khamsat, other);
+            Err((is_auth_expired, reason)) => {
                 if is_auth_expired {
                     outcome = ProposalSyncOutcome::AuthExpired { reason };
                     break;
@@ -699,26 +635,15 @@ pub async fn sync_khamsat_proposals(
         }
     }
 
-    let payload = ProposalSyncPayload {
-        platform: Platform::Khamsat,
-        proposals: collected,
-        quota: None,
-        outcome: outcome.clone(),
-        quota_warning: None,
-    };
-    let mut ingest = store
-        .ingest_synced_proposals(&payload)
-        .map_err(|e| e.to_string())?;
-    ingest.warnings.extend(parse_warnings);
-    let sync_state = store
-        .get_proposal_sync_state(Platform::Khamsat)
-        .map_err(|e| e.to_string())?;
-
-    Ok(ProposalSyncRunResult {
-        ingest,
-        sync_state,
+    finalize_sync(
+        store,
+        Platform::Khamsat,
+        collected,
+        None,
         outcome,
-    })
+        None,
+        parse_warnings,
+    )
 }
 
 /// Primary allowlisted authenticated URL used when launching a closed browser for proposal sync.
@@ -754,10 +679,7 @@ pub enum ProposalSyncTrigger {
 }
 
 fn should_auto_sync_platform(store: &DesktopStore, platform: Platform, now: DateTime<Utc>) -> bool {
-    if let Ok(prefs) = store.list_platform_preferences()
-        && let Some(pref) = prefs.iter().find(|p| p.platform == platform)
-        && !pref.enabled
-    {
+    if !store.is_platform_enabled(platform).unwrap_or(true) {
         return false;
     }
     if let Ok(st) = store.get_proposal_sync_state(platform) {
@@ -803,11 +725,7 @@ pub async fn run_proposal_sync_coordinator(
                         break;
                     }
                 }
-                connected = bridge.wait_connected(Duration::from_secs(30)) => {
-                    if !connected {
-                        continue;
-                    }
-                }
+                _ = bridge.wait_connected_forever() => {}
                 _ = trigger_rx.recv() => {
                     // Wait until extension connects before syncing.
                     continue;
@@ -920,6 +838,6 @@ async fn run_auto_sync_cycle<I>(
         }
     }
     if changed {
-        engine.notify_ui();
+        engine.notify_ui_domains(crate::engine::UiDirty::PROPOSALS | crate::engine::UiDirty::JOBS);
     }
 }

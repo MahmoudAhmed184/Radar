@@ -42,7 +42,6 @@ struct ActiveClient {
 
 enum OutboundFrame {
     Text(String),
-    Ping(Vec<u8>),
     Pong(Vec<u8>),
     Close(u16, String),
 }
@@ -159,6 +158,19 @@ impl BridgeServer {
 
     pub fn is_connected(&self) -> bool {
         self.inner.lock().expect("bridge mutex").active.is_some()
+    }
+
+    /// Waits reactively until a companion extension completes `auth_ok` (zero timer wakeups).
+    pub async fn wait_connected_forever(&self) {
+        while !self.is_connected() {
+            let notified = self.connected_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.is_connected() {
+                return;
+            }
+            notified.await;
+        }
     }
 
     /// Waits reactively until a companion extension completes `auth_ok` or `timeout` elapses.
@@ -616,7 +628,6 @@ impl BridgeServer {
                     OutboundFrame::Text(txt) => {
                         write_ws_frame(&mut write_half, 0x1, txt.as_bytes()).await
                     }
-                    OutboundFrame::Ping(data) => write_ws_frame(&mut write_half, 0x9, &data).await,
                     OutboundFrame::Pong(data) => write_ws_frame(&mut write_half, 0xA, &data).await,
                     OutboundFrame::Close(code, reason) => {
                         let mut payload = Vec::with_capacity(2 + reason.len());
@@ -754,6 +765,7 @@ impl BridgeServer {
 
         // Run keepalive on a separate task so `read_ws_frame` is NEVER cancelled mid-frame
         // by a `tokio::select!` timer tick (which would desynchronize the TCP stream).
+        // Send only JSON `ping` (resets Chromium MV3 service-worker idle timer + keeps TCP alive).
         let ka_tx = out_tx.clone();
         let keepalive_task = tokio::spawn(async move {
             let mut keepalive = tokio::time::interval(keepalive_interval);
@@ -767,9 +779,6 @@ impl BridgeServer {
                 if let Ok(json) = serde_json::to_string(&ping)
                     && ka_tx.send(OutboundFrame::Text(json)).is_err()
                 {
-                    break;
-                }
-                if ka_tx.send(OutboundFrame::Ping(Vec::new())).is_err() {
                     break;
                 }
             }
@@ -830,11 +839,28 @@ impl BridgeServer {
         keepalive_task.abort();
         drop(out_tx);
 
-        {
+        let orphaned = {
             let mut inner = self.inner.lock().expect("bridge mutex");
             if inner.active.as_ref().is_some_and(|c| c.conn_id == conn_id) {
                 inner.active = None;
                 inner.status.connected = false;
+                // Fail fast any in-flight waiters instead of letting them hang until timeout.
+                std::mem::take(&mut inner.pending)
+            } else {
+                HashMap::new()
+            }
+        };
+        for (_, job) in orphaned {
+            match job {
+                PendingBridgeJob::AiGenerate { tx, .. } => {
+                    let _ = tx.send(BridgeDispatchResult::Offline);
+                }
+                PendingBridgeJob::AuthFetch { tx } => {
+                    let _ = tx.send(AuthFetchDispatchResult::Offline);
+                }
+                PendingBridgeJob::AutofillProposal { tx } => {
+                    let _ = tx.send(AutofillDispatchResult::Offline);
+                }
             }
         }
         let _ = writer_task.await;
@@ -1011,20 +1037,9 @@ impl BridgeDispatchPort for BridgeServer {
         auto_click: bool,
     ) -> BridgeDispatchResult {
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            let server = self.clone();
-            let req_id = request_id.to_string();
-            let prompt = prompt.to_string();
-            return std::thread::scope(|s| {
-                s.spawn(move || {
-                    handle.block_on(
-                        server.dispatch_ai_generate_async(
-                            &req_id, target, &prompt, auto_click, false,
-                        ),
-                    )
-                })
-                .join()
-                .unwrap_or(BridgeDispatchResult::Offline)
-            });
+            let fut =
+                self.dispatch_ai_generate_async(request_id, target, prompt, auto_click, false);
+            return run_bridge_blocking(&handle, fut, BridgeDispatchResult::Offline);
         }
         BridgeDispatchResult::Offline
     }
@@ -1132,30 +1147,43 @@ impl PrefillTransportPort for BridgeServer {
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             let server = self.clone();
             let req_id = req.request_id.clone();
-            let req_id_fallback = req_id.clone();
-            let res = std::thread::scope(|s| {
-                s.spawn(move || {
-                    handle.block_on(async move {
-                        let (connected, _) = server
-                            .ensure_connected_or_launch(&payload.project_url)
-                            .await;
-                        if !connected {
-                            return AutofillDispatchResult::Offline;
-                        }
-                        server
-                            .dispatch_autofill_proposal_async(&req_id, payload)
-                            .await
-                    })
-                })
-                .join()
-                .unwrap_or(AutofillDispatchResult::Offline)
-            });
-            return map_autofill_dispatch_result(&req_id_fallback, res);
+            let res = run_bridge_blocking(
+                &handle,
+                async move {
+                    let (connected, _) = server
+                        .ensure_connected_or_launch(&payload.project_url)
+                        .await;
+                    if !connected {
+                        return AutofillDispatchResult::Offline;
+                    }
+                    server
+                        .dispatch_autofill_proposal_async(&req_id, payload)
+                        .await
+                },
+                AutofillDispatchResult::Offline,
+            );
+            return map_autofill_dispatch_result(&req.request_id, res);
         }
         AutofillDispatchOutcome::Disconnected {
             request_id: req.request_id.clone(),
             reason: "Companion extension bridge runtime is not active.".to_string(),
         }
+    }
+}
+
+fn run_bridge_blocking<F, T>(handle: &tokio::runtime::Handle, fut: F, fallback: T) -> T
+where
+    F: std::future::Future<Output = T> + Send,
+    T: Send,
+{
+    if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread {
+        tokio::task::block_in_place(|| handle.block_on(fut))
+    } else {
+        std::thread::scope(|s| {
+            s.spawn(move || handle.block_on(fut))
+                .join()
+                .unwrap_or(fallback)
+        })
     }
 }
 

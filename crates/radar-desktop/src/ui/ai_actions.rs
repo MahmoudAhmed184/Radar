@@ -142,24 +142,41 @@ impl AppState {
             return;
         };
         if let Ok(settings) = engine.store.get_ai_settings() {
-            self.gemini_model_input = TextEdit::new(&settings.gemini_model_id);
-            self.gemini_base_url_input =
-                TextEdit::new(settings.gemini_base_url.as_deref().unwrap_or(""));
-            self.gemini_base_url_error = None;
+            if !self.gemini_model_input.focused
+                && self.gemini_model_input.text != settings.gemini_model_id
+            {
+                self.gemini_model_input = TextEdit::new(&settings.gemini_model_id);
+            }
+            let next_base = settings.gemini_base_url.as_deref().unwrap_or("");
+            if !self.gemini_base_url_input.focused && self.gemini_base_url_input.text != next_base {
+                self.gemini_base_url_input = TextEdit::new(next_base);
+                self.gemini_base_url_error = None;
+            }
             self.gemini_temperature_enabled = settings.gemini_temperature.is_some();
-            self.gemini_temp_input = TextEdit::new(
-                settings
+            if !self.gemini_temp_input.focused {
+                let next_temp = settings
                     .gemini_temperature
                     .map(|t| format!("{t}"))
-                    .unwrap_or_default(),
-            );
-            self.gemini_max_tokens_input = TextEdit::new(
-                settings
+                    .unwrap_or_default();
+                if self.gemini_temp_input.text != next_temp {
+                    self.gemini_temp_input = TextEdit::new(next_temp);
+                }
+            }
+            if !self.gemini_max_tokens_input.focused {
+                let next_max = settings
                     .gemini_max_output_tokens
                     .map(|m| m.to_string())
-                    .unwrap_or_default(),
-            );
-            self.bridge_port_input = TextEdit::new(settings.bridge_port.to_string());
+                    .unwrap_or_default();
+                if self.gemini_max_tokens_input.text != next_max {
+                    self.gemini_max_tokens_input = TextEdit::new(next_max);
+                }
+            }
+            if !self.bridge_port_input.focused {
+                let next_port = settings.bridge_port.to_string();
+                if self.bridge_port_input.text != next_port {
+                    self.bridge_port_input = TextEdit::new(next_port);
+                }
+            }
             self.ai_settings = settings;
         }
         if let Ok(sps) = engine.store.list_system_prompts() {
@@ -203,7 +220,6 @@ impl AppState {
         if let Some(srv) = &self.bridge_server {
             self.bridge_status = srv.status();
         }
-        self.gemini_key_configured = self.secrets.has_gemini_api_key().unwrap_or(false);
         self.reload_scoring_from_store();
     }
 
@@ -1604,16 +1620,14 @@ impl AppState {
             return false;
         }
         let mut last_toast: Option<String> = None;
+        let mut any_ok = false;
         for event in batch {
             let ProposalSyncAsyncEvent::Finished { platform, result } = event;
             self.proposal_sync_in_flight.remove(&platform);
             match result {
                 Ok(run) => {
                     self.proposal_sync_states.insert(platform, run.sync_state);
-                    self.reload_ai_from_store();
-                    if self.applications_search_results_sent.is_some() {
-                        self.refresh_applications_search();
-                    }
+                    any_ok = true;
                     let msg = match run.outcome {
                         ProposalSyncOutcome::Full => {
                             if run.ingest.inserted == 0 && run.ingest.updated == 0 {
@@ -1647,6 +1661,12 @@ impl AppState {
                     st.last_error = Some(err.clone());
                     last_toast = Some(format!("{} sync failed: {err}", platform.display_name()));
                 }
+            }
+        }
+        if any_ok {
+            self.reload_ai_from_store();
+            if self.applications_search_results_sent.is_some() {
+                self.refresh_applications_search();
             }
         }
         if let Some(msg) = last_toast {

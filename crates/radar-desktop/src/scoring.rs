@@ -2,15 +2,16 @@ use crate::actions::{AutofillDispatchOutcome, PrefillTransportPort};
 use crate::bridge::BridgeServer;
 use chrono::{DateTime, Duration, Utc};
 use radar_core::{
-    AccountReadback, ApplyAuditEntry, ApplyDecisionKind, ApplyDecisionRecord, ClientMetrics,
-    ClientProfileParser, Clock, DEFAULT_SYSTEM_PROMPT_TEXT, DesktopJob, DraftLlmRequest,
-    DraftStatus, ExecutionMode, HttpTransport, LlmClient, NotificationTraySink, PREFILL_TTL_SECS,
-    PauseTrigger, Platform, PrefillFormLimits, PrefillPricingConfig, PrefillRequest, ProposalDraft,
-    ScoreLlmRequest, Stage1Context, build_stage2a_scoring_prompt, build_stage2b_draft_prompt,
-    classify_http_or_bridge_pause, compute_prefill_numbers, evaluate_cheap_job_gates,
-    evaluate_stage1_gates, fetch_lazy_client_profile, generate_uuid_v4, lazy_client_profile_url,
-    lint_proposal_draft, parse_and_validate_score_response, resolve_final_decision,
-    select_scoring_style_examples, should_auto_draft, truncate_utc_secs, validate_bid_and_duration,
+    AccountReadback, ApplyAuditEntry, ApplyDecisionKind, ApplyDecisionRecord, ApplyPolicy,
+    ClientMetrics, ClientProfileParser, Clock, DEFAULT_SYSTEM_PROMPT_TEXT, DesktopJob,
+    DraftLlmRequest, DraftStatus, ExecutionMode, FreelancerProfile, HttpTransport, LlmClient,
+    NotificationTraySink, PREFILL_TTL_SECS, PauseTrigger, Platform, PrefillFormLimits,
+    PrefillPricingConfig, PrefillRequest, ProposalDraft, ScoreLlmRequest, Stage1Context,
+    build_stage2a_scoring_prompt, build_stage2b_draft_prompt, classify_http_or_bridge_pause,
+    compute_prefill_numbers, evaluate_cheap_job_gates, evaluate_stage1_gates,
+    fetch_lazy_client_profile, generate_uuid_v4, lazy_client_profile_url, lint_proposal_draft,
+    parse_and_validate_score_response, resolve_final_decision, select_scoring_style_examples,
+    should_auto_draft, truncate_utc_secs, validate_bid_and_duration,
 };
 use radar_storage::{DesktopStore, DraftSaveOutcome};
 
@@ -385,17 +386,21 @@ pub async fn evaluate_and_draft_job(
         (saved, false)
     };
 
-    // 4. Optional Stage 2b style-matched drafting.
+    // 4. Optional Stage 2b style-matched drafting (reuses already-loaded profile/policy/ai_cfg/credit).
     if allow_drafting && should_auto_draft(decision.decision, decision.score, &policy) {
-        let draft_outcome = draft_proposal_for_job(
+        let draft_outcome = draft_proposal_for_job_inner(
             store,
-            clock,
             llm,
             job,
             metrics.as_ref(),
             Some(&decision),
             None,
             allow_overwrite_user_edited,
+            now,
+            &profile,
+            &policy,
+            &ai_cfg,
+            credit_before,
         )
         .await?;
         match draft_outcome {
@@ -448,9 +453,43 @@ pub async fn draft_proposal_for_job(
     let profile = store.get_freelancer_profile().map_err(|e| e.to_string())?;
     let policy = store.get_apply_policy().map_err(|e| e.to_string())?;
     let ai_cfg = store.get_ai_settings().unwrap_or_default();
+    let credit_before = store
+        .get_proposal_sync_state(job.job.platform)
+        .ok()
+        .and_then(|s| s.available_bids);
+    draft_proposal_for_job_inner(
+        store,
+        llm,
+        job,
+        metrics,
+        decision,
+        target_draft_id,
+        allow_overwrite_user_edited,
+        now,
+        &profile,
+        &policy,
+        &ai_cfg,
+        credit_before,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn draft_proposal_for_job_inner(
+    store: &DesktopStore,
+    llm: &dyn LlmClient,
+    job: &DesktopJob,
+    metrics: Option<&ClientMetrics>,
+    decision: Option<&ApplyDecisionRecord>,
+    target_draft_id: Option<i64>,
+    allow_overwrite_user_edited: bool,
+    now: DateTime<Utc>,
+    profile: &FreelancerProfile,
+    policy: &ApplyPolicy,
+    ai_cfg: &radar_core::AiSettings,
+    credit_before: Option<u32>,
+) -> Result<DraftSaveOutcome, String> {
     let prefill_cfg = store.get_prefill_settings().unwrap_or_default();
-    let sync_state = store.get_proposal_sync_state(job.job.platform).ok();
-    let credit_before = sync_state.as_ref().and_then(|s| s.available_bids);
 
     // Check `user_edited` BEFORE spending an LLM call!
     if !allow_overwrite_user_edited {
@@ -491,11 +530,8 @@ pub async fn draft_proposal_for_job(
         .map(|p| p.prompt_text.as_str())
         .unwrap_or(DEFAULT_SYSTEM_PROMPT_TEXT);
 
-    let personas = store.list_personas().unwrap_or_default();
-    let active_persona = personas
-        .iter()
-        .find(|p| p.is_default)
-        .or_else(|| personas.first());
+    let active_persona = store.get_default_persona().ok();
+    let active_persona_ref = active_persona.as_ref();
 
     let proposals = store.list_proposals(false).unwrap_or_default();
     let default_templates = store.list_default_templates().unwrap_or_default();
@@ -512,8 +548,8 @@ pub async fn draft_proposal_for_job(
         sys_prompt_text,
         &job.job,
         metrics,
-        &profile,
-        active_persona,
+        profile,
+        active_persona_ref,
         &examples,
     );
 
@@ -570,8 +606,8 @@ pub async fn draft_proposal_for_job(
         user_edited: false,
         style_example_ids: style_example_ids.clone(),
         linter_flags: linter_flag_strings.clone(),
-        persona_id: active_persona.map(|p| p.id.clone()),
-        persona_name: active_persona.map(|p| p.name.clone()),
+        persona_id: active_persona_ref.map(|p| p.id.clone()),
+        persona_name: active_persona_ref.map(|p| p.name.clone()),
         status,
         created_at: now,
         updated_at: now,

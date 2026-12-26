@@ -4,7 +4,7 @@ use crate::actions::{
 };
 use crate::bridge::{BridgeServer, BridgeServerStatus};
 use crate::engine::{
-    DesktopEngine, DesktopRefreshOutcome, DetailRefreshRoute, ServerConnectionState,
+    DesktopEngine, DesktopRefreshOutcome, DetailRefreshRoute, ServerConnectionState, UiDirty,
     resolve_detail_refresh_route,
 };
 use crate::proposal_sync::{AuthFetchPort, ProposalSyncRunResult};
@@ -35,7 +35,7 @@ use radar_core::{
     ScrapedJob, ServerConfig, ServerHealthSnapshot, SettingsExport, SettingsImportMode,
     SettingsImportPreview, SystemPrompt, ThemeMode, TrackedCheckResponse, TrackedEvent, TrackedJob,
     TrackedSnapshot, TrackingState, check_tracking_manual_cooldown, dry_run_profile,
-    evaluate_profiles, is_within_cairo_window, render_sanitized_health_report_json,
+    evaluate_compiled_profiles, is_within_cairo_window, render_sanitized_health_report_json,
     validate_hhmm_pair,
 };
 use radar_storage::{
@@ -682,6 +682,9 @@ pub struct AppState {
     pub notes_sort_newest: bool,
     pub selected_note_ref: Option<NoteEntryRef>,
     has_loaded_initial_jobs: bool,
+    pub window_open: bool,
+    pending_wake_domains: u8,
+    static_store_loaded: bool,
 
     // Appearance
     pub theme_mode: ThemeMode,
@@ -979,6 +982,9 @@ impl AppState {
             notes_sort_newest: true,
             selected_note_ref: None,
             has_loaded_initial_jobs: false,
+            window_open: true,
+            pending_wake_domains: 0,
+            static_store_loaded: false,
             theme_mode: ThemeMode::Auto,
             reduce_motion: false,
             settings_open: false,
@@ -1870,21 +1876,54 @@ impl AppState {
     }
 
     pub fn reload_from_store(&mut self) {
-        self.reload_from_store_inner(false);
+        self.reload_domains(UiDirty::ALL, false);
     }
 
     pub fn reload_from_store_immediate(&mut self) {
-        self.reload_from_store_inner(true);
+        self.reload_domains(UiDirty::ALL, true);
     }
 
-    fn reload_from_store_inner(&mut self, flush_pending: bool) {
+    /// Handles a background `DesktopEngine` UI wake: defers all SQLite work while the window is
+    /// closed to the tray, and reloads only the domains actually dirtied when the window is open.
+    pub fn on_engine_wake(&mut self) {
+        let Some(engine) = &self.engine else {
+            return;
+        };
+        let dirty = engine.take_dirty_domains();
+        let domains = if dirty == 0 { UiDirty::ALL } else { dirty };
+        if !self.window_open {
+            self.pending_wake_domains |= domains;
+            return;
+        }
+        self.reload_domains(domains, false);
+    }
+
+    /// Marks the desktop window visible and flushes any background wake domains accumulated while
+    /// minimized/closed to the system tray.
+    pub fn on_window_opened(&mut self) {
+        self.window_open = true;
+        let pending = std::mem::take(&mut self.pending_wake_domains);
+        if pending != 0 {
+            self.reload_domains(pending, false);
+        }
+    }
+
+    fn reload_domains(&mut self, domains: u8, flush_pending: bool) {
         let Some(engine) = self.engine.clone() else {
             return;
         };
-        if let Ok(profiles) = engine.store.list_filter_profiles() {
+        let full = domains == UiDirty::ALL;
+        let load_config = full || (domains & UiDirty::CONFIG) != 0;
+        let load_jobs = full || (domains & UiDirty::JOBS) != 0;
+        let load_health = full || (domains & UiDirty::HEALTH) != 0;
+        let load_tracked = full || (domains & UiDirty::TRACKED) != 0;
+        let load_proposals = full || (domains & UiDirty::PROPOSALS) != 0;
+
+        if load_config && let Ok(profiles) = engine.store.list_filter_profiles() {
             self.profiles = profiles;
         }
-        if let Ok(jobs) = engine.store.list_jobs(JobListFilter::AllVisible, None, 500) {
+        if load_jobs && let Ok(jobs) = engine.store.list_jobs(JobListFilter::AllVisible, None, 500)
+        {
             if flush_pending {
                 self.flush_active_note();
                 self.has_loaded_initial_jobs = true;
@@ -1903,18 +1942,22 @@ impl AppState {
             }
         }
         // Only hold the full dry-run archive while the Filter Profile modal is open.
-        if self.filter_form_open {
+        if self.filter_form_open && load_jobs {
             if let Ok(archive) = engine.store.all_jobs_for_dry_run() {
                 self.all_jobs_archive = archive;
             }
-        } else if !self.all_jobs_archive.is_empty() {
+        } else if !self.filter_form_open && !self.all_jobs_archive.is_empty() {
             self.all_jobs_archive.clear();
             self.all_jobs_archive.shrink_to_fit();
         }
-        if let Ok(count) = engine.store.unread_inbox_count() {
+        if (load_jobs || load_config)
+            && let Ok(count) = engine.store.unread_inbox_count()
+        {
             self.unread_inbox_count = count;
         }
-        if let Ok(sync) = engine.store.get_sync_state() {
+        if (load_config || load_jobs)
+            && let Ok(sync) = engine.store.get_sync_state()
+        {
             self.monitoring_mode = sync.monitoring_mode;
             self.last_synced_seq_id = sync.last_synced_seq_id;
             self.alerts_paused = sync.alerts_paused;
@@ -1942,16 +1985,32 @@ impl AppState {
                 self.synced_local_end = sync.local_window_end_eet;
             }
         }
-        if let Ok(quiet) = engine.store.get_quiet_hours() {
-            self.quiet_hours = quiet;
+        if load_config {
+            if let Ok(quiet) = engine.store.get_quiet_hours() {
+                self.quiet_hours = quiet;
+            }
+            if let Ok(prefs) = engine.store.list_platform_preferences() {
+                self.platform_preferences = prefs;
+            }
+            if let Ok(prefill_cfg) = engine.store.get_prefill_settings() {
+                self.sync_prefill_settings_from_store(prefill_cfg, false);
+            }
         }
-        if let Ok(scrapers) = engine.store.list_local_scraper_state(self.monitoring_mode) {
+        // Only query `local_scraper_state` when config changed or local scraping is actually active.
+        let local_active = self.monitoring_mode == MonitoringMode::Local
+            || self.local_scrapers.iter().any(|e| e.enabled);
+        if (load_config || (load_health && local_active))
+            && let Ok(scrapers) = engine.store.list_local_scraper_state(self.monitoring_mode)
+        {
             self.local_scrapers = scrapers;
         }
-        if let Ok(prefs) = engine.store.list_platform_preferences() {
-            self.platform_preferences = prefs;
+        if !self.static_store_loaded {
+            self.browser_fallback_status = BrowserFallback::env_status();
+            if let Ok(mode) = engine.store.auto_vacuum_mode() {
+                self.auto_vacuum_mode = mode;
+            }
+            self.static_store_loaded = true;
         }
-        self.browser_fallback_status = BrowserFallback::env_status();
         for msg in engine.drain_pending_toasts() {
             self.push_toast(msg, None);
         }
@@ -1984,27 +2043,32 @@ impl AppState {
         self.drain_test_notification_result();
         self.drain_detail_refresh_results();
         self.drain_tracked_async_results();
-        self.reload_tracked_from_store();
+        if load_tracked {
+            self.reload_tracked_from_store();
+        }
         self.drain_ai_async_result();
         self.drain_bridge_async_result();
         self.drain_gemini_test_async_result();
         self.drain_proposal_sync_results();
-        self.sanitize_analytics_profile_selection();
-        self.reload_ai_from_store();
-        if let Ok(tpls) = engine.store.list_default_templates() {
-            self.default_templates = tpls;
+        if load_config {
+            self.sanitize_analytics_profile_selection();
         }
-        if let Ok(prefill_cfg) = engine.store.get_prefill_settings() {
-            self.sync_prefill_settings_from_store(prefill_cfg, false);
+        if load_proposals {
+            self.reload_ai_from_store();
+            if !self.applications_search_query.text.trim().is_empty() {
+                self.refresh_applications_search();
+            }
         }
-        if let Ok(mode) = engine.store.auto_vacuum_mode() {
-            self.auto_vacuum_mode = mode;
-        }
-        if !self.applications_search_query.text.trim().is_empty() {
-            self.refresh_applications_search();
-        }
-        if self.filter_form_open {
+        if self.filter_form_open && (load_jobs || load_config) {
             self.recompute_dry_run();
+        }
+    }
+
+    fn spawn_blocking_work(&self, name: &'static str, work: impl FnOnce() + Send + 'static) {
+        if let Some(handle) = &self.tokio_handle {
+            handle.spawn_blocking(work);
+        } else {
+            let _ = std::thread::Builder::new().name(name.into()).spawn(work);
         }
     }
 
@@ -2508,18 +2572,21 @@ impl AppState {
     /// Clears deferred arrival counts and immediately reveals all buffered jobs, keeping
     /// `selected_job_id` locked to the same job when it remains visible (#34).
     pub fn flush_pending_new_jobs(&mut self) {
+        let had_deferred = !self.pending_new_job_ids.is_empty() || !self.deferred_jobs.is_empty();
         self.pending_new_job_ids.clear();
-        if let Some(engine) = self.engine.clone() {
-            self.deferred_jobs.clear();
-            if let Ok(jobs) = engine.store.list_jobs(JobListFilter::AllVisible, None, 500) {
-                self.jobs = jobs;
-                self.has_loaded_initial_jobs = true;
+        if had_deferred {
+            if let Some(engine) = self.engine.clone() {
+                self.deferred_jobs.clear();
+                if let Ok(jobs) = engine.store.list_jobs(JobListFilter::AllVisible, None, 500) {
+                    self.jobs = jobs;
+                    self.has_loaded_initial_jobs = true;
+                }
+                if let Ok(count) = engine.store.unread_inbox_count() {
+                    self.unread_inbox_count = count;
+                }
+            } else {
+                self.merge_deferred_jobs_into_list();
             }
-            if let Ok(count) = engine.store.unread_inbox_count() {
-                self.unread_inbox_count = count;
-            }
-        } else {
-            self.merge_deferred_jobs_into_list();
         }
         if self.search_query.text.trim().is_empty() {
             self.search_results = None;
@@ -3097,24 +3164,25 @@ impl AppState {
             .lock()
             .expect("test notification result mutex") = None;
         let slot = Arc::clone(&self.test_notification_result);
-        std::thread::Builder::new()
-            .name("radar-test-notify".to_string())
-            .spawn(move || {
-                let res = engine.send_test_notification();
-                *slot.lock().expect("test notification result mutex") = Some(res);
-                engine.notify_ui();
-            })
-            .expect("failed to spawn test notification thread");
+        self.spawn_blocking_work("radar-test-notify", move || {
+            let res = engine.send_test_notification();
+            *slot.lock().expect("test notification result mutex") = Some(res);
+            engine.notify_ui_domains(UiDirty::HEALTH);
+        });
     }
 
     pub fn sync_sidebar_persistence(&self) {
         let collapsed = !self.sidebar.is_open();
         if self
             .last_persisted_sidebar_collapsed
-            .swap(collapsed, Ordering::Relaxed)
-            != collapsed
-            && let Some(eng) = &self.engine
+            .load(Ordering::Relaxed)
+            == collapsed
         {
+            return;
+        }
+        self.last_persisted_sidebar_collapsed
+            .store(collapsed, Ordering::Relaxed);
+        if let Some(eng) = &self.engine {
             let _ = eng.store.set_sidebar_collapsed(collapsed);
         }
     }
@@ -3170,20 +3238,24 @@ impl AppState {
     /// Re-evaluates `is_matched` and `matched_profile_ids` for in-memory jobs against currently
     /// enabled profiles without touching `notification_state` or user read/bookmark/hidden flags.
     pub fn reevaluate_local_jobs(&mut self) {
+        let compiled: Vec<radar_core::CompiledProfile> = self
+            .profiles
+            .iter()
+            .map(radar_core::CompiledProfile::compile)
+            .collect();
         for job in &mut self.jobs {
-            let matched = evaluate_profiles(&job.job, &self.profiles);
+            let matched = evaluate_compiled_profiles(&job.job, &compiled);
             job.is_matched = !matched.is_empty();
             job.matched_profile_ids = matched;
         }
     }
 
     pub fn refresh_unread_count(&mut self) {
-        if let Some(engine) = &self.engine {
-            engine.refresh_unread_badge();
-            if let Ok(c) = engine.store.unread_inbox_count() {
-                self.unread_inbox_count = c;
-                return;
-            }
+        if let Some(engine) = &self.engine
+            && let Some(c) = engine.refresh_unread_badge()
+        {
+            self.unread_inbox_count = c;
+            return;
         }
         let has_active_filters = self.has_active_filters();
         self.unread_inbox_count = self
@@ -4667,43 +4739,37 @@ impl AppState {
         let dialog = Arc::clone(&self.file_dialog);
         let slot = Arc::clone(&self.storage_async_results);
         let default_name = format!("radar-settings-{}.json", Utc::now().format("%Y-%m-%d"));
-        let _ = std::thread::Builder::new()
-            .name("radar-export-settings".into())
-            .spawn(move || {
-                let picked = dialog.pick_save_file(
-                    "Export Radar settings",
-                    &default_name,
-                    "JSON files",
-                    "json",
-                );
-                let ev = match picked {
-                    Ok(None) => return,
-                    Err(err) => StorageAsyncEvent::ExportSettingsResult(Err(err)),
-                    Ok(Some(path)) => match engine.store.export_settings_json() {
-                        Ok(json) => {
-                            let write_res = std::fs::OpenOptions::new()
-                                .write(true)
-                                .create(true)
-                                .truncate(true)
-                                .open(&path)
-                                .and_then(|mut f| {
-                                    use std::io::Write;
-                                    f.write_all(json.as_bytes())?;
-                                    f.sync_all()
-                                });
-                            match write_res {
-                                Ok(()) => StorageAsyncEvent::ExportSettingsResult(Ok(path)),
-                                Err(err) => StorageAsyncEvent::ExportSettingsResult(Err(format!(
-                                    "Failed to write settings file: {err}"
-                                ))),
-                            }
+        self.spawn_blocking_work("radar-export-settings", move || {
+            let picked =
+                dialog.pick_save_file("Export Radar settings", &default_name, "JSON files", "json");
+            let ev = match picked {
+                Ok(None) => return,
+                Err(err) => StorageAsyncEvent::ExportSettingsResult(Err(err)),
+                Ok(Some(path)) => match engine.store.export_settings_json() {
+                    Ok(json) => {
+                        let write_res = std::fs::OpenOptions::new()
+                            .write(true)
+                            .create(true)
+                            .truncate(true)
+                            .open(&path)
+                            .and_then(|mut f| {
+                                use std::io::Write;
+                                f.write_all(json.as_bytes())?;
+                                f.sync_all()
+                            });
+                        match write_res {
+                            Ok(()) => StorageAsyncEvent::ExportSettingsResult(Ok(path)),
+                            Err(err) => StorageAsyncEvent::ExportSettingsResult(Err(format!(
+                                "Failed to write settings file: {err}"
+                            ))),
                         }
-                        Err(err) => StorageAsyncEvent::ExportSettingsResult(Err(err.to_string())),
-                    },
-                };
-                slot.lock().expect("storage async mutex").push(ev);
-                engine.notify_ui();
-            });
+                    }
+                    Err(err) => StorageAsyncEvent::ExportSettingsResult(Err(err.to_string())),
+                },
+            };
+            slot.lock().expect("storage async mutex").push(ev);
+            engine.notify_ui_domains(UiDirty::HEALTH);
+        });
     }
 
     pub fn request_import_settings(&mut self) {
@@ -4713,35 +4779,33 @@ impl AppState {
         };
         let dialog = Arc::clone(&self.file_dialog);
         let slot = Arc::clone(&self.storage_async_results);
-        let _ = std::thread::Builder::new()
-            .name("radar-import-settings".into())
-            .spawn(move || {
-                let picked = dialog.pick_open_file("Import Radar settings", "JSON files", "json");
-                let ev = match picked {
-                    Ok(None) => StorageAsyncEvent::ImportFileLoaded(Box::new(Ok(None))),
-                    Err(err) => StorageAsyncEvent::ImportFileLoaded(Box::new(Err(err))),
-                    Ok(Some(path)) => match std::fs::read(&path) {
-                        Ok(bytes) => match parse_settings_import_json(&bytes) {
-                            Ok(export) => match engine.store.preview_settings_import(&export) {
-                                Ok(preview) => StorageAsyncEvent::ImportFileLoaded(Box::new(Ok(
-                                    Some((export, preview)),
-                                ))),
-                                Err(err) => StorageAsyncEvent::ImportFileLoaded(Box::new(Err(
-                                    err.to_string()
-                                ))),
-                            },
+        self.spawn_blocking_work("radar-import-settings", move || {
+            let picked = dialog.pick_open_file("Import Radar settings", "JSON files", "json");
+            let ev = match picked {
+                Ok(None) => StorageAsyncEvent::ImportFileLoaded(Box::new(Ok(None))),
+                Err(err) => StorageAsyncEvent::ImportFileLoaded(Box::new(Err(err))),
+                Ok(Some(path)) => match std::fs::read(&path) {
+                    Ok(bytes) => match parse_settings_import_json(&bytes) {
+                        Ok(export) => match engine.store.preview_settings_import(&export) {
+                            Ok(preview) => StorageAsyncEvent::ImportFileLoaded(Box::new(Ok(Some(
+                                (export, preview),
+                            )))),
                             Err(err) => {
                                 StorageAsyncEvent::ImportFileLoaded(Box::new(Err(err.to_string())))
                             }
                         },
-                        Err(err) => StorageAsyncEvent::ImportFileLoaded(Box::new(Err(format!(
-                            "Failed to read settings file: {err}"
-                        )))),
+                        Err(err) => {
+                            StorageAsyncEvent::ImportFileLoaded(Box::new(Err(err.to_string())))
+                        }
                     },
-                };
-                slot.lock().expect("storage async mutex").push(ev);
-                engine.notify_ui();
-            });
+                    Err(err) => StorageAsyncEvent::ImportFileLoaded(Box::new(Err(format!(
+                        "Failed to read settings file: {err}"
+                    )))),
+                },
+            };
+            slot.lock().expect("storage async mutex").push(ev);
+            engine.notify_ui_domains(UiDirty::HEALTH);
+        });
     }
 
     pub fn cancel_import_settings(&mut self) {
@@ -4765,7 +4829,6 @@ impl AppState {
                     self.sync_prefill_settings_from_store(prefill_cfg, true);
                 }
                 self.reload_from_store_immediate();
-                self.reload_ai_from_store();
                 let mode_label = match mode {
                     SettingsImportMode::Merge => "merged",
                     SettingsImportMode::Replace => "replaced",
@@ -4795,31 +4858,28 @@ impl AppState {
         let slot = Arc::clone(&self.storage_async_results);
         let default_name = format!("radar-desktop-backup-{}.db", Utc::now().format("%Y-%m-%d"));
         self.desktop_backup_in_flight = true;
-        let _ = std::thread::Builder::new()
-            .name("radar-desktop-backup".into())
-            .spawn(move || {
-                let picked = dialog.pick_save_file(
-                    "Export desktop backup",
-                    &default_name,
-                    "SQLite database",
-                    "db",
-                );
-                let ev = match picked {
-                    Ok(None) => {
-                        StorageAsyncEvent::DesktopBackupFinished(Ok((std::path::PathBuf::new(), 0)))
+        self.spawn_blocking_work("radar-desktop-backup", move || {
+            let picked = dialog.pick_save_file(
+                "Export desktop backup",
+                &default_name,
+                "SQLite database",
+                "db",
+            );
+            let ev = match picked {
+                Ok(None) => {
+                    StorageAsyncEvent::DesktopBackupFinished(Ok((std::path::PathBuf::new(), 0)))
+                }
+                Err(err) => StorageAsyncEvent::DesktopBackupFinished(Err(err)),
+                Ok(Some(path)) => match engine.store.backup_to(&path) {
+                    Ok(info) => {
+                        StorageAsyncEvent::DesktopBackupFinished(Ok((info.path, info.size_bytes)))
                     }
-                    Err(err) => StorageAsyncEvent::DesktopBackupFinished(Err(err)),
-                    Ok(Some(path)) => match engine.store.backup_to(&path) {
-                        Ok(info) => StorageAsyncEvent::DesktopBackupFinished(Ok((
-                            info.path,
-                            info.size_bytes,
-                        ))),
-                        Err(err) => StorageAsyncEvent::DesktopBackupFinished(Err(err.to_string())),
-                    },
-                };
-                slot.lock().expect("storage async mutex").push(ev);
-                engine.notify_ui();
-            });
+                    Err(err) => StorageAsyncEvent::DesktopBackupFinished(Err(err.to_string())),
+                },
+            };
+            slot.lock().expect("storage async mutex").push(ev);
+            engine.notify_ui_domains(UiDirty::HEALTH);
+        });
     }
 
     pub fn request_export_server_backup(&mut self) {
@@ -4841,48 +4901,43 @@ impl AppState {
         let slot = Arc::clone(&self.storage_async_results);
         let default_name = format!("radar-server-backup-{}.db", Utc::now().format("%Y-%m-%d"));
         self.server_backup_in_flight = true;
-        let _ = std::thread::Builder::new()
-            .name("radar-server-backup".into())
-            .spawn(move || {
-                let picked = dialog.pick_save_file(
-                    "Export server backup",
-                    &default_name,
-                    "SQLite database",
-                    "db",
-                );
-                match picked {
-                    Ok(None) => {
-                        slot.lock().expect("storage async mutex").push(
-                            StorageAsyncEvent::ServerBackupFinished(Ok((
-                                std::path::PathBuf::new(),
-                                0,
-                            ))),
-                        );
-                        engine.notify_ui();
-                    }
-                    Err(err) => {
-                        slot.lock()
-                            .expect("storage async mutex")
-                            .push(StorageAsyncEvent::ServerBackupFinished(Err(err)));
-                        engine.notify_ui();
-                    }
-                    Ok(Some(path)) => {
-                        let slot_inner = Arc::clone(&slot);
-                        let eng_inner = engine.clone();
-                        handle.spawn(async move {
-                            let res = eng_inner
-                                .export_server_backup_to(&path)
-                                .await
-                                .map(|bytes| (path, bytes));
-                            slot_inner
-                                .lock()
-                                .expect("storage async mutex")
-                                .push(StorageAsyncEvent::ServerBackupFinished(res));
-                            eng_inner.notify_ui();
-                        });
-                    }
+        self.spawn_blocking_work("radar-server-backup", move || {
+            let picked = dialog.pick_save_file(
+                "Export server backup",
+                &default_name,
+                "SQLite database",
+                "db",
+            );
+            match picked {
+                Ok(None) => {
+                    slot.lock().expect("storage async mutex").push(
+                        StorageAsyncEvent::ServerBackupFinished(Ok((std::path::PathBuf::new(), 0))),
+                    );
+                    engine.notify_ui_domains(UiDirty::HEALTH);
                 }
-            });
+                Err(err) => {
+                    slot.lock()
+                        .expect("storage async mutex")
+                        .push(StorageAsyncEvent::ServerBackupFinished(Err(err)));
+                    engine.notify_ui_domains(UiDirty::HEALTH);
+                }
+                Ok(Some(path)) => {
+                    let slot_inner = Arc::clone(&slot);
+                    let eng_inner = engine.clone();
+                    handle.spawn(async move {
+                        let res = eng_inner
+                            .export_server_backup_to(&path)
+                            .await
+                            .map(|bytes| (path, bytes));
+                        slot_inner
+                            .lock()
+                            .expect("storage async mutex")
+                            .push(StorageAsyncEvent::ServerBackupFinished(res));
+                        eng_inner.notify_ui_domains(UiDirty::HEALTH);
+                    });
+                }
+            }
+        });
     }
 
     pub fn open_cleanup_history_dialog(&mut self) {
@@ -5494,17 +5549,14 @@ impl AppState {
             self.analytics.loading = true;
             self.analytics.error = None;
             let slot = Arc::clone(&self.analytics.async_result);
-            std::thread::Builder::new()
-                .name("radar-analytics".to_string())
-                .spawn(move || {
-                    let res = engine
-                        .store
-                        .query_analytics(&query)
-                        .map_err(|err| err.to_string());
-                    *slot.lock().expect("analytics result mutex") = Some((gen_id, res));
-                    engine.notify_ui();
-                })
-                .expect("failed to spawn analytics query thread");
+            self.spawn_blocking_work("radar-analytics", move || {
+                let res = engine
+                    .store
+                    .query_analytics(&query)
+                    .map_err(|err| err.to_string());
+                *slot.lock().expect("analytics result mutex") = Some((gen_id, res));
+                engine.notify_ui_domains(UiDirty::HEALTH);
+            });
         } else {
             self.analytics.loading = false;
             match build_analytics_report_in_memory(&self.jobs, &self.profiles, &query) {
