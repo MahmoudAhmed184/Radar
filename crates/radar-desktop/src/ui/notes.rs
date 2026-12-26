@@ -342,7 +342,6 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>, k: &Kit, compact: bool) -> El {
     let detail_pane = if let Some(entry) = selected {
         let entry_id = entry.id;
         let is_job = !entry.is_sent;
-        let kind_label = if is_job { "Job note" } else { "Sent note" };
         let open_label = if is_job { "Open job" } else { "Open sent" };
 
         let mut actions = row()
@@ -397,12 +396,6 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>, k: &Kit, compact: bool) -> El {
                 text(entry.platform.display_name())
                     .font(k.ty.ui_medium)
                     .color(k.c.text_base)
-                    .single_line(),
-            )
-            .child(
-                text(format!("#{} · {kind_label}", entry.external_id))
-                    .font(k.ty.small.mono())
-                    .color(k.c.text_faint)
                     .single_line(),
             )
             .child(spacer())

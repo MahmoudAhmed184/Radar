@@ -42,6 +42,13 @@ pub fn track_icon(active: bool) -> &'static Icon {
     if active { &TRACK_FILLED } else { &TRACK }
 }
 
+/// Crisp 16×16 descending-lines filter icon matching T3 Code's list filter button.
+pub static FILTER_LINES: Icon = Icon {
+    name: "filter-lines",
+    view: 16.0,
+    body: r#"<path d="M2.5 4.25H13.5M4.75 8H11.25M6.75 11.75H9.25" stroke-width="1.35" stroke-linecap="round" stroke="currentColor" fill="none"/>"#,
+};
+
 /// Shared proportional dimensions for primary modals (`Settings`, `Propose`, `Filter profile`),
 /// matching T3 Code sizing while always clearing the window titlebar buttons (~44px top).
 pub fn primary_modal_size(win_w: f32, win_h: f32) -> (f32, f32) {

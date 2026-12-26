@@ -1,8 +1,8 @@
 use crate::engine::DetailRefreshRoute;
 use crate::ui::state::{AppState, InboxTab, LIST_AT_TOP_THRESHOLD_PX, NoteSaveState, SidebarView};
 use crate::ui::theme::{
-    DETAIL_TITLE, accent_amber, accent_blue, accent_orange, bookmark_icon, danger_color,
-    empty_state, platform_tile, status_dot, success_color, track_icon, warning_color,
+    DETAIL_TITLE, FILTER_LINES, accent_amber, accent_blue, accent_orange, bookmark_icon,
+    danger_color, empty_state, platform_tile, status_dot, success_color, track_icon, warning_color,
 };
 use chrono::{DateTime, Utc};
 use radar_core::{
@@ -13,8 +13,7 @@ use radar_core::{
 use rune::{Cx, Direction, El, ScrollPos, ScrollSpec, Tx, col, el, icon, row, spacer, text};
 use rune_kit::{
     Badge, BadgeVariant, Button, ButtonVariant, ControlSize, Divider, IconButton,
-    IconButtonVariant, Keybind, Kit, Placement, Popover, ScrollBar, Select, SelectAppearance,
-    SelectOption, Spinner, TextArea, TextInput,
+    IconButtonVariant, Keybind, Kit, Placement, Popover, ScrollBar, Spinner, TextArea, TextInput,
 };
 use rune_theme_opencode::icons as ic;
 
@@ -574,7 +573,7 @@ pub fn view(
         .build(k)
         .key("job-search-input");
 
-    let search_row = row()
+    let mut search_row = row()
         .w_full()
         .min_w(0.0)
         .gap(6.0)
@@ -587,6 +586,115 @@ pub fn view(
         })
         .child(el().grow(1.0).min_w(0.0).child(search_input));
 
+    if s.sidebar_view == SidebarView::Inbox {
+        let is_filtered = s.project_type_filter != ProjectTypeFilter::All;
+        let filter_icon_el = if is_filtered {
+            row()
+                .gap(2.0)
+                .center_y()
+                .child(icon(&FILTER_LINES, 14.0).color(k.c.text_base))
+                .child(status_dot(accent_blue(k), 4.0))
+        } else {
+            row().child(icon(&FILTER_LINES, 15.0).color(k.c.icon_muted))
+        };
+        let filter_btn = IconButton::from_el(filter_icon_el)
+            .variant(IconButtonVariant::Ghost)
+            .control_size(ControlSize::Regular)
+            .label("Filter by project type")
+            .help("Filter by project type")
+            .on_press(|st: &mut AppState| st.toggle_inbox_type_menu())
+            .build(k)
+            .key("inbox-project-type-trigger")
+            .fill(if s.inbox_type_menu_open || is_filtered {
+                k.c.layer_03
+            } else {
+                rune::Color::TRANSPARENT
+            })
+            .radius(k.radius.md);
+
+        if s.inbox_type_menu_open {
+            let menu_row = |key: &'static str, label: &'static str, target: ProjectTypeFilter| {
+                let active = s.project_type_filter == target;
+                let item = row()
+                    .key(key)
+                    .role("menuitemradio")
+                    .label(label)
+                    .w_full()
+                    .px(10.0)
+                    .py(7.0)
+                    .gap(8.0)
+                    .center_y()
+                    .radius(k.radius.sm)
+                    .cursor(rune::Cursor::Pointer)
+                    .on_press(move |st: &mut AppState| {
+                        st.inbox_type_menu_open = false;
+                        st.set_project_type_filter(target);
+                    })
+                    .child(
+                        text(label)
+                            .font(if active {
+                                k.ty.small_medium
+                            } else {
+                                k.ty.small
+                            })
+                            .color(k.c.text_base)
+                            .grow(1.0)
+                            .single_line(),
+                    )
+                    .child(if active {
+                        icon(&ic::CHECK, 13.0).color(k.c.text_base)
+                    } else {
+                        el().size(13.0, 13.0).a11y_hidden()
+                    });
+                k.hover_surface(
+                    item,
+                    if active {
+                        k.c.layer_03
+                    } else {
+                        rune::Color::TRANSPARENT
+                    },
+                    k.c.hover,
+                    false,
+                    true,
+                )
+            };
+            let menu_body = col()
+                .w_full()
+                .gap(2.0)
+                .child(menu_row(
+                    "inbox-pt-all",
+                    "All types",
+                    ProjectTypeFilter::All,
+                ))
+                .child(menu_row(
+                    "inbox-pt-fixed",
+                    "Fixed",
+                    ProjectTypeFilter::Fixed,
+                ))
+                .child(menu_row(
+                    "inbox-pt-recurring",
+                    "Recurring",
+                    ProjectTypeFilter::Recurring,
+                ));
+            Popover::new("inbox-type-menu")
+                .open(true)
+                .anchor_key("inbox-project-type-trigger")
+                .placement(Placement::BottomEnd)
+                .gutter(4.0)
+                .padding(4.0)
+                .min_width(148.0)
+                .max_width(196.0)
+                .label("Project type filter")
+                .close_on_escape(true)
+                .exclude_dismiss_key("inbox-project-type-trigger")
+                .on_close(|st: &mut AppState| st.inbox_type_menu_open = false)
+                .child(menu_body)
+                .build_overlay(k, layer);
+        }
+
+        search_row = search_row.child(filter_btn);
+    }
+
     let mut list_top = col()
         .key("inbox-list-top")
         .w_full()
@@ -597,34 +705,6 @@ pub fn view(
         .child(search_row);
 
     if s.sidebar_view == SidebarView::Inbox {
-        let pt_opts = [
-            SelectOption::new("all", "All types"),
-            SelectOption::new("fixed", "Fixed"),
-            SelectOption::new("recurring", "Recurring"),
-        ];
-        let pt_cur = match s.project_type_filter {
-            ProjectTypeFilter::All => "all",
-            ProjectTypeFilter::Fixed => "fixed",
-            ProjectTypeFilter::Recurring => "recurring",
-        };
-        let pt_select = Select::options("inbox-project-type", pt_opts)
-            .label("Project type")
-            .appearance(SelectAppearance::Inline)
-            .control_size(ControlSize::Small)
-            .current(Some(pt_cur))
-            .open_state(&s.inbox_pt_select, |st: &mut AppState| {
-                &mut st.inbox_pt_select
-            })
-            .on_choose(|st: &mut AppState, val, _: &mut Tx| {
-                let next = match val {
-                    "fixed" => ProjectTypeFilter::Fixed,
-                    "recurring" => ProjectTypeFilter::Recurring,
-                    _ => ProjectTypeFilter::All,
-                };
-                st.set_project_type_filter(next);
-            })
-            .build(k, layer);
-
         let pills = row()
             .key("inbox-pills")
             .w_full()
@@ -650,9 +730,7 @@ pub fn view(
                 s.inbox_tab == InboxTab::All,
                 InboxTab::All,
                 k,
-            ))
-            .child(spacer())
-            .child(pt_select);
+            ));
         list_top = list_top.child(pills);
     } else if s.sidebar_view == SidebarView::Tracked {
         let stopped_toggle = Button::new(if s.tracked_show_stopped {
@@ -940,8 +1018,8 @@ pub fn view(
                 .key("track-job-btn")
         };
 
-        // Reading pane top bar: [tile] Platform #id · age on left;
-        // [Note] [Track] [Refresh] [Open] [Prefill ▾] [Propose] on right.
+        // Reading pane top bar: [tile] Platform · age on left;
+        // [Note] [Track] [Refresh] [Prefill ▾] [Propose] [Open] [Right Sidebar] on right.
         let mut detail_top = row()
             .key("detail-top-bar")
             .w_full()
@@ -961,7 +1039,7 @@ pub fn view(
                         .single_line(),
                 )
                 .child(
-                    text(format!("#{} · {posted}", item.job.external_id))
+                    text(posted.clone())
                         .font(k.ty.small.mono())
                         .color(k.c.text_faint)
                         .single_line(),
@@ -1027,26 +1105,29 @@ pub fn view(
                 .build(k)
                 .key("refresh-detail-btn")
         };
+        let inspector_toggle_btn = IconButton::new(&rune_kit::shell::INSPECTOR)
+            .variant(IconButtonVariant::Ghost)
+            .control_size(ControlSize::Regular)
+            .label("Toggle details panel")
+            .help(if s.inspector_open {
+                "Hide details panel"
+            } else {
+                "Show details panel"
+            })
+            .on_press(|st: &mut AppState| st.toggle_inspector())
+            .build(k)
+            .key("detail-inspector-toggle-btn")
+            .fill(if s.inspector_open {
+                k.c.layer_03
+            } else {
+                rune::Color::TRANSPARENT
+            })
+            .radius(k.radius.md);
+
         let detail_top = detail_top
             .child(note_btn)
             .child(track_btn)
             .child(refresh_btn)
-            .child(
-                IconButton::new(&ic::SQUARE_ARROW_TOP_RIGHT)
-                    .variant(IconButtonVariant::Ghost)
-                    .control_size(ControlSize::Regular)
-                    .label("Open in browser")
-                    .help("Open in browser (O)")
-                    .on_press(move |st: &mut AppState| {
-                        if let Err(err) = st.url_launcher.open_url(&open_url) {
-                            st.push_toast(err, None);
-                        } else {
-                            st.push_toast("Opened in browser", None);
-                        }
-                    })
-                    .build(k)
-                    .key("open-in-browser"),
-            )
             .child(crate::ui::prefill::split_button(
                 s,
                 item_id,
@@ -1064,12 +1145,29 @@ pub fn view(
                     .build(k)
                     .key("propose-btn")
                     .label("Propose"),
-            );
+            )
+            .child(
+                IconButton::new(&ic::SQUARE_ARROW_TOP_RIGHT)
+                    .variant(IconButtonVariant::Ghost)
+                    .control_size(ControlSize::Regular)
+                    .label("Open in browser")
+                    .help("Open in browser (O)")
+                    .on_press(move |st: &mut AppState| {
+                        if let Err(err) = st.url_launcher.open_url(&open_url) {
+                            st.push_toast(err, None);
+                        } else {
+                            st.push_toast("Opened in browser", None);
+                        }
+                    })
+                    .build(k)
+                    .key("open-in-browser"),
+            )
+            .child(inspector_toggle_btn);
 
         let mut sub_row = row().w_full().min_w(0.0).gap(6.0).center_y().flex_wrap();
         if compact {
             sub_row = sub_row.child(
-                text(format!("#{} · {posted}", item.job.external_id))
+                text(posted.clone())
                     .font(k.ty.small.mono())
                     .color(k.c.text_faint)
                     .single_line(),
@@ -1446,15 +1544,18 @@ pub fn view(
         }
 
         let body_scroll = if compact {
-            let stack = col()
+            let mut stack = col()
                 .w_full()
                 .min_w(0.0)
                 .px(18.0)
                 .py(18.0)
                 .gap(16.0)
-                .child(reading_col)
-                .child(Divider::horizontal().build(k))
-                .child(rail_content);
+                .child(reading_col);
+            if s.inspector_open {
+                stack = stack
+                    .child(Divider::horizontal().build(k))
+                    .child(rail_content);
+            }
             col()
                 .key(format!("inbox-detail-scroll-{item_id}"))
                 .w_full()
@@ -1478,26 +1579,28 @@ pub fn view(
                 })
                 .child(reading_col.px(24.0).py(20.0))
                 .scroll_bar(k);
-            let rail_scroll = col()
-                .key(format!("inbox-inspector-rail-{item_id}"))
-                .w(232.0)
-                .h_full()
-                .min_w(0.0)
-                .min_h(0.0)
-                .fill(k.c.layer_01)
-                .scroll(ScrollSpec {
-                    stick_bottom: false,
-                })
-                .child(rail_content.px(16.0).py(16.0))
-                .scroll_bar(k);
-            row()
+            let mut split = row()
                 .w_full()
                 .grow(1.0)
                 .min_w(0.0)
                 .min_h(0.0)
-                .child(read_scroll)
-                .child(Divider::vertical().build(k))
-                .child(rail_scroll)
+                .child(read_scroll);
+            if s.inspector_open {
+                let rail_scroll = col()
+                    .key(format!("inbox-inspector-rail-{item_id}"))
+                    .w(232.0)
+                    .h_full()
+                    .min_w(0.0)
+                    .min_h(0.0)
+                    .fill(k.c.layer_01)
+                    .scroll(ScrollSpec {
+                        stick_bottom: false,
+                    })
+                    .child(rail_content.px(16.0).py(16.0))
+                    .scroll_bar(k);
+                split = split.child(Divider::vertical().build(k)).child(rail_scroll);
+            }
+            split
         };
 
         let shortcut_hint = row()

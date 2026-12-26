@@ -658,7 +658,9 @@ pub struct AppState {
     pub note_job_id: Option<i64>,
     /// Floating sticky-note popover state in Inbox / Bookmarked / Tracked toolbar (A2).
     pub note_popover_open: bool,
-    pub inbox_pt_select: SelectState,
+    pub inbox_type_menu_open: bool,
+    /// Right inspector rail visibility on Inbox / Bookmarked / Tracked.
+    pub inspector_open: bool,
     // Dedicated Notes page state (N1/N2).
     pub notes_tab: NotesFilterTab,
     pub notes_search_query: TextEdit,
@@ -949,7 +951,8 @@ impl AppState {
             note_editor: TextEdit::new(""),
             note_job_id: None,
             note_popover_open: false,
-            inbox_pt_select: SelectState::default(),
+            inbox_type_menu_open: false,
+            inspector_open: true,
             notes_tab: NotesFilterTab::All,
             notes_search_query: TextEdit::new(""),
             notes_sort_newest: true,
@@ -2068,6 +2071,7 @@ impl AppState {
     pub fn should_block_single_key_shortcuts(&self) -> bool {
         self.has_open_modal()
             || self.note_popover_open
+            || self.inbox_type_menu_open
             || self.prefill_menu_open
             || self.filter_menu_id.is_some()
             || self.search_query.focused
@@ -2136,6 +2140,10 @@ impl AppState {
         }
         if self.cmd_palette_open {
             self.cmd_palette_open = false;
+            return true;
+        }
+        if self.inbox_type_menu_open {
+            self.inbox_type_menu_open = false;
             return true;
         }
         if self.note_popover_open {
@@ -2506,6 +2514,7 @@ impl AppState {
             return;
         }
         self.note_popover_open = false;
+        self.inbox_type_menu_open = false;
         self.sidebar_view = view;
         self.flush_pending_new_jobs();
         match view {
@@ -3350,6 +3359,16 @@ impl AppState {
         }
 
         dirty
+    }
+
+    /// Toggles the floating project-type filter menu beside Search jobs.
+    pub fn toggle_inbox_type_menu(&mut self) {
+        self.inbox_type_menu_open = !self.inbox_type_menu_open;
+    }
+
+    /// Toggles the right inspector sidebar on Inbox / Bookmarked / Tracked.
+    pub fn toggle_inspector(&mut self) {
+        self.inspector_open = !self.inspector_open;
     }
 
     /// Toggles the floating sticky-note popover on Inbox / Bookmarked / Tracked (#A2).

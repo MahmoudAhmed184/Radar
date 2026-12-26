@@ -1915,19 +1915,26 @@ fn inbox_and_filter_dialog_render_recurring_badge_budget_raw_raw_timestamp_and_h
     assert!(text_inside(&rt, "inbox-meta-strip").contains("10 أيام"));
     assert!(text_inside(&rt, "inbox-meta-strip").contains("1500 ريال"));
 
-    // Inbox project-type inline dropdown filters strictly.
+    // Inbox project-type funnel filter button sits right of Search and opens the type menu popover.
     assert!(has_elem(&rt, "inbox-project-type-trigger"));
     assert!(!has_elem(&rt, "inbox-pt-all"));
-    rt.update(|st, _| st.set_project_type_filter(radar_core::ProjectTypeFilter::Recurring));
-    rt.frame(0.0);
+    let search_rect = rect_of(&rt, "job-search-input");
+    let filter_rect = rect_of(&rt, "inbox-project-type-trigger");
+    assert!(filter_rect[0] >= search_rect[0] + search_rect[2] - 1.0);
+    tap(&mut rt, "inbox-project-type-trigger");
+    assert!(rt.state.inbox_type_menu_open);
+    assert!(has_elem(&rt, "inbox-pt-all"));
+    assert!(has_elem(&rt, "inbox-pt-fixed"));
+    assert!(has_elem(&rt, "inbox-pt-recurring"));
+    tap(&mut rt, "inbox-pt-recurring");
     assert!(has_elem(&rt, "job-row-10"));
     assert!(!has_elem(&rt, "job-row-11"));
-    rt.update(|st, _| st.set_project_type_filter(radar_core::ProjectTypeFilter::Fixed));
-    rt.frame(0.0);
+    tap(&mut rt, "inbox-project-type-trigger");
+    tap(&mut rt, "inbox-pt-fixed");
     assert!(!has_elem(&rt, "job-row-10"));
     assert!(has_elem(&rt, "job-row-11"));
-    rt.update(|st, _| st.set_project_type_filter(radar_core::ProjectTypeFilter::All));
-    rt.frame(0.0);
+    tap(&mut rt, "inbox-project-type-trigger");
+    tap(&mut rt, "inbox-pt-all");
 
     // Filter profile dialog displays Project type selector and hint.
     tap(&mut rt, "btn-new-filter");
@@ -2840,7 +2847,7 @@ fn private_notes_shared_editor_inbox_and_bookmarked_rtl_ltr() {
     assert!(!rt.state.note_popover_open);
     assert!(rt.find("job-note-indicator-3").is_some());
 
-    // Sidebar Notes page lists saved notes cleanly with NO Propose button.
+    // Sidebar Notes page lists saved notes cleanly with NO Propose button and NO #id header label.
     rt.update(|s, _| s.open_notes_for_job(3));
     for _ in 0..3 {
         rt.frame(1.0 / 60.0);
@@ -2850,8 +2857,25 @@ fn private_notes_shared_editor_inbox_and_bookmarked_rtl_ltr() {
     assert!(rt.find("notes-page-editor").is_some());
     assert!(rt.find("notes-open-source-btn").is_some());
     assert!(rt.find("propose-btn").is_none());
+    let notes_top_txt = text_inside(&rt, "notes-detail-top");
+    assert!(!notes_top_txt.contains('#'), "got: {notes_top_txt}");
+    assert!(!notes_top_txt.contains("Job note"), "got: {notes_top_txt}");
     rt.update(|s, _| s.set_sidebar_view(SidebarView::Bookmarked));
     rt.frame(1.0 / 60.0);
+
+    // Detail top bar omits #id, puts Open in browser right of Propose, and toggles right inspector.
+    assert!(!text_inside(&rt, "detail-top-bar").contains('#'));
+    let propose_rect = rect_of(&rt, "propose-btn");
+    let open_rect = rect_of(&rt, "open-in-browser");
+    let inspector_rect = rect_of(&rt, "detail-inspector-toggle-btn");
+    assert!(open_rect[0] >= propose_rect[0] + propose_rect[2] - 1.0);
+    assert!(inspector_rect[0] >= open_rect[0] + open_rect[2] - 1.0);
+    assert!(rt.state.inspector_open);
+    tap(&mut rt, "detail-inspector-toggle-btn");
+    assert!(!rt.state.inspector_open);
+    assert!(rt.find("inbox-inspector-rail-3").is_none());
+    tap(&mut rt, "detail-inspector-toggle-btn");
+    assert!(rt.state.inspector_open);
 
     // Updating job 3's note updates linked `sent_applications` in memory too.
     rt.update(|s, _| {
