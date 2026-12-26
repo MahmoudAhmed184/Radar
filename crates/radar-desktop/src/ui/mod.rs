@@ -525,7 +525,7 @@ fn build_titlebar_inspector_toggle(open: bool, k: &Kit) -> El {
         .expanded(open)
 }
 
-pub const UI_ZOOM: f32 = 1.35;
+pub const UI_ZOOM: f32 = 1.25;
 
 pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     cx.zoom(UI_ZOOM);

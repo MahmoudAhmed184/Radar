@@ -1480,3 +1480,75 @@ async fn zero_overlap_requires_ten_non_pinned_ids_and_plain_202_triggers_three_s
     assert_eq!(h_block.status, HealthStatus::Warning);
     assert!(last_warning.is_some());
 }
+
+#[tokio::test]
+async fn zero_overlap_suppressed_after_idle_or_disabled() {
+    let t0 = Utc.with_ymd_and_hms(2026, 12, 22, 10, 0, 0).unwrap();
+    let clock = FakeClock::new(t0);
+    let url = Platform::Mostaql.listing_url();
+    let store = MemoryScraperStore::default();
+
+    let first_ten: Vec<u64> = (1..=10).collect();
+    let second_ten: Vec<u64> = (101..=110).collect();
+    let third_ten: Vec<u64> = (201..=210).collect();
+    let transport = FakeTransport::new();
+    for ids in [&first_ten, &second_ten, &third_ten] {
+        transport.push_response(
+            url,
+            html_resp(url, 200, &make_mostaql_listing_html(ids), &[]),
+        );
+        for id in ids {
+            let durl = format!("https://mostaql.com/project/{id}-test");
+            transport.set_default(
+                &durl,
+                html_resp(
+                    &durl,
+                    200,
+                    "<html><body><div id=\"projectDetailsTab\">d</div></body></html>",
+                    &[],
+                ),
+            );
+        }
+    }
+
+    let engine = ScraperEngine::new(transport, clock.clone());
+    let mut health = PlatformHealth::new(Platform::Mostaql);
+    health.status = HealthStatus::Idle;
+    health.last_listing_ids = first_ten.iter().map(|id| id.to_string()).collect();
+    health.last_success_at = Some(t0 - ChronoDuration::hours(8));
+
+    let after_idle = engine
+        .poll_platform(
+            Platform::Mostaql,
+            health,
+            &store,
+            true,
+            false,
+            "09:00",
+            "21:00",
+        )
+        .await;
+    assert!(
+        after_idle.coverage_warning.is_none(),
+        "waking from Idle must not emit a false ZeroOverlap warning"
+    );
+
+    let mut h_disabled = after_idle.health;
+    h_disabled.status = HealthStatus::Disabled;
+    clock.advance(ChronoDuration::hours(4));
+    let after_disabled = engine
+        .poll_platform(
+            Platform::Mostaql,
+            h_disabled,
+            &store,
+            true,
+            false,
+            "09:00",
+            "21:00",
+        )
+        .await;
+    assert!(
+        after_disabled.coverage_warning.is_none(),
+        "waking from Disabled must not emit a false ZeroOverlap warning"
+    );
+}

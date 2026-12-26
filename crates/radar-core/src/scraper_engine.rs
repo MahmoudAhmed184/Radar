@@ -120,11 +120,15 @@ fn collect_non_pinned_ids(stubs: &[crate::model::ListingStub]) -> Vec<String> {
 
 fn evaluate_zero_overlap(
     health: &mut PlatformHealth,
+    prev_status: HealthStatus,
     current_ids: &[String],
     prev_success_at: Option<DateTime<Utc>>,
     now: DateTime<Utc>,
     already_raised_outage: bool,
 ) -> Option<CoverageWarning> {
+    if matches!(prev_status, HealthStatus::Idle | HealthStatus::Disabled) {
+        return None;
+    }
     let prev_ids = &health.last_listing_ids;
     if already_raised_outage
         || prev_ids.len() < MIN_ZERO_OVERLAP_LISTINGS
@@ -660,6 +664,7 @@ impl ScraperEngine {
             evaluate_outage_gap(health, prev_status, prev_success_at, now, coverage_cfg);
         let zero_overlap_warning = evaluate_zero_overlap(
             health,
+            prev_status,
             &current_ids,
             prev_success_at,
             now,
