@@ -2975,3 +2975,44 @@ fn private_notes_shared_editor_inbox_and_bookmarked_rtl_ltr() {
     rt.state.ingest_ui_job(refreshed);
     assert_eq!(rt.state.note_editor.text, "Unsaved typing during refresh");
 }
+
+#[test]
+fn notes_page_loads_saved_note_text_when_switching_from_unnoted_inbox_job() {
+    let mut state = AppState::empty();
+    state.seed_demo_data();
+    // Ensure job 1 (selected in Inbox) has NO note, while job 3 has note "No".
+    if let Some(j1) = state.jobs.iter_mut().find(|j| j.id == 1) {
+        j1.notes = None;
+    }
+    if let Some(j3) = state.jobs.iter_mut().find(|j| j.id == 3) {
+        j3.notes = Some("No".into());
+    }
+    state.sent_applications.clear();
+    state.selected_job_id = Some(1);
+    state.note_job_id = None;
+    state.sync_note_editor_for_selection();
+    assert_eq!(state.note_job_id, Some(1));
+    assert_eq!(state.note_editor.text, "");
+
+    let mut rt = Runtime::new(
+        state,
+        view,
+        (1280.0 * UI_ZOOM, 800.0 * UI_ZOOM),
+        Env::default(),
+    );
+    for _ in 0..2 {
+        rt.frame(1.0 / 60.0);
+    }
+
+    // Switching to Notes MUST flush/switch off job 1 and display job 3's saved note "No".
+    rt.update(|s, _| s.set_sidebar_view(SidebarView::Notes));
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert_eq!(rt.state.note_job_id, Some(3));
+    assert_eq!(rt.state.note_editor.text, "No");
+    assert_eq!(
+        rt.state.note_save_state,
+        radar_desktop::ui::state::NoteSaveState::Clean
+    );
+}

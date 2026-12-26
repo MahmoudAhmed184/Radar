@@ -3670,18 +3670,30 @@ impl AppState {
         self.selected_note_ref = target;
         match target {
             Some(NoteEntryRef::Job(jid)) => {
-                self.note_job_id = Some(jid);
-                let saved = self.stored_note_for_job(jid);
-                if !self.is_note_dirty() {
+                let id_changed = self.note_job_id != Some(jid);
+                if id_changed {
+                    if !self.flush_active_note() {
+                        return;
+                    }
+                    self.note_job_id = Some(jid);
+                }
+                if id_changed || !self.is_note_dirty() {
+                    let saved = self.stored_note_for_job(jid);
                     self.note_editor = TextEdit::new(saved.as_deref().unwrap_or(""));
                     self.note_save_state = NoteSaveState::Clean;
                     self.note_save_error = None;
                 }
             }
             Some(NoteEntryRef::Proposal(pid)) => {
-                self.proposal_note_id = Some(pid);
-                let saved = self.stored_note_for_proposal(pid);
-                if !self.is_proposal_note_dirty() {
+                let id_changed = self.proposal_note_id != Some(pid);
+                if id_changed {
+                    if !self.flush_active_proposal_note() {
+                        return;
+                    }
+                    self.proposal_note_id = Some(pid);
+                }
+                if id_changed || !self.is_proposal_note_dirty() {
+                    let saved = self.stored_note_for_proposal(pid);
                     self.proposal_note_editor = TextEdit::new(saved.as_deref().unwrap_or(""));
                     self.proposal_note_save_state = NoteSaveState::Clean;
                     self.proposal_note_save_error = None;
@@ -3774,10 +3786,8 @@ impl AppState {
             .any(|j| j.id == job_id && j.notes.is_some())
         {
             self.selected_note_ref = Some(NoteEntryRef::Job(job_id));
-            self.ensure_notes_selection_synced();
-        } else {
-            self.ensure_notes_selection_synced();
         }
+        self.ensure_notes_selection_synced();
     }
 
     /// Persists the shared private-notes editor immediately to `jobs.notes` (normalized via
