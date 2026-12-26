@@ -121,15 +121,6 @@ pub enum SidebarView {
     Analytics,
 }
 
-/// Filter tabs for the unified left-sidebar Notes view.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum NotesFilterTab {
-    #[default]
-    All,
-    Jobs,
-    Sent,
-}
-
 /// Identifies a note backing item on the Notes page.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum NoteEntryRef {
@@ -149,7 +140,6 @@ pub struct NoteEntrySummary {
     pub sort_ts: DateTime<Utc>,
     pub meta_line: String,
     pub open_url: Option<String>,
-    pub linked_job_id: Option<i64>,
 }
 
 /// Independent state backing the read-only Analytics view (#17, ADR 0001 C6/C7).
@@ -662,7 +652,6 @@ pub struct AppState {
     /// Right inspector rail visibility on Inbox / Bookmarked / Tracked.
     pub inspector_open: bool,
     // Dedicated Notes page state (N1/N2).
-    pub notes_tab: NotesFilterTab,
     pub notes_search_query: TextEdit,
     pub notes_sort_newest: bool,
     pub selected_note_ref: Option<NoteEntryRef>,
@@ -953,7 +942,6 @@ impl AppState {
             note_popover_open: false,
             inbox_type_menu_open: false,
             inspector_open: true,
-            notes_tab: NotesFilterTab::All,
             notes_search_query: TextEdit::new(""),
             notes_sort_newest: true,
             selected_note_ref: None,
@@ -3407,9 +3395,6 @@ impl AppState {
                 continue;
             };
             job_notes_by_id.insert(job.id, note.to_string());
-            if self.notes_tab == NotesFilterTab::Sent {
-                continue;
-            }
             let budget = crate::ui::inbox::format_budget_short(job);
             let offers = job
                 .job
@@ -3440,53 +3425,48 @@ impl AppState {
                 sort_ts,
                 meta_line: parts.join(" · "),
                 open_url: Some(job.job.url.clone()),
-                linked_job_id: Some(job.id),
             });
         }
 
-        if self.notes_tab != NotesFilterTab::Jobs {
-            for prop in &self.sent_applications {
-                if prop.is_hidden {
-                    continue;
-                }
-                let Some(note) = prop
-                    .notes
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                else {
-                    continue;
-                };
-                // Deduplicate identical synced job notes in the unified All tab.
-                if self.notes_tab == NotesFilterTab::All
-                    && let Some(jid) = prop.job_id
-                    && job_notes_by_id
-                        .get(&jid)
-                        .is_some_and(|jn| jn.trim() == note)
-                {
-                    continue;
-                }
-                let mut parts = vec!["Sent proposal".to_string()];
-                if let Some(amount) = prop.bid_amount {
-                    parts.push(format!("${amount:.0}"));
-                }
-                parts.push(prop.status.display_name().to_string());
-                entries.push(NoteEntrySummary {
-                    id: NoteEntryRef::Proposal(prop.id),
-                    platform: prop.platform,
-                    external_id: prop
-                        .external_job_id
-                        .clone()
-                        .unwrap_or_else(|| prop.id.to_string()),
-                    title: prop.project_title.clone(),
-                    note_text: note.to_string(),
-                    is_sent: true,
-                    sort_ts: prop.submitted_at.unwrap_or(prop.updated_at),
-                    meta_line: parts.join(" · "),
-                    open_url: Some(prop.project_url.clone()),
-                    linked_job_id: prop.job_id,
-                });
+        for prop in &self.sent_applications {
+            if prop.is_hidden {
+                continue;
             }
+            let Some(note) = prop
+                .notes
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            // Deduplicate identical synced job notes.
+            if let Some(jid) = prop.job_id
+                && job_notes_by_id
+                    .get(&jid)
+                    .is_some_and(|jn| jn.trim() == note)
+            {
+                continue;
+            }
+            let mut parts = vec!["Sent proposal".to_string()];
+            if let Some(amount) = prop.bid_amount {
+                parts.push(format!("${amount:.0}"));
+            }
+            parts.push(prop.status.display_name().to_string());
+            entries.push(NoteEntrySummary {
+                id: NoteEntryRef::Proposal(prop.id),
+                platform: prop.platform,
+                external_id: prop
+                    .external_job_id
+                    .clone()
+                    .unwrap_or_else(|| prop.id.to_string()),
+                title: prop.project_title.clone(),
+                note_text: note.to_string(),
+                is_sent: true,
+                sort_ts: prop.submitted_at.unwrap_or(prop.updated_at),
+                meta_line: parts.join(" · "),
+                open_url: Some(prop.project_url.clone()),
+            });
         }
 
         if !q.is_empty() {
@@ -3549,14 +3529,6 @@ impl AppState {
             count += 1;
         }
         count
-    }
-
-    pub fn set_notes_tab(&mut self, tab: NotesFilterTab) {
-        if !self.flush_active_note() || !self.flush_active_proposal_note() {
-            return;
-        }
-        self.notes_tab = tab;
-        self.ensure_notes_selection_synced();
     }
 
     pub fn toggle_notes_sort(&mut self) {
@@ -3672,7 +3644,6 @@ impl AppState {
             return;
         }
         self.note_popover_open = false;
-        self.notes_tab = NotesFilterTab::All;
         self.notes_search_query = TextEdit::new("");
         self.sidebar_view = SidebarView::Notes;
         if self

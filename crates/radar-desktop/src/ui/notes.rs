@@ -1,10 +1,10 @@
 use crate::ui::inbox::format_relative_time;
-use crate::ui::state::{AppState, NoteEntryRef, NoteEntrySummary, NoteSaveState, NotesFilterTab};
+use crate::ui::state::{AppState, NoteEntryRef, NoteEntrySummary, NoteSaveState};
 use crate::ui::theme::{
-    DETAIL_TITLE, danger_color, empty_state, platform_tile, status_dot, success_color, tab_pill,
+    DETAIL_TITLE, danger_color, empty_state, platform_tile, status_dot, success_color,
     warning_color,
 };
-use rune::{Cx, Direction, El, ScrollSpec, col, icon, row, spacer, text};
+use rune::{Cx, Direction, El, ScrollSpec, col, el, icon, row, spacer, text};
 use rune_kit::{
     Badge, BadgeVariant, Button, ButtonVariant, ControlSize, Divider, IconButton,
     IconButtonVariant, Kit, ScrollBar, Spinner, TextArea, TextInput,
@@ -193,32 +193,16 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>, k: &Kit, compact: bool) -> El {
         search_builder = search_builder.trailing(tr);
     }
 
-    let tabs_row = row()
+    let search_row = row()
         .w_full()
+        .min_w(0.0)
         .gap(6.0)
         .center_y()
-        .child(tab_pill(
-            "notes-tab-all",
-            "All",
-            s.notes_tab == NotesFilterTab::All,
-            k,
-            |st: &mut AppState| st.set_notes_tab(NotesFilterTab::All),
-        ))
-        .child(tab_pill(
-            "notes-tab-jobs",
-            "Jobs",
-            s.notes_tab == NotesFilterTab::Jobs,
-            k,
-            |st: &mut AppState| st.set_notes_tab(NotesFilterTab::Jobs),
-        ))
-        .child(tab_pill(
-            "notes-tab-sent",
-            "Sent",
-            s.notes_tab == NotesFilterTab::Sent,
-            k,
-            |st: &mut AppState| st.set_notes_tab(NotesFilterTab::Sent),
-        ))
-        .child(spacer())
+        .child(
+            el().grow(1.0)
+                .min_w(0.0)
+                .child(search_builder.build(k).key("notes-search-input")),
+        )
         .child(
             Button::new(if s.notes_sort_newest {
                 "Newest"
@@ -226,7 +210,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>, k: &Kit, compact: bool) -> El {
                 "Oldest"
             })
             .variant(ButtonVariant::GhostMuted)
-            .control_size(ControlSize::Mini)
+            .control_size(ControlSize::Small)
             .on_press(|st: &mut AppState| st.toggle_notes_sort())
             .build(k)
             .key("notes-sort-toggle"),
@@ -237,10 +221,8 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>, k: &Kit, compact: bool) -> El {
         .w_full()
         .px(12.0)
         .pt(12.0)
-        .pb(10.0)
-        .gap(10.0)
-        .child(search_builder.build(k).key("notes-search-input"))
-        .child(tabs_row);
+        .pb(12.0)
+        .child(search_row);
 
     let list_body = if entries.is_empty() {
         let (title, desc) = if !s.notes_search_query.text.trim().is_empty() {
