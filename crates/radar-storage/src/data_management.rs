@@ -780,9 +780,6 @@ impl DesktopStore {
         // Reset `proposal_sync_state` on import so stale cursors cannot break #13 syncing.
         reset_proposal_sync_state_conn(&tx)?;
 
-        // Always force `#33` standing consent off on any settings import.
-        crate::consent_store::clear_ai_standing_consent_conn(&tx)?;
-
         // Recompute `jobs.is_matched` / `matched_profile_ids_json` atomically without notifications.
         let reevaluated_jobs = reevaluate_all_jobs_conn(&tx)?;
         tx.commit()?;
