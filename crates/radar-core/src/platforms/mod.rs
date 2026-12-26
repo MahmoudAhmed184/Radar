@@ -6,8 +6,10 @@ pub mod nafezly;
 use crate::model::{JobDetailData, ListingStub, Platform};
 use crate::seams::HttpResponse;
 use crate::text::ParsedBudget;
+use regex::Regex;
 use scraper::{ElementRef, Selector};
 use std::collections::HashSet;
+use std::sync::OnceLock;
 use url::Url;
 
 /// Common synchronous parser interface implemented independently per marketplace.
@@ -30,78 +32,65 @@ pub fn parser_for(platform: Platform) -> &'static dyn PlatformParser {
     }
 }
 
-/// Zero-allocation ASCII case-insensitive substring check.
-/// `needle_lower` must have lowercase ASCII letters (non-ASCII UTF-8 bytes match verbatim).
-#[inline]
-pub(crate) fn contains_ascii_icase(haystack: &str, needle_lower: &str) -> bool {
-    let h = haystack.as_bytes();
-    let n = needle_lower.as_bytes();
-    if n.is_empty() {
-        return true;
-    }
-    if n.len() > h.len() {
-        return false;
-    }
-    let first_lo = n[0];
-    let first_hi = first_lo.to_ascii_uppercase();
-    let limit = h.len() - n.len();
-    if first_lo == first_hi {
-        let mut i = 0;
-        while i <= limit {
-            if h[i] == first_lo && h[i..i + n.len()].eq_ignore_ascii_case(n) {
-                return true;
-            }
-            i += 1;
+/// Compiles a static list of literal markers into a single case-insensitive SIMD multi-pattern regex.
+pub(crate) fn compile_icase_literals(literals: &[&str]) -> Regex {
+    let mut pattern = String::from("(?i:");
+    for (i, lit) in literals.iter().enumerate() {
+        if i > 0 {
+            pattern.push('|');
         }
-    } else {
-        let mut i = 0;
-        while i <= limit {
-            let b = h[i];
-            if (b == first_lo || b == first_hi) && h[i..i + n.len()].eq_ignore_ascii_case(n) {
-                return true;
-            }
-            i += 1;
-        }
+        pattern.push_str(&regex::escape(lit));
     }
-    false
+    pattern.push(')');
+    Regex::new(&pattern).expect("static literal regex")
 }
 
-const MARKETPLACE_MARKERS: &[&str] = &[
-    "project-row",
-    "forum_post",
-    "id=\"topics\"",
-    "id='topics'",
-    "id=\"requests\"",
-    "id='requests'",
-    "topic-main",
-    "project-box",
-    "main-nafez-box-styles",
-    "project-post__body",
-    "replace_urls",
-    "id=\"projects\"",
-    "id='projects'",
-    "class=\"info-table\"",
-    "class='info-table'",
-    "id=\"projectdetailstab\"",
-    "id='projectdetailstab'",
-    "id=\"project-meta-panel\"",
-    "id='project-meta-panel'",
-];
+fn marketplace_marker_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        compile_icase_literals(&[
+            "project-row",
+            "forum_post",
+            "id=\"topics\"",
+            "id='topics'",
+            "id=\"requests\"",
+            "id='requests'",
+            "topic-main",
+            "project-box",
+            "main-nafez-box-styles",
+            "project-post__body",
+            "replace_urls",
+            "id=\"projects\"",
+            "id='projects'",
+            "class=\"info-table\"",
+            "class='info-table'",
+            "id=\"projectdetailstab\"",
+            "id='projectdetailstab'",
+            "id=\"project-meta-panel\"",
+            "id='project-meta-panel'",
+        ])
+    })
+}
 
-const ANTI_BOT_MARKERS: &[&str] = &[
-    "just a moment...",
-    "attention required! | cloudflare",
-    "cf-browser-verification",
-    "cf_chl_",
-    "__cf_chl_",
-    "challenge-platform",
-    "challenges.cloudflare.com/turnstile",
-    "cf-turnstile",
-    "ddos-guard",
-    "window.gokuprops",
-    "awswafcookiedomainlist",
-    "awswafintegration",
-];
+fn anti_bot_marker_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        compile_icase_literals(&[
+            "just a moment...",
+            "attention required! | cloudflare",
+            "cf-browser-verification",
+            "cf_chl_",
+            "__cf_chl_",
+            "challenge-platform",
+            "challenges.cloudflare.com/turnstile",
+            "cf-turnstile",
+            "ddos-guard",
+            "window.gokuprops",
+            "awswafcookiedomainlist",
+            "awswafintegration",
+        ])
+    })
+}
 
 /// Detects HTTP 403/429/202 rate limits and WAF/Cloudflare anti-bot challenge responses
 /// (including AWS WAF HTTP 202 `x-amzn-waf-action: challenge` and Cloudflare `cf-mitigated`).
@@ -117,17 +106,11 @@ pub fn is_anti_bot_block(resp: &HttpResponse) -> bool {
     }
 
     let body = resp.body.as_str();
-    if resp.status == 200
-        && MARKETPLACE_MARKERS
-            .iter()
-            .any(|m| contains_ascii_icase(body, m))
-    {
+    if resp.status == 200 && marketplace_marker_re().is_match(body) {
         return false;
     }
 
-    ANTI_BOT_MARKERS
-        .iter()
-        .any(|m| contains_ascii_icase(body, m))
+    anti_bot_marker_re().is_match(body)
 }
 
 /// Resolves a candidate href against a pre-parsed `base_url` and enforces `https` and exact/subdomain host matching.

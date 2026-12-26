@@ -745,44 +745,69 @@ pub fn is_soft_404_or_login_redirect(
     if body.trim().is_empty() {
         return Some("empty HTTP 200 body");
     }
-    let has_soft_marker = [
-        "صفحة غير موجودة",
-        "غير متاح",
-        "تم حذف المشروع",
-        "page not found",
-        "404 not found",
-        "تسجيل الدخول",
-    ]
-    .iter()
-    .any(|m| crate::platforms::contains_ascii_icase(body, m));
+    static SOFT_404_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let soft_re = SOFT_404_RE.get_or_init(|| {
+        crate::platforms::compile_icase_literals(&[
+            "صفحة غير موجودة",
+            "غير متاح",
+            "تم حذف المشروع",
+            "page not found",
+            "404 not found",
+            "تسجيل الدخول",
+        ])
+    });
+    if !soft_re.is_match(body) {
+        return None;
+    }
 
-    let detail_markers: &[&str] = match platform {
-        Platform::Mostaql => &[
-            "projectdetailstab",
-            "project-post__body",
-            "carda__content",
-            "project-meta",
-            "معدل التوظيف",
-            "حالة المشروع",
-        ],
-        Platform::Khamsat => &["topic-main", "post-text", "replace_urls"],
-        Platform::Nafezly => &[
-            "project-body",
-            "project-details",
-            "حالة المشروع",
-            "dateposted",
-        ],
-        Platform::Kafiil => &[
-            "project-description",
-            "project-details",
-            "متوسط العروض",
-            "مدة المشروع",
-        ],
+    let detail_re = match platform {
+        Platform::Mostaql => {
+            static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+            RE.get_or_init(|| {
+                crate::platforms::compile_icase_literals(&[
+                    "projectdetailstab",
+                    "project-post__body",
+                    "carda__content",
+                    "project-meta",
+                    "معدل التوظيف",
+                    "حالة المشروع",
+                ])
+            })
+        }
+        Platform::Khamsat => {
+            static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+            RE.get_or_init(|| {
+                crate::platforms::compile_icase_literals(&[
+                    "topic-main",
+                    "post-text",
+                    "replace_urls",
+                ])
+            })
+        }
+        Platform::Nafezly => {
+            static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+            RE.get_or_init(|| {
+                crate::platforms::compile_icase_literals(&[
+                    "project-body",
+                    "project-details",
+                    "حالة المشروع",
+                    "dateposted",
+                ])
+            })
+        }
+        Platform::Kafiil => {
+            static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+            RE.get_or_init(|| {
+                crate::platforms::compile_icase_literals(&[
+                    "project-description",
+                    "project-details",
+                    "متوسط العروض",
+                    "مدة المشروع",
+                ])
+            })
+        }
     };
-    let has_detail_marker = detail_markers
-        .iter()
-        .any(|m| crate::platforms::contains_ascii_icase(body, m));
-    if has_soft_marker && !has_detail_marker {
+    if !detail_re.is_match(body) {
         return Some("soft-404 or login page returned HTTP 200");
     }
     None
