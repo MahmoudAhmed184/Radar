@@ -99,16 +99,44 @@ pub(crate) fn open_wal_connection(path: &Path) -> Result<Connection, StorageErro
          PRAGMA temp_store = MEMORY;
          PRAGMA cache_size = -2000;",
     )?;
-    conn.set_prepared_statement_cache_capacity(32);
+    conn.set_prepared_statement_cache_capacity(96);
     Ok(conn)
 }
 
-pub(crate) fn parse_dt(raw: Option<String>) -> Option<chrono::DateTime<chrono::Utc>> {
+#[inline]
+pub(crate) fn col_str<'a>(r: &'a rusqlite::Row<'_>, idx: usize) -> rusqlite::Result<&'a str> {
+    r.get_ref(idx)?.as_str().map_err(rusqlite::Error::from)
+}
+
+#[inline]
+pub(crate) fn col_opt_str<'a>(
+    r: &'a rusqlite::Row<'_>,
+    idx: usize,
+) -> rusqlite::Result<Option<&'a str>> {
+    r.get_ref(idx)?
+        .as_str_or_null()
+        .map_err(rusqlite::Error::from)
+}
+
+#[inline]
+pub(crate) fn parse_dt_ref(raw: Option<&str>) -> Option<chrono::DateTime<chrono::Utc>> {
     raw.and_then(|s| {
-        chrono::DateTime::parse_from_rfc3339(&s)
+        chrono::DateTime::parse_from_rfc3339(s)
             .ok()
             .map(|dt| dt.with_timezone(&chrono::Utc))
     })
+}
+
+#[inline]
+pub(crate) fn col_dt(
+    r: &rusqlite::Row<'_>,
+    idx: usize,
+) -> rusqlite::Result<Option<chrono::DateTime<chrono::Utc>>> {
+    Ok(parse_dt_ref(col_opt_str(r, idx)?))
+}
+
+pub(crate) fn parse_dt(raw: Option<String>) -> Option<chrono::DateTime<chrono::Utc>> {
+    parse_dt_ref(raw.as_deref())
 }
 
 pub(crate) fn fmt_dt(dt: Option<chrono::DateTime<chrono::Utc>>) -> Option<String> {

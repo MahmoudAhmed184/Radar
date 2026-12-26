@@ -327,16 +327,13 @@ impl DesktopEngine {
         Ok((generation, url))
     }
 
-    /// Switches the active monitoring mode, resets `last_listing_ids_json` (ADR 0001 #27),
+    /// Switches the active monitoring mode, resets `last_listing_ids_json`,
     /// bumps the monotonic generation so in-flight work from the previous mode is ignored,
     /// and notifies the mode coordinator to tear down the previous mode before starting the next.
     pub fn set_monitoring_mode(&self, mode: MonitoringMode) -> Result<u64, String> {
-        let prev_mode = self.monitoring_mode();
         self.store
             .set_monitoring_mode(mode)
             .map_err(|e| e.to_string())?;
-        let _ = self.store.reset_last_listing_ids(prev_mode);
-        let _ = self.store.reset_last_listing_ids(mode);
         self.local_session_polled
             .lock()
             .expect("local_session_polled mutex")

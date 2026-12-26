@@ -1,4 +1,4 @@
-use crate::{StorageError, ensure_column, fmt_dt, open_wal_connection, parse_dt};
+use crate::{StorageError, ensure_column, fmt_dt, open_wal_connection};
 use chrono::{DateTime, Utc};
 use radar_core::{
     CoverageWarning, DetailFetchMeta, DetailFetchStatus, HealthStatus, JobDetailData, Platform,
@@ -91,60 +91,63 @@ impl ServerStore {
     ) -> Result<Option<ServerJob>, StorageError> {
         let conn = self.conn.lock().expect("server db mutex poisoned");
         let skills_json = serde_json::to_string(&job.skills)?;
-        let mut persisted_job = job.clone();
-        persisted_job.posted_at = job.posted_at.map(truncate_utc_secs);
-        persisted_job.scraped_at = truncate_utc_secs(job.scraped_at);
+        let posted_at = job.posted_at.map(truncate_utc_secs);
+        let scraped_at = truncate_utc_secs(job.scraped_at);
         let detail_fetched_at = detail.fetched_at.map(truncate_utc_secs);
         let detail_last_attempt_at = detail.last_attempt_at.map(truncate_utc_secs);
-        let changed = conn.execute(
-            "INSERT OR IGNORE INTO jobs (
-                platform, external_id, title, description, url,
-                budget_min, budget_max, currency, budget_raw, category, skills_json,
-                offers_count, project_type, renew_every, renew_raw,
-                duration_raw, duration_days, project_status, client_metrics_json,
-                posted_at, posted_raw, scraped_at,
-                detail_status, detail_fetched_at, detail_last_attempt_at, detail_error
-             ) VALUES (
-                ?1, ?2, ?3, ?4, ?5,
-                ?6, ?7, ?8, ?9, ?10, ?11,
-                ?12, ?13, ?14, ?15,
-                ?16, ?17, ?18, ?19,
-                ?20, ?21, ?22,
-                ?23, ?24, ?25, ?26
-             )",
-            params![
-                persisted_job.platform.as_str(),
-                persisted_job.external_id,
-                persisted_job.title,
-                persisted_job.description,
-                persisted_job.url,
-                persisted_job.budget_min,
-                persisted_job.budget_max,
-                persisted_job.currency,
-                persisted_job.budget_raw,
-                persisted_job.category,
+        let changed = conn
+            .prepare_cached(
+                "INSERT OR IGNORE INTO jobs (
+                    platform, external_id, title, description, url,
+                    budget_min, budget_max, currency, budget_raw, category, skills_json,
+                    offers_count, project_type, renew_every, renew_raw,
+                    duration_raw, duration_days, project_status, client_metrics_json,
+                    posted_at, posted_raw, scraped_at,
+                    detail_status, detail_fetched_at, detail_last_attempt_at, detail_error
+                 ) VALUES (
+                    ?1, ?2, ?3, ?4, ?5,
+                    ?6, ?7, ?8, ?9, ?10, ?11,
+                    ?12, ?13, ?14, ?15,
+                    ?16, ?17, ?18, ?19,
+                    ?20, ?21, ?22,
+                    ?23, ?24, ?25, ?26
+                 )",
+            )?
+            .execute(params![
+                job.platform.as_str(),
+                &job.external_id,
+                &job.title,
+                &job.description,
+                &job.url,
+                job.budget_min,
+                job.budget_max,
+                &job.currency,
+                &job.budget_raw,
+                &job.category,
                 skills_json,
-                persisted_job.offers_count.map(i64::from),
-                persisted_job.project_type.map(ProjectType::as_str),
-                persisted_job.renew_every.map(RenewalPeriod::as_str),
-                persisted_job.renew_raw,
-                persisted_job.duration_raw,
-                persisted_job.duration_days.map(i64::from),
-                persisted_job.project_status.map(ProjectStatus::as_str),
-                persisted_job.client_metrics_json,
-                fmt_dt(persisted_job.posted_at),
-                persisted_job.posted_raw,
-                format_utc_secs(persisted_job.scraped_at),
+                job.offers_count.map(i64::from),
+                job.project_type.map(ProjectType::as_str),
+                job.renew_every.map(RenewalPeriod::as_str),
+                &job.renew_raw,
+                &job.duration_raw,
+                job.duration_days.map(i64::from),
+                job.project_status.map(ProjectStatus::as_str),
+                &job.client_metrics_json,
+                fmt_dt(posted_at),
+                &job.posted_raw,
+                format_utc_secs(scraped_at),
                 detail.status.as_str(),
                 fmt_dt(detail_fetched_at),
                 fmt_dt(detail_last_attempt_at),
-                detail.error,
-            ],
-        )?;
+                &detail.error,
+            ])?;
         if changed == 0 {
             return Ok(None);
         }
         let seq_id = conn.last_insert_rowid();
+        let mut persisted_job = job.clone();
+        persisted_job.posted_at = posted_at;
+        persisted_job.scraped_at = scraped_at;
         Ok(Some(ServerJob {
             seq_id,
             job: persisted_job,
@@ -248,25 +251,7 @@ impl ServerStore {
     /// Returns ordered jobs with `seq_id > since_seq`, capped at `limit`.
     pub fn jobs_since(&self, since_seq: i64, limit: usize) -> Result<Vec<ServerJob>, StorageError> {
         let conn = self.conn.lock().expect("server db mutex poisoned");
-        let cap = limit.clamp(1, 500) as i64;
-        let mut stmt = conn.prepare_cached(
-            "SELECT seq_id, platform, external_id, title, description, url,
-                    budget_min, budget_max, currency, budget_raw, category, skills_json,
-                    offers_count, project_type, renew_every, renew_raw,
-                    duration_raw, duration_days, project_status, client_metrics_json,
-                    posted_at, posted_raw, scraped_at,
-                    detail_status, detail_fetched_at, detail_last_attempt_at, detail_error
-             FROM jobs
-             WHERE seq_id > ?1
-             ORDER BY seq_id ASC
-             LIMIT ?2",
-        )?;
-        let rows = stmt.query_map(params![since_seq, cap], row_to_server_job)?;
-        let mut out = Vec::new();
-        for row in rows {
-            out.push(row?);
-        }
-        Ok(out)
+        jobs_since_conn(&conn, since_seq, limit)
     }
 
     pub fn latest_seq_id(&self) -> Result<i64, StorageError> {
@@ -301,22 +286,7 @@ impl ServerStore {
         limit: usize,
     ) -> Result<(Vec<ServerJob>, i64), StorageError> {
         let conn = self.conn.lock().expect("server db mutex poisoned");
-        let cap = limit.clamp(1, 500) as i64;
-        let mut stmt = conn.prepare_cached(
-            "SELECT seq_id, platform, external_id, title, description, url,
-                    budget_min, budget_max, currency, budget_raw, category, skills_json,
-                    offers_count, project_type, renew_every, renew_raw,
-                    duration_raw, duration_days, project_status, client_metrics_json,
-                    posted_at, posted_raw, scraped_at,
-                    detail_status, detail_fetched_at, detail_last_attempt_at, detail_error
-             FROM jobs
-             WHERE seq_id > ?1
-             ORDER BY seq_id ASC
-             LIMIT ?2",
-        )?;
-        let rows = stmt
-            .query_map(params![since_seq, cap], row_to_server_job)?
-            .collect::<Result<Vec<_>, _>>()?;
+        let rows = jobs_since_conn(&conn, since_seq, limit)?;
         let latest = latest_seq_id_conn(&conn)?;
         Ok((rows, latest))
     }
@@ -373,11 +343,6 @@ impl ServerStore {
     pub fn get_platform_health(&self, platform: Platform) -> Result<PlatformHealth, StorageError> {
         let conn = self.conn.lock().expect("server db mutex poisoned");
         get_platform_health_conn(&conn, platform)
-    }
-
-    pub fn list_platform_health(&self) -> Result<Vec<PlatformHealth>, StorageError> {
-        let conn = self.conn.lock().expect("server db mutex poisoned");
-        list_platform_health_conn(&conn)
     }
 
     pub fn save_platform_health(&self, h: &PlatformHealth) -> Result<(), StorageError> {
@@ -555,42 +520,62 @@ fn list_platform_health_conn(conn: &Connection) -> Result<Vec<PlatformHealth>, S
     Ok(out)
 }
 
+const SERVER_JOB_SELECT_COLS: &str = "seq_id, platform, external_id, title, description, url,
+    budget_min, budget_max, currency, budget_raw, category, skills_json,
+    offers_count, project_type, renew_every, renew_raw,
+    duration_raw, duration_days, project_status, client_metrics_json,
+    posted_at, posted_raw, scraped_at,
+    detail_status, detail_fetched_at, detail_last_attempt_at, detail_error";
+
+fn jobs_since_conn(
+    conn: &Connection,
+    since_seq: i64,
+    limit: usize,
+) -> Result<Vec<ServerJob>, StorageError> {
+    let cap = limit.clamp(1, 500) as i64;
+    let sql = format!(
+        "SELECT {SERVER_JOB_SELECT_COLS}
+         FROM jobs
+         WHERE seq_id > ?1
+         ORDER BY seq_id ASC
+         LIMIT ?2"
+    );
+    let mut stmt = conn.prepare_cached(&sql)?;
+    stmt.query_map(params![since_seq, cap], row_to_server_job)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(StorageError::from)
+}
+
 fn get_server_job_conn(
     conn: &Connection,
     platform: Platform,
     external_id: &str,
 ) -> Result<Option<ServerJob>, StorageError> {
-    let mut stmt = conn.prepare_cached(
-        "SELECT seq_id, platform, external_id, title, description, url,
-                budget_min, budget_max, currency, budget_raw, category, skills_json,
-                offers_count, project_type, renew_every, renew_raw,
-                duration_raw, duration_days, project_status, client_metrics_json,
-                posted_at, posted_raw, scraped_at,
-                detail_status, detail_fetched_at, detail_last_attempt_at, detail_error
+    let sql = format!(
+        "SELECT {SERVER_JOB_SELECT_COLS}
          FROM jobs
-         WHERE platform = ?1 AND external_id = ?2",
-    )?;
+         WHERE platform = ?1 AND external_id = ?2"
+    );
+    let mut stmt = conn.prepare_cached(&sql)?;
     stmt.query_row(params![platform.as_str(), external_id], row_to_server_job)
         .optional()
         .map_err(StorageError::from)
 }
 
 fn row_to_server_job(r: &rusqlite::Row<'_>) -> rusqlite::Result<ServerJob> {
-    let platform_str: String = r.get(1)?;
-    let platform = Platform::from_str(&platform_str).unwrap_or(Platform::Mostaql);
-    let skills_json: String = r.get(11)?;
-    let skills: Vec<String> = serde_json::from_str(&skills_json).unwrap_or_default();
+    let platform_str = crate::col_str(r, 1)?;
+    let platform = Platform::from_str(platform_str).unwrap_or(Platform::Mostaql);
+    let skills_json = crate::col_str(r, 11)?;
+    let skills: Vec<String> = serde_json::from_str(skills_json).unwrap_or_default();
     let offers: Option<i64> = r.get(12)?;
-    let project_type_raw: Option<String> = r.get(13)?;
-    let renew_every_raw: Option<String> = r.get(14)?;
+    let project_type_raw = crate::col_opt_str(r, 13)?;
+    let renew_every_raw = crate::col_opt_str(r, 14)?;
     let duration_days_raw: Option<i64> = r.get(17)?;
-    let project_status_raw: Option<String> = r.get(18)?;
-    let scraped_raw: String = r.get(22)?;
-    let scraped_at = parse_dt(Some(scraped_raw)).unwrap_or_else(Utc::now);
-    let detail_status_raw: Option<String> = r.get(23)?;
+    let project_status_raw = crate::col_opt_str(r, 18)?;
+    let scraped_at = crate::col_dt(r, 22)?.unwrap_or_else(Utc::now);
+    let detail_status_raw = crate::col_opt_str(r, 23)?;
     let description: String = r.get(4)?;
     let detail_status = detail_status_raw
-        .as_deref()
         .and_then(|s| DetailFetchStatus::from_str(s).ok())
         .unwrap_or(if description.trim().is_empty() {
             DetailFetchStatus::Failed
@@ -613,53 +598,51 @@ fn row_to_server_job(r: &rusqlite::Row<'_>) -> rusqlite::Result<ServerJob> {
             category: r.get(10)?,
             skills,
             offers_count: offers.and_then(|n| u32::try_from(n).ok()),
-            project_type: project_type_raw.and_then(|s| ProjectType::from_str(&s).ok()),
-            renew_every: renew_every_raw.and_then(|s| RenewalPeriod::from_str(&s).ok()),
+            project_type: project_type_raw.and_then(|s| ProjectType::from_str(s).ok()),
+            renew_every: renew_every_raw.and_then(|s| RenewalPeriod::from_str(s).ok()),
             renew_raw: r.get(15)?,
             duration_raw: r.get(16)?,
             duration_days: duration_days_raw.and_then(|n| u32::try_from(n).ok()),
-            project_status: project_status_raw.and_then(|s| ProjectStatus::from_str(&s).ok()),
+            project_status: project_status_raw.and_then(|s| ProjectStatus::from_str(s).ok()),
             client_metrics_json: r.get(19)?,
-            posted_at: parse_dt(r.get(20)?),
+            posted_at: crate::col_dt(r, 20)?,
             posted_raw: r.get(21)?,
             scraped_at,
         },
         detail_status,
-        detail_fetched_at: parse_dt(r.get(24)?),
-        detail_last_attempt_at: parse_dt(r.get(25)?),
+        detail_fetched_at: crate::col_dt(r, 24)?,
+        detail_last_attempt_at: crate::col_dt(r, 25)?,
         detail_error: r.get(26)?,
     })
 }
 
 fn row_to_health(r: &rusqlite::Row<'_>) -> rusqlite::Result<PlatformHealth> {
-    let platform_str: String = r.get(0)?;
-    let status_str: String = r.get(1)?;
+    let platform_str = crate::col_str(r, 0)?;
+    let status_str = crate::col_str(r, 1)?;
     let http_status: Option<i64> = r.get(5)?;
     let failures: i64 = r.get(6)?;
     let zeros: i64 = r.get(7)?;
     let inserted: i64 = r.get(12)?;
-    let warning_json: Option<String> = r.get(13)?;
-    let listing_ids_json: Option<String> = r.get(14)?;
+    let warning_json = crate::col_opt_str(r, 13)?;
+    let listing_ids_json = crate::col_opt_str(r, 14)?;
 
     Ok(PlatformHealth {
-        platform: Platform::from_str(&platform_str).unwrap_or(Platform::Mostaql),
-        status: HealthStatus::from_str(&status_str).unwrap_or(HealthStatus::Idle),
-        last_check_at: parse_dt(r.get(2)?),
-        last_success_at: parse_dt(r.get(3)?),
-        last_new_job_at: parse_dt(r.get(4)?),
+        platform: Platform::from_str(platform_str).unwrap_or(Platform::Mostaql),
+        status: HealthStatus::from_str(status_str).unwrap_or(HealthStatus::Idle),
+        last_check_at: crate::col_dt(r, 2)?,
+        last_success_at: crate::col_dt(r, 3)?,
+        last_new_job_at: crate::col_dt(r, 4)?,
         last_http_status: http_status.and_then(|s| u16::try_from(s).ok()),
         consecutive_http_failures: u32::try_from(failures.max(0)).unwrap_or(0),
         consecutive_zero_parses: u32::try_from(zeros.max(0)).unwrap_or(0),
-        backoff_until: parse_dt(r.get(8)?),
+        backoff_until: crate::col_dt(r, 8)?,
         last_etag: r.get(9)?,
         last_modified: r.get(10)?,
         last_error: r.get(11)?,
         total_inserted: inserted.max(0) as u64,
         coverage_warning: warning_json
-            .as_deref()
             .and_then(|s| serde_json::from_str::<CoverageWarning>(s).ok()),
         last_listing_ids: listing_ids_json
-            .as_deref()
             .and_then(|s| serde_json::from_str::<Vec<String>>(s).ok())
             .unwrap_or_default(),
     })

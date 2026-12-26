@@ -1,8 +1,7 @@
 use crate::desktop_store::{merge_linked_note, normalize_note};
-pub(crate) use crate::ensure_column;
 use crate::search::{build_search_text_norm, parse_search_query};
-use crate::{DesktopStore, StorageError, fmt_dt, parse_dt};
-use chrono::{DateTime, Utc};
+use crate::{DesktopStore, StorageError, ensure_column, fmt_dt, parse_dt};
+use chrono::Utc;
 use radar_core::{
     AiSettings, BridgeTarget, DEFAULT_CLARIFYING_TEMPLATE_BODY, DEFAULT_CLARIFYING_TEMPLATE_NAME,
     DEFAULT_GEMINI_MODEL_ID, DEFAULT_SHORT_TEMPLATE_BODY, DEFAULT_SHORT_TEMPLATE_NAME,
@@ -20,9 +19,21 @@ fn now_utc_str() -> String {
     radar_core::format_utc_secs(Utc::now())
 }
 
-fn fmt_dt_secs(dt: Option<DateTime<Utc>>) -> Option<String> {
-    fmt_dt(dt)
-}
+const PROPOSAL_SELECT_COLS: &str =
+    "p.id, p.job_id, p.platform, p.external_job_id, p.external_bid_id, p.source,
+    p.project_title, p.project_url, p.status, p.raw_status, p.bid_amount, p.currency,
+    p.duration_days, p.body,
+    CASE WHEN p.job_id IS NOT NULL THEN j.notes ELSE p.notes END,
+    p.submitted_at, p.last_seen_at, p.is_hidden,
+    p.is_pinned, p.language, p.skills_json, p.category, p.outcome,
+    p.created_at, p.updated_at";
+
+const DRAFT_SELECT_COLS: &str =
+    "id, job_id, platform, external_job_id, system_prompt_id, template_id,
+    prompt_template_id, draft_text, model_name, execution_mode, provider,
+    prompt_snapshot, suggested_bid, suggested_days, currency, request_id,
+    error_reason, expires_at, user_edited, style_example_ids_json,
+    linter_flags_json, persona_id, persona_name, status, created_at, updated_at";
 
 pub(crate) fn table_exists(conn: &Connection, table: &str) -> Result<bool, StorageError> {
     let found: Option<i64> = conn
@@ -492,55 +503,48 @@ pub(crate) fn auto_link_proposals_for_new_job(
     external_id: &str,
 ) -> Result<(bool, Option<String>), StorageError> {
     let ext_id = external_id.trim();
-    if ext_id.is_empty() || !table_exists(tx, "proposals")? {
+    if ext_id.is_empty() {
         return Ok((false, None));
     }
-    let mut stmt = tx.prepare(
-        "SELECT id, notes FROM proposals
-         WHERE platform = ?1 AND external_job_id = ?2 AND job_id IS NULL
-         ORDER BY id ASC",
-    )?;
-    let matches: Vec<(i64, Option<String>)> = stmt
-        .query_map(params![platform.as_str(), ext_id], |r| {
+    let matches: Vec<(i64, Option<String>)> = {
+        let mut stmt = match tx.prepare_cached(
+            "SELECT id, notes FROM proposals
+             WHERE platform = ?1 AND external_job_id = ?2 AND job_id IS NULL
+             ORDER BY id ASC",
+        ) {
+            Ok(stmt) => stmt,
+            Err(rusqlite::Error::SqliteFailure(_, Some(ref msg)))
+                if msg.contains("no such table") =>
+            {
+                return Ok((false, None));
+            }
+            Err(err) => return Err(err.into()),
+        };
+        stmt.query_map(params![platform.as_str(), ext_id], |r| {
             Ok((r.get(0)?, r.get(1)?))
         })?
-        .collect::<Result<Vec<_>, _>>()?;
-    drop(stmt);
-
-    let mut job_notes: Option<String> = tx
-        .query_row(
-            "SELECT notes FROM jobs WHERE id = ?1",
-            params![job_id],
-            |r| r.get(0),
-        )
-        .optional()?
-        .flatten();
+        .collect::<Result<Vec<_>, _>>()?
+    };
 
     if matches.is_empty() {
-        let is_applied: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM proposals WHERE job_id = ?1)",
-            params![job_id],
-            |r| r.get::<_, i64>(0).map(|v| v != 0),
-        )?;
-        return Ok((is_applied, job_notes));
+        return Ok((false, None));
     }
 
-    let orig_notes = job_notes.clone();
+    let mut job_notes: Option<String> = None;
     let now = now_utc_str();
+    let mut link_stmt = tx.prepare_cached(
+        "UPDATE proposals SET job_id = ?1, notes = NULL, updated_at = ?2 WHERE id = ?3",
+    )?;
     for (pid, p_notes) in matches {
         job_notes = merge_linked_note(job_notes.as_deref(), p_notes.as_deref());
-        tx.execute(
-            "UPDATE proposals SET job_id = ?1, notes = NULL, updated_at = ?2 WHERE id = ?3",
-            params![job_id, now, pid],
-        )?;
+        link_stmt.execute(params![job_id, &now, pid])?;
     }
-    if job_notes != orig_notes {
-        tx.execute(
-            "UPDATE jobs SET notes = ?1 WHERE id = ?2",
-            params![job_notes, job_id],
-        )?;
+    if job_notes.is_some() {
+        tx.prepare_cached("UPDATE jobs SET notes = ?1 WHERE id = ?2")?
+            .execute(params![&job_notes, job_id])?;
     }
-    recompute_job_is_applied(tx, job_id)?;
+    tx.prepare_cached("UPDATE jobs SET is_applied = 1 WHERE id = ?1")?
+        .execute(params![job_id])?;
     Ok((true, job_notes))
 }
 
@@ -1030,31 +1034,19 @@ impl DesktopStore {
         include_hidden: bool,
     ) -> Result<Vec<ProposalRecord>, StorageError> {
         let conn = self.conn.lock().expect("desktop db mutex poisoned");
-        let sql = if include_hidden {
-            "SELECT p.id, p.job_id, p.platform, p.external_job_id, p.external_bid_id, p.source,
-                    p.project_title, p.project_url, p.status, p.raw_status, p.bid_amount, p.currency,
-                    p.duration_days, p.body,
-                    CASE WHEN p.job_id IS NOT NULL THEN j.notes ELSE p.notes END,
-                    p.submitted_at, p.last_seen_at, p.is_hidden,
-                    p.is_pinned, p.language, p.skills_json, p.category, p.outcome,
-                    p.created_at, p.updated_at
-             FROM proposals p
-             LEFT JOIN jobs j ON j.id = p.job_id
-             ORDER BY COALESCE(p.submitted_at, p.created_at) DESC, p.id DESC"
+        let where_clause = if include_hidden {
+            ""
         } else {
-            "SELECT p.id, p.job_id, p.platform, p.external_job_id, p.external_bid_id, p.source,
-                    p.project_title, p.project_url, p.status, p.raw_status, p.bid_amount, p.currency,
-                    p.duration_days, p.body,
-                    CASE WHEN p.job_id IS NOT NULL THEN j.notes ELSE p.notes END,
-                    p.submitted_at, p.last_seen_at, p.is_hidden,
-                    p.is_pinned, p.language, p.skills_json, p.category, p.outcome,
-                    p.created_at, p.updated_at
+            "WHERE p.is_hidden = 0"
+        };
+        let sql = format!(
+            "SELECT {PROPOSAL_SELECT_COLS}
              FROM proposals p
              LEFT JOIN jobs j ON j.id = p.job_id
-             WHERE p.is_hidden = 0
+             {where_clause}
              ORDER BY COALESCE(p.submitted_at, p.created_at) DESC, p.id DESC"
-        };
-        let mut stmt = conn.prepare(sql)?;
+        );
+        let mut stmt = conn.prepare_cached(&sql)?;
         let rows = stmt.query_map([], row_to_proposal)?;
         rows.collect::<Result<Vec<_>, _>>()
             .map_err(StorageError::from)
@@ -1062,22 +1054,16 @@ impl DesktopStore {
 
     pub fn get_proposal(&self, id: i64) -> Result<Option<ProposalRecord>, StorageError> {
         let conn = self.conn.lock().expect("desktop db mutex poisoned");
-        conn.query_row(
-            "SELECT p.id, p.job_id, p.platform, p.external_job_id, p.external_bid_id, p.source,
-                    p.project_title, p.project_url, p.status, p.raw_status, p.bid_amount, p.currency,
-                    p.duration_days, p.body,
-                    CASE WHEN p.job_id IS NOT NULL THEN j.notes ELSE p.notes END,
-                    p.submitted_at, p.last_seen_at, p.is_hidden,
-                    p.is_pinned, p.language, p.skills_json, p.category, p.outcome,
-                    p.created_at, p.updated_at
+        let sql = format!(
+            "SELECT {PROPOSAL_SELECT_COLS}
              FROM proposals p
              LEFT JOIN jobs j ON j.id = p.job_id
-             WHERE p.id = ?1",
-            params![id],
-            row_to_proposal,
-        )
-        .optional()
-        .map_err(StorageError::from)
+             WHERE p.id = ?1"
+        );
+        conn.prepare_cached(&sql)?
+            .query_row(params![id], row_to_proposal)
+            .optional()
+            .map_err(StorageError::from)
     }
 
     pub fn create_proposal(&self, rec: &ProposalRecord) -> Result<ProposalRecord, StorageError> {
@@ -1085,7 +1071,7 @@ impl DesktopStore {
         let tx = conn.transaction()?;
         let now = now_utc_str();
         let skills_json = serde_json::to_string(&rec.skills)?;
-        let submitted = fmt_dt_secs(rec.submitted_at).unwrap_or_else(|| now.clone());
+        let submitted = fmt_dt(rec.submitted_at).unwrap_or_else(|| now.clone());
 
         let (stored_proposal_note, effective_note) = if let Some(job_id) = rec.job_id {
             let existing_job_note: Option<String> = tx
@@ -1291,27 +1277,11 @@ impl DesktopStore {
     }
 
     pub fn set_proposal_hidden(&self, id: i64, hidden: bool) -> Result<bool, StorageError> {
-        let mut conn = self.conn.lock().expect("desktop db mutex poisoned");
-        let tx = conn.transaction()?;
-        let job_id: Option<i64> = tx
-            .query_row(
-                "SELECT job_id FROM proposals WHERE id = ?1",
-                params![id],
-                |r| r.get(0),
-            )
-            .optional()?
-            .flatten();
-        let changed = tx.execute(
-            "UPDATE proposals SET is_hidden = ?1, updated_at = ?2 WHERE id = ?3",
-            params![i64::from(hidden), now_utc_str(), id],
-        )?;
-        // `jobs.is_applied` stays true even when a linked proposal is soft-hidden (ADR 0001 C4).
-        if changed > 0
-            && let Some(jid) = job_id
-        {
-            recompute_job_is_applied(&tx, jid)?;
-        }
-        tx.commit()?;
+        let conn = self.conn.lock().expect("desktop db mutex poisoned");
+        // `jobs.is_applied` stays true even when a linked proposal is soft-hidden.
+        let changed = conn
+            .prepare_cached("UPDATE proposals SET is_hidden = ?1, updated_at = ?2 WHERE id = ?3")?
+            .execute(params![i64::from(hidden), now_utc_str(), id])?;
         Ok(changed > 0)
     }
 
@@ -1355,16 +1325,7 @@ impl DesktopStore {
         platform: Platform,
     ) -> Result<ProposalSyncState, StorageError> {
         let conn = self.conn.lock().expect("desktop db mutex poisoned");
-        let state = conn
-            .query_row(
-                "SELECT platform, auth_status, last_attempted_at, last_synced_at, last_error,
-                        available_bids, active_projects_count, quota_fetched_at, quota_warning
-                 FROM proposal_sync_state WHERE platform = ?1",
-                params![platform.as_str()],
-                row_to_sync_state,
-            )
-            .optional()?;
-        Ok(state.unwrap_or_else(|| ProposalSyncState::not_connected(platform)))
+        get_proposal_sync_state_conn(&conn, platform)
     }
 
     /// Transport-agnostic transactional ingestion for auto-detected submitted proposals (`#13`,
@@ -1728,14 +1689,9 @@ impl DesktopStore {
 
     pub fn list_drafts(&self) -> Result<Vec<ProposalDraft>, StorageError> {
         let conn = self.conn.lock().expect("desktop db mutex poisoned");
-        let mut stmt = conn.prepare(
-            "SELECT id, job_id, platform, external_job_id, system_prompt_id, template_id,
-                    prompt_template_id, draft_text, model_name, execution_mode, provider,
-                    prompt_snapshot, suggested_bid, suggested_days, currency, request_id,
-                    error_reason, expires_at, user_edited, style_example_ids_json,
-                    linter_flags_json, persona_id, persona_name, status, created_at, updated_at
-             FROM drafts ORDER BY updated_at DESC, id DESC",
-        )?;
+        let sql =
+            format!("SELECT {DRAFT_SELECT_COLS} FROM drafts ORDER BY updated_at DESC, id DESC");
+        let mut stmt = conn.prepare_cached(&sql)?;
         let rows = stmt.query_map([], row_to_draft)?;
         rows.collect::<Result<Vec<_>, _>>()
             .map_err(StorageError::from)
@@ -1743,14 +1699,10 @@ impl DesktopStore {
 
     pub fn list_drafts_for_job(&self, job_id: i64) -> Result<Vec<ProposalDraft>, StorageError> {
         let conn = self.conn.lock().expect("desktop db mutex poisoned");
-        let mut stmt = conn.prepare(
-            "SELECT id, job_id, platform, external_job_id, system_prompt_id, template_id,
-                    prompt_template_id, draft_text, model_name, execution_mode, provider,
-                    prompt_snapshot, suggested_bid, suggested_days, currency, request_id,
-                    error_reason, expires_at, user_edited, style_example_ids_json,
-                    linter_flags_json, persona_id, persona_name, status, created_at, updated_at
-             FROM drafts WHERE job_id = ?1 ORDER BY updated_at DESC, id DESC",
-        )?;
+        let sql = format!(
+            "SELECT {DRAFT_SELECT_COLS} FROM drafts WHERE job_id = ?1 ORDER BY updated_at DESC, id DESC"
+        );
+        let mut stmt = conn.prepare_cached(&sql)?;
         let rows = stmt.query_map(params![job_id], row_to_draft)?;
         rows.collect::<Result<Vec<_>, _>>()
             .map_err(StorageError::from)
@@ -1792,7 +1744,7 @@ impl DesktopStore {
                 d.currency,
                 d.request_id,
                 d.error_reason,
-                fmt_dt_secs(d.expires_at),
+                fmt_dt(d.expires_at),
                 d.user_edited as i64,
                 style_json,
                 flags_json,
@@ -1932,65 +1884,61 @@ impl DesktopStore {
 }
 
 fn row_to_proposal(r: &rusqlite::Row<'_>) -> rusqlite::Result<ProposalRecord> {
-    let platform_raw: String = r.get(2)?;
-    let source_raw: String = r.get(5)?;
-    let status_raw: String = r.get(8)?;
+    let platform_raw = crate::col_str(r, 2)?;
+    let source_raw = crate::col_str(r, 5)?;
+    let status_raw = crate::col_str(r, 8)?;
     let duration: Option<i64> = r.get(12)?;
-    let skills_json: String = r.get(20)?;
-    let outcome_raw: Option<String> = r.get(22)?;
-    let created_raw: String = r.get(23)?;
-    let updated_raw: String = r.get(24)?;
+    let skills_json = crate::col_str(r, 20)?;
+    let outcome_raw = crate::col_opt_str(r, 22)?;
 
     Ok(ProposalRecord {
         id: r.get(0)?,
         job_id: r.get(1)?,
-        platform: Platform::from_str(&platform_raw).unwrap_or(Platform::Mostaql),
+        platform: Platform::from_str(platform_raw).unwrap_or(Platform::Mostaql),
         external_job_id: r.get(3)?,
         external_bid_id: r.get(4)?,
-        source: ProposalOrigin::from_str(&source_raw).unwrap_or(ProposalOrigin::Manual),
+        source: ProposalOrigin::from_str(source_raw).unwrap_or(ProposalOrigin::Manual),
         project_title: r.get(6)?,
         project_url: r.get(7)?,
-        status: ProposalStatus::from_str(&status_raw).unwrap_or(ProposalStatus::Unknown),
+        status: ProposalStatus::from_str(status_raw).unwrap_or(ProposalStatus::Unknown),
         raw_status: r.get(9)?,
         bid_amount: r.get(10)?,
         currency: r.get(11)?,
         duration_days: duration.and_then(|d| u32::try_from(d).ok()),
         body: r.get(13)?,
         notes: r.get(14)?,
-        submitted_at: parse_dt(r.get(15)?),
-        last_seen_at: parse_dt(r.get(16)?),
+        submitted_at: crate::col_dt(r, 15)?,
+        last_seen_at: crate::col_dt(r, 16)?,
         is_hidden: r.get::<_, i64>(17)? != 0,
         is_pinned: r.get::<_, i64>(18)? != 0,
         language: r.get(19)?,
-        skills: serde_json::from_str(&skills_json).unwrap_or_default(),
+        skills: serde_json::from_str(skills_json).unwrap_or_default(),
         category: r.get(21)?,
-        outcome: outcome_raw.and_then(|o| ProposalOutcome::from_str(&o).ok()),
-        created_at: parse_dt(Some(created_raw)).unwrap_or_else(Utc::now),
-        updated_at: parse_dt(Some(updated_raw)).unwrap_or_else(Utc::now),
+        outcome: outcome_raw.and_then(|o| ProposalOutcome::from_str(o).ok()),
+        created_at: crate::col_dt(r, 23)?.unwrap_or_else(Utc::now),
+        updated_at: crate::col_dt(r, 24)?.unwrap_or_else(Utc::now),
     })
 }
 
 pub(crate) fn row_to_draft(r: &rusqlite::Row<'_>) -> rusqlite::Result<ProposalDraft> {
-    let platform_raw: String = r.get(2)?;
-    let exec_raw: Option<String> = r.get(9)?;
+    let platform_raw = crate::col_str(r, 2)?;
+    let exec_raw = crate::col_opt_str(r, 9)?;
     let suggested_days: Option<i64> = r.get(13)?;
-    let style_json: String = r.get(19)?;
-    let flags_json: String = r.get(20)?;
-    let status_raw: String = r.get(23)?;
-    let created_raw: String = r.get(24)?;
-    let updated_raw: String = r.get(25)?;
+    let style_json = crate::col_str(r, 19)?;
+    let flags_json = crate::col_str(r, 20)?;
+    let status_raw = crate::col_str(r, 23)?;
 
     Ok(ProposalDraft {
         id: r.get(0)?,
         job_id: r.get(1)?,
-        platform: Platform::from_str(&platform_raw).unwrap_or(Platform::Mostaql),
+        platform: Platform::from_str(platform_raw).unwrap_or(Platform::Mostaql),
         external_job_id: r.get(3)?,
         system_prompt_id: r.get(4)?,
         template_id: r.get(5)?,
         prompt_template_id: r.get(6)?,
         draft_text: r.get(7)?,
         model_name: r.get(8)?,
-        execution_mode: exec_raw.and_then(|m| ExecutionMode::from_str(&m).ok()),
+        execution_mode: exec_raw.and_then(|m| ExecutionMode::from_str(m).ok()),
         provider: r.get(10)?,
         prompt_snapshot: r.get(11)?,
         suggested_bid: r.get(12)?,
@@ -1998,14 +1946,29 @@ pub(crate) fn row_to_draft(r: &rusqlite::Row<'_>) -> rusqlite::Result<ProposalDr
         currency: r.get(14)?,
         request_id: r.get(15)?,
         error_reason: r.get(16)?,
-        expires_at: parse_dt(r.get(17)?),
+        expires_at: crate::col_dt(r, 17)?,
         user_edited: r.get::<_, i64>(18)? != 0,
-        style_example_ids: serde_json::from_str(&style_json).unwrap_or_default(),
-        linter_flags: serde_json::from_str(&flags_json).unwrap_or_default(),
+        style_example_ids: serde_json::from_str(style_json).unwrap_or_default(),
+        linter_flags: serde_json::from_str(flags_json).unwrap_or_default(),
         persona_id: r.get(21)?,
         persona_name: r.get(22)?,
-        status: DraftStatus::from_str(&status_raw).unwrap_or(DraftStatus::Draft),
-        created_at: parse_dt(Some(created_raw)).unwrap_or_else(Utc::now),
-        updated_at: parse_dt(Some(updated_raw)).unwrap_or_else(Utc::now),
+        status: DraftStatus::from_str(status_raw).unwrap_or(DraftStatus::Draft),
+        created_at: crate::col_dt(r, 24)?.unwrap_or_else(Utc::now),
+        updated_at: crate::col_dt(r, 25)?.unwrap_or_else(Utc::now),
     })
+}
+
+pub(crate) fn get_proposal_sync_state_conn(
+    conn: &Connection,
+    platform: Platform,
+) -> Result<ProposalSyncState, StorageError> {
+    let state = conn
+        .prepare_cached(
+            "SELECT platform, auth_status, last_attempted_at, last_synced_at, last_error,
+                    available_bids, active_projects_count, quota_fetched_at, quota_warning
+             FROM proposal_sync_state WHERE platform = ?1",
+        )?
+        .query_row(params![platform.as_str()], row_to_sync_state)
+        .optional()?;
+    Ok(state.unwrap_or_else(|| ProposalSyncState::not_connected(platform)))
 }

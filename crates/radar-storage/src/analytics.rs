@@ -578,9 +578,11 @@ pub(crate) fn query_analytics_conn(
     effective_query.platforms.dedup();
 
     let (where_filtered, binds_filtered) = build_filter_clauses(&effective_query, true, "");
-    let (where_base, binds_base) = build_filter_clauses(&effective_query, false, "");
+    let same_scope_as_base =
+        effective_query.scope == AnalyticsScope::All && effective_query.profile_ids.is_empty();
 
-    // 2. Scan filtered rows once for KPI totals, trend counts, budget classification, and posting times.
+    // 2. Single-pass scan over filtered rows for KPI totals, trend counts, budget classification,
+    //    posting times, top categories, top normalized skills, and (when unscoped) profile pipeline.
     let mut total_jobs = 0_u64;
     let mut matched_jobs = 0_u64;
     let mut bookmarked_count = 0_u64;
@@ -589,30 +591,42 @@ pub(crate) fn query_analytics_conn(
     let mut posting_time = PostingTimePatterns::default();
     let mut budget = BudgetDistribution::default();
     let mut valid_budgets = Vec::<f64>::new();
-    let mut dated_points: Vec<(NaiveDate, Platform, bool)> = Vec::new();
+    // Map `(date, platform) -> (total, matched)` avoids storing an unbounded per-job Vec.
+    let mut dated_counts: HashMap<(NaiveDate, Platform), (u64, u64)> = HashMap::new();
     let mut oldest_date: Option<NaiveDate> = None;
+    let mut cat_counts: HashMap<(Platform, String), u64> = HashMap::new();
+    // Per normalized skill: (distinct job count, raw-spelling -> distinct job count).
+    let mut merged_skills: BTreeMap<String, (u64, HashMap<String, u64>)> = BTreeMap::new();
+    let mut row_seen_norms: HashSet<String> = HashSet::new();
+    let mut row_seen_raws: HashSet<String> = HashSet::new();
+    let mut agg_map: HashMap<i64, (u64, u64, u64, u64)> = HashMap::new();
+    let mut row_seen_pids: Vec<i64> = Vec::new();
 
     {
         let sql = format!(
             "SELECT platform, COALESCE(posted_at, scraped_at), is_matched, is_bookmarked,
-                    is_applied, budget_min, budget_max, currency, budget_raw
+                    is_applied, budget_min, budget_max, currency, budget_raw,
+                    category, skills_json, is_read, matched_profile_ids_json
              FROM jobs
              {where_filtered}"
         );
-        let mut stmt = conn.prepare(&sql)?;
-        let mut rows = stmt.query(rusqlite::params_from_iter(binds_filtered.clone()))?;
+        let mut stmt = conn.prepare_cached(&sql)?;
+        let mut rows = stmt.query(rusqlite::params_from_iter(binds_filtered))?;
         while let Some(r) = rows.next()? {
             total_jobs += 1;
-            let plat_str: String = r.get(0)?;
-            let platform = Platform::from_str(&plat_str).unwrap_or(Platform::Mostaql);
-            let ts_raw: String = r.get(1)?;
+            let plat_str = crate::col_str(r, 0)?;
+            let platform = Platform::from_str(plat_str).unwrap_or(Platform::Mostaql);
+            let ts_raw = crate::col_str(r, 1)?;
             let is_matched = r.get::<_, i64>(2)? != 0;
             let is_bookmarked = r.get::<_, i64>(3)? != 0;
             let is_applied = r.get::<_, i64>(4)? != 0;
             let budget_min: Option<f64> = r.get(5)?;
             let budget_max: Option<f64> = r.get(6)?;
-            let currency: Option<String> = r.get(7)?;
-            let budget_raw: Option<String> = r.get(8)?;
+            let currency = crate::col_opt_str(r, 7)?;
+            let budget_raw = crate::col_opt_str(r, 8)?;
+            let category_raw = crate::col_opt_str(r, 9)?;
+            let skills_json = crate::col_str(r, 10)?;
+            let is_read = r.get::<_, i64>(11)? != 0;
 
             if is_matched {
                 matched_jobs += 1;
@@ -625,7 +639,7 @@ pub(crate) fn query_analytics_conn(
             }
             platform_counts[platform_index(platform)] += 1;
 
-            if let Some(utc_dt) = parse_effective_utc(&ts_raw) {
+            if let Some(utc_dt) = parse_effective_utc(ts_raw) {
                 let local = utc_dt.with_timezone(&offset);
                 let date = local.date_naive();
                 posting_time.by_hour[local.hour() as usize] += 1;
@@ -633,20 +647,19 @@ pub(crate) fn query_analytics_conn(
                 if oldest_date.is_none_or(|cur| date < cur) {
                     oldest_date = Some(date);
                 }
-                dated_points.push((date, platform, is_matched));
+                let entry = dated_counts.entry((date, platform)).or_insert((0, 0));
+                entry.0 += 1;
+                if is_matched {
+                    entry.1 += 1;
+                }
             }
 
-            // ADR 0001 #17 budget classification order:
-            // Check non-USD / #24 `budget_raw` FIRST before treating NULL min/max as missing.
-            let currency_norm = currency
-                .as_deref()
-                .map(|c| c.trim().to_ascii_uppercase())
-                .filter(|c| !c.is_empty());
-            let has_non_empty_budget_raw = budget_raw
-                .as_deref()
-                .is_some_and(|raw| !raw.trim().is_empty());
+            // Budget classification: check non-USD `budget_raw` first before treating NULL min/max as missing.
+            let currency_trimmed = currency.map(str::trim).filter(|c| !c.is_empty());
+            let is_usd_currency = currency_trimmed.is_some_and(|c| c.eq_ignore_ascii_case("USD"));
+            let has_non_empty_budget_raw = budget_raw.is_some_and(|raw| !raw.trim().is_empty());
             let has_non_usd_budget_raw =
-                has_non_empty_budget_raw && currency_norm.as_deref().is_some_and(|c| c != "USD");
+                has_non_empty_budget_raw && currency_trimmed.is_some() && !is_usd_currency;
 
             if has_non_usd_budget_raw {
                 budget.non_usd_or_invalid += 1;
@@ -657,14 +670,13 @@ pub(crate) fn query_analytics_conn(
                     budget.other_no_budget += 1;
                 }
             } else {
-                let is_usd = currency_norm.as_deref() == Some("USD");
                 let min_ok = budget_min.is_none_or(|v| v.is_finite() && v > 0.0);
                 let max_ok = budget_max.is_none_or(|v| v.is_finite() && v > 0.0);
                 let order_ok = match (budget_min, budget_max) {
                     (Some(lo), Some(hi)) => lo <= hi,
                     _ => true,
                 };
-                if is_usd && min_ok && max_ok && order_ok {
+                if is_usd_currency && min_ok && max_ok && order_ok {
                     let value = match (budget_min, budget_max) {
                         (Some(lo), Some(hi)) => (lo + hi) / 2.0,
                         (Some(v), None) | (None, Some(v)) => v,
@@ -675,6 +687,66 @@ pub(crate) fn query_analytics_conn(
                     valid_budgets.push(value);
                 } else {
                     budget.non_usd_or_invalid += 1;
+                }
+            }
+
+            // Top categories aggregation (inline, zero extra scan).
+            if let Some(cat) = category_raw.map(str::trim).filter(|c| !c.is_empty()) {
+                if let Some(cnt) = cat_counts.get_mut(&(platform, cat.to_string())) {
+                    *cnt += 1;
+                } else {
+                    cat_counts.insert((platform, cat.to_string()), 1);
+                }
+            }
+
+            // Top normalized skills aggregation (inline per-row scratch sets, zero json_each scan).
+            if skills_json.len() > 2
+                && let Ok(skills) = serde_json::from_str::<Vec<String>>(skills_json)
+            {
+                row_seen_norms.clear();
+                row_seen_raws.clear();
+                for s in skills {
+                    let trimmed = s.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let norm = normalize_text(trimmed);
+                    if norm.is_empty() {
+                        continue;
+                    }
+                    let entry = merged_skills.entry(norm.clone()).or_default();
+                    if row_seen_norms.insert(norm) {
+                        entry.0 += 1;
+                    }
+                    if row_seen_raws.insert(trimmed.to_string()) {
+                        *entry.1.entry(trimmed.to_string()).or_insert(0) += 1;
+                    }
+                }
+            }
+
+            // Profile pipeline aggregation when base scope == filtered scope (saves 2 extra scans).
+            if same_scope_as_base {
+                let matched_json = crate::col_str(r, 12)?;
+                if matched_json.len() > 2
+                    && let Ok(pids) = serde_json::from_str::<Vec<i64>>(matched_json)
+                {
+                    row_seen_pids.clear();
+                    for pid in pids {
+                        if !row_seen_pids.contains(&pid) {
+                            row_seen_pids.push(pid);
+                            let e = agg_map.entry(pid).or_insert((0, 0, 0, 0));
+                            e.0 += 1;
+                            if is_read {
+                                e.1 += 1;
+                            }
+                            if is_bookmarked {
+                                e.2 += 1;
+                            }
+                            if is_applied {
+                                e.3 += 1;
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -699,19 +771,17 @@ pub(crate) fn query_analytics_conn(
             None => oldest_date.unwrap_or(today_utc2).min(today_utc2),
         };
         let (mut buckets, index_by_start) =
-            if dated_points.is_empty() && effective_query.range == AnalyticsTimeRange::All {
+            if dated_counts.is_empty() && effective_query.range == AnalyticsTimeRange::All {
                 (Vec::new(), HashMap::new())
             } else {
                 build_empty_trend_buckets(start_date.min(today_utc2), today_utc2, granularity)
             };
-        for (date, platform, is_matched) in dated_points {
+        for ((date, platform), (cnt_total, cnt_matched)) in dated_counts {
             let key = bucket_key(date, granularity);
             if let Some(&idx) = index_by_start.get(&key) {
-                buckets[idx].total += 1;
-                if is_matched {
-                    buckets[idx].matched += 1;
-                }
-                buckets[idx].by_platform[platform_index(platform)] += 1;
+                buckets[idx].total += cnt_total;
+                buckets[idx].matched += cnt_matched;
+                buckets[idx].by_platform[platform_index(platform)] += cnt_total;
             }
         }
         buckets
@@ -728,88 +798,42 @@ pub(crate) fn query_analytics_conn(
 
     // 5. Top 10 categories (prefixed with `Platform · ` when All platforms are selected).
     let top_categories = {
-        let where_cat = if where_filtered.is_empty() {
-            "WHERE category IS NOT NULL AND TRIM(category) <> ''".to_string()
-        } else {
-            format!("{where_filtered} AND category IS NOT NULL AND TRIM(category) <> ''")
-        };
-        let sql = format!(
-            "SELECT platform, TRIM(category) AS cat, COUNT(*) AS cnt
-             FROM jobs
-             {where_cat}
-             GROUP BY platform, cat
-             ORDER BY cnt DESC, platform ASC, cat ASC
-             LIMIT 10"
-        );
-        let mut stmt = conn.prepare(&sql)?;
         let include_platform_prefix = effective_query.platforms.len() != 1;
-        let rows = stmt.query_map(rusqlite::params_from_iter(binds_filtered.clone()), |r| {
-            let plat_str: String = r.get(0)?;
-            let cat: String = r.get(1)?;
-            let cnt: i64 = r.get(2)?;
-            Ok((plat_str, cat, cnt.max(0) as u64))
-        })?;
-        let mut out = Vec::new();
-        for row in rows {
-            let (plat_str, category, count) = row?;
-            let platform = Platform::from_str(&plat_str).unwrap_or(Platform::Mostaql);
-            let display_label = if include_platform_prefix {
-                format!("{} · {category}", platform.display_name())
-            } else {
-                category.clone()
-            };
-            let axis_label = truncate_axis_label(&display_label, 26);
-            out.push(CategoryCount {
-                platform,
-                category,
-                display_label,
-                axis_label,
-                count,
-            });
-        }
-        out
+        let mut entries: Vec<((Platform, String), u64)> = cat_counts.into_iter().collect();
+        entries.sort_by(|((pa, ca), cnt_a), ((pb, cb), cnt_b)| {
+            cnt_b
+                .cmp(cnt_a)
+                .then_with(|| pa.as_str().cmp(pb.as_str()))
+                .then_with(|| ca.cmp(cb))
+        });
+        entries.truncate(10);
+        entries
+            .into_iter()
+            .map(|((platform, category), count)| {
+                let display_label = if include_platform_prefix {
+                    format!("{} · {category}", platform.display_name())
+                } else {
+                    category.clone()
+                };
+                let axis_label = truncate_axis_label(&display_label, 26);
+                CategoryCount {
+                    platform,
+                    category,
+                    display_label,
+                    axis_label,
+                    count,
+                }
+            })
+            .collect()
     };
 
-    // 6. Top 15 skills merged by normalized Arabic/English text, exact DISTINCT job count
-    //    per merged group, display spelling = most frequent raw spelling (alphabetical tie-break).
+    // 6. Top 15 skills merged by normalized Arabic/English text.
     let top_skills = {
-        let (where_j, binds_j) = build_filter_clauses(&effective_query, true, "j");
-        let skill_sql = if where_j.is_empty() {
-            "SELECT j.id, TRIM(je.value) AS skill
-             FROM jobs j, json_each(CASE WHEN json_valid(j.skills_json) THEN j.skills_json ELSE '[]' END) je
-             WHERE je.type = 'text' AND TRIM(je.value) <> ''"
-                .to_string()
-        } else {
-            format!(
-                "SELECT j.id, TRIM(je.value) AS skill
-                 FROM jobs j, json_each(CASE WHEN json_valid(j.skills_json) THEN j.skills_json ELSE '[]' END) je
-                 {where_j} AND je.type = 'text' AND TRIM(je.value) <> ''"
-            )
-        };
-        let mut stmt = conn.prepare(&skill_sql)?;
-        let mut rows = stmt.query(rusqlite::params_from_iter(binds_j))?;
-
-        // Track per normalized key: distinct job IDs and raw-spelling frequencies (distinct per job).
-        type SkillGroup = (HashSet<i64>, HashMap<String, HashSet<i64>>);
-        let mut merged: BTreeMap<String, SkillGroup> = BTreeMap::new();
-        while let Some(r) = rows.next()? {
-            let job_id: i64 = r.get(0)?;
-            let raw_skill: String = r.get(1)?;
-            let norm = normalize_text(&raw_skill);
-            if norm.is_empty() {
-                continue;
-            }
-            let entry = merged.entry(norm).or_default();
-            entry.0.insert(job_id);
-            entry.1.entry(raw_skill).or_default().insert(job_id);
-        }
-
-        let mut list: Vec<SkillCount> = merged
+        let mut list: Vec<SkillCount> = merged_skills
             .into_values()
-            .map(|(job_ids, variants)| {
+            .map(|(count, variants)| {
                 let display_name = variants
                     .into_iter()
-                    .map(|(raw, ids)| (raw, ids.len()))
                     .min_by(|(name_a, cnt_a), (name_b, cnt_b)| {
                         cnt_b.cmp(cnt_a).then_with(|| name_a.cmp(name_b))
                     })
@@ -817,7 +841,7 @@ pub(crate) fn query_analytics_conn(
                     .unwrap_or_default();
                 SkillCount {
                     display_name,
-                    count: job_ids.len() as u64,
+                    count,
                 }
             })
             .collect();
@@ -832,48 +856,47 @@ pub(crate) fn query_analytics_conn(
 
     // 7. Filter profile & pipeline summary (all profiles visible; denominator = active range + platform).
     let profiles = {
-        let total_sql = format!("SELECT COUNT(*) FROM jobs {where_base}");
-        let total_for_profiles: u64 = conn.query_row(
-            &total_sql,
-            rusqlite::params_from_iter(binds_base.clone()),
-            |r| Ok(r.get::<_, i64>(0)?.max(0) as u64),
-        )?;
-
-        let (where_base_j, binds_base_j) = build_filter_clauses(&effective_query, false, "j");
-        let profile_agg_sql = if where_base_j.is_empty() {
-            "SELECT CAST(je.value AS INTEGER) AS pid,
-                    COUNT(DISTINCT j.id),
-                    COUNT(DISTINCT CASE WHEN j.is_read = 1 THEN j.id END),
-                    COUNT(DISTINCT CASE WHEN j.is_bookmarked = 1 THEN j.id END),
-                    COUNT(DISTINCT CASE WHEN j.is_applied = 1 THEN j.id END)
-             FROM jobs j, json_each(CASE WHEN json_valid(j.matched_profile_ids_json) THEN j.matched_profile_ids_json ELSE '[]' END) je
-             GROUP BY pid"
-                .to_string()
+        let total_for_profiles: u64 = if same_scope_as_base {
+            total_jobs
         } else {
-            format!(
-                "SELECT CAST(je.value AS INTEGER) AS pid,
-                        COUNT(DISTINCT j.id),
-                        COUNT(DISTINCT CASE WHEN j.is_read = 1 THEN j.id END),
-                        COUNT(DISTINCT CASE WHEN j.is_bookmarked = 1 THEN j.id END),
-                        COUNT(DISTINCT CASE WHEN j.is_applied = 1 THEN j.id END)
-                 FROM jobs j, json_each(CASE WHEN json_valid(j.matched_profile_ids_json) THEN j.matched_profile_ids_json ELSE '[]' END) je
-                 {where_base_j}
-                 GROUP BY pid"
-            )
-        };
-        let mut agg_map: HashMap<i64, (u64, u64, u64, u64)> = HashMap::new();
-        {
-            let mut stmt = conn.prepare(&profile_agg_sql)?;
-            let mut rows = stmt.query(rusqlite::params_from_iter(binds_base_j))?;
+            let (where_base, binds_base) = build_filter_clauses(&effective_query, false, "");
+            let sql = format!(
+                "SELECT is_read, is_bookmarked, is_applied, matched_profile_ids_json
+                 FROM jobs {where_base}"
+            );
+            let mut stmt = conn.prepare_cached(&sql)?;
+            let mut rows = stmt.query(rusqlite::params_from_iter(binds_base))?;
+            let mut base_total = 0_u64;
             while let Some(r) = rows.next()? {
-                let pid: i64 = r.get(0)?;
-                let matched = r.get::<_, i64>(1)?.max(0) as u64;
-                let read = r.get::<_, i64>(2)?.max(0) as u64;
-                let bookmarked = r.get::<_, i64>(3)?.max(0) as u64;
-                let proposals = r.get::<_, i64>(4)?.max(0) as u64;
-                agg_map.insert(pid, (matched, read, bookmarked, proposals));
+                base_total += 1;
+                let matched_json = crate::col_str(r, 3)?;
+                if matched_json.len() > 2
+                    && let Ok(pids) = serde_json::from_str::<Vec<i64>>(matched_json)
+                {
+                    let is_read = r.get::<_, i64>(0)? != 0;
+                    let is_bookmarked = r.get::<_, i64>(1)? != 0;
+                    let is_applied = r.get::<_, i64>(2)? != 0;
+                    row_seen_pids.clear();
+                    for pid in pids {
+                        if !row_seen_pids.contains(&pid) {
+                            row_seen_pids.push(pid);
+                            let e = agg_map.entry(pid).or_insert((0, 0, 0, 0));
+                            e.0 += 1;
+                            if is_read {
+                                e.1 += 1;
+                            }
+                            if is_bookmarked {
+                                e.2 += 1;
+                            }
+                            if is_applied {
+                                e.3 += 1;
+                            }
+                        }
+                    }
+                }
             }
-        }
+            base_total
+        };
 
         let mut stmt =
             conn.prepare_cached("SELECT id, name, enabled FROM filter_profiles ORDER BY id ASC")?;
@@ -945,10 +968,11 @@ pub(crate) fn query_analytics_conn(
 }
 
 /// Idempotently normalizes non-canonical non-null `posted_at` and `scraped_at` timestamps
-/// inside one SQLite transaction (ADR 0001 C6). Never fills `NULL` `posted_at` from `scraped_at`.
+/// inside one SQLite transaction. Never fills `NULL` `posted_at` from `scraped_at`.
+/// Uses the zero-overhead partial index `idx_jobs_noncanonical_ts` when present.
 pub(crate) fn normalize_job_timestamps(conn: &mut Connection) -> Result<usize, StorageError> {
     let candidates: Vec<(i64, Option<String>, String)> = {
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "SELECT id, posted_at, scraped_at
              FROM jobs
              WHERE (posted_at IS NOT NULL AND posted_at NOT LIKE '____-__-__T__:__:__Z')
@@ -1007,7 +1031,7 @@ pub fn build_analytics_report_in_memory(
     profiles: &[FilterProfile],
     query: &AnalyticsQuery,
 ) -> Result<AnalyticsReport, StorageError> {
-    let conn = Connection::open_in_memory()?;
+    let mut conn = Connection::open_in_memory()?;
     conn.execute_batch(
         "CREATE TABLE jobs (
             id INTEGER PRIMARY KEY,
@@ -1033,41 +1057,47 @@ pub fn build_analytics_report_in_memory(
             enabled INTEGER NOT NULL DEFAULT 1
         );",
     )?;
-    for p in profiles {
-        conn.execute(
-            "INSERT INTO filter_profiles (id, name, enabled) VALUES (?1, ?2, ?3)",
-            params![p.id, p.name, p.enabled as i64],
-        )?;
-    }
-    for j in jobs {
-        let skills_json = serde_json::to_string(&j.job.skills)?;
-        let matched_json = serde_json::to_string(&j.matched_profile_ids)?;
-        conn.execute(
-            "INSERT INTO jobs (
-                id, platform, budget_min, budget_max, currency, budget_raw,
-                category, skills_json, posted_at, scraped_at,
-                is_read, is_bookmarked, is_applied, is_hidden,
-                is_matched, matched_profile_ids_json
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
-            params![
-                j.id,
-                j.job.platform.as_str(),
-                j.job.budget_min,
-                j.job.budget_max,
-                j.job.currency,
-                j.job.budget_raw,
-                j.job.category,
-                skills_json,
-                j.job.posted_at.map(format_utc_secs),
-                format_utc_secs(j.job.scraped_at),
-                j.is_read as i64,
-                j.is_bookmarked as i64,
-                j.is_applied as i64,
-                j.is_hidden as i64,
-                j.is_matched as i64,
-                matched_json,
-            ],
-        )?;
+    {
+        let tx = conn.transaction()?;
+        {
+            let mut prof_stmt = tx.prepare_cached(
+                "INSERT INTO filter_profiles (id, name, enabled) VALUES (?1, ?2, ?3)",
+            )?;
+            for p in profiles {
+                prof_stmt.execute(params![p.id, p.name, p.enabled as i64])?;
+            }
+            let mut job_stmt = tx.prepare_cached(
+                "INSERT INTO jobs (
+                    id, platform, budget_min, budget_max, currency, budget_raw,
+                    category, skills_json, posted_at, scraped_at,
+                    is_read, is_bookmarked, is_applied, is_hidden,
+                    is_matched, matched_profile_ids_json
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+            )?;
+            for j in jobs {
+                let skills_json = serde_json::to_string(&j.job.skills)?;
+                let matched_json = serde_json::to_string(&j.matched_profile_ids)?;
+                job_stmt.execute(params![
+                    j.id,
+                    j.job.platform.as_str(),
+                    j.job.budget_min,
+                    j.job.budget_max,
+                    j.job.currency,
+                    j.job.budget_raw,
+                    j.job.category,
+                    skills_json,
+                    j.job.posted_at.map(format_utc_secs),
+                    format_utc_secs(j.job.scraped_at),
+                    j.is_read as i64,
+                    j.is_bookmarked as i64,
+                    j.is_applied as i64,
+                    j.is_hidden as i64,
+                    j.is_matched as i64,
+                    matched_json,
+                ])?;
+            }
+        }
+        tx.commit()?;
     }
     query_analytics_conn(&conn, query)
 }

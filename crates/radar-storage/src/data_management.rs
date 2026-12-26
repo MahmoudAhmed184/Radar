@@ -482,8 +482,8 @@ pub fn sweep_stale_backup_temps(db_path: &Path) -> usize {
     removed
 }
 
-pub(crate) fn backup_sqlite_to(
-    conn: &Connection,
+fn backup_with_lock(
+    conn_mutex: &std::sync::Mutex<Connection>,
     db_path: &Path,
     dest_path: &Path,
     min_required_bytes_override: Option<u64>,
@@ -495,6 +495,7 @@ pub(crate) fn backup_sqlite_to(
         Some(p) if !p.as_os_str().is_empty() => p,
         _ => Path::new("."),
     };
+    // Perform filesystem & `df` subprocess disk-space checks BEFORE locking the DB mutex.
     std::fs::create_dir_all(parent)?;
     ensure_free_space_for_backup(db_path, parent, min_required_bytes_override)?;
 
@@ -504,9 +505,12 @@ pub(crate) fn backup_sqlite_to(
             "backup destination path must be valid UTF-8",
         ))
     })?;
-    conn.execute("VACUUM INTO ?1", params![dest_str])?;
+    {
+        let conn = conn_mutex.lock().expect("db mutex poisoned");
+        conn.execute("VACUUM INTO ?1", params![dest_str])?;
+    }
 
-    // Durably flush snapshot contents to disk (ADR 0001 #28).
+    // Durably flush snapshot contents to disk outside the DB lock.
     let file = File::open(dest_path)?;
     file.sync_all()?;
     let size_bytes = file.metadata()?.len();
@@ -548,59 +552,61 @@ fn query_cleanup_preview_conn(
             conn.query_row("PRAGMA auto_vacuum;", [], |r| r.get::<_, i64>(0))?,
         );
 
-    let total_jobs: i64 = conn.query_row("SELECT COUNT(*) FROM jobs", [], |r| r.get(0))?;
-    let eligible_sql =
-        format!("SELECT COUNT(*) FROM jobs j WHERE j.scraped_at < ?1 AND NOT {PROTECTED_JOB_SQL}");
-    let eligible_to_delete: i64 =
-        conn.query_row(&eligible_sql, params![cutoff_str], |r| r.get(0))?;
+    let total_jobs: i64 = conn
+        .prepare_cached("SELECT COUNT(*) FROM jobs")?
+        .query_row([], |r| r.get(0))?;
 
-    let protected_sql =
-        format!("SELECT COUNT(*) FROM jobs j WHERE j.scraped_at < ?1 AND {PROTECTED_JOB_SQL}");
-    let protected_old_count: i64 =
-        conn.query_row(&protected_sql, params![cutoff_str], |r| r.get(0))?;
-
-    let protected_bookmarked: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM jobs j WHERE j.scraped_at < ?1 AND j.is_bookmarked = 1",
-        params![cutoff_str],
-        |r| r.get(0),
+    // Compute all 8 old-job counts in ONE single pass over `jobs WHERE scraped_at < ?1`.
+    let mut stmt = conn.prepare_cached(
+        "WITH old_flags AS (
+            SELECT
+                j.is_bookmarked AS b,
+                j.is_applied AS a,
+                (j.notes IS NOT NULL) AS n,
+                EXISTS (
+                    SELECT 1 FROM tracked_jobs t
+                    WHERE t.platform = j.platform AND t.external_id = j.external_id AND t.is_tracked = 1
+                ) AS t,
+                EXISTS (SELECT 1 FROM proposals p WHERE p.job_id = j.id) AS pr,
+                EXISTS (
+                    SELECT 1 FROM drafts d
+                    WHERE d.job_id = j.id AND d.status IN ('draft', 'final', 'queued')
+                ) AS dr
+            FROM jobs j
+            WHERE j.scraped_at < ?1
+        )
+        SELECT
+            COALESCE(SUM(CASE WHEN NOT (b OR a OR n OR t OR pr OR dr) THEN 1 ELSE 0 END), 0),
+            COALESCE(SUM(CASE WHEN (b OR a OR n OR t OR pr OR dr) THEN 1 ELSE 0 END), 0),
+            COALESCE(SUM(CASE WHEN b THEN 1 ELSE 0 END), 0),
+            COALESCE(SUM(CASE WHEN a THEN 1 ELSE 0 END), 0),
+            COALESCE(SUM(CASE WHEN n THEN 1 ELSE 0 END), 0),
+            COALESCE(SUM(CASE WHEN t THEN 1 ELSE 0 END), 0),
+            COALESCE(SUM(CASE WHEN pr THEN 1 ELSE 0 END), 0),
+            COALESCE(SUM(CASE WHEN dr THEN 1 ELSE 0 END), 0)
+        FROM old_flags",
     )?;
-    let protected_applied: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM jobs j WHERE j.scraped_at < ?1 AND j.is_applied = 1",
-        params![cutoff_str],
-        |r| r.get(0),
-    )?;
-    let protected_noted: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM jobs j WHERE j.scraped_at < ?1 AND j.notes IS NOT NULL",
-        params![cutoff_str],
-        |r| r.get(0),
-    )?;
-    let protected_tracked: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM jobs j
-         WHERE j.scraped_at < ?1
-           AND EXISTS (
-               SELECT 1 FROM tracked_jobs t
-               WHERE t.platform = j.platform AND t.external_id = j.external_id AND t.is_tracked = 1
-           )",
-        params![cutoff_str],
-        |r| r.get(0),
-    )?;
-    let protected_proposal_linked: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM jobs j
-         WHERE j.scraped_at < ?1
-           AND EXISTS (SELECT 1 FROM proposals p WHERE p.job_id = j.id)",
-        params![cutoff_str],
-        |r| r.get(0),
-    )?;
-    let protected_active_draft: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM jobs j
-         WHERE j.scraped_at < ?1
-           AND EXISTS (
-               SELECT 1 FROM drafts d
-               WHERE d.job_id = j.id AND d.status IN ('draft', 'final', 'queued')
-           )",
-        params![cutoff_str],
-        |r| r.get(0),
-    )?;
+    let (
+        eligible_to_delete,
+        protected_old_count,
+        protected_bookmarked,
+        protected_applied,
+        protected_noted,
+        protected_tracked,
+        protected_proposal_linked,
+        protected_active_draft,
+    ): (i64, i64, i64, i64, i64, i64, i64, i64) = stmt.query_row(params![cutoff_str], |r| {
+        Ok((
+            r.get(0)?,
+            r.get(1)?,
+            r.get(2)?,
+            r.get(3)?,
+            r.get(4)?,
+            r.get(5)?,
+            r.get(6)?,
+            r.get(7)?,
+        ))
+    })?;
 
     Ok(CleanupPreview {
         cutoff_days,
@@ -793,10 +799,9 @@ impl DesktopStore {
     }
 
     /// Creates a consistent WAL-safe SQLite snapshot at `dest_path` using `VACUUM INTO`,
-    /// after verifying free disk space, and calls `sync_all()` on the created file (#28).
+    /// after verifying free disk space, and calls `sync_all()` on the created file.
     pub fn backup_to(&self, dest_path: impl AsRef<Path>) -> Result<BackupResult, StorageError> {
-        let conn = self.conn.lock().expect("desktop db mutex poisoned");
-        backup_sqlite_to(&conn, &self.path, dest_path.as_ref(), None)
+        backup_with_lock(&self.conn, &self.path, dest_path.as_ref(), None)
     }
 
     /// Same as [`Self::backup_to`] with an explicit required-byte floor (used by disk-space tests).
@@ -805,9 +810,8 @@ impl DesktopStore {
         dest_path: impl AsRef<Path>,
         min_required_bytes: u64,
     ) -> Result<BackupResult, StorageError> {
-        let conn = self.conn.lock().expect("desktop db mutex poisoned");
-        backup_sqlite_to(
-            &conn,
+        backup_with_lock(
+            &self.conn,
             &self.path,
             dest_path.as_ref(),
             Some(min_required_bytes),
@@ -881,10 +885,9 @@ impl DesktopStore {
 
 impl ServerStore {
     /// Creates a consistent WAL-safe SQLite snapshot at `dest_path` using `VACUUM INTO`,
-    /// after verifying free disk space, and calls `sync_all()` on the created file (#28).
+    /// after verifying free disk space, and calls `sync_all()` on the created file.
     pub fn backup_to(&self, dest_path: impl AsRef<Path>) -> Result<BackupResult, StorageError> {
-        let conn = self.conn.lock().expect("server db mutex poisoned");
-        backup_sqlite_to(&conn, &self.path, dest_path.as_ref(), None)
+        backup_with_lock(&self.conn, &self.path, dest_path.as_ref(), None)
     }
 
     /// Same as [`Self::backup_to`] with an explicit required-byte floor (used by disk-space tests).
@@ -893,9 +896,8 @@ impl ServerStore {
         dest_path: impl AsRef<Path>,
         min_required_bytes: u64,
     ) -> Result<BackupResult, StorageError> {
-        let conn = self.conn.lock().expect("server db mutex poisoned");
-        backup_sqlite_to(
-            &conn,
+        backup_with_lock(
+            &self.conn,
             &self.path,
             dest_path.as_ref(),
             Some(min_required_bytes),

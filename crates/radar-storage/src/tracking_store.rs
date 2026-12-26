@@ -123,34 +123,28 @@ pub(crate) fn migrate_desktop_tracking_v8_to_v9(conn: &mut Connection) -> Result
 }
 
 fn row_to_server_tracked_job(r: &rusqlite::Row<'_>) -> rusqlite::Result<TrackedJob> {
-    let plat_str: String = r.get(0)?;
-    let state_str: String = r.get(3)?;
-    let stop_str: Option<String> = r.get(4)?;
-    let updated_raw: String = r.get(14)?;
-    let first_raw: String = r.get(15)?;
-    let snap_json: Option<String> = r.get(16)?;
+    let plat_str = crate::col_str(r, 0)?;
+    let state_str = crate::col_str(r, 3)?;
+    let stop_str = crate::col_opt_str(r, 4)?;
+    let snap_json = crate::col_opt_str(r, 16)?;
     Ok(TrackedJob {
-        platform: Platform::from_str(&plat_str).unwrap_or(Platform::Mostaql),
+        platform: Platform::from_str(plat_str).unwrap_or(Platform::Mostaql),
         external_id: r.get(1)?,
         is_tracked: r.get::<_, i64>(2)? != 0,
-        tracking_state: TrackingState::from_str(&state_str).unwrap_or(TrackingState::Active),
-        stop_reason: stop_str
-            .as_deref()
-            .and_then(|s| TrackStopReason::from_str(s).ok()),
+        tracking_state: TrackingState::from_str(state_str).unwrap_or(TrackingState::Active),
+        stop_reason: stop_str.and_then(|s| TrackStopReason::from_str(s).ok()),
         is_applied: r.get::<_, i64>(5)? != 0,
         manual_retrack_on_closed: r.get::<_, i64>(6)? != 0,
-        next_poll_at: parse_dt(r.get(7)?),
-        last_poll_at: parse_dt(r.get(8)?),
-        last_change_at: parse_dt(r.get(9)?),
-        last_manual_check_at: parse_dt(r.get(10)?),
+        next_poll_at: crate::col_dt(r, 7)?,
+        last_poll_at: crate::col_dt(r, 8)?,
+        last_change_at: crate::col_dt(r, 9)?,
+        last_manual_check_at: crate::col_dt(r, 10)?,
         consecutive_not_found: u32::try_from(r.get::<_, i64>(11)?.max(0)).unwrap_or(0),
         consecutive_poll_failures: u32::try_from(r.get::<_, i64>(12)?.max(0)).unwrap_or(0),
         ownership_epoch: r.get(13)?,
-        client_updated_at: parse_dt(Some(updated_raw)).unwrap_or_else(Utc::now),
-        first_seen_at: parse_dt(Some(first_raw)).unwrap_or_else(Utc::now),
-        latest_snapshot: snap_json
-            .as_deref()
-            .and_then(|s| serde_json::from_str::<TrackedSnapshot>(s).ok()),
+        client_updated_at: crate::col_dt(r, 14)?.unwrap_or_else(Utc::now),
+        first_seen_at: crate::col_dt(r, 15)?.unwrap_or_else(Utc::now),
+        latest_snapshot: snap_json.and_then(|s| serde_json::from_str::<TrackedSnapshot>(s).ok()),
         sync_pending: false,
         has_unread_high_signal: false,
     })
@@ -165,21 +159,20 @@ fn row_to_desktop_tracked_job(r: &rusqlite::Row<'_>) -> rusqlite::Result<Tracked
 
 fn row_to_tracked_event(r: &rusqlite::Row<'_>) -> rusqlite::Result<TrackedEvent> {
     let seq_id: Option<i64> = r.get(0)?;
-    let plat_str: String = r.get(1)?;
-    let kind_str: String = r.get(3)?;
-    let changes_json: String = r.get(4)?;
-    let snap_json: String = r.get(6)?;
-    let rec_raw: String = r.get(7)?;
+    let plat_str = crate::col_str(r, 1)?;
+    let kind_str = crate::col_str(r, 3)?;
+    let changes_json = crate::col_str(r, 4)?;
+    let snap_json = crate::col_str(r, 6)?;
     Ok(TrackedEvent {
         event_seq_id: seq_id.unwrap_or(0),
-        platform: Platform::from_str(&plat_str).unwrap_or(Platform::Mostaql),
+        platform: Platform::from_str(plat_str).unwrap_or(Platform::Mostaql),
         external_id: r.get(2)?,
-        event_kind: TrackedEventKind::from_str(&kind_str).unwrap_or(TrackedEventKind::FieldChanged),
-        changed_fields: serde_json::from_str::<Vec<TrackedFieldChange>>(&changes_json)
+        event_kind: TrackedEventKind::from_str(kind_str).unwrap_or(TrackedEventKind::FieldChanged),
+        changed_fields: serde_json::from_str::<Vec<TrackedFieldChange>>(changes_json)
             .unwrap_or_default(),
         is_high_signal: r.get::<_, i64>(5)? != 0,
-        snapshot: serde_json::from_str::<TrackedSnapshot>(&snap_json).unwrap_or_default(),
-        recorded_at: parse_dt(Some(rec_raw)).unwrap_or_else(Utc::now),
+        snapshot: serde_json::from_str::<TrackedSnapshot>(snap_json).unwrap_or_default(),
+        recorded_at: crate::col_dt(r, 7)?.unwrap_or_else(Utc::now),
         job_title: None,
     })
 }
@@ -205,14 +198,12 @@ fn pruned_through_seq_conn(conn: &Connection) -> Result<i64, StorageError> {
     Ok(val.unwrap_or(0))
 }
 
-fn latest_tracked_event_seq_conn(conn: &Connection) -> Result<i64, StorageError> {
-    let max_ev: i64 = conn.query_row(
-        "SELECT COALESCE(MAX(event_seq_id), 0) FROM tracked_events",
-        [],
-        |r| r.get(0),
-    )?;
+fn latest_and_pruned_seq_conn(conn: &Connection) -> Result<(i64, i64), StorageError> {
     let pruned = pruned_through_seq_conn(conn)?;
-    Ok(max_ev.max(pruned))
+    let max_ev: i64 = conn
+        .prepare_cached("SELECT COALESCE(MAX(event_seq_id), 0) FROM tracked_events")?
+        .query_row([], |r| r.get(0))?;
+    Ok((max_ev.max(pruned), pruned))
 }
 
 fn get_server_tracked_conn(
@@ -337,16 +328,6 @@ impl ServerStore {
         count_active_tracked_conn(&conn)
     }
 
-    pub fn pruned_through_seq(&self) -> Result<i64, StorageError> {
-        let conn = self.conn.lock().expect("server db mutex poisoned");
-        pruned_through_seq_conn(&conn)
-    }
-
-    pub fn latest_tracked_event_seq_id(&self) -> Result<i64, StorageError> {
-        let conn = self.conn.lock().expect("server db mutex poisoned");
-        latest_tracked_event_seq_conn(&conn)
-    }
-
     /// Returns all tracked rows, `latest_seq_id`, `pruned_through_seq`, and `active_count`
     /// under a single mutex lock for `GET /tracked` and `cursor_expired` recovery.
     pub fn list_tracked_snapshot(&self) -> Result<TrackedListResponse, StorageError> {
@@ -364,8 +345,7 @@ impl ServerStore {
             .query_map([], row_to_server_tracked_job)?
             .collect::<Result<Vec<_>, _>>()?;
         let active_count = tracked.iter().filter(|t| t.is_active_watch()).count();
-        let latest_seq_id = latest_tracked_event_seq_conn(&conn)?;
-        let pruned_through_seq = pruned_through_seq_conn(&conn)?;
+        let (latest_seq_id, pruned_through_seq) = latest_and_pruned_seq_conn(&conn)?;
         Ok(TrackedListResponse {
             tracked,
             latest_seq_id,
@@ -710,8 +690,7 @@ impl ServerStore {
         StorageError,
     > {
         let conn = self.conn.lock().expect("server db mutex poisoned");
-        let pruned_through_seq = pruned_through_seq_conn(&conn)?;
-        let latest_seq_id = latest_tracked_event_seq_conn(&conn)?;
+        let (latest_seq_id, pruned_through_seq) = latest_and_pruned_seq_conn(&conn)?;
         if since_seq < pruned_through_seq {
             return Err(StorageError::CursorExpired {
                 pruned_through_seq,
@@ -915,16 +894,6 @@ impl DesktopStore {
     pub fn count_active_tracked(&self) -> Result<usize, StorageError> {
         let conn = self.conn.lock().expect("desktop db mutex poisoned");
         count_active_tracked_conn(&conn)
-    }
-
-    pub fn count_unread_high_signal_tracked(&self) -> Result<usize, StorageError> {
-        let conn = self.conn.lock().expect("desktop db mutex poisoned");
-        let count: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM tracked_jobs WHERE has_unread_high_signal = 1",
-            [],
-            |r| r.get(0),
-        )?;
-        Ok(count.max(0) as usize)
     }
 
     /// Toggles tracking locally, enforcing the 25-active-job cap, persisting `sync_pending`
@@ -1171,33 +1140,45 @@ impl DesktopStore {
         &self,
         limit_per_job: usize,
     ) -> Result<HashMap<String, Vec<TrackedEvent>>, StorageError> {
+        if limit_per_job == 0 {
+            return Ok(HashMap::new());
+        }
         let conn = self.conn.lock().expect("desktop db mutex poisoned");
+        // Filter top-N per `(platform, external_id)` directly in SQL so historical snapshots
+        // beyond `limit_per_job` are never fetched or JSON-deserialized.
         let mut stmt = conn.prepare_cached(
-            "SELECT event_seq_id, platform, external_id, event_kind,
-                    changed_fields_json, is_high_signal, snapshot_json, recorded_at
-             FROM tracked_events e
-             WHERE NOT (
-                 e.event_seq_id IS NULL
-                 AND e.event_kind = 'baseline'
-                 AND EXISTS (
-                     SELECT 1 FROM tracked_events s
-                     WHERE s.platform = e.platform
-                       AND s.external_id = e.external_id
-                       AND s.event_kind = 'baseline'
-                       AND s.event_seq_id IS NOT NULL
+            "WITH ranked AS (
+                 SELECT event_seq_id, platform, external_id, event_kind,
+                        changed_fields_json, is_high_signal, snapshot_json, recorded_at,
+                        local_id,
+                        ROW_NUMBER() OVER (
+                            PARTITION BY platform, external_id
+                            ORDER BY local_id DESC
+                        ) AS rn
+                 FROM tracked_events e
+                 WHERE NOT (
+                     e.event_seq_id IS NULL
+                     AND e.event_kind = 'baseline'
+                     AND EXISTS (
+                         SELECT 1 FROM tracked_events s
+                         WHERE s.platform = e.platform
+                           AND s.external_id = e.external_id
+                           AND s.event_kind = 'baseline'
+                           AND s.event_seq_id IS NOT NULL
+                     )
                  )
              )
-             ORDER BY e.local_id DESC",
+             SELECT event_seq_id, platform, external_id, event_kind,
+                    changed_fields_json, is_high_signal, snapshot_json, recorded_at
+             FROM ranked
+             WHERE rn <= ?1
+             ORDER BY local_id DESC",
         )?;
-        let rows = stmt
-            .query_map([], row_to_tracked_event)?
-            .collect::<Result<Vec<_>, _>>()?;
+        let rows = stmt.query_map(params![limit_per_job as i64], row_to_tracked_event)?;
         let mut map: HashMap<String, Vec<TrackedEvent>> = HashMap::new();
-        for ev in rows {
-            let entry = map.entry(ev.composite_key()).or_default();
-            if entry.len() < limit_per_job {
-                entry.push(ev);
-            }
+        for row in rows {
+            let ev = row?;
+            map.entry(ev.composite_key()).or_default().push(ev);
         }
         Ok(map)
     }

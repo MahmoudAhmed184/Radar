@@ -495,28 +495,26 @@ impl DesktopStore {
         observed_at: DateTime<Utc>,
     ) -> Result<ProposalSyncState, StorageError> {
         let ts = format_utc_secs(truncate_utc_secs(observed_at));
-        {
-            let conn = self.conn.lock().expect("desktop db mutex poisoned");
-            conn.execute(
-                "INSERT OR IGNORE INTO proposal_sync_state (platform, auth_status) VALUES (?1, 'not_connected')",
-                params![platform.as_str()],
-            )?;
-            conn.execute(
-                "UPDATE proposal_sync_state SET
-                    available_bids = COALESCE(?1, available_bids),
-                    active_projects_count = COALESCE(?2, active_projects_count),
-                    quota_fetched_at = ?3,
-                    quota_warning = NULL
-                 WHERE platform = ?4",
-                params![
-                    available_bids.map(i64::from),
-                    active_projects_count.map(i64::from),
-                    ts,
-                    platform.as_str(),
-                ],
-            )?;
-        }
-        self.get_proposal_sync_state(platform)
+        let conn = self.conn.lock().expect("desktop db mutex poisoned");
+        conn.execute(
+            "INSERT OR IGNORE INTO proposal_sync_state (platform, auth_status) VALUES (?1, 'not_connected')",
+            params![platform.as_str()],
+        )?;
+        conn.execute(
+            "UPDATE proposal_sync_state SET
+                available_bids = COALESCE(?1, available_bids),
+                active_projects_count = COALESCE(?2, active_projects_count),
+                quota_fetched_at = ?3,
+                quota_warning = NULL
+             WHERE platform = ?4",
+            params![
+                available_bids.map(i64::from),
+                active_projects_count.map(i64::from),
+                ts,
+                platform.as_str(),
+            ],
+        )?;
+        crate::proposal_store::get_proposal_sync_state_conn(&conn, platform)
     }
 
     /// Counts submitted proposals and prefilled drafts for `platform` in `now`'s `Africa/Cairo`
@@ -532,21 +530,18 @@ impl DesktopStore {
         let start_s = format_utc_secs(start);
         let end_s = format_utc_secs(end);
         let conn = self.conn.lock().expect("desktop db mutex poisoned");
-        let prop_count: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM proposals
-             WHERE platform = ?1 AND submitted_at IS NOT NULL
-               AND submitted_at >= ?2 AND submitted_at < ?3",
-            params![platform.as_str(), start_s, end_s],
-            |r| r.get(0),
-        )?;
-        let prefill_count: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM drafts
-             WHERE platform = ?1 AND status = 'prefilled'
-               AND updated_at >= ?2 AND updated_at < ?3",
-            params![platform.as_str(), start_s, end_s],
-            |r| r.get(0),
-        )?;
-        Ok((prop_count.max(0) + prefill_count.max(0)) as u32)
+        let total: i64 = conn
+            .prepare_cached(
+                "SELECT
+                    (SELECT COUNT(*) FROM proposals
+                     WHERE platform = ?1 AND submitted_at IS NOT NULL
+                       AND submitted_at >= ?2 AND submitted_at < ?3)
+                  + (SELECT COUNT(*) FROM drafts
+                     WHERE platform = ?1 AND status = 'prefilled'
+                       AND updated_at >= ?2 AND updated_at < ?3)",
+            )?
+            .query_row(params![platform.as_str(), start_s, end_s], |r| r.get(0))?;
+        Ok(total.max(0) as u32)
     }
 
     /// Returns the most recent submission or prefill timestamp on `platform` for cooldown enforcement.
@@ -555,23 +550,16 @@ impl DesktopStore {
         platform: Platform,
     ) -> Result<Option<DateTime<Utc>>, StorageError> {
         let conn = self.conn.lock().expect("desktop db mutex poisoned");
-        let latest_prop: Option<String> = conn
-            .query_row(
-                "SELECT MAX(submitted_at) FROM proposals WHERE platform = ?1",
-                params![platform.as_str()],
-                |r| r.get(0),
-            )
-            .optional()?
-            .flatten();
-        let latest_prefill: Option<String> = conn
-            .query_row(
-                "SELECT MAX(updated_at) FROM drafts WHERE platform = ?1 AND status = 'prefilled'",
-                params![platform.as_str()],
-                |r| r.get(0),
-            )
-            .optional()?
-            .flatten();
-        Ok(match (parse_dt(latest_prop), parse_dt(latest_prefill)) {
+        let (latest_prop, latest_prefill): (Option<DateTime<Utc>>, Option<DateTime<Utc>>) = conn
+            .prepare_cached(
+                "SELECT
+                    (SELECT MAX(submitted_at) FROM proposals WHERE platform = ?1),
+                    (SELECT MAX(updated_at) FROM drafts WHERE platform = ?1 AND status = 'prefilled')",
+            )?
+            .query_row(params![platform.as_str()], |r| {
+                Ok((crate::col_dt(r, 0)?, crate::col_dt(r, 1)?))
+            })?;
+        Ok(match (latest_prop, latest_prefill) {
             (Some(a), Some(b)) => Some(a.max(b)),
             (a, b) => a.or(b),
         })
@@ -603,18 +591,30 @@ impl DesktopStore {
         &self,
     ) -> Result<BTreeMap<i64, ApplyDecisionRecord>, StorageError> {
         let conn = self.conn.lock().expect("desktop db mutex poisoned");
-        let mut stmt = conn.prepare(
-            "SELECT id, job_id, rules_version, profile_version, stage1_passed, gate_failures_json,
-                    score, sub_scores_json, decision, rationale, risk_flags_json,
-                    suggested_bid, suggested_days, model_name, evaluated_at
-             FROM apply_decisions
-             ORDER BY evaluated_at DESC, id DESC",
+        // Filter latest decision per `job_id` in SQL so superseded historical rows are never
+        // fetched or JSON-deserialized.
+        let mut stmt = conn.prepare_cached(
+            "WITH ranked AS (
+                 SELECT id, job_id, rules_version, profile_version, stage1_passed,
+                        gate_failures_json, score, sub_scores_json, decision, rationale,
+                        risk_flags_json, suggested_bid, suggested_days, model_name, evaluated_at,
+                        ROW_NUMBER() OVER (
+                            PARTITION BY job_id
+                            ORDER BY evaluated_at DESC, id DESC
+                        ) AS rn
+                 FROM apply_decisions
+             )
+             SELECT id, job_id, rules_version, profile_version, stage1_passed,
+                    gate_failures_json, score, sub_scores_json, decision, rationale,
+                    risk_flags_json, suggested_bid, suggested_days, model_name, evaluated_at
+             FROM ranked
+             WHERE rn = 1",
         )?;
         let rows = stmt.query_map([], row_to_decision)?;
         let mut map = BTreeMap::new();
         for row in rows {
             let rec = row?;
-            map.entry(rec.job_id).or_insert(rec);
+            map.insert(rec.job_id, rec);
         }
         Ok(map)
     }
@@ -634,47 +634,46 @@ impl DesktopStore {
         let evaluated_ts = truncate_utc_secs(rec.evaluated_at);
         let evaluated_str = format_utc_secs(evaluated_ts);
 
-        conn.execute(
-            "INSERT INTO apply_decisions (
-                job_id, rules_version, profile_version, stage1_passed, gate_failures_json,
-                score, sub_scores_json, decision, rationale, risk_flags_json,
-                suggested_bid, suggested_days, model_name, evaluated_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
-             ON CONFLICT(job_id, rules_version, profile_version) DO UPDATE SET
-                stage1_passed = excluded.stage1_passed,
-                gate_failures_json = excluded.gate_failures_json,
-                score = excluded.score,
-                sub_scores_json = excluded.sub_scores_json,
-                decision = excluded.decision,
-                rationale = excluded.rationale,
-                risk_flags_json = excluded.risk_flags_json,
-                suggested_bid = excluded.suggested_bid,
-                suggested_days = excluded.suggested_days,
-                model_name = excluded.model_name,
-                evaluated_at = excluded.evaluated_at",
-            params![
-                rec.job_id,
-                rec.rules_version,
-                rec.profile_version,
-                i64::from(rec.stage1_passed),
-                gate_json,
-                rec.score.map(i64::from),
-                sub_json,
-                rec.decision.as_str(),
-                rec.rationale,
-                risk_json,
-                rec.suggested_bid,
-                rec.suggested_days.map(i64::from),
-                rec.model_name,
-                evaluated_str,
-            ],
-        )?;
-        let id: i64 = conn.query_row(
-            "SELECT id FROM apply_decisions
-             WHERE job_id = ?1 AND rules_version = ?2 AND profile_version = ?3",
-            params![rec.job_id, rec.rules_version, rec.profile_version],
-            |r| r.get(0),
-        )?;
+        let id: i64 = conn
+            .prepare_cached(
+                "INSERT INTO apply_decisions (
+                    job_id, rules_version, profile_version, stage1_passed, gate_failures_json,
+                    score, sub_scores_json, decision, rationale, risk_flags_json,
+                    suggested_bid, suggested_days, model_name, evaluated_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+                 ON CONFLICT(job_id, rules_version, profile_version) DO UPDATE SET
+                    stage1_passed = excluded.stage1_passed,
+                    gate_failures_json = excluded.gate_failures_json,
+                    score = excluded.score,
+                    sub_scores_json = excluded.sub_scores_json,
+                    decision = excluded.decision,
+                    rationale = excluded.rationale,
+                    risk_flags_json = excluded.risk_flags_json,
+                    suggested_bid = excluded.suggested_bid,
+                    suggested_days = excluded.suggested_days,
+                    model_name = excluded.model_name,
+                    evaluated_at = excluded.evaluated_at
+                 RETURNING id",
+            )?
+            .query_row(
+                params![
+                    rec.job_id,
+                    rec.rules_version,
+                    rec.profile_version,
+                    i64::from(rec.stage1_passed),
+                    gate_json,
+                    rec.score.map(i64::from),
+                    sub_json,
+                    rec.decision.as_str(),
+                    rec.rationale,
+                    risk_json,
+                    rec.suggested_bid,
+                    rec.suggested_days.map(i64::from),
+                    rec.model_name,
+                    evaluated_str,
+                ],
+                |r| r.get(0),
+            )?;
         let mut saved = rec.clone();
         saved.id = id;
         saved.evaluated_at = evaluated_ts;
@@ -1018,48 +1017,44 @@ fn row_to_cached_profile(r: &rusqlite::Row<'_>) -> rusqlite::Result<CachedClient
 }
 
 fn row_to_decision(r: &rusqlite::Row<'_>) -> rusqlite::Result<ApplyDecisionRecord> {
-    let gate_json: String = r.get(5)?;
+    let gate_json = crate::col_str(r, 5)?;
     let score: Option<i64> = r.get(6)?;
-    let sub_json: Option<String> = r.get(7)?;
-    let decision_raw: String = r.get(8)?;
-    let risk_json: String = r.get(10)?;
+    let sub_json = crate::col_opt_str(r, 7)?;
+    let decision_raw = crate::col_str(r, 8)?;
+    let risk_json = crate::col_str(r, 10)?;
     let days: Option<i64> = r.get(12)?;
-    let eval_raw: String = r.get(14)?;
     Ok(ApplyDecisionRecord {
         id: r.get(0)?,
         job_id: r.get(1)?,
         rules_version: r.get(2)?,
         profile_version: r.get(3)?,
         stage1_passed: r.get::<_, i64>(4)? != 0,
-        gate_failures: serde_json::from_str::<Vec<Stage1GateFailure>>(&gate_json)
+        gate_failures: serde_json::from_str::<Vec<Stage1GateFailure>>(gate_json)
             .unwrap_or_default(),
         score: score.and_then(|v| u8::try_from(v).ok()),
-        sub_scores: sub_json
-            .as_deref()
-            .and_then(|s| serde_json::from_str::<ScoreSubScores>(s).ok()),
-        decision: ApplyDecisionKind::from_str(&decision_raw).unwrap_or(ApplyDecisionKind::Skip),
+        sub_scores: sub_json.and_then(|s| serde_json::from_str::<ScoreSubScores>(s).ok()),
+        decision: ApplyDecisionKind::from_str(decision_raw).unwrap_or(ApplyDecisionKind::Skip),
         rationale: r.get(9)?,
-        risk_flags: serde_json::from_str(&risk_json).unwrap_or_default(),
+        risk_flags: serde_json::from_str(risk_json).unwrap_or_default(),
         suggested_bid: r.get(11)?,
         suggested_days: days.and_then(|v| u32::try_from(v).ok()),
         model_name: r.get(13)?,
-        evaluated_at: parse_dt(Some(eval_raw)).unwrap_or_else(Utc::now),
+        evaluated_at: crate::col_dt(r, 14)?.unwrap_or_else(Utc::now),
     })
 }
 
 fn row_to_audit_entry(r: &rusqlite::Row<'_>) -> rusqlite::Result<ApplyAuditEntry> {
-    let gate_json: String = r.get(3)?;
+    let gate_json = crate::col_str(r, 3)?;
     let score: Option<i64> = r.get(8)?;
-    let style_json: String = r.get(13)?;
-    let flags_json: String = r.get(14)?;
+    let style_json = crate::col_str(r, 13)?;
+    let flags_json = crate::col_str(r, 14)?;
     let before: Option<i64> = r.get(16)?;
     let after: Option<i64> = r.get(17)?;
-    let occurred_raw: String = r.get(19)?;
     Ok(ApplyAuditEntry {
         id: r.get(0)?,
         job_key: r.get(1)?,
         stage_reached: r.get(2)?,
-        gate_failure_reasons: serde_json::from_str(&gate_json).unwrap_or_default(),
+        gate_failure_reasons: serde_json::from_str(gate_json).unwrap_or_default(),
         client_metrics_snapshot_json: r.get(4)?,
         profile_version: r.get(5)?,
         rules_version: r.get(6)?,
@@ -1069,12 +1064,12 @@ fn row_to_audit_entry(r: &rusqlite::Row<'_>) -> rusqlite::Result<ApplyAuditEntry
         prompt_excerpt: r.get(10)?,
         response_excerpt: r.get(11)?,
         system_prompt_id: r.get(12)?,
-        style_example_ids: serde_json::from_str(&style_json).unwrap_or_default(),
-        linter_flags: serde_json::from_str(&flags_json).unwrap_or_default(),
+        style_example_ids: serde_json::from_str(style_json).unwrap_or_default(),
+        linter_flags: serde_json::from_str(flags_json).unwrap_or_default(),
         action_taken: r.get(15)?,
         credit_balance_before: before.and_then(|v| u32::try_from(v).ok()),
         credit_balance_after: after.and_then(|v| u32::try_from(v).ok()),
         error_code: r.get(18)?,
-        occurred_at: parse_dt(Some(occurred_raw)).unwrap_or_else(Utc::now),
+        occurred_at: crate::col_dt(r, 19)?.unwrap_or_else(Utc::now),
     })
 }
