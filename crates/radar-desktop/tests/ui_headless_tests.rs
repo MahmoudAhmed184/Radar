@@ -4,7 +4,7 @@ use radar_core::{
     ThemeMode, parser_for,
 };
 use radar_desktop::ServerConnectionState;
-use radar_desktop::ui::state::{AppState, SettingsTab, SidebarView, TOAST_TIMEOUT_SECS};
+use radar_desktop::ui::state::{AppState, InboxTab, SettingsTab, SidebarView, TOAST_TIMEOUT_SECS};
 use radar_desktop::ui::theme;
 use radar_desktop::ui::{poll, view};
 use rune::{ChromeInsets, ClockChangeKind, Env, Runtime, TextEdit};
@@ -116,17 +116,24 @@ fn inbox_pills_auto_read_card_actions_undo_and_views() {
     rt.poll = Some(poll);
     rt.frame(0.0);
 
-    // Inbox shows all 4 non-hidden demo jobs by default with no Inbox/Unread/All pills row.
+    // Inbox shows Inbox | Unread pills only (no All pill) and lists all 4 non-hidden demo jobs.
     assert_eq!(rt.state.sidebar_view, SidebarView::Inbox);
-    assert!(!has_elem(&rt, "inbox-pills"));
-    assert!(!has_elem(&rt, "tab-inbox"));
-    assert!(!has_elem(&rt, "tab-unread"));
+    assert_eq!(rt.state.inbox_tab, InboxTab::Inbox);
+    assert!(has_elem(&rt, "inbox-pills"));
+    assert!(has_elem(&rt, "tab-inbox"));
+    assert!(has_elem(&rt, "tab-unread"));
     assert!(!has_elem(&rt, "tab-all"));
     assert_eq!(rt.state.unread_inbox_count, 1);
     assert!(has_elem(&rt, "job-row-1"));
     assert!(has_elem(&rt, "job-row-2"));
     assert!(has_elem(&rt, "job-row-3"));
     assert!(has_elem(&rt, "job-row-4"));
+
+    // Unread pill shows only unread job 2.
+    tap(&mut rt, "tab-unread");
+    assert!(has_elem(&rt, "job-row-2"));
+    assert!(!has_elem(&rt, "job-row-1"));
+    tap(&mut rt, "tab-inbox");
 
     // Clicking a sidebar filter profile filters Inbox without opening the edit modal.
     tap(&mut rt, "filter-row-toggle-1");
@@ -684,9 +691,14 @@ fn sidebar_right_axis_alignment_search_spacing_and_dialog_sizing() {
     rt.frame(0.0);
     rt.frame(1.0 / 60.0);
 
-    // Search bar is present and Inbox pills row is absent.
-    assert!(has_elem(&rt, "job-search-input"));
-    assert!(!has_elem(&rt, "inbox-pills"));
+    // Search bar -> Inbox/Unread pills gap is at least 12px.
+    let search_rect = rect_of(&rt, "job-search-input");
+    let pills_rect = rect_of(&rt, "inbox-pills");
+    let gap = pills_rect[1] - (search_rect[1] + search_rect[3]);
+    assert!(
+        gap >= 12.0,
+        "expected >=12px gap under search bar, got {gap:.2}px"
+    );
 
     // Trailing +, filter ⋯, primary nav counts, and source health dots share one exact vertical axis.
     let center_x = |r: [f32; 4]| r[0] + r[2] * 0.5;

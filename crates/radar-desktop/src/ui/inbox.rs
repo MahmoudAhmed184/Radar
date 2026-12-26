@@ -1,8 +1,9 @@
 use crate::engine::DetailRefreshRoute;
-use crate::ui::state::{AppState, LIST_AT_TOP_THRESHOLD_PX, NoteSaveState, SidebarView};
+use crate::ui::state::{AppState, InboxTab, LIST_AT_TOP_THRESHOLD_PX, NoteSaveState, SidebarView};
 use crate::ui::theme::{
     DETAIL_TITLE, FILTER_LINES, accent_amber, accent_blue, accent_orange, bookmark_icon,
-    danger_color, empty_state, platform_tile, status_dot, success_color, track_icon, warning_color,
+    danger_color, empty_state, platform_tile, status_dot, success_color, tab_pill, track_icon,
+    warning_color,
 };
 use chrono::{DateTime, Utc};
 use radar_core::{
@@ -669,7 +670,28 @@ pub fn view(
         .gap(12.0)
         .child(search_row);
 
-    if s.sidebar_view == SidebarView::Tracked {
+    if s.sidebar_view == SidebarView::Inbox {
+        let pills = row()
+            .key("inbox-pills")
+            .w_full()
+            .gap(6.0)
+            .center_y()
+            .child(tab_pill(
+                "tab-inbox",
+                "Inbox",
+                s.inbox_tab == InboxTab::Inbox,
+                k,
+                |st: &mut AppState| st.set_inbox_tab(InboxTab::Inbox),
+            ))
+            .child(tab_pill(
+                "tab-unread",
+                "Unread",
+                s.inbox_tab == InboxTab::Unread,
+                k,
+                |st: &mut AppState| st.set_inbox_tab(InboxTab::Unread),
+            ));
+        list_top = list_top.child(pills);
+    } else if s.sidebar_view == SidebarView::Tracked {
         let stopped_toggle = Button::new(if s.tracked_show_stopped {
             "Hide stopped"
         } else {
@@ -831,24 +853,31 @@ pub fn view(
                 SidebarView::Notes | SidebarView::Applications | SidebarView::Analytics => {
                     unreachable!("Notes, Applications, and Analytics routed to dedicated views")
                 }
-                SidebarView::Inbox => {
-                    if s.platform_filter.is_some()
-                        || s.active_profile_filter.is_some()
-                        || s.project_type_filter != ProjectTypeFilter::All
-                    {
-                        (
-                            &ic::MAGNIFYING_GLASS,
-                            "No jobs match this view",
-                            "Adjust search, source, type, or filter profile.",
-                        )
-                    } else {
-                        (
-                            &ic::MAGNIFYING_GLASS,
-                            "No jobs yet",
-                            "Scraped listings will appear here.",
-                        )
+                SidebarView::Inbox => match s.inbox_tab {
+                    InboxTab::Unread => (
+                        &ic::CIRCLE_CHECK,
+                        "All caught up",
+                        "No unread jobs right now.",
+                    ),
+                    InboxTab::Inbox => {
+                        if s.platform_filter.is_some()
+                            || s.active_profile_filter.is_some()
+                            || s.project_type_filter != ProjectTypeFilter::All
+                        {
+                            (
+                                &ic::MAGNIFYING_GLASS,
+                                "No jobs match this view",
+                                "Adjust search, source, type, or filter profile.",
+                            )
+                        } else {
+                            (
+                                &ic::MAGNIFYING_GLASS,
+                                "No jobs yet",
+                                "Scraped listings will appear here.",
+                            )
+                        }
                     }
-                }
+                },
             }
         };
         col()

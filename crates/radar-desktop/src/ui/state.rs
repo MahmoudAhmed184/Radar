@@ -251,6 +251,13 @@ pub fn sort_profile_pipeline_rows(rows: &mut [ProfilePipelineRow], col: &str, di
     });
 }
 
+/// Filter pills displayed directly under search on the Inbox view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InboxTab {
+    Inbox,
+    Unread,
+}
+
 /// Two tabs inside the unified Applications sidebar view (`ADR 0001` C9).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ApplicationsTab {
@@ -605,6 +612,7 @@ pub(crate) type BridgeAsyncResultSlot =
 
 pub struct AppState {
     pub sidebar_view: SidebarView,
+    pub inbox_tab: InboxTab,
     pub sidebar: PaneState,
     last_persisted_sidebar_collapsed: AtomicBool,
     pub filters_expanded: bool,
@@ -901,6 +909,7 @@ impl AppState {
 
         Self {
             sidebar_view: SidebarView::Inbox,
+            inbox_tab: InboxTab::Inbox,
             sidebar: PaneState::new(204.0).range(176.0, 290.0),
             last_persisted_sidebar_collapsed: AtomicBool::new(false),
             filters_expanded: true,
@@ -2505,6 +2514,15 @@ impl AppState {
         }
     }
 
+    /// Switches the active Inbox tab (`Inbox` | `Unread`) and flushes any deferred arrivals cleanly (#34).
+    pub fn set_inbox_tab(&mut self, tab: InboxTab) {
+        if !self.flush_active_note() || !self.flush_active_proposal_note() {
+            return;
+        }
+        self.inbox_tab = tab;
+        self.flush_pending_new_jobs();
+    }
+
     /// Toggles the sidebar filter profile for the currently opened view.
     pub fn toggle_profile_filter(&mut self, id: i64) {
         if !self.flush_active_note() || !self.flush_active_proposal_note() {
@@ -3059,7 +3077,12 @@ impl AppState {
             SidebarView::Tracked => self
                 .tracked_for_job(j)
                 .is_some_and(|t| t.is_active_watch() || self.tracked_show_stopped),
-            SidebarView::Inbox | SidebarView::Notes | SidebarView::Analytics => true,
+            SidebarView::Inbox | SidebarView::Notes | SidebarView::Analytics => {
+                match self.inbox_tab {
+                    InboxTab::Inbox => true,
+                    InboxTab::Unread => !j.is_read,
+                }
+            }
         };
         if !view_ok {
             return false;
@@ -3246,6 +3269,11 @@ impl AppState {
         if let Some(results) = &self.search_results {
             return results
                 .iter()
+                .filter(|j| {
+                    self.sidebar_view != SidebarView::Inbox
+                        || self.inbox_tab != InboxTab::Unread
+                        || !j.is_read
+                })
                 .filter(|j| self.matches_project_type(j) && self.matches_profile_filter(j))
                 .collect();
         }
@@ -3664,6 +3692,7 @@ impl AppState {
             NoteEntryRef::Job(jid) => {
                 self.platform_filter = None;
                 self.active_profile_filter = None;
+                self.inbox_tab = InboxTab::Inbox;
                 self.sidebar_view = SidebarView::Inbox;
                 self.select_job(jid);
             }
@@ -4047,6 +4076,7 @@ impl AppState {
             return;
         }
         self.sidebar_view = SidebarView::Inbox;
+        self.inbox_tab = InboxTab::Inbox;
         self.platform_filter = None;
         self.active_profile_filter = None;
         self.settings_open = false;
