@@ -1,10 +1,10 @@
 use crate::{DesktopStore, ServerStore, StorageError, fmt_dt, parse_dt};
 use chrono::{DateTime, Utc};
 use radar_core::{
-    JobDetailData, Platform, TrackStopReason, TrackedEvent, TrackedEventKind, TrackedFieldChange,
-    TrackedJob, TrackedListResponse, TrackedSnapshot, TrackingState, UpsertTrackedRequest,
-    check_track_cap, format_utc_secs, initial_tracking_state, staggered_initial_poll_at,
-    truncate_utc_secs,
+    DetailFetchMeta, JobDetailData, Platform, ServerJob, TrackStopReason, TrackedEvent,
+    TrackedEventKind, TrackedFieldChange, TrackedJob, TrackedListResponse, TrackedSnapshot,
+    TrackingState, UpsertTrackedRequest, check_track_cap, format_utc_secs, initial_tracking_state,
+    staggered_initial_poll_at, truncate_utc_secs,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::HashMap;
@@ -627,14 +627,25 @@ impl ServerStore {
         Ok((Some(existing), false))
     }
 
-    /// Atomically persists a poll transition, appends any `TrackedEvent`, and optionally merges
-    /// fresh detail metadata back into `jobs` non-destructively.
+    /// Atomically persists a poll transition and appends any `TrackedEvent`.
     pub fn record_tracked_poll_result(
         &self,
         updated: &TrackedJob,
         event: Option<&TrackedEvent>,
         _detail: Option<&JobDetailData>,
     ) -> Result<Option<TrackedEvent>, StorageError> {
+        self.record_tracked_poll_result_with_detail(updated, event, None)
+            .map(|(ev, _)| ev)
+    }
+
+    /// Atomically persists a poll transition, appends any `TrackedEvent`, and optionally merges
+    /// fresh detail metadata back into `jobs` within the same transaction.
+    pub fn record_tracked_poll_result_with_detail(
+        &self,
+        updated: &TrackedJob,
+        event: Option<&TrackedEvent>,
+        detail: Option<(&JobDetailData, &DetailFetchMeta)>,
+    ) -> Result<(Option<TrackedEvent>, Option<ServerJob>), StorageError> {
         let mut conn = self.conn.lock().expect("server db mutex poisoned");
         let tx = conn.transaction()?;
         upsert_server_tracked_conn(&tx, updated)?;
@@ -642,19 +653,29 @@ impl ServerStore {
             let mut e = insert_server_tracked_event_conn(&tx, ev)?;
             if e.job_title.is_none() {
                 e.job_title = tx
-                    .query_row(
+                    .prepare_cached(
                         "SELECT title FROM jobs WHERE platform = ?1 AND external_id = ?2",
-                        params![ev.platform.as_str(), ev.external_id],
-                        |r| r.get(0),
-                    )
+                    )?
+                    .query_row(params![ev.platform.as_str(), ev.external_id], |r| r.get(0))
                     .optional()?;
             }
             Some(e)
         } else {
             None
         };
+        let updated_job = if let Some((detail_data, meta)) = detail {
+            crate::server_store::update_job_detail_conn(
+                &tx,
+                updated.platform,
+                &updated.external_id,
+                Some(detail_data),
+                meta,
+            )?
+        } else {
+            None
+        };
         tx.commit()?;
-        Ok(stored_event)
+        Ok((stored_event, updated_job))
     }
 
     /// Persists `last_manual_check_at` right before running a manual Check now poll.

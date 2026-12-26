@@ -180,72 +180,9 @@ impl ServerStore {
     ) -> Result<Option<ServerJob>, StorageError> {
         let mut conn = self.conn.lock().expect("server db mutex poisoned");
         let tx = conn.transaction()?;
-        let Some(mut current) = get_server_job_conn(&tx, platform, external_id)? else {
-            return Ok(None);
-        };
-
-        if let Some(detail) = incoming {
-            merge_detail_non_destructive(&mut current.job, detail.clone());
-        }
-        let detail_fetched_at = if meta.status == DetailFetchStatus::Ready {
-            meta.fetched_at.map(truncate_utc_secs)
-        } else {
-            current.detail_fetched_at
-        };
-        let detail_last_attempt_at = meta
-            .last_attempt_at
-            .map(truncate_utc_secs)
-            .or(current.detail_last_attempt_at);
-        let detail_error = if meta.status == DetailFetchStatus::Ready {
-            None
-        } else {
-            meta.error.clone()
-        };
-        let skills_json = serde_json::to_string(&current.job.skills)?;
-
-        tx.execute(
-            "UPDATE jobs SET
-                description = ?1, budget_min = ?2, budget_max = ?3, currency = ?4,
-                budget_raw = ?5, category = ?6, skills_json = ?7, offers_count = ?8,
-                project_type = ?9, renew_every = ?10, renew_raw = ?11,
-                duration_raw = ?12, duration_days = ?13, project_status = ?14,
-                client_metrics_json = ?15, posted_at = ?16, posted_raw = ?17,
-                detail_status = ?18, detail_fetched_at = ?19,
-                detail_last_attempt_at = ?20, detail_error = ?21
-             WHERE platform = ?22 AND external_id = ?23",
-            params![
-                current.job.description,
-                current.job.budget_min,
-                current.job.budget_max,
-                current.job.currency,
-                current.job.budget_raw,
-                current.job.category,
-                skills_json,
-                current.job.offers_count.map(i64::from),
-                current.job.project_type.map(ProjectType::as_str),
-                current.job.renew_every.map(RenewalPeriod::as_str),
-                current.job.renew_raw,
-                current.job.duration_raw,
-                current.job.duration_days.map(i64::from),
-                current.job.project_status.map(ProjectStatus::as_str),
-                current.job.client_metrics_json,
-                fmt_dt(current.job.posted_at),
-                current.job.posted_raw,
-                meta.status.as_str(),
-                fmt_dt(detail_fetched_at),
-                fmt_dt(detail_last_attempt_at),
-                detail_error,
-                platform.as_str(),
-                external_id,
-            ],
-        )?;
+        let updated = update_job_detail_conn(&tx, platform, external_id, incoming, meta)?;
         tx.commit()?;
-
-        current.detail_status = meta.status;
-        current.detail_fetched_at = detail_fetched_at;
-        current.detail_last_attempt_at = detail_last_attempt_at;
-        current.detail_error = detail_error;
-        Ok(Some(current))
+        Ok(updated)
     }
 
     /// Returns ordered jobs with `seq_id > since_seq`, capped at `limit`.
@@ -343,6 +280,18 @@ impl ServerStore {
     pub fn get_platform_health(&self, platform: Platform) -> Result<PlatformHealth, StorageError> {
         let conn = self.conn.lock().expect("server db mutex poisoned");
         get_platform_health_conn(&conn, platform)
+    }
+
+    /// Reads `ServerConfig` and one platform's `PlatformHealth` under a single mutex lock.
+    pub fn poll_context(
+        &self,
+        platform: Platform,
+    ) -> Result<(ServerConfig, PlatformHealth), StorageError> {
+        let conn = self.conn.lock().expect("server db mutex poisoned");
+        Ok((
+            get_config_conn(&conn)?,
+            get_platform_health_conn(&conn, platform)?,
+        ))
     }
 
     pub fn save_platform_health(&self, h: &PlatformHealth) -> Result<(), StorageError> {
@@ -851,4 +800,78 @@ fn migrate_v0_to_v1(conn: &mut Connection) -> Result<(), StorageError> {
     tx.pragma_update(None, "user_version", 1_i64)?;
     tx.commit()?;
     Ok(())
+}
+
+pub(crate) fn update_job_detail_conn(
+    tx: &Connection,
+    platform: Platform,
+    external_id: &str,
+    incoming: Option<&JobDetailData>,
+    meta: &DetailFetchMeta,
+) -> Result<Option<ServerJob>, StorageError> {
+    let Some(mut current) = get_server_job_conn(tx, platform, external_id)? else {
+        return Ok(None);
+    };
+
+    if let Some(detail) = incoming {
+        merge_detail_non_destructive(&mut current.job, detail.clone());
+    }
+    let detail_fetched_at = if meta.status == DetailFetchStatus::Ready {
+        meta.fetched_at.map(truncate_utc_secs)
+    } else {
+        current.detail_fetched_at
+    };
+    let detail_last_attempt_at = meta
+        .last_attempt_at
+        .map(truncate_utc_secs)
+        .or(current.detail_last_attempt_at);
+    let detail_error = if meta.status == DetailFetchStatus::Ready {
+        None
+    } else {
+        meta.error.clone()
+    };
+    let skills_json = serde_json::to_string(&current.job.skills)?;
+
+    tx.prepare_cached(
+        "UPDATE jobs SET
+            description = ?1, budget_min = ?2, budget_max = ?3, currency = ?4,
+            budget_raw = ?5, category = ?6, skills_json = ?7, offers_count = ?8,
+            project_type = ?9, renew_every = ?10, renew_raw = ?11,
+            duration_raw = ?12, duration_days = ?13, project_status = ?14,
+            client_metrics_json = ?15, posted_at = ?16, posted_raw = ?17,
+            detail_status = ?18, detail_fetched_at = ?19,
+            detail_last_attempt_at = ?20, detail_error = ?21
+         WHERE platform = ?22 AND external_id = ?23",
+    )?
+    .execute(params![
+        current.job.description,
+        current.job.budget_min,
+        current.job.budget_max,
+        current.job.currency,
+        current.job.budget_raw,
+        current.job.category,
+        skills_json,
+        current.job.offers_count.map(i64::from),
+        current.job.project_type.map(ProjectType::as_str),
+        current.job.renew_every.map(RenewalPeriod::as_str),
+        current.job.renew_raw,
+        current.job.duration_raw,
+        current.job.duration_days.map(i64::from),
+        current.job.project_status.map(ProjectStatus::as_str),
+        current.job.client_metrics_json,
+        fmt_dt(current.job.posted_at),
+        current.job.posted_raw,
+        meta.status.as_str(),
+        fmt_dt(detail_fetched_at),
+        fmt_dt(detail_last_attempt_at),
+        detail_error,
+        platform.as_str(),
+        external_id,
+    ])?;
+
+    current.detail_status = meta.status;
+    current.detail_fetched_at = detail_fetched_at;
+    current.detail_last_attempt_at = detail_last_attempt_at;
+    current.detail_error = detail_error;
+    Ok(Some(current))
 }

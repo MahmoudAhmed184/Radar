@@ -11,17 +11,17 @@ use futures_util::Stream;
 use radar_core::{
     BrowserFallback, Clock, CoverageCheckConfig, CursorExpiredPayload, DeleteTrackedRequest,
     DetailFetchMeta, DetailRefreshOutcome, HttpTransport, JobsPage, MoliPriority, Platform,
-    PlatformToggleRequest, PriorityGate, ScheduleUpdateRequest, ScraperEngine, ServerConfig,
-    ServerEvent, TRACKED_EVENT_RETENTION_DAYS, TrackedCheckResponse, TrackedEventsResponse,
-    TrackedJob, TrackedSnapshot, TrackingFetchOutcome, UpsertTrackedRequest,
-    apply_detail_block_to_health, check_detail_refresh_cooldown, check_detail_refresh_deferral,
-    check_tracking_manual_cooldown, evaluate_tracking_age_caps, evaluate_tracking_poll_outcome,
-    is_within_cairo_window, next_jittered_poll_interval, next_tracked_poll_interval,
-    validate_hhmm_pair,
+    PlatformHealth, PlatformToggleRequest, PriorityGate, ScheduleUpdateRequest, ScrapedJob,
+    ScraperEngine, ScraperStore, ServerConfig, ServerEvent, ServerJob,
+    TRACKED_EVENT_RETENTION_DAYS, TrackedCheckResponse, TrackedEventsResponse, TrackedJob,
+    TrackedSnapshot, TrackingFetchOutcome, UpsertTrackedRequest, apply_detail_block_to_health,
+    check_detail_refresh_cooldown, check_detail_refresh_deferral, check_tracking_manual_cooldown,
+    evaluate_tracking_age_caps, evaluate_tracking_poll_outcome, is_within_cairo_window,
+    next_jittered_poll_interval, next_tracked_poll_interval, validate_hhmm_pair,
 };
 use radar_storage::{BACKUP_TEMP_PREFIX, BACKUP_TEMP_SUFFIX, ServerStore, StorageError};
 use serde::Deserialize;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
 use std::io::Read;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -132,14 +132,14 @@ impl AppState {
         self
     }
 
-    pub fn grant_outage_grace(&self, platform: Platform) {
+    fn grant_outage_grace(&self, platform: Platform) {
         self.outage_grace
             .lock()
             .expect("outage_grace mutex")
             .insert(platform);
     }
 
-    pub fn grant_outage_grace_all(&self) {
+    fn grant_outage_grace_all(&self) {
         let mut set = self.outage_grace.lock().expect("outage_grace mutex");
         for p in Platform::ALL {
             set.insert(p);
@@ -161,26 +161,26 @@ impl AppState {
     /// Runs a single scrape cycle for one platform, broadcasting newly inserted jobs (with their
     /// assigned `seq_id`) and health updates/warnings over the SSE channel.
     pub async fn run_poll_once(&self, platform: Platform) -> Result<(), String> {
-        let config = self.store.get_config().map_err(|e| e.to_string())?;
-        let health = self
+        let (config, health) = self
             .store
-            .get_platform_health(platform)
+            .poll_context(platform)
             .map_err(|e| e.to_string())?;
         let engine = ScraperEngine::new(Arc::clone(&self.transport), Arc::clone(&self.clock));
 
-        // Capture latest seq_id before poll so we can fetch assigned seq_ids for newly inserted rows.
-        let before_seq = self.store.latest_seq_id().map_err(|e| e.to_string())?;
         let skip_outage = self.take_outage_grace(platform);
         let coverage_cfg = CoverageCheckConfig {
             configured_poll_interval: Duration::from_secs(45),
             check_outage_gap: !skip_outage,
         };
 
+        // Capture inserted `ServerJob` rows directly during scraping so we broadcast their exact
+        // assigned `seq_id`s without a post-poll `latest_seq_id` + `jobs_since` re-read.
+        let capturing = CapturingServerStore::new(&self.store);
         let result = engine
             .poll_platform_with_coverage(
                 platform,
                 health,
-                &self.store,
+                &capturing,
                 config.is_platform_enabled(platform),
                 config.global_paused,
                 &config.window_start_eet,
@@ -195,16 +195,8 @@ impl AppState {
             self.grant_outage_grace(platform);
         }
 
-        if !result.inserted_jobs.is_empty()
-            && let Ok(newly_persisted) = self
-                .store
-                .jobs_since(before_seq, (result.inserted_jobs.len() * 4).clamp(16, 500))
-        {
-            for sj in newly_persisted {
-                if sj.job.platform == platform {
-                    let _ = self.events_tx.send(ServerEvent::Job { job: Box::new(sj) });
-                }
-            }
+        for sj in capturing.into_inserted() {
+            let _ = self.events_tx.send(ServerEvent::Job { job: Box::new(sj) });
         }
 
         if result.skipped_reason.is_none() || result.warning.is_some() {
@@ -217,14 +209,14 @@ impl AppState {
         Ok(())
     }
 
-    pub fn broadcast_config(&self, config: &ServerConfig) {
+    fn broadcast_config(&self, config: &ServerConfig) {
         let _ = self.events_tx.send(ServerEvent::Config {
             config: config.clone(),
         });
     }
 
     /// Runs a single tracked-project poll cycle and broadcasts any state/event updates over SSE.
-    pub async fn poll_tracked_job(
+    async fn poll_tracked_job(
         &self,
         tracked: &TrackedJob,
         priority: MoliPriority,
@@ -314,27 +306,23 @@ impl AppState {
             next_interval,
         );
 
-        let stored_ev = self
+        let detail_meta = transition
+            .merged_detail
+            .as_ref()
+            .map(|detail| (detail, DetailFetchMeta::ready_at(poll_now)));
+        let (stored_ev, updated_job) = self
             .store
-            .record_tracked_poll_result(
+            .record_tracked_poll_result_with_detail(
                 &transition.updated,
                 transition.event.as_ref(),
-                transition.merged_detail.as_ref(),
+                detail_meta.as_ref().map(|(d, m)| (*d, m)),
             )
             .map_err(|e| e.to_string())?;
 
-        if let Some(detail) = &transition.merged_detail {
-            let meta = DetailFetchMeta::ready_at(poll_now);
-            if let Ok(Some(updated_job)) = self.store.update_job_detail(
-                tracked.platform,
-                &tracked.external_id,
-                Some(detail),
-                &meta,
-            ) {
-                let _ = self.events_tx.send(ServerEvent::Job {
-                    job: Box::new(updated_job),
-                });
-            }
+        if let Some(updated_job) = updated_job {
+            let _ = self.events_tx.send(ServerEvent::Job {
+                job: Box::new(updated_job),
+            });
         }
 
         let _ = self.events_tx.send(ServerEvent::Tracked {
@@ -349,9 +337,11 @@ impl AppState {
     }
 
     /// Runs one pass of the background tracking poll loop for due watches on server-enabled platforms.
-    pub async fn run_tracking_pass_once(&self) -> Result<usize, String> {
-        let config = self.store.get_config().map_err(|e| e.to_string())?;
-        let now = self.clock.now_utc();
+    async fn run_tracking_pass_with_config(
+        &self,
+        config: &ServerConfig,
+        now: chrono::DateTime<Utc>,
+    ) -> Result<usize, String> {
         if config.global_paused
             || !is_within_cairo_window(now, &config.window_start_eet, &config.window_end_eet)
         {
@@ -361,16 +351,23 @@ impl AppState {
             .store
             .list_due_tracked(now, 10)
             .map_err(|e| e.to_string())?;
+        let mut backoff_cache: [Option<bool>; 4] = [None; 4];
         let mut polled = 0usize;
         for tracked in due {
             // Single-owner rule: skip platforms disabled on server (e.g. desktop Local IP fallback).
             if !config.is_platform_enabled(tracked.platform) {
                 continue;
             }
-            // Skip platforms currently backed off.
-            if let Ok(health) = self.store.get_platform_health(tracked.platform)
-                && health.backoff_until.is_some_and(|until| now < until)
-            {
+            // Cache backoff check per platform for this pass instead of querying SQLite per watch.
+            let slot = &mut backoff_cache[platform_idx(tracked.platform)];
+            let backed_off = *slot.get_or_insert_with(|| {
+                self.store
+                    .get_platform_health(tracked.platform)
+                    .ok()
+                    .and_then(|h| h.backoff_until)
+                    .is_some_and(|until| now < until)
+            });
+            if backed_off {
                 continue;
             }
             if let Err(err) = self
@@ -387,6 +384,77 @@ impl AppState {
             polled += 1;
         }
         Ok(polled)
+    }
+}
+
+struct CapturingServerStore<'a> {
+    store: &'a ServerStore,
+    inserted: Mutex<Vec<ServerJob>>,
+}
+
+impl<'a> CapturingServerStore<'a> {
+    fn new(store: &'a ServerStore) -> Self {
+        Self {
+            store,
+            inserted: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn into_inserted(self) -> Vec<ServerJob> {
+        self.inserted.into_inner().unwrap_or_default()
+    }
+}
+
+impl ScraperStore for CapturingServerStore<'_> {
+    fn has_job(&self, platform: Platform, external_id: &str) -> bool {
+        self.store.exists(platform, external_id).unwrap_or(false)
+    }
+
+    fn insert_job(&self, job: &ScrapedJob) -> Result<bool, String> {
+        match self.store.insert_job_if_unseen(job) {
+            Ok(Some(sj)) => {
+                self.inserted
+                    .lock()
+                    .expect("capturing store mutex")
+                    .push(sj);
+                Ok(true)
+            }
+            Ok(None) => Ok(false),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
+    fn insert_job_with_detail(
+        &self,
+        job: &ScrapedJob,
+        detail: &DetailFetchMeta,
+    ) -> Result<bool, String> {
+        match self.store.insert_job_if_unseen_with_detail(job, detail) {
+            Ok(Some(sj)) => {
+                self.inserted
+                    .lock()
+                    .expect("capturing store mutex")
+                    .push(sj);
+                Ok(true)
+            }
+            Ok(None) => Ok(false),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
+    fn save_health(&self, health: &PlatformHealth) -> Result<(), String> {
+        self.store
+            .save_platform_health(health)
+            .map_err(|e| e.to_string())
+    }
+}
+
+fn platform_idx(platform: Platform) -> usize {
+    match platform {
+        Platform::Mostaql => 0,
+        Platform::Khamsat => 1,
+        Platform::Kafiil => 2,
+        Platform::Nafezly => 3,
     }
 }
 
@@ -410,7 +478,8 @@ pub fn spawn_tracking_loop(
                 break;
             }
             let now = state.clock.now_utc();
-            if let Ok(cfg) = state.store.get_config() {
+            let config = state.store.get_config().ok();
+            if let Some(ref cfg) = config {
                 let in_window = !cfg.global_paused
                     && is_within_cairo_window(now, &cfg.window_start_eet, &cfg.window_end_eet);
                 if in_window && !was_in_window {
@@ -430,7 +499,9 @@ pub fn spawn_tracking_loop(
                 last_prune = now;
             }
 
-            if let Err(err) = state.run_tracking_pass_once().await {
+            if let Some(ref cfg) = config
+                && let Err(err) = state.run_tracking_pass_with_config(cfg, now).await
+            {
                 warn!(error = %err, "tracking loop pass error");
             }
 
@@ -569,20 +640,34 @@ async fn sse_events(
         if let Some(since_seq) = last_event_id {
             match state.store.list_tracked_events_since(since_seq, 500) {
                 Ok((events, _latest, _pruned)) => {
-                    for ev in events {
-                        replayed_max_tracked_seq = replayed_max_tracked_seq.max(ev.event_seq_id);
-                        if let Ok(Some(tracked)) =
-                            state.store.get_tracked(ev.platform, &ev.external_id)
-                        {
-                            let payload = ServerEvent::Tracked {
-                                tracked: Box::new(tracked),
-                                event: Some(Box::new(ev.clone())),
-                            };
-                            if let Ok(json) = serde_json::to_string(&payload) {
-                                yield Ok(Event::default()
-                                    .event("tracked")
-                                    .id(ev.event_seq_id.to_string())
-                                    .data(json));
+                    if !events.is_empty() {
+                        // Load tracked watches once instead of N sequential SQLite queries during replay.
+                        let tracked_map: HashMap<(Platform, String), TrackedJob> = state
+                            .store
+                            .list_tracked_snapshot()
+                            .map(|snap| {
+                                snap.tracked
+                                    .into_iter()
+                                    .map(|t| ((t.platform, t.external_id.clone()), t))
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        for ev in events {
+                            let seq_id = ev.event_seq_id;
+                            replayed_max_tracked_seq = replayed_max_tracked_seq.max(seq_id);
+                            if let Some(tracked) =
+                                tracked_map.get(&(ev.platform, ev.external_id.clone()))
+                            {
+                                let payload = ServerEvent::Tracked {
+                                    tracked: Box::new(tracked.clone()),
+                                    event: Some(Box::new(ev)),
+                                };
+                                if let Ok(json) = serde_json::to_string(&payload) {
+                                    yield Ok(Event::default()
+                                        .event("tracked")
+                                        .id(seq_id.to_string())
+                                        .data(json));
+                                }
                             }
                         }
                     }
@@ -698,11 +783,9 @@ async fn put_tracked(
     Path((platform_raw, external_id)): Path<(String, String)>,
     Json(mut body): Json<UpsertTrackedRequest>,
 ) -> Response {
-    let Ok(platform) = Platform::from_str(&platform_raw) else {
-        return api_error(
-            StatusCode::BAD_REQUEST,
-            format!("unknown platform: {platform_raw}"),
-        );
+    let platform = match parse_platform(&platform_raw) {
+        Ok(p) => p,
+        Err(resp) => return resp,
     };
     if body.baseline_snapshot.is_none()
         && let Ok(Some(job)) = state.store.get_job_by_composite_key(platform, &external_id)
@@ -741,11 +824,9 @@ async fn delete_tracked(
     Query(query): Query<DeleteTrackedQuery>,
     body: Option<Json<DeleteTrackedRequest>>,
 ) -> Response {
-    let Ok(platform) = Platform::from_str(&platform_raw) else {
-        return api_error(
-            StatusCode::BAD_REQUEST,
-            format!("unknown platform: {platform_raw}"),
-        );
+    let platform = match parse_platform(&platform_raw) {
+        Ok(p) => p,
+        Err(resp) => return resp,
     };
     let (client_updated_at, ownership_epoch) = if let Some(Json(req)) = body {
         (req.client_updated_at, req.ownership_epoch)
@@ -785,11 +866,9 @@ async fn post_check_tracked(
     State(state): State<Arc<AppState>>,
     Path((platform_raw, external_id)): Path<(String, String)>,
 ) -> Response {
-    let Ok(platform) = Platform::from_str(&platform_raw) else {
-        return api_error(
-            StatusCode::BAD_REQUEST,
-            format!("unknown platform: {platform_raw}"),
-        );
+    let platform = match parse_platform(&platform_raw) {
+        Ok(p) => p,
+        Err(resp) => return resp,
     };
     let tracked = match state.store.get_tracked(platform, &external_id) {
         Ok(Some(t)) => t,
@@ -801,24 +880,13 @@ async fn post_check_tracked(
         }
         Err(err) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
     };
-    let config = match state.store.get_config() {
-        Ok(cfg) => cfg,
+    let (config, health) = match state.store.poll_context(platform) {
+        Ok(ctx) => ctx,
         Err(err) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
     };
     if !config.is_platform_enabled(platform) {
-        return (
-            StatusCode::CONFLICT,
-            Json(serde_json::json!({
-                "error": format!("{} is disabled on the server", platform.display_name()),
-                "reason": "platform_disabled",
-            })),
-        )
-            .into_response();
+        return platform_disabled_response(platform);
     }
-    let health = match state.store.get_platform_health(platform) {
-        Ok(h) => h,
-        Err(err) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
-    };
     let now = state.clock.now_utc();
     if let Err(cooldown) =
         check_tracking_manual_cooldown(tracked.last_manual_check_at, health.backoff_until, now)
@@ -866,11 +934,9 @@ async fn post_acknowledge_gap(
     State(state): State<Arc<AppState>>,
     Path(platform_raw): Path<String>,
 ) -> Response {
-    let Ok(platform) = Platform::from_str(&platform_raw) else {
-        return api_error(
-            StatusCode::BAD_REQUEST,
-            format!("unknown platform: {platform_raw}"),
-        );
+    let platform = match parse_platform(&platform_raw) {
+        Ok(p) => p,
+        Err(resp) => return resp,
     };
     match state.store.acknowledge_coverage_gap(platform) {
         Ok(health) => {
@@ -929,11 +995,9 @@ async fn put_platform_toggle(
     Path(platform_raw): Path<String>,
     Json(body): Json<PlatformToggleRequest>,
 ) -> Response {
-    let Ok(platform) = Platform::from_str(&platform_raw) else {
-        return api_error(
-            StatusCode::BAD_REQUEST,
-            format!("unknown platform: {platform_raw}"),
-        );
+    let platform = match parse_platform(&platform_raw) {
+        Ok(p) => p,
+        Err(resp) => return resp,
     };
     match state.store.set_platform_enabled(platform, body.enabled) {
         Ok(cfg) => {
@@ -951,11 +1015,9 @@ async fn post_refresh_job_detail(
     State(state): State<Arc<AppState>>,
     Path((platform_raw, external_id)): Path<(String, String)>,
 ) -> Response {
-    let Ok(platform) = Platform::from_str(&platform_raw) else {
-        return api_error(
-            StatusCode::BAD_REQUEST,
-            format!("unknown platform: {platform_raw}"),
-        );
+    let platform = match parse_platform(&platform_raw) {
+        Ok(p) => p,
+        Err(resp) => return resp,
     };
     let existing = match state.store.get_job_by_composite_key(platform, &external_id) {
         Ok(Some(job)) => job,
@@ -968,24 +1030,13 @@ async fn post_refresh_job_detail(
         Err(err) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
     };
 
-    let config = match state.store.get_config() {
-        Ok(cfg) => cfg,
+    let (config, mut health) = match state.store.poll_context(platform) {
+        Ok(ctx) => ctx,
         Err(err) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
     };
     if !config.is_platform_enabled(platform) {
-        return (
-            StatusCode::CONFLICT,
-            Json(serde_json::json!({
-                "error": format!("{} is disabled on the server", platform.display_name()),
-                "reason": "platform_disabled",
-            })),
-        )
-            .into_response();
+        return platform_disabled_response(platform);
     }
-    let mut health = match state.store.get_platform_health(platform) {
-        Ok(h) => h,
-        Err(err) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
-    };
     let now = state.clock.now_utc();
     if let Err(cooldown) =
         check_detail_refresh_cooldown(&health, existing.detail_last_attempt_at, now)
@@ -1140,9 +1191,14 @@ async fn post_backup_export(State(state): State<Arc<AppState>>) -> Response {
 
     let store = state.store.clone();
     let backup_path = temp_path.clone();
-    let backup_res = tokio::task::spawn_blocking(move || store.backup_to(&backup_path)).await;
-    let backup = match backup_res {
-        Ok(Ok(info)) => info,
+    let backup_res = tokio::task::spawn_blocking(move || {
+        let info = store.backup_to(&backup_path)?;
+        let file = std::fs::File::open(&backup_path)?;
+        Ok::<_, StorageError>((info, file))
+    })
+    .await;
+    let (backup, mut file) = match backup_res {
+        Ok(Ok(pair)) => pair,
         Ok(Err(err @ StorageError::InsufficientDiskSpace { .. })) => {
             return api_error(StatusCode::INSUFFICIENT_STORAGE, err.to_string());
         }
@@ -1154,48 +1210,37 @@ async fn post_backup_export(State(state): State<Arc<AppState>>) -> Response {
             );
         }
     };
-
-    let file = match std::fs::File::open(&temp_path) {
-        Ok(f) => f,
-        Err(err) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
-    };
     let size_bytes = backup.size_bytes;
 
-    let body_stream = stream! {
-        let _guard = guard;
-        let mut file_opt = Some(file);
+    // Stream chunks from a single blocking reader task (instead of one `spawn_blocking` per 64 KiB)
+    // and drop `guard` before closing `tx` so temp cleanup completes before EOF reaches the client.
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<Vec<u8>, std::io::Error>>(4);
+    tokio::task::spawn_blocking(move || {
+        let mut guard = Some(guard);
         loop {
-            let Some(mut f) = file_opt.take() else {
-                break;
-            };
-            let read_res = tokio::task::spawn_blocking(move || {
-                let mut buf = vec![0u8; BACKUP_STREAM_CHUNK_BYTES];
-                match f.read(&mut buf) {
-                    Ok(n) => {
-                        buf.truncate(n);
-                        Ok((f, buf))
-                    }
-                    Err(e) => Err(e),
-                }
-            })
-            .await;
-            match read_res {
-                Ok(Ok((f, chunk))) => {
-                    if chunk.is_empty() {
+            let mut buf = vec![0u8; BACKUP_STREAM_CHUNK_BYTES];
+            match file.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    buf.truncate(n);
+                    if tx.blocking_send(Ok(buf)).is_err() {
                         break;
                     }
-                    file_opt = Some(f);
-                    yield Ok::<Vec<u8>, std::io::Error>(chunk);
-                }
-                Ok(Err(err)) => {
-                    yield Err(err);
-                    break;
                 }
                 Err(err) => {
-                    yield Err(std::io::Error::other(err.to_string()));
+                    let _ = tx.blocking_send(Err(err));
                     break;
                 }
             }
+        }
+        drop(file);
+        drop(guard.take());
+        drop(tx);
+    });
+
+    let body_stream = stream! {
+        while let Some(item) = rx.recv().await {
+            yield item;
         }
     };
 
@@ -1229,6 +1274,22 @@ fn throttled_response(message: String, reason: &str, retry_after_secs: u64) -> R
         resp.headers_mut().insert(header::RETRY_AFTER, val);
     }
     resp
+}
+
+fn parse_platform(raw: &str) -> Result<Platform, Response> {
+    Platform::from_str(raw)
+        .map_err(|_| api_error(StatusCode::BAD_REQUEST, format!("unknown platform: {raw}")))
+}
+
+fn platform_disabled_response(platform: Platform) -> Response {
+    (
+        StatusCode::CONFLICT,
+        Json(serde_json::json!({
+            "error": format!("{} is disabled on the server", platform.display_name()),
+            "reason": "platform_disabled",
+        })),
+    )
+        .into_response()
 }
 
 fn api_error(status: StatusCode, message: String) -> Response {
