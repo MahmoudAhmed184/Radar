@@ -1638,16 +1638,7 @@ pub fn view(
                     .build(k)
                     .key(format!("draft-regenerate-{did}"))
             };
-            top_bar = top_bar.child(spacer()).child(regen_btn).child(
-                Button::new("Prefill")
-                    .icon(&ic::CIRCLE_CHECK)
-                    .variant(ButtonVariant::Contrast)
-                    .control_size(ControlSize::Small)
-                    .disabled(!prefill_enabled)
-                    .on_press(move |st: &mut AppState| st.prefill_draft_in_browser(did))
-                    .build(k)
-                    .key(format!("draft-prefill-{did}")),
-            );
+            top_bar = top_bar.child(spacer()).child(regen_btn);
             if let Some(jid) = job_id {
                 top_bar = top_bar.child(
                     IconButton::new(&ic::PENCIL_LINE)
@@ -1660,6 +1651,16 @@ pub fn view(
                         .key(format!("draft-open-{did}")),
                 );
             }
+            top_bar = top_bar.child(
+                Button::new("Prefill")
+                    .icon(&ic::CIRCLE_CHECK)
+                    .variant(ButtonVariant::Contrast)
+                    .control_size(ControlSize::Small)
+                    .disabled(!prefill_enabled)
+                    .on_press(move |st: &mut AppState| st.prefill_draft_in_browser(did))
+                    .build(k)
+                    .key(format!("draft-prefill-{did}")),
+            );
 
             let meta_strip = kpi_strip(
                 "draft-meta-strip",
