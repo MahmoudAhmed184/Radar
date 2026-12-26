@@ -265,64 +265,15 @@ fn compute_delivery_days(
     }
 }
 
-/// Centralized platform capability gate for Prefill (`#19`, ADR 0001 C5).
-///
-/// Every entry point (reading pane button, `A` shortcut, command palette, and notification
-/// action builder) must route through [`prefill_capability`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PrefillCapability {
-    Enabled,
-    Disabled { reason: &'static str },
-}
-
-impl PrefillCapability {
-    pub fn is_enabled(self) -> bool {
-        matches!(self, PrefillCapability::Enabled)
-    }
-
-    pub fn disabled_reason(self) -> Option<&'static str> {
-        match self {
-            PrefillCapability::Enabled => None,
-            PrefillCapability::Disabled { reason } => Some(reason),
-        }
-    }
-}
-
-/// Returns whether Prefill is enabled for `platform`.
-/// All four marketplaces (`mostaql`, `khamsat`, `nafezly`, `kafiil`) are enabled.
-pub fn prefill_capability(platform: Platform) -> PrefillCapability {
-    match platform {
-        Platform::Mostaql | Platform::Khamsat | Platform::Nafezly | Platform::Kafiil => {
-            PrefillCapability::Enabled
-        }
-    }
-}
-
-/// Convenience boolean wrapper around [`prefill_capability`].
-pub fn is_prefill_supported(platform: Platform) -> bool {
-    prefill_capability(platform).is_enabled()
-}
-
-/// D-Bus / `rune-notify` action ID for the matched job notification Prefill button (`#16`).
+/// D-Bus / `rune-notify` action ID for the matched job notification Prefill button.
 pub const PREFILL_NOTIFICATION_ACTION_ID: &str = "prefill";
 
-/// Human-readable button label for the matched job notification Prefill action (`#16`).
+/// Human-readable button label for the matched job notification Prefill action.
 pub const PREFILL_NOTIFICATION_ACTION_LABEL: &str = "Prefill";
 
-/// Returns whether a matched job notification should attach the Prefill action button (`#16`,
-/// ADR 0001 C5). Reuses `#19`'s centralized platform capability gate and HTTPS URL allowlist.
+/// Returns whether a matched job notification should attach the Prefill action button.
 pub fn should_attach_prefill_notification_action(job: &ScrapedJob) -> bool {
-    is_prefill_supported(job.platform) && validate_prefill_url(job.platform, &job.url).is_ok()
-}
-
-/// Exact HTTPS `Host::Domain` allowlist for Prefill dispatch (`#19`).
-pub fn prefill_allowed_host(platform: Platform) -> Option<&'static str> {
-    match platform {
-        Platform::Mostaql => Some("mostaql.com"),
-        Platform::Khamsat => Some("khamsat.com"),
-        Platform::Nafezly => Some("nafezly.com"),
-        Platform::Kafiil => Some("kafiil.com"),
-    }
+    validate_prefill_url(job.platform, &job.url).is_ok()
 }
 
 /// Static plain-text proposal template stored in `default_templates` (`#19`, ADR 0001 C3).
@@ -449,13 +400,7 @@ pub enum PrefillError {
 /// - exact `Host::Domain` match against the platform allowlist (no IP literals or subdomains)
 /// - strips any URL fragment
 pub fn validate_prefill_url(platform: Platform, raw_url: &str) -> Result<String, PrefillError> {
-    let allowed_host = prefill_allowed_host(platform).ok_or_else(|| {
-        PrefillError::UnsupportedPlatform(
-            prefill_capability(platform)
-                .disabled_reason()
-                .unwrap_or("Platform does not support Prefill."),
-        )
-    })?;
+    let allowed_host = platform.host();
 
     let trimmed = raw_url.trim();
     if trimmed.is_empty() {
@@ -545,9 +490,6 @@ impl PrefillRequest {
         now: DateTime<Utc>,
         request_id: String,
     ) -> Result<Self, PrefillError> {
-        if let PrefillCapability::Disabled { reason } = prefill_capability(job.platform) {
-            return Err(PrefillError::UnsupportedPlatform(reason));
-        }
         let external_job_id = job.external_id.trim();
         if external_job_id.is_empty() {
             return Err(PrefillError::EmptyExternalJobId);
@@ -629,14 +571,6 @@ mod tests {
             posted_at: None,
             posted_raw: None,
             scraped_at: Utc.with_ymd_and_hms(2026, 12, 25, 10, 0, 0).unwrap(),
-        }
-    }
-
-    #[test]
-    fn capability_gate_enables_all_four_platforms() {
-        for platform in Platform::ALL {
-            assert!(is_prefill_supported(platform));
-            assert_eq!(prefill_capability(platform).disabled_reason(), None);
         }
     }
 

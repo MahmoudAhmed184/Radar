@@ -13,8 +13,6 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 /// Errors raised across the outbound HTTP transport seam.
 #[derive(Debug, Error, Clone)]
 pub enum TransportError {
-    #[error("invalid URL: {0}")]
-    InvalidUrl(String),
     #[error("request timed out after {0:?}")]
     Timeout(Duration),
     #[error("network failure: {0}")]
@@ -185,9 +183,6 @@ pub trait NotificationTraySink: Send + Sync {
         _job_url: Option<&str>,
     ) -> Result<(), String> {
         Ok(())
-    }
-    fn notification_capabilities(&self) -> Vec<String> {
-        Vec::new()
     }
     fn notify_test(&self) -> Result<(), String>;
     fn set_unread_badge(&self, count: u32);

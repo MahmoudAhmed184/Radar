@@ -290,18 +290,12 @@ pub struct ApplicationsSummary {
     pub counts: BTreeMap<String, usize>,
 }
 
-fn platform_expected_host(platform: Platform) -> &'static str {
-    match platform {
-        Platform::Mostaql => "mostaql.com",
-        Platform::Khamsat => "khamsat.com",
-        Platform::Nafezly => "nafezly.com",
-        Platform::Kafiil => "kafiil.com",
-    }
-}
-
 fn host_matches_platform(host: &str, expected: &str) -> bool {
-    let h = host.trim().to_ascii_lowercase();
-    h == expected || h == format!("www.{expected}")
+    let h = host.trim();
+    h.eq_ignore_ascii_case(expected)
+        || (h.len() == expected.len() + 4
+            && h[..4].eq_ignore_ascii_case("www.")
+            && h[4..].eq_ignore_ascii_case(expected))
 }
 
 fn is_create_project_path(path: &str) -> bool {
@@ -335,7 +329,7 @@ pub fn extract_job_id_from_url(platform: Platform, raw_url: &str) -> Option<Stri
             return None;
         }
         let host = parsed.host_str()?;
-        if !host_matches_platform(host, platform_expected_host(platform)) {
+        if !host_matches_platform(host, platform.host()) {
             return None;
         }
         let p = parsed.path();

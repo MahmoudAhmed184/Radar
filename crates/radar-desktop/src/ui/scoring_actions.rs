@@ -4,9 +4,8 @@ use chrono::{Duration, Utc};
 use radar_core::{
     ApplyAuditEntry, ApplyDecisionKind, ApplyDecisionRecord, ApplyPolicy, ClientMetrics,
     DraftStatus, ExecutionMode, FreelancerProfile, GeminiLlmClient, LinterFlag, PREFILL_TTL_SECS,
-    Platform, PrefillCapability, PrefillFormLimits, PrefillRequest, ProposalDraft,
-    compute_prefill_numbers, generate_uuid_v4, lint_proposal_draft, prefill_capability,
-    truncate_utc_secs,
+    Platform, PrefillFormLimits, PrefillRequest, ProposalDraft, compute_prefill_numbers,
+    generate_uuid_v4, lint_proposal_draft, truncate_utc_secs,
 };
 use radar_storage::DraftSaveOutcome;
 use rune::TextEdit;
@@ -790,10 +789,6 @@ impl AppState {
         let Some(draft) = self.all_drafts.iter().find(|d| d.id == draft_id).cloned() else {
             return;
         };
-        if let PrefillCapability::Disabled { reason } = prefill_capability(draft.platform) {
-            self.push_toast(reason, None);
-            return;
-        }
         let Some(job) = draft
             .job_id
             .and_then(|jid| self.jobs.iter().find(|j| j.id == jid))

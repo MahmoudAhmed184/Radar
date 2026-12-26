@@ -5,10 +5,10 @@ use crate::ui::theme::{
 };
 use chrono::{Duration, Utc};
 use radar_core::{
-    DEFAULT_TEMPLATE_MAX_CHARS, DraftStatus, ExecutionMode, PREFILL_TTL_SECS, PrefillCapability,
-    PrefillFormLimits, PrefillNumbers, PrefillRequest, ResolvedDefaultTemplate,
-    TemplateMatchReason, compute_prefill_numbers, generate_uuid_v4, job_category_lookup_keys,
-    normalize_template_category, prefill_capability, validate_prefill_url,
+    DEFAULT_TEMPLATE_MAX_CHARS, DraftStatus, ExecutionMode, PREFILL_TTL_SECS, PrefillFormLimits,
+    PrefillNumbers, PrefillRequest, ResolvedDefaultTemplate, TemplateMatchReason,
+    compute_prefill_numbers, generate_uuid_v4, job_category_lookup_keys,
+    normalize_template_category, validate_prefill_url,
 };
 use radar_storage::{QueuePrefillDraftParams, QueuePrefillResult};
 use rune::{Direction, El, ScrollSpec, col, el, icon, row, spacer, text};
@@ -81,53 +81,36 @@ pub fn resolve_template_in_memory(
         })
 }
 
-/// Renders the **Prefill** split button placed in the Inbox reading pane top bar (`#19`, ADR 0001).
+/// Renders the **Prefill** split button placed in the Inbox reading pane top bar.
 pub fn split_button(
     s: &AppState,
     job_id: i64,
-    platform: radar_core::Platform,
+    _platform: radar_core::Platform,
     k: &Kit,
     layer: &mut Vec<El>,
 ) -> El {
-    let cap = prefill_capability(platform);
-    let enabled = cap.is_enabled();
-    let disabled_reason = cap.disabled_reason();
+    let palette = SplitButtonPalette::success(k, true);
 
-    let palette = SplitButtonPalette::success(k, enabled);
-
-    let mut main_btn = Button::new("Prefill")
+    let main_el = Button::new("Prefill")
         .icon(&ic::CIRCLE_CHECK)
         .variant(ButtonVariant::Ghost)
         .control_size(ControlSize::Regular)
         .skin_with(move |skin| apply_split_segment_skin(skin, palette))
-        .disabled(!enabled)
-        .on_press(move |st: &mut AppState| st.trigger_prefill(job_id));
-    if let Some(reason) = disabled_reason {
-        main_btn = main_btn.help(reason);
-    }
-    let main_el = main_btn
+        .on_press(move |st: &mut AppState| st.trigger_prefill(job_id))
         .build(k)
         .key("prefill-btn")
-        .label(if let Some(reason) = disabled_reason {
-            format!("Prefill unavailable: {reason}")
-        } else {
-            "Prefill".to_string()
-        })
+        .label("Prefill")
         .radius(0.0);
 
     let menu_open = s.prefill_menu_open;
-    let mut chev_btn = Button::new("")
+    let chev_el = Button::new("")
         .icon(&ic::CHEVRON_DOWN)
         .variant(ButtonVariant::Ghost)
         .control_size(ControlSize::Regular)
         .skin_with(move |skin| apply_split_segment_skin(skin, palette))
         .on_press(move |st: &mut AppState| {
             st.prefill_menu_open = !st.prefill_menu_open;
-        });
-    if let Some(reason) = disabled_reason {
-        chev_btn = chev_btn.help(reason);
-    }
-    let chev_el = chev_btn
+        })
         .build(k)
         .key("prefill-menu-btn")
         .label("Prefill options")
@@ -136,9 +119,11 @@ pub fn split_button(
         .px(0.0)
         .radius(0.0);
 
-    let mut menu_body = col().key("prefill-menu-list").w_full().gap(2.0);
-    if enabled {
-        menu_body = menu_body
+    if menu_open {
+        let menu_body = col()
+            .key("prefill-menu-list")
+            .w_full()
+            .gap(2.0)
             .child(split_menu_item(
                 "prefill-menu-preview",
                 "Preview template…",
@@ -149,42 +134,33 @@ pub fn split_button(
                     st.open_prefill_preview(job_id);
                 },
             ))
-            .child(el().py(2.0).child(Divider::horizontal().build(k)));
-    } else if let Some(reason) = disabled_reason {
-        menu_body = menu_body.child(
-            text(reason)
-                .key("prefill-menu-disabled-reason")
-                .font(k.ty.small)
-                .color(k.c.text_faint)
-                .px(8.0)
-                .py(6.0),
-        );
-    }
-    menu_body = menu_body.child(split_menu_item(
-        "prefill-menu-manage",
-        "Manage templates…",
-        &ic::SLIDERS,
-        k,
-        |st: &mut AppState| {
-            st.prefill_menu_open = false;
-            st.open_settings(SettingsTab::Prefill);
-        },
-    ));
+            .child(el().py(2.0).child(Divider::horizontal().build(k)))
+            .child(split_menu_item(
+                "prefill-menu-manage",
+                "Manage templates…",
+                &ic::SLIDERS,
+                k,
+                |st: &mut AppState| {
+                    st.prefill_menu_open = false;
+                    st.open_settings(SettingsTab::Prefill);
+                },
+            ));
 
-    Popover::new("prefill-menu")
-        .open(menu_open)
-        .anchor_key("prefill-split")
-        .placement(Placement::BottomEnd)
-        .gutter(4.0)
-        .padding(4.0)
-        .min_width(188.0)
-        .max_width(280.0)
-        .label("Prefill options")
-        .close_on_escape(true)
-        .exclude_dismiss_key("prefill-menu-btn")
-        .on_close(|st: &mut AppState| st.prefill_menu_open = false)
-        .child(menu_body)
-        .build_overlay(k, layer);
+        Popover::new("prefill-menu")
+            .open(true)
+            .anchor_key("prefill-split")
+            .placement(Placement::BottomEnd)
+            .gutter(4.0)
+            .padding(4.0)
+            .min_width(188.0)
+            .max_width(280.0)
+            .label("Prefill options")
+            .close_on_escape(true)
+            .exclude_dismiss_key("prefill-menu-btn")
+            .on_close(|st: &mut AppState| st.prefill_menu_open = false)
+            .child(menu_body)
+            .build_overlay(k, layer);
+    }
 
     split_button_shell(
         "prefill-split",
@@ -506,10 +482,6 @@ impl AppState {
         let Some(job) = self.jobs.iter().find(|j| j.id == job_id).cloned() else {
             return;
         };
-        if let PrefillCapability::Disabled { reason } = prefill_capability(job.job.platform) {
-            self.push_toast(reason, None);
-            return;
-        }
         let Some(resolved) =
             self.resolve_template_for_job_state(job.job.platform, job.job.category.as_deref())
         else {
@@ -568,12 +540,7 @@ impl AppState {
         let Some(job) = self.jobs.iter().find(|j| j.id == job_id).cloned() else {
             return;
         };
-        // 1. Single centralized platform capability gate.
-        if let PrefillCapability::Disabled { reason } = prefill_capability(job.job.platform) {
-            self.push_toast(reason, None);
-            return;
-        }
-        // 2. Confirm before queueing on a job already in Applications (`is_applied == true`).
+        // 1. Confirm before queueing on a job already in Applications (`is_applied == true`).
         if job.is_applied && !skip_already_applied_confirm {
             self.prefill_already_applied = Some(PrefillAlreadyAppliedDialog {
                 job_id: job.id,

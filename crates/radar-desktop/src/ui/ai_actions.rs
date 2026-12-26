@@ -11,9 +11,8 @@ use radar_core::{
     MAX_STYLE_EXAMPLES, PREFILL_TTL_SECS, Platform, PrefillFormLimits, PrefillRequest,
     ProposalDraft, ProposalOutcome, ProposalRecord, ProposalStatus, ProposalSyncOutcome,
     ProposalSyncState, build_bridge_prompt, compute_prefill_numbers, generate_uuid_v4,
-    generate_with_gemini, prefill_capability, render_prompt_with_examples_and_persona,
-    select_style_examples, test_gemini_connection_with_base, truncate_utc_secs,
-    validate_custom_base_url,
+    generate_with_gemini, render_prompt_with_examples_and_persona, select_style_examples,
+    test_gemini_connection_with_base, truncate_utc_secs, validate_custom_base_url,
 };
 use radar_storage::normalize_note;
 use rune::TextEdit;
@@ -459,7 +458,7 @@ impl AppState {
     /// Saves the unified Propose draft (proposal text, bid, delivery days) and dispatches
     /// it to the companion browser extension for prefill. Manual submit stays required.
     pub fn prefill_from_composer(&mut self) {
-        let (job_id, platform, body_text, bid_raw, days_raw) = match self.composer.as_ref() {
+        let (job_id, _platform, body_text, bid_raw, days_raw) = match self.composer.as_ref() {
             Some(c) => (
                 c.job_id,
                 c.platform,
@@ -487,10 +486,6 @@ impl AppState {
                 return;
             }
         };
-        if let radar_core::PrefillCapability::Disabled { reason } = prefill_capability(platform) {
-            self.push_toast(reason, None);
-            return;
-        }
         let Some(job) = self.jobs.iter().find(|j| j.id == job_id).cloned() else {
             self.push_toast("Job not found in local archive.", None);
             return;

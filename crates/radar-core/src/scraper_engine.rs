@@ -281,14 +281,7 @@ impl ScraperEngine {
         }
     }
 
-    /// Runs a single Stage 2 detail fetch for an existing job using the configured
-    /// `HttpTransport`, `Clock`, and platform parser (#29). Raw HTML is discarded immediately.
-    pub async fn fetch_job_detail(&self, platform: Platform, url: &str) -> DetailRefreshOutcome {
-        self.fetch_job_detail_with_priority(platform, url, MoliPriority::CheckNow)
-            .await
-    }
-
-    /// Runs a single Stage 2 detail fetch with explicit `moli` priority tier (#18, #29).
+    /// Runs a single Stage 2 detail fetch with explicit `moli` priority tier.
     pub async fn fetch_job_detail_with_priority(
         &self,
         platform: Platform,

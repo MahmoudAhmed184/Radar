@@ -268,11 +268,6 @@ impl BrowserFallback {
         self
     }
 
-    /// Returns a handle to the underlying priority gate.
-    pub fn priority_gate(&self) -> PriorityGate {
-        self.launch_gate.clone()
-    }
-
     /// Builds the fallback from server environment:
     /// - `RADAR_BROWSER_FALLBACK=0|false|off|disabled` disables the fallback.
     /// - `RADAR_MOLI_PATH` overrides the Moli executable path (defaults to `moli` on `PATH`).

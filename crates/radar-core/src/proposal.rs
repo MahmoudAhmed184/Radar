@@ -267,14 +267,6 @@ impl BridgeTarget {
             BridgeTarget::Gemini => "https://gemini.google.com/app",
         }
     }
-
-    pub fn host(self) -> &'static str {
-        match self {
-            BridgeTarget::Claude => "claude.ai",
-            BridgeTarget::Chatgpt => "chatgpt.com",
-            BridgeTarget::Gemini => "gemini.google.com",
-        }
-    }
 }
 
 impl FromStr for BridgeTarget {

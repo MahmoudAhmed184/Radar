@@ -9,7 +9,6 @@ use radar_core::{
     BRIDGE_AUTH_TIMEOUT_SECS, BRIDGE_CLOSE_AUTH_FAILED, BRIDGE_CLOSE_DISPLACED,
     BRIDGE_KEEPALIVE_SECS, BRIDGE_PROTOCOL_VERSION, BridgeCommandKind, BridgeMessage, BridgeTarget,
     Platform, constant_time_eq, is_allowed_auth_fetch, is_allowed_extension_origin,
-    is_loopback_bind,
 };
 use radar_storage::DesktopStore;
 use std::collections::HashMap;
@@ -227,7 +226,7 @@ impl BridgeServer {
     /// Binds a TCP listener strictly on a loopback address. Non-loopback IPs are refused,
     /// and occupied ports return an explicit error (no random fallback port).
     pub async fn bind_loopback(ip: IpAddr, port: u16) -> Result<TcpListener, String> {
-        if !is_loopback_bind(ip) {
+        if !ip.is_loopback() {
             return Err(format!(
                 "Refusing non-loopback bridge bind address {ip}; only 127.0.0.1 or ::1 is permitted."
             ));
@@ -280,7 +279,7 @@ impl BridgeServer {
         let local_addr = listener
             .local_addr()
             .map_err(|e| format!("Failed to read bound address: {e}"))?;
-        if !is_loopback_bind(local_addr.ip()) {
+        if !local_addr.ip().is_loopback() {
             return Err("Refusing to serve bridge on non-loopback listener".into());
         }
 

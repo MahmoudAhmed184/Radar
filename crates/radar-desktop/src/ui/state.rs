@@ -2047,14 +2047,8 @@ impl AppState {
         true
     }
 
-    /// Returns the Stage 2 detail refresh routing decision for `platform` under current mode (#29).
+    /// Returns the Stage 2 detail refresh routing decision for `platform` under current mode.
     pub fn detail_refresh_route(&self, platform: Platform) -> DetailRefreshRoute {
-        if !platform.supports_detail_refresh() {
-            return DetailRefreshRoute::Unsupported(format!(
-                "Detail refresh is unsupported for {}",
-                platform.display_name()
-            ));
-        }
         let local_ip = self
             .local_scrapers
             .iter()

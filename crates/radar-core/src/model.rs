@@ -251,10 +251,6 @@ impl<T> MetricValue<T> {
         matches!(self, MetricValue::Missing)
     }
 
-    pub fn is_not_calculated(&self) -> bool {
-        matches!(self, MetricValue::NotCalculated)
-    }
-
     pub fn as_value(&self) -> Option<&T> {
         match self {
             MetricValue::Value(v) => Some(v),
@@ -431,14 +427,6 @@ impl Platform {
             Platform::Nafezly => "nafezly.com",
             Platform::Kafiil => "kafiil.com",
         }
-    }
-
-    /// Whether Stage 2 detail page fetching is supported for this marketplace (#29).
-    pub fn supports_detail_refresh(self) -> bool {
-        matches!(
-            self,
-            Platform::Mostaql | Platform::Khamsat | Platform::Nafezly | Platform::Kafiil
-        )
     }
 }
 
@@ -896,15 +884,6 @@ impl DetailFetchMeta {
             error: Some(reason.into()),
         }
     }
-
-    pub fn unsupported() -> Self {
-        Self {
-            status: DetailFetchStatus::Unsupported,
-            fetched_at: None,
-            last_attempt_at: None,
-            error: None,
-        }
-    }
 }
 
 /// Per-job minimum cooldown between manual Stage 2 detail refresh attempts (#29).
@@ -948,26 +927,24 @@ pub struct RefreshCooldown {
     pub retry_after_secs: u64,
 }
 
-/// Enforces both per-platform `health.backoff_until` (including `Retry-After`) and the
-/// 60-second per-job cooldown before issuing any outbound Stage 2 request (#29).
-/// When both guards are active, returns whichever wait duration is longer.
-pub fn check_detail_refresh_cooldown(
-    health: &PlatformHealth,
-    detail_last_attempt_at: Option<DateTime<Utc>>,
+/// Shared per-job cooldown + platform backoff guard. When both are active, returns the longer wait.
+pub fn check_cooldown(
+    last_attempt_at: Option<DateTime<Utc>>,
+    backoff_until: Option<DateTime<Utc>>,
     now: DateTime<Utc>,
+    cooldown_secs: u64,
 ) -> Result<(), RefreshCooldown> {
     let ceil_secs = |remaining: chrono::Duration| -> u64 {
         let ms = remaining.num_milliseconds().max(1) as u64;
         ms.div_ceil(1000)
     };
 
-    let platform_wait = health
-        .backoff_until
+    let platform_wait = backoff_until
         .filter(|until| now < *until)
         .map(|until| ceil_secs(until - now));
 
-    let job_wait = detail_last_attempt_at
-        .map(|last| last + chrono::Duration::seconds(DETAIL_REFRESH_COOLDOWN_SECS as i64))
+    let job_wait = last_attempt_at
+        .map(|last| last + chrono::Duration::seconds(cooldown_secs as i64))
         .filter(|until| now < *until)
         .map(|until| ceil_secs(until - now));
 
@@ -990,6 +967,20 @@ pub fn check_detail_refresh_cooldown(
         }),
         (None, None) => Ok(()),
     }
+}
+
+/// Enforces both per-platform `health.backoff_until` and the 60-second per-job cooldown.
+pub fn check_detail_refresh_cooldown(
+    health: &PlatformHealth,
+    detail_last_attempt_at: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+) -> Result<(), RefreshCooldown> {
+    check_cooldown(
+        detail_last_attempt_at,
+        health.backoff_until,
+        now,
+        DETAIL_REFRESH_COOLDOWN_SECS,
+    )
 }
 
 /// Returns `true` when a parsed Stage 2 `JobDetailData` contains at least one usable field (#29).

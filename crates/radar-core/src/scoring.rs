@@ -757,69 +757,47 @@ pub fn evaluate_stage1_gates(
     }
 
     // 3. Optional open / in-progress / ongoing communications caps (all honor three-state toggles)
-    if let Some(cap) = policy.max_open_projects {
-        match &m.open_projects {
-            MetricValue::Value(v) if *v > cap => {
-                failures.push(Stage1GateFailure::OpenProjectsCapExceeded {
-                    actual: *v,
-                    max: cap,
-                });
+    let mut check_u32_cap =
+        |cap: Option<u32>,
+         value: &MetricValue<u32>,
+         metric: &'static str,
+         make_exceeded: fn(u32, u32) -> Stage1GateFailure| {
+            let Some(max) = cap else {
+                return;
+            };
+            match value {
+                MetricValue::Value(v) if *v > max => failures.push(make_exceeded(*v, max)),
+                MetricValue::NotCalculated if !policy.allow_new_client_metrics => {
+                    failures.push(Stage1GateFailure::ClientMetricsNotCalculated {
+                        metric: metric.into(),
+                    });
+                }
+                MetricValue::Missing if !policy.allow_missing_client_metrics => {
+                    failures.push(Stage1GateFailure::ClientMetricsMissing {
+                        metric: metric.into(),
+                    });
+                }
+                _ => {}
             }
-            MetricValue::NotCalculated if !policy.allow_new_client_metrics => {
-                failures.push(Stage1GateFailure::ClientMetricsNotCalculated {
-                    metric: "open_projects".into(),
-                });
-            }
-            MetricValue::Missing if !policy.allow_missing_client_metrics => {
-                failures.push(Stage1GateFailure::ClientMetricsMissing {
-                    metric: "open_projects".into(),
-                });
-            }
-            _ => {}
-        }
-    }
-    if let Some(cap) = policy.max_in_progress_projects {
-        match &m.in_progress_projects {
-            MetricValue::Value(v) if *v > cap => {
-                failures.push(Stage1GateFailure::InProgressProjectsCapExceeded {
-                    actual: *v,
-                    max: cap,
-                });
-            }
-            MetricValue::NotCalculated if !policy.allow_new_client_metrics => {
-                failures.push(Stage1GateFailure::ClientMetricsNotCalculated {
-                    metric: "in_progress_projects".into(),
-                });
-            }
-            MetricValue::Missing if !policy.allow_missing_client_metrics => {
-                failures.push(Stage1GateFailure::ClientMetricsMissing {
-                    metric: "in_progress_projects".into(),
-                });
-            }
-            _ => {}
-        }
-    }
-    if let Some(cap) = policy.max_ongoing_communications {
-        match &m.ongoing_communications {
-            MetricValue::Value(v) if *v > cap => {
-                failures.push(Stage1GateFailure::OngoingCommsCapExceeded {
-                    actual: *v,
-                    max: cap,
-                });
-            }
-            MetricValue::NotCalculated if !policy.allow_new_client_metrics => {
-                failures.push(Stage1GateFailure::ClientMetricsNotCalculated {
-                    metric: "ongoing_communications".into(),
-                });
-            }
-            MetricValue::Missing if !policy.allow_missing_client_metrics => {
-                failures.push(Stage1GateFailure::ClientMetricsMissing {
-                    metric: "ongoing_communications".into(),
-                });
-            }
-            _ => {}
-        }
-    }
+        };
+    check_u32_cap(
+        policy.max_open_projects,
+        &m.open_projects,
+        "open_projects",
+        |actual, max| Stage1GateFailure::OpenProjectsCapExceeded { actual, max },
+    );
+    check_u32_cap(
+        policy.max_in_progress_projects,
+        &m.in_progress_projects,
+        "in_progress_projects",
+        |actual, max| Stage1GateFailure::InProgressProjectsCapExceeded { actual, max },
+    );
+    check_u32_cap(
+        policy.max_ongoing_communications,
+        &m.ongoing_communications,
+        "ongoing_communications",
+        |actual, max| Stage1GateFailure::OngoingCommsCapExceeded { actual, max },
+    );
 
     // 4. Africa/Cairo calendar-day cap.
     if policy.daily_cap_cairo > 0 && ctx.cairo_day_actions_count >= policy.daily_cap_cairo {
@@ -1712,6 +1690,42 @@ fn format_freelancer_gates_block(profile: &FreelancerProfile) -> String {
 
 /// Builds the Stage 2a `(system_prompt, user_prompt)` pair with untrusted scraped data
 /// strictly isolated inside `[[BEGIN_UNTRUSTED_*]] ... [[END_UNTRUSTED_*]]` delimiters.
+fn format_project_untrusted_block(job: &ScrapedJob, include_id_and_offers: bool) -> String {
+    let budget_str =
+        crate::proposal::format_job_budget(job.budget_min, job.budget_max, job.currency.as_deref());
+    let budget = if budget_str.is_empty() {
+        job.budget_raw.as_deref().unwrap_or("")
+    } else {
+        &budget_str
+    };
+    let project_raw = if include_id_and_offers {
+        format!(
+            "Platform: {}\nProject ID: {}\nTitle: {}\nCategory: {}\nBudget: {}\nDuration: {}\nOffers: {}\nSkills: {}\nDescription:\n{}",
+            job.platform.display_name(),
+            job.external_id,
+            job.title,
+            job.category.as_deref().unwrap_or(""),
+            budget,
+            job.duration_raw.as_deref().unwrap_or(""),
+            job.offers_count.map(|n| n.to_string()).unwrap_or_default(),
+            job.skills.join(", "),
+            job.description
+        )
+    } else {
+        format!(
+            "Platform: {}\nTitle: {}\nCategory: {}\nBudget: {}\nDuration: {}\nSkills: {}\nDescription:\n{}",
+            job.platform.display_name(),
+            job.title,
+            job.category.as_deref().unwrap_or(""),
+            budget,
+            job.duration_raw.as_deref().unwrap_or(""),
+            job.skills.join(", "),
+            job.description
+        )
+    };
+    wrap_untrusted_field("PROJECT", &project_raw)
+}
+
 pub fn build_stage2a_scoring_prompt(
     job: &ScrapedJob,
     metrics: Option<&ClientMetrics>,
@@ -1729,35 +1743,12 @@ Score 0..100 (overall + client_trust_score, fit_score, budget_score), pick decis
     if !client_block.is_empty() {
         parts.push(client_block);
     }
-    let budget_str =
-        crate::proposal::format_job_budget(job.budget_min, job.budget_max, job.currency.as_deref());
-    let project_raw = format!(
-        "Platform: {}\nProject ID: {}\nTitle: {}\nCategory: {}\nBudget: {}\nDuration: {}\nOffers: {}\nSkills: {}\nDescription:\n{}",
-        job.platform.display_name(),
-        job.external_id,
-        job.title,
-        job.category.as_deref().unwrap_or(""),
-        if budget_str.is_empty() {
-            job.budget_raw.as_deref().unwrap_or("")
-        } else {
-            &budget_str
-        },
-        job.duration_raw.as_deref().unwrap_or(""),
-        job.offers_count.map(|n| n.to_string()).unwrap_or_default(),
-        job.skills.join(", "),
-        job.description
-    );
-    parts.push(wrap_untrusted_field("PROJECT", &project_raw));
+    parts.push(format_project_untrusted_block(job, true));
 
     (system, parts.join("\n\n"))
 }
 
-/// Builds the Stage 2b `(system_prompt, user_prompt)` pair assembling the 5 `#23` inputs:
-/// 1. Selected `system_prompts` row as trusted `systemInstruction`.
-/// 2. Up to `K` style examples (proposals + optional `#19` `default_templates` fallback).
-/// 3. Active `#31` `FreelancerPersona` (4 fields only — NEVER `freelancer_profile.bio`) + numeric gate constraints.
-/// 4. Delimited untrusted client metrics & cached profile.
-/// 5. Delimited untrusted project details.
+/// Builds the Stage 2b `(system_prompt, user_prompt)` pair.
 pub fn build_stage2b_draft_prompt(
     system_prompt: &str,
     job: &ScrapedJob,
@@ -1818,23 +1809,7 @@ pub fn build_stage2b_draft_prompt(
         parts.push(client_block);
     }
 
-    let budget_str =
-        crate::proposal::format_job_budget(job.budget_min, job.budget_max, job.currency.as_deref());
-    let project_raw = format!(
-        "Platform: {}\nTitle: {}\nCategory: {}\nBudget: {}\nDuration: {}\nSkills: {}\nDescription:\n{}",
-        job.platform.display_name(),
-        job.title,
-        job.category.as_deref().unwrap_or(""),
-        if budget_str.is_empty() {
-            job.budget_raw.as_deref().unwrap_or("")
-        } else {
-            &budget_str
-        },
-        job.duration_raw.as_deref().unwrap_or(""),
-        job.skills.join(", "),
-        job.description
-    );
-    parts.push(wrap_untrusted_field("PROJECT", &project_raw));
+    parts.push(format_project_untrusted_block(job, false));
 
     (trusted_system, parts.join("\n\n"))
 }

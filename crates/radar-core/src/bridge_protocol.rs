@@ -1,7 +1,6 @@
 use crate::model::Platform;
 use crate::proposal::BridgeTarget;
 use serde::{Deserialize, Serialize};
-use std::net::IpAddr;
 use url::Url;
 
 /// Canonical `#14` loopback WebSocket bridge defaults and close codes.
@@ -15,17 +14,8 @@ pub const AUTH_FETCH_MAX_BYTES: usize = 2 * 1024 * 1024;
 pub const AUTH_FETCH_TIMEOUT_MS: u64 = 15_000;
 pub const AUTOFILL_TTL_MS: u64 = 5 * 60 * 1000;
 
-/// Canonical per-platform read-only HTTPS GET path prefixes for `#14` `auth_fetch`
-/// (ADR 0001 C1). Note: `"/"` matches exact root path only, never as an open wildcard.
-pub fn auth_fetch_host(platform: Platform) -> &'static str {
-    match platform {
-        Platform::Mostaql => "mostaql.com",
-        Platform::Khamsat => "khamsat.com",
-        Platform::Nafezly => "nafezly.com",
-        Platform::Kafiil => "kafiil.com",
-    }
-}
-
+/// Canonical per-platform read-only HTTPS GET path prefixes for bridge `auth_fetch`.
+/// Note: `"/"` matches exact root path only, never as an open wildcard.
 pub fn auth_fetch_allowed_prefixes(platform: Platform) -> &'static [&'static str] {
     match platform {
         Platform::Mostaql => &["/", "/dashboard/bids", "/project/", "/projects", "/u/"],
@@ -58,7 +48,7 @@ pub fn is_allowed_auth_fetch(platform: Platform, raw_url: &str, method: &str) ->
     let Some(host) = parsed.host_str() else {
         return false;
     };
-    if !host.eq_ignore_ascii_case(auth_fetch_host(platform)) {
+    if !host.eq_ignore_ascii_case(platform.host()) {
         return false;
     }
 
@@ -110,11 +100,6 @@ pub fn is_allowed_extension_origin(origin: &str) -> bool {
         && !host.contains('?')
         && !host.contains('#')
         && !host.chars().any(char::is_whitespace)
-}
-
-/// Validates that a bridge bind address is strictly loopback (`127.0.0.1` or `::1`).
-pub fn is_loopback_bind(ip: IpAddr) -> bool {
-    ip.is_loopback()
 }
 
 /// Constant-time byte slice equality check for bearer pairing tokens.
@@ -332,42 +317,6 @@ pub enum BridgeMessage {
 }
 
 impl BridgeMessage {
-    pub fn protocol_version(&self) -> u32 {
-        match self {
-            BridgeMessage::Auth {
-                protocol_version, ..
-            }
-            | BridgeMessage::AuthOk { protocol_version }
-            | BridgeMessage::AuthError {
-                protocol_version, ..
-            }
-            | BridgeMessage::Ping {
-                protocol_version, ..
-            }
-            | BridgeMessage::Pong {
-                protocol_version, ..
-            }
-            | BridgeMessage::Command {
-                protocol_version, ..
-            }
-            | BridgeMessage::Cancel {
-                protocol_version, ..
-            }
-            | BridgeMessage::CloseLaunchedTab {
-                protocol_version, ..
-            }
-            | BridgeMessage::AiGenerateResult {
-                protocol_version, ..
-            }
-            | BridgeMessage::AuthFetchResult {
-                protocol_version, ..
-            }
-            | BridgeMessage::AutofillProposalResult {
-                protocol_version, ..
-            } => *protocol_version,
-        }
-    }
-
     pub fn redacted_summary(&self) -> &'static str {
         match self {
             BridgeMessage::Auth { .. } => "auth [redacted]",
@@ -388,10 +337,9 @@ impl BridgeMessage {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::Ipv4Addr;
 
     #[test]
-    fn validates_extension_origins_loopback_and_constant_time_tokens() {
+    fn validates_extension_origins_and_constant_time_tokens() {
         assert!(is_allowed_extension_origin(
             "chrome-extension://abcdefghijklmnop"
         ));
@@ -404,10 +352,6 @@ mod tests {
         assert!(!is_allowed_extension_origin("http://127.0.0.1:8788"));
         assert!(!is_allowed_extension_origin("chrome-extension://"));
         assert!(!is_allowed_extension_origin("chrome-extension://abc/evil"));
-
-        assert!(is_loopback_bind(IpAddr::V4(Ipv4Addr::LOCALHOST)));
-        assert!(!is_loopback_bind(IpAddr::V4(Ipv4Addr::UNSPECIFIED)));
-        assert!(!is_loopback_bind(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 5))));
 
         assert!(constant_time_eq("secret-token", "secret-token"));
         assert!(!constant_time_eq("secret-token", "secret-tokeN"));

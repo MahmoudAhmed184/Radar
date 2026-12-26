@@ -11,7 +11,7 @@ use radar_core::{
     ApplyDecisionKind, ExecutionMode, Platform, PrefillFormLimits, ProposalOutcome, ProposalRecord,
     ProposalStatus, ProposalSyncAuthStatus, compute_applications_summary,
     compute_mostaql_quota_summary, compute_prefill_numbers, format_countdown_minutes,
-    prefill_capability, rank_drafts_for_review,
+    rank_drafts_for_review,
 };
 use rune::{Cx, Direction, El, GridTrack, ScrollSpec, Tx, col, el, row, spacer, text};
 use rune_kit::{
@@ -1586,8 +1586,7 @@ pub fn view(
             let mode = draft_mode_label(d);
             let decision = job_id.and_then(|jid| s.apply_decisions.get(&jid));
             let linked_job = job_id.and_then(|jid| s.jobs.iter().find(|j| j.id == jid));
-            let prefill_cap = prefill_capability(d.platform);
-            let prefill_enabled = prefill_cap.is_enabled() && linked_job.is_some();
+            let prefill_enabled = linked_job.is_some();
             let regenerating = job_id.is_some_and(|jid| s.scoring_in_flight_jobs.contains(&jid));
 
             let computed_nums = linked_job.map(|j| {

@@ -5,13 +5,12 @@ use radar_core::{
     AccountReadback, ApplyAuditEntry, ApplyDecisionKind, ApplyDecisionRecord, ClientMetrics,
     ClientProfileParser, Clock, DEFAULT_SYSTEM_PROMPT_TEXT, DesktopJob, DraftLlmRequest,
     DraftStatus, ExecutionMode, HttpTransport, LlmClient, NotificationTraySink, PREFILL_TTL_SECS,
-    PauseTrigger, Platform, PrefillCapability, PrefillFormLimits, PrefillPricingConfig,
-    PrefillRequest, ProposalDraft, ScoreLlmRequest, Stage1Context, build_stage2a_scoring_prompt,
-    build_stage2b_draft_prompt, classify_http_or_bridge_pause, compute_prefill_numbers,
-    evaluate_cheap_job_gates, evaluate_stage1_gates, fetch_lazy_client_profile, generate_uuid_v4,
-    lazy_client_profile_url, lint_proposal_draft, parse_and_validate_score_response,
-    prefill_capability, resolve_final_decision, select_scoring_style_examples, should_auto_draft,
-    truncate_utc_secs, validate_bid_and_duration,
+    PauseTrigger, Platform, PrefillFormLimits, PrefillPricingConfig, PrefillRequest, ProposalDraft,
+    ScoreLlmRequest, Stage1Context, build_stage2a_scoring_prompt, build_stage2b_draft_prompt,
+    classify_http_or_bridge_pause, compute_prefill_numbers, evaluate_cheap_job_gates,
+    evaluate_stage1_gates, fetch_lazy_client_profile, generate_uuid_v4, lazy_client_profile_url,
+    lint_proposal_draft, parse_and_validate_score_response, resolve_final_decision,
+    select_scoring_style_examples, should_auto_draft, truncate_utc_secs, validate_bid_and_duration,
 };
 use radar_storage::{DesktopStore, DraftSaveOutcome};
 
@@ -627,10 +626,6 @@ pub fn handoff_draft_to_prefill(
     pricing: PrefillPricingConfig,
 ) -> Result<AutofillDispatchOutcome, String> {
     let now = truncate_utc_secs(clock.now_utc());
-    if let PrefillCapability::Disabled { reason } = prefill_capability(job.job.platform) {
-        return Err(reason.to_string());
-    }
-
     let profile = store.get_freelancer_profile().map_err(|e| e.to_string())?;
     let policy = store.get_apply_policy().map_err(|e| e.to_string())?;
 

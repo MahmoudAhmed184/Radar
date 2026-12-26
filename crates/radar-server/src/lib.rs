@@ -982,16 +982,6 @@ async fn post_refresh_job_detail(
         )
             .into_response();
     }
-    if !platform.supports_detail_refresh() {
-        return api_error(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            format!(
-                "detail refresh is unsupported for {}",
-                platform.display_name()
-            ),
-        );
-    }
-
     let mut health = match state.store.get_platform_health(platform) {
         Ok(h) => h,
         Err(err) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),

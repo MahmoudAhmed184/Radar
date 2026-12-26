@@ -1843,13 +1843,6 @@ impl DesktopEngine {
         platform: Platform,
         external_id: &str,
     ) -> DesktopRefreshOutcome {
-        if !platform.supports_detail_refresh() {
-            return DesktopRefreshOutcome::Unsupported(format!(
-                "Detail refresh is unsupported for {}",
-                platform.display_name()
-            ));
-        }
-
         let mode = self.monitoring_mode();
         let local_ip_enabled = self.is_local_ip_enabled(mode, platform);
         match resolve_detail_refresh_route(mode, local_ip_enabled) {

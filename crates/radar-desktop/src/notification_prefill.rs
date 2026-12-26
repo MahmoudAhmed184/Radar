@@ -4,8 +4,7 @@ use crate::actions::{
 };
 use radar_core::{
     AutofillStatus, Clock, NotificationTraySink, PREFILL_NOTIFICATION_ACTION_ID, Platform,
-    PrefillCapability, PrefillFormLimits, PrefillRequest, generate_uuid_v4, prefill_capability,
-    validate_prefill_url,
+    PrefillFormLimits, PrefillRequest, generate_uuid_v4, validate_prefill_url,
 };
 use radar_storage::{DesktopStore, PrefillProposalLookup};
 use std::str::FromStr;
@@ -240,18 +239,6 @@ pub fn handle_notification_prefill(
             };
         }
     };
-
-    if let PrefillCapability::Disabled { reason } = prefill_capability(job.job.platform) {
-        tracing::warn!(
-            job_key = %job_key,
-            platform = %job.job.platform,
-            reason,
-            "ignoring Prefill notification for disabled platform"
-        );
-        return NotificationPrefillOutcome::NoOp {
-            reason: reason.to_string(),
-        };
-    }
 
     let valid_url = match validate_prefill_url(job.job.platform, &job.job.url) {
         Ok(url) => url,

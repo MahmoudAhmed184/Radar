@@ -6,6 +6,70 @@ use crate::seams::{HttpRequest, HttpTransport, TransportError};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 use thiserror::Error;
+use url::Url;
+
+/// Canonical Google AI Studio base URL (without `/v1beta`).
+pub const DEFAULT_GEMINI_BASE_URL: &str = "https://generativelanguage.googleapis.com";
+
+/// Normalizes an optional custom API base URL: trims whitespace, removes trailing slashes and
+/// trailing `/v1beta`, and maps empty strings or the default Google AI Studio host to `None`.
+pub fn normalize_custom_base_url(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return None;
+    }
+    let without_version = trimmed
+        .strip_suffix("/v1beta")
+        .unwrap_or(trimmed)
+        .trim_end_matches('/');
+    if without_version.is_empty() || without_version.eq_ignore_ascii_case(DEFAULT_GEMINI_BASE_URL) {
+        return None;
+    }
+    Some(without_version.to_string())
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    let normalized = host.trim_matches(['[', ']']);
+    normalized.eq_ignore_ascii_case("localhost") || normalized == "127.0.0.1" || normalized == "::1"
+}
+
+/// Validates a user-configured Gemini-compatible custom base URL.
+///
+/// Empty input returns `Ok(None)` (meaning the default Google AI Studio endpoint).
+/// Non-empty input must use `https://` (or `http://` strictly on loopback hosts for local
+/// proxies/tests) with no embedded credentials, query string, or fragment.
+pub fn validate_custom_base_url(raw: &str) -> Result<Option<String>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let parsed = Url::parse(trimmed).map_err(|err| format!("Invalid custom base URL: {err}"))?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("Custom base URL must not contain embedded credentials.".to_string());
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err("Custom base URL must not contain query parameters or fragments.".to_string());
+    }
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| "Custom base URL must include a host.".to_string())?;
+    match parsed.scheme() {
+        "https" => {}
+        "http" if is_loopback_host(host) => {}
+        "http" => {
+            return Err(
+                "Custom base URL must use https:// (http:// is allowed only for localhost / 127.0.0.1)."
+                    .to_string(),
+            );
+        }
+        other => {
+            return Err(format!(
+                "Unsupported custom base URL scheme '{other}' (use https://)."
+            ));
+        }
+    }
+    Ok(normalize_custom_base_url(Some(trimmed)))
+}
 
 /// Error categories for Direct Gemini API requests (no automatic retry).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -93,8 +157,8 @@ pub struct GeminiResponse {
 
 /// Builds the Gemini `generateContent` endpoint URL for the given model ID and optional custom base URL.
 pub fn gemini_endpoint_url_with_base(model_id: &str, base_url: Option<&str>) -> String {
-    let base = crate::consent::normalize_custom_base_url(base_url)
-        .unwrap_or_else(|| crate::consent::DEFAULT_GEMINI_BASE_URL.to_string());
+    let base =
+        normalize_custom_base_url(base_url).unwrap_or_else(|| DEFAULT_GEMINI_BASE_URL.to_string());
     let trimmed = model_id.trim();
     let trimmed = trimmed.strip_prefix("models/").unwrap_or(trimmed);
     let encoded: String = url::form_urlencoded::byte_serialize(trimmed.as_bytes()).collect();
@@ -281,20 +345,17 @@ pub fn parse_gemini_response(body: &str) -> Result<GeminiResponse, GeminiError> 
                 format!("Generation stopped by Gemini safety filter ({upper})."),
             ));
         }
-        if upper == "MAX_TOKENS" && output.is_empty() {
+        if upper == "MAX_TOKENS" {
+            let msg = if output.is_empty() {
+                "Gemini hit maxOutputTokens before producing proposal text. Increase maxOutputTokens in Settings -> Connections."
+            } else {
+                "Gemini hit maxOutputTokens and stopped early. Increase maxOutputTokens in Settings -> Connections."
+            };
             return Err(GeminiError::new(
                 GeminiErrorCategory::MaxTokens,
                 Some(200),
                 Some(upper),
-                "Gemini hit maxOutputTokens before producing proposal text. Increase maxOutputTokens in Settings -> Connections.",
-            ));
-        }
-        if upper == "MAX_TOKENS" && !output.is_empty() {
-            return Err(GeminiError::new(
-                GeminiErrorCategory::MaxTokens,
-                Some(200),
-                Some(upper),
-                "Gemini hit maxOutputTokens and stopped early. Increase maxOutputTokens in Settings -> Connections.",
+                msg,
             ));
         }
     }
@@ -372,7 +433,7 @@ pub async fn test_gemini_connection_with_base(
         ));
     }
     let mut req = GeminiRequest::new(api_key, model_id, "", "Reply with OK.");
-    req.base_url = crate::consent::normalize_custom_base_url(base_url);
+    req.base_url = normalize_custom_base_url(base_url);
     req.thinking_level = Some(ThinkingLevel::Minimal);
     req.temperature = None;
     req.max_output_tokens = Some(16);
@@ -562,5 +623,26 @@ mod tests {
                 .await
                 .is_ok()
         );
+    }
+
+    #[test]
+    fn custom_base_url_validation_and_normalization() {
+        assert_eq!(validate_custom_base_url("").unwrap(), None);
+        assert_eq!(
+            validate_custom_base_url("https://generativelanguage.googleapis.com/v1beta/").unwrap(),
+            None
+        );
+        assert_eq!(
+            validate_custom_base_url("https://proxy.example.com/gemini/v1beta/").unwrap(),
+            Some("https://proxy.example.com/gemini".to_string())
+        );
+        assert_eq!(
+            validate_custom_base_url("http://127.0.0.1:9090/").unwrap(),
+            Some("http://127.0.0.1:9090".to_string())
+        );
+        assert!(validate_custom_base_url("http://remote.example.com").is_err());
+        assert!(validate_custom_base_url("https://user:pass@proxy.example.com").is_err());
+        assert!(validate_custom_base_url("https://proxy.example.com?key=1").is_err());
+        assert!(validate_custom_base_url("ftp://proxy.example.com").is_err());
     }
 }

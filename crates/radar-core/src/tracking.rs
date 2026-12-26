@@ -1,6 +1,6 @@
 use crate::model::{
-    ClientMetrics, JobDetailData, Platform, ProjectStatus, RefreshCooldown, RefreshCooldownReason,
-    ScrapedJob, truncate_utc_secs,
+    ClientMetrics, JobDetailData, Platform, ProjectStatus, RefreshCooldown, ScrapedJob,
+    truncate_utc_secs,
 };
 use crate::seams::HttpResponse;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
@@ -107,16 +107,6 @@ impl TrackStopReason {
             TrackStopReason::InactivityCap => "Inactive 14d",
             TrackStopReason::MaxAgeCap => "Age cap 45d",
         }
-    }
-
-    /// Only removal and terminal/closed transitions emit high-signal desktop popups.
-    pub fn is_high_signal(self) -> bool {
-        matches!(
-            self,
-            TrackStopReason::TerminalStatus
-                | TrackStopReason::ClosedNotApplied
-                | TrackStopReason::Removed404
-        )
     }
 }
 
@@ -832,37 +822,12 @@ pub fn check_tracking_manual_cooldown(
     backoff_until: Option<DateTime<Utc>>,
     now: DateTime<Utc>,
 ) -> Result<(), RefreshCooldown> {
-    let ceil_secs = |remaining: ChronoDuration| -> u64 {
-        let ms = remaining.num_milliseconds().max(1) as u64;
-        ms.div_ceil(1000)
-    };
-    let platform_wait = backoff_until
-        .filter(|until| now < *until)
-        .map(|until| ceil_secs(until - now));
-    let job_wait = last_manual_check_at
-        .map(|last| last + ChronoDuration::seconds(TRACKED_MANUAL_CHECK_COOLDOWN_SECS as i64))
-        .filter(|until| now < *until)
-        .map(|until| ceil_secs(until - now));
-
-    match (platform_wait, job_wait) {
-        (Some(p), Some(j)) if p >= j => Err(RefreshCooldown {
-            reason: RefreshCooldownReason::PlatformBackoff,
-            retry_after_secs: p,
-        }),
-        (Some(_), Some(j)) => Err(RefreshCooldown {
-            reason: RefreshCooldownReason::JobCooldown,
-            retry_after_secs: j,
-        }),
-        (Some(p), None) => Err(RefreshCooldown {
-            reason: RefreshCooldownReason::PlatformBackoff,
-            retry_after_secs: p,
-        }),
-        (None, Some(j)) => Err(RefreshCooldown {
-            reason: RefreshCooldownReason::JobCooldown,
-            retry_after_secs: j,
-        }),
-        (None, None) => Ok(()),
-    }
+    crate::model::check_cooldown(
+        last_manual_check_at,
+        backoff_until,
+        now,
+        TRACKED_MANUAL_CHECK_COOLDOWN_SECS,
+    )
 }
 
 /// Evaluates whether a tracked watch has exceeded the 45-day age cap or 14-day inactivity cap.
@@ -890,16 +855,14 @@ pub fn compute_tracking_failure_backoff(
     consecutive_failures: u32,
     retry_after_secs: Option<u64>,
 ) -> Duration {
-    const BASE_SECS: u64 = 5 * 60;
-    const MAX_BACKOFF_SECS: u64 = 60 * 60;
-    const MAX_RETRY_AFTER_SECS: u64 = 2 * 60 * 60;
-    let exp = consecutive_failures.saturating_sub(1).min(4);
-    let computed = BASE_SECS.saturating_mul(1_u64 << exp).min(MAX_BACKOFF_SECS);
-    let secs = match retry_after_secs {
-        Some(ra) => computed.max(ra.min(MAX_RETRY_AFTER_SECS)),
-        None => computed,
-    };
-    Duration::from_secs(secs)
+    crate::schedule::compute_exp_backoff(
+        consecutive_failures,
+        retry_after_secs,
+        5 * 60,
+        4,
+        60 * 60,
+        2 * 60 * 60,
+    )
 }
 
 /// Input outcome fetched during a single tracking poll cycle.

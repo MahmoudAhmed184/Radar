@@ -227,17 +227,6 @@ impl NotificationTraySink for RuneNotificationTraySink {
         post_notification("prefill_failure", &key, &note)
     }
 
-    fn notification_capabilities(&self) -> Vec<String> {
-        // Query basic capability hints from the active `rune-notify` backend without panicking.
-        // Note: `rune-notify` already gates actions/replaces_id internally against the daemon's
-        // `GetCapabilities` response before emitting D-Bus hints.
-        if rune_notify::available() {
-            vec!["body".to_string(), "replaces_id".to_string()]
-        } else {
-            Vec::new()
-        }
-    }
-
     fn notify_test(&self) -> Result<(), String> {
         let key = next_test_notification_key();
         let note = Notification::new(&key, "Radar test notification")
