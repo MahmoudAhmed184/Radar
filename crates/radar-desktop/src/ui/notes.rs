@@ -1,50 +1,15 @@
 use crate::ui::inbox::format_relative_time;
 use crate::ui::state::{AppState, NoteEntryRef, NoteEntrySummary, NoteSaveState, NotesFilterTab};
 use crate::ui::theme::{
-    DETAIL_TITLE, danger_color, empty_state, platform_tile, status_dot, success_color,
+    DETAIL_TITLE, danger_color, empty_state, platform_tile, status_dot, success_color, tab_pill,
     warning_color,
 };
-use rune::{Cx, Direction, El, ScrollSpec, col, el, icon, row, spacer, text};
+use rune::{Cx, Direction, El, ScrollSpec, col, icon, row, spacer, text};
 use rune_kit::{
     Badge, BadgeVariant, Button, ButtonVariant, ControlSize, Divider, IconButton,
     IconButtonVariant, Kit, ScrollBar, Spinner, TextArea, TextInput,
 };
 use rune_theme_opencode::icons as ic;
-
-fn note_tab_btn(
-    key: &'static str,
-    label: &'static str,
-    active: bool,
-    target: NotesFilterTab,
-    k: &Kit,
-) -> El {
-    col()
-        .key(key)
-        .role("tab")
-        .label(label)
-        .cursor(rune::Cursor::Pointer)
-        .on_press(move |st: &mut AppState| st.set_notes_tab(target))
-        .gap(3.0)
-        .child(
-            text(label)
-                .font(if active {
-                    k.ty.small_medium
-                } else {
-                    k.ty.small
-                })
-                .color(if active {
-                    k.c.text_base
-                } else {
-                    k.c.text_muted
-                })
-                .single_line(),
-        )
-        .child(el().w_full().h(1.5).radius(1.0).fill(if active {
-            k.c.text_base
-        } else {
-            rune::Color::TRANSPARENT
-        }))
-}
 
 fn note_list_row(entry: &NoteEntrySummary, selected: bool, when: &str, k: &Kit) -> El {
     let entry_id = entry.id;
@@ -230,28 +195,28 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>, k: &Kit, compact: bool) -> El {
 
     let tabs_row = row()
         .w_full()
-        .gap(12.0)
+        .gap(6.0)
         .center_y()
-        .child(note_tab_btn(
+        .child(tab_pill(
             "notes-tab-all",
             "All",
             s.notes_tab == NotesFilterTab::All,
-            NotesFilterTab::All,
             k,
+            |st: &mut AppState| st.set_notes_tab(NotesFilterTab::All),
         ))
-        .child(note_tab_btn(
+        .child(tab_pill(
             "notes-tab-jobs",
             "Jobs",
             s.notes_tab == NotesFilterTab::Jobs,
-            NotesFilterTab::Jobs,
             k,
+            |st: &mut AppState| st.set_notes_tab(NotesFilterTab::Jobs),
         ))
-        .child(note_tab_btn(
+        .child(tab_pill(
             "notes-tab-sent",
             "Sent",
             s.notes_tab == NotesFilterTab::Sent,
-            NotesFilterTab::Sent,
             k,
+            |st: &mut AppState| st.set_notes_tab(NotesFilterTab::Sent),
         ))
         .child(spacer())
         .child(

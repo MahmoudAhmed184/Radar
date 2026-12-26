@@ -2,7 +2,8 @@ use crate::engine::DetailRefreshRoute;
 use crate::ui::state::{AppState, InboxTab, LIST_AT_TOP_THRESHOLD_PX, NoteSaveState, SidebarView};
 use crate::ui::theme::{
     DETAIL_TITLE, FILTER_LINES, accent_amber, accent_blue, accent_orange, bookmark_icon,
-    danger_color, empty_state, platform_tile, status_dot, success_color, track_icon, warning_color,
+    danger_color, empty_state, platform_tile, status_dot, success_color, tab_pill, track_icon,
+    warning_color,
 };
 use chrono::{DateTime, Utc};
 use radar_core::{
@@ -235,41 +236,6 @@ fn new_jobs_banner(count: usize, k: &Kit) -> El {
         .px(8.0)
         .pt(8.0)
         .child(btn)
-}
-
-fn inbox_pill_btn(
-    key: &'static str,
-    label: &'static str,
-    active: bool,
-    target: InboxTab,
-    k: &Kit,
-) -> El {
-    col()
-        .key(key)
-        .role("tab")
-        .label(label)
-        .cursor(rune::Cursor::Pointer)
-        .on_press(move |st: &mut AppState| st.set_inbox_tab(target))
-        .gap(3.0)
-        .child(
-            text(label)
-                .font(if active {
-                    k.ty.small_medium
-                } else {
-                    k.ty.small
-                })
-                .color(if active {
-                    k.c.text_base
-                } else {
-                    k.c.text_muted
-                })
-                .single_line(),
-        )
-        .child(el().w_full().h(1.5).radius(1.0).fill(if active {
-            k.c.text_base
-        } else {
-            rune::Color::TRANSPARENT
-        }))
 }
 
 struct CardActionSpec {
@@ -708,28 +674,28 @@ pub fn view(
         let pills = row()
             .key("inbox-pills")
             .w_full()
-            .gap(12.0)
+            .gap(6.0)
             .center_y()
-            .child(inbox_pill_btn(
+            .child(tab_pill(
                 "tab-inbox",
                 "Inbox",
                 s.inbox_tab == InboxTab::Inbox,
-                InboxTab::Inbox,
                 k,
+                |st: &mut AppState| st.set_inbox_tab(InboxTab::Inbox),
             ))
-            .child(inbox_pill_btn(
+            .child(tab_pill(
                 "tab-unread",
                 "Unread",
                 s.inbox_tab == InboxTab::Unread,
-                InboxTab::Unread,
                 k,
+                |st: &mut AppState| st.set_inbox_tab(InboxTab::Unread),
             ))
-            .child(inbox_pill_btn(
+            .child(tab_pill(
                 "tab-all",
                 "All",
                 s.inbox_tab == InboxTab::All,
-                InboxTab::All,
                 k,
+                |st: &mut AppState| st.set_inbox_tab(InboxTab::All),
             ));
         list_top = list_top.child(pills);
     } else if s.sidebar_view == SidebarView::Tracked {

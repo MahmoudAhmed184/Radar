@@ -1,7 +1,7 @@
 use crate::ui::state::{AppState, ApplicationsTab, NoteSaveState};
 use crate::ui::theme::{
     DETAIL_TITLE, bookmark_icon, danger_color, empty_state, platform_tile, status_dot,
-    success_color, warning_color,
+    success_color, tab_pill, warning_color,
 };
 use chrono::{DateTime, Utc};
 use radar_core::{
@@ -49,26 +49,6 @@ fn format_relative_minutes(dt: DateTime<Utc>, now_ms: i64) -> String {
         return format!("{days}d ago");
     }
     dt.format("%Y-%m-%d").to_string()
-}
-
-fn tab_pill(
-    key: &'static str,
-    label: &'static str,
-    active: bool,
-    target: ApplicationsTab,
-    k: &Kit,
-) -> El {
-    Button::new(label)
-        .variant(if active {
-            ButtonVariant::Neutral
-        } else {
-            ButtonVariant::GhostMuted
-        })
-        .control_size(ControlSize::Small)
-        .pressed(active)
-        .on_press(move |s: &mut AppState| s.set_applications_tab(target))
-        .build(k)
-        .key(key)
 }
 
 fn meta_cell(label: &'static str, value: String, mono: bool, k: &Kit) -> El {
@@ -836,15 +816,15 @@ pub fn view(
             "applications-tab-sent",
             "Sent",
             is_sent,
-            ApplicationsTab::Sent,
             k,
+            |s: &mut AppState| s.set_applications_tab(ApplicationsTab::Sent),
         ))
         .child(tab_pill(
             "applications-tab-drafts",
             "Drafts",
             !is_sent,
-            ApplicationsTab::Drafts,
             k,
+            |s: &mut AppState| s.set_applications_tab(ApplicationsTab::Drafts),
         ))
         .child(spacer())
         .child(

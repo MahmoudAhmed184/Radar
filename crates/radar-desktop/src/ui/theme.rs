@@ -1,6 +1,9 @@
 use radar_core::{HealthStatus, Platform, ThemeMode};
 use rune::{Align, Color, El, Icon, TextStyle, TrayIcon, col, el, icon, row, text};
-use rune_kit::{ButtonSkin, DialogMetrics, Kit, SegmentedLook, SegmentedMetrics};
+use rune_kit::{
+    Button, ButtonSkin, ButtonVariant, ControlSize, DialogMetrics, Kit, SegmentedLook,
+    SegmentedMetrics,
+};
 use std::sync::OnceLock;
 
 /// Reading pane title (`16 / 24` medium-semibold, comfortable for mixed Arabic/English lines).
@@ -48,6 +51,27 @@ pub static FILTER_LINES: Icon = Icon {
     view: 16.0,
     body: r#"<path d="M2.5 4.25H13.5M4.75 8H11.25M6.75 11.75H9.25" stroke-width="1.35" stroke-linecap="round" stroke="currentColor" fill="none"/>"#,
 };
+
+/// Shared tab pill button used across **Applications**, **Inbox**, and **Notes**.
+pub fn tab_pill<S: 'static>(
+    key: &'static str,
+    label: &'static str,
+    active: bool,
+    k: &Kit,
+    on_press: impl Fn(&mut S) + 'static,
+) -> El {
+    Button::new(label)
+        .variant(if active {
+            ButtonVariant::Neutral
+        } else {
+            ButtonVariant::GhostMuted
+        })
+        .control_size(ControlSize::Small)
+        .pressed(active)
+        .on_press(on_press)
+        .build(k)
+        .key(key)
+}
 
 /// Shared proportional dimensions for primary modals (`Settings`, `Propose`, `Filter profile`),
 /// matching T3 Code sizing while always clearing the window titlebar buttons (~44px top).
