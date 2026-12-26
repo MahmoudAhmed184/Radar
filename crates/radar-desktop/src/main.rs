@@ -1016,6 +1016,7 @@ fn main() {
                                         persistent: true,
                                         copy_and_open: Some((proposal_text, job_url)),
                                         open_templates_tab: false,
+                                        coverage_warning_platform: None,
                                     });
                                 });
                             }

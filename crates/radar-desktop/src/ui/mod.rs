@@ -457,6 +457,11 @@ fn build_toasts(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
                 st.open_settings(SettingsTab::Prefill);
             });
         }
+        if let Some(plat) = entry.options.coverage_warning_platform {
+            toast = toast.action(k, "Dismiss", true, move |st: &mut AppState, _| {
+                st.dismiss_coverage_warning(plat);
+            });
+        }
         region = region.toast(toast.build(k));
     }
     layer.push(region.build(k));
@@ -518,12 +523,6 @@ fn build_titlebar_inspector_toggle(open: bool, k: &Kit) -> El {
         .build(k)
         .key("detail-inspector-toggle-btn")
         .expanded(open)
-        .fill(if open {
-            k.c.layer_03
-        } else {
-            rune::Color::TRANSPARENT
-        })
-        .radius(k.radius.md)
 }
 
 pub const UI_ZOOM: f32 = 1.35;

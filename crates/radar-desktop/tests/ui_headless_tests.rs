@@ -2283,27 +2283,26 @@ fn coverage_warning_strip_sources_last_new_job_and_copy_health_report() {
         });
     }
 
-    let mut rt = Runtime::new(s, view, (1280.0, 800.0), env);
+    let mut rt = Runtime::new(s, view, (1280.0 * UI_ZOOM, 800.0 * UI_ZOOM), env);
     rt.poll = Some(poll);
     rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
 
-    // Collapsed strip appears above Inbox list.
-    assert!(has_elem(&rt, "coverage-warning-strip"));
-    assert!(text_inside(&rt, "coverage-warning-strip").contains("1 coverage warning"));
-    assert!(!has_elem(&rt, "coverage-warning-dismiss-khamsat"));
-
-    // Expanding shows Dismiss; collapsing does NOT dismiss.
-    tap(&mut rt, "coverage-warning-toggle");
-    assert!(has_elem(&rt, "coverage-warning-dismiss-khamsat"));
-    tap(&mut rt, "coverage-warning-toggle");
-    assert!(!has_elem(&rt, "coverage-warning-dismiss-khamsat"));
-    assert!(has_elem(&rt, "coverage-warning-strip"));
-
-    // Scoped to platform filter.
-    tap(&mut rt, "plat-kafiil");
+    // Coverage warning launches as a persistent toast — never as an inline banner in Inbox.
     assert!(!has_elem(&rt, "coverage-warning-strip"));
-    tap(&mut rt, "plat-kafiil");
-    assert!(has_elem(&rt, "coverage-warning-strip"));
+    assert_eq!(rt.state.toasts.entries().len(), 1);
+    assert_eq!(
+        rt.state.toasts.entries()[0]
+            .options
+            .coverage_warning_platform,
+        Some(Platform::Khamsat)
+    );
+    assert!(
+        rt.state.toasts.entries()[0]
+            .options
+            .message
+            .contains("Possible gap on Khamsat")
+    );
 
     // Open Settings -> Sources: verify Last new job, warning callout, and Copy health report.
     tap(&mut rt, "btn-settings");

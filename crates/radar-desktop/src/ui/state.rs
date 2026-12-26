@@ -478,6 +478,7 @@ pub struct ToastItem {
     pub persistent: bool,
     pub copy_and_open: Option<(String, String)>,
     pub open_templates_tab: bool,
+    pub coverage_warning_platform: Option<Platform>,
 }
 
 /// Editable draft form state backing the Filter Profile modal dialog.
@@ -695,7 +696,7 @@ pub struct AppState {
     pub local_end_input: TextEdit,
     pub browser_fallback_status: BrowserFallbackStatus,
     pub local_scrapers: Vec<LocalScraperEntry>,
-    pub coverage_strip_expanded: bool,
+    toasted_coverage_warnings: BTreeSet<(Platform, i64)>,
     pub platform_preferences: Vec<PlatformPreference>,
     pub kwallet_ready: bool,
     pub last_synced_seq_id: i64,
@@ -981,7 +982,7 @@ impl AppState {
             local_end_input: TextEdit::new("00:00"),
             browser_fallback_status: BrowserFallback::env_status(),
             local_scrapers,
-            coverage_strip_expanded: false,
+            toasted_coverage_warnings: BTreeSet::new(),
             platform_preferences,
             kwallet_ready: true,
             last_synced_seq_id: 0,
@@ -3982,6 +3983,7 @@ impl AppState {
             persistent: false,
             copy_and_open: None,
             open_templates_tab: false,
+            coverage_warning_platform: None,
         });
     }
 
@@ -4015,6 +4017,24 @@ impl AppState {
         }
         let mut dirty = false;
         let mut wake_at: Option<f64> = None;
+
+        // Surface newly detected coverage warnings as persistent toasts with Dismiss.
+        for cw in self.unacknowledged_coverage_warnings(None) {
+            if self
+                .toasted_coverage_warnings
+                .insert((cw.platform, cw.detected_at.timestamp_millis()))
+            {
+                self.pending_toasts.push(ToastItem {
+                    message: cw.message,
+                    undo_job_id: None,
+                    undo_proposal_id: None,
+                    persistent: true,
+                    copy_and_open: None,
+                    open_templates_tab: false,
+                    coverage_warning_platform: Some(cw.platform),
+                });
+            }
+        }
 
         if !self.pending_toasts.is_empty() {
             let batch = std::mem::take(&mut self.pending_toasts);
@@ -5612,9 +5632,6 @@ impl AppState {
             && let Some(w) = h.coverage_warning.as_mut()
         {
             w.acknowledged = true;
-        }
-        if self.unacknowledged_coverage_warnings(None).is_empty() {
-            self.coverage_strip_expanded = false;
         }
         if let (Some(engine), Some(rt)) = (&self.engine, &self.tokio_handle) {
             let eng = engine.clone();

@@ -1337,6 +1337,7 @@ impl AppState {
             persistent: false,
             copy_and_open: None,
             open_templates_tab: false,
+            coverage_warning_platform: None,
         });
     }
 

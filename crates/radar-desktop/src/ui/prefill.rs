@@ -939,6 +939,7 @@ impl AppState {
                     persistent: true,
                     copy_and_open: Some((proposal_text.to_string(), job_url.to_string())),
                     open_templates_tab: false,
+                    coverage_warning_platform: None,
                 });
             }
             AutofillDispatchOutcome::Expired { reason, .. } => {
@@ -952,6 +953,7 @@ impl AppState {
                     persistent: true,
                     copy_and_open: Some((proposal_text.to_string(), job_url.to_string())),
                     open_templates_tab: false,
+                    coverage_warning_platform: None,
                 });
             }
         }
@@ -966,6 +968,7 @@ impl AppState {
             persistent: true,
             copy_and_open: None,
             open_templates_tab: true,
+            coverage_warning_platform: None,
         });
     }
 
