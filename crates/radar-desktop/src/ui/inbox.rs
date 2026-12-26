@@ -1,9 +1,8 @@
 use crate::engine::DetailRefreshRoute;
-use crate::ui::state::{AppState, InboxTab, LIST_AT_TOP_THRESHOLD_PX, NoteSaveState, SidebarView};
+use crate::ui::state::{AppState, LIST_AT_TOP_THRESHOLD_PX, NoteSaveState, SidebarView};
 use crate::ui::theme::{
     DETAIL_TITLE, FILTER_LINES, accent_amber, accent_blue, accent_orange, bookmark_icon,
-    danger_color, empty_state, platform_tile, status_dot, success_color, tab_pill, track_icon,
-    warning_color,
+    danger_color, empty_state, platform_tile, status_dot, success_color, track_icon, warning_color,
 };
 use chrono::{DateTime, Utc};
 use radar_core::{
@@ -670,35 +669,7 @@ pub fn view(
         .gap(12.0)
         .child(search_row);
 
-    if s.sidebar_view == SidebarView::Inbox {
-        let pills = row()
-            .key("inbox-pills")
-            .w_full()
-            .gap(6.0)
-            .center_y()
-            .child(tab_pill(
-                "tab-inbox",
-                "Inbox",
-                s.inbox_tab == InboxTab::Inbox,
-                k,
-                |st: &mut AppState| st.set_inbox_tab(InboxTab::Inbox),
-            ))
-            .child(tab_pill(
-                "tab-unread",
-                "Unread",
-                s.inbox_tab == InboxTab::Unread,
-                k,
-                |st: &mut AppState| st.set_inbox_tab(InboxTab::Unread),
-            ))
-            .child(tab_pill(
-                "tab-all",
-                "All",
-                s.inbox_tab == InboxTab::All,
-                k,
-                |st: &mut AppState| st.set_inbox_tab(InboxTab::All),
-            ));
-        list_top = list_top.child(pills);
-    } else if s.sidebar_view == SidebarView::Tracked {
+    if s.sidebar_view == SidebarView::Tracked {
         let stopped_toggle = Button::new(if s.tracked_show_stopped {
             "Hide stopped"
         } else {
@@ -860,23 +831,24 @@ pub fn view(
                 SidebarView::Notes | SidebarView::Applications | SidebarView::Analytics => {
                     unreachable!("Notes, Applications, and Analytics routed to dedicated views")
                 }
-                SidebarView::Inbox => match s.inbox_tab {
-                    InboxTab::Unread => (
-                        &ic::CIRCLE_CHECK,
-                        "All caught up",
-                        "No unread jobs right now.",
-                    ),
-                    InboxTab::All => (
-                        &ic::MAGNIFYING_GLASS,
-                        "No jobs yet",
-                        "Scraped listings will appear here.",
-                    ),
-                    InboxTab::Inbox => (
-                        &ic::MAGNIFYING_GLASS,
-                        "No jobs match this view",
-                        "Adjust search, source, or filter profiles.",
-                    ),
-                },
+                SidebarView::Inbox => {
+                    if s.platform_filter.is_some()
+                        || s.active_profile_filter.is_some()
+                        || s.project_type_filter != ProjectTypeFilter::All
+                    {
+                        (
+                            &ic::MAGNIFYING_GLASS,
+                            "No jobs match this view",
+                            "Adjust search, source, type, or filter profile.",
+                        )
+                    } else {
+                        (
+                            &ic::MAGNIFYING_GLASS,
+                            "No jobs yet",
+                            "Scraped listings will appear here.",
+                        )
+                    }
+                }
             }
         };
         col()
@@ -1071,26 +1043,7 @@ pub fn view(
                 .build(k)
                 .key("refresh-detail-btn")
         };
-        let inspector_toggle_btn = IconButton::new(&rune_kit::shell::INSPECTOR)
-            .variant(IconButtonVariant::Ghost)
-            .control_size(ControlSize::Regular)
-            .label("Toggle details panel")
-            .help(if s.inspector_open {
-                "Hide details panel"
-            } else {
-                "Show details panel"
-            })
-            .on_press(|st: &mut AppState| st.toggle_inspector())
-            .build(k)
-            .key("detail-inspector-toggle-btn")
-            .fill(if s.inspector_open {
-                k.c.layer_03
-            } else {
-                rune::Color::TRANSPARENT
-            })
-            .radius(k.radius.md);
-
-        let detail_top = detail_top
+        let mut detail_top = detail_top
             .child(note_btn)
             .child(track_btn)
             .child(refresh_btn)
@@ -1127,8 +1080,28 @@ pub fn view(
                     })
                     .build(k)
                     .key("open-in-browser"),
-            )
-            .child(inspector_toggle_btn);
+            );
+        if !integrated {
+            let inspector_toggle_btn = IconButton::new(&rune_kit::shell::INSPECTOR)
+                .variant(IconButtonVariant::Ghost)
+                .control_size(ControlSize::Regular)
+                .label("Toggle details panel")
+                .help(if s.inspector_open {
+                    "Hide details panel"
+                } else {
+                    "Show details panel"
+                })
+                .on_press(|st: &mut AppState| st.toggle_inspector())
+                .build(k)
+                .key("detail-inspector-toggle-btn")
+                .fill(if s.inspector_open {
+                    k.c.layer_03
+                } else {
+                    rune::Color::TRANSPARENT
+                })
+                .radius(k.radius.md);
+            detail_top = detail_top.child(inspector_toggle_btn);
+        }
 
         let mut sub_row = row().w_full().min_w(0.0).gap(6.0).center_y().flex_wrap();
         if compact {
@@ -1145,9 +1118,9 @@ pub fn view(
             sub_row = sub_row.child(
                 el().key(format!("detail-match-badge-{pid}"))
                     .role("button")
-                    .label(format!("Edit filter profile {pname}"))
+                    .label(format!("Filter by profile {pname}"))
                     .cursor(rune::Cursor::Pointer)
-                    .on_press(move |st: &mut AppState| st.open_edit_filter(pid))
+                    .on_press(move |st: &mut AppState| st.toggle_profile_filter(pid))
                     .child(
                         Badge::new(pname)
                             .icon(&ic::CHECK)
@@ -1258,8 +1231,7 @@ pub fn view(
                     .map(|d| format!("{d}d"))
                     .or_else(|| item.job.duration_raw.clone())
                     .unwrap_or_else(|| "—".into());
-                let sub = item.job.duration_raw.clone().unwrap_or_default();
-                ("Duration", main, sub)
+                ("Duration", main, String::new())
             };
 
         let budget_sub = match item.job.project_type {
@@ -1446,17 +1418,6 @@ pub fn view(
             .detail_fetched_at
             .map(|dt| format_relative_time(dt, now_ms).0)
             .unwrap_or_else(|| posted.clone());
-        let rail_content = build_inspector_rail(
-            item,
-            tracked_row,
-            draft_count,
-            &category_label,
-            source_label,
-            &fetched_age,
-            s.apply_decisions.get(&item_id),
-            s.scoring_in_flight_jobs.contains(&item_id),
-            k,
-        );
         let tracking_history_section = tracked_row.map(|t| {
             let now_utc = DateTime::from_timestamp_millis(now_ms).unwrap_or_else(Utc::now);
             let cooldown = s.tracked_cooldown_secs(item, now_utc);
@@ -1471,6 +1432,18 @@ pub fn view(
                 k,
             )
         });
+        let rail_content = build_inspector_rail(
+            item,
+            tracked_row,
+            draft_count,
+            &category_label,
+            source_label,
+            &fetched_age,
+            s.apply_decisions.get(&item_id),
+            s.scoring_in_flight_jobs.contains(&item_id),
+            tracking_history_section,
+            k,
+        );
 
         let has_sub_chips = compact
             || matched_profile.is_some()
@@ -1505,9 +1478,6 @@ pub fn view(
             .child(meta_strip)
             .child(desc_body)
             .child(skills_row);
-        if let Some(sec) = tracking_history_section {
-            reading_col = reading_col.child(sec);
-        }
 
         let body_scroll = if compact {
             let mut stack = col()
@@ -1877,6 +1847,7 @@ fn build_inspector_rail(
     fetched_age: &str,
     decision: Option<&ApplyDecisionRecord>,
     scoring: bool,
+    tracking_history: Option<El>,
     k: &Kit,
 ) -> El {
     let job_snap = TrackedSnapshot::from_job(&item.job);
@@ -2034,14 +2005,17 @@ fn build_inspector_rail(
             .child(client_group)
             .child(Divider::horizontal().build(k));
     }
-    rail.child(listing_group)
+    rail = rail
+        .child(listing_group)
         .child(Divider::horizontal().build(k))
-        .child(scoring_section)
-        .child(Divider::horizontal().build(k))
-        .child(sync_group)
+        .child(scoring_section);
+    if let Some(sec) = tracking_history {
+        rail = rail.child(Divider::horizontal().build(k)).child(sec);
+    }
+    rail.child(Divider::horizontal().build(k)).child(sync_group)
 }
 
-/// Renders the Check now control (with 60s cooldown) and Change history timeline on tracked jobs (#18).
+/// Renders the Check now control (with 60s cooldown) and Change history timeline inside the right inspector rail (#18).
 fn build_tracking_history_section(
     job_id: i64,
     tracked: &TrackedJob,
@@ -2092,38 +2066,25 @@ fn build_tracking_history_section(
             .key("tracked-check-now-btn")
     };
 
-    let mut header = row()
-        .w_full()
-        .min_w(0.0)
-        .gap(8.0)
-        .center_y()
-        .child(
-            text("Change history")
-                .font(k.ty.small_medium)
-                .color(k.c.text_muted),
-        )
-        .child(state_badge)
-        .child(spacer());
-    if tracked.is_tracked && tracked.tracking_state != TrackingState::Stopped {
-        header = header.child(check_btn);
-    }
-
     let mut sec = col()
         .key("tracked-change-history")
         .w_full()
         .min_w(0.0)
-        .padding(12.0)
         .gap(8.0)
-        .radius(k.radius.lg)
-        .fill(k.c.layer_01)
-        .border(0.5, k.c.border_muted)
-        .child(header);
+        .child(
+            text("CHANGE HISTORY")
+                .font(k.ty.small_medium)
+                .color(k.c.text_faint)
+                .single_line(),
+        )
+        .child(row().w_full().min_w(0.0).center_y().child(state_badge));
 
     if events.is_empty() {
         sec = sec.child(
-            text("No recorded changes yet. Radar will append diffs as metrics move.")
+            text("No recorded changes yet.")
                 .font(k.ty.small)
                 .color(k.c.text_faint)
+                .w_full()
                 .wrap(),
         );
     } else {
@@ -2135,12 +2096,11 @@ fn build_tracking_history_section(
                 k.c.text_base
             };
             sec = sec.child(
-                row()
+                col()
                     .key(format!("tracked-ev-row-{idx}"))
                     .w_full()
                     .min_w(0.0)
-                    .gap(8.0)
-                    .center_y()
+                    .gap(2.0)
                     .child(
                         text(when)
                             .font(k.ty.small.mono())
@@ -2151,13 +2111,16 @@ fn build_tracking_history_section(
                         text(ev.summary_line())
                             .font(k.ty.small)
                             .color(line_color)
-                            .grow(1.0)
-                            .min_w(0.0)
+                            .w_full()
                             .wrap()
                             .dir(Direction::Auto),
                     ),
             );
         }
+    }
+
+    if tracked.is_tracked && tracked.tracking_state != TrackingState::Stopped {
+        sec = sec.child(check_btn.w_full());
     }
     sec
 }

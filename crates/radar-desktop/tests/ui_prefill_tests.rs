@@ -3,7 +3,7 @@ use radar_core::{
     Platform, PrefillRequest,
 };
 use radar_desktop::bridge::{AutofillDispatchResult, map_autofill_dispatch_result};
-use radar_desktop::ui::state::{AppState, InboxTab, SettingsTab};
+use radar_desktop::ui::state::{AppState, SettingsTab};
 use radar_desktop::ui::view;
 use radar_desktop::{
     AutofillDispatchOutcome, MemoryClipboard, PrefillTransportPort, RecordingUrlLauncher,
@@ -111,9 +111,8 @@ fn prefill_button_enabled_at_960x620_including_kafiil() {
     assert!(rt.find("prefill-btn").is_some());
     assert!(rt.find("prefill-menu-btn").is_some());
 
-    // Switch to Kafiil via a fresh Runtime on All tab with Kafiil selected.
+    // Switch to Kafiil via a fresh Runtime with Kafiil selected.
     let mut kafiil_s = demo_state();
-    kafiil_s.set_inbox_tab(InboxTab::All);
     kafiil_s.selected_job_id = Some(kafiil_id);
     let mut kafiil_rt = Runtime::new(kafiil_s, view, (960.0, 620.0), Env::default());
     for _ in 0..3 {

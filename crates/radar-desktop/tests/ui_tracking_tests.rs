@@ -39,9 +39,25 @@ fn tracked_sidebar_button_metadata_history_and_stop_reasons() {
     assert!(rt.find("detail-client-meta").is_some());
     assert!(rt.find("tracked-change-history").is_some());
     assert!(rt.find("tracked-check-now-btn").is_some());
+    let first_id = rt.state.selected_job_id.unwrap();
+    let rail_key = format!("inbox-inspector-rail-{first_id}");
+    let scroll_key = format!("inbox-detail-scroll-{first_id}");
+    let rail = rt.presented(&rail_key).expect("inspector rail present").0;
+    let scroll = rt.presented(&scroll_key).expect("detail scroll present").0;
+    let hist = rt
+        .presented("tracked-change-history")
+        .expect("change history present")
+        .0;
+    assert!(
+        hist[0] >= rail[0] - 1.0 && hist[0] + hist[2] <= rail[0] + rail[2] + 1.0,
+        "change history should live inside right inspector rail: hist={hist:?} rail={rail:?}"
+    );
+    assert!(
+        hist[0] >= scroll[0] + scroll[2] - 1.0,
+        "change history must not live in main reading column: hist={hist:?} scroll={scroll:?}"
+    );
 
     // Clicking Check now enters the 60s cooldown state.
-    let first_id = rt.state.selected_job_id.unwrap();
     tap(&mut rt, "tracked-check-now-btn");
     assert!(
         rt.state

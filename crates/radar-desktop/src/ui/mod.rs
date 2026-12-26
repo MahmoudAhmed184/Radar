@@ -503,6 +503,29 @@ fn build_titlebar_sidebar_toggle(open: bool, unread: bool, k: &Kit) -> El {
     btn
 }
 
+fn build_titlebar_inspector_toggle(open: bool, k: &Kit) -> El {
+    let label = if open {
+        "Hide details panel"
+    } else {
+        "Show details panel"
+    };
+    IconButton::new(&rune_kit::shell::INSPECTOR)
+        .variant(IconButtonVariant::GhostMuted)
+        .control_size(ControlSize::Regular)
+        .label(label)
+        .help(label)
+        .on_press(|st: &mut AppState| st.toggle_inspector())
+        .build(k)
+        .key("detail-inspector-toggle-btn")
+        .expanded(open)
+        .fill(if open {
+            k.c.layer_03
+        } else {
+            rune::Color::TRANSPARENT
+        })
+        .radius(k.radius.md)
+}
+
 pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     s.sync_sidebar_persistence();
     let dark = resolve_dark(s.theme_mode, cx.system_dark());
@@ -540,9 +563,14 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
 
     let mut inbox_row = SidebarRow::new("Inbox")
         .icon(&ic::BULLET_LIST)
-        .selected(s.sidebar_view == SidebarView::Inbox && s.platform_filter.is_none())
+        .selected(
+            s.sidebar_view == SidebarView::Inbox
+                && s.platform_filter.is_none()
+                && s.active_profile_filter.is_none(),
+        )
         .on_select(|st: &mut AppState, _| {
             st.platform_filter = None;
+            st.active_profile_filter = None;
             st.set_sidebar_view(SidebarView::Inbox);
         });
     if s.unread_inbox_count > 0 {
@@ -685,11 +713,17 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
 
         // Match SidebarRow's leading column (pl=8, 16px icon box, gap=6) and trailing 20px slot
         // (pr=8 on row, side=20 dots button) so dots, counts, +, and health dots share one axis.
+        let is_active = s.active_profile_filter == Some(pid);
+        let row_bg = if is_active {
+            k.c.layer_03
+        } else {
+            rune::Color::TRANSPARENT
+        };
         let name_btn = k.hover_surface(
             row()
-                .key(format!("filter-row-edit-{pid}"))
+                .key(format!("filter-row-toggle-{pid}"))
                 .role("button")
-                .label(prof.name.clone())
+                .label(format!("Filter by profile {}", prof.name))
                 .grow(1.0)
                 .min_w(0.0)
                 .h(28.0)
@@ -699,8 +733,8 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
                 .center_y()
                 .radius(k.radius.md)
                 .cursor(rune::Cursor::Pointer)
-                .opacity(if enabled { 1.0 } else { 0.55 })
-                .on_press(move |st: &mut AppState| st.open_edit_filter(pid))
+                .opacity(if enabled || is_active { 1.0 } else { 0.55 })
+                .on_press(move |st: &mut AppState| st.toggle_profile_filter(pid))
                 .child(
                     el().size(16.0, 16.0)
                         .center()
@@ -716,14 +750,18 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
                 )
                 .child(
                     text(prof.name.clone())
-                        .font(k.ty.ui)
-                        .color(k.c.text_muted)
+                        .font(if is_active { k.ty.ui_medium } else { k.ty.ui })
+                        .color(if is_active {
+                            k.c.text_base
+                        } else {
+                            k.c.text_muted
+                        })
                         .min_w(0.0)
                         .shrink()
                         .nowrap()
                         .truncate(),
                 ),
-            rune::Color::TRANSPARENT,
+            row_bg,
             k.c.hover,
             false,
             true,
@@ -980,16 +1018,21 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
                     .color(k.c.text_base)
                     .single_line(),
             );
-        let titlebar = WindowTitlebar::from_insets(chrome_insets)
+        let mut titlebar = WindowTitlebar::from_insets(chrome_insets)
             .fill(k.c.page)
             .leading(titlebar_brand)
             .leading(build_titlebar_sidebar_toggle(
                 s.sidebar.is_open(),
                 s.unread_inbox_count > 0,
                 k,
-            ))
-            .build(k)
-            .motion(Spring::NONE);
+            ));
+        if matches!(
+            s.sidebar_view,
+            SidebarView::Inbox | SidebarView::Bookmarked | SidebarView::Tracked
+        ) {
+            titlebar = titlebar.trailing(build_titlebar_inspector_toggle(s.inspector_open, k));
+        }
+        let titlebar = titlebar.build(k).motion(Spring::NONE);
         col()
             .key("window-shell")
             .w_full()

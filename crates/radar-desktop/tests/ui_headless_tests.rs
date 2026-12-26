@@ -4,7 +4,7 @@ use radar_core::{
     ThemeMode, parser_for,
 };
 use radar_desktop::ServerConnectionState;
-use radar_desktop::ui::state::{AppState, InboxTab, SettingsTab, SidebarView, TOAST_TIMEOUT_SECS};
+use radar_desktop::ui::state::{AppState, SettingsTab, SidebarView, TOAST_TIMEOUT_SECS};
 use radar_desktop::ui::theme;
 use radar_desktop::ui::{poll, view};
 use rune::{ChromeInsets, ClockChangeKind, Env, Runtime, TextEdit};
@@ -116,29 +116,48 @@ fn inbox_pills_auto_read_card_actions_undo_and_views() {
     rt.poll = Some(poll);
     rt.frame(0.0);
 
-    // Default Inbox tab shows only matched jobs (3 of 4 demo jobs); job 2 is unread.
+    // Inbox shows all 4 non-hidden demo jobs by default with no Inbox/Unread/All pills row.
     assert_eq!(rt.state.sidebar_view, SidebarView::Inbox);
-    assert_eq!(rt.state.inbox_tab, InboxTab::Inbox);
+    assert!(!has_elem(&rt, "inbox-pills"));
+    assert!(!has_elem(&rt, "tab-inbox"));
+    assert!(!has_elem(&rt, "tab-unread"));
+    assert!(!has_elem(&rt, "tab-all"));
     assert_eq!(rt.state.unread_inbox_count, 1);
-    assert!(has_elem(&rt, "job-row-1"));
-    assert!(has_elem(&rt, "job-row-2"));
-    assert!(has_elem(&rt, "job-row-3"));
-    assert!(!has_elem(&rt, "job-row-4"));
-
-    // Unread pill shows only job 2.
-    tap(&mut rt, "tab-unread");
-    assert!(has_elem(&rt, "job-row-2"));
-    assert!(!has_elem(&rt, "job-row-1"));
-
-    // All pill shows all 4 non-hidden jobs regardless of match/read state.
-    tap(&mut rt, "tab-all");
     assert!(has_elem(&rt, "job-row-1"));
     assert!(has_elem(&rt, "job-row-2"));
     assert!(has_elem(&rt, "job-row-3"));
     assert!(has_elem(&rt, "job-row-4"));
 
-    // Back to Inbox: clicking unread job 2 automatically marks it read and decrements badge.
-    tap(&mut rt, "tab-inbox");
+    // Clicking a sidebar filter profile filters Inbox without opening the edit modal.
+    tap(&mut rt, "filter-row-toggle-1");
+    assert!(!rt.state.filter_form_open);
+    assert_eq!(rt.state.active_profile_filter, Some(1));
+    assert!(has_elem(&rt, "job-row-1"));
+    assert!(!has_elem(&rt, "job-row-2"));
+    assert!(has_elem(&rt, "job-row-3"));
+    assert!(!has_elem(&rt, "job-row-4"));
+
+    // Clicking the active profile again clears the filter and restores all jobs.
+    tap(&mut rt, "filter-row-toggle-1");
+    assert_eq!(rt.state.active_profile_filter, None);
+    assert!(has_elem(&rt, "job-row-2"));
+    assert!(has_elem(&rt, "job-row-4"));
+
+    // Clicking a sidebar profile filter also filters Applications and Notes without opening edit modal.
+    tap(&mut rt, "nav-applications");
+    tap(&mut rt, "filter-row-toggle-1");
+    assert!(!rt.state.filter_form_open);
+    assert_eq!(rt.state.active_profile_filter, Some(1));
+    assert!(has_elem(&rt, "submitted-row-1"));
+    tap(&mut rt, "filter-row-toggle-2");
+    assert_eq!(rt.state.active_profile_filter, Some(2));
+    assert!(!has_elem(&rt, "submitted-row-1"));
+    tap(&mut rt, "filter-row-toggle-2");
+    assert_eq!(rt.state.active_profile_filter, None);
+    assert!(has_elem(&rt, "submitted-row-1"));
+    tap(&mut rt, "nav-inbox");
+
+    // Clicking unread job 2 automatically marks it read and decrements badge.
     tap(&mut rt, "job-row-2");
     assert_eq!(rt.state.selected_job_id, Some(2));
     assert_eq!(rt.state.unread_inbox_count, 0);
@@ -665,14 +684,9 @@ fn sidebar_right_axis_alignment_search_spacing_and_dialog_sizing() {
     rt.frame(0.0);
     rt.frame(1.0 / 60.0);
 
-    // Search bar -> pills gap is at least 12px.
-    let search_rect = rect_of(&rt, "job-search-input");
-    let pills_rect = rect_of(&rt, "inbox-pills");
-    let gap = pills_rect[1] - (search_rect[1] + search_rect[3]);
-    assert!(
-        gap >= 12.0,
-        "expected >=12px gap under search bar, got {gap:.2}px"
-    );
+    // Search bar is present and Inbox pills row is absent.
+    assert!(has_elem(&rt, "job-search-input"));
+    assert!(!has_elem(&rt, "inbox-pills"));
 
     // Trailing +, filter ⋯, primary nav counts, and source health dots share one exact vertical axis.
     let center_x = |r: [f32; 4]| r[0] + r[2] * 0.5;
@@ -858,26 +872,30 @@ fn zero_active_filters_shows_all_jobs_and_unread_and_updates_tray_badge() {
     rt.poll = Some(poll);
     rt.frame(0.0);
 
-    // Zero active filters -> Inbox & Unread show BOTH unread jobs and badge is 2.
+    // Zero active filters -> Inbox shows BOTH unread jobs and badge is 2.
     assert_eq!(rt.state.visible_jobs().len(), 2);
     assert_eq!(rt.state.unread_inbox_count, 2);
-    tap(&mut rt, "tab-unread");
-    assert_eq!(rt.state.visible_jobs().len(), 2);
 
-    // Create an active filter matching only "Rust" -> existing jobs re-evaluate, Unread & badge drop to 1!
+    // Create an active filter matching only "Rust" -> badge drops to 1, while Inbox keeps all 2 jobs.
     rt.state.open_new_filter();
     rt.state.draft.name = TextEdit::new("Rust");
     rt.state.draft.include_keywords = TextEdit::new("rust");
     rt.state.save_draft_profile();
     rt.frame(0.0);
     assert_eq!(rt.state.unread_inbox_count, 1);
-    assert_eq!(rt.state.visible_jobs().len(), 1);
+    assert_eq!(rt.state.visible_jobs().len(), 2);
     assert_eq!(badges.lock().unwrap().last().copied(), Some(1));
 
-    // Disable the only active profile -> Inbox/Unread/tray badge immediately return to 2!
+    // Selecting that profile filter narrows Inbox to only the 1 matching job.
     let pid = rt.state.profiles[0].id;
+    rt.state.toggle_profile_filter(pid);
+    rt.frame(0.0);
+    assert_eq!(rt.state.visible_jobs().len(), 1);
+
+    // Disable the active profile -> profile filter clears, Inbox & badge stay at 2!
     rt.state.toggle_filter_enabled(pid);
     rt.frame(0.0);
+    assert_eq!(rt.state.active_profile_filter, None);
     assert_eq!(rt.state.unread_inbox_count, 2);
     assert_eq!(rt.state.visible_jobs().len(), 2);
     assert_eq!(badges.lock().unwrap().last().copied(), Some(2));
@@ -1138,6 +1156,22 @@ fn integrated_mode_right_insets_layout_and_sidebar_toggle() {
     assert!(!has_elem(&rt, "sidebar-brand"));
     assert!(has_elem_inside(&rt, "titlebar", "titlebar-brand"));
     assert!(has_elem_inside(&rt, "titlebar", "sidebar-toggle"));
+    // Right inspector toggle lives in the integrated titlebar trailing slot (T3 Code style).
+    assert!(has_elem_inside(
+        &rt,
+        "titlebar",
+        "detail-inspector-toggle-btn"
+    ));
+    assert!(!has_elem_inside(
+        &rt,
+        "detail-top-bar",
+        "detail-inspector-toggle-btn"
+    ));
+    let inspector_btn = rect_of(&rt, "detail-inspector-toggle-btn");
+    assert!(
+        inspector_btn[0] + inspector_btn[2] <= 1220.0 - 114.0 + 0.5,
+        "inspector toggle must clear right window controls: {inspector_btn:?}"
+    );
     let brand = rect_of(&rt, "titlebar-brand");
     assert_near("titlebar brand left pad", brand[0], 14.0, 0.5);
     let nav_inbox = rect_of(&rt, "nav-inbox");
@@ -1909,10 +1943,11 @@ fn inbox_and_filter_dialog_render_recurring_badge_budget_raw_raw_timestamp_and_h
     assert!(text_inside(&rt, "inbox-meta-strip").contains("Renewal"));
     assert!(text_inside(&rt, "inbox-meta-strip").contains("Monthly"));
 
-    // Selecting fixed job shows Duration label & budget_raw.
+    // Selecting fixed job shows Duration in compact days without duplicate Arabic days, plus budget_raw.
     tap(&mut rt, "job-row-11");
     assert!(text_inside(&rt, "inbox-meta-strip").contains("Duration"));
-    assert!(text_inside(&rt, "inbox-meta-strip").contains("10 أيام"));
+    assert!(text_inside(&rt, "inbox-meta-strip").contains("10d"));
+    assert!(!text_inside(&rt, "inbox-meta-strip").contains("10 أيام"));
     assert!(text_inside(&rt, "inbox-meta-strip").contains("1500 ريال"));
 
     // Inbox project-type funnel filter button sits right of Search and opens the type menu popover.
@@ -2421,8 +2456,20 @@ fn inbox_new_jobs_filtering_dedup_and_in_place_update() {
     )));
     assert!(s.pending_new_job_ids.is_empty());
 
-    // Unmatched job (active profiles exist) must not raise banner count on Inbox tab.
+    // Unmatched job raises banner count on Inbox when no profile filter is selected,
+    // and is filtered out when a specific profile filter is active.
+    s.active_profile_filter = Some(1);
     assert!(!s.ingest_ui_job(make_live_job(61, Platform::Mostaql, "Unmatched", vec![])));
+    assert!(s.pending_new_job_ids.is_empty());
+    s.active_profile_filter = None;
+    assert!(!s.ingest_ui_job(make_live_job(
+        65,
+        Platform::Mostaql,
+        "Unmatched All",
+        vec![]
+    )));
+    assert_eq!(s.pending_new_job_ids.len(), 1);
+    s.flush_pending_new_jobs();
     assert!(s.pending_new_job_ids.is_empty());
 
     // Matching Mostaql job raises count to 1.
@@ -2520,13 +2567,14 @@ fn inbox_new_jobs_reveal_preserves_selection_and_view_changes_flush() {
     assert_eq!(rt.state.visible_jobs()[0].id, 71);
     assert_eq!(rt.state.visible_jobs()[1].id, 70);
 
-    // Changing inbox tab, platform filter, project type filter, search, and sidebar view all flush.
+    // Changing profile filter, platform filter, project type filter, search, and sidebar view all flush.
     rt.state.list_at_top = false;
     rt.state
         .ingest_ui_job(make_live_job(72, Platform::Mostaql, "New Rust 72", vec![1]));
     assert_eq!(rt.state.pending_new_job_ids.len(), 1);
-    rt.state.set_inbox_tab(InboxTab::All);
+    rt.state.toggle_profile_filter(1);
     assert!(rt.state.pending_new_job_ids.is_empty());
+    rt.state.toggle_profile_filter(1);
 
     rt.state
         .ingest_ui_job(make_live_job(73, Platform::Mostaql, "New Rust 73", vec![1]));

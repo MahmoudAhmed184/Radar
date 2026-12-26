@@ -724,6 +724,13 @@ pub fn view(
             .filter(|p| s.sent_show_hidden || !p.is_hidden)
             .filter(|p| s.platform_filter.is_none_or(|pf| pf == p.platform))
             .filter(|p| s.sent_status_filter.is_none_or(|sf| sf == p.status))
+            .filter(|p| {
+                s.proposal_matches_profile_filter(
+                    p.job_id,
+                    p.platform,
+                    p.external_job_id.as_deref(),
+                )
+            })
             .collect()
     } else {
         s.sent_applications
@@ -731,18 +738,41 @@ pub fn view(
             .filter(|p| s.sent_show_hidden || !p.is_hidden)
             .filter(|p| s.platform_filter.is_none_or(|pf| pf == p.platform))
             .filter(|p| s.sent_status_filter.is_none_or(|sf| sf == p.status))
+            .filter(|p| {
+                s.proposal_matches_profile_filter(
+                    p.job_id,
+                    p.platform,
+                    p.external_job_id.as_deref(),
+                )
+            })
             .collect()
     };
     let visible_drafts: Vec<_> = if s.applications_search_error.is_some() {
         Vec::new()
     } else if let Some(results) = &s.applications_search_results_drafts {
-        let raw: Vec<_> = results.iter().collect();
+        let raw: Vec<_> = results
+            .iter()
+            .filter(|d| {
+                s.proposal_matches_profile_filter(
+                    d.job_id,
+                    d.platform,
+                    d.external_job_id.as_deref(),
+                )
+            })
+            .collect();
         rank_drafts_for_review(&raw, &s.apply_decisions)
     } else {
         let raw: Vec<_> = s
             .all_drafts
             .iter()
             .filter(|d| s.platform_filter.is_none_or(|pf| pf == d.platform))
+            .filter(|d| {
+                s.proposal_matches_profile_filter(
+                    d.job_id,
+                    d.platform,
+                    d.external_job_id.as_deref(),
+                )
+            })
             .collect();
         rank_drafts_for_review(&raw, &s.apply_decisions)
     };

@@ -251,14 +251,6 @@ pub fn sort_profile_pipeline_rows(rows: &mut [ProfilePipelineRow], col: &str, di
     });
 }
 
-/// Filter pills displayed directly under search on the Inbox view.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum InboxTab {
-    Inbox,
-    Unread,
-    All,
-}
-
 /// Two tabs inside the unified Applications sidebar view (`ADR 0001` C9).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ApplicationsTab {
@@ -613,11 +605,11 @@ pub(crate) type BridgeAsyncResultSlot =
 
 pub struct AppState {
     pub sidebar_view: SidebarView,
-    pub inbox_tab: InboxTab,
     pub sidebar: PaneState,
     last_persisted_sidebar_collapsed: AtomicBool,
     pub filters_expanded: bool,
     pub filter_menu_id: Option<i64>,
+    pub active_profile_filter: Option<i64>,
     pub confirm_delete_filter: Option<(i64, String)>,
     pub platform_filter: Option<Platform>,
     pub project_type_filter: ProjectTypeFilter,
@@ -909,11 +901,11 @@ impl AppState {
 
         Self {
             sidebar_view: SidebarView::Inbox,
-            inbox_tab: InboxTab::Inbox,
             sidebar: PaneState::new(204.0).range(176.0, 290.0),
             last_persisted_sidebar_collapsed: AtomicBool::new(false),
             filters_expanded: true,
             filter_menu_id: None,
+            active_profile_filter: None,
             confirm_delete_filter: None,
             platform_filter: None,
             project_type_filter: ProjectTypeFilter::All,
@@ -2513,13 +2505,31 @@ impl AppState {
         }
     }
 
-    /// Switches the active Inbox tab and flushes any deferred arrivals cleanly (#34).
-    pub fn set_inbox_tab(&mut self, tab: InboxTab) {
+    /// Toggles the sidebar filter profile for the currently opened view.
+    pub fn toggle_profile_filter(&mut self, id: i64) {
         if !self.flush_active_note() || !self.flush_active_proposal_note() {
             return;
         }
-        self.inbox_tab = tab;
+        self.filter_menu_id = None;
+        self.active_profile_filter = if self.active_profile_filter == Some(id) {
+            None
+        } else {
+            Some(id)
+        };
         self.flush_pending_new_jobs();
+        match self.sidebar_view {
+            SidebarView::Applications => self.refresh_applications_search(),
+            SidebarView::Notes => self.ensure_notes_selection_synced(),
+            SidebarView::Analytics => {
+                self.analytics.profile_id = self
+                    .active_profile_filter
+                    .filter(|pid| self.profiles.iter().any(|p| p.id == *pid && p.enabled));
+                self.refresh_analytics();
+            }
+            SidebarView::Inbox | SidebarView::Bookmarked | SidebarView::Tracked => {
+                self.ensure_valid_selection();
+            }
+        }
     }
 
     /// Toggles the sidebar platform filter and flushes any deferred arrivals cleanly (#34).
@@ -3010,15 +3020,36 @@ impl AppState {
             SidebarView::Inbox
             | SidebarView::Notes
             | SidebarView::Tracked
-            | SidebarView::Analytics => match self.inbox_tab {
-                InboxTab::Inbox => JobListFilter::Inbox,
-                InboxTab::Unread => JobListFilter::Unread,
-                InboxTab::All => JobListFilter::AllVisible,
-            },
+            | SidebarView::Analytics => JobListFilter::AllVisible,
         }
     }
 
-    fn job_matches_current_view(&self, j: &DesktopJob, has_active_filters: bool) -> bool {
+    pub fn matches_profile_filter(&self, j: &DesktopJob) -> bool {
+        self.active_profile_filter
+            .is_none_or(|pid| j.matched_profile_ids.contains(&pid))
+    }
+
+    pub fn proposal_matches_profile_filter(
+        &self,
+        job_id: Option<i64>,
+        platform: Platform,
+        external_job_id: Option<&str>,
+    ) -> bool {
+        let Some(pid) = self.active_profile_filter else {
+            return true;
+        };
+        let matched_job = job_id
+            .and_then(|jid| self.jobs.iter().find(|j| j.id == jid))
+            .or_else(|| {
+                let ext = external_job_id?;
+                self.jobs
+                    .iter()
+                    .find(|j| j.job.platform == platform && j.job.external_id == ext)
+            });
+        matched_job.is_some_and(|j| j.matched_profile_ids.contains(&pid))
+    }
+
+    fn job_matches_current_view(&self, j: &DesktopJob) -> bool {
         if j.is_hidden {
             return false;
         }
@@ -3028,18 +3059,15 @@ impl AppState {
             SidebarView::Tracked => self
                 .tracked_for_job(j)
                 .is_some_and(|t| t.is_active_watch() || self.tracked_show_stopped),
-            SidebarView::Inbox | SidebarView::Notes | SidebarView::Analytics => {
-                match self.inbox_tab {
-                    InboxTab::Inbox => !has_active_filters || j.is_matched,
-                    InboxTab::Unread => !j.is_read && (!has_active_filters || j.is_matched),
-                    InboxTab::All => true,
-                }
-            }
+            SidebarView::Inbox | SidebarView::Notes | SidebarView::Analytics => true,
         };
         if !view_ok {
             return false;
         }
         if !self.platform_filter.is_none_or(|p| j.job.platform == p) {
+            return false;
+        }
+        if !self.matches_profile_filter(j) {
             return false;
         }
         self.matches_project_type(j)
@@ -3054,7 +3082,7 @@ impl AppState {
     }
 
     fn job_matches_active_view_and_search(&self, j: &DesktopJob) -> bool {
-        if !self.job_matches_current_view(j, self.has_active_filters()) {
+        if !self.job_matches_current_view(j) {
             return false;
         }
         let parsed = parse_search_query(&self.search_query.text);
@@ -3095,11 +3123,10 @@ impl AppState {
                 }
             }
         } else {
-            let has_active_filters = self.has_active_filters();
             let rows = self
                 .jobs
                 .iter()
-                .filter(|j| self.job_matches_current_view(j, has_active_filters))
+                .filter(|j| self.job_matches_current_view(j))
                 .filter(|j| {
                     let hay =
                         build_search_text_norm(&j.job.title, &j.job.description, &j.job.skills);
@@ -3219,13 +3246,12 @@ impl AppState {
         if let Some(results) = &self.search_results {
             return results
                 .iter()
-                .filter(|j| self.matches_project_type(j))
+                .filter(|j| self.matches_project_type(j) && self.matches_profile_filter(j))
                 .collect();
         }
-        let has_active_filters = self.has_active_filters();
         self.jobs
             .iter()
-            .filter(|j| self.job_matches_current_view(j, has_active_filters))
+            .filter(|j| self.job_matches_current_view(j))
             .collect()
     }
 
@@ -3395,6 +3421,9 @@ impl AppState {
                 continue;
             };
             job_notes_by_id.insert(job.id, note.to_string());
+            if !self.matches_profile_filter(job) {
+                continue;
+            }
             let budget = crate::ui::inbox::format_budget_short(job);
             let offers = job
                 .job
@@ -3446,6 +3475,13 @@ impl AppState {
                     .get(&jid)
                     .is_some_and(|jn| jn.trim() == note)
             {
+                continue;
+            }
+            if !self.proposal_matches_profile_filter(
+                prop.job_id,
+                prop.platform,
+                prop.external_job_id.as_deref(),
+            ) {
                 continue;
             }
             let mut parts = vec!["Sent proposal".to_string()];
@@ -3627,7 +3663,7 @@ impl AppState {
         match entry {
             NoteEntryRef::Job(jid) => {
                 self.platform_filter = None;
-                self.inbox_tab = InboxTab::All;
+                self.active_profile_filter = None;
                 self.sidebar_view = SidebarView::Inbox;
                 self.select_job(jid);
             }
@@ -4011,8 +4047,8 @@ impl AppState {
             return;
         }
         self.sidebar_view = SidebarView::Inbox;
-        self.inbox_tab = InboxTab::Inbox;
         self.platform_filter = None;
+        self.active_profile_filter = None;
         self.settings_open = false;
         self.close_filter_form();
         self.reload_from_store_immediate();
@@ -4107,6 +4143,9 @@ impl AppState {
         profile.enabled = !profile.enabled;
         let name = profile.name.clone();
         let enabled = profile.enabled;
+        if !enabled && self.active_profile_filter == Some(id) {
+            self.active_profile_filter = None;
+        }
         let updated = profile.clone();
         if let Some(engine) = self.engine.clone() {
             let _ = engine.store.update_filter_profile(&updated);
@@ -4140,6 +4179,9 @@ impl AppState {
         let Some((id, name)) = self.confirm_delete_filter.take() else {
             return;
         };
+        if self.active_profile_filter == Some(id) {
+            self.active_profile_filter = None;
+        }
         if let Some(engine) = self.engine.clone() {
             let _ = engine.store.delete_filter_profile(id);
             self.reload_from_store_immediate();
