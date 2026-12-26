@@ -6,7 +6,7 @@ use radar_core::{
 use radar_desktop::ServerConnectionState;
 use radar_desktop::ui::state::{AppState, InboxTab, SettingsTab, SidebarView, TOAST_TIMEOUT_SECS};
 use radar_desktop::ui::theme;
-use radar_desktop::ui::{poll, view};
+use radar_desktop::ui::{UI_ZOOM, poll, view};
 use rune::{ChromeInsets, ClockChangeKind, Env, Runtime, TextEdit};
 use std::time::{Duration, UNIX_EPOCH};
 
@@ -772,8 +772,9 @@ fn sidebar_right_axis_alignment_search_spacing_and_dialog_sizing() {
     // Settings and Filter Profile dialogs fit comfortably at 960x620 without clipping.
     let mut s_settings = init_demo();
     s_settings.open_settings(SettingsTab::Appearance);
-    let mut rt_settings = Runtime::new(s_settings, view, (960.0, 620.0), env);
+    let mut rt_settings = Runtime::new(s_settings, view, (960.0 * UI_ZOOM, 620.0 * UI_ZOOM), env);
     rt_settings.frame(0.0);
+    rt_settings.frame(1.0 / 60.0);
     let sd = rect_of(&rt_settings, "settings-dialog");
     assert_near("settings width", sd[2], 912.0, 1.0);
     assert_near("settings height", sd[3], 508.0, 1.0);
@@ -786,8 +787,9 @@ fn sidebar_right_axis_alignment_search_spacing_and_dialog_sizing() {
 
     let mut s_filter = init_demo();
     s_filter.open_edit_filter(1);
-    let mut rt_filter = Runtime::new(s_filter, view, (960.0, 620.0), env);
+    let mut rt_filter = Runtime::new(s_filter, view, (960.0 * UI_ZOOM, 620.0 * UI_ZOOM), env);
     rt_filter.frame(0.0);
+    rt_filter.frame(1.0 / 60.0);
     let fd = rect_of(&rt_filter, "filter-form-dialog");
     assert_near("filter-form width", fd[2], 912.0, 1.0);
     assert!(fd[0] >= 16.0 && fd[0] + fd[2] <= 944.5);
@@ -1055,10 +1057,11 @@ fn send_test_notification_bypasses_pause_and_quiet_hours_and_reports_via_toast()
         );
         let mut s = AppState::from_engine(engine, tokio_rt.handle().clone(), true);
         s.open_settings(SettingsTab::Notifications);
-        let mut rt = Runtime::new(s, view, (1220.0, 760.0), env);
+        let mut rt = Runtime::new(s, view, (1220.0 * UI_ZOOM, 760.0 * UI_ZOOM), env);
         rt.poll = Some(poll);
         rt.set_wall_time(night_wall);
         rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
 
         tap(&mut rt, "send-test-notification-btn");
         for _ in 0..50 {
@@ -1145,8 +1148,8 @@ fn integrated_mode_right_insets_layout_and_sidebar_toggle() {
         system_dark: true,
         scale: 1.0,
     };
-    let mut rt = Runtime::new(init_demo(), view, (1220.0, 760.0), env);
-    rt.set_chrome_insets(ChromeInsets::new(0.0, 114.0, 38.0));
+    let mut rt = Runtime::new(init_demo(), view, (1220.0 * UI_ZOOM, 760.0 * UI_ZOOM), env);
+    rt.set_chrome_insets(ChromeInsets::new(0.0, 114.0 * UI_ZOOM, 38.0 * UI_ZOOM));
     rt.frame(0.0);
     rt.frame(1.0 / 60.0);
 
@@ -1221,8 +1224,8 @@ fn integrated_titlebar_unread_dot_only_when_collapsed_with_unread() {
         system_dark: true,
         scale: 1.0,
     };
-    let mut rt = Runtime::new(init_demo(), view, (1220.0, 760.0), env);
-    rt.set_chrome_insets(ChromeInsets::new(0.0, 114.0, 38.0));
+    let mut rt = Runtime::new(init_demo(), view, (1220.0 * UI_ZOOM, 760.0 * UI_ZOOM), env);
+    rt.set_chrome_insets(ChromeInsets::new(0.0, 114.0 * UI_ZOOM, 38.0 * UI_ZOOM));
     rt.frame(0.0);
     rt.frame(1.0 / 60.0);
 
@@ -1273,8 +1276,8 @@ fn integrated_mode_left_insets_clear_controls_at_min_size() {
         system_dark: true,
         scale: 1.0,
     };
-    let mut rt = Runtime::new(init_demo(), view, (920.0, 580.0), env);
-    rt.set_chrome_insets(ChromeInsets::new(leading, 0.0, 38.0));
+    let mut rt = Runtime::new(init_demo(), view, (920.0 * UI_ZOOM, 580.0 * UI_ZOOM), env);
+    rt.set_chrome_insets(ChromeInsets::new(leading * UI_ZOOM, 0.0, 38.0 * UI_ZOOM));
     rt.frame(0.0);
     rt.frame(1.0 / 60.0);
 
@@ -1356,11 +1359,11 @@ fn filter_dialog_categories_grid_conditional_controls_and_live_dry_run() {
     };
     let mut s = init_demo();
     s.open_edit_filter(1);
-    let mut rt = Runtime::new(s, view, (960.0, 620.0), env);
+    let mut rt = Runtime::new(s, view, (960.0 * UI_ZOOM, 620.0 * UI_ZOOM), env);
     rt.frame(0.0);
     rt.frame(1.0 / 60.0);
 
-    // Dialog remains 660px wide and fits inside 960x620.
+    // Dialog remains 912px wide and fits inside 960x620 logical viewport.
     let dialog = rect_of(&rt, "filter-form-dialog");
     assert_near("dialog width", dialog[2], 912.0, 1.0);
     assert!(dialog[0] >= 16.0 && dialog[0] + dialog[2] <= 944.5);
@@ -1553,13 +1556,14 @@ fn detail_pane_displays_raw_category_or_uncategorized_for_missing_blank_and_lega
     let mut rt = Runtime::new(
         s,
         view,
-        (1280.0, 800.0),
+        (1280.0 * UI_ZOOM, 800.0 * UI_ZOOM),
         Env {
             system_dark: true,
             scale: 1.0,
         },
     );
     rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
 
     // Categorized job displays raw platform string in the right inspector rail.
     assert!(
@@ -1599,9 +1603,10 @@ fn sources_enabled_toggle_disabled_state_precedence_warnings_and_sidebar_hollow_
     // - Nafezly: Local IP on (Healthy locally)
     // - Kafiil: Healthy, Local IP off
     s.open_settings(SettingsTab::Sources);
-    let mut rt = Runtime::new(s, view, (1280.0, 800.0), env);
+    let mut rt = Runtime::new(s, view, (1280.0 * UI_ZOOM, 800.0 * UI_ZOOM), env);
     rt.poll = Some(poll);
     rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
 
     // Sources tab initially shows warning dot because Mostaql is Warning and Khamsat is Backoff.
     assert!(has_elem(&rt, "settings-tab-sources-dot"));
@@ -1711,9 +1716,10 @@ fn monitoring_mode_selector_switches_between_radar_server_and_local() {
     };
     let mut s = init_demo();
     s.open_settings(SettingsTab::Server);
-    let mut rt = Runtime::new(s, view, (1280.0, 800.0), env);
+    let mut rt = Runtime::new(s, view, (1280.0 * UI_ZOOM, 800.0 * UI_ZOOM), env);
     rt.poll = Some(poll);
     rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
 
     // 2-way Monitoring mode control starts on Remote with Cairo time label and Local IP toggles.
     assert!(has_elem(&rt, "monitoring-mode-seg"));

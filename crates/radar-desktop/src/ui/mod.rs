@@ -526,7 +526,10 @@ fn build_titlebar_inspector_toggle(open: bool, k: &Kit) -> El {
         .radius(k.radius.md)
 }
 
+pub const UI_ZOOM: f32 = 1.35;
+
 pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
+    cx.zoom(UI_ZOOM);
     s.sync_sidebar_persistence();
     let dark = resolve_dark(s.theme_mode, cx.system_dark());
     let k = theme::kit(dark);

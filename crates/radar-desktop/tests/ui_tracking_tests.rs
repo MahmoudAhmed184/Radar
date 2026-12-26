@@ -1,7 +1,7 @@
 use chrono::Utc;
 use radar_core::{ProjectStatus, TrackStopReason, TrackingState};
 use radar_desktop::ui::state::{AppState, SidebarView};
-use radar_desktop::ui::view;
+use radar_desktop::ui::{UI_ZOOM, view};
 use rune::{Env, Runtime};
 
 fn init_tracked_demo() -> AppState {
@@ -26,7 +26,12 @@ fn tap(rt: &mut Runtime<AppState>, key: &str) {
 #[test]
 fn tracked_sidebar_button_metadata_history_and_stop_reasons() {
     let env = Env::default();
-    let mut rt = Runtime::new(init_tracked_demo(), view, (1220.0, 760.0), env);
+    let mut rt = Runtime::new(
+        init_tracked_demo(),
+        view,
+        (1220.0 * UI_ZOOM, 760.0 * UI_ZOOM),
+        env,
+    );
     for _ in 0..3 {
         rt.frame(1.0 / 60.0);
     }
