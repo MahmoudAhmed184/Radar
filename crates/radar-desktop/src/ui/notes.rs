@@ -1,12 +1,15 @@
-use crate::ui::inbox::format_relative_time;
+use crate::ui::inbox::{format_relative_time, next_relative_wake_ms};
 use crate::ui::state::{AppState, NoteEntryRef, NoteEntrySummary, NoteSaveState};
-use crate::ui::theme::{DETAIL_TITLE, empty_state, note_save_status_el, platform_tile};
-use rune::{Cx, Direction, El, ScrollSpec, col, el, row, spacer, text};
+use crate::ui::theme::{
+    DETAIL_TITLE, emit_row_key, empty_state, note_save_status_el, platform_tile,
+};
+use rune::{Cx, Direction, El, GrowthSpec, ScrollSpec, col, el, row, spacer, text};
 use rune_kit::{
     Badge, BadgeVariant, Button, ButtonVariant, ControlSize, Divider, IconButton,
     IconButtonVariant, Kit, ScrollBar, TextArea, TextInput,
 };
 use rune_theme_opencode::icons as ic;
+use std::sync::Arc;
 
 fn note_list_row(entry: &NoteEntrySummary, selected: bool, when: &str, k: &Kit) -> El {
     let entry_id = entry.id;
@@ -108,7 +111,7 @@ fn save_state_indicator(state: NoteSaveState, is_job: bool, k: &Kit) -> El {
 /// Dedicated left-sidebar **Notes** page (N1 chrome matching Inbox/Applications + N2 minimal
 /// writing canvas; intentionally omits **Propose**).
 pub fn view(s: &AppState, cx: &mut Cx<AppState>, k: &Kit, compact: bool) -> El {
-    let entries = s.visible_note_entries();
+    let entries = Arc::new(s.visible_note_entries());
     let list_w = if compact { 280.0 } else { 324.0 };
     let now_ms = cx.unix_ms();
     let mut next_wake_ms: Option<i64> = None;
@@ -180,26 +183,48 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>, k: &Kit, compact: bool) -> El {
         };
         empty_state("notes-empty", &ic::FILE_DOCUMENT, title, desc, k)
     } else {
-        let rows = entries.iter().fold(
-            col()
-                .key("notes-list")
-                .w_full()
-                .min_w(0.0)
-                .padding(8.0)
-                .gap(4.0),
-            |c, entry| {
-                let (when, wake_at) = format_relative_time(entry.sort_ts, now_ms);
-                if let Some(deadline) = wake_at {
-                    next_wake_ms = Some(next_wake_ms.map_or(deadline, |cur| cur.min(deadline)));
-                }
-                c.child(note_list_row(
-                    entry,
-                    s.selected_note_ref == Some(entry.id),
-                    &when,
-                    k,
-                ))
-            },
-        );
+        for entry in entries.iter() {
+            if let Some(deadline) = next_relative_wake_ms(entry.sort_ts, now_ms) {
+                next_wake_ms = Some(next_wake_ms.map_or(deadline, |cur| cur.min(deadline)));
+            }
+        }
+        let count = entries.len();
+        let dark = k.dark;
+        let key_entries = Arc::clone(&entries);
+        let build_entries = Arc::clone(&entries);
+        let rows = col()
+            .key("notes-list")
+            .w_full()
+            .min_w(0.0)
+            .padding(8.0)
+            .gap(4.0)
+            .growth(GrowthSpec::default())
+            .virtual_overscan(1.0, 0.5)
+            .virtual_rows_key_with(
+                count,
+                74.0,
+                move |_: &AppState, i, emit| {
+                    if let Some(entry) = key_entries.get(i) {
+                        match entry.id {
+                            NoteEntryRef::Job(id) => emit_row_key("note-row-job-", id, emit),
+                            NoteEntryRef::Proposal(id) => emit_row_key("note-row-sent-", id, emit),
+                        }
+                    }
+                },
+                move |st: &AppState, i| {
+                    let Some(entry) = build_entries.get(i) else {
+                        return el().size(0.0, 0.0);
+                    };
+                    let kit_ref = crate::ui::theme::kit(dark);
+                    let (when, _) = format_relative_time(entry.sort_ts, now_ms);
+                    note_list_row(
+                        entry,
+                        st.selected_note_ref == Some(entry.id),
+                        &when,
+                        kit_ref,
+                    )
+                },
+            );
         col()
             .key("notes-list-scroll")
             .w_full()
@@ -364,7 +389,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>, k: &Kit, compact: bool) -> El {
                     .center_y()
                     .gap(12.0)
                     .child(
-                        text(entry.meta_line.clone())
+                        text(s.note_entry_meta_line(entry.id))
                             .font(k.ty.small.mono())
                             .color(k.c.text_faint)
                             .single_line(),

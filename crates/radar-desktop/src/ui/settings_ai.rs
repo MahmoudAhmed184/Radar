@@ -1,7 +1,7 @@
 use crate::ui::settings::{group_card, section_header, setting_row};
 use crate::ui::state::AppState;
 use crate::ui::theme::{empty_state_card, pill_kit, status_dot, success_color, warning_color};
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use radar_core::{
     ACTIVE_PROMPT_PLACEHOLDERS, BridgeTarget, DEFAULT_GEMINI_BASE_URL, DEFAULT_GEMINI_MODEL_ID,
     DETAIL_PROMPT_PLACEHOLDERS, ExecutionMode, Platform, ThinkingLevel, rolling_30d_bid_usage,
@@ -268,7 +268,7 @@ pub fn connections_pane(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
             st.ai_settings.default_bridge_target = BridgeTarget::ALL[i.min(2)];
             st.save_ai_settings_inputs();
         })
-        .build(&pill_k);
+        .build(pill_k);
 
     let bridge_connected = s.bridge_status.connected;
     let bridge_desc = match (bridge_connected, &s.bridge_status.pinned_origin) {
@@ -591,7 +591,12 @@ pub fn pane(s: &AppState, k: &Kit, _layer: &mut Vec<El>) -> El {
 
 /// Builds the prefill-only `#23` scoring, client screening, safety limits, job preferences,
 /// Mostaql bid quota, and decision history sections aggregated into Settings -> Prefill.
-pub(crate) fn prefill_policy_sections(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> Vec<El> {
+pub(crate) fn prefill_policy_sections(
+    s: &AppState,
+    k: &Kit,
+    now_ms: i64,
+    layer: &mut Vec<El>,
+) -> Vec<El> {
     let unit_text = |label: &'static str| {
         text(label)
             .font(k.ty.small)
@@ -1119,7 +1124,7 @@ pub(crate) fn prefill_policy_sections(s: &AppState, k: &Kit, layer: &mut Vec<El>
     );
 
     // --- Mostaql bid quota (reusing #13 `proposal_sync_state` + `proposals`) ---
-    let now_utc = Utc::now();
+    let now_utc = DateTime::from_timestamp_millis(now_ms).unwrap_or_else(Utc::now);
     let (used_30d, _) = rolling_30d_bid_usage(&s.sent_applications, Platform::Mostaql, now_utc);
     let mostaql_sync = s.proposal_sync_states.get(&Platform::Mostaql);
     let quota_freshest = mostaql_sync.and_then(|st| st.quota_fetched_at.or(st.last_synced_at));

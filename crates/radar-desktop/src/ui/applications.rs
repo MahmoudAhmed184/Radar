@@ -1,24 +1,25 @@
 use crate::ui::state::{AppState, ApplicationsTab, NoteSaveState};
 use crate::ui::theme::{
     CardActionSpec, DETAIL_TITLE, accent_amber, accent_blue, bookmark_icon, card_action_btn,
-    danger_color, empty_state, empty_state_card, filter_chip, filter_menu_trigger,
+    danger_color, emit_row_key, empty_state, empty_state_card, filter_chip, filter_menu_trigger,
     filter_popover_shell, filter_section_label, filter_switch_card, kpi_cell, kpi_strip, meter_bar,
     note_icon_button, note_save_status_el, paragraph_prose, platform_tile, rail_kv, rail_kv_text,
     rail_section_label, split_inspector_body, status_dot, success_color, tab_pill, warning_color,
 };
 use chrono::{DateTime, Utc};
 use radar_core::{
-    ApplyDecisionKind, ExecutionMode, Platform, PrefillFormLimits, ProposalOutcome, ProposalRecord,
-    ProposalStatus, ProposalSyncAuthStatus, compute_applications_summary,
-    compute_mostaql_quota_summary, compute_prefill_numbers, format_countdown_minutes,
-    rank_drafts_for_review,
+    ApplyDecisionKind, DesktopJob, ExecutionMode, Platform, PrefillFormLimits, ProposalDraft,
+    ProposalOutcome, ProposalRecord, ProposalStatus, ProposalSyncAuthStatus,
+    compute_applications_summary, compute_mostaql_quota_summary, compute_prefill_numbers,
+    format_countdown_minutes, rank_drafts_for_review,
 };
-use rune::{Cx, Direction, El, GridTrack, ScrollSpec, Tx, col, el, row, spacer, text};
+use rune::{Cx, Direction, El, GridTrack, GrowthSpec, ScrollSpec, Tx, col, el, row, spacer, text};
 use rune_kit::{
     Badge, BadgeVariant, Button, ButtonVariant, ControlSize, Dialog, Divider, IconButton,
-    IconButtonVariant, Kit, Placement, Popover, ScrollBar, Spinner, TextArea, TextInput,
+    IconButtonVariant, Kit, Loader, Placement, Popover, ScrollBar, Spinner, TextArea, TextInput,
 };
 use rune_theme_opencode::icons as ic;
+use std::sync::Arc;
 
 const ALL_PROPOSAL_STATUSES: [ProposalStatus; 8] = [
     ProposalStatus::Pending,
@@ -228,13 +229,17 @@ fn sync_status_meta(
 
 fn build_sync_rail_section(s: &AppState, now_utc: DateTime<Utc>, now_ms: i64, k: &Kit) -> El {
     let (in_flight, dot_color, primary_label, error_detail) = sync_status_meta(s, now_ms, k);
-    let scoped: Vec<_> = s
-        .sent_applications
-        .iter()
-        .filter(|p| s.matches_platform_filter(p.platform))
-        .cloned()
-        .collect();
-    let summary = compute_applications_summary(&scoped, None, now_utc);
+    let summary = if s.platform_filters.is_empty() {
+        compute_applications_summary(&s.sent_applications, None, now_utc)
+    } else {
+        let scoped: Vec<_> = s
+            .sent_applications
+            .iter()
+            .filter(|p| s.matches_platform_filter(p.platform))
+            .cloned()
+            .collect();
+        compute_applications_summary(&scoped, None, now_utc)
+    };
 
     let mut summary_chips = row()
         .key("applications-summary-strip")
@@ -301,7 +306,7 @@ fn build_sync_rail_section(s: &AppState, now_utc: DateTime<Utc>, now_ms: i64, k:
                 .gap(6.0)
                 .center_y()
                 .child(if in_flight {
-                    Spinner::new().size(10.0).color(k.c.text_muted).build(k)
+                    Loader::new().size(11.0).color(k.c.text_muted).build(k)
                 } else {
                     status_dot(dot_color, 6.0)
                 })
@@ -682,6 +687,176 @@ fn build_applications_filter_menu(s: &AppState, k: &Kit, layer: &mut Vec<El>) ->
 /// Renders the **Applications** page using Concept A (**Unified Split Inspector**),
 /// sharing Inbox's 2-pane + collapsible `232px` right rail, filter popover, KPI strip,
 /// toolbar sticky-note popover, and bare titlebar panel toggle.
+fn draft_title(d: &ProposalDraft, jobs: &[DesktopJob]) -> String {
+    d.job_id
+        .and_then(|jid| jobs.iter().find(|j| j.id == jid))
+        .map(|j| j.job.title.clone())
+        .unwrap_or_else(|| {
+            format!(
+                "{} #{}",
+                d.platform.display_name(),
+                d.external_job_id.as_deref().unwrap_or("-")
+            )
+        })
+}
+
+fn draft_mode_label(d: &ProposalDraft) -> String {
+    match d.execution_mode {
+        Some(ExecutionMode::DirectApi) => "Gemini API".to_string(),
+        Some(ExecutionMode::WebBridge) => d
+            .provider
+            .as_deref()
+            .map(|p| format!("Bridge · {p}"))
+            .unwrap_or_else(|| "Bridge".to_string()),
+        Some(ExecutionMode::Prefill) => "Prefill".to_string(),
+        None => "Draft".to_string(),
+    }
+}
+
+fn build_draft_card(d: &ProposalDraft, s: &AppState, active: bool, k: &Kit) -> El {
+    let did = d.id;
+    let title = draft_title(d, &s.jobs);
+    let mode = draft_mode_label(d);
+    let dec = d.job_id.and_then(|jid| s.apply_decisions.get(&jid));
+    let bg = if active {
+        k.c.layer_03
+    } else {
+        rune::Color::TRANSPARENT
+    };
+    let border_color = if active {
+        k.c.border_muted
+    } else {
+        rune::Color::TRANSPARENT
+    };
+
+    let mut top_row = row()
+        .w_full()
+        .gap(5.0)
+        .center_y()
+        .child(platform_tile(d.platform, 14.0, k))
+        .child(
+            text(d.platform.display_name())
+                .font(k.ty.small)
+                .color(k.c.text_faint)
+                .single_line(),
+        );
+    if let Some(decision) = dec {
+        let variant = match decision.decision {
+            ApplyDecisionKind::Apply => BadgeVariant::Success,
+            ApplyDecisionKind::Review => BadgeVariant::Warning,
+            ApplyDecisionKind::Skip => BadgeVariant::Danger,
+        };
+        let lbl = decision
+            .score
+            .map(|sc| format!("{} · {sc}", decision.decision.display_name()))
+            .unwrap_or_else(|| decision.decision.display_name().to_string());
+        top_row = top_row.child(
+            Badge::new(lbl)
+                .variant(variant)
+                .build(k)
+                .key(format!("draft-row-score-{did}")),
+        );
+    }
+    top_row = top_row
+        .child(spacer())
+        .child(Badge::new(mode).variant(BadgeVariant::Subtle).build(k));
+
+    let draft_acts = row()
+        .gap(2.0)
+        .center_y()
+        .group_opacity(if active { 1.0 } else { 0.0 }, 1.0)
+        .child(card_action_btn(
+            CardActionSpec {
+                key: format!("draft-delete-{did}"),
+                glyph: &ic::TRASH,
+                label: "Delete draft",
+                tint: None,
+                bright: active,
+                danger: true,
+            },
+            k,
+            move |st: &mut AppState| st.delete_draft(did),
+        ));
+
+    let mut meta_foot = row().w_full().min_w(0.0).gap(6.0).center_y();
+    if let Some(bid) = d.suggested_bid {
+        meta_foot = meta_foot.child(
+            text(format!("${bid:.0}"))
+                .font(k.ty.small.mono())
+                .color(if active {
+                    k.c.text_base
+                } else {
+                    k.c.text_muted
+                })
+                .single_line(),
+        );
+    }
+    if !d.linter_flags.is_empty() {
+        let c = d.linter_flags.len();
+        let label = if c == 1 {
+            "1 lint flag".to_string()
+        } else {
+            format!("{c} lint flags")
+        };
+        meta_foot = meta_foot.child(
+            Badge::new(label)
+                .variant(BadgeVariant::Warning)
+                .build(k)
+                .key(format!("draft-row-lint-{did}")),
+        );
+    }
+    if d.user_edited {
+        meta_foot = meta_foot.child(
+            Badge::new("Edited")
+                .variant(BadgeVariant::Subtle)
+                .build(k)
+                .key(format!("draft-row-edited-{did}")),
+        );
+    }
+    meta_foot = meta_foot.child(spacer()).child(draft_acts);
+
+    let card = col()
+        .key(format!("draft-row-{did}"))
+        .role("button")
+        .label(title.clone())
+        .w_full()
+        .min_w(0.0)
+        .px(12.0)
+        .pt(10.0)
+        .pb(8.0)
+        .gap(6.0)
+        .radius(k.radius.lg)
+        .fill(bg)
+        .border(0.5, border_color)
+        .hover_group()
+        .cursor(rune::Cursor::Pointer)
+        .on_press(move |st: &mut AppState| st.select_draft_in_applications(did))
+        .child(top_row)
+        .child(
+            text(title)
+                .font(if active {
+                    k.ty.text_xsmall_medium
+                } else {
+                    k.ty.text_xsmall
+                })
+                .color(if active {
+                    k.c.text_base
+                } else {
+                    k.c.text_muted
+                })
+                .w_full()
+                .wrap()
+                .max_lines(2)
+                .dir(Direction::Auto),
+        )
+        .child(meta_foot);
+    if active {
+        card
+    } else {
+        k.hover_surface(card, bg, k.c.hover, false, true)
+    }
+}
+
 pub fn view(
     s: &AppState,
     cx: &mut Cx<AppState>,
@@ -696,87 +871,71 @@ pub fn view(
     let is_searching = s.applications_search_results_sent.is_some()
         || s.applications_search_results_drafts.is_some();
 
-    let visible_sent: Vec<_> = if s.applications_search_error.is_some() {
-        Vec::new()
-    } else if let Some(results) = &s.applications_search_results_sent {
-        results
+    let sent_source = s
+        .applications_search_results_sent
+        .as_deref()
+        .unwrap_or(&s.sent_applications);
+    let drafts_source = s
+        .applications_search_results_drafts
+        .as_deref()
+        .unwrap_or(&s.all_drafts);
+
+    let (visible_sent_indices, sent_count) = if s.applications_search_error.is_some() {
+        (Vec::new(), 0)
+    } else if is_sent {
+        let v: Vec<usize> = sent_source
             .iter()
-            .filter(|p| s.matches_sent_filters(p))
-            .filter(|p| {
-                s.proposal_matches_profile_filter(
-                    p.job_id,
-                    p.platform,
-                    p.external_job_id.as_deref(),
-                )
+            .enumerate()
+            .filter(|(_, p)| {
+                s.matches_sent_filters(p)
+                    && s.proposal_matches_profile_filter(
+                        p.job_id,
+                        p.platform,
+                        p.external_job_id.as_deref(),
+                    )
             })
-            .collect()
-    } else {
-        s.sent_applications
-            .iter()
-            .filter(|p| s.matches_sent_filters(p))
-            .filter(|p| {
-                s.proposal_matches_profile_filter(
-                    p.job_id,
-                    p.platform,
-                    p.external_job_id.as_deref(),
-                )
-            })
-            .collect()
-    };
-    let visible_drafts: Vec<_> = if s.applications_search_error.is_some() {
-        Vec::new()
-    } else if let Some(results) = &s.applications_search_results_drafts {
-        let raw: Vec<_> = results
-            .iter()
-            .filter(|d| {
-                s.proposal_matches_profile_filter(
-                    d.job_id,
-                    d.platform,
-                    d.external_job_id.as_deref(),
-                )
-            })
+            .map(|(i, _)| i)
             .collect();
-        rank_drafts_for_review(&raw, &s.apply_decisions)
+        let len = v.len();
+        (v, len)
     } else {
-        let raw: Vec<_> = s
-            .all_drafts
+        let len = sent_source
             .iter()
-            .filter(|d| s.matches_platform_filter(d.platform))
-            .filter(|d| {
-                s.proposal_matches_profile_filter(
-                    d.job_id,
-                    d.platform,
-                    d.external_job_id.as_deref(),
-                )
+            .filter(|p| {
+                s.matches_sent_filters(p)
+                    && s.proposal_matches_profile_filter(
+                        p.job_id,
+                        p.platform,
+                        p.external_job_id.as_deref(),
+                    )
             })
-            .collect();
-        rank_drafts_for_review(&raw, &s.apply_decisions)
+            .count();
+        (Vec::new(), len)
     };
 
-    let draft_title = |d: &radar_core::ProposalDraft| -> String {
-        d.job_id
-            .and_then(|jid| s.jobs.iter().find(|j| j.id == jid))
-            .map(|j| j.job.title.clone())
-            .unwrap_or_else(|| {
-                format!(
-                    "{} #{}",
-                    d.platform.display_name(),
-                    d.external_job_id.as_deref().unwrap_or("-")
-                )
-            })
+    let draft_matches = |d: &ProposalDraft| -> bool {
+        (s.applications_search_results_drafts.is_some() || s.matches_platform_filter(d.platform))
+            && s.proposal_matches_profile_filter(d.job_id, d.platform, d.external_job_id.as_deref())
     };
-
-    let draft_mode_label = |d: &radar_core::ProposalDraft| -> String {
-        match d.execution_mode {
-            Some(ExecutionMode::DirectApi) => "Gemini API".to_string(),
-            Some(ExecutionMode::WebBridge) => d
-                .provider
-                .as_deref()
-                .map(|p| format!("Bridge · {p}"))
-                .unwrap_or_else(|| "Bridge".to_string()),
-            Some(ExecutionMode::Prefill) => "Prefill".to_string(),
-            None => "Draft".to_string(),
-        }
+    let (visible_draft_indices, draft_count) = if s.applications_search_error.is_some() {
+        (Vec::new(), 0)
+    } else if !is_sent {
+        let raw: Vec<&ProposalDraft> = drafts_source.iter().filter(|d| draft_matches(d)).collect();
+        let ranked = rank_drafts_for_review(&raw, &s.apply_decisions);
+        let id_to_idx: std::collections::HashMap<i64, usize> = drafts_source
+            .iter()
+            .enumerate()
+            .map(|(i, d)| (d.id, i))
+            .collect();
+        let indices: Vec<usize> = ranked
+            .into_iter()
+            .filter_map(|d| id_to_idx.get(&d.id).copied())
+            .collect();
+        let len = indices.len();
+        (indices, len)
+    } else {
+        let len = drafts_source.iter().filter(|d| draft_matches(d)).count();
+        (Vec::new(), len)
     };
 
     let mut search_builder = TextInput::new(&s.applications_search_query)
@@ -825,7 +984,7 @@ pub fn view(
         .child(tab_pill(
             "applications-tab-sent",
             "Sent",
-            Some(visible_sent.len().to_string()),
+            Some(sent_count.to_string()),
             is_sent,
             k,
             |st: &mut AppState| st.set_applications_tab(ApplicationsTab::Sent),
@@ -833,7 +992,7 @@ pub fn view(
         .child(tab_pill(
             "applications-tab-drafts",
             "Drafts",
-            Some(visible_drafts.len().to_string()),
+            Some(draft_count.to_string()),
             !is_sent,
             k,
             |st: &mut AppState| st.set_applications_tab(ApplicationsTab::Drafts),
@@ -863,8 +1022,18 @@ pub fn view(
     let detail_pane = if is_sent {
         let selected = s
             .selected_sent_id
-            .and_then(|id| visible_sent.iter().copied().find(|p| p.id == id))
-            .or_else(|| visible_sent.first().copied());
+            .and_then(|id| {
+                visible_sent_indices
+                    .iter()
+                    .filter_map(|&idx| sent_source.get(idx))
+                    .find(|p| p.id == id)
+            })
+            .or_else(|| {
+                visible_sent_indices
+                    .first()
+                    .and_then(|&idx| sent_source.get(idx))
+            });
+        let selected_sent_id = selected.map(|p| p.id);
 
         if let Some(err) = &s.applications_search_error {
             list_body = Some(
@@ -893,7 +1062,7 @@ pub fn view(
                         ),
                     ),
             );
-        } else if visible_sent.is_empty() {
+        } else if visible_sent_indices.is_empty() {
             let filtered = is_searching
                 || !s.platform_filters.is_empty()
                 || s.applications_active_filter_count() > 0
@@ -921,181 +1090,218 @@ pub fn view(
                 k,
             )));
         } else {
-            for p in &visible_sent {
-                let pid = p.id;
-                let active = selected.is_some_and(|sel| sel.id == pid);
-                let bid_text = format_bid(p, "—");
-                let age_text = p
-                    .submitted_at
-                    .map(|ts| format_relative_minutes(ts, now_ms))
-                    .unwrap_or_else(|| "—".to_string());
-                let bg = if active {
-                    k.c.layer_03
-                } else {
-                    rune::Color::TRANSPARENT
-                };
-                let border_color = if active {
-                    k.c.border_muted
-                } else {
-                    rune::Color::TRANSPARENT
-                };
+            let sent_indices = Arc::new(visible_sent_indices);
+            let count = sent_indices.len();
+            let dark = k.dark;
+            let key_indices = Arc::clone(&sent_indices);
+            let build_indices = Arc::clone(&sent_indices);
+            list_items = list_items
+                .growth(GrowthSpec::default())
+                .virtual_overscan(1.0, 0.5)
+                .virtual_rows_key_with(
+                    count,
+                    86.0,
+                    move |st: &AppState, i, emit| {
+                        let src = st
+                            .applications_search_results_sent
+                            .as_deref()
+                            .unwrap_or(&st.sent_applications);
+                        if let Some(&idx) = key_indices.get(i)
+                            && let Some(p) = src.get(idx)
+                        {
+                            emit_row_key("submitted-row-", p.id, emit);
+                        }
+                    },
+                    move |st: &AppState, i| {
+                        let src = st
+                            .applications_search_results_sent
+                            .as_deref()
+                            .unwrap_or(&st.sent_applications);
+                        let Some(&idx) = build_indices.get(i) else {
+                            return el().size(0.0, 0.0);
+                        };
+                        let Some(p) = src.get(idx) else {
+                            return el().size(0.0, 0.0);
+                        };
+                        let k = crate::ui::theme::kit(dark);
+                        let pid = p.id;
+                        let active = selected_sent_id == Some(pid);
+                        let bid_text = format_bid(p, "—");
+                        let age_text = p
+                            .submitted_at
+                            .map(|ts| format_relative_minutes(ts, now_ms))
+                            .unwrap_or_else(|| "—".to_string());
+                        let bg = if active {
+                            k.c.layer_03
+                        } else {
+                            rune::Color::TRANSPARENT
+                        };
+                        let border_color = if active {
+                            k.c.border_muted
+                        } else {
+                            rune::Color::TRANSPARENT
+                        };
 
-                let mut top_row = row()
-                    .w_full()
-                    .min_w(0.0)
-                    .gap(5.0)
-                    .center_y()
-                    .child(platform_tile(p.platform, 14.0, k))
-                    .child(
-                        text(p.platform.display_name())
-                            .font(k.ty.small)
-                            .color(k.c.text_faint)
-                            .single_line(),
-                    );
-                if p.notes.is_some() {
-                    top_row = top_row.child(
-                        status_dot(accent_amber(k), 5.0)
-                            .key(format!("submitted-note-indicator-{pid}"))
-                            .role("img")
-                            .label("Has private note"),
-                    );
-                }
-                if p.is_hidden {
-                    top_row =
-                        top_row.child(Badge::new("Hidden").variant(BadgeVariant::Subtle).build(k));
-                }
-                top_row = top_row.child(spacer()).child(status_badge(p.status, k));
-                if let Some(outcome) = p.outcome {
-                    top_row = top_row.child(outcome_badge(outcome, k));
-                }
-
-                let pinned = p.is_pinned;
-                let hidden = p.is_hidden;
-                let amber = accent_amber(k);
-                let acts = row()
-                    .gap(2.0)
-                    .center_y()
-                    .group_opacity(if active { 1.0 } else { 0.0 }, 1.0)
-                    .child(card_action_btn(
-                        CardActionSpec {
-                            key: format!("submitted-pin-{pid}"),
-                            glyph: bookmark_icon(pinned),
-                            label: if pinned { "Unpin" } else { "Pin" },
-                            tint: pinned.then_some(amber),
-                            bright: pinned || active,
-                            danger: false,
-                        },
-                        k,
-                        move |st: &mut AppState| st.toggle_sent_proposal_pinned(pid),
-                    ))
-                    .child(if hidden {
-                        card_action_btn(
-                            CardActionSpec {
-                                key: format!("submitted-restore-{pid}"),
-                                glyph: &ic::OUTLINE_EYE,
-                                label: "Restore",
-                                tint: None,
-                                bright: active,
-                                danger: false,
-                            },
-                            k,
-                            move |st: &mut AppState| st.restore_sent_proposal(pid),
-                        )
-                    } else {
-                        card_action_btn(
-                            CardActionSpec {
-                                key: format!("submitted-hide-{pid}"),
-                                glyph: &ic::OUTLINE_EYE_SLASH,
-                                label: "Hide",
-                                tint: None,
-                                bright: active,
-                                danger: false,
-                            },
-                            k,
-                            move |st: &mut AppState| st.hide_sent_proposal(pid),
-                        )
-                    });
-
-                let foot_row = row()
-                    .w_full()
-                    .min_w(0.0)
-                    .gap(6.0)
-                    .center_y()
-                    .child(
-                        text(bid_text)
-                            .font(k.ty.small.mono())
-                            .color(if active {
-                                k.c.text_base
-                            } else {
-                                k.c.text_muted
-                            })
-                            .single_line(),
-                    )
-                    .child(spacer())
-                    .child(acts)
-                    .child(
-                        text(age_text)
-                            .font(k.ty.small.mono())
-                            .color(k.c.text_faint)
-                            .single_line()
-                            .shrink_by(0.0),
-                    );
-
-                let card = col()
-                    .key(format!("submitted-row-{pid}"))
-                    .role("button")
-                    .label(p.project_title.clone())
-                    .w_full()
-                    .min_w(0.0)
-                    .px(12.0)
-                    .pt(10.0)
-                    .pb(8.0)
-                    .gap(6.0)
-                    .radius(k.radius.lg)
-                    .fill(bg)
-                    .border(0.5, border_color)
-                    .hover_group()
-                    .cursor(rune::Cursor::Pointer)
-                    .on_press(move |st: &mut AppState| st.select_sent_proposal(pid))
-                    .child(top_row)
-                    .child(
-                        text(p.project_title.clone())
-                            .font(if active {
-                                k.ty.text_xsmall_medium
-                            } else {
-                                k.ty.text_xsmall
-                            })
-                            .color(if active {
-                                k.c.text_base
-                            } else {
-                                k.c.text_muted
-                            })
+                        let mut top_row = row()
                             .w_full()
-                            .wrap()
-                            .max_lines(2)
-                            .dir(Direction::Auto),
-                    )
-                    .child(foot_row);
-                list_items = list_items.child(if active {
-                    card
-                } else {
-                    k.hover_surface(card, bg, k.c.hover, false, true)
-                });
-            }
+                            .min_w(0.0)
+                            .gap(5.0)
+                            .center_y()
+                            .child(platform_tile(p.platform, 14.0, k))
+                            .child(
+                                text(p.platform.display_name())
+                                    .font(k.ty.small)
+                                    .color(k.c.text_faint)
+                                    .single_line(),
+                            );
+                        if p.notes.is_some() {
+                            top_row = top_row.child(
+                                status_dot(accent_amber(k), 5.0)
+                                    .key(format!("submitted-note-indicator-{pid}"))
+                                    .role("img")
+                                    .label("Has private note"),
+                            );
+                        }
+                        if p.is_hidden {
+                            top_row = top_row
+                                .child(Badge::new("Hidden").variant(BadgeVariant::Subtle).build(k));
+                        }
+                        top_row = top_row.child(spacer()).child(status_badge(p.status, k));
+                        if let Some(outcome) = p.outcome {
+                            top_row = top_row.child(outcome_badge(outcome, k));
+                        }
+
+                        let pinned = p.is_pinned;
+                        let hidden = p.is_hidden;
+                        let amber = accent_amber(k);
+                        let acts = row()
+                            .gap(2.0)
+                            .center_y()
+                            .group_opacity(if active { 1.0 } else { 0.0 }, 1.0)
+                            .child(card_action_btn(
+                                CardActionSpec {
+                                    key: format!("submitted-pin-{pid}"),
+                                    glyph: bookmark_icon(pinned),
+                                    label: if pinned { "Unpin" } else { "Pin" },
+                                    tint: pinned.then_some(amber),
+                                    bright: pinned || active,
+                                    danger: false,
+                                },
+                                k,
+                                move |st: &mut AppState| st.toggle_sent_proposal_pinned(pid),
+                            ))
+                            .child(if hidden {
+                                card_action_btn(
+                                    CardActionSpec {
+                                        key: format!("submitted-restore-{pid}"),
+                                        glyph: &ic::OUTLINE_EYE,
+                                        label: "Restore",
+                                        tint: None,
+                                        bright: active,
+                                        danger: false,
+                                    },
+                                    k,
+                                    move |st: &mut AppState| st.restore_sent_proposal(pid),
+                                )
+                            } else {
+                                card_action_btn(
+                                    CardActionSpec {
+                                        key: format!("submitted-hide-{pid}"),
+                                        glyph: &ic::OUTLINE_EYE_SLASH,
+                                        label: "Hide",
+                                        tint: None,
+                                        bright: active,
+                                        danger: false,
+                                    },
+                                    k,
+                                    move |st: &mut AppState| st.hide_sent_proposal(pid),
+                                )
+                            });
+
+                        let foot_row = row()
+                            .w_full()
+                            .min_w(0.0)
+                            .gap(6.0)
+                            .center_y()
+                            .child(
+                                text(bid_text)
+                                    .font(k.ty.small.mono())
+                                    .color(if active {
+                                        k.c.text_base
+                                    } else {
+                                        k.c.text_muted
+                                    })
+                                    .single_line(),
+                            )
+                            .child(spacer())
+                            .child(acts)
+                            .child(
+                                text(age_text)
+                                    .font(k.ty.small.mono())
+                                    .color(k.c.text_faint)
+                                    .single_line()
+                                    .shrink_by(0.0),
+                            );
+
+                        let card = col()
+                            .key(format!("submitted-row-{pid}"))
+                            .role("button")
+                            .label(p.project_title.clone())
+                            .w_full()
+                            .min_w(0.0)
+                            .px(12.0)
+                            .pt(10.0)
+                            .pb(8.0)
+                            .gap(6.0)
+                            .radius(k.radius.lg)
+                            .fill(bg)
+                            .border(0.5, border_color)
+                            .hover_group()
+                            .cursor(rune::Cursor::Pointer)
+                            .on_press(move |st: &mut AppState| st.select_sent_proposal(pid))
+                            .child(top_row)
+                            .child(
+                                text(p.project_title.clone())
+                                    .font(if active {
+                                        k.ty.text_xsmall_medium
+                                    } else {
+                                        k.ty.text_xsmall
+                                    })
+                                    .color(if active {
+                                        k.c.text_base
+                                    } else {
+                                        k.c.text_muted
+                                    })
+                                    .w_full()
+                                    .wrap()
+                                    .max_lines(2)
+                                    .dir(Direction::Auto),
+                            )
+                            .child(foot_row);
+                        if active {
+                            card
+                        } else {
+                            k.hover_surface(card, bg, k.c.hover, false, true)
+                        }
+                    },
+                );
         }
 
-        let show_mostaql_quota = s.matches_platform_filter(Platform::Mostaql);
-        let quota_section = if show_mostaql_quota {
-            let (sec, needs_wake) = build_quota_rail_section(s, now_utc, now_ms, k);
-            if needs_wake {
-                let next_minute_ms = ((now_ms / 60_000) + 1) * 60_000;
-                cx.wake_at_unix(next_minute_ms);
-            }
-            Some(sec)
-        } else {
-            None
+        let build_sent_rail_sections = |cx: &mut Cx<AppState>| -> (Option<El>, El) {
+            let show_mostaql_quota = s.matches_platform_filter(Platform::Mostaql);
+            let quota_section = if show_mostaql_quota {
+                let (sec, needs_wake) = build_quota_rail_section(s, now_utc, now_ms, k);
+                if needs_wake {
+                    let next_minute_ms = ((now_ms / 60_000) + 1) * 60_000;
+                    cx.wake_at_unix(next_minute_ms);
+                }
+                Some(sec)
+            } else {
+                None
+            };
+            let sync_section = build_sync_rail_section(s, now_utc, now_ms, k);
+            (quota_section, sync_section)
         };
-        let sync_section = build_sync_rail_section(s, now_utc, now_ms, k);
 
         if let Some(p) = selected {
             let pid = p.id;
@@ -1158,7 +1364,7 @@ pub fn view(
             build_proposal_note_popover(s, p, k, layer);
 
             let sync_icon_btn = if sync_in_flight {
-                IconButton::from_el(Spinner::new().size(13.0).color(k.c.text_muted).build(k))
+                IconButton::from_el(Loader::new().size(13.0).color(k.c.text_muted).build(k))
                     .variant(IconButtonVariant::Ghost)
                     .control_size(ControlSize::Regular)
                     .label("Syncing applications")
@@ -1232,6 +1438,7 @@ pub fn view(
                                     .font(k.ty.small)
                                     .color(k.c.text_faint)
                                     .single_line()
+                                    .truncate()
                                     .dir(Direction::Auto)
                             })
                             .unwrap_or_else(|| {
@@ -1287,51 +1494,53 @@ pub fn view(
                 .child(meta_strip)
                 .child(proposal_body);
 
-            let mut details_group = col()
-                .w_full()
-                .min_w(0.0)
-                .gap(7.0)
-                .child(rail_section_label("DETAILS", k))
-                .child(rail_kv_text("Submitted", submitted_text, true, k))
-                .child(rail_kv_text(
-                    "Source",
-                    p.source.as_str().to_string(),
-                    false,
-                    k,
-                ))
-                .child(rail_kv_text("Linked", linked_text, true, k));
-            if let Some(raw_st) = p
-                .raw_status
-                .as_deref()
-                .map(str::trim)
-                .filter(|r| !r.is_empty())
-            {
-                details_group =
-                    details_group.child(rail_kv_text("Platform", raw_st.to_string(), false, k));
-            }
+            let rail_content = s.inspector_open.then(|| {
+                let (quota_section, sync_section) = build_sent_rail_sections(cx);
+                let mut details_group = col()
+                    .w_full()
+                    .min_w(0.0)
+                    .gap(7.0)
+                    .child(rail_section_label("DETAILS", k))
+                    .child(rail_kv_text("Submitted", submitted_text, true, k))
+                    .child(rail_kv_text(
+                        "Source",
+                        p.source.as_str().to_string(),
+                        false,
+                        k,
+                    ))
+                    .child(rail_kv_text("Linked", linked_text, true, k));
+                if let Some(raw_st) = p
+                    .raw_status
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|r| !r.is_empty())
+                {
+                    details_group =
+                        details_group.child(rail_kv_text("Platform", raw_st.to_string(), false, k));
+                }
 
-            let mut rail_content = col()
-                .w_full()
-                .min_w(0.0)
-                .gap(14.0)
-                .child(outcome_rail_section(pid, p.outcome, k))
-                .child(Divider::horizontal().build(k))
-                .child(details_group);
-            if let Some(qsec) = quota_section {
-                rail_content = rail_content
+                let mut rail_content = col()
+                    .w_full()
+                    .min_w(0.0)
+                    .gap(14.0)
+                    .child(outcome_rail_section(pid, p.outcome, k))
                     .child(Divider::horizontal().build(k))
-                    .child(qsec);
-            }
-            rail_content = rail_content
-                .child(Divider::horizontal().build(k))
-                .child(sync_section);
+                    .child(details_group);
+                if let Some(qsec) = quota_section {
+                    rail_content = rail_content
+                        .child(Divider::horizontal().build(k))
+                        .child(qsec);
+                }
+                rail_content
+                    .child(Divider::horizontal().build(k))
+                    .child(sync_section)
+            });
 
             let body_scroll = split_inspector_body(
                 format!("applications-detail-scroll-{pid}"),
                 format!("applications-inspector-rail-{pid}"),
                 reading_col,
                 rail_content,
-                s.inspector_open,
                 compact,
                 k,
             );
@@ -1345,11 +1554,14 @@ pub fn view(
                 .child(Divider::horizontal().build(k))
                 .child(body_scroll)
         } else {
-            let mut empty_rail = col().w_full().min_w(0.0).gap(14.0);
-            if let Some(qsec) = quota_section {
-                empty_rail = empty_rail.child(qsec).child(Divider::horizontal().build(k));
-            }
-            empty_rail = empty_rail.child(sync_section);
+            let empty_rail = s.inspector_open.then(|| {
+                let (quota_section, sync_section) = build_sent_rail_sections(cx);
+                let mut r = col().w_full().min_w(0.0).gap(14.0);
+                if let Some(qsec) = quota_section {
+                    r = r.child(qsec).child(Divider::horizontal().build(k));
+                }
+                r.child(sync_section)
+            });
             let empty_msg = empty_state_card(
                 "applications-sent-empty",
                 if s.applications_search_error.is_some() {
@@ -1374,7 +1586,6 @@ pub fn view(
                 "applications-inspector-rail-empty".to_string(),
                 col().w_full().min_w(0.0).child(empty_msg),
                 empty_rail,
-                s.inspector_open,
                 compact,
                 k,
             )
@@ -1382,8 +1593,18 @@ pub fn view(
     } else {
         let selected = s
             .selected_draft_id
-            .and_then(|id| visible_drafts.iter().copied().find(|d| d.id == id))
-            .or_else(|| visible_drafts.first().copied());
+            .and_then(|id| {
+                visible_draft_indices
+                    .iter()
+                    .filter_map(|&idx| drafts_source.get(idx))
+                    .find(|d| d.id == id)
+            })
+            .or_else(|| {
+                visible_draft_indices
+                    .first()
+                    .and_then(|&idx| drafts_source.get(idx))
+            });
+        let selected_draft_id = selected.map(|d| d.id);
 
         if let Some(err) = &s.applications_search_error {
             list_body = Some(
@@ -1412,7 +1633,7 @@ pub fn view(
                         ),
                     ),
             );
-        } else if visible_drafts.is_empty() {
+        } else if visible_draft_indices.is_empty() {
             let (title, desc) = if is_searching {
                 (
                     "No matching drafts",
@@ -1433,156 +1654,49 @@ pub fn view(
                 k,
             )));
         } else {
-            for d in &visible_drafts {
-                let did = d.id;
-                let active = selected.is_some_and(|sel| sel.id == did);
-                let title = draft_title(d);
-                let mode = draft_mode_label(d);
-                let dec = d.job_id.and_then(|jid| s.apply_decisions.get(&jid));
-                let bg = if active {
-                    k.c.layer_03
-                } else {
-                    rune::Color::TRANSPARENT
-                };
-                let border_color = if active {
-                    k.c.border_muted
-                } else {
-                    rune::Color::TRANSPARENT
-                };
-
-                let mut top_row = row()
-                    .w_full()
-                    .gap(5.0)
-                    .center_y()
-                    .child(platform_tile(d.platform, 14.0, k))
-                    .child(
-                        text(d.platform.display_name())
-                            .font(k.ty.small)
-                            .color(k.c.text_faint)
-                            .single_line(),
-                    );
-                if let Some(decision) = dec {
-                    let variant = match decision.decision {
-                        ApplyDecisionKind::Apply => BadgeVariant::Success,
-                        ApplyDecisionKind::Review => BadgeVariant::Warning,
-                        ApplyDecisionKind::Skip => BadgeVariant::Danger,
-                    };
-                    let lbl = decision
-                        .score
-                        .map(|sc| format!("{} · {sc}", decision.decision.display_name()))
-                        .unwrap_or_else(|| decision.decision.display_name().to_string());
-                    top_row = top_row.child(
-                        Badge::new(lbl)
-                            .variant(variant)
-                            .build(k)
-                            .key(format!("draft-row-score-{did}")),
-                    );
-                }
-                top_row = top_row
-                    .child(spacer())
-                    .child(Badge::new(mode).variant(BadgeVariant::Subtle).build(k));
-
-                let draft_acts = row()
-                    .gap(2.0)
-                    .center_y()
-                    .group_opacity(if active { 1.0 } else { 0.0 }, 1.0)
-                    .child(card_action_btn(
-                        CardActionSpec {
-                            key: format!("draft-delete-{did}"),
-                            glyph: &ic::TRASH,
-                            label: "Delete draft",
-                            tint: None,
-                            bright: active,
-                            danger: true,
-                        },
-                        k,
-                        move |st: &mut AppState| st.delete_draft(did),
-                    ));
-
-                let mut meta_foot = row().w_full().min_w(0.0).gap(6.0).center_y();
-                if let Some(bid) = d.suggested_bid {
-                    meta_foot = meta_foot.child(
-                        text(format!("${bid:.0}"))
-                            .font(k.ty.small.mono())
-                            .color(if active {
-                                k.c.text_base
-                            } else {
-                                k.c.text_muted
-                            })
-                            .single_line(),
-                    );
-                }
-                if !d.linter_flags.is_empty() {
-                    let c = d.linter_flags.len();
-                    let label = if c == 1 {
-                        "1 lint flag".to_string()
-                    } else {
-                        format!("{c} lint flags")
-                    };
-                    meta_foot = meta_foot.child(
-                        Badge::new(label)
-                            .variant(BadgeVariant::Warning)
-                            .build(k)
-                            .key(format!("draft-row-lint-{did}")),
-                    );
-                }
-                if d.user_edited {
-                    meta_foot = meta_foot.child(
-                        Badge::new("Edited")
-                            .variant(BadgeVariant::Subtle)
-                            .build(k)
-                            .key(format!("draft-row-edited-{did}")),
-                    );
-                }
-                meta_foot = meta_foot.child(spacer()).child(draft_acts);
-
-                let card = col()
-                    .key(format!("draft-row-{did}"))
-                    .role("button")
-                    .label(title.clone())
-                    .w_full()
-                    .min_w(0.0)
-                    .px(12.0)
-                    .pt(10.0)
-                    .pb(8.0)
-                    .gap(6.0)
-                    .radius(k.radius.lg)
-                    .fill(bg)
-                    .border(0.5, border_color)
-                    .hover_group()
-                    .cursor(rune::Cursor::Pointer)
-                    .on_press(move |st: &mut AppState| st.select_draft_in_applications(did))
-                    .child(top_row)
-                    .child(
-                        text(title)
-                            .font(if active {
-                                k.ty.text_xsmall_medium
-                            } else {
-                                k.ty.text_xsmall
-                            })
-                            .color(if active {
-                                k.c.text_base
-                            } else {
-                                k.c.text_muted
-                            })
-                            .w_full()
-                            .wrap()
-                            .max_lines(2)
-                            .dir(Direction::Auto),
-                    )
-                    .child(meta_foot);
-                list_items = list_items.child(if active {
-                    card
-                } else {
-                    k.hover_surface(card, bg, k.c.hover, false, true)
-                });
-            }
+            let draft_indices = Arc::new(visible_draft_indices);
+            let count = draft_indices.len();
+            let dark = k.dark;
+            let key_indices = Arc::clone(&draft_indices);
+            let build_indices = Arc::clone(&draft_indices);
+            list_items = list_items
+                .growth(GrowthSpec::default())
+                .virtual_overscan(1.0, 0.5)
+                .virtual_rows_key_with(
+                    count,
+                    82.0,
+                    move |st: &AppState, i, emit| {
+                        let src = st
+                            .applications_search_results_drafts
+                            .as_deref()
+                            .unwrap_or(&st.all_drafts);
+                        if let Some(&idx) = key_indices.get(i)
+                            && let Some(d) = src.get(idx)
+                        {
+                            emit_row_key("draft-row-", d.id, emit);
+                        }
+                    },
+                    move |st: &AppState, i| {
+                        let src = st
+                            .applications_search_results_drafts
+                            .as_deref()
+                            .unwrap_or(&st.all_drafts);
+                        let Some(&idx) = build_indices.get(i) else {
+                            return el().size(0.0, 0.0);
+                        };
+                        let Some(d) = src.get(idx) else {
+                            return el().size(0.0, 0.0);
+                        };
+                        let kit_ref = crate::ui::theme::kit(dark);
+                        build_draft_card(d, st, selected_draft_id == Some(d.id), kit_ref)
+                    },
+                );
         }
 
         if let Some(d) = selected {
             let did = d.id;
             let job_id = d.job_id;
-            let title = draft_title(d);
+            let title = draft_title(d, &s.jobs);
             let mode = draft_mode_label(d);
             let decision = job_id.and_then(|jid| s.apply_decisions.get(&jid));
             let linked_job = job_id.and_then(|jid| s.jobs.iter().find(|j| j.id == jid));
@@ -1796,131 +1910,135 @@ pub fn view(
                 .child(meta_strip)
                 .child(draft_editor_box);
 
-            let mut rail_content = col().w_full().min_w(0.0).gap(14.0);
-            if let Some(dec) = decision {
-                let dec_variant = match dec.decision {
-                    ApplyDecisionKind::Apply => BadgeVariant::Success,
-                    ApplyDecisionKind::Review => BadgeVariant::Warning,
-                    ApplyDecisionKind::Skip => BadgeVariant::Danger,
-                };
-                let mut dec_header = row()
-                    .w_full()
-                    .gap(6.0)
-                    .center_y()
-                    .flex_wrap()
-                    .child(rail_section_label("SCORE", k))
-                    .child(spacer())
-                    .child(
-                        Badge::new(dec.decision.display_name())
-                            .variant(dec_variant)
-                            .build(k)
-                            .key("draft-detail-decision-badge"),
-                    );
-                if let Some(sc) = dec.score {
-                    dec_header = dec_header.child(
-                        Badge::new(format!("{sc}/100"))
-                            .variant(if sc >= 80 {
-                                BadgeVariant::Success
-                            } else {
-                                BadgeVariant::Warning
-                            })
-                            .build(k)
-                            .key("draft-detail-score-badge"),
-                    );
-                }
-                let mut score_group = col()
-                    .key("draft-score-breakdown")
-                    .w_full()
-                    .min_w(0.0)
-                    .gap(7.0)
-                    .child(dec_header);
-                if let Some(sub) = &dec.sub_scores {
-                    score_group = score_group.child(
-                        text(format!(
-                            "Client {} · Fit {} · Budget {}",
-                            sub.client_trust, sub.fit, sub.budget
-                        ))
-                        .font(k.ty.small.mono())
-                        .color(k.c.text_faint)
+            let rail_content = s.inspector_open.then(|| {
+                let mut rail_content = col().w_full().min_w(0.0).gap(14.0);
+                if let Some(dec) = decision {
+                    let dec_variant = match dec.decision {
+                        ApplyDecisionKind::Apply => BadgeVariant::Success,
+                        ApplyDecisionKind::Review => BadgeVariant::Warning,
+                        ApplyDecisionKind::Skip => BadgeVariant::Danger,
+                    };
+                    let mut dec_header = row()
                         .w_full()
-                        .wrap(),
-                    );
-                }
-                if let Some(rat) = dec.rationale.as_deref().filter(|r| !r.trim().is_empty()) {
-                    score_group = score_group.child(
-                        text(rat.to_string())
-                            .font(k.ty.small)
-                            .color(k.c.text_base)
-                            .w_full()
-                            .wrap()
-                            .dir(Direction::Auto),
-                    );
-                }
-                if !dec.gate_failures.is_empty() {
-                    let mut g_row = row().w_full().gap(6.0).flex_wrap();
-                    for f in &dec.gate_failures {
-                        g_row = g_row.child(
-                            Badge::new(f.summary())
-                                .variant(BadgeVariant::Danger)
-                                .build(k),
+                        .gap(6.0)
+                        .center_y()
+                        .flex_wrap()
+                        .child(rail_section_label("SCORE", k))
+                        .child(spacer())
+                        .child(
+                            Badge::new(dec.decision.display_name())
+                                .variant(dec_variant)
+                                .build(k)
+                                .key("draft-detail-decision-badge"),
+                        );
+                    if let Some(sc) = dec.score {
+                        dec_header = dec_header.child(
+                            Badge::new(format!("{sc}/100"))
+                                .variant(if sc >= 80 {
+                                    BadgeVariant::Success
+                                } else if sc >= 65 {
+                                    BadgeVariant::Warning
+                                } else {
+                                    BadgeVariant::Subtle
+                                })
+                                .build(k)
+                                .key("draft-detail-score-badge"),
                         );
                     }
-                    score_group = score_group.child(g_row);
-                }
-                rail_content = rail_content
-                    .child(score_group)
-                    .child(Divider::horizontal().build(k));
-            }
-            let details_group = col()
-                .w_full()
-                .min_w(0.0)
-                .gap(7.0)
-                .child(rail_section_label("DETAILS", k))
-                .child(rail_kv_text("Mode", mode, false, k))
-                .child(rail_kv_text(
-                    "Model",
-                    d.model_name.clone().unwrap_or_else(|| "—".to_string()),
-                    true,
-                    k,
-                ))
-                .child(rail_kv_text(
-                    "Status",
-                    if d.user_edited {
-                        "Manually edited".to_string()
-                    } else {
-                        "Generated".to_string()
-                    },
-                    false,
-                    k,
-                ));
-            rail_content = rail_content.child(details_group);
-
-            if !d.linter_flags.is_empty() {
-                let mut flag_badges = row().w_full().gap(6.0).flex_wrap();
-                for flag in &d.linter_flags {
-                    flag_badges = flag_badges.child(
-                        Badge::new(AppState::format_linter_flag_label(flag))
-                            .variant(BadgeVariant::Neutral)
-                            .build(k)
-                            .key(format!("draft-lint-flag-{flag}")),
-                    );
-                }
-                rail_content = rail_content.child(Divider::horizontal().build(k)).child(
-                    col()
+                    let mut score_group = col()
+                        .key("draft-score-breakdown")
                         .w_full()
                         .min_w(0.0)
                         .gap(7.0)
-                        .child(rail_section_label("LINTER", k))
-                        .child(flag_badges.key("draft-linter-flags")),
-                );
-            }
+                        .child(dec_header);
+                    if let Some(sub) = &dec.sub_scores {
+                        score_group = score_group.child(
+                            text(format!(
+                                "Client {} · Fit {} · Budget {}",
+                                sub.client_trust, sub.fit, sub.budget
+                            ))
+                            .font(k.ty.small.mono())
+                            .color(k.c.text_faint)
+                            .w_full()
+                            .wrap(),
+                        );
+                    }
+                    if let Some(rat) = dec.rationale.as_deref().filter(|r| !r.trim().is_empty()) {
+                        score_group = score_group.child(
+                            text(rat.to_string())
+                                .font(k.ty.small)
+                                .color(k.c.text_base)
+                                .w_full()
+                                .wrap()
+                                .dir(Direction::Auto),
+                        );
+                    }
+                    if !dec.gate_failures.is_empty() {
+                        let mut g_row = row().w_full().gap(6.0).flex_wrap();
+                        for f in &dec.gate_failures {
+                            g_row = g_row.child(
+                                Badge::new(f.summary())
+                                    .variant(BadgeVariant::Danger)
+                                    .build(k),
+                            );
+                        }
+                        score_group = score_group.child(g_row);
+                    }
+                    rail_content = rail_content
+                        .child(score_group)
+                        .child(Divider::horizontal().build(k));
+                }
+                let details_group = col()
+                    .w_full()
+                    .min_w(0.0)
+                    .gap(7.0)
+                    .child(rail_section_label("DETAILS", k))
+                    .child(rail_kv_text("Mode", mode, false, k))
+                    .child(rail_kv_text(
+                        "Model",
+                        d.model_name.clone().unwrap_or_else(|| "—".to_string()),
+                        true,
+                        k,
+                    ))
+                    .child(rail_kv_text(
+                        "Status",
+                        if d.user_edited {
+                            "Manually edited".to_string()
+                        } else {
+                            "Generated".to_string()
+                        },
+                        false,
+                        k,
+                    ));
+                rail_content = rail_content.child(details_group);
+
+                if !d.linter_flags.is_empty() {
+                    let mut flag_badges = row().w_full().gap(6.0).flex_wrap();
+                    for flag in &d.linter_flags {
+                        flag_badges = flag_badges.child(
+                            Badge::new(AppState::format_linter_flag_label(flag))
+                                .variant(BadgeVariant::Neutral)
+                                .build(k)
+                                .key(format!("draft-lint-flag-{flag}")),
+                        );
+                    }
+                    rail_content = rail_content.child(Divider::horizontal().build(k)).child(
+                        col()
+                            .w_full()
+                            .min_w(0.0)
+                            .gap(7.0)
+                            .child(rail_section_label("LINTER", k))
+                            .child(flag_badges.key("draft-linter-flags")),
+                    );
+                }
+                rail_content
+            });
 
             let body_scroll = split_inspector_body(
                 format!("draft-detail-scroll-{did}"),
                 format!("draft-inspector-rail-{did}"),
                 reading_col,
                 rail_content,
-                s.inspector_open,
                 compact,
                 k,
             );

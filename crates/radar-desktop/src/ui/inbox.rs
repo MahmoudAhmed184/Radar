@@ -4,11 +4,11 @@ use crate::ui::state::{
 };
 use crate::ui::theme::{
     CardActionSpec, DETAIL_TITLE, accent_amber, accent_blue, accent_orange, bookmark_icon,
-    card_action_btn, danger_color, empty_state, filter_menu_trigger, filter_popover_shell,
-    filter_section_label, filter_segmented, filter_switch_card, kpi_cell, kpi_strip, meter_bar,
-    note_icon_button, note_save_status_el, paragraph_prose, platform_tile, rail_kv, rail_kv_text,
-    rail_section_label, split_inspector_body, status_dot, success_color, tab_pill, track_icon,
-    warning_color,
+    card_action_btn, danger_color, emit_row_key, empty_state, filter_menu_trigger,
+    filter_popover_shell, filter_section_label, filter_segmented, filter_switch_card, kpi_cell,
+    kpi_strip, meter_bar, note_icon_button, note_save_status_el, paragraph_prose, platform_tile,
+    rail_kv, rail_kv_text, rail_section_label, split_inspector_body, status_dot, success_color,
+    tab_pill, track_icon, warning_color,
 };
 use chrono::{DateTime, Utc};
 use radar_core::{
@@ -16,12 +16,15 @@ use radar_core::{
     MetricValue, Platform, ProjectType, ProjectTypeFilter, ScrapedJob, TrackedEvent, TrackedJob,
     TrackedSnapshot, TrackingState,
 };
-use rune::{Cx, Direction, El, ScrollPos, ScrollSpec, Tx, col, el, icon, row, spacer, text};
+use rune::{
+    Cx, Direction, El, GrowthSpec, ScrollPos, ScrollSpec, Tx, col, el, icon, row, spacer, text,
+};
 use rune_kit::{
     Badge, BadgeVariant, Button, ButtonVariant, ControlSize, Divider, IconButton,
-    IconButtonVariant, Keybind, Kit, Placement, Popover, ScrollBar, Spinner, TextArea, TextInput,
+    IconButtonVariant, Keybind, Kit, Loader, Placement, Popover, ScrollBar, TextArea, TextInput,
 };
 use rune_theme_opencode::icons as ic;
+use std::sync::Arc;
 
 const SEC_MS: i64 = 1_000;
 const MIN_MS: i64 = 60 * SEC_MS;
@@ -73,6 +76,47 @@ pub fn format_relative_time(timestamp: DateTime<Utc>, now_ms: i64) -> (String, O
         return (label, Some(next));
     }
     (timestamp.format("%Y-%m-%d").to_string(), None)
+}
+
+/// Returns only the next wall-clock wake deadline in Unix milliseconds without allocating a label.
+pub fn next_relative_wake_ms(timestamp: DateTime<Utc>, now_ms: i64) -> Option<i64> {
+    let posted_ms = timestamp.timestamp_millis();
+    let elapsed_ms = now_ms.saturating_sub(posted_ms);
+    if elapsed_ms < SEC_MS {
+        return Some(posted_ms.saturating_add(SEC_MS));
+    }
+    if elapsed_ms < MIN_MS {
+        let secs = elapsed_ms / SEC_MS;
+        return Some(posted_ms.saturating_add((secs + 1).saturating_mul(SEC_MS)));
+    }
+    if elapsed_ms < HOUR_MS {
+        let mins = elapsed_ms / MIN_MS;
+        return Some(posted_ms.saturating_add((mins + 1).saturating_mul(MIN_MS)));
+    }
+    if elapsed_ms < DAY_MS {
+        let hours = elapsed_ms / HOUR_MS;
+        return Some(posted_ms.saturating_add((hours + 1).saturating_mul(HOUR_MS)));
+    }
+    let days = elapsed_ms / DAY_MS;
+    if days < ABSOLUTE_AFTER_DAYS {
+        return Some(posted_ms.saturating_add((days + 1).saturating_mul(DAY_MS)));
+    }
+    None
+}
+
+fn next_job_wake_ms(job: &ScrapedJob, now_ms: i64) -> Option<i64> {
+    if let Some(dt) = job.posted_at {
+        next_relative_wake_ms(dt, now_ms)
+    } else if job
+        .posted_raw
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty())
+    {
+        None
+    } else {
+        next_relative_wake_ms(job.scraped_at, now_ms)
+    }
 }
 
 /// Resolves the Inbox timestamp label for a job (#24, ADR 0001 C6):
@@ -472,7 +516,15 @@ pub fn view(
     integrated: bool,
     layer: &mut Vec<El>,
 ) -> El {
-    let visible = s.visible_jobs();
+    let job_source = s.search_results.as_deref().unwrap_or(&s.jobs);
+    let visible_indices = s.visible_job_indices();
+    let visible_is_empty = visible_indices.is_empty();
+    let selected = s.selected_job_id.and_then(|id| {
+        visible_indices
+            .iter()
+            .filter_map(|&idx| job_source.get(idx))
+            .find(|v| v.id == id)
+    });
     let list_w = if compact { 280.0 } else { 324.0 };
     let now_ms = cx.unix_ms();
     let mut next_wake_ms: Option<i64> = None;
@@ -734,7 +786,7 @@ pub fn view(
                         .key("inbox-search-error-clear"),
                 ),
             )
-    } else if visible.is_empty() {
+    } else if visible_is_empty {
         let is_searching = s.search_results.is_some();
         let (glyph, title, desc) = if is_searching {
             (
@@ -797,28 +849,57 @@ pub fn view(
             .min_h(0.0)
             .child(empty_state("inbox-empty", glyph, title, desc, k))
     } else {
-        let rows = visible.iter().fold(
-            col()
-                .key("inbox-list")
-                .w_full()
-                .min_w(0.0)
-                .padding(8.0)
-                .gap(4.0),
-            |c, item| {
-                let (posted, wake_at) = format_job_timestamp(&item.job, now_ms);
-                if let Some(deadline) = wake_at {
-                    next_wake_ms = Some(next_wake_ms.map_or(deadline, |cur| cur.min(deadline)));
-                }
-                c.child(job_card(
-                    item,
-                    s.selected_job_id == Some(item.id),
-                    &posted,
-                    s.tracked_for_job(item),
-                    s.sidebar_view == SidebarView::Tracked,
-                    k,
-                ))
-            },
-        );
+        for &idx in &visible_indices {
+            if let Some(item) = job_source.get(idx)
+                && let Some(deadline) = next_job_wake_ms(&item.job, now_ms)
+            {
+                next_wake_ms = Some(next_wake_ms.map_or(deadline, |cur| cur.min(deadline)));
+            }
+        }
+        let indices = Arc::new(visible_indices);
+        let count = indices.len();
+        let dark = k.dark;
+        let key_indices = Arc::clone(&indices);
+        let build_indices = Arc::clone(&indices);
+        let rows = col()
+            .key("inbox-list")
+            .w_full()
+            .min_w(0.0)
+            .padding(8.0)
+            .gap(4.0)
+            .growth(GrowthSpec::default())
+            .virtual_overscan(1.0, 0.5)
+            .virtual_rows_key_with(
+                count,
+                88.0,
+                move |st: &AppState, i, emit| {
+                    let src = st.search_results.as_deref().unwrap_or(&st.jobs);
+                    if let Some(&idx) = key_indices.get(i)
+                        && let Some(item) = src.get(idx)
+                    {
+                        emit_row_key("job-row-", item.id, emit);
+                    }
+                },
+                move |st: &AppState, i| {
+                    let src = st.search_results.as_deref().unwrap_or(&st.jobs);
+                    let Some(&idx) = build_indices.get(i) else {
+                        return el().size(0.0, 0.0);
+                    };
+                    let Some(item) = src.get(idx) else {
+                        return el().size(0.0, 0.0);
+                    };
+                    let kit_ref = crate::ui::theme::kit(dark);
+                    let (posted, _) = format_job_timestamp(&item.job, now_ms);
+                    job_card(
+                        item,
+                        st.selected_job_id == Some(item.id),
+                        &posted,
+                        st.tracked_for_job(item),
+                        st.sidebar_view == SidebarView::Tracked,
+                        kit_ref,
+                    )
+                },
+            );
         col()
             .key("inbox-list-scroll")
             .w_full()
@@ -848,10 +929,6 @@ pub fn view(
         list_pane = list_pane.child(new_jobs_banner(s.pending_new_job_ids.len(), k));
     }
     list_pane = list_pane.child(list_body);
-
-    let selected = s
-        .selected_job_id
-        .and_then(|id| visible.iter().copied().find(|v| v.id == id));
 
     let detail_pane = if let Some(item) = selected {
         let item_id = item.id;
@@ -936,7 +1013,7 @@ pub fn view(
         build_note_popover(s, item_id, k, layer);
 
         let refresh_btn = if is_refreshing {
-            IconButton::from_el(Spinner::new().size(13.0).color(k.c.text_muted).build(k))
+            IconButton::from_el(Loader::new().size(13.0).color(k.c.text_muted).build(k))
                 .variant(IconButtonVariant::Ghost)
                 .control_size(ControlSize::Regular)
                 .label("Refreshing details")
@@ -1271,37 +1348,40 @@ pub fn view(
             },
         );
 
-        let category_label = format_category_display(item.job.category.as_deref());
-        let fetched_age = item
-            .detail_fetched_at
-            .map(|dt| format_relative_time(dt, now_ms).0)
-            .unwrap_or_else(|| posted.clone());
-        let tracking_history_section = tracked_row.map(|t| {
-            let now_utc = DateTime::from_timestamp_millis(now_ms).unwrap_or_else(Utc::now);
-            let cooldown = s.tracked_cooldown_secs(item, now_utc);
-            let checking = s.checking_tracked_keys.contains(&item.job.composite_key());
-            build_tracking_history_section(
-                item_id,
-                t,
-                tracked_events,
-                cooldown,
-                checking,
-                now_ms,
+        let rail_content = s.inspector_open.then(|| {
+            let category_label = format_category_display(item.job.category.as_deref());
+            let fetched_age = item
+                .detail_fetched_at
+                .map(|dt| format_relative_time(dt, now_ms).0)
+                .unwrap_or_else(|| posted.clone());
+            let tracking_history_section = tracked_row.map(|t| {
+                let now_utc = DateTime::from_timestamp_millis(now_ms).unwrap_or_else(Utc::now);
+                let cooldown = s.tracked_cooldown_secs(item, now_utc);
+                let checking = s.checking_tracked_keys.contains(&item.job.composite_key());
+                build_tracking_history_section(
+                    item_id,
+                    t,
+                    tracked_events,
+                    cooldown,
+                    checking,
+                    now_ms,
+                    k,
+                )
+            });
+            build_inspector_rail(
+                item,
+                &merged_snap,
+                metrics_parsed.as_ref(),
+                draft_count,
+                &category_label,
+                source_label,
+                &fetched_age,
+                s.apply_decisions.get(&item_id),
+                s.scoring_in_flight_jobs.contains(&item_id),
+                tracking_history_section,
                 k,
             )
         });
-        let rail_content = build_inspector_rail(
-            item,
-            tracked_row,
-            draft_count,
-            &category_label,
-            source_label,
-            &fetched_age,
-            s.apply_decisions.get(&item_id),
-            s.scoring_in_flight_jobs.contains(&item_id),
-            tracking_history_section,
-            k,
-        );
 
         let has_sub_chips = compact
             || matched_profile.is_some()
@@ -1342,7 +1422,6 @@ pub fn view(
             format!("inbox-inspector-rail-{item_id}"),
             reading_col,
             rail_content,
-            s.inspector_open,
             compact,
             k,
         );
@@ -1426,14 +1505,14 @@ pub fn view(
                 &ic::MAGNIFYING_GLASS,
                 if s.search_error.is_some() {
                     "Search unavailable"
-                } else if visible.is_empty() {
+                } else if visible_is_empty {
                     "No job selected"
                 } else {
                     "Select a job to read details"
                 },
                 if s.search_error.is_some() {
                     "Clear search to view listings again."
-                } else if visible.is_empty() {
+                } else if visible_is_empty {
                     "There are no matching listings in this view."
                 } else {
                     "Pick a listing from the list to read its full description."
@@ -1615,7 +1694,8 @@ fn build_decision_score_section(
 #[allow(clippy::too_many_arguments)]
 fn build_inspector_rail(
     item: &DesktopJob,
-    tracked: Option<&TrackedJob>,
+    snap: &TrackedSnapshot,
+    metrics: Option<&ClientMetrics>,
     draft_count: usize,
     category_label: &str,
     source_label: &str,
@@ -1625,18 +1705,8 @@ fn build_inspector_rail(
     tracking_history: Option<El>,
     k: &Kit,
 ) -> El {
-    let job_snap = TrackedSnapshot::from_job(&item.job);
-    let snap = tracked
-        .and_then(|t| t.latest_snapshot.as_ref())
-        .map(|s| s.merge_over(&job_snap))
-        .unwrap_or(job_snap);
-    let metrics = item
-        .job
-        .client_metrics_json
-        .as_deref()
-        .and_then(ClientMetrics::from_json_str);
     let show_three_state_slots =
-        item.job.platform == Platform::Mostaql || metrics.as_ref().is_some_and(|m| !m.is_empty());
+        item.job.platform == Platform::Mostaql || metrics.is_some_and(|m| !m.is_empty());
 
     let mut client_group = col()
         .key("detail-client-meta")
@@ -1648,7 +1718,7 @@ fn build_inspector_rail(
     if let Some(name) = snap
         .client_name
         .clone()
-        .or_else(|| metrics.as_ref().and_then(|m| m.client_name.clone()))
+        .or_else(|| metrics.and_then(|m| m.client_name.clone()))
         .filter(|s| !s.trim().is_empty())
     {
         client_group = client_group.child(rail_kv_text("Name", name, false, k));
@@ -1657,13 +1727,13 @@ fn build_inspector_rail(
     if let Some(joined) = snap
         .client_joined
         .clone()
-        .or_else(|| metrics.as_ref().and_then(|m| m.client_joined.clone()))
+        .or_else(|| metrics.and_then(|m| m.client_joined.clone()))
         .filter(|s| !s.trim().is_empty())
     {
         client_group = client_group.child(rail_kv_text("Joined", joined, true, k));
         has_client_row = true;
     }
-    let m = metrics.as_ref();
+    let m = metrics;
     let has_open =
         m.is_some_and(|x| !x.open_projects.is_missing()) || snap.client_open_projects.is_some();
     if show_three_state_slots || has_open {

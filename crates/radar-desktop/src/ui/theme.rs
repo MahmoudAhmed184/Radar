@@ -5,11 +5,28 @@ use rune::{
 };
 use rune_kit::{
     Badge, BadgeVariant, Button, ButtonSkin, ButtonVariant, ControlSize, DialogMetrics, Divider,
-    IconButton, IconButtonVariant, Kit, Placement, Popover, ScrollBar, SegmentedLook,
-    SegmentedMetrics, Spinner, Switch,
+    IconButton, IconButtonVariant, Kit, Loader, Placement, Popover, Progress, ScrollBar,
+    SegmentedLook, SegmentedMetrics, Switch,
 };
 use rune_theme_opencode::icons as ic;
+use std::borrow::Cow;
+use std::io::Write as _;
 use std::sync::OnceLock;
+
+/// Formats `{prefix}{id}` into a 32-byte stack buffer for zero-allocation `El::virtual_rows_key_with`.
+#[inline]
+pub fn emit_row_key(prefix: &str, id: i64, emit: &mut dyn FnMut(&str)) {
+    let mut buf = [0u8; 32];
+    let mut cur = std::io::Cursor::new(&mut buf[..]);
+    if write!(cur, "{prefix}{id}").is_ok() {
+        let len = cur.position() as usize;
+        if let Ok(s) = std::str::from_utf8(&buf[..len]) {
+            emit(s);
+            return;
+        }
+    }
+    emit(&format!("{prefix}{id}"));
+}
 
 /// Reading pane title (`16 / 24` medium-semibold, comfortable for mixed Arabic/English lines).
 pub const DETAIL_TITLE: TextStyle = TextStyle::new(16.0, 560.0).lh(24.0);
@@ -125,32 +142,45 @@ pub fn kit(dark: bool) -> &'static Kit {
     })
 }
 
-/// Returns a cloned `Kit` configured with native pill `SegmentedControl` metrics.
-pub fn pill_kit(base: &Kit, height: f32, padding_x: f32) -> Kit {
-    let mut k = base.clone();
-    k.metrics.segmented = Some(SegmentedMetrics {
-        height,
-        padding_x,
-        radius: height * 0.5,
-        inset: 2.0,
-        gap: 1.0,
-    });
-    k.metrics.segmented_look = Some(SegmentedLook {
-        track_fill: base.c.layer_03,
-        track_border_width: 0.5,
-        track_border_color: base.c.border_muted,
-        indicator_fill: if base.dark {
-            base.c.layer_04
-        } else {
-            base.c.bg_base
-        },
-        indicator_border_width: 0.5,
-        indicator_border_color: base.c.border_base,
-        active_ink: base.c.text_base,
-        inactive_ink: base.c.text_muted,
-        flat: false,
-    });
-    k
+/// Returns a statically cached `Kit` configured with native pill `SegmentedControl` metrics
+/// (zero per-frame `Kit` cloning across Settings, Composer, and Templates).
+pub fn pill_kit(base: &Kit, height: f32, padding_x: f32) -> &'static Kit {
+    fn build(dark: bool, height: f32, padding_x: f32) -> Kit {
+        let base = kit(dark);
+        let mut k = base.clone();
+        k.metrics.segmented = Some(SegmentedMetrics {
+            height,
+            padding_x,
+            radius: height * 0.5,
+            inset: 2.0,
+            gap: 1.0,
+        });
+        k.metrics.segmented_look = Some(SegmentedLook {
+            track_fill: base.c.layer_03,
+            track_border_width: 0.5,
+            track_border_color: base.c.border_muted,
+            indicator_fill: if base.dark {
+                base.c.layer_04
+            } else {
+                base.c.bg_base
+            },
+            indicator_border_width: 0.5,
+            indicator_border_color: base.c.border_base,
+            active_ink: base.c.text_base,
+            inactive_ink: base.c.text_muted,
+            flat: false,
+        });
+        k
+    }
+    static CACHE: [OnceLock<Kit>; 8] = [const { OnceLock::new() }; 8];
+    let variant = match (height.round() as u32, padding_x.round() as u32) {
+        (26, 11) => 0,
+        (26, _) => 1,
+        (_, 12) => 2,
+        _ => 3,
+    };
+    let idx = usize::from(base.dark) * 4 + variant;
+    CACHE[idx].get_or_init(|| build(base.dark, height, padding_x))
 }
 
 /// Platform monogram initial and OpenCode scale colors (`(initial, bg, fg)`).
@@ -320,78 +350,84 @@ pub fn accent_orange(k: &Kit) -> Color {
     rune_theme_opencode::scale("ember", k.dark, 9)
 }
 
-/// Generates a 44×44 RGBA radar ring-and-dot tray icon tuned for both dark and light KDE panels.
+/// Returns a cached 44×44 RGBA radar ring-and-dot tray icon tuned for both dark and light KDE panels.
 pub fn tray_icon_rgba(has_unread: bool) -> TrayIcon {
+    static IDLE: OnceLock<Vec<u8>> = OnceLock::new();
+    static UNREAD: OnceLock<Vec<u8>> = OnceLock::new();
     const SIZE: u32 = 44;
-    let center = (SIZE as f32 - 1.0) * 0.5;
-    let ring_rgb = [226u8, 229, 235];
-    let halo_rgb = [28u8, 30, 36];
-    let core_rgb = [148u8, 163, 184];
-    let ember_rgb = [252u8, 83, 58];
-    let mut pixels = vec![0u8; (SIZE * SIZE * 4) as usize];
+    let cell = if has_unread { &UNREAD } else { &IDLE };
+    let pixels = cell.get_or_init(|| {
+        let center = (SIZE as f32 - 1.0) * 0.5;
+        let ring_rgb = [226u8, 229, 235];
+        let halo_rgb = [28u8, 30, 36];
+        let core_rgb = [148u8, 163, 184];
+        let ember_rgb = [252u8, 83, 58];
+        let mut pixels = vec![0u8; (SIZE * SIZE * 4) as usize];
 
-    for y in 0..SIZE {
-        for x in 0..SIZE {
-            let dx = x as f32 - center;
-            let dy = y as f32 - center;
-            let dist = (dx * dx + dy * dy).sqrt();
+        for y in 0..SIZE {
+            for x in 0..SIZE {
+                let dx = x as f32 - center;
+                let dy = y as f32 - center;
+                let dist = (dx * dx + dy * dy).sqrt();
 
-            let outer_halo = (2.5 - (dist - 14.0).abs()).clamp(0.0, 1.0) * 0.55;
-            let inner_halo = (2.1 - (dist - 8.5).abs()).clamp(0.0, 1.0) * 0.45;
-            let outer_ring = (1.5 - (dist - 14.0).abs()).clamp(0.0, 1.0);
-            let inner_ring = (1.2 - (dist - 8.5).abs()).clamp(0.0, 1.0) * 0.9;
-            let core_halo = (4.8 - dist).clamp(0.0, 1.0) * 0.55;
-            let core_dot = (3.8 - dist).clamp(0.0, 1.0);
+                let outer_halo = (2.5 - (dist - 14.0).abs()).clamp(0.0, 1.0) * 0.55;
+                let inner_halo = (2.1 - (dist - 8.5).abs()).clamp(0.0, 1.0) * 0.45;
+                let outer_ring = (1.5 - (dist - 14.0).abs()).clamp(0.0, 1.0);
+                let inner_ring = (1.2 - (dist - 8.5).abs()).clamp(0.0, 1.0) * 0.9;
+                let core_halo = (4.8 - dist).clamp(0.0, 1.0) * 0.55;
+                let core_dot = (3.8 - dist).clamp(0.0, 1.0);
 
-            let mut r = halo_rgb[0] as f32;
-            let mut g = halo_rgb[1] as f32;
-            let mut b = halo_rgb[2] as f32;
-            let mut a = outer_halo.max(inner_halo).max(core_halo);
+                let mut r = halo_rgb[0] as f32;
+                let mut g = halo_rgb[1] as f32;
+                let mut b = halo_rgb[2] as f32;
+                let mut a = outer_halo.max(inner_halo).max(core_halo);
 
-            let ring_a = outer_ring.max(inner_ring);
-            if ring_a > 0.01 {
-                let out_a = ring_a + a * (1.0 - ring_a);
-                if out_a > 0.0 {
-                    r = (ring_rgb[0] as f32 * ring_a + r * a * (1.0 - ring_a)) / out_a;
-                    g = (ring_rgb[1] as f32 * ring_a + g * a * (1.0 - ring_a)) / out_a;
-                    b = (ring_rgb[2] as f32 * ring_a + b * a * (1.0 - ring_a)) / out_a;
+                let ring_a = outer_ring.max(inner_ring);
+                if ring_a > 0.01 {
+                    let out_a = ring_a + a * (1.0 - ring_a);
+                    if out_a > 0.0 {
+                        r = (ring_rgb[0] as f32 * ring_a + r * a * (1.0 - ring_a)) / out_a;
+                        g = (ring_rgb[1] as f32 * ring_a + g * a * (1.0 - ring_a)) / out_a;
+                        b = (ring_rgb[2] as f32 * ring_a + b * a * (1.0 - ring_a)) / out_a;
+                        a = out_a;
+                    }
+                }
+
+                if core_dot > 0.01 {
+                    let out_a = core_dot + a * (1.0 - core_dot);
+                    let fill = if has_unread { core_rgb } else { ring_rgb };
+                    r = (fill[0] as f32 * core_dot + r * a * (1.0 - core_dot)) / out_a;
+                    g = (fill[1] as f32 * core_dot + g * a * (1.0 - core_dot)) / out_a;
+                    b = (fill[2] as f32 * core_dot + b * a * (1.0 - core_dot)) / out_a;
                     a = out_a;
                 }
-            }
 
-            if core_dot > 0.01 {
-                let out_a = core_dot + a * (1.0 - core_dot);
-                let fill = if has_unread { core_rgb } else { ring_rgb };
-                r = (fill[0] as f32 * core_dot + r * a * (1.0 - core_dot)) / out_a;
-                g = (fill[1] as f32 * core_dot + g * a * (1.0 - core_dot)) / out_a;
-                b = (fill[2] as f32 * core_dot + b * a * (1.0 - core_dot)) / out_a;
-                a = out_a;
-            }
-
-            if has_unread {
-                let bdx = x as f32 - 34.0;
-                let bdy = y as f32 - 10.0;
-                let bdist = (bdx * bdx + bdy * bdy).sqrt();
-                let badge = (6.6 - bdist).clamp(0.0, 1.0);
-                if badge > 0.02 {
-                    r = ember_rgb[0] as f32;
-                    g = ember_rgb[1] as f32;
-                    b = ember_rgb[2] as f32;
-                    a = badge.max(a);
+                if has_unread {
+                    let bdx = x as f32 - 34.0;
+                    let bdy = y as f32 - 10.0;
+                    let bdist = (bdx * bdx + bdy * bdy).sqrt();
+                    let badge = (6.6 - bdist).clamp(0.0, 1.0);
+                    if badge > 0.02 {
+                        r = ember_rgb[0] as f32;
+                        g = ember_rgb[1] as f32;
+                        b = ember_rgb[2] as f32;
+                        a = badge.max(a);
+                    }
                 }
+
+                let idx = ((y * SIZE + x) * 4) as usize;
+                pixels[idx..idx + 4].copy_from_slice(&[
+                    r.round() as u8,
+                    g.round() as u8,
+                    b.round() as u8,
+                    (a * 255.0).round() as u8,
+                ]);
             }
-
-            let idx = ((y * SIZE + x) * 4) as usize;
-            pixels[idx..idx + 4].copy_from_slice(&[
-                r.round() as u8,
-                g.round() as u8,
-                b.round() as u8,
-                (a * 255.0).round() as u8,
-            ]);
         }
-    }
+        pixels
+    });
 
-    TrayIcon::rgba(SIZE, SIZE, pixels)
+    TrayIcon::rgba(SIZE, SIZE, pixels.clone())
 }
 
 /// Color tokens for the unified split button shell (`[ main | chevron ]`).
@@ -509,21 +545,15 @@ pub fn split_menu_item<S: 'static>(
     )
 }
 
-/// Shared 4px slim rounded progress meter (used by Inbox Hire rate & Applications Quota).
+/// Shared 4px slim rounded progress meter backed by native `rune_kit::Progress` (percentage
+/// width + `progressbar` a11y, used by Inbox Hire rate, Applications Quota, Filters, Analytics).
 pub fn meter_bar(fraction: f32, fill_color: Color, k: &Kit) -> El {
-    let pct = fraction.clamp(0.0, 1.0);
-    el().w_full()
-        .h(4.0)
+    Progress::new(Some(fraction.clamp(0.0, 1.0)))
+        .height(4.0)
+        .color(fill_color)
+        .track_color(k.c.layer_03)
+        .build(k)
         .mt(3.0)
-        .radius(2.0)
-        .fill(k.c.layer_03)
-        .child(
-            el().w(pct * 100.0)
-                .h(4.0)
-                .radius(2.0)
-                .fill(fill_color)
-                .a11y_hidden(),
-        )
 }
 
 /// Shared KPI cell inside a rounded bordered strip (`kpi_strip`).
@@ -619,13 +649,13 @@ pub fn rail_kv_text(label: &'static str, value: String, mono: bool, k: &Kit) -> 
 }
 
 /// Shared A1 Split Inspector layout: reading column + collapsible 232px right rail on desktop,
-/// stacked cleanly underneath on compact viewports.
+/// stacked cleanly underneath on compact viewports. Callers pass `None` for `rail_content` when
+/// collapsed so offscreen inspector subtrees are never built.
 pub fn split_inspector_body(
     scroll_key: String,
     rail_key: String,
     reading_col: El,
-    rail_content: El,
-    inspector_open: bool,
+    rail_content: Option<El>,
     compact: bool,
     k: &Kit,
 ) -> El {
@@ -637,10 +667,8 @@ pub fn split_inspector_body(
             .py(18.0)
             .gap(16.0)
             .child(reading_col);
-        if inspector_open {
-            stack = stack
-                .child(Divider::horizontal().build(k))
-                .child(rail_content);
+        if let Some(rail) = rail_content {
+            stack = stack.child(Divider::horizontal().build(k)).child(rail);
         }
         col()
             .key(scroll_key)
@@ -671,7 +699,7 @@ pub fn split_inspector_body(
             .min_w(0.0)
             .min_h(0.0)
             .child(read_scroll);
-        if inspector_open {
+        if let Some(rail) = rail_content {
             let rail_scroll = col()
                 .key(rail_key)
                 .w(232.0)
@@ -682,7 +710,7 @@ pub fn split_inspector_body(
                 .scroll(ScrollSpec {
                     stick_bottom: false,
                 })
-                .child(rail_content.px(16.0).py(16.0))
+                .child(rail.px(16.0).py(16.0))
                 .scroll_bar(k);
             split = split.child(Divider::vertical().build(k)).child(rail_scroll);
         }
@@ -1250,7 +1278,7 @@ pub fn note_save_status_el<S: 'static>(
             .label("Saving…")
             .gap(5.0)
             .center_y()
-            .child(Spinner::new().size(10.0).color(k.c.text_muted).build(k))
+            .child(Loader::new().size(11.0).color(k.c.text_muted).build(k))
             .child(
                 text("Saving…")
                     .font(k.ty.small_medium)
@@ -1299,9 +1327,13 @@ pub fn note_save_status_el<S: 'static>(
     }
 }
 
-/// Strips simple inline `**bold**` markers so raw markdown asterisks don't clutter proposal prose.
-fn strip_inline_bold_markers(line: &str) -> String {
-    line.replace("**", "")
+/// Strips simple inline `**bold**` markers without allocating when absent.
+fn strip_inline_bold_markers(line: &str) -> Cow<'_, str> {
+    if line.contains("**") {
+        Cow::Owned(line.replace("**", ""))
+    } else {
+        Cow::Borrowed(line)
+    }
 }
 
 /// Renders multi-line body prose with auto BiDi direction and clean paragraph spacing.
@@ -1321,10 +1353,10 @@ pub fn paragraph_prose(
                 let cleaned = if strip_bold {
                     strip_inline_bold_markers(line)
                 } else {
-                    line.to_string()
+                    Cow::Borrowed(line)
                 };
                 c.child(
-                    text(cleaned)
+                    text(cleaned.as_ref())
                         .key(format!("{line_key_prefix}-ln-{idx}"))
                         .font(k.ty.body)
                         .color(k.c.text_base)

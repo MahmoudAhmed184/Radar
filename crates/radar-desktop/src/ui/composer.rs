@@ -286,7 +286,7 @@ pub fn build_dialog(s: &AppState, k: &Kit, win_w: f32, win_h: f32, layer: &mut V
             };
             st.set_composer_mode(next);
         })
-        .build(&pill_k);
+        .build(pill_k);
 
     let mut selectors = row()
         .gap(8.0)

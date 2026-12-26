@@ -12,7 +12,7 @@ use radar_core::{
 use rune::{El, ScrollSpec, TextEdit, Tx, col, el, icon, row, spacer, text};
 use rune_kit::{
     Badge, BadgeVariant, Button, ButtonVariant, ControlSize, Dialog, Divider, IconButton,
-    IconButtonVariant, Keybind, Kit, ScrollBar, SegmentedControl, Spinner, Switch, TextInput,
+    IconButtonVariant, Keybind, Kit, Loader, ScrollBar, SegmentedControl, Switch, TextInput,
 };
 use rune_theme_opencode::icons as ic;
 
@@ -244,7 +244,7 @@ fn appearance_pane(s: &AppState, k: &Kit) -> El {
         .on_pick(|st: &mut AppState, i: usize, _: &mut Tx| {
             st.set_theme_mode(ThemeMode::from_index(i));
         })
-        .build(&theme_pill_k);
+        .build(theme_pill_k);
 
     group_card(
         k,
@@ -378,7 +378,7 @@ fn notifications_pane(s: &AppState, k: &Kit) -> El {
     .on_press(|st: &mut AppState| st.send_test_notification());
     if sending_test {
         test_btn_builder =
-            test_btn_builder.leading(Spinner::new().size(11.0).color(k.c.text_muted).build(k));
+            test_btn_builder.leading(Loader::new().size(11.0).color(k.c.text_muted).build(k));
     }
     let test_btn = test_btn_builder.build(k).key("send-test-notification-btn");
 
@@ -461,7 +461,7 @@ fn server_pane(s: &AppState, k: &Kit) -> El {
         .on_pick(|st: &mut AppState, i: usize, _: &mut Tx| {
             st.set_monitoring_mode(MonitoringMode::from_index(i));
         })
-        .build(&mode_pill_k);
+        .build(mode_pill_k);
 
     let mut stack = col().w_full().gap(12.0).child(group_card(
         k,
@@ -523,7 +523,7 @@ fn radar_server_section(s: &AppState, k: &Kit) -> El {
             .control_size(ControlSize::Regular)
             .disabled(is_connecting)
             .leading(if is_connecting {
-                Spinner::new().size(11.0).color(k.c.text_muted).build(k)
+                Loader::new().size(11.0).color(k.c.text_muted).build(k)
             } else {
                 el().size(0.0, 0.0).a11y_hidden()
             })
@@ -1052,7 +1052,7 @@ fn storage_pane(s: &AppState, k: &Kit) -> El {
                 st.set_cleanup_cutoff_days(days);
             }
         })
-        .build(&pill_k);
+        .build(pill_k);
 
     let cleanup_btn = Button::new("Clean up history")
         .icon(&ic::TRASH)
@@ -1153,7 +1153,7 @@ pub fn build_import_settings_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) 
                 SettingsImportMode::Merge
             };
         })
-        .build(&pill_k);
+        .build(pill_k);
 
     let (added, replaced, removed) = preview.counts_for_mode(s.import_settings_mode);
     let summary_text = match s.import_settings_mode {
@@ -1534,7 +1534,7 @@ pub fn build_dialog(
             crate::ui::settings_ai::pane(s, k, layer).key("settings-pane-prompts")
         }
         SettingsTab::Prefill => {
-            crate::ui::settings_templates::pane(s, k, layer).key("settings-pane-prefill")
+            crate::ui::settings_templates::pane(s, k, now_ms, layer).key("settings-pane-prefill")
         }
     };
 

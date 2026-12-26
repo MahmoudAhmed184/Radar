@@ -3561,6 +3561,34 @@ impl AppState {
         self.applications_search_error = None;
     }
 
+    /// Returns indices into `self.search_results.as_deref().unwrap_or(&self.jobs)` for all jobs
+    /// visible in the current view (used by `El::virtual_rows_key_with` for O(1) lazy row mounting).
+    pub fn visible_job_indices(&self) -> Vec<usize> {
+        if self.search_error.is_some() {
+            return Vec::new();
+        }
+        if let Some(results) = &self.search_results {
+            return results
+                .iter()
+                .enumerate()
+                .filter(|(_, j)| {
+                    (self.sidebar_view != SidebarView::Inbox
+                        || self.inbox_tab != InboxTab::Unread
+                        || !j.is_read)
+                        && self.matches_profile_filter(j)
+                        && self.matches_view_switches(j)
+                })
+                .map(|(idx, _)| idx)
+                .collect();
+        }
+        self.jobs
+            .iter()
+            .enumerate()
+            .filter(|(_, j)| self.job_matches_current_view(j))
+            .map(|(idx, _)| idx)
+            .collect()
+    }
+
     pub fn visible_jobs(&self) -> Vec<&DesktopJob> {
         if self.search_error.is_some() {
             return Vec::new();
@@ -3780,10 +3808,20 @@ impl AppState {
     }
 
     /// Builds the unified, filtered, and sorted list of note entries for the Notes page.
+    /// Deliberately defers `meta_line` formatting (including `ClientMetrics` JSON parsing) to
+    /// [`Self::note_entry_meta_line`] so unselected rows incur zero JSON parsing per frame.
     pub fn visible_note_entries(&self) -> Vec<NoteEntrySummary> {
         let q = self.notes_search_query.text.trim().to_lowercase();
         let mut entries = Vec::new();
-        let mut job_notes_by_id = std::collections::HashMap::new();
+        let has_prop_notes = self.sent_applications.iter().any(|p| {
+            !p.is_hidden
+                && p.notes
+                    .as_deref()
+                    .map(str::trim)
+                    .is_some_and(|s| !s.is_empty())
+        });
+        let mut job_notes_by_id: std::collections::HashMap<i64, &str> =
+            std::collections::HashMap::new();
 
         for job in &self.jobs {
             if job.is_hidden {
@@ -3797,28 +3835,11 @@ impl AppState {
             else {
                 continue;
             };
-            job_notes_by_id.insert(job.id, note.to_string());
+            if has_prop_notes {
+                job_notes_by_id.insert(job.id, note);
+            }
             if !self.matches_profile_filter(job) {
                 continue;
-            }
-            let budget = crate::ui::inbox::format_budget_short(job);
-            let offers = job
-                .job
-                .offers_count
-                .map(|n| format!("{n} offers"))
-                .unwrap_or_else(|| "—".to_string());
-            let hire = job
-                .job
-                .client_metrics_json
-                .as_deref()
-                .and_then(radar_core::ClientMetrics::from_json_str)
-                .and_then(|m| match m.hiring_rate {
-                    radar_core::MetricValue::Value(v) => Some(format!("{v:.0}% hire")),
-                    _ => None,
-                });
-            let mut parts = vec![budget, offers];
-            if let Some(h) = hire {
-                parts.push(h);
             }
             let sort_ts = job.job.posted_at.unwrap_or(job.job.scraped_at);
             entries.push(NoteEntrySummary {
@@ -3829,57 +3850,52 @@ impl AppState {
                 note_text: note.to_string(),
                 is_sent: false,
                 sort_ts,
-                meta_line: parts.join(" · "),
+                meta_line: String::new(),
                 open_url: Some(job.job.url.clone()),
             });
         }
 
-        for prop in &self.sent_applications {
-            if prop.is_hidden {
-                continue;
+        if has_prop_notes {
+            for prop in &self.sent_applications {
+                if prop.is_hidden {
+                    continue;
+                }
+                let Some(note) = prop
+                    .notes
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    continue;
+                };
+                // Deduplicate identical synced job notes.
+                if let Some(jid) = prop.job_id
+                    && job_notes_by_id.get(&jid).is_some_and(|jn| *jn == note)
+                {
+                    continue;
+                }
+                if !self.proposal_matches_profile_filter(
+                    prop.job_id,
+                    prop.platform,
+                    prop.external_job_id.as_deref(),
+                ) {
+                    continue;
+                }
+                entries.push(NoteEntrySummary {
+                    id: NoteEntryRef::Proposal(prop.id),
+                    platform: prop.platform,
+                    external_id: prop
+                        .external_job_id
+                        .clone()
+                        .unwrap_or_else(|| prop.id.to_string()),
+                    title: prop.project_title.clone(),
+                    note_text: note.to_string(),
+                    is_sent: true,
+                    sort_ts: prop.submitted_at.unwrap_or(prop.updated_at),
+                    meta_line: String::new(),
+                    open_url: Some(prop.project_url.clone()),
+                });
             }
-            let Some(note) = prop
-                .notes
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            else {
-                continue;
-            };
-            // Deduplicate identical synced job notes.
-            if let Some(jid) = prop.job_id
-                && job_notes_by_id
-                    .get(&jid)
-                    .is_some_and(|jn| jn.trim() == note)
-            {
-                continue;
-            }
-            if !self.proposal_matches_profile_filter(
-                prop.job_id,
-                prop.platform,
-                prop.external_job_id.as_deref(),
-            ) {
-                continue;
-            }
-            let mut parts = vec!["Sent proposal".to_string()];
-            if let Some(amount) = prop.bid_amount {
-                parts.push(format!("${amount:.0}"));
-            }
-            parts.push(prop.status.display_name().to_string());
-            entries.push(NoteEntrySummary {
-                id: NoteEntryRef::Proposal(prop.id),
-                platform: prop.platform,
-                external_id: prop
-                    .external_job_id
-                    .clone()
-                    .unwrap_or_else(|| prop.id.to_string()),
-                title: prop.project_title.clone(),
-                note_text: note.to_string(),
-                is_sent: true,
-                sort_ts: prop.submitted_at.unwrap_or(prop.updated_at),
-                meta_line: parts.join(" · "),
-                open_url: Some(prop.project_url.clone()),
-            });
         }
 
         if !q.is_empty() {
@@ -3902,8 +3918,69 @@ impl AppState {
         entries
     }
 
+    /// Formats the footer metadata line on demand for the single selected note on the Notes page.
+    pub fn note_entry_meta_line(&self, id: NoteEntryRef) -> String {
+        match id {
+            NoteEntryRef::Job(jid) => {
+                let Some(job) = self.jobs.iter().find(|j| j.id == jid) else {
+                    return String::new();
+                };
+                let budget = crate::ui::inbox::format_budget_short(job);
+                let offers = job
+                    .job
+                    .offers_count
+                    .map(|n| format!("{n} offers"))
+                    .unwrap_or_else(|| "—".to_string());
+                let hire = job
+                    .job
+                    .client_metrics_json
+                    .as_deref()
+                    .and_then(radar_core::ClientMetrics::from_json_str)
+                    .and_then(|m| match m.hiring_rate {
+                        radar_core::MetricValue::Value(v) => Some(format!("{v:.0}% hire")),
+                        _ => None,
+                    });
+                match hire {
+                    Some(h) => format!("{budget} · {offers} · {h}"),
+                    None => format!("{budget} · {offers}"),
+                }
+            }
+            NoteEntryRef::Proposal(pid) => {
+                let Some(prop) = self.sent_applications.iter().find(|p| p.id == pid) else {
+                    return String::new();
+                };
+                let status = prop.status.display_name();
+                if let Some(amount) = prop.bid_amount {
+                    format!("Sent proposal · ${amount:.0} · {status}")
+                } else {
+                    format!("Sent proposal · {status}")
+                }
+            }
+        }
+    }
+
     /// Total deduplicated note count shown in the left sidebar badge.
     pub fn notes_count(&self) -> usize {
+        let has_prop_notes = self.sent_applications.iter().any(|p| {
+            !p.is_hidden
+                && p.notes
+                    .as_deref()
+                    .map(str::trim)
+                    .is_some_and(|s| !s.is_empty())
+        });
+        if !has_prop_notes {
+            return self
+                .jobs
+                .iter()
+                .filter(|j| {
+                    !j.is_hidden
+                        && j.notes
+                            .as_deref()
+                            .map(str::trim)
+                            .is_some_and(|s| !s.is_empty())
+                })
+                .count();
+        }
         let mut job_notes_by_id = std::collections::HashMap::new();
         let mut count = 0usize;
         for job in &self.jobs {

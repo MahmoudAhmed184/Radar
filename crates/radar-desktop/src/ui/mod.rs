@@ -537,6 +537,7 @@ pub const UI_ZOOM: f32 = 1.25;
 
 pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     cx.zoom(UI_ZOOM);
+    cx.reduced_motion(s.reduce_motion || cx.is_reduced_motion());
     s.sync_sidebar_persistence();
     let dark = resolve_dark(s.theme_mode, cx.system_dark());
     let k = theme::kit(dark);
@@ -713,9 +714,16 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
             .key(format!("filter-more-{pid}"))
             .opacity(if menu_open { 1.0 } else { 0.6 });
 
-        let dots_trigger = make_filter_menu(pid, &prof.name, enabled, menu_open)
-            .trigger(dots_btn)
-            .build_trigger(k);
+        let dots_trigger = if menu_open {
+            make_filter_menu(pid, &prof.name, enabled, true)
+                .trigger(dots_btn)
+                .build_trigger(k)
+        } else {
+            Menu::new(format!("filter-menu-{pid}"))
+                .open(false)
+                .trigger(dots_btn)
+                .build_trigger(k)
+        };
         // Only build the overlay menu onto the root layer when this row's menu is actually open.
         if menu_open {
             make_filter_menu(pid, &prof.name, enabled, true).build_overlay(k, &mut layer);
@@ -856,10 +864,6 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
 
     let now_utc = DateTime::from_timestamp_millis(cx.unix_ms()).unwrap_or_else(Utc::now);
     let alert_status = s.alert_delivery_status(now_utc);
-    let quiet_window = format!(
-        "{}–{} Cairo time",
-        s.quiet_hours.start_eet, s.quiet_hours.end_eet
-    );
     let (alert_icon, alert_variant, alert_label, alert_help) = match alert_status {
         AlertDeliveryStatus::Active => (
             &ic::NOTIFICATIONS,
@@ -877,13 +881,19 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
             &ic::NOTIFICATIONS,
             IconButtonVariant::Outline,
             "Mute alerts (quiet hours active)",
-            format!("Quiet hours active ({quiet_window}). Click to pause alerts"),
+            format!(
+                "Quiet hours active ({}–{} Cairo time). Click to pause alerts",
+                s.quiet_hours.start_eet, s.quiet_hours.end_eet
+            ),
         ),
         AlertDeliveryStatus::PausedAndQuietHours => (
             &ic::CIRCLE_BAN_SIGN,
             IconButtonVariant::Danger,
             "Enable alerts (quiet hours active)",
-            format!("Alerts paused and quiet hours active ({quiet_window}). Click to resume"),
+            format!(
+                "Alerts paused and quiet hours active ({}–{} Cairo time). Click to resume",
+                s.quiet_hours.start_eet, s.quiet_hours.end_eet
+            ),
         ),
     };
 

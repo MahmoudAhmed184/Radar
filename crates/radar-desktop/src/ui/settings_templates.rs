@@ -96,7 +96,7 @@ impl DefaultTemplateEditorState {
 /// Settings -> Prefill pane (`#19`, ADR 0001 C3/C9).
 /// Aggregates static Prefill templates, bid defaults, scoring policy, client screening,
 /// safety limits, job preferences, Mostaql bid quota, and decision history.
-pub fn pane(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
+pub fn pane(s: &AppState, k: &Kit, now_ms: i64, layer: &mut Vec<El>) -> El {
     let rows: Vec<El> = if s.default_templates.is_empty() {
         vec![empty_state_card(
             "default-tpl-empty-state",
@@ -311,7 +311,7 @@ pub fn pane(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
                 .child(group_card(k, rows)),
         )
         .child(pricing_section);
-    for section in crate::ui::settings_ai::prefill_policy_sections(s, k, layer) {
+    for section in crate::ui::settings_ai::prefill_policy_sections(s, k, now_ms, layer) {
         stack = stack.child(section);
     }
     stack
@@ -481,7 +481,8 @@ fn format_pricing_example(pct_raw: &str, days_raw: &str) -> String {
     let Ok(cfg) = parse_clamped_pricing_inputs(pct_raw, days_raw) else {
         return "Enter whole numbers to preview the computed bid and delivery days.".to_string();
     };
-    let sample = ScrapedJob {
+    static SAMPLE_JOB: std::sync::OnceLock<ScrapedJob> = std::sync::OnceLock::new();
+    let sample = SAMPLE_JOB.get_or_init(|| ScrapedJob {
         platform: Platform::Mostaql,
         external_id: "example".into(),
         title: "Example".into(),
@@ -503,9 +504,9 @@ fn format_pricing_example(pct_raw: &str, days_raw: &str) -> String {
         client_metrics_json: None,
         posted_at: None,
         posted_raw: None,
-        scraped_at: Utc::now(),
-    };
-    let nums = compute_prefill_numbers(&sample, cfg, PrefillFormLimits::default());
+        scraped_at: chrono::DateTime::UNIX_EPOCH,
+    });
+    let nums = compute_prefill_numbers(sample, cfg, PrefillFormLimits::default());
     let bid_str = nums
         .bid_usd
         .map(|b| format!("${b}"))
@@ -1422,7 +1423,7 @@ pub fn build_persona_editor_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
                                             };
                                         }
                                     })
-                                    .build(&pill_k),
+                                    .build(pill_k),
                             )
                             .build(k),
                     ),

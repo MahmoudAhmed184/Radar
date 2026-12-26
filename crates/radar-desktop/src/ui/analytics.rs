@@ -1041,7 +1041,7 @@ fn build_profiles_table_panel(s: &AppState, report: &AnalyticsReport, k: &Kit) -
         let row_count = s.analytics.sorted_profiles.len();
         let table_height = style.header_height + (row_count as f32 * style.row_height) + 4.0;
         let selected_ids = report.query.profile_ids.clone();
-        let k_badge = k.clone();
+        let k_badge = crate::ui::theme::kit(k.dark);
 
         let table = Table::new(
             |st: &AppState| &st.analytics.profile_table_state,
@@ -1114,7 +1114,7 @@ fn build_profiles_table_panel(s: &AppState, report: &AnalyticsReport, k: &Kit) -
                         r = r.child(
                             Badge::new("Disabled")
                                 .variant(BadgeVariant::Subtle)
-                                .build(&k_badge),
+                                .build(k_badge),
                         );
                     }
                     Cell::el(r)
