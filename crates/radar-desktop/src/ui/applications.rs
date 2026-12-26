@@ -1567,46 +1567,80 @@ pub fn view(
                         .font(k.ty.ui_medium)
                         .color(k.c.text_muted)
                         .single_line(),
-                )
-                .child(
+                );
+            if !compact {
+                top_bar = top_bar.child(
                     Badge::new(mode.clone())
                         .variant(BadgeVariant::Subtle)
                         .build(k),
-                )
-                .child(spacer())
-                .child(
-                    Button::new(if regenerating {
+                );
+            }
+            let regen_btn = if compact {
+                let icon_el = if regenerating {
+                    Spinner::new().size(13.0).color(k.c.text_muted).build(k)
+                } else {
+                    icon(&ic::REFRESH, 15.0).color(k.c.icon_muted)
+                };
+                IconButton::from_el(icon_el)
+                    .variant(IconButtonVariant::Ghost)
+                    .control_size(ControlSize::Small)
+                    .label(if regenerating {
                         "Regenerating…"
                     } else {
                         "Regenerate"
                     })
-                    .icon(&ic::REFRESH)
-                    .variant(ButtonVariant::Neutral)
-                    .control_size(ControlSize::Small)
+                    .help("Regenerate draft")
                     .disabled(regenerating || job_id.is_none())
                     .on_press(move |st: &mut AppState| st.request_regenerate_draft(did))
                     .build(k)
-                    .key(format!("draft-regenerate-{did}")),
-                )
-                .child(
-                    Button::new("Pre-fill in Browser")
-                        .icon(&ic::CIRCLE_CHECK)
-                        .variant(ButtonVariant::Contrast)
-                        .control_size(ControlSize::Small)
-                        .disabled(!prefill_enabled)
-                        .on_press(move |st: &mut AppState| st.prefill_draft_in_browser(did))
-                        .build(k)
-                        .key(format!("draft-prefill-{did}")),
-                );
+                    .key(format!("draft-regenerate-{did}"))
+            } else {
+                Button::new(if regenerating {
+                    "Regenerating…"
+                } else {
+                    "Regenerate"
+                })
+                .icon(&ic::REFRESH)
+                .variant(ButtonVariant::Neutral)
+                .control_size(ControlSize::Small)
+                .disabled(regenerating || job_id.is_none())
+                .on_press(move |st: &mut AppState| st.request_regenerate_draft(did))
+                .build(k)
+                .key(format!("draft-regenerate-{did}"))
+            };
+            top_bar = top_bar.child(spacer()).child(regen_btn).child(
+                Button::new(if compact {
+                    "Prefill"
+                } else {
+                    "Pre-fill in Browser"
+                })
+                .icon(&ic::CIRCLE_CHECK)
+                .variant(ButtonVariant::Contrast)
+                .control_size(ControlSize::Small)
+                .disabled(!prefill_enabled)
+                .on_press(move |st: &mut AppState| st.prefill_draft_in_browser(did))
+                .build(k)
+                .key(format!("draft-prefill-{did}")),
+            );
             if let Some(jid) = job_id {
-                top_bar = top_bar.child(
+                let open_btn = if compact {
+                    IconButton::new(&ic::PENCIL_LINE)
+                        .variant(IconButtonVariant::Ghost)
+                        .control_size(ControlSize::Small)
+                        .label("Open in composer")
+                        .help("Open in composer")
+                        .on_press(move |st: &mut AppState| st.open_composer_for_job_draft(jid, did))
+                        .build(k)
+                        .key(format!("draft-open-{did}"))
+                } else {
                     Button::new("Composer")
                         .variant(ButtonVariant::Ghost)
                         .control_size(ControlSize::Small)
                         .on_press(move |st: &mut AppState| st.open_composer_for_job_draft(jid, did))
                         .build(k)
-                        .key(format!("draft-open-{did}")),
-                );
+                        .key(format!("draft-open-{did}"))
+                };
+                top_bar = top_bar.child(open_btn);
             }
             top_bar = top_bar.child(
                 IconButton::new(&ic::TRASH)
