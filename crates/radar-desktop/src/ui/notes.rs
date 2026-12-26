@@ -323,12 +323,18 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>, k: &Kit, compact: bool) -> El {
                     .key("notes-delete-btn"),
             )
             .child(
-                Button::new(open_label)
-                    .variant(ButtonVariant::Neutral)
-                    .control_size(ControlSize::Small)
-                    .on_press(move |st: &mut AppState| st.open_note_source(entry_id))
-                    .build(k)
-                    .key("notes-open-source-btn"),
+                IconButton::new(if is_job {
+                    &ic::BULLET_LIST
+                } else {
+                    &ic::CIRCLE_CHECK
+                })
+                .variant(IconButtonVariant::Ghost)
+                .control_size(ControlSize::Regular)
+                .label(open_label)
+                .help(open_label)
+                .on_press(move |st: &mut AppState| st.open_note_source(entry_id))
+                .build(k)
+                .key("notes-open-source-btn"),
             );
         if let Some(url) = entry.open_url.clone() {
             actions = actions.child(
