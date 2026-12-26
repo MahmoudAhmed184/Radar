@@ -102,14 +102,21 @@ pub fn handle_shortcut_key(s: &mut AppState, ev: &KeyEvent) -> bool {
             if ev.mods.shift {
                 return false;
             }
-            if !matches!(
+            if matches!(
                 s.sidebar_view,
                 SidebarView::Inbox | SidebarView::Bookmarked | SidebarView::Tracked
             ) {
+                if s.selected_job_id.is_some() {
+                    s.toggle_note_popover();
+                    return true;
+                }
                 return false;
             }
-            if s.selected_job_id.is_some() {
-                s.toggle_note_popover();
+            if s.sidebar_view == SidebarView::Applications
+                && s.applications_tab == crate::ui::state::ApplicationsTab::Sent
+                && s.selected_sent_id.is_some()
+            {
+                s.toggle_proposal_note_popover();
                 return true;
             }
             false
@@ -1030,7 +1037,10 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
             ));
         if matches!(
             s.sidebar_view,
-            SidebarView::Inbox | SidebarView::Bookmarked | SidebarView::Tracked
+            SidebarView::Inbox
+                | SidebarView::Bookmarked
+                | SidebarView::Tracked
+                | SidebarView::Applications
         ) {
             titlebar = titlebar.trailing(build_titlebar_inspector_toggle(s.inspector_open, k));
         }

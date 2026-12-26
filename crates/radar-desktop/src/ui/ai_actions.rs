@@ -1209,7 +1209,6 @@ impl AppState {
         }
         self.proposal_note_id = target_id;
         let saved = target_id.and_then(|pid| self.stored_note_for_proposal(pid));
-        self.proposal_notes_expanded = saved.is_some();
         self.proposal_note_editor = TextEdit::new(saved.as_deref().unwrap_or(""));
         self.proposal_note_save_state = NoteSaveState::Clean;
         self.proposal_note_save_error = None;
@@ -1231,8 +1230,46 @@ impl AppState {
         }
     }
 
-    pub fn toggle_proposal_notes_expanded(&mut self) {
-        self.proposal_notes_expanded = !self.proposal_notes_expanded;
+    /// Toggles the floating filter menu popover beside Search applications.
+    pub fn toggle_applications_filter_menu(&mut self) {
+        self.applications_filter_menu_open = !self.applications_filter_menu_open;
+    }
+
+    /// Toggles the floating sticky-note popover on Applications → Sent.
+    pub fn toggle_proposal_note_popover(&mut self) {
+        if self.proposal_note_popover_open {
+            self.close_proposal_note_popover();
+        } else {
+            self.sync_proposal_note_editor_for_selection();
+            self.proposal_note_popover_open = true;
+        }
+    }
+
+    /// Flushes and closes the floating sticky-note popover on Applications → Sent.
+    pub fn close_proposal_note_popover(&mut self) {
+        if self.flush_active_proposal_note() {
+            self.proposal_note_popover_open = false;
+        }
+    }
+
+    /// Jumps from an Applications → Sent note popover straight to that note on the Notes page.
+    pub fn open_notes_for_proposal(&mut self, proposal_id: i64) {
+        if !self.flush_active_proposal_note() {
+            return;
+        }
+        self.proposal_note_popover_open = false;
+        self.notes_search_query = TextEdit::new("");
+        self.sidebar_view = crate::ui::state::SidebarView::Notes;
+        if self
+            .sent_applications
+            .iter()
+            .any(|p| p.id == proposal_id && p.notes.is_some())
+        {
+            self.selected_note_ref = Some(crate::ui::state::NoteEntryRef::Proposal(proposal_id));
+            self.ensure_notes_selection_synced();
+        } else {
+            self.ensure_notes_selection_synced();
+        }
     }
 
     /// Persists the Sent proposal private note immediately following ADR 0001 C11:

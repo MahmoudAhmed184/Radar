@@ -7,7 +7,7 @@ use radar_core::{
 use radar_desktop::bridge::AuthFetchDispatchResult;
 use radar_desktop::proposal_sync::{AuthFetchFuture, AuthFetchPort, sync_mostaql_proposals};
 use radar_desktop::ui::state::{AppState, ApplicationsTab, SidebarView};
-use radar_desktop::ui::{poll, view};
+use radar_desktop::ui::{UI_ZOOM, poll, view};
 use radar_desktop::{DesktopEngine, RuneNotificationTraySink};
 use radar_storage::DesktopStore;
 use rune::{Env, Runtime, TextEdit};
@@ -160,7 +160,7 @@ fn applications_sent_filters_summary_strip_and_no_manual_crud_or_delete() {
     let mut rt = Runtime::new(
         state,
         view,
-        (1280.0, 800.0),
+        (1280.0 * UI_ZOOM, 800.0 * UI_ZOOM),
         Env {
             system_dark: true,
             scale: 1.0,
@@ -202,8 +202,10 @@ fn applications_sent_filters_summary_strip_and_no_manual_crud_or_delete() {
     assert!(has_elem(&rt, "submitted-row-1"));
     assert!(has_elem(&rt, "submitted-row-3"));
 
-    // Show hidden toggle reveals row 4 with Restore button.
+    // Open filter popover and toggle Show hidden -> reveals row 4 with Restore button.
+    tap(&mut rt, "applications-filter-trigger");
     tap(&mut rt, "applications-show-hidden-toggle");
+    tap(&mut rt, "applications-filter-trigger");
     assert!(has_elem(&rt, "submitted-row-4"));
     tap(&mut rt, "submitted-row-4");
     assert!(has_elem(&rt, "submitted-restore-4"));
@@ -278,7 +280,7 @@ fn mostaql_quota_strip_visibility_window_rules_and_minute_wake() {
     let mut rt = Runtime::new(
         state,
         view,
-        (1280.0, 800.0),
+        (1280.0 * UI_ZOOM, 800.0 * UI_ZOOM),
         Env {
             system_dark: true,
             scale: 1.0,
@@ -335,7 +337,7 @@ fn metadata_controls_hide_undo_and_shared_notes_sync_bidirectionally() {
     let mut rt = Runtime::new(
         state,
         view,
-        (1280.0, 800.0),
+        (1280.0 * UI_ZOOM, 800.0 * UI_ZOOM),
         Env {
             system_dark: true,
             scale: 1.0,
@@ -356,8 +358,8 @@ fn metadata_controls_hide_undo_and_shared_notes_sync_bidirectionally() {
         Some(ProposalOutcome::Lost)
     );
 
-    // Edit Private notes on linked proposal 1 -> updates linked jobs[id=3].notes immediately on flush.
-    tap(&mut rt, "submitted-private-notes-toggle-trigger");
+    // Edit Private notes via toolbar sticky-note popover on linked proposal 1 -> updates jobs[id=3].notes immediately on flush.
+    tap(&mut rt, "submitted-note-btn");
     assert!(has_elem(&rt, "submitted-private-notes-input"));
     rt.update(|s, _| {
         s.proposal_note_editor = TextEdit::new("  Linked bid note  ");
@@ -379,7 +381,8 @@ fn metadata_controls_hide_undo_and_shared_notes_sync_bidirectionally() {
         Some("Linked bid note")
     );
 
-    // Hide proposal 1 -> keeps linked job 3 is_applied=true and pushes Undo toast.
+    // Close the note popover, then hide proposal 1 -> keeps linked job 3 is_applied=true and pushes Undo toast.
+    tap(&mut rt, "submitted-note-btn");
     tap(&mut rt, "submitted-hide-1");
     assert!(rt.state.sent_applications[0].is_hidden);
     assert!(rt.state.jobs.iter().find(|j| j.id == 3).unwrap().is_applied);
@@ -610,7 +613,7 @@ fn sync_now_executes_real_auth_fetch_ingest_into_sqlite_and_updates_ui_states() 
     let mut rt = Runtime::new(
         state,
         view,
-        (1280.0, 800.0),
+        (1280.0 * UI_ZOOM, 800.0 * UI_ZOOM),
         Env {
             system_dark: true,
             scale: 1.0,

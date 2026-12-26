@@ -738,8 +738,7 @@ pub struct AppState {
     pub selected_sent_id: Option<i64>,
     pub sent_status_filter: Option<ProposalStatus>,
     pub sent_show_hidden: bool,
-    pub applications_platform_select: SelectState,
-    pub applications_status_select: SelectState,
+    pub applications_filter_menu_open: bool,
     pub proposal_sync_states: BTreeMap<Platform, ProposalSyncState>,
     pub proposal_sync_in_flight: BTreeSet<Platform>,
     pub auth_fetch_port: Option<Arc<dyn AuthFetchPort>>,
@@ -749,7 +748,7 @@ pub struct AppState {
     pub(crate) proposal_sync_results: Arc<Mutex<Vec<ProposalSyncAsyncEvent>>>,
     pub proposal_note_id: Option<i64>,
     pub proposal_note_editor: TextEdit,
-    pub proposal_notes_expanded: bool,
+    pub proposal_note_popover_open: bool,
     pub proposal_note_save_state: NoteSaveState,
     pub proposal_note_save_error: Option<String>,
     pub proposal_note_autosave_due: Option<f64>,
@@ -1012,8 +1011,7 @@ impl AppState {
             selected_sent_id: None,
             sent_status_filter: None,
             sent_show_hidden: false,
-            applications_platform_select: SelectState::default(),
-            applications_status_select: SelectState::default(),
+            applications_filter_menu_open: false,
             proposal_sync_states: Platform::ALL
                 .into_iter()
                 .map(|p| (p, ProposalSyncState::not_connected(p)))
@@ -1025,7 +1023,7 @@ impl AppState {
             proposal_sync_results: Arc::new(Mutex::new(Vec::new())),
             proposal_note_id: None,
             proposal_note_editor: TextEdit::new(""),
-            proposal_notes_expanded: false,
+            proposal_note_popover_open: false,
             proposal_note_save_state: NoteSaveState::Clean,
             proposal_note_save_error: None,
             proposal_note_autosave_due: None,
@@ -2134,8 +2132,16 @@ impl AppState {
             self.inbox_type_menu_open = false;
             return true;
         }
+        if self.applications_filter_menu_open {
+            self.applications_filter_menu_open = false;
+            return true;
+        }
         if self.note_popover_open {
             self.close_note_popover();
+            return true;
+        }
+        if self.proposal_note_popover_open {
+            self.close_proposal_note_popover();
             return true;
         }
         if self.prefill_menu_open {
@@ -2313,7 +2319,7 @@ impl AppState {
         if !self.flush_active_proposal_note() {
             if let Some(pid) = self.proposal_note_id {
                 self.selected_sent_id = Some(pid);
-                self.proposal_notes_expanded = true;
+                self.proposal_note_popover_open = true;
             }
             if let Some(ref reopen) = self.reopen_window {
                 reopen();
@@ -2502,7 +2508,9 @@ impl AppState {
             return;
         }
         self.note_popover_open = false;
+        self.proposal_note_popover_open = false;
         self.inbox_type_menu_open = false;
+        self.applications_filter_menu_open = false;
         self.sidebar_view = view;
         self.flush_pending_new_jobs();
         match view {
@@ -3797,9 +3805,6 @@ impl AppState {
             )
         {
             self.proposal_note_editor = TextEdit::new(saved.as_deref().unwrap_or(""));
-            if saved.is_some() {
-                self.proposal_notes_expanded = true;
-            }
         }
         self.note_save_error = None;
         self.note_save_state = NoteSaveState::Saved;

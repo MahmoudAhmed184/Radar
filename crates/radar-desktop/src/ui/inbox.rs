@@ -1,9 +1,11 @@
 use crate::engine::DetailRefreshRoute;
 use crate::ui::state::{AppState, InboxTab, LIST_AT_TOP_THRESHOLD_PX, NoteSaveState, SidebarView};
 use crate::ui::theme::{
-    DETAIL_TITLE, FILTER_LINES, accent_amber, accent_blue, accent_orange, bookmark_icon,
-    danger_color, empty_state, platform_tile, status_dot, success_color, tab_pill, track_icon,
-    warning_color,
+    CardActionSpec, DETAIL_TITLE, accent_amber, accent_blue, accent_orange, bookmark_icon,
+    card_action_btn, danger_color, empty_state, filter_menu_item, filter_menu_trigger, kpi_cell,
+    kpi_strip, meter_bar, note_icon_button, note_save_status_el, paragraph_prose, platform_tile,
+    rail_kv, rail_kv_text, rail_section_label, split_inspector_body, status_dot, success_color,
+    tab_pill, track_icon, warning_color,
 };
 use chrono::{DateTime, Utc};
 use radar_core::{
@@ -236,38 +238,6 @@ fn new_jobs_banner(count: usize, k: &Kit) -> El {
         .px(8.0)
         .pt(8.0)
         .child(btn)
-}
-
-struct CardActionSpec {
-    key: String,
-    glyph: &'static rune::Icon,
-    label: &'static str,
-    tint: Option<rune::Color>,
-    bright: bool,
-    danger: bool,
-}
-
-fn card_action_btn(
-    spec: CardActionSpec,
-    k: &Kit,
-    on_press: impl Fn(&mut AppState) + 'static,
-) -> El {
-    let variant = if spec.danger {
-        IconButtonVariant::GhostDanger
-    } else {
-        IconButtonVariant::Ghost
-    };
-    let color = spec.tint.unwrap_or(k.c.icon_muted);
-    IconButton::from_el(icon(spec.glyph, 13.0).color(color))
-        .variant(variant)
-        .control_size(ControlSize::Small)
-        .side(22.0)
-        .label(spec.label)
-        .help(spec.label)
-        .on_press(on_press)
-        .build(k)
-        .key(spec.key)
-        .opacity(if spec.bright { 1.0 } else { 0.56 })
 }
 
 fn job_card(
@@ -554,110 +524,52 @@ pub fn view(
 
     if s.sidebar_view == SidebarView::Inbox {
         let is_filtered = s.project_type_filter != ProjectTypeFilter::All;
-        let filter_icon_el = if is_filtered {
-            row()
-                .gap(2.0)
-                .center_y()
-                .child(icon(&FILTER_LINES, 14.0).color(k.c.text_base))
-                .child(status_dot(accent_blue(k), 4.0))
-        } else {
-            row().child(icon(&FILTER_LINES, 15.0).color(k.c.icon_muted))
-        };
-        let filter_btn = IconButton::from_el(filter_icon_el)
-            .variant(IconButtonVariant::Ghost)
-            .control_size(ControlSize::Regular)
-            .label("Filter by project type")
-            .help("Filter by project type")
-            .on_press(|st: &mut AppState| st.toggle_inbox_type_menu())
-            .build(k)
-            .key("inbox-project-type-trigger")
-            .fill(if s.inbox_type_menu_open || is_filtered {
-                k.c.layer_03
-            } else {
-                rune::Color::TRANSPARENT
-            })
-            .radius(k.radius.md);
-
-        if s.inbox_type_menu_open {
-            let menu_row = |key: &'static str, label: &'static str, target: ProjectTypeFilter| {
-                let active = s.project_type_filter == target;
-                let item = row()
-                    .key(key)
-                    .role("menuitemradio")
-                    .label(label)
-                    .w_full()
-                    .px(10.0)
-                    .py(7.0)
-                    .gap(8.0)
-                    .center_y()
-                    .radius(k.radius.sm)
-                    .cursor(rune::Cursor::Pointer)
-                    .on_press(move |st: &mut AppState| {
-                        st.inbox_type_menu_open = false;
-                        st.set_project_type_filter(target);
-                    })
-                    .child(
-                        text(label)
-                            .font(if active {
-                                k.ty.small_medium
-                            } else {
-                                k.ty.small
-                            })
-                            .color(k.c.text_base)
-                            .grow(1.0)
-                            .single_line(),
-                    )
-                    .child(if active {
-                        icon(&ic::CHECK, 13.0).color(k.c.text_base)
-                    } else {
-                        el().size(13.0, 13.0).a11y_hidden()
-                    });
-                k.hover_surface(
-                    item,
-                    if active {
-                        k.c.layer_03
-                    } else {
-                        rune::Color::TRANSPARENT
-                    },
-                    k.c.hover,
-                    false,
-                    true,
-                )
-            };
-            let menu_body = col()
-                .w_full()
-                .gap(2.0)
-                .child(menu_row(
-                    "inbox-pt-all",
-                    "All types",
-                    ProjectTypeFilter::All,
-                ))
-                .child(menu_row(
-                    "inbox-pt-fixed",
-                    "Fixed",
-                    ProjectTypeFilter::Fixed,
-                ))
-                .child(menu_row(
-                    "inbox-pt-recurring",
-                    "Recurring",
-                    ProjectTypeFilter::Recurring,
-                ));
-            Popover::new("inbox-type-menu")
-                .open(true)
-                .anchor_key("inbox-project-type-trigger")
-                .placement(Placement::BottomEnd)
-                .gutter(4.0)
-                .padding(4.0)
-                .min_width(148.0)
-                .max_width(196.0)
-                .label("Project type filter")
-                .close_on_escape(true)
-                .exclude_dismiss_key("inbox-project-type-trigger")
-                .on_close(|st: &mut AppState| st.inbox_type_menu_open = false)
-                .child(menu_body)
-                .build_overlay(k, layer);
-        }
-
+        let menu_body = col()
+            .w_full()
+            .gap(2.0)
+            .child(filter_menu_item(
+                "inbox-pt-all".to_string(),
+                "All types",
+                s.project_type_filter == ProjectTypeFilter::All,
+                k,
+                |st: &mut AppState| {
+                    st.inbox_type_menu_open = false;
+                    st.set_project_type_filter(ProjectTypeFilter::All);
+                },
+            ))
+            .child(filter_menu_item(
+                "inbox-pt-fixed".to_string(),
+                "Fixed",
+                s.project_type_filter == ProjectTypeFilter::Fixed,
+                k,
+                |st: &mut AppState| {
+                    st.inbox_type_menu_open = false;
+                    st.set_project_type_filter(ProjectTypeFilter::Fixed);
+                },
+            ))
+            .child(filter_menu_item(
+                "inbox-pt-recurring".to_string(),
+                "Recurring",
+                s.project_type_filter == ProjectTypeFilter::Recurring,
+                k,
+                |st: &mut AppState| {
+                    st.inbox_type_menu_open = false;
+                    st.set_project_type_filter(ProjectTypeFilter::Recurring);
+                },
+            ));
+        let filter_btn = filter_menu_trigger(
+            "inbox-project-type-trigger",
+            "inbox-type-menu",
+            "Filter by project type",
+            is_filtered,
+            s.inbox_type_menu_open,
+            148.0,
+            k,
+            layer,
+            |st: &mut AppState| st.toggle_inbox_type_menu(),
+            |st: &mut AppState| st.inbox_type_menu_open = false,
+            menu_body,
+        );
         search_row = search_row.child(filter_btn);
     }
 
@@ -938,33 +850,13 @@ pub fn view(
         detail_top = detail_top.child(spacer());
 
         let has_note = item.notes.is_some();
-        let note_icon_el = if has_note {
-            row()
-                .gap(2.0)
-                .center_y()
-                .child(icon(&ic::FILE_DOCUMENT, 14.0).color(accent_amber(k)))
-                .child(status_dot(accent_amber(k), 4.0))
-        } else {
-            row().child(icon(&ic::FILE_DOCUMENT, 15.0).color(k.c.icon_muted))
-        };
-        let note_btn = IconButton::from_el(note_icon_el)
-            .variant(IconButtonVariant::Ghost)
-            .control_size(ControlSize::Regular)
-            .label("Private note")
-            .help(if has_note {
-                "Edit private note (N)"
-            } else {
-                "Add private note (N)"
-            })
-            .on_press(|st: &mut AppState| st.toggle_note_popover())
-            .build(k)
-            .key("detail-note-btn")
-            .fill(if s.note_popover_open {
-                k.c.layer_03
-            } else {
-                rune::Color::TRANSPARENT
-            })
-            .radius(k.radius.md);
+        let note_btn = note_icon_button(
+            "detail-note-btn",
+            has_note,
+            s.note_popover_open,
+            k,
+            |st: &mut AppState| st.toggle_note_popover(),
+        );
         build_note_popover(s, item_id, k, layer);
 
         let refresh_btn = if is_refreshing {
@@ -1222,54 +1114,13 @@ pub fn view(
             }
         });
 
-        let kpi_px = if compact { 8.0 } else { 12.0 };
-        let kpi_cell = |label: &'static str, value: String, sub_el: El| -> El {
-            col()
-                .grow(1.0)
-                .min_w(0.0)
-                .px(kpi_px)
-                .py(10.0)
-                .gap(3.0)
-                .child(
-                    text(label)
-                        .font(k.ty.small_medium)
-                        .color(k.c.text_faint)
-                        .single_line(),
-                )
-                .child(
-                    text(value)
-                        .font(if compact {
-                            k.ty.small_medium.mono()
-                        } else {
-                            k.ty.ui_medium.mono()
-                        })
-                        .color(k.c.text_base)
-                        .single_line()
-                        .truncate()
-                        .dir(Direction::Auto),
-                )
-                .child(sub_el)
-        };
-
         let hire_meter = if let Some(v) = hire_pct {
-            let pct = (v / 100.0).clamp(0.0, 1.0) as f32;
             let bar_color = if v >= 50.0 {
                 success_color(k)
             } else {
                 warning_color(k)
             };
-            el().w_full()
-                .h(4.0)
-                .mt(3.0)
-                .radius(2.0)
-                .fill(k.c.layer_03)
-                .child(
-                    el().w(pct * 100.0)
-                        .h(4.0)
-                        .radius(2.0)
-                        .fill(bar_color)
-                        .a11y_hidden(),
-                )
+            meter_bar((v / 100.0) as f32, bar_color, k)
         } else {
             text("Client history")
                 .font(k.ty.small)
@@ -1277,43 +1128,44 @@ pub fn view(
                 .single_line()
         };
 
-        let meta_strip = row()
-            .key("inbox-meta-strip")
-            .w_full()
-            .min_w(0.0)
-            .radius(k.radius.lg)
-            .fill(k.c.layer_01)
-            .border(0.5, k.c.border_muted)
-            .clip_rounded(k.radius.lg)
-            .child(kpi_cell(
-                "Budget",
-                format_budget_full(item),
-                text(budget_sub)
-                    .font(k.ty.small)
-                    .color(k.c.text_faint)
-                    .single_line(),
-            ))
-            .child(Divider::vertical().build(k))
-            .child(kpi_cell(
-                schedule_label,
-                schedule_main,
-                text(schedule_sub)
-                    .font(k.ty.small)
-                    .color(k.c.text_faint)
-                    .single_line()
-                    .dir(Direction::Auto),
-            ))
-            .child(Divider::vertical().build(k))
-            .child(kpi_cell(
-                "Offers",
-                offers_val,
-                text(offers_sub)
-                    .font(k.ty.small)
-                    .color(k.c.text_faint)
-                    .single_line(),
-            ))
-            .child(Divider::vertical().build(k))
-            .child(kpi_cell("Hire rate", hire_cell_value, hire_meter));
+        let meta_strip = kpi_strip(
+            "inbox-meta-strip",
+            vec![
+                kpi_cell(
+                    "Budget",
+                    format_budget_full(item),
+                    text(budget_sub)
+                        .font(k.ty.small)
+                        .color(k.c.text_faint)
+                        .single_line(),
+                    compact,
+                    k,
+                ),
+                kpi_cell(
+                    schedule_label,
+                    schedule_main,
+                    text(schedule_sub)
+                        .font(k.ty.small)
+                        .color(k.c.text_faint)
+                        .single_line()
+                        .dir(Direction::Auto),
+                    compact,
+                    k,
+                ),
+                kpi_cell(
+                    "Offers",
+                    offers_val,
+                    text(offers_sub)
+                        .font(k.ty.small)
+                        .color(k.c.text_faint)
+                        .single_line(),
+                    compact,
+                    k,
+                ),
+                kpi_cell("Hire rate", hire_cell_value, hire_meter, compact, k),
+            ],
+            k,
+        );
 
         let desc_body = if item.job.description.is_empty() {
             col().key("inbox-detail-desc").w_full().min_w(0.0).child(
@@ -1324,24 +1176,7 @@ pub fn view(
                     .wrap(),
             )
         } else {
-            item.job.description.split('\n').enumerate().fold(
-                col().key("inbox-detail-desc").w_full().min_w(0.0).gap(6.0),
-                |c, (idx, line)| {
-                    if line.trim().is_empty() {
-                        c.child(el().key(format!("desc-sp-{idx}")).h(6.0))
-                    } else {
-                        c.child(
-                            text(line.to_string())
-                                .key(format!("desc-ln-{idx}"))
-                                .font(k.ty.body)
-                                .color(k.c.text_base)
-                                .w_full()
-                                .wrap()
-                                .dir(Direction::Auto),
-                        )
-                    }
-                },
-            )
+            paragraph_prose(&item.job.description, "inbox-detail-desc", "desc", false, k)
         };
 
         let skills_row = item.job.skills.iter().fold(
@@ -1426,65 +1261,15 @@ pub fn view(
             .child(desc_body)
             .child(skills_row);
 
-        let body_scroll = if compact {
-            let mut stack = col()
-                .w_full()
-                .min_w(0.0)
-                .px(18.0)
-                .py(18.0)
-                .gap(16.0)
-                .child(reading_col);
-            if s.inspector_open {
-                stack = stack
-                    .child(Divider::horizontal().build(k))
-                    .child(rail_content);
-            }
-            col()
-                .key(format!("inbox-detail-scroll-{item_id}"))
-                .w_full()
-                .grow(1.0)
-                .min_w(0.0)
-                .min_h(0.0)
-                .scroll(ScrollSpec {
-                    stick_bottom: false,
-                })
-                .child(stack)
-                .scroll_bar(k)
-        } else {
-            let read_scroll = col()
-                .key(format!("inbox-detail-scroll-{item_id}"))
-                .grow(1.0)
-                .min_w(0.0)
-                .h_full()
-                .min_h(0.0)
-                .scroll(ScrollSpec {
-                    stick_bottom: false,
-                })
-                .child(reading_col.px(24.0).py(20.0))
-                .scroll_bar(k);
-            let mut split = row()
-                .w_full()
-                .grow(1.0)
-                .min_w(0.0)
-                .min_h(0.0)
-                .child(read_scroll);
-            if s.inspector_open {
-                let rail_scroll = col()
-                    .key(format!("inbox-inspector-rail-{item_id}"))
-                    .w(232.0)
-                    .h_full()
-                    .min_w(0.0)
-                    .min_h(0.0)
-                    .fill(k.c.layer_01)
-                    .scroll(ScrollSpec {
-                        stick_bottom: false,
-                    })
-                    .child(rail_content.px(16.0).py(16.0))
-                    .scroll_bar(k);
-                split = split.child(Divider::vertical().build(k)).child(rail_scroll);
-            }
-            split
-        };
+        let body_scroll = split_inspector_body(
+            format!("inbox-detail-scroll-{item_id}"),
+            format!("inbox-inspector-rail-{item_id}"),
+            reading_col,
+            rail_content,
+            s.inspector_open,
+            compact,
+            k,
+        );
 
         let shortcut_hint = row()
             .gap(12.0)
@@ -1749,39 +1534,6 @@ fn build_decision_score_section(
     card
 }
 
-fn rail_kv(label: &'static str, value_el: El, k: &Kit) -> El {
-    row()
-        .w_full()
-        .min_w(0.0)
-        .gap(8.0)
-        .center_y()
-        .child(
-            text(label)
-                .font(k.ty.small)
-                .color(k.c.text_faint)
-                .single_line(),
-        )
-        .child(spacer())
-        .child(value_el)
-}
-
-fn rail_kv_text(label: &'static str, value: String, mono: bool, k: &Kit) -> El {
-    rail_kv(
-        label,
-        text(value)
-            .font(if mono {
-                k.ty.small.mono()
-            } else {
-                k.ty.small_medium
-            })
-            .color(k.c.text_base)
-            .single_line()
-            .truncate()
-            .dir(Direction::Auto),
-        k,
-    )
-}
-
 /// Renders the vertical A1 Split Inspector right rail containing Client, Listing, Score,
 /// and quiet Sync metadata (with no duplicated KPI strip metrics).
 #[allow(clippy::too_many_arguments)]
@@ -1815,12 +1567,7 @@ fn build_inspector_rail(
         .w_full()
         .min_w(0.0)
         .gap(7.0)
-        .child(
-            text("CLIENT")
-                .font(k.ty.small_medium)
-                .color(k.c.text_faint)
-                .single_line(),
-        );
+        .child(rail_section_label("CLIENT", k));
     let mut has_client_row = false;
     if let Some(name) = snap
         .client_name
@@ -2077,96 +1824,16 @@ fn build_note_popover(s: &AppState, job_id: i64, k: &Kit, layer: &mut Vec<El>) {
     if !s.note_popover_open {
         return;
     }
-    let mut header_status = row().gap(6.0).center_y();
-    match s.note_save_state {
-        NoteSaveState::Clean => {
-            header_status = header_status.child(
-                text("Saved locally")
-                    .font(k.ty.small)
-                    .color(k.c.text_faint)
-                    .single_line(),
-            );
-        }
-        NoteSaveState::Unsaved => {
-            header_status = header_status.child(
-                row()
-                    .key("note-status-unsaved")
-                    .role("status")
-                    .label("Unsaved")
-                    .gap(5.0)
-                    .center_y()
-                    .child(status_dot(warning_color(k), 6.0))
-                    .child(
-                        text("Unsaved")
-                            .font(k.ty.small_medium)
-                            .color(warning_color(k))
-                            .single_line(),
-                    ),
-            );
-        }
-        NoteSaveState::Saving => {
-            header_status = header_status.child(
-                row()
-                    .key("note-status-saving")
-                    .role("status")
-                    .label("Saving…")
-                    .gap(5.0)
-                    .center_y()
-                    .child(Spinner::new().size(10.0).color(k.c.text_muted).build(k))
-                    .child(
-                        text("Saving…")
-                            .font(k.ty.small_medium)
-                            .color(k.c.text_muted)
-                            .single_line(),
-                    ),
-            );
-        }
-        NoteSaveState::Saved => {
-            header_status = header_status.child(
-                row()
-                    .key("note-status-saved")
-                    .role("status")
-                    .label("Saved")
-                    .gap(4.0)
-                    .center_y()
-                    .child(icon(&ic::CHECK, 11.0).color(success_color(k)))
-                    .child(
-                        text("Saved")
-                            .font(k.ty.small_medium)
-                            .color(success_color(k))
-                            .single_line(),
-                    ),
-            );
-        }
-        NoteSaveState::SaveFailed => {
-            header_status = header_status
-                .child(
-                    row()
-                        .key("note-status-failed")
-                        .role("status")
-                        .label("Save failed")
-                        .gap(5.0)
-                        .center_y()
-                        .child(status_dot(danger_color(k), 6.0))
-                        .child(
-                            text("Save failed")
-                                .font(k.ty.small_medium)
-                                .color(danger_color(k))
-                                .single_line(),
-                        ),
-                )
-                .child(
-                    Button::new("Retry")
-                        .variant(ButtonVariant::Neutral)
-                        .control_size(ControlSize::Mini)
-                        .on_press(|st: &mut AppState| {
-                            st.flush_active_note();
-                        })
-                        .build(k)
-                        .key("note-retry-btn"),
-                );
-        }
-    }
+    let header_status = note_save_status_el(
+        s.note_save_state,
+        "Saved locally",
+        "note-status",
+        "note-retry-btn",
+        k,
+        |st: &mut AppState| {
+            st.flush_active_note();
+        },
+    );
 
     let editor = TextArea::new(&s.note_editor)
         .label("Private note")

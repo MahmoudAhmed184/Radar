@@ -1,13 +1,10 @@
 use crate::ui::inbox::format_relative_time;
 use crate::ui::state::{AppState, NoteEntryRef, NoteEntrySummary, NoteSaveState};
-use crate::ui::theme::{
-    DETAIL_TITLE, danger_color, empty_state, platform_tile, status_dot, success_color,
-    warning_color,
-};
-use rune::{Cx, Direction, El, ScrollSpec, col, el, icon, row, spacer, text};
+use crate::ui::theme::{DETAIL_TITLE, empty_state, note_save_status_el, platform_tile};
+use rune::{Cx, Direction, El, ScrollSpec, col, el, row, spacer, text};
 use rune_kit::{
     Badge, BadgeVariant, Button, ButtonVariant, ControlSize, Divider, IconButton,
-    IconButtonVariant, Kit, ScrollBar, Spinner, TextArea, TextInput,
+    IconButtonVariant, Kit, ScrollBar, TextArea, TextInput,
 };
 use rune_theme_opencode::icons as ic;
 
@@ -92,75 +89,20 @@ fn note_list_row(entry: &NoteEntrySummary, selected: bool, when: &str, k: &Kit) 
 }
 
 fn save_state_indicator(state: NoteSaveState, is_job: bool, k: &Kit) -> El {
-    match state {
-        NoteSaveState::Clean => text("Auto-saved locally")
-            .font(k.ty.small)
-            .color(k.c.text_faint)
-            .single_line(),
-        NoteSaveState::Unsaved => row()
-            .key("notes-page-status-unsaved")
-            .role("status")
-            .label("Unsaved")
-            .gap(5.0)
-            .center_y()
-            .child(status_dot(warning_color(k), 6.0))
-            .child(
-                text("Unsaved")
-                    .font(k.ty.small_medium)
-                    .color(warning_color(k))
-                    .single_line(),
-            ),
-        NoteSaveState::Saving => row()
-            .key("notes-page-status-saving")
-            .role("status")
-            .label("Saving…")
-            .gap(5.0)
-            .center_y()
-            .child(Spinner::new().size(10.0).color(k.c.text_muted).build(k))
-            .child(
-                text("Saving…")
-                    .font(k.ty.small_medium)
-                    .color(k.c.text_muted)
-                    .single_line(),
-            ),
-        NoteSaveState::Saved => row()
-            .key("notes-page-status-saved")
-            .role("status")
-            .label("Saved")
-            .gap(4.0)
-            .center_y()
-            .child(icon(&ic::CHECK, 11.0).color(success_color(k)))
-            .child(
-                text("Saved")
-                    .font(k.ty.small_medium)
-                    .color(success_color(k))
-                    .single_line(),
-            ),
-        NoteSaveState::SaveFailed => row()
-            .key("notes-page-status-failed")
-            .gap(6.0)
-            .center_y()
-            .child(status_dot(danger_color(k), 6.0))
-            .child(
-                text("Save failed")
-                    .font(k.ty.small_medium)
-                    .color(danger_color(k))
-                    .single_line(),
-            )
-            .child(
-                Button::new("Retry")
-                    .variant(ButtonVariant::Neutral)
-                    .control_size(ControlSize::Small)
-                    .on_press(move |st: &mut AppState| {
-                        if is_job {
-                            st.flush_active_note();
-                        } else {
-                            st.flush_active_proposal_note();
-                        }
-                    })
-                    .build(k),
-            ),
-    }
+    note_save_status_el(
+        state,
+        "Auto-saved locally",
+        "notes-page-status",
+        "notes-page-retry-btn",
+        k,
+        move |st: &mut AppState| {
+            if is_job {
+                st.flush_active_note();
+            } else {
+                st.flush_active_proposal_note();
+            }
+        },
+    )
 }
 
 /// Dedicated left-sidebar **Notes** page (N1 chrome matching Inbox/Applications + N2 minimal

@@ -1,9 +1,14 @@
 use radar_core::{HealthStatus, Platform, ThemeMode};
-use rune::{Align, Color, El, Icon, TextStyle, TrayIcon, col, el, icon, row, text};
-use rune_kit::{
-    Button, ButtonSkin, ButtonVariant, ControlSize, DialogMetrics, Kit, SegmentedLook,
-    SegmentedMetrics,
+use rune::{
+    Align, Color, Cursor, Direction, El, Icon, ScrollSpec, TextStyle, TrayIcon, col, el, icon, row,
+    spacer, text,
 };
+use rune_kit::{
+    Button, ButtonSkin, ButtonVariant, ControlSize, DialogMetrics, Divider, IconButton,
+    IconButtonVariant, Kit, Placement, Popover, ScrollBar, SegmentedLook, SegmentedMetrics,
+    Spinner,
+};
+use rune_theme_opencode::icons as ic;
 use std::sync::OnceLock;
 
 /// Reading pane title (`16 / 24` medium-semibold, comfortable for mixed Arabic/English lines).
@@ -493,4 +498,485 @@ pub fn split_menu_item<S: 'static>(
         false,
         true,
     )
+}
+
+/// Shared 4px slim rounded progress meter (used by Inbox Hire rate & Applications Quota).
+pub fn meter_bar(fraction: f32, fill_color: Color, k: &Kit) -> El {
+    let pct = fraction.clamp(0.0, 1.0);
+    el().w_full()
+        .h(4.0)
+        .mt(3.0)
+        .radius(2.0)
+        .fill(k.c.layer_03)
+        .child(
+            el().w(pct * 100.0)
+                .h(4.0)
+                .radius(2.0)
+                .fill(fill_color)
+                .a11y_hidden(),
+        )
+}
+
+/// Shared KPI cell inside a rounded bordered strip (`kpi_strip`).
+pub fn kpi_cell(label: &'static str, value: String, sub_el: El, compact: bool, k: &Kit) -> El {
+    let px = if compact { 8.0 } else { 12.0 };
+    col()
+        .grow(1.0)
+        .min_w(0.0)
+        .px(px)
+        .py(10.0)
+        .gap(3.0)
+        .child(
+            text(label)
+                .font(k.ty.small_medium)
+                .color(k.c.text_faint)
+                .single_line(),
+        )
+        .child(
+            text(value)
+                .font(if compact {
+                    k.ty.small_medium.mono()
+                } else {
+                    k.ty.ui_medium.mono()
+                })
+                .color(k.c.text_base)
+                .single_line()
+                .truncate()
+                .dir(Direction::Auto),
+        )
+        .child(sub_el)
+}
+
+/// Shared rounded hairline KPI strip dividing equal-width `kpi_cell`s vertically.
+pub fn kpi_strip(key: &'static str, cells: Vec<El>, k: &Kit) -> El {
+    let mut strip = row()
+        .key(key)
+        .w_full()
+        .min_w(0.0)
+        .radius(k.radius.lg)
+        .fill(k.c.layer_01)
+        .border(0.5, k.c.border_muted)
+        .clip_rounded(k.radius.lg);
+    for (idx, cell) in cells.into_iter().enumerate() {
+        if idx > 0 {
+            strip = strip.child(Divider::vertical().build(k));
+        }
+        strip = strip.child(cell);
+    }
+    strip
+}
+
+/// Shared uppercase section heading for right inspector rails.
+pub fn rail_section_label(label: &'static str, k: &Kit) -> El {
+    text(label)
+        .font(k.ty.small_medium)
+        .color(k.c.text_faint)
+        .single_line()
+}
+
+/// Shared key-value row for right inspector rails.
+pub fn rail_kv(label: &'static str, value_el: El, k: &Kit) -> El {
+    row()
+        .w_full()
+        .min_w(0.0)
+        .gap(8.0)
+        .center_y()
+        .child(
+            text(label)
+                .font(k.ty.small)
+                .color(k.c.text_faint)
+                .single_line(),
+        )
+        .child(spacer())
+        .child(value_el)
+}
+
+/// Shared text key-value row for right inspector rails with auto BiDi direction.
+pub fn rail_kv_text(label: &'static str, value: String, mono: bool, k: &Kit) -> El {
+    rail_kv(
+        label,
+        text(value)
+            .font(if mono {
+                k.ty.small.mono()
+            } else {
+                k.ty.small_medium
+            })
+            .color(k.c.text_base)
+            .single_line()
+            .truncate()
+            .dir(Direction::Auto),
+        k,
+    )
+}
+
+/// Shared A1 Split Inspector layout: reading column + collapsible 232px right rail on desktop,
+/// stacked cleanly underneath on compact viewports.
+pub fn split_inspector_body(
+    scroll_key: String,
+    rail_key: String,
+    reading_col: El,
+    rail_content: El,
+    inspector_open: bool,
+    compact: bool,
+    k: &Kit,
+) -> El {
+    if compact {
+        let mut stack = col()
+            .w_full()
+            .min_w(0.0)
+            .px(18.0)
+            .py(18.0)
+            .gap(16.0)
+            .child(reading_col);
+        if inspector_open {
+            stack = stack
+                .child(Divider::horizontal().build(k))
+                .child(rail_content);
+        }
+        col()
+            .key(scroll_key)
+            .w_full()
+            .grow(1.0)
+            .min_w(0.0)
+            .min_h(0.0)
+            .scroll(ScrollSpec {
+                stick_bottom: false,
+            })
+            .child(stack)
+            .scroll_bar(k)
+    } else {
+        let read_scroll = col()
+            .key(scroll_key)
+            .grow(1.0)
+            .min_w(0.0)
+            .h_full()
+            .min_h(0.0)
+            .scroll(ScrollSpec {
+                stick_bottom: false,
+            })
+            .child(reading_col.px(24.0).py(20.0))
+            .scroll_bar(k);
+        let mut split = row()
+            .w_full()
+            .grow(1.0)
+            .min_w(0.0)
+            .min_h(0.0)
+            .child(read_scroll);
+        if inspector_open {
+            let rail_scroll = col()
+                .key(rail_key)
+                .w(232.0)
+                .h_full()
+                .min_w(0.0)
+                .min_h(0.0)
+                .fill(k.c.layer_01)
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .child(rail_content.px(16.0).py(16.0))
+                .scroll_bar(k);
+            split = split.child(Divider::vertical().build(k)).child(rail_scroll);
+        }
+        split
+    }
+}
+
+/// Shared toolbar sticky-note icon button with an amber indicator dot when a note exists.
+pub fn note_icon_button<S: 'static>(
+    key: &'static str,
+    has_note: bool,
+    open: bool,
+    k: &Kit,
+    on_press: impl Fn(&mut S) + 'static,
+) -> El {
+    let icon_el = if has_note {
+        row()
+            .gap(2.0)
+            .center_y()
+            .child(icon(&ic::FILE_DOCUMENT, 14.0).color(accent_amber(k)))
+            .child(status_dot(accent_amber(k), 4.0))
+    } else {
+        row().child(icon(&ic::FILE_DOCUMENT, 15.0).color(k.c.icon_muted))
+    };
+    IconButton::from_el(icon_el)
+        .variant(IconButtonVariant::Ghost)
+        .control_size(ControlSize::Regular)
+        .label("Private note")
+        .help(if has_note {
+            "Edit private note (N)"
+        } else {
+            "Add private note (N)"
+        })
+        .on_press(on_press)
+        .build(k)
+        .key(key)
+        .fill(if open {
+            k.c.layer_03
+        } else {
+            Color::TRANSPARENT
+        })
+        .radius(k.radius.md)
+}
+
+/// Shared T3 Code-style descending-lines filter icon button + anchored `Popover`.
+#[allow(clippy::too_many_arguments)]
+pub fn filter_menu_trigger<S: 'static>(
+    trigger_key: &'static str,
+    popover_key: &'static str,
+    label: &'static str,
+    is_filtered: bool,
+    is_open: bool,
+    min_width: f32,
+    k: &Kit,
+    layer: &mut Vec<El>,
+    on_toggle: impl Fn(&mut S) + 'static,
+    on_close: impl Fn(&mut S) + Clone + 'static,
+    menu_body: El,
+) -> El {
+    let icon_el = if is_filtered {
+        row()
+            .gap(2.0)
+            .center_y()
+            .child(icon(&FILTER_LINES, 14.0).color(k.c.text_base))
+            .child(status_dot(accent_blue(k), 4.0))
+    } else {
+        row().child(icon(&FILTER_LINES, 15.0).color(k.c.icon_muted))
+    };
+    let btn = IconButton::from_el(icon_el)
+        .variant(IconButtonVariant::Ghost)
+        .control_size(ControlSize::Regular)
+        .label(label)
+        .help(label)
+        .on_press(on_toggle)
+        .build(k)
+        .key(trigger_key)
+        .fill(if is_open || is_filtered {
+            k.c.layer_03
+        } else {
+            Color::TRANSPARENT
+        })
+        .radius(k.radius.md);
+
+    if is_open {
+        Popover::new(popover_key)
+            .open(true)
+            .anchor_key(trigger_key)
+            .placement(Placement::BottomEnd)
+            .gutter(4.0)
+            .padding(4.0)
+            .min_width(min_width)
+            .max_width(240.0)
+            .label(label)
+            .close_on_escape(true)
+            .exclude_dismiss_key(trigger_key)
+            .on_close(on_close)
+            .child(menu_body)
+            .build_overlay(k, layer);
+    }
+
+    btn
+}
+
+/// Shared radio/checkmark row inside `filter_menu_trigger` popovers.
+pub fn filter_menu_item<S: 'static>(
+    key: String,
+    label: &'static str,
+    active: bool,
+    k: &Kit,
+    on_press: impl Fn(&mut S) + 'static,
+) -> El {
+    let item = row()
+        .key(key)
+        .role("menuitemradio")
+        .label(label)
+        .w_full()
+        .px(10.0)
+        .py(7.0)
+        .gap(8.0)
+        .center_y()
+        .radius(k.radius.sm)
+        .cursor(Cursor::Pointer)
+        .on_press(on_press)
+        .child(
+            text(label)
+                .font(if active {
+                    k.ty.small_medium
+                } else {
+                    k.ty.small
+                })
+                .color(k.c.text_base)
+                .grow(1.0)
+                .single_line(),
+        )
+        .child(if active {
+            icon(&ic::CHECK, 13.0).color(k.c.text_base)
+        } else {
+            el().size(13.0, 13.0).a11y_hidden()
+        });
+    k.hover_surface(
+        item,
+        if active {
+            k.c.layer_03
+        } else {
+            Color::TRANSPARENT
+        },
+        k.c.hover,
+        false,
+        true,
+    )
+}
+
+/// Shared auto-save status indicator reused by Inbox, Applications, and Notes editors.
+pub fn note_save_status_el<S: 'static>(
+    state: crate::ui::state::NoteSaveState,
+    clean_label: &'static str,
+    key_prefix: &'static str,
+    retry_key: &'static str,
+    k: &Kit,
+    on_retry: impl Fn(&mut S) + 'static,
+) -> El {
+    use crate::ui::state::NoteSaveState;
+    match state {
+        NoteSaveState::Clean => text(clean_label)
+            .font(k.ty.small)
+            .color(k.c.text_faint)
+            .single_line(),
+        NoteSaveState::Unsaved => row()
+            .key(format!("{key_prefix}-unsaved"))
+            .role("status")
+            .label("Unsaved")
+            .gap(5.0)
+            .center_y()
+            .child(status_dot(warning_color(k), 6.0))
+            .child(
+                text("Unsaved")
+                    .font(k.ty.small_medium)
+                    .color(warning_color(k))
+                    .single_line(),
+            ),
+        NoteSaveState::Saving => row()
+            .key(format!("{key_prefix}-saving"))
+            .role("status")
+            .label("Saving…")
+            .gap(5.0)
+            .center_y()
+            .child(Spinner::new().size(10.0).color(k.c.text_muted).build(k))
+            .child(
+                text("Saving…")
+                    .font(k.ty.small_medium)
+                    .color(k.c.text_muted)
+                    .single_line(),
+            ),
+        NoteSaveState::Saved => row()
+            .key(format!("{key_prefix}-saved"))
+            .role("status")
+            .label("Saved")
+            .gap(4.0)
+            .center_y()
+            .child(icon(&ic::CHECK, 11.0).color(success_color(k)))
+            .child(
+                text("Saved")
+                    .font(k.ty.small_medium)
+                    .color(success_color(k))
+                    .single_line(),
+            ),
+        NoteSaveState::SaveFailed => row()
+            .gap(6.0)
+            .center_y()
+            .child(
+                row()
+                    .key(format!("{key_prefix}-failed"))
+                    .role("status")
+                    .label("Save failed")
+                    .gap(5.0)
+                    .center_y()
+                    .child(status_dot(danger_color(k), 6.0))
+                    .child(
+                        text("Save failed")
+                            .font(k.ty.small_medium)
+                            .color(danger_color(k))
+                            .single_line(),
+                    ),
+            )
+            .child(
+                Button::new("Retry")
+                    .variant(ButtonVariant::Neutral)
+                    .control_size(ControlSize::Mini)
+                    .on_press(on_retry)
+                    .build(k)
+                    .key(retry_key),
+            ),
+    }
+}
+
+/// Strips simple inline `**bold**` markers so raw markdown asterisks don't clutter proposal prose.
+fn strip_inline_bold_markers(line: &str) -> String {
+    line.replace("**", "")
+}
+
+/// Renders multi-line body prose with auto BiDi direction and clean paragraph spacing.
+pub fn paragraph_prose(
+    raw: &str,
+    container_key: &'static str,
+    line_key_prefix: &'static str,
+    strip_bold: bool,
+    k: &Kit,
+) -> El {
+    raw.split('\n').enumerate().fold(
+        col().key(container_key).w_full().min_w(0.0).gap(6.0),
+        |c, (idx, line)| {
+            if line.trim().is_empty() {
+                c.child(el().key(format!("{line_key_prefix}-sp-{idx}")).h(6.0))
+            } else {
+                let cleaned = if strip_bold {
+                    strip_inline_bold_markers(line)
+                } else {
+                    line.to_string()
+                };
+                c.child(
+                    text(cleaned)
+                        .key(format!("{line_key_prefix}-ln-{idx}"))
+                        .font(k.ty.body)
+                        .color(k.c.text_base)
+                        .w_full()
+                        .wrap()
+                        .dir(Direction::Auto),
+                )
+            }
+        },
+    )
+}
+
+/// Configuration for an Inbox-matched card quick-action icon button.
+pub struct CardActionSpec {
+    pub key: String,
+    pub glyph: &'static Icon,
+    pub label: &'static str,
+    pub tint: Option<Color>,
+    pub bright: bool,
+    pub danger: bool,
+}
+
+/// Shared compact icon button placed in list-card footers (revealed on hover or selection).
+pub fn card_action_btn<S: 'static>(
+    spec: CardActionSpec,
+    k: &Kit,
+    on_press: impl Fn(&mut S) + 'static,
+) -> El {
+    let variant = if spec.danger {
+        IconButtonVariant::GhostDanger
+    } else {
+        IconButtonVariant::Ghost
+    };
+    let color = spec.tint.unwrap_or(k.c.icon_muted);
+    IconButton::from_el(icon(spec.glyph, 13.0).color(color))
+        .variant(variant)
+        .control_size(ControlSize::Small)
+        .side(22.0)
+        .label(spec.label)
+        .help(spec.label)
+        .on_press(on_press)
+        .build(k)
+        .key(spec.key)
+        .opacity(if spec.bright { 1.0 } else { 0.56 })
 }
