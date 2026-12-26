@@ -85,32 +85,39 @@ fn analytics_navigation_sidebar_and_command_palette() {
 #[test]
 fn analytics_platform_filter_independent_of_inbox_sources() {
     let mut state = init_analytics_demo();
-    state.platform_filter = Some(Platform::Mostaql);
-    state.set_analytics_platform(Some(Platform::Nafezly));
+    state.platform_filters = vec![Platform::Mostaql];
+    state.toggle_analytics_platform(Platform::Nafezly);
+    state.toggle_analytics_platform(Platform::Khamsat);
 
-    assert_eq!(state.platform_filter, Some(Platform::Mostaql));
-    assert_eq!(state.analytics.platform, Some(Platform::Nafezly));
+    assert_eq!(state.platform_filters, vec![Platform::Mostaql]);
+    assert_eq!(
+        state.analytics.platforms,
+        vec![Platform::Nafezly, Platform::Khamsat]
+    );
 
-    state.platform_filter = Some(Platform::Kafiil);
-    assert_eq!(state.analytics.platform, Some(Platform::Nafezly));
+    state.platform_filters = vec![Platform::Kafiil, Platform::Mostaql];
+    assert_eq!(
+        state.analytics.platforms,
+        vec![Platform::Nafezly, Platform::Khamsat]
+    );
 }
 
 #[test]
 fn analytics_resets_selected_profile_when_disabled_or_deleted() {
     let mut state = init_analytics_demo();
-    state.set_analytics_profile(Some(1));
-    assert_eq!(state.analytics.profile_id, Some(1));
+    state.toggle_analytics_profile(1);
+    assert_eq!(state.analytics.profile_ids, vec![1]);
 
-    // Disable profile 1 -> must reset to All profiles (None).
+    // Disable profile 1 -> must drop from selected profiles.
     state.toggle_filter_enabled(1);
-    assert_eq!(state.analytics.profile_id, None);
+    assert!(state.analytics.profile_ids.is_empty());
 
-    // Select profile 2, then delete it -> must reset to All profiles (None).
-    state.set_analytics_profile(Some(2));
-    assert_eq!(state.analytics.profile_id, Some(2));
+    // Select profile 2, then delete it -> must drop from selected profiles.
+    state.toggle_analytics_profile(2);
+    assert_eq!(state.analytics.profile_ids, vec![2]);
     state.confirm_delete_filter = Some((2, "SQL & DB".to_string()));
     state.confirm_delete_filter_now();
-    assert_eq!(state.analytics.profile_id, None);
+    assert!(state.analytics.profile_ids.is_empty());
 }
 
 #[test]
@@ -142,34 +149,44 @@ fn analytics_trend_modes_empty_states_and_khamsat_skills_note() {
     tap(&mut rt, "analytics-tab-market");
     assert!(has_elem(&rt, "analytics-khamsat-skills-note"));
 
-    // Select Khamsat via unified filter popover.
+    // Select Khamsat via unified multi-select filter popover (stays open across clicks).
+    assert!(!has_elem(&rt, "analytics-range-select"));
     tap(&mut rt, "analytics-filter-trigger");
+    assert!(has_elem(&rt, "analytics-range-seg"));
     tap(&mut rt, "analytics-platform-khamsat");
-    assert_eq!(rt.state.analytics.platform, Some(Platform::Khamsat));
+    assert_eq!(rt.state.analytics.platforms, vec![Platform::Khamsat]);
+    assert!(rt.state.analytics.filter_menu_open);
     assert!(has_elem(&rt, "analytics-khamsat-skills-note"));
 
-    // Select Mostaql via unified filter popover -> Khamsat note hides.
-    tap(&mut rt, "analytics-filter-trigger");
+    // Toggle Mostaql as well (multi-select), then unselect Khamsat -> Khamsat note hides.
     tap(&mut rt, "analytics-platform-mostaql");
-    assert_eq!(rt.state.analytics.platform, Some(Platform::Mostaql));
+    assert_eq!(
+        rt.state.analytics.platforms,
+        vec![Platform::Khamsat, Platform::Mostaql]
+    );
+    assert!(has_elem(&rt, "analytics-khamsat-skills-note"));
+    tap(&mut rt, "analytics-platform-khamsat");
+    assert_eq!(rt.state.analytics.platforms, vec![Platform::Mostaql]);
     assert!(!has_elem(&rt, "analytics-khamsat-skills-note"));
+
+    // Clear all resets platforms, scope, range, and profiles.
+    tap(&mut rt, "analytics-filter-clear");
+    assert!(rt.state.analytics.platforms.is_empty());
+    tap(&mut rt, "analytics-filter-trigger");
 
     // Switch to Overview for trend mode assertions.
     tap(&mut rt, "analytics-tab-overview");
 
     // Single-series trend mode when scope = Matched.
     tap(&mut rt, "analytics-filter-trigger");
-    tap(&mut rt, "analytics-platform-all");
-    tap(&mut rt, "analytics-filter-trigger");
-    tap(&mut rt, "analytics-scope-matched");
+    tap(&mut rt, "analytics-matched-only-toggle");
     assert_eq!(rt.state.analytics.scope, AnalyticsScope::Matched);
     assert!(has_elem(&rt, "analytics-trend-chart"));
 
     // Single-platform line in By platform mode.
-    tap(&mut rt, "analytics-filter-trigger");
-    tap(&mut rt, "analytics-scope-all");
-    tap(&mut rt, "analytics-filter-trigger");
+    tap(&mut rt, "analytics-matched-only-toggle");
     tap(&mut rt, "analytics-platform-mostaql");
+    tap(&mut rt, "analytics-filter-trigger");
     tap(&mut rt, "analytics-trend-by-platform");
     assert_eq!(rt.state.analytics.trend_mode, TrendMode::ByPlatform);
     assert!(has_elem(&rt, "analytics-trend-chart"));

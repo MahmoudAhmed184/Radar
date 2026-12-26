@@ -1,10 +1,10 @@
 use crate::ui::state::{AppState, ApplicationsTab, NoteSaveState};
 use crate::ui::theme::{
-    CardActionSpec, DETAIL_TITLE, accent_amber, bookmark_icon, card_action_btn, danger_color,
-    empty_state, empty_state_card, filter_menu_item, filter_menu_trigger, kpi_cell, kpi_strip,
-    meter_bar, note_icon_button, note_save_status_el, paragraph_prose, platform_tile, rail_kv,
-    rail_kv_text, rail_section_label, split_inspector_body, status_dot, success_color, tab_pill,
-    warning_color,
+    CardActionSpec, DETAIL_TITLE, accent_amber, accent_blue, bookmark_icon, card_action_btn,
+    danger_color, empty_state, empty_state_card, filter_chip, filter_menu_trigger,
+    filter_popover_shell, filter_section_label, filter_switch_card, kpi_cell, kpi_strip, meter_bar,
+    note_icon_button, note_save_status_el, paragraph_prose, platform_tile, rail_kv, rail_kv_text,
+    rail_section_label, split_inspector_body, status_dot, success_color, tab_pill, warning_color,
 };
 use chrono::{DateTime, Utc};
 use radar_core::{
@@ -16,7 +16,7 @@ use radar_core::{
 use rune::{Cx, Direction, El, GridTrack, ScrollSpec, Tx, col, el, row, spacer, text};
 use rune_kit::{
     Badge, BadgeVariant, Button, ButtonVariant, ControlSize, Dialog, Divider, IconButton,
-    IconButtonVariant, Kit, Placement, Popover, ScrollBar, Spinner, Switch, TextArea, TextInput,
+    IconButtonVariant, Kit, Placement, Popover, ScrollBar, Spinner, TextArea, TextInput,
 };
 use rune_theme_opencode::icons as ic;
 
@@ -95,8 +95,8 @@ fn sync_status_meta(
 ) -> (bool, rune::Color, String, Option<String>) {
     let connected =
         s.auth_fetch_port.as_ref().is_some_and(|p| p.is_connected()) || s.bridge_status.connected;
-    let scope_platforms: Vec<Platform> = if let Some(p) = s.platform_filter {
-        vec![p]
+    let scope_platforms: Vec<Platform> = if !s.platform_filters.is_empty() {
+        s.platform_filters.clone()
     } else {
         Platform::ALL.to_vec()
     };
@@ -113,7 +113,7 @@ fn sync_status_meta(
         };
         return (true, k.c.text_muted, label, None);
     }
-    if let Some(platform) = s.platform_filter {
+    if let Some(platform) = s.single_platform_filter() {
         if let Some(st) = s.proposal_sync_states.get(&platform) {
             return match st.auth_status {
                 ProposalSyncAuthStatus::Ok => {
@@ -228,7 +228,13 @@ fn sync_status_meta(
 
 fn build_sync_rail_section(s: &AppState, now_utc: DateTime<Utc>, now_ms: i64, k: &Kit) -> El {
     let (in_flight, dot_color, primary_label, error_detail) = sync_status_meta(s, now_ms, k);
-    let summary = compute_applications_summary(&s.sent_applications, s.platform_filter, now_utc);
+    let scoped: Vec<_> = s
+        .sent_applications
+        .iter()
+        .filter(|p| s.matches_platform_filter(p.platform))
+        .cloned()
+        .collect();
+    let summary = compute_applications_summary(&scoped, None, now_utc);
 
     let mut summary_chips = row()
         .key("applications-summary-strip")
@@ -261,7 +267,7 @@ fn build_sync_rail_section(s: &AppState, now_utc: DateTime<Utc>, now_ms: i64, k:
         );
     for status in ALL_PROPOSAL_STATUSES {
         let count = summary.counts.get(status.as_str()).copied().unwrap_or(0);
-        let active = s.sent_status_filter == Some(status);
+        let active = s.sent_status_filters.contains(&status);
         if count == 0 && !active {
             continue;
         }
@@ -275,12 +281,7 @@ fn build_sync_rail_section(s: &AppState, now_utc: DateTime<Utc>, now_ms: i64, k:
                 .control_size(ControlSize::Mini)
                 .pressed(active)
                 .on_press(move |st: &mut AppState| {
-                    let next = if st.sent_status_filter == Some(status) {
-                        None
-                    } else {
-                        Some(status)
-                    };
-                    st.set_sent_status_filter(next);
+                    st.toggle_sent_status_filter(status);
                 })
                 .build(k)
                 .key(format!("applications-summary-status-{}", status.as_str())),
@@ -585,62 +586,91 @@ fn build_proposal_note_popover(s: &AppState, p: &ProposalRecord, k: &Kit, layer:
         .build_overlay(k, layer);
 }
 
-fn build_applications_filter_menu(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
-    let is_filtered = s.sent_status_filter.is_some() || s.sent_show_hidden;
-    let mut menu_body = col().w_full().gap(2.0).child(filter_menu_item(
-        "applications-status-all".to_string(),
-        "All statuses",
-        s.sent_status_filter.is_none(),
-        k,
-        |st: &mut AppState| {
-            st.applications_filter_menu_open = false;
-            st.set_sent_status_filter(None);
-        },
-    ));
-    for status in ALL_PROPOSAL_STATUSES {
-        let active = s.sent_status_filter == Some(status);
-        menu_body = menu_body.child(filter_menu_item(
-            format!("applications-status-{}", status.as_str()),
-            status.display_name(),
-            active,
-            k,
-            move |st: &mut AppState| {
-                st.applications_filter_menu_open = false;
-                st.set_sent_status_filter(Some(status));
-            },
-        ));
+fn proposal_status_dot_color(status: ProposalStatus, k: &Kit) -> rune::Color {
+    match status {
+        ProposalStatus::Pending => warning_color(k),
+        ProposalStatus::InProgress => accent_blue(k),
+        ProposalStatus::Completed => success_color(k),
+        ProposalStatus::Excluded | ProposalStatus::Closed | ProposalStatus::Unknown => {
+            k.c.icon_faint
+        }
+        ProposalStatus::Cancelled => danger_color(k),
+        ProposalStatus::Withdrawn => accent_amber(k),
     }
-    menu_body = menu_body.child(Divider::horizontal().build(k)).child(
-        row()
-            .w_full()
-            .min_w(0.0)
-            .px(10.0)
-            .py(6.0)
-            .gap(8.0)
-            .center_y()
-            .child(
-                text("Show hidden")
-                    .font(k.ty.small)
-                    .color(k.c.text_base)
-                    .grow(1.0)
-                    .single_line(),
-            )
-            .child(
-                Switch::new(s.sent_show_hidden)
-                    .key("applications-show-hidden-toggle")
-                    .label("Show hidden")
-                    .hide_label()
-                    .on_toggle(|st: &mut AppState| st.toggle_sent_show_hidden())
-                    .build(k),
-            ),
+}
+
+fn build_applications_filter_menu(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
+    let active_count = s.applications_active_filter_count();
+    let chip_row = |statuses: &[ProposalStatus]| {
+        statuses.iter().copied().fold(
+            row().w_full().min_w(0.0).gap(5.0).center_y(),
+            |r, status| {
+                let active = s.sent_status_filters.contains(&status);
+                r.child(filter_chip(
+                    format!("applications-status-{}", status.as_str()),
+                    status.display_name(),
+                    Some(proposal_status_dot_color(status, k)),
+                    active,
+                    k,
+                    move |st: &mut AppState| st.toggle_sent_status_filter(status),
+                ))
+            },
+        )
+    };
+    let status_rows = col()
+        .w_full()
+        .min_w(0.0)
+        .gap(5.0)
+        .child(chip_row(&[
+            ProposalStatus::Pending,
+            ProposalStatus::InProgress,
+            ProposalStatus::Completed,
+        ]))
+        .child(chip_row(&[
+            ProposalStatus::Excluded,
+            ProposalStatus::Closed,
+            ProposalStatus::Cancelled,
+            ProposalStatus::Withdrawn,
+        ]));
+    let inner = col()
+        .child(
+            col()
+                .w_full()
+                .gap(6.0)
+                .child(filter_section_label("STATUS", true, k))
+                .child(status_rows),
+        )
+        .child(Divider::horizontal().build(k))
+        .child(filter_switch_card(
+            "applications-show-hidden-toggle",
+            "Show hidden",
+            Some("Proposals you hid from this list"),
+            s.sent_show_hidden,
+            k,
+            |st: &mut AppState| st.toggle_sent_show_hidden(),
+        ))
+        .child(filter_switch_card(
+            "applications-pinned-only-toggle",
+            "Pinned only",
+            Some("Proposals you pinned"),
+            s.sent_pinned_only,
+            k,
+            |st: &mut AppState| st.toggle_sent_pinned_only(),
+        ));
+    let menu_body = filter_popover_shell(
+        inner,
+        active_count,
+        "applications-filter-clear",
+        k,
+        |st: &mut AppState| st.clear_applications_filters(),
     );
     filter_menu_trigger(
         "applications-filter-trigger",
         "applications-filter-menu",
         "Filter applications",
-        is_filtered,
+        active_count,
         s.applications_filter_menu_open,
-        180.0,
+        340.0,
         k,
         layer,
         |st: &mut AppState| st.toggle_applications_filter_menu(),
@@ -671,9 +701,7 @@ pub fn view(
     } else if let Some(results) = &s.applications_search_results_sent {
         results
             .iter()
-            .filter(|p| s.sent_show_hidden || !p.is_hidden)
-            .filter(|p| s.platform_filter.is_none_or(|pf| pf == p.platform))
-            .filter(|p| s.sent_status_filter.is_none_or(|sf| sf == p.status))
+            .filter(|p| s.matches_sent_filters(p))
             .filter(|p| {
                 s.proposal_matches_profile_filter(
                     p.job_id,
@@ -685,9 +713,7 @@ pub fn view(
     } else {
         s.sent_applications
             .iter()
-            .filter(|p| s.sent_show_hidden || !p.is_hidden)
-            .filter(|p| s.platform_filter.is_none_or(|pf| pf == p.platform))
-            .filter(|p| s.sent_status_filter.is_none_or(|sf| sf == p.status))
+            .filter(|p| s.matches_sent_filters(p))
             .filter(|p| {
                 s.proposal_matches_profile_filter(
                     p.job_id,
@@ -715,7 +741,7 @@ pub fn view(
         let raw: Vec<_> = s
             .all_drafts
             .iter()
-            .filter(|d| s.platform_filter.is_none_or(|pf| pf == d.platform))
+            .filter(|d| s.matches_platform_filter(d.platform))
             .filter(|d| {
                 s.proposal_matches_profile_filter(
                     d.job_id,
@@ -869,8 +895,8 @@ pub fn view(
             );
         } else if visible_sent.is_empty() {
             let filtered = is_searching
-                || s.platform_filter.is_some()
-                || s.sent_status_filter.is_some()
+                || !s.platform_filters.is_empty()
+                || s.applications_active_filter_count() > 0
                 || s.active_profile_filter.is_some();
             let (title, desc) = if filtered {
                 (
@@ -1058,8 +1084,7 @@ pub fn view(
             }
         }
 
-        let show_mostaql_quota =
-            s.platform_filter.is_none() || s.platform_filter == Some(Platform::Mostaql);
+        let show_mostaql_quota = s.matches_platform_filter(Platform::Mostaql);
         let quota_section = if show_mostaql_quota {
             let (sec, needs_wake) = build_quota_rail_section(s, now_utc, now_ms, k);
             if needs_wake {

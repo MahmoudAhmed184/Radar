@@ -136,8 +136,10 @@ impl TimeGranularity {
 pub struct AnalyticsQuery {
     pub range: AnalyticsTimeRange,
     pub scope: AnalyticsScope,
-    pub profile_id: Option<i64>,
-    pub platform: Option<Platform>,
+    /// Enabled filter profile IDs to match (empty = all enabled profiles).
+    pub profile_ids: Vec<i64>,
+    /// Selected platforms (empty = all platforms).
+    pub platforms: Vec<Platform>,
     pub now_utc: DateTime<Utc>,
 }
 
@@ -146,8 +148,8 @@ impl AnalyticsQuery {
         Self {
             range: AnalyticsTimeRange::default(),
             scope: AnalyticsScope::default(),
-            profile_id: None,
-            platform: None,
+            profile_ids: Vec::new(),
+            platforms: Vec::new(),
             now_utc,
         }
     }
@@ -513,20 +515,30 @@ fn build_filter_clauses(
         binds.push(Value::Text(format_utc_secs(end_exclusive_utc)));
     }
 
-    if let Some(platform) = query.platform {
-        clauses.push(format!("{} = ?", col("platform")));
-        binds.push(Value::Text(platform.as_str().to_string()));
+    if !query.platforms.is_empty() {
+        let placeholders = std::iter::repeat_n("?", query.platforms.len())
+            .collect::<Vec<_>>()
+            .join(", ");
+        clauses.push(format!("{} IN ({placeholders})", col("platform")));
+        for &platform in &query.platforms {
+            binds.push(Value::Text(platform.as_str().to_string()));
+        }
     }
 
     if include_scope_and_profile {
-        if let Some(profile_id) = query.profile_id {
+        if !query.profile_ids.is_empty() {
+            let placeholders = std::iter::repeat_n("?", query.profile_ids.len())
+                .collect::<Vec<_>>()
+                .join(", ");
             clauses.push(format!(
-                "({} = 1 AND json_valid({}) AND EXISTS (SELECT 1 FROM json_each({}) WHERE CAST(value AS INTEGER) = ?))",
+                "({} = 1 AND json_valid({}) AND EXISTS (SELECT 1 FROM json_each({}) WHERE CAST(value AS INTEGER) IN ({placeholders})))",
                 col("is_matched"),
                 col("matched_profile_ids_json"),
                 col("matched_profile_ids_json"),
             ));
-            binds.push(Value::Integer(profile_id));
+            for &profile_id in &query.profile_ids {
+                binds.push(Value::Integer(profile_id));
+            }
         } else if query.scope == AnalyticsScope::Matched {
             clauses.push(format!("{} = 1", col("is_matched")));
         }
@@ -555,11 +567,15 @@ pub(crate) fn query_analytics_conn(
             .collect::<Result<HashSet<_>, _>>()?
     };
     let mut effective_query = query.clone();
-    if let Some(pid) = effective_query.profile_id
-        && !enabled_profile_ids.contains(&pid)
-    {
-        effective_query.profile_id = None;
-    }
+    effective_query
+        .profile_ids
+        .retain(|pid| enabled_profile_ids.contains(pid));
+    effective_query.profile_ids.sort_unstable();
+    effective_query.profile_ids.dedup();
+    effective_query
+        .platforms
+        .sort_by_key(|p| platform_index(*p));
+    effective_query.platforms.dedup();
 
     let (where_filtered, binds_filtered) = build_filter_clauses(&effective_query, true, "");
     let (where_base, binds_base) = build_filter_clauses(&effective_query, false, "");
@@ -726,7 +742,7 @@ pub(crate) fn query_analytics_conn(
              LIMIT 10"
         );
         let mut stmt = conn.prepare(&sql)?;
-        let include_platform_prefix = effective_query.platform.is_none();
+        let include_platform_prefix = effective_query.platforms.len() != 1;
         let rows = stmt.query_map(rusqlite::params_from_iter(binds_filtered.clone()), |r| {
             let plat_str: String = r.get(0)?;
             let cat: String = r.get(1)?;

@@ -107,8 +107,8 @@ fn analytics_includes_soft_hidden_and_uses_fixed_utc2_rollover() {
         .query_analytics(&AnalyticsQuery {
             range: AnalyticsTimeRange::Days7,
             scope: AnalyticsScope::All,
-            profile_id: None,
-            platform: None,
+            profile_ids: Vec::new(),
+            platforms: Vec::new(),
             now_utc: now,
         })
         .unwrap();
@@ -407,13 +407,13 @@ fn analytics_multi_profile_matching_and_disabled_profiles_at_bottom() {
         .query_analytics(&AnalyticsQuery {
             range: AnalyticsTimeRange::Days30,
             scope: AnalyticsScope::All,
-            profile_id: Some(p3.id), // disabled ID must auto-reset to None
-            platform: None,
+            profile_ids: vec![p3.id], // disabled ID must auto-drop
+            platforms: Vec::new(),
             now_utc: now,
         })
         .unwrap();
 
-    assert_eq!(report.query.profile_id, None);
+    assert!(report.query.profile_ids.is_empty());
     assert_eq!(report.profiles.len(), 3);
     assert_eq!(report.profiles[0].name, "Alpha");
     assert_eq!(report.profiles[0].matched, 2);
@@ -459,8 +459,8 @@ fn analytics_granularity_thresholds_and_zero_fill_through_today() {
             .query_analytics(&AnalyticsQuery {
                 range: AnalyticsTimeRange::All,
                 scope: AnalyticsScope::All,
-                profile_id: None,
-                platform: None,
+                profile_ids: Vec::new(),
+                platforms: Vec::new(),
                 now_utc: now,
             })
             .unwrap();

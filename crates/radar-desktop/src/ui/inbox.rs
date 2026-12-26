@@ -4,10 +4,11 @@ use crate::ui::state::{
 };
 use crate::ui::theme::{
     CardActionSpec, DETAIL_TITLE, accent_amber, accent_blue, accent_orange, bookmark_icon,
-    card_action_btn, danger_color, empty_state, filter_menu_item, filter_menu_trigger, kpi_cell,
-    kpi_strip, meter_bar, note_icon_button, note_save_status_el, paragraph_prose, platform_tile,
-    rail_kv, rail_kv_text, rail_section_label, split_inspector_body, status_dot, success_color,
-    tab_pill, track_icon, warning_color,
+    card_action_btn, danger_color, empty_state, filter_menu_trigger, filter_popover_shell,
+    filter_section_label, filter_segmented, filter_switch_card, kpi_cell, kpi_strip, meter_bar,
+    note_icon_button, note_save_status_el, paragraph_prose, platform_tile, rail_kv, rail_kv_text,
+    rail_section_label, split_inspector_body, status_dot, success_color, tab_pill, track_icon,
+    warning_color,
 };
 use chrono::{DateTime, Utc};
 use radar_core::{
@@ -524,52 +525,120 @@ pub fn view(
         })
         .child(el().grow(1.0).min_w(0.0).child(search_input));
 
-    if s.sidebar_view == SidebarView::Inbox {
-        let is_filtered = s.project_type_filter != ProjectTypeFilter::All;
-        let menu_body = col()
-            .w_full()
-            .gap(2.0)
-            .child(filter_menu_item(
-                "inbox-pt-all".to_string(),
-                "All types",
-                s.project_type_filter == ProjectTypeFilter::All,
-                k,
-                |st: &mut AppState| {
-                    st.inbox_type_menu_open = false;
-                    st.set_project_type_filter(ProjectTypeFilter::All);
-                },
-            ))
-            .child(filter_menu_item(
-                "inbox-pt-fixed".to_string(),
-                "Fixed",
-                s.project_type_filter == ProjectTypeFilter::Fixed,
-                k,
-                |st: &mut AppState| {
-                    st.inbox_type_menu_open = false;
-                    st.set_project_type_filter(ProjectTypeFilter::Fixed);
-                },
-            ))
-            .child(filter_menu_item(
-                "inbox-pt-recurring".to_string(),
-                "Recurring",
-                s.project_type_filter == ProjectTypeFilter::Recurring,
-                k,
-                |st: &mut AppState| {
-                    st.inbox_type_menu_open = false;
-                    st.set_project_type_filter(ProjectTypeFilter::Recurring);
-                },
-            ));
+    if matches!(
+        s.sidebar_view,
+        SidebarView::Inbox | SidebarView::Bookmarked | SidebarView::Tracked
+    ) {
+        let active_count = s.list_active_filter_count();
+        let (popover_label, inner_body) = match s.sidebar_view {
+            SidebarView::Inbox => {
+                let pt_idx = match s.project_type_filter {
+                    ProjectTypeFilter::All => 0,
+                    ProjectTypeFilter::Fixed => 1,
+                    ProjectTypeFilter::Recurring => 2,
+                };
+                let body = col()
+                    .child(
+                        col()
+                            .w_full()
+                            .gap(5.0)
+                            .child(filter_section_label("PROJECT TYPE", false, k))
+                            .child(filter_segmented(
+                                "inbox-pt-seg",
+                                &["All", "Fixed", "Recurring"],
+                                &["inbox-pt-all", "inbox-pt-fixed", "inbox-pt-recurring"],
+                                pt_idx,
+                                k,
+                                |st: &mut AppState, idx| {
+                                    let next = match idx {
+                                        1 => ProjectTypeFilter::Fixed,
+                                        2 => ProjectTypeFilter::Recurring,
+                                        _ => ProjectTypeFilter::All,
+                                    };
+                                    st.set_project_type_filter(next);
+                                },
+                            )),
+                    )
+                    .child(filter_switch_card(
+                        "inbox-filter-has-note",
+                        "Has private note",
+                        None,
+                        s.inbox_has_note_only,
+                        k,
+                        |st: &mut AppState| st.toggle_inbox_has_note_only(),
+                    ))
+                    .child(filter_switch_card(
+                        "inbox-filter-tracked-only",
+                        "Tracked only",
+                        None,
+                        s.inbox_tracked_only,
+                        k,
+                        |st: &mut AppState| st.toggle_inbox_tracked_only(),
+                    ));
+                ("Filter inbox", body)
+            }
+            SidebarView::Bookmarked => {
+                let body = col()
+                    .child(filter_switch_card(
+                        "bookmarked-filter-has-note",
+                        "Has private note",
+                        None,
+                        s.bookmarked_has_note_only,
+                        k,
+                        |st: &mut AppState| st.toggle_bookmarked_has_note_only(),
+                    ))
+                    .child(filter_switch_card(
+                        "bookmarked-filter-not-proposed",
+                        "Not yet proposed",
+                        None,
+                        s.bookmarked_not_proposed_only,
+                        k,
+                        |st: &mut AppState| st.toggle_bookmarked_not_proposed_only(),
+                    ));
+                ("Filter bookmarked", body)
+            }
+            SidebarView::Tracked => {
+                let body = col()
+                    .child(filter_switch_card(
+                        "tracked-filter-with-changes",
+                        "With changes only",
+                        None,
+                        s.tracked_with_changes_only,
+                        k,
+                        |st: &mut AppState| st.toggle_tracked_with_changes_only(),
+                    ))
+                    .child(filter_switch_card(
+                        "tracked-filter-unread-updates",
+                        "Unread updates",
+                        None,
+                        s.tracked_unread_only,
+                        k,
+                        |st: &mut AppState| st.toggle_tracked_unread_only(),
+                    ));
+                ("Filter tracked", body)
+            }
+            SidebarView::Notes | SidebarView::Applications | SidebarView::Analytics => {
+                unreachable!()
+            }
+        };
+        let menu_body = filter_popover_shell(
+            inner_body,
+            active_count,
+            "list-filter-clear-btn",
+            k,
+            |st: &mut AppState| st.clear_list_filters_for_current_view(),
+        );
         let filter_btn = filter_menu_trigger(
             "inbox-project-type-trigger",
             "inbox-type-menu",
-            "Filter by project type",
-            is_filtered,
-            s.inbox_type_menu_open,
-            148.0,
+            popover_label,
+            active_count,
+            s.list_filter_menu_open,
+            276.0,
             k,
             layer,
-            |st: &mut AppState| st.toggle_inbox_type_menu(),
-            |st: &mut AppState| st.inbox_type_menu_open = false,
+            |st: &mut AppState| st.toggle_list_filter_menu(),
+            |st: &mut AppState| st.list_filter_menu_open = false,
             menu_body,
         );
         search_row = search_row.child(filter_btn);
@@ -702,9 +771,9 @@ pub fn view(
                         "No unread jobs right now.",
                     ),
                     InboxTab::Inbox => {
-                        if s.platform_filter.is_some()
+                        if !s.platform_filters.is_empty()
                             || s.active_profile_filter.is_some()
-                            || s.project_type_filter != ProjectTypeFilter::All
+                            || s.list_active_filter_count() > 0
                         {
                             (
                                 &ic::MAGNIFYING_GLASS,

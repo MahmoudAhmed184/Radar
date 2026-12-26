@@ -1703,7 +1703,7 @@ fn sources_enabled_toggle_disabled_state_precedence_warnings_and_sidebar_hollow_
     // Close Settings and verify clicking a disabled sidebar source still filters existing stored jobs.
     tap(&mut rt, "settings-close-btn");
     tap(&mut rt, "plat-mostaql");
-    assert_eq!(rt.state.platform_filter, Some(Platform::Mostaql));
+    assert_eq!(rt.state.platform_filters, vec![Platform::Mostaql]);
     assert!(has_elem(&rt, "job-row-1"));
     assert!(!has_elem(&rt, "job-row-2"));
 }
@@ -1975,19 +1975,18 @@ fn inbox_and_filter_dialog_render_recurring_badge_budget_raw_raw_timestamp_and_h
     let filter_rect = rect_of(&rt, "inbox-project-type-trigger");
     assert!(filter_rect[0] >= search_rect[0] + search_rect[2] - 1.0);
     tap(&mut rt, "inbox-project-type-trigger");
-    assert!(rt.state.inbox_type_menu_open);
+    assert!(rt.state.list_filter_menu_open);
     assert!(has_elem(&rt, "inbox-pt-all"));
     assert!(has_elem(&rt, "inbox-pt-fixed"));
     assert!(has_elem(&rt, "inbox-pt-recurring"));
     tap(&mut rt, "inbox-pt-recurring");
     assert!(has_elem(&rt, "job-row-10"));
     assert!(!has_elem(&rt, "job-row-11"));
-    tap(&mut rt, "inbox-project-type-trigger");
     tap(&mut rt, "inbox-pt-fixed");
     assert!(!has_elem(&rt, "job-row-10"));
     assert!(has_elem(&rt, "job-row-11"));
+    tap(&mut rt, "list-filter-clear-btn");
     tap(&mut rt, "inbox-project-type-trigger");
-    tap(&mut rt, "inbox-pt-all");
 
     // Filter profile dialog displays Project type selector and hint.
     tap(&mut rt, "btn-new-filter");
@@ -2462,7 +2461,7 @@ fn inbox_new_jobs_auto_insert_vs_defer_and_post_blur_note_states() {
 fn inbox_new_jobs_filtering_dedup_and_in_place_update() {
     let mut s = init_demo();
     s.list_at_top = false;
-    s.platform_filter = Some(Platform::Mostaql);
+    s.platform_filters = vec![Platform::Mostaql];
 
     // Non-matching platform must not raise banner count.
     assert!(!s.ingest_ui_job(make_live_job(
@@ -2620,7 +2619,7 @@ fn inbox_new_jobs_reveal_preserves_selection_and_view_changes_flush() {
 
     // Saving/deleting a filter profile flushes pending arrivals.
     rt.state.set_sidebar_view(SidebarView::Inbox);
-    rt.state.platform_filter = None;
+    rt.state.platform_filters.clear();
     rt.state
         .ingest_ui_job(make_live_job(77, Platform::Mostaql, "New Rust 77", vec![1]));
     assert_eq!(rt.state.pending_new_job_ids.len(), 1);

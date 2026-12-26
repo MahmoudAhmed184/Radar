@@ -575,11 +575,11 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         .icon(&ic::BULLET_LIST)
         .selected(
             s.sidebar_view == SidebarView::Inbox
-                && s.platform_filter.is_none()
+                && s.platform_filters.is_empty()
                 && s.active_profile_filter.is_none(),
         )
         .on_select(|st: &mut AppState, _| {
-            st.platform_filter = None;
+            st.platform_filters.clear();
             st.active_profile_filter = None;
             st.set_sidebar_view(SidebarView::Inbox);
         });
@@ -814,7 +814,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         let tile = platform_tile(plat, 16.0, k);
         let row_el = SidebarRow::new(plat.display_name())
             .avatar(if enabled { tile } else { tile.opacity(0.45) })
-            .selected(s.platform_filter == Some(plat))
+            .selected(s.platform_filters.contains(&plat))
             .status(platform_row_status(plat, st, k))
             .on_select(move |app: &mut AppState, _| {
                 app.toggle_platform_filter(plat);

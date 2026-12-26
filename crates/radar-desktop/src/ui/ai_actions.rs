@@ -1129,27 +1129,50 @@ impl AppState {
         self.applications_tab = tab;
     }
 
-    pub fn set_applications_platform_filter(&mut self, platform: Option<Platform>) {
-        if self.platform_filter == platform {
-            return;
-        }
+    pub fn toggle_sent_status_filter(&mut self, status: ProposalStatus) {
         if !self.flush_active_proposal_note() {
             return;
         }
-        self.platform_filter = platform;
-        self.refresh_applications_search();
+        if let Some(pos) = self.sent_status_filters.iter().position(|s| *s == status) {
+            self.sent_status_filters.remove(pos);
+        } else {
+            self.sent_status_filters.push(status);
+        }
         self.sync_proposal_note_editor_for_selection();
     }
 
-    pub fn set_sent_status_filter(&mut self, status: Option<ProposalStatus>) {
-        if self.sent_status_filter == status {
-            return;
-        }
+    pub fn toggle_sent_pinned_only(&mut self) {
         if !self.flush_active_proposal_note() {
             return;
         }
-        self.sent_status_filter = status;
+        self.sent_pinned_only = !self.sent_pinned_only;
         self.sync_proposal_note_editor_for_selection();
+    }
+
+    pub fn clear_applications_filters(&mut self) {
+        if !self.flush_active_proposal_note() {
+            return;
+        }
+        self.sent_status_filters.clear();
+        self.sent_show_hidden = false;
+        self.sent_pinned_only = false;
+        if self.applications_search_results_sent.is_some() {
+            self.refresh_applications_search();
+        }
+        self.sync_proposal_note_editor_for_selection();
+    }
+
+    pub fn applications_active_filter_count(&self) -> usize {
+        self.sent_status_filters.len()
+            + usize::from(self.sent_show_hidden)
+            + usize::from(self.sent_pinned_only)
+    }
+
+    pub fn matches_sent_filters(&self, p: &ProposalRecord) -> bool {
+        (self.sent_show_hidden || !p.is_hidden)
+            && (!self.sent_pinned_only || p.is_pinned)
+            && self.matches_platform_filter(p.platform)
+            && (self.sent_status_filters.is_empty() || self.sent_status_filters.contains(&p.status))
     }
 
     pub fn toggle_sent_show_hidden(&mut self) {
@@ -1197,11 +1220,7 @@ impl AppState {
             .or_else(|| {
                 self.sent_applications
                     .iter()
-                    .find(|p| {
-                        (self.sent_show_hidden || !p.is_hidden)
-                            && self.platform_filter.is_none_or(|pf| pf == p.platform)
-                            && self.sent_status_filter.is_none_or(|sf| sf == p.status)
-                    })
+                    .find(|p| self.matches_sent_filters(p))
                     .map(|p| p.id)
             });
         if self.proposal_note_id == target_id {
@@ -1449,8 +1468,8 @@ impl AppState {
     /// platforms concurrently, and closes the launched temporary tab (or browser if no other tabs
     /// remain) as soon as syncing finishes — matching Propose's browser lifecycle.
     pub fn sync_proposals_now(&mut self) {
-        let targets: Vec<Platform> = if let Some(platform) = self.platform_filter {
-            vec![platform]
+        let targets: Vec<Platform> = if !self.platform_filters.is_empty() {
+            self.platform_filters.clone()
         } else {
             let enabled: Vec<Platform> = Platform::ALL
                 .into_iter()

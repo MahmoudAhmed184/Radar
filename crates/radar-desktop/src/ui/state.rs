@@ -155,12 +155,14 @@ pub enum AnalyticsTab {
 pub struct AnalyticsState {
     pub tab: AnalyticsTab,
     pub filter_menu_open: bool,
+    pub profiles_dropdown_open: bool,
+    pub profiles_search: TextEdit,
     pub time_range: AnalyticsTimeRange,
     pub scope: AnalyticsScope,
-    /// Optional selected enabled filter profile ID (reset to `None` when disabled/deleted).
-    pub profile_id: Option<i64>,
-    /// Independent from `AppState::platform_filter` so Inbox Sources never couples with Analytics.
-    pub platform: Option<Platform>,
+    /// Enabled filter profile IDs to match (empty = all enabled profiles).
+    pub profile_ids: Vec<i64>,
+    /// Independent from `AppState::platform_filters` so Inbox Sources never couples with Analytics.
+    pub platforms: Vec<Platform>,
     pub trend_mode: TrendMode,
     pub posting_time_mode: PostingTimeMode,
     pub report: Option<AnalyticsReport>,
@@ -169,7 +171,6 @@ pub struct AnalyticsState {
     /// Monotonic generation ID used to discard stale background query results.
     pub generation_id: u64,
     pub async_result: AnalyticsAsyncResultSlot,
-    pub range_select: SelectState,
     pub profile_table_state: TableState,
     pub sorted_profiles: Vec<ProfilePipelineRow>,
     pub trend_hover: Option<usize>,
@@ -186,10 +187,12 @@ impl AnalyticsState {
         Self {
             tab: AnalyticsTab::default(),
             filter_menu_open: false,
+            profiles_dropdown_open: false,
+            profiles_search: TextEdit::new(""),
             time_range: AnalyticsTimeRange::default(),
             scope: AnalyticsScope::default(),
-            profile_id: None,
-            platform: None,
+            profile_ids: Vec::new(),
+            platforms: Vec::new(),
             trend_mode: TrendMode::default(),
             posting_time_mode: PostingTimeMode::default(),
             report: None,
@@ -197,7 +200,6 @@ impl AnalyticsState {
             error: None,
             generation_id: 0,
             async_result: Arc::new(Mutex::new(None)),
-            range_select: SelectState::default(),
             profile_table_state,
             sorted_profiles: Vec::new(),
             trend_hover: None,
@@ -222,7 +224,7 @@ impl AnalyticsState {
         sort_profile_pipeline_rows(&mut rows, sort_col, sort_dir);
         self.sorted_profiles = rows;
         self.profile_table_state.clear_selection();
-        if let Some(pid) = report.query.profile_id {
+        for &pid in &report.query.profile_ids {
             self.profile_table_state.select(pid.to_string());
         }
     }
@@ -637,8 +639,14 @@ pub struct AppState {
     pub filter_menu_id: Option<i64>,
     pub active_profile_filter: Option<i64>,
     pub confirm_delete_filter: Option<(i64, String)>,
-    pub platform_filter: Option<Platform>,
+    pub platform_filters: Vec<Platform>,
     pub project_type_filter: ProjectTypeFilter,
+    pub inbox_has_note_only: bool,
+    pub inbox_tracked_only: bool,
+    pub bookmarked_has_note_only: bool,
+    pub bookmarked_not_proposed_only: bool,
+    pub tracked_with_changes_only: bool,
+    pub tracked_unread_only: bool,
     pub search_query: TextEdit,
     pub search_results: Option<Vec<DesktopJob>>,
     pub search_error: Option<String>,
@@ -666,7 +674,7 @@ pub struct AppState {
     pub note_job_id: Option<i64>,
     /// Floating sticky-note popover state in Inbox / Bookmarked / Tracked toolbar (A2).
     pub note_popover_open: bool,
-    pub inbox_type_menu_open: bool,
+    pub list_filter_menu_open: bool,
     /// Right inspector rail visibility on Inbox / Bookmarked / Tracked.
     pub inspector_open: bool,
     // Dedicated Notes page state (N1/N2).
@@ -753,8 +761,9 @@ pub struct AppState {
     pub applications_tab: ApplicationsTab,
     pub sent_applications: Vec<ProposalRecord>,
     pub selected_sent_id: Option<i64>,
-    pub sent_status_filter: Option<ProposalStatus>,
+    pub sent_status_filters: Vec<ProposalStatus>,
     pub sent_show_hidden: bool,
+    pub sent_pinned_only: bool,
     pub applications_filter_menu_open: bool,
     pub proposal_sync_states: BTreeMap<Platform, ProposalSyncState>,
     pub proposal_sync_in_flight: BTreeSet<Platform>,
@@ -932,8 +941,14 @@ impl AppState {
             filter_menu_id: None,
             active_profile_filter: None,
             confirm_delete_filter: None,
-            platform_filter: None,
+            platform_filters: Vec::new(),
             project_type_filter: ProjectTypeFilter::All,
+            inbox_has_note_only: false,
+            inbox_tracked_only: false,
+            bookmarked_has_note_only: false,
+            bookmarked_not_proposed_only: false,
+            tracked_with_changes_only: false,
+            tracked_unread_only: false,
             search_query: TextEdit::new(""),
             search_results: None,
             search_error: None,
@@ -957,7 +972,7 @@ impl AppState {
             note_editor: TextEdit::new(""),
             note_job_id: None,
             note_popover_open: false,
-            inbox_type_menu_open: false,
+            list_filter_menu_open: false,
             inspector_open: true,
             notes_search_query: TextEdit::new(""),
             notes_sort_newest: true,
@@ -1026,8 +1041,9 @@ impl AppState {
             applications_tab: ApplicationsTab::Sent,
             sent_applications: Vec::new(),
             selected_sent_id: None,
-            sent_status_filter: None,
+            sent_status_filters: Vec::new(),
             sent_show_hidden: false,
+            sent_pinned_only: false,
             applications_filter_menu_open: false,
             proposal_sync_states: Platform::ALL
                 .into_iter()
@@ -2074,12 +2090,15 @@ impl AppState {
     pub fn should_block_single_key_shortcuts(&self) -> bool {
         self.has_open_modal()
             || self.note_popover_open
-            || self.inbox_type_menu_open
+            || self.list_filter_menu_open
+            || self.applications_filter_menu_open
+            || self.analytics.filter_menu_open
             || self.prefill_menu_open
             || self.filter_menu_id.is_some()
             || self.search_query.focused
             || self.notes_search_query.focused
             || self.applications_search_query.focused
+            || self.analytics.profiles_search.focused
             || self.inline_editor_focused
             || self.note_editor.focused
             || self.proposal_note_editor.focused
@@ -2145,12 +2164,16 @@ impl AppState {
             self.cmd_palette_open = false;
             return true;
         }
-        if self.inbox_type_menu_open {
-            self.inbox_type_menu_open = false;
+        if self.list_filter_menu_open {
+            self.list_filter_menu_open = false;
             return true;
         }
         if self.applications_filter_menu_open {
             self.applications_filter_menu_open = false;
+            return true;
+        }
+        if self.analytics.profiles_dropdown_open {
+            self.analytics.profiles_dropdown_open = false;
             return true;
         }
         if self.analytics.filter_menu_open {
@@ -2530,8 +2553,10 @@ impl AppState {
         }
         self.note_popover_open = false;
         self.proposal_note_popover_open = false;
-        self.inbox_type_menu_open = false;
+        self.list_filter_menu_open = false;
         self.applications_filter_menu_open = false;
+        self.analytics.filter_menu_open = false;
+        self.analytics.profiles_dropdown_open = false;
         self.sidebar_view = view;
         self.flush_pending_new_jobs();
         match view {
@@ -2567,9 +2592,11 @@ impl AppState {
             SidebarView::Applications => self.refresh_applications_search(),
             SidebarView::Notes => self.ensure_notes_selection_synced(),
             SidebarView::Analytics => {
-                self.analytics.profile_id = self
+                self.analytics.profile_ids = self
                     .active_profile_filter
-                    .filter(|pid| self.profiles.iter().any(|p| p.id == *pid && p.enabled));
+                    .into_iter()
+                    .filter(|pid| self.profiles.iter().any(|p| p.id == *pid && p.enabled))
+                    .collect();
                 self.refresh_analytics();
             }
             SidebarView::Inbox | SidebarView::Bookmarked | SidebarView::Tracked => {
@@ -2578,18 +2605,56 @@ impl AppState {
         }
     }
 
-    /// Toggles the sidebar platform filter and flushes any deferred arrivals cleanly (#34).
+    /// Returns `true` when `platform` matches the multi-select sidebar `Sources` filter
+    /// (empty = all platforms).
+    pub fn matches_platform_filter(&self, platform: Platform) -> bool {
+        self.platform_filters.is_empty() || self.platform_filters.contains(&platform)
+    }
+
+    /// Returns a single SQL-compatible platform hint when exactly one source is selected.
+    pub(crate) fn single_platform_filter(&self) -> Option<Platform> {
+        (self.platform_filters.len() == 1).then(|| self.platform_filters[0])
+    }
+
+    /// Toggles a platform in the multi-select sidebar `Sources` filter and flushes deferred arrivals.
     pub fn toggle_platform_filter(&mut self, platform: Platform) {
         if !self.flush_active_note() || !self.flush_active_proposal_note() {
             return;
         }
-        self.platform_filter = if self.platform_filter == Some(platform) {
-            None
+        if let Some(pos) = self.platform_filters.iter().position(|p| *p == platform) {
+            self.platform_filters.remove(pos);
         } else {
-            Some(platform)
-        };
+            self.platform_filters.push(platform);
+            self.platform_filters.sort_by_key(|p| match p {
+                Platform::Mostaql => 0,
+                Platform::Khamsat => 1,
+                Platform::Nafezly => 2,
+                Platform::Kafiil => 3,
+            });
+        }
         self.flush_pending_new_jobs();
         self.refresh_applications_search();
+    }
+
+    /// Replaces the sidebar `Sources` platform filter set (empty = all platforms).
+    pub fn set_platform_filters(&mut self, mut platforms: Vec<Platform>) {
+        if !self.flush_active_note() || !self.flush_active_proposal_note() {
+            return;
+        }
+        platforms.sort_by_key(|p| match p {
+            Platform::Mostaql => 0,
+            Platform::Khamsat => 1,
+            Platform::Nafezly => 2,
+            Platform::Kafiil => 3,
+        });
+        platforms.dedup();
+        if self.platform_filters == platforms {
+            return;
+        }
+        self.platform_filters = platforms;
+        self.flush_pending_new_jobs();
+        self.refresh_applications_search();
+        self.sync_proposal_note_editor_for_selection();
     }
 
     /// Updates the Inbox project type filter and flushes any deferred arrivals cleanly (#34).
@@ -2599,6 +2664,75 @@ impl AppState {
         }
         self.project_type_filter = filter;
         self.flush_pending_new_jobs();
+    }
+
+    pub fn toggle_inbox_has_note_only(&mut self) {
+        self.inbox_has_note_only = !self.inbox_has_note_only;
+        self.ensure_valid_selection();
+    }
+
+    pub fn toggle_inbox_tracked_only(&mut self) {
+        self.inbox_tracked_only = !self.inbox_tracked_only;
+        self.ensure_valid_selection();
+    }
+
+    pub fn toggle_bookmarked_has_note_only(&mut self) {
+        self.bookmarked_has_note_only = !self.bookmarked_has_note_only;
+        self.ensure_valid_selection();
+    }
+
+    pub fn toggle_bookmarked_not_proposed_only(&mut self) {
+        self.bookmarked_not_proposed_only = !self.bookmarked_not_proposed_only;
+        self.ensure_valid_selection();
+    }
+
+    pub fn toggle_tracked_with_changes_only(&mut self) {
+        self.tracked_with_changes_only = !self.tracked_with_changes_only;
+        self.ensure_valid_selection();
+    }
+
+    pub fn toggle_tracked_unread_only(&mut self) {
+        self.tracked_unread_only = !self.tracked_unread_only;
+        self.ensure_valid_selection();
+    }
+
+    pub fn clear_list_filters_for_current_view(&mut self) {
+        match self.sidebar_view {
+            SidebarView::Inbox => {
+                self.project_type_filter = ProjectTypeFilter::All;
+                self.inbox_has_note_only = false;
+                self.inbox_tracked_only = false;
+            }
+            SidebarView::Bookmarked => {
+                self.bookmarked_has_note_only = false;
+                self.bookmarked_not_proposed_only = false;
+            }
+            SidebarView::Tracked => {
+                self.tracked_with_changes_only = false;
+                self.tracked_unread_only = false;
+            }
+            SidebarView::Notes | SidebarView::Applications | SidebarView::Analytics => {}
+        }
+        self.flush_pending_new_jobs();
+        self.ensure_valid_selection();
+    }
+
+    pub fn list_active_filter_count(&self) -> usize {
+        match self.sidebar_view {
+            SidebarView::Inbox => {
+                usize::from(self.project_type_filter != ProjectTypeFilter::All)
+                    + usize::from(self.inbox_has_note_only)
+                    + usize::from(self.inbox_tracked_only)
+            }
+            SidebarView::Bookmarked => {
+                usize::from(self.bookmarked_has_note_only)
+                    + usize::from(self.bookmarked_not_proposed_only)
+            }
+            SidebarView::Tracked => {
+                usize::from(self.tracked_with_changes_only) + usize::from(self.tracked_unread_only)
+            }
+            SidebarView::Notes | SidebarView::Applications | SidebarView::Analytics => 0,
+        }
     }
 
     /// Drains completed background Stage 2 detail refresh outcomes into UI state (#29).
@@ -3123,13 +3257,59 @@ impl AppState {
         if !view_ok {
             return false;
         }
-        if !self.platform_filter.is_none_or(|p| j.job.platform == p) {
+        if !self.matches_platform_filter(j.job.platform) {
             return false;
         }
         if !self.matches_profile_filter(j) {
             return false;
         }
-        self.matches_project_type(j)
+        self.matches_view_switches(j)
+    }
+
+    fn matches_view_switches(&self, j: &DesktopJob) -> bool {
+        let has_note = || j.notes.as_deref().is_some_and(|n| !n.trim().is_empty());
+        match self.sidebar_view {
+            SidebarView::Inbox => {
+                if !self.matches_project_type(j) {
+                    return false;
+                }
+                if self.inbox_has_note_only && !has_note() {
+                    return false;
+                }
+                if self.inbox_tracked_only && !self.is_job_tracked(j) {
+                    return false;
+                }
+                true
+            }
+            SidebarView::Bookmarked => {
+                if self.bookmarked_has_note_only && !has_note() {
+                    return false;
+                }
+                if self.bookmarked_not_proposed_only && j.is_applied {
+                    return false;
+                }
+                true
+            }
+            SidebarView::Tracked => {
+                if self.tracked_with_changes_only
+                    && !self
+                        .tracked_events_for_job(j)
+                        .iter()
+                        .any(|e| !e.changed_fields.is_empty())
+                {
+                    return false;
+                }
+                if self.tracked_unread_only
+                    && !self
+                        .tracked_for_job(j)
+                        .is_some_and(|t| t.has_unread_high_signal)
+                {
+                    return false;
+                }
+                true
+            }
+            SidebarView::Notes | SidebarView::Applications | SidebarView::Analytics => true,
+        }
     }
 
     fn matches_project_type(&self, j: &DesktopJob) -> bool {
@@ -3168,12 +3348,16 @@ impl AppState {
             let filter = self.current_job_list_filter();
             match engine.store.search_jobs(
                 filter,
-                self.platform_filter,
+                self.single_platform_filter(),
                 &self.search_query.text,
                 SEARCH_RESULT_LIMIT,
             ) {
                 Ok(rows) => {
-                    self.search_results = Some(rows);
+                    self.search_results = Some(
+                        rows.into_iter()
+                            .filter(|j| self.matches_platform_filter(j.job.platform))
+                            .collect(),
+                    );
                     self.search_error = None;
                 }
                 Err(err) => {
@@ -3222,18 +3406,29 @@ impl AppState {
         }
 
         if let Some(engine) = &self.engine {
+            let pf = self.single_platform_filter();
             let sent = engine.store.search_proposals(
                 self.sent_show_hidden,
-                self.platform_filter,
+                pf,
                 &self.applications_search_query.text,
             );
             let drafts = engine
                 .store
-                .search_drafts(self.platform_filter, &self.applications_search_query.text);
+                .search_drafts(pf, &self.applications_search_query.text);
             match (sent, drafts) {
                 (Ok(s_rows), Ok(d_rows)) => {
-                    self.applications_search_results_sent = Some(s_rows);
-                    self.applications_search_results_drafts = Some(d_rows);
+                    self.applications_search_results_sent = Some(
+                        s_rows
+                            .into_iter()
+                            .filter(|p| self.matches_platform_filter(p.platform))
+                            .collect(),
+                    );
+                    self.applications_search_results_drafts = Some(
+                        d_rows
+                            .into_iter()
+                            .filter(|d| self.matches_platform_filter(d.platform))
+                            .collect(),
+                    );
                     self.applications_search_error = None;
                 }
                 (Err(err), _) | (_, Err(err)) => {
@@ -3247,7 +3442,7 @@ impl AppState {
                 .sent_applications
                 .iter()
                 .filter(|p| self.sent_show_hidden || !p.is_hidden)
-                .filter(|p| self.platform_filter.is_none_or(|pf| pf == p.platform))
+                .filter(|p| self.matches_platform_filter(p.platform))
                 .filter(|p| {
                     let mut extra = p.skills.clone();
                     if let Some(ext) = &p.external_job_id {
@@ -3271,7 +3466,7 @@ impl AppState {
             let drafts = self
                 .all_drafts
                 .iter()
-                .filter(|d| self.platform_filter.is_none_or(|pf| pf == d.platform))
+                .filter(|d| self.matches_platform_filter(d.platform))
                 .filter(|d| {
                     let job_title = d
                         .job_id
@@ -3310,7 +3505,7 @@ impl AppState {
                         || self.inbox_tab != InboxTab::Unread
                         || !j.is_read
                 })
-                .filter(|j| self.matches_project_type(j) && self.matches_profile_filter(j))
+                .filter(|j| self.matches_profile_filter(j) && self.matches_view_switches(j))
                 .collect();
         }
         self.jobs
@@ -3329,7 +3524,7 @@ impl AppState {
         let mut unread = 0usize;
         if let Some(results) = &self.search_results {
             for j in results {
-                if self.matches_project_type(j) && self.matches_profile_filter(j) {
+                if self.matches_profile_filter(j) && self.matches_view_switches(j) {
                     all += 1;
                     if !j.is_read {
                         unread += 1;
@@ -3340,9 +3535,9 @@ impl AppState {
         }
         for j in &self.jobs {
             if j.is_hidden
-                || !self.platform_filter.is_none_or(|p| j.job.platform == p)
+                || !self.matches_platform_filter(j.job.platform)
                 || !self.matches_profile_filter(j)
-                || !self.matches_project_type(j)
+                || !self.matches_view_switches(j)
             {
                 continue;
             }
@@ -3360,7 +3555,7 @@ impl AppState {
             .iter()
             .filter(|j| {
                 !j.is_hidden
-                    && self.platform_filter.is_none_or(|p| j.job.platform == p)
+                    && self.matches_platform_filter(j.job.platform)
                     && self.matches_profile_filter(j)
                     && self
                         .tracked_for_job(j)
@@ -3489,9 +3684,9 @@ impl AppState {
         dirty
     }
 
-    /// Toggles the floating project-type filter menu beside Search jobs.
-    pub fn toggle_inbox_type_menu(&mut self) {
-        self.inbox_type_menu_open = !self.inbox_type_menu_open;
+    /// Toggles the floating filter menu beside Search on Inbox, Bookmarked, and Tracked.
+    pub fn toggle_list_filter_menu(&mut self) {
+        self.list_filter_menu_open = !self.list_filter_menu_open;
     }
 
     /// Toggles the right inspector sidebar on Inbox / Bookmarked / Tracked.
@@ -3788,7 +3983,7 @@ impl AppState {
         }
         match entry {
             NoteEntryRef::Job(jid) => {
-                self.platform_filter = None;
+                self.platform_filters.clear();
                 self.active_profile_filter = None;
                 self.inbox_tab = InboxTab::Inbox;
                 self.sidebar_view = SidebarView::Inbox;
@@ -4189,7 +4384,7 @@ impl AppState {
         }
         self.sidebar_view = SidebarView::Inbox;
         self.inbox_tab = InboxTab::Inbox;
-        self.platform_filter = None;
+        self.platform_filters.clear();
         self.active_profile_filter = None;
         self.settings_open = false;
         self.close_filter_form();
@@ -5150,21 +5345,13 @@ impl AppState {
         self.refresh_analytics();
     }
 
-    /// Resets the selected Analytics filter profile to `All profiles` (`None`) if it was
-    /// disabled or deleted so stale IDs are never queried (#17).
+    /// Removes any disabled or deleted profile IDs from the Analytics selection (#17).
     pub fn sanitize_analytics_profile_selection(&mut self) -> bool {
-        let Some(selected_id) = self.analytics.profile_id else {
-            return false;
-        };
-        let still_enabled = self
-            .profiles
-            .iter()
-            .any(|p| p.id == selected_id && p.enabled);
-        if !still_enabled {
-            self.analytics.profile_id = None;
-            return true;
-        }
-        false
+        let before = self.analytics.profile_ids.len();
+        self.analytics
+            .profile_ids
+            .retain(|&id| self.profiles.iter().any(|p| p.id == id && p.enabled));
+        self.analytics.profile_ids.len() != before
     }
 
     pub fn set_analytics_tab(&mut self, tab: AnalyticsTab) {
@@ -5173,6 +5360,44 @@ impl AppState {
 
     pub fn toggle_analytics_filter_menu(&mut self) {
         self.analytics.filter_menu_open = !self.analytics.filter_menu_open;
+        if !self.analytics.filter_menu_open {
+            self.analytics.profiles_dropdown_open = false;
+        }
+    }
+
+    pub fn toggle_analytics_profiles_dropdown(&mut self) {
+        self.analytics.profiles_dropdown_open = !self.analytics.profiles_dropdown_open;
+    }
+
+    pub fn analytics_active_filter_count(&self) -> usize {
+        usize::from(self.analytics.time_range != AnalyticsTimeRange::Days30)
+            + self.analytics.platforms.len()
+            + usize::from(self.analytics.scope == AnalyticsScope::Matched)
+            + self.analytics.profile_ids.len()
+    }
+
+    pub fn clear_analytics_filters(&mut self) {
+        self.analytics.time_range = AnalyticsTimeRange::Days30;
+        self.analytics.scope = AnalyticsScope::All;
+        self.analytics.platforms.clear();
+        self.analytics.profile_ids.clear();
+        self.analytics.profiles_search = TextEdit::new("");
+        self.analytics.profiles_dropdown_open = false;
+        self.analytics.trend_hover = None;
+        self.analytics.budget_hover = None;
+        self.analytics.posting_hover = None;
+        self.analytics.category_hover = None;
+        self.analytics.skill_hover = None;
+        self.refresh_analytics();
+    }
+
+    pub fn clear_analytics_profiles(&mut self) {
+        if self.analytics.profile_ids.is_empty() {
+            return;
+        }
+        self.analytics.profile_ids.clear();
+        self.analytics.trend_hover = None;
+        self.refresh_analytics();
     }
 
     pub fn set_analytics_time_range(&mut self, range: AnalyticsTimeRange) {
@@ -5197,21 +5422,33 @@ impl AppState {
         self.refresh_analytics();
     }
 
-    pub fn set_analytics_profile(&mut self, profile_id: Option<i64>) {
-        let next = profile_id.filter(|&id| self.profiles.iter().any(|p| p.id == id && p.enabled));
-        if self.analytics.profile_id == next {
+    pub fn toggle_analytics_profile(&mut self, profile_id: i64) {
+        if let Some(pos) = self
+            .analytics
+            .profile_ids
+            .iter()
+            .position(|&id| id == profile_id)
+        {
+            self.analytics.profile_ids.remove(pos);
+        } else if self
+            .profiles
+            .iter()
+            .any(|p| p.id == profile_id && p.enabled)
+        {
+            self.analytics.profile_ids.push(profile_id);
+        } else {
             return;
         }
-        self.analytics.profile_id = next;
         self.analytics.trend_hover = None;
         self.refresh_analytics();
     }
 
-    pub fn set_analytics_platform(&mut self, platform: Option<Platform>) {
-        if self.analytics.platform == platform {
-            return;
+    pub fn toggle_analytics_platform(&mut self, platform: Platform) {
+        if let Some(pos) = self.analytics.platforms.iter().position(|&p| p == platform) {
+            self.analytics.platforms.remove(pos);
+        } else {
+            self.analytics.platforms.push(platform);
         }
-        self.analytics.platform = platform;
         self.analytics.trend_hover = None;
         self.analytics.budget_hover = None;
         self.analytics.posting_hover = None;
@@ -5245,8 +5482,8 @@ impl AppState {
         let query = AnalyticsQuery {
             range: self.analytics.time_range,
             scope: self.analytics.scope,
-            profile_id: self.analytics.profile_id,
-            platform: self.analytics.platform,
+            profile_ids: self.analytics.profile_ids.clone(),
+            platforms: self.analytics.platforms.clone(),
             now_utc: Utc::now(),
         };
 
@@ -5299,7 +5536,7 @@ impl AppState {
         match res {
             Ok(report) => {
                 // Keep profile selection synchronized if DB disabled/deleted it mid-flight.
-                self.analytics.profile_id = report.query.profile_id;
+                self.analytics.profile_ids = report.query.profile_ids.clone();
                 self.analytics.error = None;
                 self.analytics.report = Some(report);
                 self.analytics.sync_table_rows();

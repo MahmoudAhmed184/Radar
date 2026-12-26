@@ -891,6 +891,30 @@ fn main() {
                 s.sidebar_view = radar_desktop::ui::state::SidebarView::Tracked;
                 s.ensure_valid_selection();
             }),
+            ("analytics-filter", |s: &mut AppState| {
+                s.seed_analytics_demo_data();
+                s.toggle_analytics_platform(radar_core::Platform::Mostaql);
+                s.toggle_analytics_platform(radar_core::Platform::Khamsat);
+                s.set_analytics_scope(radar_storage::AnalyticsScope::Matched);
+                s.toggle_analytics_profile(1);
+                s.analytics.filter_menu_open = true;
+                s.analytics.profiles_dropdown_open = true;
+            }),
+            ("applications-filter", |s: &mut AppState| {
+                s.seed_demo_data();
+                s.sidebar_view = radar_desktop::ui::state::SidebarView::Applications;
+                s.applications_tab = radar_desktop::ui::state::ApplicationsTab::Sent;
+                s.toggle_sent_status_filter(radar_core::ProposalStatus::Pending);
+                s.toggle_sent_status_filter(radar_core::ProposalStatus::InProgress);
+                s.applications_filter_menu_open = true;
+            }),
+            ("inbox-filter", |s: &mut AppState| {
+                s.seed_demo_data();
+                s.platform_filters =
+                    vec![radar_core::Platform::Mostaql, radar_core::Platform::Nafezly];
+                s.set_project_type_filter(radar_core::ProjectTypeFilter::Fixed);
+                s.list_filter_menu_open = true;
+            }),
         ],
         ..AppSpec::new(
             "Radar: Freelance Job Monitor",

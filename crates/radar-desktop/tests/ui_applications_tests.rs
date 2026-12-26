@@ -304,12 +304,12 @@ fn mostaql_quota_strip_visibility_window_rules_and_minute_wake() {
     );
 
     // Visible on Mostaql, hidden on Khamsat / Nafezly / Kafiil.
-    rt.update(|s, _| s.set_applications_platform_filter(Some(Platform::Mostaql)));
+    rt.update(|s, _| s.set_platform_filters(vec![Platform::Mostaql]));
     rt.frame(0.0);
     assert!(has_elem(&rt, "applications-mostaql-quota-strip"));
 
     for non_mostaql in [Platform::Khamsat, Platform::Nafezly, Platform::Kafiil] {
-        rt.update(|s, _| s.set_applications_platform_filter(Some(non_mostaql)));
+        rt.update(|s, _| s.set_platform_filters(vec![non_mostaql]));
         rt.frame(0.0);
         assert!(
             !has_elem(&rt, "applications-mostaql-quota-strip"),
@@ -319,7 +319,7 @@ fn mostaql_quota_strip_visibility_window_rules_and_minute_wake() {
 
     // Back to All with zero Mostaql rows -> Next slot renders "—".
     rt.update(|s, _| {
-        s.set_applications_platform_filter(None);
+        s.set_platform_filters(Vec::new());
         s.sent_applications.clear();
     });
     rt.frame(0.0);

@@ -6,7 +6,7 @@ use rune::{
 use rune_kit::{
     Badge, BadgeVariant, Button, ButtonSkin, ButtonVariant, ControlSize, DialogMetrics, Divider,
     IconButton, IconButtonVariant, Kit, Placement, Popover, ScrollBar, SegmentedLook,
-    SegmentedMetrics, Spinner,
+    SegmentedMetrics, Spinner, Switch,
 };
 use rune_theme_opencode::icons as ic;
 use std::sync::OnceLock;
@@ -728,12 +728,13 @@ pub fn note_icon_button<S: 'static>(
 }
 
 /// Shared T3 Code-style descending-lines filter icon button + anchored `Popover`.
+/// When `active_count > 0`, displays a crisp numeric count badge beside the icon.
 #[allow(clippy::too_many_arguments)]
 pub fn filter_menu_trigger<S: 'static>(
     trigger_key: &'static str,
     popover_key: &'static str,
     label: &'static str,
-    is_filtered: bool,
+    active_count: usize,
     is_open: bool,
     min_width: f32,
     k: &Kit,
@@ -742,39 +743,60 @@ pub fn filter_menu_trigger<S: 'static>(
     on_close: impl Fn(&mut S) + Clone + 'static,
     menu_body: El,
 ) -> El {
-    let icon_el = if is_filtered {
-        row()
-            .gap(2.0)
+    let is_filtered = active_count > 0;
+    let btn = if is_filtered {
+        let pill = row()
+            .key(trigger_key)
+            .role("button")
+            .label(format!("{label} ({active_count} active)"))
+            .h(28.0)
+            .px(8.0)
+            .gap(5.0)
             .center_y()
+            .radius(k.radius.md)
+            .cursor(Cursor::Pointer)
+            .border(0.5, k.c.border_base)
+            .on_press(on_toggle)
             .child(icon(&FILTER_LINES, 14.0).color(k.c.text_base))
-            .child(status_dot(accent_blue(k), 4.0))
+            .child(
+                el().px(4.5)
+                    .py(1.5)
+                    .radius(4.0)
+                    .fill(k.alpha(accent_blue(k), if k.dark { 0.24 } else { 0.14 }))
+                    .child(
+                        text(active_count.to_string())
+                            .font(TextStyle::new(10.0, 650.0).lh(12.0).mono())
+                            .color(accent_blue(k))
+                            .single_line(),
+                    ),
+            );
+        k.hover_surface(pill, k.c.layer_03, k.c.hover, false, true)
     } else {
-        row().child(icon(&FILTER_LINES, 15.0).color(k.c.icon_muted))
+        IconButton::from_el(icon(&FILTER_LINES, 15.0).color(k.c.icon_muted))
+            .variant(IconButtonVariant::Ghost)
+            .control_size(ControlSize::Regular)
+            .label(label)
+            .help(label)
+            .on_press(on_toggle)
+            .build(k)
+            .key(trigger_key)
+            .fill(if is_open {
+                k.c.layer_03
+            } else {
+                Color::TRANSPARENT
+            })
+            .radius(k.radius.md)
     };
-    let btn = IconButton::from_el(icon_el)
-        .variant(IconButtonVariant::Ghost)
-        .control_size(ControlSize::Regular)
-        .label(label)
-        .help(label)
-        .on_press(on_toggle)
-        .build(k)
-        .key(trigger_key)
-        .fill(if is_open || is_filtered {
-            k.c.layer_03
-        } else {
-            Color::TRANSPARENT
-        })
-        .radius(k.radius.md);
 
     if is_open {
         Popover::new(popover_key)
             .open(true)
             .anchor_key(trigger_key)
             .placement(Placement::BottomEnd)
-            .gutter(4.0)
-            .padding(4.0)
+            .gutter(6.0)
+            .padding(0.0)
             .min_width(min_width)
-            .max_width(240.0)
+            .max_width(348.0)
             .label(label)
             .close_on_escape(true)
             .exclude_dismiss_key(trigger_key)
@@ -786,45 +808,186 @@ pub fn filter_menu_trigger<S: 'static>(
     btn
 }
 
-/// Shared radio/checkmark row inside `filter_menu_trigger` popovers.
-pub fn filter_menu_item<S: 'static>(
+/// Shared filter popover frame: padded body + flush footer with active count & `Clear all`.
+pub fn filter_popover_shell<S: 'static>(
+    body: El,
+    active_count: usize,
+    clear_key: &'static str,
+    k: &Kit,
+    on_clear: impl Fn(&mut S) + 'static,
+) -> El {
+    let status_label = if active_count == 0 {
+        "No filters".to_string()
+    } else {
+        format!("{active_count} active")
+    };
+    col()
+        .w_full()
+        .min_w(0.0)
+        .child(body.w_full().min_w(0.0).padding(12.0).gap(10.0))
+        .child(Divider::horizontal().build(k))
+        .child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .px(12.0)
+                .py(7.0)
+                .gap(8.0)
+                .center_y()
+                .fill(k.c.layer_01)
+                .child(
+                    text(status_label)
+                        .font(TextStyle::new(10.5, 450.0).lh(14.0).mono())
+                        .color(k.c.text_faint)
+                        .single_line(),
+                )
+                .child(spacer())
+                .child(
+                    Button::new("Clear all")
+                        .variant(ButtonVariant::GhostMuted)
+                        .control_size(ControlSize::Mini)
+                        .disabled(active_count == 0)
+                        .on_press(on_clear)
+                        .build(k)
+                        .key(clear_key),
+                ),
+        )
+}
+
+/// Uppercase section heading inside filter popovers with an optional quiet `multi` hint.
+pub fn filter_section_label(label: &'static str, multi: bool, k: &Kit) -> El {
+    row()
+        .w_full()
+        .min_w(0.0)
+        .center_y()
+        .child(rail_section_label(label, k))
+        .child(spacer())
+        .child(if multi {
+            text("multi")
+                .font(TextStyle::new(9.5, 500.0).lh(12.0).mono())
+                .color(k.c.text_faint)
+                .single_line()
+        } else {
+            el().size(0.0, 0.0).a11y_hidden()
+        })
+}
+
+/// 4-up marketplace icon tile toggles shared by multi-platform filter popovers.
+pub fn filter_platform_tile_grid<S: 'static>(
+    selected: &[Platform],
+    key_prefix: &'static str,
+    k: &Kit,
+    on_toggle: impl Fn(&mut S, Platform) + Clone + 'static,
+) -> El {
+    let active_border = k.alpha(accent_blue(k), 0.75);
+    Platform::ALL
+        .into_iter()
+        .fold(row().w_full().min_w(0.0).gap(6.0).center_y(), |r, plat| {
+            let active = selected.contains(&plat);
+            let cb = on_toggle.clone();
+            let tile = col()
+                .key(format!("{key_prefix}-{}", plat.as_str()))
+                .role("checkbox")
+                .label(plat.display_name())
+                .grow(1.0)
+                .min_w(0.0)
+                .py(7.0)
+                .px(4.0)
+                .gap(4.0)
+                .center()
+                .radius(k.radius.md)
+                .cursor(Cursor::Pointer)
+                .border(
+                    1.0,
+                    if active {
+                        active_border
+                    } else {
+                        k.c.border_muted
+                    },
+                )
+                .on_press(move |st: &mut S| cb(st, plat))
+                .child(platform_tile(plat, 20.0, k))
+                .child(
+                    row()
+                        .gap(3.0)
+                        .center_y()
+                        .child(if active {
+                            status_dot(accent_blue(k), 4.0)
+                        } else {
+                            el().size(0.0, 0.0).a11y_hidden()
+                        })
+                        .child(
+                            text(plat.display_name())
+                                .font(
+                                    TextStyle::new(10.0, if active { 560.0 } else { 450.0 })
+                                        .lh(13.0),
+                                )
+                                .color(if active {
+                                    k.c.text_base
+                                } else {
+                                    k.c.text_muted
+                                })
+                                .single_line(),
+                        ),
+                );
+            r.child(k.hover_surface(
+                tile,
+                if active { k.c.layer_03 } else { k.c.layer_01 },
+                k.c.hover,
+                false,
+                true,
+            ))
+        })
+}
+
+/// Compact rounded pill toggle chip with an optional colored status dot.
+pub fn filter_chip<S: 'static>(
     key: String,
-    label: impl Into<String>,
+    label: &'static str,
+    dot_color: Option<Color>,
     active: bool,
     k: &Kit,
     on_press: impl Fn(&mut S) + 'static,
 ) -> El {
-    let label = label.into();
-    let item = row()
+    let active_border = k.alpha(accent_blue(k), 0.70);
+    let mut chip = row()
         .key(key)
-        .role("menuitemradio")
-        .label(label.clone())
-        .w_full()
-        .px(10.0)
-        .py(7.0)
-        .gap(8.0)
+        .role("checkbox")
+        .label(label)
+        .h(25.0)
+        .px(8.0)
+        .gap(5.0)
         .center_y()
         .radius(k.radius.sm)
-        .cursor(Cursor::Pointer)
-        .on_press(on_press)
-        .child(
-            text(label)
-                .font(if active {
-                    k.ty.small_medium
-                } else {
-                    k.ty.small
-                })
-                .color(k.c.text_base)
-                .grow(1.0)
-                .single_line(),
+        .border(
+            1.0,
+            if active {
+                active_border
+            } else {
+                k.c.border_muted
+            },
         )
-        .child(if active {
-            icon(&ic::CHECK, 13.0).color(k.c.text_base)
-        } else {
-            el().size(13.0, 13.0).a11y_hidden()
-        });
+        .cursor(Cursor::Pointer)
+        .on_press(on_press);
+    if let Some(c) = dot_color {
+        chip = chip.child(status_dot(c, 6.0));
+    }
+    chip = chip.child(
+        text(label)
+            .font(if active {
+                k.ty.small_medium
+            } else {
+                k.ty.small
+            })
+            .color(if active {
+                k.c.text_base
+            } else {
+                k.c.text_muted
+            })
+            .single_line(),
+    );
     k.hover_surface(
-        item,
+        chip,
         if active {
             k.c.layer_03
         } else {
@@ -833,6 +996,125 @@ pub fn filter_menu_item<S: 'static>(
         k.c.hover,
         false,
         true,
+    )
+}
+
+/// Tactile bordered card row containing a label, optional subtitle, and `Switch`.
+pub fn filter_switch_card<S: 'static>(
+    key: &'static str,
+    label: &'static str,
+    subtitle: Option<&'static str>,
+    checked: bool,
+    k: &Kit,
+    on_toggle: impl Fn(&mut S) + 'static,
+) -> El {
+    let mut text_col = col().grow(1.0).min_w(0.0).gap(1.0).child(
+        text(label)
+            .font(k.ty.small_medium)
+            .color(k.c.text_base)
+            .single_line(),
+    );
+    if let Some(sub) = subtitle {
+        text_col = text_col.child(
+            text(sub)
+                .font(TextStyle::new(10.0, 420.0).lh(13.0))
+                .color(k.c.text_faint)
+                .single_line(),
+        );
+    }
+    row()
+        .w_full()
+        .min_w(0.0)
+        .px(9.0)
+        .py(7.0)
+        .gap(8.0)
+        .center_y()
+        .radius(k.radius.md)
+        .fill(k.c.layer_01)
+        .border(1.0, k.c.border_muted)
+        .child(text_col)
+        .child(
+            Switch::new(checked)
+                .key(key)
+                .label(label)
+                .hide_label()
+                .on_toggle(on_toggle)
+                .build(k),
+        )
+}
+
+/// Full-width equal-column segmented toggle sized cleanly for filter popovers.
+pub fn filter_segmented<S: 'static>(
+    key: &'static str,
+    labels: &'static [&'static str],
+    segment_keys: &'static [&'static str],
+    active_idx: usize,
+    k: &Kit,
+    on_select: impl Fn(&mut S, usize) + Clone + 'static,
+) -> El {
+    let active_fill = if k.dark { k.c.layer_04 } else { k.c.bg_base };
+    labels.iter().enumerate().fold(
+        row()
+            .key(key)
+            .role("radiogroup")
+            .w_full()
+            .min_w(0.0)
+            .h(28.0)
+            .padding(2.0)
+            .gap(2.0)
+            .radius(k.radius.md)
+            .fill(k.c.layer_01)
+            .border(0.5, k.c.border_muted),
+        |r, (i, &label)| {
+            let active = i == active_idx;
+            let cb = on_select.clone();
+            let seg_key = segment_keys.get(i).copied().unwrap_or(key);
+            let seg = el()
+                .key(seg_key)
+                .role("radio")
+                .label(label)
+                .grow(1.0)
+                .min_w(0.0)
+                .h_full()
+                .px(6.0)
+                .center()
+                .radius(k.radius.sm)
+                .cursor(Cursor::Pointer)
+                .border(
+                    0.5,
+                    if active {
+                        k.c.border_base
+                    } else {
+                        Color::TRANSPARENT
+                    },
+                )
+                .on_press(move |st: &mut S| cb(st, i))
+                .child(
+                    text(label)
+                        .font(if active {
+                            k.ty.small_medium
+                        } else {
+                            k.ty.small
+                        })
+                        .color(if active {
+                            k.c.text_base
+                        } else {
+                            k.c.text_muted
+                        })
+                        .single_line(),
+                );
+            r.child(k.hover_surface(
+                seg,
+                if active {
+                    active_fill
+                } else {
+                    Color::TRANSPARENT
+                },
+                k.c.hover,
+                false,
+                true,
+            ))
+        },
     )
 }
 

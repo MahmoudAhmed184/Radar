@@ -1,18 +1,19 @@
 use crate::ui::state::{AnalyticsTab, AppState};
 use crate::ui::theme::{
-    empty_state, filter_menu_item, filter_menu_trigger, kpi_cell, kpi_strip, meter_bar,
-    platform_meta, platform_tile, rail_section_label, success_color, tab_pill,
+    accent_blue, empty_state, filter_menu_trigger, filter_platform_tile_grid, filter_popover_shell,
+    filter_section_label, filter_segmented, filter_switch_card, kpi_cell, kpi_strip, meter_bar,
+    platform_meta, platform_tile, success_color, tab_pill,
 };
 use radar_core::Platform;
 use radar_storage::{
     ANALYTICS_TZ_LABEL, AnalyticsReport, AnalyticsScope, AnalyticsTimeRange, PostingTimeMode,
     TrendMode,
 };
-use rune::{Align, El, ScrollSpec, Tx, col, el, row, spacer, text};
+use rune::{Align, Cursor, El, ScrollSpec, TextStyle, col, el, icon, row, spacer, text};
 use rune_kit::{
-    Badge, BadgeVariant, BarChart, Button, ButtonVariant, Cell, ControlSize, Divider, IconButton,
-    IconButtonVariant, Kit, LineChart, Placement, ScrollBar, Select, SelectAppearance,
-    SelectOption, Table, TableColumn, TableStyle,
+    Badge, BadgeVariant, BarChart, Button, ButtonVariant, Cell, Checkbox, ControlSize, Divider,
+    IconButton, IconButtonVariant, Kit, LineChart, ScrollBar, Table, TableColumn, TableStyle,
+    TextInput,
 };
 use rune_theme_opencode::icons as ic;
 use std::borrow::Cow;
@@ -107,118 +108,302 @@ fn panel_empty(
 }
 
 fn build_filter_menu(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
-    let is_filtered = s.analytics.scope != AnalyticsScope::All
-        || s.analytics.platform.is_some()
-        || s.analytics.profile_id.is_some();
+    let active_count = s.analytics_active_filter_count();
+    let range_idx = match s.analytics.time_range {
+        AnalyticsTimeRange::Days7 => 0,
+        AnalyticsTimeRange::Days30 => 1,
+        AnalyticsTimeRange::Days90 => 2,
+        AnalyticsTimeRange::All => 3,
+    };
 
-    let mut body = col()
-        .w_full()
-        .gap(2.0)
+    let mut inner = col()
         .child(
-            el().px(8.0)
-                .pt(4.0)
-                .pb(2.0)
-                .child(rail_section_label("SCOPE", k)),
+            col()
+                .w_full()
+                .gap(5.0)
+                .child(filter_section_label("TIME RANGE", false, k))
+                .child(filter_segmented(
+                    "analytics-range-seg",
+                    &["7d", "30d", "90d", "All"],
+                    &[
+                        "analytics-range-7d",
+                        "analytics-range-30d",
+                        "analytics-range-90d",
+                        "analytics-range-all",
+                    ],
+                    range_idx,
+                    k,
+                    |st: &mut AppState, idx| {
+                        let next = match idx {
+                            0 => AnalyticsTimeRange::Days7,
+                            1 => AnalyticsTimeRange::Days30,
+                            2 => AnalyticsTimeRange::Days90,
+                            _ => AnalyticsTimeRange::All,
+                        };
+                        st.set_analytics_time_range(next);
+                    },
+                )),
         )
-        .child(filter_menu_item(
-            "analytics-scope-all".to_string(),
-            "All jobs",
-            s.analytics.scope == AnalyticsScope::All,
-            k,
-            |st: &mut AppState| {
-                st.analytics.filter_menu_open = false;
-                st.set_analytics_scope(AnalyticsScope::All);
-            },
-        ))
-        .child(filter_menu_item(
-            "analytics-scope-matched".to_string(),
-            "Matched only",
+        .child(
+            col()
+                .w_full()
+                .gap(5.0)
+                .child(filter_section_label("MARKETPLACES", true, k))
+                .child(filter_platform_tile_grid(
+                    &s.analytics.platforms,
+                    "analytics-platform",
+                    k,
+                    |st: &mut AppState, plat| st.toggle_analytics_platform(plat),
+                )),
+        )
+        .child(filter_switch_card(
+            "analytics-matched-only-toggle",
+            "Matched jobs only",
+            None,
             s.analytics.scope == AnalyticsScope::Matched,
             k,
             |st: &mut AppState| {
-                st.analytics.filter_menu_open = false;
-                st.set_analytics_scope(AnalyticsScope::Matched);
-            },
-        ))
-        .child(el().py(4.0).child(Divider::horizontal().build(k)))
-        .child(
-            el().px(8.0)
-                .pt(2.0)
-                .pb(2.0)
-                .child(rail_section_label("PLATFORM", k)),
-        )
-        .child(filter_menu_item(
-            "analytics-platform-all".to_string(),
-            "All platforms",
-            s.analytics.platform.is_none(),
-            k,
-            |st: &mut AppState| {
-                st.analytics.filter_menu_open = false;
-                st.set_analytics_platform(None);
+                let next = if st.analytics.scope == AnalyticsScope::Matched {
+                    AnalyticsScope::All
+                } else {
+                    AnalyticsScope::Matched
+                };
+                st.set_analytics_scope(next);
             },
         ));
-    for plat in Platform::ALL {
-        let active = s.analytics.platform == Some(plat);
-        body = body.child(filter_menu_item(
-            format!("analytics-platform-{}", plat.as_str()),
-            plat.display_name(),
-            active,
-            k,
-            move |st: &mut AppState| {
-                st.analytics.filter_menu_open = false;
-                st.set_analytics_platform(Some(plat));
-            },
-        ));
-    }
 
     let enabled_profiles: Vec<_> = s.profiles.iter().filter(|p| p.enabled).collect();
     if !enabled_profiles.is_empty() {
-        body = body
-            .child(el().py(4.0).child(Divider::horizontal().build(k)))
-            .child(
-                el().px(8.0)
-                    .pt(2.0)
-                    .pb(2.0)
-                    .child(rail_section_label("PROFILE", k)),
+        let selected_names: Vec<_> = enabled_profiles
+            .iter()
+            .filter(|p| s.analytics.profile_ids.contains(&p.id))
+            .collect();
+        let trigger_content = if selected_names.is_empty() {
+            row().grow(1.0).min_w(0.0).child(
+                text("All profiles")
+                    .font(k.ty.small)
+                    .color(k.c.text_muted)
+                    .single_line(),
             )
-            .child(filter_menu_item(
-                "analytics-profile-all".to_string(),
-                "All profiles",
-                s.analytics.profile_id.is_none(),
-                k,
-                |st: &mut AppState| {
-                    st.analytics.filter_menu_open = false;
-                    st.set_analytics_profile(None);
+        } else {
+            selected_names.iter().fold(
+                row().grow(1.0).min_w(0.0).gap(4.0).flex_wrap().center_y(),
+                |r, p| {
+                    let pid = p.id;
+                    r.child(
+                        row()
+                            .key(format!("analytics-prof-tok-{pid}"))
+                            .px(6.0)
+                            .py(2.0)
+                            .gap(4.0)
+                            .center_y()
+                            .radius(4.0)
+                            .fill(k.c.layer_03)
+                            .border(0.5, k.c.border_base)
+                            .cursor(Cursor::Pointer)
+                            .on_press(move |st: &mut AppState| st.toggle_analytics_profile(pid))
+                            .child(
+                                text(p.name.clone())
+                                    .font(TextStyle::new(10.0, 500.0).lh(13.0))
+                                    .color(k.c.text_base)
+                                    .single_line(),
+                            )
+                            .child(icon(&ic::CLOSE_SMALL, 10.0).color(k.c.icon_muted)),
+                    )
                 },
-            ));
-        for p in enabled_profiles {
-            let pid = p.id;
-            let active = s.analytics.profile_id == Some(pid);
-            body = body.child(filter_menu_item(
-                format!("analytics-profile-{pid}"),
-                p.name.clone(),
-                active,
-                k,
-                move |st: &mut AppState| {
-                    st.analytics.filter_menu_open = false;
-                    st.set_analytics_profile(Some(pid));
+            )
+        };
+
+        let profiles_trigger = row()
+            .key("analytics-profiles-trigger")
+            .role("button")
+            .label("Select profiles")
+            .w_full()
+            .min_w(0.0)
+            .min_h(30.0)
+            .px(8.0)
+            .py(4.0)
+            .gap(6.0)
+            .center_y()
+            .radius(k.radius.md)
+            .fill(k.c.layer_01)
+            .border(
+                1.0,
+                if s.analytics.profiles_dropdown_open {
+                    k.alpha(accent_blue(k), 0.75)
+                } else {
+                    k.c.border_muted
                 },
-            ));
+            )
+            .cursor(Cursor::Pointer)
+            .on_press(|st: &mut AppState| st.toggle_analytics_profiles_dropdown())
+            .child(trigger_content)
+            .child(icon(&ic::CHEVRON_DOWN, 12.0).color(k.c.icon_muted));
+
+        let mut prof_col = col()
+            .w_full()
+            .min_w(0.0)
+            .gap(5.0)
+            .child(filter_section_label("PROFILES", true, k))
+            .child(profiles_trigger);
+
+        if s.analytics.profiles_dropdown_open {
+            let show_search = enabled_profiles.len() > 5;
+            let q = s.analytics.profiles_search.text.trim().to_lowercase();
+            let mut dd = col()
+                .key("analytics-profiles-dropdown")
+                .w_full()
+                .min_w(0.0)
+                .radius(k.radius.md)
+                .fill(k.c.layer_01)
+                .border(1.0, k.c.border_base);
+
+            if show_search {
+                dd = dd
+                    .child(
+                        el().w_full().padding(6.0).child(
+                            TextInput::new(&s.analytics.profiles_search)
+                                .placeholder(format!("Search {} profiles…", enabled_profiles.len()))
+                                .on_edit(|st: &mut AppState| &mut st.analytics.profiles_search)
+                                .build(k)
+                                .key("analytics-profiles-search-input"),
+                        ),
+                    )
+                    .child(Divider::horizontal().build(k));
+            }
+
+            let mut list = col().w_full().min_w(0.0).padding(4.0).gap(1.0);
+            for p in &enabled_profiles {
+                if !q.is_empty() && !p.name.to_lowercase().contains(&q) {
+                    continue;
+                }
+                let pid = p.id;
+                let checked = s.analytics.profile_ids.contains(&pid);
+                let matched_cnt = s
+                    .analytics
+                    .report
+                    .as_ref()
+                    .and_then(|r| r.profiles.iter().find(|row| row.profile_id == pid))
+                    .map(|row| row.matched);
+                let row_el = row()
+                    .key(format!("analytics-profile-{pid}"))
+                    .w_full()
+                    .min_w(0.0)
+                    .px(6.0)
+                    .py(5.0)
+                    .gap(8.0)
+                    .center_y()
+                    .radius(k.radius.sm)
+                    .cursor(Cursor::Pointer)
+                    .on_press(move |st: &mut AppState| st.toggle_analytics_profile(pid))
+                    .child(
+                        Checkbox::new(checked)
+                            .label(p.name.clone())
+                            .hide_label()
+                            .on_toggle(move |st: &mut AppState| st.toggle_analytics_profile(pid))
+                            .build(k)
+                            .key(format!("analytics-profile-cb-{pid}")),
+                    )
+                    .child(
+                        text(p.name.clone())
+                            .font(if checked {
+                                k.ty.small_medium
+                            } else {
+                                k.ty.small
+                            })
+                            .color(k.c.text_base)
+                            .grow(1.0)
+                            .single_line()
+                            .truncate(),
+                    )
+                    .child(if let Some(cnt) = matched_cnt {
+                        text(cnt.to_string())
+                            .font(TextStyle::new(10.0, 450.0).lh(13.0).mono())
+                            .color(k.c.text_faint)
+                            .single_line()
+                    } else {
+                        el().size(0.0, 0.0).a11y_hidden()
+                    });
+                list = list.child(k.hover_surface(
+                    row_el,
+                    rune::Color::TRANSPARENT,
+                    k.c.hover,
+                    false,
+                    true,
+                ));
+            }
+
+            if show_search {
+                dd = dd.child(
+                    col()
+                        .w_full()
+                        .max_h(168.0)
+                        .scroll(ScrollSpec {
+                            stick_bottom: false,
+                        })
+                        .child(list)
+                        .scroll_bar(k),
+                );
+            } else {
+                dd = dd.child(list);
+            }
+
+            let sel_count = s.analytics.profile_ids.len();
+            dd = dd.child(Divider::horizontal().build(k)).child(
+                row()
+                    .w_full()
+                    .px(8.0)
+                    .py(4.0)
+                    .center_y()
+                    .child(
+                        text(if sel_count == 0 {
+                            "All shown".to_string()
+                        } else {
+                            format!("{sel_count} selected")
+                        })
+                        .font(TextStyle::new(10.0, 450.0).lh(13.0).mono())
+                        .color(k.c.text_faint)
+                        .single_line(),
+                    )
+                    .child(spacer())
+                    .child(
+                        Button::new("Clear")
+                            .variant(ButtonVariant::GhostMuted)
+                            .control_size(ControlSize::Mini)
+                            .disabled(sel_count == 0)
+                            .on_press(|st: &mut AppState| st.clear_analytics_profiles())
+                            .build(k)
+                            .key("analytics-profiles-clear-btn"),
+                    ),
+            );
+            prof_col = prof_col.child(dd);
         }
+
+        inner = inner.child(prof_col);
     }
 
+    let menu_body = filter_popover_shell(
+        inner,
+        active_count,
+        "analytics-filter-clear",
+        k,
+        |st: &mut AppState| st.clear_analytics_filters(),
+    );
     filter_menu_trigger(
         "analytics-filter-trigger",
         "analytics-filter-menu",
         "Filter analytics",
-        is_filtered,
+        active_count,
         s.analytics.filter_menu_open,
-        196.0,
+        304.0,
         k,
         layer,
         |st: &mut AppState| st.toggle_analytics_filter_menu(),
-        |st: &mut AppState| st.analytics.filter_menu_open = false,
-        body,
+        |st: &mut AppState| {
+            st.analytics.filter_menu_open = false;
+            st.analytics.profiles_dropdown_open = false;
+        },
+        menu_body,
     )
 }
 
@@ -258,38 +443,6 @@ fn build_top_bar(
             |st: &mut AppState| st.set_analytics_tab(AnalyticsTab::Profiles),
         ));
 
-    let range_val = match s.analytics.time_range {
-        AnalyticsTimeRange::Days7 => "7d",
-        AnalyticsTimeRange::Days30 => "30d",
-        AnalyticsTimeRange::Days90 => "90d",
-        AnalyticsTimeRange::All => "all",
-    };
-    let range_opts = vec![
-        SelectOption::new("7d", "7d"),
-        SelectOption::new("30d", "30d"),
-        SelectOption::new("90d", "90d"),
-        SelectOption::new("all", "All"),
-    ];
-    let range_select = Select::options("analytics-range-select", range_opts)
-        .label("Time range")
-        .appearance(SelectAppearance::Inline)
-        .control_size(ControlSize::Small)
-        .placement(Placement::BottomEnd)
-        .current(Some(range_val))
-        .open_state(&s.analytics.range_select, |st: &mut AppState| {
-            &mut st.analytics.range_select
-        })
-        .on_choose(|st: &mut AppState, id, _: &mut Tx| {
-            let next = match id {
-                "7d" => AnalyticsTimeRange::Days7,
-                "30d" => AnalyticsTimeRange::Days30,
-                "90d" => AnalyticsTimeRange::Days90,
-                _ => AnalyticsTimeRange::All,
-            };
-            st.set_analytics_time_range(next);
-        })
-        .build(k, layer);
-
     let filter_btn = build_filter_menu(s, k, layer);
 
     let updated_label = match report {
@@ -318,7 +471,6 @@ fn build_top_bar(
         .fill(k.c.page)
         .child(tabs)
         .child(spacer())
-        .child(range_select)
         .child(filter_btn);
 
     if !compact {
@@ -456,22 +608,24 @@ fn build_volume_trend_panel(s: &AppState, report: &AnalyticsReport, compact: boo
             .on_hover(|st: &mut AppState, i| st.analytics.trend_hover = i);
 
         let single_filtered =
-            report.query.scope == AnalyticsScope::Matched || report.query.profile_id.is_some();
+            report.query.scope == AnalyticsScope::Matched || !report.query.profile_ids.is_empty();
 
         match s.analytics.trend_mode {
             TrendMode::TotalVsMatched => {
                 if single_filtered {
-                    let series_name = report
-                        .query
-                        .profile_id
-                        .and_then(|pid| {
-                            report
-                                .profiles
-                                .iter()
-                                .find(|p| p.profile_id == pid)
-                                .map(|p| p.name.clone())
-                        })
-                        .unwrap_or_else(|| "Matched".to_string());
+                    let series_name = if report.query.profile_ids.len() == 1 {
+                        let pid = report.query.profile_ids[0];
+                        report
+                            .profiles
+                            .iter()
+                            .find(|p| p.profile_id == pid)
+                            .map(|p| p.name.clone())
+                            .unwrap_or_else(|| "Matched".to_string())
+                    } else if report.query.profile_ids.len() > 1 {
+                        format!("{} profiles", report.query.profile_ids.len())
+                    } else {
+                        "Matched".to_string()
+                    };
                     let values: Vec<f32> = report.trend.iter().map(|b| b.total as f32).collect();
                     chart = chart.series_colored(series_name, values, k.c.icon_accent);
                 } else {
@@ -485,28 +639,20 @@ fn build_volume_trend_panel(s: &AppState, report: &AnalyticsReport, compact: boo
                 }
             }
             TrendMode::ByPlatform => {
-                if let Some(selected_plat) = report.query.platform {
-                    let idx = Platform::ALL
-                        .iter()
-                        .position(|p| *p == selected_plat)
-                        .unwrap_or(0);
-                    let (_, color, _) = platform_meta(selected_plat, k);
+                let plats: Vec<Platform> = if report.query.platforms.is_empty() {
+                    Platform::ALL.to_vec()
+                } else {
+                    report.query.platforms.clone()
+                };
+                for plat in plats {
+                    let idx = Platform::ALL.iter().position(|p| *p == plat).unwrap_or(0);
+                    let (_, color, _) = platform_meta(plat, k);
                     let vals: Vec<f32> = report
                         .trend
                         .iter()
                         .map(|b| b.by_platform[idx] as f32)
                         .collect();
-                    chart = chart.series_colored(selected_plat.display_name(), vals, color);
-                } else {
-                    for (idx, plat) in Platform::ALL.into_iter().enumerate() {
-                        let (_, color, _) = platform_meta(plat, k);
-                        let vals: Vec<f32> = report
-                            .trend
-                            .iter()
-                            .map(|b| b.by_platform[idx] as f32)
-                            .collect();
-                        chart = chart.series_colored(plat.display_name(), vals, color);
-                    }
+                    chart = chart.series_colored(plat.display_name(), vals, color);
                 }
             }
         }
@@ -747,7 +893,7 @@ fn build_budget_panel(s: &AppState, report: &AnalyticsReport, compact: bool, k: 
 fn build_categories_panel(s: &AppState, report: &AnalyticsReport, k: &Kit) -> El {
     let header = card_header(
         "Top categories",
-        Some(if report.query.platform.is_none() {
+        Some(if report.query.platforms.len() != 1 {
             "Top 10 · Platform · Category".to_string()
         } else {
             "Top 10 categories".to_string()
@@ -846,7 +992,8 @@ fn build_skills_panel(s: &AppState, report: &AnalyticsReport, k: &Kit) -> El {
         chart.build(k)
     };
 
-    let show_khamsat_note = matches!(report.query.platform, None | Some(Platform::Khamsat));
+    let show_khamsat_note =
+        report.query.platforms.is_empty() || report.query.platforms.contains(&Platform::Khamsat);
     let mut inner = col()
         .w_full()
         .min_w(0.0)
@@ -893,7 +1040,7 @@ fn build_profiles_table_panel(s: &AppState, report: &AnalyticsReport, k: &Kit) -
         let style = TableStyle::from_kit(k);
         let row_count = s.analytics.sorted_profiles.len();
         let table_height = style.header_height + (row_count as f32 * style.row_height) + 4.0;
-        let selected_id = report.query.profile_id;
+        let selected_ids = report.query.profile_ids.clone();
         let k_badge = k.clone();
 
         let table = Table::new(
@@ -948,7 +1095,7 @@ fn build_profiles_table_panel(s: &AppState, report: &AnalyticsReport, k: &Kit) -
             let p = &st.analytics.sorted_profiles[i];
             match col_id {
                 "profile" => {
-                    let is_sel = selected_id == Some(p.profile_id);
+                    let is_sel = selected_ids.contains(&p.profile_id);
                     let mut r = row().gap(8.0).center_y().min_w(0.0).child(
                         text(p.name.clone())
                             .font(if is_sel {
