@@ -4,9 +4,9 @@ use rune::{
     spacer, text,
 };
 use rune_kit::{
-    Button, ButtonSkin, ButtonVariant, ControlSize, DialogMetrics, Divider, IconButton,
-    IconButtonVariant, Kit, Placement, Popover, ScrollBar, SegmentedLook, SegmentedMetrics,
-    Spinner,
+    Badge, BadgeVariant, Button, ButtonSkin, ButtonVariant, ControlSize, DialogMetrics, Divider,
+    IconButton, IconButtonVariant, Kit, Placement, Popover, ScrollBar, SegmentedLook,
+    SegmentedMetrics, Spinner,
 };
 use rune_theme_opencode::icons as ic;
 use std::sync::OnceLock;
@@ -57,15 +57,17 @@ pub static FILTER_LINES: Icon = Icon {
     body: r#"<path d="M2.5 4.25H13.5M4.75 8H11.25M6.75 11.75H9.25" stroke-width="1.35" stroke-linecap="round" stroke="currentColor" fill="none"/>"#,
 };
 
-/// Shared tab pill button used across **Applications**, **Inbox**, and **Notes**.
+/// Shared tab pill button with an optional trailing monospace count badge,
+/// used consistently across **Applications**, **Inbox**, and **Tracked**.
 pub fn tab_pill<S: 'static>(
     key: &'static str,
     label: &'static str,
+    count: Option<usize>,
     active: bool,
     k: &Kit,
     on_press: impl Fn(&mut S) + 'static,
 ) -> El {
-    Button::new(label)
+    let mut btn = Button::new(label)
         .variant(if active {
             ButtonVariant::Neutral
         } else {
@@ -73,9 +75,16 @@ pub fn tab_pill<S: 'static>(
         })
         .control_size(ControlSize::Small)
         .pressed(active)
-        .on_press(on_press)
-        .build(k)
-        .key(key)
+        .on_press(on_press);
+    if let Some(n) = count {
+        btn = btn.trailing(
+            Badge::new(n.to_string())
+                .variant(BadgeVariant::Subtle)
+                .mono()
+                .build(k),
+        );
+    }
+    btn.build(k).key(key)
 }
 
 /// Shared proportional dimensions for primary modals (`Settings`, `Propose`, `Filter profile`),

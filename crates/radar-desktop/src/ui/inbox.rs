@@ -583,6 +583,7 @@ pub fn view(
         .child(search_row);
 
     if s.sidebar_view == SidebarView::Inbox {
+        let (all_count, unread_count) = s.inbox_tab_counts();
         let pills = row()
             .key("inbox-pills")
             .w_full()
@@ -591,6 +592,7 @@ pub fn view(
             .child(tab_pill(
                 "tab-inbox",
                 "Inbox",
+                Some(all_count),
                 s.inbox_tab == InboxTab::Inbox,
                 k,
                 |st: &mut AppState| st.set_inbox_tab(InboxTab::Inbox),
@@ -598,45 +600,41 @@ pub fn view(
             .child(tab_pill(
                 "tab-unread",
                 "Unread",
+                Some(unread_count),
                 s.inbox_tab == InboxTab::Unread,
                 k,
                 |st: &mut AppState| st.set_inbox_tab(InboxTab::Unread),
             ));
         list_top = list_top.child(pills);
     } else if s.sidebar_view == SidebarView::Tracked {
-        let stopped_toggle = Button::new(if s.tracked_show_stopped {
-            "Hide stopped"
-        } else {
-            "Show stopped"
-        })
-        .variant(if s.tracked_show_stopped {
-            ButtonVariant::Neutral
-        } else {
-            ButtonVariant::GhostMuted
-        })
-        .control_size(ControlSize::Small)
-        .pressed(s.tracked_show_stopped)
-        .on_press(|st: &mut AppState| st.toggle_tracked_show_stopped())
-        .build(k)
-        .key("tracked-show-stopped");
-        let count_lbl = format!(
+        let stopped_count = s.stopped_tracked_count();
+        let stopped_toggle = tab_pill(
+            "tracked-show-stopped",
+            if s.tracked_show_stopped {
+                "Hide stopped"
+            } else {
+                "Show stopped"
+            },
+            Some(stopped_count),
+            s.tracked_show_stopped,
+            k,
+            |st: &mut AppState| st.toggle_tracked_show_stopped(),
+        );
+        let active_badge = Badge::new(format!(
             "{}/{} active",
             s.active_tracked_count(),
             radar_core::TRACKED_ACTIVE_HARD_CAP
-        );
+        ))
+        .variant(BadgeVariant::Subtle)
+        .mono()
+        .build(k);
         list_top = list_top.child(
             row()
                 .w_full()
-                .gap(8.0)
+                .gap(6.0)
                 .center_y()
-                .child(stopped_toggle)
-                .child(spacer())
-                .child(
-                    text(count_lbl)
-                        .font(k.ty.small.mono())
-                        .color(k.c.text_faint)
-                        .single_line(),
-                ),
+                .child(active_badge)
+                .child(stopped_toggle),
         );
     }
 

@@ -727,12 +727,6 @@ pub fn view(
         rank_drafts_for_review(&raw, &s.apply_decisions)
     };
 
-    let count = if is_sent {
-        visible_sent.len()
-    } else {
-        visible_drafts.len()
-    };
-
     let draft_title = |d: &radar_core::ProposalDraft| -> String {
         d.job_id
             .and_then(|jid| s.jobs.iter().find(|j| j.id == jid))
@@ -805,6 +799,7 @@ pub fn view(
         .child(tab_pill(
             "applications-tab-sent",
             "Sent",
+            Some(visible_sent.len()),
             is_sent,
             k,
             |st: &mut AppState| st.set_applications_tab(ApplicationsTab::Sent),
@@ -812,16 +807,11 @@ pub fn view(
         .child(tab_pill(
             "applications-tab-drafts",
             "Drafts",
+            Some(visible_drafts.len()),
             !is_sent,
             k,
             |st: &mut AppState| st.set_applications_tab(ApplicationsTab::Drafts),
-        ))
-        .child(spacer())
-        .child(
-            text(count.to_string())
-                .font(k.ty.small.mono())
-                .color(k.c.text_faint),
-        );
+        ));
 
     let list_header = col()
         .key("applications-list-top")

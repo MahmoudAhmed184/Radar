@@ -3290,6 +3290,56 @@ impl AppState {
             .collect()
     }
 
+    /// Returns `(inbox_all, inbox_unread)` counts matching the active search, platform,
+    /// project-type, and profile filters.
+    pub fn inbox_tab_counts(&self) -> (usize, usize) {
+        if self.search_error.is_some() {
+            return (0, 0);
+        }
+        let mut all = 0usize;
+        let mut unread = 0usize;
+        if let Some(results) = &self.search_results {
+            for j in results {
+                if self.matches_project_type(j) && self.matches_profile_filter(j) {
+                    all += 1;
+                    if !j.is_read {
+                        unread += 1;
+                    }
+                }
+            }
+            return (all, unread);
+        }
+        for j in &self.jobs {
+            if j.is_hidden
+                || !self.platform_filter.is_none_or(|p| j.job.platform == p)
+                || !self.matches_profile_filter(j)
+                || !self.matches_project_type(j)
+            {
+                continue;
+            }
+            all += 1;
+            if !j.is_read {
+                unread += 1;
+            }
+        }
+        (all, unread)
+    }
+
+    /// Count of stopped tracked watches matching active platform/profile filters.
+    pub fn stopped_tracked_count(&self) -> usize {
+        self.jobs
+            .iter()
+            .filter(|j| {
+                !j.is_hidden
+                    && self.platform_filter.is_none_or(|p| j.job.platform == p)
+                    && self.matches_profile_filter(j)
+                    && self
+                        .tracked_for_job(j)
+                        .is_some_and(|t| !t.is_active_watch())
+            })
+            .count()
+    }
+
     pub fn ensure_valid_selection(&mut self) {
         let visible = self.visible_jobs();
         let first_id = visible.first().map(|j| j.id);
