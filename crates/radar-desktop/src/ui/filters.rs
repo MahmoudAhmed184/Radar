@@ -1,10 +1,30 @@
 use crate::ui::state::AppState;
-use crate::ui::theme::{pill_kit, platform_tile, status_dot, success_color};
-use radar_core::{JobCategory, KeywordMode, Platform, ProjectTypeFilter};
-use rune::{Direction, El, GridTrack, TextEdit, Tx, col, el, row, spacer, text};
-use rune_kit::{
-    Button, ButtonVariant, ControlSize, Dialog, Field, Kit, SegmentedControl, Switch, TextInput,
+use crate::ui::theme::{
+    accent_blue, filter_section_label, filter_segmented, filter_switch_card, meter_bar,
+    platform_tile, status_dot, stepper_bar, success_color,
 };
+use radar_core::{JobCategory, KeywordMode, Platform, ProjectTypeFilter};
+use rune::{Cursor, Direction, El, GridTrack, TextEdit, col, el, icon, row, spacer, text};
+use rune_kit::{
+    Badge, BadgeVariant, Button, ButtonVariant, ControlSize, Dialog, Divider, Field, IconButton,
+    IconButtonVariant, Kit, ScrollBar, Switch, TextInput,
+};
+use rune_theme_opencode::icons as ic;
+
+const WIZARD_STEPS: [(&str, &str); 3] = [
+    ("ff-step-scope", "Scope"),
+    ("ff-step-keywords", "Keywords"),
+    ("ff-step-limits", "Limits & Review"),
+];
+
+fn platform_subtitle(plat: Platform) -> &'static str {
+    match plat {
+        Platform::Mostaql => "Fixed & recurring projects",
+        Platform::Khamsat => "Service requests",
+        Platform::Nafezly => "Freelance projects",
+        Platform::Kafiil => "Marketplace jobs",
+    }
+}
 
 fn field_input(
     key: &'static str,
@@ -27,93 +47,183 @@ fn field_input(
         .build(k)
 }
 
-/// Builds the modal Filter Profile popup form (`rune_kit::Dialog` with pinned footer).
-/// NO Delete button inside the form — Delete lives in the sidebar `⋯` menu.
-pub fn build_dialog(s: &AppState, k: &Kit, win_w: f32, win_h: f32, layer: &mut Vec<El>) {
-    if !s.filter_form_open {
-        return;
-    }
-
-    let is_new = s.draft.id == 0;
-    let title = if is_new {
-        "New filter profile"
-    } else {
-        "Edit filter profile"
+fn marketplace_card<S: 'static>(
+    plat: Platform,
+    active: bool,
+    k: &Kit,
+    on_press: impl Fn(&mut S) + 'static,
+) -> El {
+    let key = match plat {
+        Platform::Mostaql => "ff-plat-mostaql",
+        Platform::Khamsat => "ff-plat-khamsat",
+        Platform::Nafezly => "ff-plat-nafezly",
+        Platform::Kafiil => "ff-plat-kafiil",
     };
-
-    let active_toggle = row()
+    let active_border = k.alpha(accent_blue(k), 0.78);
+    let active_fill = k.alpha(accent_blue(k), if k.dark { 0.12 } else { 0.08 });
+    let card = row()
+        .key(key)
+        .role("checkbox")
+        .label(plat.display_name())
+        .w_full()
+        .min_w(0.0)
+        .px(10.0)
+        .py(5.5)
         .gap(8.0)
         .center_y()
-        .child(text("Active").font(k.ty.small).color(k.c.text_muted))
+        .radius(k.radius.md)
+        .cursor(Cursor::Pointer)
+        .border(
+            1.0,
+            if active {
+                active_border
+            } else {
+                k.c.border_muted
+            },
+        )
+        .on_press(on_press)
+        .child(platform_tile(plat, 22.0, k))
         .child(
-            Switch::new(s.draft.enabled)
-                .key("ff-enabled")
-                .label("Active")
-                .hide_label()
-                .on_toggle(|st: &mut AppState| st.draft.enabled = !st.draft.enabled)
-                .build(k),
-        );
-
-    let platform_toggles =
-        Platform::ALL
-            .into_iter()
-            .fold(row().w_full().gap(8.0).center_y(), |r, plat| {
-                let active = s.draft.platforms.contains(&plat);
-                let key = match plat {
-                    Platform::Mostaql => "ff-plat-mostaql",
-                    Platform::Khamsat => "ff-plat-khamsat",
-                    Platform::Nafezly => "ff-plat-nafezly",
-                    Platform::Kafiil => "ff-plat-kafiil",
-                };
-                r.child(
-                    el().grow(1.0).min_w(0.0).child(
-                        Button::new(plat.display_name())
-                            .leading(platform_tile(plat, 14.0, k))
-                            .variant(if active {
-                                ButtonVariant::Neutral
-                            } else {
-                                ButtonVariant::Outline
-                            })
-                            .control_size(ControlSize::Regular)
-                            .pressed(active)
-                            .help(plat.display_name())
-                            .on_press(move |st: &mut AppState| {
-                                if let Some(pos) =
-                                    st.draft.platforms.iter().position(|x| *x == plat)
-                                {
-                                    st.draft.platforms.remove(pos);
-                                } else {
-                                    st.draft.platforms.push(plat);
-                                }
-                                st.recompute_dry_run();
-                            })
-                            .build(k)
-                            .w_full()
-                            .opacity(if active { 1.0 } else { 0.48 })
-                            .key(key),
-                    ),
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(1.0)
+                .child(
+                    text(plat.display_name())
+                        .font(if active { k.ty.ui_medium } else { k.ty.ui })
+                        .color(if active {
+                            k.c.text_base
+                        } else {
+                            k.c.text_muted
+                        })
+                        .single_line(),
                 )
-            });
+                .child(
+                    text(platform_subtitle(plat))
+                        .font(k.ty.small)
+                        .color(k.c.text_faint)
+                        .single_line()
+                        .truncate(),
+                ),
+        )
+        .child(if active {
+            el().size(18.0, 18.0)
+                .radius(9.0)
+                .fill(accent_blue(k))
+                .center()
+                .a11y_hidden()
+                .child(icon(&ic::CHECK, 10.0).color(k.c.white))
+        } else {
+            el().size(18.0, 18.0).a11y_hidden()
+        });
+    k.hover_surface(
+        card,
+        if active { active_fill } else { k.c.layer_01 },
+        k.c.hover,
+        false,
+        true,
+    )
+}
+
+fn category_tile<S: 'static>(
+    cat: JobCategory,
+    active: bool,
+    k: &Kit,
+    on_press: impl Fn(&mut S) + 'static,
+) -> El {
+    let key = format!("ff-cat-{}", cat.as_str());
+    let active_border = k.alpha(accent_blue(k), 0.72);
+    let chip = row()
+        .key(key)
+        .role("checkbox")
+        .label(cat.display_name())
+        .w_full()
+        .min_w(0.0)
+        .h(28.0)
+        .px(8.0)
+        .center()
+        .radius(k.radius.sm)
+        .border(
+            1.0,
+            if active {
+                active_border
+            } else {
+                k.c.border_muted
+            },
+        )
+        .cursor(Cursor::Pointer)
+        .on_press(on_press)
+        .child(
+            text(cat.display_name())
+                .font(if active {
+                    k.ty.small_medium
+                } else {
+                    k.ty.small
+                })
+                .color(if active {
+                    k.c.text_base
+                } else {
+                    k.c.text_muted
+                })
+                .single_line()
+                .truncate(),
+        );
+    k.hover_surface(
+        chip,
+        if active { k.c.layer_03 } else { k.c.layer_01 },
+        k.c.hover,
+        false,
+        true,
+    )
+}
+
+fn build_step_scope(s: &AppState, k: &Kit) -> El {
+    let market_grid = Platform::ALL.into_iter().fold(
+        el().w_full()
+            .min_w(0.0)
+            .grid_columns(&[GridTrack::new(0.0, 1.0), GridTrack::new(0.0, 1.0)])
+            .gap(8.0),
+        |grid, plat| {
+            let active = s.draft.platforms.contains(&plat);
+            grid.child(marketplace_card(
+                plat,
+                active,
+                k,
+                move |st: &mut AppState| {
+                    if let Some(pos) = st.draft.platforms.iter().position(|x| *x == plat) {
+                        st.draft.platforms.remove(pos);
+                    } else {
+                        st.draft.platforms.push(plat);
+                    }
+                    st.recompute_dry_run();
+                },
+            ))
+        },
+    );
+
+    let project_type_seg = filter_segmented(
+        "ff-project-type",
+        &["All", "Fixed", "Recurring"],
+        &["ff-pt-all", "ff-pt-fixed", "ff-pt-recurring"],
+        s.draft.project_type_filter.index(),
+        k,
+        |st: &mut AppState, i| {
+            st.draft.project_type_filter = ProjectTypeFilter::from_index(i);
+            st.recompute_dry_run();
+        },
+    );
 
     let has_categories = !s.draft.categories.is_empty();
-    let mut categories_header = row().w_full().center_y().gap(8.0).child(
-        text("Categories")
-            .font(k.ty.small_medium)
-            .color(k.c.text_muted),
+    let mut categories_header = row().w_full().min_w(0.0).center_y().gap(8.0).child(
+        el().grow(1.0)
+            .min_w(0.0)
+            .child(filter_section_label("CATEGORIES", !has_categories, k)),
     );
-    if !has_categories {
-        categories_header = categories_header.child(
-            text("All categories")
-                .font(k.ty.small)
-                .color(k.c.text_faint),
-        );
-    }
-    categories_header = categories_header.child(spacer());
     if has_categories {
         categories_header = categories_header.child(
             Button::new("Clear")
                 .variant(ButtonVariant::GhostMuted)
-                .control_size(ControlSize::Small)
+                .control_size(ControlSize::Mini)
                 .on_press(|st: &mut AppState| {
                     st.draft.categories.clear();
                     st.recompute_dry_run();
@@ -132,35 +242,22 @@ pub fn build_dialog(s: &AppState, k: &Kit, win_w: f32, win_h: f32, layer: &mut V
                 GridTrack::new(0.0, 1.0),
                 GridTrack::new(0.0, 1.0),
             ])
-            .gap(8.0),
+            .gap(6.0),
         |grid, cat| {
             let active = s.draft.categories.contains(&cat);
-            let key = format!("ff-cat-{}", cat.as_str());
-            grid.child(
-                el().min_w(0.0).child(
-                    Button::new(cat.display_name())
-                        .variant(if active {
-                            ButtonVariant::Neutral
-                        } else {
-                            ButtonVariant::Outline
-                        })
-                        .control_size(ControlSize::Regular)
-                        .pressed(active)
-                        .help(cat.display_name())
-                        .on_press(move |st: &mut AppState| {
-                            if let Some(pos) = st.draft.categories.iter().position(|x| *x == cat) {
-                                st.draft.categories.remove(pos);
-                            } else {
-                                st.draft.categories.push(cat);
-                            }
-                            st.recompute_dry_run();
-                        })
-                        .build(k)
-                        .w_full()
-                        .opacity(if active { 1.0 } else { 0.48 })
-                        .key(key),
-                ),
-            )
+            grid.child(el().min_w(0.0).child(category_tile(
+                cat,
+                active,
+                k,
+                move |st: &mut AppState| {
+                    if let Some(pos) = st.draft.categories.iter().position(|x| *x == cat) {
+                        st.draft.categories.remove(pos);
+                    } else {
+                        st.draft.categories.push(cat);
+                    }
+                    st.recompute_dry_run();
+                },
+            )))
         },
     );
 
@@ -172,186 +269,225 @@ pub fn build_dialog(s: &AppState, k: &Kit, win_w: f32, win_h: f32, layer: &mut V
         .child(category_grid);
     if has_categories {
         categories_group = categories_group.child(
-            row()
+            col()
                 .key("ff-uncategorized-row")
                 .w_full()
-                .pt(2.0)
-                .gap(16.0)
-                .center_y()
+                .gap(4.0)
+                .child(filter_switch_card(
+                    "ff-allow-missing-category",
+                    "Include uncategorized",
+                    None,
+                    s.draft.allow_missing_category,
+                    k,
+                    |st: &mut AppState| {
+                        st.draft.allow_missing_category = !st.draft.allow_missing_category;
+                        st.recompute_dry_run();
+                    },
+                ))
                 .child(
-                    col()
-                        .gap(2.0)
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .child(
-                            text("Include uncategorized")
-                                .font(k.ty.ui_medium)
-                                .color(k.c.text_base),
-                        )
-                        .child(
-                            text("Jobs without a matched category (such as 'Other' or legacy uncategorized posts) are excluded unless enabled.")
-                                .key("ff-uncategorized-note")
-                                .font(k.ty.small)
-                                .color(k.c.text_faint)
-                                .w_full()
-                                .wrap(),
-                        ),
-                )
-                .child(
-                    Switch::new(s.draft.allow_missing_category)
-                        .key("ff-allow-missing-category")
-                        .label("Include uncategorized")
-                        .hide_label()
-                        .on_toggle(|st: &mut AppState| {
-                            st.draft.allow_missing_category = !st.draft.allow_missing_category;
-                            st.recompute_dry_run();
-                        })
-                        .build(k),
+                    text("Jobs without a matched category (such as 'Other' or legacy uncategorized posts) are excluded unless enabled.")
+                        .key("ff-uncategorized-note")
+                        .font(k.ty.small)
+                        .color(k.c.text_faint)
+                        .w_full()
+                        .wrap(),
                 ),
         );
     }
 
-    let kw_pill_k = pill_kit(k, 24.0, 10.0);
-    let kw_mode_seg = SegmentedControl::new(
-        &["Any", "All"],
-        Some(match s.draft.include_mode {
-            KeywordMode::Any => 0,
-            KeywordMode::All => 1,
-        }),
-    )
-    .key("ff-kw-mode")
-    .label("Include keyword mode")
-    .segment_key(0, "ff-mode-any")
-    .segment_key(1, "ff-mode-all")
-    .fit()
-    .on_pick(|st: &mut AppState, i: usize, _: &mut Tx| {
-        st.draft.include_mode = if i == 0 {
-            KeywordMode::Any
-        } else {
-            KeywordMode::All
-        };
-        st.recompute_dry_run();
-    })
-    .build(&kw_pill_k);
-
-    let include_group = col()
+    col()
+        .key("ff-scope-body")
         .w_full()
-        .gap(6.0)
+        .gap(8.0)
         .child(
-            row()
+            el().key("ff-name-wrap")
                 .w_full()
-                .center_y()
-                .gap(8.0)
-                .child(
-                    text("Include keywords")
-                        .font(k.ty.small_medium)
-                        .color(k.c.text_muted),
-                )
-                .child(
-                    text("Comma-separated")
-                        .font(k.ty.small)
-                        .color(k.c.text_faint),
-                )
-                .child(spacer())
-                .child(kw_mode_seg),
-        )
-        .child(
-            TextInput::new(&s.draft.include_keywords)
-                .label("Include keywords")
-                .placeholder("rust, إضافة, extension")
-                .dir(Direction::Auto)
-                .width(None)
-                .on_edit(|st: &mut AppState| &mut st.draft.include_keywords)
-                .on_change(|st: &mut AppState, _| st.recompute_dry_run())
-                .build(k)
-                .key("ff-include"),
-        );
-
-    let pt_pill_k = pill_kit(k, 26.0, 11.0);
-    let project_type_seg = SegmentedControl::new(
-        &["All", "Fixed", "Recurring"],
-        Some(s.draft.project_type_filter.index()),
-    )
-    .key("ff-project-type")
-    .label("Project type")
-    .segment_key(0, "ff-pt-all")
-    .segment_key(1, "ff-pt-fixed")
-    .segment_key(2, "ff-pt-recurring")
-    .fit()
-    .on_pick(|st: &mut AppState, i: usize, _: &mut Tx| {
-        st.draft.project_type_filter = ProjectTypeFilter::from_index(i);
-        st.recompute_dry_run();
-    })
-    .build(&pt_pill_k);
-
-    let project_type_group = col()
-        .key("ff-project-type-section")
-        .w_full()
-        .gap(6.0)
-        .child(
-            row()
-                .w_full()
-                .center_y()
-                .gap(12.0)
-                .child(
-                    text("Project type")
-                        .font(k.ty.small_medium)
-                        .color(k.c.text_muted),
-                )
-                .child(spacer())
-                .child(project_type_seg),
-        )
-        .child(
-            text("Fixed and Recurring match only Mostaql listings with a confirmed contract type.")
-                .key("ff-project-type-hint")
-                .font(k.ty.small)
-                .color(k.c.text_faint)
-                .w_full()
-                .wrap(),
-        );
-
-    let body = col()
-        .w_full()
-        .gap(16.0)
-        .child(field_input(
-            "ff-name",
-            "Profile name",
-            "Rust & Systems",
-            &s.draft.name,
-            k,
-            |st| &mut st.draft.name,
-        ))
-        .child(
-            Field::new()
-                .label("Platforms")
-                .control(platform_toggles)
-                .build(k),
-        )
-        .child(project_type_group)
-        .child(categories_group)
-        .child(include_group)
-        .child(
-            el().w_full()
                 .min_w(0.0)
-                .grid_columns(&[GridTrack::new(0.0, 1.0), GridTrack::new(0.0, 1.0)])
-                .gap(16.0)
                 .child(field_input(
-                    "ff-exclude",
-                    "Exclude keywords",
-                    "wordpress, unpaid",
-                    &s.draft.exclude_keywords,
+                    "ff-name",
+                    "Profile name",
+                    "Rust & Systems",
+                    &s.draft.name,
                     k,
-                    |st| &mut st.draft.exclude_keywords,
-                ))
-                .child(field_input(
-                    "ff-tags",
-                    "Skills / tags",
-                    "Rust, TypeScript",
-                    &s.draft.tags,
-                    k,
-                    |st| &mut st.draft.tags,
+                    |st| &mut st.draft.name,
                 )),
         )
+        .child(
+            col()
+                .key("ff-marketplaces-section")
+                .w_full()
+                .gap(5.0)
+                .child(filter_section_label("MARKETPLACES", true, k))
+                .child(market_grid),
+        )
+        .child(
+            col()
+                .key("ff-project-type-section")
+                .w_full()
+                .gap(5.0)
+                .child(filter_section_label("PROJECT TYPE", false, k))
+                .child(project_type_seg)
+                .child(
+                    text("Fixed and Recurring match only Mostaql listings with a confirmed contract type.")
+                        .key("ff-project-type-hint")
+                        .font(k.ty.small)
+                        .color(k.c.text_faint)
+                        .w_full()
+                        .wrap(),
+                ),
+        )
+        .child(categories_group)
+}
+
+fn build_step_keywords(s: &AppState, k: &Kit) -> El {
+    let kw_mode_seg = filter_segmented(
+        "ff-kw-mode",
+        &["Any", "All"],
+        &["ff-mode-any", "ff-mode-all"],
+        match s.draft.include_mode {
+            KeywordMode::Any => 0,
+            KeywordMode::All => 1,
+        },
+        k,
+        |st: &mut AppState, i| {
+            st.draft.include_mode = if i == 0 {
+                KeywordMode::Any
+            } else {
+                KeywordMode::All
+            };
+            st.recompute_dry_run();
+        },
+    );
+
+    col()
+        .w_full()
+        .gap(14.0)
+        .child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(10.0)
+                .child(el().grow(1.0).min_w(0.0).child(field_input(
+                    "ff-include",
+                    "Include keywords",
+                    "rust, إضافة, extension",
+                    &s.draft.include_keywords,
+                    k,
+                    |st| &mut st.draft.include_keywords,
+                )))
+                .child(
+                    el().w(112.0)
+                        .child(Field::new().label("Match").control(kw_mode_seg).build(k)),
+                ),
+        )
+        .child(field_input(
+            "ff-exclude",
+            "Exclude keywords",
+            "wordpress, unpaid",
+            &s.draft.exclude_keywords,
+            k,
+            |st| &mut st.draft.exclude_keywords,
+        ))
+        .child(field_input(
+            "ff-tags",
+            "Skills / tags",
+            "Rust, TypeScript",
+            &s.draft.tags,
+            k,
+            |st| &mut st.draft.tags,
+        ))
+}
+
+fn build_step_limits(s: &AppState, k: &Kit) -> El {
+    let total = s.dry_run.total_evaluated;
+    let matched = s.dry_run.matched_count;
+    let ratio = if total > 0 {
+        (matched as f32 / total as f32).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let bar_color = if matched > 0 {
+        success_color(k)
+    } else {
+        k.c.icon_faint
+    };
+
+    let mut summary_tags = Vec::<String>::new();
+    if s.draft.platforms.is_empty() {
+        summary_tags.push("All marketplaces".to_string());
+    } else {
+        let names = s
+            .draft
+            .platforms
+            .iter()
+            .map(|p| p.display_name())
+            .collect::<Vec<_>>()
+            .join(", ");
+        summary_tags.push(names);
+    }
+    if s.draft.project_type_filter != ProjectTypeFilter::All {
+        summary_tags.push(s.draft.project_type_filter.display_name().to_string());
+    }
+    if !s.draft.categories.is_empty() {
+        summary_tags.push(format!("{} categories", s.draft.categories.len()));
+    }
+    summary_tags.push(match s.draft.include_mode {
+        KeywordMode::Any => "Any keyword".to_string(),
+        KeywordMode::All => "All keywords".to_string(),
+    });
+    if !s.draft.min_budget.text.trim().is_empty() {
+        summary_tags.push(format!("≥ ${}", s.draft.min_budget.text.trim()));
+    }
+    if !s.draft.max_budget.text.trim().is_empty() {
+        summary_tags.push(format!("≤ ${}", s.draft.max_budget.text.trim()));
+    }
+    if !s.draft.max_offers.text.trim().is_empty() {
+        summary_tags.push(format!("≤ {} offers", s.draft.max_offers.text.trim()));
+    }
+
+    let tags_row = summary_tags
+        .into_iter()
+        .fold(row().w_full().min_w(0.0).gap(5.0).flex_wrap(), |r, tag| {
+            r.child(Badge::new(tag).variant(BadgeVariant::Subtle).build(k))
+        });
+
+    let preview_card = col()
+        .key("ff-preview-card")
+        .w_full()
+        .min_w(0.0)
+        .padding(12.0)
+        .gap(9.0)
+        .radius(k.radius.md)
+        .fill(k.c.layer_01)
+        .border(1.0, k.c.border_muted)
+        .child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(8.0)
+                .center_y()
+                .child(el().grow(1.0).min_w(0.0).child(filter_section_label(
+                    "LIVE MATCH PREVIEW",
+                    false,
+                    k,
+                )))
+                .child(
+                    text(format!("{matched} / {total} jobs"))
+                        .font(k.ty.ui_medium.mono())
+                        .color(if matched > 0 {
+                            success_color(k)
+                        } else {
+                            k.c.text_faint
+                        })
+                        .single_line(),
+                ),
+        )
+        .child(meter_bar(ratio, bar_color, k))
+        .child(tags_row);
+
+    col()
+        .w_full()
+        .gap(14.0)
         .child(
             el().w_full()
                 .min_w(0.0)
@@ -360,7 +496,7 @@ pub fn build_dialog(s: &AppState, k: &Kit, win_w: f32, win_h: f32, layer: &mut V
                     GridTrack::new(0.0, 1.0),
                     GridTrack::new(0.0, 1.0),
                 ])
-                .gap(12.0)
+                .gap(10.0)
                 .child(field_input(
                     "ff-min-budget",
                     "Min budget ($)",
@@ -386,54 +522,118 @@ pub fn build_dialog(s: &AppState, k: &Kit, win_w: f32, win_h: f32, layer: &mut V
                     |st| &mut st.draft.max_offers,
                 )),
         )
+        .child(filter_switch_card(
+            "ff-allow-missing-budget",
+            "Allow missing budget",
+            Some("Include listings without a stated budget"),
+            s.draft.allow_missing_budget,
+            k,
+            |st: &mut AppState| {
+                st.draft.allow_missing_budget = !st.draft.allow_missing_budget;
+                st.recompute_dry_run();
+            },
+        ))
+        .child(preview_card)
+}
+
+/// Builds the compact 3-step **New / Edit filter profile** wizard (`640px` wide) modeled after
+/// T3 Code's setup wizard, reusing Radar's OpenCode tokens and shared `theme.rs` controls.
+/// NO Delete button inside the form — Delete lives in the sidebar `⋯` menu.
+pub fn build_dialog(s: &AppState, k: &Kit, win_w: f32, win_h: f32, layer: &mut Vec<El>) {
+    if !s.filter_form_open {
+        return;
+    }
+
+    let is_new = s.draft.id == 0;
+    let step = s.filter_form_step.min(2);
+    let title = if is_new {
+        "New filter profile"
+    } else {
+        "Edit filter profile"
+    };
+
+    let active_toggle = row()
+        .gap(8.0)
+        .center_y()
+        .child(text("Active").font(k.ty.small).color(k.c.text_muted))
+        .child(
+            Switch::new(s.draft.enabled)
+                .key("ff-enabled")
+                .label("Active")
+                .hide_label()
+                .on_toggle(|st: &mut AppState| st.draft.enabled = !st.draft.enabled)
+                .build(k),
+        );
+
+    let header = col()
+        .w_full()
+        .px(18.0)
+        .pt(12.0)
+        .pb(10.0)
+        .gap(9.0)
         .child(
             row()
                 .w_full()
-                .pt(4.0)
-                .gap(16.0)
+                .gap(10.0)
                 .center_y()
                 .child(
                     col()
-                        .gap(2.0)
                         .grow(1.0)
                         .min_w(0.0)
+                        .gap(2.0)
                         .child(
-                            text("Allow missing budget")
-                                .font(k.ty.ui_medium)
-                                .color(k.c.text_base),
+                            text(title)
+                                .font(k.ty.body_medium)
+                                .color(k.c.text_base)
+                                .single_line(),
                         )
                         .child(
-                            text("Include listings without a stated budget")
+                            text("Match listings across your marketplaces in 3 quick steps.")
                                 .font(k.ty.small)
-                                .color(k.c.text_faint),
+                                .color(k.c.text_faint)
+                                .single_line(),
                         ),
                 )
+                .child(active_toggle)
                 .child(
-                    Switch::new(s.draft.allow_missing_budget)
-                        .key("ff-allow-missing-budget")
-                        .label("Allow missing budget")
-                        .hide_label()
-                        .on_toggle(|st: &mut AppState| {
-                            st.draft.allow_missing_budget = !st.draft.allow_missing_budget;
-                            st.recompute_dry_run();
-                        })
-                        .build(k),
+                    IconButton::new(&ic::CLOSE)
+                        .variant(IconButtonVariant::Ghost)
+                        .control_size(ControlSize::Regular)
+                        .label("Close filter profile")
+                        .on_press(|st: &mut AppState| st.close_filter_form())
+                        .build(k)
+                        .key("ff-close-btn"),
                 ),
-        );
+        )
+        .child(stepper_bar(
+            &WIZARD_STEPS,
+            step,
+            k,
+            |st: &mut AppState, i| st.set_filter_form_step(i),
+        ));
+
+    let step_body = match step {
+        0 => build_step_scope(s, k),
+        1 => build_step_keywords(s, k),
+        _ => build_step_limits(s, k),
+    };
 
     let match_color = if s.dry_run.matched_count > 0 {
         success_color(k)
     } else {
         k.c.icon_faint
     };
-    let footer = row()
+    let mut footer = row()
         .w_full()
+        .px(18.0)
+        .py(11.0)
         .gap(8.0)
         .center_y()
+        .fill(k.c.layer_01)
         .child(
             row()
                 .key("ff-match-indicator")
-                .gap(8.0)
+                .gap(7.0)
                 .center_y()
                 .child(status_dot(match_color, 6.0))
                 .child(
@@ -449,16 +649,50 @@ pub fn build_dialog(s: &AppState, k: &Kit, win_w: f32, win_h: f32, layer: &mut V
                     }),
                 ),
         )
-        .child(spacer())
-        .child(
+        .child(spacer());
+
+    if step == 0 {
+        footer = footer.child(
             Button::new("Cancel")
-                .variant(ButtonVariant::Neutral)
+                .variant(ButtonVariant::GhostMuted)
                 .control_size(ControlSize::Regular)
                 .on_press(|st: &mut AppState| st.close_filter_form())
                 .build(k)
                 .key("ff-cancel-btn"),
-        )
-        .child(
+        );
+    } else {
+        footer = footer.child(
+            Button::new("Back")
+                .variant(ButtonVariant::GhostMuted)
+                .control_size(ControlSize::Regular)
+                .on_press(move |st: &mut AppState| st.set_filter_form_step(step - 1))
+                .build(k)
+                .key("ff-back-btn"),
+        );
+    }
+
+    if !is_new && step < 2 {
+        footer = footer.child(
+            Button::new("Save profile")
+                .variant(ButtonVariant::Neutral)
+                .control_size(ControlSize::Regular)
+                .on_press(|st: &mut AppState| st.save_draft_profile())
+                .build(k)
+                .key("ff-save-btn"),
+        );
+    }
+
+    if step < 2 {
+        footer = footer.child(
+            Button::new("Next")
+                .variant(ButtonVariant::Contrast)
+                .control_size(ControlSize::Regular)
+                .on_press(move |st: &mut AppState| st.set_filter_form_step(step + 1))
+                .build(k)
+                .key("ff-next-btn"),
+        );
+    } else {
+        footer = footer.child(
             Button::new("Save profile")
                 .variant(ButtonVariant::Contrast)
                 .control_size(ControlSize::Regular)
@@ -466,18 +700,39 @@ pub fn build_dialog(s: &AppState, k: &Kit, win_w: f32, win_h: f32, layer: &mut V
                 .build(k)
                 .key("ff-save-btn"),
         );
+    }
 
-    let (modal_w, modal_h) = crate::ui::theme::primary_modal_size(win_w, win_h);
+    let modal_w = 640.0_f32.min((win_w - 48.0).max(0.0));
+    let modal_h = (win_h - 48.0).clamp(360.0, 588.0);
+    let shell = col()
+        .w_full()
+        .grow(1.0)
+        .min_w(0.0)
+        .min_h(0.0)
+        .child(header)
+        .child(Divider::horizontal().build(k))
+        .child(
+            col()
+                .key("ff-body-scroll")
+                .w_full()
+                .grow(1.0)
+                .min_w(0.0)
+                .min_h(0.0)
+                .scroll(rune::ScrollSpec {
+                    stick_bottom: false,
+                })
+                .child(el().w_full().min_w(0.0).px(18.0).py(10.0).child(step_body))
+                .scroll_bar(k),
+        )
+        .child(Divider::horizontal().build(k))
+        .child(footer);
+
     Dialog::new("filter-form", title)
         .open(true)
         .width(modal_w)
         .height(modal_h)
-        .body_padded(true)
-        .body_scrollable(true)
-        .header_action(active_toggle)
+        .header(false)
         .on_close(|st: &mut AppState| st.close_filter_form())
-        .child(body)
-        .footer(footer)
-        .footer_fill(k.c.layer_01)
+        .child(shell)
         .build(k, layer);
 }

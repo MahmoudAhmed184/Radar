@@ -1118,6 +1118,104 @@ pub fn filter_segmented<S: 'static>(
     )
 }
 
+/// Reusable equal-width horizontal stepper pills modeled after T3 Code's setup wizard.
+/// Active step shows an accent-tinted numbered circle; completed steps show a success checkmark.
+pub fn stepper_bar<S: 'static>(
+    steps: &[(&'static str, &'static str)],
+    active: usize,
+    k: &Kit,
+    on_step: impl Fn(&mut S, usize) + Clone + 'static,
+) -> El {
+    let active_border = k.alpha(accent_blue(k), 0.65);
+    let active_badge_bg = k.alpha(accent_blue(k), if k.dark { 0.22 } else { 0.14 });
+    let done_badge_bg = k.alpha(success_color(k), if k.dark { 0.20 } else { 0.14 });
+    steps.iter().enumerate().fold(
+        row()
+            .role("tablist")
+            .w_full()
+            .min_w(0.0)
+            .gap(7.0)
+            .center_y(),
+        |r, (i, &(key, label))| {
+            let is_active = i == active;
+            let is_done = i < active;
+            let cb = on_step.clone();
+            let badge = el()
+                .size(18.0, 18.0)
+                .radius(9.0)
+                .center()
+                .a11y_hidden()
+                .fill(if is_active {
+                    active_badge_bg
+                } else if is_done {
+                    done_badge_bg
+                } else {
+                    k.c.layer_03
+                })
+                .child(if is_done {
+                    icon(&ic::CHECK, 10.0).color(success_color(k))
+                } else {
+                    text((i + 1).to_string())
+                        .font(TextStyle::new(10.0, 620.0).lh(12.0).mono())
+                        .color(if is_active {
+                            accent_blue(k)
+                        } else {
+                            k.c.text_muted
+                        })
+                        .single_line()
+                });
+            let pill = row()
+                .key(key)
+                .role("tab")
+                .label(format!("Step {}: {label}", i + 1))
+                .grow(1.0)
+                .min_w(0.0)
+                .h(32.0)
+                .px(10.0)
+                .gap(7.0)
+                .center_y()
+                .radius(k.radius.md)
+                .cursor(Cursor::Pointer)
+                .border(
+                    1.0,
+                    if is_active {
+                        active_border
+                    } else {
+                        k.c.border_muted
+                    },
+                )
+                .on_press(move |st: &mut S| cb(st, i))
+                .child(badge)
+                .child(
+                    text(label)
+                        .font(if is_active {
+                            k.ty.small_medium
+                        } else {
+                            k.ty.small
+                        })
+                        .color(if is_active || is_done {
+                            k.c.text_base
+                        } else {
+                            k.c.text_muted
+                        })
+                        .single_line()
+                        .truncate(),
+                );
+            r.child(k.hover_surface(
+                pill,
+                if is_active {
+                    k.c.layer_03
+                } else {
+                    k.c.layer_01
+                },
+                k.c.hover,
+                false,
+                true,
+            ))
+        },
+    )
+}
+
 /// Shared auto-save status indicator reused by Inbox, Applications, and Notes editors.
 pub fn note_save_status_el<S: 'static>(
     state: crate::ui::state::NoteSaveState,

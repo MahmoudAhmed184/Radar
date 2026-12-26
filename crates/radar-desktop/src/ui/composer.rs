@@ -1,5 +1,5 @@
 use crate::ui::state::{AppState, ProposalComposerState};
-use crate::ui::theme::{pill_kit, platform_tile, primary_modal_size};
+use crate::ui::theme::{pill_kit, platform_tile};
 use radar_core::{BridgeTarget, ExecutionMode};
 use rune::{Direction, El, ScrollSpec, Tx, col, el, icon, row, spacer, text};
 use rune_kit::{
@@ -83,7 +83,7 @@ fn target_select(s: &AppState, comp: &ProposalComposerState, k: &Kit, layer: &mu
         .build(k, layer)
 }
 
-/// Unified **Propose** modal (R2 layout, sized identically to Settings & Filter profile modals):
+/// Unified **Propose** modal (compact balanced size):
 /// - Header: platform badge + `Propose` + top-right close `×`.
 /// - Job title strip (`Direction::Auto`).
 /// - Offer row: editable `Bid (USD)`, `Delivery (days)`, plain `Estimate`, and `Calculate` (Prefill formula).
@@ -96,7 +96,22 @@ pub fn build_dialog(s: &AppState, k: &Kit, win_w: f32, win_h: f32, layer: &mut V
     let Some(ref comp) = s.composer else {
         return;
     };
-    let (modal_w, modal_h) = primary_modal_size(win_w, win_h);
+    let examples_count = if comp.include_style_examples {
+        s.sent_applications
+            .iter()
+            .filter(|p| !p.is_hidden && p.body.as_deref().is_some_and(|b| !b.trim().is_empty()))
+            .count()
+            .min(6)
+    } else {
+        0
+    };
+    let modal_w = 800.0_f32.min((win_w - 48.0).max(0.0));
+    let target_h = if examples_count > 0 {
+        486.0 + (examples_count as f32 * 28.0)
+    } else {
+        490.0
+    };
+    let modal_h = target_h.min((win_h - 64.0).max(360.0));
     let pill_k = pill_kit(k, 26.0, 11.0);
 
     let title_row = row()
@@ -389,8 +404,8 @@ pub fn build_dialog(s: &AppState, k: &Kit, win_w: f32, win_h: f32, layer: &mut V
                     .placeholder(placeholder)
                     .plain()
                     .width(None)
-                    .rows(10)
-                    .max_height((modal_h - 320.0).max(160.0))
+                    .rows(if examples_count > 0 { 6 } else { 10 })
+                    .max_height((modal_h - 320.0).max(140.0))
                     .on_edit(|st: &mut AppState| {
                         &mut st
                             .composer

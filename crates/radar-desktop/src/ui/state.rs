@@ -692,6 +692,7 @@ pub struct AppState {
     pub settings_tab: SettingsTab,
     pub settings_search_input: TextEdit,
     pub filter_form_open: bool,
+    pub filter_form_step: usize,
     pub filter_form_error: Option<String>,
     pub unsaved_dialog: Option<UnsavedChangesDialog>,
     pub cmd_palette_open: bool,
@@ -984,6 +985,7 @@ impl AppState {
             settings_tab: SettingsTab::Appearance,
             settings_search_input: TextEdit::new(""),
             filter_form_open: false,
+            filter_form_step: 0,
             filter_form_error: None,
             unsaved_dialog: None,
             cmd_palette_open: false,
@@ -4417,6 +4419,7 @@ impl AppState {
 
     pub(crate) fn close_filter_form_force(&mut self) {
         self.filter_form_open = false;
+        self.filter_form_step = 0;
         self.filter_form_error = None;
         if self.engine.is_some() && !self.all_jobs_archive.is_empty() {
             self.all_jobs_archive.clear();
@@ -4435,11 +4438,16 @@ impl AppState {
         self.open_new_filter_force();
     }
 
+    pub fn set_filter_form_step(&mut self, step: usize) {
+        self.filter_form_step = step.min(2);
+    }
+
     pub(crate) fn open_new_filter_force(&mut self) {
         self.filter_menu_id = None;
         self.cmd_palette_open = false;
         self.settings_open = false;
         self.filter_form_error = None;
+        self.filter_form_step = 0;
         self.ensure_dry_run_archive_loaded();
         self.draft = ProfileDraft::from_profile(&FilterProfile::default());
         self.filter_dirty = DirtyEditor::new(self.draft.normalized_snapshot());
@@ -4462,6 +4470,7 @@ impl AppState {
         self.filter_menu_id = None;
         self.cmd_palette_open = false;
         self.filter_form_error = None;
+        self.filter_form_step = 0;
         let Some(profile) = self.profiles.iter().find(|p| p.id == id).cloned() else {
             return;
         };

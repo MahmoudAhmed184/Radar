@@ -639,6 +639,16 @@ fn main() {
                 ];
                 s.recompute_dry_run();
             }),
+            ("filter-form-step2", |s: &mut AppState| {
+                s.seed_demo_data();
+                s.open_edit_filter(1);
+                s.set_filter_form_step(1);
+            }),
+            ("filter-form-step3", |s: &mut AppState| {
+                s.seed_demo_data();
+                s.open_edit_filter(1);
+                s.set_filter_form_step(2);
+            }),
             ("cmd-palette", |s: &mut AppState| {
                 s.seed_demo_data();
                 s.cmd_palette_open = true;
