@@ -1,5 +1,7 @@
 use crate::model::Platform;
-use crate::platforms::{element_text, parse_datetime_opt, resolve_platform_url, selector};
+use crate::platforms::{
+    element_text, parse_datetime_opt, resolve_platform_url, resolve_platform_url_parsed, selector,
+};
 use crate::proposal::{ProposalRecord, ProposalStatus};
 use crate::text::{
     clean_display_text, fold_digits, normalize_text, parse_budget_details, parse_duration_days,
@@ -553,32 +555,27 @@ fn parse_mostaql_bid_row(
         .value()
         .attr("href")
         .ok_or_else(|| format!("{row_label}: missing project href"))?;
-    let project_url = resolve_platform_url(&MOSTAQL_BASE_URL, "mostaql.com", Some(href))
+    let parsed_url = resolve_platform_url_parsed(&MOSTAQL_BASE_URL, "mostaql.com", Some(href))
         .ok_or_else(|| format!("{row_label}: invalid Mostaql project URL '{href}'"))?;
-    let parsed_url = Url::parse(&project_url)
-        .map_err(|e| format!("{row_label}: invalid URL '{project_url}': {e}"))?;
-    if !parsed_url
-        .host_str()
-        .is_some_and(|h| host_matches_platform(h, "mostaql.com"))
-        || is_create_project_path(parsed_url.path())
-    {
+    let project_url = parsed_url.as_str();
+    if is_create_project_path(parsed_url.path()) {
         return Err(format!(
             "{row_label}: URL '{project_url}' is not a valid Mostaql project path"
         ));
     }
-    let external_job_id = extract_job_id_from_url(Platform::Mostaql, &project_url)
+    let external_job_id = extract_job_id_from_url(Platform::Mostaql, project_url)
         .ok_or_else(|| format!("{row_label}: could not extract job ID from '{project_url}'"))?;
     let external_bid_id = json_bid_id
         .or_else(|| extract_bid_id_from_row(row))
         .or_else(|| extract_numeric_query_param(&parsed_url, "bid"));
 
-    let title_clean = clean_display_text(&element_text(link));
+    let title_clean = element_text(link);
     let project_title = (!title_clean.is_empty()).then_some(title_clean);
 
     let raw_status = row
         .select(&STATUS_SEL)
         .next()
-        .map(|el| clean_display_text(&element_text(el)))
+        .map(element_text)
         .filter(|s| !s.is_empty());
     let status = normalize_proposal_status(raw_status.as_deref(), false);
 
@@ -608,8 +605,9 @@ fn parse_mostaql_bid_row(
     let body = row
         .select(&BID_BODY_SEL)
         .next()
-        .map(|el| clean_display_text(&element_text(el)))
+        .map(element_text)
         .filter(|s| !s.is_empty());
+    let project_url = parsed_url.into();
 
     Ok(SyncedProposal {
         external_bid_id,
@@ -847,36 +845,43 @@ pub fn parse_nafezly_offers_page(
     };
     let mut seen_keys = std::collections::HashSet::new();
 
-    // Inspect structured cards first; skip outer wrapper containers that hold multiple cards.
-    let cards: Vec<_> = scope
-        .select(&NAFEZLY_CARD_SEL)
-        .filter(|card| {
-            let link_count = card
-                .select(&NAFEZLY_PROJECT_LINK_SEL)
-                .filter_map(|a| a.value().attr("href"))
-                .filter_map(|h| resolve_platform_url(&NAFEZLY_BASE_URL, "nafezly.com", Some(h)))
-                .filter_map(|u| extract_job_id_from_url(Platform::Nafezly, &u))
-                .collect::<std::collections::HashSet<_>>()
-                .len();
-            link_count == 1
-        })
-        .collect();
-
-    for card in cards {
-        let Some(link) = card.select(&NAFEZLY_PROJECT_LINK_SEL).next() else {
+    // Inspect structured cards in a single pass; skip outer wrapper containers holding multiple distinct jobs.
+    for card in scope.select(&NAFEZLY_CARD_SEL) {
+        let mut first_link = None;
+        let mut first_parsed_url: Option<Url> = None;
+        let mut first_job_id: Option<String> = None;
+        let mut distinct_jobs = 0usize;
+        for a in card.select(&NAFEZLY_PROJECT_LINK_SEL) {
+            let Some(parsed) = resolve_platform_url_parsed(
+                &NAFEZLY_BASE_URL,
+                "nafezly.com",
+                a.value().attr("href"),
+            ) else {
+                continue;
+            };
+            let Some(jid) = extract_job_id_from_url(Platform::Nafezly, parsed.as_str()) else {
+                continue;
+            };
+            match &first_job_id {
+                None => {
+                    first_link = Some(a);
+                    first_parsed_url = Some(parsed);
+                    first_job_id = Some(jid);
+                    distinct_jobs = 1;
+                }
+                Some(prev) if prev != &jid => {
+                    distinct_jobs = 2;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        if distinct_jobs != 1 {
             continue;
-        };
-        let Some(href) = link.value().attr("href") else {
-            continue;
-        };
-        let Some(project_url) = resolve_platform_url(&NAFEZLY_BASE_URL, "nafezly.com", Some(href))
+        }
+        let (Some(link), Some(parsed_url), Some(external_job_id)) =
+            (first_link, first_parsed_url, first_job_id)
         else {
-            continue;
-        };
-        let Ok(parsed_url) = Url::parse(&project_url) else {
-            continue;
-        };
-        let Some(external_job_id) = extract_job_id_from_url(Platform::Nafezly, &project_url) else {
             continue;
         };
         let external_bid_id = extract_bid_id_from_attrs(card, &parsed_url);
@@ -884,13 +889,14 @@ pub fn parse_nafezly_offers_page(
         if !seen_keys.insert(dedup_key) {
             continue;
         }
+        let project_url: String = parsed_url.into();
 
-        let title_clean = clean_display_text(&element_text(link));
+        let title_clean = element_text(link);
         let project_title = (!title_clean.is_empty()).then_some(title_clean);
         let raw_status = card
             .select(&STATUS_SEL)
             .next()
-            .map(|el| clean_display_text(&element_text(el)))
+            .map(element_text)
             .filter(|s| !s.is_empty());
         let status = match raw_status.as_deref() {
             Some(raw) => {
@@ -1000,14 +1006,13 @@ pub fn parse_kafiil_my_bids_page(
         let Some(href) = link.value().attr("href") else {
             continue;
         };
-        let Some(project_url) = resolve_platform_url(&KAFIIL_BASE_URL, "kafiil.com", Some(href))
+        let Some(parsed_url) =
+            resolve_platform_url_parsed(&KAFIIL_BASE_URL, "kafiil.com", Some(href))
         else {
             continue;
         };
-        let Ok(parsed_url) = Url::parse(&project_url) else {
-            continue;
-        };
-        let Some(external_job_id) = extract_job_id_from_url(Platform::Kafiil, &project_url) else {
+        let Some(external_job_id) = extract_job_id_from_url(Platform::Kafiil, parsed_url.as_str())
+        else {
             continue;
         };
         let external_bid_id = card
@@ -1021,16 +1026,17 @@ pub fn parse_kafiil_my_bids_page(
         if !seen_keys.insert(dedup_key) {
             continue;
         }
+        let project_url: String = parsed_url.into();
 
         let raw_status = card
             .select(&STATUS_SEL)
             .next()
-            .map(|el| clean_display_text(&element_text(el)))
+            .map(element_text)
             .filter(|s| !s.is_empty());
         let status = normalize_proposal_status(raw_status.as_deref(), true);
 
         // Strip inline status badge text if it sits inside the title anchor (Kafiil `.name` wraps `.tag`).
-        let mut title_raw = clean_display_text(&element_text(link));
+        let mut title_raw = element_text(link);
         if let Some(ref badge) = raw_status
             && let Some(stripped) = title_raw.strip_prefix(badge.as_str())
         {
@@ -1051,7 +1057,7 @@ pub fn parse_kafiil_my_bids_page(
         let body = card
             .select(&KAFIIL_BODY_SEL)
             .filter_map(|el| {
-                let t = clean_display_text(&element_text(el));
+                let t = element_text(el);
                 (t.len() >= 10 && project_title.as_deref() != Some(t.as_str())).then_some(t)
             })
             .next();

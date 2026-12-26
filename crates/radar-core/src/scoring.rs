@@ -920,15 +920,21 @@ pub fn rolling_30d_bid_usage(
     now_utc: DateTime<Utc>,
 ) -> (usize, Option<DateTime<Utc>>) {
     let cutoff = now_utc - Duration::days(30);
-    let mut in_window: Vec<DateTime<Utc>> = proposals
+    let mut count = 0usize;
+    let mut oldest: Option<DateTime<Utc>> = None;
+    for ts in proposals
         .iter()
         .filter(|p| p.platform == platform)
         .filter_map(|p| p.submitted_at)
         .filter(|&ts| ts > cutoff && ts <= now_utc)
-        .collect();
-    in_window.sort_unstable();
-    let next_slot = in_window.first().map(|&ts| ts + Duration::days(30));
-    (in_window.len(), next_slot)
+    {
+        count += 1;
+        oldest = Some(match oldest {
+            Some(prev) => prev.min(ts),
+            None => ts,
+        });
+    }
+    (count, oldest.map(|ts| ts + Duration::days(30)))
 }
 
 /// Stage 2a sub-scores returned by the structured decision LLM.
@@ -1353,15 +1359,14 @@ pub fn lint_proposal_draft(body: &str) -> Vec<LinterFlag> {
         flags.push(LinterFlag::TooShort);
     }
 
-    let lower = trimmed.to_lowercase();
     let norm = normalize_text(trimmed);
 
-    if PLACEHOLDER_LINT_RE.is_match(&lower)
+    if PLACEHOLDER_LINT_RE.is_match(&norm)
         || trimmed.contains("{{")
         || trimmed.contains("}}")
         || trimmed.contains("[...]")
-        || trimmed.contains("[اسم العميل]")
-        || trimmed.contains("[الرابط]")
+        || norm.contains("[اسم العميل]")
+        || norm.contains("[الرابط]")
     {
         flags.push(LinterFlag::UnfilledPlaceholder);
     }
@@ -1371,19 +1376,19 @@ pub fn lint_proposal_draft(body: &str) -> Vec<LinterFlag> {
     }
 
     // Require at least 9 ASCII digits in a phone match so budget ranges or dates don't false-positive.
-    let folded = crate::text::fold_digits(trimmed);
-    if PHONE_LINT_RE.find_iter(&folded).any(|m| {
-        let digits = m.as_str().chars().filter(|c| c.is_ascii_digit()).count();
+    // `norm` already folds Eastern Arabic/Persian digits to ASCII 0-9.
+    if PHONE_LINT_RE.find_iter(&norm).any(|m| {
+        let digits = m.as_str().bytes().filter(u8::is_ascii_digit).count();
         digits >= 9
     }) {
         flags.push(LinterFlag::OffPlatformPhone);
     }
 
-    if WHATSAPP_LINT_RE.is_match(&norm) || WHATSAPP_LINT_RE.is_match(trimmed) {
+    if WHATSAPP_LINT_RE.is_match(&norm) {
         flags.push(LinterFlag::OffPlatformWhatsApp);
     }
 
-    if TELEGRAM_LINT_RE.is_match(&norm) || TELEGRAM_LINT_RE.is_match(trimmed) {
+    if TELEGRAM_LINT_RE.is_match(&norm) {
         flags.push(LinterFlag::OffPlatformTelegram);
     }
 
@@ -1498,16 +1503,12 @@ pub fn select_scoring_style_examples(
         .map(normalize_text)
         .unwrap_or_default();
 
-    let mut eligible: Vec<(&ProposalRecord, String)> = proposals
+    let mut eligible: Vec<&ProposalRecord> = proposals
         .iter()
-        .filter(|p| !p.is_hidden)
-        .filter_map(|p| {
-            let body = p.body.as_deref().map(sanitize_untrusted_text)?;
-            (!body.is_empty()).then_some((p, body))
-        })
+        .filter(|p| !p.is_hidden && p.body.as_deref().is_some_and(|b| !b.trim().is_empty()))
         .collect();
 
-    let relevance_tuple = |p: &ProposalRecord| {
+    eligible.sort_by_cached_key(|p| {
         let same_platform = p.platform == job.platform;
         let skill_overlap = p
             .skills
@@ -1527,7 +1528,7 @@ pub fn select_scoring_style_examples(
             .is_some_and(|l| l.trim().eq_ignore_ascii_case(job_lang));
         let is_won = p.outcome == Some(ProposalOutcome::Won);
         let recency = p.submitted_at.unwrap_or(p.created_at);
-        (
+        std::cmp::Reverse((
             p.is_pinned,
             is_won && (same_platform || skill_overlap > 0 || same_category),
             same_language,
@@ -1537,17 +1538,23 @@ pub fn select_scoring_style_examples(
             is_won,
             recency,
             p.id,
-        )
-    };
-
-    eligible.sort_by_key(|(a, _)| std::cmp::Reverse(relevance_tuple(a)));
+        ))
+    });
 
     let mut chosen: Vec<StyleExampleSource> = Vec::new();
     let mut used_chars = 0usize;
 
-    for (p, body) in eligible {
+    for p in eligible {
         if chosen.len() >= limit {
             break;
+        }
+        let body = p
+            .body
+            .as_deref()
+            .map(sanitize_untrusted_text)
+            .unwrap_or_default();
+        if body.is_empty() {
+            continue;
         }
         let body_chars = body.chars().count();
         if used_chars + body_chars > max_total_chars {

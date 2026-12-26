@@ -1,6 +1,7 @@
 use crate::browser_fallback::BrowserFallback;
 use crate::platforms::is_anti_bot_block;
 use crate::seams::{BoxFuture, HttpRequest, HttpResponse, HttpTransport, TransportError};
+use futures_util::StreamExt;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -108,33 +109,93 @@ impl WreqTransport {
     }
 }
 
+async fn send_and_collect(
+    builder: wreq::RequestBuilder,
+    timeout: Duration,
+) -> Result<HttpResponse, TransportError> {
+    let resp = builder.timeout(timeout).send().await.map_err(|err| {
+        if err.is_timeout() {
+            TransportError::Timeout(timeout)
+        } else {
+            TransportError::Network(err.to_string())
+        }
+    })?;
+
+    let status = resp.status().as_u16();
+    let final_url = resp.uri().to_string();
+    let mut out_headers = BTreeMap::new();
+    for (name, value) in resp.headers() {
+        if let Ok(text) = value.to_str() {
+            out_headers.insert(name.as_str().to_ascii_lowercase(), text.to_string());
+        }
+    }
+
+    if let Some(len) = resp.content_length()
+        && len as usize > crate::MAX_BODY_BYTES
+    {
+        return Err(TransportError::BodyTooLarge(len as usize));
+    }
+
+    let initial_cap = resp
+        .content_length()
+        .map(|l| (l as usize).min(crate::MAX_BODY_BYTES))
+        .unwrap_or(0);
+    let mut buf = Vec::with_capacity(initial_cap);
+    let mut stream = resp.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|err| TransportError::Network(err.to_string()))?;
+        let next_len = buf.len().saturating_add(chunk.len());
+        if next_len > crate::MAX_BODY_BYTES {
+            return Err(TransportError::BodyTooLarge(next_len));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+
+    let body = match String::from_utf8(buf) {
+        Ok(s) => s,
+        Err(err) => String::from_utf8_lossy(err.as_bytes()).into_owned(),
+    };
+
+    Ok(HttpResponse {
+        status,
+        url: final_url,
+        headers: out_headers,
+        body,
+    })
+}
+
+fn build_headers(req: &HttpRequest, include_conditional: bool) -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    if include_conditional {
+        if let Some(etag) = &req.if_none_match
+            && let Ok(val) = HeaderValue::from_str(etag)
+        {
+            headers.insert(IF_NONE_MATCH, val);
+        }
+        if let Some(lm) = &req.if_modified_since
+            && let Ok(val) = HeaderValue::from_str(lm)
+        {
+            headers.insert(IF_MODIFIED_SINCE, val);
+        }
+    }
+    for (k, v) in &req.extra_headers {
+        if let (Ok(name), Ok(val)) = (
+            HeaderName::from_bytes(k.as_bytes()),
+            HeaderValue::from_str(v),
+        ) {
+            headers.insert(name, val);
+        }
+    }
+    headers
+}
+
 impl HttpTransport for WreqTransport {
     fn get(&self, req: HttpRequest) -> BoxFuture<'_, Result<HttpResponse, TransportError>> {
         let client = self.client.clone();
         let cookie_jar = Arc::clone(&self.cookie_jar);
         let fallback = self.browser_fallback.clone();
         Box::pin(async move {
-            let mut headers = HeaderMap::new();
-
-            if let Some(etag) = req.if_none_match
-                && let Ok(val) = HeaderValue::from_str(&etag)
-            {
-                headers.insert(IF_NONE_MATCH, val);
-            }
-            if let Some(lm) = req.if_modified_since
-                && let Ok(val) = HeaderValue::from_str(&lm)
-            {
-                headers.insert(IF_MODIFIED_SINCE, val);
-            }
-            for (k, v) in req.extra_headers {
-                if let (Ok(name), Ok(val)) = (
-                    HeaderName::from_bytes(k.as_bytes()),
-                    HeaderValue::from_str(&v),
-                ) {
-                    headers.insert(name, val);
-                }
-            }
-
+            let headers = build_headers(&req, true);
             let timeout = if req.timeout.is_zero() {
                 Duration::from_secs(20)
             } else {
@@ -142,44 +203,8 @@ impl HttpTransport for WreqTransport {
             };
             let request_url = req.url;
 
-            let resp = client
-                .get(&request_url)
-                .headers(headers)
-                .timeout(timeout)
-                .send()
-                .await
-                .map_err(|err| {
-                    if err.is_timeout() {
-                        TransportError::Timeout(timeout)
-                    } else {
-                        TransportError::Network(err.to_string())
-                    }
-                })?;
-
-            let status = resp.status().as_u16();
-            let final_url = resp.uri().to_string();
-            let mut out_headers = BTreeMap::new();
-            for (name, value) in resp.headers() {
-                if let Ok(text) = value.to_str() {
-                    out_headers.insert(name.as_str().to_ascii_lowercase(), text.to_string());
-                }
-            }
-
-            let bytes = resp
-                .bytes()
-                .await
-                .map_err(|err| TransportError::Network(err.to_string()))?;
-            if bytes.len() > crate::MAX_BODY_BYTES {
-                return Err(TransportError::BodyTooLarge(bytes.len()));
-            }
-            let body = String::from_utf8_lossy(&bytes).into_owned();
-
-            let response = HttpResponse {
-                status,
-                url: final_url,
-                headers: out_headers,
-                body,
-            };
+            let response =
+                send_and_collect(client.get(&request_url).headers(headers), timeout).await?;
 
             if let Some(fallback) = &fallback
                 && is_anti_bot_block(&response)
@@ -221,63 +246,14 @@ impl HttpTransport for WreqTransport {
     fn post(&self, req: HttpRequest) -> BoxFuture<'_, Result<HttpResponse, TransportError>> {
         let client = self.client.clone();
         Box::pin(async move {
-            let mut headers = HeaderMap::new();
-            for (k, v) in req.extra_headers {
-                if let (Ok(name), Ok(val)) = (
-                    HeaderName::from_bytes(k.as_bytes()),
-                    HeaderValue::from_str(&v),
-                ) {
-                    headers.insert(name, val);
-                }
-            }
-
+            let headers = build_headers(&req, false);
             let timeout = if req.timeout.is_zero() {
                 Duration::from_secs(45)
             } else {
                 req.timeout
             };
-            let request_url = req.url;
             let body = req.body.unwrap_or_default();
-
-            let resp = client
-                .post(&request_url)
-                .headers(headers)
-                .body(body)
-                .timeout(timeout)
-                .send()
-                .await
-                .map_err(|err| {
-                    if err.is_timeout() {
-                        TransportError::Timeout(timeout)
-                    } else {
-                        TransportError::Network(err.to_string())
-                    }
-                })?;
-
-            let status = resp.status().as_u16();
-            let final_url = resp.uri().to_string();
-            let mut out_headers = BTreeMap::new();
-            for (name, value) in resp.headers() {
-                if let Ok(text) = value.to_str() {
-                    out_headers.insert(name.as_str().to_ascii_lowercase(), text.to_string());
-                }
-            }
-
-            let bytes = resp
-                .bytes()
-                .await
-                .map_err(|err| TransportError::Network(err.to_string()))?;
-            if bytes.len() > crate::MAX_BODY_BYTES {
-                return Err(TransportError::BodyTooLarge(bytes.len()));
-            }
-            let body = String::from_utf8_lossy(&bytes).into_owned();
-
-            Ok(HttpResponse {
-                status,
-                url: final_url,
-                headers: out_headers,
-                body,
-            })
+            send_and_collect(client.post(&req.url).headers(headers).body(body), timeout).await
         })
     }
 }

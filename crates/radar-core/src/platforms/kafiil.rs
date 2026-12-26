@@ -2,7 +2,8 @@ use crate::model::{
     ClientMetrics, JobDetailData, ListingStub, MetricValue, Platform, ProjectStatus,
 };
 use crate::platforms::{
-    PlatformParser, element_text, parse_datetime_opt, resolve_platform_url, selector,
+    PlatformParser, apply_parsed_budget, element_text, parse_datetime_opt, push_unique_skill,
+    resolve_platform_url, selector,
 };
 use crate::text::{
     clean_display_text, normalize_text, parse_budget_details, parse_duration_days,
@@ -72,16 +73,20 @@ impl PlatformParser for KafiilParser {
             let external_id = caps[1].to_string();
 
             // Strip inner status badge (<span class="tag">مفتوح</span>) text from title.
-            let title_parts: Vec<String> = link
-                .children()
-                .filter_map(|node| node.value().as_text().map(|t| t.to_string()))
-                .collect();
-            let raw_title = if title_parts.is_empty() {
+            let mut raw_title = String::new();
+            for node in link.children() {
+                if let Some(t) = node.value().as_text() {
+                    if !raw_title.is_empty() {
+                        raw_title.push(' ');
+                    }
+                    raw_title.push_str(t);
+                }
+            }
+            let title = if raw_title.is_empty() {
                 element_text(link)
             } else {
-                title_parts.join(" ")
+                clean_display_text(&raw_title)
             };
-            let title = clean_display_text(&raw_title);
             if title.is_empty() || !seen.insert(external_id.clone()) {
                 continue;
             }
@@ -117,10 +122,7 @@ impl PlatformParser for KafiilParser {
             let mut skills = Vec::new();
             let mut seen_skills = HashSet::new();
             for tag_el in card.select(&HASHTAG_SEL) {
-                let tag = element_text(tag_el);
-                if !tag.is_empty() && seen_skills.insert(tag.to_lowercase()) {
-                    skills.push(tag);
-                }
+                push_unique_skill(&mut skills, &mut seen_skills, element_text(tag_el));
             }
 
             let mut posted_raw = None;
@@ -137,30 +139,18 @@ impl PlatformParser for KafiilParser {
                 }
             }
 
-            jobs.push(ListingStub {
-                platform: Platform::Kafiil,
-                external_id,
-                title,
-                url,
-                excerpt,
-                budget_min: budget.min,
-                budget_max: budget.max,
-                currency: budget.currency,
-                budget_raw: budget.raw,
-                category: None,
-                skills,
-                offers_count,
-                project_type: None,
-                renew_every: None,
-                renew_raw: None,
-                duration_raw: None,
-                duration_days: None,
-                project_status,
-                client_metrics_json: metrics.to_json_if_non_empty(),
-                is_pinned: false,
-                posted_at: None,
-                posted_raw,
-            });
+            let mut stub = ListingStub::new(Platform::Kafiil, external_id, title, url);
+            stub.excerpt = excerpt;
+            stub.budget_min = budget.min;
+            stub.budget_max = budget.max;
+            stub.currency = budget.currency;
+            stub.budget_raw = budget.raw;
+            stub.skills = skills;
+            stub.offers_count = offers_count;
+            stub.project_status = project_status;
+            stub.client_metrics_json = metrics.to_json_if_non_empty();
+            stub.posted_raw = posted_raw;
+            jobs.push(stub);
         }
 
         jobs
@@ -213,16 +203,13 @@ impl PlatformParser for KafiilParser {
                     let label = normalize_text(&element_text(cells[0]));
                     let value = element_text(cells[1]);
                     if label.contains("الميزانيه") {
-                        let budget = parse_budget_details(&value);
-                        if budget.min.is_some() || budget.max.is_some() {
-                            detail.budget_min = budget.min;
-                            detail.budget_max = budget.max;
-                            detail.currency = budget.currency;
-                            detail.budget_raw = budget.raw;
-                        } else if budget.raw.is_some() {
-                            detail.currency = budget.currency;
-                            detail.budget_raw = budget.raw;
-                        }
+                        apply_parsed_budget(
+                            parse_budget_details(&value),
+                            &mut detail.budget_min,
+                            &mut detail.budget_max,
+                            &mut detail.currency,
+                            &mut detail.budget_raw,
+                        );
                     } else if label.contains("متوسط العروض") {
                         let avg = parse_budget_details(&value);
                         if let Some(amount) = avg.min.or(avg.max) {
@@ -295,10 +282,7 @@ impl PlatformParser for KafiilParser {
 
         let mut seen = HashSet::new();
         for el in doc.select(&HASHTAG_SEL) {
-            let tag = element_text(el);
-            if !tag.is_empty() && seen.insert(tag.to_lowercase()) {
-                detail.skills.push(tag);
-            }
+            push_unique_skill(&mut detail.skills, &mut seen, element_text(el));
         }
 
         for span in doc.select(&SPAN_TITLE_SEL) {

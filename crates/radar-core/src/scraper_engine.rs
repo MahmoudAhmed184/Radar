@@ -422,7 +422,7 @@ impl ScraperEngine {
     pub async fn poll_platform_with_coverage(
         &self,
         platform: Platform,
-        mut health: PlatformHealth,
+        health: PlatformHealth,
         store: &dyn ScraperStore,
         enabled: bool,
         global_paused: bool,
@@ -432,8 +432,8 @@ impl ScraperEngine {
     ) -> PollCycleResult {
         let parser = parser_for(platform);
         self.poll_with_parser(
-            parser.as_ref(),
-            &mut health,
+            parser,
+            health,
             store,
             enabled,
             global_paused,
@@ -448,7 +448,7 @@ impl ScraperEngine {
     async fn poll_with_parser(
         &self,
         parser: &dyn PlatformParser,
-        health: &mut PlatformHealth,
+        mut health: PlatformHealth,
         store: &dyn ScraperStore,
         enabled: bool,
         global_paused: bool,
@@ -464,26 +464,26 @@ impl ScraperEngine {
         if !enabled {
             health.status = HealthStatus::Disabled;
             health.last_listing_ids.clear();
-            let _ = store.save_health(health);
+            let _ = store.save_health(&health);
             return PollCycleResult {
                 platform,
                 skipped_reason: Some("disabled"),
                 inserted_jobs: Vec::new(),
                 inserted_details: Vec::new(),
-                health: health.clone(),
+                health,
                 warning: None,
                 coverage_warning: None,
             };
         }
 
         if global_paused {
-            let _ = store.save_health(health);
+            let _ = store.save_health(&health);
             return PollCycleResult {
                 platform,
                 skipped_reason: Some("global_paused"),
                 inserted_jobs: Vec::new(),
                 inserted_details: Vec::new(),
-                health: health.clone(),
+                health,
                 warning: None,
                 coverage_warning: None,
             };
@@ -491,13 +491,13 @@ impl ScraperEngine {
 
         if !is_within_cairo_window(now, window_start_eet, window_end_eet) {
             health.status = HealthStatus::Idle;
-            let _ = store.save_health(health);
+            let _ = store.save_health(&health);
             return PollCycleResult {
                 platform,
                 skipped_reason: Some("outside_window"),
                 inserted_jobs: Vec::new(),
                 inserted_details: Vec::new(),
-                health: health.clone(),
+                health,
                 warning: None,
                 coverage_warning: None,
             };
@@ -507,13 +507,13 @@ impl ScraperEngine {
             && now < backoff_until
         {
             health.status = HealthStatus::Backoff;
-            let _ = store.save_health(health);
+            let _ = store.save_health(&health);
             return PollCycleResult {
                 platform,
                 skipped_reason: Some("backoff"),
                 inserted_jobs: Vec::new(),
                 inserted_details: Vec::new(),
-                health: health.clone(),
+                health,
                 warning: None,
                 coverage_warning: None,
             };
@@ -530,13 +530,13 @@ impl ScraperEngine {
                 health.last_http_status = None;
                 health.last_error = Some(err.to_string());
                 health.status = HealthStatus::Warning;
-                let _ = store.save_health(health);
+                let _ = store.save_health(&health);
                 return PollCycleResult {
                     platform,
                     skipped_reason: None,
                     inserted_jobs: Vec::new(),
                     inserted_details: Vec::new(),
-                    health: health.clone(),
+                    health,
                     warning: None,
                     coverage_warning: None,
                 };
@@ -547,7 +547,7 @@ impl ScraperEngine {
 
         if resp.status == 304 {
             let coverage_warning =
-                evaluate_outage_gap(health, prev_status, prev_success_at, now, coverage_cfg);
+                evaluate_outage_gap(&mut health, prev_status, prev_success_at, now, coverage_cfg);
             health.last_success_at = Some(now);
             health.consecutive_http_failures = 0;
             health.backoff_until = None;
@@ -559,13 +559,13 @@ impl ScraperEngine {
             if let Some(lm) = resp.last_modified() {
                 health.last_modified = Some(lm);
             }
-            let _ = store.save_health(health);
+            let _ = store.save_health(&health);
             return PollCycleResult {
                 platform,
                 skipped_reason: None,
                 inserted_jobs: Vec::new(),
                 inserted_details: Vec::new(),
-                health: health.clone(),
+                health,
                 warning: None,
                 coverage_warning,
             };
@@ -575,20 +575,20 @@ impl ScraperEngine {
             let retry_after = resp.retry_after_secs(now);
             let status = resp.status;
             let (_, warning) = apply_detail_block_to_health(
-                health,
+                &mut health,
                 status,
                 retry_after,
                 now,
                 self.from_local_fallback,
             );
-            let _ = store.save_health(health);
+            let _ = store.save_health(&health);
             // Raw response body is dropped here.
             return PollCycleResult {
                 platform,
                 skipped_reason: None,
                 inserted_jobs: Vec::new(),
                 inserted_details: Vec::new(),
-                health: health.clone(),
+                health,
                 warning,
                 coverage_warning: None,
             };
@@ -597,13 +597,13 @@ impl ScraperEngine {
         if !(200..300).contains(&resp.status) {
             health.last_error = Some(format!("unexpected HTTP status {}", resp.status));
             health.status = HealthStatus::Warning;
-            let _ = store.save_health(health);
+            let _ = store.save_health(&health);
             return PollCycleResult {
                 platform,
                 skipped_reason: None,
                 inserted_jobs: Vec::new(),
                 inserted_details: Vec::new(),
-                health: health.clone(),
+                health,
                 warning: None,
                 coverage_warning: None,
             };
@@ -647,13 +647,13 @@ impl ScraperEngine {
             if let Some(w) = &warning {
                 warn!(platform = %platform, count = w.consecutive_count, "{}", w.message);
             }
-            let _ = store.save_health(health);
+            let _ = store.save_health(&health);
             return PollCycleResult {
                 platform,
                 skipped_reason: None,
                 inserted_jobs: Vec::new(),
                 inserted_details: Vec::new(),
-                health: health.clone(),
+                health,
                 warning,
                 coverage_warning: None,
             };
@@ -661,9 +661,9 @@ impl ScraperEngine {
 
         let current_ids = collect_non_pinned_ids(&stubs);
         let outage_warning =
-            evaluate_outage_gap(health, prev_status, prev_success_at, now, coverage_cfg);
+            evaluate_outage_gap(&mut health, prev_status, prev_success_at, now, coverage_cfg);
         let zero_overlap_warning = evaluate_zero_overlap(
-            health,
+            &mut health,
             prev_status,
             &current_ids,
             prev_success_at,
@@ -756,13 +756,13 @@ impl ScraperEngine {
             health.last_new_job_at = Some(now);
         }
 
-        let _ = store.save_health(health);
+        let _ = store.save_health(&health);
         PollCycleResult {
             platform,
             skipped_reason: None,
             inserted_jobs,
             inserted_details,
-            health: health.clone(),
+            health,
             warning: None,
             coverage_warning,
         }

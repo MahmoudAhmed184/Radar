@@ -1,6 +1,7 @@
 use crate::model::{ClientMetrics, JobDetailData, ListingStub, MetricValue, Platform, ProjectType};
 use crate::platforms::{
-    PlatformParser, element_text, parse_datetime_opt, resolve_platform_url, selector,
+    PlatformParser, apply_parsed_budget, element_text, parse_datetime_opt, push_unique_skill,
+    resolve_platform_url, selector,
 };
 use crate::text::{
     normalize_text, parse_budget_details, parse_client_joined_date, parse_duration_days,
@@ -148,22 +149,19 @@ impl PlatformParser for MostaqlParser {
                 .map(element_text)
                 .unwrap_or_default();
             let norm_label = normalize_text(&label);
-            let norm_row = normalize_text(&element_text(row));
 
             if norm_label.contains("الميزانيه")
                 || norm_label.contains("budget")
-                || (norm_label.is_empty() && norm_row.contains("الميزانيه"))
+                || (norm_label.is_empty()
+                    && normalize_text(&element_text(row)).contains("الميزانيه"))
             {
-                let budget = parse_budget_details(&value);
-                if budget.min.is_some() || budget.max.is_some() {
-                    detail.budget_min = budget.min;
-                    detail.budget_max = budget.max;
-                    detail.currency = budget.currency;
-                    detail.budget_raw = budget.raw;
-                } else if budget.raw.is_some() {
-                    detail.currency = budget.currency;
-                    detail.budget_raw = budget.raw;
-                }
+                apply_parsed_budget(
+                    parse_budget_details(&value),
+                    &mut detail.budget_min,
+                    &mut detail.budget_max,
+                    &mut detail.currency,
+                    &mut detail.budget_raw,
+                );
             } else if norm_label.contains("عدد العروض")
                 || norm_label.contains("offers")
                 || norm_label.contains("bids")
@@ -353,10 +351,7 @@ impl PlatformParser for MostaqlParser {
         // Skills / tags.
         let mut seen_skills = HashSet::new();
         for el in doc.select(&DETAIL_SKILL_SEL) {
-            let text = element_text(el);
-            if !text.is_empty() && seen_skills.insert(text.to_lowercase()) {
-                detail.skills.push(text);
-            }
+            push_unique_skill(&mut detail.skills, &mut seen_skills, element_text(el));
         }
 
         // Public Mostaql detail pages omit `عدد العروض` from `#project-meta-panel`, so derive
@@ -456,34 +451,18 @@ fn parse_row(row: ElementRef<'_>, seen: &mut HashSet<String>) -> Option<ListingS
     let mut skills = Vec::new();
     let mut seen_skills = HashSet::new();
     for el in row.select(&LIST_SKILL_SEL) {
-        let s = element_text(el);
-        if !s.is_empty() && seen_skills.insert(s.to_lowercase()) {
-            skills.push(s);
-        }
+        push_unique_skill(&mut skills, &mut seen_skills, element_text(el));
     }
 
-    Some(ListingStub {
-        platform: Platform::Mostaql,
-        external_id,
-        title,
-        url,
-        excerpt,
-        budget_min: budget.min,
-        budget_max: budget.max,
-        currency: budget.currency,
-        budget_raw: budget.raw,
-        category: None,
-        skills,
-        offers_count,
-        project_type: None,
-        renew_every: None,
-        renew_raw: None,
-        duration_raw: None,
-        duration_days: None,
-        project_status: None,
-        client_metrics_json: None,
-        is_pinned: false,
-        posted_at,
-        posted_raw,
-    })
+    let mut stub = ListingStub::new(Platform::Mostaql, external_id, title, url);
+    stub.excerpt = excerpt;
+    stub.budget_min = budget.min;
+    stub.budget_max = budget.max;
+    stub.currency = budget.currency;
+    stub.budget_raw = budget.raw;
+    stub.skills = skills;
+    stub.offers_count = offers_count;
+    stub.posted_at = posted_at;
+    stub.posted_raw = posted_raw;
+    Some(stub)
 }

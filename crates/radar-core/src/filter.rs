@@ -2,7 +2,7 @@ use crate::model::{
     DryRunReport, FilterProfile, JobCategory, KeywordMode, Platform, ProjectType,
     ProjectTypeFilter, ScrapedJob,
 };
-use crate::text::normalize_text;
+use crate::text::{normalize_text, normalize_text_into};
 
 const CAT_BUSINESS: &[JobCategory] = &[JobCategory::BusinessConsulting];
 const CAT_PROGRAMMING: &[JobCategory] = &[JobCategory::ProgrammingDevelopment];
@@ -270,7 +270,7 @@ impl CompiledProfile {
 }
 
 fn normalize_job_haystack(job: &ScrapedJob) -> String {
-    let mut raw = String::with_capacity(
+    let mut out = String::with_capacity(
         job.title.len()
             + job.description.len()
             + job.category.as_deref().map_or(0, str::len)
@@ -278,23 +278,30 @@ fn normalize_job_haystack(job: &ScrapedJob) -> String {
             + job.skills.len()
             + 4,
     );
-    raw.push_str(&job.title);
-    raw.push('\n');
-    raw.push_str(&job.description);
-    if let Some(cat) = &job.category {
-        raw.push('\n');
-        raw.push_str(cat);
+    normalize_text_into(&job.title, &mut out);
+    if !job.description.is_empty() {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        normalize_text_into(&job.description, &mut out);
     }
-    if !job.skills.is_empty() {
-        raw.push('\n');
-        for (i, skill) in job.skills.iter().enumerate() {
-            if i > 0 {
-                raw.push(' ');
+    if let Some(cat) = &job.category
+        && !cat.is_empty()
+    {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        normalize_text_into(cat, &mut out);
+    }
+    for skill in &job.skills {
+        if !skill.is_empty() {
+            if !out.is_empty() {
+                out.push(' ');
             }
-            raw.push_str(skill);
+            normalize_text_into(skill, &mut out);
         }
     }
-    normalize_text(&raw)
+    out
 }
 
 fn normalize_job_labels(job: &ScrapedJob) -> Vec<String> {

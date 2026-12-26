@@ -424,6 +424,15 @@ impl Platform {
         }
     }
 
+    pub fn host(self) -> &'static str {
+        match self {
+            Platform::Mostaql => "mostaql.com",
+            Platform::Khamsat => "khamsat.com",
+            Platform::Nafezly => "nafezly.com",
+            Platform::Kafiil => "kafiil.com",
+        }
+    }
+
     /// Whether Stage 2 detail page fetching is supported for this marketplace (#29).
     pub fn supports_detail_refresh(self) -> bool {
         matches!(
@@ -487,6 +496,35 @@ pub struct ListingStub {
     pub is_pinned: bool,
     pub posted_at: Option<DateTime<Utc>>,
     pub posted_raw: Option<String>,
+}
+
+impl ListingStub {
+    pub fn new(platform: Platform, external_id: String, title: String, url: String) -> Self {
+        Self {
+            platform,
+            external_id,
+            title,
+            url,
+            excerpt: None,
+            budget_min: None,
+            budget_max: None,
+            currency: None,
+            budget_raw: None,
+            category: None,
+            skills: Vec::new(),
+            offers_count: None,
+            project_type: None,
+            renew_every: None,
+            renew_raw: None,
+            duration_raw: None,
+            duration_days: None,
+            project_status: None,
+            client_metrics_json: None,
+            is_pinned: false,
+            posted_at: None,
+            posted_raw: None,
+        }
+    }
 }
 
 /// Full metadata extracted from a project's detail page (Stage 2).

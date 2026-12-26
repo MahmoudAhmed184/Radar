@@ -143,6 +143,7 @@ impl PlatformParser for KhamsatParser {
                     .ancestors()
                     .take(4)
                     .filter_map(scraper::ElementRef::wrap)
+                    .take_while(|anc| anc.id() != sidebar.id())
                     .any(|anc| normalize_text(&element_text(anc)).contains("تاريخ النشر"));
                 if near_publish_label {
                     sidebar_date = span
@@ -230,30 +231,12 @@ fn parse_modern_topics(doc: &Html) -> Vec<ListingStub> {
             .next()
             .and_then(|el| parse_offers_count(&element_text(el)));
 
-        jobs.push(ListingStub {
-            platform: Platform::Khamsat,
-            external_id,
-            title,
-            url,
-            excerpt: None,
-            budget_min: None,
-            budget_max: None,
-            currency: None,
-            budget_raw: None,
-            category,
-            skills: Vec::new(),
-            offers_count,
-            project_type: None,
-            renew_every: None,
-            renew_raw: None,
-            duration_raw: None,
-            duration_days: None,
-            project_status: None,
-            client_metrics_json: None,
-            is_pinned: false,
-            posted_at,
-            posted_raw,
-        });
+        let mut stub = ListingStub::new(Platform::Khamsat, external_id, title, url);
+        stub.category = category;
+        stub.offers_count = offers_count;
+        stub.posted_at = posted_at;
+        stub.posted_raw = posted_raw;
+        jobs.push(stub);
     }
 
     jobs
@@ -290,30 +273,11 @@ fn parse_legacy_forum_rows(doc: &Html) -> Vec<ListingStub> {
         });
         let posted_at = time_el.and_then(|el| parse_datetime_opt(el.value().attr("title")));
 
-        jobs.push(ListingStub {
-            platform: Platform::Khamsat,
-            external_id,
-            title,
-            url,
-            excerpt: None,
-            budget_min: None,
-            budget_max: None,
-            currency: None,
-            budget_raw: None,
-            category: Some("community_requests".to_string()),
-            skills: Vec::new(),
-            offers_count: None,
-            project_type: None,
-            renew_every: None,
-            renew_raw: None,
-            duration_raw: None,
-            duration_days: None,
-            project_status: None,
-            client_metrics_json: None,
-            is_pinned: false,
-            posted_at,
-            posted_raw,
-        });
+        let mut stub = ListingStub::new(Platform::Khamsat, external_id, title, url);
+        stub.category = Some("community_requests".to_string());
+        stub.posted_at = posted_at;
+        stub.posted_raw = posted_raw;
+        jobs.push(stub);
     }
 
     jobs

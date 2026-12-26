@@ -99,6 +99,9 @@ pub struct HttpResponse {
 
 impl HttpResponse {
     pub fn header(&self, name: &str) -> Option<&str> {
+        if !name.bytes().any(|b| b.is_ascii_uppercase()) {
+            return self.headers.get(name).map(String::as_str);
+        }
         self.headers
             .get(&name.to_ascii_lowercase())
             .map(String::as_str)

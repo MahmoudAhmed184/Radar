@@ -61,7 +61,14 @@ pub fn fold_digits(input: &str) -> String {
 /// - Lowercases and collapses whitespace runs to single ASCII space
 pub fn normalize_text(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
-    let mut prev_space = true;
+    normalize_text_into(input, &mut out);
+    out
+}
+
+/// Appends normalized text directly into `out`, optionally separated by a single space
+/// when `out` is already non-empty.
+pub(crate) fn normalize_text_into(input: &str, out: &mut String) {
+    let mut prev_space = out.is_empty() || out.ends_with(' ');
 
     for ch in input.chars() {
         match ch {
@@ -91,8 +98,12 @@ pub fn normalize_text(input: &str) -> String {
                     }
                     other => other,
                 };
-                for lc in normalized.to_lowercase() {
-                    out.push(lc);
+                if normalized.is_ascii() {
+                    out.push(normalized.to_ascii_lowercase());
+                } else {
+                    for lc in normalized.to_lowercase() {
+                        out.push(lc);
+                    }
                 }
             }
         }
@@ -101,7 +112,6 @@ pub fn normalize_text(input: &str) -> String {
     if out.ends_with(' ') {
         out.pop();
     }
-    out
 }
 
 /// Cleans extracted HTML text for display/storage while preserving Arabic/English wording
@@ -112,12 +122,6 @@ pub fn clean_display_text(input: &str) -> String {
     for ch in input.chars() {
         match ch {
             '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' => continue,
-            '\u{00A0}' => {
-                if !prev_space {
-                    out.push(' ');
-                    prev_space = true;
-                }
-            }
             c if c.is_whitespace() => {
                 if !prev_space {
                     out.push(' ');
@@ -130,7 +134,10 @@ pub fn clean_display_text(input: &str) -> String {
             }
         }
     }
-    out.trim().to_string()
+    if out.ends_with(' ') {
+        out.pop();
+    }
+    out
 }
 
 static DURATION_NUM_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -262,25 +269,66 @@ fn detect_currency(raw_folded: &str, norm: &str) -> Option<&'static str> {
 }
 
 /// Parses structured budget bounds and preserves `budget_raw` + recognized ISO currency code
-/// for non-USD budgets without ever inventing exchange rates (#24).
+/// for non-USD budgets without ever inventing exchange rates.
 pub fn parse_budget_details(raw: &str) -> ParsedBudget {
     let cleaned_raw = clean_display_text(raw);
+    if cleaned_raw.is_empty() {
+        return ParsedBudget::default();
+    }
     let norm = normalize_text(&cleaned_raw);
     if is_unlisted_budget_placeholder(&norm) {
         return ParsedBudget::default();
     }
 
-    let folded = fold_digits(&cleaned_raw).replace(',', "");
-    let lower = folded.to_lowercase();
+    // Fold digits, strip grouping commas, and lowercase ASCII in one allocation.
+    let mut lower = String::with_capacity(cleaned_raw.len());
+    for ch in cleaned_raw.chars() {
+        match ch {
+            ',' | '\u{066C}' => continue,
+            '\u{066B}' => lower.push('.'),
+            '\u{0660}'..='\u{0669}' => {
+                lower.push(char::from_u32('0' as u32 + (ch as u32 - 0x0660)).unwrap_or(ch));
+            }
+            '\u{06F0}'..='\u{06F9}' => {
+                lower.push(char::from_u32('0' as u32 + (ch as u32 - 0x06F0)).unwrap_or(ch));
+            }
+            c if c.is_ascii() => lower.push(c.to_ascii_lowercase()),
+            c => {
+                for lc in c.to_lowercase() {
+                    lower.push(lc);
+                }
+            }
+        }
+    }
     let currency = detect_currency(&lower, &norm);
 
     if currency == Some("USD") {
-        let cleaned = lower
-            .replace("us$", " ")
-            .replace('$', " ")
-            .replace("usd", " ")
-            .replace("دولارات", " ")
-            .replace("دولار", " ");
+        // Strip USD symbols/words in one pass so `$25 - $50` becomes `25 - 50` for range capture.
+        let mut cleaned = String::with_capacity(lower.len());
+        let bytes = lower.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            let rest = &lower[i..];
+            let skip = if rest.starts_with("us$") || rest.starts_with("usd") {
+                3
+            } else if rest.starts_with('$') {
+                1
+            } else if rest.starts_with("دولارات") {
+                "دولارات".len()
+            } else if rest.starts_with("دولار") {
+                "دولار".len()
+            } else {
+                0
+            };
+            if skip > 0 {
+                cleaned.push(' ');
+                i += skip;
+            } else {
+                let ch = rest.chars().next().unwrap();
+                cleaned.push(ch);
+                i += ch.len_utf8();
+            }
+        }
 
         if let Some(caps) = BUDGET_RANGE_RE.captures(&cleaned)
             && let (Ok(a), Ok(b)) = (caps[1].parse::<f64>(), caps[2].parse::<f64>())

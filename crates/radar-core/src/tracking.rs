@@ -751,44 +751,47 @@ pub fn is_soft_404_or_login_redirect(
         }
     }
 
-    let lower_body = resp.body.to_ascii_lowercase();
-    if resp.body.trim().is_empty() {
+    let body = resp.body.as_str();
+    if body.trim().is_empty() {
         return Some("empty HTTP 200 body");
     }
-    let has_soft_marker = lower_body.contains("صفحة غير موجودة")
-        || lower_body.contains("غير متاح")
-        || lower_body.contains("تم حذف المشروع")
-        || lower_body.contains("page not found")
-        || lower_body.contains("404 not found")
-        || lower_body.contains("تسجيل الدخول");
+    let has_soft_marker = [
+        "صفحة غير موجودة",
+        "غير متاح",
+        "تم حذف المشروع",
+        "page not found",
+        "404 not found",
+        "تسجيل الدخول",
+    ]
+    .iter()
+    .any(|m| crate::platforms::contains_ascii_icase(body, m));
 
-    let has_detail_marker = match platform {
-        Platform::Mostaql => {
-            lower_body.contains("projectdetailstab")
-                || lower_body.contains("project-post__body")
-                || lower_body.contains("carda__content")
-                || lower_body.contains("project-meta")
-                || lower_body.contains("معدل التوظيف")
-                || lower_body.contains("حالة المشروع")
-        }
-        Platform::Khamsat => {
-            lower_body.contains("topic-main")
-                || lower_body.contains("post-text")
-                || lower_body.contains("replace_urls")
-        }
-        Platform::Nafezly => {
-            lower_body.contains("project-body")
-                || lower_body.contains("project-details")
-                || lower_body.contains("حالة المشروع")
-                || lower_body.contains("dateposted")
-        }
-        Platform::Kafiil => {
-            lower_body.contains("project-description")
-                || lower_body.contains("project-details")
-                || lower_body.contains("متوسط العروض")
-                || lower_body.contains("مدة المشروع")
-        }
+    let detail_markers: &[&str] = match platform {
+        Platform::Mostaql => &[
+            "projectdetailstab",
+            "project-post__body",
+            "carda__content",
+            "project-meta",
+            "معدل التوظيف",
+            "حالة المشروع",
+        ],
+        Platform::Khamsat => &["topic-main", "post-text", "replace_urls"],
+        Platform::Nafezly => &[
+            "project-body",
+            "project-details",
+            "حالة المشروع",
+            "dateposted",
+        ],
+        Platform::Kafiil => &[
+            "project-description",
+            "project-details",
+            "متوسط العروض",
+            "مدة المشروع",
+        ],
     };
+    let has_detail_marker = detail_markers
+        .iter()
+        .any(|m| crate::platforms::contains_ascii_icase(body, m));
     if has_soft_marker && !has_detail_marker {
         return Some("soft-404 or login page returned HTTP 200");
     }

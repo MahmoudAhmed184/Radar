@@ -847,15 +847,14 @@ pub fn job_to_prompt_variables(job: &ScrapedJob) -> BTreeMap<String, String> {
 /// Literal `{title}` text inside a scraped description is never expanded.
 pub fn render_prompt(system_prompt: &str, template_body: &str, job: &ScrapedJob) -> RenderedPrompt {
     let raw_vars = job_to_prompt_variables(job);
-    let mut wrapped_vars = BTreeMap::new();
-    for (k, v) in &raw_vars {
-        wrapped_vars.insert(k.clone(), wrap_untrusted_field(k, v));
-    }
 
     let user = PLACEHOLDER_RE
         .replace_all(template_body, |caps: &regex::Captures<'_>| {
             let key = caps[1].to_ascii_lowercase();
-            wrapped_vars.get(&key).map(String::as_str).unwrap_or("")
+            raw_vars
+                .get(&key)
+                .map(|v| wrap_untrusted_field(&key, v))
+                .unwrap_or_default()
         })
         .into_owned();
 
@@ -1050,7 +1049,11 @@ pub fn build_bridge_prompt(rendered: &RenderedPrompt) -> BridgePromptPayload {
         format!("{trusted_header}\n\n{}", body.trim())
     };
     let original_chars = combined.chars().count();
-    let (text, was_truncated) = truncate_bridge_prompt(&combined, BRIDGE_PROMPT_MAX_CHARS);
+    let (text, was_truncated) = if original_chars <= BRIDGE_PROMPT_MAX_CHARS {
+        (combined, false)
+    } else {
+        truncate_bridge_prompt(&combined, BRIDGE_PROMPT_MAX_CHARS)
+    };
     BridgePromptPayload {
         text,
         original_chars,

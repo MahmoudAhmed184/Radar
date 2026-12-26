@@ -109,19 +109,19 @@ pub fn classify_error_category(http_status: Option<u16>, raw_error: &str) -> Err
 /// Strips secrets, auth tokens, cookies, API keys, URLs/query strings, IPv4/IPv6 addresses
 /// (including Tailscale ranges), hostnames, and filesystem paths from an error summary.
 pub fn sanitize_error_summary(raw: &str) -> String {
+    use std::borrow::Cow;
+
     struct Patterns {
         header_secret: Regex,
         bearer: Regex,
         kv_secret: Regex,
         known_key_prefix: Regex,
-        url_with_query: Regex,
         full_url: Regex,
         windows_path: Regex,
         unix_path: Regex,
         ipv6: Regex,
         ipv4: Regex,
         hostname: Regex,
-        whitespace: Regex,
     }
 
     static RE: OnceLock<Patterns> = OnceLock::new();
@@ -140,8 +140,6 @@ pub fn sanitize_error_summary(raw: &str) -> String {
             r"\b(?:AIza[0-9A-Za-z_\-]{12,}|sk-[0-9A-Za-z_\-]{12,}|gh[pousr]_[0-9A-Za-z_]{12,}|eyJ[0-9A-Za-z_\-]+\.[0-9A-Za-z_\-]+\.[0-9A-Za-z_\-]+)\b",
         )
         .expect("valid known key regex"),
-        url_with_query: Regex::new(r#"(?i)https?://[^\s"'<>?#]+\?[^\s"'<>#]*"#)
-            .expect("valid url query regex"),
         full_url: Regex::new(r#"(?i)https?://[^\s"'<>]+"#).expect("valid full url regex"),
         windows_path: Regex::new(r#"(?i)\b[a-z]:\\[^\s"'<>|]+"#).expect("valid windows path regex"),
         unix_path: Regex::new(
@@ -157,43 +155,39 @@ pub fn sanitize_error_summary(raw: &str) -> String {
             r"(?i)\b(?:[a-z0-9](?:[a-z0-9\-]{0,61}[a-z0-9])?\.)+(?:ts\.net|local|internal|lan|home|com|net|org|io|dev|app|ai|eg|uk|de|cloud|online|site|info|biz|co|me)\b(?::\d{1,5})?",
         )
         .expect("valid hostname regex"),
-        whitespace: Regex::new(r"\s+").expect("valid whitespace regex"),
     });
 
-    let mut out = raw.to_string();
-    out = p.header_secret.replace_all(&out, "[REDACTED]").into_owned();
-    out = p.bearer.replace_all(&out, "[REDACTED]").into_owned();
-    out = p.kv_secret.replace_all(&out, "[REDACTED]").into_owned();
-    out = p
-        .known_key_prefix
-        .replace_all(&out, "[REDACTED]")
-        .into_owned();
-    out = p
-        .url_with_query
-        .replace_all(&out, "[URL_REDACTED]")
-        .into_owned();
-    out = p.full_url.replace_all(&out, "[URL_REDACTED]").into_owned();
-    out = p
-        .windows_path
-        .replace_all(&out, "[PATH_REDACTED]")
-        .into_owned();
-    out = p
-        .unix_path
-        .replace_all(&out, |caps: &regex::Captures<'_>| {
-            let full = caps.get(0).map(|m| m.as_str()).unwrap_or("");
-            let path = caps.get(1).map(|m| m.as_str()).unwrap_or("");
-            let prefix = &full[..full.len().saturating_sub(path.len())];
-            format!("{prefix}[PATH_REDACTED]")
-        })
-        .into_owned();
-    out = p.ipv6.replace_all(&out, "[IP_REDACTED]").into_owned();
-    out = p.ipv4.replace_all(&out, "[IP_REDACTED]").into_owned();
-    out = p.hostname.replace_all(&out, "[HOST_REDACTED]").into_owned();
-    out = p.whitespace.replace_all(out.trim(), " ").into_owned();
+    fn apply_re<'a>(cow: Cow<'a, str>, re: &Regex, rep: &str) -> Cow<'a, str> {
+        match re.replace_all(&cow, rep) {
+            Cow::Borrowed(_) => cow,
+            Cow::Owned(s) => Cow::Owned(s),
+        }
+    }
 
+    let mut cur = Cow::Borrowed(raw);
+    cur = apply_re(cur, &p.header_secret, "[REDACTED]");
+    cur = apply_re(cur, &p.bearer, "[REDACTED]");
+    cur = apply_re(cur, &p.kv_secret, "[REDACTED]");
+    cur = apply_re(cur, &p.known_key_prefix, "[REDACTED]");
+    cur = apply_re(cur, &p.full_url, "[URL_REDACTED]");
+    cur = apply_re(cur, &p.windows_path, "[PATH_REDACTED]");
+    if let Cow::Owned(s) = p.unix_path.replace_all(&cur, |caps: &regex::Captures<'_>| {
+        let full = caps.get(0).map(|m| m.as_str()).unwrap_or("");
+        let path = caps.get(1).map(|m| m.as_str()).unwrap_or("");
+        let prefix = &full[..full.len().saturating_sub(path.len())];
+        format!("{prefix}[PATH_REDACTED]")
+    }) {
+        cur = Cow::Owned(s);
+    }
+    cur = apply_re(cur, &p.ipv6, "[IP_REDACTED]");
+    cur = apply_re(cur, &p.ipv4, "[IP_REDACTED]");
+    cur = apply_re(cur, &p.hostname, "[HOST_REDACTED]");
+
+    let out = crate::text::clean_display_text(&cur);
     if out.chars().count() > MAX_ERROR_SUMMARY_CHARS {
-        let truncated: String = out.chars().take(MAX_ERROR_SUMMARY_CHARS).collect();
-        format!("{truncated}…")
+        let mut truncated: String = out.chars().take(MAX_ERROR_SUMMARY_CHARS).collect();
+        truncated.push('…');
+        truncated
     } else {
         out
     }

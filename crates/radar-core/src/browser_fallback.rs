@@ -388,24 +388,35 @@ impl BrowserFallback {
             .spawn()
             .map_err(|err| BrowserFallbackError::Spawn(err.to_string()))?;
 
-        let mut stdout = child
+        let stdout = child
             .stdout
             .take()
             .ok_or_else(|| BrowserFallbackError::Spawn("missing stdout pipe".into()))?;
-        let mut stderr = child
+        let stderr = child
             .stderr
             .take()
             .ok_or_else(|| BrowserFallbackError::Spawn("missing stderr pipe".into()))?;
 
         let collect = async {
+            // Cap stdout at 2x MAX_BODY_BYTES + 64 KiB (accounts for JSON escaping overhead)
+            // and stderr at 64 KiB so a misbehaving child process cannot OOM a 1 GiB host.
+            const MAX_STDOUT_BYTES: u64 = (crate::MAX_BODY_BYTES as u64) * 2 + 65_536;
+            const MAX_STDERR_BYTES: u64 = 65_536;
             let mut stdout_buf = Vec::new();
             let mut stderr_buf = Vec::new();
+            let mut stdout_limited = stdout.take(MAX_STDOUT_BYTES + 1);
+            let mut stderr_limited = stderr.take(MAX_STDERR_BYTES);
             let (stdout_res, stderr_res) = tokio::join!(
-                stdout.read_to_end(&mut stdout_buf),
-                stderr.read_to_end(&mut stderr_buf),
+                stdout_limited.read_to_end(&mut stdout_buf),
+                stderr_limited.read_to_end(&mut stderr_buf),
             );
             stdout_res.map_err(|err| BrowserFallbackError::Spawn(err.to_string()))?;
             stderr_res.map_err(|err| BrowserFallbackError::Spawn(err.to_string()))?;
+            if stdout_buf.len() as u64 > MAX_STDOUT_BYTES {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                return Err(BrowserFallbackError::BodyTooLarge(stdout_buf.len()));
+            }
             let status = child
                 .wait()
                 .await
@@ -431,7 +442,7 @@ impl BrowserFallback {
             )));
         }
 
-        let cookie_jar = match tokio::fs::read_to_string(&cookie_path).await {
+        let cookie_jar = match std::fs::read_to_string(&cookie_path) {
             Ok(contents) => contents,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
             Err(err) => return Err(BrowserFallbackError::CookieJar(err.to_string())),
