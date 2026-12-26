@@ -380,13 +380,13 @@ fn close_to_tray_vs_quit_guard_behavior() {
         "CREATE TRIGGER fail_note_update BEFORE UPDATE OF notes ON jobs
          BEGIN SELECT RAISE(ABORT, 'disk full'); END;",
     );
-    live.notes_expanded = false;
+    live.note_popover_open = false;
     live.note_editor = TextEdit::new("Important note");
     live.on_note_editor_changed();
     assert!(!live.prepare_quit());
     assert_eq!(reopen_count.load(Ordering::SeqCst), 2);
     assert_eq!(live.selected_job_id, Some(j1));
-    assert!(live.notes_expanded);
+    assert!(live.note_popover_open);
     assert_eq!(live.note_save_state, NoteSaveState::SaveFailed);
     assert!(live.unsaved_dialog.is_none());
     assert!(live.toasts.entries().is_empty());
@@ -399,8 +399,8 @@ fn private_notes_debounce_600ms_blur_switch_and_failed_flush_retry() {
     rt.poll = Some(poll);
     rt.frame(0.0);
 
-    // Expand note editor and type text -> Unsaved + debounced.
-    rt.state.notes_expanded = true;
+    // Open note popover and type text -> Unsaved + debounced.
+    rt.state.note_popover_open = true;
     rt.state.note_editor = TextEdit::new("Debounced note");
     rt.state.on_note_editor_changed();
     assert_eq!(rt.state.note_save_state, NoteSaveState::Unsaved);
@@ -470,7 +470,7 @@ fn private_notes_debounce_600ms_blur_switch_and_failed_flush_retry() {
         "CREATE TRIGGER fail_note_update BEFORE UPDATE OF notes ON jobs
          BEGIN SELECT RAISE(ABORT, 'disk full'); END;",
     );
-    rt.state.notes_expanded = true;
+    rt.state.note_popover_open = true;
     rt.state.note_editor = TextEdit::new("Must not lose this");
     rt.state.on_note_editor_changed();
     rt.state.select_job(j1);
@@ -552,7 +552,7 @@ fn headless_unsaved_dialog_and_note_statuses_at_960x620_and_1280x800() {
                 ns.selected_job_id = Some(1);
                 ns.note_job_id = None;
                 ns.sync_note_editor_for_selection();
-                ns.notes_expanded = true;
+                ns.note_popover_open = true;
                 ns.note_save_state = state;
                 if state == NoteSaveState::SaveFailed {
                     ns.note_save_error = Some("SQLite locked".into());

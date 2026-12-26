@@ -115,9 +115,41 @@ pub enum TrackedAsyncOutcome {
 pub enum SidebarView {
     Inbox,
     Bookmarked,
+    Notes,
     Applications,
     Tracked,
     Analytics,
+}
+
+/// Filter tabs for the unified left-sidebar Notes view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum NotesFilterTab {
+    #[default]
+    All,
+    Jobs,
+    Sent,
+}
+
+/// Identifies a note backing item on the Notes page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum NoteEntryRef {
+    Job(i64),
+    Proposal(i64),
+}
+
+/// Projected row for the Notes page list & detail panes.
+#[derive(Debug, Clone)]
+pub struct NoteEntrySummary {
+    pub id: NoteEntryRef,
+    pub platform: Platform,
+    pub external_id: String,
+    pub title: String,
+    pub note_text: String,
+    pub is_sent: bool,
+    pub sort_ts: DateTime<Utc>,
+    pub meta_line: String,
+    pub open_url: Option<String>,
+    pub linked_job_id: Option<i64>,
 }
 
 /// Independent state backing the read-only Analytics view (#17, ADR 0001 C6/C7).
@@ -624,7 +656,14 @@ pub struct AppState {
     // Single shared private-notes editor state across Inbox, Bookmarked, and Tracked (#30).
     pub note_editor: TextEdit,
     pub note_job_id: Option<i64>,
-    pub notes_expanded: bool,
+    /// Floating sticky-note popover state in Inbox / Bookmarked / Tracked toolbar (A2).
+    pub note_popover_open: bool,
+    pub inbox_pt_select: SelectState,
+    // Dedicated Notes page state (N1/N2).
+    pub notes_tab: NotesFilterTab,
+    pub notes_search_query: TextEdit,
+    pub notes_sort_newest: bool,
+    pub selected_note_ref: Option<NoteEntryRef>,
     has_loaded_initial_jobs: bool,
 
     // Appearance
@@ -909,7 +948,12 @@ impl AppState {
             note_autosave_needs_arm: false,
             note_editor: TextEdit::new(""),
             note_job_id: None,
-            notes_expanded: false,
+            note_popover_open: false,
+            inbox_pt_select: SelectState::default(),
+            notes_tab: NotesFilterTab::All,
+            notes_search_query: TextEdit::new(""),
+            notes_sort_newest: true,
+            selected_note_ref: None,
             has_loaded_initial_jobs: false,
             theme_mode: ThemeMode::Auto,
             reduce_motion: false,
@@ -2023,9 +2067,11 @@ impl AppState {
     /// must be suppressed because a modal, dropdown menu, delete dialog, or text input is active (#21).
     pub fn should_block_single_key_shortcuts(&self) -> bool {
         self.has_open_modal()
+            || self.note_popover_open
             || self.prefill_menu_open
             || self.filter_menu_id.is_some()
             || self.search_query.focused
+            || self.notes_search_query.focused
             || self.applications_search_query.focused
             || self.inline_editor_focused
             || self.note_editor.focused
@@ -2090,6 +2136,10 @@ impl AppState {
         }
         if self.cmd_palette_open {
             self.cmd_palette_open = false;
+            return true;
+        }
+        if self.note_popover_open {
+            self.close_note_popover();
             return true;
         }
         if self.prefill_menu_open {
@@ -2257,7 +2307,7 @@ impl AppState {
         if !self.flush_active_note() {
             if let Some(note_job_id) = self.note_job_id {
                 self.selected_job_id = Some(note_job_id);
-                self.notes_expanded = true;
+                self.note_popover_open = true;
             }
             if let Some(ref reopen) = self.reopen_window {
                 reopen();
@@ -2455,12 +2505,14 @@ impl AppState {
         if !self.flush_active_note() || !self.flush_active_proposal_note() {
             return;
         }
+        self.note_popover_open = false;
         self.sidebar_view = view;
         self.flush_pending_new_jobs();
-        if view == SidebarView::Applications {
-            self.refresh_applications_search();
-        } else if view == SidebarView::Analytics {
-            self.refresh_analytics();
+        match view {
+            SidebarView::Applications => self.refresh_applications_search(),
+            SidebarView::Analytics => self.refresh_analytics(),
+            SidebarView::Notes => self.ensure_notes_selection_synced(),
+            SidebarView::Inbox | SidebarView::Bookmarked | SidebarView::Tracked => {}
         }
     }
 
@@ -2958,13 +3010,14 @@ impl AppState {
         match self.sidebar_view {
             SidebarView::Bookmarked => JobListFilter::Bookmarked,
             SidebarView::Applications => JobListFilter::Proposals,
-            SidebarView::Inbox | SidebarView::Tracked | SidebarView::Analytics => {
-                match self.inbox_tab {
-                    InboxTab::Inbox => JobListFilter::Inbox,
-                    InboxTab::Unread => JobListFilter::Unread,
-                    InboxTab::All => JobListFilter::AllVisible,
-                }
-            }
+            SidebarView::Inbox
+            | SidebarView::Notes
+            | SidebarView::Tracked
+            | SidebarView::Analytics => match self.inbox_tab {
+                InboxTab::Inbox => JobListFilter::Inbox,
+                InboxTab::Unread => JobListFilter::Unread,
+                InboxTab::All => JobListFilter::AllVisible,
+            },
         }
     }
 
@@ -2978,11 +3031,13 @@ impl AppState {
             SidebarView::Tracked => self
                 .tracked_for_job(j)
                 .is_some_and(|t| t.is_active_watch() || self.tracked_show_stopped),
-            SidebarView::Inbox | SidebarView::Analytics => match self.inbox_tab {
-                InboxTab::Inbox => !has_active_filters || j.is_matched,
-                InboxTab::Unread => !j.is_read && (!has_active_filters || j.is_matched),
-                InboxTab::All => true,
-            },
+            SidebarView::Inbox | SidebarView::Notes | SidebarView::Analytics => {
+                match self.inbox_tab {
+                    InboxTab::Inbox => !has_active_filters || j.is_matched,
+                    InboxTab::Unread => !j.is_read && (!has_active_filters || j.is_matched),
+                    InboxTab::All => true,
+                }
+            }
         };
         if !view_ok {
             return false;
@@ -3221,7 +3276,6 @@ impl AppState {
         }
         self.note_job_id = self.selected_job_id;
         let saved = self.note_job_id.and_then(|id| self.stored_note_for_job(id));
-        self.notes_expanded = saved.is_some();
         self.note_editor = TextEdit::new(saved.as_deref().unwrap_or(""));
         self.note_save_state = NoteSaveState::Clean;
         self.note_save_error = None;
@@ -3298,9 +3352,320 @@ impl AppState {
         dirty
     }
 
-    /// Toggles the collapsible Private notes section on the reading pane (#30).
-    pub fn toggle_notes_expanded(&mut self) {
-        self.notes_expanded = !self.notes_expanded;
+    /// Toggles the floating sticky-note popover on Inbox / Bookmarked / Tracked (#A2).
+    pub fn toggle_note_popover(&mut self) {
+        if self.note_popover_open {
+            self.close_note_popover();
+        } else {
+            self.sync_note_editor_for_selection();
+            self.note_popover_open = true;
+        }
+    }
+
+    /// Flushes and closes the floating sticky-note popover.
+    pub fn close_note_popover(&mut self) {
+        if self.flush_active_note() {
+            self.note_popover_open = false;
+        }
+    }
+
+    /// Builds the unified, filtered, and sorted list of note entries for the Notes page.
+    pub fn visible_note_entries(&self) -> Vec<NoteEntrySummary> {
+        let q = self.notes_search_query.text.trim().to_lowercase();
+        let mut entries = Vec::new();
+        let mut job_notes_by_id = std::collections::HashMap::new();
+
+        for job in &self.jobs {
+            if job.is_hidden {
+                continue;
+            }
+            let Some(note) = job
+                .notes
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            job_notes_by_id.insert(job.id, note.to_string());
+            if self.notes_tab == NotesFilterTab::Sent {
+                continue;
+            }
+            let budget = crate::ui::inbox::format_budget_short(job);
+            let offers = job
+                .job
+                .offers_count
+                .map(|n| format!("{n} offers"))
+                .unwrap_or_else(|| "—".to_string());
+            let hire = job
+                .job
+                .client_metrics_json
+                .as_deref()
+                .and_then(radar_core::ClientMetrics::from_json_str)
+                .and_then(|m| match m.hiring_rate {
+                    radar_core::MetricValue::Value(v) => Some(format!("{v:.0}% hire")),
+                    _ => None,
+                });
+            let mut parts = vec![budget, offers];
+            if let Some(h) = hire {
+                parts.push(h);
+            }
+            let sort_ts = job.job.posted_at.unwrap_or(job.job.scraped_at);
+            entries.push(NoteEntrySummary {
+                id: NoteEntryRef::Job(job.id),
+                platform: job.job.platform,
+                external_id: job.job.external_id.clone(),
+                title: job.job.title.clone(),
+                note_text: note.to_string(),
+                is_sent: false,
+                sort_ts,
+                meta_line: parts.join(" · "),
+                open_url: Some(job.job.url.clone()),
+                linked_job_id: Some(job.id),
+            });
+        }
+
+        if self.notes_tab != NotesFilterTab::Jobs {
+            for prop in &self.sent_applications {
+                if prop.is_hidden {
+                    continue;
+                }
+                let Some(note) = prop
+                    .notes
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    continue;
+                };
+                // Deduplicate identical synced job notes in the unified All tab.
+                if self.notes_tab == NotesFilterTab::All
+                    && let Some(jid) = prop.job_id
+                    && job_notes_by_id
+                        .get(&jid)
+                        .is_some_and(|jn| jn.trim() == note)
+                {
+                    continue;
+                }
+                let mut parts = vec!["Sent proposal".to_string()];
+                if let Some(amount) = prop.bid_amount {
+                    parts.push(format!("${amount:.0}"));
+                }
+                parts.push(prop.status.display_name().to_string());
+                entries.push(NoteEntrySummary {
+                    id: NoteEntryRef::Proposal(prop.id),
+                    platform: prop.platform,
+                    external_id: prop
+                        .external_job_id
+                        .clone()
+                        .unwrap_or_else(|| prop.id.to_string()),
+                    title: prop.project_title.clone(),
+                    note_text: note.to_string(),
+                    is_sent: true,
+                    sort_ts: prop.submitted_at.unwrap_or(prop.updated_at),
+                    meta_line: parts.join(" · "),
+                    open_url: Some(prop.project_url.clone()),
+                    linked_job_id: prop.job_id,
+                });
+            }
+        }
+
+        if !q.is_empty() {
+            entries.retain(|e| {
+                e.title.to_lowercase().contains(&q)
+                    || e.note_text.to_lowercase().contains(&q)
+                    || e.external_id.to_lowercase().contains(&q)
+                    || e.platform.display_name().to_lowercase().contains(&q)
+            });
+        }
+
+        entries.sort_by(|a, b| {
+            let ord = a.sort_ts.cmp(&b.sort_ts);
+            if self.notes_sort_newest {
+                ord.reverse()
+            } else {
+                ord
+            }
+        });
+        entries
+    }
+
+    /// Total deduplicated note count shown in the left sidebar badge.
+    pub fn notes_count(&self) -> usize {
+        let mut job_notes_by_id = std::collections::HashMap::new();
+        let mut count = 0usize;
+        for job in &self.jobs {
+            if job.is_hidden {
+                continue;
+            }
+            if let Some(note) = job
+                .notes
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                job_notes_by_id.insert(job.id, note);
+                count += 1;
+            }
+        }
+        for prop in &self.sent_applications {
+            if prop.is_hidden {
+                continue;
+            }
+            let Some(note) = prop
+                .notes
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            if prop
+                .job_id
+                .and_then(|jid| job_notes_by_id.get(&jid))
+                .is_some_and(|jn| *jn == note)
+            {
+                continue;
+            }
+            count += 1;
+        }
+        count
+    }
+
+    pub fn set_notes_tab(&mut self, tab: NotesFilterTab) {
+        if !self.flush_active_note() || !self.flush_active_proposal_note() {
+            return;
+        }
+        self.notes_tab = tab;
+        self.ensure_notes_selection_synced();
+    }
+
+    pub fn toggle_notes_sort(&mut self) {
+        self.notes_sort_newest = !self.notes_sort_newest;
+    }
+
+    pub fn clear_notes_search(&mut self) {
+        self.notes_search_query = TextEdit::new("");
+        self.ensure_notes_selection_synced();
+    }
+
+    pub fn ensure_notes_selection_synced(&mut self) {
+        let entries = self.visible_note_entries();
+        let keep = self
+            .selected_note_ref
+            .filter(|cur| entries.iter().any(|e| e.id == *cur));
+        let target = keep.or_else(|| entries.first().map(|e| e.id));
+        self.selected_note_ref = target;
+        match target {
+            Some(NoteEntryRef::Job(jid)) => {
+                self.note_job_id = Some(jid);
+                let saved = self.stored_note_for_job(jid);
+                if !self.is_note_dirty() {
+                    self.note_editor = TextEdit::new(saved.as_deref().unwrap_or(""));
+                    self.note_save_state = NoteSaveState::Clean;
+                    self.note_save_error = None;
+                }
+            }
+            Some(NoteEntryRef::Proposal(pid)) => {
+                self.proposal_note_id = Some(pid);
+                let saved = self.stored_note_for_proposal(pid);
+                if !self.is_proposal_note_dirty() {
+                    self.proposal_note_editor = TextEdit::new(saved.as_deref().unwrap_or(""));
+                    self.proposal_note_save_state = NoteSaveState::Clean;
+                    self.proposal_note_save_error = None;
+                }
+            }
+            None => {}
+        }
+    }
+
+    pub fn select_note_entry(&mut self, entry: NoteEntryRef) {
+        if self.selected_note_ref == Some(entry) {
+            return;
+        }
+        if !self.flush_active_note() || !self.flush_active_proposal_note() {
+            return;
+        }
+        self.selected_note_ref = Some(entry);
+        match entry {
+            NoteEntryRef::Job(jid) => {
+                self.note_job_id = Some(jid);
+                let saved = self.stored_note_for_job(jid);
+                self.note_editor = TextEdit::new(saved.as_deref().unwrap_or(""));
+                self.note_save_state = NoteSaveState::Clean;
+                self.note_save_error = None;
+            }
+            NoteEntryRef::Proposal(pid) => {
+                self.proposal_note_id = Some(pid);
+                let saved = self.stored_note_for_proposal(pid);
+                self.proposal_note_editor = TextEdit::new(saved.as_deref().unwrap_or(""));
+                self.proposal_note_save_state = NoteSaveState::Clean;
+                self.proposal_note_save_error = None;
+            }
+        }
+    }
+
+    pub fn delete_selected_note(&mut self) {
+        let Some(entry) = self.selected_note_ref else {
+            return;
+        };
+        match entry {
+            NoteEntryRef::Job(jid) => {
+                self.note_job_id = Some(jid);
+                self.note_editor = TextEdit::new("");
+                if self.flush_active_note() {
+                    self.push_toast("Note deleted", None);
+                }
+            }
+            NoteEntryRef::Proposal(pid) => {
+                self.proposal_note_id = Some(pid);
+                self.proposal_note_editor = TextEdit::new("");
+                if self.flush_active_proposal_note() {
+                    self.push_toast("Note deleted", None);
+                }
+            }
+        }
+        self.selected_note_ref = None;
+        self.ensure_notes_selection_synced();
+    }
+
+    pub fn open_note_source(&mut self, entry: NoteEntryRef) {
+        if !self.flush_active_note() || !self.flush_active_proposal_note() {
+            return;
+        }
+        match entry {
+            NoteEntryRef::Job(jid) => {
+                self.platform_filter = None;
+                self.inbox_tab = InboxTab::All;
+                self.sidebar_view = SidebarView::Inbox;
+                self.select_job(jid);
+            }
+            NoteEntryRef::Proposal(pid) => {
+                self.applications_tab = ApplicationsTab::Sent;
+                self.sidebar_view = SidebarView::Applications;
+                self.select_sent_proposal(pid);
+            }
+        }
+    }
+
+    pub fn open_notes_for_job(&mut self, job_id: i64) {
+        if !self.flush_active_note() {
+            return;
+        }
+        self.note_popover_open = false;
+        self.notes_tab = NotesFilterTab::All;
+        self.notes_search_query = TextEdit::new("");
+        self.sidebar_view = SidebarView::Notes;
+        if self
+            .jobs
+            .iter()
+            .any(|j| j.id == job_id && j.notes.is_some())
+        {
+            self.selected_note_ref = Some(NoteEntryRef::Job(job_id));
+            self.ensure_notes_selection_synced();
+        } else {
+            self.ensure_notes_selection_synced();
+        }
     }
 
     /// Persists the shared private-notes editor immediately to `jobs.notes` (normalized via
@@ -3391,8 +3756,11 @@ impl AppState {
     /// and clears any high-signal tracked unread badge.
     /// If flushing the active note fails, cancels the job switch so the user stays on the job.
     pub fn select_job(&mut self, job_id: i64) {
-        if self.selected_job_id != Some(job_id) && !self.flush_active_note() {
-            return;
+        if self.selected_job_id != Some(job_id) {
+            if !self.flush_active_note() {
+                return;
+            }
+            self.note_popover_open = false;
         }
         self.selected_job_id = Some(job_id);
         self.sync_note_editor_for_selection();

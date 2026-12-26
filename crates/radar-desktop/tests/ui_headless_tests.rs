@@ -1515,29 +1515,29 @@ fn detail_pane_displays_raw_category_or_uncategorized_for_missing_blank_and_lega
     );
     rt.frame(0.0);
 
-    // Categorized job displays raw platform string.
+    // Categorized job displays raw platform string in the right inspector rail.
     assert!(
-        text_inside(&rt, "inbox-meta-strip").contains("برمجة، تطوير المواقع والتطبيقات"),
+        text_inside(&rt, "inbox-inspector-rail-1").contains("برمجة، تطوير المواقع والتطبيقات"),
         "got: {}",
-        text_inside(&rt, "inbox-meta-strip")
+        text_inside(&rt, "inbox-inspector-rail-1")
     );
 
     // Legacy community_requests sentinel displays Uncategorized.
     rt.update(|st, _| st.select_job(2));
     rt.frame(0.0);
-    let strip = text_inside(&rt, "inbox-meta-strip");
-    assert!(strip.contains("Uncategorized"), "got: {strip}");
-    assert!(!strip.contains("community_requests"), "got: {strip}");
+    let rail = text_inside(&rt, "inbox-inspector-rail-2");
+    assert!(rail.contains("Uncategorized"), "got: {rail}");
+    assert!(!rail.contains("community_requests"), "got: {rail}");
 
     // Blank category displays Uncategorized.
     rt.update(|st, _| st.select_job(5));
     rt.frame(0.0);
-    assert!(text_inside(&rt, "inbox-meta-strip").contains("Uncategorized"));
+    assert!(text_inside(&rt, "inbox-inspector-rail-5").contains("Uncategorized"));
 
     // None category displays Uncategorized.
     rt.update(|st, _| st.select_job(6));
     rt.frame(0.0);
-    assert!(text_inside(&rt, "inbox-meta-strip").contains("Uncategorized"));
+    assert!(text_inside(&rt, "inbox-inspector-rail-6").contains("Uncategorized"));
 }
 
 #[test]
@@ -1915,17 +1915,19 @@ fn inbox_and_filter_dialog_render_recurring_badge_budget_raw_raw_timestamp_and_h
     assert!(text_inside(&rt, "inbox-meta-strip").contains("10 أيام"));
     assert!(text_inside(&rt, "inbox-meta-strip").contains("1500 ريال"));
 
-    // Inbox project-type filter bar filters strictly.
-    assert!(has_elem(&rt, "inbox-pt-all"));
-    assert!(has_elem(&rt, "inbox-pt-fixed"));
-    assert!(has_elem(&rt, "inbox-pt-recurring"));
-    tap(&mut rt, "inbox-pt-recurring");
+    // Inbox project-type inline dropdown filters strictly.
+    assert!(has_elem(&rt, "inbox-project-type-trigger"));
+    assert!(!has_elem(&rt, "inbox-pt-all"));
+    rt.update(|st, _| st.set_project_type_filter(radar_core::ProjectTypeFilter::Recurring));
+    rt.frame(0.0);
     assert!(has_elem(&rt, "job-row-10"));
     assert!(!has_elem(&rt, "job-row-11"));
-    tap(&mut rt, "inbox-pt-fixed");
+    rt.update(|st, _| st.set_project_type_filter(radar_core::ProjectTypeFilter::Fixed));
+    rt.frame(0.0);
     assert!(!has_elem(&rt, "job-row-10"));
     assert!(has_elem(&rt, "job-row-11"));
-    tap(&mut rt, "inbox-pt-all");
+    rt.update(|st, _| st.set_project_type_filter(radar_core::ProjectTypeFilter::All));
+    rt.frame(0.0);
 
     // Filter profile dialog displays Project type selector and hint.
     tap(&mut rt, "btn-new-filter");
@@ -2795,20 +2797,21 @@ fn private_notes_shared_editor_inbox_and_bookmarked_rtl_ltr() {
     // Card indicator appears only on job 3 (which has a saved note).
     assert!(rt.find("job-note-indicator-1").is_none());
     assert!(rt.find("job-note-indicator-3").is_some());
-    // Private notes collapsible starts collapsed for job 1 (no note).
-    assert!(rt.find("detail-private-notes").is_some());
-    assert!(rt.find("detail-private-notes-toggle-trigger").is_some());
-    assert!(!rt.state.notes_expanded);
+    // Toolbar sticky-note icon starts closed for job 1 (no bottom notes bar on Inbox).
+    assert!(rt.find("detail-note-btn").is_some());
+    assert!(rt.find("detail-private-notes").is_none());
+    assert!(!rt.state.note_popover_open);
 
-    // Expanding shows the RTL/LTR editor.
-    let (tx, ty) = rt.find("detail-private-notes-toggle-trigger").unwrap();
+    // Clicking the note icon opens the floating popover with the RTL/LTR editor and View all notes link.
+    let (tx, ty) = rt.find("detail-note-btn").unwrap();
     rt.pointer_down(tx, ty);
     rt.pointer_up(tx, ty);
     for _ in 0..4 {
         rt.frame(1.0 / 60.0);
     }
-    assert!(rt.state.notes_expanded);
+    assert!(rt.state.note_popover_open);
     assert!(rt.find("detail-private-notes-input").is_some());
+    assert!(rt.find("detail-view-all-notes-btn").is_some());
 
     // Editing marks Unsaved; switching to Bookmarked flushes the note and loads job 3's note
     // into the SAME shared `note_editor` buffer (zero duplicate per-view note state).
@@ -2834,8 +2837,21 @@ fn private_notes_shared_editor_inbox_and_bookmarked_rtl_ltr() {
     assert_eq!(rt.state.selected_job_id, Some(3));
     assert_eq!(rt.state.note_job_id, Some(3));
     assert_eq!(rt.state.note_editor.text, "ملاحظة محفوظة مسبقا");
-    assert!(rt.state.notes_expanded);
+    assert!(!rt.state.note_popover_open);
     assert!(rt.find("job-note-indicator-3").is_some());
+
+    // Sidebar Notes page lists saved notes cleanly with NO Propose button.
+    rt.update(|s, _| s.open_notes_for_job(3));
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert_eq!(rt.state.sidebar_view, SidebarView::Notes);
+    assert!(rt.find("view-notes").is_some());
+    assert!(rt.find("notes-page-editor").is_some());
+    assert!(rt.find("notes-open-source-btn").is_some());
+    assert!(rt.find("propose-btn").is_none());
+    rt.update(|s, _| s.set_sidebar_view(SidebarView::Bookmarked));
+    rt.frame(1.0 / 60.0);
 
     // Updating job 3's note updates linked `sent_applications` in memory too.
     rt.update(|s, _| {

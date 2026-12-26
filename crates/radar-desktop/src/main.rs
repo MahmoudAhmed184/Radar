@@ -278,7 +278,7 @@ fn main() {
                 s.selected_job_id = Some(1);
                 s.note_job_id = None;
                 s.sync_note_editor_for_selection();
-                s.notes_expanded = true;
+                s.note_popover_open = true;
             }),
             ("inbox-notes-light", |s: &mut AppState| {
                 s.seed_demo_data();
@@ -293,7 +293,46 @@ fn main() {
                 s.selected_job_id = Some(1);
                 s.note_job_id = None;
                 s.sync_note_editor_for_selection();
-                s.notes_expanded = true;
+                s.note_popover_open = true;
+            }),
+            ("notes", |s: &mut AppState| {
+                s.seed_demo_data();
+                if let Some(j) = s.jobs.iter_mut().find(|j| j.id == 1) {
+                    j.notes = Some("Ask client if cPanel SSH access is available before quoting cleanup.\n\nGood quick win — cap scope to audit + backup first.".to_string());
+                }
+                if let Some(j) = s.jobs.iter_mut().find(|j| j.id == 3) {
+                    j.notes =
+                        Some("Budget confirmed at $450. Reuse REST sync template.".to_string());
+                }
+                if let Some(p) = s.sent_applications.first_mut() {
+                    p.notes =
+                        Some("Followed up after 24h — waiting for milestone approval.".to_string());
+                }
+                s.note_job_id = None;
+                s.proposal_note_id = None;
+                s.sync_note_editor_for_selection();
+                s.sync_proposal_note_editor_for_selection();
+                s.set_sidebar_view(radar_desktop::ui::state::SidebarView::Notes);
+            }),
+            ("notes-light", |s: &mut AppState| {
+                s.seed_demo_data();
+                s.theme_mode = ThemeMode::Light;
+                if let Some(j) = s.jobs.iter_mut().find(|j| j.id == 1) {
+                    j.notes = Some("Ask client if cPanel SSH access is available before quoting cleanup.\n\nGood quick win — cap scope to audit + backup first.".to_string());
+                }
+                if let Some(j) = s.jobs.iter_mut().find(|j| j.id == 3) {
+                    j.notes =
+                        Some("Budget confirmed at $450. Reuse REST sync template.".to_string());
+                }
+                if let Some(p) = s.sent_applications.first_mut() {
+                    p.notes =
+                        Some("Followed up after 24h — waiting for milestone approval.".to_string());
+                }
+                s.note_job_id = None;
+                s.proposal_note_id = None;
+                s.sync_note_editor_for_selection();
+                s.sync_proposal_note_editor_for_selection();
+                s.set_sidebar_view(radar_desktop::ui::state::SidebarView::Notes);
             }),
             ("bookmarked-notes", |s: &mut AppState| {
                 s.seed_demo_data();
@@ -305,7 +344,7 @@ fn main() {
                 s.selected_job_id = Some(3);
                 s.note_job_id = None;
                 s.sync_note_editor_for_selection();
-                s.notes_expanded = true;
+                s.note_popover_open = true;
             }),
             ("bookmarked-notes-light", |s: &mut AppState| {
                 s.seed_demo_data();
@@ -318,7 +357,7 @@ fn main() {
                 s.selected_job_id = Some(3);
                 s.note_job_id = None;
                 s.sync_note_editor_for_selection();
-                s.notes_expanded = true;
+                s.note_popover_open = true;
             }),
             ("unsaved-changes", |s: &mut AppState| {
                 s.seed_demo_data();
@@ -338,7 +377,7 @@ fn main() {
                 s.selected_job_id = Some(1);
                 s.note_job_id = None;
                 s.sync_note_editor_for_selection();
-                s.notes_expanded = true;
+                s.note_popover_open = true;
                 s.note_editor = rune::TextEdit::new("Drafting follow-up question for client…");
                 s.on_note_editor_changed();
             }),
@@ -347,7 +386,7 @@ fn main() {
                 s.selected_job_id = Some(1);
                 s.note_job_id = None;
                 s.sync_note_editor_for_selection();
-                s.notes_expanded = true;
+                s.note_popover_open = true;
                 s.note_editor = rune::TextEdit::new("Saving note update…");
                 s.note_save_state = radar_desktop::ui::state::NoteSaveState::Saving;
             }),
@@ -356,7 +395,7 @@ fn main() {
                 s.selected_job_id = Some(1);
                 s.note_job_id = None;
                 s.sync_note_editor_for_selection();
-                s.notes_expanded = true;
+                s.note_popover_open = true;
                 s.note_editor = rune::TextEdit::new("Ask client about WASM bundle size target.");
                 s.note_save_state = radar_desktop::ui::state::NoteSaveState::Saved;
             }),
@@ -365,7 +404,7 @@ fn main() {
                 s.selected_job_id = Some(1);
                 s.note_job_id = None;
                 s.sync_note_editor_for_selection();
-                s.notes_expanded = true;
+                s.note_popover_open = true;
                 s.note_editor = rune::TextEdit::new("Unsaved note after storage error.");
                 s.note_save_state = radar_desktop::ui::state::NoteSaveState::SaveFailed;
                 s.note_save_error = Some("SQLite database is locked".into());
@@ -376,7 +415,7 @@ fn main() {
                 s.selected_job_id = Some(1);
                 s.note_job_id = None;
                 s.sync_note_editor_for_selection();
-                s.notes_expanded = true;
+                s.note_popover_open = true;
                 s.note_editor = rune::TextEdit::new("Unsaved note after storage error.");
                 s.note_save_state = radar_desktop::ui::state::NoteSaveState::SaveFailed;
                 s.note_save_error = Some("SQLite database is locked".into());

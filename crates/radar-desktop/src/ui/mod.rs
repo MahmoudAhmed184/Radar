@@ -4,6 +4,7 @@ pub mod applications;
 pub mod composer;
 pub mod filters;
 pub mod inbox;
+pub mod notes;
 pub mod prefill;
 pub mod scoring_actions;
 pub mod settings;
@@ -96,6 +97,22 @@ pub fn handle_shortcut_key(s: &mut AppState, ev: &KeyEvent) -> bool {
         Key::Text(ch) if ch.eq_ignore_ascii_case("o") => {
             s.open_selected_job();
             true
+        }
+        Key::Text(ch) if ch.eq_ignore_ascii_case("n") => {
+            if ev.mods.shift {
+                return false;
+            }
+            if !matches!(
+                s.sidebar_view,
+                SidebarView::Inbox | SidebarView::Bookmarked | SidebarView::Tracked
+            ) {
+                return false;
+            }
+            if s.selected_job_id.is_some() {
+                s.toggle_note_popover();
+                return true;
+            }
+            false
         }
         _ => false,
     }
@@ -295,6 +312,16 @@ fn build_command_palette(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
             action: |st| {
                 st.cmd_palette_open = false;
                 st.set_sidebar_view(SidebarView::Bookmarked);
+            },
+        },
+        CmdEntry {
+            key: "cmd-go-notes",
+            label: "Go to Notes",
+            glyph: &ic::FILE_DOCUMENT,
+            keys: &["G", "N"],
+            action: |st| {
+                st.cmd_palette_open = false;
+                st.set_sidebar_view(SidebarView::Notes);
             },
         },
         CmdEntry {
@@ -536,6 +563,17 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         .on_select(|st: &mut AppState, _| {
             st.set_sidebar_view(SidebarView::Bookmarked);
         });
+
+    let notes_count = s.notes_count();
+    let mut notes_row = SidebarRow::new("Notes")
+        .icon(&ic::FILE_DOCUMENT)
+        .selected(s.sidebar_view == SidebarView::Notes)
+        .on_select(|st: &mut AppState, _| {
+            st.set_sidebar_view(SidebarView::Notes);
+        });
+    if notes_count > 0 {
+        notes_row = notes_row.status(count_badge(notes_count));
+    }
 
     let applications_row = SidebarRow::new("Applications")
         .icon(&ic::CIRCLE_CHECK)
@@ -861,6 +899,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     let sidebar = sidebar_builder
         .child(inbox_row.build(k).key("nav-inbox"))
         .child(bookmarked_row.build(k).key("nav-bookmarked"))
+        .child(notes_row.build(k).key("nav-notes"))
         .child(applications_row.build(k).key("nav-applications"))
         .child(tracked_row.build(k).key("nav-tracked"))
         .child(analytics_row.build(k).key("nav-analytics"))
@@ -877,6 +916,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     };
 
     let workspace = match s.sidebar_view {
+        SidebarView::Notes => notes::view(s, cx, k, compact),
         SidebarView::Applications => applications::view(s, cx, k, compact, &mut layer),
         SidebarView::Analytics => analytics::view(s, k, compact, &mut layer),
         SidebarView::Inbox | SidebarView::Bookmarked | SidebarView::Tracked => {

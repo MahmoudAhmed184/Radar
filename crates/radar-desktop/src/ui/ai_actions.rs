@@ -1309,9 +1309,6 @@ impl AppState {
                 )
             {
                 self.note_editor = TextEdit::new(saved.as_deref().unwrap_or(""));
-                if saved.is_some() {
-                    self.notes_expanded = true;
-                }
             }
         }
         self.proposal_note_save_error = None;
