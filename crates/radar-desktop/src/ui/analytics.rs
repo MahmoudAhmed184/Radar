@@ -229,7 +229,7 @@ fn build_top_bar(
     k: &Kit,
     layer: &mut Vec<El>,
 ) -> El {
-    let profile_count = report.map(|r| r.profiles.len());
+    let profile_count = report.map(|r| r.profiles.len().to_string());
     let tabs = row()
         .gap(6.0)
         .center_y()

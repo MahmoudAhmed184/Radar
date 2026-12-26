@@ -1,5 +1,7 @@
 use crate::engine::DetailRefreshRoute;
-use crate::ui::state::{AppState, InboxTab, LIST_AT_TOP_THRESHOLD_PX, NoteSaveState, SidebarView};
+use crate::ui::state::{
+    AppState, InboxTab, LIST_AT_TOP_THRESHOLD_PX, NoteSaveState, SidebarView, TrackedTab,
+};
 use crate::ui::theme::{
     CardActionSpec, DETAIL_TITLE, accent_amber, accent_blue, accent_orange, bookmark_icon,
     card_action_btn, danger_color, empty_state, filter_menu_item, filter_menu_trigger, kpi_cell,
@@ -592,7 +594,7 @@ pub fn view(
             .child(tab_pill(
                 "tab-inbox",
                 "Inbox",
-                Some(all_count),
+                Some(all_count.to_string()),
                 s.inbox_tab == InboxTab::Inbox,
                 k,
                 |st: &mut AppState| st.set_inbox_tab(InboxTab::Inbox),
@@ -600,41 +602,41 @@ pub fn view(
             .child(tab_pill(
                 "tab-unread",
                 "Unread",
-                Some(unread_count),
+                Some(unread_count.to_string()),
                 s.inbox_tab == InboxTab::Unread,
                 k,
                 |st: &mut AppState| st.set_inbox_tab(InboxTab::Unread),
             ));
         list_top = list_top.child(pills);
     } else if s.sidebar_view == SidebarView::Tracked {
-        let stopped_count = s.stopped_tracked_count();
-        let stopped_toggle = tab_pill(
-            "tracked-show-stopped",
-            if s.tracked_show_stopped {
-                "Hide stopped"
-            } else {
-                "Show stopped"
-            },
-            Some(stopped_count),
-            s.tracked_show_stopped,
-            k,
-            |st: &mut AppState| st.toggle_tracked_show_stopped(),
-        );
-        let active_badge = Badge::new(format!(
-            "{}/{} active",
+        let active_badge = format!(
+            "{}/{}",
             s.active_tracked_count(),
             radar_core::TRACKED_ACTIVE_HARD_CAP
-        ))
-        .variant(BadgeVariant::Subtle)
-        .mono()
-        .build(k);
+        );
+        let stopped_badge = s.stopped_tracked_count().to_string();
         list_top = list_top.child(
             row()
+                .key("tracked-pills")
                 .w_full()
                 .gap(6.0)
                 .center_y()
-                .child(active_badge)
-                .child(stopped_toggle),
+                .child(tab_pill(
+                    "tracked-tab-active",
+                    "Active",
+                    Some(active_badge),
+                    s.tracked_tab == TrackedTab::Active,
+                    k,
+                    |st: &mut AppState| st.set_tracked_tab(TrackedTab::Active),
+                ))
+                .child(tab_pill(
+                    "tracked-tab-stopped",
+                    "Stopped",
+                    Some(stopped_badge),
+                    s.tracked_tab == TrackedTab::Stopped,
+                    k,
+                    |st: &mut AppState| st.set_tracked_tab(TrackedTab::Stopped),
+                )),
         );
     }
 
@@ -678,11 +680,18 @@ pub fn view(
                     "No bookmarked jobs",
                     "Bookmark a listing to save it here.",
                 ),
-                SidebarView::Tracked => (
-                    track_icon(false),
-                    "No tracked projects",
-                    "Click Track on any job to monitor client activity and status changes.",
-                ),
+                SidebarView::Tracked => match s.tracked_tab {
+                    TrackedTab::Active => (
+                        track_icon(false),
+                        "No active tracked jobs",
+                        "Click Track on any job to monitor client activity and status changes.",
+                    ),
+                    TrackedTab::Stopped => (
+                        track_icon(false),
+                        "No stopped watches",
+                        "Untracked, closed, or completed watches will appear here.",
+                    ),
+                },
                 SidebarView::Notes | SidebarView::Applications | SidebarView::Analytics => {
                     unreachable!("Notes, Applications, and Analytics routed to dedicated views")
                 }

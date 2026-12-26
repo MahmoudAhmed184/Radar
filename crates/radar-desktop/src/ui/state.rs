@@ -267,6 +267,14 @@ pub enum InboxTab {
     Unread,
 }
 
+/// Filter pills displayed directly under search on the Tracked view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TrackedTab {
+    #[default]
+    Active,
+    Stopped,
+}
+
 /// Two tabs inside the unified Applications sidebar view (`ADR 0001` C9).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ApplicationsTab {
@@ -728,7 +736,7 @@ pub struct AppState {
     // Project tracking state (#18)
     pub tracked_jobs: BTreeMap<String, TrackedJob>,
     pub tracked_events: BTreeMap<String, Vec<TrackedEvent>>,
-    pub tracked_show_stopped: bool,
+    pub tracked_tab: TrackedTab,
     pub checking_tracked_keys: BTreeSet<String>,
     tracked_async_results: Arc<Mutex<Vec<TrackedAsyncOutcome>>>,
 
@@ -1007,7 +1015,7 @@ impl AppState {
             detail_refresh_results: Arc::new(Mutex::new(Vec::new())),
             tracked_jobs: BTreeMap::new(),
             tracked_events: BTreeMap::new(),
-            tracked_show_stopped: false,
+            tracked_tab: TrackedTab::default(),
             checking_tracked_keys: BTreeSet::new(),
             tracked_async_results: Arc::new(Mutex::new(Vec::new())),
             toasts: ToastStack::default(),
@@ -2687,8 +2695,12 @@ impl AppState {
             .count()
     }
 
-    pub fn toggle_tracked_show_stopped(&mut self) {
-        self.tracked_show_stopped = !self.tracked_show_stopped;
+    pub fn set_tracked_tab(&mut self, tab: TrackedTab) {
+        if self.tracked_tab == tab {
+            return;
+        }
+        self.tracked_tab = tab;
+        self.ensure_valid_selection();
     }
 
     pub fn tracked_cooldown_secs(&self, item: &DesktopJob, now_utc: DateTime<Utc>) -> Option<u64> {
@@ -3094,9 +3106,13 @@ impl AppState {
         let view_ok = match self.sidebar_view {
             SidebarView::Bookmarked => j.is_bookmarked,
             SidebarView::Applications => j.is_applied,
-            SidebarView::Tracked => self
-                .tracked_for_job(j)
-                .is_some_and(|t| t.is_active_watch() || self.tracked_show_stopped),
+            SidebarView::Tracked => {
+                self.tracked_for_job(j)
+                    .is_some_and(|t| match self.tracked_tab {
+                        TrackedTab::Active => t.is_active_watch(),
+                        TrackedTab::Stopped => !t.is_active_watch(),
+                    })
+            }
             SidebarView::Inbox | SidebarView::Notes | SidebarView::Analytics => {
                 match self.inbox_tab {
                     InboxTab::Inbox => true,

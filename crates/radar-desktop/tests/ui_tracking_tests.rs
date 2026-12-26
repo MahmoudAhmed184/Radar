@@ -40,7 +40,8 @@ fn tracked_sidebar_button_metadata_history_and_stop_reasons() {
     assert!(rt.find("nav-tracked").is_some());
     assert!(rt.find("tracked-unread-badge").is_some());
     assert!(rt.find("track-job-btn").is_some());
-    assert!(rt.find("tracked-show-stopped").is_some());
+    assert!(rt.find("tracked-tab-active").is_some());
+    assert!(rt.find("tracked-tab-stopped").is_some());
     assert!(rt.find("detail-client-meta").is_some());
     assert!(rt.find("tracked-change-history").is_some());
     assert!(rt.find("tracked-check-now-btn").is_some());
@@ -82,8 +83,8 @@ fn tracked_sidebar_button_metadata_history_and_stop_reasons() {
     assert_eq!(rt.state.active_tracked_count(), 0);
     assert!(rt.state.visible_jobs().is_empty());
 
-    // Clicking Show stopped reveals the stopped watch with its stop reason badge.
-    tap(&mut rt, "tracked-show-stopped");
+    // Switching to Stopped tab reveals the stopped watch with its stop reason badge.
+    tap(&mut rt, "tracked-tab-stopped");
     rt.state.ensure_valid_selection();
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.state.visible_jobs().len(), 1);

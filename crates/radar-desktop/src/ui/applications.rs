@@ -799,7 +799,7 @@ pub fn view(
         .child(tab_pill(
             "applications-tab-sent",
             "Sent",
-            Some(visible_sent.len()),
+            Some(visible_sent.len().to_string()),
             is_sent,
             k,
             |st: &mut AppState| st.set_applications_tab(ApplicationsTab::Sent),
@@ -807,7 +807,7 @@ pub fn view(
         .child(tab_pill(
             "applications-tab-drafts",
             "Drafts",
-            Some(visible_drafts.len()),
+            Some(visible_drafts.len().to_string()),
             !is_sent,
             k,
             |st: &mut AppState| st.set_applications_tab(ApplicationsTab::Drafts),

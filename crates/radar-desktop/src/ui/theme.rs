@@ -57,12 +57,12 @@ pub static FILTER_LINES: Icon = Icon {
     body: r#"<path d="M2.5 4.25H13.5M4.75 8H11.25M6.75 11.75H9.25" stroke-width="1.35" stroke-linecap="round" stroke="currentColor" fill="none"/>"#,
 };
 
-/// Shared tab pill button with an optional trailing monospace count badge,
-/// used consistently across **Applications**, **Inbox**, and **Tracked**.
+/// Shared tab pill button with an optional trailing monospace count/quota badge,
+/// used consistently across **Applications**, **Inbox**, **Tracked**, and **Analytics**.
 pub fn tab_pill<S: 'static>(
     key: &'static str,
     label: &'static str,
-    count: Option<usize>,
+    badge: Option<String>,
     active: bool,
     k: &Kit,
     on_press: impl Fn(&mut S) + 'static,
@@ -76,9 +76,9 @@ pub fn tab_pill<S: 'static>(
         .control_size(ControlSize::Small)
         .pressed(active)
         .on_press(on_press);
-    if let Some(n) = count {
+    if let Some(txt) = badge {
         btn = btn.trailing(
-            Badge::new(n.to_string())
+            Badge::new(txt)
                 .variant(BadgeVariant::Subtle)
                 .mono()
                 .build(k),
