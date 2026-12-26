@@ -22,26 +22,6 @@ fn tap(rt: &mut Runtime<AppState>, key: &str) {
     }
 }
 
-fn tap_label(rt: &mut Runtime<AppState>, label: &str) {
-    let (x, y) = rt
-        .elements()
-        .into_iter()
-        .find(|e| !e.exiting && e.role == "option" && e.label.as_deref() == Some(label))
-        .or_else(|| {
-            rt.elements().into_iter().find(|e| {
-                !e.exiting
-                    && (e.label.as_deref() == Some(label) || e.text.as_deref() == Some(label))
-            })
-        })
-        .map(|e| (e.rect[0] + e.rect[2] * 0.5, e.rect[1] + e.rect[3] * 0.5))
-        .unwrap_or_else(|| panic!("missing element with label/text '{label}'"));
-    rt.pointer_down(x, y);
-    rt.pointer_up(x, y);
-    for _ in 0..4 {
-        rt.frame(1.0 / 60.0);
-    }
-}
-
 fn has_elem(rt: &Runtime<AppState>, key: &str) -> bool {
     rt.elements()
         .iter()
@@ -60,7 +40,7 @@ fn analytics_navigation_sidebar_and_command_palette() {
     rt.poll = Some(poll);
     rt.frame(0.0);
 
-    // Sidebar row opens Analytics and renders all 7 panels.
+    // Sidebar row opens Analytics on the Overview tab.
     tap(&mut rt, "nav-analytics");
     assert_eq!(rt.state.sidebar_view, SidebarView::Analytics);
     for panel_key in [
@@ -69,14 +49,24 @@ fn analytics_navigation_sidebar_and_command_palette() {
         "analytics-panel-kpis",
         "analytics-panel-trend",
         "analytics-panel-platform-share",
-        "analytics-panel-budget",
         "analytics-panel-posting-time",
-        "analytics-panel-categories",
-        "analytics-panel-skills",
-        "analytics-panel-profiles",
     ] {
         assert!(has_elem(&rt, panel_key), "missing panel '{panel_key}'");
     }
+
+    // Market tab renders Budget, Categories, and Skills panels.
+    tap(&mut rt, "analytics-tab-market");
+    for panel_key in [
+        "analytics-panel-budget",
+        "analytics-panel-categories",
+        "analytics-panel-skills",
+    ] {
+        assert!(has_elem(&rt, panel_key), "missing panel '{panel_key}'");
+    }
+
+    // Profiles tab renders the sortable Filter profiles table.
+    tap(&mut rt, "analytics-tab-profiles");
+    assert!(has_elem(&rt, "analytics-panel-profiles"));
 
     // Command palette G A navigates to Analytics.
     let mut cmd_state = AppState::empty();
@@ -138,41 +128,48 @@ fn analytics_trend_modes_empty_states_and_khamsat_skills_note() {
     rt_empty.poll = Some(poll);
     rt_empty.frame(0.0);
     assert!(has_elem(&rt_empty, "analytics-trend-empty"));
+    tap(&mut rt_empty, "analytics-tab-market");
     assert!(has_elem(&rt_empty, "analytics-budget-empty"));
     assert!(has_elem(&rt_empty, "analytics-khamsat-skills-note"));
 
-    // Populated state: Khamsat note visible for All and Khamsat, hidden for Mostaql.
+    // Populated state: Khamsat note visible on Market tab for All and Khamsat, hidden for Mostaql.
     let state = init_analytics_demo();
     let mut rt = Runtime::new(state, view, (1280.0, 800.0), env);
     rt.poll = Some(poll);
     for _ in 0..4 {
         rt.frame(1.0 / 60.0);
     }
+    tap(&mut rt, "analytics-tab-market");
     assert!(has_elem(&rt, "analytics-khamsat-skills-note"));
 
-    // Select Khamsat via real dropdown interaction.
-    tap(&mut rt, "analytics-platform-select-trigger");
-    tap_label(&mut rt, "Khamsat");
+    // Select Khamsat via unified filter popover.
+    tap(&mut rt, "analytics-filter-trigger");
+    tap(&mut rt, "analytics-platform-khamsat");
     assert_eq!(rt.state.analytics.platform, Some(Platform::Khamsat));
     assert!(has_elem(&rt, "analytics-khamsat-skills-note"));
 
-    // Select Mostaql via real dropdown interaction -> Khamsat note hides.
-    tap(&mut rt, "analytics-platform-select-trigger");
-    tap_label(&mut rt, "Mostaql");
+    // Select Mostaql via unified filter popover -> Khamsat note hides.
+    tap(&mut rt, "analytics-filter-trigger");
+    tap(&mut rt, "analytics-platform-mostaql");
     assert_eq!(rt.state.analytics.platform, Some(Platform::Mostaql));
     assert!(!has_elem(&rt, "analytics-khamsat-skills-note"));
 
+    // Switch to Overview for trend mode assertions.
+    tap(&mut rt, "analytics-tab-overview");
+
     // Single-series trend mode when scope = Matched.
-    tap(&mut rt, "analytics-platform-select-trigger");
-    tap_label(&mut rt, "All platforms");
+    tap(&mut rt, "analytics-filter-trigger");
+    tap(&mut rt, "analytics-platform-all");
+    tap(&mut rt, "analytics-filter-trigger");
     tap(&mut rt, "analytics-scope-matched");
     assert_eq!(rt.state.analytics.scope, AnalyticsScope::Matched);
     assert!(has_elem(&rt, "analytics-trend-chart"));
 
     // Single-platform line in By platform mode.
+    tap(&mut rt, "analytics-filter-trigger");
     tap(&mut rt, "analytics-scope-all");
-    tap(&mut rt, "analytics-platform-select-trigger");
-    tap_label(&mut rt, "Mostaql");
+    tap(&mut rt, "analytics-filter-trigger");
+    tap(&mut rt, "analytics-platform-mostaql");
     tap(&mut rt, "analytics-trend-by-platform");
     assert_eq!(rt.state.analytics.trend_mode, TrendMode::ByPlatform);
     assert!(has_elem(&rt, "analytics-trend-chart"));

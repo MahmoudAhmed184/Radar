@@ -789,15 +789,16 @@ pub fn filter_menu_trigger<S: 'static>(
 /// Shared radio/checkmark row inside `filter_menu_trigger` popovers.
 pub fn filter_menu_item<S: 'static>(
     key: String,
-    label: &'static str,
+    label: impl Into<String>,
     active: bool,
     k: &Kit,
     on_press: impl Fn(&mut S) + 'static,
 ) -> El {
+    let label = label.into();
     let item = row()
         .key(key)
         .role("menuitemradio")
-        .label(label)
+        .label(label.clone())
         .w_full()
         .px(10.0)
         .py(7.0)

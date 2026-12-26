@@ -859,6 +859,14 @@ fn main() {
                 s.seed_analytics_demo_data();
                 s.theme_mode = ThemeMode::Light;
             }),
+            ("analytics-market", |s: &mut AppState| {
+                s.seed_analytics_demo_data();
+                s.set_analytics_tab(radar_desktop::ui::state::AnalyticsTab::Market);
+            }),
+            ("analytics-profiles", |s: &mut AppState| {
+                s.seed_analytics_demo_data();
+                s.set_analytics_tab(radar_desktop::ui::state::AnalyticsTab::Profiles);
+            }),
             ("analytics-empty", |s: &mut AppState| {
                 s.jobs.clear();
                 s.profiles.clear();

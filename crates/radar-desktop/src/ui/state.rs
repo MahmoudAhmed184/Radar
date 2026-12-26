@@ -142,8 +142,19 @@ pub struct NoteEntrySummary {
     pub open_url: Option<String>,
 }
 
+/// Section tab active inside the redesigned Analytics view (Concept A).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AnalyticsTab {
+    #[default]
+    Overview,
+    Market,
+    Profiles,
+}
+
 /// Independent state backing the read-only Analytics view (#17, ADR 0001 C6/C7).
 pub struct AnalyticsState {
+    pub tab: AnalyticsTab,
+    pub filter_menu_open: bool,
     pub time_range: AnalyticsTimeRange,
     pub scope: AnalyticsScope,
     /// Optional selected enabled filter profile ID (reset to `None` when disabled/deleted).
@@ -158,12 +169,10 @@ pub struct AnalyticsState {
     /// Monotonic generation ID used to discard stale background query results.
     pub generation_id: u64,
     pub async_result: AnalyticsAsyncResultSlot,
-    pub profile_select: SelectState,
-    pub platform_select: SelectState,
+    pub range_select: SelectState,
     pub profile_table_state: TableState,
     pub sorted_profiles: Vec<ProfilePipelineRow>,
     pub trend_hover: Option<usize>,
-    pub platform_hover: Option<usize>,
     pub budget_hover: Option<usize>,
     pub posting_hover: Option<usize>,
     pub category_hover: Option<usize>,
@@ -175,6 +184,8 @@ impl AnalyticsState {
         let mut profile_table_state = TableState::new();
         profile_table_state.set_sort("matched", SortDir::Descending);
         Self {
+            tab: AnalyticsTab::default(),
+            filter_menu_open: false,
             time_range: AnalyticsTimeRange::default(),
             scope: AnalyticsScope::default(),
             profile_id: None,
@@ -186,12 +197,10 @@ impl AnalyticsState {
             error: None,
             generation_id: 0,
             async_result: Arc::new(Mutex::new(None)),
-            profile_select: SelectState::default(),
-            platform_select: SelectState::default(),
+            range_select: SelectState::default(),
             profile_table_state,
             sorted_profiles: Vec::new(),
             trend_hover: None,
-            platform_hover: None,
             budget_hover: None,
             posting_hover: None,
             category_hover: None,
@@ -2134,6 +2143,10 @@ impl AppState {
         }
         if self.applications_filter_menu_open {
             self.applications_filter_menu_open = false;
+            return true;
+        }
+        if self.analytics.filter_menu_open {
+            self.analytics.filter_menu_open = false;
             return true;
         }
         if self.note_popover_open {
@@ -5138,13 +5151,20 @@ impl AppState {
         false
     }
 
+    pub fn set_analytics_tab(&mut self, tab: AnalyticsTab) {
+        self.analytics.tab = tab;
+    }
+
+    pub fn toggle_analytics_filter_menu(&mut self) {
+        self.analytics.filter_menu_open = !self.analytics.filter_menu_open;
+    }
+
     pub fn set_analytics_time_range(&mut self, range: AnalyticsTimeRange) {
         if self.analytics.time_range == range {
             return;
         }
         self.analytics.time_range = range;
         self.analytics.trend_hover = None;
-        self.analytics.platform_hover = None;
         self.analytics.budget_hover = None;
         self.analytics.posting_hover = None;
         self.analytics.category_hover = None;
@@ -5177,7 +5197,6 @@ impl AppState {
         }
         self.analytics.platform = platform;
         self.analytics.trend_hover = None;
-        self.analytics.platform_hover = None;
         self.analytics.budget_hover = None;
         self.analytics.posting_hover = None;
         self.analytics.category_hover = None;
