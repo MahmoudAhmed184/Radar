@@ -8,7 +8,7 @@ use std::str::FromStr;
 use thiserror::Error;
 use url::{Host, Url};
 
-/// Maximum Unicode scalar values allowed in a static Prefill template (`#19`, ADR 0001 C3).
+/// Maximum Unicode scalar values allowed in a static Prefill template (`#19`).
 pub const DEFAULT_TEMPLATE_MAX_CHARS: usize = 16_000;
 
 /// Schema version for `PrefillRequest` handed to the companion extension transport (`#19`).
@@ -23,7 +23,7 @@ pub const PRICE_POSITION_PCT_MAX: u8 = 100;
 /// Maximum configurable extra delivery days buffer (`#32`).
 pub const EXTRA_DAYS_MAX: u16 = 90;
 
-/// Desktop-owned pricing and delivery buffer defaults for Prefill (`#32`, ADR 0001).
+/// Desktop-owned pricing and delivery buffer defaults for Prefill (`#32`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct PrefillPricingConfig {
     /// Percentage position (`0..=100`) between `budget_min` and `budget_max`.
@@ -276,7 +276,7 @@ pub fn should_attach_prefill_notification_action(job: &ScrapedJob) -> bool {
     validate_prefill_url(job.platform, &job.url).is_ok()
 }
 
-/// Static plain-text proposal template stored in `default_templates` (`#19`, ADR 0001 C3).
+/// Static plain-text proposal template stored in `default_templates` (`#19`).
 /// Kept strictly separate from `#21` AI `prompt_templates` (no `{placeholder}` interpolation).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DefaultTemplate {
@@ -358,7 +358,7 @@ pub fn normalize_template_category(raw: Option<&str>) -> Option<String> {
     Some(norm)
 }
 
-/// Ordered candidate `normalized_category` lookup keys for a scraped job (`#19`, ADR 0001 C3).
+/// Ordered candidate `normalized_category` lookup keys for a scraped job (`#19`).
 /// Checks canonical `#22` `JobCategory` keys first, then the normalized raw category string.
 pub fn job_category_lookup_keys(platform: Platform, raw_category: Option<&str>) -> Vec<String> {
     let Some(raw) = raw_category.map(str::trim).filter(|s| !s.is_empty()) else {

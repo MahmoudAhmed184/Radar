@@ -17,7 +17,7 @@ pub enum DraftSaveOutcome {
     BlockedByUserEdit { existing_draft_id: i64 },
 }
 
-/// Transactional additive migration `v16 -> v17` for `#23` (ADR 0001 C2/C3/C4/C7):
+/// Transactional additive migration `v16 -> v17` for `#23`:
 /// - `client_profiles_cache` (local positive/negative TTL cache)
 /// - `freelancer_profile` (global hard-gate fields ONLY — zero `bio` column)
 /// - `apply_policies` (prefill-only — zero auto-submit/risk-ack/submission-locks, split three-state defaults)

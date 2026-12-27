@@ -152,7 +152,7 @@ impl FromStr for ProposalSyncAuthStatus {
     }
 }
 
-/// Snapshot row from local desktop SQLite `proposal_sync_state` (`#13`, ADR 0001).
+/// Snapshot row from local desktop SQLite `proposal_sync_state` (`#13`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProposalSyncState {
     pub platform: Platform,
@@ -182,7 +182,7 @@ impl ProposalSyncState {
     }
 }
 
-/// Outcome of a platform proposal sync run (`#13`, ADR 0001).
+/// Outcome of a platform proposal sync run (`#13`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ProposalSyncOutcome {

@@ -29,7 +29,7 @@ pub fn normalize_note(raw: &str) -> Option<String> {
     }
 }
 
-/// Merges a proposal note into a job note per ADR 0001 C11:
+/// Merges a proposal note into a job note:
 /// - Both empty -> `None`.
 /// - One non-empty -> that normalized note.
 /// - Both non-empty -> keep `job_note` unchanged when equal or already containing
@@ -204,7 +204,7 @@ impl DesktopStore {
                 alerts_muted INTEGER NOT NULL DEFAULT 0
             );
 
-            -- Mode-scoped local scraping state & health telemetry (ADR 0001 #15, #27)
+            -- Mode-scoped local scraping state & health telemetry (#15, #27)
             CREATE TABLE IF NOT EXISTS local_scraper_state (
                 mode TEXT NOT NULL,
                 platform TEXT NOT NULL,
@@ -226,7 +226,7 @@ impl DesktopStore {
                 PRIMARY KEY (mode, platform)
             );
 
-            -- Reserved v2 tables (ADR 0001: `past_proposals` replaced by `proposals`)
+            -- Reserved v2 tables (`past_proposals` replaced by `proposals`)
             CREATE TABLE IF NOT EXISTS default_templates (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 name TEXT NOT NULL UNIQUE,
@@ -566,7 +566,7 @@ impl DesktopStore {
 
     /// Applies non-destructive Stage 2 detail merge rules, updates `detail_*` tracking columns,
     /// and recomputes `search_text_norm` inside the same transaction so `jobs_fts` stays in sync
-    /// automatically (#29, #25, ADR 0001). Never touches triage flags or notes.
+    /// automatically (#29, #25). Never touches triage flags or notes.
     pub fn update_job_detail(
         &self,
         platform: Platform,
@@ -765,7 +765,7 @@ impl DesktopStore {
             return Ok((existing, false));
         }
 
-        // Freeze `last_synced_seq_id` outside `radar` mode (ADR 0001).
+        // Freeze `last_synced_seq_id` outside `radar` mode.
         tx.execute(
             "UPDATE sync_state
              SET last_synced_seq_id = MAX(last_synced_seq_id, ?1)
@@ -873,7 +873,7 @@ impl DesktopStore {
 
     /// Single mandated `DesktopStore` write helper that recomputes `search_text_norm` whenever
     /// `title`, `description`, or `skills` changes so `jobs_fts` stays in sync via triggers
-    /// (ADR 0001 #25 / #29).
+    /// (#25 / #29).
     pub fn update_job_searchable_text(
         &self,
         job_id: i64,
@@ -1082,7 +1082,7 @@ impl DesktopStore {
             "UPDATE sync_state SET monitoring_mode = ?1 WHERE id = 1",
             params![mode.as_str()],
         )?;
-        // Reset zero-overlap baselines on every mode switch (ADR 0001 #27).
+        // Reset zero-overlap baselines on every mode switch (#27).
         tx.execute(
             "UPDATE local_scraper_state SET last_listing_ids_json = NULL",
             [],
@@ -1133,7 +1133,7 @@ impl DesktopStore {
 
     /// Advances `last_synced_seq_id` monotonically without inserting a job row
     /// (used when dropping incoming jobs for disabled platforms).
-    /// Frozen outside `MonitoringMode::Radar` per ADR 0001.
+    /// Frozen outside `MonitoringMode::Radar`.
     pub fn advance_last_synced_seq_id(&self, seq_id: i64) -> Result<(), StorageError> {
         let conn = self.conn.lock().expect("desktop db mutex poisoned");
         conn.execute(
@@ -1146,7 +1146,7 @@ impl DesktopStore {
     }
 
     /// Advances `last_event_seq_id` monotonically.
-    /// Frozen outside `MonitoringMode::Radar` per ADR 0001.
+    /// Frozen outside `MonitoringMode::Radar`.
     pub fn advance_last_event_seq_id(&self, seq_id: i64) -> Result<(), StorageError> {
         let conn = self.conn.lock().expect("desktop db mutex poisoned");
         conn.execute(
@@ -1518,7 +1518,7 @@ impl DesktopStore {
     }
 }
 
-/// Additive transactional migration `v3 -> v4` (ADR 0001 Shared Contract #5 & issue #15):
+/// Additive transactional migration `v3 -> v4` (#15):
 /// - Adds `monitoring_mode`, `local_paused`, `local_window_start_eet`,
 ///   `local_window_end_eet`, and `last_event_seq_id` to `sync_state`.
 /// - Splits legacy `local_fallback_config` into global `platform_preferences` and mode-scoped
@@ -1630,7 +1630,7 @@ fn migrate_v3_to_v4(conn: &mut Connection) -> Result<(), StorageError> {
     Ok(())
 }
 
-/// Additive transactional migration `v4 -> v5` (#24, #18 Part 1, ADR 0001 C6 & Shared Contract #3):
+/// Additive transactional migration `v4 -> v5` (#24, #18 Part 1):
 /// - Adds `budget_raw`, `project_type`, `renew_every`, `renew_raw`, `duration_raw`,
 ///   `duration_days`, `project_status`, and `client_metrics_json` to `jobs`.
 /// - Adds `project_type_filter` (default `'all'`) to `filter_profiles`.
@@ -1690,7 +1690,7 @@ fn migrate_v4_to_v5(conn: &mut Connection) -> Result<(), StorageError> {
     Ok(())
 }
 
-/// Additive migration `v5 -> v6` (ADR 0001 & issue #25):
+/// Additive migration `v5 -> v6` (#25):
 /// - Adds `jobs.search_text_norm` when missing.
 /// - Creates external-content FTS5 trigram virtual table `jobs_fts` backed by `jobs.search_text_norm`.
 /// - Drops triggers before backfilling (safe for interrupted/resumed migrations), backfills
@@ -1781,7 +1781,7 @@ fn migrate_v5_to_v6(conn: &mut Connection) -> Result<(), StorageError> {
     Ok(())
 }
 
-/// Additive transactional migration `v6 -> v7` (#29, ADR 0001 Shared Contract #3).
+/// Additive transactional migration `v6 -> v7` (#29).
 /// Adds `detail_status`, `detail_fetched_at`, `detail_last_attempt_at`, and `detail_error`
 /// to `jobs`, backfilling non-empty descriptions as `'ready'` and empty/uncertain rows as
 /// `'failed'` without setting `detail_last_attempt_at` (so manual retry is never blocked).
@@ -1825,7 +1825,7 @@ fn migrate_v6_to_v7(conn: &mut Connection) -> Result<(), StorageError> {
     Ok(())
 }
 
-/// Additive transactional migration `v7 -> v8` (#27, ADR 0001 Shared Contract #5).
+/// Additive transactional migration `v7 -> v8` (#27).
 /// Ensures `last_new_job_at`, `coverage_warning_json`, and `last_listing_ids_json` exist on
 /// `local_scraper_state` for any database created before those columns were added.
 fn migrate_v7_to_v8(conn: &mut Connection) -> Result<(), StorageError> {
@@ -1855,7 +1855,7 @@ fn migrate_v7_to_v8(conn: &mut Connection) -> Result<(), StorageError> {
     Ok(())
 }
 
-/// Additive transactional migration `v9 -> v10` (#30, ADR 0001 C11):
+/// Additive transactional migration `v9 -> v10` (#30):
 /// - Adds nullable `jobs.notes TEXT` on desktop SQLite (never on `ServerStore` or `jobs_fts`).
 /// - Reconciles any pre-existing linked `proposals` rows with non-null `proposals.notes` into
 ///   `jobs.notes` using `merge_linked_note` and clears `proposals.notes = NULL`.

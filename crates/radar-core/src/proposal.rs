@@ -186,7 +186,7 @@ Skills: {tags}
 Description:
 {description}";
 
-/// Canonical drafting execution mode (`ADR 0001` unified `drafts.execution_mode`).
+/// Canonical drafting execution mode (`drafts.execution_mode`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ExecutionMode {
@@ -282,7 +282,7 @@ impl FromStr for BridgeTarget {
     }
 }
 
-/// Status vocabulary for unified `drafts` table (`ADR 0001`).
+/// Status vocabulary for the `drafts` table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DraftStatus {
@@ -528,7 +528,7 @@ pub struct PromptTemplate {
     pub updated_at: DateTime<Utc>,
 }
 
-/// Row in unified `drafts` table (`ADR 0001`).
+/// Row in the `drafts` table.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ProposalDraft {
     pub id: i64,

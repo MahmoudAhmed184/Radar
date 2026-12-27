@@ -115,7 +115,7 @@ fn next_job_wake_ms(job: &ScrapedJob, now_ms: i64) -> Option<i64> {
     }
 }
 
-/// Resolves the Inbox timestamp label for a job (#24, ADR 0001 C6):
+/// Resolves the Inbox timestamp label for a job (#24):
 /// - If `posted_at` is present, format it as live relative time and return the next wake deadline.
 /// - Else if `posted_raw` is non-empty, display `posted_raw` verbatim with no fabricated age.
 /// - Only fall back to `scraped_at` when both `posted_at` and `posted_raw` are absent/empty.
@@ -244,7 +244,7 @@ fn format_new_jobs_label(count: usize) -> String {
 }
 
 /// Compact inline OpenCode-styled reveal pill shown above the Inbox list when live arrivals are
-/// deferred behind reading, modal, or inline-editor/note-save states (#34, ADR 0001).
+/// deferred behind reading, modal, or inline-editor/note-save states (#34).
 fn new_jobs_banner(count: usize, k: &Kit) -> El {
     let label = format_new_jobs_label(count);
     let fill = k.c.info.bg;

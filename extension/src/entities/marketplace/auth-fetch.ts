@@ -161,7 +161,7 @@ interface HostState {
 }
 
 /**
- * Thin, allowlisted, rate-limited HTTPS GET fetch proxy (`#14` ADR 0001 C1).
+ * Thin, allowlisted, rate-limited HTTPS GET fetch proxy (`#14`).
  * Enforces per-host concurrency of 1, 2s+jitter spacing, `Retry-After` backoff,
  * streaming 2 MB byte cap via `getReader()`, 15s timeout, `redirect: "manual"`,
  * and returns raw HTML + detection flags to Rust (zero HTML marketplace parsing in TS).

@@ -46,7 +46,7 @@ pub(crate) fn table_exists(conn: &Connection, table: &str) -> Result<bool, Stora
     Ok(found.is_some())
 }
 
-/// Runs additive `PRAGMA user_version` migrations for `#12`, `#13`, `#21`, and ADR 0001.
+/// Runs additive `PRAGMA user_version` migrations for `#12`, `#13`, and `#21`.
 pub(crate) fn migrate_proposals_and_ai(conn: &mut Connection) -> Result<(), StorageError> {
     let version: i64 = conn.query_row("PRAGMA user_version;", [], |r| r.get(0))?;
     if version < 2 {
@@ -96,7 +96,7 @@ fn migrate_v2_to_v3(conn: &mut Connection) -> Result<(), StorageError> {
 fn migrate_v1_to_v2(conn: &mut Connection) -> Result<(), StorageError> {
     let tx = conn.transaction()?;
 
-    // 1. `#13` proposals table (+ `#12` style-example columns from ADR 0001 C4)
+    // 1. `#13` proposals table (+ `#12` style-example columns)
     tx.execute_batch(
         "CREATE TABLE IF NOT EXISTS proposals (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -227,7 +227,7 @@ fn migrate_v1_to_v2(conn: &mut Connection) -> Result<(), StorageError> {
         "ALTER TABLE sync_state ADD COLUMN last_used_template_id INTEGER REFERENCES prompt_templates(id) ON DELETE SET NULL",
     )?;
 
-    // 6. Additive extensions on `drafts` matching ADR 0001 unified schema.
+    // 6. Additive extensions on `drafts` unified schema.
     for (col, sql) in [
         (
             "prompt_template_id",
@@ -515,7 +515,7 @@ fn recompute_job_is_applied(conn: &Connection, job_id: i64) -> Result<(), Storag
 
 /// Automatically links any unlinked proposals matching `(platform, external_id)` when a new job
 /// row is inserted into `jobs` (server sync or local fallback). Merges any non-empty
-/// `proposals.notes` into `jobs.notes` per ADR 0001 C11 and clears `proposals.notes = NULL`.
+/// `proposals.notes` into `jobs.notes` and clears `proposals.notes = NULL`.
 /// Returns `(is_applied, merged_job_notes)`.
 pub(crate) fn auto_link_proposals_for_new_job(
     tx: &Connection,
@@ -1173,8 +1173,8 @@ impl DesktopStore {
         get_proposal_sync_state_conn(&conn, platform)
     }
 
-    /// Transport-agnostic transactional ingestion for auto-detected submitted proposals (`#13`,
-    /// ADR 0001 C4/C11). Commits all proposal updates and `proposal_sync_state` changes atomically.
+    /// Transport-agnostic transactional ingestion for auto-detected submitted proposals (`#13`).
+    /// Commits all proposal updates and `proposal_sync_state` changes atomically.
     pub fn ingest_synced_proposals(
         &self,
         payload: &ProposalSyncPayload,
@@ -1346,7 +1346,7 @@ impl DesktopStore {
                 };
                 let new_submitted_at = submitted_at_str.or_else(|| existing.submitted_at.clone());
 
-                // Auto-link when previously unlinked and matching job exists (ADR 0001 C11).
+                // Auto-link when previously unlinked and matching job exists.
                 let mut linked_job_id = existing.job_id;
                 let mut next_proposal_notes = existing.notes.clone();
                 if linked_job_id.is_none()
@@ -1530,7 +1530,7 @@ impl DesktopStore {
         Ok(result)
     }
 
-    // --- Unified `drafts` CRUD (ADR 0001) ---
+    // --- Unified `drafts` CRUD ---
 
     pub fn list_drafts(&self) -> Result<Vec<ProposalDraft>, StorageError> {
         let conn = self.conn.lock().expect("desktop db mutex poisoned");

@@ -59,7 +59,7 @@ pub const TOAST_TIMEOUT_SECS: f64 = 3.2;
 pub const SEARCH_RESULT_LIMIT: usize = 500;
 /// Scroll-top tolerance in logical pixels for treating the Inbox list as idle at the top (#34).
 pub const LIST_AT_TOP_THRESHOLD_PX: f32 = 4.0;
-/// Debounce interval for `#30` private job note auto-save (#35, ADR 0001 C8).
+/// Debounce interval for `#30` private job note auto-save (#35).
 pub const NOTE_AUTOSAVE_DEBOUNCE_SECS: f64 = 0.6;
 const TOAST_WAKE_KEY: WakeKey = WakeKey::new(0x5241_4441_5200_0001);
 const NOTE_WAKE_KEY: WakeKey = WakeKey::new(0x5241_4441_5200_0002);
@@ -73,7 +73,7 @@ pub enum ProposalSyncAsyncEvent {
     },
 }
 
-/// Inline private-note auto-save state (#30 / #35, ADR 0001).
+/// Inline private-note auto-save state (#30 / #35).
 /// Deferred Inbox arrivals stay paused during `Unsaved`, `Saving`, and `SaveFailed` even after blur.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum NoteSaveState {
@@ -86,7 +86,7 @@ pub enum NoteSaveState {
 }
 
 /// Returns `true` when live incoming jobs must be buffered behind the Inbox "N new jobs" banner
-/// instead of immediately reflowing the visible list (#34, ADR 0001).
+/// instead of immediately reflowing the visible list (#34).
 pub fn should_defer_new_arrivals(s: &AppState) -> bool {
     !s.list_at_top
         || s.has_open_modal()
@@ -151,7 +151,7 @@ pub enum AnalyticsTab {
     Profiles,
 }
 
-/// Independent state backing the read-only Analytics view (#17, ADR 0001 C6/C7).
+/// Independent state backing the read-only Analytics view (#17).
 pub struct AnalyticsState {
     pub tab: AnalyticsTab,
     pub filter_menu_open: bool,
@@ -277,7 +277,7 @@ pub enum TrackedTab {
     Stopped,
 }
 
-/// Two tabs inside the unified Applications sidebar view (`ADR 0001` C9).
+/// Two tabs inside the unified Applications sidebar view.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ApplicationsTab {
     #[default]
@@ -311,7 +311,7 @@ pub struct ProposalComposerState {
     pub preview_prompt: String,
 }
 
-/// Captured metadata for an active `Propose` generation (#35, ADR 0001).
+/// Captured metadata for an active `Propose` generation (#35).
 /// Closing `Propose` mid-generation never shows a blocking Save/Discard/Stay dialog;
 /// the pending request finishes silently in the background and saves to `Drafts`.
 #[derive(Debug, Clone)]
@@ -823,7 +823,7 @@ pub struct AppState {
     pub personas: Vec<radar_core::FreelancerPersona>,
     pub persona_editor: Option<PersonaEditorState>,
 
-    // Prefill & static default templates (#19, #32, ADR 0001 C2/C3/C5/C9)
+    // Prefill & static default templates (#19, #32)
     pub default_templates: Vec<DefaultTemplate>,
     pub default_tpl_editor: Option<DefaultTemplateEditorState>,
     pub confirm_delete_default_template: Option<(i64, String)>,
@@ -5432,7 +5432,7 @@ impl AppState {
         self.push_toast(msg, None);
     }
 
-    // --- Analytics page actions (#17, ADR 0001 C6/C7) ---
+    // --- Analytics page actions (#17) ---
 
     /// Opens the Analytics page and triggers a fresh query over the full local archive.
     pub fn open_analytics(&mut self) {

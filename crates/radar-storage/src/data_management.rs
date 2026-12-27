@@ -373,8 +373,7 @@ fn update_filter_profile_conn(conn: &Connection, p: &FilterProfile) -> Result<()
     Ok(())
 }
 
-/// Resets `proposal_sync_state` on import so stale sync cursors cannot break `#13` syncing
-/// (ADR 0001 Post-`v0.4.0` update for `#28`).
+/// Resets `proposal_sync_state` on import so stale sync cursors cannot break `#13` syncing (`#28`).
 fn reset_proposal_sync_state_conn(conn: &Connection) -> Result<(), StorageError> {
     for platform in Platform::ALL {
         conn.execute(
@@ -695,7 +694,7 @@ impl DesktopStore {
         ))
     }
 
-    /// Applies `export` in a single SQLite transaction (#28, ADR 0001):
+    /// Applies `export` in a single SQLite transaction (#28):
     /// - Merge replaces matching profile IDs, inserts unmatched incoming, and keeps unmatched local.
     /// - Replace wipes `filter_profiles` and inserts incoming profiles.
     /// - Overwrites scalar preferences (`theme_mode`, `alerts_paused`, `quiet_hours_config`,

@@ -667,7 +667,7 @@ fn inbox_rows_format_live_timestamps_for_nafezly_and_mostaql_and_refresh_on_wall
     let legacy_txt = text_inside(&rt, "job-row-2");
     let mostaql_txt = text_inside(&rt, "job-row-3");
     assert!(nafezly_txt.contains("24s ago"), "got: {nafezly_txt}");
-    // #24 / ADR 0001 C6: when posted_at is None and posted_raw is non-empty, display
+    // #24: when posted_at is None and posted_raw is non-empty, display
     // posted_raw verbatim with no fabricated relative age from scraped_at.
     assert!(legacy_txt.contains("منذ 24 ثانية"), "got: {legacy_txt}");
     assert!(mostaql_txt.contains("18 min ago"), "got: {mostaql_txt}");

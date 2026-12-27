@@ -555,7 +555,7 @@ fn schema_init_normalizes_timestamps_without_backfilling_null_posted_at() {
     assert_eq!(s1, "2026-12-24T18:16:00Z");
     assert_eq!(
         p2, None,
-        "ADR 0001 C6: NULL posted_at must NEVER be backfilled from scraped_at"
+        "NULL posted_at must NEVER be backfilled from scraped_at"
     );
     assert_eq!(s2, "2026-12-24T19:00:00Z");
     assert_eq!(p3.as_deref(), Some("2026-12-24T20:00:00Z"));

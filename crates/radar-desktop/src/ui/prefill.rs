@@ -412,7 +412,7 @@ pub fn build_already_applied_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) 
         .build(k, layer);
 }
 
-/// Alert dialog shown when superseding an active `queued` draft with `user_edited = 1` (ADR 0001).
+/// Alert dialog shown when superseding an active `queued` draft with `user_edited = 1`.
 pub fn build_overwrite_user_edited_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
     let Some(ref dlg) = s.prefill_overwrite_confirm else {
         return;

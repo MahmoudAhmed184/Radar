@@ -209,7 +209,7 @@ fn default_get_method() -> String {
     "GET".to_string()
 }
 
-/// Payload for an `autofill_proposal` bridge command (`#14` + ADR 0001 C5).
+/// Payload for an `autofill_proposal` bridge command (`#14`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AutofillProposalPayload {
     pub platform: Platform,

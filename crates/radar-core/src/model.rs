@@ -4,10 +4,10 @@ use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::str::FromStr;
 
-/// Schema version for `jobs.client_metrics_json` (ADR 0001 Shared Contract #3).
+/// Schema version for `jobs.client_metrics_json`.
 pub const CLIENT_METRICS_SCHEMA_VERSION: u32 = 1;
 
-/// Formats a UTC timestamp to fixed-width `YYYY-MM-DDTHH:MM:SSZ` (ADR 0001 C6).
+/// Formats a UTC timestamp to fixed-width `YYYY-MM-DDTHH:MM:SSZ`.
 pub fn format_utc_secs(dt: DateTime<Utc>) -> String {
     dt.to_rfc3339_opts(SecondsFormat::Secs, true)
 }
@@ -182,7 +182,7 @@ impl FromStr for ProjectTypeFilter {
     }
 }
 
-/// Normalized project lifecycle status across marketplaces (#18, ADR 0001 Shared Contract #3).
+/// Normalized project lifecycle status across marketplaces (#18).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProjectStatus {
@@ -236,7 +236,7 @@ impl FromStr for ProjectStatus {
     }
 }
 
-/// Three-state wrapper for client and project metadata metrics (ADR 0001 Shared Contract #3).
+/// Three-state wrapper for client and project metadata metrics.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", content = "value", rename_all = "snake_case")]
 pub enum MetricValue<T> {
@@ -260,7 +260,7 @@ impl<T> MetricValue<T> {
 }
 
 /// Versioned Stage 2 client/project metadata persisted in `jobs.client_metrics_json`
-/// (ADR 0001 Shared Contract #3, shared by #18, #21, #23, and #29).
+/// (shared by #18, #21, #23, and #29).
 ///
 /// Includes both inline project-card metrics and optional profile-level trust signals so
 /// future Khamsat/Kafiil profile parsers plug in without schema migrations.
@@ -673,7 +673,7 @@ impl ScrapedJob {
 
 /// Resolves a real UTC `posted_at` timestamp on ingest from parsed absolute timestamps or
 /// relative timestamp strings (Arabic/English) anchored to `scraped_at`.
-/// Returns `None` when neither parses — never substitutes `scraped_at` (ADR 0001 C6).
+/// Returns `None` when neither parses — never substitutes `scraped_at`.
 pub fn resolve_posted_at(
     stub_posted_at: Option<DateTime<Utc>>,
     stub_posted_raw: Option<&str>,
@@ -703,7 +703,7 @@ pub fn resolve_posted_at(
 
 /// Parses a raw `posted_at` string (absolute RFC3339, naive ISO datetime, date-only `YYYY-MM-DD`,
 /// or Arabic/English relative timestamp anchored to `scraped_at`).
-/// Returns `None` when absent or unparseable instead of substituting `scraped_at` (ADR 0001 C6).
+/// Returns `None` when absent or unparseable instead of substituting `scraped_at`.
 pub fn resolve_nullable_posted_at(
     raw_posted_at: Option<&str>,
     scraped_at: DateTime<Utc>,
@@ -794,7 +794,7 @@ impl FromStr for MonitoringMode {
     }
 }
 
-/// Persisted Stage 2 detail-fetch lifecycle state on stored jobs (#29, ADR 0001 Shared Contract #3).
+/// Persisted Stage 2 detail-fetch lifecycle state on stored jobs (#29).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DetailFetchStatus {
@@ -1003,7 +1003,7 @@ pub fn has_usable_detail(detail: &JobDetailData) -> bool {
 }
 
 /// Merges a Stage 2 `JobDetailData` response into an existing `ScrapedJob` without ever
-/// overwriting cached values with `None` or empty strings/lists (#29, ADR 0001 #29).
+/// overwriting cached values with `None` or empty strings/lists (#29).
 /// Covers standard job fields plus `#18` (`duration_raw`, `project_status`),
 /// `#24` (`project_type`, `renew_every`, `renew_raw`, `budget_raw`, `duration_days`),
 /// and `#23` (`client_metrics_json`).
@@ -1694,7 +1694,7 @@ pub enum ServerEvent {
     },
 }
 
-/// Mode-scoped local scraper toggle and telemetry persisted in `local_scraper_state` (ADR 0001).
+/// Mode-scoped local scraper toggle and telemetry persisted in `local_scraper_state`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LocalScraperEntry {
     pub mode: MonitoringMode,

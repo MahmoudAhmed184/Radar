@@ -25,8 +25,8 @@ export const ALL_MARKETPLACE_PLATFORMS: readonly MarketplacePlatform[] = [
 ];
 
 /**
- * Canonical per-platform read-only HTTPS GET path prefixes for `#14` `auth_fetch`
- * (ADR 0001 C1). Note: `"/"` matches the exact root path only, never as a wildcard.
+ * Canonical per-platform read-only HTTPS GET path prefixes for `#14` `auth_fetch`.
+ * Note: `"/"` matches the exact root path only, never as a wildcard.
  */
 export const AUTH_FETCH_ALLOWED_PREFIXES: Record<
   MarketplacePlatform,

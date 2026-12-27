@@ -9,7 +9,7 @@ use radar_core::{
 use rusqlite::{Connection, ErrorCode, OptionalExtension, TransactionBehavior, params};
 use std::collections::HashSet;
 
-/// Parameters for atomically queueing a Prefill draft (`#19`, ADR 0001 C2/C3).
+/// Parameters for atomically queueing a Prefill draft (`#19`).
 #[derive(Debug, Clone)]
 pub struct QueuePrefillDraftParams {
     pub job_id: i64,
@@ -27,8 +27,7 @@ pub struct QueuePrefillDraftParams {
     pub mark_job_read: bool,
 }
 
-/// Result of looking up the best existing proposal text for notification Prefill (`#16`,
-/// ADR 0001 C5).
+/// Result of looking up the best existing proposal text for notification Prefill (`#16`).
 #[derive(Debug, Clone, PartialEq)]
 pub enum PrefillProposalLookup {
     Draft(Box<ProposalDraft>),
@@ -63,7 +62,7 @@ pub enum QueuePrefillResult {
 }
 
 /// Additive `v10 -> v11` migration for `#19` static Prefill `default_templates`
-/// and defensive idempotency checks on `drafts` partial unique indexes (ADR 0001 C3).
+/// and defensive idempotency checks on `drafts` partial unique indexes.
 pub(crate) fn migrate_v10_to_v11(conn: &mut Connection) -> Result<(), StorageError> {
     let version: i64 = conn.query_row("PRAGMA user_version;", [], |r| r.get(0))?;
     if version >= 11 {
@@ -156,7 +155,7 @@ pub(crate) fn migrate_v10_to_v11(conn: &mut Connection) -> Result<(), StorageErr
     Ok(())
 }
 
-/// Additive `v11 -> v12` migration creating the singleton `prefill_settings` table (`#32`, ADR 0001).
+/// Additive `v11 -> v12` migration creating the singleton `prefill_settings` table (`#32`).
 pub(crate) fn migrate_v11_to_v12(conn: &mut Connection) -> Result<(), StorageError> {
     let version: i64 = conn.query_row("PRAGMA user_version;", [], |r| r.get(0))?;
     if version >= 12 {
@@ -486,7 +485,7 @@ impl DesktopStore {
         Ok(())
     }
 
-    /// Resolves the best static template for a job (`#19`, ADR 0001 C3):
+    /// Resolves the best static template for a job (`#19`):
     /// 1. Exact match on `normalized_category` using `#22` canonical `JobCategory` / comma-aware norm.
     /// 2. Single global fallback where `is_default = 1`.
     /// 3. `None` if neither exists.
@@ -532,7 +531,7 @@ impl DesktopStore {
         }))
     }
 
-    /// Read-only proposal lookup for notification Prefill (`#16`, ADR 0001 C5):
+    /// Read-only proposal lookup for notification Prefill (`#16`):
     /// 1. Non-blank `drafts` matching `job_id` or `(job_id IS NULL AND platform AND external_job_id)`,
     ///    ordered strictly by status `queued` -> `final` -> `draft`, then `job_id` match before
     ///    `(platform, external_job_id)` match, then newest `updated_at DESC, id DESC`.

@@ -551,7 +551,7 @@ impl AppState {
         self.dispatch_prefill_request(req, Some(saved_id), true, "Prefilling browser…");
     }
 
-    /// Closes the `Propose` modal without ever showing the Unsaved changes dialog (#35, ADR 0001).
+    /// Closes the `Propose` modal without ever showing the Unsaved changes dialog (#35).
     ///
     /// - Idle non-empty drafts auto-save silently to `Drafts`.
     /// - If an AI generation (Direct Gemini or Web Bridge) is still in flight, the pending request
@@ -1302,7 +1302,7 @@ impl AppState {
         }
     }
 
-    /// Persists the Sent proposal private note immediately following ADR 0001 C11:
+    /// Persists the Sent proposal private note immediately:
     /// linked proposals write straight to `jobs.notes` and synchronize Inbox state in memory.
     pub fn flush_active_proposal_note(&mut self) -> bool {
         self.proposal_note_autosave_due = None;

@@ -79,7 +79,7 @@ fn parse_job_composite_key(job_key: &str) -> Option<(Platform, &str)> {
     Some((platform, external_id))
 }
 
-/// Routes a notification click strictly per ADR 0001 C5 & issue `#16`:
+/// Routes a notification click (`#16`):
 /// - `None` (body click / `"default"` mapped by `rune-notify`): opens Radar (or external URL).
 /// - `Some("prefill")`: runs tray-preserving Prefill without raising Radar.
 /// - Any other `Some(action)`: logs and ignores (no window raise, no browser launch).
@@ -205,7 +205,7 @@ fn format_prefill_failure_guidance(
 }
 
 /// Reusable tray-preserving Prefill handler invoked by the OS notification **Prefill**
-/// action button (`#16`, ADR 0001 C5).
+/// action button (`#16`).
 ///
 /// Never raises the Radar window, leaves `is_applied` and `is_hidden` untouched, marks the job
 /// read and refreshes the unread badge idempotently, resolves proposals in order

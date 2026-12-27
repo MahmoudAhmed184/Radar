@@ -237,7 +237,7 @@ pub async fn fetch_lazy_client_profile(
 
 /// Desktop-only global hard-gate freelancer profile (`freelancer_profile`, `#23`).
 ///
-/// Per ADR 0001 and `#31`, this struct intentionally contains ZERO `bio` or writing-identity
+/// Per `#31`, this struct intentionally contains ZERO `bio` or writing-identity
 /// fields — `#31`'s `freelancer_personas` is the sole writing-identity source.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FreelancerProfile {
@@ -274,7 +274,7 @@ impl Default for FreelancerProfile {
     }
 }
 
-/// Prefill-only scoring & drafting policy configuration (`apply_policies`, `#23`, ADR 0001 C2).
+/// Prefill-only scoring & drafting policy configuration (`apply_policies`, `#23`).
 ///
 /// Strictly omits unattended `submit_proposal`, `CURRENT_RISK_ACK_VERSION`, and `submission_locks`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -644,7 +644,7 @@ pub fn evaluate_cheap_job_gates(
         });
     }
 
-    // Budget bounds (check non-USD before missing budget per ADR 0001).
+    // Budget bounds (check non-USD before missing budget).
     let currency_norm = job
         .currency
         .as_deref()
@@ -1448,7 +1448,7 @@ impl StyleExampleSource {
     }
 }
 
-/// Deterministic Stage 2b style-example selector (`#23`, ADR 0001 C3/C4):
+/// Deterministic Stage 2b style-example selector (`#23`):
 /// 1. Pinned non-hidden `proposals` first (capped at `limit`).
 /// 2. Next, recent `outcome == Won` proposals matching platform, skills, or category while
 ///    preferring the job's detected language.

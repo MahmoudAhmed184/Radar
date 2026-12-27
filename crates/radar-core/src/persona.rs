@@ -210,7 +210,7 @@ pub fn validate_persona_export(
 }
 
 /// Formats ONLY the four drafting fields (`language`, `experience`, `portfolio`, `tone`)
-/// for outgoing LLM prompt construction (#31 privacy contract, ADR 0001).
+/// for outgoing LLM prompt construction (#31 privacy contract).
 ///
 /// Strictly omits `id`, `name`, `is_default`, timestamps, unused personas, and any deprecated `bio`.
 pub fn format_persona_prompt_block(persona: &FreelancerPersona) -> String {

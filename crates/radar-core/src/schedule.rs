@@ -150,7 +150,7 @@ pub fn compute_backoff(consecutive_failures: u32, retry_after_secs: Option<u64>)
 
 /// Computes the `[start_utc, end_utc)` half-open interval for the `Africa/Cairo` calendar day
 /// containing `now_utc`, safely handling EET/EEST DST transitions (23h spring-forward and 25h
-/// fall-back days) without `.unwrap()` or `.single()` (ADR 0001 C7).
+/// fall-back days) without `.unwrap()` or `.single()`.
 pub fn cairo_calendar_day(now_utc: DateTime<Utc>) -> NaiveDate {
     now_utc.with_timezone(&Cairo).date_naive()
 }

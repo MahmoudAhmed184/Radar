@@ -1,4 +1,4 @@
-//! Read-only SQLite analytics queries for the Radar desktop Analytics page (#17, ADR 0001 C6/C7).
+//! Read-only SQLite analytics queries for the Radar desktop Analytics page (#17).
 //!
 //! All grouping and date-bucketing uses an **isolated fixed `UTC+02:00`** offset labeled `"UTC+2"`,
 //! kept separate from `radar_core::schedule`'s `Africa/Cairo` DST-aware schedule module.
@@ -17,7 +17,7 @@ use rusqlite::{Connection, params};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::str::FromStr;
 
-/// Fixed timezone label displayed on Analytics charts and timestamps (ADR 0001 C7).
+/// Fixed timezone label displayed on Analytics charts and timestamps.
 pub const ANALYTICS_TZ_LABEL: &str = "UTC+2";
 
 /// Fixed `UTC+02:00` offset used exclusively by Analytics so summer DST never skews buckets.

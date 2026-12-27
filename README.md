@@ -132,6 +132,5 @@ Do not send confidential client data in Gemini Free Tier prompts.
 ## Documentation
 
 - [docs/specification.md](docs/specification.md): current architecture, dependencies, Cargo features, SQLite schemas, HTTP and SSE routes, desktop views, and test commands.
-- [docs/adr/0001-backlog-reconciliation.md](docs/adr/0001-backlog-reconciliation.md): reconciled architectural decisions and records of superseded or removed choices.
 - [CHANGELOG.md](CHANGELOG.md): release history and unreleased cleanup changes.
 - [fixtures/README.md](fixtures/README.md): fixture inventory, provenance, and live probe results.

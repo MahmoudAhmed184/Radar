@@ -15,7 +15,7 @@ use radar_core::{
 };
 use radar_storage::{DesktopStore, DraftSaveOutcome};
 
-/// Seam 5 (`#23`, ADR 0001 C1/C2): Prefill-only submission bridge wrapping `#14`'s WebSocket
+/// Seam 5 (`#23`): Prefill-only submission bridge wrapping `#14`'s WebSocket
 /// `autofill_proposal` dispatch plus optional inbound DOM account readback.
 /// Manual form submission stays strictly required on all platforms.
 pub trait SubmissionBridge: Send + Sync {
@@ -647,7 +647,7 @@ async fn draft_proposal_for_job_inner(
 }
 
 /// Dispatches an existing draft to `#14`'s companion browser extension for prefill-only handoff
-/// (`#19`/`#32`/`#23`, ADR 0001 C2/C5). Never submits automatically.
+/// (`#19`/`#32`/`#23`). Never submits automatically.
 ///
 /// Triggers immediate fail-fast global pause + desktop notification on the first auth error,
 /// anti-bot challenge, credit-floor hit, active-project cap hit, or bridge timeout.

@@ -95,7 +95,7 @@ impl DefaultTemplateEditorState {
     }
 }
 
-/// Settings -> Prefill pane (`#19`, ADR 0001 C3/C9).
+/// Settings -> Prefill pane (`#19`).
 /// Aggregates static Prefill templates, bid defaults, scoring policy, client screening,
 /// safety limits, job preferences, Mostaql bid quota, and decision history.
 pub fn pane(s: &AppState, k: &Kit, now_ms: i64, layer: &mut Vec<El>) -> El {

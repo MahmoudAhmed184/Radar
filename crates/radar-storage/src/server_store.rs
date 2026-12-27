@@ -623,7 +623,7 @@ fn migrate_server_store(conn: &mut Connection) -> Result<(), StorageError> {
     Ok(())
 }
 
-/// Additive transactional migration `v3 -> v4` (#27, ADR 0001 Shared Contract #5).
+/// Additive transactional migration `v3 -> v4` (#27).
 /// Adds `last_new_job_at`, `coverage_warning_json`, and `last_listing_ids_json` to `platform_health`.
 fn migrate_v3_to_v4(conn: &mut Connection) -> Result<(), StorageError> {
     let tx = conn.transaction()?;
@@ -648,7 +648,7 @@ fn migrate_v3_to_v4(conn: &mut Connection) -> Result<(), StorageError> {
     Ok(())
 }
 
-/// Additive transactional migration `v2 -> v3` (#29, ADR 0001 Shared Contract #3).
+/// Additive transactional migration `v2 -> v3` (#29).
 /// Backfills existing rows with `'ready'` when `description` is non-empty, or `'failed'` when
 /// empty/uncertain, keeping `detail_last_attempt_at = NULL` so manual retry is never blocked.
 fn migrate_v2_to_v3(conn: &mut Connection) -> Result<(), StorageError> {
@@ -686,7 +686,7 @@ fn migrate_v2_to_v3(conn: &mut Connection) -> Result<(), StorageError> {
     Ok(())
 }
 
-/// Additive transactional migration `v1 -> v2` (#24, #18 Part 1, ADR 0001 Shared Contract #3).
+/// Additive transactional migration `v1 -> v2` (#24, #18 Part 1).
 fn migrate_v1_to_v2(conn: &mut Connection) -> Result<(), StorageError> {
     let tx = conn.transaction()?;
     for (col, sql) in [

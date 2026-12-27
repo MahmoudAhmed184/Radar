@@ -563,7 +563,7 @@ fn stderr_snippet(bytes: &[u8]) -> String {
 }
 
 /// Returns a deferral reason when a manual Stage 2 refresh should record
-/// `DetailFetchStatus::Deferred` instead of launching an outbound fetch (#29, ADR 0001 #29).
+/// `DetailFetchStatus::Deferred` instead of launching an outbound fetch (#29).
 pub fn check_detail_refresh_deferral(in_quiet_hours: bool, under_load: bool) -> Option<String> {
     if under_load {
         Some("Deferred while another detail fetch is running".to_string())

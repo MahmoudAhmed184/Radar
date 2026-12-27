@@ -1,6 +1,6 @@
 # Radar architecture and specification
 
-This document describes the current Radar codebase at `v0.6.1`. For architectural decision history, see [docs/adr/0001-backlog-reconciliation.md](adr/0001-backlog-reconciliation.md). For setup and restore commands, see [README.md](../README.md). For fixture provenance, see [fixtures/README.md](../fixtures/README.md).
+This document describes the current Radar codebase at `v0.6.1`. For setup and restore commands, see [README.md](../README.md). For fixture provenance, see [fixtures/README.md](../fixtures/README.md).
 
 ## Workspace layout
 

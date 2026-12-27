@@ -22,7 +22,7 @@ pub struct PlatformPreferenceExport {
     pub alerts_muted: bool,
 }
 
-/// Versioned desktop settings JSON payload (#28, ADR 0001).
+/// Versioned desktop settings JSON payload (#28).
 ///
 /// Strictly omits all credentials, `SecretStore` entries, API keys, cookies, browser pairing
 /// state, `server_base_url`, window geometry, and `proposal_sync_state`.
