@@ -202,10 +202,8 @@ fn settings_export_import_omits_secrets_server_url_and_resets_proposal_sync_stat
     assert!(last_synced.is_none());
     assert!(last_err.is_none());
     assert!(avail_bids.is_none());
-}
 
-#[test]
-fn settings_import_rejects_future_schema_and_oversized_payload() {
+    // Reject future/zero schema versions and oversized payloads.
     let future = r#"{
         "schema_version": 99,
         "exported_at": "2026-12-25T10:00:00Z",
@@ -216,16 +214,18 @@ fn settings_import_rejects_future_schema_and_oversized_payload() {
         "platform_preferences": [],
         "filter_profiles": []
     }"#;
-    let err = parse_settings_import_json(future.as_bytes()).unwrap_err();
-    assert!(matches!(err, StorageError::SettingsImport(_)));
-
-    let zero = future.replace("99", "0");
-    let err = parse_settings_import_json(zero.as_bytes()).unwrap_err();
-    assert!(matches!(err, StorageError::SettingsImport(_)));
-
-    let oversized = vec![b' '; MAX_SETTINGS_IMPORT_BYTES + 1];
-    let err = parse_settings_import_json(&oversized).unwrap_err();
-    assert!(matches!(err, StorageError::SettingsImport(_)));
+    assert!(matches!(
+        parse_settings_import_json(future.as_bytes()).unwrap_err(),
+        StorageError::SettingsImport(_)
+    ));
+    assert!(matches!(
+        parse_settings_import_json(future.replace("99", "0").as_bytes()).unwrap_err(),
+        StorageError::SettingsImport(_)
+    ));
+    assert!(matches!(
+        parse_settings_import_json(&vec![b' '; MAX_SETTINGS_IMPORT_BYTES + 1]).unwrap_err(),
+        StorageError::SettingsImport(_)
+    ));
 }
 
 #[test]

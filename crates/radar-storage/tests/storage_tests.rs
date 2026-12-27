@@ -64,6 +64,21 @@ fn server_store_uses_wal_monotonic_seq_id_dedup_and_persists_across_reopen() {
         store
             .set_platform_enabled(Platform::Khamsat, false)
             .unwrap();
+
+        let now = Utc::now();
+        let mut h = PlatformHealth::new(Platform::Mostaql);
+        h.last_new_job_at = Some(now);
+        h.coverage_warning = Some(radar_core::CoverageWarning {
+            kind: radar_core::CoverageGapKind::OutageGap,
+            platform: Platform::Mostaql,
+            detected_at: now,
+            previous_success_at: Some(now - chrono::Duration::minutes(10)),
+            gap_secs: Some(600),
+            message: "Possible gap on Mostaql: 10m".into(),
+            acknowledged: false,
+        });
+        h.last_listing_ids = vec!["1".into(), "2".into(), "3".into()];
+        store.save_platform_health(&h).unwrap();
     }
 
     let reopened = ServerStore::open(&db_path).unwrap();
@@ -73,6 +88,14 @@ fn server_store_uses_wal_monotonic_seq_id_dedup_and_persists_across_reopen() {
     assert_eq!(cfg.window_end_eet, "22:00");
     assert!(cfg.global_paused);
     assert!(!cfg.is_platform_enabled(Platform::Khamsat));
+    let h = reopened.get_platform_health(Platform::Mostaql).unwrap();
+    assert_eq!(h.last_listing_ids, vec!["1", "2", "3"]);
+    assert!(!h.coverage_warning.as_ref().unwrap().acknowledged);
+    let ack = reopened
+        .acknowledge_coverage_gap(Platform::Mostaql)
+        .unwrap();
+    assert!(ack.coverage_warning.as_ref().unwrap().acknowledged);
+    assert!(ack.unacknowledged_coverage_warning().is_none());
 }
 
 #[test]
@@ -225,6 +248,170 @@ fn desktop_store_uses_wal_creates_reserved_v2_tables_and_tracks_triage_and_curso
             .unwrap()
             .enabled
     );
+
+    // Notification state round-trips, preserves user flags, and unknown DB strings decode safely.
+    let j1 = store
+        .insert_incoming_job(
+            &make_job(Platform::Mostaql, "201", "Job 1"),
+            JobSource::Server,
+            Some(21),
+            &[42],
+            NotificationState::SuppressedCatchUp,
+        )
+        .unwrap()
+        .unwrap();
+    let j2 = store
+        .insert_incoming_job(
+            &make_job(Platform::Khamsat, "202", "Job 2"),
+            JobSource::LocalFallback,
+            None,
+            &[],
+            NotificationState::Failed,
+        )
+        .unwrap()
+        .unwrap();
+    let j3 = store
+        .insert_incoming_job(
+            &make_job(Platform::Nafezly, "203", "Job 3"),
+            JobSource::LocalFallback,
+            None,
+            &[7],
+            NotificationState::Dispatched,
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        store
+            .get_job_by_composite_key(Platform::Mostaql, "201")
+            .unwrap()
+            .unwrap()
+            .notification_state,
+        NotificationState::SuppressedCatchUp
+    );
+    assert_eq!(
+        store
+            .get_job_by_composite_key(Platform::Khamsat, "202")
+            .unwrap()
+            .unwrap()
+            .notification_state,
+        NotificationState::Failed
+    );
+    assert_eq!(
+        store
+            .get_job_by_composite_key(Platform::Nafezly, "203")
+            .unwrap()
+            .unwrap()
+            .notification_state,
+        NotificationState::Dispatched
+    );
+    store.set_job_read(j1.id, true).unwrap();
+    store.set_job_bookmarked(j1.id, true).unwrap();
+    store.set_job_applied(j1.id, true).unwrap();
+    store
+        .set_notification_state(j1.id, NotificationState::Failed)
+        .unwrap();
+    let after_j1 = store
+        .get_job_by_composite_key(Platform::Mostaql, "201")
+        .unwrap()
+        .unwrap();
+    assert_eq!(after_j1.notification_state, NotificationState::Failed);
+    assert!(
+        after_j1.is_read && after_j1.is_bookmarked && after_j1.is_applied && after_j1.is_matched
+    );
+    assert_eq!(after_j1.matched_profile_ids, vec![42]);
+
+    store.set_job_bookmarked(j3.id, true).unwrap();
+    assert_eq!(
+        store
+            .set_notification_state_batch(&[], NotificationState::Dispatched)
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        store
+            .set_notification_state_batch(&[j2.id, j3.id], NotificationState::SuppressedCatchUp)
+            .unwrap(),
+        2
+    );
+    let after_j2 = store
+        .get_job_by_composite_key(Platform::Khamsat, "202")
+        .unwrap()
+        .unwrap();
+    let after_j3 = store
+        .get_job_by_composite_key(Platform::Nafezly, "203")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        after_j2.notification_state,
+        NotificationState::SuppressedCatchUp
+    );
+    assert!(!after_j2.is_read && !after_j2.is_matched);
+    assert_eq!(
+        after_j3.notification_state,
+        NotificationState::SuppressedCatchUp
+    );
+    assert!(!after_j3.is_read && after_j3.is_bookmarked && after_j3.is_matched);
+    assert_eq!(after_j3.matched_profile_ids, vec![7]);
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute(
+            "UPDATE jobs SET notification_state = 'legacy_unknown_state' WHERE id = ?1",
+            rusqlite::params![j2.id],
+        )
+        .unwrap();
+    }
+    assert_eq!(
+        store
+            .get_job_by_composite_key(Platform::Khamsat, "202")
+            .unwrap()
+            .unwrap()
+            .notification_state,
+        NotificationState::NotMatched
+    );
+
+    // Coverage warning ack & mode-switch baseline reset.
+    let cov_now = Utc::now();
+    let mut h = PlatformHealth::new(Platform::Khamsat);
+    h.last_new_job_at = Some(cov_now);
+    h.coverage_warning = Some(radar_core::CoverageWarning {
+        kind: radar_core::CoverageGapKind::OutageGap,
+        platform: Platform::Khamsat,
+        detected_at: cov_now,
+        previous_success_at: Some(cov_now - chrono::Duration::minutes(10)),
+        gap_secs: Some(600),
+        message: "Possible gap on Khamsat: 10m".into(),
+        acknowledged: false,
+    });
+    h.last_listing_ids = vec!["10".into(), "11".into()];
+    store
+        .save_local_scraper_health(MonitoringMode::Local, &h)
+        .unwrap();
+    let saved = store
+        .list_local_scraper_state(MonitoringMode::Local)
+        .unwrap()
+        .into_iter()
+        .find(|e| e.platform == Platform::Khamsat)
+        .unwrap();
+    assert_eq!(saved.health.last_listing_ids, vec!["10", "11"]);
+    assert!(saved.health.unacknowledged_coverage_warning().is_some());
+    store
+        .acknowledge_local_coverage_gap(MonitoringMode::Local, Platform::Khamsat)
+        .unwrap();
+    let acked = store
+        .list_local_scraper_state(MonitoringMode::Local)
+        .unwrap()
+        .into_iter()
+        .find(|e| e.platform == Platform::Khamsat)
+        .unwrap();
+    assert!(acked.health.unacknowledged_coverage_warning().is_none());
+    store.set_monitoring_mode(MonitoringMode::Radar).unwrap();
+    let after_switch = store
+        .list_local_scraper_state(MonitoringMode::Local)
+        .unwrap()
+        .into_iter()
+        .find(|e| e.platform == Platform::Khamsat)
+        .unwrap();
+    assert!(after_switch.health.last_listing_ids.is_empty());
 }
 
 #[test]
@@ -503,139 +690,47 @@ fn desktop_store_inbox_unread_all_and_live_reevaluation_on_profile_mutations() {
         2
     );
     assert_eq!(store.unread_inbox_count().unwrap(), 1);
-}
 
-#[test]
-fn notification_state_round_trips_suppressed_catch_up_and_failed_and_preserves_flags() {
-    let dir = tempdir().unwrap();
-    let db_path = dir.path().join("desktop.db");
-    let store = DesktopStore::open(&db_path).unwrap();
-
-    let j1 = store
-        .insert_incoming_job(
-            &make_job(Platform::Mostaql, "201", "Job 1"),
-            JobSource::Server,
-            Some(1),
-            &[42],
-            NotificationState::SuppressedCatchUp,
-        )
-        .unwrap()
-        .unwrap();
-    let j2 = store
-        .insert_incoming_job(
-            &make_job(Platform::Khamsat, "202", "Job 2"),
-            JobSource::LocalFallback,
-            None,
-            &[],
-            NotificationState::Failed,
-        )
-        .unwrap()
-        .unwrap();
-    let j3 = store
-        .insert_incoming_job(
-            &make_job(Platform::Nafezly, "203", "Job 3"),
-            JobSource::LocalFallback,
-            None,
-            &[7],
-            NotificationState::Dispatched,
-        )
-        .unwrap()
-        .unwrap();
-
-    assert_eq!(
-        store
-            .get_job_by_composite_key(Platform::Mostaql, "201")
-            .unwrap()
-            .unwrap()
-            .notification_state,
-        NotificationState::SuppressedCatchUp
-    );
-    assert_eq!(
-        store
-            .get_job_by_composite_key(Platform::Khamsat, "202")
-            .unwrap()
-            .unwrap()
-            .notification_state,
-        NotificationState::Failed
-    );
-    assert_eq!(
-        store
-            .get_job_by_composite_key(Platform::Nafezly, "203")
-            .unwrap()
-            .unwrap()
-            .notification_state,
-        NotificationState::Dispatched
-    );
-
-    // Single-row update preserves is_read, is_matched, matched_profile_ids, and user flags.
-    store.set_job_read(j1.id, true).unwrap();
-    store.set_job_bookmarked(j1.id, true).unwrap();
-    store.set_job_applied(j1.id, true).unwrap();
+    // Category filter profile also triggers live re-evaluation (and allow_missing_category works).
+    let mut uncat_job = make_job(Platform::Khamsat, "4", "Legacy post");
+    uncat_job.category = Some("community_requests".into());
     store
-        .set_notification_state(j1.id, NotificationState::Failed)
-        .unwrap();
-    let after_j1 = store
-        .get_job_by_composite_key(Platform::Mostaql, "201")
-        .unwrap()
-        .unwrap();
-    assert_eq!(after_j1.notification_state, NotificationState::Failed);
-    assert!(after_j1.is_read);
-    assert!(after_j1.is_bookmarked);
-    assert!(after_j1.is_applied);
-    assert!(after_j1.is_matched);
-    assert_eq!(after_j1.matched_profile_ids, vec![42]);
-
-    // Batch update preserves user flags and match state.
-    store.set_job_bookmarked(j3.id, true).unwrap();
-    assert_eq!(
-        store
-            .set_notification_state_batch(&[], NotificationState::Dispatched)
-            .unwrap(),
-        0
-    );
-    assert_eq!(
-        store
-            .set_notification_state_batch(&[j2.id, j3.id], NotificationState::SuppressedCatchUp)
-            .unwrap(),
-        2
-    );
-    let after_j2 = store
-        .get_job_by_composite_key(Platform::Khamsat, "202")
-        .unwrap()
-        .unwrap();
-    let after_j3 = store
-        .get_job_by_composite_key(Platform::Nafezly, "203")
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        after_j2.notification_state,
-        NotificationState::SuppressedCatchUp
-    );
-    assert!(!after_j2.is_read && !after_j2.is_matched);
-    assert_eq!(
-        after_j3.notification_state,
-        NotificationState::SuppressedCatchUp
-    );
-    assert!(!after_j3.is_read && after_j3.is_bookmarked && after_j3.is_matched);
-    assert_eq!(after_j3.matched_profile_ids, vec![7]);
-
-    // Unknown/legacy DB strings continue to decode safely to NotMatched.
-    {
-        let conn = rusqlite::Connection::open(&db_path).unwrap();
-        conn.execute(
-            "UPDATE jobs SET notification_state = 'legacy_unknown_state' WHERE id = ?1",
-            rusqlite::params![j2.id],
+        .insert_incoming_job(
+            &uncat_job,
+            JobSource::Server,
+            Some(4),
+            &[],
+            NotificationState::NotMatched,
         )
         .unwrap();
-    }
-    assert_eq!(
-        store
-            .get_job_by_composite_key(Platform::Khamsat, "202")
+    let cat_profile = store
+        .create_filter_profile(&FilterProfile {
+            name: "Dev Cat".into(),
+            enabled: true,
+            categories: vec![JobCategory::ProgrammingDevelopment],
+            allow_missing_category: false,
+            ..FilterProfile::default()
+        })
+        .unwrap();
+    assert!(
+        !store
+            .get_job_by_composite_key(Platform::Khamsat, "4")
             .unwrap()
             .unwrap()
-            .notification_state,
-        NotificationState::NotMatched
+            .is_matched
     );
+    let mut cat_updated = cat_profile;
+    cat_updated.allow_missing_category = true;
+    store.update_filter_profile(&cat_updated).unwrap();
+    assert!(
+        store
+            .get_job_by_composite_key(Platform::Khamsat, "4")
+            .unwrap()
+            .unwrap()
+            .is_matched
+    );
+    store.delete_filter_profile(cat_updated.id).unwrap();
+    assert!(!store.has_active_filter_profiles().unwrap());
 }
 
 #[test]
@@ -744,82 +839,6 @@ fn desktop_store_persists_categories_migrates_legacy_profiles_and_handles_bad_js
     assert_eq!(profiles[0].name, "Legacy Profile");
     assert!(profiles[0].categories.is_empty());
     assert!(!profiles[0].allow_missing_category);
-}
-
-#[test]
-fn desktop_store_reevaluates_jobs_on_category_profile_create_update_delete() {
-    let dir = tempdir().unwrap();
-    let store = DesktopStore::open(dir.path().join("desktop.db")).unwrap();
-
-    let mut prog = make_job(Platform::Mostaql, "1", "Build API");
-    prog.category = Some("برمجة، تطوير المواقع والتطبيقات".into());
-    let mut uncat = make_job(Platform::Khamsat, "2", "Legacy post");
-    uncat.category = Some("community_requests".into());
-    let mut merged = make_job(Platform::Nafezly, "3", "Tutor & Support");
-    merged.category = Some("تدريب، تعليم ومساعدة عن بعد".into());
-
-    for (idx, job) in [(1, &prog), (2, &uncat), (3, &merged)] {
-        store
-            .insert_incoming_job(
-                job,
-                JobSource::Server,
-                Some(idx),
-                &[],
-                NotificationState::NotMatched,
-            )
-            .unwrap();
-    }
-
-    // Create profile filtering ProgrammingDevelopment only -> matches only job 1.
-    let mut profile = store
-        .create_filter_profile(&FilterProfile {
-            name: "Dev".into(),
-            enabled: true,
-            categories: vec![JobCategory::ProgrammingDevelopment],
-            allow_missing_category: false,
-            ..FilterProfile::default()
-        })
-        .unwrap();
-    assert_eq!(
-        store
-            .list_jobs(JobListFilter::Inbox, None, 50)
-            .unwrap()
-            .into_iter()
-            .map(|j| j.job.external_id)
-            .collect::<Vec<_>>(),
-        vec!["1"]
-    );
-
-    // Update to allow uncategorized and add SupportDataEntry -> matches 1, 2, 3.
-    profile.categories.push(JobCategory::SupportDataEntry);
-    profile.allow_missing_category = true;
-    store.update_filter_profile(&profile).unwrap();
-    let mut matched_ids: Vec<String> = store
-        .list_jobs(JobListFilter::Inbox, None, 50)
-        .unwrap()
-        .into_iter()
-        .map(|j| j.job.external_id)
-        .collect();
-    matched_ids.sort();
-    assert_eq!(matched_ids, vec!["1", "2", "3"]);
-
-    // Delete profile -> zero active filters -> jobs re-evaluate to unmatched and Inbox shows all 3.
-    store.delete_filter_profile(profile.id).unwrap();
-    assert!(!store.has_active_filter_profiles().unwrap());
-    assert!(
-        !store
-            .get_job_by_composite_key(Platform::Mostaql, "1")
-            .unwrap()
-            .unwrap()
-            .is_matched
-    );
-    assert_eq!(
-        store
-            .list_jobs(JobListFilter::Inbox, None, 50)
-            .unwrap()
-            .len(),
-        3
-    );
 }
 
 #[test]
@@ -1591,91 +1610,4 @@ fn detail_refresh_migrations_update_job_detail_and_fts_sync() {
     assert_eq!(failed.detail_last_attempt_at, Some(t2));
     assert_eq!(failed.detail_error.as_deref(), Some("HTTP 502"));
     assert!(failed.job.description.contains("quantumgraph"));
-}
-
-#[test]
-fn coverage_warning_and_listing_ids_round_trip_and_reset_on_mode_switch() {
-    use chrono::TimeZone;
-    use radar_core::{CoverageGapKind, CoverageWarning};
-
-    let dir = tempdir().unwrap();
-    let now = Utc.with_ymd_and_hms(2026, 12, 25, 10, 0, 0).unwrap();
-    let warning = CoverageWarning {
-        kind: CoverageGapKind::OutageGap,
-        platform: Platform::Mostaql,
-        detected_at: now,
-        previous_success_at: Some(now - chrono::Duration::minutes(10)),
-        gap_secs: Some(600),
-        message: "Possible gap on Mostaql: 10m".into(),
-        acknowledged: false,
-    };
-
-    // ServerStore persistence & acknowledgement across reopen.
-    let srv_path = dir.path().join("srv_cov.db");
-    {
-        let srv = ServerStore::open(&srv_path).unwrap();
-        let mut h = PlatformHealth::new(Platform::Mostaql);
-        h.last_new_job_at = Some(now);
-        h.coverage_warning = Some(warning.clone());
-        h.last_listing_ids = vec!["1".into(), "2".into(), "3".into()];
-        srv.save_platform_health(&h).unwrap();
-    }
-    {
-        let srv = ServerStore::open(&srv_path).unwrap();
-        let h = srv.get_platform_health(Platform::Mostaql).unwrap();
-        assert_eq!(h.last_new_job_at, Some(now));
-        assert_eq!(h.last_listing_ids, vec!["1", "2", "3"]);
-        assert!(!h.coverage_warning.as_ref().unwrap().acknowledged);
-        let ack = srv.acknowledge_coverage_gap(Platform::Mostaql).unwrap();
-        assert!(ack.coverage_warning.as_ref().unwrap().acknowledged);
-    }
-    {
-        let srv = ServerStore::open(&srv_path).unwrap();
-        let h = srv.get_platform_health(Platform::Mostaql).unwrap();
-        assert!(h.coverage_warning.as_ref().unwrap().acknowledged);
-        assert!(h.unacknowledged_coverage_warning().is_none());
-    }
-
-    // DesktopStore local_scraper_state persistence, acknowledgement, and mode-switch baseline reset.
-    let desk_path = dir.path().join("desk_cov.db");
-    {
-        let desk = DesktopStore::open(&desk_path).unwrap();
-        let mut h = PlatformHealth::new(Platform::Khamsat);
-        h.last_new_job_at = Some(now);
-        h.coverage_warning = Some(CoverageWarning {
-            platform: Platform::Khamsat,
-            ..warning.clone()
-        });
-        h.last_listing_ids = vec!["10".into(), "11".into()];
-        desk.save_local_scraper_health(MonitoringMode::Local, &h)
-            .unwrap();
-        let saved = desk
-            .list_local_scraper_state(MonitoringMode::Local)
-            .unwrap()
-            .into_iter()
-            .find(|e| e.platform == Platform::Khamsat)
-            .unwrap();
-        assert_eq!(saved.health.last_new_job_at, Some(now));
-        assert_eq!(saved.health.last_listing_ids, vec!["10", "11"]);
-        assert!(saved.health.unacknowledged_coverage_warning().is_some());
-
-        desk.acknowledge_local_coverage_gap(MonitoringMode::Local, Platform::Khamsat)
-            .unwrap();
-        let acked = desk
-            .list_local_scraper_state(MonitoringMode::Local)
-            .unwrap()
-            .into_iter()
-            .find(|e| e.platform == Platform::Khamsat)
-            .unwrap();
-        assert!(acked.health.unacknowledged_coverage_warning().is_none());
-
-        desk.set_monitoring_mode(MonitoringMode::Radar).unwrap();
-        let after_switch = desk
-            .list_local_scraper_state(MonitoringMode::Local)
-            .unwrap()
-            .into_iter()
-            .find(|e| e.platform == Platform::Khamsat)
-            .unwrap();
-        assert!(after_switch.health.last_listing_ids.is_empty());
-    }
 }

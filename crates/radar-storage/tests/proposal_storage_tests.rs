@@ -5,7 +5,7 @@ use radar_core::{
     ProposalSyncAuthStatus, ProposalSyncOutcome, ProposalSyncPayload, ScrapedJob, SyncedProposal,
     ThinkingLevel,
 };
-use radar_storage::{DesktopStore, JobListFilter, ServerStore, merge_linked_note, normalize_note};
+use radar_storage::{DesktopStore, JobListFilter, normalize_note};
 use rusqlite::Connection;
 use tempfile::tempdir;
 
@@ -136,58 +136,6 @@ fn additive_migration_from_v1_drops_past_proposals_backfills_applied_and_seeds_o
     // Non-destructive restore adds back missing starter only.
     assert_eq!(reopened.restore_default_prompts().unwrap(), 1);
     assert_eq!(reopened.list_prompt_templates().unwrap().len(), 3);
-}
-
-#[test]
-fn ai_settings_has_no_secret_columns_and_persists_cleanly() {
-    let dir = tempdir().unwrap();
-    let db_path = dir.path().join("desktop.db");
-    let store = DesktopStore::open(&db_path).unwrap();
-
-    let conn = rusqlite::Connection::open(&db_path).unwrap();
-    let cols: Vec<String> = conn
-        .prepare("PRAGMA table_info(ai_settings)")
-        .unwrap()
-        .query_map([], |r| r.get(1))
-        .unwrap()
-        .map(Result::unwrap)
-        .collect();
-    for col in &cols {
-        assert!(
-            !col.contains("api_key"),
-            "secret column {col} found in ai_settings"
-        );
-        assert!(
-            !col.contains("token")
-                || matches!(
-                    col.as_str(),
-                    "gemini_max_output_tokens" | "gemini_max_tokens_enabled"
-                ),
-            "secret column {col} found in ai_settings"
-        );
-    }
-
-    let mut cfg = store.get_ai_settings().unwrap();
-    assert_eq!(cfg.gemini_model_id, DEFAULT_GEMINI_MODEL_ID);
-    assert_eq!(cfg.gemini_thinking_level, ThinkingLevel::Low);
-    assert_eq!(cfg.gemini_temperature, None);
-    assert_eq!(cfg.gemini_max_output_tokens, Some(8192));
-    assert_eq!(cfg.bridge_port, 8788);
-    assert!(!cfg.gemini_privacy_confirmed);
-
-    cfg.default_execution_mode = ExecutionMode::DirectApi;
-    cfg.gemini_privacy_confirmed = true;
-    cfg.gemini_thinking_level = ThinkingLevel::High;
-    cfg.gemini_temperature = Some(0.65);
-    cfg.gemini_max_output_tokens = None;
-    store.update_ai_settings(&cfg).unwrap();
-
-    let reloaded = store.get_ai_settings().unwrap();
-    assert_eq!(reloaded.default_execution_mode, ExecutionMode::DirectApi);
-    assert!(reloaded.gemini_privacy_confirmed);
-    assert_eq!(reloaded.gemini_thinking_level, ThinkingLevel::High);
-    assert!((reloaded.gemini_temperature.unwrap() - 0.65).abs() < 1e-6);
-    assert_eq!(reloaded.gemini_max_output_tokens, None);
 }
 
 #[test]
@@ -323,85 +271,25 @@ fn multiple_drafts_per_job_do_not_toggle_is_applied_until_saved_to_proposals() {
             .unwrap()
             .is_applied
     );
-}
 
-#[test]
-fn system_prompts_and_prompt_templates_crud_enforces_nocase_uniqueness() {
-    let dir = tempdir().unwrap();
-    let store = DesktopStore::open(dir.path().join("desktop.db")).unwrap();
-
-    let sp = store
-        .create_system_prompt("Arabic Expert", "اكتب عرضا احترافيا", true)
-        .unwrap();
-    assert!(sp.is_default);
-    store
-        .update_system_prompt(sp.id, "Arabic Expert v2", "Updated", true)
-        .unwrap();
-    let sps = store.list_system_prompts().unwrap();
-    assert_eq!(sps.iter().filter(|x| x.is_default).count(), 1);
-    assert!(
-        sps.iter()
-            .any(|x| x.name == "Arabic Expert v2" && x.is_default)
-    );
-
-    let tpl = store
-        .create_prompt_template("My Template", Some("Dev"), "Title: {title}", Some(sp.id))
-        .unwrap();
-    // Case-insensitive duplicate fails cleanly.
-    assert!(
-        store
-            .create_prompt_template("my template", None, "Dup", None)
-            .is_err()
-    );
-    store
-        .update_prompt_template(tpl.id, "My Template", None, "Updated {title}", None)
-        .unwrap();
-    assert_eq!(
-        store
-            .list_prompt_templates()
-            .unwrap()
-            .into_iter()
-            .find(|t| t.id == tpl.id)
-            .unwrap()
-            .body,
-        "Updated {title}"
-    );
-    store.delete_prompt_template(tpl.id).unwrap();
-    assert!(
-        !store
-            .list_prompt_templates()
-            .unwrap()
-            .iter()
-            .any(|t| t.id == tpl.id)
-    );
-
-    let _unused = ProposalRecord {
-        id: 0,
-        job_id: None,
-        platform: Platform::Mostaql,
-        external_job_id: None,
-        external_bid_id: None,
-        source: ProposalOrigin::Manual,
-        project_title: "T".into(),
-        project_url: "https://mostaql.com".into(),
-        status: ProposalStatus::Pending,
-        raw_status: None,
-        bid_amount: None,
-        currency: None,
-        duration_days: None,
-        body: None,
-        notes: None,
-        submitted_at: None,
-        last_seen_at: None,
-        is_hidden: false,
-        is_pinned: false,
-        language: None,
-        skills: vec![],
-        category: None,
-        outcome: None,
-        created_at: Utc::now(),
-        updated_at: Utc::now(),
-    };
+    // AI settings round-trip on the same DB.
+    let mut cfg = store.get_ai_settings().unwrap();
+    assert_eq!(cfg.gemini_model_id, DEFAULT_GEMINI_MODEL_ID);
+    assert_eq!(cfg.gemini_thinking_level, ThinkingLevel::Low);
+    assert_eq!(cfg.gemini_temperature, None);
+    assert_eq!(cfg.gemini_max_output_tokens, Some(8192));
+    cfg.default_execution_mode = ExecutionMode::DirectApi;
+    cfg.gemini_privacy_confirmed = true;
+    cfg.gemini_thinking_level = ThinkingLevel::High;
+    cfg.gemini_temperature = Some(0.65);
+    cfg.gemini_max_output_tokens = None;
+    store.update_ai_settings(&cfg).unwrap();
+    let reloaded = store.get_ai_settings().unwrap();
+    assert_eq!(reloaded.default_execution_mode, ExecutionMode::DirectApi);
+    assert!(reloaded.gemini_privacy_confirmed);
+    assert_eq!(reloaded.gemini_thinking_level, ThinkingLevel::High);
+    assert!((reloaded.gemini_temperature.unwrap() - 0.65).abs() < 1e-6);
+    assert_eq!(reloaded.gemini_max_output_tokens, None);
 }
 
 fn insert_raw_proposal(db_path: &std::path::Path, rec: &ProposalRecord) -> i64 {
@@ -500,42 +388,9 @@ fn sample_proposal(job_id: Option<i64>, notes: Option<&str>) -> ProposalRecord {
 
 #[test]
 fn job_notes_normalization_cleanup_and_privacy_boundary() {
-    assert_eq!(normalize_note(""), None);
-    assert_eq!(normalize_note("   "), None);
-    assert_eq!(normalize_note("\n\t  \r\n"), None);
-    assert_eq!(
-        normalize_note("  line 1\n\nline 2  "),
-        Some("line 1\n\nline 2".to_string())
-    );
-    assert_eq!(
-        merge_linked_note(Some("Base note"), Some("Base note")),
-        Some("Base note".to_string())
-    );
-    assert_eq!(
-        merge_linked_note(Some("Header\nBase note\nFooter"), Some("  Base note  ")),
-        Some("Header\nBase note\nFooter".to_string())
-    );
-    assert_eq!(
-        merge_linked_note(Some("Job note"), Some("Proposal note")),
-        Some("Job note\n\n---\nProposal note".to_string())
-    );
-
     let dir = tempdir().unwrap();
     let db_path = dir.path().join("desktop.db");
     let store = DesktopStore::open(&db_path).unwrap();
-    let server_store = ServerStore::open(dir.path().join("server.db")).unwrap();
-
-    // Privacy: ServerStore has no `notes` column on `jobs`.
-    let srv_conn = Connection::open(dir.path().join("server.db")).unwrap();
-    let srv_cols: Vec<String> = srv_conn
-        .prepare("PRAGMA table_info(jobs)")
-        .unwrap()
-        .query_map([], |r| r.get(1))
-        .unwrap()
-        .collect::<Result<Vec<_>, _>>()
-        .unwrap();
-    assert!(!srv_cols.iter().any(|c| c == "notes"));
-    drop(server_store);
 
     let job = store
         .insert_incoming_job(

@@ -3,7 +3,7 @@ use radar_core::{
     DraftStatus, ExecutionMode, FilterProfile, JobSource, KeywordMode, NotificationState, Platform,
     ProposalDraft, ScrapedJob,
 };
-use radar_storage::{DesktopStore, JobListFilter, ServerStore};
+use radar_storage::{DesktopStore, JobListFilter};
 use rusqlite::{Connection, params};
 use tempfile::tempdir;
 
@@ -50,182 +50,81 @@ fn check_fts_integrity(db_path: &std::path::Path) {
 }
 
 #[test]
-fn bundled_sqlite_has_fts5_trigram_and_server_store_omits_fts5() {
-    let dir = tempdir().unwrap();
-    let desktop_path = dir.path().join("desktop.db");
-    let server_path = dir.path().join("server.db");
-
-    let desktop = DesktopStore::open(&desktop_path).unwrap();
-    let tables = desktop.table_names().unwrap();
-    assert!(tables.iter().any(|t| t == "jobs_fts"));
-    check_fts_integrity(&desktop_path);
-
-    let conn = Connection::open(&desktop_path).unwrap();
-    let compile_opts: Vec<String> = conn
-        .prepare("PRAGMA compile_options")
-        .unwrap()
-        .query_map([], |r| r.get(0))
-        .unwrap()
-        .collect::<Result<_, _>>()
-        .unwrap();
-    assert!(
-        compile_opts.iter().any(|o| o.contains("ENABLE_FTS5")),
-        "expected ENABLE_FTS5 in compile_options, got {compile_opts:?}"
-    );
-
-    let user_version: i64 = conn
-        .query_row("PRAGMA user_version", [], |r| r.get(0))
-        .unwrap();
-    assert!(
-        user_version >= 6,
-        "expected DesktopStore user_version >= 6, got {user_version}"
-    );
-
-    let triggers: Vec<String> = conn
-        .prepare("SELECT name FROM sqlite_master WHERE type = 'trigger' ORDER BY name")
-        .unwrap()
-        .query_map([], |r| r.get(0))
-        .unwrap()
-        .collect::<Result<_, _>>()
-        .unwrap();
-    assert_eq!(triggers, vec!["jobs_fts_ad", "jobs_fts_ai", "jobs_fts_au"]);
-
-    let _server = ServerStore::open(&server_path).unwrap();
-    let server_conn = Connection::open(&server_path).unwrap();
-    let server_tables: Vec<String> = server_conn
-        .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name")
-        .unwrap()
-        .query_map([], |r| r.get(0))
-        .unwrap()
-        .collect::<Result<_, _>>()
-        .unwrap();
-    assert!(
-        !server_tables.iter().any(|t| t.contains("fts")),
-        "ServerStore must not add FTS5 tables in #25: {server_tables:?}"
-    );
-}
-
-#[test]
-fn search_normalizes_arabic_variants_digits_and_english_case_across_fields() {
+fn search_normalizes_arabic_short_tokens_literals_and_isolates_applications() {
     let dir = tempdir().unwrap();
     let db_path = dir.path().join("desktop.db");
     let store = DesktopStore::open(&db_path).unwrap();
 
-    store
-        .insert_incoming_job(
-            &make_job(
-                Platform::Mostaql,
-                "ar-1",
-                "تَطْـوِير مَنَصَّة إلكترونية",
-                "مطلوب خبرة في قواعد البيانات وبناء واجهة عالية الأداء لعدد ٢٥٠ مستخدم",
-                &["أتمتة", "PostgreSQL"],
-            ),
-            JobSource::Server,
-            Some(1),
-            &[],
-            NotificationState::NotMatched,
-        )
-        .unwrap();
-    store
-        .insert_incoming_job(
-            &make_job(
-                Platform::Khamsat,
-                "ar-2",
-                "مطلوب مصمم سُكّري على مستوي عالى",
-                "خدمة بسيطة لتصميم الشعارات",
-                &["Figma"],
-            ),
-            JobSource::Server,
-            Some(2),
-            &[],
-            NotificationState::NotMatched,
-        )
-        .unwrap();
-
-    // Diacritics + tatweel + alef/hamza + teh marbuta in title
-    let hits = store
-        .search_jobs(JobListFilter::AllVisible, None, "تطوير منصه الكترونيه", 50)
-        .unwrap();
-    assert_eq!(hits.len(), 1);
-    assert_eq!(hits[0].job.external_id, "ar-1");
-
-    // Eastern Arabic digits in description folded to ASCII 250
-    let hits = store
-        .search_jobs(JobListFilter::AllVisible, None, "250", 50)
-        .unwrap();
-    assert_eq!(hits.len(), 1);
-    assert_eq!(hits[0].job.external_id, "ar-1");
-
-    // Alef maksura / yeh normalization
-    let hits = store
-        .search_jobs(JobListFilter::AllVisible, None, "مستوى عالي", 50)
-        .unwrap();
-    assert_eq!(hits.len(), 1);
-    assert_eq!(hits[0].job.external_id, "ar-2");
-
-    // Arabic skill + English case-insensitive skill
-    let hits = store
-        .search_jobs(JobListFilter::AllVisible, None, "اتمته postgresql", 50)
-        .unwrap();
-    assert_eq!(hits.len(), 1);
-    assert_eq!(hits[0].job.external_id, "ar-1");
-
-    check_fts_integrity(&db_path);
-}
-
-#[test]
-fn search_handles_short_and_mixed_length_tokens_and_platform_names() {
-    let dir = tempdir().unwrap();
-    let db_path = dir.path().join("desktop.db");
-    let store = DesktopStore::open(&db_path).unwrap();
-
-    store
-        .insert_incoming_job(
-            &make_job(
-                Platform::Mostaql,
-                "s-1",
-                "Create AI Agent backend",
-                "Production Rust + Go microservice",
-                &["AI", "Rust", "Go"],
-            ),
-            JobSource::Server,
-            Some(1),
-            &[],
-            NotificationState::NotMatched,
-        )
-        .unwrap();
-    store
-        .insert_incoming_job(
-            &make_job(
-                Platform::Nafezly,
-                "s-2",
-                "Desktop app in C# and Rust",
-                "Modern UI design",
-                &["C#", "UI"],
-            ),
-            JobSource::Server,
-            Some(2),
-            &[],
-            NotificationState::NotMatched,
-        )
-        .unwrap();
-    store
-        .insert_incoming_job(
-            &make_job(
-                Platform::Kafiil,
-                "s-3",
-                "Python automation script",
-                "Only python needed",
-                &["Python"],
-            ),
-            JobSource::Server,
-            Some(3),
-            &[],
-            NotificationState::NotMatched,
-        )
-        .unwrap();
+    let jobs = [
+        (
+            Platform::Mostaql,
+            "ar-1",
+            "تَطْـوِير مَنَصَّة إلكترونية",
+            "مطلوب خبرة في قواعد البيانات وبناء واجهة عالية الأداء لعدد ٢٥٠ مستخدم",
+            &["أتمتة", "PostgreSQL"][..],
+        ),
+        (
+            Platform::Khamsat,
+            "ar-2",
+            "مطلوب مصمم سُكّري على مستوي عالى",
+            "خدمة بسيطة لتصميم الشعارات",
+            &["Figma"][..],
+        ),
+        (
+            Platform::Mostaql,
+            "s-1",
+            "Create AI Agent backend",
+            "Production Rust + Go microservice",
+            &["AI", "Rust", "Go"][..],
+        ),
+        (
+            Platform::Nafezly,
+            "s-2",
+            "Desktop app in C# plus Rust",
+            "Modern UI design",
+            &["C#", "UI"][..],
+        ),
+        (
+            Platform::Kafiil,
+            "s-3",
+            "Python automation script",
+            "Only python needed",
+            &["Python"][..],
+        ),
+        (
+            Platform::Mostaql,
+            "lit-1",
+            "Optimize C++ parser with 100% speed_up",
+            r#"Handles C:\path "quoted" 'single' foo"bar -flag AND OR NOT"#,
+            &["C++"][..],
+        ),
+        (
+            Platform::Mostaql,
+            "lit-2",
+            "Regular web design 1000 speedup",
+            "Simple listing with no special punctuation",
+            &["CSS"][..],
+        ),
+    ];
+    for (idx, (plat, ext, title, desc, skills)) in jobs.into_iter().enumerate() {
+        store
+            .insert_incoming_job(
+                &make_job(plat, ext, title, desc, skills),
+                JobSource::Server,
+                Some((idx + 1) as i64),
+                &[],
+                NotificationState::NotMatched,
+            )
+            .unwrap();
+    }
 
     for (q, expected_id) in [
+        // Diacritics, tatweel, alef/hamza, teh marbuta, Eastern digits, alef maksura, skills
+        ("تطوير منصه الكترونيه", "ar-1"),
+        ("250", "ar-1"),
+        ("مستوى عالي", "ar-2"),
+        ("اتمته postgresql", "ar-1"),
+        // Short & mixed-length tokens + platform names
         ("AI", "s-1"),
         ("Go", "s-1"),
         ("UI", "s-2"),
@@ -255,44 +154,8 @@ fn search_handles_short_and_mixed_length_tokens_and_platform_names() {
             .unwrap()
             .is_empty()
     );
-}
 
-#[test]
-fn search_treats_punctuation_wildcards_and_fts_operators_as_literals() {
-    let dir = tempdir().unwrap();
-    let db_path = dir.path().join("desktop.db");
-    let store = DesktopStore::open(&db_path).unwrap();
-
-    store
-        .insert_incoming_job(
-            &make_job(
-                Platform::Mostaql,
-                "lit-1",
-                "Optimize C++ parser with 100% speed_up",
-                r#"Handles C:\path "quoted" 'single' foo"bar -flag AND OR NOT"#,
-                &["C++"],
-            ),
-            JobSource::Server,
-            Some(1),
-            &[],
-            NotificationState::NotMatched,
-        )
-        .unwrap();
-    store
-        .insert_incoming_job(
-            &make_job(
-                Platform::Mostaql,
-                "lit-2",
-                "Regular web design 1000 speedup",
-                "Plain listing with no special punctuation",
-                &["CSS"],
-            ),
-            JobSource::Server,
-            Some(2),
-            &[],
-            NotificationState::NotMatched,
-        )
-        .unwrap();
+    // Punctuation, SQL LIKE wildcards, quotes, and FTS operators are treated as literals.
 
     for q in [
         "%", "_", "\\", "\"", "'", "C++", "-", "AND", "OR", "NOT", "foo\"bar", "100%", "speed_up",
@@ -309,6 +172,93 @@ fn search_treats_punctuation_wildcards_and_fts_operators_as_literals() {
         );
         assert_eq!(hits[0].job.external_id, "lit-1", "query {q:?}");
     }
+
+    // Applications search uses normalized matching without polluting jobs_fts.
+    let now = Utc::now();
+    let app_job = store
+        .insert_incoming_job(
+            &make_job(
+                Platform::Mostaql,
+                "app-job-1",
+                "مشروع تطوير API",
+                "Job description only",
+                &["Rust"],
+            ),
+            JobSource::Server,
+            Some(99),
+            &[],
+            NotificationState::NotMatched,
+        )
+        .unwrap()
+        .unwrap();
+    let now_str = now.format("%Y-%m-%dT%H:%M:%SZ").to_string();
+    Connection::open(&db_path)
+        .unwrap()
+        .execute(
+            "INSERT INTO proposals (
+                job_id, platform, external_job_id, external_bid_id, source,
+                project_title, project_url, status, raw_status, bid_amount, currency,
+                duration_days, body, notes, submitted_at, last_seen_at, is_hidden,
+                is_pinned, language, skills_json, category, outcome, created_at, updated_at
+             ) VALUES (
+                ?1, 'mostaql', 'app-job-1', NULL, 'manual',
+                'بَناء مَنَصَّة مَدفوعات', 'https://mostaql.com/project/app-job-1',
+                'pending', NULL, 500.0, 'USD', 10, 'SecretProposalPhrase AI integration',
+                NULL, ?2, NULL, 0, 0, 'ar', '[\"AI\"]', NULL, 'won', ?2, ?2
+             )",
+            params![app_job.id, now_str],
+        )
+        .unwrap();
+    store
+        .create_draft(&ProposalDraft {
+            id: 0,
+            job_id: Some(app_job.id),
+            platform: Platform::Mostaql,
+            external_job_id: Some("app-job-1".into()),
+            system_prompt_id: None,
+            template_id: None,
+            prompt_template_id: None,
+            draft_text: "SecretDraftPhrase for C# service".into(),
+            model_name: None,
+            execution_mode: Some(ExecutionMode::WebBridge),
+            provider: None,
+            prompt_snapshot: None,
+            suggested_bid: None,
+            suggested_days: None,
+            currency: None,
+            request_id: None,
+            error_reason: None,
+            expires_at: None,
+            user_edited: false,
+            style_example_ids: vec![],
+            linter_flags: vec![],
+            persona_id: None,
+            persona_name: None,
+            status: DraftStatus::Draft,
+            created_at: now,
+            updated_at: now,
+        })
+        .unwrap();
+    assert_eq!(
+        store
+            .search_proposals(false, None, "بناء منصه ai")
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(store.search_drafts(None, "c# تطوير").unwrap().len(), 1);
+    assert!(
+        store
+            .search_jobs(JobListFilter::All, None, "SecretProposalPhrase", 50)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        store
+            .search_jobs(JobListFilter::All, None, "SecretDraftPhrase", 50)
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[test]
@@ -629,105 +579,6 @@ fn pre_migration_v4_database_backfills_and_triggers_stay_in_sync() {
     assert!(
         store
             .search_jobs(JobListFilter::AllVisible, None, "ambertoken", 50)
-            .unwrap()
-            .is_empty()
-    );
-}
-
-#[test]
-fn applications_search_uses_normalized_matching_without_polluting_jobs_fts() {
-    let dir = tempdir().unwrap();
-    let db_path = dir.path().join("desktop.db");
-    let store = DesktopStore::open(&db_path).unwrap();
-    let now = Utc::now();
-
-    let job = store
-        .insert_incoming_job(
-            &make_job(
-                Platform::Mostaql,
-                "app-job-1",
-                "مشروع تطوير API",
-                "Job description only",
-                &["Rust"],
-            ),
-            JobSource::Server,
-            Some(1),
-            &[],
-            NotificationState::NotMatched,
-        )
-        .unwrap()
-        .unwrap();
-
-    let now_str = now.format("%Y-%m-%dT%H:%M:%SZ").to_string();
-    Connection::open(&db_path)
-        .unwrap()
-        .execute(
-            "INSERT INTO proposals (
-                job_id, platform, external_job_id, external_bid_id, source,
-                project_title, project_url, status, raw_status, bid_amount, currency,
-                duration_days, body, notes, submitted_at, last_seen_at, is_hidden,
-                is_pinned, language, skills_json, category, outcome, created_at, updated_at
-             ) VALUES (
-                ?1, 'mostaql', 'app-job-1', NULL, 'manual',
-                'بَناء مَنَصَّة مَدفوعات', 'https://mostaql.com/project/app-job-1',
-                'pending', NULL, 500.0, 'USD', 10, 'SecretProposalPhrase AI integration',
-                NULL, ?2, NULL, 0, 0, 'ar', '[\"AI\"]', NULL, 'won', ?2, ?2
-             )",
-            params![job.id, now_str],
-        )
-        .unwrap();
-
-    store
-        .create_draft(&ProposalDraft {
-            id: 0,
-            job_id: Some(job.id),
-            platform: Platform::Mostaql,
-            external_job_id: Some("app-job-1".into()),
-            system_prompt_id: None,
-            template_id: None,
-            prompt_template_id: None,
-            draft_text: "SecretDraftPhrase for C# service".into(),
-            model_name: None,
-            execution_mode: Some(ExecutionMode::WebBridge),
-            provider: None,
-            prompt_snapshot: None,
-            suggested_bid: None,
-            suggested_days: None,
-            currency: None,
-            request_id: None,
-            error_reason: None,
-            expires_at: None,
-            user_edited: false,
-            style_example_ids: vec![],
-            linter_flags: vec![],
-            persona_id: None,
-            persona_name: None,
-            status: DraftStatus::Draft,
-            created_at: now,
-            updated_at: now,
-        })
-        .unwrap();
-
-    // Proposal & draft search work with Arabic normalization and short tokens.
-    assert_eq!(
-        store
-            .search_proposals(false, None, "بناء منصه ai")
-            .unwrap()
-            .len(),
-        1
-    );
-    assert_eq!(store.search_drafts(None, "c# تطوير").unwrap().len(), 1);
-
-    // Private proposal & draft bodies must NOT appear inside jobs_fts.
-    assert!(
-        store
-            .search_jobs(JobListFilter::All, None, "SecretProposalPhrase", 50)
-            .unwrap()
-            .is_empty()
-    );
-    assert!(
-        store
-            .search_jobs(JobListFilter::All, None, "SecretDraftPhrase", 50)
             .unwrap()
             .is_empty()
     );

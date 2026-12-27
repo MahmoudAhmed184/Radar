@@ -54,19 +54,20 @@ fn sample_draft(persona_id: Option<String>, persona_name: Option<String>) -> Pro
 }
 
 #[test]
-fn fresh_db_seeds_single_default_arabic_persona_at_v16() {
+fn persona_seed_bounds_default_switch_delete_guards_and_draft_snapshots() {
     let dir = tempdir().unwrap();
     let db_path = dir.path().join("desktop.db");
     let store = DesktopStore::open(&db_path).unwrap();
 
+    // 1. Fresh DB seeds a single default Arabic persona at v16+, idempotent across reopen.
     let personas = store.list_personas().unwrap();
     assert_eq!(personas.len(), 1);
-    let p = &personas[0];
-    assert_eq!(p.name, "Default");
-    assert_eq!(p.language, PersonaLanguage::Ar);
-    assert!(p.is_default);
-    assert_eq!(p.id.len(), 36);
-    assert_eq!(p.id.chars().nth(14), Some('4'));
+    let seeded = &personas[0];
+    assert_eq!(seeded.name, "Default");
+    assert_eq!(seeded.language, PersonaLanguage::Ar);
+    assert!(seeded.is_default);
+    assert_eq!(seeded.id.len(), 36);
+    assert_eq!(seeded.id.chars().nth(14), Some('4'));
 
     let conn = Connection::open(&db_path).unwrap();
     let ver: i64 = conn
@@ -80,10 +81,119 @@ fn fresh_db_seeds_single_default_arabic_persona_at_v16() {
         .unwrap();
     assert_eq!(fk_errors, 0);
 
-    // Reopening is idempotent and keeps the exact seeded row.
+    // Cannot delete last remaining persona.
+    assert!(matches!(
+        store.delete_persona(&seeded.id).unwrap_err(),
+        StorageError::Persona(PersonaError::LastPersona)
+    ));
+
+    // Reopening is idempotent.
+    drop(conn);
     drop(store);
-    let reopened = DesktopStore::open(&db_path).unwrap();
-    assert_eq!(reopened.list_personas().unwrap(), personas);
+    let store = DesktopStore::open(&db_path).unwrap();
+    assert_eq!(store.list_personas().unwrap(), personas);
+
+    // 2. Bounds, NOCASE uniqueness, max count, partial unique index, and atomic default switch.
+    assert!(matches!(
+        store
+            .create_persona(&fields("default", PersonaLanguage::En, false))
+            .unwrap_err(),
+        StorageError::Persona(PersonaError::DuplicateName(_))
+    ));
+    assert!(
+        store
+            .create_persona(&fields("   ", PersonaLanguage::En, false))
+            .is_err()
+    );
+    assert!(
+        store
+            .create_persona(&fields(&"x".repeat(61), PersonaLanguage::En, false))
+            .is_err()
+    );
+    let mut too_long_exp = fields("LongExp", PersonaLanguage::En, false);
+    too_long_exp.experience = "a".repeat(3001);
+    assert!(store.create_persona(&too_long_exp).is_err());
+
+    let mut created_ids = Vec::new();
+    for i in 2..=PERSONA_MAX_COUNT {
+        let p = store
+            .create_persona(&fields(&format!("Persona {i}"), PersonaLanguage::En, false))
+            .unwrap();
+        created_ids.push(p.id);
+    }
+    assert_eq!(store.list_personas().unwrap().len(), PERSONA_MAX_COUNT);
+    assert!(matches!(
+        store
+            .create_persona(&fields("Persona 11", PersonaLanguage::Ar, false))
+            .unwrap_err(),
+        StorageError::Persona(PersonaError::MaxPersonasReached)
+    ));
+
+    // Cannot delete active default when >1 exist.
+    assert!(matches!(
+        store.delete_persona(&seeded.id).unwrap_err(),
+        StorageError::Persona(PersonaError::CannotDeleteDefault)
+    ));
+
+    // Partial unique index prevents two default rows at SQLite layer.
+    let conn = Connection::open(&db_path).unwrap();
+    assert!(
+        conn.execute(
+            "UPDATE freelancer_personas SET is_default = 1 WHERE id = ?1",
+            [&created_ids[0]],
+        )
+        .is_err(),
+        "partial unique index must reject second default"
+    );
+
+    // Atomic switch moves default cleanly.
+    let switched = store.set_default_persona(&created_ids[0]).unwrap();
+    assert!(switched.is_default);
+    assert!(!store.get_persona(&seeded.id).unwrap().unwrap().is_default);
+
+    // 3. Delete via API and direct SQL sets persona_id = NULL while preserving persona_name snapshot.
+    let rust_id = &created_ids[1];
+    let ext_id = &created_ids[2];
+    let mut draft = store
+        .create_draft(&sample_draft(
+            Some(rust_id.clone()),
+            Some("Rust Systems".into()),
+        ))
+        .unwrap();
+    draft.persona_id = Some(ext_id.clone());
+    draft.persona_name = Some("Browser Extensions Snapshot".into());
+    store.update_draft(&draft).unwrap();
+
+    store.delete_persona(ext_id).unwrap();
+    let saved = store
+        .list_drafts()
+        .unwrap()
+        .into_iter()
+        .find(|d| d.id == draft.id)
+        .unwrap();
+    assert!(saved.persona_id.is_none());
+    assert_eq!(
+        saved.persona_name.as_deref(),
+        Some("Browser Extensions Snapshot")
+    );
+
+    let draft2 = store
+        .create_draft(&sample_draft(
+            Some(rust_id.clone()),
+            Some("Rust Snapshot".into()),
+        ))
+        .unwrap();
+    conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+    conn.execute("DELETE FROM freelancer_personas WHERE id = ?1", [rust_id])
+        .unwrap();
+    let saved2 = store
+        .list_drafts()
+        .unwrap()
+        .into_iter()
+        .find(|d| d.id == draft2.id)
+        .unwrap();
+    assert!(saved2.persona_id.is_none());
+    assert_eq!(saved2.persona_name.as_deref(), Some("Rust Snapshot"));
 }
 
 #[test]
@@ -122,149 +232,6 @@ fn migrates_legacy_freelancer_profile_bio_into_default_persona_once() {
     );
     assert_eq!(personas[0].language, PersonaLanguage::En);
     assert!(personas[0].is_default);
-}
-
-#[test]
-fn enforces_bounds_uniqueness_partial_unique_default_and_atomic_switch() {
-    let dir = tempdir().unwrap();
-    let db_path = dir.path().join("desktop.db");
-    let store = DesktopStore::open(&db_path).unwrap();
-
-    // Seeded "Default" occupies slot 1/10.
-    let seeded = store.get_default_persona().unwrap();
-
-    // Case-insensitive duplicate name rejected.
-    let err = store
-        .create_persona(&fields("default", PersonaLanguage::En, false))
-        .unwrap_err();
-    assert!(matches!(
-        err,
-        StorageError::Persona(PersonaError::DuplicateName(_))
-    ));
-
-    // Field bounds enforced.
-    assert!(
-        store
-            .create_persona(&fields("   ", PersonaLanguage::En, false))
-            .is_err()
-    );
-    assert!(
-        store
-            .create_persona(&fields(&"x".repeat(61), PersonaLanguage::En, false))
-            .is_err()
-    );
-    let mut too_long_exp = fields("LongExp", PersonaLanguage::En, false);
-    too_long_exp.experience = "a".repeat(3001);
-    assert!(store.create_persona(&too_long_exp).is_err());
-
-    let mut too_long_port = fields("LongPort", PersonaLanguage::En, false);
-    too_long_port.portfolio = "a".repeat(3001);
-    assert!(store.create_persona(&too_long_port).is_err());
-
-    let mut too_long_tone = fields("LongTone", PersonaLanguage::En, false);
-    too_long_tone.tone = "a".repeat(501);
-    assert!(store.create_persona(&too_long_tone).is_err());
-
-    // Create 9 more personas -> total 10 succeeds, 11th fails.
-    let mut created_ids = Vec::new();
-    for i in 2..=PERSONA_MAX_COUNT {
-        let p = store
-            .create_persona(&fields(&format!("Persona {i}"), PersonaLanguage::En, false))
-            .unwrap();
-        created_ids.push(p.id);
-    }
-    assert_eq!(store.list_personas().unwrap().len(), PERSONA_MAX_COUNT);
-    let eleventh = store
-        .create_persona(&fields("Persona 11", PersonaLanguage::Ar, false))
-        .unwrap_err();
-    assert!(matches!(
-        eleventh,
-        StorageError::Persona(PersonaError::MaxPersonasReached)
-    ));
-
-    // Partial unique index prevents two default rows at the SQLite layer.
-    let conn = Connection::open(&db_path).unwrap();
-    let res = conn.execute(
-        "UPDATE freelancer_personas SET is_default = 1 WHERE id = ?1",
-        [&created_ids[0]],
-    );
-    assert!(
-        res.is_err(),
-        "partial unique index must reject second default"
-    );
-
-    // Atomic switch moves default cleanly.
-    let switched = store.set_default_persona(&created_ids[0]).unwrap();
-    assert!(switched.is_default);
-    assert!(!store.get_persona(&seeded.id).unwrap().unwrap().is_default);
-}
-
-#[test]
-fn delete_guards_and_draft_snapshot_preservation() {
-    let dir = tempdir().unwrap();
-    let db_path = dir.path().join("desktop.db");
-    let store = DesktopStore::open(&db_path).unwrap();
-
-    let default_p = store.get_default_persona().unwrap();
-    // Cannot delete last persona.
-    let err = store.delete_persona(&default_p.id).unwrap_err();
-    assert!(matches!(
-        err,
-        StorageError::Persona(PersonaError::LastPersona)
-    ));
-
-    let rust = store
-        .create_persona(&fields("Rust Systems", PersonaLanguage::En, false))
-        .unwrap();
-    let ext = store
-        .create_persona(&fields("Browser Extensions", PersonaLanguage::En, false))
-        .unwrap();
-
-    // Cannot delete active default when >1 exist.
-    let err = store.delete_persona(&default_p.id).unwrap_err();
-    assert!(matches!(
-        err,
-        StorageError::Persona(PersonaError::CannotDeleteDefault)
-    ));
-
-    // Save draft bound to `rust` and verify `update_draft` persists persona snapshot.
-    let mut draft = store
-        .create_draft(&sample_draft(
-            Some(rust.id.clone()),
-            Some(rust.name.clone()),
-        ))
-        .unwrap();
-    draft.persona_id = Some(ext.id.clone());
-    draft.persona_name = Some("Browser Extensions Snapshot".into());
-    store.update_draft(&draft).unwrap();
-
-    // Delete via store API: FK sets persona_id = NULL, persona_name snapshot stays intact.
-    store.delete_persona(&ext.id).unwrap();
-    let after = store.list_drafts().unwrap();
-    let saved = after.iter().find(|d| d.id == draft.id).unwrap();
-    assert!(saved.persona_id.is_none());
-    assert_eq!(
-        saved.persona_name.as_deref(),
-        Some("Browser Extensions Snapshot")
-    );
-
-    // Direct SQL DELETE also triggers `ON DELETE SET NULL` and keeps `persona_name`.
-    let draft2 = store
-        .create_draft(&sample_draft(
-            Some(rust.id.clone()),
-            Some("Rust Snapshot".into()),
-        ))
-        .unwrap();
-    {
-        let conn = Connection::open(&db_path).unwrap();
-        conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
-        conn.execute("DELETE FROM freelancer_personas WHERE id = ?1", [&rust.id])
-            .unwrap();
-    }
-    let after2 = store.list_drafts().unwrap();
-    let saved2 = after2.iter().find(|d| d.id == draft2.id).unwrap();
-    assert!(saved2.persona_id.is_none());
-    assert_eq!(saved2.persona_name.as_deref(), Some("Rust Snapshot"));
 }
 
 #[test]

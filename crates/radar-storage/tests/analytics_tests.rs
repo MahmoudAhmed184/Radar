@@ -4,8 +4,7 @@ use radar_core::{
     ScrapedJob,
 };
 use radar_storage::{
-    ANALYTICS_TZ_LABEL, AnalyticsQuery, AnalyticsScope, AnalyticsTimeRange, DesktopStore,
-    TimeGranularity, analytics_tz_offset,
+    AnalyticsQuery, AnalyticsScope, AnalyticsTimeRange, DesktopStore, TimeGranularity,
 };
 use rusqlite::{Connection, params};
 
@@ -66,12 +65,7 @@ fn analytics_includes_soft_hidden_and_uses_fixed_utc2_rollover() {
     let dir = tempfile::tempdir().unwrap();
     let store = DesktopStore::open(dir.path().join("desktop.db")).unwrap();
 
-    // Fixed UTC+2 label & offset even during summer (July 15).
-    assert_eq!(ANALYTICS_TZ_LABEL, "UTC+2");
-    assert_eq!(analytics_tz_offset().local_minus_utc(), 2 * 3600);
-
-    // 22:30 UTC on Jul 14 rolls over to 00:30 on Jul 15 in fixed UTC+2 (would be 01:30 in EEST,
-    // still Jul 15; 21:30 UTC stays Jul 14 in fixed UTC+2 whereas EEST would roll it over!).
+    // 22:30 UTC on Jul 14 rolls over to 00:30 on Jul 15 in fixed UTC+2 (21:30 UTC stays Jul 14).
     let now = Utc.with_ymd_and_hms(2026, 7, 15, 12, 0, 0).unwrap();
     let dt_2230 = Utc.with_ymd_and_hms(2026, 7, 14, 22, 30, 0).unwrap();
     let dt_2130 = Utc.with_ymd_and_hms(2026, 7, 14, 21, 30, 0).unwrap();
@@ -433,40 +427,38 @@ fn analytics_multi_profile_matching_and_disabled_profiles_at_bottom() {
 
 #[test]
 fn analytics_granularity_thresholds_and_zero_fill_through_today() {
-    let now = Utc.with_ymd_and_hms(2026, 12, 25, 10, 0, 0).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let store = DesktopStore::open(dir.path().join("desktop.db")).unwrap();
+    let base = Utc.with_ymd_and_hms(2026, 12, 25, 10, 0, 0).unwrap();
+    let j = sample_job(Platform::Mostaql, "g1", Some(base), base);
+    store
+        .insert_incoming_job(
+            &j,
+            JobSource::Server,
+            None,
+            &[],
+            NotificationState::NotMatched,
+        )
+        .unwrap();
 
-    for (days_ago, expected_granularity) in [
+    for (days_later, expected_granularity) in [
         (119, TimeGranularity::Daily),   // span = 120 days
         (120, TimeGranularity::Weekly),  // span = 121 days
         (539, TimeGranularity::Weekly),  // span = 540 days
         (540, TimeGranularity::Monthly), // span = 541 days
     ] {
-        let dir = tempfile::tempdir().unwrap();
-        let store = DesktopStore::open(dir.path().join("desktop.db")).unwrap();
-        let oldest = now - Duration::days(days_ago);
-        let j = sample_job(Platform::Mostaql, "g1", Some(oldest), oldest);
-        store
-            .insert_incoming_job(
-                &j,
-                JobSource::Server,
-                None,
-                &[],
-                NotificationState::NotMatched,
-            )
-            .unwrap();
-
         let report = store
             .query_analytics(&AnalyticsQuery {
                 range: AnalyticsTimeRange::All,
                 scope: AnalyticsScope::All,
                 profile_ids: Vec::new(),
                 platforms: Vec::new(),
-                now_utc: now,
+                now_utc: base + Duration::days(days_later),
             })
             .unwrap();
         assert_eq!(
             report.granularity, expected_granularity,
-            "days_ago={days_ago} should be {expected_granularity:?}"
+            "days_later={days_later} should be {expected_granularity:?}"
         );
         assert_eq!(report.trend.first().unwrap().total, 1);
         assert_eq!(

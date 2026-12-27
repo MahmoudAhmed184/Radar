@@ -46,99 +46,25 @@ fn sample_job(platform: Platform, external_id: &str, now: DateTime<Utc>) -> Scra
 }
 
 #[test]
-fn server_store_enforces_25_active_cap_and_excludes_stopped_watches() {
+fn server_store_enforces_cap_guards_stale_writes_and_persists_prune_watermark() {
     let dir = tempdir().unwrap();
     let store = ServerStore::open(dir.path().join("server.db")).unwrap();
     assert_eq!(store.user_version().unwrap(), 5);
-    let now = Utc::now();
-
-    for i in 0..=TRACKED_ACTIVE_HARD_CAP {
-        let id = format!("{i}");
-        store
-            .insert_job_if_unseen(&sample_job(Platform::Mostaql, &id, now))
-            .unwrap();
-    }
-
-    for i in 0..TRACKED_ACTIVE_HARD_CAP {
-        let id = format!("{i}");
-        let req = UpsertTrackedRequest {
-            client_updated_at: now,
-            baseline_snapshot: Some(TrackedSnapshot::from_job(&sample_job(
-                Platform::Mostaql,
-                &id,
-                now,
-            ))),
-            ..UpsertTrackedRequest::default()
-        };
-        store
-            .upsert_tracked(Platform::Mostaql, &id, &req, now)
-            .unwrap();
-    }
-    assert_eq!(store.count_active_tracked().unwrap(), 25);
-
-    // 26th active watch must be rejected with TrackCapExceeded.
-    let overflow_req = UpsertTrackedRequest {
-        client_updated_at: now,
-        ..UpsertTrackedRequest::default()
-    };
-    let err = store
-        .upsert_tracked(Platform::Mostaql, "25", &overflow_req, now)
-        .unwrap_err();
-    assert!(matches!(err, StorageError::TrackCapExceeded(_)));
-
-    // Updating an already-active job (e.g. toggling is_applied) succeeds even at 25/25.
-    let applied_req = UpsertTrackedRequest {
-        is_applied: true,
-        client_updated_at: now + Duration::seconds(5),
-        ..UpsertTrackedRequest::default()
-    };
-    let (updated, _, rejected) = store
-        .upsert_tracked(
-            Platform::Mostaql,
-            "0",
-            &applied_req,
-            now + Duration::seconds(5),
-        )
-        .unwrap();
-    assert!(!rejected);
-    assert!(updated.is_applied);
-
-    // Stopping one watch frees a slot so the 26th job succeeds.
-    store
-        .delete_tracked(Platform::Mostaql, "1", now + Duration::seconds(10), None)
-        .unwrap();
-    assert_eq!(store.count_active_tracked().unwrap(), 24);
-    store
-        .upsert_tracked(
-            Platform::Mostaql,
-            "25",
-            &UpsertTrackedRequest {
-                client_updated_at: now + Duration::seconds(15),
-                ..UpsertTrackedRequest::default()
-            },
-            now + Duration::seconds(15),
-        )
-        .unwrap();
-    assert_eq!(store.count_active_tracked().unwrap(), 25);
-}
-
-#[test]
-fn stale_client_updated_at_cannot_resurrect_auto_stopped_job_and_prune_watermark_persists() {
-    let dir = tempdir().unwrap();
-    let store = ServerStore::open(dir.path().join("server.db")).unwrap();
     let t0 = DateTime::parse_from_rfc3339("2026-06-01T10:00:00Z")
         .unwrap()
         .with_timezone(&Utc);
-    let job = sample_job(Platform::Mostaql, "500", t0);
-    store.insert_job_if_unseen(&job).unwrap();
 
+    // 1. Stale client_updated_at cannot resurrect an auto-stopped job, and prune watermark persists.
+    // Run first so job "500" ends stopped and does not consume one of the 25 active slots.
+    let job500 = sample_job(Platform::Mostaql, "500", t0);
+    store.insert_job_if_unseen(&job500).unwrap();
     let (mut tracked, baseline, _) = store
         .upsert_tracked(
             Platform::Mostaql,
             "500",
             &UpsertTrackedRequest {
                 client_updated_at: t0,
-                baseline_snapshot: Some(TrackedSnapshot::from_job(&job)),
+                baseline_snapshot: Some(TrackedSnapshot::from_job(&job500)),
                 ..UpsertTrackedRequest::default()
             },
             t0,
@@ -146,7 +72,6 @@ fn stale_client_updated_at_cannot_resurrect_auto_stopped_job_and_prune_watermark
         .unwrap();
     assert!(baseline.is_some());
 
-    // Simulate auto-stop at t0 + 10m.
     let t_stop = t0 + Duration::minutes(10);
     tracked.tracking_state = TrackingState::Stopped;
     tracked.stop_reason = Some(TrackStopReason::TerminalStatus);
@@ -169,7 +94,6 @@ fn stale_client_updated_at_cannot_resurrect_auto_stopped_job_and_prune_watermark
         .unwrap();
     assert!(stored_ev.event_seq_id >= 2);
 
-    // Stale offline write from t0 + 2m MUST NOT resurrect the auto-stopped job.
     let (after_stale, _, rejected) = store
         .upsert_tracked(
             Platform::Mostaql,
@@ -189,7 +113,6 @@ fn stale_client_updated_at_cannot_resurrect_auto_stopped_job_and_prune_watermark
         Some(TrackStopReason::TerminalStatus)
     );
 
-    // Pruning ALL rows persists durable `pruned_through_seq` even when table is empty.
     let watermark = store
         .prune_tracked_events(t0 + Duration::days(100))
         .unwrap();
@@ -199,10 +122,80 @@ fn stale_client_updated_at_cannot_resurrect_auto_stopped_job_and_prune_watermark
         Err(StorageError::CursorExpired { pruned_through_seq, latest_seq_id })
             if pruned_through_seq == stored_ev.event_seq_id && latest_seq_id == stored_ev.event_seq_id
     ));
+
+    // 2. Enforce 25 active cap and exclude stopped watches.
+    let now = Utc::now();
+    for i in 0..=TRACKED_ACTIVE_HARD_CAP {
+        let id = format!("{i}");
+        store
+            .insert_job_if_unseen(&sample_job(Platform::Mostaql, &id, now))
+            .unwrap();
+    }
+    for i in 0..TRACKED_ACTIVE_HARD_CAP {
+        let id = format!("{i}");
+        let req = UpsertTrackedRequest {
+            client_updated_at: now,
+            baseline_snapshot: Some(TrackedSnapshot::from_job(&sample_job(
+                Platform::Mostaql,
+                &id,
+                now,
+            ))),
+            ..UpsertTrackedRequest::default()
+        };
+        store
+            .upsert_tracked(Platform::Mostaql, &id, &req, now)
+            .unwrap();
+    }
+    assert_eq!(store.count_active_tracked().unwrap(), 25);
+
+    let err = store
+        .upsert_tracked(
+            Platform::Mostaql,
+            "25",
+            &UpsertTrackedRequest {
+                client_updated_at: now,
+                ..UpsertTrackedRequest::default()
+            },
+            now,
+        )
+        .unwrap_err();
+    assert!(matches!(err, StorageError::TrackCapExceeded(_)));
+
+    let (updated, _, rejected) = store
+        .upsert_tracked(
+            Platform::Mostaql,
+            "0",
+            &UpsertTrackedRequest {
+                is_applied: true,
+                client_updated_at: now + Duration::seconds(5),
+                ..UpsertTrackedRequest::default()
+            },
+            now + Duration::seconds(5),
+        )
+        .unwrap();
+    assert!(!rejected);
+    assert!(updated.is_applied);
+
+    store
+        .delete_tracked(Platform::Mostaql, "1", now + Duration::seconds(10), None)
+        .unwrap();
+    assert_eq!(store.count_active_tracked().unwrap(), 24);
+    store
+        .upsert_tracked(
+            Platform::Mostaql,
+            "25",
+            &UpsertTrackedRequest {
+                client_updated_at: now + Duration::seconds(15),
+                ..UpsertTrackedRequest::default()
+            },
+            now + Duration::seconds(15),
+        )
+        .unwrap();
+    assert_eq!(store.count_active_tracked().unwrap(), 25);
 }
 
 #[test]
-fn desktop_store_freezes_event_cursor_outside_radar_and_dedups_by_seq() {
+fn desktop_store_freezes_cursor_dedups_and_replaces_optimistic_baseline() {
     let dir = tempdir().unwrap();
     let store = DesktopStore::open(dir.path().join("desktop.db")).unwrap();
     let now = Utc::now();
@@ -254,32 +247,25 @@ fn desktop_store_freezes_event_cursor_outside_radar_and_dedups_by_seq() {
             .unwrap()
     );
     assert_eq!(store.get_sync_state().unwrap().last_event_seq_id, 43);
-}
 
-#[test]
-fn desktop_server_baseline_replaces_optimistic_local_baseline() {
-    let dir = tempdir().unwrap();
-    let store = DesktopStore::open(dir.path().join("desktop.db")).unwrap();
-    let now = Utc::now();
-    let job = sample_job(Platform::Mostaql, "1300906", now);
+    // Server baseline replaces optimistic local baseline on disjoint job "1300906".
+    let job2 = sample_job(Platform::Mostaql, "1300906", now);
     store
         .insert_incoming_job(
-            &job,
+            &job2,
             JobSource::Server,
-            Some(1),
+            Some(2),
             &[],
             NotificationState::NotMatched,
         )
         .unwrap();
-
-    // Optimistic local toggle inserts a NULL-seq baseline event.
     let (local_tracked, _) = store
         .set_tracked_local(
             Platform::Mostaql,
             "1300906",
             true,
             false,
-            Some(TrackedSnapshot::from_job(&job)),
+            Some(TrackedSnapshot::from_job(&job2)),
             now,
             now,
             true,
@@ -292,18 +278,16 @@ fn desktop_server_baseline_replaces_optimistic_local_baseline() {
             .len(),
         1
     );
-
-    // Server echoes back the authoritative numbered baseline event -> only ONE row remains.
     let srv_baseline = TrackedEvent {
-        event_seq_id: 4,
+        event_seq_id: 44,
         platform: Platform::Mostaql,
         external_id: "1300906".into(),
         event_kind: TrackedEventKind::Baseline,
         changed_fields: Vec::new(),
         is_high_signal: false,
-        snapshot: TrackedSnapshot::from_job(&job),
+        snapshot: TrackedSnapshot::from_job(&job2),
         recorded_at: now,
-        job_title: Some(job.title.clone()),
+        job_title: Some(job2.title.clone()),
     };
     assert!(
         store
@@ -314,5 +298,5 @@ fn desktop_server_baseline_replaces_optimistic_local_baseline() {
         .list_tracked_events(Platform::Mostaql, "1300906", 20)
         .unwrap();
     assert_eq!(events.len(), 1);
-    assert_eq!(events[0].event_seq_id, 4);
+    assert_eq!(events[0].event_seq_id, 44);
 }
