@@ -18,7 +18,7 @@ permissions:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.head.ref || github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_INCREMENTAL: "0"
@@ -33,7 +33,13 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Lint GitHub Actions workflows
+        uses: raven-actions/actionlint@b2c081142d48083ced1b35912160cab58b91b816 # v2.3.0
+        with:
+          version: "1.7.12"
       - name: Install pinned Rust toolchain
         run: rustup toolchain install
       - name: Check formatting
@@ -64,9 +70,11 @@ jobs:
             exit 1
           fi
           echo "OK: radar-server dependency tree is Rune-free"
-      - uses: taiki-e/install-action@cargo-deny
-      - name: Check RustSec advisories
-        run: cargo deny check advisories --show-stats
+      - uses: taiki-e/install-action@b36b4e6350e00acc48a8ae693c5e5a637a0b4786 # v2.91.11
+        with:
+          tool: cargo-deny
+      - name: Check RustSec advisories and dependency sources
+        run: cargo deny check advisories sources --show-stats
       - name: Install desktop-file-utils
         run: |
           if ! command -v desktop-file-validate >/dev/null 2>&1; then
@@ -222,7 +230,9 @@ jobs:
     env:
       CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Install native build dependencies and mold
         run: |
           sudo apt-get update
@@ -230,12 +240,13 @@ jobs:
             build-essential cmake clang libclang-dev perl pkg-config mold
       - name: Install pinned Rust toolchain
         run: rustup toolchain install
-      - uses: taiki-e/install-action@nextest
-      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@b36b4e6350e00acc48a8ae693c5e5a637a0b4786 # v2.91.11
+        with:
+          tool: nextest
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: radar-server-ci
           save-if: ${{ github.ref == 'refs/heads/main' }}
-          cache-on-failure: true
       - name: Clippy core, storage, and server
         run: cargo clippy --locked -p radar-core -p radar-storage -p radar-server --all-targets --no-deps -- -D warnings
       - name: Run core, storage, and server tests via nextest
@@ -248,7 +259,9 @@ jobs:
     env:
       CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Install native build dependencies and mold
         run: |
           sudo apt-get update
@@ -258,13 +271,16 @@ jobs:
         run: |
           rustup toolchain install
           rustup component add llvm-tools-preview
-      - uses: taiki-e/install-action@nextest
-      - uses: taiki-e/install-action@cargo-llvm-cov
-      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@b36b4e6350e00acc48a8ae693c5e5a637a0b4786 # v2.91.11
+        with:
+          tool: nextest
+      - uses: taiki-e/install-action@b36b4e6350e00acc48a8ae693c5e5a637a0b4786 # v2.91.11
+        with:
+          tool: cargo-llvm-cov
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: radar-coverage
           save-if: ${{ github.ref == 'refs/heads/main' }}
-          cache-on-failure: true
       - name: Run tests with LLVM coverage and export LCOV
         run: |
           cargo llvm-cov nextest --profile ci --locked \
@@ -279,7 +295,7 @@ jobs:
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
       - name: Upload LCOV coverage artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: radar-coverage-lcov
           path: lcov.info
@@ -294,7 +310,9 @@ jobs:
       CARGO_BUILD_JOBS: "1"
       CMAKE_BUILD_PARALLEL_LEVEL: "2"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Install native build deps, mold, and Linux desktop runtime libraries
         run: |
           sudo apt-get update
@@ -303,12 +321,13 @@ jobs:
             mesa-vulkan-drivers libvulkan1 libxkbcommon0 libxkbcommon-x11-0 libwayland-client0
       - name: Install pinned Rust toolchain
         run: rustup toolchain install
-      - uses: taiki-e/install-action@nextest
-      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@b36b4e6350e00acc48a8ae693c5e5a637a0b4786 # v2.91.11
+        with:
+          tool: nextest
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: radar-desktop-ci
           save-if: ${{ github.ref == 'refs/heads/main' }}
-          cache-on-failure: true
       - name: Clippy desktop client
         run: cargo clippy --locked -p radar-desktop --all-targets --no-deps -- -D warnings
       - name: Run desktop tests via nextest (OOM-safe Rune codegen settings from Cargo.toml)
@@ -322,10 +341,20 @@ jobs:
           set -euo pipefail
           cargo build --locked -p radar-desktop
       - name: Render and verify headless UI snapshots and element trees
+        env:
+          UI_SCENES: >-
+            inbox inbox-light settings settings-light settings-sources
+            settings-storage settings-storage-light settings-connections
+            settings-connections-light settings-prompts settings-prefill
+            settings-prefill-pricing settings-prefill-pricing-light
+            prefill-preview prefill-preview-light filter-form filter-form-light
+            cmd-palette composer applications applications-light
+            applications-drafts applications-drafts-light applications-empty
+            applications-empty-light
         run: |
           set -euo pipefail
           mkdir -p /tmp/ui-snapshots
-          for scene in inbox inbox-light settings settings-light settings-sources settings-storage settings-storage-light settings-connections settings-connections-light settings-prompts settings-prefill settings-prefill-pricing settings-prefill-pricing-light prefill-preview prefill-preview-light filter-form filter-form-light cmd-palette composer applications applications-light applications-drafts applications-drafts-light applications-empty applications-empty-light; do
+          for scene in $UI_SCENES; do
             ./target/debug/radar-desktop \
               --snap "/tmp/ui-snapshots/${scene}.png" \
               --tree "/tmp/ui-snapshots/${scene}.json" \
@@ -335,10 +364,12 @@ jobs:
           done
           python3 - <<'EOF'
           import json
+          import os
           from pathlib import Path
 
           failed = False
-          for scene in ("inbox", "inbox-light", "settings", "settings-light", "settings-sources", "settings-storage", "settings-storage-light", "settings-connections", "settings-connections-light", "settings-prompts", "settings-prefill", "settings-prefill-pricing", "settings-prefill-pricing-light", "prefill-preview", "prefill-preview-light", "filter-form", "filter-form-light", "cmd-palette", "composer", "applications", "applications-light", "applications-drafts", "applications-drafts-light", "applications-empty", "applications-empty-light"):
+          scenes = os.environ["UI_SCENES"].split()
+          for scene in scenes:
               png = Path(f"/tmp/ui-snapshots/{scene}.png")
               tree_path = Path(f"/tmp/ui-snapshots/{scene}.json")
               assert png.exists() and png.stat().st_size > 0, f"{scene}.png missing or empty"
@@ -437,7 +468,7 @@ jobs:
           EOF
       - name: Upload UI snapshots artifact
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: radar-ui-snapshots
           path: /tmp/ui-snapshots/
@@ -451,14 +482,16 @@ jobs:
       run:
         working-directory: extension
     steps:
-      - uses: actions/checkout@v4
-      - uses: pnpm/action-setup@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
           package_json_file: extension/package.json
           run_install: false
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: "22"
+          node-version: "24"
           cache: pnpm
           cache-dependency-path: extension/pnpm-lock.yaml
       - name: Install extension dependencies
@@ -471,3 +504,27 @@ jobs:
         run: pnpm run build
       - name: Build Firefox MV3 extension
         run: pnpm run build:firefox
+
+  ci-required:
+    name: ci-required
+    runs-on: ubuntu-24.04
+    if: always()
+    needs: [hygiene, server-suite, coverage, desktop-suite, extension-suite]
+    timeout-minutes: 5
+    steps:
+      - name: Verify all required CI jobs succeeded
+        env:
+          NEEDS_JSON: ${{ toJSON(needs) }}
+        run: |
+          python3 - <<'EOF'
+          import json
+          import os
+          import sys
+
+          needs = json.loads(os.environ["NEEDS_JSON"])
+          failed = {name: info.get("result") for name, info in needs.items() if info.get("result") != "success"}
+          if failed:
+              print(f"ERROR: required CI jobs did not succeed: {failed}")
+              sys.exit(1)
+          print(f"OK: all {len(needs)} required CI jobs succeeded")
+          EOF

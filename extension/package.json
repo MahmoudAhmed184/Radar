@@ -6,7 +6,7 @@
   "description": "Minimal Manifest V3 companion extension for Radar's loopback WebSocket bridge (#12 / #14)",
   "packageManager": "pnpm@12.30.1",
   "engines": {
-    "node": ">=20.19.0"
+    "node": ">=24"
   },
   "scripts": {
     "postinstall": "wxt prepare",
