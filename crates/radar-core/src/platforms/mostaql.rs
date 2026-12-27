@@ -378,7 +378,10 @@ impl PlatformParser for MostaqlParser {
                 }
             }
             let bid_count = seen_bids.len();
-            if (1..MOSTAQL_DETAIL_BID_CAP).contains(&bid_count) {
+            if bid_count >= MOSTAQL_DETAIL_BID_CAP {
+                detail.offers_count = Some(MOSTAQL_DETAIL_BID_CAP as u32);
+                detail.offers_count_is_lower_bound = true;
+            } else if bid_count >= 1 {
                 detail.offers_count = Some(bid_count as u32);
             }
         }
