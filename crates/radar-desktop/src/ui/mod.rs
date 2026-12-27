@@ -1007,6 +1007,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
                 .toggle_delay(Duration::from_millis(80))
                 .below(56.0)
                 .hold(15.0, Duration::from_millis(100))
+                .spring(Spring::NONE)
                 .reduced_motion_fade(0.0),
         )
         .reduced_motion(true)
