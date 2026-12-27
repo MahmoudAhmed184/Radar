@@ -5337,6 +5337,35 @@ impl AppState {
         );
     }
 
+    /// Applies the awaited result of a system tray remote server pause/resume request.
+    /// Updates `server_health.config.global_paused` and shows a confirmation toast only on `Ok`;
+    /// on `Err`, preserves existing UI state and reports the failure via toast.
+    pub fn apply_tray_server_pause_result(
+        &mut self,
+        requested_paused: bool,
+        result: Result<bool, &str>,
+    ) {
+        match result {
+            Ok(paused) => {
+                if let Some(snap) = self.server_health.as_mut() {
+                    snap.config.global_paused = paused;
+                }
+                self.push_toast(
+                    if paused {
+                        "Server scraping paused from tray"
+                    } else {
+                        "Server scraping resumed from tray"
+                    },
+                    None,
+                );
+            }
+            Err(err) => {
+                let action = if requested_paused { "pause" } else { "resume" };
+                self.push_toast(format!("Failed to {action} server scraping: {err}"), None);
+            }
+        }
+    }
+
     pub fn is_platform_enabled(&self, platform: Platform) -> bool {
         self.platform_preferences
             .iter()

@@ -2595,3 +2595,75 @@ fn kit_and_root_enforce_zero_motion() {
         "root view left exiting elements animating"
     );
 }
+
+#[test]
+fn tray_server_pause_result_preserves_state_on_error_and_updates_on_ok() {
+    let mut s = init_demo();
+    s.dismiss_all_toasts();
+    assert!(
+        !s.server_health
+            .as_ref()
+            .expect("demo server health")
+            .config
+            .global_paused
+    );
+
+    // Failed pause preserves `global_paused == false` and reports an error toast.
+    s.apply_tray_server_pause_result(true, Err("connection refused"));
+    assert!(
+        !s.server_health.as_ref().unwrap().config.global_paused,
+        "failed tray pause must not flip global_paused"
+    );
+    let err_toast = s.pending_toasts_snapshot().last().unwrap().message.clone();
+    assert!(
+        err_toast.contains("Failed to pause server scraping")
+            && err_toast.contains("connection refused"),
+        "unexpected error toast: {err_toast}"
+    );
+    assert!(!err_toast.contains("paused from tray"));
+
+    // Successful pause updates `global_paused == true` and shows confirmation toast.
+    s.dismiss_all_toasts();
+    s.apply_tray_server_pause_result(true, Ok(true));
+    assert!(s.server_health.as_ref().unwrap().config.global_paused);
+    assert_eq!(
+        s.pending_toasts_snapshot().last().unwrap().message,
+        "Server scraping paused from tray"
+    );
+
+    // Failed resume preserves `global_paused == true` and reports an error toast.
+    s.dismiss_all_toasts();
+    s.apply_tray_server_pause_result(false, Err("server unreachable"));
+    assert!(
+        s.server_health.as_ref().unwrap().config.global_paused,
+        "failed tray resume must not flip global_paused"
+    );
+    let resume_err = s.pending_toasts_snapshot().last().unwrap().message.clone();
+    assert!(
+        resume_err.contains("Failed to resume server scraping")
+            && resume_err.contains("server unreachable"),
+        "unexpected error toast: {resume_err}"
+    );
+
+    // Successful resume updates `global_paused == false` and shows confirmation toast.
+    s.dismiss_all_toasts();
+    s.apply_tray_server_pause_result(false, Ok(false));
+    assert!(!s.server_health.as_ref().unwrap().config.global_paused);
+    assert_eq!(
+        s.pending_toasts_snapshot().last().unwrap().message,
+        "Server scraping resumed from tray"
+    );
+
+    // When `server_health` is None, error leaves it None and reports failure.
+    s.dismiss_all_toasts();
+    s.server_health = None;
+    s.apply_tray_server_pause_result(true, Err("no server URL configured"));
+    assert!(s.server_health.is_none());
+    assert!(
+        s.pending_toasts_snapshot()
+            .last()
+            .unwrap()
+            .message
+            .contains("Failed to pause server scraping")
+    );
+}

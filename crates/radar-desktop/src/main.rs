@@ -1201,34 +1201,62 @@ fn main() {
                                     .cached_server_health()
                                     .is_some_and(|h| h.config.global_paused);
                                 let eng_bg = eng.clone();
+                                let tray_ref_bg = Arc::clone(&tray_ref);
+                                let tray_app_bg = tray_app.clone();
+                                let fallback_alerts_paused = sync.alerts_paused;
                                 if let Some(handle) = &tray_rt_handle {
                                     handle.spawn(async move {
-                                        let _ = eng_bg.set_server_paused(next).await;
+                                        match eng_bg.set_server_paused(next).await {
+                                            Ok(cfg) => {
+                                                let paused = cfg.global_paused;
+                                                let (mode, alerts_paused) = eng_bg
+                                                    .store
+                                                    .get_sync_state()
+                                                    .map(|s| (s.monitoring_mode, s.alerts_paused))
+                                                    .unwrap_or((
+                                                        MonitoringMode::Radar,
+                                                        fallback_alerts_paused,
+                                                    ));
+                                                if mode == MonitoringMode::Radar
+                                                    && let Ok(guard) = tray_ref_bg.lock()
+                                                    && let Some(tray) = guard.as_ref()
+                                                {
+                                                    tray.set_menu(tray_menu(
+                                                        MonitoringMode::Radar,
+                                                        paused,
+                                                        alerts_paused,
+                                                    ));
+                                                }
+                                                tray_app_bg.update(
+                                                    move |s: &mut AppState, tx: &mut Tx| {
+                                                        s.apply_tray_server_pause_result(
+                                                            next,
+                                                            Ok(paused),
+                                                        );
+                                                        tx.request_poll();
+                                                    },
+                                                );
+                                            }
+                                            Err(err) => {
+                                                let err_msg = err.to_string();
+                                                tracing::warn!(
+                                                    paused = next,
+                                                    error = %err_msg,
+                                                    "failed to toggle server scraping from tray"
+                                                );
+                                                tray_app_bg.update(
+                                                    move |s: &mut AppState, tx: &mut Tx| {
+                                                        s.apply_tray_server_pause_result(
+                                                            next,
+                                                            Err(&err_msg),
+                                                        );
+                                                        tx.request_poll();
+                                                    },
+                                                );
+                                            }
+                                        }
                                     });
                                 }
-                                if let Ok(guard) = tray_ref.lock()
-                                    && let Some(tray) = guard.as_ref()
-                                {
-                                    tray.set_menu(tray_menu(
-                                        MonitoringMode::Radar,
-                                        next,
-                                        sync.alerts_paused,
-                                    ));
-                                }
-                                tray_app.update(move |s: &mut AppState, tx: &mut Tx| {
-                                    if let Some(snap) = s.server_health.as_mut() {
-                                        snap.config.global_paused = next;
-                                    }
-                                    s.push_toast(
-                                        if next {
-                                            "Server scraping paused from tray"
-                                        } else {
-                                            "Server scraping resumed from tray"
-                                        },
-                                        None,
-                                    );
-                                    tx.request_poll();
-                                });
                             }
                         }
                     }
