@@ -27,6 +27,7 @@ fn sample_job(
         category: Some("برمجة وتطوير".to_string()),
         skills: skills.iter().map(|s| s.to_string()).collect(),
         offers_count,
+        offers_count_is_lower_bound: false,
         project_type: None,
         renew_every: None,
         renew_raw: None,
@@ -34,6 +35,14 @@ fn sample_job(
         duration_days: None,
         project_status: None,
         client_metrics_json: None,
+        attachments_json: None,
+        last_activity_at: None,
+        agreed_price: None,
+        agreed_duration_days: None,
+        views_count: None,
+        work_started_at: None,
+        completed_at: None,
+        category_id: None,
         posted_at: None,
         posted_raw: None,
         scraped_at: Utc::now(),
@@ -692,4 +701,47 @@ fn project_type_filter_matches_strictly_and_legacy_json_defaults_to_all() {
     }"#;
     let parsed: FilterProfile = serde_json::from_str(legacy_json).unwrap();
     assert_eq!(parsed.project_type_filter, ProjectTypeFilter::All);
+}
+
+#[test]
+fn max_offers_rejects_lower_bound_50_plus_when_cap_is_50_or_lower() {
+    let mut lower_bound_job = sample_job(
+        Platform::Mostaql,
+        "lb50",
+        "Crowded job",
+        "Need Rust engineer",
+        Some((100.0, 200.0)),
+        &["Rust"],
+        Some(50),
+    );
+    lower_bound_job.offers_count_is_lower_bound = true;
+
+    let exact_50 = sample_job(
+        Platform::Mostaql,
+        "ex50",
+        "Exact 50 job",
+        "Need Rust engineer",
+        Some((100.0, 200.0)),
+        &["Rust"],
+        Some(50),
+    );
+
+    let cap_50 = FilterProfile {
+        max_offers: Some(50),
+        ..FilterProfile::default()
+    };
+    assert!(!evaluate_profile(&lower_bound_job, &cap_50));
+    assert!(evaluate_profile(&exact_50, &cap_50));
+
+    let cap_49 = FilterProfile {
+        max_offers: Some(49),
+        ..FilterProfile::default()
+    };
+    assert!(!evaluate_profile(&lower_bound_job, &cap_49));
+
+    let cap_51 = FilterProfile {
+        max_offers: Some(51),
+        ..FilterProfile::default()
+    };
+    assert!(evaluate_profile(&lower_bound_job, &cap_51));
 }

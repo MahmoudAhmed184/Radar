@@ -635,8 +635,9 @@ pub fn evaluate_cheap_job_gates(
     }
 
     // Offers cap.
+    // A DOM-capped lower bound (e.g. Mostaql `50+`) fails whenever max_offers <= offers.
     if let (Some(max_offers), Some(actual)) = (policy.max_offers, job.offers_count)
-        && actual > max_offers
+        && (actual > max_offers || (job.offers_count_is_lower_bound && actual >= max_offers))
     {
         failures.push(Stage1GateFailure::OffersCapExceeded {
             offers: actual,
@@ -1729,7 +1730,7 @@ fn format_project_untrusted_block(job: &ScrapedJob, include_id_and_offers: bool)
             job.category.as_deref().unwrap_or(""),
             budget,
             job.duration_raw.as_deref().unwrap_or(""),
-            job.offers_count.map(|n| n.to_string()).unwrap_or_default(),
+            job.offers_count_label().unwrap_or_default(),
             job.skills.join(", "),
             job.description
         )

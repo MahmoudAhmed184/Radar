@@ -259,6 +259,13 @@ impl<T> MetricValue<T> {
     }
 }
 
+/// Sanitized attachment link extracted from a marketplace detail page (#85).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JobAttachment {
+    pub name: String,
+    pub url: String,
+}
+
 /// Versioned Stage 2 client/project metadata persisted in `jobs.client_metrics_json`
 /// (shared by #18, #21, #23, and #29).
 ///
@@ -373,6 +380,89 @@ impl ClientMetrics {
     pub fn from_json_str(raw: &str) -> Option<Self> {
         serde_json::from_str(raw).ok()
     }
+
+    /// Non-destructively merges `incoming` into `self`, preserving existing non-empty fields
+    /// (such as listing-extracted `client_id` and `client_profile_url`) when `incoming` omits them.
+    pub fn merge(&mut self, incoming: &ClientMetrics) {
+        fn merge_opt_str(dst: &mut Option<String>, src: &Option<String>) {
+            if let Some(s) = src
+                && !s.trim().is_empty()
+            {
+                *dst = Some(s.clone());
+            }
+        }
+        fn merge_metric<T: Clone>(dst: &mut MetricValue<T>, src: &MetricValue<T>) {
+            match (&*dst, src) {
+                (_, MetricValue::Value(v)) => *dst = MetricValue::Value(v.clone()),
+                (MetricValue::Missing, MetricValue::NotCalculated) => {
+                    *dst = MetricValue::NotCalculated;
+                }
+                _ => {}
+            }
+        }
+        self.schema_version = self.schema_version.max(incoming.schema_version);
+        merge_opt_str(&mut self.client_id, &incoming.client_id);
+        merge_opt_str(&mut self.client_name, &incoming.client_name);
+        merge_opt_str(&mut self.client_profile_url, &incoming.client_profile_url);
+        merge_opt_str(&mut self.client_type, &incoming.client_type);
+        merge_opt_str(&mut self.client_joined, &incoming.client_joined);
+        if let Some(v) = incoming.client_joined_at {
+            self.client_joined_at = Some(v);
+        }
+        merge_opt_str(&mut self.client_country, &incoming.client_country);
+        merge_opt_str(&mut self.project_status_raw, &incoming.project_status_raw);
+        merge_metric(&mut self.hiring_rate, &incoming.hiring_rate);
+        merge_metric(&mut self.open_projects, &incoming.open_projects);
+        merge_metric(
+            &mut self.in_progress_projects,
+            &incoming.in_progress_projects,
+        );
+        merge_metric(
+            &mut self.ongoing_communications,
+            &incoming.ongoing_communications,
+        );
+        merge_metric(&mut self.avg_offer_amount, &incoming.avg_offer_amount);
+        if let Some(v) = incoming.email_verified {
+            self.email_verified = Some(v);
+        }
+        if let Some(v) = incoming.phone_verified {
+            self.phone_verified = Some(v);
+        }
+        if let Some(v) = incoming.identity_verified {
+            self.identity_verified = Some(v);
+        }
+        merge_opt_str(&mut self.buyer_level, &incoming.buyer_level);
+        merge_metric(&mut self.rating, &incoming.rating);
+        merge_metric(&mut self.rating_count, &incoming.rating_count);
+        if let Some(v) = incoming.last_seen_at {
+            self.last_seen_at = Some(v);
+        }
+    }
+}
+
+/// Non-destructively merges two optional `client_metrics_json` payloads.
+pub fn merge_client_metrics_json(
+    existing: Option<String>,
+    incoming: Option<String>,
+) -> Option<String> {
+    let existing = existing.filter(|s| !s.trim().is_empty());
+    let incoming = incoming.filter(|s| !s.trim().is_empty());
+    match (existing, incoming) {
+        (None, None) => None,
+        (Some(e), None) => Some(e),
+        (None, Some(i)) => Some(i),
+        (Some(e), Some(i)) => match (
+            ClientMetrics::from_json_str(&e),
+            ClientMetrics::from_json_str(&i),
+        ) {
+            (Some(mut base), Some(inc)) => {
+                base.merge(&inc);
+                base.to_json_if_non_empty()
+            }
+            (Some(_), None) => Some(e),
+            (None, Some(_)) | (None, None) => Some(i),
+        },
+    }
 }
 
 /// The four freelance marketplaces monitored in Radar v1.
@@ -467,6 +557,8 @@ pub struct ListingStub {
     pub skills: Vec<String>,
     pub offers_count: Option<u32>,
     #[serde(default)]
+    pub offers_count_is_lower_bound: bool,
+    #[serde(default)]
     pub project_type: Option<ProjectType>,
     #[serde(default)]
     pub renew_every: Option<RenewalPeriod>,
@@ -480,6 +572,22 @@ pub struct ListingStub {
     pub project_status: Option<ProjectStatus>,
     #[serde(default)]
     pub client_metrics_json: Option<String>,
+    #[serde(default)]
+    pub attachments_json: Option<String>,
+    #[serde(default)]
+    pub last_activity_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub agreed_price: Option<f64>,
+    #[serde(default)]
+    pub agreed_duration_days: Option<u32>,
+    #[serde(default)]
+    pub views_count: Option<u32>,
+    #[serde(default)]
+    pub work_started_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub completed_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub category_id: Option<u32>,
     #[serde(default)]
     pub is_pinned: bool,
     pub posted_at: Option<DateTime<Utc>>,
@@ -501,6 +609,7 @@ impl ListingStub {
             category: None,
             skills: Vec::new(),
             offers_count: None,
+            offers_count_is_lower_bound: false,
             project_type: None,
             renew_every: None,
             renew_raw: None,
@@ -508,6 +617,14 @@ impl ListingStub {
             duration_days: None,
             project_status: None,
             client_metrics_json: None,
+            attachments_json: None,
+            last_activity_at: None,
+            agreed_price: None,
+            agreed_duration_days: None,
+            views_count: None,
+            work_started_at: None,
+            completed_at: None,
+            category_id: None,
             is_pinned: false,
             posted_at: None,
             posted_raw: None,
@@ -528,6 +645,8 @@ pub struct JobDetailData {
     pub skills: Vec<String>,
     pub offers_count: Option<u32>,
     #[serde(default)]
+    pub offers_count_is_lower_bound: bool,
+    #[serde(default)]
     pub project_type: Option<ProjectType>,
     #[serde(default)]
     pub renew_every: Option<RenewalPeriod>,
@@ -541,6 +660,22 @@ pub struct JobDetailData {
     pub project_status: Option<ProjectStatus>,
     #[serde(default)]
     pub client_metrics_json: Option<String>,
+    #[serde(default)]
+    pub attachments_json: Option<String>,
+    #[serde(default)]
+    pub last_activity_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub agreed_price: Option<f64>,
+    #[serde(default)]
+    pub agreed_duration_days: Option<u32>,
+    #[serde(default)]
+    pub views_count: Option<u32>,
+    #[serde(default)]
+    pub work_started_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub completed_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub category_id: Option<u32>,
     pub posted_at: Option<DateTime<Utc>>,
     pub posted_raw: Option<String>,
 }
@@ -563,6 +698,8 @@ pub struct ScrapedJob {
     pub skills: Vec<String>,
     pub offers_count: Option<u32>,
     #[serde(default)]
+    pub offers_count_is_lower_bound: bool,
+    #[serde(default)]
     pub project_type: Option<ProjectType>,
     #[serde(default)]
     pub renew_every: Option<RenewalPeriod>,
@@ -576,6 +713,22 @@ pub struct ScrapedJob {
     pub project_status: Option<ProjectStatus>,
     #[serde(default)]
     pub client_metrics_json: Option<String>,
+    #[serde(default)]
+    pub attachments_json: Option<String>,
+    #[serde(default)]
+    pub last_activity_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub agreed_price: Option<f64>,
+    #[serde(default)]
+    pub agreed_duration_days: Option<u32>,
+    #[serde(default)]
+    pub views_count: Option<u32>,
+    #[serde(default)]
+    pub work_started_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub completed_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub category_id: Option<u32>,
     pub posted_at: Option<DateTime<Utc>>,
     pub posted_raw: Option<String>,
     pub scraped_at: DateTime<Utc>,
@@ -585,6 +738,17 @@ impl ScrapedJob {
     /// Stable composite key used across storage, sync, and notification click routing.
     pub fn composite_key(&self) -> String {
         format!("{}:{}", self.platform, self.external_id)
+    }
+
+    /// Formats `offers_count`, appending `+` when the count is a DOM-cap lower bound (e.g. `50+`).
+    pub fn offers_count_label(&self) -> Option<String> {
+        self.offers_count.map(|n| {
+            if self.offers_count_is_lower_bound {
+                format!("{n}+")
+            } else {
+                n.to_string()
+            }
+        })
     }
 
     pub fn merge(
@@ -644,6 +808,19 @@ impl ScrapedJob {
             scraped_at,
         )
         .map(truncate_utc_secs);
+        let (offers_count, offers_count_is_lower_bound) =
+            match (detail.offers_count, stub.offers_count) {
+                (Some(d), Some(s))
+                    if detail.offers_count_is_lower_bound
+                        && !stub.offers_count_is_lower_bound
+                        && s >= d =>
+                {
+                    (Some(s), false)
+                }
+                (Some(d), _) => (Some(d), detail.offers_count_is_lower_bound),
+                (None, Some(s)) => (Some(s), stub.offers_count_is_lower_bound),
+                (None, None) => (None, false),
+            };
         Self {
             platform: stub.platform,
             external_id: stub.external_id,
@@ -656,14 +833,38 @@ impl ScrapedJob {
             budget_raw,
             category: detail.category.or(stub.category),
             skills,
-            offers_count: detail.offers_count.or(stub.offers_count),
+            offers_count,
+            offers_count_is_lower_bound,
             project_type: detail.project_type.or(stub.project_type),
             renew_every: detail.renew_every.or(stub.renew_every),
             renew_raw: detail.renew_raw.or(stub.renew_raw),
             duration_raw,
             duration_days,
             project_status: detail.project_status.or(stub.project_status),
-            client_metrics_json: detail.client_metrics_json.or(stub.client_metrics_json),
+            client_metrics_json: merge_client_metrics_json(
+                stub.client_metrics_json,
+                detail.client_metrics_json,
+            ),
+            attachments_json: detail
+                .attachments_json
+                .filter(|s| !s.trim().is_empty())
+                .or(stub.attachments_json),
+            last_activity_at: detail
+                .last_activity_at
+                .or(stub.last_activity_at)
+                .map(truncate_utc_secs),
+            agreed_price: detail.agreed_price.or(stub.agreed_price),
+            agreed_duration_days: detail.agreed_duration_days.or(stub.agreed_duration_days),
+            views_count: detail.views_count.or(stub.views_count),
+            work_started_at: detail
+                .work_started_at
+                .or(stub.work_started_at)
+                .map(truncate_utc_secs),
+            completed_at: detail
+                .completed_at
+                .or(stub.completed_at)
+                .map(truncate_utc_secs),
+            category_id: detail.category_id.or(stub.category_id),
             posted_at,
             posted_raw: detail.posted_raw.or(stub.posted_raw),
             scraped_at,
@@ -993,6 +1194,7 @@ pub fn has_usable_detail(detail: &JobDetailData) -> bool {
         || non_empty(&detail.category)
         || !detail.skills.is_empty()
         || detail.offers_count.is_some()
+        || detail.offers_count_is_lower_bound
         || detail.project_type.is_some()
         || detail.renew_every.is_some()
         || non_empty(&detail.renew_raw)
@@ -1000,6 +1202,14 @@ pub fn has_usable_detail(detail: &JobDetailData) -> bool {
         || detail.duration_days.is_some()
         || detail.project_status.is_some()
         || non_empty(&detail.client_metrics_json)
+        || non_empty(&detail.attachments_json)
+        || detail.last_activity_at.is_some()
+        || detail.agreed_price.is_some()
+        || detail.agreed_duration_days.is_some()
+        || detail.views_count.is_some()
+        || detail.work_started_at.is_some()
+        || detail.completed_at.is_some()
+        || detail.category_id.is_some()
 }
 
 /// Merges a Stage 2 `JobDetailData` response into an existing `ScrapedJob` without ever
@@ -1043,7 +1253,15 @@ pub fn merge_detail_non_destructive(existing: &mut ScrapedJob, detail: JobDetail
         }
     }
     if let Some(offers) = detail.offers_count {
-        existing.offers_count = Some(offers);
+        if detail.offers_count_is_lower_bound
+            && !existing.offers_count_is_lower_bound
+            && existing.offers_count.is_some_and(|cur| cur >= offers)
+        {
+            // Keep existing exact count that already meets or exceeds the DOM cap lower bound.
+        } else {
+            existing.offers_count = Some(offers);
+            existing.offers_count_is_lower_bound = detail.offers_count_is_lower_bound;
+        }
     }
     if let Some(pt) = detail.project_type {
         existing.project_type = Some(pt);
@@ -1067,8 +1285,35 @@ pub fn merge_detail_non_destructive(existing: &mut ScrapedJob, detail: JobDetail
     if let Some(ps) = detail.project_status {
         existing.project_status = Some(ps);
     }
-    if let Some(cm) = non_empty(detail.client_metrics_json) {
-        existing.client_metrics_json = Some(cm);
+    if detail.client_metrics_json.is_some() {
+        existing.client_metrics_json = merge_client_metrics_json(
+            existing.client_metrics_json.take(),
+            detail.client_metrics_json,
+        );
+    }
+    if let Some(att) = non_empty(detail.attachments_json) {
+        existing.attachments_json = Some(att);
+    }
+    if let Some(last_act) = detail.last_activity_at {
+        existing.last_activity_at = Some(truncate_utc_secs(last_act));
+    }
+    if let Some(ap) = detail.agreed_price {
+        existing.agreed_price = Some(ap);
+    }
+    if let Some(ad) = detail.agreed_duration_days {
+        existing.agreed_duration_days = Some(ad);
+    }
+    if let Some(vc) = detail.views_count {
+        existing.views_count = Some(vc);
+    }
+    if let Some(ws) = detail.work_started_at {
+        existing.work_started_at = Some(truncate_utc_secs(ws));
+    }
+    if let Some(ca) = detail.completed_at {
+        existing.completed_at = Some(truncate_utc_secs(ca));
+    }
+    if let Some(cid) = detail.category_id {
+        existing.category_id = Some(cid);
     }
     if let Some(posted_at) = detail.posted_at {
         existing.posted_at = Some(truncate_utc_secs(posted_at));
@@ -1763,6 +2008,7 @@ mod tests {
             category: Some("Development".into()),
             skills: vec!["Rust".into()],
             offers_count: Some(4),
+            offers_count_is_lower_bound: false,
             project_type: Some(ProjectType::Recurring),
             renew_every: Some(RenewalPeriod::Month),
             renew_raw: Some("شهريا".into()),
@@ -1770,6 +2016,14 @@ mod tests {
             duration_days: Some(10),
             project_status: Some(ProjectStatus::Open),
             client_metrics_json: Some("{\"schema_version\":1,\"client_name\":\"Ali\"}".into()),
+            attachments_json: None,
+            last_activity_at: None,
+            agreed_price: None,
+            agreed_duration_days: None,
+            views_count: None,
+            work_started_at: None,
+            completed_at: None,
+            category_id: None,
             posted_at: Some(truncate_utc_secs(now - chrono::Duration::hours(2))),
             posted_raw: Some("منذ ساعتين".into()),
             scraped_at: truncate_utc_secs(now),
@@ -1861,5 +2115,89 @@ mod tests {
                 .unwrap_err();
         assert_eq!(err.reason, RefreshCooldownReason::JobCooldown);
         assert_eq!(err.retry_after_secs, 45);
+    }
+
+    #[test]
+    fn client_metrics_merge_and_lower_bound_offers_preserve_stronger_data() {
+        let now = DateTime::parse_from_rfc3339("2026-12-25T10:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let mut stub = ListingStub::new(
+            Platform::Kafiil,
+            "99".into(),
+            "Project".into(),
+            "https://kafiil.com/project/99".into(),
+        );
+        stub.offers_count = Some(62);
+        stub.offers_count_is_lower_bound = false;
+        stub.client_metrics_json = ClientMetrics {
+            client_id: Some("owner-1".into()),
+            client_profile_url: Some("https://kafiil.com/u/owner-1".into()),
+            client_name: Some("Listing Name".into()),
+            hiring_rate: MetricValue::NotCalculated,
+            ..Default::default()
+        }
+        .to_json_if_non_empty();
+
+        let detail = JobDetailData {
+            description: Some("Detail body".into()),
+            offers_count: Some(50),
+            offers_count_is_lower_bound: true,
+            client_metrics_json: ClientMetrics {
+                client_name: Some("Detail Name".into()),
+                hiring_rate: MetricValue::Value(85.0),
+                ..Default::default()
+            }
+            .to_json_if_non_empty(),
+            agreed_price: Some(25.0),
+            agreed_duration_days: Some(2),
+            views_count: Some(3904),
+            work_started_at: Some(now),
+            completed_at: Some(now),
+            category_id: Some(202),
+            attachments_json: Some(
+                r#"[{"name":"spec.pdf","url":"https://kafiil.com/uploads/spec.pdf"}]"#.into(),
+            ),
+            last_activity_at: Some(now),
+            ..Default::default()
+        };
+
+        let merged = ScrapedJob::merge(stub, Some(detail), now);
+        // Exact higher count (62) is preserved over DOM-cap lower bound (50+).
+        assert_eq!(merged.offers_count, Some(62));
+        assert!(!merged.offers_count_is_lower_bound);
+        assert_eq!(merged.offers_count_label().as_deref(), Some("62"));
+
+        let cm = ClientMetrics::from_json_str(merged.client_metrics_json.as_deref().unwrap())
+            .expect("valid merged client metrics");
+        assert_eq!(cm.client_id.as_deref(), Some("owner-1"));
+        assert_eq!(
+            cm.client_profile_url.as_deref(),
+            Some("https://kafiil.com/u/owner-1")
+        );
+        assert_eq!(cm.client_name.as_deref(), Some("Detail Name"));
+        assert_eq!(cm.hiring_rate, MetricValue::Value(85.0));
+
+        assert_eq!(merged.agreed_price, Some(25.0));
+        assert_eq!(merged.agreed_duration_days, Some(2));
+        assert_eq!(merged.views_count, Some(3904));
+        assert_eq!(merged.category_id, Some(202));
+        assert_eq!(merged.last_activity_at, Some(now));
+
+        // Lower-bound merge non-destructively updates when existing count was lower.
+        let mut lb_job = merged.clone();
+        lb_job.offers_count = Some(40);
+        lb_job.offers_count_is_lower_bound = false;
+        merge_detail_non_destructive(
+            &mut lb_job,
+            JobDetailData {
+                offers_count: Some(50),
+                offers_count_is_lower_bound: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(lb_job.offers_count, Some(50));
+        assert!(lb_job.offers_count_is_lower_bound);
+        assert_eq!(lb_job.offers_count_label().as_deref(), Some("50+"));
     }
 }

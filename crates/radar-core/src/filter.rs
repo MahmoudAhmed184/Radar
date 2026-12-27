@@ -218,9 +218,11 @@ impl CompiledProfile {
         }
 
         // Max existing offers count.
+        // A DOM-capped lower bound (e.g. Mostaql `50+`) fails whenever max_offers <= offers.
         if let Some(max_offers) = self.max_offers
             && let Some(actual_offers) = job.offers_count
-            && actual_offers > max_offers
+            && (actual_offers > max_offers
+                || (job.offers_count_is_lower_bound && actual_offers >= max_offers))
         {
             return false;
         }
