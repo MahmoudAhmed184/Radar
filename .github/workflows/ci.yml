@@ -64,6 +64,9 @@ jobs:
             exit 1
           fi
           echo "OK: radar-server dependency tree is Rune-free"
+      - uses: taiki-e/install-action@cargo-deny
+      - name: Check RustSec advisories
+        run: cargo deny check advisories --show-stats
       - name: Install desktop-file-utils
         run: |
           if ! command -v desktop-file-validate >/dev/null 2>&1; then
