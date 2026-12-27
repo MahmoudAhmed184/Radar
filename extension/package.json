@@ -1,6 +1,6 @@
 {
   "name": "radar-companion-extension",
-  "version": "0.1.0",
+  "version": "0.6.0",
   "private": true,
   "type": "module",
   "description": "Minimal Manifest V3 companion extension for Radar's loopback WebSocket bridge (#12 / #14)",

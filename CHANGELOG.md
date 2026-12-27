@@ -3,9 +3,9 @@
 All notable changes to Radar are recorded in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.6.0] - 2026-12-27
 
-Cleanup and performance pass across all four Rust crates.
+Cleanup, performance, and release-packaging pass across all four Rust crates and the companion extension.
 
 ### Changed
 - **`radar-core`**: cut multi-MiB HTTP body copies, repeated parser scans, and hot-path allocations. Compiled anti-bot and soft-404 marker checks into single-pass regexes. Folded `consent.rs` into `gemini.rs`, deduplicated helpers, and dropped unused shims and gates.
@@ -14,10 +14,12 @@ Cleanup and performance pass across all four Rust crates.
 - **`radar-desktop` runtime**: switched background updates to domain-scoped wakes, windowless deferral, and reactive idle loops. Moved KWallet and Secret Service IPC off UI paths.
 - **`radar-desktop` UI**: virtualized **Inbox**, **Applications**, and **Drafts** lists, cached `Kit` and tray icons, skipped layout for collapsed inspector panels, built filter popovers lazily, shared `rune-kit` components across views, and removed dead refresh arms.
 - **Dependencies and build profiles**: disabled unused `rune/layer-effects`, `rune/svg`, and `rune-kit/extra-widgets`. Kept `radar-desktop` `devtools` enabled for debug `--snap` and `--tree` runs, and enabled `panic = "abort"` in release builds.
+- **Release packaging**: added Chrome and Firefox MV3 **Radar Companion** `.zip` bundles (with SHA-256 checksums) to the tagged release workflow.
 
 ### Fixed
 - Fixed `meter_bar` width handling and **Applications** filter bar overflow.
 - Keyed the three **Filter Profile** wizard steps (`ff-scope-body`, `ff-keywords-body`, `ff-limits-body`), disabled wizard step motion with `Spring::NONE` and cached `still_kit`, and removed `SidebarRow` spring lag on sidebar **Sources** platform rows.
+- Applied `tx.settle()` and `Spring::NONE` when filtering **Inbox** from sidebar **Sources** rows so filtered job cards snap with zero lag or reflow animation.
 
 ### Removed
 - Removed manual proposal CRUD methods (`get_proposal`, `create_proposal`, `link_proposal_to_job`, `delete_proposal`) from `DesktopStore`.

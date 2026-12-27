@@ -126,9 +126,68 @@ jobs:
           path: out/
           retention-days: 7
 
+  build-extension:
+    name: Build Radar Companion extension (Chrome & Firefox MV3)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: extension
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+      - uses: pnpm/action-setup@v4
+        with:
+          package_json_file: extension/package.json
+          run_install: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: pnpm
+          cache-dependency-path: extension/pnpm-lock.yaml
+      - name: Install extension dependencies
+        run: pnpm install --frozen-lockfile
+      - name: Typecheck extension
+        run: pnpm run typecheck
+      - name: Run extension unit tests
+        run: pnpm test
+      - name: Build Chrome MV3 extension
+        run: pnpm run build
+      - name: Build Firefox MV3 extension
+        run: pnpm run build:firefox
+      - name: Package Chrome and Firefox MV3 bundles
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          for target in chrome-mv3 firefox-mv3; do
+            OUT_ZIP="out/radar-extension-${TAG}-${target}.zip"
+            python3 - "dist/${target}" "${OUT_ZIP}" <<'PY'
+          import os, sys, zipfile
+          src_dir, out_zip = sys.argv[1], sys.argv[2]
+          with zipfile.ZipFile(out_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+              for root, dirs, files in os.walk(src_dir):
+                  dirs.sort()
+                  for name in sorted(files):
+                      full = os.path.join(root, name)
+                      arc = os.path.relpath(full, src_dir)
+                      zf.write(full, arc)
+          PY
+            (cd out && sha256sum "radar-extension-${TAG}-${target}.zip" > "radar-extension-${TAG}-${target}.zip.sha256")
+          done
+          ls -lh out/
+      - name: Upload extension release packages
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-extension
+          path: extension/out/
+          retention-days: 7
+
   publish-release:
     name: Publish GitHub Release
-    needs: [build-server, build-desktop]
+    needs: [build-server, build-desktop, build-extension]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -144,6 +203,11 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           name: release-desktop
+          path: assets/
+      - name: Download extension release packages
+        uses: actions/download-artifact@v4
+        with:
+          name: release-extension
           path: assets/
       - name: Generate combined checksums and publish release
         env:
@@ -193,7 +257,9 @@ jobs:
               ### Included Archives
               - `radar-server-{tag}-x86_64-unknown-linux-gnu.tar.gz` — headless Axum `0.8.9` sync/SSE/control server (zero Rune dependencies) + `radar-server.service`
               - `radar-desktop-{tag}-x86_64-unknown-linux-gnu.tar.gz` — native `anomalyco/rune` (`c0c6c65`) desktop client + `radar-desktop.service` (`--user --minimized`) + `dev.radar.desktop.desktop` + `hicolor/` icons + `install.sh`
-              - `SHA256SUMS.txt` — SHA-256 checksums for both archives
+              - `radar-extension-{tag}-chrome-mv3.zip` — **Radar Companion** Chrome Manifest V3 extension bundle
+              - `radar-extension-{tag}-firefox-mv3.zip` — **Radar Companion** Firefox Manifest V3 extension bundle
+              - `SHA256SUMS.txt` — SHA-256 checksums for all archives
 
               ### Quick Install
               ```sh
@@ -212,16 +278,20 @@ jobs:
               # ./radar-desktop-{tag}-x86_64-unknown-linux-gnu/install.sh --bin-path /path/to/radar-desktop
               systemctl --user daemon-reload && systemctl --user enable --now radar-desktop.service
 
+              # Companion extension (unzip and load via Chrome Developer Mode / Firefox temporary add-on)
+              unzip radar-extension-{tag}-chrome-mv3.zip -d radar-extension-chrome
+              unzip radar-extension-{tag}-firefox-mv3.zip -d radar-extension-firefox
+
               # Uninstall desktop entry and icons (preserves DB, config, binary, and systemd unit)
               ./radar-desktop-{tag}-x86_64-unknown-linux-gnu/install.sh --uninstall
               ```"""))
           PY
 
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" assets/*.tar.gz assets/SHA256SUMS.txt --clobber
+            gh release upload "$TAG" assets/*.tar.gz assets/*.zip assets/SHA256SUMS.txt --clobber
             gh release edit "$TAG" --title "Radar ${TAG}" --notes-file release-notes.md "${EDIT_FLAGS[@]}"
           else
-            gh release create "$TAG" assets/*.tar.gz assets/SHA256SUMS.txt \
+            gh release create "$TAG" assets/*.tar.gz assets/*.zip assets/SHA256SUMS.txt \
               --title "Radar ${TAG}" \
               --notes-file release-notes.md \
               --verify-tag \
