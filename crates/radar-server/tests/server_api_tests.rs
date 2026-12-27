@@ -492,3 +492,114 @@ async fn refresh_detail_enforces_cooldowns_status_codes_deferral_and_sse_upsert(
 
     server_task.abort();
 }
+
+#[tokio::test]
+async fn graceful_shutdown_closes_connected_sse_streams_promptly() {
+    let dir = tempdir().unwrap();
+    let store = ServerStore::open(dir.path().join("server.db")).unwrap();
+    let clock = Arc::new(FixedClock(
+        Utc.with_ymd_and_hms(2026, 12, 22, 10, 0, 0).unwrap(),
+    ));
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let state = Arc::new(
+        AppState::new(store, Arc::new(FixtureTransport), clock).with_shutdown(shutdown_rx.clone()),
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let app = build_router(Arc::clone(&state));
+    let (trigger_tx, trigger_rx) = tokio::sync::oneshot::channel::<()>();
+    let server_task = tokio::spawn(async move {
+        axum::serve(listener, app)
+            .with_graceful_shutdown(async move {
+                let _ = trigger_rx.await;
+                let _ = shutdown_tx.send(true);
+            })
+            .await
+    });
+
+    let client = wreq::Client::builder().no_proxy().build().unwrap();
+
+    // Connect two concurrent SSE clients (one plain, one with Last-Event-ID).
+    let sse_resp_a = client.get(format!("{base}/events")).send().await.unwrap();
+    assert_eq!(sse_resp_a.status().as_u16(), 200);
+    let mut sse_stream_a = sse_resp_a.bytes_stream().eventsource();
+
+    let sse_resp_b = client
+        .get(format!("{base}/events"))
+        .header("last-event-id", "0")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sse_resp_b.status().as_u16(), 200);
+    let mut sse_stream_b = sse_resp_b.bytes_stream().eventsource();
+
+    // Verify both SSE handlers are actively streaming live events before triggering shutdown.
+    let _ = state.events_tx.send(ServerEvent::Config {
+        config: ServerConfig::default(),
+    });
+    for stream in [&mut sse_stream_a, &mut sse_stream_b] {
+        let ev = tokio::time::timeout(std::time::Duration::from_secs(2), stream.next())
+            .await
+            .expect("timed out waiting for live SSE frame")
+            .expect("SSE stream ended before shutdown")
+            .expect("valid SSE frame");
+        assert_eq!(ev.event, "config");
+    }
+
+    // Trigger graceful shutdown while both SSE clients remain connected.
+    trigger_tx.send(()).unwrap();
+
+    // Both SSE clients must see EOF promptly instead of hanging.
+    for stream in [&mut sse_stream_a, &mut sse_stream_b] {
+        let next = tokio::time::timeout(std::time::Duration::from_secs(2), stream.next())
+            .await
+            .expect("SSE client hung after graceful shutdown");
+        assert!(
+            next.is_none(),
+            "expected SSE stream EOF after shutdown, got {next:?}"
+        );
+    }
+
+    // `axum::serve` must return cleanly without waiting for clients to drop connections.
+    let serve_result = tokio::time::timeout(std::time::Duration::from_secs(2), server_task)
+        .await
+        .expect("axum::serve hung during graceful shutdown with connected SSE clients")
+        .expect("server task panicked");
+    assert!(serve_result.is_ok(), "axum::serve failed: {serve_result:?}");
+}
+
+#[tokio::test]
+async fn sse_stream_closes_immediately_when_shutdown_is_already_signaled() {
+    let dir = tempdir().unwrap();
+    let store = ServerStore::open(dir.path().join("server.db")).unwrap();
+    let clock = Arc::new(FixedClock(
+        Utc.with_ymd_and_hms(2026, 12, 22, 10, 0, 0).unwrap(),
+    ));
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    shutdown_tx.send(true).unwrap();
+
+    let state = Arc::new(
+        AppState::new(store, Arc::new(FixtureTransport), clock).with_shutdown(shutdown_rx),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, build_router(state)).await;
+    });
+
+    let client = wreq::Client::builder().no_proxy().build().unwrap();
+    let sse_resp = client.get(format!("{base}/events")).send().await.unwrap();
+    assert_eq!(sse_resp.status().as_u16(), 200);
+    let mut sse_stream = sse_resp.bytes_stream().eventsource();
+
+    let next = tokio::time::timeout(std::time::Duration::from_secs(2), sse_stream.next())
+        .await
+        .expect("SSE stream hung despite pre-signaled shutdown");
+    assert!(
+        next.is_none(),
+        "expected immediate EOF when shutdown is already signaled, got {next:?}"
+    );
+
+    server_task.abort();
+}
