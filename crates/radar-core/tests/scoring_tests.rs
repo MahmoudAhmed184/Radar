@@ -89,6 +89,65 @@ fn mostaql_client_card_parses_all_five_metrics_and_not_calculated_semantics() {
 }
 
 #[test]
+fn mostaql_detail_prioritizes_profile_card_over_earlier_profile_links() {
+    // Navbar `/u/` link appears earlier in document order than `.profile_card` and `.carda__body`.
+    let with_profile_card = r#"<!doctype html><html lang="ar" dir="rtl"><body>
+        <header><nav><a href="https://mostaql.com/u/navbar_user">حسابي</a></nav></header>
+        <div class="carda__body"><a href="https://mostaql.com/u/carda_user">صاحب سابق</a></div>
+        <div class="profile_card">
+            <h5 class="profile__name"><a href="https://mostaql.com/u/real_client">خالد المنصور</a></h5>
+        </div>
+    </body></html>"#;
+    let d1 = parser_for(Platform::Mostaql).parse_detail(with_profile_card);
+    let m1 = ClientMetrics::from_json_str(d1.client_metrics_json.as_deref().unwrap()).unwrap();
+    assert_eq!(m1.client_id.as_deref(), Some("real_client"));
+    assert_eq!(
+        m1.client_profile_url.as_deref(),
+        Some("https://mostaql.com/u/real_client")
+    );
+
+    // Without `.profile_card`, `.carda__body` wins over an earlier navbar `/u/` link.
+    let with_carda_body = r#"<!doctype html><html lang="ar" dir="rtl"><body>
+        <header><nav><a href="https://mostaql.com/u/navbar_user">حسابي</a></nav></header>
+        <div class="carda__body"><a href="https://mostaql.com/u/carda_client">سارة</a></div>
+    </body></html>"#;
+    let d2 = parser_for(Platform::Mostaql).parse_detail(with_carda_body);
+    let m2 = ClientMetrics::from_json_str(d2.client_metrics_json.as_deref().unwrap()).unwrap();
+    assert_eq!(m2.client_id.as_deref(), Some("carda_client"));
+    assert_eq!(
+        m2.client_profile_url.as_deref(),
+        Some("https://mostaql.com/u/carda_client")
+    );
+
+    // Generic `a[href*='/u/']` is used only when neither container matches.
+    let generic_only = r#"<!doctype html><html lang="ar" dir="rtl"><body>
+        <a href="https://mostaql.com/u/fallback_client">عميل</a>
+    </body></html>"#;
+    let d3 = parser_for(Platform::Mostaql).parse_detail(generic_only);
+    let m3 = ClientMetrics::from_json_str(d3.client_metrics_json.as_deref().unwrap()).unwrap();
+    assert_eq!(m3.client_id.as_deref(), Some("fallback_client"));
+    assert_eq!(
+        m3.client_profile_url.as_deref(),
+        Some("https://mostaql.com/u/fallback_client")
+    );
+
+    // External non-Mostaql `/u/` link inside `.profile_card` is skipped for the valid one.
+    let with_external_in_card = r#"<!doctype html><html lang="ar" dir="rtl"><body>
+        <div class="profile_card">
+            <a href="https://evil.example/u/spoofed">spoof</a>
+            <a href="/u/valid_relative">خالد</a>
+        </div>
+    </body></html>"#;
+    let d4 = parser_for(Platform::Mostaql).parse_detail(with_external_in_card);
+    let m4 = ClientMetrics::from_json_str(d4.client_metrics_json.as_deref().unwrap()).unwrap();
+    assert_eq!(m4.client_id.as_deref(), Some("valid_relative"));
+    assert_eq!(
+        m4.client_profile_url.as_deref(),
+        Some("https://mostaql.com/u/valid_relative")
+    );
+}
+
+#[test]
 fn mostaql_detail_counts_rendered_bids_below_public_cap() {
     let mut bids_html = String::new();
     for id in 1..=12 {

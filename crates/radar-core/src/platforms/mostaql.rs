@@ -60,9 +60,11 @@ static STATUS_BADGE_SEL: LazyLock<Selector> = LazyLock::new(|| {
 });
 static CLIENT_LINK_SEL: LazyLock<Selector> =
     LazyLock::new(|| selector("h5.profile__name, .carda__body a[href*='/u/']"));
-static CLIENT_PROFILE_ANCHOR_SEL: LazyLock<Selector> = LazyLock::new(|| {
-    selector(".profile_card a[href*='/u/'], .carda__body a[href*='/u/'], a[href*='/u/']")
-});
+static CLIENT_PROFILE_CARD_ANCHOR_SEL: LazyLock<Selector> =
+    LazyLock::new(|| selector(".profile_card a[href*='/u/']"));
+static CLIENT_CARD_BODY_ANCHOR_SEL: LazyLock<Selector> =
+    LazyLock::new(|| selector(".carda__body a[href*='/u/']"));
+static CLIENT_GENERIC_ANCHOR_SEL: LazyLock<Selector> = LazyLock::new(|| selector("a[href*='/u/']"));
 static CLIENT_ID_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"/u/([^/?#]+)").expect("valid mostaql client id regex"));
 static CLIENT_TYPE_SEL: LazyLock<Selector> =
@@ -297,11 +299,20 @@ impl PlatformParser for MostaqlParser {
             }
         }
 
-        // Client name, profile URL/ID, & role fallback from profile card.
-        if let Some(el) = doc.select(&CLIENT_PROFILE_ANCHOR_SEL).next()
-            && let Some(href) = el.value().attr("href")
-            && let Some(profile_url) = resolve_platform_url(&BASE_URL, "mostaql.com", Some(href))
-        {
+        // Client name, profile URL/ID, & role fallback from profile card (priority order).
+        let profile_url = [
+            &*CLIENT_PROFILE_CARD_ANCHOR_SEL,
+            &*CLIENT_CARD_BODY_ANCHOR_SEL,
+            &*CLIENT_GENERIC_ANCHOR_SEL,
+        ]
+        .into_iter()
+        .find_map(|sel| {
+            doc.select(sel).find_map(|el| {
+                let href = el.value().attr("href")?;
+                resolve_platform_url(&BASE_URL, "mostaql.com", Some(href))
+            })
+        });
+        if let Some(profile_url) = profile_url {
             if let Some(caps) = CLIENT_ID_RE.captures(&profile_url) {
                 metrics.client_id = Some(caps[1].to_string());
             }
