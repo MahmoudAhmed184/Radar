@@ -386,7 +386,192 @@ describe('auth_fetch allowlist and URL guards', () => {
       parseRetryAfterMs(new Date(20_000).toUTCString(), 15_000)
     ).toBe(5_000);
   });
+
+  it('fails fast with rate_limited when Retry-After backoff exceeds remaining deadline budget without sleeping or firing stale fetches', async () => {
+    let clock = 50_000;
+    const sleeps: number[] = [];
+    let fetchCalls = 0;
+
+    const proxy = createAuthFetchProxy({
+      hasPermission: async () => true,
+      defaultTimeoutMs: 15_000,
+      now: () => clock,
+      random: () => 0,
+      sleep: async (ms) => {
+        sleeps.push(ms);
+        clock += ms;
+      },
+      fetchImpl: async () => {
+        fetchCalls += 1;
+        if (fetchCalls === 1) {
+          return new Response('Too Many Requests', {
+            status: 429,
+            headers: { 'retry-after': '120' },
+          });
+        }
+        return new Response('<html>stale fetch should never run</html>', {
+          status: 200,
+        });
+      },
+    });
+
+    // Queue two requests concurrently: first triggers 120s 429 backoff; second MUST fail fast.
+    const [r1, r2] = await Promise.all([
+      proxy.execute('rl-1', {
+        platform: 'mostaql',
+        url: 'https://mostaql.com/dashboard/bids',
+      }),
+      proxy.execute('rl-2', {
+        platform: 'mostaql',
+        url: 'https://mostaql.com/project/1',
+      }),
+    ]);
+
+    expect(r1.status).toBe('rate_limited');
+    expect(r1.http_status).toBe(429);
+    expect(r1.retry_after_ms).toBe(120_000);
+
+    expect(r2.status).toBe('rate_limited');
+    expect(r2.retry_after_ms).toBe(120_000);
+    expect(sleeps).toEqual([]);
+    expect(fetchCalls).toBe(1);
+
+    // Subsequent request arriving 1s later during the same 120s backoff also fails fast immediately.
+    clock += 1_000;
+    const r3 = await proxy.execute('rl-3', {
+      platform: 'mostaql',
+      url: 'https://mostaql.com/project/2',
+    });
+    expect(r3.status).toBe('rate_limited');
+    expect(r3.retry_after_ms).toBe(119_000);
+    expect(sleeps).toEqual([]);
+    expect(fetchCalls).toBe(1);
+  });
+
+  it('passes remaining deadline budget and AbortSignal into fetchViaTab and maps 429/0/404/401 accurately', async () => {
+    let clock = 100_000;
+    const seenBudgets: number[] = [];
+
+    const proxy = createAuthFetchProxy({
+      hasPermission: async () => true,
+      defaultTimeoutMs: 10_000,
+      minHostIntervalMs: 0,
+      maxJitterMs: 0,
+      now: () => clock,
+      fetchImpl: async () => {
+        // Simulate service-worker fetch consuming 3.5s before returning a Cloudflare challenge.
+        clock += 3_500;
+        return new Response('<html>Just a moment...</html>', {
+          status: 403,
+          headers: { 'cf-mitigated': 'challenge' },
+        });
+      },
+      fetchViaTab: async (_platform, url, remainingBudgetMs, _maxBytes, signal) => {
+        seenBudgets.push(remainingBudgetMs);
+        expect(signal).toBeDefined();
+        if (url.endsWith('/429')) {
+          return {
+            status: 429,
+            finalUrl: url,
+            contentType: 'text/html',
+            body: 'Too many requests',
+            retryAfterMs: 60_000,
+          };
+        }
+        if (url.endsWith('/404')) {
+          return {
+            status: 404,
+            finalUrl: url,
+            contentType: 'text/html',
+            body: '<html>Not Found</html>',
+          };
+        }
+        if (url.endsWith('/opaque')) {
+          return {
+            status: 0,
+            finalUrl: url,
+            contentType: '',
+            body: '',
+          };
+        }
+        return {
+          status: 401,
+          finalUrl: url,
+          contentType: 'text/html',
+          body: 'Unauthorized',
+        };
+      },
+    });
+
+    const r404 = await proxy.execute('tab-404', {
+      platform: 'kafiil',
+      url: 'https://kafiil.com/project/404',
+    });
+    expect(seenBudgets[0]).toBe(6_500);
+    expect(r404.status).toBe('error');
+    expect(r404.http_status).toBe(404);
+
+    const rOpaque = await proxy.execute('tab-opaque', {
+      platform: 'kafiil',
+      url: 'https://kafiil.com/project/opaque',
+    });
+    expect(rOpaque.status).toBe('redirect_blocked');
+    expect(rOpaque.http_status).toBe(0);
+
+    const r401 = await proxy.execute('tab-401', {
+      platform: 'kafiil',
+      url: 'https://kafiil.com/project/401',
+    });
+    expect(r401.status).toBe('login_required');
+    expect(r401.http_status).toBe(401);
+
+    const r429 = await proxy.execute('tab-429', {
+      platform: 'kafiil',
+      url: 'https://kafiil.com/project/429',
+    });
+    expect(r429.status).toBe('rate_limited');
+    expect(r429.http_status).toBe(429);
+    expect(r429.retry_after_ms).toBe(60_000);
+
+    // 429 retryAfterMs from fetchViaTab also protects the host from stale retries.
+    const rAfter429 = await proxy.execute('tab-after-429', {
+      platform: 'kafiil',
+      url: 'https://kafiil.com/project/after',
+    });
+    expect(rAfter429.status).toBe('rate_limited');
+    expect(rAfter429.retry_after_ms).toBe(60_000);
+  });
+
+  it('aborts hanging fetchViaTab at the remaining deadline budget and returns timeout', async () => {
+    let sawAbort = false;
+    const proxy = createAuthFetchProxy({
+      hasPermission: async () => true,
+      defaultTimeoutMs: 40,
+      minHostIntervalMs: 0,
+      maxJitterMs: 0,
+      fetchImpl: async () =>
+        new Response('<html>Just a moment...</html>', {
+          status: 403,
+          headers: { 'cf-mitigated': 'challenge' },
+        }),
+      fetchViaTab: async (_platform, _url, _budget, _maxBytes, signal) =>
+        new Promise((_resolve, reject) => {
+          signal?.addEventListener('abort', () => {
+            sawAbort = true;
+            reject(new DOMException('Aborted', 'AbortError'));
+          });
+        }),
+    });
+
+    const res = await proxy.execute('tab-hang', {
+      platform: 'kafiil',
+      url: 'https://kafiil.com/project/my-bids',
+    });
+    expect(sawAbort).toBe(true);
+    expect(res.status).toBe('timeout');
+  });
 });
+
 
 class FakeInput {
   value: string;

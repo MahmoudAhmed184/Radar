@@ -21,6 +21,7 @@ export interface TabFetchFallbackResult {
   finalUrl: string;
   contentType?: string;
   body: string;
+  retryAfterMs?: number;
 }
 
 export interface AuthFetchDeps {
@@ -37,7 +38,8 @@ export interface AuthFetchDeps {
     platform: AuthFetchPayload['platform'],
     url: string,
     timeoutMs: number,
-    maxBytes: number
+    maxBytes: number,
+    signal?: AbortSignal
   ) => Promise<TabFetchFallbackResult | null>;
   now?: () => number;
   sleep?: (ms: number) => Promise<void>;
@@ -158,12 +160,40 @@ function makeResult(
 interface HostState {
   chain: Promise<void>;
   nextAllowedAt: number;
+  rateLimitedUntil: number;
+}
+
+function raceWithAbort<T>(
+  promise: Promise<T>,
+  signal: AbortSignal
+): Promise<T> {
+  if (signal.aborted) {
+    promise.catch(() => {});
+    return Promise.reject(new DOMException('Aborted', 'AbortError'));
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => {
+      promise.catch(() => {});
+      reject(new DOMException('Aborted', 'AbortError'));
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(value);
+      },
+      (err) => {
+        signal.removeEventListener('abort', onAbort);
+        reject(err);
+      }
+    );
+  });
 }
 
 /**
  * Thin, allowlisted, rate-limited HTTPS GET fetch proxy (`#14`).
  * Enforces per-host concurrency of 1, 2s+jitter spacing, `Retry-After` backoff,
- * streaming 2 MB byte cap via `getReader()`, 15s timeout, `redirect: "manual"`,
+ * streaming 2 MB byte cap via `getReader()`, 15s deadline budget, `redirect: "manual"`,
  * and returns raw HTML + detection flags to Rust (zero HTML marketplace parsing in TS).
  */
 export function createAuthFetchProxy(deps: AuthFetchDeps) {
@@ -182,14 +212,70 @@ export function createAuthFetchProxy(deps: AuthFetchDeps) {
   function getHostState(host: string): HostState {
     let state = hostStates.get(host);
     if (!state) {
-      state = { chain: Promise.resolve(), nextAllowedAt: 0 };
+      state = { chain: Promise.resolve(), nextAllowedAt: 0, rateLimitedUntil: 0 };
       hostStates.set(host, state);
     }
     return state;
   }
 
-  async function runSerialized<T>(host: string, fn: () => Promise<T>): Promise<T> {
+  function recordRetryAfter(host: string, retryAfterMs: number | undefined): void {
+    if (retryAfterMs === undefined || retryAfterMs <= 0) return;
     const state = getHostState(host);
+    const until = now() + retryAfterMs;
+    if (until > state.nextAllowedAt) {
+      state.nextAllowedAt = until;
+    }
+    if (until > state.rateLimitedUntil) {
+      state.rateLimitedUntil = until;
+    }
+  }
+
+  function makeBudgetRateLimited(
+    id: string,
+    targetUrl: string,
+    waitMs: number,
+    remainingMs: number
+  ): AuthFetchResultMessage {
+    return makeResult(id, {
+      status: 'rate_limited',
+      final_url: targetUrl,
+      login_detected: false,
+      challenge_detected: false,
+      retry_after_ms: waitMs,
+      error: `Rate limit backoff (${waitMs}ms) exceeds remaining timeout budget (${Math.max(0, remainingMs)}ms)`,
+    });
+  }
+
+  function makeTimeoutResult(
+    id: string,
+    targetUrl: string,
+    timeoutMs: number
+  ): AuthFetchResultMessage {
+    return makeResult(id, {
+      status: 'timeout',
+      final_url: targetUrl,
+      login_detected: false,
+      challenge_detected: false,
+      error: `auth_fetch timed out after ${timeoutMs}ms`,
+    });
+  }
+
+  async function runSerialized(
+    id: string,
+    host: string,
+    targetUrl: string,
+    timeoutMs: number,
+    deadline: number,
+    fn: (remainingBudgetMs: number) => Promise<AuthFetchResultMessage>
+  ): Promise<AuthFetchResultMessage> {
+    const state = getHostState(host);
+    const preNow = now();
+    const preRemaining = deadline - preNow;
+    const preWaitMs = state.nextAllowedAt - preNow;
+    if (preWaitMs > 0 && preWaitMs >= preRemaining) {
+      return makeBudgetRateLimited(id, targetUrl, preWaitMs, preRemaining);
+    }
+
     const prev = state.chain;
     let release!: () => void;
     state.chain = new Promise<void>((resolve) => {
@@ -197,17 +283,44 @@ export function createAuthFetchProxy(deps: AuthFetchDeps) {
     });
 
     await prev;
+    let executedFetch = false;
     try {
-      const waitMs = state.nextAllowedAt - now();
+      const currentNow = now();
+      const remainingBeforeSleep = deadline - currentNow;
+      const waitMs = state.nextAllowedAt - currentNow;
+
+      if (remainingBeforeSleep <= 0) {
+        if (state.rateLimitedUntil > currentNow) {
+          const backoffMs = Math.max(waitMs, state.rateLimitedUntil - currentNow);
+          return makeBudgetRateLimited(id, targetUrl, backoffMs, 0);
+        }
+        return makeTimeoutResult(id, targetUrl, timeoutMs);
+      }
+
+      if (waitMs > 0 && waitMs >= remainingBeforeSleep) {
+        return makeBudgetRateLimited(id, targetUrl, waitMs, remainingBeforeSleep);
+      }
+
       if (waitMs > 0) {
         await sleep(waitMs);
       }
-      return await fn();
+
+      const remainingAfterSleep = deadline - now();
+      if (remainingAfterSleep <= 0) {
+        return makeTimeoutResult(id, targetUrl, timeoutMs);
+      }
+
+      executedFetch = true;
+      return await fn(remainingAfterSleep);
     } finally {
-      const jitter = Math.floor(Math.max(0, Math.min(1, random())) * maxJitterMs);
-      const spacingTarget = now() + minHostIntervalMs + jitter;
-      if (spacingTarget > state.nextAllowedAt) {
-        state.nextAllowedAt = spacingTarget;
+      if (executedFetch) {
+        const jitter = Math.floor(
+          Math.max(0, Math.min(1, random())) * maxJitterMs
+        );
+        const spacingTarget = now() + minHostIntervalMs + jitter;
+        if (spacingTarget > state.nextAllowedAt) {
+          state.nextAllowedAt = spacingTarget;
+        }
       }
       release();
     }
@@ -308,257 +421,312 @@ export function createAuthFetchProxy(deps: AuthFetchDeps) {
       typeof requestedTimeoutMs === 'number' && requestedTimeoutMs > 0
         ? Math.min(requestedTimeoutMs, defaultTimeoutMs)
         : defaultTimeoutMs;
+    const deadline = now() + timeoutMs;
 
-    return runSerialized(host, async () => {
-      const controller = new AbortController();
-      let timedOut = false;
-      const timer = setTimeout(() => {
-        timedOut = true;
-        controller.abort();
-      }, timeoutMs);
+    return runSerialized(
+      id,
+      host,
+      targetUrl,
+      timeoutMs,
+      deadline,
+      async (remainingBudgetMs) => {
+        const controller = new AbortController();
+        let timedOut = false;
+        const timer = setTimeout(() => {
+          timedOut = true;
+          controller.abort();
+        }, remainingBudgetMs);
 
-      try {
-        const response = await fetchImpl(targetUrl, {
-          method: 'GET',
-          credentials: 'include',
-          redirect: 'manual',
-          headers: {
-            Accept:
-              'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-          },
-          signal: controller.signal,
-        });
-
-        // Opaque redirects (status 0) cannot expose Location; report redirect_blocked.
-        if (response.type === 'opaqueredirect' || response.status === 0) {
-          return makeResult(id, {
-            status: 'redirect_blocked',
-            http_status: response.status,
-            final_url: response.url || targetUrl,
-            login_detected: false,
-            challenge_detected: false,
-            error: 'Redirect blocked (opaqueredirect; session may require sign-in)',
+        try {
+          const response = await fetchImpl(targetUrl, {
+            method: 'GET',
+            credentials: 'include',
+            redirect: 'manual',
+            headers: {
+              Accept:
+                'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+            },
+            signal: controller.signal,
           });
-        }
 
-        if (response.status >= 300 && response.status < 400) {
-          const location = response.headers.get('location') ?? '';
-          const isLogin = isKnownLoginRedirectUrl(location);
-          return makeResult(id, {
-            status: isLogin ? 'login_required' : 'redirect_blocked',
-            http_status: response.status,
-            final_url: location || response.url || targetUrl,
-            login_detected: isLogin,
-            challenge_detected: false,
-            error: isLogin
-              ? `Redirected to login (${location})`
-              : `Redirect blocked (HTTP ${response.status})`,
-          });
-        }
+          // Opaque redirects (status 0) cannot expose Location; report redirect_blocked.
+          if (response.type === 'opaqueredirect' || response.status === 0) {
+            return makeResult(id, {
+              status: 'redirect_blocked',
+              http_status: response.status,
+              final_url: response.url || targetUrl,
+              login_detected: false,
+              challenge_detected: false,
+              error: 'Redirect blocked (opaqueredirect; session may require sign-in)',
+            });
+          }
 
-        const contentType = response.headers.get('content-type') ?? undefined;
-        const finalUrl = response.url || targetUrl;
+          if (response.status >= 300 && response.status < 400) {
+            const location = response.headers.get('location') ?? '';
+            const isLogin = isKnownLoginRedirectUrl(location);
+            return makeResult(id, {
+              status: isLogin ? 'login_required' : 'redirect_blocked',
+              http_status: response.status,
+              final_url: location || response.url || targetUrl,
+              login_detected: isLogin,
+              challenge_detected: false,
+              error: isLogin
+                ? `Redirected to login (${location})`
+                : `Redirect blocked (HTTP ${response.status})`,
+            });
+          }
 
-        if (response.status === 429) {
-          const retryAfterMs = parseRetryAfterMs(
-            response.headers.get('retry-after'),
-            now()
+          const contentType = response.headers.get('content-type') ?? undefined;
+          const finalUrl = response.url || targetUrl;
+
+          if (response.status === 429) {
+            const retryAfterMs = parseRetryAfterMs(
+              response.headers.get('retry-after'),
+              now()
+            );
+            recordRetryAfter(host, retryAfterMs);
+            return makeResult(id, {
+              status: 'rate_limited',
+              http_status: 429,
+              content_type: contentType,
+              final_url: finalUrl,
+              login_detected: false,
+              challenge_detected: false,
+              ...(retryAfterMs !== undefined ? { retry_after_ms: retryAfterMs } : {}),
+              error: 'Rate limited (HTTP 429)',
+            });
+          }
+
+          const read = await readBodyLimited(response, controller.signal);
+          if (!read.ok) {
+            return makeResult(id, {
+              status: 'too_large',
+              http_status: response.status,
+              content_type: contentType,
+              final_url: finalUrl,
+              login_detected: false,
+              challenge_detected: false,
+              error: `Response exceeded ${maxBytes} bytes limit`,
+            });
+          }
+
+          const body = read.text;
+          const challengeDetected = detectChallengeResponse(
+            response.status,
+            response.headers,
+            body
           );
-          if (retryAfterMs !== undefined && retryAfterMs > 0) {
-            const state = getHostState(host);
-            const until = now() + retryAfterMs;
-            if (until > state.nextAllowedAt) {
-              state.nextAllowedAt = until;
-            }
-          }
-          return makeResult(id, {
-            status: 'rate_limited',
-            http_status: 429,
-            content_type: contentType,
-            final_url: finalUrl,
-            login_detected: false,
-            challenge_detected: false,
-            ...(retryAfterMs !== undefined ? { retry_after_ms: retryAfterMs } : {}),
-            error: 'Rate limited (HTTP 429)',
-          });
-        }
+          const loginDetected = detectLoginResponse(
+            response.status,
+            finalUrl,
+            body
+          );
 
-        const read = await readBodyLimited(response, controller.signal);
-        if (!read.ok) {
-          return makeResult(id, {
-            status: 'too_large',
-            http_status: response.status,
-            content_type: contentType,
-            final_url: finalUrl,
-            login_detected: false,
-            challenge_detected: false,
-            error: `Response exceeded ${maxBytes} bytes limit`,
-          });
-        }
-
-        const body = read.text;
-        const challengeDetected = detectChallengeResponse(
-          response.status,
-          response.headers,
-          body
-        );
-        const loginDetected = detectLoginResponse(
-          response.status,
-          finalUrl,
-          body
-        );
-
-        if (challengeDetected) {
-          // If the service-worker fetch lacked navigation/same-origin headers (e.g. Cloudflare
-          // rejecting `Sec-Fetch-Dest: empty` on Kafiil), retry once using the user's real browser
-          // tab context while still enforcing byte limits and honest login/challenge detection.
-          if (deps.fetchViaTab) {
-            try {
-              const tabResp = await deps.fetchViaTab(
-                payload.platform,
-                targetUrl,
-                timeoutMs,
-                maxBytes
-              );
-              if (tabResp) {
-                const tabBytes = new TextEncoder().encode(tabResp.body).byteLength;
-                if (tabBytes > maxBytes) {
-                  return makeResult(id, {
-                    status: 'too_large',
-                    http_status: tabResp.status,
-                    content_type: tabResp.contentType,
-                    final_url: tabResp.finalUrl,
-                    login_detected: false,
-                    challenge_detected: false,
-                    error: `Response exceeded ${maxBytes} bytes limit`,
-                  });
-                }
-                const tabChallenge = detectChallengeResponse(
-                  tabResp.status,
-                  new Headers(),
-                  tabResp.body
-                );
-                const tabLogin = detectLoginResponse(
-                  tabResp.status,
-                  tabResp.finalUrl,
-                  tabResp.body
-                );
-                if (tabChallenge) {
-                  return makeResult(id, {
-                    status: 'challenge_required',
-                    http_status: tabResp.status,
-                    content_type: tabResp.contentType,
-                    final_url: tabResp.finalUrl,
-                    body: tabResp.body,
-                    login_detected: tabLogin,
-                    challenge_detected: true,
-                    error: 'Challenge / anti-bot page detected',
-                  });
-                }
-                if (tabLogin) {
-                  return makeResult(id, {
-                    status: 'login_required',
-                    http_status: tabResp.status,
-                    content_type: tabResp.contentType,
-                    final_url: tabResp.finalUrl,
-                    body: tabResp.body,
-                    login_detected: true,
-                    challenge_detected: false,
-                    error: `Please sign in to ${payload.platform}`,
-                  });
-                }
-                if (tabResp.status >= 400) {
-                  return makeResult(id, {
-                    status: 'error',
-                    http_status: tabResp.status,
-                    content_type: tabResp.contentType,
-                    final_url: tabResp.finalUrl,
-                    body: tabResp.body,
-                    login_detected: false,
-                    challenge_detected: false,
-                    error: `HTTP ${tabResp.status}`,
-                  });
-                }
-                return makeResult(id, {
-                  status: 'ok',
-                  http_status: tabResp.status,
-                  content_type: tabResp.contentType,
-                  final_url: tabResp.finalUrl,
-                  body: tabResp.body,
-                  login_detected: false,
-                  challenge_detected: false,
-                });
+          if (challengeDetected) {
+            // If the service-worker fetch lacked navigation/same-origin headers (e.g. Cloudflare
+            // rejecting `Sec-Fetch-Dest: empty` on Kafiil), retry once using the user's real browser
+            // tab context within the remaining deadline budget while still enforcing byte limits
+            // and honest login/challenge/status detection.
+            if (deps.fetchViaTab) {
+              const tabBudgetMs = deadline - now();
+              if (timedOut || controller.signal.aborted || tabBudgetMs <= 0) {
+                return makeTimeoutResult(id, finalUrl, timeoutMs);
               }
-            } catch {
-              // Fall through to reporting the original challenge_required result.
+              try {
+                const tabResp = await raceWithAbort(
+                  deps.fetchViaTab(
+                    payload.platform,
+                    targetUrl,
+                    tabBudgetMs,
+                    maxBytes,
+                    controller.signal
+                  ),
+                  controller.signal
+                );
+                if (timedOut || controller.signal.aborted) {
+                  return makeTimeoutResult(id, finalUrl, timeoutMs);
+                }
+                if (tabResp) {
+                  if (tabResp.status === 0) {
+                    return makeResult(id, {
+                      status: 'redirect_blocked',
+                      http_status: 0,
+                      final_url: tabResp.finalUrl || targetUrl,
+                      login_detected: false,
+                      challenge_detected: false,
+                      error:
+                        'Redirect blocked (opaqueredirect; session may require sign-in)',
+                    });
+                  }
+                  if (tabResp.status >= 300 && tabResp.status < 400) {
+                    const isLogin = isKnownLoginRedirectUrl(tabResp.finalUrl);
+                    return makeResult(id, {
+                      status: isLogin ? 'login_required' : 'redirect_blocked',
+                      http_status: tabResp.status,
+                      final_url: tabResp.finalUrl || targetUrl,
+                      login_detected: isLogin,
+                      challenge_detected: false,
+                      error: isLogin
+                        ? `Redirected to login (${tabResp.finalUrl})`
+                        : `Redirect blocked (HTTP ${tabResp.status})`,
+                    });
+                  }
+                  if (tabResp.status === 429) {
+                    recordRetryAfter(host, tabResp.retryAfterMs);
+                    return makeResult(id, {
+                      status: 'rate_limited',
+                      http_status: 429,
+                      content_type: tabResp.contentType,
+                      final_url: tabResp.finalUrl,
+                      login_detected: false,
+                      challenge_detected: false,
+                      ...(tabResp.retryAfterMs !== undefined
+                        ? { retry_after_ms: tabResp.retryAfterMs }
+                        : {}),
+                      error: 'Rate limited (HTTP 429)',
+                    });
+                  }
+                  const tabBytes = new TextEncoder().encode(tabResp.body).byteLength;
+                  if (tabBytes > maxBytes) {
+                    return makeResult(id, {
+                      status: 'too_large',
+                      http_status: tabResp.status,
+                      content_type: tabResp.contentType,
+                      final_url: tabResp.finalUrl,
+                      login_detected: false,
+                      challenge_detected: false,
+                      error: `Response exceeded ${maxBytes} bytes limit`,
+                    });
+                  }
+                  const tabChallenge = detectChallengeResponse(
+                    tabResp.status,
+                    new Headers(),
+                    tabResp.body
+                  );
+                  const tabLogin = detectLoginResponse(
+                    tabResp.status,
+                    tabResp.finalUrl,
+                    tabResp.body
+                  );
+                  if (tabChallenge) {
+                    return makeResult(id, {
+                      status: 'challenge_required',
+                      http_status: tabResp.status,
+                      content_type: tabResp.contentType,
+                      final_url: tabResp.finalUrl,
+                      body: tabResp.body,
+                      login_detected: tabLogin,
+                      challenge_detected: true,
+                      error: 'Challenge / anti-bot page detected',
+                    });
+                  }
+                  if (tabLogin) {
+                    return makeResult(id, {
+                      status: 'login_required',
+                      http_status: tabResp.status,
+                      content_type: tabResp.contentType,
+                      final_url: tabResp.finalUrl,
+                      body: tabResp.body,
+                      login_detected: true,
+                      challenge_detected: false,
+                      error: `Please sign in to ${payload.platform}`,
+                    });
+                  }
+                  if (tabResp.status >= 400) {
+                    return makeResult(id, {
+                      status: 'error',
+                      http_status: tabResp.status,
+                      content_type: tabResp.contentType,
+                      final_url: tabResp.finalUrl,
+                      body: tabResp.body,
+                      login_detected: false,
+                      challenge_detected: false,
+                      error: `HTTP ${tabResp.status}`,
+                    });
+                  }
+                  return makeResult(id, {
+                    status: 'ok',
+                    http_status: tabResp.status,
+                    content_type: tabResp.contentType,
+                    final_url: tabResp.finalUrl,
+                    body: tabResp.body,
+                    login_detected: false,
+                    challenge_detected: false,
+                  });
+                }
+              } catch (tabErr) {
+                if (
+                  timedOut ||
+                  controller.signal.aborted ||
+                  (tabErr instanceof Error && tabErr.name === 'AbortError')
+                ) {
+                  return makeTimeoutResult(id, finalUrl, timeoutMs);
+                }
+                // Fall through to reporting the original challenge_required result.
+              }
             }
+            return makeResult(id, {
+              status: 'challenge_required',
+              http_status: response.status,
+              content_type: contentType,
+              final_url: finalUrl,
+              body,
+              login_detected: loginDetected,
+              challenge_detected: true,
+              error: 'Challenge / anti-bot page detected',
+            });
           }
-          return makeResult(id, {
-            status: 'challenge_required',
-            http_status: response.status,
-            content_type: contentType,
-            final_url: finalUrl,
-            body,
-            login_detected: loginDetected,
-            challenge_detected: true,
-            error: 'Challenge / anti-bot page detected',
-          });
-        }
 
-        if (loginDetected) {
+          if (loginDetected) {
+            return makeResult(id, {
+              status: 'login_required',
+              http_status: response.status,
+              content_type: contentType,
+              final_url: finalUrl,
+              body,
+              login_detected: true,
+              challenge_detected: false,
+              error: `Please sign in to ${payload.platform}`,
+            });
+          }
+
+          if (response.status >= 400) {
+            return makeResult(id, {
+              status: 'error',
+              http_status: response.status,
+              content_type: contentType,
+              final_url: finalUrl,
+              body,
+              login_detected: false,
+              challenge_detected: false,
+              error: `HTTP ${response.status}`,
+            });
+          }
+
           return makeResult(id, {
-            status: 'login_required',
+            status: 'ok',
             http_status: response.status,
             content_type: contentType,
             final_url: finalUrl,
             body,
-            login_detected: true,
+            login_detected: false,
             challenge_detected: false,
-            error: `Please sign in to ${payload.platform}`,
           });
-        }
-
-        if (response.status >= 400) {
+        } catch (err) {
+          if (timedOut || (err instanceof Error && err.name === 'AbortError')) {
+            return makeTimeoutResult(id, targetUrl, timeoutMs);
+          }
           return makeResult(id, {
             status: 'error',
-            http_status: response.status,
-            content_type: contentType,
-            final_url: finalUrl,
-            body,
             login_detected: false,
             challenge_detected: false,
-            error: `HTTP ${response.status}`,
+            error: err instanceof Error ? err.message : String(err),
           });
+        } finally {
+          clearTimeout(timer);
         }
-
-        return makeResult(id, {
-          status: 'ok',
-          http_status: response.status,
-          content_type: contentType,
-          final_url: finalUrl,
-          body,
-          login_detected: false,
-          challenge_detected: false,
-        });
-      } catch (err) {
-        if (timedOut || (err instanceof Error && err.name === 'AbortError')) {
-          return makeResult(id, {
-            status: 'timeout',
-            login_detected: false,
-            challenge_detected: false,
-            error: `auth_fetch timed out after ${timeoutMs}ms`,
-          });
-        }
-        return makeResult(id, {
-          status: 'error',
-          login_detected: false,
-          challenge_detected: false,
-          error: err instanceof Error ? err.message : String(err),
-        });
-      } finally {
-        clearTimeout(timer);
       }
-    });
+    );
   }
 
   return { execute };
