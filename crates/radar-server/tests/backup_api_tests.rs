@@ -56,9 +56,9 @@ fn count_temp_files(dir: &std::path::Path) -> usize {
 }
 
 #[tokio::test]
-async fn backup_export_streams_valid_sqlite_and_cleans_temp_file() {
+async fn backup_export_streams_valid_sqlite_cleans_temp_file_and_enforces_single_flight() {
     let dir = tempdir().unwrap();
-    let (base_url, store, _state) = spawn_server(dir.path()).await;
+    let (base_url, store, state) = spawn_server(dir.path()).await;
 
     let now = Utc::now();
     store
@@ -119,30 +119,30 @@ async fn backup_export_streams_valid_sqlite_and_cleans_temp_file() {
     fs::write(&out_path, &bytes).unwrap();
     let restored = ServerStore::open(&out_path).unwrap();
     assert!(restored.exists(Platform::Mostaql, "srv-wal-1").unwrap());
-
-    // Temp snapshot file deleted on stream completion.
     assert_eq!(count_temp_files(dir.path()), 0);
-}
 
-#[tokio::test]
-async fn backup_export_returns_409_when_another_export_holds_lock() {
-    let dir = tempdir().unwrap();
-    let (base_url, _store, state) = spawn_server(dir.path()).await;
-
-    let client = wreq::Client::builder().no_proxy().build().unwrap();
-    let first = client
+    // Early client drop must clean up the temp snapshot and release the lock.
+    let early = client
         .post(format!("{base_url}/backup/export"))
         .send()
         .await
         .unwrap();
-    assert_eq!(first.status().as_u16(), 200);
+    assert_eq!(early.status().as_u16(), 200);
+    drop(early);
+    let mut cleaned = false;
+    for _ in 0..50 {
+        if count_temp_files(dir.path()) == 0 {
+            cleaned = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(
+        cleaned,
+        "temp snapshot file was not cleaned up after early client drop"
+    );
 
-    // Drop before finishing to verify drop guard cleans up temp file and unlocks immediately.
-    drop(first);
-    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    assert_eq!(count_temp_files(dir.path()), 0);
-
-    // Deterministically confirm concurrent lock contention returns 409 Conflict.
+    // Concurrent lock contention returns 409 Conflict, and succeeds once released.
     let permit = state.backup_lock.clone().lock_owned().await;
     let conflict = client
         .post(format!("{base_url}/backup/export"))

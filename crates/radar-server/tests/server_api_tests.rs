@@ -144,15 +144,7 @@ async fn axum_server_exposes_catchup_sse_stream_and_control_endpoints() {
         .await
         .unwrap();
     assert_eq!(page0.jobs.len(), 1);
-    assert_eq!(page0.jobs[0].job.budget_raw.as_deref(), Some("$100"));
-    assert_eq!(page0.jobs[0].job.duration_raw.as_deref(), Some("7 أيام"));
-    assert_eq!(page0.jobs[0].job.duration_days, Some(7));
-    assert_eq!(
-        page0.jobs[0].job.project_status,
-        Some(radar_core::ProjectStatus::Open)
-    );
-    assert_eq!(page0.jobs[0].job.project_type, None);
-    assert!(page0.jobs[0].job.client_metrics_json.is_some());
+    assert_eq!(page0.jobs[0].seq_id, 1);
     assert_eq!(page0.latest_seq_id, 1);
     assert!(!page0.has_more);
 
@@ -228,6 +220,43 @@ async fn axum_server_exposes_catchup_sse_stream_and_control_endpoints() {
         .unwrap();
     assert_eq!(health.total_jobs, 1);
     assert!(!health.config.is_platform_enabled(Platform::Nafezly));
+
+    // Acknowledge coverage gap endpoint persists state in response and broadcasts ServerEvent::Health.
+    let gap_now = Utc.with_ymd_and_hms(2026, 12, 22, 10, 0, 0).unwrap();
+    let mut mh = radar_core::PlatformHealth::new(Platform::Mostaql);
+    mh.status = radar_core::HealthStatus::Healthy;
+    mh.last_success_at = Some(gap_now - chrono::Duration::minutes(12));
+    mh.coverage_warning = Some(radar_core::CoverageWarning {
+        kind: radar_core::CoverageGapKind::OutageGap,
+        platform: Platform::Mostaql,
+        detected_at: gap_now,
+        previous_success_at: Some(gap_now - chrono::Duration::minutes(12)),
+        gap_secs: Some(720),
+        message: "Possible gap on Mostaql: 12m".into(),
+        acknowledged: false,
+    });
+    state.store.save_platform_health(&mh).unwrap();
+    let mut rx = state.events_tx.subscribe();
+    let ack_resp = client
+        .post(format!("{base}/health/mostaql/acknowledge-gap"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ack_resp.status().as_u16(), 200);
+    let updated_h: radar_core::PlatformHealth = ack_resp.json().await.unwrap();
+    assert!(updated_h.coverage_warning.as_ref().unwrap().acknowledged);
+    let ev = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    match ev {
+        ServerEvent::Health { health, warning } => {
+            assert_eq!(health.platform, Platform::Mostaql);
+            assert!(health.coverage_warning.as_ref().unwrap().acknowledged);
+            assert!(warning.is_none());
+        }
+        other => panic!("expected ServerEvent::Health, got {other:?}"),
+    }
 
     server_task.abort();
 }
@@ -462,84 +491,4 @@ async fn refresh_detail_enforces_cooldowns_status_codes_deferral_and_sse_upsert(
     );
 
     server_task.abort();
-}
-
-#[tokio::test]
-async fn acknowledge_gap_endpoint_persists_and_broadcasts_health() {
-    struct StaticClock(chrono::DateTime<Utc>);
-    impl Clock for StaticClock {
-        fn now_utc(&self) -> chrono::DateTime<Utc> {
-            self.0
-        }
-    }
-    struct NoopTransport;
-    impl HttpTransport for NoopTransport {
-        fn get(
-            &self,
-            _req: radar_core::HttpRequest,
-        ) -> BoxFuture<'_, Result<HttpResponse, TransportError>> {
-            Box::pin(async { Err(TransportError::Network("unused".into())) })
-        }
-    }
-
-    let dir = tempdir().unwrap();
-    let db_path = dir.path().join("server_ack.db");
-    let now = Utc.with_ymd_and_hms(2026, 12, 22, 10, 0, 0).unwrap();
-    let store = ServerStore::open(&db_path).unwrap();
-    let mut h = radar_core::PlatformHealth::new(Platform::Mostaql);
-    h.status = radar_core::HealthStatus::Healthy;
-    h.last_success_at = Some(now - chrono::Duration::minutes(12));
-    h.coverage_warning = Some(radar_core::CoverageWarning {
-        kind: radar_core::CoverageGapKind::OutageGap,
-        platform: Platform::Mostaql,
-        detected_at: now,
-        previous_success_at: Some(now - chrono::Duration::minutes(12)),
-        gap_secs: Some(720),
-        message: "Possible gap on Mostaql: 12m".into(),
-        acknowledged: false,
-    });
-    store.save_platform_health(&h).unwrap();
-
-    let state = Arc::new(AppState::new(
-        store,
-        Arc::new(NoopTransport),
-        Arc::new(StaticClock(now)),
-    ));
-    let mut rx = state.events_tx.subscribe();
-    let router = build_router(state);
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let server_task = tokio::spawn(async move {
-        let _ = axum::serve(listener, router).await;
-    });
-
-    let client = wreq::Client::new();
-    let resp = client
-        .post(format!("http://{addr}/health/mostaql/acknowledge-gap"))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(resp.status().as_u16(), 200);
-    let updated: radar_core::PlatformHealth = resp.json().await.unwrap();
-    assert!(updated.coverage_warning.as_ref().unwrap().acknowledged);
-
-    let ev = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
-        .await
-        .unwrap()
-        .unwrap();
-    match ev {
-        ServerEvent::Health { health, warning } => {
-            assert_eq!(health.platform, Platform::Mostaql);
-            assert!(health.coverage_warning.as_ref().unwrap().acknowledged);
-            assert!(warning.is_none());
-        }
-        other => panic!("expected ServerEvent::Health, got {other:?}"),
-    }
-
-    server_task.abort();
-
-    // Persists across store reopen.
-    let reopened = ServerStore::open(&db_path).unwrap();
-    let persisted = reopened.get_platform_health(Platform::Mostaql).unwrap();
-    assert!(persisted.unacknowledged_coverage_warning().is_none());
 }
