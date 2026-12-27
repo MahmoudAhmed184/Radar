@@ -582,7 +582,12 @@ pub fn parse_client_joined_date(raw: &str) -> Option<DateTime<Utc>> {
     if let Ok(dt) = DateTime::parse_from_rfc3339(trimmed) {
         return Some(dt.with_timezone(&Utc));
     }
-    let norm = normalize_text(trimmed).replace([',', '،'], " ");
+    let norm = normalize_text(trimmed)
+        .replace([',', '،'], " ")
+        .replace("كانون الثاني", "كانون_الثاني")
+        .replace("تشرين الاول", "تشرين_الاول")
+        .replace("تشرين الثاني", "تشرين_الثاني")
+        .replace("كانون الاول", "كانون_الاول");
     if let Ok(date) = chrono::NaiveDate::parse_from_str(&norm, "%Y-%m-%d") {
         return date.and_hms_opt(0, 0, 0).map(|d| d.and_utc());
     }
@@ -599,7 +604,7 @@ pub fn parse_client_joined_date(raw: &str) -> Option<DateTime<Utc>> {
     }
     let month_for = |tok: &str| -> Option<u32> {
         match tok {
-            "يناير" | "كانون الثاني" | "january" | "jan" => Some(1),
+            "يناير" | "كانون_الثاني" | "january" | "jan" => Some(1),
             "فبراير" | "شباط" | "february" | "feb" => Some(2),
             "مارس" | "اذار" | "march" | "mar" => Some(3),
             "ابريل" | "نيسان" | "april" | "apr" => Some(4),
@@ -608,9 +613,9 @@ pub fn parse_client_joined_date(raw: &str) -> Option<DateTime<Utc>> {
             "يوليو" | "تموز" | "july" | "jul" => Some(7),
             "اغسطس" | "اب" | "august" | "aug" => Some(8),
             "سبتمبر" | "ايلول" | "september" | "sep" | "sept" => Some(9),
-            "اكتوبر" | "تشرين الاول" | "october" | "oct" => Some(10),
-            "نوفمبر" | "تشرين الثاني" | "november" | "nov" => Some(11),
-            "ديسمبر" | "كانون الاول" | "december" | "dec" => Some(12),
+            "اكتوبر" | "تشرين_الاول" | "october" | "oct" => Some(10),
+            "نوفمبر" | "تشرين_الثاني" | "november" | "nov" => Some(11),
+            "ديسمبر" | "كانون_الاول" | "december" | "dec" => Some(12),
             _ => None,
         }
     };
@@ -889,4 +894,65 @@ fn parse_english_duration_secs(input: &str) -> Option<i64> {
     }
 
     matched_any.then_some(total)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::TimeZone;
+
+    fn utc_date(year: i32, month: u32, day: u32) -> DateTime<Utc> {
+        Utc.with_ymd_and_hms(year, month, day, 0, 0, 0).unwrap()
+    }
+
+    #[test]
+    fn parse_client_joined_date_handles_two_word_levantine_months_in_both_orders() {
+        let cases = [
+            // Day-first order (with and without hamza / tashkeel / NBSP / commas)
+            ("15 كانون الثاني 2024", utc_date(2024, 1, 15)),
+            ("1 تشرين الأول 2023", utc_date(2023, 10, 1)),
+            ("1 تشرين الاول 2023", utc_date(2023, 10, 1)),
+            ("20 تشرين الثاني 2025", utc_date(2025, 11, 20)),
+            ("31 كانون الأول 2022", utc_date(2022, 12, 31)),
+            ("31 كانون الاول 2022", utc_date(2022, 12, 31)),
+            ("5 كانون\u{00a0}الثاني 2024", utc_date(2024, 1, 5)),
+            ("7 تشرين الأوّل 2024", utc_date(2024, 10, 7)),
+            // Month-first order (with Arabic/ASCII commas)
+            ("كانون الثاني 15، 2024", utc_date(2024, 1, 15)),
+            ("تشرين الأول 1, 2023", utc_date(2023, 10, 1)),
+            ("تشرين الثاني 20 2025", utc_date(2025, 11, 20)),
+            ("كانون الأول 31، 2022", utc_date(2022, 12, 31)),
+        ];
+
+        for (raw, expected) in cases {
+            assert_eq!(
+                parse_client_joined_date(raw),
+                Some(expected),
+                "failed to parse joined date: {raw:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_client_joined_date_preserves_existing_formats_and_rejects_invalid_dates() {
+        assert_eq!(
+            parse_client_joined_date("1 يناير 2025"),
+            Some(utc_date(2025, 1, 1))
+        );
+        assert_eq!(
+            parse_client_joined_date("January 1, 2025"),
+            Some(utc_date(2025, 1, 1))
+        );
+        assert_eq!(
+            parse_client_joined_date("2025-01-01"),
+            Some(utc_date(2025, 1, 1))
+        );
+        assert_eq!(
+            parse_client_joined_date("15 شباط 2024"),
+            Some(utc_date(2024, 2, 15))
+        );
+        assert_eq!(parse_client_joined_date("32 كانون الثاني 2024"), None);
+        assert_eq!(parse_client_joined_date("15 كانون 2024"), None);
+        assert_eq!(parse_client_joined_date(""), None);
+    }
 }
