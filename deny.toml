@@ -1,0 +1,13 @@
+# cargo-deny configuration for Radar.
+# CI runs `cargo deny check advisories` in the `hygiene` job of `.github/workflows/ci.yml`.
+# Keep security vulnerabilities, unsound crates, and newly unmaintained crates failing CI;
+# document any narrowly scoped ignores here with a reason.
+
+[advisories]
+unmaintained = "all"
+unsound = "all"
+yanked = "warn"
+ignore = [
+    { id = "RUSTSEC-2026-0543", reason = "chrono is marked unmaintained upstream (all versions affected); migrating to jiff/time is tracked separately from dependency hygiene." },
+    { id = "RUSTSEC-2026-0555", reason = "chrono-tz is marked unmaintained upstream (all versions affected); migrating to jiff is tracked separately from dependency hygiene." },
+]
