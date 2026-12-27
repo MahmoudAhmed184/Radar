@@ -1,11 +1,11 @@
 use radar_core::{ApplyDecisionKind, ApplyDecisionRecord, HealthStatus, Platform, ThemeMode};
 use rune::{
-    Align, Color, Cursor, Direction, El, Icon, ScrollSpec, Spring, TextEdit, TextStyle, TrayIcon,
-    Tx, col, el, icon, row, spacer, text,
+    Align, Anim, Color, Cursor, Direction, El, GrowthSpec, Icon, ScrollSpec, Spring, TextEdit,
+    TextStyle, TrayIcon, Tx, col, edge, el, icon, row, spacer, text,
 };
 use rune_kit::{
     Badge, BadgeVariant, Button, ButtonSkin, ButtonVariant, ControlSize, Dialog, DialogMetrics,
-    Divider, IconButton, IconButtonVariant, Kit, Loader, Placement, Popover, Progress, ScrollBar,
+    Divider, IconButton, IconButtonVariant, Kit, Placement, Popover, Progress, ScrollBar,
     SegmentedControl, SegmentedLook, SegmentedMetrics, Switch, TextArea,
 };
 use rune_theme_opencode::icons as ic;
@@ -123,8 +123,15 @@ pub fn resolve_dark(mode: ThemeMode, system_dark: bool) -> bool {
     }
 }
 
-/// Returns OpenCode's resolved `rune-kit` token bundle for dark or light appearance,
-/// keeping `Dialog` surfaces aligned with the app's own `k.c.page` background.
+/// Zero-motion growth specification required by `El::virtual_rows_key_with`.
+pub const STILL_GROWTH: GrowthSpec = GrowthSpec {
+    spring: Spring::NONE,
+    edge: edge::NO_MASK,
+};
+
+/// Returns OpenCode's resolved `rune-kit` token bundle for dark or light appearance with all
+/// control, overlay, disclosure, hover, and press motion unconditionally disabled, keeping
+/// `Dialog` surfaces aligned with the app's own `k.c.page` background.
 pub fn kit(dark: bool) -> &'static Kit {
     static DARK: OnceLock<Kit> = OnceLock::new();
     static LIGHT: OnceLock<Kit> = OnceLock::new();
@@ -132,29 +139,17 @@ pub fn kit(dark: bool) -> &'static Kit {
     cell.get_or_init(|| {
         let base = rune_theme_opencode::kit(dark);
         let mut k = base.clone();
+        k.motion.control = Spring::NONE;
+        k.motion.overlay = Spring::NONE;
+        k.motion.disclosure = Spring::NONE;
+        k.motion.hover = Some((Anim::INSTANT, Anim::INSTANT));
+        k.motion.press = Some((Anim::INSTANT, Anim::INSTANT));
         k.metrics.dialog = Some(DialogMetrics {
             fill: Some(base.c.page),
             border_width: 0.5,
             border_color: Some(base.c.border_base),
             ..DialogMetrics::kit(base)
         });
-        k
-    })
-}
-
-/// Returns a statically cached `Kit` with all control/disclosure/hover/press motion disabled,
-/// used where step switches and controls must snap with zero transition movement.
-pub fn still_kit(base: &Kit) -> &'static Kit {
-    static DARK: OnceLock<Kit> = OnceLock::new();
-    static LIGHT: OnceLock<Kit> = OnceLock::new();
-    let cell = if base.dark { &DARK } else { &LIGHT };
-    cell.get_or_init(|| {
-        let mut k = kit(base.dark).clone();
-        k.motion.control = Spring::NONE;
-        k.motion.overlay = Spring::NONE;
-        k.motion.disclosure = Spring::NONE;
-        k.motion.hover = None;
-        k.motion.press = None;
         k
     })
 }
@@ -217,16 +212,16 @@ fn popover_seg_kit(base: &Kit) -> &'static Kit {
             gap: 2.0,
         });
         k.metrics.segmented_look = Some(SegmentedLook {
-            track_fill: base.c.layer_01,
+            track_fill: base.c.bg_base,
             track_border_width: 0.5,
             track_border_color: base.c.border_muted,
             indicator_fill: if base.dark {
-                base.c.layer_04
+                base.c.layer_01
             } else {
-                base.c.bg_base
+                base.c.layer_03
             },
             indicator_border_width: 0.5,
-            indicator_border_color: base.c.border_base,
+            indicator_border_color: base.c.border_strong,
             active_ink: base.c.text_base,
             inactive_ink: base.c.text_muted,
             flat: false,
@@ -915,7 +910,7 @@ pub fn filter_popover_shell<S: 'static>(
                 .py(7.0)
                 .gap(8.0)
                 .center_y()
-                .fill(k.c.layer_01)
+                .fill(k.c.bg_base)
                 .child(
                     text(status_label)
                         .font(TextStyle::new(10.5, 450.0).lh(14.0).mono())
@@ -1111,7 +1106,7 @@ pub fn filter_switch_card<S: 'static>(
         .gap(8.0)
         .center_y()
         .radius(k.radius.md)
-        .fill(k.c.layer_01)
+        .fill(k.c.bg_base)
         .border(0.5, k.c.border_muted)
         .child(text_col)
         .child(
@@ -1151,9 +1146,9 @@ pub fn stepper_bar<S: 'static>(
     k: &Kit,
     on_step: impl Fn(&mut S, usize) + Clone + 'static,
 ) -> El {
-    let active_border = k.c.border_base;
-    let active_badge_bg = if k.dark { k.c.layer_04 } else { k.c.bg_base };
-    let done_badge_bg = k.alpha(success_color(k), if k.dark { 0.20 } else { 0.14 });
+    let active_border = k.c.border_strong;
+    let active_badge_bg = if k.dark { k.c.layer_02 } else { k.c.bg_base };
+    let done_badge_bg = k.alpha(success_color(k), if k.dark { 0.18 } else { 0.14 });
     steps.iter().enumerate().fold(
         row()
             .role("tablist")
@@ -1174,8 +1169,10 @@ pub fn stepper_bar<S: 'static>(
                     active_badge_bg
                 } else if is_done {
                     done_badge_bg
+                } else if k.dark {
+                    k.c.hover
                 } else {
-                    k.c.layer_03
+                    k.c.layer_02
                 })
                 .child(if is_done {
                     icon(&ic::CHECK, 10.0).color(success_color(k))
@@ -1209,7 +1206,6 @@ pub fn stepper_bar<S: 'static>(
                         k.c.border_muted
                     },
                 )
-                .motion(Spring::NONE)
                 .on_press(move |st: &mut S| cb(st, i))
                 .child(badge)
                 .child(
@@ -1230,9 +1226,9 @@ pub fn stepper_bar<S: 'static>(
             r.child(k.hover_surface(
                 pill,
                 if is_active {
-                    k.c.layer_03
+                    if k.dark { k.c.layer_01 } else { k.c.layer_03 }
                 } else {
-                    k.c.layer_01
+                    k.c.bg_base
                 },
                 k.c.hover,
                 false,
@@ -1276,7 +1272,7 @@ pub fn note_save_status_el<S: 'static>(
             .label("Saving…")
             .gap(5.0)
             .center_y()
-            .child(Loader::new().size(11.0).color(k.c.text_muted).build(k))
+            .child(status_dot(k.c.text_muted, 6.0))
             .child(
                 text("Saving…")
                     .font(k.ty.small_medium)

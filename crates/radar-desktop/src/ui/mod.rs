@@ -23,10 +23,10 @@ use crate::ui::theme::{
 };
 use chrono::{DateTime, Utc};
 use radar_core::{HealthStatus, MonitoringMode, Platform};
-use rune::{Anim, Cx, El, Key, KeyEvent, Spring, Tx, col, el, row, spacer, text};
+use rune::{Anim, Cx, El, Key, KeyEvent, Spring, Transition, Tx, col, el, row, spacer, text};
 use rune_kit::shell::{
-    PaneMotion, RowStatus, SIDEBAR, Sidebar, SidebarPeek, SidebarRow, SidebarSection,
-    SidebarToggle, SplitView, WindowTitlebar,
+    RowStatus, SIDEBAR, Sidebar, SidebarPeek, SidebarRow, SidebarSection, SidebarToggle, SplitView,
+    WindowTitlebar,
 };
 use rune_kit::{
     Badge, BadgeVariant, ButtonVariant, ControlSize, Dialog, Divider, IconButton,
@@ -457,7 +457,12 @@ fn build_toasts(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
                 st.dismiss_coverage_warning(plat);
             });
         }
-        region = region.toast(toast.build(k));
+        region = region.toast(
+            toast
+                .build(k)
+                .transition(Transition::none())
+                .motion(Spring::NONE),
+        );
     }
     layer.push(region.build(k));
 }
@@ -524,7 +529,7 @@ pub const UI_ZOOM: f32 = 1.25;
 
 pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     cx.zoom(UI_ZOOM);
-    cx.reduced_motion(s.reduce_motion || cx.is_reduced_motion());
+    cx.reduced_motion(true);
     s.sync_sidebar_persistence();
     let dark = resolve_dark(s.theme_mode, cx.system_dark());
     let k = theme::kit(dark);
@@ -812,14 +817,10 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
             .selected(s.platform_filters.contains(&plat))
             .status(platform_row_status(plat, st, k))
             .on_select(move |app: &mut AppState, tx: &mut Tx| {
-                // Apply platform filtering instantaneously with zero Inbox row reflow/growth motion.
                 tx.settle();
-                tx.motion(Spring::NONE);
                 app.toggle_platform_filter(plat);
             })
             .build(k)
-            .motion(Spring::NONE)
-            .press_motion(Anim::INSTANT, Anim::INSTANT)
             .key(key);
         source_rows.push(if enabled { row_el } else { row_el.opacity(0.6) });
     }
@@ -1000,21 +1001,16 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         )
     };
     let split = split_builder
-        .pane_motion(
-            PaneMotion::new()
-                .spring(Spring::new(0.28, 0.0))
-                .scale_with_width(480.0, 0.15, 0.3)
-                .fade_tail(0.15),
-        )
         .sidebar_peek(
             SidebarPeek::new()
                 .edge(16.0, Duration::from_millis(40))
                 .toggle_delay(Duration::from_millis(80))
                 .below(56.0)
                 .hold(15.0, Duration::from_millis(100))
-                .spring(Spring::new(0.18, 0.0)),
+                .spring(Spring::NONE)
+                .reduced_motion_fade(0.0),
         )
-        .reduced_motion(s.reduce_motion || cx.is_reduced_motion())
+        .reduced_motion(true)
         .build(k);
 
     let shell = if integrated {
@@ -1047,21 +1043,15 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         ) {
             titlebar = titlebar.trailing(build_titlebar_inspector_toggle(s.inspector_open, k));
         }
-        let titlebar = titlebar.build(k).motion(Spring::NONE);
+        let titlebar = titlebar.build(k);
         col()
             .key("window-shell")
             .w_full()
             .h_full()
             .min_h(0.0)
             .fill(k.c.page)
-            .motion(Spring::NONE)
             .child(titlebar)
-            .child(
-                Divider::horizontal()
-                    .build(k)
-                    .key("titlebar-divider")
-                    .motion(Spring::NONE),
-            )
+            .child(Divider::horizontal().build(k).key("titlebar-divider"))
             .child(split.grow(1.0).min_h(0.0))
     } else {
         split
@@ -1092,4 +1082,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     build_toasts(s, k, &mut layer);
 
     root(shell, layer)
+        .instant_changes()
+        .instant_entrances()
+        .hover_motion_within(Anim::INSTANT, Anim::INSTANT)
 }

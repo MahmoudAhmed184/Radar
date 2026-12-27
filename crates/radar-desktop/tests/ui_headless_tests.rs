@@ -2561,3 +2561,37 @@ fn private_notes_shared_editor_inbox_and_bookmarked_rtl_ltr() {
     rt.state.ingest_ui_job(refreshed);
     assert_eq!(rt.state.note_editor.text, "Unsaved typing during refresh");
 }
+
+#[test]
+fn kit_and_root_enforce_zero_motion() {
+    for dark in [false, true] {
+        let k = radar_desktop::ui::theme::kit(dark);
+        assert_eq!(k.motion.control, rune::Spring::NONE);
+        assert_eq!(k.motion.overlay, rune::Spring::NONE);
+        assert_eq!(k.motion.disclosure, rune::Spring::NONE);
+        assert_eq!(
+            k.motion.hover,
+            Some((rune::Anim::INSTANT, rune::Anim::INSTANT))
+        );
+        assert_eq!(
+            k.motion.press,
+            Some((rune::Anim::INSTANT, rune::Anim::INSTANT))
+        );
+    }
+
+    let mut s = init_demo();
+    s.window_open = true;
+    let mut rt = Runtime::new(s, view, (1440.0, 900.0), Env::new(true, 1.0));
+    let _ = rt.frame(0.0);
+    let still = rt.frame(1.0 / 60.0);
+    assert!(!still, "root view must settle with zero animating frames");
+    assert!(
+        rt.motion_events().is_empty(),
+        "root view emitted motion events: {:?}",
+        rt.motion_events()
+    );
+    assert!(
+        rt.elements().iter().all(|e| !e.exiting),
+        "root view left exiting elements animating"
+    );
+}

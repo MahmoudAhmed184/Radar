@@ -1,10 +1,10 @@
 use crate::ui::state::AppState;
 use crate::ui::theme::{
     filter_section_label, filter_segmented, filter_switch_card, meter_bar, platform_tile,
-    status_dot, stepper_bar, still_kit, success_color,
+    status_dot, stepper_bar, success_color,
 };
 use radar_core::{JobCategory, KeywordMode, Platform, ProjectTypeFilter};
-use rune::{Cursor, Direction, El, GridTrack, Spring, TextEdit, col, el, icon, row, spacer, text};
+use rune::{Cursor, Direction, El, GridTrack, TextEdit, col, el, icon, row, spacer, text};
 use rune_kit::{
     Badge, BadgeVariant, Button, ButtonVariant, ControlSize, Dialog, Divider, Field, IconButton,
     IconButtonVariant, Kit, ScrollBar, Switch, TextInput,
@@ -59,8 +59,8 @@ fn marketplace_card<S: 'static>(
         Platform::Nafezly => "ff-plat-nafezly",
         Platform::Kafiil => "ff-plat-kafiil",
     };
-    let active_border = k.c.border_base;
-    let active_fill = k.c.layer_03;
+    let active_border = k.c.border_strong;
+    let active_fill = if k.dark { k.c.layer_01 } else { k.c.layer_03 };
     let card = row()
         .key(key)
         .role("checkbox")
@@ -74,7 +74,7 @@ fn marketplace_card<S: 'static>(
         .radius(k.radius.md)
         .cursor(Cursor::Pointer)
         .border(
-            1.0,
+            0.5,
             if active {
                 active_border
             } else {
@@ -109,16 +109,17 @@ fn marketplace_card<S: 'static>(
         .child(if active {
             el().size(18.0, 18.0)
                 .radius(9.0)
-                .fill(k.c.text_base)
+                .fill(if k.dark { k.c.layer_02 } else { k.c.bg_base })
+                .border(0.5, k.c.border_strong)
                 .center()
                 .a11y_hidden()
-                .child(icon(&ic::CHECK, 10.0).color(k.c.page))
+                .child(icon(&ic::CHECK, 10.0).color(k.c.text_base))
         } else {
             el().size(18.0, 18.0).a11y_hidden()
         });
     k.hover_surface(
         card,
-        if active { active_fill } else { k.c.layer_01 },
+        if active { active_fill } else { k.c.bg_base },
         k.c.hover,
         false,
         true,
@@ -132,7 +133,8 @@ fn category_tile<S: 'static>(
     on_press: impl Fn(&mut S) + 'static,
 ) -> El {
     let key = format!("ff-cat-{}", cat.as_str());
-    let active_border = k.c.border_base;
+    let active_border = k.c.border_strong;
+    let active_fill = if k.dark { k.c.layer_01 } else { k.c.layer_03 };
     let chip = row()
         .key(key)
         .role("checkbox")
@@ -144,7 +146,7 @@ fn category_tile<S: 'static>(
         .center()
         .radius(k.radius.sm)
         .border(
-            1.0,
+            0.5,
             if active {
                 active_border
             } else {
@@ -170,7 +172,7 @@ fn category_tile<S: 'static>(
         );
     k.hover_surface(
         chip,
-        if active { k.c.layer_03 } else { k.c.layer_01 },
+        if active { active_fill } else { k.c.bg_base },
         k.c.hover,
         false,
         true,
@@ -297,7 +299,6 @@ fn build_step_scope(s: &AppState, k: &Kit) -> El {
 
     col()
         .key("ff-scope-body")
-        .motion(Spring::NONE)
         .w_full()
         .gap(8.0)
         .child(
@@ -362,7 +363,6 @@ fn build_step_keywords(s: &AppState, k: &Kit) -> El {
 
     col()
         .key("ff-keywords-body")
-        .motion(Spring::NONE)
         .w_full()
         .gap(14.0)
         .child(
@@ -461,8 +461,8 @@ fn build_step_limits(s: &AppState, k: &Kit) -> El {
         .padding(12.0)
         .gap(9.0)
         .radius(k.radius.md)
-        .fill(k.c.layer_01)
-        .border(1.0, k.c.border_muted)
+        .fill(k.c.bg_base)
+        .border(0.5, k.c.border_muted)
         .child(
             row()
                 .w_full()
@@ -490,7 +490,6 @@ fn build_step_limits(s: &AppState, k: &Kit) -> El {
 
     col()
         .key("ff-limits-body")
-        .motion(Spring::NONE)
         .w_full()
         .gap(14.0)
         .child(
@@ -557,7 +556,7 @@ pub fn build_dialog(s: &AppState, k: &Kit, win_w: f32, win_h: f32, layer: &mut V
         "Edit filter profile"
     };
 
-    let fk = still_kit(k);
+    let fk = k;
     let active_toggle = row()
         .gap(8.0)
         .center_y()
@@ -635,8 +634,6 @@ pub fn build_dialog(s: &AppState, k: &Kit, win_w: f32, win_h: f32, layer: &mut V
         .py(11.0)
         .gap(8.0)
         .center_y()
-        .fill(fk.c.layer_01)
-        .motion(Spring::NONE)
         .child(
             row()
                 .key("ff-match-indicator")
@@ -721,7 +718,6 @@ pub fn build_dialog(s: &AppState, k: &Kit, win_w: f32, win_h: f32, layer: &mut V
         .child(
             col()
                 .key("ff-body-scroll")
-                .motion(Spring::NONE)
                 .w_full()
                 .grow(1.0)
                 .min_w(0.0)
@@ -729,14 +725,7 @@ pub fn build_dialog(s: &AppState, k: &Kit, win_w: f32, win_h: f32, layer: &mut V
                 .scroll(rune::ScrollSpec {
                     stick_bottom: false,
                 })
-                .child(
-                    el().w_full()
-                        .min_w(0.0)
-                        .px(18.0)
-                        .py(10.0)
-                        .motion(Spring::NONE)
-                        .child(step_body),
-                )
+                .child(el().w_full().min_w(0.0).px(18.0).py(10.0).child(step_body))
                 .scroll_bar(fk),
         )
         .child(Divider::horizontal().build(fk))

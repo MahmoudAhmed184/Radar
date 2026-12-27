@@ -1,9 +1,10 @@
 use crate::ui::inbox::{format_relative_time, next_relative_wake_ms};
 use crate::ui::state::{AppState, NoteEntryRef, NoteEntrySummary, NoteSaveState};
 use crate::ui::theme::{
-    DETAIL_TITLE, emit_row_key, empty_state, list_card_shell, note_save_status_el, platform_tile,
+    DETAIL_TITLE, STILL_GROWTH, emit_row_key, empty_state, list_card_shell, note_save_status_el,
+    platform_tile,
 };
-use rune::{Cx, Direction, El, GrowthSpec, ScrollSpec, col, el, row, spacer, text};
+use rune::{Cx, Direction, El, ScrollSpec, col, el, row, spacer, text};
 use rune_kit::{
     Badge, BadgeVariant, Button, ButtonVariant, ControlSize, Divider, IconButton,
     IconButtonVariant, Kit, ScrollBar, TextArea, TextInput,
@@ -180,7 +181,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>, k: &Kit, compact: bool) -> El {
             .min_w(0.0)
             .padding(8.0)
             .gap(4.0)
-            .growth(GrowthSpec::default())
+            .growth(STILL_GROWTH)
             .virtual_overscan(1.0, 0.5)
             .virtual_rows_key_with(
                 count,

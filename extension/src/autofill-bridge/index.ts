@@ -243,7 +243,7 @@ function fillField(
 function highlightTarget(element: HTMLElement | null): void {
   if (!element) return;
   try {
-    element.scrollIntoView?.({ behavior: 'smooth', block: 'center' });
+    element.scrollIntoView?.({ behavior: 'instant', block: 'center' });
     if (element.style) {
       element.style.outline = '2px solid #2563eb';
       element.style.outlineOffset = '3px';

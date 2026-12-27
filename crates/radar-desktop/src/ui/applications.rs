@@ -1,12 +1,12 @@
 use crate::ui::state::{AppState, ApplicationsTab};
 use crate::ui::theme::{
-    CardActionSpec, DETAIL_TITLE, ScoreSectionKeys, StickyNotePopoverSpec, accent_amber,
-    accent_blue, bookmark_icon, card_action_btn, danger_color, decision_score_section,
-    emit_row_key, empty_state, empty_state_card, filter_chip, filter_menu_trigger,
-    filter_popover_shell, filter_section_label, filter_switch_card, kpi_cell, kpi_strip,
-    list_card_shell, meter_bar, note_icon_button, paragraph_prose, platform_tile, rail_kv,
-    rail_kv_text, rail_section_label, search_error_callout, split_inspector_body, status_dot,
-    sticky_note_popover, success_color, tab_pill, warning_color,
+    CardActionSpec, DETAIL_TITLE, STILL_GROWTH, ScoreSectionKeys, StickyNotePopoverSpec,
+    accent_amber, accent_blue, bookmark_icon, card_action_btn, danger_color,
+    decision_score_section, emit_row_key, empty_state, empty_state_card, filter_chip,
+    filter_menu_trigger, filter_popover_shell, filter_section_label, filter_switch_card, kpi_cell,
+    kpi_strip, list_card_shell, meter_bar, note_icon_button, paragraph_prose, platform_tile,
+    rail_kv, rail_kv_text, rail_section_label, search_error_callout, split_inspector_body,
+    status_dot, sticky_note_popover, success_color, tab_pill, warning_color,
 };
 use chrono::{DateTime, Utc};
 use radar_core::{
@@ -15,10 +15,10 @@ use radar_core::{
     compute_applications_summary, compute_mostaql_quota_summary, compute_prefill_numbers,
     format_countdown_minutes, rank_drafts_for_review,
 };
-use rune::{Cx, Direction, El, GridTrack, GrowthSpec, ScrollSpec, col, el, row, spacer, text};
+use rune::{Cx, Direction, El, GridTrack, ScrollSpec, col, el, row, spacer, text};
 use rune_kit::{
     Badge, BadgeVariant, Button, ButtonVariant, ControlSize, Dialog, Divider, IconButton,
-    IconButtonVariant, Kit, Loader, ScrollBar, Spinner, TextArea, TextInput,
+    IconButtonVariant, Kit, ScrollBar, TextArea, TextInput,
 };
 use rune_theme_opencode::icons as ic;
 use std::sync::Arc;
@@ -307,11 +307,10 @@ fn build_sync_rail_section(s: &AppState, now_utc: DateTime<Utc>, now_ms: i64, k:
                 .min_w(0.0)
                 .gap(6.0)
                 .center_y()
-                .child(if in_flight {
-                    Loader::new().size(11.0).color(k.c.text_muted).build(k)
-                } else {
-                    status_dot(dot_color, 6.0)
-                })
+                .child(status_dot(
+                    if in_flight { k.c.text_muted } else { dot_color },
+                    6.0,
+                ))
                 .child(
                     text(primary_label)
                         .key("applications-sync-label")
@@ -986,7 +985,7 @@ pub fn view(
             let key_indices = Arc::clone(&sent_indices);
             let build_indices = Arc::clone(&sent_indices);
             list_items = list_items
-                .growth(GrowthSpec::default())
+                .growth(STILL_GROWTH)
                 .virtual_overscan(1.0, 0.5)
                 .virtual_rows_key_with(
                     count,
@@ -1236,7 +1235,7 @@ pub fn view(
             build_proposal_note_popover(s, p, k, layer);
 
             let sync_icon_btn = if sync_in_flight {
-                IconButton::from_el(Loader::new().size(13.0).color(k.c.text_muted).build(k))
+                IconButton::new(&ic::REFRESH)
                     .variant(IconButtonVariant::Ghost)
                     .control_size(ControlSize::Regular)
                     .label("Syncing applications")
@@ -1507,7 +1506,7 @@ pub fn view(
             let key_indices = Arc::clone(&draft_indices);
             let build_indices = Arc::clone(&draft_indices);
             list_items = list_items
-                .growth(GrowthSpec::default())
+                .growth(STILL_GROWTH)
                 .virtual_overscan(1.0, 0.5)
                 .virtual_rows_key_with(
                     count,
@@ -1580,7 +1579,7 @@ pub fn view(
                         .single_line(),
                 );
             let regen_btn = if regenerating {
-                IconButton::from_el(Spinner::new().size(13.0).color(k.c.text_muted).build(k))
+                IconButton::new(&ic::REFRESH)
                     .variant(IconButtonVariant::Ghost)
                     .control_size(ControlSize::Regular)
                     .label("Regenerating…")

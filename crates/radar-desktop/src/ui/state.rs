@@ -431,9 +431,7 @@ impl SettingsTab {
             return true;
         }
         let haystack = match self {
-            SettingsTab::Appearance => {
-                "appearance theme auto light dark kde plasma reduce motion animation"
-            }
+            SettingsTab::Appearance => "appearance theme auto light dark kde plasma",
             SettingsTab::Notifications => {
                 "notifications platform alerts mute mostaql khamsat nafezly kafiil desktop quiet hours silent window cairo test delivery"
             }
@@ -669,7 +667,6 @@ pub struct AppState {
 
     // Appearance
     pub theme_mode: ThemeMode,
-    pub reduce_motion: bool,
 
     // Modals
     pub settings_open: bool,
@@ -967,7 +964,6 @@ impl AppState {
             pending_wake_domains: 0,
             static_store_loaded: false,
             theme_mode: ThemeMode::Auto,
-            reduce_motion: false,
             settings_open: false,
             settings_tab: SettingsTab::Appearance,
             settings_search_input: TextEdit::new(""),

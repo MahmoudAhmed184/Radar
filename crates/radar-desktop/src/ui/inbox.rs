@@ -1,12 +1,12 @@
 use crate::ui::state::{AppState, InboxTab, LIST_AT_TOP_THRESHOLD_PX, SidebarView, TrackedTab};
 use crate::ui::theme::{
-    CardActionSpec, DETAIL_TITLE, ScoreSectionKeys, StickyNotePopoverSpec, accent_amber,
-    accent_blue, accent_orange, bookmark_icon, card_action_btn, decision_score_section,
-    emit_row_key, empty_state, filter_menu_trigger, filter_popover_shell, filter_section_label,
-    filter_segmented, filter_switch_card, kpi_cell, kpi_strip, list_card_shell, meter_bar,
-    note_icon_button, paragraph_prose, platform_tile, rail_kv, rail_kv_text, rail_section_label,
-    search_error_callout, split_inspector_body, status_dot, sticky_note_popover, success_color,
-    tab_pill, track_icon, warning_color,
+    CardActionSpec, DETAIL_TITLE, STILL_GROWTH, ScoreSectionKeys, StickyNotePopoverSpec,
+    accent_amber, accent_blue, accent_orange, bookmark_icon, card_action_btn,
+    decision_score_section, emit_row_key, empty_state, filter_menu_trigger, filter_popover_shell,
+    filter_section_label, filter_segmented, filter_switch_card, kpi_cell, kpi_strip,
+    list_card_shell, meter_bar, note_icon_button, paragraph_prose, platform_tile, rail_kv,
+    rail_kv_text, rail_section_label, search_error_callout, split_inspector_body, status_dot,
+    sticky_note_popover, success_color, tab_pill, track_icon, warning_color,
 };
 use chrono::{DateTime, Utc};
 use radar_core::{
@@ -14,13 +14,10 @@ use radar_core::{
     MetricValue, Platform, ProjectType, ProjectTypeFilter, ScrapedJob, TrackedEvent, TrackedJob,
     TrackedSnapshot, TrackingState,
 };
-use rune::{
-    Cx, Direction, El, GrowthSpec, ScrollPos, ScrollSpec, Spring, Tx, col, el, icon, row, spacer,
-    text,
-};
+use rune::{Cx, Direction, El, ScrollPos, ScrollSpec, Tx, col, el, icon, row, spacer, text};
 use rune_kit::{
     Badge, BadgeVariant, Button, ButtonVariant, ControlSize, Divider, IconButton,
-    IconButtonVariant, Keybind, Kit, Loader, ScrollBar, TextInput,
+    IconButtonVariant, Keybind, Kit, ScrollBar, TextInput,
 };
 use rune_theme_opencode::icons as ic;
 use std::sync::Arc;
@@ -827,12 +824,11 @@ pub fn view(
         let build_indices = Arc::clone(&indices);
         let rows = col()
             .key("inbox-list")
-            .motion(Spring::NONE)
             .w_full()
             .min_w(0.0)
             .padding(8.0)
             .gap(4.0)
-            .growth(GrowthSpec::default())
+            .growth(STILL_GROWTH)
             .virtual_overscan(1.0, 0.5)
             .virtual_rows_key_with(
                 count,
@@ -867,7 +863,6 @@ pub fn view(
             );
         col()
             .key("inbox-list-scroll")
-            .motion(Spring::NONE)
             .w_full()
             .grow(1.0)
             .min_w(0.0)
@@ -974,7 +969,7 @@ pub fn view(
         build_note_popover(s, item_id, k, layer);
 
         let refresh_btn = if is_refreshing {
-            IconButton::from_el(Loader::new().size(13.0).color(k.c.text_muted).build(k))
+            IconButton::new(&ic::REFRESH)
                 .variant(IconButtonVariant::Ghost)
                 .control_size(ControlSize::Regular)
                 .label("Refreshing details")
