@@ -6,7 +6,7 @@ import {
 import { getAiProviderAdapter } from '../entities/ai/provider-registry';
 import type { AiGenerateStatus } from '../bridge/protocol';
 
-interface ActiveAiTask {
+export interface ActiveAiTask {
   id: string;
   provider: BridgeAiProvider;
   prompt: string;
@@ -184,7 +184,7 @@ async function confirmSubmissionStarted(
   return false;
 }
 
-async function runAiTaskInDocument(
+export async function runAiTaskInDocument(
   task: ActiveAiTask,
   doc: Document,
   onProgress: (outcome: AiTaskOutcome) => void,
@@ -257,6 +257,7 @@ async function runAiTaskInDocument(
   }
 
   const priorReply = adapter.extractLatestReply(doc);
+  const normalizedPriorReply = priorReply.trim();
   const sendBtn = await waitForSendButton(
     doc,
     () => adapter.findSendButton(doc),
@@ -321,7 +322,10 @@ async function runAiTaskInDocument(
         sawStreaming = true;
       }
       const current = adapter.extractLatestReply(doc);
-      if (current && current !== lastText) {
+      const isStalePriorReply =
+        normalizedPriorReply.length > 0 &&
+        current.trim() === normalizedPriorReply;
+      if (current && !isStalePriorReply && current !== lastText) {
         lastText = current;
         lastChangeAt = Date.now();
       }

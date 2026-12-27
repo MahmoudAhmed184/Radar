@@ -22,7 +22,7 @@ import {
 import { RadarBridgeClient, type BufferedResult } from '../src/bridge/client';
 import { extractTextExcludingNodes } from '../src/entities/ai/provider-adapter';
 import { getAiProviderAdapter } from '../src/entities/ai/provider-registry';
-import { waitForSendButton } from '../src/ai-bridge';
+import { runAiTaskInDocument, waitForSendButton } from '../src/ai-bridge';
 
 describe('golden bridge JSON parity', () => {
   it('round-trips fixtures/bridge/messages.json cleanly', () => {
@@ -657,6 +657,216 @@ describe('reply extraction and async send button wait', () => {
       expect(gpt.findSendButton(doc)).toBe(enabledBtn as unknown as HTMLElement);
     } finally {
       (globalThis as any).HTMLElement = prevHtmlEl;
+    }
+  });
+
+  it('ignores pre-existing assistant/welcome blocks (priorReply) until new reply text appears', async () => {
+    vi.useFakeTimers();
+    const prevHtmlEl = (globalThis as any).HTMLElement;
+    const prevTextArea = (globalThis as any).HTMLTextAreaElement;
+    const prevInput = (globalThis as any).HTMLInputElement;
+
+    class FakeDomEl {
+      hidden = false;
+      disabled = false;
+      readOnly = false;
+      isConnected = true;
+      isContentEditable = true;
+      style = { display: '', visibility: '' };
+      textContent = '';
+      innerText = '';
+      clicked = 0;
+      classList = { contains: (c: string) => c === 'ProseMirror' };
+      constructor(public attrs: Record<string, string> = {}) {}
+      hasAttribute(k: string) {
+        return k in this.attrs;
+      }
+      getAttribute(k: string) {
+        return this.attrs[k] ?? null;
+      }
+      focus() {}
+      click() {
+        this.clicked += 1;
+      }
+      dispatchEvent() {
+        return true;
+      }
+    }
+
+    (globalThis as any).HTMLElement = FakeDomEl;
+    (globalThis as any).HTMLTextAreaElement = undefined;
+    (globalThis as any).HTMLInputElement = undefined;
+
+    try {
+      const txt = (v: string) => new MiniNode(3, v);
+      const el = (
+        tag: string,
+        attrs: Record<string, string>,
+        ...kids: MiniNode[]
+      ) => new MiniElement(tag, attrs, kids);
+
+      const editor = new FakeDomEl({ contenteditable: 'true' });
+      const sendBtn = new FakeDomEl({ 'aria-label': 'Send message' });
+      const stopBtn = new FakeDomEl({ 'aria-label': 'Stop response' });
+      let showStop = false;
+
+      const welcomeBlock = el(
+        'div',
+        { class: 'standard-markdown' },
+        el('p', {}, txt('Welcome! How can I help you today?'))
+      );
+      const replyBlocks: MiniElement[] = [welcomeBlock];
+
+      const doc = {
+        location: { hostname: 'claude.ai', href: 'https://claude.ai/new' },
+        body: { textContent: '' },
+        querySelector: () => null,
+        querySelectorAll(sel: string) {
+          if (sel === 'div.ProseMirror[contenteditable="true"]') return [editor];
+          if (sel === 'button[aria-label="Send message"]') return [sendBtn];
+          if (sel === 'button[aria-label="Stop response"]') {
+            return showStop ? [stopBtn] : [];
+          }
+          if (sel === '.standard-markdown') return replyBlocks;
+          return [];
+        },
+      } as unknown as Document;
+
+      const progressStatuses: string[] = [];
+      const taskPromise = runAiTaskInDocument(
+        {
+          id: 'ai-prior-1',
+          provider: 'claude',
+          prompt: 'Draft a proposal for a Rust project',
+          autoClick: true,
+          timeoutMs: 10_000,
+        },
+        doc,
+        (p) => progressStatuses.push(p.status)
+      );
+
+      // Advance past the 150ms hydration check and wait 3s (> 1.5s SETTLE_NO_STOP_BTN_MS).
+      // Also flicker stop button briefly while only welcomeBlock is in DOM.
+      await vi.advanceTimersByTimeAsync(200);
+      expect(sendBtn.clicked).toBe(1);
+      expect(progressStatuses).toEqual(['injected', 'clicked']);
+
+      showStop = true;
+      await vi.advanceTimersByTimeAsync(400);
+      showStop = false;
+      await vi.advanceTimersByTimeAsync(2_500);
+
+      let settledEarly = false;
+      void taskPromise.then(() => {
+        settledEarly = true;
+      });
+      await Promise.resolve();
+      expect(settledEarly).toBe(false);
+
+      // Now mount the real new assistant reply and verify it settles on the new text.
+      replyBlocks.push(
+        el(
+          'div',
+          { class: 'standard-markdown' },
+          el('p', {}, txt('Here is your tailored Rust proposal.'))
+        )
+      );
+      await vi.advanceTimersByTimeAsync(1_000);
+
+      const outcome = await taskPromise;
+      expect(outcome.status).toBe('completed');
+      expect(outcome.output).toBe('Here is your tailored Rust proposal.');
+    } finally {
+      (globalThis as any).HTMLElement = prevHtmlEl;
+      (globalThis as any).HTMLTextAreaElement = prevTextArea;
+      (globalThis as any).HTMLInputElement = prevInput;
+      vi.useRealTimers();
+    }
+  });
+
+  it('times out cleanly instead of completing with priorReply when no new assistant reply ever appears', async () => {
+    vi.useFakeTimers();
+    const prevHtmlEl = (globalThis as any).HTMLElement;
+    const prevTextArea = (globalThis as any).HTMLTextAreaElement;
+    const prevInput = (globalThis as any).HTMLInputElement;
+
+    class FakeDomEl {
+      hidden = false;
+      disabled = false;
+      readOnly = false;
+      isConnected = true;
+      isContentEditable = true;
+      style = { display: '', visibility: '' };
+      textContent = '';
+      innerText = '';
+      classList = { contains: (c: string) => c === 'ProseMirror' };
+      constructor(public attrs: Record<string, string> = {}) {}
+      hasAttribute(k: string) {
+        return k in this.attrs;
+      }
+      getAttribute(k: string) {
+        return this.attrs[k] ?? null;
+      }
+      focus() {}
+      click() {}
+      dispatchEvent() {
+        return true;
+      }
+    }
+
+    (globalThis as any).HTMLElement = FakeDomEl;
+    (globalThis as any).HTMLTextAreaElement = undefined;
+    (globalThis as any).HTMLInputElement = undefined;
+
+    try {
+      const txt = (v: string) => new MiniNode(3, v);
+      const el = (
+        tag: string,
+        attrs: Record<string, string>,
+        ...kids: MiniNode[]
+      ) => new MiniElement(tag, attrs, kids);
+
+      const editor = new FakeDomEl({ contenteditable: 'true' });
+      const sendBtn = new FakeDomEl({ 'aria-label': 'Send message' });
+      const welcomeBlock = el(
+        'div',
+        { class: 'standard-markdown' },
+        el('p', {}, txt('Pre-existing welcome card'))
+      );
+
+      const doc = {
+        location: { hostname: 'claude.ai', href: 'https://claude.ai/new' },
+        body: { textContent: '' },
+        querySelector: () => null,
+        querySelectorAll(sel: string) {
+          if (sel === 'div.ProseMirror[contenteditable="true"]') return [editor];
+          if (sel === 'button[aria-label="Send message"]') return [sendBtn];
+          if (sel === '.standard-markdown') return [welcomeBlock];
+          return [];
+        },
+      } as unknown as Document;
+
+      const taskPromise = runAiTaskInDocument(
+        {
+          id: 'ai-prior-timeout',
+          provider: 'claude',
+          prompt: 'Draft a proposal',
+          autoClick: true,
+          timeoutMs: 3_000,
+        },
+        doc,
+        () => {}
+      );
+
+      await vi.advanceTimersByTimeAsync(3_500);
+      const outcome = await taskPromise;
+      expect(outcome.status).toBe('timeout');
+      expect(outcome.output).toBeUndefined();
+    } finally {
+      (globalThis as any).HTMLElement = prevHtmlEl;
+      (globalThis as any).HTMLTextAreaElement = prevTextArea;
+      (globalThis as any).HTMLInputElement = prevInput;
+      vi.useRealTimers();
     }
   });
 });
