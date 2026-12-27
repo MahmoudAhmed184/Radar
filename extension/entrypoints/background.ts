@@ -23,6 +23,7 @@ import {
   createBrowserTabFetcher,
   urlHostMatches,
 } from '../src/entities/marketplace/tab-fetch';
+import { createAutofillDispatcher } from '../src/entities/marketplace/autofill-dispatcher';
 import {
   MARKETPLACE_HOSTS,
   MARKETPLACE_HOST_PATTERNS,
@@ -32,7 +33,6 @@ import { getMarketplacePlatformAdapter } from '../src/entities/marketplace/platf
 import {
   isSameProjectPage,
   pruneExpiredAutofill,
-  shouldClearPendingAutofill,
   upsertPendingAutofill,
   type PendingAutofillDraft,
 } from '../src/entities/marketplace/autofill-store';
@@ -67,7 +67,6 @@ let client: RadarBridgeClient | null = null;
 const activeTabs = new Map<string, number>();
 const activeTasks = new Map<string, InFlightTask>();
 const injectingIds = new Set<string>();
-const injectingAutofillIds = new Set<string>();
 
 const fetchViaBrowserTab = createBrowserTabFetcher({
   queryTabs: () => browser.tabs.query({}),
@@ -171,24 +170,40 @@ async function savePendingAutofill(
   await browser.storage.local.set({ [STORAGE_PENDING_AUTOFILL]: items });
 }
 
-async function sendAutofillResult(outcome: AutofillTaskOutcome): Promise<void> {
-  const msg: Extract<BridgeMessage, { kind: 'autofill_proposal_result' }> = {
-    kind: 'autofill_proposal_result',
-    id: outcome.id,
-    protocol_version: BRIDGE_PROTOCOL_VERSION,
-    status: outcome.status,
-    ...(outcome.fields.length > 0 ? { fields: outcome.fields } : {}),
-    ...(outcome.tabUrl !== undefined ? { tab_url: outcome.tabUrl } : {}),
-    ...(outcome.error !== undefined ? { error: outcome.error } : {}),
-  };
-  await client?.sendResult(msg);
+const autofillDispatcher = createAutofillDispatcher({
+  loadPendingAutofill,
+  savePendingAutofill,
+  pruneAndExpireAutofill,
+  getTab: (tabId) => browser.tabs.get(tabId),
+  hasPermission: (origins) => browser.permissions.contains({ origins }),
+  injectScript: async (tabId) => {
+    await browser.scripting.executeScript({
+      target: { tabId },
+      files: ['autofill-bridge.js'],
+    });
+  },
+  sendAutofillTask: async (tabId, task) => {
+    await browser.tabs.sendMessage(tabId, {
+      type: 'radar:run_autofill_task',
+      task,
+    });
+  },
+  sendBridgeResult: async (outcome) => {
+    const msg: Extract<BridgeMessage, { kind: 'autofill_proposal_result' }> = {
+      kind: 'autofill_proposal_result',
+      id: outcome.id,
+      protocol_version: BRIDGE_PROTOCOL_VERSION,
+      status: outcome.status,
+      ...(outcome.fields.length > 0 ? { fields: outcome.fields } : {}),
+      ...(outcome.tabUrl !== undefined ? { tab_url: outcome.tabUrl } : {}),
+      ...(outcome.error !== undefined ? { error: outcome.error } : {}),
+    };
+    await client?.sendResult(msg);
+  },
+});
 
-  if (shouldClearPendingAutofill(outcome.status)) {
-    const remaining = (await loadPendingAutofill()).filter(
-      (item) => item.id !== outcome.id
-    );
-    await savePendingAutofill(remaining);
-  }
+async function sendAutofillResult(outcome: AutofillTaskOutcome): Promise<void> {
+  await autofillDispatcher.sendAutofillResult(outcome);
 }
 
 async function pruneAndExpireAutofill(): Promise<PendingAutofillDraft[]> {
@@ -237,71 +252,7 @@ async function injectAndDispatchAutofill(
   entry: PendingAutofillDraft,
   tabId: number
 ): Promise<void> {
-  if (injectingAutofillIds.has(entry.id)) return;
-  injectingAutofillIds.add(entry.id);
-  try {
-    let tabUrl: string | undefined;
-    try {
-      const tab = await browser.tabs.get(tabId);
-      tabUrl = tab.url || tab.pendingUrl;
-    } catch {
-      return;
-    }
-
-    // Check cross-host login redirects (e.g. accounts.hsoub.com) BEFORE executeScript
-    // so login redirects return `login_required` without throwing a host-permission error.
-    // Keep the pending draft stored so signing in triggers autofill on return.
-    if (isKnownLoginRedirectUrl(tabUrl)) {
-      await sendAutofillResult({
-        id: entry.id,
-        status: 'login_required',
-        fields: [],
-        tabUrl,
-        error: `Please sign in to ${entry.payload.platform}`,
-      });
-      return;
-    }
-
-    if (Date.now() >= entry.expiresAt) {
-      await pruneAndExpireAutofill();
-      return;
-    }
-
-    const origins = [...MARKETPLACE_HOST_PATTERNS[entry.payload.platform]];
-    const hasPermission = await browser.permissions.contains({ origins });
-    if (!hasPermission) {
-      await sendAutofillResult({
-        id: entry.id,
-        status: 'permission_required',
-        fields: [],
-        tabUrl,
-        error: `Grant ${entry.payload.platform} host permission in the Radar Companion popup`,
-      });
-      return;
-    }
-
-    await browser.scripting.executeScript({
-      target: { tabId },
-      files: ['autofill-bridge.js'],
-    });
-    await browser.tabs.sendMessage(tabId, {
-      type: 'radar:run_autofill_task',
-      task: {
-        id: entry.id,
-        payload: entry.payload,
-      },
-    });
-  } catch (err) {
-    await sendAutofillResult({
-      id: entry.id,
-      status: 'form_not_found',
-      fields: [],
-      tabUrl: entry.payload.project_url,
-      error: err instanceof Error ? err.message : String(err),
-    });
-  } finally {
-    injectingAutofillIds.delete(entry.id);
-  }
+  await autofillDispatcher.injectAndDispatchAutofill(entry, tabId);
 }
 
 function validateAutofillProjectUrl(
@@ -405,10 +356,13 @@ async function handleAutofillProposal(
     return;
   }
 
-  const updated = upserted.active.map((item) =>
-    item.id === cmd.id ? { ...item, tabId: tab.id } : item
-  );
-  await savePendingAutofill(updated);
+  const currentPending = await loadPendingAutofill();
+  if (currentPending.some((item) => item.id === cmd.id)) {
+    const updated = currentPending.map((item) =>
+      item.id === cmd.id ? { ...item, tabId: tab.id } : item
+    );
+    await savePendingAutofill(updated);
+  }
 
   await waitForTabComplete(tab.id);
   const liveEntry = (await loadPendingAutofill()).find(
@@ -675,6 +629,7 @@ export default defineBackground(() => {
         }
       },
       async onCancel(id) {
+        autofillDispatcher.releaseLock(id);
         const pendingAutofill = await loadPendingAutofill();
         const filteredAutofill = pendingAutofill.filter((item) => item.id !== id);
         if (filteredAutofill.length !== pendingAutofill.length) {
@@ -746,6 +701,7 @@ export default defineBackground(() => {
     });
 
     browser.tabs.onRemoved.addListener((removedTabId) => {
+      autofillDispatcher.onTabRemoved(removedTabId);
       for (const [reqId, tabId] of activeTabs.entries()) {
         if (tabId === removedTabId) {
           void sendAiResult({ id: reqId, status: 'cancelled' });

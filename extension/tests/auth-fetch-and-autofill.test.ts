@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   isKnownLoginRedirectUrl,
   validateAuthFetchUrl,
@@ -13,15 +13,20 @@ import {
   executeTempTabNavigationRead,
   type InjectedTabFetchPayload,
 } from '../src/entities/marketplace/tab-fetch';
-import { createRadarManifest } from '../wxt.config';
+import { createAutofillDispatcher } from '../src/entities/marketplace/autofill-dispatcher';
 import {
   isSameProjectPage,
   pruneExpiredAutofill,
   shouldClearPendingAutofill,
   upsertPendingAutofill,
+  type PendingAutofillDraft,
 } from '../src/entities/marketplace/autofill-store';
-import { runAutofillInDocument } from '../src/autofill-bridge';
+import {
+  runAutofillInDocument,
+  type AutofillTaskOutcome,
+} from '../src/autofill-bridge';
 import { AUTOFILL_TTL_MS } from '../src/bridge/protocol';
+import { createRadarManifest } from '../wxt.config';
 
 describe('auth_fetch allowlist and URL guards', () => {
   it('accepts only explicit per-platform HTTPS GET path prefixes', () => {
@@ -578,7 +583,6 @@ describe('auth_fetch allowlist and URL guards', () => {
     expect(res.status).toBe('timeout');
   });
 });
-
 
 describe('fetchViaBrowserTab status fidelity, no double-fetch, and bounded in-tab AbortController', () => {
   it('returns definite non-challenge responses (401, 404, 429, 0) from existing tab without opening tempTab', async () => {
@@ -1345,5 +1349,191 @@ describe('autofill_proposal adapters and pending store', () => {
         'https://mostaql.com/project/42'
       )
     ).toBe(false);
+  });
+
+  it('deduplicates concurrent waitForTabComplete and tabs.onUpdated autofill dispatch until sendAutofillResult clears storage', async () => {
+    const prevHtmlEl = (globalThis as any).HTMLElement;
+    const prevTextArea = (globalThis as any).HTMLTextAreaElement;
+    const prevInput = (globalThis as any).HTMLInputElement;
+    (globalThis as any).HTMLElement = FakeInput;
+    (globalThis as any).HTMLTextAreaElement = FakeInput;
+    (globalThis as any).HTMLInputElement = FakeInput;
+
+    try {
+      const bodyField = new FakeInput('');
+      const bidField = new FakeInput('');
+      const daysField = new FakeInput('');
+      const fakeDoc = {
+        location: {
+          hostname: 'mostaql.com',
+          href: 'https://mostaql.com/project/123',
+        },
+        querySelector: () => null,
+        querySelectorAll(sel: string) {
+          if (sel === '#bid__details') return [bodyField];
+          if (sel === '#bid__cost') return [bidField];
+          if (sel === '#bid__period') return [daysField];
+          return [];
+        },
+        body: { textContent: '' },
+      } as unknown as Document;
+
+      const entry: PendingAutofillDraft = {
+        id: 'auto-race-1',
+        tabId: 5,
+        createdAt: 1_000,
+        expiresAt: 1_000 + AUTOFILL_TTL_MS,
+        payload: {
+          platform: 'mostaql',
+          project_url: 'https://mostaql.com/project/123',
+          body: 'Proposal body',
+          bid_usd: 200,
+          delivery_days: 5,
+          force_overwrite: false,
+        },
+      };
+
+      let pending: PendingAutofillDraft[] = [entry];
+      let injectCalls = 0;
+      let sendTaskCalls = 0;
+      const sentOutcomes: AutofillTaskOutcome[] = [];
+      let releaseBridgeSend!: () => void;
+      const bridgeSendGate = new Promise<void>((r) => {
+        releaseBridgeSend = r;
+      });
+      let pendingResultPromise: Promise<void> | null = null;
+
+      const dispatcher = createAutofillDispatcher({
+        loadPendingAutofill: async () => [...pending],
+        savePendingAutofill: async (items) => {
+          pending = [...items];
+        },
+        pruneAndExpireAutofill: async () => [...pending],
+        getTab: async () => ({ url: 'https://mostaql.com/project/123' }),
+        hasPermission: async () => true,
+        injectScript: async () => {
+          injectCalls += 1;
+        },
+        sendAutofillTask: async (_tabId, task) => {
+          sendTaskCalls += 1;
+          // Mirror real autofill-bridge: runs synchronously in tab and posts async result message.
+          const outcome = runAutofillInDocument(task, fakeDoc);
+          pendingResultPromise = dispatcher.sendAutofillResult(outcome);
+        },
+        sendBridgeResult: async (outcome) => {
+          await bridgeSendGate;
+          sentOutcomes.push(outcome);
+        },
+        now: () => 2_000,
+      });
+
+      // 1. First invocation (e.g. handleAutofillProposal after waitForTabComplete) dispatches.
+      await dispatcher.injectAndDispatchAutofill(entry, 5);
+      // Lock MUST STILL be held while async sendAutofillResult has not yet cleared storage.
+      expect(dispatcher.isLocked(entry.id)).toBe(true);
+      expect(pending).toHaveLength(1);
+
+      // 2. Concurrent second invocation (e.g. tabs.onUpdated) MUST NOT re-run autofill.
+      await dispatcher.injectAndDispatchAutofill(entry, 5);
+      expect(injectCalls).toBe(1);
+      expect(sendTaskCalls).toBe(1);
+
+      // 3. Complete async sendAutofillResult -> clears storage and releases lock.
+      releaseBridgeSend();
+      await pendingResultPromise;
+      expect(dispatcher.isLocked(entry.id)).toBe(false);
+      expect(pending).toHaveLength(0);
+      expect(sentOutcomes).toHaveLength(1);
+      expect(sentOutcomes[0].status).toBe('applied');
+
+      // 4. Even a stale tabs.onUpdated holding the old `entry` object after lock release must not re-run.
+      await dispatcher.injectAndDispatchAutofill(entry, 5);
+      expect(injectCalls).toBe(1);
+      expect(sendTaskCalls).toBe(1);
+      expect(sentOutcomes).toHaveLength(1);
+    } finally {
+      (globalThis as any).HTMLElement = prevHtmlEl;
+      (globalThis as any).HTMLTextAreaElement = prevTextArea;
+      (globalThis as any).HTMLInputElement = prevInput;
+    }
+  });
+
+  it('releases autofill lock on login_required, timeout, and tab close so post-login resumption keeps working', async () => {
+    vi.useFakeTimers();
+    try {
+      const entry: PendingAutofillDraft = {
+        id: 'auto-resume-1',
+        tabId: 11,
+        createdAt: 1_000,
+        expiresAt: 1_000 + AUTOFILL_TTL_MS,
+        payload: {
+          platform: 'mostaql',
+          project_url: 'https://mostaql.com/project/77',
+          body: 'Proposal body',
+          force_overwrite: false,
+        },
+      };
+
+      let pending: PendingAutofillDraft[] = [entry];
+      let currentUrl = 'https://accounts.hsoub.com/login?next=/project/77';
+      let sendTaskCalls = 0;
+      const sentOutcomes: AutofillTaskOutcome[] = [];
+
+      const dispatcher = createAutofillDispatcher({
+        loadPendingAutofill: async () => [...pending],
+        savePendingAutofill: async (items) => {
+          pending = [...items];
+        },
+        pruneAndExpireAutofill: async () => [...pending],
+        getTab: async () => ({ url: currentUrl }),
+        hasPermission: async () => true,
+        injectScript: async () => {},
+        sendAutofillTask: async () => {
+          sendTaskCalls += 1;
+        },
+        sendBridgeResult: async (outcome) => {
+          sentOutcomes.push(outcome);
+        },
+        now: () => 2_000,
+        lockTimeoutMs: 500,
+      });
+
+      // 1. Cross-host login redirect reports login_required, preserves pending draft, and releases lock.
+      await dispatcher.injectAndDispatchAutofill(entry, 11);
+      expect(sentOutcomes.map((o) => o.status)).toEqual(['login_required']);
+      expect(pending).toHaveLength(1);
+      expect(dispatcher.isLocked(entry.id)).toBe(false);
+
+      // 2. Post-login return to project URL dispatches and holds lock until result or tab close.
+      currentUrl = 'https://mostaql.com/project/77';
+      await dispatcher.injectAndDispatchAutofill(entry, 11);
+      expect(sendTaskCalls).toBe(1);
+      expect(dispatcher.isLocked(entry.id)).toBe(true);
+
+      // 3. Tab close releases lock immediately.
+      dispatcher.onTabRemoved(11);
+      expect(dispatcher.isLocked(entry.id)).toBe(false);
+
+      // 4. Next dispatch holds lock, and timeout releases it if content script never responds.
+      await dispatcher.injectAndDispatchAutofill(entry, 12);
+      expect(sendTaskCalls).toBe(2);
+      expect(dispatcher.isLocked(entry.id)).toBe(true);
+      vi.advanceTimersByTime(500);
+      expect(dispatcher.isLocked(entry.id)).toBe(false);
+
+      // 5. Final dispatch succeeds after timeout release.
+      await dispatcher.injectAndDispatchAutofill(entry, 12);
+      expect(sendTaskCalls).toBe(3);
+      await dispatcher.sendAutofillResult({
+        id: entry.id,
+        status: 'applied',
+        fields: [{ field: 'body', outcome: 'filled' }],
+        tabUrl: currentUrl,
+      });
+      expect(pending).toHaveLength(0);
+      expect(dispatcher.isLocked(entry.id)).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
