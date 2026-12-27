@@ -262,11 +262,60 @@ fn settings_export_merge_replace_and_validation_round_trip() {
         Err(StorageError::SettingsImport(_))
     ));
 
-    // Empty personas or wrong default rejected.
-    let mut empty = export.clone();
-    empty.personas.clear();
-    empty.default_persona_id = None;
-    assert!(dst.preview_settings_import(&empty).is_err());
+    // Legacy pre-persona v1 export (empty personas + None default) is accepted and preserves local personas.
+    let mut legacy_v1 = export.clone();
+    legacy_v1.personas.clear();
+    legacy_v1.default_persona_id = None;
+    let legacy_json = serde_json::to_string(&legacy_v1).unwrap();
+    let legacy_parsed = parse_settings_import_json(legacy_json.as_bytes()).unwrap();
+    let legacy_preview = dst.preview_settings_import(&legacy_parsed).unwrap();
+    assert_eq!(legacy_preview.incoming_persona_count, 0);
+    assert_eq!(legacy_preview.persona_merge_added_count, 0);
+    assert_eq!(legacy_preview.persona_merge_replaced_count, 0);
+    assert_eq!(legacy_preview.persona_replace_added_count, 0);
+    assert_eq!(legacy_preview.persona_replace_removed_count, 0);
+    assert!(!legacy_preview.persona_merge_exceeds_limit);
+
+    // Importing legacy v1 in Replace mode preserves existing local personas intact.
+    let local_before = dst.list_personas().unwrap();
+    dst.import_settings(&legacy_parsed, SettingsImportMode::Replace)
+        .unwrap();
+    assert_eq!(dst.list_personas().unwrap(), local_before);
+    dst.import_settings(&legacy_parsed, SettingsImportMode::Merge)
+        .unwrap();
+    assert_eq!(dst.list_personas().unwrap(), local_before);
+
+    // Pre-persona JSON omitting `personas` and `default_persona_id` keys completely also imports cleanly.
+    let mut raw_obj: serde_json::Value = serde_json::from_str(&legacy_json).unwrap();
+    raw_obj.as_object_mut().unwrap().remove("personas");
+    raw_obj
+        .as_object_mut()
+        .unwrap()
+        .remove("default_persona_id");
+    let stripped_json = serde_json::to_string(&raw_obj).unwrap();
+    let stripped_parsed = parse_settings_import_json(stripped_json.as_bytes()).unwrap();
+    assert!(stripped_parsed.personas.is_empty());
+    assert!(stripped_parsed.default_persona_id.is_none());
+    let stripped_preview = dst.preview_settings_import(&stripped_parsed).unwrap();
+    assert_eq!(stripped_preview.persona_replace_removed_count, 0);
+    dst.import_settings(&stripped_parsed, SettingsImportMode::Replace)
+        .unwrap();
+    assert_eq!(dst.list_personas().unwrap(), local_before);
+
+    // Empty personas paired with a dangling `Some(default_persona_id)` is still rejected.
+    let mut dangling_empty = export.clone();
+    dangling_empty.personas.clear();
+    dangling_empty.default_persona_id = Some("nonexistent-persona-id".into());
+    assert!(dst.preview_settings_import(&dangling_empty).is_err());
+    assert!(
+        dst.import_settings(&dangling_empty, SettingsImportMode::Replace)
+            .is_err()
+    );
+    let dangling_json = serde_json::to_string(&dangling_empty).unwrap();
+    assert!(matches!(
+        parse_settings_import_json(dangling_json.as_bytes()),
+        Err(StorageError::SettingsImport(_))
+    ));
 
     let mut wrong_default = export.clone();
     wrong_default.default_persona_id = Some(src_rust.id.clone());

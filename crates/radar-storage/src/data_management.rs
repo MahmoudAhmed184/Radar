@@ -44,6 +44,10 @@ pub fn parse_settings_import_json(bytes: &[u8]) -> Result<SettingsExport, Storag
     Ok(export)
 }
 
+fn is_legacy_v1_without_personas(export: &SettingsExport) -> bool {
+    export.schema_version == 1 && export.personas.is_empty() && export.default_persona_id.is_none()
+}
+
 fn validate_settings_export(export: &SettingsExport) -> Result<(), StorageError> {
     if export.schema_version == 0 || export.schema_version > SETTINGS_EXPORT_SCHEMA_VERSION {
         return Err(StorageError::SettingsImport(format!(
@@ -66,8 +70,10 @@ fn validate_settings_export(export: &SettingsExport) -> Result<(), StorageError>
             )));
         }
     }
-    validate_persona_export(&export.personas, export.default_persona_id.as_deref())
-        .map_err(StorageError::SettingsImport)?;
+    if !is_legacy_v1_without_personas(export) {
+        validate_persona_export(&export.personas, export.default_persona_id.as_deref())
+            .map_err(StorageError::SettingsImport)?;
+    }
     Ok(())
 }
 
@@ -112,10 +118,14 @@ fn compute_import_preview(
             persona_merge_added_count += 1;
         }
     }
-    let persona_replace_removed_count = existing_personas
-        .iter()
-        .filter(|p| !incoming_persona_ids.contains(p.id.as_str()))
-        .count();
+    let persona_replace_removed_count = if is_legacy_v1_without_personas(export) {
+        0
+    } else {
+        existing_personas
+            .iter()
+            .filter(|p| !incoming_persona_ids.contains(p.id.as_str()))
+            .count()
+    };
     let merged_persona_total = existing_personas.len() + persona_merge_added_count;
 
     SettingsImportPreview {
@@ -779,13 +789,16 @@ impl DesktopStore {
         )?;
 
         // Merge or replace freelancer personas inside the same transaction (#31).
-        import_personas_conn(
-            &tx,
-            &existing_personas,
-            &export.personas,
-            export.default_persona_id.as_deref().unwrap_or(""),
-            mode,
-        )?;
+        // Preserve existing local personas when importing legacy pre-persona v1 exports.
+        if !is_legacy_v1_without_personas(export) {
+            import_personas_conn(
+                &tx,
+                &existing_personas,
+                &export.personas,
+                export.default_persona_id.as_deref().unwrap_or(""),
+                mode,
+            )?;
+        }
 
         // Reset `proposal_sync_state` on import so stale cursors cannot break #13 syncing.
         reset_proposal_sync_state_conn(&tx)?;
