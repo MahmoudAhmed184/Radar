@@ -18,11 +18,11 @@ import {
 } from '../src/bridge/protocol';
 import type { AiTaskOutcome } from '../src/ai-bridge';
 import type { AutofillTaskOutcome } from '../src/autofill-bridge';
+import { createAuthFetchProxy } from '../src/entities/marketplace/auth-fetch';
 import {
-  createAuthFetchProxy,
-  type TabFetchFallbackResult,
-} from '../src/entities/marketplace/auth-fetch';
-import type { MarketplacePlatform } from '../src/bridge/protocol';
+  createBrowserTabFetcher,
+  urlHostMatches,
+} from '../src/entities/marketplace/tab-fetch';
 import {
   MARKETPLACE_HOSTS,
   MARKETPLACE_HOST_PATTERNS,
@@ -69,123 +69,26 @@ const activeTasks = new Map<string, InFlightTask>();
 const injectingIds = new Set<string>();
 const injectingAutofillIds = new Set<string>();
 
+const fetchViaBrowserTab = createBrowserTabFetcher({
+  queryTabs: () => browser.tabs.query({}),
+  createTab: (opts) => browser.tabs.create(opts),
+  getTab: (tabId) => browser.tabs.get(tabId),
+  removeTab: (tabId) => browser.tabs.remove(tabId),
+  waitForTabComplete,
+  executeScript: async ({ tabId, func, args }) => {
+    const injected = await browser.scripting.executeScript({
+      target: { tabId },
+      func,
+      args,
+    });
+    return injected?.[0]?.result;
+  },
+});
+
 const authFetchProxy = createAuthFetchProxy({
   hasPermission: (origins) => browser.permissions.contains({ origins }),
   fetchViaTab: fetchViaBrowserTab,
 });
-
-function urlHostMatches(rawUrl: string | undefined, expectedHost: string): boolean {
-  if (!rawUrl) return false;
-  try {
-    return new URL(rawUrl).hostname.toLowerCase() === expectedHost.toLowerCase();
-  } catch {
-    return false;
-  }
-}
-
-/**
- * Fetches an allowlisted marketplace URL inside a real browser tab context when the
- * MV3 service worker's direct `fetch` hits a non-navigation WAF/Cloudflare challenge.
- * Reuses an open same-origin tab if available; otherwise opens an inactive temporary
- * tab, reads its DOM once loaded, and always closes the temporary tab immediately.
- */
-async function fetchViaBrowserTab(
-  platform: MarketplacePlatform,
-  targetUrl: string,
-  timeoutMs: number,
-  maxBytes: number
-): Promise<TabFetchFallbackResult | null> {
-  const expectedHost = MARKETPLACE_HOSTS[platform];
-  const openTabs = await browser.tabs.query({});
-  const existingTab = openTabs.find(
-    (t) =>
-      typeof t.id === 'number' &&
-      urlHostMatches(t.url || t.pendingUrl, expectedHost) &&
-      !isKnownLoginRedirectUrl(t.url || t.pendingUrl)
-  );
-
-  if (existingTab?.id !== undefined) {
-    try {
-      await waitForTabComplete(existingTab.id, Math.min(timeoutMs, 8_000));
-      const injected = await browser.scripting.executeScript({
-        target: { tabId: existingTab.id },
-        func: async (fetchUrl: string, byteLimit: number) => {
-          const resp = await fetch(fetchUrl, {
-            method: 'GET',
-            credentials: 'include',
-            redirect: 'manual',
-          });
-          if (resp.type === 'opaqueredirect' || resp.status === 0) {
-            return {
-              status: 0,
-              finalUrl: resp.url || fetchUrl,
-              contentType: '',
-              body: '',
-            };
-          }
-          const body = await resp.text();
-          if (new TextEncoder().encode(body).byteLength > byteLimit) {
-            return {
-              status: resp.status,
-              finalUrl: resp.url || fetchUrl,
-              contentType: resp.headers.get('content-type') || '',
-              body: body.slice(0, byteLimit + 1024),
-            };
-          }
-          return {
-            status: resp.status,
-            finalUrl: resp.url || fetchUrl,
-            contentType: resp.headers.get('content-type') || 'text/html',
-            body,
-          };
-        },
-        args: [targetUrl, maxBytes],
-      });
-      const res = injected?.[0]?.result as TabFetchFallbackResult | undefined;
-      if (res && res.status === 200 && res.body) {
-        return res;
-      }
-    } catch {
-      // Fall through to temporary inactive navigation tab.
-    }
-  }
-
-  let tempTabId: number | undefined;
-  try {
-    const tempTab = await browser.tabs.create({ url: targetUrl, active: false });
-    if (tempTab.id === undefined) return null;
-    tempTabId = tempTab.id;
-    await waitForTabComplete(tempTabId, Math.min(timeoutMs, 12_000), expectedHost);
-    const loaded = await browser.tabs.get(tempTabId);
-    const finalUrl = loaded.url || targetUrl;
-    if (isKnownLoginRedirectUrl(finalUrl)) {
-      return { status: 401, finalUrl, contentType: 'text/html', body: '' };
-    }
-    if (!urlHostMatches(finalUrl, expectedHost)) {
-      return null;
-    }
-    const injected = await browser.scripting.executeScript({
-      target: { tabId: tempTabId },
-      func: () => document.documentElement?.outerHTML ?? '',
-    });
-    const html = typeof injected?.[0]?.result === 'string' ? injected[0].result : '';
-    if (!html) return null;
-    return {
-      status: 200,
-      finalUrl,
-      contentType: 'text/html',
-      body: html,
-    };
-  } finally {
-    if (tempTabId !== undefined) {
-      try {
-        await browser.tabs.remove(tempTabId);
-      } catch {
-        // Tab may already be closed.
-      }
-    }
-  }
-}
 
 async function handleCloseLaunchedTab(rawUrl: string): Promise<void> {
   let target: URL;
@@ -560,8 +463,11 @@ async function sendAiResult(
 async function waitForTabComplete(
   tabId: number,
   timeoutMs = 15_000,
-  expectedHost?: string
+  expectedHost?: string,
+  signal?: AbortSignal
 ): Promise<void> {
+  if (signal?.aborted || timeoutMs <= 0) return;
+
   const isReady = (tab: { status?: string; url?: string }) => {
     if (tab.status !== 'complete') return false;
     if (!expectedHost) return true;
@@ -575,6 +481,8 @@ async function waitForTabComplete(
     return;
   }
 
+  if (signal?.aborted) return;
+
   await new Promise<void>((resolve) => {
     let settled = false;
     const finish = () => {
@@ -582,6 +490,7 @@ async function waitForTabComplete(
       settled = true;
       clearTimeout(timer);
       browser.tabs.onUpdated.removeListener(onUpdated);
+      signal?.removeEventListener('abort', finish);
       resolve();
     };
     const onUpdated = (
@@ -597,6 +506,7 @@ async function waitForTabComplete(
       }
     };
     browser.tabs.onUpdated.addListener(onUpdated);
+    signal?.addEventListener('abort', finish, { once: true });
     const timer = setTimeout(finish, timeoutMs);
   });
 }

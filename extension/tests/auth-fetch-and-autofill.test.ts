@@ -8,6 +8,13 @@ import {
   parseRetryAfterMs,
 } from '../src/entities/marketplace/auth-fetch';
 import {
+  createBrowserTabFetcher,
+  executeExistingTabFetch,
+  executeTempTabNavigationRead,
+  type InjectedTabFetchPayload,
+} from '../src/entities/marketplace/tab-fetch';
+import { createRadarManifest } from '../wxt.config';
+import {
   isSameProjectPage,
   pruneExpiredAutofill,
   shouldClearPendingAutofill,
@@ -572,6 +579,187 @@ describe('auth_fetch allowlist and URL guards', () => {
   });
 });
 
+
+describe('fetchViaBrowserTab status fidelity, no double-fetch, and bounded in-tab AbortController', () => {
+  it('returns definite non-challenge responses (401, 404, 429, 0) from existing tab without opening tempTab', async () => {
+    for (const status of [401, 404, 429, 0] as const) {
+      let createdTabs = 0;
+      const fetcher = createBrowserTabFetcher({
+        queryTabs: async () => [
+          { id: 10, url: 'https://kafiil.com/projects', status: 'complete' },
+        ],
+        createTab: async () => {
+          createdTabs += 1;
+          return { id: 99 };
+        },
+        getTab: async () => ({ id: 99, url: 'https://kafiil.com/project/my-bids' }),
+        removeTab: async () => {},
+        waitForTabComplete: async () => {},
+        executeScript: async () =>
+          ({
+            status,
+            finalUrl: 'https://kafiil.com/project/my-bids',
+            contentType: status === 0 ? '' : 'text/html',
+            body: status === 0 ? '' : `<html>HTTP ${status}</html>`,
+            ...(status === 429 ? { retryAfter: '45' } : {}),
+          }) as InjectedTabFetchPayload as any,
+      });
+
+      const res = await fetcher(
+        'kafiil',
+        'https://kafiil.com/project/my-bids',
+        10_000,
+        1024 * 1024
+      );
+      expect(createdTabs).toBe(0);
+      expect(res?.status).toBe(status);
+      if (status === 429) {
+        expect(res?.retryAfterMs).toBe(45_000);
+      }
+    }
+  });
+
+  it('falls back to tempTab on existing-tab challenge, reports real navigation HTTP status, and closes tempTab', async () => {
+    for (const navStatus of [200, 403, 404, 429] as const) {
+      let createdTabs = 0;
+      let removedTabs: number[] = [];
+      let executeCalls = 0;
+
+      const fetcher = createBrowserTabFetcher({
+        queryTabs: async () => [
+          { id: 10, url: 'https://kafiil.com/projects', status: 'complete' },
+        ],
+        createTab: async () => {
+          createdTabs += 1;
+          return { id: 77 };
+        },
+        getTab: async (tabId) => ({
+          id: tabId,
+          url: 'https://kafiil.com/project/my-bids',
+          status: 'complete',
+        }),
+        removeTab: async (tabId) => {
+          removedTabs.push(tabId);
+        },
+        waitForTabComplete: async () => {},
+        executeScript: async ({ tabId }) => {
+          executeCalls += 1;
+          if (tabId === 10) {
+            return {
+              status: 403,
+              finalUrl: 'https://kafiil.com/project/my-bids',
+              contentType: 'text/html',
+              body: '<html>Just a moment...</html>',
+              challengeHeader: true,
+            } as any;
+          }
+          return {
+            status: navStatus,
+            finalUrl: 'https://kafiil.com/project/my-bids',
+            contentType: 'text/html',
+            body: `<html>Page ${navStatus}</html>`,
+          } as any;
+        },
+      });
+
+      const res = await fetcher(
+        'kafiil',
+        'https://kafiil.com/project/my-bids',
+        10_000,
+        1024 * 1024
+      );
+      expect(createdTabs).toBe(1);
+      expect(executeCalls).toBe(2);
+      expect(removedTabs).toEqual([77]);
+      expect(res?.status).toBe(navStatus);
+      expect(res?.body).toContain(`Page ${navStatus}`);
+    }
+  });
+
+  it('executeTempTabNavigationRead uses PerformanceNavigationTiming.responseStatus and only falls back to bounded in-tab fetch when 0/unavailable', async () => {
+    const prevPerf = (globalThis as any).performance;
+    const prevDoc = (globalThis as any).document;
+    const prevLoc = (globalThis as any).location;
+    const prevFetch = globalThis.fetch;
+
+    try {
+      let fetchCalls = 0;
+      (globalThis as any).document = {
+        documentElement: { outerHTML: '<html><body>Rate limited</body></html>' },
+        contentType: 'text/html',
+      };
+      (globalThis as any).location = {
+        href: 'https://kafiil.com/project/my-bids',
+      };
+      globalThis.fetch = (async () => {
+        fetchCalls += 1;
+        return new Response('<html>from fetch</html>', { status: 404 });
+      }) as typeof fetch;
+
+      // 1. responseStatus present (e.g. 429): returns 429 directly with zero extra fetch.
+      (globalThis as any).performance = {
+        getEntriesByType: (type: string) =>
+          type === 'navigation' ? [{ responseStatus: 429 }] : [],
+      };
+      const direct429 = await executeTempTabNavigationRead(
+        'https://kafiil.com/project/my-bids',
+        1024 * 1024,
+        5_000
+      );
+      expect(direct429?.status).toBe(429);
+      expect(direct429?.body).toContain('Rate limited');
+      expect(fetchCalls).toBe(0);
+
+      // 2. responseStatus === 0: falls back to bounded in-tab fetch and reports real 404 (never hardcoded 200).
+      (globalThis as any).performance = {
+        getEntriesByType: (type: string) =>
+          type === 'navigation' ? [{ responseStatus: 0 }] : [],
+      };
+      const fallback404 = await executeTempTabNavigationRead(
+        'https://kafiil.com/project/my-bids',
+        1024 * 1024,
+        5_000
+      );
+      expect(fetchCalls).toBe(1);
+      expect(fallback404?.status).toBe(404);
+      expect(fallback404?.body).toContain('from fetch');
+
+      // 3. executeExistingTabFetch aborts hung in-tab fetch via AbortController.
+      let abortedInTab = false;
+      globalThis.fetch = ((_url: any, init?: RequestInit) =>
+        new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => {
+            abortedInTab = true;
+            reject(new DOMException('Aborted', 'AbortError'));
+          });
+        })) as typeof fetch;
+      const timedOut = await executeExistingTabFetch(
+        'https://kafiil.com/project/my-bids',
+        1024 * 1024,
+        25
+      );
+      expect(abortedInTab).toBe(true);
+      expect(timedOut?.timedOut).toBe(true);
+    } finally {
+      (globalThis as any).performance = prevPerf;
+      (globalThis as any).document = prevDoc;
+      (globalThis as any).location = prevLoc;
+      globalThis.fetch = prevFetch;
+    }
+
+    // Zero new manifest permissions added (no webRequest).
+    expect(createRadarManifest('chrome').permissions).toEqual([
+      'storage',
+      'scripting',
+      'alarms',
+    ]);
+    expect(createRadarManifest('firefox').permissions).toEqual([
+      'storage',
+      'scripting',
+      'alarms',
+    ]);
+  });
+});
 
 class FakeInput {
   value: string;
