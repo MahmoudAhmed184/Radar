@@ -757,7 +757,7 @@ pub(crate) fn query_analytics_conn(
     let kpi = AnalyticsKpi {
         total_jobs,
         matched_jobs,
-        match_rate_pct: (total_jobs > 0).then(|| matched_jobs as f64 * 100.0 / total_jobs as f64),
+        match_rate_pct: (total_jobs > 0).then_some(matched_jobs as f64 * 100.0 / total_jobs as f64),
         median_usd_budget: budget.stats.as_ref().map(|s| s.median),
         bookmarked_count,
         proposals_count,
@@ -928,7 +928,7 @@ pub(crate) fn query_analytics_conn(
                 let (matched, read, bookmarked, proposals) =
                     agg_map.get(&profile_id).copied().unwrap_or((0, 0, 0, 0));
                 let match_rate_pct = (total_for_profiles > 0)
-                    .then(|| matched as f64 * 100.0 / total_for_profiles as f64);
+                    .then_some(matched as f64 * 100.0 / total_for_profiles as f64);
                 ProfilePipelineRow {
                     profile_id,
                     name,
