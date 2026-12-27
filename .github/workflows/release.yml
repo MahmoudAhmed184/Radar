@@ -12,7 +12,11 @@ on:
         type: string
 
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
 
 env:
   CARGO_INCREMENTAL: "0"
@@ -22,16 +26,33 @@ env:
   CARGO_PROFILE_TEST_STRIP: debuginfo
 
 jobs:
+  validate-tag:
+    name: Validate release tag
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Validate release tag format
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "ERROR: release tag '$TAG' does not match ^v[0-9]+\\.[0-9]+\\.[0-9]+(-[0-9A-Za-z.-]+)?\$"
+            exit 1
+          fi
+          echo "OK: release tag '$TAG' is valid"
+
   build-server:
     name: Build radar-server release (x86_64 Linux)
+    needs: validate-tag
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
       CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.tag || github.ref }}
+          persist-credentials: false
       - name: Install native build dependencies and mold
         run: |
           sudo apt-get update
@@ -39,11 +60,13 @@ jobs:
             build-essential cmake clang libclang-dev perl pkg-config mold
       - name: Install pinned Rust toolchain
         run: rustup toolchain install
-      - uses: taiki-e/install-action@nextest
-      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@b36b4e6350e00acc48a8ae693c5e5a637a0b4786 # v2.91.11
+        with:
+          tool: nextest
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: radar-server-release
-          cache-on-failure: true
+          save-if: false
       - name: Run core, storage, and server tests via nextest
         run: cargo nextest run --profile ci --locked -p radar-core -p radar-storage -p radar-server --no-fail-fast
       - name: Build release radar-server binary
@@ -63,7 +86,7 @@ jobs:
           (cd out && sha256sum "${PKG}.tar.gz" > "${PKG}.tar.gz.sha256")
           ls -lh out/
       - name: Upload server release package
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-server
           path: out/
@@ -71,6 +94,7 @@ jobs:
 
   build-desktop:
     name: Build radar-desktop release (x86_64 Linux)
+    needs: validate-tag
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     env:
@@ -79,9 +103,10 @@ jobs:
       CMAKE_BUILD_PARALLEL_LEVEL: "2"
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "32"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.tag || github.ref }}
+          persist-credentials: false
       - name: Install native build deps, mold, and Linux desktop runtime libraries
         run: |
           sudo apt-get update
@@ -90,11 +115,13 @@ jobs:
             mesa-vulkan-drivers libvulkan1 libxkbcommon0 libxkbcommon-x11-0 libwayland-client0
       - name: Install pinned Rust toolchain
         run: rustup toolchain install
-      - uses: taiki-e/install-action@nextest
-      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@b36b4e6350e00acc48a8ae693c5e5a637a0b4786 # v2.91.11
         with:
-          shared-key: radar-desktop-release
-          cache-on-failure: true
+          tool: nextest
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: radar-desktop-ci
+          save-if: false
       - name: Run desktop tests via nextest (OOM-safe Rune codegen settings from Cargo.toml)
         shell: bash
         run: |
@@ -120,7 +147,7 @@ jobs:
           (cd out && sha256sum "${PKG}.tar.gz" > "${PKG}.tar.gz.sha256")
           ls -lh out/
       - name: Upload desktop release package
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-desktop
           path: out/
@@ -128,22 +155,24 @@ jobs:
 
   build-extension:
     name: Build Radar Companion extension (Chrome & Firefox MV3)
+    needs: validate-tag
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     defaults:
       run:
         working-directory: extension
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.tag || github.ref }}
-      - uses: pnpm/action-setup@v4
+          persist-credentials: false
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
           package_json_file: extension/package.json
           run_install: false
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: "22"
+          node-version: "24"
           cache: pnpm
           cache-dependency-path: extension/pnpm-lock.yaml
       - name: Install extension dependencies
@@ -179,7 +208,7 @@ jobs:
           done
           ls -lh out/
       - name: Upload extension release packages
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-extension
           path: extension/out/
@@ -188,24 +217,27 @@ jobs:
   publish-release:
     name: Publish GitHub Release
     needs: [build-server, build-desktop, build-extension]
+    permissions:
+      contents: write
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.tag || github.ref }}
+          persist-credentials: false
       - name: Download server release package
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: release-server
           path: assets/
       - name: Download desktop release package
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: release-desktop
           path: assets/
       - name: Download extension release packages
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: release-extension
           path: assets/
@@ -215,18 +247,16 @@ jobs:
           TAG: ${{ inputs.tag || github.ref_name }}
         run: |
           set -euo pipefail
-          if [[ ! "$TAG" =~ ^v ]]; then
-            echo "ERROR: release tag '$TAG' must start with 'v'"
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "ERROR: release tag '$TAG' does not match ^v[0-9]+\\.[0-9]+\\.[0-9]+(-[0-9A-Za-z.-]+)?\$"
             exit 1
           fi
-          (cd assets && cat *.sha256 > SHA256SUMS.txt)
+          (cd assets && cat *.sha256 > SHA256SUMS.txt && sha256sum -c SHA256SUMS.txt)
           ls -lh assets/
 
           if [[ "$TAG" == *-* ]]; then
-            CREATE_FLAGS=(--prerelease)
             EDIT_FLAGS=(--prerelease)
           else
-            CREATE_FLAGS=(--latest)
             EDIT_FLAGS=(--prerelease=false --latest)
           fi
 
@@ -234,10 +264,18 @@ jobs:
           import os
           import re
           import textwrap
+          import tomllib
           from pathlib import Path
 
           tag = os.environ["TAG"]
           version = tag.removeprefix("v")
+          cargo_lock = tomllib.loads(Path("Cargo.lock").read_text(encoding="utf-8"))
+          axum_version = next(
+              (pkg["version"] for pkg in cargo_lock.get("package", []) if pkg.get("name") == "axum"),
+              "unknown",
+          )
+          cargo_toml = tomllib.loads(Path("Cargo.toml").read_text(encoding="utf-8"))
+          rune_rev = cargo_toml["workspace"]["dependencies"]["rune"]["rev"][:7]
           changelog = Path("CHANGELOG.md").read_text(encoding="utf-8") if Path("CHANGELOG.md").exists() else ""
           pattern = re.compile(rf"^## \[{re.escape(version)}\].*?\n(.*?)(?=^## \[|\Z)", re.MULTILINE | re.DOTALL)
           match = pattern.search(changelog)
@@ -255,8 +293,8 @@ jobs:
           print()
           print(textwrap.dedent(f"""\
               ### Included Archives
-              - `radar-server-{tag}-x86_64-unknown-linux-gnu.tar.gz` — headless Axum `0.8.9` sync/SSE/control server (zero Rune dependencies) + `radar-server.service`
-              - `radar-desktop-{tag}-x86_64-unknown-linux-gnu.tar.gz` — native `anomalyco/rune` (`c0c6c65`) desktop client + `radar-desktop.service` (`--user --minimized`) + `dev.radar.desktop.desktop` + `hicolor/` icons + `install.sh`
+              - `radar-server-{tag}-x86_64-unknown-linux-gnu.tar.gz` — headless Axum `{axum_version}` sync/SSE/control server (zero Rune dependencies) + `radar-server.service`
+              - `radar-desktop-{tag}-x86_64-unknown-linux-gnu.tar.gz` — native `anomalyco/rune` (`{rune_rev}`) desktop client + `radar-desktop.service` (`--user --minimized`) + `dev.radar.desktop.desktop` + `hicolor/` icons + `install.sh`
               - `radar-extension-{tag}-chrome-mv3.zip` — **Radar Companion** Chrome Manifest V3 extension bundle
               - `radar-extension-{tag}-firefox-mv3.zip` — **Radar Companion** Firefox Manifest V3 extension bundle
               - `SHA256SUMS.txt` — SHA-256 checksums for all archives
@@ -289,13 +327,14 @@ jobs:
 
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" assets/*.tar.gz assets/*.zip assets/SHA256SUMS.txt --clobber
-            gh release edit "$TAG" --title "Radar ${TAG}" --notes-file release-notes.md "${EDIT_FLAGS[@]}"
+            gh release edit "$TAG" --title "Radar ${TAG}" --notes-file release-notes.md --draft=false "${EDIT_FLAGS[@]}"
           else
             gh release create "$TAG" assets/*.tar.gz assets/*.zip assets/SHA256SUMS.txt \
               --title "Radar ${TAG}" \
               --notes-file release-notes.md \
               --verify-tag \
-              "${CREATE_FLAGS[@]}"
+              --draft
+            gh release edit "$TAG" --draft=false "${EDIT_FLAGS[@]}"
           fi
           rm -f release-notes.md
           echo "Published Radar ${TAG}"
