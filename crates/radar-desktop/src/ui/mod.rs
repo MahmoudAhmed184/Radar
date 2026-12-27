@@ -811,7 +811,10 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
             .avatar(if enabled { tile } else { tile.opacity(0.45) })
             .selected(s.platform_filters.contains(&plat))
             .status(platform_row_status(plat, st, k))
-            .on_select(move |app: &mut AppState, _| {
+            .on_select(move |app: &mut AppState, tx: &mut Tx| {
+                // Apply platform filtering instantaneously with zero Inbox row reflow/growth motion.
+                tx.settle();
+                tx.motion(Spring::NONE);
                 app.toggle_platform_filter(plat);
             })
             .build(k)

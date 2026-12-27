@@ -15,7 +15,8 @@ use radar_core::{
     TrackedSnapshot, TrackingState,
 };
 use rune::{
-    Cx, Direction, El, GrowthSpec, ScrollPos, ScrollSpec, Tx, col, el, icon, row, spacer, text,
+    Cx, Direction, El, GrowthSpec, ScrollPos, ScrollSpec, Spring, Tx, col, el, icon, row, spacer,
+    text,
 };
 use rune_kit::{
     Badge, BadgeVariant, Button, ButtonVariant, ControlSize, Divider, IconButton,
@@ -826,6 +827,7 @@ pub fn view(
         let build_indices = Arc::clone(&indices);
         let rows = col()
             .key("inbox-list")
+            .motion(Spring::NONE)
             .w_full()
             .min_w(0.0)
             .padding(8.0)
@@ -865,6 +867,7 @@ pub fn view(
             );
         col()
             .key("inbox-list-scroll")
+            .motion(Spring::NONE)
             .w_full()
             .grow(1.0)
             .min_w(0.0)
