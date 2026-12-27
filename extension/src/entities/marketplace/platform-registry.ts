@@ -70,8 +70,20 @@ function createBasePlatformAdapter(config: {
       if (queryFirst(doc, config.bodySelectors, true)) {
         return false;
       }
+      const loginLink = doc.querySelector(
+        'a[href="/login"], a[href$="/login"], a[href*="/login?"], a[href*="/signin"], a[href*="accounts.hsoub.com/login"]'
+      );
+      if (loginLink && isVisibleFormElement(loginLink)) {
+        return true;
+      }
+      for (const selector of config.alreadyBidSelectors) {
+        const node = doc.querySelector(selector);
+        if (node && isVisibleFormElement(node)) {
+          return false;
+        }
+      }
       const text = (doc.body?.textContent ?? '').toLowerCase();
-      return /تسجيل الدخول|sign in to continue|log in to continue/.test(text);
+      return /تسجيل\s+(?:ال)?دخول|sign in to continue|log in to continue/.test(text);
     },
     detectAlreadyBid(doc: Document): boolean {
       for (const selector of config.alreadyBidSelectors) {

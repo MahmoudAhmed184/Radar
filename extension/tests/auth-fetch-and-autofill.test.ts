@@ -1306,6 +1306,61 @@ describe('autofill_proposal adapters and pending store', () => {
           emptyDoc
         ).status
       ).toBe('form_not_found');
+
+      // Logged-out Nafezly project page renders `<a href="/login">` with "تسجيل دخول"
+      // (without definite article) and no offer form -> must report login_required, not form_not_found.
+      const loginLinkEl = new FakeInput('');
+      const nafezlyLoggedOutDoc = {
+        location: {
+          hostname: 'nafezly.com',
+          href: 'https://nafezly.com/project/60736',
+        },
+        querySelector: (sel: string) =>
+          sel.includes('a[href="/login"]') ? loginLinkEl : null,
+        querySelectorAll: () => [],
+        body: { textContent: 'تفاصيل المشروع تسجيل دخول' },
+      } as unknown as Document;
+      expect(
+        runAutofillInDocument(
+          {
+            id: 'a-nafezly-logged-out',
+            payload: {
+              platform: 'nafezly',
+              project_url: 'https://nafezly.com/project/60736',
+              body: 'Hi',
+              force_overwrite: false,
+            },
+          },
+          nafezlyLoggedOutDoc
+        ).status
+      ).toBe('login_required');
+
+      // Logged-in Nafezly page where user already bid and project mentions "تسجيل دخول"
+      // must NOT false-positive as login_required.
+      const nafezlyAlreadyBidDoc = {
+        location: {
+          hostname: 'nafezly.com',
+          href: 'https://nafezly.com/project/60737',
+        },
+        querySelector: (sel: string) =>
+          sel === '.offer-submitted' ? alreadyBidMarker : null,
+        querySelectorAll: () => [],
+        body: { textContent: 'مطلوب نظام تسجيل دخول للتطبيق' },
+      } as unknown as Document;
+      expect(
+        runAutofillInDocument(
+          {
+            id: 'a-nafezly-already-bid',
+            payload: {
+              platform: 'nafezly',
+              project_url: 'https://nafezly.com/project/60737',
+              body: 'Hi',
+              force_overwrite: false,
+            },
+          },
+          nafezlyAlreadyBidDoc
+        ).status
+      ).toBe('already_bid');
     } finally {
       (globalThis as any).HTMLElement = prevHtmlEl;
     }
