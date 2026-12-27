@@ -1,10 +1,10 @@
 use crate::ui::state::AppState;
 use crate::ui::theme::{
     filter_section_label, filter_segmented, filter_switch_card, meter_bar, platform_tile,
-    status_dot, stepper_bar, success_color,
+    status_dot, stepper_bar, still_kit, success_color,
 };
 use radar_core::{JobCategory, KeywordMode, Platform, ProjectTypeFilter};
-use rune::{Cursor, Direction, El, GridTrack, TextEdit, col, el, icon, row, spacer, text};
+use rune::{Cursor, Direction, El, GridTrack, Spring, TextEdit, col, el, icon, row, spacer, text};
 use rune_kit::{
     Badge, BadgeVariant, Button, ButtonVariant, ControlSize, Dialog, Divider, Field, IconButton,
     IconButtonVariant, Kit, ScrollBar, Switch, TextInput,
@@ -297,6 +297,7 @@ fn build_step_scope(s: &AppState, k: &Kit) -> El {
 
     col()
         .key("ff-scope-body")
+        .motion(Spring::NONE)
         .w_full()
         .gap(8.0)
         .child(
@@ -360,6 +361,8 @@ fn build_step_keywords(s: &AppState, k: &Kit) -> El {
     );
 
     col()
+        .key("ff-keywords-body")
+        .motion(Spring::NONE)
         .w_full()
         .gap(14.0)
         .child(
@@ -486,6 +489,8 @@ fn build_step_limits(s: &AppState, k: &Kit) -> El {
         .child(tags_row);
 
     col()
+        .key("ff-limits-body")
+        .motion(Spring::NONE)
         .w_full()
         .gap(14.0)
         .child(
@@ -552,17 +557,18 @@ pub fn build_dialog(s: &AppState, k: &Kit, win_w: f32, win_h: f32, layer: &mut V
         "Edit filter profile"
     };
 
+    let fk = still_kit(k);
     let active_toggle = row()
         .gap(8.0)
         .center_y()
-        .child(text("Active").font(k.ty.small).color(k.c.text_muted))
+        .child(text("Active").font(fk.ty.small).color(fk.c.text_muted))
         .child(
             Switch::new(s.draft.enabled)
                 .key("ff-enabled")
                 .label("Active")
                 .hide_label()
                 .on_toggle(|st: &mut AppState| st.draft.enabled = !st.draft.enabled)
-                .build(k),
+                .build(fk),
         );
 
     let header = col()
@@ -583,14 +589,14 @@ pub fn build_dialog(s: &AppState, k: &Kit, win_w: f32, win_h: f32, layer: &mut V
                         .gap(2.0)
                         .child(
                             text(title)
-                                .font(k.ty.body_medium)
-                                .color(k.c.text_base)
+                                .font(fk.ty.body_medium)
+                                .color(fk.c.text_base)
                                 .single_line(),
                         )
                         .child(
                             text("Match listings across your marketplaces in 3 quick steps.")
-                                .font(k.ty.small)
-                                .color(k.c.text_faint)
+                                .font(fk.ty.small)
+                                .color(fk.c.text_faint)
                                 .single_line(),
                         ),
                 )
@@ -601,27 +607,27 @@ pub fn build_dialog(s: &AppState, k: &Kit, win_w: f32, win_h: f32, layer: &mut V
                         .control_size(ControlSize::Regular)
                         .label("Close filter profile")
                         .on_press(|st: &mut AppState| st.close_filter_form())
-                        .build(k)
+                        .build(fk)
                         .key("ff-close-btn"),
                 ),
         )
         .child(stepper_bar(
             &WIZARD_STEPS,
             step,
-            k,
+            fk,
             |st: &mut AppState, i| st.set_filter_form_step(i),
         ));
 
     let step_body = match step {
-        0 => build_step_scope(s, k),
-        1 => build_step_keywords(s, k),
-        _ => build_step_limits(s, k),
+        0 => build_step_scope(s, fk),
+        1 => build_step_keywords(s, fk),
+        _ => build_step_limits(s, fk),
     };
 
     let match_color = if s.dry_run.matched_count > 0 {
-        success_color(k)
+        success_color(fk)
     } else {
-        k.c.icon_faint
+        fk.c.icon_faint
     };
     let mut footer = row()
         .w_full()
@@ -629,7 +635,8 @@ pub fn build_dialog(s: &AppState, k: &Kit, win_w: f32, win_h: f32, layer: &mut V
         .py(11.0)
         .gap(8.0)
         .center_y()
-        .fill(k.c.layer_01)
+        .fill(fk.c.layer_01)
+        .motion(Spring::NONE)
         .child(
             row()
                 .key("ff-match-indicator")
@@ -641,11 +648,11 @@ pub fn build_dialog(s: &AppState, k: &Kit, win_w: f32, win_h: f32, layer: &mut V
                         "{}/{} local jobs match",
                         s.dry_run.matched_count, s.dry_run.total_evaluated
                     ))
-                    .font(k.ty.caption().mono())
+                    .font(fk.ty.caption().mono())
                     .color(if s.dry_run.matched_count > 0 {
                         match_color
                     } else {
-                        k.c.text_faint
+                        fk.c.text_faint
                     }),
                 ),
         )
@@ -657,7 +664,7 @@ pub fn build_dialog(s: &AppState, k: &Kit, win_w: f32, win_h: f32, layer: &mut V
                 .variant(ButtonVariant::GhostMuted)
                 .control_size(ControlSize::Regular)
                 .on_press(|st: &mut AppState| st.close_filter_form())
-                .build(k)
+                .build(fk)
                 .key("ff-cancel-btn"),
         );
     } else {
@@ -666,7 +673,7 @@ pub fn build_dialog(s: &AppState, k: &Kit, win_w: f32, win_h: f32, layer: &mut V
                 .variant(ButtonVariant::GhostMuted)
                 .control_size(ControlSize::Regular)
                 .on_press(move |st: &mut AppState| st.set_filter_form_step(step - 1))
-                .build(k)
+                .build(fk)
                 .key("ff-back-btn"),
         );
     }
@@ -677,7 +684,7 @@ pub fn build_dialog(s: &AppState, k: &Kit, win_w: f32, win_h: f32, layer: &mut V
                 .variant(ButtonVariant::Neutral)
                 .control_size(ControlSize::Regular)
                 .on_press(|st: &mut AppState| st.save_draft_profile())
-                .build(k)
+                .build(fk)
                 .key("ff-save-btn"),
         );
     }
@@ -688,7 +695,7 @@ pub fn build_dialog(s: &AppState, k: &Kit, win_w: f32, win_h: f32, layer: &mut V
                 .variant(ButtonVariant::Contrast)
                 .control_size(ControlSize::Regular)
                 .on_press(move |st: &mut AppState| st.set_filter_form_step(step + 1))
-                .build(k)
+                .build(fk)
                 .key("ff-next-btn"),
         );
     } else {
@@ -697,7 +704,7 @@ pub fn build_dialog(s: &AppState, k: &Kit, win_w: f32, win_h: f32, layer: &mut V
                 .variant(ButtonVariant::Contrast)
                 .control_size(ControlSize::Regular)
                 .on_press(|st: &mut AppState| st.save_draft_profile())
-                .build(k)
+                .build(fk)
                 .key("ff-save-btn"),
         );
     }
@@ -710,10 +717,11 @@ pub fn build_dialog(s: &AppState, k: &Kit, win_w: f32, win_h: f32, layer: &mut V
         .min_w(0.0)
         .min_h(0.0)
         .child(header)
-        .child(Divider::horizontal().build(k))
+        .child(Divider::horizontal().build(fk))
         .child(
             col()
                 .key("ff-body-scroll")
+                .motion(Spring::NONE)
                 .w_full()
                 .grow(1.0)
                 .min_w(0.0)
@@ -721,10 +729,17 @@ pub fn build_dialog(s: &AppState, k: &Kit, win_w: f32, win_h: f32, layer: &mut V
                 .scroll(rune::ScrollSpec {
                     stick_bottom: false,
                 })
-                .child(el().w_full().min_w(0.0).px(18.0).py(10.0).child(step_body))
-                .scroll_bar(k),
+                .child(
+                    el().w_full()
+                        .min_w(0.0)
+                        .px(18.0)
+                        .py(10.0)
+                        .motion(Spring::NONE)
+                        .child(step_body),
+                )
+                .scroll_bar(fk),
         )
-        .child(Divider::horizontal().build(k))
+        .child(Divider::horizontal().build(fk))
         .child(footer);
 
     Dialog::new("filter-form", title)

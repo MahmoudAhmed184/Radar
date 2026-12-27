@@ -1,7 +1,7 @@
 use radar_core::{ApplyDecisionKind, ApplyDecisionRecord, HealthStatus, Platform, ThemeMode};
 use rune::{
-    Align, Color, Cursor, Direction, El, Icon, ScrollSpec, TextEdit, TextStyle, TrayIcon, Tx, col,
-    el, icon, row, spacer, text,
+    Align, Color, Cursor, Direction, El, Icon, ScrollSpec, Spring, TextEdit, TextStyle, TrayIcon,
+    Tx, col, el, icon, row, spacer, text,
 };
 use rune_kit::{
     Badge, BadgeVariant, Button, ButtonSkin, ButtonVariant, ControlSize, Dialog, DialogMetrics,
@@ -138,6 +138,23 @@ pub fn kit(dark: bool) -> &'static Kit {
             border_color: Some(base.c.border_base),
             ..DialogMetrics::kit(base)
         });
+        k
+    })
+}
+
+/// Returns a statically cached `Kit` with all control/disclosure/hover/press motion disabled,
+/// used where step switches and controls must snap with zero transition movement.
+pub fn still_kit(base: &Kit) -> &'static Kit {
+    static DARK: OnceLock<Kit> = OnceLock::new();
+    static LIGHT: OnceLock<Kit> = OnceLock::new();
+    let cell = if base.dark { &DARK } else { &LIGHT };
+    cell.get_or_init(|| {
+        let mut k = kit(base.dark).clone();
+        k.motion.control = Spring::NONE;
+        k.motion.overlay = Spring::NONE;
+        k.motion.disclosure = Spring::NONE;
+        k.motion.hover = None;
+        k.motion.press = None;
         k
     })
 }
@@ -1192,6 +1209,7 @@ pub fn stepper_bar<S: 'static>(
                         k.c.border_muted
                     },
                 )
+                .motion(Spring::NONE)
                 .on_press(move |st: &mut S| cb(st, i))
                 .child(badge)
                 .child(

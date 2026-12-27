@@ -23,7 +23,7 @@ use crate::ui::theme::{
 };
 use chrono::{DateTime, Utc};
 use radar_core::{HealthStatus, MonitoringMode, Platform};
-use rune::{Cx, El, Key, KeyEvent, Spring, Tx, col, el, row, spacer, text};
+use rune::{Anim, Cx, El, Key, KeyEvent, Spring, Tx, col, el, row, spacer, text};
 use rune_kit::shell::{
     PaneMotion, RowStatus, SIDEBAR, Sidebar, SidebarPeek, SidebarRow, SidebarSection,
     SidebarToggle, SplitView, WindowTitlebar,
@@ -815,6 +815,8 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
                 app.toggle_platform_filter(plat);
             })
             .build(k)
+            .motion(Spring::NONE)
+            .press_motion(Anim::INSTANT, Anim::INSTANT)
             .key(key);
         source_rows.push(if enabled { row_el } else { row_el.opacity(0.6) });
     }
