@@ -1,7 +1,8 @@
 {
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
   "extends": [
-    "config:recommended"
+    "config:recommended",
+    "helpers:pinGitHubActionDigests"
   ],
   "timezone": "Africa/Cairo",
   "schedule": [
@@ -174,17 +175,6 @@
         "github-actions",
         "major"
       ]
-    },
-    {
-      "description": "Exclude floating non-semver taiki-e/install-action tool refs (nextest, cargo-llvm-cov, cargo-deny) from version bumping",
-      "matchManagers": [
-        "github-actions"
-      ],
-      "matchPackageNames": [
-        "taiki-e/install-action"
-      ],
-      "matchCurrentValue": "/^(nextest|cargo-llvm-cov|cargo-deny)$/",
-      "enabled": false
     },
     {
       "description": "Track rust-toolchain.toml channel in its own PR via Renovate's built-in rust-toolchain manager (which also sets Cargo's rust constraint); keep Cargo.toml rust-version decoupled as an intentional MSRV and raise both together only when adopting newer compiler or std features.",
