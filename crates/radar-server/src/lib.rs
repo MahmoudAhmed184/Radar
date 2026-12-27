@@ -106,6 +106,11 @@ pub struct AppState {
     outage_grace: Mutex<HashSet<Platform>>,
     /// Single-flight lock protecting `POST /backup/export` until temp snapshot cleanup finishes (#28).
     pub backup_lock: Arc<tokio::sync::Mutex<()>>,
+    /// Shutdown signal observed by long-lived handlers such as `/events` SSE streams so
+    /// `axum::serve(...).with_graceful_shutdown(...)` terminates promptly (#98).
+    shutdown_rx: watch::Receiver<bool>,
+    /// Keeps the default shutdown channel open when `with_shutdown` is not called.
+    _default_shutdown_tx: Option<watch::Sender<bool>>,
 }
 
 impl AppState {
@@ -115,6 +120,7 @@ impl AppState {
         clock: Arc<dyn Clock>,
     ) -> Self {
         let (events_tx, _) = broadcast::channel(512);
+        let (default_shutdown_tx, shutdown_rx) = watch::channel(false);
         Self {
             store,
             events_tx,
@@ -124,11 +130,19 @@ impl AppState {
             browser_fallback: None,
             outage_grace: Mutex::new(HashSet::new()),
             backup_lock: Arc::new(tokio::sync::Mutex::new(())),
+            shutdown_rx,
+            _default_shutdown_tx: Some(default_shutdown_tx),
         }
     }
 
     pub fn with_moli_gate(mut self, gate: PriorityGate) -> Self {
         self.moli_gate = gate;
+        self
+    }
+
+    pub fn with_shutdown(mut self, shutdown_rx: watch::Receiver<bool>) -> Self {
+        self.shutdown_rx = shutdown_rx;
+        self._default_shutdown_tx = None;
         self
     }
 
@@ -634,7 +648,11 @@ async fn sse_events(
         .and_then(|s| s.trim().parse::<i64>().ok());
     // Subscribe BEFORE replaying so live events emitted during catch-up are never lost.
     let mut rx = state.events_tx.subscribe();
+    let mut shutdown_rx = state.shutdown_rx.clone();
     let s = stream! {
+        if *shutdown_rx.borrow_and_update() {
+            return;
+        }
         let mut replayed_max_tracked_seq: i64 = 0;
 
         if let Some(since_seq) = last_event_id {
@@ -653,6 +671,9 @@ async fn sse_events(
                             })
                             .unwrap_or_default();
                         for ev in events {
+                            if *shutdown_rx.borrow() {
+                                return;
+                            }
                             let seq_id = ev.event_seq_id;
                             replayed_max_tracked_seq = replayed_max_tracked_seq.max(seq_id);
                             if let Some(tracked) =
@@ -688,48 +709,61 @@ async fn sse_events(
         }
 
         loop {
-            match rx.recv().await {
-                Ok(event) => {
-                    let sse_ev = match &event {
-                        ServerEvent::Job { job } => {
-                            let Ok(json) = serde_json::to_string(&event) else { continue };
-                            Event::default()
-                                .event("job")
-                                .id(job.seq_id.to_string())
-                                .data(json)
-                        }
-                        ServerEvent::Health { .. } => {
-                            let Ok(json) = serde_json::to_string(&event) else { continue };
-                            Event::default().event("health").data(json)
-                        }
-                        ServerEvent::Config { .. } => {
-                            let Ok(json) = serde_json::to_string(&event) else { continue };
-                            Event::default().event("config").data(json)
-                        }
-                        ServerEvent::Tracked { event: ev_opt, .. } => {
-                            if let Some(ev) = ev_opt
-                                && ev.event_seq_id > 0
-                                && ev.event_seq_id <= replayed_max_tracked_seq
-                            {
-                                continue;
-                            }
-                            let Ok(json) = serde_json::to_string(&event) else { continue };
-                            let builder = Event::default().event("tracked").data(json);
-                            if let Some(ev) = ev_opt && ev.event_seq_id > 0 {
-                                builder.id(ev.event_seq_id.to_string())
-                            } else {
-                                builder
-                            }
-                        }
-                    };
-                    yield Ok(sse_ev);
+            if *shutdown_rx.borrow() {
+                break;
+            }
+            tokio::select! {
+                biased;
+                res = shutdown_rx.changed() => {
+                    if res.is_err() || *shutdown_rx.borrow() {
+                        break;
+                    }
                 }
-                Err(broadcast::error::RecvError::Lagged(skipped)) => {
-                    warn!(skipped, "SSE subscriber lagged; client should catch up via /jobs?since_seq and /tracked/events?since_seq");
-                    continue;
-                }
-                Err(broadcast::error::RecvError::Closed) => {
-                    break;
+                recv = rx.recv() => {
+                    match recv {
+                        Ok(event) => {
+                            let sse_ev = match &event {
+                                ServerEvent::Job { job } => {
+                                    let Ok(json) = serde_json::to_string(&event) else { continue };
+                                    Event::default()
+                                        .event("job")
+                                        .id(job.seq_id.to_string())
+                                        .data(json)
+                                }
+                                ServerEvent::Health { .. } => {
+                                    let Ok(json) = serde_json::to_string(&event) else { continue };
+                                    Event::default().event("health").data(json)
+                                }
+                                ServerEvent::Config { .. } => {
+                                    let Ok(json) = serde_json::to_string(&event) else { continue };
+                                    Event::default().event("config").data(json)
+                                }
+                                ServerEvent::Tracked { event: ev_opt, .. } => {
+                                    if let Some(ev) = ev_opt
+                                        && ev.event_seq_id > 0
+                                        && ev.event_seq_id <= replayed_max_tracked_seq
+                                    {
+                                        continue;
+                                    }
+                                    let Ok(json) = serde_json::to_string(&event) else { continue };
+                                    let builder = Event::default().event("tracked").data(json);
+                                    if let Some(ev) = ev_opt && ev.event_seq_id > 0 {
+                                        builder.id(ev.event_seq_id.to_string())
+                                    } else {
+                                        builder
+                                    }
+                                }
+                            };
+                            yield Ok(sse_ev);
+                        }
+                        Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                            warn!(skipped, "SSE subscriber lagged; client should catch up via /jobs?since_seq and /tracked/events?since_seq");
+                            continue;
+                        }
+                        Err(broadcast::error::RecvError::Closed) => {
+                            break;
+                        }
+                    }
                 }
             }
         }

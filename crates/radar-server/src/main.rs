@@ -69,13 +69,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let transport =
         Arc::new(WreqTransport::chrome_default()?.with_browser_fallback(browser_fallback.clone()));
     let clock = Arc::new(SystemClock);
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let state = Arc::new(
         AppState::new(store, transport, clock)
             .with_moli_gate(moli_gate)
-            .with_browser_fallback(browser_fallback),
+            .with_browser_fallback(browser_fallback)
+            .with_shutdown(shutdown_rx.clone()),
     );
 
-    let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let mut handles = spawn_scraper_loops(Arc::clone(&state), shutdown_rx.clone());
     handles.push(spawn_tracking_loop(Arc::clone(&state), shutdown_rx));
 
@@ -86,8 +87,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let router = build_router(state);
     axum::serve(listener, router)
         .with_graceful_shutdown(async move {
-            let _ = tokio::signal::ctrl_c().await;
-            info!("shutdown signal received");
+            shutdown_signal().await;
             let _ = shutdown_tx.send(true);
         })
         .await?;
@@ -97,4 +97,41 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     Ok(())
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        match tokio::signal::ctrl_c().await {
+            Ok(()) => {}
+            Err(err) => {
+                error!(error = %err, "failed to install SIGINT handler");
+                std::future::pending::<()>().await;
+            }
+        }
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut sigterm) => {
+                sigterm.recv().await;
+            }
+            Err(err) => {
+                error!(error = %err, "failed to install SIGTERM handler");
+                std::future::pending::<()>().await;
+            }
+        }
+    };
+
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        () = ctrl_c => {
+            info!(signal = "SIGINT", "shutdown signal received");
+        }
+        () = terminate => {
+            info!(signal = "SIGTERM", "shutdown signal received");
+        }
+    }
 }
