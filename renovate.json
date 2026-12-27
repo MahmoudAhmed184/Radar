@@ -1,0 +1,207 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": [
+    "config:recommended"
+  ],
+  "timezone": "Africa/Cairo",
+  "schedule": [
+    "before 6am on monday"
+  ],
+  "enabledManagers": [
+    "cargo",
+    "npm",
+    "github-actions",
+    "rust-toolchain"
+  ],
+  "dependencyDashboard": {
+    "enabled": true,
+    "title": "Dependency Dashboard"
+  },
+  "automerge": false,
+  "prConcurrentLimit": 4,
+  "prHourlyLimit": 2,
+  "rebaseWhen": "conflicted",
+  "minimumReleaseAge": "3 days",
+  "labels": [
+    "dependencies"
+  ],
+  "vulnerabilityAlerts": {
+    "enabled": true,
+    "minimumReleaseAge": null,
+    "internalChecksFilter": "none",
+    "schedule": [
+      "at any time"
+    ],
+    "dependencyDashboardApproval": false,
+    "labels": [
+      "dependencies",
+      "security"
+    ]
+  },
+  "lockFileMaintenance": {
+    "enabled": false
+  },
+  "packageRules": [
+    {
+      "description": "Group non-major crates.io updates into one weekly PR and regenerate Cargo.lock",
+      "matchManagers": [
+        "cargo"
+      ],
+      "matchDatasources": [
+        "crate"
+      ],
+      "matchUpdateTypes": [
+        "minor",
+        "patch"
+      ],
+      "groupName": "crates.io dependencies (non-major)",
+      "groupSlug": "cargo-crates-non-major",
+      "labels": [
+        "dependencies",
+        "cargo"
+      ]
+    },
+    {
+      "description": "Keep major crates.io upgrades separate and triggerable from the Dependency Dashboard",
+      "matchManagers": [
+        "cargo"
+      ],
+      "matchDatasources": [
+        "crate"
+      ],
+      "matchUpdateTypes": [
+        "major"
+      ],
+      "groupName": null,
+      "dependencyDashboardApproval": true,
+      "labels": [
+        "dependencies",
+        "cargo",
+        "major"
+      ]
+    },
+    {
+      "description": "Group all pinned anomalyco/rune git revision dependencies (rune, rune-kit, rune-theme-opencode, rune-notify, and any future Rune crates) into one atomic dashboard-approved PR separate from crates.io updates. Uses Renovate's built-in cargo git-refs manager (HEAD -> refs/heads/dev) so Cargo.lock is regenerated automatically without duplicate customManagers entries.",
+      "matchManagers": [
+        "cargo"
+      ],
+      "matchDatasources": [
+        "git-refs"
+      ],
+      "matchPackageNames": [
+        "https://github.com/anomalyco/rune"
+      ],
+      "groupName": "anomalyco/rune",
+      "groupSlug": "anomalyco-rune",
+      "separateMajorMinor": false,
+      "minimumReleaseAge": null,
+      "dependencyDashboardApproval": true,
+      "schedule": [
+        "at any time"
+      ],
+      "labels": [
+        "dependencies",
+        "rune"
+      ]
+    },
+    {
+      "description": "Group non-major companion extension updates (wxt, typescript, vitest, and packageManager pnpm) into one weekly PR and regenerate extension/pnpm-lock.yaml",
+      "matchManagers": [
+        "npm"
+      ],
+      "matchFileNames": [
+        "extension/package.json"
+      ],
+      "matchUpdateTypes": [
+        "minor",
+        "patch"
+      ],
+      "groupName": "extension dependencies (non-major)",
+      "groupSlug": "extension-non-major",
+      "labels": [
+        "dependencies",
+        "extension"
+      ]
+    },
+    {
+      "description": "Keep major companion extension upgrades separate and triggerable from the Dependency Dashboard",
+      "matchManagers": [
+        "npm"
+      ],
+      "matchFileNames": [
+        "extension/package.json"
+      ],
+      "matchUpdateTypes": [
+        "major"
+      ],
+      "groupName": null,
+      "dependencyDashboardApproval": true,
+      "labels": [
+        "dependencies",
+        "extension",
+        "major"
+      ]
+    },
+    {
+      "description": "Group non-major GitHub Actions updates across .github/workflows/*.yml into one weekly PR",
+      "matchManagers": [
+        "github-actions"
+      ],
+      "matchUpdateTypes": [
+        "minor",
+        "patch",
+        "digest"
+      ],
+      "groupName": "GitHub Actions (non-major)",
+      "groupSlug": "github-actions-non-major",
+      "labels": [
+        "dependencies",
+        "github-actions"
+      ]
+    },
+    {
+      "description": "Keep major GitHub Actions upgrades separate and triggerable from the Dependency Dashboard",
+      "matchManagers": [
+        "github-actions"
+      ],
+      "matchUpdateTypes": [
+        "major"
+      ],
+      "groupName": null,
+      "dependencyDashboardApproval": true,
+      "labels": [
+        "dependencies",
+        "github-actions",
+        "major"
+      ]
+    },
+    {
+      "description": "Exclude floating non-semver taiki-e/install-action tool refs (nextest, cargo-llvm-cov, cargo-deny) from version bumping",
+      "matchManagers": [
+        "github-actions"
+      ],
+      "matchPackageNames": [
+        "taiki-e/install-action"
+      ],
+      "matchCurrentValue": "/^(nextest|cargo-llvm-cov|cargo-deny)$/",
+      "enabled": false
+    },
+    {
+      "description": "Track rust-toolchain.toml channel in its own PR via Renovate's built-in rust-toolchain manager (which also sets Cargo's rust constraint); keep Cargo.toml rust-version decoupled as an intentional MSRV and raise both together only when adopting newer compiler or std features.",
+      "matchManagers": [
+        "rust-toolchain"
+      ],
+      "matchDepTypes": [
+        "toolchain"
+      ],
+      "rangeStrategy": "pin",
+      "groupName": "Rust toolchain",
+      "groupSlug": "rust-toolchain",
+      "separateMajorMinor": false,
+      "labels": [
+        "dependencies",
+        "rust-toolchain"
+      ]
+    }
+  ]
+}
