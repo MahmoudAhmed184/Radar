@@ -1,7 +1,8 @@
 use chrono::Utc;
 use radar_core::{
     HealthWarning, HttpRequest, HttpResponse, HttpTransport, JobSource, NotificationDispatchMode,
-    NotificationTraySink, Platform, ScrapedJob, SystemClock, TransportError,
+    NotificationTraySink, Platform, ProposalStatus, ProposalSyncOutcome, ProposalSyncPayload,
+    ScrapedJob, SyncedProposal, SystemClock, TransportError,
 };
 use radar_desktop::DesktopEngine;
 use radar_desktop::ui::state::{
@@ -10,7 +11,7 @@ use radar_desktop::ui::state::{
 use radar_desktop::ui::unsaved::{DirtyEditor, PendingAction};
 use radar_desktop::ui::{poll, view};
 use radar_storage::DesktopStore;
-use rune::{Env, Runtime, TextEdit};
+use rune::{Env, QuitReason, QuitResponse, Runtime, TextEdit};
 use std::future::Future;
 use std::pin::Pin;
 use std::process::Command;
@@ -501,5 +502,106 @@ fn private_notes_debounce_600ms_blur_switch_and_failed_flush_retry() {
             .notes
             .as_deref(),
         Some("Must not lose this")
+    );
+}
+
+#[test]
+fn close_to_tray_and_session_end_flush_job_and_proposal_notes_to_sqlite() {
+    let (_dir, db_path, _rt, mut state, j1, _j2) = setup_engine_with_two_jobs();
+    let store = DesktopStore::open(&db_path).unwrap();
+    store
+        .ingest_synced_proposals(&ProposalSyncPayload {
+            platform: Platform::Mostaql,
+            proposals: vec![SyncedProposal {
+                external_bid_id: Some("bid-9001".into()),
+                external_job_id: Some("unrelated-job-999".into()),
+                project_title: Some("Independent Proposal".into()),
+                project_url: Some("https://mostaql.com/project/999".into()),
+                status: ProposalStatus::Pending,
+                raw_status: Some("قيد الانتظار".into()),
+                bid_amount: Some(400.0),
+                currency: Some("USD".into()),
+                duration_days: Some(7),
+                body: Some("Proposal body".into()),
+                submitted_at: Some(Utc::now()),
+            }],
+            quota: None,
+            outcome: ProposalSyncOutcome::Full,
+            quota_warning: None,
+        })
+        .unwrap();
+    let prop_id = store.list_proposals(true).unwrap()[0].id;
+    state.reload_from_store();
+    state.selected_job_id = Some(j1);
+    state.sync_note_editor_for_selection();
+    state.selected_sent_id = Some(prop_id);
+    state.sync_proposal_note_editor_for_selection();
+
+    // 1. Close-to-tray (`on_window_closed`) flushes both job and proposal debounced notes.
+    state.window_open = true;
+    state.note_editor = TextEdit::new("Job note flushed on tray close");
+    state.on_note_editor_changed();
+    state.proposal_note_editor = TextEdit::new("Proposal note flushed on tray close");
+    state.on_proposal_note_editor_changed();
+    assert_eq!(state.note_save_state, NoteSaveState::Unsaved);
+    assert_eq!(state.proposal_note_save_state, NoteSaveState::Unsaved);
+
+    state.on_window_closed();
+    assert!(!state.window_open);
+    assert_eq!(state.note_save_state, NoteSaveState::Saved);
+    assert_eq!(state.proposal_note_save_state, NoteSaveState::Saved);
+    let jobs_after_close = store
+        .list_jobs(radar_storage::JobListFilter::AllVisible, None, 20)
+        .unwrap();
+    assert_eq!(
+        jobs_after_close
+            .iter()
+            .find(|j| j.id == j1)
+            .unwrap()
+            .notes
+            .as_deref(),
+        Some("Job note flushed on tray close")
+    );
+    let props_after_close = store.list_proposals(true).unwrap();
+    assert_eq!(
+        props_after_close
+            .iter()
+            .find(|p| p.id == prop_id)
+            .unwrap()
+            .notes
+            .as_deref(),
+        Some("Proposal note flushed on tray close")
+    );
+
+    // 2. `QuitReason::SessionEnd` flushes both job and proposal debounced notes and quits.
+    state.note_editor = TextEdit::new("Job note flushed on session end");
+    state.on_note_editor_changed();
+    state.proposal_note_editor = TextEdit::new("Proposal note flushed on session end");
+    state.on_proposal_note_editor_changed();
+    assert_eq!(
+        state.handle_quit_request(QuitReason::SessionEnd),
+        QuitResponse::Quit
+    );
+    let jobs_after_session = store
+        .list_jobs(radar_storage::JobListFilter::AllVisible, None, 20)
+        .unwrap();
+    assert_eq!(
+        jobs_after_session
+            .iter()
+            .find(|j| j.id == j1)
+            .unwrap()
+            .notes
+            .as_deref(),
+        Some("Job note flushed on session end")
+    );
+    let props_after_session = store.list_proposals(true).unwrap();
+    assert_eq!(
+        props_after_session
+            .iter()
+            .find(|p| p.id == prop_id)
+            .unwrap()
+            .notes
+            .as_deref(),
+        Some("Proposal note flushed on session end")
     );
 }

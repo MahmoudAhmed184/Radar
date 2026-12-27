@@ -33,15 +33,7 @@ fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
 }
 
 fn on_quit_request(s: &mut AppState, reason: QuitReason, _: &mut Tx) -> QuitResponse {
-    if reason == QuitReason::SessionEnd {
-        let _ = s.flush_active_note();
-        return QuitResponse::Quit;
-    }
-    if s.prepare_quit() {
-        QuitResponse::Quit
-    } else {
-        QuitResponse::Defer
-    }
+    s.handle_quit_request(reason)
 }
 
 fn default_db_path() -> PathBuf {
@@ -945,7 +937,7 @@ fn main() {
         .release_gpu_when_closed()
         .release_gpu_when_minimized(std::time::Duration::from_secs(30))
         .on_close(|s: &mut AppState, _| {
-            s.window_open = false;
+            s.on_window_closed();
             tracing::info!("window closed to tray; GPU context released");
         })
         .on_quit_request_with_reason(on_quit_request);

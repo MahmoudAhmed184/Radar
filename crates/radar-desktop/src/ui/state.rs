@@ -1889,6 +1889,13 @@ impl AppState {
         }
     }
 
+    /// Flushes active job and proposal note buffers before hiding the window to the system tray.
+    pub fn on_window_closed(&mut self) {
+        let _ = self.flush_active_note();
+        let _ = self.flush_active_proposal_note();
+        self.window_open = false;
+    }
+
     fn reload_domains(&mut self, domains: u8, flush_pending: bool) {
         let Some(engine) = self.engine.clone() else {
             return;
@@ -2386,6 +2393,21 @@ impl AppState {
         self.auto_save_settings_on_leave();
         self.settings_tab = tab;
         self.settings_open = true;
+    }
+
+    /// Handles a window/session quit request, flushing both note buffers on `SessionEnd`
+    /// and running the full interactive quit guard otherwise.
+    pub fn handle_quit_request(&mut self, reason: rune::QuitReason) -> rune::QuitResponse {
+        if reason == rune::QuitReason::SessionEnd {
+            let _ = self.flush_active_note();
+            let _ = self.flush_active_proposal_note();
+            return rune::QuitResponse::Quit;
+        }
+        if self.prepare_quit() {
+            rune::QuitResponse::Quit
+        } else {
+            rune::QuitResponse::Defer
+        }
     }
 
     /// Validates `#30` note flush and auto-saves any dirty Settings state before quitting Radar.
