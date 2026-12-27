@@ -266,14 +266,12 @@ impl AppState {
         let (default_sys, default_tpl) = self.default_system_and_template_ids();
 
         let default_persona_id = self.default_persona().map(|p| p.id.clone());
-        let normalize_composer_mode = |draft_mode: Option<ExecutionMode>| {
-            match draft_mode
-                .filter(|m| *m != ExecutionMode::Prefill)
-                .unwrap_or(self.ai_settings.default_execution_mode)
-            {
-                ExecutionMode::DirectApi => ExecutionMode::DirectApi,
-                ExecutionMode::WebBridge | ExecutionMode::Prefill => ExecutionMode::WebBridge,
-            }
+        let normalize_composer_mode = |draft_mode: Option<ExecutionMode>| match draft_mode
+            .filter(|m| *m != ExecutionMode::Prefill)
+            .unwrap_or(self.ai_settings.default_execution_mode)
+        {
+            ExecutionMode::DirectApi => ExecutionMode::DirectApi,
+            ExecutionMode::WebBridge | ExecutionMode::Prefill => ExecutionMode::WebBridge,
         };
         let (mode, bridge_target, sys_id, tpl_id, persona_id, body_text, style_ids) =
             if let Some(ref d) = draft {
