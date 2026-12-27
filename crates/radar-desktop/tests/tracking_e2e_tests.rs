@@ -81,6 +81,7 @@ fn sample_job(id: &str, now: DateTime<Utc>) -> ScrapedJob {
         category: None,
         skills: vec![],
         offers_count: Some(2),
+        offers_count_is_lower_bound: false,
         project_type: None,
         renew_every: None,
         renew_raw: None,
@@ -93,6 +94,14 @@ fn sample_job(id: &str, now: DateTime<Utc>) -> ScrapedJob {
             ..ClientMetrics::default()
         }
         .to_json_if_non_empty(),
+        attachments_json: None,
+        last_activity_at: None,
+        agreed_price: None,
+        agreed_duration_days: None,
+        views_count: None,
+        work_started_at: None,
+        completed_at: None,
+        category_id: None,
         posted_at: Some(now),
         posted_raw: None,
         scraped_at: now,

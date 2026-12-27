@@ -1267,6 +1267,7 @@ impl AppState {
                     category: Some("برمجة، تطوير المواقع والتطبيقات".into()),
                     skills: vec!["Rust".into(), "TypeScript".into(), "Browser Extension".into()],
                     offers_count: Some(3),
+                    offers_count_is_lower_bound: false,
                     project_type: Some(ProjectType::Fixed),
                     renew_every: None,
                     renew_raw: None,
@@ -1274,6 +1275,14 @@ impl AppState {
                     duration_days: Some(15),
                     project_status: None,
                     client_metrics_json: None,
+                    attachments_json: None,
+                    last_activity_at: None,
+                    agreed_price: None,
+                    agreed_duration_days: None,
+                    views_count: None,
+                    work_started_at: None,
+                    completed_at: None,
+                    category_id: None,
                     posted_at: Some(now - Duration::minutes(18)),
                     posted_raw: Some("18 min ago".into()),
                     scraped_at: now - Duration::minutes(1),
@@ -1308,6 +1317,7 @@ impl AppState {
                     category: Some("community_requests".into()),
                     skills: vec!["SQL".into(), "PostgreSQL".into()],
                     offers_count: Some(8),
+                    offers_count_is_lower_bound: false,
                     project_type: None,
                     renew_every: None,
                     renew_raw: None,
@@ -1315,6 +1325,14 @@ impl AppState {
                     duration_days: None,
                     project_status: None,
                     client_metrics_json: None,
+                    attachments_json: None,
+                    last_activity_at: None,
+                    agreed_price: None,
+                    agreed_duration_days: None,
+                    views_count: None,
+                    work_started_at: None,
+                    completed_at: None,
+                    category_id: None,
                     posted_at: Some(now - Duration::hours(1)),
                     posted_raw: Some("1 hr ago".into()),
                     scraped_at: now - Duration::minutes(12),
@@ -1349,6 +1367,7 @@ impl AppState {
                     category: Some("برمجة، تطوير المواقع والتطبيقات".into()),
                     skills: vec!["TypeScript".into(), "REST API".into()],
                     offers_count: Some(5),
+                    offers_count_is_lower_bound: false,
                     project_type: None,
                     renew_every: None,
                     renew_raw: None,
@@ -1356,6 +1375,14 @@ impl AppState {
                     duration_days: None,
                     project_status: None,
                     client_metrics_json: None,
+                    attachments_json: None,
+                    last_activity_at: None,
+                    agreed_price: None,
+                    agreed_duration_days: None,
+                    views_count: None,
+                    work_started_at: None,
+                    completed_at: None,
+                    category_id: None,
                     posted_at: Some(now - Duration::hours(3)),
                     posted_raw: Some("3 hr ago".into()),
                     scraped_at: now - Duration::minutes(35),
@@ -1390,6 +1417,7 @@ impl AppState {
                     category: Some("كتابة, صناعة محتوي, ترجمة و لغات".into()),
                     skills: vec!["Translation".into(), "German".into()],
                     offers_count: Some(22),
+                    offers_count_is_lower_bound: false,
                     project_type: None,
                     renew_every: None,
                     renew_raw: None,
@@ -1397,6 +1425,14 @@ impl AppState {
                     duration_days: None,
                     project_status: None,
                     client_metrics_json: None,
+                    attachments_json: None,
+                    last_activity_at: None,
+                    agreed_price: None,
+                    agreed_duration_days: None,
+                    views_count: None,
+                    work_started_at: None,
+                    completed_at: None,
+                    category_id: None,
                     posted_at: Some(now - Duration::days(2)),
                     posted_raw: Some("2 days ago".into()),
                     scraped_at: now - Duration::hours(4),
@@ -3924,8 +3960,14 @@ impl AppState {
                 let budget = crate::ui::inbox::format_budget_short(job);
                 let offers = job
                     .job
-                    .offers_count
-                    .map(|n| format!("{n} offers"))
+                    .offers_count_label()
+                    .map(|lbl| {
+                        if lbl == "1" {
+                            "1 offer".to_string()
+                        } else {
+                            format!("{lbl} offers")
+                        }
+                    })
                     .unwrap_or_else(|| "—".to_string());
                 let hire = job
                     .job
@@ -6016,6 +6058,7 @@ impl AppState {
                     category: Some(cat.to_string()),
                     skills: skills.iter().map(|s| (*s).to_string()).collect(),
                     offers_count: Some((idx % 12) as u32 + 1),
+                    offers_count_is_lower_bound: false,
                     project_type: Some(ProjectType::Fixed),
                     renew_every: None,
                     renew_raw: None,
@@ -6023,6 +6066,14 @@ impl AppState {
                     duration_days: None,
                     project_status: None,
                     client_metrics_json: None,
+                    attachments_json: None,
+                    last_activity_at: None,
+                    agreed_price: None,
+                    agreed_duration_days: None,
+                    views_count: None,
+                    work_started_at: None,
+                    completed_at: None,
+                    category_id: None,
                     posted_at: Some(ts),
                     posted_raw: None,
                     scraped_at: ts,
