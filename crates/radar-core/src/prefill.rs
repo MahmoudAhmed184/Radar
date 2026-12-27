@@ -173,20 +173,21 @@ fn compute_bid_usd(
         return (None, Some(BidSkipReason::NonUsd));
     }
 
-    let Some(budget_min) = job.budget_min.filter(|v| v.is_finite()) else {
-        return (None, Some(BidSkipReason::MissingBudget));
+    let budget_min = job.budget_min.filter(|v| v.is_finite());
+    let budget_max = job.budget_max.filter(|v| v.is_finite());
+    let (effective_min, effective_max) = match (budget_min, budget_max) {
+        (Some(min_val), Some(max_val)) => (min_val, max_val),
+        (Some(min_val), None) => (min_val, min_val),
+        (None, Some(max_val)) => (max_val, max_val),
+        (None, None) => return (None, Some(BidSkipReason::MissingBudget)),
     };
     if currency_norm.is_none() {
         return (None, Some(BidSkipReason::NonUsd));
     }
-    if budget_min <= 0.0 {
+    if effective_min <= 0.0 {
         return (None, Some(BidSkipReason::NonPositive));
     }
-
-    let budget_max = job.budget_max.filter(|v| v.is_finite());
-    if let Some(max_val) = budget_max
-        && max_val < budget_min
-    {
+    if effective_max < effective_min {
         return (None, Some(BidSkipReason::InvertedBounds));
     }
 
@@ -201,12 +202,11 @@ fn compute_bid_usd(
     // Scale USD bounds to integer cents so fractional inputs (e.g. 100.50) stay exact.
     // Guard against extreme magnitudes that would overflow i64 during cent scaling.
     const MAX_USD: f64 = 1.0e12;
-    let effective_max = budget_max.unwrap_or(budget_min);
-    if budget_min > MAX_USD || effective_max > MAX_USD {
+    if effective_min > MAX_USD || effective_max > MAX_USD {
         return (None, Some(BidSkipReason::MissingBudget));
     }
 
-    let min_cents = (budget_min * 100.0).round() as i128;
+    let min_cents = (effective_min * 100.0).round() as i128;
     let max_cents = (effective_max * 100.0).round() as i128;
     let pct = i128::from(price_position_pct);
     // Exact half-up rounding to whole USD from USD * 10_000.
@@ -790,6 +790,115 @@ mod tests {
                 no_limits,
                 Some(300),
                 None,
+            ),
+            // Max-only budgets mirror min-only handling across pct, clamping, and skip reasons
+            (
+                None,
+                Some(250.0),
+                Some("USD"),
+                0,
+                no_limits,
+                Some(250),
+                None,
+            ),
+            (
+                None,
+                Some(250.0),
+                Some("USD"),
+                50,
+                no_limits,
+                Some(250),
+                None,
+            ),
+            (
+                None,
+                Some(250.0),
+                Some("USD"),
+                100,
+                no_limits,
+                Some(250),
+                None,
+            ),
+            (
+                None,
+                Some(100.5),
+                Some("USD"),
+                0,
+                no_limits,
+                Some(101),
+                None,
+            ),
+            (
+                None,
+                Some(100.0),
+                Some("USD"),
+                0,
+                range_limits,
+                Some(150),
+                None,
+            ),
+            (
+                None,
+                Some(600.0),
+                Some("USD"),
+                100,
+                range_limits,
+                Some(400),
+                None,
+            ),
+            (
+                None,
+                Some(250.0),
+                Some("EUR"),
+                50,
+                no_limits,
+                None,
+                Some(BidSkipReason::NonUsd),
+            ),
+            (
+                None,
+                Some(250.0),
+                None,
+                50,
+                no_limits,
+                None,
+                Some(BidSkipReason::NonUsd),
+            ),
+            (
+                None,
+                Some(0.0),
+                Some("USD"),
+                50,
+                no_limits,
+                None,
+                Some(BidSkipReason::NonPositive),
+            ),
+            (
+                None,
+                Some(-50.0),
+                Some("USD"),
+                50,
+                no_limits,
+                None,
+                Some(BidSkipReason::NonPositive),
+            ),
+            (
+                None,
+                Some(f64::NAN),
+                Some("USD"),
+                50,
+                no_limits,
+                None,
+                Some(BidSkipReason::MissingBudget),
+            ),
+            (
+                None,
+                Some(250.0),
+                Some("USD"),
+                50,
+                bad_limits,
+                None,
+                Some(BidSkipReason::InvalidFormBudgetRange),
             ),
             // Clamping and skip reasons
             (
