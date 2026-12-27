@@ -52,15 +52,13 @@ pub fn handle_shortcut_key(s: &mut AppState, ev: &KeyEvent) -> bool {
     if ev.mods.ctrl || ev.mods.alt || ev.mods.cmd || ev.mods.logo {
         return false;
     }
+    let in_job_view = matches!(
+        s.sidebar_view,
+        SidebarView::Inbox | SidebarView::Bookmarked | SidebarView::Tracked
+    );
     match &ev.key {
         Key::Text(ch) if ch.eq_ignore_ascii_case("a") => {
-            if ev.mods.shift {
-                return false;
-            }
-            if !matches!(
-                s.sidebar_view,
-                SidebarView::Inbox | SidebarView::Bookmarked | SidebarView::Tracked
-            ) {
+            if ev.mods.shift || !in_job_view {
                 return false;
             }
             if let Some(id) = s.selected_job_id {
@@ -70,14 +68,23 @@ pub fn handle_shortcut_key(s: &mut AppState, ev: &KeyEvent) -> bool {
             false
         }
         Key::Text(ch) if ch.eq_ignore_ascii_case("j") => {
+            if !in_job_view {
+                return false;
+            }
             s.move_selection(1);
             true
         }
         Key::Text(ch) if ch.eq_ignore_ascii_case("k") => {
+            if !in_job_view {
+                return false;
+            }
             s.move_selection(-1);
             true
         }
         Key::Text(ch) if ch.eq_ignore_ascii_case("b") => {
+            if !in_job_view {
+                return false;
+            }
             if let Some(id) = s.selected_job_id {
                 s.toggle_job_bookmarked(id);
                 return true;
@@ -86,7 +93,7 @@ pub fn handle_shortcut_key(s: &mut AppState, ev: &KeyEvent) -> bool {
         }
         Key::Text(ch) if ch.eq_ignore_ascii_case("t") => {
             // Ignore `T` when Shift is held or no job is selected (#18).
-            if ev.mods.shift {
+            if ev.mods.shift || !in_job_view {
                 return false;
             }
             if let Some(id) = s.selected_job_id {
@@ -96,6 +103,9 @@ pub fn handle_shortcut_key(s: &mut AppState, ev: &KeyEvent) -> bool {
             false
         }
         Key::Text(ch) if ch.eq_ignore_ascii_case("o") => {
+            if !in_job_view {
+                return false;
+            }
             s.open_selected_job();
             true
         }

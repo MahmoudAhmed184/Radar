@@ -2138,6 +2138,7 @@ impl AppState {
     pub fn should_block_single_key_shortcuts(&self) -> bool {
         self.has_open_modal()
             || self.note_popover_open
+            || self.proposal_note_popover_open
             || self.list_filter_menu_open
             || self.applications_filter_menu_open
             || self.analytics.filter_menu_open

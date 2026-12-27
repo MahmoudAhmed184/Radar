@@ -239,3 +239,92 @@ fn single_key_shortcuts_blocked_and_escape_dismisses_topmost_only() {
     assert!(handle_shortcut_key(&mut s, &text_key("j")));
     assert_ne!(s.selected_job_id, Some(initial_id));
 }
+
+struct RecordingUrlLauncher {
+    opened: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+impl radar_desktop::UrlLauncher for RecordingUrlLauncher {
+    fn open_url(&self, url: &str) -> Result<(), String> {
+        self.opened.lock().unwrap().push(url.to_string());
+        Ok(())
+    }
+}
+
+#[test]
+fn single_key_job_shortcuts_guarded_by_sidebar_view_and_proposal_note_popover() {
+    use radar_desktop::ui::state::{ApplicationsTab, SidebarView};
+
+    let mut s = init_demo();
+    let opened_urls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    s.url_launcher = std::sync::Arc::new(RecordingUrlLauncher {
+        opened: std::sync::Arc::clone(&opened_urls),
+    });
+
+    let job_id = s.selected_job_id.expect("initial selected job");
+    let was_bookmarked = s
+        .jobs
+        .iter()
+        .find(|j| j.id == job_id)
+        .unwrap()
+        .is_bookmarked;
+    let was_tracked = s.is_job_tracked(s.jobs.iter().find(|j| j.id == job_id).unwrap());
+
+    // 1. In Analytics, Applications, and Notes, J/K/B/T/O/A must not mutate hidden Inbox jobs.
+    for view_kind in [
+        SidebarView::Analytics,
+        SidebarView::Applications,
+        SidebarView::Notes,
+    ] {
+        s.sidebar_view = view_kind;
+        for key in ["j", "k", "b", "t", "o", "a"] {
+            assert!(
+                !handle_shortcut_key(&mut s, &text_key(key)),
+                "shortcut '{key}' must be ignored in {view_kind:?}"
+            );
+        }
+        assert_eq!(s.selected_job_id, Some(job_id));
+        let job = s.jobs.iter().find(|j| j.id == job_id).unwrap();
+        assert_eq!(job.is_bookmarked, was_bookmarked);
+        assert_eq!(s.is_job_tracked(job), was_tracked);
+        assert!(
+            opened_urls.lock().unwrap().is_empty(),
+            "'o' must not launch browser in {view_kind:?}"
+        );
+    }
+
+    // 2. When proposal_note_popover_open is true (even if editor is unfocused), all single-key
+    // shortcuts including 'n' are blocked.
+    s.sidebar_view = SidebarView::Applications;
+    s.applications_tab = ApplicationsTab::Sent;
+    s.selected_sent_id = s.sent_applications.first().map(|p| p.id);
+    s.proposal_note_popover_open = true;
+    s.proposal_note_editor.focused = false;
+    assert!(s.should_block_single_key_shortcuts());
+    for key in ["j", "k", "b", "t", "o", "a", "n"] {
+        assert!(
+            !handle_shortcut_key(&mut s, &text_key(key)),
+            "shortcut '{key}' must be blocked while proposal_note_popover_open"
+        );
+    }
+    s.proposal_note_popover_open = false;
+
+    // 3. In job-inspector views (Inbox, Bookmarked, Tracked), job shortcuts remain active.
+    s.sidebar_view = SidebarView::Inbox;
+    assert!(handle_shortcut_key(&mut s, &text_key("o")));
+    assert_eq!(opened_urls.lock().unwrap().len(), 1);
+    assert!(handle_shortcut_key(&mut s, &text_key("b")));
+    assert_ne!(
+        s.jobs
+            .iter()
+            .find(|j| j.id == job_id)
+            .unwrap()
+            .is_bookmarked,
+        was_bookmarked
+    );
+    assert!(handle_shortcut_key(&mut s, &text_key("t")));
+    assert_ne!(
+        s.is_job_tracked(s.jobs.iter().find(|j| j.id == job_id).unwrap()),
+        was_tracked
+    );
+}
