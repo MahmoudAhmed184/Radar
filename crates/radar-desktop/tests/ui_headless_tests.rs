@@ -2561,3 +2561,143 @@ fn private_notes_shared_editor_inbox_and_bookmarked_rtl_ltr() {
     rt.state.ingest_ui_job(refreshed);
     assert_eq!(rt.state.note_editor.text, "Unsaved typing during refresh");
 }
+
+#[test]
+fn every_interaction_lands_in_one_frame_with_zero_animation() {
+    fn assert_no_anim(rt: &Runtime<AppState>, label: &str, still_animating: bool) {
+        assert!(
+            rt.motion_events().is_empty(),
+            "{label} emitted motion events: {:?}",
+            rt.motion_events()
+        );
+        assert!(
+            !still_animating,
+            "{label} left animating frames running (live_pending={})",
+            rt.live_pending()
+        );
+    }
+
+    fn tap_instant(rt: &mut Runtime<AppState>, key: &str) {
+        let (x, y) = rt
+            .find(key)
+            .unwrap_or_else(|| panic!("missing element with key '{key}'"));
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        let still_animating = rt.frame(1.0 / 60.0);
+        assert!(
+            rt.motion_events().is_empty(),
+            "interaction on '{key}' emitted motion events: {:?}",
+            rt.motion_events()
+        );
+        assert!(
+            rt.elements().iter().all(|e| !e.exiting),
+            "interaction on '{key}' left exiting elements animating"
+        );
+        if still_animating {
+            // Rune may request one zero-diff bookkeeping frame (retired text paragraphs or
+            // first-mount layout_size reads); assert zero geometry/opacity/scale movement and
+            // that the next frame is completely idle.
+            let mut m1 = Vec::new();
+            rt.motion_elements(&mut m1);
+            let f2 = rt.frame(1.0 / 60.0);
+            let mut m2 = Vec::new();
+            rt.motion_elements(&mut m2);
+            assert_eq!(
+                m1.len(),
+                m2.len(),
+                "interaction on '{key}' changed element count between frame 1 and frame 2"
+            );
+            for (a, b) in m1.iter().zip(m2.iter()) {
+                assert_eq!(
+                    (a.rect, a.opacity, a.scale),
+                    (b.rect, b.opacity, b.scale),
+                    "interaction on '{key}' animated node {:?} between frame 1 and frame 2",
+                    a.id
+                );
+            }
+            assert_no_anim(rt, &format!("interaction on '{key}' (frame 2)"), f2);
+        }
+    }
+
+    let mut s = init_demo();
+    s.window_open = true;
+    let mut rt = Runtime::new(s, view, (1440.0, 900.0), Env::new(true, 1.0));
+    let anim0 = rt.frame(0.0);
+    if anim0 {
+        let anim1 = rt.frame(1.0 / 60.0);
+        assert_no_anim(&rt, "initial frame (after layout settle)", anim1);
+    }
+
+    // Sidebar navigation lands in 1 frame with zero animation.
+    for (key, expected) in [
+        ("nav-bookmarked", SidebarView::Bookmarked),
+        ("nav-notes", SidebarView::Notes),
+        ("nav-applications", SidebarView::Applications),
+        ("nav-tracked", SidebarView::Tracked),
+        ("nav-analytics", SidebarView::Analytics),
+        ("nav-inbox", SidebarView::Inbox),
+    ] {
+        tap_instant(&mut rt, key);
+        assert_eq!(rt.state.sidebar_view, expected);
+    }
+
+    // Sources platform filter toggles cleanly in 1 frame.
+    tap_instant(&mut rt, "plat-mostaql");
+    assert!(rt.state.platform_filters.contains(&Platform::Mostaql));
+    tap_instant(&mut rt, "plat-mostaql");
+    assert!(!rt.state.platform_filters.contains(&Platform::Mostaql));
+
+    // Filter profile modal: open, Switch toggle (on then back off so draft stays clean), steps 1 -> 2 -> 3 -> 1, close.
+    tap_instant(&mut rt, "btn-new-filter");
+    assert!(rt.state.filter_form_open);
+    assert_eq!(rt.state.filter_form_step, 0);
+    let was_enabled = rt.state.draft.enabled;
+    tap_instant(&mut rt, "ff-enabled");
+    assert_eq!(rt.state.draft.enabled, !was_enabled);
+    tap_instant(&mut rt, "ff-enabled");
+    assert_eq!(rt.state.draft.enabled, was_enabled);
+    tap_instant(&mut rt, "ff-step-keywords");
+    assert_eq!(rt.state.filter_form_step, 1);
+    assert!(has_elem(&rt, "ff-keywords-body"));
+    tap_instant(&mut rt, "ff-step-limits");
+    assert_eq!(rt.state.filter_form_step, 2);
+    assert!(has_elem(&rt, "ff-limits-body"));
+    tap_instant(&mut rt, "ff-step-scope");
+    assert_eq!(rt.state.filter_form_step, 0);
+    assert!(has_elem(&rt, "ff-scope-body"));
+    tap_instant(&mut rt, "ff-cancel-btn");
+    assert!(!rt.state.filter_form_open);
+
+    // Settings modal: open, SegmentedControl theme pick, verify Reduce motion removed, close.
+    tap_instant(&mut rt, "btn-settings");
+    assert!(rt.state.settings_open);
+    assert!(
+        !has_elem(&rt, "settings-reduce-motion"),
+        "Reduce motion switch should be removed"
+    );
+    tap_instant(&mut rt, "theme-light");
+    assert_eq!(rt.state.theme_mode, ThemeMode::Light);
+    tap_instant(&mut rt, "theme-dark");
+    assert_eq!(rt.state.theme_mode, ThemeMode::Dark);
+    tap_instant(&mut rt, "settings-close-btn");
+    assert!(!rt.state.settings_open);
+
+    // Sidebar collapse / expand lands in 1 frame.
+    assert!(rt.state.sidebar.is_open());
+    tap_instant(&mut rt, "sidebar-toggle");
+    assert!(!rt.state.sidebar.is_open());
+    tap_instant(&mut rt, "sidebar-toggle");
+    assert!(rt.state.sidebar.is_open());
+
+    // Toast show and dismiss land with 0 animating frames.
+    rt.update(|st, _| st.push_toast("Zero-motion toast check", None));
+    assert!(!rt.frame(1.0 / 60.0));
+    rt.update(|st, tx| {
+        poll(st, 0.0, tx);
+    });
+    assert!(!rt.frame(1.0 / 60.0), "toast entrance must not animate");
+    assert!(!rt.state.toasts.entries().is_empty());
+    rt.update(|st, _| st.dismiss_all_toasts());
+    assert!(!rt.frame(1.0 / 60.0), "toast dismissal must not animate");
+    assert!(rt.state.toasts.entries().is_empty());
+}
