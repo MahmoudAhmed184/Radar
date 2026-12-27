@@ -103,14 +103,20 @@ impl ServerStore {
                     offers_count, project_type, renew_every, renew_raw,
                     duration_raw, duration_days, project_status, client_metrics_json,
                     posted_at, posted_raw, scraped_at,
-                    detail_status, detail_fetched_at, detail_last_attempt_at, detail_error
+                    detail_status, detail_fetched_at, detail_last_attempt_at, detail_error,
+                    attachments_json, last_activity_at, offers_count_is_lower_bound,
+                    agreed_price, agreed_duration_days, views_count,
+                    work_started_at, completed_at, category_id
                  ) VALUES (
                     ?1, ?2, ?3, ?4, ?5,
                     ?6, ?7, ?8, ?9, ?10, ?11,
                     ?12, ?13, ?14, ?15,
                     ?16, ?17, ?18, ?19,
                     ?20, ?21, ?22,
-                    ?23, ?24, ?25, ?26
+                    ?23, ?24, ?25, ?26,
+                    ?27, ?28, ?29,
+                    ?30, ?31, ?32,
+                    ?33, ?34, ?35
                  )",
             )?
             .execute(params![
@@ -140,6 +146,15 @@ impl ServerStore {
                 fmt_dt(detail_fetched_at),
                 fmt_dt(detail_last_attempt_at),
                 &detail.error,
+                &job.attachments_json,
+                fmt_dt(job.last_activity_at.map(truncate_utc_secs)),
+                job.offers_count_is_lower_bound as i64,
+                job.agreed_price,
+                job.agreed_duration_days.map(i64::from),
+                job.views_count.map(i64::from),
+                fmt_dt(job.work_started_at.map(truncate_utc_secs)),
+                fmt_dt(job.completed_at.map(truncate_utc_secs)),
+                job.category_id.map(i64::from),
             ])?;
         if changed == 0 {
             return Ok(None);
@@ -474,7 +489,10 @@ const SERVER_JOB_SELECT_COLS: &str = "seq_id, platform, external_id, title, desc
     offers_count, project_type, renew_every, renew_raw,
     duration_raw, duration_days, project_status, client_metrics_json,
     posted_at, posted_raw, scraped_at,
-    detail_status, detail_fetched_at, detail_last_attempt_at, detail_error";
+    detail_status, detail_fetched_at, detail_last_attempt_at, detail_error,
+    attachments_json, last_activity_at, offers_count_is_lower_bound,
+    agreed_price, agreed_duration_days, views_count,
+    work_started_at, completed_at, category_id";
 
 fn jobs_since_conn(
     conn: &Connection,
@@ -523,6 +541,10 @@ fn row_to_server_job(r: &rusqlite::Row<'_>) -> rusqlite::Result<ServerJob> {
     let project_status_raw = crate::col_opt_str(r, 18)?;
     let scraped_at = crate::col_dt(r, 22)?.unwrap_or_else(Utc::now);
     let detail_status_raw = crate::col_opt_str(r, 23)?;
+    let offers_lower_bound: i64 = r.get(29)?;
+    let agreed_duration_raw: Option<i64> = r.get(31)?;
+    let views_count_raw: Option<i64> = r.get(32)?;
+    let category_id_raw: Option<i64> = r.get(35)?;
     let description: String = r.get(4)?;
     let detail_status = detail_status_raw
         .and_then(|s| DetailFetchStatus::from_str(s).ok())
@@ -547,6 +569,7 @@ fn row_to_server_job(r: &rusqlite::Row<'_>) -> rusqlite::Result<ServerJob> {
             category: r.get(10)?,
             skills,
             offers_count: offers.and_then(|n| u32::try_from(n).ok()),
+            offers_count_is_lower_bound: offers_lower_bound != 0,
             project_type: project_type_raw.and_then(|s| ProjectType::from_str(s).ok()),
             renew_every: renew_every_raw.and_then(|s| RenewalPeriod::from_str(s).ok()),
             renew_raw: r.get(15)?,
@@ -554,6 +577,14 @@ fn row_to_server_job(r: &rusqlite::Row<'_>) -> rusqlite::Result<ServerJob> {
             duration_days: duration_days_raw.and_then(|n| u32::try_from(n).ok()),
             project_status: project_status_raw.and_then(|s| ProjectStatus::from_str(s).ok()),
             client_metrics_json: r.get(19)?,
+            attachments_json: r.get(27)?,
+            last_activity_at: crate::col_dt(r, 28)?,
+            agreed_price: r.get(30)?,
+            agreed_duration_days: agreed_duration_raw.and_then(|n| u32::try_from(n).ok()),
+            views_count: views_count_raw.and_then(|n| u32::try_from(n).ok()),
+            work_started_at: crate::col_dt(r, 33)?,
+            completed_at: crate::col_dt(r, 34)?,
+            category_id: category_id_raw.and_then(|n| u32::try_from(n).ok()),
             posted_at: crate::col_dt(r, 20)?,
             posted_raw: r.get(21)?,
             scraped_at,
@@ -620,6 +651,61 @@ fn migrate_server_store(conn: &mut Connection) -> Result<(), StorageError> {
     if version < 5 {
         crate::tracking_store::migrate_server_tracking_v4_to_v5(conn)?;
     }
+    let version: i64 = conn.query_row("PRAGMA user_version;", [], |r| r.get(0))?;
+    if version < 6 {
+        migrate_v5_to_v6(conn)?;
+    }
+    Ok(())
+}
+
+/// Additive transactional migration `v5 -> v6` (#85).
+/// Adds `attachments_json`, `last_activity_at`, `offers_count_is_lower_bound`, and Kafiil deal
+/// metadata columns (`agreed_price`, `agreed_duration_days`, `views_count`, `work_started_at`,
+/// `completed_at`, `category_id`) to `jobs`.
+fn migrate_v5_to_v6(conn: &mut Connection) -> Result<(), StorageError> {
+    let tx = conn.transaction()?;
+    for (col, sql) in [
+        (
+            "attachments_json",
+            "ALTER TABLE jobs ADD COLUMN attachments_json TEXT",
+        ),
+        (
+            "last_activity_at",
+            "ALTER TABLE jobs ADD COLUMN last_activity_at TEXT",
+        ),
+        (
+            "offers_count_is_lower_bound",
+            "ALTER TABLE jobs ADD COLUMN offers_count_is_lower_bound INTEGER NOT NULL DEFAULT 0",
+        ),
+        (
+            "agreed_price",
+            "ALTER TABLE jobs ADD COLUMN agreed_price REAL",
+        ),
+        (
+            "agreed_duration_days",
+            "ALTER TABLE jobs ADD COLUMN agreed_duration_days INTEGER",
+        ),
+        (
+            "views_count",
+            "ALTER TABLE jobs ADD COLUMN views_count INTEGER",
+        ),
+        (
+            "work_started_at",
+            "ALTER TABLE jobs ADD COLUMN work_started_at TEXT",
+        ),
+        (
+            "completed_at",
+            "ALTER TABLE jobs ADD COLUMN completed_at TEXT",
+        ),
+        (
+            "category_id",
+            "ALTER TABLE jobs ADD COLUMN category_id INTEGER",
+        ),
+    ] {
+        ensure_column(&tx, "jobs", col, sql)?;
+    }
+    tx.pragma_update(None, "user_version", 6_i64)?;
+    tx.commit()?;
     Ok(())
 }
 
@@ -840,8 +926,12 @@ pub(crate) fn update_job_detail_conn(
             duration_raw = ?12, duration_days = ?13, project_status = ?14,
             client_metrics_json = ?15, posted_at = ?16, posted_raw = ?17,
             detail_status = ?18, detail_fetched_at = ?19,
-            detail_last_attempt_at = ?20, detail_error = ?21
-         WHERE platform = ?22 AND external_id = ?23",
+            detail_last_attempt_at = ?20, detail_error = ?21,
+            attachments_json = ?22, last_activity_at = ?23,
+            offers_count_is_lower_bound = ?24,
+            agreed_price = ?25, agreed_duration_days = ?26, views_count = ?27,
+            work_started_at = ?28, completed_at = ?29, category_id = ?30
+         WHERE platform = ?31 AND external_id = ?32",
     )?
     .execute(params![
         current.job.description,
@@ -865,6 +955,15 @@ pub(crate) fn update_job_detail_conn(
         fmt_dt(detail_fetched_at),
         fmt_dt(detail_last_attempt_at),
         detail_error,
+        current.job.attachments_json,
+        fmt_dt(current.job.last_activity_at.map(truncate_utc_secs)),
+        current.job.offers_count_is_lower_bound as i64,
+        current.job.agreed_price,
+        current.job.agreed_duration_days.map(i64::from),
+        current.job.views_count.map(i64::from),
+        fmt_dt(current.job.work_started_at.map(truncate_utc_secs)),
+        fmt_dt(current.job.completed_at.map(truncate_utc_secs)),
+        current.job.category_id.map(i64::from),
         platform.as_str(),
         external_id,
     ])?;

@@ -20,6 +20,7 @@ fn make_job(platform: Platform, id: &str, title: &str) -> ScrapedJob {
         category: Some("Development".to_string()),
         skills: vec!["Rust".to_string(), "SQLite".to_string()],
         offers_count: Some(2),
+        offers_count_is_lower_bound: false,
         project_type: None,
         renew_every: None,
         renew_raw: None,
@@ -27,6 +28,14 @@ fn make_job(platform: Platform, id: &str, title: &str) -> ScrapedJob {
         duration_days: None,
         project_status: None,
         client_metrics_json: None,
+        attachments_json: None,
+        last_activity_at: None,
+        agreed_price: None,
+        agreed_duration_days: None,
+        views_count: None,
+        work_started_at: None,
+        completed_at: None,
+        category_id: None,
         posted_at: None,
         posted_raw: Some("now".to_string()),
         scraped_at: Utc::now(),
@@ -1610,4 +1619,114 @@ fn detail_refresh_migrations_update_job_detail_and_fts_sync() {
     assert_eq!(failed.detail_last_attempt_at, Some(t2));
     assert_eq!(failed.detail_error.as_deref(), Some("HTTP 502"));
     assert!(failed.job.description.contains("quantumgraph"));
+}
+
+#[test]
+fn issue_85_metadata_persists_in_server_desktop_sync_and_reevaluation() {
+    use chrono::TimeZone;
+    use radar_core::{DetailFetchMeta, ServerJob};
+
+    let dir = tempdir().unwrap();
+    let srv = ServerStore::open(dir.path().join("server.db")).unwrap();
+    let desk = DesktopStore::open(dir.path().join("desktop.db")).unwrap();
+    assert_eq!(srv.user_version().unwrap(), 6);
+
+    let ts = Utc.with_ymd_and_hms(2026, 12, 14, 12, 0, 0).unwrap();
+    let mut job = make_job(Platform::Mostaql, "5001", "Crowded 50+ job");
+    job.offers_count = Some(50);
+    job.offers_count_is_lower_bound = true;
+    job.attachments_json =
+        Some(r#"[{"name":"spec.pdf","url":"https://mostaql.com/uploads/spec.pdf"}]"#.into());
+    job.last_activity_at = Some(ts);
+    job.agreed_price = Some(25.0);
+    job.agreed_duration_days = Some(2);
+    job.views_count = Some(3904);
+    job.work_started_at = Some(ts);
+    job.completed_at = Some(ts);
+    job.category_id = Some(202);
+    job.client_metrics_json =
+        Some(r#"{"schema_version":1,"client_id":"abc","client_profile_url":"https://mostaql.com/u/abc"}"#.into());
+
+    let inserted = srv.insert_job_if_unseen(&job).unwrap().expect("inserted");
+    let fetched = srv
+        .get_job_by_composite_key(Platform::Mostaql, "5001")
+        .unwrap()
+        .expect("fetched");
+    assert!(fetched.job.offers_count_is_lower_bound);
+    assert_eq!(fetched.job.offers_count, Some(50));
+    assert_eq!(fetched.job.attachments_json, job.attachments_json);
+    assert_eq!(fetched.job.last_activity_at, Some(ts));
+    assert_eq!(fetched.job.agreed_price, Some(25.0));
+    assert_eq!(fetched.job.agreed_duration_days, Some(2));
+    assert_eq!(fetched.job.views_count, Some(3904));
+    assert_eq!(fetched.job.work_started_at, Some(ts));
+    assert_eq!(fetched.job.completed_at, Some(ts));
+    assert_eq!(fetched.job.category_id, Some(202));
+
+    // Round-trip through JSON sync payload (and confirm legacy JSON missing new fields deserializes).
+    let wire = serde_json::to_string(&inserted).unwrap();
+    let decoded: ServerJob = serde_json::from_str(&wire).unwrap();
+    assert!(decoded.job.offers_count_is_lower_bound);
+    assert_eq!(decoded.job.views_count, Some(3904));
+    assert_eq!(decoded.job.category_id, Some(202));
+
+    let (desk_job, was_inserted) = desk
+        .upsert_server_job(
+            &decoded,
+            JobSource::Server,
+            &[],
+            NotificationState::NotMatched,
+        )
+        .unwrap();
+    assert!(was_inserted);
+    assert!(desk_job.job.offers_count_is_lower_bound);
+    assert_eq!(desk_job.job.attachments_json, job.attachments_json);
+    assert_eq!(desk_job.job.last_activity_at, Some(ts));
+    assert_eq!(desk_job.job.agreed_price, Some(25.0));
+    assert_eq!(desk_job.job.agreed_duration_days, Some(2));
+    assert_eq!(desk_job.job.views_count, Some(3904));
+    assert_eq!(desk_job.job.work_started_at, Some(ts));
+    assert_eq!(desk_job.job.completed_at, Some(ts));
+    assert_eq!(desk_job.job.category_id, Some(202));
+
+    // Detail merge preserves client_id/client_profile_url from initial client_metrics_json.
+    let updated = desk
+        .update_job_detail(
+            Platform::Mostaql,
+            "5001",
+            Some(&radar_core::JobDetailData {
+                client_metrics_json: Some(r#"{"schema_version":1,"client_name":"Sara"}"#.into()),
+                ..Default::default()
+            }),
+            &DetailFetchMeta::ready_at(ts),
+        )
+        .unwrap()
+        .unwrap();
+    let cm = radar_core::ClientMetrics::from_json_str(
+        updated.job.client_metrics_json.as_deref().unwrap(),
+    )
+    .unwrap();
+    assert_eq!(cm.client_id.as_deref(), Some("abc"));
+    assert_eq!(
+        cm.client_profile_url.as_deref(),
+        Some("https://mostaql.com/u/abc")
+    );
+    assert_eq!(cm.client_name.as_deref(), Some("Sara"));
+
+    // Filter profile with max_offers = 50 excludes the persisted 50+ lower-bound job
+    // (create_filter_profile triggers reevaluate_all_jobs_conn automatically).
+    desk.create_filter_profile(&FilterProfile {
+        id: 0,
+        name: "Under 50".into(),
+        enabled: true,
+        platforms: vec![Platform::Mostaql],
+        max_offers: Some(50),
+        ..FilterProfile::default()
+    })
+    .unwrap();
+    let inbox = desk.list_jobs(JobListFilter::Inbox, None, 50).unwrap();
+    assert!(
+        inbox.is_empty(),
+        "expected 50+ job to be filtered out by max_offers=50"
+    );
 }
