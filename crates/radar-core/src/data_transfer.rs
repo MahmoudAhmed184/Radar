@@ -25,8 +25,7 @@ pub struct PlatformPreferenceExport {
 /// Versioned desktop settings JSON payload (#28, ADR 0001).
 ///
 /// Strictly omits all credentials, `SecretStore` entries, API keys, cookies, browser pairing
-/// state, `server_base_url`, window geometry, `#33` standing consent,
-/// and `proposal_sync_state`.
+/// state, `server_base_url`, window geometry, and `proposal_sync_state`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SettingsExport {
     pub schema_version: u32,

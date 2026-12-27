@@ -184,8 +184,6 @@ codegen-units = 8
 codegen-units = 8
 [profile.release.package.rune-render-core]
 codegen-units = 8
-[profile.release.package.rune-render-fx]
-codegen-units = 8
 [profile.release.package.rune-image]
 codegen-units = 8
 [profile.release.package.rune-core]

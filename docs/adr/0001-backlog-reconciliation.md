@@ -33,7 +33,7 @@ Standardized on one loopback WebSocket bridge inside `radar-desktop` (`ws://127.
 **Status:** Partially superseded.
 
 - Manual form submission remains mandatory across all marketplaces. Unattended `submit_proposal`, `CURRENT_RISK_ACK_VERSION`, and `submission_locks` stay dropped.
-- **Superseded and removed:** `#33` standing consent (`ai_standing_consent`, `consent_store.rs`, and `assistant_prefill` runtime APIs) was removed after `v0.5.0` cleanup commits and PR `#72`. Proposal drafting runs interactively in **Propose**, and **Prefill** applies templates or existing drafts for manual review.
+- **Superseded and removed:** `#33` standing consent (`ai_standing_consent`, `consent_store.rs`, and `assistant_prefill` runtime APIs) was removed in PR `#72`. Proposal drafting runs interactively in **Propose**, and **Prefill** applies templates or existing drafts for manual review.
 
 ### C3. Split `default_templates` and `prompt_templates` (`#12`, `#16`, `#19`, `#21`, `#23`, `#31`)
 
@@ -80,7 +80,7 @@ Standardized on one loopback WebSocket bridge inside `radar-desktop` (`ws://127.
 
 **Status:** Active.
 
-- `jobs.notes` auto-saves `600 ms` after typing stops and flushes immediately on blur, selection change, `Ctrl+Enter`, and quit.
+- `jobs.notes` auto-saves `600 ms` after typing stops and flushes immediately on blur, selection change, `Command+W`, and quit.
 - Inline status shows `Unsaved`, `Saving…`, `Saved`, or `Save failed` with **Retry**.
 
 ### C9. Unified Applications and Settings layout (`#12` through `#33`, `#44`, PR `#71`)

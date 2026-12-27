@@ -628,7 +628,7 @@ impl DesktopStore {
     /// Exports non-secret desktop preferences and filter profiles as a versioned `SettingsExport` (#28).
     ///
     /// Strictly omits `server_base_url`, all `SecretStore` secrets,
-    /// browser pairing state, `#33` standing consent, and `proposal_sync_state`.
+    /// browser pairing state, and `proposal_sync_state`.
     pub fn export_settings(&self) -> Result<SettingsExport, StorageError> {
         let conn = self.conn.lock().expect("desktop db mutex poisoned");
         let sync = get_sync_state_conn(&conn)?;

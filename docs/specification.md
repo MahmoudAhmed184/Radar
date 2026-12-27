@@ -98,8 +98,8 @@ Notable migration milestones:
 - `v8 -> v9`: creates desktop `tracked_jobs` and `tracked_events`.
 - `v9 -> v10`: adds `jobs.notes` and merges linked `proposals.notes` into `jobs.notes`.
 - `v10 -> v11`: adds `default_templates.is_default` and `normalized_category`.
-- `v11 -> v12`: creates `prefill_settings` (originally `quick_apply_settings`).
-- `v12 -> v13`: renames `quick_apply_settings` to `prefill_settings` and updates `execution_mode`.
+- `v11 -> v12`: creates `prefill_settings`.
+- `v12 -> v13`: renames legacy `quick_apply_settings` to `prefill_settings` if present and updates `execution_mode`.
 - `v13 -> v14`: adds `system_prompts` unique indexes.
 - `v14 -> v15`: renames `drafts.past_proposal_ids_json` to `style_example_ids_json`.
 - `v15 -> v16`: creates `freelancer_personas`.
@@ -152,7 +152,7 @@ Sidebar views (6):
 
 - **Inbox**: Split Inspector job feed with FTS5 search, multi-select filters, deferred arrival banner, **Propose**, **Prefill**, **Track**, **Refresh details**, and note popover.
 - **Bookmarked**: Saved jobs sharing the Split Inspector and note popover.
-- **Notes**: Auto-saving editor backed by `jobs.notes` and unlinked `proposals.notes` (`600 ms` debounce, immediate flush on blur, selection change, `Ctrl+Enter`, and quit).
+- **Notes**: Auto-saving editor backed by `jobs.notes` and unlinked `proposals.notes` (`600 ms` debounce, immediate flush on blur, selection change, `Command+W`, and quit).
 - **Applications**: **Sent** (auto-detected proposals, quota strip, local outcome and pinning) and **Drafts** (auto-saved composer drafts, ranked review queue, **Prefill**, **Delete**).
 - **Tracked**: **Active** (capped at 25) and **Stopped** tabs with a vertical change-history timeline.
 - **Analytics**: Tabbed deck with **Overview**, **Market**, and **Profiles** tabs on an isolated `UTC+2` clock helper.

@@ -10,7 +10,7 @@ ExecStart=%h/.local/bin/radar-desktop --minimized
 Restart=on-failure
 RestartSec=5
 Environment=RUST_LOG=radar_desktop=info,radar_core=info
-# Optional Tailscale server URL override (also configurable in Settings & Health):
+# Optional Tailscale server URL override (also configurable in Settings > Server):
 # Environment=RADAR_SERVER_URL=http://100.x.y.z:8787
 
 [Install]

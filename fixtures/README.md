@@ -9,22 +9,24 @@ find fixtures -type f ! -name README.md | sort
 find fixtures -type f ! -name README.md | wc -l
 ```
 
-## Live probe results (Dec 22, 2026)
+## Live probe results (Dec 27, 2026)
 
-On Dec 22, 2026, each marketplace was probed with a single plain HTTP GET using `wreq 0.16.5` and `wreq-util 0.2.1` (`Profile::Chrome136`, no headless browser, no challenge solving). Current `WreqTransport::chrome_default()` and `probe_live` use `Profile::Chrome149`:
+On Dec 27, 2026, each marketplace was probed from a residential IP with a single plain HTTP GET using `wreq 0.16.5` and `wreq-util 0.2.1` (`Profile::Chrome149`, no headless browser, no challenge solving, no retries):
 
 ```sh
 cargo run -p radar-core --example probe_live
 ```
 
-| Platform | Endpoint | Status | Server or WAF header | Bytes | Result |
+| Platform | Endpoint | Status | Server header | Bytes | Result |
 | --- | --- | --- | --- | --- | --- |
-| **Mostaql** | `https://mostaql.com/projects` | `202` | `server: awselb/2.0`, `x-amzn-waf-action: challenge` | 2,387 | Blocked (AWS WAF JS challenge) |
-| **Khamsat** | `https://khamsat.com/requests` | `202` | `server: awselb/2.0`, `x-amzn-waf-action: challenge` | 2,387 | Blocked (AWS WAF JS challenge) |
-| **Nafezly** | `https://nafezly.com/projects` | `403` | `server: cloudflare`, `cf-mitigated: challenge` | 5,854 | Blocked (Cloudflare challenge) |
-| **Kafiil** | `https://kafiil.com/projects` | `200` | `server: cloudflare` (no challenge) | 190,736 | Live HTML captured |
+| **Mostaql** | `https://mostaql.com/projects` | `200` | `nginx` | 167,546 | Live HTML captured |
+| **Khamsat** | `https://khamsat.com/requests` | `200` | `nginx` | 72,075 | Live HTML captured |
+| **Nafezly** | `https://nafezly.com/projects` | `200` | `cloudflare` | 350,852 | Live HTML captured |
+| **Kafiil** | `https://kafiil.com/projects` | `200` | `cloudflare` | 190,163 | Live HTML captured |
 
-The scraper detects HTTP `403`, `429`, and `202`, `x-amzn-waf-action`, `cf-mitigated`, and challenge markers with single-pass compiled regexes, applies per-platform exponential backoff, and raises a health warning after 3 consecutive blocks. Switch blocked platforms to **Local** mode in **Settings > Server** (or toggle individual platforms in **Settings > Sources**) to use the desktop residential IP.
+When plain HTTP hits an anti-bot challenge on datacenter IPs (for example, HTTP `202` from AWS WAF on Mostaql and Khamsat), the optional on-demand `moli` headless browser fallback imports verified cookies and recovers to HTTP `200`. On the live server with `moli` enabled, all four marketplaces report `last_http_status: 200` with zero consecutive HTTP failures. The scraper also applies per-platform exponential backoff and raises a health warning after 3 consecutive blocks; **Local** mode in **Settings > Server** (or per-platform toggles in **Settings > Sources**) remains available if a server IP stays blocked.
+
+The initial Dec 22, 2026 probe (`Profile::Chrome136` from a probe VM without `moli`) saw AWS WAF HTTP `202` on Mostaql and Khamsat, Cloudflare HTTP `403` on Nafezly, and HTTP `200` on Kafiil.
 
 ## Fixture inventory (20 files)
 

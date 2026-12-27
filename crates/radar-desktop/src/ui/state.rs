@@ -690,7 +690,7 @@ pub struct AppState {
     pub filter_dirty: DirtyEditor<ProfileSnapshot>,
     pub dry_run: DryRunReport,
 
-    // Settings & Health state
+    // Settings state
     pub monitoring_mode: MonitoringMode,
     pub quiet_hours: QuietHoursConfig,
     pub quiet_start_input: TextEdit,
