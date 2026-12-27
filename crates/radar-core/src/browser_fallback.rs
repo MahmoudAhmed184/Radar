@@ -639,7 +639,7 @@ mod tests {
         let permit_a = gate.acquire(MoliPriority::Discovery).await;
 
         let mut fut_b = Box::pin(gate.acquire(MoliPriority::CheckNow));
-        let mut fut_c = Box::pin(gate.acquire(MoliPriority::BackgroundTrack));
+        let mut fut_c = std::pin::pin!(gate.acquire(MoliPriority::BackgroundTrack));
         let mut cx = Context::from_waker(Waker::noop());
 
         assert!(matches!(fut_b.as_mut().poll(&mut cx), Poll::Pending));
@@ -699,7 +699,7 @@ mod tests {
         let permit_a = gate.acquire(MoliPriority::Discovery).await;
 
         let mut fut_b = Box::pin(gate.acquire(MoliPriority::Discovery));
-        let mut fut_c = Box::pin(gate.acquire(MoliPriority::BackgroundTrack));
+        let mut fut_c = std::pin::pin!(gate.acquire(MoliPriority::BackgroundTrack));
         let mut cx = Context::from_waker(Waker::noop());
 
         assert!(matches!(fut_b.as_mut().poll(&mut cx), Poll::Pending));
@@ -735,7 +735,7 @@ mod tests {
 
         let mut fut_b = Box::pin(gate.acquire(MoliPriority::Discovery));
         let mut fut_c = Box::pin(gate.acquire(MoliPriority::CheckNow));
-        let mut fut_d = Box::pin(gate.acquire(MoliPriority::BackgroundTrack));
+        let mut fut_d = std::pin::pin!(gate.acquire(MoliPriority::BackgroundTrack));
         let mut cx = Context::from_waker(Waker::noop());
 
         assert!(matches!(fut_b.as_mut().poll(&mut cx), Poll::Pending));
@@ -764,9 +764,9 @@ mod tests {
         let gate = PriorityGate::new();
         let permit_a = gate.acquire(MoliPriority::Discovery).await;
 
-        let mut fut_check = Box::pin(gate.acquire(MoliPriority::CheckNow));
+        let mut fut_check = std::pin::pin!(gate.acquire(MoliPriority::CheckNow));
         let mut fut_disc_1 = Box::pin(gate.acquire(MoliPriority::Discovery));
-        let mut fut_disc_2 = Box::pin(gate.acquire(MoliPriority::Discovery));
+        let mut fut_disc_2 = std::pin::pin!(gate.acquire(MoliPriority::Discovery));
         let mut cx = Context::from_waker(Waker::noop());
 
         assert!(matches!(fut_check.as_mut().poll(&mut cx), Poll::Pending));
