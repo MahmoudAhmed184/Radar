@@ -9,7 +9,8 @@ use radar_core::{
     DEFAULT_TEMPLATE_NAME, DraftStatus, ExecutionMode, GEMINI_DEFAULT_MAX_OUTPUT_TOKENS,
     IngestResult, Platform, PromptTemplate, ProposalDraft, ProposalOrigin, ProposalOutcome,
     ProposalRecord, ProposalStatus, ProposalSyncAuthStatus, ProposalSyncOutcome,
-    ProposalSyncPayload, ProposalSyncState, SystemPrompt, ThinkingLevel, format_utc_secs,
+    ProposalSyncPayload, ProposalSyncState, SystemPrompt, ThinkingLevel,
+    derive_outcome_from_status, detect_job_language_fields, detect_text_language, format_utc_secs,
     truncate_utc_secs,
 };
 use rusqlite::{Connection, OptionalExtension, params};
@@ -437,6 +438,210 @@ pub(crate) fn migrate_v17_to_v18(conn: &mut Connection) -> Result<(), StorageErr
     Ok(())
 }
 
+/// Additive transactional migration `v20 -> v21` (`#87`):
+/// - Adds `active_projects_is_manual`, `total_bids_count`, `waiting_bids_count`, and
+///   `max_bids_limit` to `proposal_sync_state`.
+/// - Adds `outcome_is_manual` to `proposals` (marking pre-existing non-NULL outcomes as manual).
+/// - Backfills `language`, `skills_json`, `category`, and unambiguous `outcome` on existing
+///   synced proposals without overwriting manually set outcomes.
+pub(crate) fn migrate_v20_to_v21(conn: &mut Connection) -> Result<(), StorageError> {
+    let version: i64 = conn.query_row("PRAGMA user_version;", [], |r| r.get(0))?;
+    if version >= 21 {
+        return Ok(());
+    }
+    let tx = conn.transaction()?;
+
+    if table_exists(&tx, "proposal_sync_state")? {
+        ensure_column(
+            &tx,
+            "proposal_sync_state",
+            "active_projects_is_manual",
+            "ALTER TABLE proposal_sync_state ADD COLUMN active_projects_is_manual INTEGER NOT NULL DEFAULT 0",
+        )?;
+        ensure_column(
+            &tx,
+            "proposal_sync_state",
+            "total_bids_count",
+            "ALTER TABLE proposal_sync_state ADD COLUMN total_bids_count INTEGER",
+        )?;
+        ensure_column(
+            &tx,
+            "proposal_sync_state",
+            "waiting_bids_count",
+            "ALTER TABLE proposal_sync_state ADD COLUMN waiting_bids_count INTEGER",
+        )?;
+        ensure_column(
+            &tx,
+            "proposal_sync_state",
+            "max_bids_limit",
+            "ALTER TABLE proposal_sync_state ADD COLUMN max_bids_limit INTEGER",
+        )?;
+    }
+
+    if table_exists(&tx, "proposals")? {
+        let has_outcome_is_manual: bool = {
+            let mut stmt = tx.prepare("PRAGMA table_info(proposals)")?;
+            let cols: Vec<String> = stmt
+                .query_map([], |r| r.get::<_, String>(1))?
+                .collect::<Result<Vec<_>, _>>()?;
+            cols.iter().any(|c| c == "outcome_is_manual")
+        };
+        if !has_outcome_is_manual {
+            tx.execute(
+                "ALTER TABLE proposals ADD COLUMN outcome_is_manual INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+            // Any pre-v21 non-NULL outcome was set manually or imported from legacy past_proposals.
+            tx.execute(
+                "UPDATE proposals SET outcome_is_manual = 1 WHERE outcome IS NOT NULL",
+                [],
+            )?;
+        }
+
+        // Backfill linked synced proposals (`source IN ('extension', 'both')`).
+        struct LinkedBackfillRow {
+            id: i64,
+            status_raw: String,
+            language: Option<String>,
+            skills_json: String,
+            category: Option<String>,
+            outcome: Option<String>,
+            outcome_is_manual: bool,
+            job_title: String,
+            job_desc: String,
+            job_skills: String,
+            job_cat: Option<String>,
+        }
+        let linked_rows: Vec<LinkedBackfillRow> = {
+            let mut stmt = tx.prepare(
+                "SELECT p.id, p.status, p.language, p.skills_json, p.category,
+                        p.outcome, p.outcome_is_manual != 0,
+                        j.title, j.description, j.skills_json, j.category
+                 FROM proposals p
+                 INNER JOIN jobs j ON j.id = p.job_id
+                 WHERE p.source IN ('extension', 'both')",
+            )?;
+            stmt.query_map([], |r| {
+                Ok(LinkedBackfillRow {
+                    id: r.get(0)?,
+                    status_raw: r.get(1)?,
+                    language: r.get(2)?,
+                    skills_json: r.get(3)?,
+                    category: r.get(4)?,
+                    outcome: r.get(5)?,
+                    outcome_is_manual: r.get(6)?,
+                    job_title: r.get(7)?,
+                    job_desc: r.get(8)?,
+                    job_skills: r.get(9)?,
+                    job_cat: r.get(10)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?
+        };
+
+        let mut update_linked = tx.prepare(
+            "UPDATE proposals
+             SET language = ?1, skills_json = ?2, category = ?3, outcome = ?4
+             WHERE id = ?5",
+        )?;
+        for row in linked_rows {
+            let status =
+                ProposalStatus::from_str(&row.status_raw).unwrap_or(ProposalStatus::Unknown);
+            let next_lang = row.language.clone().or_else(|| {
+                Some(
+                    detect_job_language_fields(&row.job_title, &row.job_desc)
+                        .as_str()
+                        .to_string(),
+                )
+            });
+            let next_skills = if row.skills_json.trim().is_empty() || row.skills_json.trim() == "[]"
+            {
+                row.job_skills
+            } else {
+                row.skills_json.clone()
+            };
+            let next_cat = row.category.clone().or(row.job_cat);
+            let next_outcome = if row.outcome_is_manual {
+                row.outcome.clone()
+            } else {
+                row.outcome
+                    .clone()
+                    .or_else(|| derive_outcome_from_status(status).map(|o| o.as_str().to_string()))
+            };
+            if next_lang != row.language
+                || next_skills != row.skills_json
+                || next_cat != row.category
+                || next_outcome != row.outcome
+            {
+                update_linked.execute(params![
+                    next_lang,
+                    next_skills,
+                    next_cat,
+                    next_outcome,
+                    row.id
+                ])?;
+            }
+        }
+        drop(update_linked);
+
+        // Backfill unlinked synced proposals (`language` from body and unambiguous `outcome`).
+        struct UnlinkedBackfillRow {
+            id: i64,
+            status_raw: String,
+            body: Option<String>,
+            language: Option<String>,
+            outcome: Option<String>,
+            outcome_is_manual: bool,
+        }
+        let unlinked_rows: Vec<UnlinkedBackfillRow> = {
+            let mut stmt = tx.prepare(
+                "SELECT id, status, body, language, outcome, outcome_is_manual != 0
+                 FROM proposals
+                 WHERE job_id IS NULL AND source IN ('extension', 'both')",
+            )?;
+            stmt.query_map([], |r| {
+                Ok(UnlinkedBackfillRow {
+                    id: r.get(0)?,
+                    status_raw: r.get(1)?,
+                    body: r.get(2)?,
+                    language: r.get(3)?,
+                    outcome: r.get(4)?,
+                    outcome_is_manual: r.get(5)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?
+        };
+        let mut update_unlinked =
+            tx.prepare("UPDATE proposals SET language = ?1, outcome = ?2 WHERE id = ?3")?;
+        for row in unlinked_rows {
+            let status =
+                ProposalStatus::from_str(&row.status_raw).unwrap_or(ProposalStatus::Unknown);
+            let next_lang = row.language.clone().or_else(|| {
+                row.body
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|b| !b.is_empty())
+                    .map(|b| detect_text_language(b).as_str().to_string())
+            });
+            let next_outcome = if row.outcome_is_manual {
+                row.outcome.clone()
+            } else {
+                row.outcome
+                    .clone()
+                    .or_else(|| derive_outcome_from_status(status).map(|o| o.as_str().to_string()))
+            };
+            if next_lang != row.language || next_outcome != row.outcome {
+                update_unlinked.execute(params![next_lang, next_outcome, row.id])?;
+            }
+        }
+        drop(update_unlinked);
+    }
+
+    tx.pragma_update(None, "user_version", 21_i64)?;
+    tx.commit()?;
+    Ok(())
+}
+
 fn seed_default_prompts_conn(conn: &Connection) -> Result<usize, StorageError> {
     let now = now_utc_str();
     let mut inserted = 0usize;
@@ -515,7 +720,8 @@ fn recompute_job_is_applied(conn: &Connection, job_id: i64) -> Result<(), Storag
 
 /// Automatically links any unlinked proposals matching `(platform, external_id)` when a new job
 /// row is inserted into `jobs` (server sync or local fallback). Merges any non-empty
-/// `proposals.notes` into `jobs.notes` and clears `proposals.notes = NULL`.
+/// `proposals.notes` into `jobs.notes`, clears `proposals.notes = NULL`, and backfills
+/// `language`, `skills_json`, `category`, and unambiguous `outcome` (unless manually set).
 /// Returns `(is_applied, merged_job_notes)`.
 pub(crate) fn auto_link_proposals_for_new_job(
     tx: &Connection,
@@ -527,9 +733,16 @@ pub(crate) fn auto_link_proposals_for_new_job(
     if ext_id.is_empty() {
         return Ok((false, None));
     }
-    let matches: Vec<(i64, Option<String>)> = {
+    struct AutoLinkProposalRow {
+        id: i64,
+        notes: Option<String>,
+        status_raw: String,
+        outcome: Option<String>,
+        outcome_is_manual: bool,
+    }
+    let matches: Vec<AutoLinkProposalRow> = {
         let mut stmt = match tx.prepare_cached(
-            "SELECT id, notes FROM proposals
+            "SELECT id, notes, status, outcome, outcome_is_manual != 0 FROM proposals
              WHERE platform = ?1 AND external_job_id = ?2 AND job_id IS NULL
              ORDER BY id ASC",
         ) {
@@ -542,7 +755,13 @@ pub(crate) fn auto_link_proposals_for_new_job(
             Err(err) => return Err(err.into()),
         };
         stmt.query_map(params![platform.as_str(), ext_id], |r| {
-            Ok((r.get(0)?, r.get(1)?))
+            Ok(AutoLinkProposalRow {
+                id: r.get(0)?,
+                notes: r.get(1)?,
+                status_raw: r.get(2)?,
+                outcome: r.get(3)?,
+                outcome_is_manual: r.get(4)?,
+            })
         })?
         .collect::<Result<Vec<_>, _>>()?
     };
@@ -551,14 +770,48 @@ pub(crate) fn auto_link_proposals_for_new_job(
         return Ok((false, None));
     }
 
+    let (job_title, job_desc, job_skills_json, job_category): (
+        String,
+        String,
+        String,
+        Option<String>,
+    ) = tx
+        .prepare_cached("SELECT title, description, skills_json, category FROM jobs WHERE id = ?1")?
+        .query_row(params![job_id], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        })?;
+    let job_lang = detect_job_language_fields(&job_title, &job_desc).as_str();
+
     let mut job_notes: Option<String> = None;
     let now = now_utc_str();
     let mut link_stmt = tx.prepare_cached(
-        "UPDATE proposals SET job_id = ?1, notes = NULL, updated_at = ?2 WHERE id = ?3",
+        "UPDATE proposals
+         SET job_id = ?1,
+             notes = NULL,
+             language = ?2,
+             skills_json = ?3,
+             category = ?4,
+             outcome = ?5,
+             updated_at = ?6
+         WHERE id = ?7",
     )?;
-    for (pid, p_notes) in matches {
-        job_notes = merge_linked_note(job_notes.as_deref(), p_notes.as_deref());
-        link_stmt.execute(params![job_id, &now, pid])?;
+    for row in matches {
+        job_notes = merge_linked_note(job_notes.as_deref(), row.notes.as_deref());
+        let status = ProposalStatus::from_str(&row.status_raw).unwrap_or(ProposalStatus::Unknown);
+        let next_outcome = if row.outcome_is_manual {
+            row.outcome
+        } else {
+            derive_outcome_from_status(status).map(|o| o.as_str().to_string())
+        };
+        link_stmt.execute(params![
+            job_id,
+            job_lang,
+            &job_skills_json,
+            &job_category,
+            next_outcome,
+            &now,
+            row.id
+        ])?;
     }
     if job_notes.is_some() {
         tx.prepare_cached("UPDATE jobs SET notes = ?1 WHERE id = ?2")?
@@ -585,15 +838,24 @@ fn apply_quota_update(
         let fetched = format_utc_secs(truncate_utc_secs(q.fetched_at));
         tx.execute(
             "UPDATE proposal_sync_state
-             SET available_bids = ?1,
+             SET available_bids = COALESCE(?1, available_bids),
                  quota_fetched_at = ?2,
-                 active_projects_count = COALESCE(?3, active_projects_count),
+                 active_projects_count = CASE
+                     WHEN active_projects_is_manual != 0 THEN active_projects_count
+                     ELSE COALESCE(?3, active_projects_count)
+                 END,
+                 total_bids_count = COALESCE(?4, total_bids_count),
+                 waiting_bids_count = COALESCE(?5, waiting_bids_count),
+                 max_bids_limit = COALESCE(?6, max_bids_limit),
                  quota_warning = NULL
-             WHERE platform = ?4",
+             WHERE platform = ?7",
             params![
-                i64::from(q.available_bids),
+                q.available_bids.map(i64::from),
                 fetched,
                 q.active_projects_count.map(i64::from),
+                q.total_bids_count.map(i64::from),
+                q.waiting_bids_count.map(i64::from),
+                q.max_bids_limit.map(i64::from),
                 platform_str,
             ],
         )?;
@@ -611,6 +873,10 @@ fn row_to_sync_state(r: &rusqlite::Row<'_>) -> rusqlite::Result<ProposalSyncStat
     let auth_raw: String = r.get(1)?;
     let avail: Option<i64> = r.get(5)?;
     let active: Option<i64> = r.get(6)?;
+    let total_bids: Option<i64> = r.get(9)?;
+    let waiting_bids: Option<i64> = r.get(10)?;
+    let max_bids: Option<i64> = r.get(11)?;
+    let active_is_manual: i64 = r.get(12)?;
     Ok(ProposalSyncState {
         platform: Platform::from_str(&platform_raw).unwrap_or(Platform::Mostaql),
         auth_status: ProposalSyncAuthStatus::from_str(&auth_raw)
@@ -620,6 +886,10 @@ fn row_to_sync_state(r: &rusqlite::Row<'_>) -> rusqlite::Result<ProposalSyncStat
         last_error: r.get(4)?,
         available_bids: avail.and_then(|v| u32::try_from(v).ok()),
         active_projects_count: active.and_then(|v| u32::try_from(v).ok()),
+        total_bids_count: total_bids.and_then(|v| u32::try_from(v).ok()),
+        waiting_bids_count: waiting_bids.and_then(|v| u32::try_from(v).ok()),
+        max_bids_limit: max_bids.and_then(|v| u32::try_from(v).ok()),
+        active_projects_is_manual: active_is_manual != 0,
         quota_fetched_at: parse_dt(r.get(7)?),
         quota_warning: r.get(8)?,
     })
@@ -1146,7 +1416,7 @@ impl DesktopStore {
     ) -> Result<bool, StorageError> {
         let conn = self.conn.lock().expect("desktop db mutex poisoned");
         let changed = conn.execute(
-            "UPDATE proposals SET outcome = ?1, updated_at = ?2 WHERE id = ?3",
+            "UPDATE proposals SET outcome = ?1, outcome_is_manual = 1, updated_at = ?2 WHERE id = ?3",
             params![outcome.map(|o| o.as_str()), now_utc_str(), id],
         )?;
         Ok(changed > 0)
@@ -1156,7 +1426,8 @@ impl DesktopStore {
         let conn = self.conn.lock().expect("desktop db mutex poisoned");
         let mut stmt = conn.prepare(
             "SELECT platform, auth_status, last_attempted_at, last_synced_at, last_error,
-                    available_bids, active_projects_count, quota_fetched_at, quota_warning
+                    available_bids, active_projects_count, quota_fetched_at, quota_warning,
+                    total_bids_count, waiting_bids_count, max_bids_limit, active_projects_is_manual
              FROM proposal_sync_state",
         )?;
         let rows = stmt
@@ -1284,11 +1555,17 @@ impl DesktopStore {
                     body: Option<String>,
                     notes: Option<String>,
                     submitted_at: Option<String>,
+                    language: Option<String>,
+                    skills_json: String,
+                    category: Option<String>,
+                    outcome: Option<String>,
+                    outcome_is_manual: bool,
                 }
                 let existing: ExistingRow = tx.query_row(
                     "SELECT job_id, external_job_id, external_bid_id, source,
                             project_title, project_url, status, raw_status,
-                            bid_amount, currency, duration_days, body, notes, submitted_at
+                            bid_amount, currency, duration_days, body, notes, submitted_at,
+                            language, skills_json, category, outcome, outcome_is_manual != 0
                      FROM proposals WHERE id = ?1",
                     params![pid],
                     |r| {
@@ -1312,6 +1589,11 @@ impl DesktopStore {
                             body: r.get(11)?,
                             notes: r.get(12)?,
                             submitted_at: r.get(13)?,
+                            language: r.get(14)?,
+                            skills_json: r.get(15)?,
+                            category: r.get(16)?,
+                            outcome: r.get(17)?,
+                            outcome_is_manual: r.get(18)?,
                         })
                     },
                 )?;
@@ -1371,6 +1653,51 @@ impl DesktopStore {
                     next_proposal_notes = None;
                 }
 
+                let linked_job_meta: Option<(String, String, String, Option<String>)> =
+                    if let Some(jid) = linked_job_id {
+                        tx.query_row(
+                            "SELECT title, description, skills_json, category FROM jobs WHERE id = ?1",
+                            params![jid],
+                            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                        )
+                        .optional()?
+                    } else {
+                        None
+                    };
+
+                let (new_language, new_skills_json, new_category) =
+                    if let Some((j_title, j_desc, j_skills, j_cat)) = linked_job_meta {
+                        let lang = Some(
+                            detect_job_language_fields(&j_title, &j_desc)
+                                .as_str()
+                                .to_string(),
+                        );
+                        let skills = if j_skills.trim().is_empty() || j_skills.trim() == "[]" {
+                            existing.skills_json.clone()
+                        } else {
+                            j_skills
+                        };
+                        let cat = j_cat.or_else(|| existing.category.clone());
+                        (lang, skills, cat)
+                    } else {
+                        let lang = new_body
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|b| !b.is_empty())
+                            .map(|b| detect_text_language(b).as_str().to_string())
+                            .or_else(|| existing.language.clone());
+                        (
+                            lang,
+                            existing.skills_json.clone(),
+                            existing.category.clone(),
+                        )
+                    };
+                let new_outcome = if existing.outcome_is_manual {
+                    existing.outcome.clone()
+                } else {
+                    derive_outcome_from_status(new_status).map(|o| o.as_str().to_string())
+                };
+
                 let changed = linked_job_id != existing.job_id
                     || new_ext_job_id != existing.external_job_id
                     || new_bid_id != existing.external_bid_id
@@ -1384,7 +1711,11 @@ impl DesktopStore {
                     || new_duration_days != existing.duration_days
                     || new_body != existing.body
                     || next_proposal_notes != existing.notes
-                    || new_submitted_at != existing.submitted_at;
+                    || new_submitted_at != existing.submitted_at
+                    || new_language != existing.language
+                    || new_skills_json != existing.skills_json
+                    || new_category != existing.category
+                    || new_outcome != existing.outcome;
 
                 if changed {
                     tx.execute(
@@ -1403,9 +1734,13 @@ impl DesktopStore {
                             body = ?12,
                             notes = ?13,
                             submitted_at = ?14,
-                            last_seen_at = ?15,
-                            updated_at = ?15
-                         WHERE id = ?16",
+                            language = ?15,
+                            skills_json = ?16,
+                            category = ?17,
+                            outcome = ?18,
+                            last_seen_at = ?19,
+                            updated_at = ?19
+                         WHERE id = ?20",
                         params![
                             linked_job_id,
                             new_ext_job_id,
@@ -1421,6 +1756,10 @@ impl DesktopStore {
                             new_body,
                             next_proposal_notes,
                             new_submitted_at,
+                            new_language,
+                            new_skills_json,
+                            new_category,
+                            new_outcome,
                             now_str,
                             pid,
                         ],
@@ -1444,28 +1783,50 @@ impl DesktopStore {
                     continue;
                 };
                 let title = project_title.unwrap_or_else(|| "Untitled proposal".to_string());
-                let linked_job_id: Option<i64> = if let Some(ref ejid) = ext_job_id {
-                    tx.query_row(
-                        "SELECT id FROM jobs WHERE platform = ?1 AND external_id = ?2 LIMIT 1",
-                        params![platform_str, ejid],
-                        |r| r.get(0),
-                    )
-                    .optional()?
-                } else {
-                    None
-                };
+                let linked_job: Option<(i64, String, String, String, Option<String>)> =
+                    if let Some(ref ejid) = ext_job_id {
+                        tx.query_row(
+                            "SELECT id, title, description, skills_json, category
+                             FROM jobs WHERE platform = ?1 AND external_id = ?2 LIMIT 1",
+                            params![platform_str, ejid],
+                            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                        )
+                        .optional()?
+                    } else {
+                        None
+                    };
+                let (linked_job_id, language, skills_json, category) =
+                    if let Some((jid, j_title, j_desc, j_skills, j_cat)) = linked_job {
+                        let lang = Some(
+                            detect_job_language_fields(&j_title, &j_desc)
+                                .as_str()
+                                .to_string(),
+                        );
+                        (Some(jid), lang, j_skills, j_cat)
+                    } else {
+                        let lang = body
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|b| !b.is_empty())
+                            .map(|b| detect_text_language(b).as_str().to_string());
+                        (None, lang, "[]".to_string(), None)
+                    };
+                let derived_outcome =
+                    derive_outcome_from_status(incoming.status).map(|o| o.as_str());
 
                 tx.execute(
                     "INSERT INTO proposals (
                         job_id, platform, external_job_id, external_bid_id, source,
                         project_title, project_url, status, raw_status, bid_amount, currency,
                         duration_days, body, notes, submitted_at, last_seen_at, is_hidden,
-                        is_pinned, language, skills_json, category, outcome, created_at, updated_at
+                        is_pinned, language, skills_json, category, outcome, outcome_is_manual,
+                        created_at, updated_at
                      ) VALUES (
                         ?1, ?2, ?3, ?4, 'extension',
                         ?5, ?6, ?7, ?8, ?9, ?10,
                         ?11, ?12, NULL, ?13, ?14, 0,
-                        0, NULL, '[]', NULL, NULL, ?14, ?14
+                        0, ?15, ?16, ?17, ?18, 0,
+                        ?14, ?14
                      )",
                     params![
                         linked_job_id,
@@ -1482,6 +1843,10 @@ impl DesktopStore {
                         body,
                         submitted_at_str,
                         now_str,
+                        language,
+                        skills_json,
+                        category,
+                        derived_outcome,
                     ],
                 )?;
                 if let Some(jid) = linked_job_id {
@@ -1526,6 +1891,36 @@ impl DesktopStore {
             payload.quota.as_ref(),
             payload.quota_warning.as_deref(),
         )?;
+
+        // When Mostaql homepage HTML omits `active_projects_count` and the user has not
+        // manually overridden it, derive it from synced Mostaql `InProgress` proposals.
+        if payload.platform == Platform::Mostaql
+            && matches!(
+                payload.outcome,
+                ProposalSyncOutcome::Full | ProposalSyncOutcome::Partial { .. }
+            )
+            && payload
+                .quota
+                .as_ref()
+                .and_then(|q| q.active_projects_count)
+                .is_none()
+        {
+            let derived_active: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM proposals
+                 WHERE platform = 'mostaql'
+                   AND status = 'in_progress'
+                   AND source IN ('extension', 'both')",
+                [],
+                |r| r.get(0),
+            )?;
+            tx.execute(
+                "UPDATE proposal_sync_state
+                 SET active_projects_count = ?1
+                 WHERE platform = 'mostaql' AND active_projects_is_manual = 0",
+                params![derived_active],
+            )?;
+        }
+
         tx.commit()?;
         Ok(result)
     }
@@ -1810,7 +2205,8 @@ pub(crate) fn get_proposal_sync_state_conn(
     let state = conn
         .prepare_cached(
             "SELECT platform, auth_status, last_attempted_at, last_synced_at, last_error,
-                    available_bids, active_projects_count, quota_fetched_at, quota_warning
+                    available_bids, active_projects_count, quota_fetched_at, quota_warning,
+                    total_bids_count, waiting_bids_count, max_bids_limit, active_projects_is_manual
              FROM proposal_sync_state WHERE platform = ?1",
         )?
         .query_row(params![platform.as_str()], row_to_sync_state)

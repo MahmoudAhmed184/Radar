@@ -379,8 +379,9 @@ fn reset_proposal_sync_state_conn(conn: &Connection) -> Result<(), StorageError>
         conn.execute(
             "INSERT INTO proposal_sync_state (
                 platform, auth_status, last_attempted_at, last_synced_at, last_error,
-                available_bids, active_projects_count, quota_fetched_at, quota_warning
-             ) VALUES (?1, 'not_connected', NULL, NULL, NULL, NULL, NULL, NULL, NULL)
+                available_bids, active_projects_count, total_bids_count, waiting_bids_count,
+                max_bids_limit, active_projects_is_manual, quota_fetched_at, quota_warning
+             ) VALUES (?1, 'not_connected', NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, 0, NULL, NULL)
              ON CONFLICT(platform) DO UPDATE SET
                 auth_status = 'not_connected',
                 last_attempted_at = NULL,
@@ -388,6 +389,10 @@ fn reset_proposal_sync_state_conn(conn: &Connection) -> Result<(), StorageError>
                 last_error = NULL,
                 available_bids = NULL,
                 active_projects_count = NULL,
+                total_bids_count = NULL,
+                waiting_bids_count = NULL,
+                max_bids_limit = NULL,
+                active_projects_is_manual = 0,
                 quota_fetched_at = NULL,
                 quota_warning = NULL",
             params![platform.as_str()],

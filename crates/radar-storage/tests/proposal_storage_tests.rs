@@ -667,9 +667,12 @@ fn ingest_synced_proposals_outcomes_quota_and_sticky_expired() {
             Some("قيد التنفيذ"),
         )],
         quota: Some(PlatformQuota {
-            available_bids: 9,
+            available_bids: Some(9),
             fetched_at: qtime,
             active_projects_count: Some(2),
+            total_bids_count: None,
+            waiting_bids_count: None,
+            max_bids_limit: None,
         }),
         outcome: ProposalSyncOutcome::Full,
         quota_warning: None,
@@ -1107,4 +1110,320 @@ fn late_scraped_jobs_auto_link_proposals_merge_notes_and_keep_is_applied_when_hi
     assert!(inserted);
     assert!(job2.is_applied);
     assert_eq!(job2.notes.as_deref(), Some("Server upsert note"));
+}
+
+#[test]
+fn quota_coalesce_mostaql_derivation_kafiil_fields_and_manual_guards() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = DesktopStore::open(dir.path().join("desktop.db")).unwrap();
+    let now = Utc::now();
+
+    // 1. Mostaql homepage omits active_projects_count -> derived from synced InProgress rows.
+    let payload = ProposalSyncPayload {
+        platform: Platform::Mostaql,
+        proposals: vec![
+            synced_item(
+                Some("m-1"),
+                Some("mj-1"),
+                Some("Active one"),
+                Some("https://mostaql.com/project/mj-1"),
+                ProposalStatus::InProgress,
+                Some("قيد التنفيذ"),
+            ),
+            synced_item(
+                Some("m-2"),
+                Some("mj-2"),
+                Some("Active two"),
+                Some("https://mostaql.com/project/mj-2"),
+                ProposalStatus::InProgress,
+                Some("قيد التنفيذ"),
+            ),
+            synced_item(
+                Some("m-3"),
+                Some("mj-3"),
+                Some("Pending one"),
+                Some("https://mostaql.com/project/mj-3"),
+                ProposalStatus::Pending,
+                Some("بانتظار الموافقة"),
+            ),
+        ],
+        quota: Some(PlatformQuota {
+            available_bids: Some(11),
+            fetched_at: now,
+            active_projects_count: None,
+            total_bids_count: None,
+            waiting_bids_count: None,
+            max_bids_limit: None,
+        }),
+        outcome: ProposalSyncOutcome::Full,
+        quota_warning: None,
+    };
+    store.ingest_synced_proposals(&payload).unwrap();
+    let st = store.get_proposal_sync_state(Platform::Mostaql).unwrap();
+    assert_eq!(st.available_bids, Some(11));
+    assert_eq!(st.active_projects_count, Some(2));
+    assert!(!st.active_projects_is_manual);
+
+    // 2. Manual override sets active_projects_is_manual = true and is never overwritten by sync.
+    let manual = store
+        .set_manual_account_quota(Platform::Mostaql, Some(10), Some(5), now)
+        .unwrap();
+    assert_eq!(manual.available_bids, Some(10));
+    assert_eq!(manual.active_projects_count, Some(5));
+    assert!(manual.active_projects_is_manual);
+
+    store.ingest_synced_proposals(&payload).unwrap();
+    let after_sync = store.get_proposal_sync_state(Platform::Mostaql).unwrap();
+    assert_eq!(after_sync.available_bids, Some(11));
+    assert_eq!(after_sync.active_projects_count, Some(5));
+    assert!(after_sync.active_projects_is_manual);
+
+    // 3. PlatformQuota { available_bids: None, active_projects_count: Some(3) } (Nafezly)
+    //    preserves any existing available_bids via COALESCE and persists active_projects_count.
+    store
+        .update_account_quota_readback(Platform::Nafezly, Some(4), None, now)
+        .unwrap();
+    let naf_payload = ProposalSyncPayload {
+        platform: Platform::Nafezly,
+        proposals: vec![],
+        quota: Some(PlatformQuota {
+            available_bids: None,
+            fetched_at: now,
+            active_projects_count: Some(3),
+            total_bids_count: None,
+            waiting_bids_count: None,
+            max_bids_limit: None,
+        }),
+        outcome: ProposalSyncOutcome::Full,
+        quota_warning: None,
+    };
+    store.ingest_synced_proposals(&naf_payload).unwrap();
+    let naf_st = store.get_proposal_sync_state(Platform::Nafezly).unwrap();
+    assert_eq!(naf_st.available_bids, Some(4));
+    assert_eq!(naf_st.active_projects_count, Some(3));
+
+    // 4. Kafiil full quota stats persist cleanly.
+    let kaf_payload = ProposalSyncPayload {
+        platform: Platform::Kafiil,
+        proposals: vec![],
+        quota: Some(PlatformQuota {
+            available_bids: Some(8),
+            fetched_at: now,
+            active_projects_count: Some(1),
+            total_bids_count: Some(2),
+            waiting_bids_count: Some(1),
+            max_bids_limit: Some(10),
+        }),
+        outcome: ProposalSyncOutcome::Full,
+        quota_warning: None,
+    };
+    store.ingest_synced_proposals(&kaf_payload).unwrap();
+    let kaf_st = store.get_proposal_sync_state(Platform::Kafiil).unwrap();
+    assert_eq!(kaf_st.available_bids, Some(8));
+    assert_eq!(kaf_st.active_projects_count, Some(1));
+    assert_eq!(kaf_st.total_bids_count, Some(2));
+    assert_eq!(kaf_st.waiting_bids_count, Some(1));
+    assert_eq!(kaf_st.max_bids_limit, Some(10));
+}
+
+#[test]
+fn synced_proposals_populate_metadata_and_outcomes_without_overwriting_manual_edits() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = DesktopStore::open(dir.path().join("desktop.db")).unwrap();
+
+    // Linked job already exists before sync (Arabic).
+    let mut linked_job = make_job(Platform::Mostaql, "meta-1");
+    linked_job.title = "تطوير تطبيق ويب".into();
+    linked_job.description = "مطلوب مبرمج Rust لبناء واجهة برمجية".into();
+    linked_job.category = Some("برمجة وتطوير".into());
+    linked_job.skills = vec!["Rust".into(), "SQLite".into()];
+    store
+        .insert_incoming_job(
+            &linked_job,
+            JobSource::Server,
+            Some(1),
+            &[],
+            NotificationState::NotMatched,
+        )
+        .unwrap();
+
+    // Sync linked InProgress, unlinked English Excluded, and ambiguous Closed proposals.
+    let mut p_unlinked = synced_item(
+        Some("b-en"),
+        Some("meta-late"),
+        Some("Build REST API"),
+        Some("https://mostaql.com/project/meta-late"),
+        ProposalStatus::Excluded,
+        Some("مستبعد"),
+    );
+    p_unlinked.body = Some("Hello, I can build your backend REST API in Rust.".into());
+
+    let p_closed = synced_item(
+        Some("b-closed"),
+        Some("meta-closed"),
+        Some("Closed project"),
+        Some("https://mostaql.com/project/meta-closed"),
+        ProposalStatus::Closed,
+        Some("مغلق"),
+    );
+
+    let payload = ProposalSyncPayload {
+        platform: Platform::Mostaql,
+        proposals: vec![
+            synced_item(
+                Some("b-linked"),
+                Some("meta-1"),
+                Some("تطوير تطبيق ويب"),
+                Some("https://mostaql.com/project/meta-1"),
+                ProposalStatus::InProgress,
+                Some("قيد التنفيذ"),
+            ),
+            p_unlinked,
+            p_closed,
+        ],
+        quota: None,
+        outcome: ProposalSyncOutcome::Full,
+        quota_warning: None,
+    };
+    store.ingest_synced_proposals(&payload).unwrap();
+
+    let props = store.list_proposals(true).unwrap();
+    let linked = props
+        .iter()
+        .find(|p| p.external_bid_id.as_deref() == Some("b-linked"))
+        .unwrap();
+    assert_eq!(linked.language.as_deref(), Some("ar"));
+    assert_eq!(
+        linked.skills,
+        vec!["Rust".to_string(), "SQLite".to_string()]
+    );
+    assert_eq!(linked.category.as_deref(), Some("برمجة وتطوير"));
+    assert_eq!(linked.outcome, Some(ProposalOutcome::Won));
+
+    let unlinked = props
+        .iter()
+        .find(|p| p.external_bid_id.as_deref() == Some("b-en"))
+        .unwrap();
+    assert_eq!(unlinked.language.as_deref(), Some("en"));
+    assert!(unlinked.skills.is_empty());
+    assert_eq!(unlinked.category, None);
+    assert_eq!(unlinked.outcome, Some(ProposalOutcome::Lost));
+
+    let closed = props
+        .iter()
+        .find(|p| p.external_bid_id.as_deref() == Some("b-closed"))
+        .unwrap();
+    assert_eq!(closed.outcome, None);
+
+    // Manually override linked outcome to Lost -> subsequent re-sync must NOT overwrite it.
+    store
+        .set_proposal_outcome(linked.id, Some(ProposalOutcome::Lost))
+        .unwrap();
+    store.ingest_synced_proposals(&payload).unwrap();
+    let linked_after = find_proposal(&store, linked.id);
+    assert_eq!(linked_after.outcome, Some(ProposalOutcome::Lost));
+
+    // Late job arrival for `meta-late` backfills skills, category, and job language.
+    let mut late_job = make_job(Platform::Mostaql, "meta-late");
+    late_job.title = "Build Rust Backend".into();
+    late_job.description = "Looking for a senior Rust engineer for an API.".into();
+    late_job.category = Some("Backend".into());
+    late_job.skills = vec!["Rust".into(), "Axum".into()];
+    store
+        .insert_incoming_job(
+            &late_job,
+            JobSource::Server,
+            Some(2),
+            &[],
+            NotificationState::NotMatched,
+        )
+        .unwrap();
+    let late_after = find_proposal(&store, unlinked.id);
+    assert!(late_after.job_id.is_some());
+    assert_eq!(late_after.language.as_deref(), Some("en"));
+    assert_eq!(
+        late_after.skills,
+        vec!["Rust".to_string(), "Axum".to_string()]
+    );
+    assert_eq!(late_after.category.as_deref(), Some("Backend"));
+    assert_eq!(late_after.outcome, Some(ProposalOutcome::Lost));
+}
+
+#[test]
+fn v20_to_v21_migration_backfills_linked_proposals_without_overwriting_manual_outcomes() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("migrate_v20.db");
+    {
+        let store = DesktopStore::open(&db_path).unwrap();
+        let mut job = make_job(Platform::Mostaql, "mig-1");
+        job.title = "بناء موقع".into();
+        job.description = "تطوير موقع كامل بلغة Rust".into();
+        job.category = Some("تطوير ويب".into());
+        job.skills = vec!["Rust".into(), "HTML".into()];
+        let saved_job = store
+            .insert_incoming_job(
+                &job,
+                JobSource::Server,
+                Some(1),
+                &[],
+                NotificationState::NotMatched,
+            )
+            .unwrap()
+            .unwrap();
+
+        // Simulate pre-v21 database state (user_version = 20, missing metadata, one manual outcome).
+        let conn = Connection::open(&db_path).unwrap();
+        let now = radar_core::format_utc_secs(Utc::now());
+        conn.execute(
+            "INSERT INTO proposals (
+                job_id, platform, external_job_id, external_bid_id, source,
+                project_title, project_url, status, raw_status, is_hidden, is_pinned,
+                language, skills_json, category, outcome, outcome_is_manual, created_at, updated_at
+             ) VALUES (
+                ?1, 'mostaql', 'mig-1', 'mig-b1', 'extension',
+                'بناء موقع', 'https://mostaql.com/project/mig-1', 'completed', 'مكتمل', 0, 0,
+                NULL, '[]', NULL, NULL, 0, ?2, ?2
+             )",
+            rusqlite::params![saved_job.id, &now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO proposals (
+                job_id, platform, external_job_id, external_bid_id, source,
+                project_title, project_url, status, raw_status, is_hidden, is_pinned,
+                language, skills_json, category, outcome, outcome_is_manual, created_at, updated_at
+             ) VALUES (
+                ?1, 'mostaql', 'mig-1', 'mig-b2', 'extension',
+                'بناء موقع', 'https://mostaql.com/project/mig-1', 'completed', 'مكتمل', 0, 0,
+                NULL, '[]', NULL, 'lost', 1, ?2, ?2
+             )",
+            rusqlite::params![saved_job.id, &now],
+        )
+        .unwrap();
+        conn.pragma_update(None, "user_version", 20_i64).unwrap();
+    }
+
+    let reopened = DesktopStore::open(&db_path).unwrap();
+    let props = reopened.list_proposals(true).unwrap();
+    let auto_p = props
+        .iter()
+        .find(|p| p.external_bid_id.as_deref() == Some("mig-b1"))
+        .unwrap();
+    assert_eq!(auto_p.language.as_deref(), Some("ar"));
+    assert_eq!(auto_p.skills, vec!["Rust".to_string(), "HTML".to_string()]);
+    assert_eq!(auto_p.category.as_deref(), Some("تطوير ويب"));
+    assert_eq!(auto_p.outcome, Some(ProposalOutcome::Won));
+
+    let manual_p = props
+        .iter()
+        .find(|p| p.external_bid_id.as_deref() == Some("mig-b2"))
+        .unwrap();
+    assert_eq!(manual_p.language.as_deref(), Some("ar"));
+    assert_eq!(
+        manual_p.skills,
+        vec!["Rust".to_string(), "HTML".to_string()]
+    );
+    assert_eq!(manual_p.category.as_deref(), Some("تطوير ويب"));
+    // Manual outcome preserved!
+    assert_eq!(manual_p.outcome, Some(ProposalOutcome::Lost));
 }

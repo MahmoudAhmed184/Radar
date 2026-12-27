@@ -503,7 +503,47 @@ impl DesktopStore {
         conn.execute(
             "UPDATE proposal_sync_state SET
                 available_bids = COALESCE(?1, available_bids),
+                active_projects_count = CASE
+                    WHEN active_projects_is_manual != 0 THEN active_projects_count
+                    ELSE COALESCE(?2, active_projects_count)
+                END,
+                quota_fetched_at = ?3,
+                quota_warning = NULL
+             WHERE platform = ?4",
+            params![
+                available_bids.map(i64::from),
+                active_projects_count.map(i64::from),
+                ts,
+                platform.as_str(),
+            ],
+        )?;
+        crate::proposal_store::get_proposal_sync_state_conn(&conn, platform)
+    }
+
+    /// Manually overrides saved account quota fields (`available_bids` and/or `active_projects_count`).
+    /// Sets `active_projects_is_manual = 1` when `active_projects_count` is provided so subsequent
+    /// syncs and automatic derivation never overwrite the user's explicit override.
+    pub fn set_manual_account_quota(
+        &self,
+        platform: Platform,
+        available_bids: Option<u32>,
+        active_projects_count: Option<u32>,
+        observed_at: DateTime<Utc>,
+    ) -> Result<ProposalSyncState, StorageError> {
+        let ts = format_utc_secs(truncate_utc_secs(observed_at));
+        let conn = self.conn.lock().expect("desktop db mutex poisoned");
+        conn.execute(
+            "INSERT OR IGNORE INTO proposal_sync_state (platform, auth_status) VALUES (?1, 'not_connected')",
+            params![platform.as_str()],
+        )?;
+        conn.execute(
+            "UPDATE proposal_sync_state SET
+                available_bids = COALESCE(?1, available_bids),
                 active_projects_count = COALESCE(?2, active_projects_count),
+                active_projects_is_manual = CASE
+                    WHEN ?2 IS NOT NULL THEN 1
+                    ELSE active_projects_is_manual
+                END,
                 quota_fetched_at = ?3,
                 quota_warning = NULL
              WHERE platform = ?4",
