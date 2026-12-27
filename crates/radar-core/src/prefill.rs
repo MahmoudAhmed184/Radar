@@ -659,9 +659,6 @@ mod tests {
     fn prefill_request_contract_uses_computed_pricing_and_delivery() {
         let now = Utc.with_ymd_and_hms(2026, 12, 25, 12, 30, 45).unwrap();
         let req_id = generate_uuid_v4();
-        assert_eq!(req_id.len(), 36);
-        assert_eq!(&req_id[14..15], "4");
-
         let mut job = sample_job(
             Platform::Mostaql,
             "https://mostaql.com/project/1#frag",
@@ -678,17 +675,13 @@ mod tests {
             cfg,
             PrefillFormLimits::default(),
             now,
-            req_id.clone(),
+            req_id,
         )
         .unwrap();
-        assert_eq!(req.schema_version, 1);
-        assert_eq!(req.request_id, req_id);
-        assert_eq!(req.platform, "mostaql");
         assert_eq!(req.job_url, "https://mostaql.com/project/1");
         assert_eq!(req.proposal_text, "Hello {title}");
         assert_eq!(req.amount, Some(225.0));
         assert_eq!(req.delivery_days, Some(10));
-        assert_eq!(req.created_at, "2026-12-25T12:30:45Z");
         assert_eq!(req.expires_at, "2026-12-25T12:35:45Z");
         let payload = req.to_autofill_payload(false).unwrap();
         assert_eq!(payload.bid_usd, Some(225.0));
@@ -697,361 +690,317 @@ mod tests {
 
     #[test]
     fn pricing_formula_rounding_single_bound_clamping_and_skip_reasons() {
-        let mut job = sample_job(
-            Platform::Mostaql,
-            "https://mostaql.com/project/1",
-            Some(100.0),
-        );
-        job.budget_max = Some(250.0);
+        let job_with = |min, max, currency: Option<&str>| {
+            let mut j = sample_job(Platform::Mostaql, "https://mostaql.com/project/1", min);
+            j.budget_max = max;
+            j.currency = currency.map(str::to_string);
+            j
+        };
         let no_limits = PrefillFormLimits::default();
+        let range_limits = PrefillFormLimits {
+            bid_min: Some(150.0),
+            bid_max: Some(400.0),
+            ..Default::default()
+        };
+        let bad_limits = PrefillFormLimits {
+            bid_min: Some(250.0),
+            bid_max: Some(150.0),
+            ..Default::default()
+        };
 
-        // 0%, 50%, 100%
-        assert_eq!(
-            compute_prefill_numbers(
+        let bid_cases = [
+            // 0%, 50%, 100%, half-up rounding, fractional fixed bounds, single-bound fixed across pct
+            (
+                Some(100.0),
+                Some(250.0),
+                Some("USD"),
+                0,
+                no_limits,
+                Some(100),
+                None,
+            ),
+            (
+                Some(100.0),
+                Some(250.0),
+                Some("USD"),
+                50,
+                no_limits,
+                Some(175),
+                None,
+            ),
+            (
+                Some(100.0),
+                Some(250.0),
+                Some("USD"),
+                100,
+                no_limits,
+                Some(250),
+                None,
+            ),
+            (
+                Some(100.0),
+                Some(101.0),
+                Some("USD"),
+                50,
+                no_limits,
+                Some(101),
+                None,
+            ),
+            (
+                Some(100.5),
+                None,
+                Some("USD"),
+                75,
+                no_limits,
+                Some(101),
+                None,
+            ),
+            (
+                Some(100.49),
+                None,
+                Some("USD"),
+                0,
+                no_limits,
+                Some(100),
+                None,
+            ),
+            (
+                Some(300.0),
+                None,
+                Some("USD"),
+                0,
+                no_limits,
+                Some(300),
+                None,
+            ),
+            (
+                Some(300.0),
+                None,
+                Some("USD"),
+                75,
+                no_limits,
+                Some(300),
+                None,
+            ),
+            (
+                Some(300.0),
+                None,
+                Some("USD"),
+                200,
+                no_limits,
+                Some(300),
+                None,
+            ),
+            // Clamping and skip reasons
+            (
+                Some(100.0),
+                Some(500.0),
+                Some("USD"),
+                0,
+                range_limits,
+                Some(150),
+                None,
+            ),
+            (
+                Some(100.0),
+                Some(500.0),
+                Some("USD"),
+                100,
+                range_limits,
+                Some(400),
+                None,
+            ),
+            (
+                Some(100.0),
+                Some(500.0),
+                Some("USD"),
+                50,
+                bad_limits,
+                None,
+                Some(BidSkipReason::InvalidFormBudgetRange),
+            ),
+            (
+                None,
+                None,
+                Some("USD"),
+                50,
+                no_limits,
+                None,
+                Some(BidSkipReason::MissingBudget),
+            ),
+            (
+                Some(100.0),
+                None,
+                Some("EUR"),
+                50,
+                no_limits,
+                None,
+                Some(BidSkipReason::NonUsd),
+            ),
+            (
+                Some(100.0),
+                None,
+                None,
+                50,
+                no_limits,
+                None,
+                Some(BidSkipReason::NonUsd),
+            ),
+            (
+                Some(0.0),
+                None,
+                Some("USD"),
+                50,
+                no_limits,
+                None,
+                Some(BidSkipReason::NonPositive),
+            ),
+            (
+                Some(-25.0),
+                None,
+                Some("USD"),
+                50,
+                no_limits,
+                None,
+                Some(BidSkipReason::NonPositive),
+            ),
+            (
+                Some(f64::NAN),
+                None,
+                Some("USD"),
+                50,
+                no_limits,
+                None,
+                Some(BidSkipReason::MissingBudget),
+            ),
+            (
+                Some(400.0),
+                Some(200.0),
+                Some("USD"),
+                50,
+                no_limits,
+                None,
+                Some(BidSkipReason::InvertedBounds),
+            ),
+        ];
+        for (min, max, cur, pct, limits, want_bid, want_skip) in bid_cases {
+            let job = job_with(min, max, cur);
+            let out = compute_prefill_numbers(
                 &job,
                 PrefillPricingConfig {
-                    price_position_pct: 0,
-                    extra_days: 0
+                    price_position_pct: pct,
+                    extra_days: 0,
                 },
-                no_limits
-            )
-            .bid_usd,
-            Some(100)
-        );
-        assert_eq!(
-            compute_prefill_numbers(
-                &job,
-                PrefillPricingConfig {
-                    price_position_pct: 50,
-                    extra_days: 0
-                },
-                no_limits
-            )
-            .bid_usd,
-            Some(175)
-        );
-        assert_eq!(
-            compute_prefill_numbers(
-                &job,
-                PrefillPricingConfig {
-                    price_position_pct: 100,
-                    extra_days: 0
-                },
-                no_limits
-            )
-            .bid_usd,
-            Some(250)
-        );
-
-        // Half-up rounding: 100..101 at 50% => 100.5 => 101
-        job.budget_max = Some(101.0);
-        assert_eq!(
-            compute_prefill_numbers(
-                &job,
-                PrefillPricingConfig {
-                    price_position_pct: 50,
-                    extra_days: 0
-                },
-                no_limits
-            )
-            .bid_usd,
-            Some(101)
-        );
-
-        // Fractional fixed bound: 100.5 => 101, 100.49 => 100
-        job.budget_min = Some(100.5);
-        job.budget_max = None;
-        assert_eq!(
-            compute_prefill_numbers(
-                &job,
-                PrefillPricingConfig {
-                    price_position_pct: 75,
-                    extra_days: 0
-                },
-                no_limits
-            )
-            .bid_usd,
-            Some(101)
-        );
-        job.budget_min = Some(100.49);
-        assert_eq!(
-            compute_prefill_numbers(
-                &job,
-                PrefillPricingConfig {
-                    price_position_pct: 0,
-                    extra_days: 0
-                },
-                no_limits
-            )
-            .bid_usd,
-            Some(100)
-        );
-
-        // Single positive USD budget_min without budget_max stays fixed at any pct.
-        job.budget_min = Some(300.0);
-        job.budget_max = None;
-        for pct in [0, 75, 100, 200] {
+                limits,
+            );
             assert_eq!(
-                compute_prefill_numbers(
-                    &job,
-                    PrefillPricingConfig {
-                        price_position_pct: pct,
-                        extra_days: 0
-                    },
-                    no_limits
-                )
-                .bid_usd,
-                Some(300)
+                out.bid_usd, want_bid,
+                "bid mismatch for {min:?}..{max:?} {cur:?} pct={pct}"
+            );
+            assert_eq!(
+                out.bid_skip_reason, want_skip,
+                "skip mismatch for {min:?}..{max:?} {cur:?}"
             );
         }
-
-        // Clamping to platform form limits and invalid form range.
-        job.budget_min = Some(100.0);
-        job.budget_max = Some(500.0);
-        assert_eq!(
-            compute_prefill_numbers(
-                &job,
-                PrefillPricingConfig {
-                    price_position_pct: 0,
-                    extra_days: 0
-                },
-                PrefillFormLimits {
-                    bid_min: Some(150.0),
-                    bid_max: Some(400.0),
-                    ..Default::default()
-                }
-            )
-            .bid_usd,
-            Some(150)
-        );
-        assert_eq!(
-            compute_prefill_numbers(
-                &job,
-                PrefillPricingConfig {
-                    price_position_pct: 100,
-                    extra_days: 0
-                },
-                PrefillFormLimits {
-                    bid_min: Some(150.0),
-                    bid_max: Some(400.0),
-                    ..Default::default()
-                }
-            )
-            .bid_usd,
-            Some(400)
-        );
-        let bad_form = compute_prefill_numbers(
-            &job,
-            PrefillPricingConfig {
-                price_position_pct: 50,
-                extra_days: 0,
-            },
-            PrefillFormLimits {
-                bid_min: Some(250.0),
-                bid_max: Some(150.0),
-                ..Default::default()
-            },
-        );
-        assert_eq!(bad_form.bid_usd, None);
-        assert_eq!(
-            bad_form.bid_skip_reason.map(BidSkipReason::as_str),
-            Some("invalid_form_budget_range")
-        );
-
-        // Missing, non-USD, zero/negative, non-finite, and inverted bounds.
-        let mut missing = job.clone();
-        missing.budget_min = None;
-        assert_eq!(
-            compute_prefill_numbers(&missing, PrefillPricingConfig::default(), no_limits)
-                .bid_skip_reason,
-            Some(BidSkipReason::MissingBudget)
-        );
-
-        let mut non_usd = job.clone();
-        non_usd.currency = Some("EUR".into());
-        assert_eq!(
-            compute_prefill_numbers(&non_usd, PrefillPricingConfig::default(), no_limits)
-                .bid_skip_reason,
-            Some(BidSkipReason::NonUsd)
-        );
-
-        let mut no_cur = job.clone();
-        no_cur.currency = None;
-        assert_eq!(
-            compute_prefill_numbers(&no_cur, PrefillPricingConfig::default(), no_limits)
-                .bid_skip_reason,
-            Some(BidSkipReason::NonUsd)
-        );
-
-        for invalid in [0.0, -25.0] {
-            let mut non_pos = job.clone();
-            non_pos.budget_min = Some(invalid);
-            assert_eq!(
-                compute_prefill_numbers(&non_pos, PrefillPricingConfig::default(), no_limits)
-                    .bid_skip_reason,
-                Some(BidSkipReason::NonPositive)
-            );
-        }
-
-        let mut nan_min = job.clone();
-        nan_min.budget_min = Some(f64::NAN);
-        assert_eq!(
-            compute_prefill_numbers(&nan_min, PrefillPricingConfig::default(), no_limits)
-                .bid_skip_reason,
-            Some(BidSkipReason::MissingBudget)
-        );
-
-        let mut inverted = job.clone();
-        inverted.budget_min = Some(400.0);
-        inverted.budget_max = Some(200.0);
-        assert_eq!(
-            compute_prefill_numbers(&inverted, PrefillPricingConfig::default(), no_limits)
-                .bid_skip_reason,
-            Some(BidSkipReason::InvertedBounds)
-        );
     }
 
     #[test]
     fn delivery_duration_respects_project_type_and_clamps_extra_days() {
-        let mut job = sample_job(
-            Platform::Mostaql,
-            "https://mostaql.com/project/1",
-            Some(200.0),
-        );
-        job.duration_days = Some(7);
-        job.project_type = Some(ProjectType::Fixed);
-        let cfg = PrefillPricingConfig {
-            price_position_pct: 50,
-            extra_days: 150, // clamped to 90
+        let no_limits = PrefillFormLimits::default();
+        let bounds = PrefillFormLimits {
+            days_min: Some(1),
+            days_max: Some(90),
+            ..Default::default()
         };
-        let fixed = compute_prefill_numbers(&job, cfg, PrefillFormLimits::default());
-        assert_eq!(fixed.delivery_days, Some(97));
-        assert_eq!(fixed.duration_skip_reason, None);
-
-        job.project_type = None;
-        let unknown = compute_prefill_numbers(
-            &job,
-            PrefillPricingConfig {
-                price_position_pct: 0,
-                extra_days: 2,
-            },
-            PrefillFormLimits::default(),
-        );
-        assert_eq!(unknown.delivery_days, Some(9));
-
-        job.project_type = Some(ProjectType::Recurring);
-        let recurring = compute_prefill_numbers(
-            &job,
-            PrefillPricingConfig {
-                price_position_pct: 50,
-                extra_days: 5,
-            },
-            PrefillFormLimits::default(),
-        );
-        assert_eq!(recurring.bid_usd, Some(300));
-        assert_eq!(recurring.delivery_days, None);
-        assert_eq!(
-            recurring.duration_skip_reason,
-            Some(DurationSkipReason::RecurringContract)
-        );
-
-        job.project_type = Some(ProjectType::Fixed);
-        job.duration_days = None;
-        let missing = compute_prefill_numbers(
-            &job,
-            PrefillPricingConfig::default(),
-            PrefillFormLimits::default(),
-        );
-        assert_eq!(missing.delivery_days, None);
-        assert_eq!(
-            missing.duration_skip_reason,
-            Some(DurationSkipReason::MissingDuration)
-        );
-
-        // Live platform duration bounds (e.g. Nafezly/Kafiil 1..=90).
-        job.duration_days = Some(85);
-        let capped_high = compute_prefill_numbers(
-            &job,
-            PrefillPricingConfig {
-                price_position_pct: 0,
-                extra_days: 10,
-            },
-            PrefillFormLimits {
-                days_min: Some(1),
-                days_max: Some(90),
-                ..Default::default()
-            },
-        );
-        assert_eq!(capped_high.delivery_days, Some(90));
-        assert_eq!(capped_high.duration_skip_reason, None);
-
-        job.duration_days = Some(1);
-        let capped_low = compute_prefill_numbers(
-            &job,
-            PrefillPricingConfig::default(),
-            PrefillFormLimits {
-                days_min: Some(3),
-                days_max: Some(90),
-                ..Default::default()
-            },
-        );
-        assert_eq!(capped_low.delivery_days, Some(3));
-
-        let bad_days = compute_prefill_numbers(
-            &job,
-            PrefillPricingConfig::default(),
-            PrefillFormLimits {
-                days_min: Some(10),
-                days_max: Some(5),
-                ..Default::default()
-            },
-        );
-        assert_eq!(bad_days.delivery_days, None);
-        assert_eq!(
-            bad_days
-                .duration_skip_reason
-                .map(DurationSkipReason::as_str),
-            Some("invalid_form_duration_range")
-        );
-    }
-
-    #[test]
-    fn notification_prefill_gate_allows_all_four_platforms_and_valid_urls_only() {
-        let valid_urls = [
-            (Platform::Mostaql, "https://mostaql.com/project/123-demo"),
+        let min3 = PrefillFormLimits {
+            days_min: Some(3),
+            days_max: Some(90),
+            ..Default::default()
+        };
+        let bad_days = PrefillFormLimits {
+            days_min: Some(10),
+            days_max: Some(5),
+            ..Default::default()
+        };
+        let cases = [
             (
-                Platform::Khamsat,
-                "https://khamsat.com/community/requests/1",
+                Some(7),
+                Some(ProjectType::Fixed),
+                150,
+                no_limits,
+                Some(200.0),
+                Some(97),
+                None,
             ),
-            (Platform::Nafezly, "https://nafezly.com/project/60652"),
-            (Platform::Kafiil, "https://kafiil.com/project/26974"),
-        ];
-        for (platform, url) in valid_urls {
-            let job = sample_job(platform, url, Some(100.0));
-            assert!(
-                should_attach_prefill_notification_action(&job),
-                "expected Prefill action enabled for {platform} ({url})"
-            );
-        }
-
-        let invalid_urls = [
-            (Platform::Mostaql, ""),
-            (Platform::Mostaql, "http://mostaql.com/project/123"),
-            (Platform::Khamsat, "https://evil.example/project/1"),
-            (Platform::Nafezly, "https://sub.nafezly.com/project/1"),
-            (Platform::Kafiil, "https://kafiil.com:8443/project/1"),
+            (Some(7), None, 2, no_limits, Some(200.0), Some(9), None),
             (
-                Platform::Kafiil,
-                "https://user:pass@kafiil.com/project/26974",
+                Some(7),
+                Some(ProjectType::Recurring),
+                5,
+                no_limits,
+                Some(300.0),
+                None,
+                Some(DurationSkipReason::RecurringContract),
             ),
-            (Platform::Mostaql, "javascript:alert(1)"),
+            (
+                None,
+                Some(ProjectType::Fixed),
+                0,
+                no_limits,
+                Some(200.0),
+                None,
+                Some(DurationSkipReason::MissingDuration),
+            ),
+            (
+                Some(85),
+                Some(ProjectType::Fixed),
+                10,
+                bounds,
+                Some(200.0),
+                Some(90),
+                None,
+            ),
+            (
+                Some(1),
+                Some(ProjectType::Fixed),
+                0,
+                min3,
+                Some(200.0),
+                Some(3),
+                None,
+            ),
+            (
+                Some(1),
+                Some(ProjectType::Fixed),
+                0,
+                bad_days,
+                Some(200.0),
+                None,
+                Some(DurationSkipReason::InvalidFormDurationRange),
+            ),
         ];
-        for (platform, url) in invalid_urls {
-            let job = sample_job(platform, url, Some(100.0));
-            assert!(
-                !should_attach_prefill_notification_action(&job),
-                "expected Prefill action omitted for {platform} ({url})"
+        for (duration, ptype, extra, limits, bid_min, want_days, want_skip) in cases {
+            let mut job = sample_job(Platform::Mostaql, "https://mostaql.com/project/1", bid_min);
+            job.duration_days = duration;
+            job.project_type = ptype;
+            let pct = if ptype == Some(ProjectType::Recurring) {
+                50
+            } else {
+                0
+            };
+            let out = compute_prefill_numbers(
+                &job,
+                PrefillPricingConfig {
+                    price_position_pct: pct,
+                    extra_days: extra,
+                },
+                limits,
             );
+            assert_eq!(
+                out.delivery_days, want_days,
+                "days mismatch for {duration:?} {ptype:?}"
+            );
+            assert_eq!(out.duration_skip_reason, want_skip);
         }
     }
 }

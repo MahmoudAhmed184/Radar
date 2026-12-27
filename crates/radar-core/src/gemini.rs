@@ -535,21 +535,22 @@ mod tests {
         assert!(json["generationConfig"].get("thinking_budget").is_none());
         assert!(json["generationConfig"].get("temperature").is_none());
         assert_eq!(json["generationConfig"]["maxOutputTokens"], 8192);
-    }
 
-    #[test]
-    fn includes_temperature_only_when_set_and_omits_blank_max_tokens() {
-        let mut req = GeminiRequest::new("k", "gemini-helium", "", "hi");
-        req.thinking_level = Some(ThinkingLevel::High);
-        req.temperature = Some(0.7);
-        req.max_output_tokens = None;
-        let json = build_gemini_body(&req);
+        let mut custom = GeminiRequest::new("k", "gemini-helium", "", "hi");
+        custom.thinking_level = Some(ThinkingLevel::High);
+        custom.temperature = Some(0.7);
+        custom.max_output_tokens = None;
+        let custom_json = build_gemini_body(&custom);
         assert_eq!(
-            json["generationConfig"]["thinkingConfig"]["thinkingLevel"],
+            custom_json["generationConfig"]["thinkingConfig"]["thinkingLevel"],
             "high"
         );
-        assert_eq!(json["generationConfig"]["temperature"], 0.7);
-        assert!(json["generationConfig"].get("maxOutputTokens").is_none());
+        assert_eq!(custom_json["generationConfig"]["temperature"], 0.7);
+        assert!(
+            custom_json["generationConfig"]
+                .get("maxOutputTokens")
+                .is_none()
+        );
     }
 
     #[tokio::test]

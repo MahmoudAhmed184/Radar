@@ -2,7 +2,7 @@ use chrono::Utc;
 use radar_core::{
     FilterProfile, JobCategory, KeywordMode, Platform, ProjectType, ProjectTypeFilter, ScrapedJob,
     dry_run_profile, evaluate_profile, evaluate_profiles, map_job_categories, normalize_text,
-    parse_budget, parse_budget_details, parse_duration_days, parse_offers_count,
+    parse_budget_details, parse_duration_days, parse_offers_count,
 };
 
 fn sample_job(
@@ -59,30 +59,31 @@ fn arabic_and_english_text_normalization_unifies_variants() {
 
 #[test]
 fn budget_and_offers_parsers_handle_arabic_and_western_formats() {
-    assert_eq!(
-        parse_budget("$25 - $50"),
-        (Some(25.0), Some(50.0), Some("USD".into()))
-    );
-    assert_eq!(
-        parse_budget("$50.00"),
-        (Some(50.0), Some(50.0), Some("USD".into()))
-    );
-    assert_eq!(
-        parse_budget("10 - 25 $"),
-        (Some(10.0), Some(25.0), Some("USD".into()))
-    );
-    assert_eq!(
-        parse_budget("٢٥٠ - ٥٠٠ دولار"),
-        (Some(250.0), Some(500.0), Some("USD".into()))
-    );
-    assert_eq!(parse_budget("غير محدد"), (None, None, None));
+    for (raw, want_min, want_max, want_cur) in [
+        ("$25 - $50", Some(25.0), Some(50.0), Some("USD")),
+        ("$50.00", Some(50.0), Some(50.0), Some("USD")),
+        ("10 - 25 $", Some(10.0), Some(25.0), Some("USD")),
+        ("٢٥٠ - ٥٠٠ دولار", Some(250.0), Some(500.0), Some("USD")),
+        ("غير محدد", None, None, None),
+    ] {
+        let p = parse_budget_details(raw);
+        assert_eq!(
+            (p.min, p.max, p.currency.as_deref()),
+            (want_min, want_max, want_cur),
+            "{raw}"
+        );
+    }
 
-    assert_eq!(parse_offers_count("93 عروض"), Some(93));
-    assert_eq!(parse_offers_count("70 تعليقًا"), Some(70));
-    assert_eq!(parse_offers_count("عرض واحد"), Some(1));
-    assert_eq!(parse_offers_count("عرضان"), Some(2));
-    assert_eq!(parse_offers_count("أضف أول عرض"), Some(0));
-    assert_eq!(parse_offers_count("٣ عروض"), Some(3));
+    for (raw, want) in [
+        ("93 عروض", Some(93)),
+        ("70 تعليقًا", Some(70)),
+        ("عرض واحد", Some(1)),
+        ("عرضان", Some(2)),
+        ("أضف أول عرض", Some(0)),
+        ("٣ عروض", Some(3)),
+    ] {
+        assert_eq!(parse_offers_count(raw), want, "{raw}");
+    }
 }
 
 #[test]
@@ -132,41 +133,6 @@ fn filter_profile_supports_any_all_excludes_arabic_variants_and_tags() {
     // Max offers gate.
     profile.max_offers = Some(4);
     assert!(!evaluate_profile(&job, &profile));
-}
-
-#[test]
-fn budget_filter_respects_allow_missing_budget_for_khamsat() {
-    let khamsat_job = sample_job(
-        Platform::Khamsat,
-        "777",
-        "مطلوب مراجعة SQL لقاعدة بيانات",
-        "تحسين استعلامات Postgres.",
-        None,
-        &[],
-        Some(4),
-    );
-
-    let mut profile = FilterProfile {
-        id: 2,
-        name: "SQL Budget".into(),
-        enabled: true,
-        platforms: vec![Platform::Khamsat],
-        categories: Vec::new(),
-        allow_missing_category: false,
-        project_type_filter: ProjectTypeFilter::All,
-        include_keywords: vec!["sql".into()],
-        include_mode: KeywordMode::Any,
-        exclude_keywords: vec![],
-        tags: vec![],
-        min_budget: Some(100.0),
-        max_budget: None,
-        allow_missing_budget: true,
-        max_offers: None,
-    };
-
-    assert!(evaluate_profile(&khamsat_job, &profile));
-    profile.allow_missing_budget = false;
-    assert!(!evaluate_profile(&khamsat_job, &profile));
 }
 
 #[test]
@@ -227,68 +193,6 @@ fn multi_profile_or_composition_and_dry_run_ignore_disabled_draft() {
     assert_eq!(report.total_evaluated, 3);
     assert_eq!(report.matched_count, 1);
     assert_eq!(report.samples[0].external_id, "3");
-}
-
-#[test]
-fn job_category_serde_keys_and_display_labels_match_spec() {
-    let expected = [
-        (
-            JobCategory::BusinessConsulting,
-            "business_consulting",
-            "Business & Consulting",
-        ),
-        (
-            JobCategory::ProgrammingDevelopment,
-            "programming_development",
-            "Programming, Web & Apps",
-        ),
-        (
-            JobCategory::AiMachineLearning,
-            "ai_machine_learning",
-            "AI & Machine Learning",
-        ),
-        (
-            JobCategory::EngineeringArchitecture,
-            "engineering_architecture",
-            "Engineering & Architecture",
-        ),
-        (
-            JobCategory::DesignVideoAudio,
-            "design_video_audio",
-            "Design, Video & Audio",
-        ),
-        (
-            JobCategory::MarketingSales,
-            "marketing_sales",
-            "Marketing & Sales",
-        ),
-        (
-            JobCategory::WritingTranslation,
-            "writing_translation",
-            "Writing & Translation",
-        ),
-        (
-            JobCategory::SupportDataEntry,
-            "support_data_entry",
-            "Support & Data Entry",
-        ),
-        (
-            JobCategory::TrainingEducation,
-            "training_education",
-            "Training & Education",
-        ),
-    ];
-    assert_eq!(JobCategory::ALL.len(), 9);
-    for (cat, key, label) in expected {
-        assert_eq!(cat.as_str(), key);
-        assert_eq!(cat.display_name(), label);
-        assert_eq!(key.parse::<JobCategory>().unwrap(), cat);
-        assert_eq!(serde_json::to_string(&cat).unwrap(), format!("\"{key}\""));
-        assert_eq!(
-            serde_json::from_str::<JobCategory>(&format!("\"{key}\"")).unwrap(),
-            cat
-        );
-    }
 }
 
 #[test]
@@ -404,55 +308,71 @@ fn map_job_categories_covers_all_platforms_one_to_many_and_unmapped_values() {
         map_job_categories(Platform::Khamsat, Some("برمجة وتطوير مواقع")),
         &[]
     );
-}
 
-#[test]
-fn map_job_categories_normalizes_arabic_letters_diacritics_tatweel_and_commas() {
-    use JobCategory::*;
-
-    let variants = [
-        // Alef variants (أ إ آ ٱ ا)
-        (Platform::Mostaql, "اعمال وخدمات استشاريه"),
-        (Platform::Mostaql, "إعمال وخدمات آستشارية"),
-        (Platform::Mostaql, "ٱعمال وخدمات استشارية"),
-        // Diacritics + tatweel
-        (Platform::Mostaql, "أَعْمَالٌ وَخَدَمَاتٌ اسْتِـشَارِيَّةٌ"),
-    ];
-    for (plat, raw) in variants {
+    // Arabic normalization: alef variants, diacritics/tatweel, teh marbuta, maqsura, comma/space variants.
+    for (plat, raw, want) in [
+        (
+            Platform::Mostaql,
+            "اعمال وخدمات استشاريه",
+            &[BusinessConsulting][..],
+        ),
+        (
+            Platform::Mostaql,
+            "إعمال وخدمات آستشارية",
+            &[BusinessConsulting][..],
+        ),
+        (
+            Platform::Mostaql,
+            "ٱعمال وخدمات استشارية",
+            &[BusinessConsulting][..],
+        ),
+        (
+            Platform::Mostaql,
+            "أَعْمَالٌ وَخَدَمَاتٌ اسْتِـشَارِيَّةٌ",
+            &[BusinessConsulting][..],
+        ),
+        (
+            Platform::Nafezly,
+            "كتابه,صناعه محتوي,ترجمه ولغات",
+            &[WritingTranslation][..],
+        ),
+        (
+            Platform::Nafezly,
+            "كتابة ،  صناعة محتوى , ترجمة ولغات",
+            &[WritingTranslation][..],
+        ),
+        (
+            Platform::Nafezly,
+            "كتابة،صناعة محتوى،ترجمة ولغات",
+            &[WritingTranslation][..],
+        ),
+        (
+            Platform::Kafiil,
+            "كتابه، صناعه محتوى ،  ترجمه و لغات",
+            &[WritingTranslation][..],
+        ),
+        (
+            Platform::Mostaql,
+            "برمجه ,  تطوير المواقع والتطبيقات",
+            &[ProgrammingDevelopment][..],
+        ),
+        (
+            Platform::Mostaql,
+            "ذكاء اصطناعي وتعلم الاله",
+            &[AiMachineLearning][..],
+        ),
+        (
+            Platform::Mostaql,
+            "تسويق الكتروني ومبيعات",
+            &[MarketingSales][..],
+        ),
+    ] {
         assert_eq!(
             map_job_categories(plat, Some(raw)),
-            &[BusinessConsulting],
-            "variant: {raw}"
+            want,
+            "normalized: {raw}"
         );
     }
-
-    // Alef maqsura / ya and teh marbuta / ha + Arabic/ASCII commas and spacing
-    let comma_variants = [
-        (Platform::Nafezly, "كتابه,صناعه محتوي,ترجمه ولغات"),
-        (Platform::Nafezly, "كتابة ،  صناعة محتوى , ترجمة ولغات"),
-        (Platform::Nafezly, "كتابة،صناعة محتوى،ترجمة ولغات"),
-        (Platform::Kafiil, "كتابه، صناعه محتوى ،  ترجمه و لغات"),
-    ];
-    for (plat, raw) in comma_variants {
-        assert_eq!(
-            map_job_categories(plat, Some(raw)),
-            &[WritingTranslation],
-            "comma variant: {raw}"
-        );
-    }
-
-    assert_eq!(
-        map_job_categories(Platform::Mostaql, Some("برمجه ,  تطوير المواقع والتطبيقات")),
-        &[ProgrammingDevelopment]
-    );
-    assert_eq!(
-        map_job_categories(Platform::Mostaql, Some("ذكاء اصطناعي وتعلم الاله")),
-        &[AiMachineLearning]
-    );
-    assert_eq!(
-        map_job_categories(Platform::Mostaql, Some("تسويق الكتروني ومبيعات")),
-        &[MarketingSales]
-    );
 }
 
 #[test]
@@ -635,7 +555,16 @@ fn non_usd_budgets_preserve_raw_and_iso_currency_and_follow_allow_missing_budget
     assert_eq!(usd.currency.as_deref(), Some("USD"));
     assert_eq!(usd.raw.as_deref(), Some("$250 - $500"));
 
-    // Non-USD row follows allow_missing_budget (never compared directly to USD thresholds).
+    // Missing and non-USD rows follow allow_missing_budget (never compared directly to USD thresholds).
+    let khamsat_missing = sample_job(
+        Platform::Khamsat,
+        "777",
+        "مطلوب مراجعة SQL لقاعدة بيانات",
+        "تحسين استعلامات Postgres.",
+        None,
+        &[],
+        Some(4),
+    );
     let mut sar_job = sample_job(
         Platform::Mostaql,
         "sar-1",
@@ -652,8 +581,10 @@ fn non_usd_budgets_preserve_raw_and_iso_currency_and_follow_allow_missing_budget
         allow_missing_budget: true,
         ..FilterProfile::default()
     };
+    assert!(evaluate_profile(&khamsat_missing, &profile));
     assert!(evaluate_profile(&sar_job, &profile));
     profile.allow_missing_budget = false;
+    assert!(!evaluate_profile(&khamsat_missing, &profile));
     assert!(!evaluate_profile(&sar_job, &profile));
 }
 

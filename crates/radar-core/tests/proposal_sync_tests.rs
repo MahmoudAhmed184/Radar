@@ -130,94 +130,105 @@ fn parses_mostaql_dashboard_bids_json_fixture_with_statuses_and_row_warnings() {
 }
 
 #[test]
-fn parses_mostaql_html_fallback_and_next_page_hint() {
+fn parses_mostaql_html_rows_next_page_hint_and_body_fields() {
     let html = r#"
-      <table><tbody>
-        <tr class="bid-row" data-bid="555">
-          <td>
-            <h2><a href="https://mostaql.com/project/777123-api">API Service</a></h2>
-            <span class="label">جاري التنفيذ</span>
-            <ul class="project__meta">
-              <li><i class="fa fa-money"></i> 420</li>
-              <li><time datetime="2026-12-24T10:00:00Z">yesterday</time></li>
-            </ul>
-          </td>
-        </tr>
-        <tr class="bid-row"><td><h2>No Link Row</h2></td></tr>
-      </tbody></table>
-      <a rel="next" href="https://mostaql.com/dashboard/bids?page=2">Next</a>
+    <table><tbody>
+      <tr class="bid-row">
+        <td class="info-td row-td">
+          <h2 class="mrg--bt-reset">
+            <span class="text-zeta"><bdi class="label label-prj-closed">مُغلق</bdi></span>
+            <a href="https://mostaql.com/project/1243465-law-office-site?bid=9863502">تصميم صفحة ويب لمكتب محاماة</a>
+          </h2>
+          <ul class="project__meta list-meta-items">
+            <li class="text-muted"><i class="fa fa-money"></i> <span dir="rtl">$100.00</span></li>
+            <li class="text-muted"><i class="fa fa-clock-o"></i> أضيف منذ <time datetime="2026-05-24 14:45:51">7 أشهر</time></li>
+            <li class="text-muted"><i class="fa fa-calendar"></i> مدة التنفيذ 10 أيام</li>
+          </ul>
+          <div class="mrg--tt">
+            <p class="text-wrapper-div project__brief ">
+              <a href="https://mostaql.com/project/1243465-law-office-site?bid=9863502" class="details-url">
+                وعليكم السلام، أستطيع تنفيذ الصفحة بتصميم متجاوب وواضح.
+              </a>
+            </p>
+          </div>
+        </td>
+      </tr>
+      <tr class="bid-row">
+        <td class="info-td row-td">
+          <h2>
+            <bdi class="label label-prj-pending">بانتظار الموافقة</bdi>
+            <a href="https://mostaql.com/project/1225680-notion-templates?bid=9719503">تصميم قوالب Notion</a>
+          </h2>
+          <ul class="project__meta">
+            <li><i class="fa fa-money"></i> <span>$75.00</span></li>
+            <li><i class="fa fa-calendar"></i> مدة التنفيذ يوم</li>
+          </ul>
+          <p class="project__brief"><a href="https://mostaql.com/project/1225680-notion-templates?bid=9719503">خبرة عملية في بناء قوالب Notion.</a></p>
+        </td>
+      </tr>
+      <tr class="bid-row"><td><h2>No Link Row</h2></td></tr>
+    </tbody></table>
+    <a rel="next" href="https://mostaql.com/dashboard/bids?page=2">Next</a>
     "#;
     let page = parse_mostaql_bids_page(html).expect("valid html fallback");
-    assert_eq!(page.raw_collection_len, 2);
-    assert_eq!(page.proposals.len(), 1);
+    assert_eq!(page.raw_collection_len, 3);
+    assert_eq!(page.proposals.len(), 2);
     assert_eq!(page.warnings.len(), 1);
     assert_eq!(page.has_next_page_hint, Some(true));
-    let p = &page.proposals[0];
-    assert_eq!(p.external_bid_id.as_deref(), Some("555"));
-    assert_eq!(p.external_job_id.as_deref(), Some("777123"));
-    assert_eq!(p.status, ProposalStatus::InProgress);
-    assert_eq!(p.bid_amount, Some(420.0));
-    assert_eq!(p.currency.as_deref(), Some("USD"));
+
+    let first = &page.proposals[0];
+    assert_eq!(first.external_bid_id.as_deref(), Some("9863502"));
+    assert_eq!(first.external_job_id.as_deref(), Some("1243465"));
+    assert_eq!(first.duration_days, Some(10));
+    assert_eq!(first.bid_amount, Some(100.0));
+    assert_eq!(first.currency.as_deref(), Some("USD"));
+    assert_eq!(first.status, ProposalStatus::Closed);
+    assert!(
+        first
+            .body
+            .as_deref()
+            .is_some_and(|b| b.contains("أستطيع تنفيذ الصفحة"))
+    );
+
+    let second = &page.proposals[1];
+    assert_eq!(second.external_bid_id.as_deref(), Some("9719503"));
+    assert_eq!(second.duration_days, Some(1));
+    assert!(
+        second
+            .body
+            .as_deref()
+            .is_some_and(|b| b.contains("قوالب Notion"))
+    );
 }
 
 #[test]
-fn normalizes_arabic_and_english_proposal_statuses() {
-    assert_eq!(
-        normalize_proposal_status(Some("بانتظار الموافقة"), false),
-        ProposalStatus::Pending
-    );
-    assert_eq!(
-        normalize_proposal_status(Some("قيد التنفيذ"), false),
-        ProposalStatus::InProgress
-    );
-    assert_eq!(
-        normalize_proposal_status(Some("جاري العمل"), false),
-        ProposalStatus::InProgress
-    );
-    assert_eq!(
-        normalize_proposal_status(Some("مكتمل"), false),
-        ProposalStatus::Completed
-    );
-    assert_eq!(
-        normalize_proposal_status(Some("مستبعد"), false),
-        ProposalStatus::Excluded
-    );
-    assert_eq!(
-        normalize_proposal_status(Some("مُغلق"), false),
-        ProposalStatus::Closed
-    );
-    assert_eq!(
-        normalize_proposal_status(Some("مغلق"), false),
-        ProposalStatus::Closed
-    );
-    assert_eq!(
-        normalize_proposal_status(Some("ملغي"), false),
-        ProposalStatus::Cancelled
-    );
-    assert_eq!(
-        normalize_proposal_status(Some("ملغى"), false),
-        ProposalStatus::Cancelled
-    );
-    assert_eq!(
-        normalize_proposal_status(Some("تم سحب العرض"), false),
-        ProposalStatus::Withdrawn
-    );
-    assert_eq!(
-        normalize_proposal_status(Some("منسحب"), false),
-        ProposalStatus::Withdrawn
-    );
-    assert_eq!(
-        normalize_proposal_status(Some("حالة جديدة غير معروفة"), false),
-        ProposalStatus::Unknown
-    );
-    assert_eq!(
-        normalize_proposal_status(None, false),
-        ProposalStatus::Unknown
-    );
-    assert_eq!(
-        normalize_proposal_status(Some("   "), true),
-        ProposalStatus::Pending
-    );
+fn normalizes_arabic_proposal_statuses() {
+    for (raw, default_pending, want) in [
+        (Some("بانتظار الموافقة"), false, ProposalStatus::Pending),
+        (Some("قيد التنفيذ"), false, ProposalStatus::InProgress),
+        (Some("جاري العمل"), false, ProposalStatus::InProgress),
+        (Some("مكتمل"), false, ProposalStatus::Completed),
+        (Some("مستبعد"), false, ProposalStatus::Excluded),
+        (Some("مُغلق"), false, ProposalStatus::Closed),
+        (Some("مغلق"), false, ProposalStatus::Closed),
+        (Some("ملغي"), false, ProposalStatus::Cancelled),
+        (Some("ملغى"), false, ProposalStatus::Cancelled),
+        (Some("تم سحب العرض"), false, ProposalStatus::Withdrawn),
+        (Some("منسحب"), false, ProposalStatus::Withdrawn),
+        (
+            Some("حالة جديدة غير معروفة"),
+            false,
+            ProposalStatus::Unknown,
+        ),
+        (None, false, ProposalStatus::Unknown),
+        (Some("   "), true, ProposalStatus::Pending),
+    ] {
+        assert_eq!(
+            normalize_proposal_status(raw, default_pending),
+            want,
+            "{raw:?}"
+        );
+    }
 }
 
 #[test]
@@ -229,12 +240,19 @@ fn parses_mostaql_homepage_quota_and_missing_fallback() {
     assert_eq!(quota.fetched_at, now);
     assert_eq!(quota.active_projects_count, None);
 
-    // Supports Eastern Arabic digits.
+    // Supports Eastern Arabic digits and active projects count.
     let arabic = r#"<a href="/dashboard/bids"><span class="text-alpha">١٢</span></a>"#;
     assert_eq!(
         parse_mostaql_homepage_quota(arabic, now).map(|q| q.available_bids),
         Some(12)
     );
+    let home = r#"
+      <a href="https://mostaql.com/dashboard/bids"><span class="text-alpha">30</span></a>
+      <a href="https://mostaql.com/dashboard/bids?status=processing"><div>2 قيد التنفيذ</div></a>
+    "#;
+    let active = parse_mostaql_homepage_quota(home, now).unwrap();
+    assert_eq!(active.available_bids, 30);
+    assert_eq!(active.active_projects_count, Some(2));
 
     // Returns None when absent or non-numeric.
     assert_eq!(parse_mostaql_homepage_quota("<div>empty</div>", now), None);
@@ -398,81 +416,6 @@ fn quota_summary_and_applications_summary_follow_exact_window_rules() {
     assert_eq!(mostaql_summary.total, 4);
     assert_eq!(mostaql_summary.last_24h, 1);
     assert_eq!(mostaql_summary.counts.get("pending"), Some(&2));
-}
-
-#[test]
-fn parses_live_mostaql_html_row_bid_id_duration_body_and_active_projects() {
-    let html = r#"
-    <table><tbody>
-      <tr class="bid-row">
-        <td class="info-td row-td">
-          <h2 class="mrg--bt-reset">
-            <span class="text-zeta"><bdi class="label label-prj-closed">مُغلق</bdi></span>
-            <a href="https://mostaql.com/project/1243465-law-office-site?bid=9863502">تصميم صفحة ويب لمكتب محاماة</a>
-          </h2>
-          <ul class="project__meta list-meta-items">
-            <li class="text-muted"><i class="fa fa-money"></i> <span dir="rtl">$100.00</span></li>
-            <li class="text-muted"><i class="fa fa-clock-o"></i> أضيف منذ <time datetime="2026-05-24 14:45:51">7 أشهر</time></li>
-            <li class="text-muted"><i class="fa fa-calendar"></i> مدة التنفيذ 10 أيام</li>
-          </ul>
-          <div class="mrg--tt">
-            <p class="text-wrapper-div project__brief ">
-              <a href="https://mostaql.com/project/1243465-law-office-site?bid=9863502" class="details-url">
-                وعليكم السلام، أستطيع تنفيذ الصفحة بتصميم متجاوب وواضح.
-              </a>
-            </p>
-          </div>
-        </td>
-      </tr>
-      <tr class="bid-row">
-        <td class="info-td row-td">
-          <h2>
-            <bdi class="label label-prj-pending">بانتظار الموافقة</bdi>
-            <a href="https://mostaql.com/project/1225680-notion-templates?bid=9719503">تصميم قوالب Notion</a>
-          </h2>
-          <ul class="project__meta">
-            <li><i class="fa fa-money"></i> <span>$75.00</span></li>
-            <li><i class="fa fa-calendar"></i> مدة التنفيذ يوم</li>
-          </ul>
-          <p class="project__brief"><a href="https://mostaql.com/project/1225680-notion-templates?bid=9719503">خبرة عملية في بناء قوالب Notion.</a></p>
-        </td>
-      </tr>
-    </tbody></table>
-    "#;
-
-    let page = parse_mostaql_bids_page(html).expect("parse live html");
-    assert_eq!(page.proposals.len(), 2);
-
-    let first = &page.proposals[0];
-    assert_eq!(first.external_bid_id.as_deref(), Some("9863502"));
-    assert_eq!(first.external_job_id.as_deref(), Some("1243465"));
-    assert_eq!(first.duration_days, Some(10));
-    assert_eq!(first.bid_amount, Some(100.0));
-    assert_eq!(first.status, ProposalStatus::Closed);
-    assert!(
-        first
-            .body
-            .as_deref()
-            .is_some_and(|b| b.contains("أستطيع تنفيذ الصفحة"))
-    );
-
-    let second = &page.proposals[1];
-    assert_eq!(second.external_bid_id.as_deref(), Some("9719503"));
-    assert_eq!(second.duration_days, Some(1));
-    assert!(
-        second
-            .body
-            .as_deref()
-            .is_some_and(|b| b.contains("قوالب Notion"))
-    );
-
-    let home = r#"
-      <a href="https://mostaql.com/dashboard/bids"><span class="text-alpha">30</span></a>
-      <a href="https://mostaql.com/dashboard/bids?status=processing"><div>2 قيد التنفيذ</div></a>
-    "#;
-    let quota = parse_mostaql_homepage_quota(home, utc("2026-12-25T16:00:00Z")).unwrap();
-    assert_eq!(quota.available_bids, 30);
-    assert_eq!(quota.active_projects_count, Some(2));
 }
 
 #[test]

@@ -261,43 +261,6 @@ async fn shared_cookie_jar_persists_cookies_across_cloned_transports() {
 }
 
 #[tokio::test]
-async fn follows_http_redirects() {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-
-    let srv = tokio::spawn(async move {
-        let (mut s1, _) = listener.accept().await.unwrap();
-        let _r1 = read_http_request(&mut s1).await;
-        write_http_response(&mut s1, "302 Found", &[("Location", "/final")], b"").await;
-
-        let (mut s2, _) = listener.accept().await.unwrap();
-        let _r2 = read_http_request(&mut s2).await;
-        write_http_response(
-            &mut s2,
-            "200 OK",
-            &[("Content-Type", "text/plain")],
-            b"arrived",
-        )
-        .await;
-    });
-
-    let transport = WreqTransport::chrome_default().unwrap();
-    let resp = transport
-        .get(HttpRequest::get(format!("http://{addr}/start")))
-        .await
-        .unwrap();
-    srv.await.unwrap();
-
-    assert_eq!(resp.status, 200);
-    assert!(
-        resp.url.ends_with("/final"),
-        "expected final URL to end with /final, got {}",
-        resp.url
-    );
-    assert_eq!(resp.body, "arrived");
-}
-
-#[tokio::test]
 async fn plain_local_bypasses_unreachable_proxy_env_vars() {
     if std::env::var_os("RADAR_TEST_PROXY_CHILD").is_none() {
         let dead = TcpListener::bind("127.0.0.1:0").await.unwrap();

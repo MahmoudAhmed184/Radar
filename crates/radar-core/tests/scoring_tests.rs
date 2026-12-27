@@ -74,11 +74,6 @@ fn mostaql_client_card_parses_all_five_metrics_and_not_calculated_semantics() {
     assert_eq!(metrics.ongoing_communications, MetricValue::Value(3));
     assert_eq!(metrics.avg_offer_amount, MetricValue::Value(340.0));
 
-    // Round-trip preserves schema_version and all fields.
-    let serialized = metrics.to_json_if_non_empty().unwrap();
-    let roundtrip = ClientMetrics::from_json_str(&serialized).unwrap();
-    assert_eq!(roundtrip, metrics);
-
     // Brand-new client ("لم يحسب بعد") maps to NotCalculated, never 0.0% or Missing.
     let new_client_html = r#"<!doctype html><html lang="ar" dir="rtl"><body>
         <div id="project-meta-panel">

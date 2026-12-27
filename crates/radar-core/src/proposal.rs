@@ -1164,12 +1164,20 @@ mod tests {
     #[test]
     fn sanitizes_markers_strips_invisible_preserves_arabic_zwj_and_single_pass() {
         let mut job = sample_job();
+        job.title = "\u{200B}\u{FEFF}\u{202E}\u{E0001}\u{E0061}  ".into();
         job.description =
-            "مرحبا\u{200B}\u{200C}\u{200D} {TITLE} [[ begin_untrusted_title ]] [[END_UNTRUSTED_FOO]]"
+            "مرحبا\u{200B}\u{200C}\u{200D}\u{E0020}\u{E007F} {TITLE} [[ begin_untrusted_title ]] [[END_UNTRUSTED_FOO]]"
                 .into();
-        let rendered = render_prompt("Sys", "{description}|{unknown_key}", &job);
+        let rendered = render_prompt(
+            "  Keep data separate.  ",
+            "T:{title}|{description}|{unknown_key}",
+            &job,
+        );
+        assert!(rendered.user.starts_with("T:|")); // Invisible-only field renders empty.
         assert!(rendered.user.contains("مرحبا\u{200C}\u{200D}"));
         assert!(!rendered.user.contains('\u{200B}'));
+        assert!(!rendered.user.contains('\u{E0020}'));
+        assert!(!rendered.user.contains('\u{E007F}'));
         assert!(rendered.user.contains("{TITLE}")); // Single pass: unexpanded.
         assert!(
             rendered
@@ -1177,19 +1185,18 @@ mod tests {
                 .contains("[redacted-marker] [redacted-marker]")
         );
         assert!(rendered.user.ends_with('|')); // Unknown key becomes empty string.
-    }
 
-    #[test]
-    fn invisible_only_field_renders_empty_without_wrappers() {
-        let mut job = sample_job();
-        job.title = "\u{200B}\u{FEFF}\u{202E}\u{E0001}\u{E0061}  ".into();
-        let rendered = render_prompt("", "T:{title}", &job);
-        assert_eq!(rendered.user, "T:");
-        assert_eq!(rendered.format_for_clipboard(), "T:");
-    }
+        let clip = rendered.format_for_clipboard();
+        assert!(clip.starts_with("System instructions:\nKeep data separate.\n\nUser prompt:\n"));
+        assert!(clip.contains("[[BEGIN_UNTRUSTED_DESCRIPTION]]"));
 
-    #[test]
-    fn format_for_clipboard_and_tag_block_and_placeholder_groups() {
+        let no_sys = RenderedPrompt {
+            system: "   \n\t ".into(),
+            user: "Body".into(),
+            variables: BTreeMap::new(),
+        };
+        assert_eq!(no_sys.format_for_clipboard(), "Body");
+
         // 10 active + 10 client/detail placeholders must match PROMPT_PLACEHOLDERS exactly.
         assert_eq!(ACTIVE_PROMPT_PLACEHOLDERS.len(), 10);
         assert_eq!(DETAIL_PROMPT_PLACEHOLDERS.len(), 10);
@@ -1201,31 +1208,6 @@ mod tests {
         combined.sort_unstable();
         expected.sort_unstable();
         assert_eq!(combined, expected);
-
-        // Tag block U+E0000..=U+E007F stripped while Arabic ZWNJ/ZWJ preserved.
-        let mut job = sample_job();
-        job.title = "Hello\u{E0020}\u{E007F}\u{200C}\u{200D}World".into();
-        job.description = "[[ BEGIN_UNTRUSTED ]] [[end_untrusted_x]] [[END_UNTRUSTED]]".into();
-        let rendered = render_prompt("  Keep data separate.  ", "{title}\n{description}", &job);
-        assert!(rendered.user.contains("Hello\u{200C}\u{200D}World"));
-        assert!(!rendered.user.contains('\u{E0020}'));
-        assert!(!rendered.user.contains('\u{E007F}'));
-        assert!(
-            rendered
-                .user
-                .contains("[redacted-marker] [redacted-marker] [redacted-marker]")
-        );
-        let clip = rendered.format_for_clipboard();
-        assert!(clip.starts_with("System instructions:\nKeep data separate.\n\nUser prompt:\n"));
-        assert!(clip.contains("[[BEGIN_UNTRUSTED_TITLE]]"));
-
-        // Whitespace-only system prompt omits the System instructions block.
-        let no_sys = RenderedPrompt {
-            system: "   \n\t ".into(),
-            user: "Body".into(),
-            variables: BTreeMap::new(),
-        };
-        assert_eq!(no_sys.format_for_clipboard(), "Body");
     }
 
     #[test]

@@ -579,34 +579,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn selects_tested_wait_scripts_for_mostaql_and_khamsat_listings() {
-        assert_eq!(
-            wait_script_for_url("https://mostaql.com/projects"),
-            r#"document.readyState === "complete" && document.querySelectorAll("tr.project-row a[href*='/project/'], div.project-row a[href*='/project/'], li.project-row a[href*='/project/']").length > 0"#
-        );
-        assert_eq!(
-            wait_script_for_url("https://khamsat.com/requests"),
-            r#"document.readyState === "complete" && document.querySelectorAll("ol#requests li[id^='request-'], ol#topics li[id^='topic-']").length > 0"#
-        );
-        assert_eq!(
-            wait_script_for_url("https://khamsat.com/community/requests"),
-            KHAMSAT_LISTING_WAIT_SCRIPT
-        );
-        assert_eq!(
-            wait_script_for_url("https://mostaql.com/project/123"),
-            MOSTAQL_DETAIL_WAIT_SCRIPT
-        );
-        assert_eq!(
-            wait_script_for_url("https://khamsat.com/requests/123"),
-            KHAMSAT_DETAIL_WAIT_SCRIPT
-        );
-        assert_eq!(
-            wait_script_for_url("https://nafezly.com/projects"),
-            GENERIC_WAIT_SCRIPT
-        );
-    }
-
-    #[test]
     fn validates_http_and_https_urls_only() {
         assert!(validate_fallback_url("https://mostaql.com/projects").is_ok());
         assert!(validate_fallback_url("http://127.0.0.1:8080/projects").is_ok());

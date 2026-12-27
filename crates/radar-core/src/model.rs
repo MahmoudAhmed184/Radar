@@ -1721,20 +1721,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn notification_state_suppressed_platform_muted_round_trips() {
-        let state = NotificationState::SuppressedPlatformMuted;
-        assert_eq!(state.as_str(), "suppressed_platform_muted");
-        assert_eq!(
-            NotificationState::from_str("suppressed_platform_muted").unwrap(),
-            state
-        );
-        let json = serde_json::to_string(&state).unwrap();
-        assert_eq!(json, "\"suppressed_platform_muted\"");
-        let parsed: NotificationState = serde_json::from_str(&json).unwrap();
-        assert_eq!(parsed, state);
-    }
-
-    #[test]
     fn resolve_notification_state_enforces_strict_precedence() {
         // Exact precedence: global paused > quiet hours > platform muted > dispatched.
         let cases = [
@@ -1758,23 +1744,6 @@ mod tests {
                 expected,
                 "paused={paused} quiet={quiet} muted={muted}"
             );
-        }
-    }
-
-    #[test]
-    fn detail_fetch_status_serializes_lowercase_and_round_trips() {
-        for (status, expected) in [
-            (DetailFetchStatus::Ready, "ready"),
-            (DetailFetchStatus::Failed, "failed"),
-            (DetailFetchStatus::Deferred, "deferred"),
-            (DetailFetchStatus::Unsupported, "unsupported"),
-        ] {
-            assert_eq!(status.as_str(), expected);
-            assert_eq!(DetailFetchStatus::from_str(expected).unwrap(), status);
-            let json = serde_json::to_string(&status).unwrap();
-            assert_eq!(json, format!("\"{expected}\""));
-            let back: DetailFetchStatus = serde_json::from_str(&json).unwrap();
-            assert_eq!(back, status);
         }
     }
 

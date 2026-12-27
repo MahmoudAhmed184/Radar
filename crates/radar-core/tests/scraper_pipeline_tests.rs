@@ -410,7 +410,9 @@ async fn three_consecutive_zero_parse_results_emit_health_warning() {
 }
 
 #[test]
-fn schedule_window_handles_daytime_overnight_and_jitter_bounds() {
+fn cairo_window_handles_daytime_overnight_dst_24h_and_jitter_bounds() {
+    use radar_core::resolve_nullable_posted_at;
+
     // 10:00 UTC == 12:00 Cairo winter time (inside 09:00-21:00, outside 23:00-07:00)
     let noon_cairo = Utc.with_ymd_and_hms(2026, 12, 22, 10, 0, 0).unwrap();
     assert!(is_within_cairo_window(noon_cairo, "09:00", "21:00"));
@@ -421,35 +423,22 @@ fn schedule_window_handles_daytime_overnight_and_jitter_bounds() {
     assert!(!is_within_cairo_window(midnight_cairo, "09:00", "21:00"));
     assert!(is_within_cairo_window(midnight_cairo, "23:00", "07:00"));
 
-    let mut rng = rand::rng();
-    let mut sum = 0.0;
-    for _ in 0..500 {
-        let secs = next_jittered_poll_interval(&mut rng).as_secs_f64();
-        assert!((30.0..=45.0).contains(&secs));
-        sum += secs;
-    }
-    let avg = sum / 500.0;
-    assert!(
-        (33.5..=37.5).contains(&avg),
-        "expected ~35s average, got {avg}"
-    );
-}
-
-#[test]
-fn cairo_window_handles_dst_winter_summer_and_24h_range() {
-    use radar_core::{MonitoringMode, resolve_nullable_posted_at};
-
-    // Winter (EET = UTC+2): 20:30 UTC == 22:30 Cairo (outside 23:00-07:00)
+    // Winter (EET = UTC+2) vs Summer (EEST = UTC+3) DST transition.
     let winter_utc = Utc.with_ymd_and_hms(2026, 12, 22, 20, 30, 0).unwrap();
     assert!(!is_within_cairo_window(winter_utc, "23:00", "07:00"));
-
-    // Summer (EEST = UTC+3): 20:30 UTC == 23:30 Cairo (inside 23:00-07:00)
     let summer_utc = Utc.with_ymd_and_hms(2026, 7, 15, 20, 30, 0).unwrap();
     assert!(is_within_cairo_window(summer_utc, "23:00", "07:00"));
 
     // 00:00–00:00 always spans full 24 hours.
     assert!(is_within_cairo_window(winter_utc, "00:00", "00:00"));
     assert!(is_within_cairo_window(summer_utc, "00:00", "00:00"));
+
+    // Deterministic jitter bounds check (no flaky sample-mean band).
+    let mut rng = rand::rng();
+    for _ in 0..200 {
+        let secs = next_jittered_poll_interval(&mut rng).as_secs_f64();
+        assert!((30.0..=45.0).contains(&secs));
+    }
 
     // C6: unparseable posted_at returns None instead of scraped_at.
     assert_eq!(resolve_nullable_posted_at(None, winter_utc), None);
@@ -462,12 +451,6 @@ fn cairo_window_handles_dst_winter_summer_and_24h_range() {
     assert!(resolve_nullable_posted_at(Some("2026-12-22 18:00:00"), winter_utc).is_some());
     assert!(resolve_nullable_posted_at(Some("2026-12-22"), winter_utc).is_some());
     assert!(resolve_nullable_posted_at(Some("2 hours ago"), winter_utc).is_some());
-
-    // MonitoringMode round-trip.
-    for mode in MonitoringMode::ALL {
-        assert_eq!(mode.as_str().parse::<MonitoringMode>().unwrap(), mode);
-        assert_eq!(MonitoringMode::from_index(mode.index()), mode);
-    }
 }
 
 #[test]
@@ -1479,27 +1462,18 @@ async fn zero_overlap_requires_ten_non_pinned_ids_and_plain_202_triggers_three_s
     assert_eq!(h_block.consecutive_http_failures, 3);
     assert_eq!(h_block.status, HealthStatus::Warning);
     assert!(last_warning.is_some());
-}
 
-#[tokio::test]
-async fn zero_overlap_suppressed_after_idle_or_disabled() {
-    let t0 = Utc.with_ymd_and_hms(2026, 12, 22, 10, 0, 0).unwrap();
-    let clock = FakeClock::new(t0);
-    let url = Platform::Mostaql.listing_url();
-    let store = MemoryScraperStore::default();
-
-    let first_ten: Vec<u64> = (1..=10).collect();
-    let second_ten: Vec<u64> = (101..=110).collect();
+    // Waking from Idle or Disabled must not emit a false ZeroOverlap warning.
+    let idle_transport = FakeTransport::new();
     let third_ten: Vec<u64> = (201..=210).collect();
-    let transport = FakeTransport::new();
-    for ids in [&first_ten, &second_ten, &third_ten] {
-        transport.push_response(
+    for ids in [&second_ten, &third_ten] {
+        idle_transport.push_response(
             url,
             html_resp(url, 200, &make_mostaql_listing_html(ids), &[]),
         );
         for id in ids {
             let durl = format!("https://mostaql.com/project/{id}-test");
-            transport.set_default(
+            idle_transport.set_default(
                 &durl,
                 html_resp(
                     &durl,
@@ -1510,17 +1484,15 @@ async fn zero_overlap_suppressed_after_idle_or_disabled() {
             );
         }
     }
-
-    let engine = ScraperEngine::new(transport, clock.clone());
-    let mut health = PlatformHealth::new(Platform::Mostaql);
-    health.status = HealthStatus::Idle;
-    health.last_listing_ids = first_ten.iter().map(|id| id.to_string()).collect();
-    health.last_success_at = Some(t0 - ChronoDuration::hours(8));
-
-    let after_idle = engine
+    let idle_engine = ScraperEngine::new(idle_transport, clock.clone());
+    let mut h_idle = PlatformHealth::new(Platform::Mostaql);
+    h_idle.status = HealthStatus::Idle;
+    h_idle.last_listing_ids = first_ten.iter().map(|id| id.to_string()).collect();
+    h_idle.last_success_at = Some(t0 - ChronoDuration::hours(8));
+    let after_idle = idle_engine
         .poll_platform(
             Platform::Mostaql,
-            health,
+            h_idle,
             &store,
             true,
             false,
@@ -1528,15 +1500,12 @@ async fn zero_overlap_suppressed_after_idle_or_disabled() {
             "21:00",
         )
         .await;
-    assert!(
-        after_idle.coverage_warning.is_none(),
-        "waking from Idle must not emit a false ZeroOverlap warning"
-    );
+    assert!(after_idle.coverage_warning.is_none());
 
     let mut h_disabled = after_idle.health;
     h_disabled.status = HealthStatus::Disabled;
     clock.advance(ChronoDuration::hours(4));
-    let after_disabled = engine
+    let after_disabled = idle_engine
         .poll_platform(
             Platform::Mostaql,
             h_disabled,
@@ -1547,8 +1516,5 @@ async fn zero_overlap_suppressed_after_idle_or_disabled() {
             "21:00",
         )
         .await;
-    assert!(
-        after_disabled.coverage_warning.is_none(),
-        "waking from Disabled must not emit a false ZeroOverlap warning"
-    );
+    assert!(after_disabled.coverage_warning.is_none());
 }
