@@ -249,6 +249,26 @@ impl BridgeServer {
             .map_err(|e| format!("Failed to bind bridge on {addr}: {e}"))
     }
 
+    /// Runs `mutate` under `self.inner`, optionally draining `inner.pending` atomically
+    /// inside the same lock, then notifies all drained waiters with `Offline` outside the lock.
+    fn with_locked_drain_pending<T>(
+        &self,
+        mutate: impl FnOnce(&mut BridgeInner) -> (T, bool),
+    ) -> T {
+        let (result, orphaned) = {
+            let mut inner = self.inner.lock().expect("bridge mutex");
+            let (result, should_drain) = mutate(&mut inner);
+            let orphaned = if should_drain {
+                std::mem::take(&mut inner.pending)
+            } else {
+                HashMap::new()
+            };
+            (result, orphaned)
+        };
+        fail_pending_offline(orphaned);
+        result
+    }
+
     /// Rotates the KWallet pairing token, clears the pinned extension origin, and immediately
     /// disconnects any active client with WebSocket close code `4002`.
     pub fn rotate_token(&self) -> Result<String, String> {
@@ -257,12 +277,11 @@ impl BridgeServer {
             .rotate_bridge_token()
             .map_err(|e| format!("Failed to rotate bridge token: {e}"))?;
         let _ = self.store.set_bridge_pinned_origin(None);
-        let displaced = {
-            let mut inner = self.inner.lock().expect("bridge mutex");
+        let displaced = self.with_locked_drain_pending(|inner| {
             inner.status.pinned_origin = None;
             inner.status.connected = false;
-            inner.active.take()
-        };
+            (inner.active.take(), true)
+        });
         if let Some(client) = displaced {
             let _ = client.outbound.send(OutboundFrame::Close(
                 BRIDGE_CLOSE_AUTH_FAILED,
@@ -325,12 +344,11 @@ impl BridgeServer {
             }
         }
 
-        let active = {
-            let mut inner = self.inner.lock().expect("bridge mutex");
+        let active = self.with_locked_drain_pending(|inner| {
             inner.status.running = false;
             inner.status.connected = false;
-            inner.active.take()
-        };
+            (inner.active.take(), true)
+        });
         if let Some(client) = active {
             let _ = client
                 .outbound
@@ -735,8 +753,7 @@ impl BridgeServer {
         let _ = self.store.set_bridge_pinned_origin(Some(&origin));
 
         // Register as sole active client; displace any previous socket with code 4001.
-        let (conn_id, displaced) = {
-            let mut inner = self.inner.lock().expect("bridge mutex");
+        let (conn_id, displaced) = self.with_locked_drain_pending(|inner| {
             let conn_id = inner.next_conn_id;
             inner.next_conn_id = inner.next_conn_id.wrapping_add(1);
             let old = inner.active.replace(ActiveClient {
@@ -745,8 +762,9 @@ impl BridgeServer {
             });
             inner.status.connected = true;
             inner.status.last_error = None;
-            (conn_id, old)
-        };
+            let displaced_active = old.is_some();
+            ((conn_id, old), displaced_active)
+        });
         if let Some(old) = displaced {
             let _ = old.outbound.send(OutboundFrame::Close(
                 BRIDGE_CLOSE_DISPLACED,
@@ -839,30 +857,16 @@ impl BridgeServer {
         keepalive_task.abort();
         drop(out_tx);
 
-        let orphaned = {
-            let mut inner = self.inner.lock().expect("bridge mutex");
+        // Fail fast any in-flight waiters instead of letting them hang until timeout.
+        self.with_locked_drain_pending(|inner| {
             if inner.active.as_ref().is_some_and(|c| c.conn_id == conn_id) {
                 inner.active = None;
                 inner.status.connected = false;
-                // Fail fast any in-flight waiters instead of letting them hang until timeout.
-                std::mem::take(&mut inner.pending)
+                ((), true)
             } else {
-                HashMap::new()
+                ((), false)
             }
-        };
-        for (_, job) in orphaned {
-            match job {
-                PendingBridgeJob::AiGenerate { tx, .. } => {
-                    let _ = tx.send(BridgeDispatchResult::Offline);
-                }
-                PendingBridgeJob::AuthFetch { tx } => {
-                    let _ = tx.send(AuthFetchDispatchResult::Offline);
-                }
-                PendingBridgeJob::AutofillProposal { tx } => {
-                    let _ = tx.send(AutofillDispatchResult::Offline);
-                }
-            }
-        }
+        });
         let _ = writer_task.await;
     }
 
@@ -1184,6 +1188,22 @@ where
                 .join()
                 .unwrap_or(fallback)
         })
+    }
+}
+
+fn fail_pending_offline(orphaned: HashMap<String, PendingBridgeJob>) {
+    for (_, job) in orphaned {
+        match job {
+            PendingBridgeJob::AiGenerate { tx, .. } => {
+                let _ = tx.send(BridgeDispatchResult::Offline);
+            }
+            PendingBridgeJob::AuthFetch { tx } => {
+                let _ = tx.send(AuthFetchDispatchResult::Offline);
+            }
+            PendingBridgeJob::AutofillProposal { tx } => {
+                let _ = tx.send(AutofillDispatchResult::Offline);
+            }
+        }
     }
 }
 

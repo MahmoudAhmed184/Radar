@@ -730,3 +730,268 @@ async fn bridge_keepalive_does_not_corrupt_in_flight_slow_frame() {
     let _ = shutdown_tx.send(true);
     let _ = serve_handle.await;
 }
+
+async fn connect_and_auth(addr: std::net::SocketAddr, origin: &str, token: &str) -> TcpStream {
+    let (mut ws, resp) = ws_connect(addr, origin).await;
+    assert!(resp.starts_with("HTTP/1.1 101 "));
+    ws_send_text(
+        &mut ws,
+        &serde_json::to_string(&BridgeMessage::Auth {
+            protocol_version: BRIDGE_PROTOCOL_VERSION,
+            token: token.to_string(),
+        })
+        .unwrap(),
+    )
+    .await;
+    let (op, ok_bytes) = ws_read_frame(&mut ws).await;
+    assert_eq!(op, 0x1);
+    assert!(matches!(
+        serde_json::from_slice::<BridgeMessage>(&ok_bytes).unwrap(),
+        BridgeMessage::AuthOk { .. }
+    ));
+    ws
+}
+
+async fn spawn_all_three_in_flight(
+    server: &BridgeServer,
+    ws: &mut TcpStream,
+    prefix: &str,
+) -> (
+    tokio::task::JoinHandle<BridgeDispatchResult>,
+    tokio::task::JoinHandle<AuthFetchDispatchResult>,
+    tokio::task::JoinHandle<AutofillDispatchResult>,
+) {
+    let ai_id = format!("{prefix}-ai");
+    let af_id = format!("{prefix}-af");
+    let auto_id = format!("{prefix}-auto");
+
+    let ai_task = {
+        let s = server.clone();
+        let id = ai_id.clone();
+        tokio::spawn(async move {
+            s.dispatch_ai_generate_async(&id, BridgeTarget::Claude, "Hello", true, false)
+                .await
+        })
+    };
+    let af_task = {
+        let s = server.clone();
+        let id = af_id.clone();
+        tokio::spawn(async move {
+            s.dispatch_auth_fetch_async(
+                &id,
+                Platform::Mostaql,
+                "https://mostaql.com/dashboard/bids",
+            )
+            .await
+        })
+    };
+    let auto_task = {
+        let s = server.clone();
+        let id = auto_id.clone();
+        tokio::spawn(async move {
+            s.dispatch_autofill_proposal_async(
+                &id,
+                AutofillProposalPayload {
+                    platform: Platform::Mostaql,
+                    project_url: "https://mostaql.com/project/101".into(),
+                    body: "Proposal body".into(),
+                    bid_usd: Some(120.0),
+                    delivery_days: Some(3),
+                    force_overwrite: false,
+                },
+            )
+            .await
+        })
+    };
+
+    // Wait until all 3 commands have been sent over the wire (so all 3 are registered in `pending`).
+    let mut seen = std::collections::HashSet::new();
+    while seen.len() < 3 {
+        let cmd = ws_read_until_command(ws).await;
+        if let BridgeMessage::Command { id, .. } = cmd {
+            seen.insert(id);
+        }
+    }
+    assert!(seen.contains(&ai_id));
+    assert!(seen.contains(&af_id));
+    assert!(seen.contains(&auto_id));
+
+    (ai_task, af_task, auto_task)
+}
+
+#[tokio::test]
+async fn bridge_fails_in_flight_requests_immediately_on_token_rotation() {
+    let dir = tempdir().unwrap();
+    let store = DesktopStore::open(dir.path().join("desktop.db")).unwrap();
+    let secrets = SecretStore::in_memory();
+    let token = secrets.get_or_create_bridge_token().unwrap();
+    let server = BridgeServer::new(store, secrets).with_timeouts(
+        Duration::from_secs(2),
+        Duration::from_secs(60),
+        Duration::from_secs(125),
+    );
+    let listener = BridgeServer::bind_loopback(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)
+        .await
+        .unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let serve_handle = tokio::spawn({
+        let s = server.clone();
+        async move { s.serve(listener, shutdown_rx).await }
+    });
+
+    let mut ws = connect_and_auth(addr, "chrome-extension://ext-rot", &token).await;
+    let (ai_task, af_task, auto_task) = spawn_all_three_in_flight(&server, &mut ws, "rot").await;
+
+    let started = std::time::Instant::now();
+    let _ = server.rotate_token().unwrap();
+
+    let (ai_res, af_res, auto_res) = tokio::time::timeout(Duration::from_secs(1), async {
+        tokio::join!(ai_task, af_task, auto_task)
+    })
+    .await
+    .expect("in-flight callers must fail immediately on token rotation instead of hanging");
+
+    assert_eq!(ai_res.unwrap(), BridgeDispatchResult::Offline);
+    assert_eq!(af_res.unwrap(), AuthFetchDispatchResult::Offline);
+    assert_eq!(auto_res.unwrap(), AutofillDispatchResult::Offline);
+    assert!(
+        started.elapsed() < Duration::from_millis(500),
+        "token rotation took {:?} to wake pending callers",
+        started.elapsed()
+    );
+    assert_eq!(read_close_code(&mut ws).await, BRIDGE_CLOSE_AUTH_FAILED);
+
+    let _ = shutdown_tx.send(true);
+    let _ = serve_handle.await;
+}
+
+#[tokio::test]
+async fn bridge_fails_in_flight_requests_immediately_on_displacement() {
+    let dir = tempdir().unwrap();
+    let store = DesktopStore::open(dir.path().join("desktop.db")).unwrap();
+    let secrets = SecretStore::in_memory();
+    let token = secrets.get_or_create_bridge_token().unwrap();
+    let server = BridgeServer::new(store, secrets).with_timeouts(
+        Duration::from_secs(2),
+        Duration::from_secs(60),
+        Duration::from_secs(125),
+    );
+    let listener = BridgeServer::bind_loopback(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)
+        .await
+        .unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let serve_handle = tokio::spawn({
+        let s = server.clone();
+        async move { s.serve(listener, shutdown_rx).await }
+    });
+
+    let origin = "chrome-extension://ext-disp";
+    let mut ws1 = connect_and_auth(addr, origin, &token).await;
+    let (ai_task, af_task, auto_task) = spawn_all_three_in_flight(&server, &mut ws1, "disp").await;
+
+    let started = std::time::Instant::now();
+    let mut ws2 = connect_and_auth(addr, origin, &token).await;
+
+    let (ai_res, af_res, auto_res) = tokio::time::timeout(Duration::from_secs(1), async {
+        tokio::join!(ai_task, af_task, auto_task)
+    })
+    .await
+    .expect("in-flight callers must fail immediately on displacement instead of hanging");
+
+    assert_eq!(ai_res.unwrap(), BridgeDispatchResult::Offline);
+    assert_eq!(af_res.unwrap(), AuthFetchDispatchResult::Offline);
+    assert_eq!(auto_res.unwrap(), AutofillDispatchResult::Offline);
+    assert!(
+        started.elapsed() < Duration::from_millis(500),
+        "displacement took {:?} to wake pending callers",
+        started.elapsed()
+    );
+    assert_eq!(read_close_code(&mut ws1).await, BRIDGE_CLOSE_DISPLACED);
+
+    // Ensure the replacing socket remains healthy for subsequent commands.
+    let af2_task = {
+        let s = server.clone();
+        tokio::spawn(async move {
+            s.dispatch_auth_fetch_async("disp-af-after", Platform::Mostaql, "https://mostaql.com/")
+                .await
+        })
+    };
+    let cmd = ws_read_until_command(&mut ws2).await;
+    assert!(matches!(cmd, BridgeMessage::Command { ref id, .. } if id == "disp-af-after"));
+    ws_send_text(
+        &mut ws2,
+        &serde_json::to_string(&BridgeMessage::AuthFetchResult {
+            id: "disp-af-after".into(),
+            protocol_version: BRIDGE_PROTOCOL_VERSION,
+            status: AuthFetchStatus::Ok,
+            http_status: Some(200),
+            content_type: Some("text/html".into()),
+            final_url: Some("https://mostaql.com/".into()),
+            body: Some("<html>fresh</html>".into()),
+            login_detected: false,
+            challenge_detected: false,
+            retry_after_ms: None,
+            error: None,
+        })
+        .unwrap(),
+    )
+    .await;
+    assert!(matches!(
+        af2_task.await.unwrap(),
+        AuthFetchDispatchResult::Response {
+            status: AuthFetchStatus::Ok,
+            body: Some(ref b),
+            ..
+        } if b == "<html>fresh</html>"
+    ));
+
+    let _ = shutdown_tx.send(true);
+    let _ = serve_handle.await;
+}
+
+#[tokio::test]
+async fn bridge_fails_in_flight_requests_immediately_on_shutdown() {
+    let dir = tempdir().unwrap();
+    let store = DesktopStore::open(dir.path().join("desktop.db")).unwrap();
+    let secrets = SecretStore::in_memory();
+    let token = secrets.get_or_create_bridge_token().unwrap();
+    let server = BridgeServer::new(store, secrets).with_timeouts(
+        Duration::from_secs(2),
+        Duration::from_secs(60),
+        Duration::from_secs(125),
+    );
+    let listener = BridgeServer::bind_loopback(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)
+        .await
+        .unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let serve_handle = tokio::spawn({
+        let s = server.clone();
+        async move { s.serve(listener, shutdown_rx).await }
+    });
+
+    let mut ws = connect_and_auth(addr, "chrome-extension://ext-shut", &token).await;
+    let (ai_task, af_task, auto_task) = spawn_all_three_in_flight(&server, &mut ws, "shut").await;
+
+    let started = std::time::Instant::now();
+    let _ = shutdown_tx.send(true);
+    let _ = serve_handle.await;
+
+    let (ai_res, af_res, auto_res) = tokio::time::timeout(Duration::from_secs(1), async {
+        tokio::join!(ai_task, af_task, auto_task)
+    })
+    .await
+    .expect("in-flight callers must fail immediately on bridge shutdown instead of hanging");
+
+    assert_eq!(ai_res.unwrap(), BridgeDispatchResult::Offline);
+    assert_eq!(af_res.unwrap(), AuthFetchDispatchResult::Offline);
+    assert_eq!(auto_res.unwrap(), AutofillDispatchResult::Offline);
+    assert!(
+        started.elapsed() < Duration::from_millis(500),
+        "shutdown took {:?} to wake pending callers",
+        started.elapsed()
+    );
+    assert_eq!(read_close_code(&mut ws).await, 1001);
+}
