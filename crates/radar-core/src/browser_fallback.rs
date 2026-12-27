@@ -630,4 +630,219 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn priority_gate_post_wake_pre_poll_cancellation_hands_permit_to_next_waiter() {
+        use std::future::Future;
+        use std::task::{Context, Poll, Waker};
+
+        let gate = PriorityGate::new();
+        let permit_a = gate.acquire(MoliPriority::Discovery).await;
+
+        let mut fut_b = Box::pin(gate.acquire(MoliPriority::CheckNow));
+        let mut fut_c = Box::pin(gate.acquire(MoliPriority::BackgroundTrack));
+        let mut cx = Context::from_waker(Waker::noop());
+
+        assert!(matches!(fut_b.as_mut().poll(&mut cx), Poll::Pending));
+        assert!(matches!(fut_c.as_mut().poll(&mut cx), Poll::Pending));
+        assert_eq!(gate.inner.lock().unwrap().waiters.len(), 2);
+
+        // Task A releases -> wake_next pops B and sends () over B's oneshot.
+        drop(permit_a);
+        assert!(gate.is_busy());
+        assert_eq!(gate.inner.lock().unwrap().waiters.len(), 1);
+
+        // Task B is cancelled before polling rx.await.
+        drop(fut_b);
+
+        // Task C must receive the permit immediately without blocking.
+        let permit_c = match fut_c.as_mut().poll(&mut cx) {
+            Poll::Ready(permit) => permit,
+            Poll::Pending => panic!("PriorityGate deadlocked after post-wake pre-poll drop"),
+        };
+        assert!(gate.is_busy());
+        assert_eq!(gate.inner.lock().unwrap().waiters.len(), 0);
+
+        drop(permit_c);
+        assert!(!gate.is_busy());
+        assert!(gate.try_acquire().is_some());
+    }
+
+    #[tokio::test]
+    async fn priority_gate_post_wake_pre_poll_cancellation_resets_held_when_no_waiters_remain() {
+        use std::future::Future;
+        use std::task::{Context, Poll, Waker};
+
+        let gate = PriorityGate::new();
+        let permit_a = gate.acquire(MoliPriority::Discovery).await;
+
+        let mut fut_b = Box::pin(gate.acquire(MoliPriority::Discovery));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(matches!(fut_b.as_mut().poll(&mut cx), Poll::Pending));
+
+        // Task A releases -> wakes B and sets held = true.
+        drop(permit_a);
+        assert!(gate.is_busy());
+
+        // Task B is dropped before polling rx.await with no remaining waiters.
+        drop(fut_b);
+
+        assert!(!gate.is_busy());
+        assert!(gate.try_acquire().is_some());
+    }
+
+    #[tokio::test]
+    async fn priority_gate_pre_wake_cancellation_removes_waiter_immediately() {
+        use std::future::Future;
+        use std::task::{Context, Poll, Waker};
+
+        let gate = PriorityGate::new();
+        let permit_a = gate.acquire(MoliPriority::Discovery).await;
+
+        let mut fut_b = Box::pin(gate.acquire(MoliPriority::Discovery));
+        let mut fut_c = Box::pin(gate.acquire(MoliPriority::BackgroundTrack));
+        let mut cx = Context::from_waker(Waker::noop());
+
+        assert!(matches!(fut_b.as_mut().poll(&mut cx), Poll::Pending));
+        assert!(matches!(fut_c.as_mut().poll(&mut cx), Poll::Pending));
+        assert_eq!(gate.inner.lock().unwrap().waiters.len(), 2);
+
+        // Task B cancels before Task A releases -> must be pruned from waiters immediately.
+        drop(fut_b);
+        assert_eq!(gate.inner.lock().unwrap().waiters.len(), 1);
+        assert!(gate.is_busy());
+        assert!(matches!(fut_c.as_mut().poll(&mut cx), Poll::Pending));
+
+        // Task A releases -> Task C acquires immediately.
+        drop(permit_a);
+        let permit_c = match fut_c.as_mut().poll(&mut cx) {
+            Poll::Ready(permit) => permit,
+            Poll::Pending => panic!("Task C was not woken after Task A released"),
+        };
+        assert!(gate.is_busy());
+        assert_eq!(gate.inner.lock().unwrap().waiters.len(), 0);
+
+        drop(permit_c);
+        assert!(!gate.is_busy());
+    }
+
+    #[tokio::test]
+    async fn priority_gate_chained_post_wake_cancellations_hand_off_to_next_live_waiter() {
+        use std::future::Future;
+        use std::task::{Context, Poll, Waker};
+
+        let gate = PriorityGate::new();
+        let permit_a = gate.acquire(MoliPriority::Discovery).await;
+
+        let mut fut_b = Box::pin(gate.acquire(MoliPriority::Discovery));
+        let mut fut_c = Box::pin(gate.acquire(MoliPriority::CheckNow));
+        let mut fut_d = Box::pin(gate.acquire(MoliPriority::BackgroundTrack));
+        let mut cx = Context::from_waker(Waker::noop());
+
+        assert!(matches!(fut_b.as_mut().poll(&mut cx), Poll::Pending));
+        assert!(matches!(fut_c.as_mut().poll(&mut cx), Poll::Pending));
+        assert!(matches!(fut_d.as_mut().poll(&mut cx), Poll::Pending));
+
+        // Release A -> wakes B; drop B -> wakes C; drop C -> wakes D.
+        drop(permit_a);
+        drop(fut_b);
+        drop(fut_c);
+
+        let permit_d = match fut_d.as_mut().poll(&mut cx) {
+            Poll::Ready(permit) => permit,
+            Poll::Pending => panic!("Task D did not receive permit after chained cancellations"),
+        };
+        drop(permit_d);
+        assert!(!gate.is_busy());
+        assert_eq!(gate.inner.lock().unwrap().waiters.len(), 0);
+    }
+
+    #[tokio::test]
+    async fn priority_gate_post_wake_cancellation_preserves_priority_and_fifo_order() {
+        use std::future::Future;
+        use std::task::{Context, Poll, Waker};
+
+        let gate = PriorityGate::new();
+        let permit_a = gate.acquire(MoliPriority::Discovery).await;
+
+        let mut fut_check = Box::pin(gate.acquire(MoliPriority::CheckNow));
+        let mut fut_disc_1 = Box::pin(gate.acquire(MoliPriority::Discovery));
+        let mut fut_disc_2 = Box::pin(gate.acquire(MoliPriority::Discovery));
+        let mut cx = Context::from_waker(Waker::noop());
+
+        assert!(matches!(fut_check.as_mut().poll(&mut cx), Poll::Pending));
+        assert!(matches!(fut_disc_1.as_mut().poll(&mut cx), Poll::Pending));
+        assert!(matches!(fut_disc_2.as_mut().poll(&mut cx), Poll::Pending));
+
+        // Release A -> wakes Discovery #1 (highest priority, FIFO).
+        drop(permit_a);
+        // Cancel Discovery #1 before polling -> must hand off to Discovery #2, NOT CheckNow.
+        drop(fut_disc_1);
+
+        assert!(matches!(fut_check.as_mut().poll(&mut cx), Poll::Pending));
+        let permit_disc_2 = match fut_disc_2.as_mut().poll(&mut cx) {
+            Poll::Ready(permit) => permit,
+            Poll::Pending => panic!("Discovery #2 should preempt CheckNow after Discovery #1 drop"),
+        };
+        drop(permit_disc_2);
+
+        let permit_check = match fut_check.as_mut().poll(&mut cx) {
+            Poll::Ready(permit) => permit,
+            Poll::Pending => panic!("CheckNow should acquire after Discovery #2 releases"),
+        };
+        drop(permit_check);
+        assert!(!gate.is_busy());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn priority_gate_concurrent_cancellation_stress_preserves_exclusivity_and_liveness() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let gate = PriorityGate::new();
+        let active = Arc::new(AtomicUsize::new(0));
+        let completed = Arc::new(AtomicUsize::new(0));
+
+        let mut handles = Vec::new();
+        for i in 0..200 {
+            let g = gate.clone();
+            let active = Arc::clone(&active);
+            let completed = Arc::clone(&completed);
+            let prio = match i % 3 {
+                0 => MoliPriority::Discovery,
+                1 => MoliPriority::CheckNow,
+                _ => MoliPriority::BackgroundTrack,
+            };
+            if i % 2 == 0 {
+                // Cancellable waiter racing against an immediate or tiny timeout.
+                handles.push(tokio::spawn(async move {
+                    let delay = Duration::from_micros((i % 7) as u64 * 20);
+                    if let Ok(_permit) = tokio::time::timeout(delay, g.acquire(prio)).await {
+                        let prev = active.fetch_add(1, Ordering::SeqCst);
+                        assert_eq!(prev, 0, "PriorityGate violated mutual exclusion");
+                        tokio::task::yield_now().await;
+                        active.fetch_sub(1, Ordering::SeqCst);
+                    }
+                }));
+            } else {
+                // Live waiter that must always acquire the permit without deadlocking.
+                handles.push(tokio::spawn(async move {
+                    let _permit = tokio::time::timeout(Duration::from_secs(5), g.acquire(prio))
+                        .await
+                        .expect("live PriorityGate waiter timed out (deadlock)");
+                    let prev = active.fetch_add(1, Ordering::SeqCst);
+                    assert_eq!(prev, 0, "PriorityGate violated mutual exclusion");
+                    tokio::task::yield_now().await;
+                    active.fetch_sub(1, Ordering::SeqCst);
+                    completed.fetch_add(1, Ordering::SeqCst);
+                }));
+            }
+        }
+
+        for h in handles {
+            h.await.expect("stress task panicked");
+        }
+        assert_eq!(completed.load(Ordering::SeqCst), 100);
+        assert_eq!(active.load(Ordering::SeqCst), 0);
+        assert!(!gate.is_busy());
+        assert_eq!(gate.inner.lock().unwrap().waiters.len(), 0);
+    }
 }
