@@ -2,7 +2,7 @@ use crate::model::Platform;
 use crate::platforms::{
     element_text, parse_datetime_opt, resolve_platform_url, resolve_platform_url_parsed, selector,
 };
-use crate::proposal::{ProposalRecord, ProposalStatus};
+use crate::proposal::{ProposalOutcome, ProposalRecord, ProposalStatus};
 use crate::text::{
     clean_display_text, fold_digits, normalize_text, parse_budget_details, parse_duration_days,
 };
@@ -162,6 +162,14 @@ pub struct ProposalSyncState {
     pub last_error: Option<String>,
     pub available_bids: Option<u32>,
     pub active_projects_count: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_bids_count: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiting_bids_count: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_bids_limit: Option<u32>,
+    #[serde(default)]
+    pub active_projects_is_manual: bool,
     pub quota_fetched_at: Option<DateTime<Utc>>,
     pub quota_warning: Option<String>,
 }
@@ -176,6 +184,10 @@ impl ProposalSyncState {
             last_error: None,
             available_bids: None,
             active_projects_count: None,
+            total_bids_count: None,
+            waiting_bids_count: None,
+            max_bids_limit: None,
+            active_projects_is_manual: false,
             quota_fetched_at: None,
             quota_warning: None,
         }
@@ -208,13 +220,34 @@ pub struct SyncedProposal {
     pub submitted_at: Option<DateTime<Utc>>,
 }
 
-/// Optional platform quota snapshot (Mostaql 30-day rolling bids; `None` on other platforms).
+/// Optional platform quota snapshot (Mostaql rolling bids, Kafiil bid stats, Nafezly underway).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlatformQuota {
-    pub available_bids: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub available_bids: Option<u32>,
     pub fetched_at: DateTime<Utc>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_projects_count: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_bids_count: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiting_bids_count: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_bids_limit: Option<u32>,
+}
+
+/// Derives a canonical [`ProposalOutcome`] from unambiguous platform proposal statuses.
+/// Ambiguous statuses (`Pending`, `Closed`, `Cancelled`, `Unknown`) return `None`.
+pub fn derive_outcome_from_status(status: ProposalStatus) -> Option<ProposalOutcome> {
+    match status {
+        ProposalStatus::InProgress | ProposalStatus::Completed => Some(ProposalOutcome::Won),
+        ProposalStatus::Excluded => Some(ProposalOutcome::Lost),
+        ProposalStatus::Withdrawn => Some(ProposalOutcome::Withdrawn),
+        ProposalStatus::Pending
+        | ProposalStatus::Closed
+        | ProposalStatus::Cancelled
+        | ProposalStatus::Unknown => None,
+    }
 }
 
 /// Normalized batch handed to `DesktopStore::ingest_synced_proposals`.
@@ -730,9 +763,12 @@ pub fn parse_mostaql_homepage_quota(
                     .ok()
             });
     Some(PlatformQuota {
-        available_bids,
+        available_bids: Some(available_bids),
         fetched_at,
         active_projects_count,
+        total_bids_count: None,
+        waiting_bids_count: None,
+        max_bids_limit: None,
     })
 }
 
@@ -950,6 +986,9 @@ pub fn parse_kafiil_my_bids_page(
 
     let mut available_bids: Option<u32> = None;
     let mut active_projects_count: Option<u32> = None;
+    let mut total_bids_count: Option<u32> = None;
+    let mut waiting_bids_count: Option<u32> = None;
+    let mut max_bids_limit: Option<u32> = None;
     for box_el in doc.select(&KAFIIL_STAT_BOX_SEL) {
         let num_txt = box_el
             .select(&KAFIIL_STAT_NUM_SEL)
@@ -973,13 +1012,38 @@ pub fn parse_kafiil_my_bids_page(
                 || title_norm.contains("accepted")
             {
                 active_projects_count = Some(n);
+            } else if title_norm.contains("مجموع العروض")
+                || title_norm.contains("اجمالي العروض")
+                || title_norm.contains("total bids")
+                || title_norm == "total"
+            {
+                total_bids_count = Some(n);
+            } else if title_norm.contains("بانتظار الاختيار")
+                || title_norm.contains("بانتظار")
+                || title_norm.contains("waiting")
+            {
+                waiting_bids_count = Some(n);
+            } else if title_norm.contains("الحد الاقصي للعروض")
+                || title_norm.contains("الحد الاقصي")
+                || title_norm.contains("max bids")
+                || title_norm.contains("bid limit")
+            {
+                max_bids_limit = Some(n);
             }
         }
     }
-    let quota = available_bids.map(|avail| PlatformQuota {
-        available_bids: avail,
+    let has_any_quota = available_bids.is_some()
+        || active_projects_count.is_some()
+        || total_bids_count.is_some()
+        || waiting_bids_count.is_some()
+        || max_bids_limit.is_some();
+    let quota = has_any_quota.then_some(PlatformQuota {
+        available_bids,
         fetched_at,
         active_projects_count,
+        total_bids_count,
+        waiting_bids_count,
+        max_bids_limit,
     });
 
     let mut page = KafiilBidsPage {
@@ -1106,7 +1170,8 @@ pub fn parse_khamsat_logged_in_username(html: &str) -> Option<String> {
         };
         let norm_text = normalize_text(&element_text(a));
         if ((href.contains("/services") && norm_text.contains("خدماتي"))
-            || norm_text.contains("صفحتك في خمسات"))
+            || norm_text.contains("صفحتك في خمسات")
+            || norm_text.contains("حسابي الشخصي"))
             && let Some(handle) = extract_khamsat_handle_from_href(href)
         {
             return Some(handle);

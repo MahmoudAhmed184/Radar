@@ -236,14 +236,14 @@ fn parses_mostaql_homepage_quota_and_missing_fallback() {
     let html = read_fixture("mostaql_homepage_quota.html");
     let now = utc("2026-12-25T16:00:00Z");
     let quota = parse_mostaql_homepage_quota(&html, now).expect("quota present");
-    assert_eq!(quota.available_bids, 8);
+    assert_eq!(quota.available_bids, Some(8));
     assert_eq!(quota.fetched_at, now);
     assert_eq!(quota.active_projects_count, None);
 
     // Supports Eastern Arabic digits and active projects count.
     let arabic = r#"<a href="/dashboard/bids"><span class="text-alpha">١٢</span></a>"#;
     assert_eq!(
-        parse_mostaql_homepage_quota(arabic, now).map(|q| q.available_bids),
+        parse_mostaql_homepage_quota(arabic, now).and_then(|q| q.available_bids),
         Some(12)
     );
     let home = r#"
@@ -251,7 +251,7 @@ fn parses_mostaql_homepage_quota_and_missing_fallback() {
       <a href="https://mostaql.com/dashboard/bids?status=processing"><div>2 قيد التنفيذ</div></a>
     "#;
     let active = parse_mostaql_homepage_quota(home, now).unwrap();
-    assert_eq!(active.available_bids, 30);
+    assert_eq!(active.available_bids, Some(30));
     assert_eq!(active.active_projects_count, Some(2));
 
     // Returns None when absent or non-numeric.
@@ -388,6 +388,10 @@ fn quota_summary_and_applications_summary_follow_exact_window_rules() {
         last_error: None,
         available_bids: Some(6),
         active_projects_count: Some(1),
+        total_bids_count: None,
+        waiting_bids_count: None,
+        max_bids_limit: None,
+        active_projects_is_manual: false,
         quota_fetched_at: Some(now - Duration::minutes(5)),
         quota_warning: None,
     };
@@ -457,12 +461,15 @@ fn parses_nafezly_kafiil_and_khamsat_fixtures() {
     assert_eq!(naf_counts.rejected, 1);
     assert_eq!(naf_counts.finished, 0);
 
-    // Kafiil populated + quota
+    // Kafiil populated + quota (remaining, accepted, total, waiting, and max bid cap)
     let kaf_html = read_fixture("kafiil_my_bids.html");
     let kaf_page = parse_kafiil_my_bids_page(&kaf_html, now).unwrap();
     let kaf_q = kaf_page.quota.expect("kafiil quota present");
-    assert_eq!(kaf_q.available_bids, 8);
+    assert_eq!(kaf_q.available_bids, Some(8));
     assert_eq!(kaf_q.active_projects_count, Some(1));
+    assert_eq!(kaf_q.total_bids_count, Some(2));
+    assert_eq!(kaf_q.waiting_bids_count, Some(1));
+    assert_eq!(kaf_q.max_bids_limit, Some(10));
     assert_eq!(kaf_page.proposals.len(), 1);
     let kp = &kaf_page.proposals[0];
     assert_eq!(kp.external_bid_id.as_deref(), Some("123993"));
@@ -480,6 +487,11 @@ fn parses_nafezly_kafiil_and_khamsat_fixtures() {
     let kh_html = read_fixture("khamsat_request_proposals.html");
     let username = parse_khamsat_logged_in_username(&kh_html).expect("logged in khamsat user");
     assert_eq!(username, "demo_freelancer");
+    let kh_closed_html = read_fixture("khamsat/detail_closed.html");
+    assert_eq!(
+        parse_khamsat_logged_in_username(&kh_closed_html).as_deref(),
+        Some("logged-in-user")
+    );
     assert_eq!(
         parse_khamsat_logged_in_username("<html><body><a href=\"/login\">دخول</a></body></html>"),
         None
@@ -515,5 +527,46 @@ fn parses_nafezly_kafiil_and_khamsat_fixtures() {
             "someone_else"
         )
         .is_none()
+    );
+}
+
+#[test]
+fn derives_unambiguous_outcomes_and_detects_text_language() {
+    use radar_core::{
+        PersonaLanguage, ProposalOutcome, derive_outcome_from_status, detect_text_language,
+    };
+
+    assert_eq!(
+        derive_outcome_from_status(ProposalStatus::InProgress),
+        Some(ProposalOutcome::Won)
+    );
+    assert_eq!(
+        derive_outcome_from_status(ProposalStatus::Completed),
+        Some(ProposalOutcome::Won)
+    );
+    assert_eq!(
+        derive_outcome_from_status(ProposalStatus::Excluded),
+        Some(ProposalOutcome::Lost)
+    );
+    assert_eq!(
+        derive_outcome_from_status(ProposalStatus::Withdrawn),
+        Some(ProposalOutcome::Withdrawn)
+    );
+    for ambiguous in [
+        ProposalStatus::Pending,
+        ProposalStatus::Closed,
+        ProposalStatus::Cancelled,
+        ProposalStatus::Unknown,
+    ] {
+        assert_eq!(derive_outcome_from_status(ambiguous), None);
+    }
+
+    assert_eq!(
+        detect_text_language("السلام عليكم، لدي خبرة في تطوير تطبيقات Rust"),
+        PersonaLanguage::Ar
+    );
+    assert_eq!(
+        detect_text_language("Hello, I can build your Rust backend API cleanly."),
+        PersonaLanguage::En
     );
 }

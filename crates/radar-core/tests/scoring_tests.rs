@@ -202,6 +202,10 @@ fn stage1_three_state_toggles_and_fail_closed_guardrails() {
         last_error: None,
         available_bids: Some(10),
         active_projects_count: Some(1),
+        total_bids_count: None,
+        waiting_bids_count: None,
+        max_bids_limit: None,
+        active_projects_is_manual: false,
         quota_fetched_at: Some(now - Duration::hours(1)),
         quota_warning: None,
     };

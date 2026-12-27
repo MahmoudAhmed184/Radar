@@ -1395,22 +1395,44 @@ pub fn lint_proposal_draft(body: &str) -> Vec<LinterFlag> {
     flags
 }
 
-/// Detects whether a scraped job is predominantly Arabic (`PersonaLanguage::Ar`) or English (`En`).
-pub fn detect_job_language(job: &ScrapedJob) -> PersonaLanguage {
+fn count_script_chars(text: &str) -> (usize, usize) {
     let mut arabic_chars = 0usize;
     let mut latin_chars = 0usize;
-    for ch in job.title.chars().chain(job.description.chars()) {
+    for ch in text.chars() {
         if ('\u{0600}'..='\u{06FF}').contains(&ch) {
             arabic_chars += 1;
         } else if ch.is_ascii_alphabetic() {
             latin_chars += 1;
         }
     }
+    (arabic_chars, latin_chars)
+}
+
+/// Detects whether arbitrary text is predominantly Arabic (`PersonaLanguage::Ar`) or English (`En`).
+pub fn detect_text_language(text: &str) -> PersonaLanguage {
+    let (arabic_chars, latin_chars) = count_script_chars(text);
     if arabic_chars >= latin_chars {
         PersonaLanguage::Ar
     } else {
         PersonaLanguage::En
     }
+}
+
+/// Detects whether a job's title and description are predominantly Arabic (`PersonaLanguage::Ar`)
+/// or English (`En`).
+pub fn detect_job_language_fields(title: &str, description: &str) -> PersonaLanguage {
+    let (ar_t, la_t) = count_script_chars(title);
+    let (ar_d, la_d) = count_script_chars(description);
+    if ar_t + ar_d >= la_t + la_d {
+        PersonaLanguage::Ar
+    } else {
+        PersonaLanguage::En
+    }
+}
+
+/// Detects whether a scraped job is predominantly Arabic (`PersonaLanguage::Ar`) or English (`En`).
+pub fn detect_job_language(job: &ScrapedJob) -> PersonaLanguage {
+    detect_job_language_fields(&job.title, &job.description)
 }
 
 /// Selected Stage 2b style example (either a `#13` submitted proposal or a `#19` static default
