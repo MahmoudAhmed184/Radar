@@ -266,6 +266,15 @@ impl AppState {
         let (default_sys, default_tpl) = self.default_system_and_template_ids();
 
         let default_persona_id = self.default_persona().map(|p| p.id.clone());
+        let normalize_composer_mode = |draft_mode: Option<ExecutionMode>| {
+            match draft_mode
+                .filter(|m| *m != ExecutionMode::Prefill)
+                .unwrap_or(self.ai_settings.default_execution_mode)
+            {
+                ExecutionMode::DirectApi => ExecutionMode::DirectApi,
+                ExecutionMode::WebBridge | ExecutionMode::Prefill => ExecutionMode::WebBridge,
+            }
+        };
         let (mode, bridge_target, sys_id, tpl_id, persona_id, body_text, style_ids) =
             if let Some(ref d) = draft {
                 let target = d
@@ -280,8 +289,7 @@ impl AppState {
                     .map(str::to_string)
                     .or_else(|| default_persona_id.clone());
                 (
-                    d.execution_mode
-                        .unwrap_or(self.ai_settings.default_execution_mode),
+                    normalize_composer_mode(d.execution_mode),
                     target,
                     d.system_prompt_id.or(default_sys),
                     d.prompt_template_id.or(default_tpl),
@@ -291,7 +299,7 @@ impl AppState {
                 )
             } else {
                 (
-                    self.ai_settings.default_execution_mode,
+                    normalize_composer_mode(None),
                     self.ai_settings.default_bridge_target,
                     default_sys,
                     default_tpl,
@@ -599,8 +607,12 @@ impl AppState {
     }
 
     pub fn set_composer_mode(&mut self, mode: ExecutionMode) {
+        let normalized = match mode {
+            ExecutionMode::DirectApi => ExecutionMode::DirectApi,
+            ExecutionMode::WebBridge | ExecutionMode::Prefill => ExecutionMode::WebBridge,
+        };
         if let Some(c) = self.composer.as_mut() {
-            c.mode = mode;
+            c.mode = normalized;
         }
         self.recompute_composer_preview();
     }
@@ -838,7 +850,12 @@ impl AppState {
             .map(|c| c.bridge_target)
             .unwrap_or(BridgeTarget::Claude);
 
-        if mode == ExecutionMode::WebBridge {
+        let effective_mode = match mode {
+            ExecutionMode::DirectApi => ExecutionMode::DirectApi,
+            ExecutionMode::WebBridge | ExecutionMode::Prefill => ExecutionMode::WebBridge,
+        };
+
+        if effective_mode == ExecutionMode::WebBridge {
             // Defer saving until a reply arrives so we never toast "Draft saved"
             // or create an empty draft row before anything is in the textbox.
             let req_id = format!("draft-{}", Utc::now().timestamp_millis());
@@ -848,7 +865,7 @@ impl AppState {
             // Non-blocking async dispatch through live BridgeServer when Tokio handle is available.
             if let (Some(srv), Some(rt)) = (self.bridge_server.clone(), self.tokio_handle.clone()) {
                 let already_connected = srv.is_connected();
-                let meta = self.capture_in_flight_meta(mode, target);
+                let meta = self.capture_in_flight_meta(effective_mode, target);
                 let seq = meta.seq;
                 self.in_flight_bridge = Some(meta);
                 if let Some(c) = self.composer.as_mut() {

@@ -318,3 +318,89 @@ fn settings_drafting_privacy_dialog_key_controls_and_storage_tab_clean() {
         );
     }
 }
+
+#[test]
+fn propose_after_prefill_draft_dispatches_via_browser_bridge_without_requiring_gemini_api_key() {
+    let env = Env {
+        system_dark: true,
+        scale: 1.0,
+    };
+    let mut state = init_demo();
+    let now = Utc::now();
+    // Simulate a job whose latest draft was created by Prefill (`execution_mode: Prefill`),
+    // with Browser bridge as the default execution mode and NO Gemini API key configured.
+    state.ai_settings.default_execution_mode = ExecutionMode::WebBridge;
+    state.all_drafts.push(ProposalDraft {
+        id: 99,
+        job_id: Some(1),
+        platform: Platform::Nafezly,
+        external_job_id: Some("60736".into()),
+        system_prompt_id: None,
+        template_id: Some(1),
+        prompt_template_id: None,
+        draft_text: String::new(),
+        model_name: None,
+        execution_mode: Some(ExecutionMode::Prefill),
+        provider: Some("extension".into()),
+        prompt_snapshot: None,
+        suggested_bid: Some(10.0),
+        suggested_days: Some(2),
+        currency: Some("USD".into()),
+        request_id: Some("prefill-99".into()),
+        error_reason: None,
+        expires_at: None,
+        user_edited: false,
+        style_example_ids: vec![],
+        linter_flags: vec![],
+        persona_id: None,
+        persona_name: None,
+        status: DraftStatus::Prefilled,
+        created_at: now,
+        updated_at: now,
+    });
+
+    let mut rt = Runtime::new(state, view, (1220.0, 760.0), env);
+    rt.poll = Some(poll);
+    rt.frame(0.0);
+
+    tap(&mut rt, "propose-btn");
+    assert!(rt.state.composer.is_some());
+    assert_eq!(
+        rt.state.composer.as_ref().unwrap().mode,
+        ExecutionMode::WebBridge,
+        "opening Propose on a Prefill draft must normalize composer mode to WebBridge"
+    );
+
+    // Click the ↑ Generate arrow button with no Gemini API key configured.
+    tap(&mut rt, "composer-generate-btn");
+    let toasts: Vec<String> = rt
+        .state
+        .toasts
+        .entries()
+        .iter()
+        .map(|e| e.options.message.clone())
+        .collect();
+    assert!(
+        !toasts.iter().any(|m| m.contains("Gemini API key is missing")),
+        "Browser bridge generate must never fall through to Gemini API key check; toasts: {toasts:?}"
+    );
+
+    // Defense-in-depth: even if mode is explicitly ExecutionMode::Prefill, run_composer_generate
+    // must still route through Browser bridge instead of Direct Gemini API.
+    rt.state.dismiss_all_toasts();
+    rt.state.composer.as_mut().unwrap().mode = ExecutionMode::Prefill;
+    rt.state.run_composer_generate();
+    let toasts_after: Vec<String> = rt
+        .state
+        .toasts
+        .entries()
+        .iter()
+        .map(|e| e.options.message.clone())
+        .collect();
+    assert!(
+        !toasts_after
+            .iter()
+            .any(|m| m.contains("Gemini API key is missing")),
+        "ExecutionMode::Prefill must never fall through to Gemini API; toasts: {toasts_after:?}"
+    );
+}
