@@ -107,9 +107,9 @@ pub fn build_dialog(s: &AppState, k: &Kit, win_w: f32, win_h: f32, layer: &mut V
     };
     let modal_w = 800.0_f32.min((win_w - 48.0).max(0.0));
     let target_h = if examples_count > 0 {
-        486.0 + (examples_count as f32 * 28.0)
+        516.0 + (examples_count as f32 * 28.0)
     } else {
-        490.0
+        520.0
     };
     let modal_h = target_h.min((win_h - 64.0).max(360.0));
     let pill_k = pill_kit(k, 26.0, 11.0);
@@ -380,6 +380,13 @@ pub fn build_dialog(s: &AppState, k: &Kit, win_w: f32, win_h: f32, layer: &mut V
         .child(spacer())
         .child(editor_footer_right);
 
+    let examples_overhead = if examples_count > 0 {
+        32.0 + (examples_count as f32 * 28.0)
+    } else {
+        0.0
+    };
+    let editor_max_h = (modal_h - 356.0 - examples_overhead).max(116.0);
+
     let editor_box = col()
         .key("composer-editor-box")
         .w_full()
@@ -390,14 +397,16 @@ pub fn build_dialog(s: &AppState, k: &Kit, win_w: f32, win_h: f32, layer: &mut V
         .border(0.5, k.c.border_muted)
         .clip_rounded(k.radius.lg)
         .child(
-            el().w_full().grow(1.0).min_h(0.0).px(6.0).py(6.0).child(
+            el().w_full().grow(1.0).px(6.0).py(6.0).child(
                 TextArea::new(&comp.body)
                     .label("Proposal body")
                     .placeholder(placeholder)
                     .plain()
                     .width(None)
-                    .rows(if examples_count > 0 { 6 } else { 10 })
-                    .max_height((modal_h - 320.0).max(140.0))
+                    .rows(if examples_count > 0 { 5 } else { 8 })
+                    .max_height(editor_max_h)
+                    .scroll_bar(true)
+                    .return_inserts_newline(true)
                     .on_edit(|st: &mut AppState| {
                         &mut st
                             .composer
@@ -415,7 +424,11 @@ pub fn build_dialog(s: &AppState, k: &Kit, win_w: f32, win_h: f32, layer: &mut V
                     .key("composer-body-input"),
             ),
         )
-        .child(Divider::horizontal().build(k))
+        .child(
+            Divider::horizontal()
+                .build(k)
+                .key("composer-editor-divider"),
+        )
         .child(editor_footer);
 
     // Optional expandable past-winning-bids picker when Style bids toggle is on.

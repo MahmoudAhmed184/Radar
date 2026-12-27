@@ -381,7 +381,9 @@ fn propose_after_prefill_draft_dispatches_via_browser_bridge_without_requiring_g
         .map(|e| e.options.message.clone())
         .collect();
     assert!(
-        !toasts.iter().any(|m| m.contains("Gemini API key is missing")),
+        !toasts
+            .iter()
+            .any(|m| m.contains("Gemini API key is missing")),
         "Browser bridge generate must never fall through to Gemini API key check; toasts: {toasts:?}"
     );
 
@@ -403,4 +405,73 @@ fn propose_after_prefill_draft_dispatches_via_browser_bridge_without_requiring_g
             .any(|m| m.contains("Gemini API key is missing")),
         "ExecutionMode::Prefill must never fall through to Gemini API; toasts: {toasts_after:?}"
     );
+}
+
+#[test]
+fn composer_body_textarea_never_overflows_behind_editor_footer() {
+    let env = Env {
+        system_dark: true,
+        scale: 1.0,
+    };
+    let state = init_demo();
+    let long_arabic = [
+        "يمكنني مساعدتك في زيادة التفاعل على حسابك في تيك توك من خلال خطة تنفيذ تدريجية تشمل زيادة اللايكات على الفيديوهات والتعليقات، ورفع المشاهدات وعدد المتابعين خلال يومين.",
+        "سأعمل على توزيع الزيادة بشكل متوازن لتجنب الارتفاع المفاجئ في الأرقام، مع مراعاة الميزانية المتاحة من 10 إلى 25 دولارًا، وتحديد أفضل توزيع ممكن للخدمة لتحقيق أكبر استفادة.",
+        "قبل البدء سأراجع الحساب والفيديوهات لتحديد الكميات المناسبة التي يمكن توفيرها ضمن الميزانية، مع متابعة التنفيذ وإطلاعك على النتائج.",
+        "هدفي هو تقديم خدمة منظمة وتحقيق أفضل نتيجة ممكنة مقابل ميزانيتك.",
+        "السطر الأخير للتأكد من إمكانية التمرير الكامل بدون أي قص خلف الشريط السفلي.",
+    ]
+    .join("\n\n");
+
+    let mut rt = Runtime::new(state, view, (1220.0, 760.0), env);
+    rt.poll = Some(poll);
+    rt.frame(0.0);
+
+    tap(&mut rt, "propose-btn");
+    rt.state.composer.as_mut().unwrap().body = TextEdit::new(&long_arabic);
+    for _ in 0..4 {
+        rt.frame(1.0 / 60.0);
+    }
+
+    let assert_no_overlap = |rt: &Runtime<AppState>, label: &str| {
+        let elems = rt.elements();
+        let body = elems
+            .iter()
+            .find(|e| !e.exiting && e.key.as_deref() == Some("composer-body-input"))
+            .expect("composer-body-input present");
+        let divider = elems
+            .iter()
+            .find(|e| !e.exiting && e.key.as_deref() == Some("composer-editor-divider"))
+            .expect("composer-editor-divider present");
+        let body_idx = elems
+            .iter()
+            .position(|e| !e.exiting && e.key.as_deref() == Some("composer-body-input"))
+            .unwrap();
+        let scroll = elems
+            .iter()
+            .enumerate()
+            .find(|(i, e)| {
+                !e.exiting && e.key.as_deref() == Some("scroll") && is_within(&elems, body_idx, *i)
+            })
+            .map(|(_, e)| e)
+            .expect("scroll viewport inside composer-body-input");
+
+        let body_bottom = body.rect[1] + body.rect[3];
+        let scroll_bottom = scroll.rect[1] + scroll.rect[3];
+        let divider_top = divider.rect[1];
+        assert!(
+            body_bottom <= divider_top + 0.5,
+            "[{label}] composer-body-input bottom ({body_bottom}) overflows behind editor divider ({divider_top})"
+        );
+        assert!(
+            scroll_bottom < divider_top,
+            "[{label}] TextArea scroll viewport bottom ({scroll_bottom}) overlaps editor divider ({divider_top})"
+        );
+    };
+
+    assert_no_overlap(&rt, "examples collapsed");
+
+    // Also verify when Style bids examples list is expanded.
+    tap(&mut rt, "composer-include-examples");
+    assert_no_overlap(&rt, "examples expanded");
 }
