@@ -195,9 +195,14 @@ impl PriorityGate {
 
         let mut drop_guard = WaiterDropGuard {
             gate: self.clone(),
+            rx,
             armed: true,
         };
-        let _ = rx.await;
+        let res = (&mut drop_guard.rx).await;
+        debug_assert!(
+            res.is_ok(),
+            "PriorityGate waiter sender dropped unexpectedly"
+        );
         drop_guard.armed = false;
         PriorityPermit { gate: self.clone() }
     }
@@ -210,17 +215,20 @@ impl PriorityGate {
 
 struct WaiterDropGuard {
     gate: PriorityGate,
+    rx: oneshot::Receiver<()>,
     armed: bool,
 }
 
 impl Drop for WaiterDropGuard {
     fn drop(&mut self) {
-        if self.armed {
-            let mut inner = self.gate.inner.lock().expect("priority gate mutex");
-            inner.waiters.retain(|w| !w.tx.is_closed());
-            if !inner.held && !inner.waiters.is_empty() {
-                inner.wake_next();
-            }
+        if !self.armed {
+            return;
+        }
+        let mut inner = self.gate.inner.lock().expect("priority gate mutex");
+        self.rx.close();
+        inner.waiters.retain(|w| !w.tx.is_closed());
+        if self.rx.try_recv().is_ok() {
+            inner.wake_next();
         }
     }
 }
@@ -621,4 +629,5 @@ mod tests {
             vec!["disc-1", "disc-2", "check-1", "bg-1", "bg-2"]
         );
     }
+
 }
