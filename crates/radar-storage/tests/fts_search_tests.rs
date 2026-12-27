@@ -1,7 +1,7 @@
 use chrono::Utc;
 use radar_core::{
     DraftStatus, ExecutionMode, FilterProfile, JobSource, KeywordMode, NotificationState, Platform,
-    ProposalDraft, ProposalOrigin, ProposalOutcome, ProposalRecord, ProposalStatus, ScrapedJob,
+    ProposalDraft, ScrapedJob,
 };
 use radar_storage::{DesktopStore, JobListFilter, ServerStore};
 use rusqlite::{Connection, params};
@@ -658,34 +658,23 @@ fn applications_search_uses_normalized_matching_without_polluting_jobs_fts() {
         .unwrap()
         .unwrap();
 
-    store
-        .create_proposal(&ProposalRecord {
-            id: 0,
-            job_id: Some(job.id),
-            platform: Platform::Mostaql,
-            external_job_id: Some("app-job-1".into()),
-            external_bid_id: None,
-            source: ProposalOrigin::Manual,
-            project_title: "بَناء مَنَصَّة مَدفوعات".into(),
-            project_url: "https://mostaql.com/project/app-job-1".into(),
-            status: ProposalStatus::Pending,
-            raw_status: None,
-            bid_amount: Some(500.0),
-            currency: Some("USD".into()),
-            duration_days: Some(10),
-            body: Some("SecretProposalPhrase AI integration".into()),
-            notes: None,
-            submitted_at: Some(now),
-            last_seen_at: None,
-            is_hidden: false,
-            is_pinned: false,
-            language: Some("ar".into()),
-            skills: vec!["AI".into()],
-            category: None,
-            outcome: Some(ProposalOutcome::Won),
-            created_at: now,
-            updated_at: now,
-        })
+    let now_str = now.format("%Y-%m-%dT%H:%M:%SZ").to_string();
+    Connection::open(&db_path)
+        .unwrap()
+        .execute(
+            "INSERT INTO proposals (
+                job_id, platform, external_job_id, external_bid_id, source,
+                project_title, project_url, status, raw_status, bid_amount, currency,
+                duration_days, body, notes, submitted_at, last_seen_at, is_hidden,
+                is_pinned, language, skills_json, category, outcome, created_at, updated_at
+             ) VALUES (
+                ?1, 'mostaql', 'app-job-1', NULL, 'manual',
+                'بَناء مَنَصَّة مَدفوعات', 'https://mostaql.com/project/app-job-1',
+                'pending', NULL, 500.0, 'USD', 10, 'SecretProposalPhrase AI integration',
+                NULL, ?2, NULL, 0, 0, 'ar', '[\"AI\"]', NULL, 'won', ?2, ?2
+             )",
+            params![job.id, now_str],
+        )
         .unwrap();
 
     store

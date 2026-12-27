@@ -288,48 +288,36 @@ fn multiple_drafts_per_job_do_not_toggle_is_applied_until_saved_to_proposals() {
     );
 
     let now = chrono::Utc::now();
-    let prop = store
-        .create_proposal(&ProposalRecord {
-            id: 0,
-            job_id: Some(job.id),
+    store
+        .ingest_synced_proposals(&ProposalSyncPayload {
             platform: Platform::Mostaql,
-            external_job_id: Some("999".into()),
-            external_bid_id: None,
-            source: ProposalOrigin::Manual,
-            project_title: "Build SQLite sync tool".into(),
-            project_url: "https://mostaql.com/project/999".into(),
-            status: ProposalStatus::Completed,
-            raw_status: None,
-            bid_amount: Some(220.0),
-            currency: Some("USD".into()),
-            duration_days: None,
-            body: Some("Second draft".into()),
-            notes: None,
-            submitted_at: Some(now),
-            last_seen_at: None,
-            is_hidden: false,
-            is_pinned: false,
-            language: None,
-            skills: Vec::new(),
-            category: None,
-            outcome: Some(ProposalOutcome::Won),
-            created_at: now,
-            updated_at: now,
+            proposals: vec![SyncedProposal {
+                external_bid_id: Some("bid-999".into()),
+                external_job_id: Some("999".into()),
+                project_title: Some("Build SQLite sync tool".into()),
+                project_url: Some("https://mostaql.com/project/999".into()),
+                status: ProposalStatus::Completed,
+                raw_status: None,
+                bid_amount: Some(220.0),
+                currency: Some("USD".into()),
+                duration_days: None,
+                body: Some("Second draft".into()),
+                submitted_at: Some(now),
+            }],
+            quota: None,
+            outcome: ProposalSyncOutcome::Full,
+            quota_warning: None,
         })
+        .unwrap();
+    let prop = store
+        .list_proposals(true)
+        .unwrap()
+        .into_iter()
+        .find(|p| p.external_job_id.as_deref() == Some("999"))
         .unwrap();
     assert_eq!(prop.status, ProposalStatus::Completed);
     assert!(
         store
-            .get_job_by_composite_key(Platform::Mostaql, "999")
-            .unwrap()
-            .unwrap()
-            .is_applied
-    );
-
-    // Deleting the sole submitted proposal recomputes is_applied back to false.
-    store.delete_proposal(prop.id).unwrap();
-    assert!(
-        !store
             .get_job_by_composite_key(Platform::Mostaql, "999")
             .unwrap()
             .unwrap()
@@ -414,6 +402,69 @@ fn system_prompts_and_prompt_templates_crud_enforces_nocase_uniqueness() {
         created_at: Utc::now(),
         updated_at: Utc::now(),
     };
+}
+
+fn insert_raw_proposal(db_path: &std::path::Path, rec: &ProposalRecord) -> i64 {
+    let conn = Connection::open(db_path).unwrap();
+    let now = rec.created_at.format("%Y-%m-%dT%H:%M:%SZ").to_string();
+    let submitted = rec
+        .submitted_at
+        .map(|d| d.format("%Y-%m-%dT%H:%M:%SZ").to_string())
+        .unwrap_or_else(|| now.clone());
+    let skills_json = serde_json::to_string(&rec.skills).unwrap();
+    let stored_note = if rec.job_id.is_some() {
+        None
+    } else {
+        rec.notes.as_deref().and_then(normalize_note)
+    };
+    conn.execute(
+        "INSERT INTO proposals (
+            job_id, platform, external_job_id, external_bid_id, source,
+            project_title, project_url, status, raw_status, bid_amount, currency,
+            duration_days, body, notes, submitted_at, last_seen_at, is_hidden,
+            is_pinned, language, skills_json, category, outcome, created_at, updated_at
+         ) VALUES (
+            ?1, ?2, ?3, ?4, ?5,
+            ?6, ?7, ?8, ?9, ?10, ?11,
+            ?12, ?13, ?14, ?15, NULL, ?16,
+            ?17, ?18, ?19, ?20, ?21, ?22, ?22
+         )",
+        rusqlite::params![
+            rec.job_id,
+            rec.platform.as_str(),
+            rec.external_job_id,
+            rec.external_bid_id,
+            rec.source.as_str(),
+            rec.project_title.trim(),
+            rec.project_url.trim(),
+            rec.status.as_str(),
+            rec.raw_status,
+            rec.bid_amount,
+            rec.currency,
+            rec.duration_days.map(i64::from),
+            rec.body,
+            stored_note,
+            submitted,
+            rec.is_hidden as i64,
+            rec.is_pinned as i64,
+            rec.language,
+            skills_json,
+            rec.category,
+            rec.outcome.map(|o| o.as_str()),
+            now,
+        ],
+    )
+    .unwrap();
+    conn.last_insert_rowid()
+}
+
+fn find_proposal(store: &DesktopStore, id: i64) -> ProposalRecord {
+    store
+        .list_proposals(true)
+        .unwrap()
+        .into_iter()
+        .find(|p| p.id == id)
+        .unwrap()
 }
 
 fn sample_proposal(job_id: Option<i64>, notes: Option<&str>) -> ProposalRecord {
@@ -595,82 +646,41 @@ fn proposal_notes_single_source_of_truth_and_atomic_merge() {
         )
         .unwrap()
         .unwrap();
-    let job_with_note = store
-        .insert_incoming_job(
-            &make_job(Platform::Mostaql, "link-existing"),
-            JobSource::Server,
-            Some(2),
-            &[],
-            NotificationState::NotMatched,
-        )
-        .unwrap()
-        .unwrap();
-    store
-        .set_job_note(job_with_note.id, "Existing job context")
-        .unwrap();
 
     // 1. Unlinked proposal writes normalized text to proposals.notes.
-    let p_move = store
-        .create_proposal(&sample_proposal(None, Some("  Move me to job  ")))
-        .unwrap();
+    let p_unlinked_id =
+        insert_raw_proposal(&db_path, &sample_proposal(None, Some("  Initial note  ")));
     assert_eq!(
-        raw_proposal_notes(p_move.id).as_deref(),
-        Some("Move me to job")
+        raw_proposal_notes(p_unlinked_id).as_deref(),
+        Some("Initial note")
     );
     assert_eq!(
         store
-            .update_proposal_note(p_move.id, "  Updated unlinked note \n line 2  ")
+            .update_proposal_note(p_unlinked_id, "  Updated unlinked note \n line 2  ")
             .unwrap(),
         Some("Updated unlinked note \n line 2".to_string())
     );
     assert_eq!(
-        raw_proposal_notes(p_move.id).as_deref(),
+        raw_proposal_notes(p_unlinked_id).as_deref(),
         Some("Updated unlinked note \n line 2")
     );
 
-    // Failed link rolls back cleanly and keeps proposal unlinked with its note.
-    assert!(store.link_proposal_to_job(p_move.id, 999_999).is_err());
-    let still_unlinked = store.get_proposal(p_move.id).unwrap().unwrap();
-    assert_eq!(still_unlinked.job_id, None);
-    assert_eq!(
-        raw_proposal_notes(p_move.id).as_deref(),
-        Some("Updated unlinked note \n line 2")
-    );
-
-    // 2. Linking unlinked proposal to job with NULL note moves text and clears proposals.notes.
-    let merged = store.link_proposal_to_job(p_move.id, job_empty.id).unwrap();
-    assert_eq!(merged.as_deref(), Some("Updated unlinked note \n line 2"));
-    assert_eq!(raw_proposal_notes(p_move.id), None);
-    assert_eq!(
-        store
-            .get_job_by_id(job_empty.id)
-            .unwrap()
-            .unwrap()
-            .notes
-            .as_deref(),
-        Some("Updated unlinked note \n line 2")
-    );
-
-    // 3. Linked proposal reads Inbox edits and writes directly to jobs.notes (proposals.notes stays NULL).
+    // 2. Linked proposal reads Inbox edits and writes directly to jobs.notes (proposals.notes stays NULL).
+    let p_linked_id = insert_raw_proposal(&db_path, &sample_proposal(Some(job_empty.id), None));
     store
         .set_job_note(job_empty.id, "Edited from Inbox")
         .unwrap();
     assert_eq!(
-        store
-            .get_proposal(p_move.id)
-            .unwrap()
-            .unwrap()
-            .notes
-            .as_deref(),
+        find_proposal(&store, p_linked_id).notes.as_deref(),
         Some("Edited from Inbox")
     );
     assert_eq!(
         store
-            .update_proposal_note(p_move.id, "  Edited from Applications  ")
+            .update_proposal_note(p_linked_id, "  Edited from Applications  ")
             .unwrap(),
         Some("Edited from Applications".to_string())
     );
-    assert_eq!(raw_proposal_notes(p_move.id), None);
+    assert_eq!(raw_proposal_notes(p_linked_id), None);
     assert_eq!(
         store
             .get_job_by_id(job_empty.id)
@@ -679,51 +689,6 @@ fn proposal_notes_single_source_of_truth_and_atomic_merge() {
             .notes
             .as_deref(),
         Some("Edited from Applications")
-    );
-
-    // 4. Linking unlinked proposal to job with existing non-empty note appends with `\n\n---\n`.
-    let p_merge = store
-        .create_proposal(&sample_proposal(None, Some("Legacy proposal note")))
-        .unwrap();
-    let merged_both = store
-        .link_proposal_to_job(p_merge.id, job_with_note.id)
-        .unwrap();
-    assert_eq!(
-        merged_both.as_deref(),
-        Some("Existing job context\n\n---\nLegacy proposal note")
-    );
-    assert_eq!(raw_proposal_notes(p_merge.id), None);
-    assert_eq!(
-        store
-            .get_job_by_id(job_with_note.id)
-            .unwrap()
-            .unwrap()
-            .notes
-            .as_deref(),
-        Some("Existing job context\n\n---\nLegacy proposal note")
-    );
-
-    // 5. Linking proposal whose trimmed note is already contained in jobs.notes keeps jobs.notes unchanged.
-    let p_dup = store
-        .create_proposal(&sample_proposal(None, Some("  Legacy proposal note  ")))
-        .unwrap();
-    let merged_dup = store
-        .link_proposal_to_job(p_dup.id, job_with_note.id)
-        .unwrap();
-    assert_eq!(
-        merged_dup.as_deref(),
-        Some("Existing job context\n\n---\nLegacy proposal note")
-    );
-    assert_eq!(raw_proposal_notes(p_dup.id), None);
-
-    // 6. Creating a linked proposal with notes merges into jobs.notes and keeps proposals.notes = NULL.
-    let p_create_linked = store
-        .create_proposal(&sample_proposal(Some(job_empty.id), Some("Added on link")))
-        .unwrap();
-    assert_eq!(raw_proposal_notes(p_create_linked.id), None);
-    assert_eq!(
-        p_create_linked.notes.as_deref(),
-        Some("Edited from Applications\n\n---\nAdded on link")
     );
 }
 
@@ -743,9 +708,7 @@ fn migrate_v9_to_v10_reconciles_legacy_linked_proposal_notes() {
             )
             .unwrap()
             .unwrap();
-        let prop = store
-            .create_proposal(&sample_proposal(Some(job.id), None))
-            .unwrap();
+        let prop_id = insert_raw_proposal(&db_path, &sample_proposal(Some(job.id), None));
         drop(store);
 
         let conn = Connection::open(&db_path).unwrap();
@@ -756,7 +719,7 @@ fn migrate_v9_to_v10_reconciles_legacy_linked_proposal_notes() {
         .unwrap();
         conn.execute(
             "UPDATE proposals SET notes = ?1 WHERE id = ?2",
-            rusqlite::params!["Legacy linked note", prop.id],
+            rusqlite::params!["Legacy linked note", prop_id],
         )
         .unwrap();
         conn.pragma_update(None, "user_version", 9_i64).unwrap();
@@ -977,53 +940,54 @@ fn ingest_synced_proposals_outcomes_quota_and_sticky_expired() {
 #[test]
 fn ingest_merge_rules_skip_guards_manual_promotion_hidden_and_user_owned_fields() {
     let dir = tempdir().unwrap();
-    let store = DesktopStore::open(dir.path().join("desktop.db")).unwrap();
+    let db_path = dir.path().join("desktop.db");
+    let store = DesktopStore::open(&db_path).unwrap();
 
-    // Seed an existing manual row (ORDER BY id ASC should pick this one) with user-owned fields.
-    let manual_first = store
-        .create_proposal(&ProposalRecord {
-            id: 0,
-            job_id: None,
-            platform: Platform::Mostaql,
-            external_job_id: Some("500".into()),
-            external_bid_id: None,
-            source: ProposalOrigin::Manual,
-            project_title: "Original Manual Title".into(),
-            project_url: "https://mostaql.com/project/500".into(),
-            status: ProposalStatus::Completed,
-            raw_status: Some("مكتمل".into()),
-            bid_amount: Some(400.0),
-            currency: Some("USD".into()),
-            duration_days: Some(12),
-            body: Some("My hand-written body".into()),
-            notes: Some("My private note".into()),
-            submitted_at: Some(Utc::now() - chrono::Duration::days(4)),
-            last_seen_at: None,
-            is_hidden: false,
-            is_pinned: true,
-            language: Some("en".into()),
-            skills: vec!["Rust".into()],
-            category: Some("Dev".into()),
-            outcome: Some(ProposalOutcome::Won),
-            created_at: Utc::now(),
-            updated_at: Utc::now(),
-        })
-        .unwrap();
+    // Seed an existing legacy manual row (ORDER BY id ASC should pick this one) with user-owned fields.
+    let manual_template = ProposalRecord {
+        id: 0,
+        job_id: None,
+        platform: Platform::Mostaql,
+        external_job_id: Some("500".into()),
+        external_bid_id: None,
+        source: ProposalOrigin::Manual,
+        project_title: "Original Manual Title".into(),
+        project_url: "https://mostaql.com/project/500".into(),
+        status: ProposalStatus::Completed,
+        raw_status: Some("مكتمل".into()),
+        bid_amount: Some(400.0),
+        currency: Some("USD".into()),
+        duration_days: Some(12),
+        body: Some("My hand-written body".into()),
+        notes: Some("My private note".into()),
+        submitted_at: Some(Utc::now() - chrono::Duration::days(4)),
+        last_seen_at: None,
+        is_hidden: false,
+        is_pinned: true,
+        language: Some("en".into()),
+        skills: vec!["Rust".into()],
+        category: Some("Dev".into()),
+        outcome: Some(ProposalOutcome::Won),
+        created_at: Utc::now(),
+        updated_at: Utc::now(),
+    };
+    let manual_first_id = insert_raw_proposal(&db_path, &manual_template);
     // Second manual row with same external_job_id and external_bid_id = NULL stays untouched.
-    let manual_second = store
-        .create_proposal(&ProposalRecord {
+    let manual_second_id = insert_raw_proposal(
+        &db_path,
+        &ProposalRecord {
             project_title: "Duplicate Manual".into(),
             notes: None,
-            ..manual_first.clone()
-        })
-        .unwrap();
+            ..manual_template.clone()
+        },
+    );
 
     // Hide the first row and verify sync never unhides it.
-    assert!(store.set_proposal_hidden(manual_first.id, true).unwrap());
-    assert!(store.set_proposal_pinned(manual_first.id, true).unwrap());
+    assert!(store.set_proposal_hidden(manual_first_id, true).unwrap());
+    assert!(store.set_proposal_pinned(manual_first_id, true).unwrap());
     assert!(
         store
-            .set_proposal_outcome(manual_first.id, Some(ProposalOutcome::Won))
+            .set_proposal_outcome(manual_first_id, Some(ProposalOutcome::Won))
             .unwrap()
     );
 
@@ -1144,7 +1108,7 @@ fn ingest_merge_rules_skip_guards_manual_promotion_hidden_and_user_owned_fields(
     assert_eq!(reingest.updated, 1);
 
     let all = store.list_proposals(true).unwrap();
-    let promoted = all.iter().find(|p| p.id == manual_first.id).unwrap();
+    let promoted = all.iter().find(|p| p.id == manual_first_id).unwrap();
     assert_eq!(promoted.source, ProposalOrigin::Both);
     assert_eq!(promoted.external_bid_id.as_deref(), Some("promoted_bid"));
     assert_eq!(promoted.project_title, "Original Manual Title");
@@ -1160,7 +1124,7 @@ fn ingest_merge_rules_skip_guards_manual_promotion_hidden_and_user_owned_fields(
     assert!(promoted.is_pinned);
     assert_eq!(promoted.outcome, Some(ProposalOutcome::Won));
 
-    let untouched = all.iter().find(|p| p.id == manual_second.id).unwrap();
+    let untouched = all.iter().find(|p| p.id == manual_second_id).unwrap();
     assert_eq!(untouched.source, ProposalOrigin::Manual);
     assert_eq!(untouched.external_bid_id, None);
 
@@ -1202,43 +1166,43 @@ fn late_scraped_jobs_auto_link_proposals_merge_notes_and_keep_is_applied_when_hi
     let store = DesktopStore::open(&db_path).unwrap();
 
     // Unlinked proposal for job "late-1" with note, and unlinked proposal for job "late-2".
-    let p1 = store
-        .create_proposal(&ProposalRecord {
-            id: 0,
-            job_id: None,
-            platform: Platform::Mostaql,
-            external_job_id: Some("late-1".into()),
-            external_bid_id: Some("b-late-1".into()),
-            source: ProposalOrigin::Extension,
-            project_title: "Late 1".into(),
-            project_url: "https://mostaql.com/project/late-1".into(),
-            status: ProposalStatus::Pending,
-            raw_status: None,
-            bid_amount: Some(200.0),
-            currency: Some("USD".into()),
-            duration_days: None,
-            body: None,
-            notes: Some("Pre-scrape note".into()),
-            submitted_at: Some(Utc::now()),
-            last_seen_at: None,
-            is_hidden: false,
-            is_pinned: false,
-            language: None,
-            skills: vec![],
-            category: None,
-            outcome: None,
-            created_at: Utc::now(),
-            updated_at: Utc::now(),
-        })
-        .unwrap();
-    store
-        .create_proposal(&ProposalRecord {
+    let p_template = ProposalRecord {
+        id: 0,
+        job_id: None,
+        platform: Platform::Mostaql,
+        external_job_id: Some("late-1".into()),
+        external_bid_id: Some("b-late-1".into()),
+        source: ProposalOrigin::Extension,
+        project_title: "Late 1".into(),
+        project_url: "https://mostaql.com/project/late-1".into(),
+        status: ProposalStatus::Pending,
+        raw_status: None,
+        bid_amount: Some(200.0),
+        currency: Some("USD".into()),
+        duration_days: None,
+        body: None,
+        notes: Some("Pre-scrape note".into()),
+        submitted_at: Some(Utc::now()),
+        last_seen_at: None,
+        is_hidden: false,
+        is_pinned: false,
+        language: None,
+        skills: vec![],
+        category: None,
+        outcome: None,
+        created_at: Utc::now(),
+        updated_at: Utc::now(),
+    };
+    let p1_id = insert_raw_proposal(&db_path, &p_template);
+    insert_raw_proposal(
+        &db_path,
+        &ProposalRecord {
             external_job_id: Some("late-2".into()),
             external_bid_id: Some("b-late-2".into()),
             notes: Some("Server upsert note".into()),
-            ..p1.clone()
-        })
-        .unwrap();
+            ..p_template
+        },
+    );
 
     // 1. Late scrape via insert_incoming_job links p1, moves note to jobs.notes, sets is_applied=1.
     let job1 = store
@@ -1254,7 +1218,7 @@ fn late_scraped_jobs_auto_link_proposals_merge_notes_and_keep_is_applied_when_hi
     assert!(job1.is_applied);
     assert_eq!(job1.notes.as_deref(), Some("Pre-scrape note"));
 
-    let p1_after = store.get_proposal(p1.id).unwrap().unwrap();
+    let p1_after = find_proposal(&store, p1_id);
     assert_eq!(p1_after.job_id, Some(job1.id));
     assert_eq!(p1_after.notes.as_deref(), Some("Pre-scrape note"));
 
@@ -1263,14 +1227,14 @@ fn late_scraped_jobs_auto_link_proposals_merge_notes_and_keep_is_applied_when_hi
     let raw_p1_note: Option<String> = conn
         .query_row(
             "SELECT notes FROM proposals WHERE id = ?1",
-            rusqlite::params![p1.id],
+            rusqlite::params![p1_id],
             |r| r.get(0),
         )
         .unwrap();
     assert_eq!(raw_p1_note, None);
 
     // Hiding the linked proposal keeps jobs.is_applied = true!
-    assert!(store.set_proposal_hidden(p1.id, true).unwrap());
+    assert!(store.set_proposal_hidden(p1_id, true).unwrap());
     assert!(store.get_job_by_id(job1.id).unwrap().unwrap().is_applied);
 
     // 2. Late scrape via upsert_server_job links p2, moves note, sets is_applied=1.

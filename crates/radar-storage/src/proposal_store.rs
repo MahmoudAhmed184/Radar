@@ -416,6 +416,27 @@ pub(crate) fn migrate_v14_to_v15(conn: &mut Connection) -> Result<(), StorageErr
     Ok(())
 }
 
+/// Additive transactional migration `v17 -> v18`: adds `ai_settings.gemini_base_url`
+/// for custom Gemini-compatible endpoints and advances `PRAGMA user_version` to 18.
+pub(crate) fn migrate_v17_to_v18(conn: &mut Connection) -> Result<(), StorageError> {
+    let version: i64 = conn.query_row("PRAGMA user_version;", [], |r| r.get(0))?;
+    if version >= 18 {
+        return Ok(());
+    }
+    let tx = conn.transaction()?;
+    if table_exists(&tx, "ai_settings")? {
+        ensure_column(
+            &tx,
+            "ai_settings",
+            "gemini_base_url",
+            "ALTER TABLE ai_settings ADD COLUMN gemini_base_url TEXT",
+        )?;
+    }
+    tx.pragma_update(None, "user_version", 18_i64)?;
+    tx.commit()?;
+    Ok(())
+}
+
 fn seed_default_prompts_conn(conn: &Connection) -> Result<usize, StorageError> {
     let now = now_utc_str();
     let mut inserted = 0usize;
@@ -1052,105 +1073,6 @@ impl DesktopStore {
             .map_err(StorageError::from)
     }
 
-    pub fn get_proposal(&self, id: i64) -> Result<Option<ProposalRecord>, StorageError> {
-        let conn = self.conn.lock().expect("desktop db mutex poisoned");
-        let sql = format!(
-            "SELECT {PROPOSAL_SELECT_COLS}
-             FROM proposals p
-             LEFT JOIN jobs j ON j.id = p.job_id
-             WHERE p.id = ?1"
-        );
-        conn.prepare_cached(&sql)?
-            .query_row(params![id], row_to_proposal)
-            .optional()
-            .map_err(StorageError::from)
-    }
-
-    pub fn create_proposal(&self, rec: &ProposalRecord) -> Result<ProposalRecord, StorageError> {
-        let mut conn = self.conn.lock().expect("desktop db mutex poisoned");
-        let tx = conn.transaction()?;
-        let now = now_utc_str();
-        let skills_json = serde_json::to_string(&rec.skills)?;
-        let submitted = fmt_dt(rec.submitted_at).unwrap_or_else(|| now.clone());
-
-        let (stored_proposal_note, effective_note) = if let Some(job_id) = rec.job_id {
-            let existing_job_note: Option<String> = tx
-                .query_row(
-                    "SELECT notes FROM jobs WHERE id = ?1",
-                    params![job_id],
-                    |r| r.get(0),
-                )
-                .optional()?
-                .ok_or_else(|| {
-                    StorageError::NotFound(format!(
-                        "job {job_id} not found while creating linked proposal"
-                    ))
-                })?;
-            let merged = merge_linked_note(existing_job_note.as_deref(), rec.notes.as_deref());
-            if merged != existing_job_note {
-                tx.execute(
-                    "UPDATE jobs SET notes = ?1 WHERE id = ?2",
-                    params![merged, job_id],
-                )?;
-            }
-            (None, merged)
-        } else {
-            let norm = rec.notes.as_deref().and_then(normalize_note);
-            (norm.clone(), norm)
-        };
-
-        tx.execute(
-            "INSERT INTO proposals (
-                job_id, platform, external_job_id, external_bid_id, source,
-                project_title, project_url, status, raw_status, bid_amount, currency,
-                duration_days, body, notes, submitted_at, last_seen_at, is_hidden,
-                is_pinned, language, skills_json, category, outcome, created_at, updated_at
-             ) VALUES (
-                ?1, ?2, ?3, ?4, ?5,
-                ?6, ?7, ?8, ?9, ?10, ?11,
-                ?12, ?13, ?14, ?15, ?16, ?17,
-                ?18, ?19, ?20, ?21, ?22, ?23, ?23
-             )",
-            params![
-                rec.job_id,
-                rec.platform.as_str(),
-                rec.external_job_id,
-                rec.external_bid_id,
-                rec.source.as_str(),
-                rec.project_title.trim(),
-                rec.project_url.trim(),
-                rec.status.as_str(),
-                rec.raw_status,
-                rec.bid_amount,
-                rec.currency,
-                rec.duration_days.map(i64::from),
-                rec.body,
-                stored_proposal_note,
-                submitted,
-                fmt_dt(rec.last_seen_at),
-                rec.is_hidden as i64,
-                rec.is_pinned as i64,
-                rec.language,
-                skills_json,
-                rec.category,
-                rec.outcome.map(|o| o.as_str()),
-                now,
-            ],
-        )?;
-        let id = tx.last_insert_rowid();
-        if let Some(job_id) = rec.job_id {
-            recompute_job_is_applied(&tx, job_id)?;
-        }
-        tx.commit()?;
-        let mut saved = rec.clone();
-        saved.id = id;
-        saved.notes = effective_note;
-        saved.submitted_at = parse_dt(Some(submitted));
-        saved.created_at = parse_dt(Some(now.clone())).unwrap_or_else(Utc::now);
-        saved.updated_at = parse_dt(Some(now)).unwrap_or_else(Utc::now);
-        Ok(saved)
-    }
-
     /// Updates a proposal's private note following the single-source-of-truth contract (#30, C11):
     /// - When linked (`proposals.job_id IS NOT NULL`), writes normalized text directly to
     ///   `jobs.notes` and keeps `proposals.notes = NULL`.
@@ -1197,83 +1119,6 @@ impl DesktopStore {
         }
         tx.commit()?;
         Ok(normalized)
-    }
-
-    /// Atomically links a proposal to `job_id` in one SQLite transaction per ADR 0001 C11:
-    /// - Merges any non-empty `proposals.notes` into `jobs.notes` (keeping `jobs.notes` unchanged
-    ///   if equal or already containing the trimmed proposal note, otherwise appending
-    ///   `"\n\n---\n" || proposals.notes`).
-    /// - Sets `proposals.job_id = job_id` and `proposals.notes = NULL`.
-    /// - Recomputes `jobs.is_applied` for both the new job and any previously linked job.
-    pub fn link_proposal_to_job(
-        &self,
-        proposal_id: i64,
-        job_id: i64,
-    ) -> Result<Option<String>, StorageError> {
-        let mut conn = self.conn.lock().expect("desktop db mutex poisoned");
-        let tx = conn.transaction()?;
-        let (old_job_id, proposal_notes): (Option<i64>, Option<String>) = tx
-            .query_row(
-                "SELECT job_id, notes FROM proposals WHERE id = ?1",
-                params![proposal_id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()?
-            .ok_or_else(|| {
-                StorageError::NotFound(format!("proposal {proposal_id} not found for linking"))
-            })?;
-
-        let job_notes: Option<String> = tx
-            .query_row(
-                "SELECT notes FROM jobs WHERE id = ?1",
-                params![job_id],
-                |r| r.get(0),
-            )
-            .optional()?
-            .ok_or_else(|| {
-                StorageError::NotFound(format!(
-                    "job {job_id} not found while linking proposal {proposal_id}"
-                ))
-            })?;
-
-        let merged = merge_linked_note(job_notes.as_deref(), proposal_notes.as_deref());
-        if merged != job_notes {
-            tx.execute(
-                "UPDATE jobs SET notes = ?1 WHERE id = ?2",
-                params![merged, job_id],
-            )?;
-        }
-        tx.execute(
-            "UPDATE proposals SET job_id = ?1, notes = NULL, updated_at = ?2 WHERE id = ?3",
-            params![job_id, now_utc_str(), proposal_id],
-        )?;
-        if let Some(prev_id) = old_job_id
-            && prev_id != job_id
-        {
-            recompute_job_is_applied(&tx, prev_id)?;
-        }
-        recompute_job_is_applied(&tx, job_id)?;
-        tx.commit()?;
-        Ok(merged)
-    }
-
-    pub fn delete_proposal(&self, id: i64) -> Result<(), StorageError> {
-        let mut conn = self.conn.lock().expect("desktop db mutex poisoned");
-        let tx = conn.transaction()?;
-        let job_id: Option<i64> = tx
-            .query_row(
-                "SELECT job_id FROM proposals WHERE id = ?1",
-                params![id],
-                |r| r.get(0),
-            )
-            .optional()?
-            .flatten();
-        tx.execute("DELETE FROM proposals WHERE id = ?1", params![id])?;
-        if let Some(jid) = job_id {
-            recompute_job_is_applied(&tx, jid)?;
-        }
-        tx.commit()?;
-        Ok(())
     }
 
     pub fn set_proposal_hidden(&self, id: i64, hidden: bool) -> Result<bool, StorageError> {

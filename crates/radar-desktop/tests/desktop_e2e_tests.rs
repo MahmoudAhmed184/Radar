@@ -308,31 +308,6 @@ fn secret_store_in_memory_round_trip_supports_v2_gemini_hook() {
 }
 
 #[test]
-fn spawn_local_fallback_loops_works_without_ambient_tokio_runtime() {
-    assert!(tokio::runtime::Handle::try_current().is_err());
-
-    let dir = tempdir().unwrap();
-    let desktop_store = DesktopStore::open(dir.path().join("desktop.db")).unwrap();
-    let clock = FakeClock::new(Utc.with_ymd_and_hms(2026, 12, 23, 10, 0, 0).unwrap());
-    let transport: Arc<dyn HttpTransport> = Arc::new(FixtureTransport);
-    let sink = Arc::new(RecordingSink::default());
-    let engine = DesktopEngine::new(desktop_store, transport, clock, sink);
-
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .enable_all()
-        .build()
-        .unwrap();
-
-    let (stop_tx, stop_rx) = watch::channel(false);
-    engine.spawn_local_fallback_loops(rt.handle(), stop_rx);
-    assert_eq!(stop_tx.receiver_count(), Platform::ALL.len());
-
-    let _ = stop_tx.send(true);
-    rt.shutdown_timeout(std::time::Duration::from_secs(2));
-}
-
-#[test]
 fn validate_server_url_rejects_bad_urls_and_normalizes_valid_ones() {
     for bad in [
         "",

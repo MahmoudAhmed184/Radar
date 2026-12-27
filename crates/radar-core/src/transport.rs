@@ -100,13 +100,6 @@ impl WreqTransport {
         self.browser_fallback = fallback;
         self
     }
-
-    /// Imports cookies from a Netscape/Moli cookie jar into the shared `wreq` cookie jar.
-    ///
-    /// Returns the number of accepted cookie lines. Expired cookies and unsupported lines are skipped.
-    pub fn import_netscape_cookies(&self, contents: &str) -> usize {
-        import_netscape_cookies_into(&self.cookie_jar, contents)
-    }
 }
 
 async fn send_and_collect(
@@ -347,7 +340,7 @@ mod tests {
              .mostaql.com\tTRUE\t/\tTRUE\t1\texpired_cookie\tgone\n"
         );
 
-        let imported = transport.import_netscape_cookies(&contents);
+        let imported = import_netscape_cookies_into(&transport.cookie_jar, &contents);
         assert_eq!(imported, 4);
 
         assert_eq!(

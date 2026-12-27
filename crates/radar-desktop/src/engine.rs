@@ -1610,44 +1610,6 @@ impl DesktopEngine {
         }
     }
 
-    /// Spawns local residential-IP fallback scraping loops for `MonitoringMode::Radar`.
-    pub fn spawn_local_fallback_loops(
-        &self,
-        handle: &tokio::runtime::Handle,
-        shutdown_rx: watch::Receiver<bool>,
-    ) {
-        for platform in Platform::ALL {
-            let engine = self.clone();
-            let mut stop = shutdown_rx.clone();
-            handle.spawn(async move {
-                loop {
-                    if *stop.borrow() {
-                        break;
-                    }
-                    if engine.is_platform_enabled(platform)
-                        && let Err(err) = engine
-                            .poll_local_scraper_once(MonitoringMode::Radar, platform)
-                            .await
-                    {
-                        warn!(platform = %platform, error = %err, "local fallback poll failed");
-                    }
-                    let wait = {
-                        let mut rng = rand::rng();
-                        next_jittered_poll_interval(&mut rng)
-                    };
-                    tokio::select! {
-                        _ = tokio::time::sleep(wait) => {}
-                        _ = stop.changed() => {
-                            if *stop.borrow() {
-                                break;
-                            }
-                        }
-                    }
-                }
-            });
-        }
-    }
-
     async fn sync_platform_desired_state(
         &self,
         platform: Platform,
