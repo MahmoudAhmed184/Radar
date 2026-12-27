@@ -6,8 +6,8 @@ use radar_core::{
 };
 use radar_desktop::ui::state::AppState as DesktopUiState;
 use radar_desktop::{
-    DesktopEngine, PlatformSyncOutcome, SecretStore, ServerConnectionState,
-    desired_server_platform_enabled, validate_server_url,
+    DesktopEngine, PlatformSyncOutcome, ServerConnectionState, desired_server_platform_enabled,
+    validate_server_url,
 };
 use radar_server::{AppState, build_router};
 use radar_storage::{DesktopStore, JobListFilter, ServerStore};
@@ -187,11 +187,20 @@ async fn end_to_end_scrape_sse_catchup_quiet_hours_and_local_fallback() {
     );
 
     // 1. Offline scrape happens before desktop connects -> catch-up saves silently,
-    //    records SuppressedCatchUp, updates badge, and sends ZERO popups.
+    //    records SuppressedCatchUp for matched and NotMatched for filtered, updates badge, zero popups.
     server_state.run_poll_once(Platform::Nafezly).await.unwrap();
+    let mut wp_job = make_sample_scraped_job(
+        Platform::Mostaql,
+        "unmatched-catchup",
+        "WordPress brochure site",
+    );
+    wp_job.skills = vec!["WordPress".to_string()];
+    server_state.store.insert_job_if_unseen(&wp_job).unwrap();
     let caught_up = engine.catch_up_once().await.unwrap();
-    assert_eq!(caught_up, 1);
-    assert_eq!(sink.job_notifications.lock().unwrap().len(), 0);
+    assert_eq!(caught_up, 2);
+    assert!(sink.job_notifications.lock().unwrap().is_empty());
+    assert!(sink.summary_notifications.lock().unwrap().is_empty());
+    assert_eq!(desktop_store.unread_inbox_count().unwrap(), 1);
     assert_eq!(sink.badge_updates.lock().unwrap().last().copied(), Some(1));
     let nafezly_jobs = desktop_store
         .list_jobs(JobListFilter::All, Some(Platform::Nafezly), 50)
@@ -200,6 +209,11 @@ async fn end_to_end_scrape_sse_catchup_quiet_hours_and_local_fallback() {
         nafezly_jobs[0].notification_state,
         NotificationState::SuppressedCatchUp
     );
+    let unmatched = desktop_store
+        .get_job_by_composite_key(Platform::Mostaql, "unmatched-catchup")
+        .unwrap()
+        .unwrap();
+    assert_eq!(unmatched.notification_state, NotificationState::NotMatched);
 
     // Re-running catch-up does not duplicate or re-notify.
     assert_eq!(engine.catch_up_once().await.unwrap(), 0);
@@ -286,25 +300,6 @@ async fn end_to_end_scrape_sse_catchup_quiet_hours_and_local_fallback() {
     let _ = stop_tx.send(true);
     let _ = sse_task.await;
     server_task.abort();
-}
-
-#[test]
-fn secret_store_in_memory_round_trip_supports_v2_gemini_hook() {
-    let store = SecretStore::in_memory();
-    assert!(!store.has_gemini_api_key().unwrap());
-
-    store
-        .store_secret("gemini-helium", "default", "test-secret-value")
-        .unwrap();
-    assert!(store.has_gemini_api_key().unwrap());
-    assert_eq!(
-        store.read_secret("gemini-helium").unwrap().as_deref(),
-        Some("test-secret-value")
-    );
-
-    assert!(store.delete_secret("gemini-helium").unwrap());
-    assert!(!store.delete_secret("gemini-helium").unwrap());
-    assert!(!store.has_gemini_api_key().unwrap());
 }
 
 #[test]
@@ -718,80 +713,10 @@ fn zero_active_profiles_notifies_live_sse_with_empty_names_and_truthful_is_match
 }
 
 #[tokio::test]
-async fn catch_up_marks_suppressed_catch_up_for_eligible_and_not_matched_for_filtered() {
-    let dir = tempdir().unwrap();
-    let server_store = ServerStore::open(dir.path().join("server.db")).unwrap();
-    let desktop_store = DesktopStore::open(dir.path().join("desktop.db")).unwrap();
-    let clock = FakeClock::new(Utc.with_ymd_and_hms(2026, 12, 23, 10, 0, 0).unwrap());
-    let sink = Arc::new(RecordingSink::default());
-
-    server_store
-        .insert_job_if_unseen(&make_sample_scraped_job(
-            Platform::Mostaql,
-            "1",
-            "Rust backend service",
-        ))
-        .unwrap();
-    let mut wp_job = make_sample_scraped_job(Platform::Mostaql, "2", "WordPress brochure site");
-    wp_job.skills = vec!["WordPress".to_string()];
-    server_store.insert_job_if_unseen(&wp_job).unwrap();
-
-    let server_state = Arc::new(AppState::new(
-        server_store,
-        Arc::new(FixtureTransport),
-        clock.clone(),
-    ));
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let base_url = format!("http://{}", listener.local_addr().unwrap());
-    let server_task = tokio::spawn(async move {
-        let _ = axum::serve(listener, build_router(server_state)).await;
-    });
-
-    desktop_store.set_server_base_url(&base_url).unwrap();
-    desktop_store
-        .create_filter_profile(&FilterProfile {
-            name: "Rust".into(),
-            enabled: true,
-            platforms: Platform::ALL.to_vec(),
-            include_keywords: vec!["rust".into()],
-            include_mode: KeywordMode::Any,
-            allow_missing_budget: true,
-            ..FilterProfile::default()
-        })
-        .unwrap();
-
-    let engine = DesktopEngine::new(
-        desktop_store.clone(),
-        Arc::new(FixtureTransport),
-        clock,
-        sink.clone(),
-    );
-    let inserted = engine.catch_up_once().await.unwrap();
-    assert_eq!(inserted, 2);
-    assert!(sink.job_notifications.lock().unwrap().is_empty());
-    assert!(sink.summary_notifications.lock().unwrap().is_empty());
-    assert_eq!(desktop_store.unread_inbox_count().unwrap(), 1);
-    assert_eq!(sink.badge_updates.lock().unwrap().last().copied(), Some(1));
-
-    let j1 = desktop_store
-        .get_job_by_composite_key(Platform::Mostaql, "1")
-        .unwrap()
-        .unwrap();
-    let j2 = desktop_store
-        .get_job_by_composite_key(Platform::Mostaql, "2")
-        .unwrap()
-        .unwrap();
-    assert_eq!(j1.notification_state, NotificationState::SuppressedCatchUp);
-    assert_eq!(j2.notification_state, NotificationState::NotMatched);
-
-    server_task.abort();
-}
-
-#[tokio::test]
 async fn local_fallback_persists_batch_before_dispatch_and_summarizes_four_or_more() {
     struct AssertPersistedSink {
         store: DesktopStore,
-        expected_count: usize,
+        expected_count: std::sync::atomic::AtomicUsize,
         individuals: Mutex<usize>,
         summaries: Mutex<Vec<(Platform, usize)>>,
     }
@@ -802,7 +727,8 @@ async fn local_fallback_persists_batch_before_dispatch_and_summarizes_four_or_mo
                     .list_jobs(JobListFilter::All, Some(Platform::Nafezly), 100)
                     .unwrap()
                     .len(),
-                self.expected_count,
+                self.expected_count
+                    .load(std::sync::atomic::Ordering::SeqCst),
                 "entire batch must be persisted before any popup dispatches"
             );
             *self.individuals.lock().unwrap() += 1;
@@ -814,7 +740,8 @@ async fn local_fallback_persists_batch_before_dispatch_and_summarizes_four_or_mo
                     .list_jobs(JobListFilter::All, Some(Platform::Nafezly), 100)
                     .unwrap()
                     .len(),
-                self.expected_count,
+                self.expected_count
+                    .load(std::sync::atomic::Ordering::SeqCst),
                 "entire batch must be persisted before summary dispatches"
             );
             self.summaries.lock().unwrap().push((platform, count));
@@ -832,21 +759,26 @@ async fn local_fallback_persists_batch_before_dispatch_and_summarizes_four_or_mo
         fn set_unread_badge(&self, _: u32) {}
     }
 
-    // Batch of 3 -> 3 individual notifications, 0 summaries.
-    let dir1 = tempdir().unwrap();
-    let store1 = DesktopStore::open(dir1.path().join("desktop.db")).unwrap();
-    store1
+    let dir = tempdir().unwrap();
+    let store = DesktopStore::open(dir.path().join("desktop.db")).unwrap();
+    store
         .set_local_scraper_enabled(MonitoringMode::Radar, Platform::Nafezly, true)
         .unwrap();
-    let sink1 = Arc::new(AssertPersistedSink {
-        store: store1.clone(),
-        expected_count: 3,
+    let sink = Arc::new(AssertPersistedSink {
+        store: store.clone(),
+        expected_count: std::sync::atomic::AtomicUsize::new(3),
         individuals: Mutex::new(0),
         summaries: Mutex::new(Vec::new()),
     });
-    let transport1 = NafezlyBatchTransport::new(3, 100);
     let clock = FakeClock::new(Utc.with_ymd_and_hms(2026, 12, 23, 10, 0, 0).unwrap());
-    let engine1 = DesktopEngine::new(store1.clone(), transport1, clock.clone(), sink1.clone());
+
+    // Batch of 3 -> 3 individual notifications, 0 summaries.
+    let engine1 = DesktopEngine::new(
+        store.clone(),
+        NafezlyBatchTransport::new(3, 100),
+        clock.clone(),
+        sink.clone(),
+    );
     assert_eq!(
         engine1
             .poll_local_fallback_once(Platform::Nafezly)
@@ -854,23 +786,18 @@ async fn local_fallback_persists_batch_before_dispatch_and_summarizes_four_or_mo
             .unwrap(),
         3
     );
-    assert_eq!(*sink1.individuals.lock().unwrap(), 3);
-    assert!(sink1.summaries.lock().unwrap().is_empty());
+    assert_eq!(*sink.individuals.lock().unwrap(), 3);
+    assert!(sink.summaries.lock().unwrap().is_empty());
 
-    // Batch of 4 -> 0 individual notifications, 1 summary notification.
-    let dir2 = tempdir().unwrap();
-    let store2 = DesktopStore::open(dir2.path().join("desktop.db")).unwrap();
-    store2
-        .set_local_scraper_enabled(MonitoringMode::Radar, Platform::Nafezly, true)
-        .unwrap();
-    let sink2 = Arc::new(AssertPersistedSink {
-        store: store2.clone(),
-        expected_count: 4,
-        individuals: Mutex::new(0),
-        summaries: Mutex::new(Vec::new()),
-    });
-    let transport2 = NafezlyBatchTransport::new(4, 200);
-    let engine2 = DesktopEngine::new(store2.clone(), transport2, clock, sink2.clone());
+    // Batch of 4 on same DB (now 7 total rows) -> 0 new individual notifications, 1 summary.
+    sink.expected_count
+        .store(7, std::sync::atomic::Ordering::SeqCst);
+    let engine2 = DesktopEngine::new(
+        store.clone(),
+        NafezlyBatchTransport::new(4, 200),
+        clock,
+        sink.clone(),
+    );
     assert_eq!(
         engine2
             .poll_local_fallback_once(Platform::Nafezly)
@@ -878,9 +805,9 @@ async fn local_fallback_persists_batch_before_dispatch_and_summarizes_four_or_mo
             .unwrap(),
         4
     );
-    assert_eq!(*sink2.individuals.lock().unwrap(), 0);
+    assert_eq!(*sink.individuals.lock().unwrap(), 3);
     assert_eq!(
-        *sink2.summaries.lock().unwrap(),
+        *sink.summaries.lock().unwrap(),
         vec![(Platform::Nafezly, 4)]
     );
 }

@@ -68,18 +68,17 @@ fn analytics_navigation_sidebar_and_command_palette() {
     tap(&mut rt, "analytics-tab-profiles");
     assert!(has_elem(&rt, "analytics-panel-profiles"));
 
-    // Command palette G A navigates to Analytics.
-    let mut cmd_state = AppState::empty();
-    cmd_state.seed_demo_data();
-    cmd_state.cmd_palette_open = true;
-    let mut rt_cmd = Runtime::new(cmd_state, view, (1280.0, 800.0), env);
-    rt_cmd.poll = Some(poll);
+    // Command palette G A navigates to Analytics on the same Runtime.
+    rt.update(|st, _| {
+        st.sidebar_view = SidebarView::Inbox;
+        st.cmd_palette_open = true;
+    });
     for _ in 0..4 {
-        rt_cmd.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
     }
-    assert!(has_elem(&rt_cmd, "cmd-go-analytics"));
-    tap(&mut rt_cmd, "cmd-go-analytics");
-    assert_eq!(rt_cmd.state.sidebar_view, SidebarView::Analytics);
+    assert!(has_elem(&rt, "cmd-go-analytics"));
+    tap(&mut rt, "cmd-go-analytics");
+    assert_eq!(rt.state.sidebar_view, SidebarView::Analytics);
 }
 
 #[test]
@@ -128,21 +127,21 @@ fn analytics_trend_modes_empty_states_and_khamsat_skills_note() {
     };
 
     // Empty state renders explicit empty panels for time range and USD budgets.
-    let mut empty_state = AppState::empty();
-    empty_state.theme_mode = ThemeMode::Light;
-    empty_state.open_analytics();
-    let mut rt_empty = Runtime::new(empty_state, view, (1280.0, 800.0), env);
-    rt_empty.poll = Some(poll);
-    rt_empty.frame(0.0);
-    assert!(has_elem(&rt_empty, "analytics-trend-empty"));
-    tap(&mut rt_empty, "analytics-tab-market");
-    assert!(has_elem(&rt_empty, "analytics-budget-empty"));
-    assert!(has_elem(&rt_empty, "analytics-khamsat-skills-note"));
-
-    // Populated state: Khamsat note visible on Market tab for All and Khamsat, hidden for Mostaql.
-    let state = init_analytics_demo();
+    let mut state = AppState::empty();
+    state.theme_mode = ThemeMode::Light;
+    state.open_analytics();
     let mut rt = Runtime::new(state, view, (1280.0, 800.0), env);
     rt.poll = Some(poll);
+    rt.frame(0.0);
+    assert!(has_elem(&rt, "analytics-trend-empty"));
+    tap(&mut rt, "analytics-tab-market");
+    assert!(has_elem(&rt, "analytics-budget-empty"));
+    assert!(has_elem(&rt, "analytics-khamsat-skills-note"));
+
+    // Populated state on the same Runtime: Khamsat note visible on Market tab for All and Khamsat, hidden for Mostaql.
+    rt.update(|st, _| {
+        *st = init_analytics_demo();
+    });
     for _ in 0..4 {
         rt.frame(1.0 / 60.0);
     }

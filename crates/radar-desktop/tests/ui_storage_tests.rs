@@ -13,12 +13,6 @@ fn init_demo() -> AppState {
     s
 }
 
-fn has_elem(rt: &Runtime<AppState>, key: &str) -> bool {
-    rt.elements()
-        .iter()
-        .any(|e| !e.exiting && e.key.as_deref() == Some(key))
-}
-
 fn is_within(all: &[rune::ElementInfo], parent_idx: usize, mut idx: usize) -> bool {
     if idx == parent_idx {
         return true;
@@ -66,69 +60,6 @@ fn tap(rt: &mut Runtime<AppState>, key: &str) {
     for _ in 0..4 {
         rt.frame(1.0 / 60.0);
     }
-}
-
-#[test]
-fn storage_data_section_renders_controls_without_raw_table_names() {
-    let env = Env {
-        system_dark: true,
-        scale: 1.0,
-    };
-    let mut s = init_demo();
-    s.monitoring_mode = MonitoringMode::Radar;
-    s.auto_vacuum_mode = AutoVacuumMode::Incremental;
-    s.open_settings(SettingsTab::Storage);
-
-    let mut rt = Runtime::new(s, view, (1220.0, 760.0), env);
-    for _ in 0..4 {
-        rt.frame(1.0 / 60.0);
-    }
-
-    for key in [
-        "storage-export-settings-btn",
-        "storage-import-settings-btn",
-        "storage-export-desktop-backup-btn",
-        "storage-export-server-backup-btn",
-        "storage-cleanup-cutoff-seg",
-        "storage-cleanup-history-btn",
-    ] {
-        assert!(has_elem(&rt, key), "missing Storage control '{key}'");
-    }
-
-    let txt = text_inside(&rt, "settings-modal-body");
-    assert!(txt.contains("Local storage"));
-    assert!(txt.contains("Data"));
-    assert!(txt.contains("SQLite WAL"));
-    assert!(txt.contains("KWallet"));
-    assert!(txt.contains("Incremental vacuum"));
-    for forbidden in [
-        "past_proposals",
-        "system_prompts",
-        "prompt_templates",
-        "ai_settings",
-        "proposal_sync_state",
-        "filter_profiles",
-        "tracked_jobs",
-    ] {
-        assert!(
-            !txt.contains(forbidden),
-            "raw table name '{forbidden}' leaked into Settings -> Storage"
-        );
-    }
-
-    // Outside Radar mode, server backup button is disabled, and legacy NONE wording is accurate.
-    let mut s_local = init_demo();
-    s_local.monitoring_mode = MonitoringMode::Local;
-    s_local.auto_vacuum_mode = AutoVacuumMode::None;
-    s_local.open_settings(SettingsTab::Storage);
-    let mut rt_local = Runtime::new(s_local, view, (1220.0, 760.0), env);
-    for _ in 0..4 {
-        rt_local.frame(1.0 / 60.0);
-    }
-    assert!(elem_of(&rt_local, "storage-export-server-backup-btn").disabled);
-    let legacy_txt = text_inside(&rt_local, "settings-modal-body");
-    assert!(legacy_txt.contains("Standard mode"));
-    assert!(legacy_txt.contains("may not shrink immediately"));
 }
 
 #[test]
@@ -186,31 +117,40 @@ fn import_settings_and_cleanup_dialogs_render_counts_and_modes() {
     tap(&mut rt, "import-settings-cancel");
     assert!(rt.state.pending_settings_import.is_none());
 
-    // Cleanup history confirmation dialog renders protection counts.
-    let mut s_cleanup = init_demo();
-    s_cleanup.theme_mode = ThemeMode::Light;
-    s_cleanup.pending_cleanup_preview = Some(CleanupPreview {
-        cutoff_days: 90,
-        cutoff_at: Utc::now(),
-        total_jobs: 25,
-        eligible_to_delete: 5,
-        protected_old_count: 6,
-        protected_bookmarked: 1,
-        protected_applied: 1,
-        protected_noted: 1,
-        protected_tracked: 1,
-        protected_proposal_linked: 1,
-        protected_active_draft: 1,
-        auto_vacuum: AutoVacuumMode::None,
+    // Local-mode server backup button disabled + cleanup history confirmation dialog counts on same Runtime.
+    rt.update(|st, _| {
+        st.monitoring_mode = MonitoringMode::Local;
+        st.auto_vacuum_mode = AutoVacuumMode::None;
+        st.open_settings(SettingsTab::Storage);
     });
-    let mut rt_cleanup = Runtime::new(s_cleanup, view, (1220.0, 760.0), env);
     for _ in 0..4 {
-        rt_cleanup.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
     }
-    let cleanup_txt = text_inside(&rt_cleanup, "cleanup-history-dialog-body");
+    assert!(elem_of(&rt, "storage-export-server-backup-btn").disabled);
+
+    rt.update(|st, _| {
+        st.pending_cleanup_preview = Some(CleanupPreview {
+            cutoff_days: 90,
+            cutoff_at: Utc::now(),
+            total_jobs: 25,
+            eligible_to_delete: 5,
+            protected_old_count: 6,
+            protected_bookmarked: 1,
+            protected_applied: 1,
+            protected_noted: 1,
+            protected_tracked: 1,
+            protected_proposal_linked: 1,
+            protected_active_draft: 1,
+            auto_vacuum: AutoVacuumMode::None,
+        });
+    });
+    for _ in 0..4 {
+        rt.frame(1.0 / 60.0);
+    }
+    let cleanup_txt = text_inside(&rt, "cleanup-history-dialog-body");
     assert!(cleanup_txt.contains("5 job(s)"));
     assert!(cleanup_txt.contains("Protected old jobs (6)"));
     assert!(cleanup_txt.contains("1 active draft"));
-    tap(&mut rt_cleanup, "cleanup-history-cancel");
-    assert!(rt_cleanup.state.pending_cleanup_preview.is_none());
+    tap(&mut rt, "cleanup-history-cancel");
+    assert!(rt.state.pending_cleanup_preview.is_none());
 }

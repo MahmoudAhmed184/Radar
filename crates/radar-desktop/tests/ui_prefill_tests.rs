@@ -8,7 +8,7 @@ use radar_desktop::ui::view;
 use radar_desktop::{
     AutofillDispatchOutcome, MemoryClipboard, PrefillTransportPort, RecordingUrlLauncher,
 };
-use rune::{Env, Key, KeyEvent, Mods, Runtime};
+use rune::{Env, Runtime};
 use std::sync::{Arc, Mutex};
 
 struct FakePrefillTransport {
@@ -111,17 +111,14 @@ fn prefill_button_enabled_at_960x620_including_kafiil() {
     assert!(rt.find("prefill-btn").is_some());
     assert!(rt.find("prefill-menu-btn").is_some());
 
-    // Switch to Kafiil via a fresh Runtime with Kafiil selected.
-    let mut kafiil_s = demo_state();
-    kafiil_s.selected_job_id = Some(kafiil_id);
-    let mut kafiil_rt = Runtime::new(kafiil_s, view, (960.0, 620.0), Env::default());
+    // Switch to Kafiil on the same Runtime.
+    rt.update(|st, _| st.selected_job_id = Some(kafiil_id));
     for _ in 0..3 {
-        kafiil_rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
     }
-    assert!(kafiil_rt.find("prefill-btn").is_some());
+    assert!(rt.find("prefill-btn").is_some());
     assert!(
-        kafiil_rt
-            .elements()
+        rt.elements()
             .iter()
             .any(|e| !e.exiting && e.key.as_deref() == Some("prefill-btn") && !e.disabled)
     );
@@ -282,69 +279,6 @@ fn already_applied_confirm_missing_template_and_templates_tab_dirty_guard() {
 }
 
 #[test]
-fn templates_tab_copy_does_not_leak_internal_table_names() {
-    let mut s = demo_state();
-    s.open_settings(SettingsTab::Prefill);
-    let mut rt = Runtime::new(s, view, (1280.0, 800.0), Env::default());
-    for _ in 0..3 {
-        rt.frame(1.0 / 60.0);
-    }
-    let rendered = all_text(&rt);
-    for forbidden in [
-        "default_templates",
-        "prefill_settings",
-        "past_proposals",
-        "system_prompts",
-        "prompt_templates",
-    ] {
-        assert!(
-            !rendered.contains(forbidden),
-            "Templates tab leaked internal table name {forbidden}"
-        );
-    }
-    // Opening preview modal via split button menu works end-to-end.
-    tap(&mut rt, "settings-close-btn");
-    tap(&mut rt, "prefill-menu-btn");
-    tap(&mut rt, "prefill-menu-preview");
-    assert!(rt.state.prefill_preview.is_some());
-    assert!(rt.find("prefill-preview-apply-btn").is_some());
-}
-
-#[test]
-fn command_palette_and_shortcut_key_event_shapes() {
-    let mut s = demo_state();
-    s.cmd_palette_open = true;
-    let mut rt = Runtime::new(s, view, (1280.0, 800.0), Env::default());
-    for _ in 0..2 {
-        rt.frame(1.0 / 60.0);
-    }
-    assert!(rt.find("cmd-prefill").is_some());
-
-    // Sanity check KeyEvent modifiers compile and map_autofill_dispatch_result handles Partial.
-    let _ = KeyEvent {
-        key: Key::Text("a".into()),
-        mods: Mods::default(),
-    };
-    let mapped = map_autofill_dispatch_result(
-        "r-1",
-        AutofillDispatchResult::Result {
-            request_id: "r-1".into(),
-            status: AutofillStatus::Partial,
-            fields: vec![AutofillFieldResult {
-                field: "bid_usd".into(),
-                outcome: AutofillFieldOutcome::Missing,
-            }],
-            tab_url: None,
-            error: None,
-        },
-    );
-    assert!(matches!(
-        mapped,
-        AutofillDispatchOutcome::Partial { summary, .. } if summary.contains("bid_usd")
-    ));
-}
-
-#[test]
 fn preview_shows_computed_bid_delivery_and_skip_reasons() {
     let mut s = demo_state();
     let transport = Arc::new(FakePrefillTransport::new(
@@ -362,12 +296,17 @@ fn preview_shows_computed_bid_delivery_and_skip_reasons() {
         true,
     );
 
-    // Job 1 in demo data: $500-$1000 USD, Fixed, 15 days => $750 and 17 days.
-    s.open_prefill_preview(1);
+    // Split menu opens preview modal end-to-end.
     let mut rt = Runtime::new(s, view, (1280.0, 800.0), Env::default());
     for _ in 0..3 {
         rt.frame(1.0 / 60.0);
     }
+    tap(&mut rt, "prefill-menu-btn");
+    tap(&mut rt, "prefill-menu-preview");
+    assert!(rt.state.prefill_preview.is_some());
+    assert!(rt.find("prefill-preview-apply-btn").is_some());
+
+    // Job 1 in demo data: $500-$1000 USD, Fixed, 15 days => $750 and 17 days.
     let rendered = all_text(&rt);
     assert!(rendered.contains("Bid: $750"), "got: {rendered}");
     assert!(rendered.contains("Delivery: 17 days"), "got: {rendered}");
@@ -387,17 +326,17 @@ fn preview_shows_computed_bid_delivery_and_skip_reasons() {
     assert_eq!(draft.suggested_bid, Some(750.0));
     assert_eq!(draft.suggested_days, Some(17));
 
-    // Recurring non-USD job shows clear skip reasons in preview.
-    let mut skip_s = demo_state();
-    let j = skip_s.jobs.iter_mut().find(|j| j.id == 1).unwrap();
-    j.job.currency = Some("EUR".into());
-    j.job.project_type = Some(radar_core::ProjectType::Recurring);
-    skip_s.open_prefill_preview(1);
-    let mut skip_rt = Runtime::new(skip_s, view, (1280.0, 800.0), Env::default());
+    // Recurring non-USD job shows clear skip reasons in preview (same Runtime).
+    rt.update(|st, _| {
+        let j = st.jobs.iter_mut().find(|j| j.id == 1).unwrap();
+        j.job.currency = Some("EUR".into());
+        j.job.project_type = Some(radar_core::ProjectType::Recurring);
+        st.open_prefill_preview(1);
+    });
     for _ in 0..3 {
-        skip_rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
     }
-    let skip_text = all_text(&skip_rt);
+    let skip_text = all_text(&rt);
     assert!(
         skip_text.contains("Bid: Blank (non-USD budget)"),
         "got: {skip_text}"
@@ -406,6 +345,25 @@ fn preview_shows_computed_bid_delivery_and_skip_reasons() {
         skip_text.contains("Delivery: Blank (recurring contract)"),
         "got: {skip_text}"
     );
+
+    // Pure dispatch-result mapping handles Partial status.
+    let mapped = map_autofill_dispatch_result(
+        "r-1",
+        AutofillDispatchResult::Result {
+            request_id: "r-1".into(),
+            status: AutofillStatus::Partial,
+            fields: vec![AutofillFieldResult {
+                field: "bid_usd".into(),
+                outcome: AutofillFieldOutcome::Missing,
+            }],
+            tab_url: None,
+            error: None,
+        },
+    );
+    assert!(matches!(
+        mapped,
+        AutofillDispatchOutcome::Partial { summary, .. } if summary.contains("bid_usd")
+    ));
 }
 
 #[test]

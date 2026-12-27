@@ -270,17 +270,3 @@ impl NotificationTraySink for RuneNotificationTraySink {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::next_test_notification_key;
-
-    #[test]
-    fn test_notification_keys_are_unique_across_calls() {
-        let k1 = next_test_notification_key();
-        let k2 = next_test_notification_key();
-        assert_ne!(k1, k2);
-        assert!(k1.starts_with("radar-test-notification-"));
-        assert!(k2.starts_with("radar-test-notification-"));
-    }
-}

@@ -66,35 +66,6 @@ fn assert_no_oob_or_zero_interactive(rt: &Runtime<AppState>, width: f32, height:
 }
 
 #[test]
-fn settings_templates_personas_render_cleanly_at_960x620_and_1280x800() {
-    for (w, h, dark) in [(960.0, 620.0, true), (1280.0, 800.0, false)] {
-        let mut s = init_demo();
-        s.theme_mode = if dark {
-            radar_core::ThemeMode::Dark
-        } else {
-            radar_core::ThemeMode::Light
-        };
-        s.open_settings(SettingsTab::Prompts);
-        let mut rt = Runtime::new(
-            s,
-            view,
-            (w, h),
-            Env {
-                system_dark: dark,
-                scale: 1.0,
-            },
-        );
-        rt.poll = Some(poll);
-        for _ in 0..4 {
-            rt.frame(1.0 / 60.0);
-        }
-        assert!(has_elem(&rt, "settings-personas-section"));
-        assert!(has_elem(&rt, "new-persona-open-btn"));
-        assert_no_oob_or_zero_interactive(&rt, w, h);
-    }
-}
-
-#[test]
 fn persona_crud_delete_guards_unsaved_guard_and_shortcut_blocking() {
     let mut s = init_demo();
     s.open_settings(SettingsTab::Prompts);

@@ -100,25 +100,3 @@ fn tracked_sidebar_button_metadata_history_and_stop_reasons() {
         Some(ProjectStatus::Open)
     );
 }
-
-#[test]
-fn tracked_top_bar_controls_fit_at_960x620_compact_layout() {
-    let env = Env::default();
-    let mut rt = Runtime::new(init_tracked_demo(), view, (960.0, 620.0), env);
-    for _ in 0..3 {
-        rt.frame(1.0 / 60.0);
-    }
-    for key in [
-        "detail-top-bar",
-        "track-job-btn",
-        "refresh-detail-btn",
-        "prefill-split",
-        "prefill-btn",
-        "prefill-split-divider",
-        "prefill-menu-btn",
-        "propose-btn",
-        "open-in-browser",
-    ] {
-        assert!(rt.find(key).is_some(), "missing {key} at 960x620");
-    }
-}

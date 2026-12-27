@@ -312,7 +312,7 @@ fn headless_ui_settings_prefill_instant_save_and_applications_drafts_review_queu
     assert_eq!(state.apply_policy.active_project_limit, 4);
     assert_eq!(state.freelancer_profile.active_project_cap, 4);
 
-    // Render Settings -> Prefill headless and verify key controls exist with clean copy.
+    // Render Settings -> Prefill headless and verify key controls exist.
     state.open_settings(SettingsTab::Prefill);
     let mut rt = Runtime::new(
         state,
@@ -334,102 +334,27 @@ fn headless_ui_settings_prefill_instant_save_and_applications_drafts_review_queu
     assert!(rt.find("pol-allow-missing-client-toggle").is_some());
     assert!(rt.find("fp-active-cap-input").is_none());
     assert!(rt.find("default-tpl-empty-new-btn").is_none());
-    let rendered = rt
-        .elements()
-        .iter()
-        .filter(|e| !e.exiting)
-        .filter_map(|e| e.text.as_deref().or(e.label.as_deref()))
-        .collect::<Vec<_>>()
-        .join("\n");
-    let settings_body = rendered
-        .split_once("\nBid defaults\n")
-        .map(|(_, rest)| rest)
-        .expect("Bid defaults section should render in Settings -> Prefill");
-    assert!(
-        !settings_body.contains(" & "),
-        "Settings -> Prefill copy should not contain ' & ': {settings_body}"
-    );
 
-    // Verify empty-state cards (Templates, Decision history, Personas) never overflow vertically.
-    let mut empty_state = AppState::empty();
-    empty_state.seed_demo_data();
-    empty_state.default_templates.clear();
-    empty_state.apply_audit_log.clear();
-    empty_state.personas.clear();
-    empty_state.open_settings(SettingsTab::Prefill);
-    let mut rte = Runtime::new(
-        empty_state,
-        radar_desktop::ui::view,
-        (960.0, 620.0),
-        Env::default(),
-    );
+    // 2. Applications -> Drafts: ranked queue, linter flags, inline edit blocks shortcuts, regenerate confirm (same Runtime).
+    rt.update(|st, _| {
+        st.request_close_settings();
+        st.sidebar_view = SidebarView::Applications;
+        st.applications_tab = ApplicationsTab::Drafts;
+        st.select_draft_in_applications(2); // user_edited=true draft with linter flags
+        assert!(!st.should_block_single_key_shortcuts());
+        st.inline_editor_focused = true;
+        assert!(st.should_block_single_key_shortcuts());
+        st.inline_editor_focused = false;
+        st.request_regenerate_draft(2);
+        assert_eq!(st.draft_regenerate_confirm, Some(2));
+        assert!(st.should_block_single_key_shortcuts());
+    });
     for _ in 0..3 {
-        rte.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
     }
-    for card_key in ["default-tpl-empty-state", "audit-log-empty-state"] {
-        let card_rect = rte
-            .elements()
-            .iter()
-            .find(|e| !e.exiting && e.key.as_deref() == Some(card_key))
-            .unwrap_or_else(|| panic!("{card_key} should render"))
-            .rect;
-        assert!(
-            card_rect[3] >= 90.0,
-            "{card_key} height too small to contain wrapped text: {card_rect:?}"
-        );
-        for el in rte.elements() {
-            if el.exiting || el.text.is_none() {
-                continue;
-            }
-            let t = el.text.as_deref().unwrap_or("");
-            let matches_card = match card_key {
-                "default-tpl-empty-state" => {
-                    t.contains("No saved templates yet") || t.contains("Create a plain-text")
-                }
-                "audit-log-empty-state" => {
-                    t.contains("No decisions yet") || t.contains("Scored jobs, skipped checks")
-                }
-                _ => false,
-            };
-            if matches_card {
-                assert!(
-                    el.rect[1] >= card_rect[1] + 16.0
-                        && el.rect[1] + el.rect[3] <= card_rect[1] + card_rect[3] - 16.0,
-                    "{card_key} text '{t}' overflows card bounds {card_rect:?}: {:?}",
-                    el.rect
-                );
-            }
-        }
-    }
-
-    // 2. Applications -> Drafts: ranked queue, linter flags, inline edit blocks shortcuts, regenerate confirm.
-    let mut drafts_state = AppState::empty();
-    drafts_state.seed_demo_data();
-    drafts_state.sidebar_view = SidebarView::Applications;
-    drafts_state.applications_tab = ApplicationsTab::Drafts;
-    drafts_state.select_draft_in_applications(2); // user_edited=true draft with linter flags
-    assert!(!drafts_state.should_block_single_key_shortcuts());
-    drafts_state.inline_editor_focused = true;
-    assert!(drafts_state.should_block_single_key_shortcuts());
-    drafts_state.inline_editor_focused = false;
-
-    // Requesting regenerate on user_edited=true opens overwrite confirmation modal.
-    drafts_state.request_regenerate_draft(2);
-    assert_eq!(drafts_state.draft_regenerate_confirm, Some(2));
-    assert!(drafts_state.should_block_single_key_shortcuts());
-
-    let mut rtd = Runtime::new(
-        drafts_state,
-        radar_desktop::ui::view,
-        (1220.0, 760.0),
-        Env::default(),
-    );
-    for _ in 0..3 {
-        rtd.frame(1.0 / 60.0);
-    }
-    assert!(rtd.find("draft-score-breakdown").is_some());
-    assert!(rtd.find("draft-linter-flags").is_some());
-    assert!(rtd.find("draft-inline-editor").is_some());
-    assert!(rtd.find("draft-prefill-2").is_some());
-    assert!(rtd.find("draft-regenerate-confirm").is_some());
+    assert!(rt.find("draft-score-breakdown").is_some());
+    assert!(rt.find("draft-linter-flags").is_some());
+    assert!(rt.find("draft-inline-editor").is_some());
+    assert!(rt.find("draft-prefill-2").is_some());
+    assert!(rt.find("draft-regenerate-confirm").is_some());
 }

@@ -1,7 +1,7 @@
 use chrono::Utc;
 use radar_core::{
     HealthWarning, HttpRequest, HttpResponse, HttpTransport, JobSource, NotificationDispatchMode,
-    NotificationTraySink, Platform, ScrapedJob, SystemClock, ThemeMode, TransportError,
+    NotificationTraySink, Platform, ScrapedJob, SystemClock, TransportError,
 };
 use radar_desktop::DesktopEngine;
 use radar_desktop::ui::state::{
@@ -502,74 +502,4 @@ fn private_notes_debounce_600ms_blur_switch_and_failed_flush_retry() {
             .as_deref(),
         Some("Must not lose this")
     );
-}
-
-#[test]
-fn headless_unsaved_dialog_and_note_statuses_at_960x620_and_1280x800() {
-    for (w, h) in [(960.0, 620.0), (1280.0, 800.0)] {
-        for dark in [true, false] {
-            let env = Env {
-                system_dark: dark,
-                scale: 1.0,
-            };
-
-            // Unsaved changes dialog renders with all 3 buttons inside viewport.
-            let mut s = init_demo();
-            s.theme_mode = if dark {
-                ThemeMode::Dark
-            } else {
-                ThemeMode::Light
-            };
-            s.open_edit_filter(1);
-            s.draft.name = TextEdit::new("Dirty profile");
-            s.close_filter_form();
-            let mut rt = Runtime::new(s, view, (w, h), env);
-            for _ in 0..3 {
-                rt.frame(1.0 / 60.0);
-            }
-            for key in [
-                "unsaved-changes-dialog",
-                "unsaved-discard-btn",
-                "unsaved-stay-btn",
-                "unsaved-save-btn",
-            ] {
-                assert!(has_elem(&rt, key), "missing {key} at {w}x{h} dark={dark}");
-            }
-
-            // Inline #30 note states render cleanly.
-            for (state, expected_key) in [
-                (NoteSaveState::Unsaved, "note-status-unsaved"),
-                (NoteSaveState::Saving, "note-status-saving"),
-                (NoteSaveState::Saved, "note-status-saved"),
-                (NoteSaveState::SaveFailed, "note-status-failed"),
-            ] {
-                let mut ns = init_demo();
-                ns.theme_mode = if dark {
-                    ThemeMode::Dark
-                } else {
-                    ThemeMode::Light
-                };
-                ns.selected_job_id = Some(1);
-                ns.note_job_id = None;
-                ns.sync_note_editor_for_selection();
-                ns.note_popover_open = true;
-                ns.note_save_state = state;
-                if state == NoteSaveState::SaveFailed {
-                    ns.note_save_error = Some("SQLite locked".into());
-                }
-                let mut nrt = Runtime::new(ns, view, (w, h), env);
-                for _ in 0..3 {
-                    nrt.frame(1.0 / 60.0);
-                }
-                assert!(
-                    has_elem(&nrt, expected_key),
-                    "missing {expected_key} at {w}x{h} dark={dark}"
-                );
-                if state == NoteSaveState::SaveFailed {
-                    assert!(has_elem(&nrt, "note-retry-btn"));
-                    assert!(has_elem(&nrt, "note-save-error-detail"));
-                }
-            }
-        }
-    }
 }

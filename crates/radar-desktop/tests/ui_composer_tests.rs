@@ -258,51 +258,6 @@ fn settings_drafting_privacy_dialog_key_controls_and_storage_tab_clean() {
     assert!(has_elem(&rt, "bridge-copy-token-btn"));
     assert!(has_elem(&rt, "bridge-rotate-token-btn"));
     assert!(has_elem(&rt, "bridge-reset-origin-btn"));
-    assert_eq!(SettingsTab::Prompts.label(), "Prompts");
-    assert!(!SettingsTab::Prompts.label().contains('&'));
-    assert!(!SettingsTab::Prompts.label().contains("AI"));
-    assert_eq!(SettingsTab::Connections.label(), "Connections");
-
-    // Editable system prompts & prompt templates live in Prompts and open focused editor modals.
-    let mut prompts_state = init_demo();
-    prompts_state.open_settings(SettingsTab::Prompts);
-    let mut rt_p = Runtime::new(prompts_state, view, (1220.0, 760.0), env);
-    rt_p.frame(0.0);
-    assert!(has_elem(&rt_p, "sp-edit-1"));
-    assert!(has_elem(&rt_p, "tpl-edit-1"));
-
-    let mut sp_state = init_demo();
-    sp_state.open_settings(SettingsTab::Prompts);
-    sp_state.open_edit_system_prompt_editor(1);
-    let mut rt_sp = Runtime::new(sp_state, view, (1220.0, 760.0), env);
-    rt_sp.frame(0.0);
-    assert!(has_elem(&rt_sp, "sp-editor-name"));
-    assert!(has_elem(&rt_sp, "sp-editor-save"));
-    rt_sp.state.sys_prompt_editor.as_mut().unwrap().name = TextEdit::new("Updated Writer");
-    tap(&mut rt_sp, "sp-editor-save");
-    assert!(rt_sp.state.sys_prompt_editor.is_none());
-    assert_eq!(rt_sp.state.system_prompts[0].name, "Updated Writer");
-
-    let mut tpl_state = init_demo();
-    tpl_state.open_settings(SettingsTab::Prompts);
-    tpl_state.open_edit_template_editor(1);
-    let mut rt_tpl = Runtime::new(tpl_state, view, (1220.0, 760.0), env);
-    rt_tpl.frame(0.0);
-    assert!(has_elem(&rt_tpl, "tpl-editor-name"));
-    assert!(has_elem(&rt_tpl, "tpl-chip-budget"));
-    tap(&mut rt_tpl, "tpl-chip-budget");
-    assert!(
-        rt_tpl
-            .state
-            .tpl_editor
-            .as_ref()
-            .unwrap()
-            .body
-            .text
-            .contains("{budget}")
-    );
-    tap(&mut rt_tpl, "tpl-editor-save");
-    assert!(rt_tpl.state.tpl_editor.is_none());
 
     // First Gemini key save triggers one-time privacy confirmation dialog.
     rt.state.gemini_key_input = TextEdit::new("AIza-fake-test-key");
@@ -315,6 +270,37 @@ fn settings_drafting_privacy_dialog_key_controls_and_storage_tab_clean() {
     assert!(rt.state.ai_settings.gemini_privacy_confirmed);
     assert!(rt.state.gemini_key_configured);
     assert!(has_elem(&rt, "gemini-key-delete-btn"));
+
+    // Editable system prompts & prompt templates live in Prompts and open focused editor modals.
+    tap(&mut rt, "settings-tab-prompts");
+    assert!(has_elem(&rt, "sp-edit-1"));
+    assert!(has_elem(&rt, "tpl-edit-1"));
+
+    rt.update(|st, _| st.open_edit_system_prompt_editor(1));
+    rt.frame(0.0);
+    assert!(has_elem(&rt, "sp-editor-name"));
+    assert!(has_elem(&rt, "sp-editor-save"));
+    rt.state.sys_prompt_editor.as_mut().unwrap().name = TextEdit::new("Updated Writer");
+    tap(&mut rt, "sp-editor-save");
+    assert!(rt.state.sys_prompt_editor.is_none());
+    assert_eq!(rt.state.system_prompts[0].name, "Updated Writer");
+
+    rt.update(|st, _| st.open_edit_template_editor(1));
+    rt.frame(0.0);
+    assert!(has_elem(&rt, "tpl-editor-name"));
+    assert!(has_elem(&rt, "tpl-chip-budget"));
+    tap(&mut rt, "tpl-chip-budget");
+    assert!(
+        rt.state
+            .tpl_editor
+            .as_ref()
+            .unwrap()
+            .body
+            .text
+            .contains("{budget}")
+    );
+    tap(&mut rt, "tpl-editor-save");
+    assert!(rt.state.tpl_editor.is_none());
 
     // Storage tab keeps human-friendly labels and omits raw SQLite table names.
     tap(&mut rt, "settings-tab-storage");

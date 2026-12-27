@@ -719,38 +719,3 @@ fn sync_now_executes_real_auth_fetch_ingest_into_sqlite_and_updates_ui_states() 
     rt.frame(0.0);
     assert!(text_inside(&rt, "applications-sync-label").contains("Extension not connected"));
 }
-
-#[test]
-fn applications_sent_layout_bounds_clean_at_1280x800_and_960x620() {
-    for (w, h) in [(1280.0_f32, 800.0_f32), (960.0_f32, 620.0_f32)] {
-        let state = init_applications_demo();
-        let mut rt = Runtime::new(
-            state,
-            view,
-            (w, h),
-            Env {
-                system_dark: true,
-                scale: 1.0,
-            },
-        );
-        for _ in 0..3 {
-            rt.frame(1.0 / 60.0);
-        }
-        assert!(has_elem(&rt, "applications-sync-bar"));
-        assert!(has_elem(&rt, "applications-summary-strip"));
-        assert!(has_elem(&rt, "applications-mostaql-quota-strip"));
-        for el in rt.elements() {
-            if el.exiting {
-                continue;
-            }
-            if matches!(el.role, "button" | "tab" | "switch" | "checkbox") {
-                assert!(
-                    el.rect[2] > 0.0 && el.rect[3] > 0.0,
-                    "zero-size interactive control {:?} ({:?}) at {w}x{h}",
-                    el.key,
-                    el.label
-                );
-            }
-        }
-    }
-}

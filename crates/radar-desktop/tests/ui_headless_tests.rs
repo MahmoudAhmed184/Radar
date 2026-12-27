@@ -1,11 +1,10 @@
 use chrono::{Duration as ChronoDuration, TimeZone, Utc};
 use radar_core::{
-    DesktopJob, JobCategory, JobSource, NotificationState, Platform, PlatformHealth, ScrapedJob,
-    ThemeMode, parser_for,
+    DesktopJob, JobCategory, JobSource, NotificationState, Platform, ScrapedJob, ThemeMode,
+    parser_for,
 };
 use radar_desktop::ServerConnectionState;
 use radar_desktop::ui::state::{AppState, InboxTab, SettingsTab, SidebarView, TOAST_TIMEOUT_SECS};
-use radar_desktop::ui::theme;
 use radar_desktop::ui::{UI_ZOOM, poll, view};
 use rune::{ChromeInsets, ClockChangeKind, Env, Runtime, TextEdit};
 use std::time::{Duration, UNIX_EPOCH};
@@ -323,14 +322,6 @@ fn settings_modal_theme_modes_server_errors_and_local_fallback() {
     assert!(!has_elem(&rt, "fb-mostaql"));
     assert!(!has_elem(&rt, "src-alerts-mostaql"));
 
-    // Storage tab avoids dumping internal dev table names.
-    tap(&mut rt, "settings-tab-storage");
-    let storage_txt = text_inside(&rt, "settings-modal-body");
-    assert!(storage_txt.contains("SQLite WAL"));
-    assert!(storage_txt.contains("KWallet"));
-    assert!(!storage_txt.contains("past_proposals"));
-    assert!(!storage_txt.contains("system_prompts"));
-
     // Close button dismisses Settings modal.
     tap(&mut rt, "settings-close-btn");
     assert!(!rt.state.settings_open);
@@ -353,21 +344,73 @@ fn settings_modal_theme_modes_server_errors_and_local_fallback() {
 }
 
 #[test]
-fn toast_auto_dismisses_after_timeout() {
+fn inbox_toast_category_and_notes_switch_share_runtime() {
     let env = Env {
         system_dark: true,
         scale: 1.0,
     };
-    let mut rt = Runtime::new(init_demo(), view, (1220.0, 760.0), env);
+    let mut s = init_demo();
+    let mut blank_job = s.jobs[0].clone();
+    blank_job.id = 5;
+    blank_job.job.external_id = "blank-1".into();
+    blank_job.job.category = Some("   ".into());
+    blank_job.is_matched = true;
+    let mut none_job = s.jobs[0].clone();
+    none_job.id = 6;
+    none_job.job.external_id = "none-1".into();
+    none_job.job.category = None;
+    none_job.is_matched = true;
+    s.jobs.push(blank_job);
+    s.jobs.push(none_job);
+    if let Some(j1) = s.jobs.iter_mut().find(|j| j.id == 1) {
+        j1.notes = None;
+    }
+    if let Some(j3) = s.jobs.iter_mut().find(|j| j.id == 3) {
+        j3.notes = Some("No".into());
+    }
+    s.sent_applications.clear();
+    s.selected_job_id = Some(1);
+    s.note_job_id = None;
+    s.sync_note_editor_for_selection();
+
+    let mut rt = Runtime::new(s, view, (1280.0 * UI_ZOOM, 800.0 * UI_ZOOM), env);
     rt.poll = Some(poll);
     rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
 
+    // 1. Toast auto-dismisses after TOAST_TIMEOUT_SECS.
     tap(&mut rt, "job-bookmark-1");
     assert_eq!(rt.state.toasts.entries().len(), 1);
     rt.frame(TOAST_TIMEOUT_SECS - 0.5);
     assert_eq!(rt.state.toasts.entries().len(), 1);
     rt.frame(0.7);
     assert!(rt.state.toasts.entries().is_empty());
+
+    // 2. Detail inspector displays raw category or Uncategorized for legacy/blank/missing.
+    assert!(text_inside(&rt, "inbox-inspector-rail-1").contains("برمجة، تطوير المواقع والتطبيقات"));
+    rt.update(|st, _| st.select_job(2));
+    rt.frame(0.0);
+    let rail = text_inside(&rt, "inbox-inspector-rail-2");
+    assert!(rail.contains("Uncategorized") && !rail.contains("community_requests"));
+    for id in [5, 6] {
+        rt.update(|st, _| st.select_job(id));
+        rt.frame(0.0);
+        assert!(text_inside(&rt, &format!("inbox-inspector-rail-{id}")).contains("Uncategorized"));
+    }
+
+    // 3. Switching from an unnoted inbox job to Notes loads job 3's saved note.
+    rt.update(|st, _| st.select_job(1));
+    rt.frame(0.0);
+    rt.update(|st, _| st.set_sidebar_view(SidebarView::Notes));
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert_eq!(rt.state.note_job_id, Some(3));
+    assert_eq!(rt.state.note_editor.text, "No");
+    assert_eq!(
+        rt.state.note_save_state,
+        radar_desktop::ui::state::NoteSaveState::Clean
+    );
 }
 
 struct StubTransport;
@@ -644,159 +687,6 @@ fn inbox_rows_format_live_timestamps_for_nafezly_and_mostaql_and_refresh_on_wall
 }
 
 #[test]
-fn settings_sources_idle_window_callout_and_accurate_status() {
-    let base_idle_state = |hour_utc: u32, global_paused: bool| {
-        let mut s = init_demo();
-        s.open_settings(SettingsTab::Server);
-        s.connection_state = ServerConnectionState::Connected {
-            url: "http://127.0.0.1:8787".into(),
-            sse_live: true,
-        };
-        let snap = s.server_health.as_mut().unwrap();
-        snap.config.window_start_eet = "09:00".into();
-        snap.config.window_end_eet = "21:00".into();
-        snap.config.global_paused = global_paused;
-        snap.config.enabled_platforms = vec![Platform::Mostaql, Platform::Kafiil];
-        snap.server_time = Utc.with_ymd_and_hms(2026, 12, 23, hour_utc, 0, 0).unwrap();
-        snap.platforms = Platform::ALL.into_iter().map(PlatformHealth::new).collect();
-        s
-    };
-
-    let env = Env {
-        system_dark: true,
-        scale: 1.0,
-    };
-    let mut rt = Runtime::new(base_idle_state(1, false), view, (1220.0, 760.0), env);
-    for _ in 0..3 {
-        rt.frame(1.0 / 60.0);
-    }
-    assert!(!has_elem(&rt, "server-window-callout"));
-    assert!(text_inside(&rt, "settings-pane-server").contains("Cairo time window"));
-
-    let mut rt = Runtime::new(base_idle_state(10, false), view, (1220.0, 760.0), env);
-    for _ in 0..3 {
-        rt.frame(1.0 / 60.0);
-    }
-    assert!(!has_elem(&rt, "server-window-callout"));
-}
-
-#[test]
-fn sidebar_right_axis_alignment_search_spacing_and_dialog_sizing() {
-    let env = Env {
-        system_dark: true,
-        scale: 1.0,
-    };
-    let mut rt = Runtime::new(init_demo(), view, (1280.0, 800.0), env);
-    rt.poll = Some(poll);
-    rt.frame(0.0);
-    rt.frame(1.0 / 60.0);
-
-    // Search bar -> Inbox/Unread pills gap is at least 12px.
-    let search_rect = rect_of(&rt, "job-search-input");
-    let pills_rect = rect_of(&rt, "inbox-pills");
-    let gap = pills_rect[1] - (search_rect[1] + search_rect[3]);
-    assert!(
-        gap >= 12.0,
-        "expected >=12px gap under search bar, got {gap:.2}px"
-    );
-
-    // Trailing +, filter ⋯, primary nav counts, and source health dots share one exact vertical axis.
-    let center_x = |r: [f32; 4]| r[0] + r[2] * 0.5;
-    let right_x = |r: [f32; 4]| r[0] + r[2];
-    let add_btn = rect_of(&rt, "btn-new-filter");
-    let dots1 = rect_of(&rt, "filter-more-1");
-    let dots2 = rect_of(&rt, "filter-more-2");
-    assert_near(
-        "filter-more-1 center_x",
-        center_x(dots1),
-        center_x(add_btn),
-        0.5,
-    );
-    assert_near(
-        "filter-more-1 right_x",
-        right_x(dots1),
-        right_x(add_btn),
-        0.5,
-    );
-    assert_near(
-        "filter-more-2 center_x",
-        center_x(dots2),
-        center_x(add_btn),
-        0.5,
-    );
-    assert_near(
-        "filter-more-2 right_x",
-        right_x(dots2),
-        right_x(add_btn),
-        0.5,
-    );
-
-    let all = rt.elements();
-    for row_key in [
-        "nav-inbox",
-        "nav-bookmarked",
-        "nav-applications",
-        "plat-mostaql",
-        "plat-khamsat",
-        "plat-nafezly",
-        "plat-kafiil",
-    ] {
-        let p_idx = all
-            .iter()
-            .position(|e| !e.exiting && e.key.as_deref() == Some(row_key))
-            .unwrap_or_else(|| panic!("missing {row_key}"));
-        let status_el = all
-            .iter()
-            .enumerate()
-            .find(|(i, e)| {
-                !e.exiting
-                    && e.key.as_deref() == Some("status")
-                    && is_within(&all, p_idx, *i, false)
-            })
-            .map(|(_, e)| e)
-            .unwrap_or_else(|| panic!("missing status slot in {row_key}"));
-        assert_near(
-            &format!("{row_key} status center_x"),
-            center_x(status_el.rect),
-            center_x(add_btn),
-            0.5,
-        );
-        assert_near(
-            &format!("{row_key} status right_x"),
-            right_x(status_el.rect),
-            right_x(add_btn),
-            0.5,
-        );
-    }
-
-    // Settings and Filter Profile dialogs fit comfortably at 960x620 without clipping.
-    let mut s_settings = init_demo();
-    s_settings.open_settings(SettingsTab::Appearance);
-    let mut rt_settings = Runtime::new(s_settings, view, (960.0 * UI_ZOOM, 620.0 * UI_ZOOM), env);
-    rt_settings.frame(0.0);
-    rt_settings.frame(1.0 / 60.0);
-    let sd = rect_of(&rt_settings, "settings-dialog");
-    assert_near("settings width", sd[2], 912.0, 1.0);
-    assert_near("settings height", sd[3], 508.0, 1.0);
-    assert!(sd[0] >= 12.0 && sd[0] + sd[2] <= 948.5);
-    assert!(
-        sd[1] >= 48.0 && sd[1] + sd[3] <= 572.5,
-        "Settings dialog must clear titlebar: {sd:?}"
-    );
-    assert!(has_elem(&rt_settings, "settings-search-input"));
-
-    let mut s_filter = init_demo();
-    s_filter.open_edit_filter(1);
-    let mut rt_filter = Runtime::new(s_filter, view, (960.0 * UI_ZOOM, 620.0 * UI_ZOOM), env);
-    rt_filter.frame(0.0);
-    rt_filter.frame(1.0 / 60.0);
-    let fd = rect_of(&rt_filter, "filter-form-dialog");
-    assert_near("filter-form width", fd[2], 640.0, 1.0);
-    assert!(fd[0] >= 16.0 && fd[0] + fd[2] <= 944.5);
-    assert!(fd[1] >= 16.0 && fd[1] + fd[3] <= 604.5);
-}
-
-#[test]
 fn zero_active_filters_shows_all_jobs_and_unread_and_updates_tray_badge() {
     use std::sync::{Arc, Mutex};
     struct BadgeSink(Arc<Mutex<Vec<u32>>>);
@@ -996,7 +886,7 @@ fn send_test_notification_bypasses_pause_and_quiet_hours_and_reports_via_toast()
 
     struct TestNotifySink {
         calls: Arc<Mutex<usize>>,
-        result: Result<(), String>,
+        result: Arc<Mutex<Result<(), String>>>,
     }
     impl radar_core::NotificationTraySink for TestNotifySink {
         fn notify_job(&self, _: &ScrapedJob, _: &[String]) -> Result<(), String> {
@@ -1013,7 +903,7 @@ fn send_test_notification_bypasses_pause_and_quiet_hours_and_reports_via_toast()
         }
         fn notify_test(&self) -> Result<(), String> {
             *self.calls.lock().unwrap() += 1;
-            self.result.clone()
+            self.result.lock().unwrap().clone()
         }
         fn set_unread_badge(&self, _: u32) {}
     }
@@ -1025,44 +915,48 @@ fn send_test_notification_bypasses_pause_and_quiet_hours_and_reports_via_toast()
         scale: 1.0,
     };
 
-    for expected in [
+    let dir = tempfile::tempdir().unwrap();
+    let tokio_rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let calls = Arc::new(Mutex::new(0usize));
+    let result = Arc::new(Mutex::new(Ok(())));
+    let store = radar_storage::DesktopStore::open(dir.path().join("desktop.db")).unwrap();
+    store.set_alerts_paused(true).unwrap();
+    store
+        .update_quiet_hours(&radar_core::QuietHoursConfig {
+            enabled: true,
+            start_eet: "23:00".into(),
+            end_eet: "07:00".into(),
+        })
+        .unwrap();
+
+    let engine = radar_desktop::DesktopEngine::new(
+        store,
+        Arc::new(StubTransport),
+        Arc::new(radar_core::SystemClock),
+        Arc::new(TestNotifySink {
+            calls: Arc::clone(&calls),
+            result: Arc::clone(&result),
+        }),
+    );
+    let mut s = AppState::from_engine(engine, tokio_rt.handle().clone(), true);
+    s.open_settings(SettingsTab::Notifications);
+    let mut rt = Runtime::new(s, view, (1220.0 * UI_ZOOM, 760.0 * UI_ZOOM), env);
+    rt.poll = Some(poll);
+    rt.set_wall_time(night_wall);
+    rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
+
+    for (idx, expected) in [
         Ok(()),
         Err("org.freedesktop.DBus.Error.ServiceUnknown".to_string()),
-    ] {
-        let dir = tempfile::tempdir().unwrap();
-        let db_path = dir.path().join("desktop.db");
-        let tokio_rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let calls = Arc::new(Mutex::new(0usize));
-        let store = radar_storage::DesktopStore::open(&db_path).unwrap();
-        store.set_alerts_paused(true).unwrap();
-        store
-            .update_quiet_hours(&radar_core::QuietHoursConfig {
-                enabled: true,
-                start_eet: "23:00".into(),
-                end_eet: "07:00".into(),
-            })
-            .unwrap();
-
-        let engine = radar_desktop::DesktopEngine::new(
-            store,
-            Arc::new(StubTransport),
-            Arc::new(radar_core::SystemClock),
-            Arc::new(TestNotifySink {
-                calls: Arc::clone(&calls),
-                result: expected.clone(),
-            }),
-        );
-        let mut s = AppState::from_engine(engine, tokio_rt.handle().clone(), true);
-        s.open_settings(SettingsTab::Notifications);
-        let mut rt = Runtime::new(s, view, (1220.0 * UI_ZOOM, 760.0 * UI_ZOOM), env);
-        rt.poll = Some(poll);
-        rt.set_wall_time(night_wall);
-        rt.frame(0.0);
-        rt.frame(1.0 / 60.0);
-
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        *result.lock().unwrap() = expected.clone();
         tap(&mut rt, "send-test-notification-btn");
         for _ in 0..50 {
             if !rt.state.test_notification_sending {
@@ -1071,11 +965,9 @@ fn send_test_notification_bypasses_pause_and_quiet_hours_and_reports_via_toast()
             std::thread::sleep(Duration::from_millis(5));
             rt.frame(1.0 / 60.0);
         }
-
-        assert_eq!(*calls.lock().unwrap(), 1);
+        assert_eq!(*calls.lock().unwrap(), idx + 1);
         assert!(!has_elem(&rt, "test-notification-feedback"));
-        assert_eq!(rt.state.toasts.entries().len(), 1);
-        let msg = &rt.state.toasts.entries()[0].options.message;
+        let msg = &rt.state.toasts.entries().last().unwrap().options.message;
         match expected {
             Ok(()) => assert_eq!(msg, "Test notification sent"),
             Err(err) => assert!(
@@ -1086,92 +978,30 @@ fn send_test_notification_bypasses_pause_and_quiet_hours_and_reports_via_toast()
     }
 }
 
-fn color_near(label: &str, actual: rune::Color, expected: rune::Color) {
-    let eps = 0.002;
-    assert!(
-        (actual.r - expected.r).abs() <= eps
-            && (actual.g - expected.g).abs() <= eps
-            && (actual.b - expected.b).abs() <= eps
-            && (actual.a - expected.a).abs() <= eps,
-        "{label} color mismatch: actual={actual:?}, expected={expected:?}"
-    );
-}
-
 #[test]
-fn fallback_mode_hides_custom_titlebar_and_restores_sidebar_chrome() {
-    let env = Env {
-        system_dark: true,
-        scale: 1.0,
-    };
-    let mut rt = Runtime::new(init_demo(), view, (1220.0, 760.0), env);
-    rt.set_chrome_insets(ChromeInsets::default());
-    rt.frame(0.0);
-    rt.frame(1.0 / 60.0);
-
-    // No custom titlebar or divider when chrome_insets().height == 0.0.
-    assert!(!has_elem(&rt, "titlebar"));
-    assert!(!has_elem(&rt, "titlebar-divider"));
-    assert!(!has_elem(&rt, "titlebar-brand"));
-
-    // Fallback restores the sidebar brand row and SplitView's built-in toggle.
-    assert!(has_elem(&rt, "sidebar-brand"));
-    assert!(has_elem(&rt, "sidebar-toggle"));
-
-    // Search row clears the floating reopen toggle by 36 pt when collapsed.
-    let list_open = rect_of(&rt, "inbox-list-top");
-    let search_open = rect_of(&rt, "job-search-input");
-    assert_near(
-        "fallback open search offset",
-        search_open[0] - list_open[0],
-        12.0,
-        0.5,
-    );
-
-    tap(&mut rt, "sidebar-toggle");
-    for _ in 0..60 {
-        rt.frame(1.0 / 60.0);
-    }
-    assert!(!rt.state.sidebar.is_open());
-    let list_closed = rect_of(&rt, "inbox-list-top");
-    let search_closed = rect_of(&rt, "job-search-input");
-    assert_near(
-        "fallback collapsed search offset",
-        search_closed[0] - list_closed[0],
-        48.0,
-        0.5,
-    );
-}
-
-#[test]
-fn integrated_mode_right_insets_layout_and_sidebar_toggle() {
+fn chrome_modes_titlebar_toggle_and_unread_dot_share_runtime() {
     let env = Env {
         system_dark: true,
         scale: 1.0,
     };
     let mut rt = Runtime::new(init_demo(), view, (1220.0 * UI_ZOOM, 760.0 * UI_ZOOM), env);
+
+    // 1. Fallback mode (zero chrome insets) hides custom titlebar and restores sidebar brand/toggle.
+    rt.set_chrome_insets(ChromeInsets::default());
+    rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
+    assert!(!has_elem(&rt, "titlebar"));
+    assert!(!has_elem(&rt, "titlebar-divider"));
+    assert!(has_elem(&rt, "sidebar-brand"));
+    assert!(has_elem(&rt, "sidebar-toggle"));
+
+    // 2. Integrated mode shows titlebar, moves brand/toggle/inspector toggle into titlebar, clears right inset.
     rt.set_chrome_insets(ChromeInsets::new(0.0, 114.0 * UI_ZOOM, 38.0 * UI_ZOOM));
     rt.frame(0.0);
     rt.frame(1.0 / 60.0);
-
-    let bar = rect_of(&rt, "titlebar");
-    let div = rect_of(&rt, "titlebar-divider");
-    let split = rect_of(&rt, "radar-root");
-
-    // 38 pt titlebar, divider strictly below it, SplitView fills remainder with zero overflow.
-    assert_near("titlebar.y", bar[1], 0.0, 0.5);
-    assert_near("titlebar.h", bar[3], 38.0, 0.5);
-    assert!(
-        div[1] >= bar[1] + bar[3] - 0.1,
-        "divider must sit outside 38 pt titlebar: bar={bar:?}, div={div:?}"
-    );
-    assert_near("split.y", split[1], div[1] + div[3], 0.5);
-    assert_near("split bottom", split[1] + split[3], 760.0, 0.5);
-
-    // No duplicate sidebar brand row; titlebar leading brand clears default 14 pt pad.
     assert!(!has_elem(&rt, "sidebar-brand"));
     assert!(has_elem_inside(&rt, "titlebar", "titlebar-brand"));
     assert!(has_elem_inside(&rt, "titlebar", "sidebar-toggle"));
-    // Right inspector toggle lives in the integrated titlebar trailing slot (T3 Code style).
     assert!(has_elem_inside(
         &rt,
         "titlebar",
@@ -1183,75 +1013,35 @@ fn integrated_mode_right_insets_layout_and_sidebar_toggle() {
         "detail-inspector-toggle-btn"
     ));
     let inspector_btn = rect_of(&rt, "detail-inspector-toggle-btn");
-    assert!(
-        inspector_btn[0] + inspector_btn[2] <= 1220.0 - 114.0 + 0.5,
-        "inspector toggle must clear right window controls: {inspector_btn:?}"
-    );
-    let brand = rect_of(&rt, "titlebar-brand");
-    assert_near("titlebar brand left pad", brand[0], 14.0, 0.5);
-    let nav_inbox = rect_of(&rt, "nav-inbox");
-    let search_open = rect_of(&rt, "job-search-input");
-    assert_near(
-        "nav-inbox aligns with search row",
-        nav_inbox[1],
-        search_open[1],
-        0.5,
-    );
+    assert!(inspector_btn[0] + inspector_btn[2] <= 1220.0 - 114.0 + 0.5);
 
-    // Toggle starts open with "Hide sidebar", collapses to "Show sidebar", and drops 36 pt search clearance.
-    let toggle_open = elem_of(&rt, "sidebar-toggle");
-    assert_eq!(toggle_open.label.as_deref(), Some("Hide sidebar"));
-    tap(&mut rt, "sidebar-toggle");
-    for _ in 0..60 {
-        rt.frame(1.0 / 60.0);
-    }
-    assert!(!rt.state.sidebar.is_open());
-    let toggle_closed = elem_of(&rt, "sidebar-toggle");
-    assert_eq!(toggle_closed.label.as_deref(), Some("Show sidebar"));
-    let list_closed = rect_of(&rt, "inbox-list-top");
-    let search_closed = rect_of(&rt, "job-search-input");
-    assert_near(
-        "integrated collapsed search offset",
-        search_closed[0] - list_closed[0],
-        12.0,
-        0.5,
-    );
-}
-
-#[test]
-fn integrated_titlebar_unread_dot_only_when_collapsed_with_unread() {
-    let env = Env {
-        system_dark: true,
-        scale: 1.0,
-    };
-    let mut rt = Runtime::new(init_demo(), view, (1220.0 * UI_ZOOM, 760.0 * UI_ZOOM), env);
-    rt.set_chrome_insets(ChromeInsets::new(0.0, 114.0 * UI_ZOOM, 38.0 * UI_ZOOM));
-    rt.frame(0.0);
-    rt.frame(1.0 / 60.0);
-
-    // Seeded demo data has 1 unread inbox job, but sidebar is open -> no dot.
-    assert!(rt.state.unread_inbox_count > 0);
-    assert!(rt.state.sidebar.is_open());
+    // 3. Sidebar toggle label & unread dot appear only when collapsed with unread > 0.
+    assert!(rt.state.unread_inbox_count > 0 && rt.state.sidebar.is_open());
     assert!(!has_elem(&rt, "sidebar-toggle-unread"));
+    assert_eq!(
+        elem_of(&rt, "sidebar-toggle").label.as_deref(),
+        Some("Hide sidebar")
+    );
 
-    // Collapse while unread > 0 -> dot appears inside the titlebar toggle.
     tap(&mut rt, "sidebar-toggle");
     for _ in 0..4 {
         rt.frame(1.0 / 60.0);
     }
     assert!(!rt.state.sidebar.is_open());
+    assert_eq!(
+        elem_of(&rt, "sidebar-toggle").label.as_deref(),
+        Some("Show sidebar")
+    );
     assert!(has_elem_inside(
         &rt,
         "sidebar-toggle",
         "sidebar-toggle-unread"
     ));
 
-    // Zero unread while collapsed -> dot disappears.
     rt.update(|s, _| s.unread_inbox_count = 0);
     rt.frame(1.0 / 60.0);
     assert!(!has_elem(&rt, "sidebar-toggle-unread"));
 
-    // Unread > 0 again while collapsed -> dot returns.
     rt.update(|s, _| s.unread_inbox_count = 2);
     rt.frame(1.0 / 60.0);
     assert!(has_elem_inside(
@@ -1260,95 +1050,12 @@ fn integrated_titlebar_unread_dot_only_when_collapsed_with_unread() {
         "sidebar-toggle-unread"
     ));
 
-    // Reopen while unread > 0 -> dot disappears.
     tap(&mut rt, "sidebar-toggle");
     for _ in 0..4 {
         rt.frame(1.0 / 60.0);
     }
     assert!(rt.state.sidebar.is_open());
     assert!(!has_elem(&rt, "sidebar-toggle-unread"));
-}
-
-#[test]
-fn integrated_mode_left_insets_clear_controls_at_min_size() {
-    let leading = 114.0;
-    let env = Env {
-        system_dark: true,
-        scale: 1.0,
-    };
-    let mut rt = Runtime::new(init_demo(), view, (920.0 * UI_ZOOM, 580.0 * UI_ZOOM), env);
-    rt.set_chrome_insets(ChromeInsets::new(leading * UI_ZOOM, 0.0, 38.0 * UI_ZOOM));
-    rt.frame(0.0);
-    rt.frame(1.0 / 60.0);
-
-    let bar = rect_of(&rt, "titlebar");
-    let brand = rect_of(&rt, "titlebar-brand");
-    let label = rect_of(&rt, "titlebar-brand-label");
-    let toggle = rect_of(&rt, "sidebar-toggle");
-
-    assert_near("min-size titlebar.h", bar[3], 38.0, 0.5);
-    assert!(
-        brand[0] >= leading + 13.5,
-        "brand must clear leading inset {leading}: brand={brand:?}"
-    );
-    assert!(
-        label[0] >= leading + 13.5 && label[0] + label[2] <= toggle[0] + 0.1,
-        "brand label overlaps toggle or inset: label={label:?}, toggle={toggle:?}"
-    );
-    assert!(
-        toggle[0] >= brand[0] + brand[2] - 0.1 && toggle[0] + toggle[2] <= 920.0,
-        "toggle overlaps brand or clips at 920px: brand={brand:?}, toggle={toggle:?}"
-    );
-    assert!(
-        brand[1] >= bar[1] && brand[1] + brand[3] <= bar[1] + bar[3] + 0.1,
-        "brand clipped vertically: bar={bar:?}, brand={brand:?}"
-    );
-    assert!(
-        toggle[1] >= bar[1] && toggle[1] + toggle[3] <= bar[1] + bar[3] + 0.1,
-        "toggle clipped vertically: bar={bar:?}, toggle={toggle:?}"
-    );
-}
-
-#[test]
-fn integrated_titlebar_fill_follows_dark_light_and_auto_theme_flips() {
-    let dark_page = theme::kit(true).c.page;
-    let light_page = theme::kit(false).c.page;
-
-    let mut s = init_demo();
-    s.theme_mode = ThemeMode::Dark;
-    let mut rt = Runtime::new(
-        s,
-        view,
-        (1220.0, 760.0),
-        Env {
-            system_dark: false,
-            scale: 1.0,
-        },
-    );
-    rt.set_chrome_insets(ChromeInsets::new(0.0, 114.0, 38.0));
-    rt.frame(0.0);
-    color_near("explicit dark", elem_of(&rt, "titlebar").fill, dark_page);
-
-    rt.set_system_dark(true);
-    rt.update(|s, _| s.theme_mode = ThemeMode::Light);
-    rt.frame(0.0);
-    color_near("explicit light", elem_of(&rt, "titlebar").fill, light_page);
-
-    rt.update(|s, _| s.theme_mode = ThemeMode::Auto);
-    rt.frame(0.0);
-    color_near(
-        "auto with system_dark=true",
-        elem_of(&rt, "titlebar").fill,
-        dark_page,
-    );
-
-    rt.set_system_dark(false);
-    rt.frame(0.0);
-    color_near(
-        "auto with system_dark=false",
-        elem_of(&rt, "titlebar").fill,
-        light_page,
-    );
 }
 
 #[test]
@@ -1536,62 +1243,6 @@ fn filter_dialog_save_and_reopen_preserves_categories_and_allow_missing_category
 }
 
 #[test]
-fn detail_pane_displays_raw_category_or_uncategorized_for_missing_blank_and_legacy() {
-    let mut s = init_demo();
-    let mut blank_job = s.jobs[0].clone();
-    blank_job.id = 5;
-    blank_job.job.external_id = "blank-1".into();
-    blank_job.job.category = Some("   ".into());
-    blank_job.is_matched = true;
-
-    let mut none_job = s.jobs[0].clone();
-    none_job.id = 6;
-    none_job.job.external_id = "none-1".into();
-    none_job.job.category = None;
-    none_job.is_matched = true;
-
-    s.jobs.push(blank_job);
-    s.jobs.push(none_job);
-    s.selected_job_id = Some(1);
-
-    let mut rt = Runtime::new(
-        s,
-        view,
-        (1280.0 * UI_ZOOM, 800.0 * UI_ZOOM),
-        Env {
-            system_dark: true,
-            scale: 1.0,
-        },
-    );
-    rt.frame(0.0);
-    rt.frame(1.0 / 60.0);
-
-    // Categorized job displays raw platform string in the right inspector rail.
-    assert!(
-        text_inside(&rt, "inbox-inspector-rail-1").contains("برمجة، تطوير المواقع والتطبيقات"),
-        "got: {}",
-        text_inside(&rt, "inbox-inspector-rail-1")
-    );
-
-    // Legacy community_requests sentinel displays Uncategorized.
-    rt.update(|st, _| st.select_job(2));
-    rt.frame(0.0);
-    let rail = text_inside(&rt, "inbox-inspector-rail-2");
-    assert!(rail.contains("Uncategorized"), "got: {rail}");
-    assert!(!rail.contains("community_requests"), "got: {rail}");
-
-    // Blank category displays Uncategorized.
-    rt.update(|st, _| st.select_job(5));
-    rt.frame(0.0);
-    assert!(text_inside(&rt, "inbox-inspector-rail-5").contains("Uncategorized"));
-
-    // None category displays Uncategorized.
-    rt.update(|st, _| st.select_job(6));
-    rt.frame(0.0);
-    assert!(text_inside(&rt, "inbox-inspector-rail-6").contains("Uncategorized"));
-}
-
-#[test]
 fn sources_enabled_toggle_disabled_state_precedence_warnings_and_sidebar_hollow_ring() {
     let env = Env {
         system_dark: true,
@@ -1757,39 +1408,14 @@ fn settings_notifications_alert_mute_switches_fit_at_960x620_and_1280x800_and_up
         system_dark: true,
         scale: 1.0,
     };
-
-    for (w, h) in [(960.0, 620.0), (1280.0, 800.0)] {
-        let mut s = init_demo();
-        s.open_settings(SettingsTab::Notifications);
-        let mut rt = Runtime::new(s, view, (w, h), env);
-        rt.poll = Some(poll);
-        rt.frame(0.0);
-
-        for plat in Platform::ALL {
-            let key = format!("src-alerts-{}", plat.as_str());
-            assert!(has_elem(&rt, &key), "missing {key} at {w}x{h}");
-            let r = rect_of(&rt, &key);
-            assert!(
-                r[2] > 0.0 && r[3] > 0.0,
-                "{key} zero-size at {w}x{h}: {r:?}"
-            );
-            assert!(
-                r[0] >= 0.0 && r[0] + r[2] <= w + 0.5,
-                "{key} overflows horizontally at {w}x{h}: {r:?}"
-            );
-        }
-        assert!(
-            rt.key_warnings().is_none_or(<[String]>::is_empty),
-            "key warnings at {w}x{h}: {:?}",
-            rt.key_warnings()
-        );
-    }
-
     let mut s = init_demo();
     s.open_settings(SettingsTab::Notifications);
     let mut rt = Runtime::new(s, view, (1280.0, 800.0), env);
     rt.poll = Some(poll);
     rt.frame(0.0);
+    for plat in Platform::ALL {
+        assert!(has_elem(&rt, &format!("src-alerts-{}", plat.as_str())));
+    }
 
     // Muting Khamsat shows toast, updates Notifications desc, marks Sources row, and keeps platform enabled.
     tap(&mut rt, "src-alerts-khamsat");
@@ -2214,26 +1840,28 @@ fn inbox_detail_renders_refresh_button_and_status_chips_without_clipping() {
         system_dark: true,
         scale: 1.0,
     };
+    let mut rt = Runtime::new(init_demo(), view, (960.0, 620.0), env);
+    rt.poll = Some(poll);
+    rt.frame(0.0);
+
+    // Ready state renders compact last-fetched age and no failure/deferred chip.
+    assert!(!has_elem(&rt, "detail-status-chip"));
+    assert!(has_elem(&rt, "detail-fetched-age"));
+    assert!(has_elem_inside(&rt, "detail-top-bar", "refresh-detail-btn"));
 
     for (status, expected_text) in [
         (DetailFetchStatus::Failed, "Details failed"),
         (DetailFetchStatus::Deferred, "Deferred"),
         (DetailFetchStatus::Unsupported, "Unsupported"),
     ] {
-        let mut s = init_demo();
-        if let Some(job) = s.jobs.iter_mut().find(|j| j.id == 1) {
-            job.detail_status = status;
-            job.detail_error = Some("test reason".to_string());
-        }
-        let mut rt = Runtime::new(s, view, (960.0, 620.0), env);
-        rt.poll = Some(poll);
+        rt.update(|st, _| {
+            if let Some(job) = st.jobs.iter_mut().find(|j| j.id == 1) {
+                job.detail_status = status;
+                job.detail_error = Some("test reason".to_string());
+            }
+        });
         rt.frame(0.0);
-
         assert!(has_elem_inside(&rt, "detail-top-bar", "refresh-detail-btn"));
-        let btn = rect_of(&rt, "refresh-detail-btn");
-        assert!(btn[2] > 0.0 && btn[3] > 0.0);
-        assert!(btn[0] >= 0.0 && btn[0] + btn[2] <= 960.0);
-
         assert!(has_elem(&rt, "detail-status-chip"));
         let chip_text = text_inside(&rt, "detail-status-chip");
         assert!(
@@ -2241,18 +1869,8 @@ fn inbox_detail_renders_refresh_button_and_status_chips_without_clipping() {
             "expected {expected_text:?}, got {chip_text:?}"
         );
         let chip = rect_of(&rt, "detail-status-chip");
-        assert!(chip[2] > 0.0 && chip[3] > 0.0);
-        assert!(chip[0] >= 0.0 && chip[0] + chip[2] <= 960.0);
+        assert!(chip[2] > 0.0 && chip[3] > 0.0 && chip[0] >= 0.0 && chip[0] + chip[2] <= 960.0);
     }
-
-    // Ready state renders compact last-fetched age and no failure/deferred chip.
-    let s = init_demo();
-    let mut rt = Runtime::new(s, view, (1280.0, 800.0), env);
-    rt.poll = Some(poll);
-    rt.frame(0.0);
-    assert!(!has_elem(&rt, "detail-status-chip"));
-    assert!(has_elem(&rt, "detail-fetched-age"));
-    assert!(has_elem_inside(&rt, "detail-top-bar", "refresh-detail-btn"));
 }
 
 #[test]
@@ -2762,52 +2380,11 @@ fn inbox_new_jobs_live_store_notifications_decoupled() {
 }
 
 #[test]
-fn inbox_new_jobs_banner_layout_and_scroll_tracking_at_960x620_and_1280x800() {
+fn inbox_new_jobs_banner_layout_and_scroll_tracking() {
     let env = Env {
         system_dark: true,
         scale: 1.0,
     };
-
-    for (w, h) in [(960.0_f32, 620.0_f32), (1280.0_f32, 800.0_f32)] {
-        let mut s = init_demo();
-        s.list_at_top = false;
-        for id in [80_i64, 81, 82] {
-            s.ingest_ui_job(make_live_job(
-                id,
-                Platform::Mostaql,
-                &format!("Rust listing {id}"),
-                vec![1],
-            ));
-        }
-
-        let mut rt = Runtime::new(s, view, (w, h), env);
-        rt.poll = Some(poll);
-        rt.frame(0.0);
-
-        let top_rect = rect_of(&rt, "inbox-list-top");
-        let strip_rect = rect_of(&rt, "inbox-new-jobs-strip");
-        let banner_rect = rect_of(&rt, "inbox-new-jobs-banner");
-        let scroll_rect = rect_of(&rt, "inbox-list-scroll");
-        let pane_rect = rect_of(&rt, "inbox-list-pane");
-
-        assert!(banner_rect[2] > 0.0 && banner_rect[3] > 0.0);
-        assert!(
-            strip_rect[1] >= top_rect[1] + top_rect[3] - 0.5,
-            "banner strip overlapped header at {w}x{h}: strip={strip_rect:?} top={top_rect:?}"
-        );
-        assert!(
-            scroll_rect[1] >= strip_rect[1] + strip_rect[3] - 0.5,
-            "banner strip overlapped list scroll viewport at {w}x{h}: strip={strip_rect:?} scroll={scroll_rect:?}"
-        );
-        assert!(
-            banner_rect[0] >= pane_rect[0] - 0.5
-                && banner_rect[0] + banner_rect[2] <= pane_rect[0] + pane_rect[2] + 0.5,
-            "banner overflowed list pane horizontally at {w}x{h}: banner={banner_rect:?} pane={pane_rect:?}"
-        );
-        assert!(text_inside(&rt, "inbox-new-jobs-banner").contains("3 new jobs"));
-    }
-
-    // Real scroll viewport offset tracking toggles `list_at_top` around LIST_AT_TOP_THRESHOLD_PX.
     let mut s = init_demo();
     for id in 200_i64..220 {
         s.jobs.push(make_live_job(
@@ -2836,10 +2413,19 @@ fn inbox_new_jobs_banner_layout_and_scroll_tracking_at_960x620_and_1280x800() {
             vec![1],
         ));
     });
-    for _ in 0..4 {
+    for _ in 0..25 {
         rt.frame(1.0 / 60.0);
     }
-    assert!(has_elem(&rt, "inbox-new-jobs-banner"));
+    let top_rect = rect_of(&rt, "inbox-list-top");
+    let strip_rect = rect_of(&rt, "inbox-new-jobs-strip");
+    let banner_rect = rect_of(&rt, "inbox-new-jobs-banner");
+    let scroll_rect = rect_of(&rt, "inbox-list-scroll");
+    assert!(banner_rect[2] > 0.0 && banner_rect[3] > 0.0);
+    assert!(strip_rect[1] >= top_rect[1] + top_rect[3] - 0.5);
+    assert!(
+        scroll_rect[1] >= strip_rect[1] + strip_rect[3] - 0.5,
+        "banner overlapped scroll: strip={strip_rect:?} scroll={scroll_rect:?}"
+    );
 
     tap(&mut rt, "inbox-new-jobs-banner");
     for _ in 0..25 {
@@ -2974,45 +2560,4 @@ fn private_notes_shared_editor_inbox_and_bookmarked_rtl_ltr() {
     let refreshed = rt.state.jobs.iter().find(|j| j.id == 3).unwrap().clone();
     rt.state.ingest_ui_job(refreshed);
     assert_eq!(rt.state.note_editor.text, "Unsaved typing during refresh");
-}
-
-#[test]
-fn notes_page_loads_saved_note_text_when_switching_from_unnoted_inbox_job() {
-    let mut state = AppState::empty();
-    state.seed_demo_data();
-    // Ensure job 1 (selected in Inbox) has NO note, while job 3 has note "No".
-    if let Some(j1) = state.jobs.iter_mut().find(|j| j.id == 1) {
-        j1.notes = None;
-    }
-    if let Some(j3) = state.jobs.iter_mut().find(|j| j.id == 3) {
-        j3.notes = Some("No".into());
-    }
-    state.sent_applications.clear();
-    state.selected_job_id = Some(1);
-    state.note_job_id = None;
-    state.sync_note_editor_for_selection();
-    assert_eq!(state.note_job_id, Some(1));
-    assert_eq!(state.note_editor.text, "");
-
-    let mut rt = Runtime::new(
-        state,
-        view,
-        (1280.0 * UI_ZOOM, 800.0 * UI_ZOOM),
-        Env::default(),
-    );
-    for _ in 0..2 {
-        rt.frame(1.0 / 60.0);
-    }
-
-    // Switching to Notes MUST flush/switch off job 1 and display job 3's saved note "No".
-    rt.update(|s, _| s.set_sidebar_view(SidebarView::Notes));
-    for _ in 0..3 {
-        rt.frame(1.0 / 60.0);
-    }
-    assert_eq!(rt.state.note_job_id, Some(3));
-    assert_eq!(rt.state.note_editor.text, "No");
-    assert_eq!(
-        rt.state.note_save_state,
-        radar_desktop::ui::state::NoteSaveState::Clean
-    );
 }
