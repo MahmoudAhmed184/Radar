@@ -59,8 +59,8 @@ fn marketplace_card<S: 'static>(
         Platform::Nafezly => "ff-plat-nafezly",
         Platform::Kafiil => "ff-plat-kafiil",
     };
-    let active_border = k.c.border_base;
-    let active_fill = k.c.layer_03;
+    let active_border = k.c.border_strong;
+    let active_fill = if k.dark { k.c.layer_01 } else { k.c.layer_03 };
     let card = row()
         .key(key)
         .role("checkbox")
@@ -74,7 +74,7 @@ fn marketplace_card<S: 'static>(
         .radius(k.radius.md)
         .cursor(Cursor::Pointer)
         .border(
-            1.0,
+            0.5,
             if active {
                 active_border
             } else {
@@ -109,16 +109,17 @@ fn marketplace_card<S: 'static>(
         .child(if active {
             el().size(18.0, 18.0)
                 .radius(9.0)
-                .fill(k.c.text_base)
+                .fill(if k.dark { k.c.layer_02 } else { k.c.bg_base })
+                .border(0.5, k.c.border_strong)
                 .center()
                 .a11y_hidden()
-                .child(icon(&ic::CHECK, 10.0).color(k.c.page))
+                .child(icon(&ic::CHECK, 10.0).color(k.c.text_base))
         } else {
             el().size(18.0, 18.0).a11y_hidden()
         });
     k.hover_surface(
         card,
-        if active { active_fill } else { k.c.layer_01 },
+        if active { active_fill } else { k.c.bg_base },
         k.c.hover,
         false,
         true,
@@ -132,7 +133,8 @@ fn category_tile<S: 'static>(
     on_press: impl Fn(&mut S) + 'static,
 ) -> El {
     let key = format!("ff-cat-{}", cat.as_str());
-    let active_border = k.c.border_base;
+    let active_border = k.c.border_strong;
+    let active_fill = if k.dark { k.c.layer_01 } else { k.c.layer_03 };
     let chip = row()
         .key(key)
         .role("checkbox")
@@ -144,7 +146,7 @@ fn category_tile<S: 'static>(
         .center()
         .radius(k.radius.sm)
         .border(
-            1.0,
+            0.5,
             if active {
                 active_border
             } else {
@@ -170,7 +172,7 @@ fn category_tile<S: 'static>(
         );
     k.hover_surface(
         chip,
-        if active { k.c.layer_03 } else { k.c.layer_01 },
+        if active { active_fill } else { k.c.bg_base },
         k.c.hover,
         false,
         true,
@@ -459,8 +461,8 @@ fn build_step_limits(s: &AppState, k: &Kit) -> El {
         .padding(12.0)
         .gap(9.0)
         .radius(k.radius.md)
-        .fill(k.c.layer_01)
-        .border(1.0, k.c.border_muted)
+        .fill(k.c.bg_base)
+        .border(0.5, k.c.border_muted)
         .child(
             row()
                 .w_full()
@@ -632,7 +634,6 @@ pub fn build_dialog(s: &AppState, k: &Kit, win_w: f32, win_h: f32, layer: &mut V
         .py(11.0)
         .gap(8.0)
         .center_y()
-        .fill(fk.c.layer_01)
         .child(
             row()
                 .key("ff-match-indicator")

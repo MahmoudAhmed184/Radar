@@ -212,16 +212,16 @@ fn popover_seg_kit(base: &Kit) -> &'static Kit {
             gap: 2.0,
         });
         k.metrics.segmented_look = Some(SegmentedLook {
-            track_fill: base.c.layer_01,
+            track_fill: base.c.bg_base,
             track_border_width: 0.5,
             track_border_color: base.c.border_muted,
             indicator_fill: if base.dark {
-                base.c.layer_04
+                base.c.layer_01
             } else {
-                base.c.bg_base
+                base.c.layer_03
             },
             indicator_border_width: 0.5,
-            indicator_border_color: base.c.border_base,
+            indicator_border_color: base.c.border_strong,
             active_ink: base.c.text_base,
             inactive_ink: base.c.text_muted,
             flat: false,
@@ -910,7 +910,7 @@ pub fn filter_popover_shell<S: 'static>(
                 .py(7.0)
                 .gap(8.0)
                 .center_y()
-                .fill(k.c.layer_01)
+                .fill(k.c.bg_base)
                 .child(
                     text(status_label)
                         .font(TextStyle::new(10.5, 450.0).lh(14.0).mono())
@@ -1106,7 +1106,7 @@ pub fn filter_switch_card<S: 'static>(
         .gap(8.0)
         .center_y()
         .radius(k.radius.md)
-        .fill(k.c.layer_01)
+        .fill(k.c.bg_base)
         .border(0.5, k.c.border_muted)
         .child(text_col)
         .child(
@@ -1146,9 +1146,9 @@ pub fn stepper_bar<S: 'static>(
     k: &Kit,
     on_step: impl Fn(&mut S, usize) + Clone + 'static,
 ) -> El {
-    let active_border = k.c.border_base;
-    let active_badge_bg = if k.dark { k.c.layer_04 } else { k.c.bg_base };
-    let done_badge_bg = k.alpha(success_color(k), if k.dark { 0.20 } else { 0.14 });
+    let active_border = k.c.border_strong;
+    let active_badge_bg = if k.dark { k.c.layer_02 } else { k.c.bg_base };
+    let done_badge_bg = k.alpha(success_color(k), if k.dark { 0.18 } else { 0.14 });
     steps.iter().enumerate().fold(
         row()
             .role("tablist")
@@ -1169,8 +1169,10 @@ pub fn stepper_bar<S: 'static>(
                     active_badge_bg
                 } else if is_done {
                     done_badge_bg
+                } else if k.dark {
+                    k.c.hover
                 } else {
-                    k.c.layer_03
+                    k.c.layer_02
                 })
                 .child(if is_done {
                     icon(&ic::CHECK, 10.0).color(success_color(k))
@@ -1224,9 +1226,9 @@ pub fn stepper_bar<S: 'static>(
             r.child(k.hover_surface(
                 pill,
                 if is_active {
-                    k.c.layer_03
+                    if k.dark { k.c.layer_01 } else { k.c.layer_03 }
                 } else {
-                    k.c.layer_01
+                    k.c.bg_base
                 },
                 k.c.hover,
                 false,
