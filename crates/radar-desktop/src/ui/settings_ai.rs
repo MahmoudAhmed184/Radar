@@ -1126,15 +1126,17 @@ pub(crate) fn prefill_policy_sections(
         ],
     );
 
-    // --- Mostaql bid quota (reusing #13 `proposal_sync_state` + `proposals`) ---
+    // --- Platform bid quotas & active project readouts (reusing #13 `proposal_sync_state` + `proposals`) ---
     let now_utc = DateTime::from_timestamp_millis(now_ms).unwrap_or_else(Utc::now);
     let (used_30d, _) = rolling_30d_bid_usage(&s.sent_applications, Platform::Mostaql, now_utc);
-    let mostaql_sync = s.proposal_sync_states.get(&Platform::Mostaql);
-    let quota_freshest = mostaql_sync.and_then(|st| st.quota_fetched_at.or(st.last_synced_at));
-    let quota_is_stale = match quota_freshest {
+    let is_stale_for = |st: Option<&radar_core::ProposalSyncState>| match st
+        .and_then(|st| st.quota_fetched_at.or(st.last_synced_at))
+    {
         None => true,
         Some(ts) => (now_utc - ts).num_hours() > i64::from(s.apply_policy.quota_stale_hours),
     };
+    let mostaql_sync = s.proposal_sync_states.get(&Platform::Mostaql);
+    let quota_is_stale = is_stale_for(mostaql_sync);
     let quota_readout = match (
         mostaql_sync.and_then(|st| st.available_bids),
         mostaql_sync.and_then(|st| st.active_projects_count),
@@ -1153,11 +1155,51 @@ pub(crate) fn prefill_policy_sections(
             "Quota not synced yet (actions paused until known) · Used in last 30 days: {used_30d}"
         ),
     };
+
+    let kafiil_sync = s.proposal_sync_states.get(&Platform::Kafiil);
+    let kafiil_has_quota = kafiil_sync.is_some_and(|st| {
+        st.available_bids.is_some()
+            || st.max_bids_limit.is_some()
+            || st.total_bids_count.is_some()
+            || st.waiting_bids_count.is_some()
+            || st.active_projects_count.is_some()
+    });
+    let kafiil_is_stale = !kafiil_has_quota || is_stale_for(kafiil_sync);
+    let kafiil_readout = if let Some(st) = kafiil_sync.filter(|_| kafiil_has_quota) {
+        let mut parts = Vec::new();
+        match (st.available_bids, st.max_bids_limit) {
+            (Some(avail), Some(cap)) => parts.push(format!("Remaining: {avail} / {cap}")),
+            (Some(avail), None) => parts.push(format!("Remaining: {avail}")),
+            (None, Some(cap)) => parts.push(format!("Max cap: {cap}")),
+            (None, None) => {}
+        }
+        if let Some(total) = st.total_bids_count {
+            parts.push(format!("Total: {total}"));
+        }
+        if let Some(waiting) = st.waiting_bids_count {
+            parts.push(format!("Waiting: {waiting}"));
+        }
+        if let Some(accepted) = st.active_projects_count {
+            parts.push(format!("Accepted: {accepted}"));
+        }
+        parts.join(" · ")
+    } else {
+        "Not synced yet".to_string()
+    };
+
+    let nafezly_sync = s.proposal_sync_states.get(&Platform::Nafezly);
+    let nafezly_underway = nafezly_sync.and_then(|st| st.active_projects_count);
+    let nafezly_is_stale = nafezly_underway.is_none() || is_stale_for(nafezly_sync);
+    let nafezly_readout = match nafezly_underway {
+        Some(n) => format!("Active underway: {n}"),
+        None => "Not synced yet".to_string(),
+    };
+
     let quota_card = group_card(
         k,
         vec![
             setting_row(
-                "Current quota",
+                "Mostaql quota",
                 Some(&quota_readout),
                 Badge::new(if quota_is_stale {
                     "Out of date"
@@ -1203,6 +1245,42 @@ pub(crate) fn prefill_policy_sections(
                 ),
                 k,
             ),
+            setting_row(
+                "Kafiil quota",
+                Some(&kafiil_readout),
+                Badge::new(if kafiil_is_stale {
+                    "Out of date"
+                } else {
+                    "Up to date"
+                })
+                .variant(if kafiil_is_stale {
+                    BadgeVariant::Warning
+                } else {
+                    BadgeVariant::Success
+                })
+                .build(k)
+                .key("kafiil-quota-badge"),
+                k,
+            )
+            .key("settings-kafiil-quota-row"),
+            setting_row(
+                "Nafezly activity",
+                Some(&nafezly_readout),
+                Badge::new(if nafezly_is_stale {
+                    "Out of date"
+                } else {
+                    "Up to date"
+                })
+                .variant(if nafezly_is_stale {
+                    BadgeVariant::Warning
+                } else {
+                    BadgeVariant::Success
+                })
+                .build(k)
+                .key("nafezly-quota-badge"),
+                k,
+            )
+            .key("settings-nafezly-quota-row"),
         ],
     );
 
@@ -1302,7 +1380,7 @@ pub(crate) fn prefill_policy_sections(
             .w_full()
             .gap(8.0)
             .child(section_header(
-                "Mostaql bid quota",
+                "Platform quotas & activity",
                 Some(
                     Button::new("Update")
                         .variant(ButtonVariant::Neutral)

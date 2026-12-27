@@ -272,6 +272,10 @@ fn mostaql_quota_strip_visibility_window_rules_and_minute_wake() {
             last_error: None,
             available_bids: Some(7),
             active_projects_count: Some(1),
+            total_bids_count: None,
+            waiting_bids_count: None,
+            max_bids_limit: None,
+            active_projects_is_manual: false,
             quota_fetched_at: Some(base_dt - ChronoDuration::minutes(5)),
             quota_warning: Some("Quota stale".into()),
         },
@@ -293,6 +297,7 @@ fn mostaql_quota_strip_visibility_window_rules_and_minute_wake() {
     assert!(has_elem(&rt, "applications-mostaql-quota-strip"));
     assert!(text_inside(&rt, "mostaql-quota-used").contains('2'));
     assert!(text_inside(&rt, "mostaql-quota-available").contains('7'));
+    assert!(text_inside(&rt, "mostaql-quota-active").contains('1'));
     assert!(text_inside(&rt, "mostaql-quota-next-slot").contains("10d 0h 0m"));
     assert!(text_inside(&rt, "mostaql-quota-warning").contains("Quota stale"));
 
@@ -668,14 +673,27 @@ fn sync_now_executes_real_auth_fetch_ingest_into_sqlite_and_updates_ui_states() 
             "expected {plat:?} to reach Ok status"
         );
     }
-    // Verify Kafiil quota, Nafezly offer, and auto-linked Khamsat request proposal persisted.
-    assert_eq!(
-        store
-            .get_proposal_sync_state(Platform::Kafiil)
-            .unwrap()
-            .available_bids,
-        Some(8)
-    );
+    // Verify Kafiil quota (all 5 fields), Nafezly underway count, Mostaql derived active count,
+    // and auto-linked Khamsat request proposal persisted and render in Applications rail.
+    let mostaql_st = store.get_proposal_sync_state(Platform::Mostaql).unwrap();
+    assert!(mostaql_st.active_projects_count.is_some());
+    let kafiil_st = store.get_proposal_sync_state(Platform::Kafiil).unwrap();
+    assert_eq!(kafiil_st.available_bids, Some(8));
+    assert_eq!(kafiil_st.active_projects_count, Some(1));
+    assert_eq!(kafiil_st.total_bids_count, Some(2));
+    assert_eq!(kafiil_st.waiting_bids_count, Some(1));
+    assert_eq!(kafiil_st.max_bids_limit, Some(10));
+    let nafezly_st = store.get_proposal_sync_state(Platform::Nafezly).unwrap();
+    assert_eq!(nafezly_st.active_projects_count, Some(0));
+
+    assert!(has_elem(&rt, "applications-kafiil-quota-strip"));
+    assert!(text_inside(&rt, "kafiil-quota-available").contains('8'));
+    assert!(text_inside(&rt, "kafiil-quota-max-cap").contains("10"));
+    assert!(text_inside(&rt, "kafiil-quota-total").contains('2'));
+    assert!(text_inside(&rt, "kafiil-quota-waiting").contains('1'));
+    assert!(text_inside(&rt, "kafiil-quota-accepted").contains('1'));
+    assert!(has_elem(&rt, "applications-nafezly-quota-strip"));
+    assert!(text_inside(&rt, "nafezly-quota-underway").contains('0'));
     let all_props = store.list_proposals(true).unwrap();
     assert_eq!(
         all_props

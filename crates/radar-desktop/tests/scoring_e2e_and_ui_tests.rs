@@ -329,6 +329,8 @@ fn headless_ui_settings_prefill_instant_save_and_applications_drafts_review_queu
     assert!(rt.find("settings-safety-limits-section").is_some());
     assert!(rt.find("settings-freelancer-profile-section").is_some());
     assert!(rt.find("settings-quota-readout-section").is_some());
+    assert!(rt.find("settings-kafiil-quota-row").is_some());
+    assert!(rt.find("settings-nafezly-quota-row").is_some());
     assert!(rt.find("scoring-audit-log-list").is_some());
     assert!(rt.find("pol-allow-new-client-toggle").is_some());
     assert!(rt.find("pol-allow-missing-client-toggle").is_some());

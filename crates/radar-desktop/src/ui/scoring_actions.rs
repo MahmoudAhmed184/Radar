@@ -504,7 +504,7 @@ impl AppState {
         if let Some(engine) = &self.engine {
             match engine
                 .store
-                .update_account_quota_readback(Platform::Mostaql, avail, active, now)
+                .set_manual_account_quota(Platform::Mostaql, avail, active, now)
             {
                 Ok(st) => {
                     self.proposal_sync_states.insert(Platform::Mostaql, st);
@@ -524,6 +524,7 @@ impl AppState {
             }
             if let Some(v) = active {
                 entry.active_projects_count = Some(v);
+                entry.active_projects_is_manual = true;
             }
             entry.quota_fetched_at = Some(truncate_utc_secs(now));
             entry.quota_warning = None;

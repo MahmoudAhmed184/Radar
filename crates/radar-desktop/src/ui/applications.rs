@@ -405,6 +405,22 @@ fn build_quota_rail_section(
         )
         .child(
             rail_kv(
+                "Active",
+                text(
+                    sync_state
+                        .and_then(|st| st.active_projects_count)
+                        .map(|n| n.to_string())
+                        .unwrap_or_else(|| "—".to_string()),
+                )
+                .font(k.ty.small.mono())
+                .color(k.c.text_base)
+                .single_line(),
+                k,
+            )
+            .key("mostaql-quota-active"),
+        )
+        .child(
+            rail_kv(
                 "Next slot",
                 text(next_slot_text)
                     .font(k.ty.small.mono())
@@ -428,6 +444,156 @@ fn build_quota_rail_section(
     }
 
     (sec, quota.next_slot_at.is_some())
+}
+
+fn build_kafiil_quota_rail_section(s: &AppState, now_ms: i64, k: &Kit) -> Option<El> {
+    if !s.matches_platform_filter(Platform::Kafiil) {
+        return None;
+    }
+    let st = s.proposal_sync_states.get(&Platform::Kafiil);
+    let has_data = st.is_some_and(|st| {
+        st.available_bids.is_some()
+            || st.max_bids_limit.is_some()
+            || st.total_bids_count.is_some()
+            || st.waiting_bids_count.is_some()
+            || st.active_projects_count.is_some()
+    });
+    let explicit_kafiil = s.single_platform_filter() == Some(Platform::Kafiil);
+    if !has_data && !explicit_kafiil {
+        return None;
+    }
+
+    let available = st.and_then(|st| st.available_bids);
+    let max_cap = st.and_then(|st| st.max_bids_limit);
+    let total = st.and_then(|st| st.total_bids_count);
+    let waiting = st.and_then(|st| st.waiting_bids_count);
+    let accepted = st.and_then(|st| st.active_projects_count);
+    let fetched_at = st.and_then(|st| st.quota_fetched_at);
+
+    let remaining_text = match (available, fetched_at) {
+        (Some(avail), Some(ts)) => format!("{avail} ({})", format_relative_minutes(ts, now_ms)),
+        (Some(avail), None) => avail.to_string(),
+        (None, _) => "—".to_string(),
+    };
+    let opt_str = |v: Option<u32>| v.map(|n| n.to_string()).unwrap_or_else(|| "—".to_string());
+
+    let mut sec = col()
+        .key("applications-kafiil-quota-strip")
+        .w_full()
+        .min_w(0.0)
+        .gap(7.0)
+        .child(rail_section_label("KAFIIL QUOTA", k));
+
+    if let (Some(avail), Some(cap)) = (available, max_cap)
+        && cap > 0
+    {
+        let used = cap.saturating_sub(avail);
+        let ratio = (used as f32 / cap as f32).clamp(0.0, 1.0);
+        let bar_color = if ratio >= 0.85 {
+            warning_color(k)
+        } else {
+            success_color(k)
+        };
+        sec = sec.child(meter_bar(ratio, bar_color, k));
+    }
+
+    sec = sec
+        .child(
+            rail_kv(
+                "Remaining",
+                text(remaining_text)
+                    .font(k.ty.small.mono())
+                    .color(k.c.text_base)
+                    .single_line(),
+                k,
+            )
+            .key("kafiil-quota-available"),
+        )
+        .child(
+            rail_kv(
+                "Max cap",
+                text(opt_str(max_cap))
+                    .font(k.ty.small.mono())
+                    .color(k.c.text_base)
+                    .single_line(),
+                k,
+            )
+            .key("kafiil-quota-max-cap"),
+        )
+        .child(
+            rail_kv(
+                "Total",
+                text(opt_str(total))
+                    .font(k.ty.small.mono())
+                    .color(k.c.text_base)
+                    .single_line(),
+                k,
+            )
+            .key("kafiil-quota-total"),
+        )
+        .child(
+            rail_kv(
+                "Waiting",
+                text(opt_str(waiting))
+                    .font(k.ty.small.mono())
+                    .color(k.c.text_base)
+                    .single_line(),
+                k,
+            )
+            .key("kafiil-quota-waiting"),
+        )
+        .child(
+            rail_kv(
+                "Accepted",
+                text(opt_str(accepted))
+                    .font(k.ty.small.mono())
+                    .color(k.c.text_base)
+                    .single_line(),
+                k,
+            )
+            .key("kafiil-quota-accepted"),
+        );
+
+    Some(sec)
+}
+
+fn build_nafezly_quota_rail_section(s: &AppState, now_ms: i64, k: &Kit) -> Option<El> {
+    if !s.matches_platform_filter(Platform::Nafezly) {
+        return None;
+    }
+    let st = s.proposal_sync_states.get(&Platform::Nafezly);
+    let underway = st.and_then(|st| st.active_projects_count);
+    let explicit_nafezly = s.single_platform_filter() == Some(Platform::Nafezly);
+    if underway.is_none() && !explicit_nafezly {
+        return None;
+    }
+
+    let fetched_at = st.and_then(|st| st.quota_fetched_at);
+    let underway_text = match (underway, fetched_at) {
+        (Some(n), Some(ts)) => format!("{n} ({})", format_relative_minutes(ts, now_ms)),
+        (Some(n), None) => n.to_string(),
+        (None, _) => "—".to_string(),
+    };
+
+    Some(
+        col()
+            .key("applications-nafezly-quota-strip")
+            .w_full()
+            .min_w(0.0)
+            .gap(7.0)
+            .child(rail_section_label("NAFEZLY ACTIVITY", k))
+            .child(
+                rail_kv(
+                    "Underway",
+                    text(underway_text)
+                        .font(k.ty.small.mono())
+                        .color(k.c.text_base)
+                        .single_line(),
+                    k,
+                )
+                .key("nafezly-quota-underway"),
+            ),
+    )
 }
 
 fn outcome_rail_section(pid: i64, current: Option<ProposalOutcome>, k: &Kit) -> El {
@@ -1158,20 +1324,24 @@ pub fn view(
                 );
         }
 
-        let build_sent_rail_sections = |cx: &mut Cx<AppState>| -> (Option<El>, El) {
-            let show_mostaql_quota = s.matches_platform_filter(Platform::Mostaql);
-            let quota_section = if show_mostaql_quota {
+        let build_sent_rail_sections = |cx: &mut Cx<AppState>| -> (Vec<El>, El) {
+            let mut quota_sections = Vec::new();
+            if s.matches_platform_filter(Platform::Mostaql) {
                 let (sec, needs_wake) = build_quota_rail_section(s, now_utc, now_ms, k);
                 if needs_wake {
                     let next_minute_ms = ((now_ms / 60_000) + 1) * 60_000;
                     cx.wake_at_unix(next_minute_ms);
                 }
-                Some(sec)
-            } else {
-                None
-            };
+                quota_sections.push(sec);
+            }
+            if let Some(kafiil_sec) = build_kafiil_quota_rail_section(s, now_ms, k) {
+                quota_sections.push(kafiil_sec);
+            }
+            if let Some(nafezly_sec) = build_nafezly_quota_rail_section(s, now_ms, k) {
+                quota_sections.push(nafezly_sec);
+            }
             let sync_section = build_sync_rail_section(s, now_utc, now_ms, k);
-            (quota_section, sync_section)
+            (quota_sections, sync_section)
         };
 
         if let Some(p) = selected {
@@ -1360,7 +1530,7 @@ pub fn view(
                 .child(proposal_body);
 
             let rail_content = s.inspector_open.then(|| {
-                let (quota_section, sync_section) = build_sent_rail_sections(cx);
+                let (quota_sections, sync_section) = build_sent_rail_sections(cx);
                 let mut details_group = col()
                     .w_full()
                     .min_w(0.0)
@@ -1391,7 +1561,7 @@ pub fn view(
                     .child(outcome_rail_section(pid, p.outcome, k))
                     .child(Divider::horizontal().build(k))
                     .child(details_group);
-                if let Some(qsec) = quota_section {
+                for qsec in quota_sections {
                     rail_content = rail_content
                         .child(Divider::horizontal().build(k))
                         .child(qsec);
@@ -1420,9 +1590,9 @@ pub fn view(
                 .child(body_scroll)
         } else {
             let empty_rail = s.inspector_open.then(|| {
-                let (quota_section, sync_section) = build_sent_rail_sections(cx);
+                let (quota_sections, sync_section) = build_sent_rail_sections(cx);
                 let mut r = col().w_full().min_w(0.0).gap(14.0);
-                if let Some(qsec) = quota_section {
+                for qsec in quota_sections {
                     r = r.child(qsec).child(Divider::horizontal().build(k));
                 }
                 r.child(sync_section)

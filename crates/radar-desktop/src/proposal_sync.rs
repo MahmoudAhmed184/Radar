@@ -314,6 +314,7 @@ pub async fn sync_nafezly_proposals(
 
     let ts = now.timestamp_millis();
     let mut collected = Vec::new();
+    let mut quota = None;
     let mut outcome = ProposalSyncOutcome::Full;
     let mut parse_warnings: Vec<String> = Vec::new();
     let mut any_page_succeeded = false;
@@ -331,6 +332,14 @@ pub async fn sync_nafezly_proposals(
         Ok(dash_html) => {
             if let Some(counts) = parse_nafezly_dashboard_offer_counts(&dash_html) {
                 any_page_succeeded = true;
+                quota = Some(radar_core::PlatformQuota {
+                    available_bids: None,
+                    fetched_at: now,
+                    active_projects_count: Some(counts.underway),
+                    total_bids_count: None,
+                    waiting_bids_count: None,
+                    max_bids_limit: None,
+                });
                 buckets_to_fetch = [
                     ("waiting", ProposalStatus::Pending, counts.waiting),
                     ("underway", ProposalStatus::InProgress, counts.underway),
@@ -407,7 +416,7 @@ pub async fn sync_nafezly_proposals(
         store,
         Platform::Nafezly,
         collected,
-        None,
+        quota,
         outcome,
         None,
         parse_warnings,
