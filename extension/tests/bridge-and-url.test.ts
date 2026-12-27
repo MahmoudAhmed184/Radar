@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   getFreshChatUrl,
   isAllowedAiChatHost,
@@ -15,6 +15,7 @@ import {
 import {
   BRIDGE_CLOSE_AUTH_FAILED,
   BRIDGE_CLOSE_DISPLACED,
+  BRIDGE_KEEPALIVE_MS,
   BRIDGE_PROTOCOL_VERSION,
   type BridgeMessage,
 } from '../src/bridge/protocol';
@@ -147,9 +148,13 @@ class FakeWebSocket {
   static instances: FakeWebSocket[] = [];
   readyState = 0;
   sent: string[] = [];
+  closeCalls: Array<{ code: number; reason: string }> = [];
   private listeners = new Map<string, Array<(ev: any) => void>>();
 
-  constructor(public readonly url: string) {
+  constructor(
+    public readonly url: string,
+    private readonly deferCloseEvent = false
+  ) {
     FakeWebSocket.instances.push(this);
   }
 
@@ -164,8 +169,11 @@ class FakeWebSocket {
   }
 
   close(code = 1000, reason = '') {
+    this.closeCalls.push({ code, reason });
     this.readyState = 3;
-    this.emit('close', { code, reason });
+    if (!this.deferCloseEvent) {
+      this.emit('close', { code, reason });
+    }
   }
 
   emit(type: string, ev: any) {
@@ -239,6 +247,142 @@ describe('RadarBridgeClient', () => {
     client.ensureConnected();
     expect(FakeWebSocket.instances).toHaveLength(2);
     client.disconnect();
+  });
+
+  it('reconnecting (Retry) while connected closes prior socket and ignores stale 4001/events without stopping keepalive', () => {
+    vi.useFakeTimers();
+    try {
+      FakeWebSocket.instances = [];
+      const states: Array<{ state: string; error?: string }> = [];
+      const client = new RadarBridgeClient(
+        { port: 8788, token: 'tok-abc' },
+        {
+          onStateChange(state, error) {
+            states.push({ state, error });
+          },
+        },
+        (url) => new FakeWebSocket(url, true) as unknown as WebSocket
+      );
+
+      client.connect();
+      const ws1 = FakeWebSocket.instances[0];
+      ws1.emit('open', {});
+      ws1.emit('message', {
+        data: JSON.stringify({ kind: 'auth_ok', protocol_version: 1 }),
+      });
+      expect(client.getState()).toBe('connected');
+
+      // Clicking Retry while connected must cleanly close ws1 and open ws2.
+      client.connect();
+      expect(ws1.closeCalls).toHaveLength(1);
+      expect(ws1.closeCalls[0].code).toBe(1000);
+      expect(FakeWebSocket.instances).toHaveLength(2);
+
+      const ws2 = FakeWebSocket.instances[1];
+      ws2.emit('open', {});
+      ws2.emit('message', {
+        data: JSON.stringify({ kind: 'auth_ok', protocol_version: 1 }),
+      });
+      expect(client.getState()).toBe('connected');
+
+      // Simulate delayed events from stale ws1 (including BridgeServer 4001 displacement).
+      const ws1SentBefore = ws1.sent.length;
+      ws1.emit('open', {});
+      ws1.emit('error', {});
+      ws1.emit('message', {
+        data: JSON.stringify({
+          kind: 'auth_error',
+          protocol_version: 1,
+          code: BRIDGE_CLOSE_AUTH_FAILED,
+          message: 'stale error',
+        }),
+      });
+      ws1.emit('close', {
+        code: BRIDGE_CLOSE_DISPLACED,
+        reason: 'Displaced by newer extension connection',
+      });
+
+      expect(ws1.sent.length).toBe(ws1SentBefore);
+      expect(client.getState()).toBe('connected');
+      expect(states.some((s) => s.state === 'displaced')).toBe(false);
+      expect(states.some((s) => s.state === 'auth_failed')).toBe(false);
+
+      // Keepalive must still be active on ws2 after stale ws1 closes.
+      const ws2SentBefore = ws2.sent.length;
+      vi.advanceTimersByTime(BRIDGE_KEEPALIVE_MS);
+      expect(ws2.sent.length).toBe(ws2SentBefore + 1);
+      expect(JSON.parse(ws2.sent[ws2.sent.length - 1]).kind).toBe('ping');
+
+      client.disconnect();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('saving config while connected replaces socket cleanly even with synchronous close handlers', () => {
+    vi.useFakeTimers();
+    try {
+      FakeWebSocket.instances = [];
+      const states: string[] = [];
+      const client = new RadarBridgeClient(
+        { port: 8788, token: 'tok-v1' },
+        {
+          onStateChange(state) {
+            states.push(state);
+          },
+        },
+        (url) => new FakeWebSocket(url, false) as unknown as WebSocket
+      );
+
+      client.connect();
+      const ws1 = FakeWebSocket.instances[0];
+      ws1.emit('open', {});
+      ws1.emit('message', {
+        data: JSON.stringify({ kind: 'auth_ok', protocol_version: 1 }),
+      });
+      expect(client.getState()).toBe('connected');
+
+      // Clicking Save in popup calls updateConfig() then connect().
+      client.updateConfig({ port: 8790, token: 'tok-v2' });
+      client.connect();
+
+      expect(ws1.closeCalls).toHaveLength(1);
+      expect(ws1.closeCalls[0].code).toBe(1000);
+      expect(FakeWebSocket.instances).toHaveLength(2);
+      const ws2 = FakeWebSocket.instances[1];
+      expect(ws2.url).toBe('ws://127.0.0.1:8790/');
+      expect(client.getState()).toBe('connecting');
+
+      ws2.emit('open', {});
+      expect(JSON.parse(ws2.sent[0])).toEqual({
+        kind: 'auth',
+        protocol_version: 1,
+        token: 'tok-v2',
+      });
+      ws2.emit('message', {
+        data: JSON.stringify({ kind: 'auth_ok', protocol_version: 1 }),
+      });
+      expect(client.getState()).toBe('connected');
+      expect(states).not.toContain('displaced');
+
+      // Keepalive fires on ws2 and never on ws1.
+      const ws1Count = ws1.sent.length;
+      const ws2Count = ws2.sent.length;
+      vi.advanceTimersByTime(BRIDGE_KEEPALIVE_MS);
+      expect(ws1.sent.length).toBe(ws1Count);
+      expect(ws2.sent.length).toBe(ws2Count + 1);
+      expect(JSON.parse(ws2.sent[ws2.sent.length - 1]).kind).toBe('ping');
+
+      // Clearing token and saving while connected closes active socket and stays auth_failed.
+      client.updateConfig({ port: 8790, token: '' });
+      client.connect();
+      expect(ws2.closeCalls).toHaveLength(1);
+      expect(client.getState()).toBe('auth_failed');
+
+      client.disconnect();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 

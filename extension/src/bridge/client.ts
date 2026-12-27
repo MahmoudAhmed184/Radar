@@ -62,6 +62,7 @@ export class RadarBridgeClient {
   connect(): void {
     this.manualStop = false;
     this.clearTimers();
+    this.closeCurrentSocket('Reconnecting');
     if (!this.config.token.trim()) {
       this.setState('auth_failed', 'Enter pairing token from Radar desktop');
       return;
@@ -79,6 +80,7 @@ export class RadarBridgeClient {
     this.ws = socket;
 
     socket.addEventListener('open', () => {
+      if (this.ws !== socket) return;
       const auth: BridgeMessage = {
         kind: 'auth',
         protocol_version: BRIDGE_PROTOCOL_VERSION,
@@ -88,6 +90,7 @@ export class RadarBridgeClient {
     });
 
     socket.addEventListener('message', (event) => {
+      if (this.ws !== socket) return;
       const raw = typeof event.data === 'string' ? event.data : '';
       if (!raw) return;
       let msg: BridgeMessage;
@@ -96,10 +99,11 @@ export class RadarBridgeClient {
       } catch {
         return;
       }
-      this.handleMessage(msg);
+      void this.handleMessage(msg);
     });
 
     socket.addEventListener('close', (event) => {
+      if (this.ws !== socket) return;
       this.stopKeepalive();
       this.ws = null;
       if (this.manualStop) {
@@ -123,6 +127,7 @@ export class RadarBridgeClient {
     });
 
     socket.addEventListener('error', () => {
+      if (this.ws !== socket) return;
       this.lastError = 'Unable to reach Radar desktop on 127.0.0.1';
     });
   }
@@ -130,8 +135,7 @@ export class RadarBridgeClient {
   disconnect(): void {
     this.manualStop = true;
     this.clearTimers();
-    this.ws?.close(1000, 'Extension closing');
-    this.ws = null;
+    this.closeCurrentSocket('Extension closing');
     this.setState('disconnected', '');
   }
 
@@ -243,6 +247,17 @@ export class RadarBridgeClient {
         this.connect();
       }
     }, delayMs);
+  }
+
+  private closeCurrentSocket(reason: string): void {
+    const prev = this.ws;
+    this.ws = null;
+    if (!prev) return;
+    try {
+      prev.close(1000, reason);
+    } catch {
+      // Ignore close errors from sockets already closing or closed.
+    }
   }
 
   private clearTimers(): void {
