@@ -1,10 +1,10 @@
 # Radar architecture and specification
 
-This document describes the current Radar codebase at `v0.6.0`. For architectural decision history, see [docs/adr/0001-backlog-reconciliation.md](adr/0001-backlog-reconciliation.md). For setup and restore commands, see [README.md](../README.md). For fixture provenance, see [fixtures/README.md](../fixtures/README.md).
+This document describes the current Radar codebase at `v0.6.1`. For architectural decision history, see [docs/adr/0001-backlog-reconciliation.md](adr/0001-backlog-reconciliation.md). For setup and restore commands, see [README.md](../README.md). For fixture provenance, see [fixtures/README.md](../fixtures/README.md).
 
 ## Workspace layout
 
-Radar is a single Rust 2024 Cargo workspace (`version = "0.6.0"`, `rust-version = "1.100"`, `resolver = "3"`) with four crates:
+Radar is a single Rust 2024 Cargo workspace (`version = "0.6.1"`, `rust-version = "1.100"`, `resolver = "3"`) with four crates:
 
 - `crates/radar-core`: shared domain models, boundary traits (`HttpTransport`, `Clock`, `NotificationTraySink`), `WreqTransport`, optional `moli` browser fallback, four marketplace parsers, deterministic filter engine, Cairo time schedule helpers, scoring, prefill math, Gemini client, health report sanitizer, settings export and import types, tracking logic, and WebSocket bridge protocol types.
 - `crates/radar-storage`: SQLite WAL stores (`ServerStore`, `DesktopStore`), migrations, FTS5 trigram search, analytics aggregation, settings transfer, backup helpers, and cleanup queries.

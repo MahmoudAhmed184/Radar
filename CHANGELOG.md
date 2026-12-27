@@ -3,6 +3,18 @@
 All notable changes to Radar are recorded in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.6.1] - 2026-12-27
+
+Zero-motion desktop and extension polish plus calmer **Filter Profile** modal surfaces.
+
+### Changed
+- **`radar-desktop` UI**: disabled all app-level springs, transitions, pane/peek fades, toast transitions, and spinner loaders; pinned `kit()` and `SidebarPeek` to `Spring::NONE` / `Anim::INSTANT` with global `reduced_motion(true)`.
+- **Filter Profile modal & filter controls**: aligned marketplace cards, category tiles, step-3 preview card, stepper bar, switch cards, `popover_seg_kit`, and filter popover footers with `Settings` and `Composer` (`page` / `bg_base`, `0.5px` borders, subtle active fills, and monochrome check badges).
+- **`extension`**: switched autofill `scrollIntoView` from `smooth` to `instant`.
+
+### Removed
+- Removed the redundant **Reduce motion** setting (`reduce_motion` state field, Settings switch, and search keywords).
+
 ## [0.6.0] - 2026-12-27
 
 Cleanup, performance, and release-packaging pass across all four Rust crates and the companion extension.
