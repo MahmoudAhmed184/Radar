@@ -1,10 +1,10 @@
 use crate::ui::state::AppState;
 use crate::ui::theme::{
     filter_section_label, filter_segmented, filter_switch_card, meter_bar, platform_tile,
-    status_dot, stepper_bar, still_kit, success_color,
+    status_dot, stepper_bar, success_color,
 };
 use radar_core::{JobCategory, KeywordMode, Platform, ProjectTypeFilter};
-use rune::{Cursor, Direction, El, GridTrack, Spring, TextEdit, col, el, icon, row, spacer, text};
+use rune::{Cursor, Direction, El, GridTrack, TextEdit, col, el, icon, row, spacer, text};
 use rune_kit::{
     Badge, BadgeVariant, Button, ButtonVariant, ControlSize, Dialog, Divider, Field, IconButton,
     IconButtonVariant, Kit, ScrollBar, Switch, TextInput,
@@ -297,7 +297,6 @@ fn build_step_scope(s: &AppState, k: &Kit) -> El {
 
     col()
         .key("ff-scope-body")
-        .motion(Spring::NONE)
         .w_full()
         .gap(8.0)
         .child(
@@ -362,7 +361,6 @@ fn build_step_keywords(s: &AppState, k: &Kit) -> El {
 
     col()
         .key("ff-keywords-body")
-        .motion(Spring::NONE)
         .w_full()
         .gap(14.0)
         .child(
@@ -490,7 +488,6 @@ fn build_step_limits(s: &AppState, k: &Kit) -> El {
 
     col()
         .key("ff-limits-body")
-        .motion(Spring::NONE)
         .w_full()
         .gap(14.0)
         .child(
@@ -557,7 +554,7 @@ pub fn build_dialog(s: &AppState, k: &Kit, win_w: f32, win_h: f32, layer: &mut V
         "Edit filter profile"
     };
 
-    let fk = still_kit(k);
+    let fk = k;
     let active_toggle = row()
         .gap(8.0)
         .center_y()
@@ -636,7 +633,6 @@ pub fn build_dialog(s: &AppState, k: &Kit, win_w: f32, win_h: f32, layer: &mut V
         .gap(8.0)
         .center_y()
         .fill(fk.c.layer_01)
-        .motion(Spring::NONE)
         .child(
             row()
                 .key("ff-match-indicator")
@@ -721,7 +717,6 @@ pub fn build_dialog(s: &AppState, k: &Kit, win_w: f32, win_h: f32, layer: &mut V
         .child(
             col()
                 .key("ff-body-scroll")
-                .motion(Spring::NONE)
                 .w_full()
                 .grow(1.0)
                 .min_w(0.0)
@@ -729,14 +724,7 @@ pub fn build_dialog(s: &AppState, k: &Kit, win_w: f32, win_h: f32, layer: &mut V
                 .scroll(rune::ScrollSpec {
                     stick_bottom: false,
                 })
-                .child(
-                    el().w_full()
-                        .min_w(0.0)
-                        .px(18.0)
-                        .py(10.0)
-                        .motion(Spring::NONE)
-                        .child(step_body),
-                )
+                .child(el().w_full().min_w(0.0).px(18.0).py(10.0).child(step_body))
                 .scroll_bar(fk),
         )
         .child(Divider::horizontal().build(fk))

@@ -4,8 +4,8 @@ use radar_core::{BridgeTarget, ExecutionMode};
 use rune::{Direction, El, ScrollSpec, Tx, col, el, row, spacer, text};
 use rune_kit::{
     Button, ButtonVariant, Checkbox, ControlSize, Dialog, Divider, IconButton, IconButtonVariant,
-    Kit, Placement, ScrollBar, SegmentedControl, Select, SelectAppearance, SelectOption, Spinner,
-    Switch, TextArea, TextInput,
+    Kit, Placement, ScrollBar, SegmentedControl, Select, SelectAppearance, SelectOption, Switch,
+    TextArea, TextInput,
 };
 use rune_theme_opencode::icons as ic;
 
@@ -329,7 +329,7 @@ pub fn build_dialog(s: &AppState, k: &Kit, win_w: f32, win_h: f32, layer: &mut V
         format!("Send to {}", comp.bridge_target.display_name())
     };
     let gen_control = if comp.generating {
-        IconButton::from_el(Spinner::new().size(12.0).color(k.c.text_muted).build(k))
+        IconButton::new(&ic::ARROW_UP)
             .variant(IconButtonVariant::Neutral)
             .control_size(ControlSize::Regular)
             .label(gen_help.clone())

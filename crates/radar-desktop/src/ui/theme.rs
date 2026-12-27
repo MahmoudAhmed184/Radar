@@ -1,11 +1,11 @@
 use radar_core::{ApplyDecisionKind, ApplyDecisionRecord, HealthStatus, Platform, ThemeMode};
 use rune::{
-    Align, Color, Cursor, Direction, El, Icon, ScrollSpec, Spring, TextEdit, TextStyle, TrayIcon,
-    Tx, col, el, icon, row, spacer, text,
+    Align, Anim, Color, Cursor, Direction, El, GrowthSpec, Icon, ScrollSpec, Spring, TextEdit,
+    TextStyle, TrayIcon, Tx, col, edge, el, icon, row, spacer, text,
 };
 use rune_kit::{
     Badge, BadgeVariant, Button, ButtonSkin, ButtonVariant, ControlSize, Dialog, DialogMetrics,
-    Divider, IconButton, IconButtonVariant, Kit, Loader, Placement, Popover, Progress, ScrollBar,
+    Divider, IconButton, IconButtonVariant, Kit, Placement, Popover, Progress, ScrollBar,
     SegmentedControl, SegmentedLook, SegmentedMetrics, Switch, TextArea,
 };
 use rune_theme_opencode::icons as ic;
@@ -123,8 +123,15 @@ pub fn resolve_dark(mode: ThemeMode, system_dark: bool) -> bool {
     }
 }
 
-/// Returns OpenCode's resolved `rune-kit` token bundle for dark or light appearance,
-/// keeping `Dialog` surfaces aligned with the app's own `k.c.page` background.
+/// Zero-motion growth specification required by `El::virtual_rows_key_with`.
+pub const STILL_GROWTH: GrowthSpec = GrowthSpec {
+    spring: Spring::NONE,
+    edge: edge::NO_MASK,
+};
+
+/// Returns OpenCode's resolved `rune-kit` token bundle for dark or light appearance with all
+/// control, overlay, disclosure, hover, and press motion unconditionally disabled, keeping
+/// `Dialog` surfaces aligned with the app's own `k.c.page` background.
 pub fn kit(dark: bool) -> &'static Kit {
     static DARK: OnceLock<Kit> = OnceLock::new();
     static LIGHT: OnceLock<Kit> = OnceLock::new();
@@ -132,29 +139,17 @@ pub fn kit(dark: bool) -> &'static Kit {
     cell.get_or_init(|| {
         let base = rune_theme_opencode::kit(dark);
         let mut k = base.clone();
+        k.motion.control = Spring::NONE;
+        k.motion.overlay = Spring::NONE;
+        k.motion.disclosure = Spring::NONE;
+        k.motion.hover = Some((Anim::INSTANT, Anim::INSTANT));
+        k.motion.press = Some((Anim::INSTANT, Anim::INSTANT));
         k.metrics.dialog = Some(DialogMetrics {
             fill: Some(base.c.page),
             border_width: 0.5,
             border_color: Some(base.c.border_base),
             ..DialogMetrics::kit(base)
         });
-        k
-    })
-}
-
-/// Returns a statically cached `Kit` with all control/disclosure/hover/press motion disabled,
-/// used where step switches and controls must snap with zero transition movement.
-pub fn still_kit(base: &Kit) -> &'static Kit {
-    static DARK: OnceLock<Kit> = OnceLock::new();
-    static LIGHT: OnceLock<Kit> = OnceLock::new();
-    let cell = if base.dark { &DARK } else { &LIGHT };
-    cell.get_or_init(|| {
-        let mut k = kit(base.dark).clone();
-        k.motion.control = Spring::NONE;
-        k.motion.overlay = Spring::NONE;
-        k.motion.disclosure = Spring::NONE;
-        k.motion.hover = None;
-        k.motion.press = None;
         k
     })
 }
@@ -1209,7 +1204,6 @@ pub fn stepper_bar<S: 'static>(
                         k.c.border_muted
                     },
                 )
-                .motion(Spring::NONE)
                 .on_press(move |st: &mut S| cb(st, i))
                 .child(badge)
                 .child(
@@ -1276,7 +1270,7 @@ pub fn note_save_status_el<S: 'static>(
             .label("Saving…")
             .gap(5.0)
             .center_y()
-            .child(Loader::new().size(11.0).color(k.c.text_muted).build(k))
+            .child(status_dot(k.c.text_muted, 6.0))
             .child(
                 text("Saving…")
                     .font(k.ty.small_medium)

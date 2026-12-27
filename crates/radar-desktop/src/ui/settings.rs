@@ -12,7 +12,7 @@ use radar_core::{
 use rune::{El, ScrollSpec, TextEdit, Tx, col, el, icon, row, spacer, text};
 use rune_kit::{
     Badge, BadgeVariant, Button, ButtonVariant, ControlSize, Dialog, Divider, IconButton,
-    IconButtonVariant, Keybind, Kit, Loader, ScrollBar, SegmentedControl, Switch, TextInput,
+    IconButtonVariant, Keybind, Kit, ScrollBar, SegmentedControl, Switch, TextInput,
 };
 use rune_theme_opencode::icons as ic;
 
@@ -241,32 +241,20 @@ fn appearance_pane(s: &AppState, k: &Kit) -> El {
         .segment_key(1, "theme-light")
         .segment_key(2, "theme-dark")
         .fit()
-        .on_pick(|st: &mut AppState, i: usize, _: &mut Tx| {
+        .on_pick(|st: &mut AppState, i: usize, tx: &mut Tx| {
+            tx.settle();
             st.set_theme_mode(ThemeMode::from_index(i));
         })
         .build(theme_pill_k);
 
     group_card(
         k,
-        vec![
-            setting_row(
-                "Theme",
-                Some("Defaults to Auto following KDE Plasma"),
-                theme_seg,
-                k,
-            ),
-            setting_row(
-                "Reduce motion",
-                Some("Disable sidebar and modal spring animations"),
-                Switch::new(s.reduce_motion)
-                    .key("settings-reduce-motion")
-                    .label("Reduce motion")
-                    .hide_label()
-                    .on_toggle(|st: &mut AppState| st.reduce_motion = !st.reduce_motion)
-                    .build(k),
-                k,
-            ),
-        ],
+        vec![setting_row(
+            "Theme",
+            Some("Defaults to Auto following KDE Plasma"),
+            theme_seg,
+            k,
+        )],
     )
 }
 
@@ -400,8 +388,7 @@ fn notifications_pane(s: &AppState, k: &Kit) -> El {
     .disabled(sending_test)
     .on_press(|st: &mut AppState| st.send_test_notification());
     if sending_test {
-        test_btn_builder =
-            test_btn_builder.leading(Loader::new().size(11.0).color(k.c.text_muted).build(k));
+        test_btn_builder = test_btn_builder.leading(status_dot(k.c.text_muted, 6.0));
     }
     let test_btn = test_btn_builder.build(k).key("send-test-notification-btn");
 
@@ -546,7 +533,7 @@ fn radar_server_section(s: &AppState, k: &Kit) -> El {
             .control_size(ControlSize::Regular)
             .disabled(is_connecting)
             .leading(if is_connecting {
-                Loader::new().size(11.0).color(k.c.text_muted).build(k)
+                status_dot(k.c.text_muted, 6.0)
             } else {
                 el().size(0.0, 0.0).a11y_hidden()
             })
