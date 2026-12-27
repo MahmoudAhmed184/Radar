@@ -1,177 +1,212 @@
-> **Note:** This is the original v1 baseline specification. For current architecture, schema (`proposals` replacing `past_proposals`, `PRAGMA user_version = 11` on `DesktopStore`), UI naming (`Applications` / `Sent` / `Drafts`, `Settings → Server`, `Settings → Templates`, `Settings → Drafting`, `Propose`), `Cairo time`, and reconciled backlog decisions, [docs/adr/0001-backlog-reconciliation.md](adr/0001-backlog-reconciliation.md) is the superseding source of truth.
+# Radar architecture and specification
 
-## Problem Statement
+This document describes the current Radar codebase at `v0.5.0` plus the cleanup changes on `refactor/zero-overhead-cleanup`. For architectural decision history, see [docs/adr/0001-backlog-reconciliation.md](adr/0001-backlog-reconciliation.md). For setup and restore commands, see [README.md](../README.md). For fixture provenance, see [fixtures/README.md](../fixtures/README.md).
 
-As an independent freelancer targeting Arabic-region freelance marketplaces (Mostaql, Khamsat, Nafezly, and Kafiil), manually refreshing multiple platforms throughout the day is slow, distracting, and causes missed opportunities when high-value projects receive dozens of bids within minutes of posting. Existing desktop tools are often Electron-based and waste hundreds of megabytes of RAM and GPU memory in the background, while naive scrapers either burn money on cloud hosting, trigger Cloudflare/WAF bans from datacenter IPs, flood the user with irrelevant listings, or spam desktop notifications during sleep and deep-focus hours. I need a lightweight, near real-time personal monitoring system that runs continuously on free student infrastructure, filters out noise with deterministic precision, stays nearly invisible in system resources on CachyOS KDE Plasma, and preserves raw market history and schema foundations for future analytics and human-in-the-loop AI proposal assistance.
+## Workspace layout
 
-## Solution
+Radar is a single Rust 2024 Cargo workspace (`version = "0.5.0"`, `rust-version = "1.100"`, `resolver = "3"`) with four crates:
 
-Build a personal, two-part Rust system in a single shared Cargo workspace:
+- `crates/radar-core`: shared domain models, boundary traits (`HttpTransport`, `Clock`, `NotificationTraySink`), `WreqTransport`, optional `moli` browser fallback, four marketplace parsers, deterministic filter engine, Cairo time schedule helpers, scoring, prefill math, Gemini client, health report sanitizer, settings export and import types, tracking logic, and WebSocket bridge protocol types.
+- `crates/radar-storage`: SQLite WAL stores (`ServerStore`, `DesktopStore`), migrations, FTS5 trigram search, analytics aggregation, settings transfer, backup helpers, and cleanup queries.
+- `crates/radar-server`: headless Axum HTTP and SSE server with zero Rune dependencies.
+- `crates/radar-desktop`: native CachyOS KDE Plasma client on Rune, background sync and local scraping coordinator, loopback WebSocket bridge, and Secret Service and KWallet integration.
 
-1. **Always-On Scraper & Sync Server:** A single compiled Rust binary hosted on a free Azure for Students Linux VM that scrapes `mostaql.com/projects`, `khamsat.com/requests`, `nafezly.com/projects`, and `kafiil.com/projects` over plain TLS-fingerprinted HTTP every ~35 seconds (with randomized jitter) during a configurable 12-hour daily window. It stores every unseen job raw in SQLite (WAL mode) with a monotonic sequence ID and streams new jobs instantly to the desktop over a private Tailscale network via Server-Sent Events (SSE) with reconnect catch-up.
-2. **Ultra-Lean Native Desktop Client (CachyOS / KDE Plasma):** A native desktop app built on a pinned commit of `anomalyco/rune` that starts silently in the KDE Plasma system tray and releases its GPU device and window surfaces whenever closed to tray. It maintains a local SQLite copy for offline browsing, evaluates incoming jobs against named multi-profile deterministic filters (with Arabic/English normalization), respects independent quiet hours without post-quiet popup storms, alerts on scraper blocks with a one-click per-platform fallback to local residential-IP scraping, lets the user manage the server's schedule remotely over Tailscale, and reserves the local database tables needed for v2 analytics and `gemini-helium` assisted applying.
+Supporting directories:
 
-## User Stories
+- `extension/`: WXT Manifest V3 companion extension (`pnpm@12.30.1`, TypeScript, Vitest) targeting Chrome and Firefox.
+- `deploy/desktop/`: `dev.radar.desktop.desktop`, `hicolor` SVG and PNG icons (`16` through `512`), `generate-icons.sh`, and `install.sh`.
+- `deploy/systemd/`: `radar-server.service` and `radar-desktop.service`.
+- `.github/workflows/`: `ci.yml`, `build-server.yml`, and `release.yml`.
 
-### Job Monitoring & Real-Time Ingestion
+Workspace lints deny `unsafe_code`, `unused_must_use`, `await_holding_lock`, `await_holding_refcell_ref`, and `dbg_macro`, and warn on `todo`.
 
-1. As a freelancer, I want the server to monitor `mostaql.com/projects`, `khamsat.com/requests`, `nafezly.com/projects`, and `kafiil.com/projects` automatically, so that I do not have to manually refresh four websites to discover new work.
-2. As a freelancer, I want the server to check job listing pages every 30 to 45 seconds with randomized jitter, so that I receive near real-time alerts while avoiding fixed-interval bot detection patterns.
-3. As a freelancer, I want the scraper to send conditional HTTP headers (`ETag` and `If-Modified-Since`) on list requests, so that unchanged pages consume minimal bandwidth and reduce server load on target sites.
-4. As a freelancer, I want the scraper to perform two-stage fetching (fetching full project detail pages only for unseen platform and external ID pairs), so that it minimizes outbound requests and avoids triggering rate limits.
-5. As a freelancer, I want each job to be deduplicated by `(platform, external_id)` and inserted once by listing discovery (with explicit opt-in re-polling available only for tracked projects under issue #18 / ADR 0001), so that I never receive duplicate alerts or waste requests refreshing stale postings.
-6. As a freelancer, I want the server to discard raw HTML immediately after extracting structured job fields, so that disk usage stays small while preserving structured history indefinitely for future analytics.
-7. As a freelancer, I want the server to store every scraped job raw before any filtering is applied, so that I can refine filter rules later and analyze full market trends in v2 without data loss.
-8. As a freelancer, I want the server to only scrape during my configured 12-hour daily window in Cairo time, so that I stay within safe daily request volumes and monitor only when I am active.
+## Key dependencies and Cargo features
 
-### Synchronization, Connectivity & Security
+### Core, storage, and server
 
-9. As a freelancer, I want my desktop app to receive newly scraped jobs instantly over a persistent SSE connection from the server, so that the 35-second scraping latency is preserved end-to-end.
-10. As a freelancer, I want my desktop app to automatically fetch all missed jobs using my last synced monotonic sequence ID (`since_seq`) whenever it starts up or reconnects, so that jobs posted while my PC was off or offline are never lost.
-11. As a freelancer, I want all traffic between my CachyOS desktop and the Azure VM to travel exclusively over my private Tailscale tailnet with zero public inbound ports open on the VM, so that no unauthorized user can access my server or control endpoints without me managing domains or TLS certificates.
-12. As a freelancer, I want a local SQLite copy of all synced jobs on my desktop, so that browsing my inbox, testing filters, and reviewing job details work instantaneously even when offline.
+- `axum 0.8.9`: `http1`, `json`, `query`, `tokio` (no default features).
+- `tokio 1.55.0`: minimal per-crate features (no `full`). Both `radar-server` and `radar-desktop` run with 2 worker threads.
+- `wreq 0.16.5`: `cookies`, `gzip`, `brotli`, `deflate`, `json`, `stream`, `prefix-symbols` (`zstd` omitted).
+- `wreq-util 0.2.1`: `emulation`.
+- `scraper 0.29.0`: synchronous `html5ever` CSS parsing so non-`Send` DOM values never cross `.await`.
+- `rusqlite 0.44.0`: `bundled`, `cache` (no default features; `cache` enables `Connection::prepare_cached`).
+- `chrono 0.4.46`, `chrono-tz 0.10.4` (`Africa/Cairo`), `regex 1.13.2`, `url 2.5.9`, `rand 0.10.5`, `serde 1.0.230`, `serde_json 1.0.157`, `clap 4.6.10`, `thiserror 2`, `tracing 0.1.45`.
 
-### Filtering & Noise Reduction
+### Desktop UI stack
 
-13. As a freelancer, I want to create, edit, enable, and disable multiple named Filter Profiles, so that I can track distinct skill tracks or project types independently.
-14. As a freelancer, I want a job to trigger a match if it satisfies any active Filter Profile, so that separate profiles compose cleanly without requiring complex nested boolean expressions.
-15. As a freelancer, I want each Filter Profile to support platform toggles, include keywords (matching any or all), and exclude keywords, so that I can isolate relevant gigs and block spam or unwanted domains.
-16. As a freelancer, I want keyword matching to be case-insensitive and apply basic Arabic and English text normalization (such as hamza and character-variant normalization), so that spelling variations across Arabic dialects and mixed technical listings do not cause missed matches.
-17. As a freelancer, I want each Filter Profile to filter by category/skill tags, minimum and maximum budget, and maximum existing offers count, so that I only get notified about competitive, well-funded projects.
-18. As a freelancer, I want an "allow missing budget" option on budget filters, so that platforms without structured budget fields like Khamsat requests are not accidentally dropped when I set a budget floor.
-19. As a freelancer, I want to run a live dry-run preview of a Filter Profile against my locally stored jobs while editing it, so that I can immediately verify how noisy or strict a rule is before activating it.
+The workspace pins `anomalyco/rune` to commit `c0c6c65f1516458136389c8c93b66e73a67eea2a` with `default-features = false`:
 
-### Desktop Notifications, Quiet Hours & KDE Plasma Experience
+- `rune`: `a11y-tree`, `accessibility`, `autohint`, `cpu-boot`, `css-grid`, `dbus`, `desktop-shell`, `devtools`, `embedded-fonts`, `full-runtime`, `headless`, `icons`, `json`, `partial-damage`, `png`, `retained-paint`, `text-edit`, `text-full`, `text-selection`, `tt-hinting`, `uber-shaders`, `virtual-list`, `x11`. Unused `layer-effects`, `svg`, media, spellcheck, non-Linux backends, `wayland-csd`, web, and runtime `wgsl-compiler` stay disabled. `devtools` stays enabled for debug `--snap` and `--tree` runs.
+- `rune-kit`: `menu` and `shell-layout` at workspace level, plus `chart` and `table` in `radar-desktop`. `extra-widgets` is disabled.
+- `rune-theme-opencode`: `slim-web-icons`.
+- `rune-notify`: default features for desktop notification registration and click routing.
 
-20. As a freelancer on CachyOS KDE Plasma, I want matched jobs outside quiet hours to trigger native `org.freedesktop.Notifications` alerts, so that notifications integrate seamlessly with my desktop environment.
-21. As a freelancer, I want clicking a desktop notification to open the Rune desktop window directly to that job's detail pane, so that I can evaluate the project immediately without searching the inbox.
-22. As a freelancer, I want a one-click "Open in Browser" button in the job detail pane, so that I can jump straight to the live posting on the platform when I decide to bid.
-23. As a freelancer, I want to configure desktop Quiet Hours in Cairo time independently of the server's 12-hour scraping window, so that I can keep collecting jobs during sleep or deep work without being interrupted.
-24. As a freelancer, I want matched jobs arriving during Quiet Hours to save silently to my unread inbox and increment the system tray badge count without popping up notifications, so that I can review them calmly later.
-25. As a freelancer, I want ending Quiet Hours to never trigger a burst of backlogged desktop notifications, so that I am not hit by a popup storm when I return to work.
-26. As a freelancer, I want the desktop app to autostart silently into the KDE Plasma system tray at login via `systemd --user`, so that monitoring begins automatically without cluttering my workspace.
-27. As a freelancer obsessed with low resource usage, I want the desktop app to release its GPU device and window surfaces whenever I close or minimize it to the tray while keeping background sync and filtering active, so that idle CPU RAM stays minimal and idle GPU VRAM drops to zero.
+Release profile sets `opt-level = "s"`, `lto = "thin"`, `strip = "symbols"`, `panic = "abort"`, and `codegen-units = 4`. Large Rune crates raise `codegen-units`, and compute leaf crates (`rune-cpu-boot`, `rune-motion`, `rune-paint`, `rune-layout`, `rune-shape`, `rune-svg`) use `opt-level = 3`.
 
-### Inbox Management
+## Scraping pipeline and anti-bot handling
 
-28. As a freelancer, I want an Inbox view showing a list of jobs alongside a detail pane, so that I can triage opportunities rapidly in one place.
-29. As a freelancer, I want to mark jobs as `Unread`, `Saved`, `Applied`, or `Dismissed`, so that I can track my application pipeline and clear processed leads out of my active queue.
-30. As a freelancer, I want the system tray icon badge to reflect my current unread matched jobs count, so that I can tell at a glance whether new leads are waiting.
+| Platform | Listing URL |
+| --- | --- |
+| Mostaql | `https://mostaql.com/projects` |
+| Khamsat | `https://khamsat.com/requests` |
+| Nafezly | `https://nafezly.com/projects` |
+| Kafiil | `https://kafiil.com/projects` |
 
-### Scraper Health, Anti-Bot Resilience & Remote Control
+Key pipeline rules:
 
-31. As a freelancer, I want each freelance platform's scraping logic isolated in its own parser module behind a browser-impersonating TLS/HTTP2 client, so that markup changes or anti-bot friction on one site do not break the others.
-32. As a freelancer, I want the scraper to automatically back off exponentially whenever a platform returns HTTP 403 or 429, so that temporary rate limits cool down instead of escalating into a hard IP ban.
-33. As a freelancer, I want a dedicated "Scraper Health Warning" desktop notification whenever any platform hits three consecutive HTTP 403/429 blocks or three consecutive zero-result parses, so that I immediately know when a site blocked my VM IP or changed its HTML layout.
-34. As a freelancer, I want a per-platform fallback toggle in Settings & Health that switches scraping for a blocked platform from the Azure server to my local CachyOS machine, so that I can immediately bypass datacenter IP blocks using my residential IP.
-35. As a freelancer, I want to view scraper health status, pause or resume server scraping, and edit the server's 12-hour scraping schedule directly from the Rune Settings & Health view over Tailscale, so that I never need to SSH into the VM for routine adjustments.
+- Each marketplace has an isolated parser implementing `PlatformParser` in `crates/radar-core/src/platforms/`.
+- Active platforms poll every 30 to 45 seconds (jittered) during a configurable 12-hour daily window in Cairo time (`chrono_tz::Africa::Cairo`), sending `ETag` and `If-Modified-Since` headers.
+- Stage 2 fetches detail pages only for unseen `(platform, external_id)` pairs and discards raw HTML immediately after parsing.
+- `WreqTransport::chrome_default()` uses `Profile::Chrome149` with automatic `deflate, gzip, br` decompression, redirects, and a shared cookie jar. Internal `import_netscape_cookies_into` loads cookies returned by the optional on-demand `moli` browser fallback (`BrowserFallback::from_env()`), coordinated through `PriorityGate`.
+- Anti-bot and soft-404 marker checks run as single-pass compiled regexes. HTTP `403`, `429`, and `202`, `x-amzn-waf-action`, `cf-mitigated`, and challenge markers trigger per-platform exponential backoff without stalling healthy platforms.
+- Three consecutive HTTP blocks or three consecutive zero-result parses emit a health warning. Coverage-gap checks detect outage gaps and zero-overlap listing polls, exportable as sanitized JSON health reports.
+- `MonitoringMode` has two values: `Radar` (UI label **Remote**) and `Local` (runs the shared scraper loop from the desktop residential IP).
+- Explicit opt-in live tracking (`tracked_jobs`, up to 25 active items) and manual **Refresh details** re-poll selected projects with cooldowns and non-destructive field merging (`merge_detail_non_destructive`).
 
-### Infrastructure, Cost Control & V2 Readiness
+## Storage schema
 
-36. As a student developer, I want the server deployed as a single off-VM-compiled `x86_64` binary on an Azure for Students Linux VM with explicit outbound IPv4 egress and a $50 budget alert, so that it runs reliably within my free student benefits without unexpected bills or VM out-of-memory build crashes.
-37. As a freelancer planning for v2 AI-assisted bidding, I want v1's local SQLite database to already include tables for past proposals, default generic templates, custom system prompts, and drafts—and to use KWallet (Linux Secret Service) for sensitive credentials—so that v2 can plug in `gemini-helium` Free Tier drafting and companion-extension form injection cleanly without breaking migrations or storing secrets in plaintext.
+Both SQLite stores open in WAL mode with `synchronous = NORMAL`, `foreign_keys = ON`, `busy_timeout = 5000`, `temp_store = MEMORY`, `cache_size = -2000`, `auto_vacuum = INCREMENTAL` on newly created databases, and a prepared statement cache capacity of `96`. All stored timestamps use UTC `YYYY-MM-DDTHH:MM:SSZ`. `jobs.posted_at` remains nullable when unparseable. Analytics uses an isolated fixed `UTC+2` helper.
 
-## Implementation Decisions
+### `ServerStore` (`PRAGMA user_version = 5`)
 
-### Workspace & Technology Stack
+Tables:
 
-- **Single Shared Cargo Workspace:** Organize the project as one Rust workspace containing shared domain/parsing/filtering crates, the server binary crate, and the desktop binary crate so data types, platform parsers, text normalization, and filter logic are shared with zero drift.
-- **Server Runtime & Dependencies:** Build the server with `axum` (0.8.9), `tokio`, `wreq` (0.16.3) + `wreq-util` (BoringSSL TLS, JA3/JA4, HTTP/2 browser emulation, and HTTP/1 header casing), `scraper` (0.29.0, `html5ever`-based CSS selectors), and `rusqlite` (0.44.0, bundled SQLite in WAL mode). Because `scraper::Html` is not `Send`, parse HTML into owned Rust domain structs immediately within synchronous scope before crossing async task boundaries.
-- **Desktop Runtime & Dependencies:** Build the desktop client on a pinned `dev` commit of `anomalyco/rune` targeting CachyOS on KDE Plasma (English UI in v1; future Arabic RTL support leverages Rune's Parley text layout). Use `rusqlite` (bundled SQLite in WAL mode) locally and Linux Secret Service (KWallet) for secret storage.
+- `jobs`: raw scraped listings with monotonic `seq_id`, unique `(platform, external_id)`, contract metadata (`project_type`, `renew_every`, `renew_raw`, `budget_raw`, `duration_days`, `duration_raw`, `project_status`, `client_metrics_json`), and Stage 2 detail tracking (`detail_status`, `detail_fetched_at`, `detail_last_attempt_at`, `detail_error`).
+- `server_config`: Cairo scrape window, global pause flag, and enabled platforms.
+- `platform_health`: per-platform status, failure counters, backoff timestamp, `ETag` and `Last-Modified` headers, `last_new_job_at`, `coverage_warning_json`, and `last_listing_ids_json`.
+- `tracked_jobs`, `tracked_events`, `tracked_meta`: live tracking state and append-only event log.
 
-### Scraping Pipeline & Anti-Bot Contract
+Migration history: `v0 -> v1` creates core tables; `v1 -> v2` adds contract, duration, status, and client metrics columns; `v2 -> v3` adds detail refresh columns; `v3 -> v4` adds coverage warning columns; `v4 -> v5` adds tracking tables.
 
-- **Target Endpoints:**
-  - Mostaql: `mostaql.com/projects`
-  - Khamsat: `khamsat.com/requests` (service requests page only, not the service catalog)
-  - Nafezly: `nafezly.com/projects`
-  - Kafiil: `kafiil.com/projects`
-- **Per-Platform Isolation:** Each target platform implements a common parser interface isolated into its own module, mapping platform-specific markup into a unified job schema with optional structured fields (budget, currency, skills/tags, category, offers count) so platforms without structured budgets (such as Khamsat) normalize cleanly.
-- **Two-Stage HTTP-Only Fetch:** Poll each active platform's list endpoint on a randomized 30 to 45 second jitter interval (~35s average) during the active 12-hour Cairo time window using `ETag` / `If-Modified-Since`. Only fetch individual detail pages for `(platform, external_id)` pairs not already present in SQLite. Discard raw HTML immediately after parsing.
-- **Immutability & Retention:** Deduplicate strictly by `(platform, external_id)`. Listing discovery never re-polls existing listings; explicit opt-in tracked-project monitoring and manual detail refresh are governed by [ADR 0001](adr/0001-backlog-reconciliation.md) and issues `#18` / `#29`. Retain all parsed job records indefinitely (~20–50 MB/year expected) to power v2 analytics.
-- **Health Tracking & Exponential Backoff:** Track consecutive failures per platform. On HTTP 403 or 429, apply exponential backoff per platform without stalling healthy platforms. Emit a structured health-warning event after 3 consecutive HTTP 403/429 responses or 3 consecutive zero-parsed-job responses.
-- **Local Residential-IP Fallback:** Because the scraping and parsing modules live in shared workspace crates, the desktop binary can execute the same scraper loop locally for any platform toggled to local fallback mode in Settings & Health, automatically pausing server scraping for that platform over the control API while local mode is active.
+### `DesktopStore` (`PRAGMA user_version = 20`)
 
-### Storage Schema & Sync Contract
+Tables:
 
-- **Server SQLite (WAL Mode):**
-  - Stores raw parsed jobs with a monotonic integer `seq_id`, unique constraint on `(platform, external_id)`, platform, title, description, URL, optional budget min/max/currency, category, skills/tags, offers count, posted timestamp, and scraped timestamp.
-  - Stores server scraper configuration (12-hour Cairo time start/end window, global pause state, per-platform enabled/disabled state) and per-platform health telemetry (last success, last HTTP status, consecutive failure/zero-parse counts, active backoff until timestamp).
-- **Local Desktop SQLite (WAL Mode):**
-  - Mirrors synced jobs along with the local `last_synced_seq_id` cursor and per-job user triage state (`Unread`, `Saved`, `Applied`, `Dismissed`) plus matched filter profile IDs.
-  - Stores named Filter Profiles, desktop Quiet Hours configuration, and per-platform local fallback preferences.
-  - Reserves v2 schema tables in v1 migrations: `past_proposals`, `default_templates`, `system_prompts`, and `drafts`.
-- **Private Sync & Control API (Tailscale-Only):**
-  - Bind the Axum HTTP server exclusively to the VM's Tailscale interface IP (no public bind, no reverse proxy, no public TLS management).
-  - **Catch-up Endpoint:** `GET /jobs?since_seq={N}` returns ordered jobs with `seq_id > N` so the client catches up reliably after startup or disconnect.
-  - **Real-Time Stream:** `GET /events` (SSE) pushes newly inserted job events and scraper health-warning/status events in real time; client initiates catch-up first and deduplicates any overlap by `seq_id` when subscribing.
-  - **Control & Health Endpoints:** Authenticated implicitly by Tailscale ACLs/network boundary; expose endpoints to inspect per-platform health status, update the 12-hour Cairo time scraping window, toggle global pause/resume, and enable/disable individual platforms on the server (used when switching a platform to local desktop fallback).
+- Core archive and sync: `jobs` (adds independent triage flags, `notes`, and `search_text_norm`), `jobs_fts` (external-content FTS5 trigram table synced by `jobs_fts_ai`, `jobs_fts_au`, and `jobs_fts_ad` triggers), `sync_state`, `filter_profiles` (includes `categories_json`, `allow_missing_category`, `project_type_filter`), `quiet_hours_config`, `platform_preferences`, `local_scraper_state`, `tracked_jobs`, and `tracked_events`.
+- Proposals, templates, and drafting: `proposals`, `proposal_sync_state`, `prompt_templates`, `default_templates`, `system_prompts`, `drafts` (stores `style_example_ids_json`), `ai_settings` (includes `gemini_base_url`), `prefill_settings` (`price_position_pct`, `extra_days`), and `freelancer_personas` (UUID v4 `id`).
+- Scoring: `client_profiles_cache`, `freelancer_profile`, `apply_policies`, `apply_decisions`, and `apply_audit_log`.
 
-### Filtering, Quiet Hours & Desktop Lifecycle
+Notable migration milestones:
 
-- **Deterministic Local Filtering:** Evaluate incoming jobs locally against all active named Filter Profiles (logical OR across profiles). Each profile supports: platform whitelist, include keywords (configurable ANY/ALL mode), exclude keywords, case-insensitive matching with basic Arabic/English normalization (stripping diacritics, unifying alef/hamza/teh marbuta/alef maksura forms, and normalizing whitespace), category/skill tags, min/max budget bounds with an `allow_missing_budget` flag, and max existing offers count.
-- **Dry-Run Testing:** Evaluating a draft Filter Profile runs the exact same deterministic filter engine against the local SQLite job archive and returns match counts and sample matched rows without modifying job states or triggering notifications.
-- **Quiet Hours Isolation:** Desktop Quiet Hours (configured in Cairo time, supporting overnight ranges such as 23:00–07:00) gate only notification dispatch. Matched jobs arriving during quiet hours are still inserted into local SQLite as `Unread` and increment the tray unread badge, and are marked so that exiting quiet hours never replays suppressed popups.
-- **Rune Zero-GPU Tray Architecture:** Enable Rune's `App::keep_running()` and `App::release_gpu_when_closed()` lifecycle hooks so closing the window destroys the GPU context and window surfaces while keeping the async background Tokio runtime (SSE client, optional local fallback scraper, filter engine, tray badge updater, and notification dispatcher) alive.
-- **KDE Plasma Integration:**
-  - Autostart via a `systemd --user` service launching the desktop app minimized directly into the tray (zero GPU initialized at boot).
-  - System tray managed via Rune's `Tray::new` (`StatusNotifierItem`) displaying unread badge count and quick actions (Open Inbox, Pause/Resume Alerts, Quit).
-  - Desktop notifications dispatched via `org.freedesktop.Notifications`; notification click action signals the running daemon to recreate the Rune window directly on the clicked job's detail pane.
-- **V1 Rune UI Scope (Exactly 3 Views):**
-  1. **Inbox:** Filterable job list (All / Matched / Unread / Saved / Applied / Dismissed), detail pane with full description/metadata, status action buttons, and one-click "Open in Browser".
-  2. **Filters:** CRUD interface for named Filter Profiles with instant dry-run preview against locally stored jobs.
-  3. **Settings & Health:** Quiet hours schedule, per-platform health indicators (status, last check, consecutive errors), per-platform local fallback toggles, and remote server controls (12-hour Cairo time schedule editor and global pause/resume).
+- `v1 -> v2`: adds `proposals`, `proposal_sync_state`, `prompt_templates`, `ai_settings`, and drops legacy `past_proposals`.
+- `v2 -> v3`: adds Gemini thinking level, temperature toggle, max tokens toggle, and `gemini-helium` with `8192` token defaults.
+- `v3 -> v4`: splits `local_fallback_config` into `platform_preferences` and mode-scoped `local_scraper_state`.
+- `v4 -> v5`: adds contract, duration, status, client metrics columns, `project_type_filter`, and effective-posted index.
+- `v5 -> v6`: creates `jobs_fts` and triggers.
+- `v6 -> v7`: adds Stage 2 detail tracking columns.
+- `v7 -> v8`: ensures coverage warning columns exist on `local_scraper_state`.
+- `v8 -> v9`: creates desktop `tracked_jobs` and `tracked_events`.
+- `v9 -> v10`: adds `jobs.notes` and merges linked `proposals.notes` into `jobs.notes`.
+- `v10 -> v11`: adds `default_templates.is_default` and `normalized_category`.
+- `v11 -> v12`: creates `prefill_settings` (originally `quick_apply_settings`).
+- `v12 -> v13`: renames `quick_apply_settings` to `prefill_settings` and updates `execution_mode`.
+- `v13 -> v14`: adds `system_prompts` unique indexes.
+- `v14 -> v15`: renames `drafts.past_proposal_ids_json` to `style_example_ids_json`.
+- `v15 -> v16`: creates `freelancer_personas`.
+- `v16 -> v17`: creates scoring tables (`client_profiles_cache`, `freelancer_profile`, `apply_policies`, `apply_decisions`, `apply_audit_log`).
+- `v17 -> v18`: adds `ai_settings.gemini_base_url` (`migrate_v17_to_v18` in `crates/radar-storage/src/proposal_store.rs`). No consent table is created.
+- `v18 -> v19`: drops legacy `sync_state.signalr_server_url` and remaps legacy `signalr` rows to `radar` and `server`.
+- `v19 -> v20`: adds `idx_proposals_job_id`, `idx_drafts_job_id`, `idx_drafts_platform_status_updated`, `idx_jobs_scraped_at`, `idx_jobs_visible_posted`, and `idx_jobs_noncanonical_ts`.
 
-### Hosting, Networking & Deployment
+`DesktopStore` no longer exposes `get_proposal`, `create_proposal`, `link_proposal_to_job`, or `delete_proposal`. `Sent` applications come exclusively from automated `auth_fetch` sync.
 
-- **Azure for Students Provisioning:** Deploy on an `x86_64` Linux **B2ats v2** VM (preferred if student region quota allows) or **B1s** VM (750 free hours/month for 12 months, $100/year renewable student credit, no credit card).
-- **Explicit Outbound Networking:** Because Azure retired default outbound internet access for new VNets after March 31, 2026, attach one Standard Public IPv4 (~$0.005/hour, ~$3.65/month covered by student credit) strictly for outbound scraping egress. Configure the Azure NSG to **deny all inbound traffic**; access the VM solely through Tailscale.
-- **Cost Guardrail:** Configure an Azure Cost Management budget alert at $50.
-- **Off-VM Build & Deploy:** Compile the `x86_64` Linux release server binary off the VM (via GitHub Actions free minutes or local CachyOS cross/container build matching the VM target) to avoid OOM crashes compiling Rust and BoringSSL on 1 GB RAM. Deploy the single binary over Tailscale via `scp` and restart its `systemd` unit.
+## Server HTTP and SSE API
 
-## Testing Decisions
+`radar-server` binds only to a Tailscale IP (`100.64.0.0/10` or `fd7a:115c:a1e0::/48`). It reads `--bind-ip` (`RADAR_BIND_IP`, auto-detected via `tailscale ip -4` when omitted), `--port` (`RADAR_PORT`, default `8787`), and `--db` (`RADAR_DB_PATH`, default `/var/lib/radar/server.db`).
 
-### What Makes a Good Test
+Routes exposed by `build_router`:
 
-- Tests must verify **external behavior and contracts only**, never private helper methods, internal data structures, or implementation details.
-- Prefer real components (real SQLite WAL databases, real Axum router/SSE streams, real `scraper` HTML parsing against saved real-world HTML snapshots, real deterministic filter engine) over mocks.
-- Minimize test seams across the codebase to the smallest set of true external I/O boundaries.
+| Method and path | Purpose |
+| --- | --- |
+| `GET /jobs` | Catch-up query (`since_seq`, `limit`). |
+| `POST /jobs/{platform}/{external_id}/refresh-detail` | On-demand Stage 2 detail refresh with cooldowns. |
+| `GET /tracked` | List tracked projects. |
+| `GET /tracked/events` | Catch-up stream for tracked project changes. |
+| `PUT /tracked/{platform}/{external_id}` | Start tracking a project (`409 Conflict` over the 25-item cap). |
+| `DELETE /tracked/{platform}/{external_id}` | Stop tracking a project. |
+| `POST /tracked/{platform}/{external_id}/check` | Trigger an immediate tracked project check. |
+| `GET /events` | SSE stream of new jobs, health updates, and tracking events. |
+| `GET /health` | Per-platform scraper health and schedule snapshot. |
+| `POST /health/{platform}/acknowledge-gap` | Clear an acknowledged coverage-gap warning. |
+| `PUT /config/schedule` | Update the 12-hour Cairo scrape window. |
+| `POST /control/pause` | Pause server scraping globally. |
+| `POST /control/resume` | Resume server scraping globally. |
+| `PUT /control/platforms/{platform}` | Enable or disable scraping for one platform on the server. |
+| `POST /backup/export` | Stream a consistent offline `VACUUM INTO` SQLite backup. |
 
-### Proposed High-Level Testing Seams (3 Seams Total)
+## Desktop client and UI
 
-Because this is a greenfield project with no existing seams or prior art, introduce exactly **three** top-level boundary seams:
+`radar-desktop` uses `APP_ID = dev.radar.desktop`, single-instance enforcement, `Titlebar::new(38.0).own_frame(true)`, and `--minimized` startup via `deploy/systemd/radar-desktop.service`. Environment overrides are `RADAR_DB_PATH` and `RADAR_SERVER_URL`.
 
-1. **Outbound HTTP Transport Seam:** A single trait boundary wrapping `wreq` HTTP fetches (taking request URL + conditional headers, returning HTTP status, response headers, and body). Injecting recorded HTML fixtures from Mostaql, Khamsat, Nafezly, and Kafiil plus simulated HTTP `304`, `403`, and `429` responses lets integration tests drive the entire scraping pipeline—two-stage list/detail fetching, parsing, deduplication, raw HTML disposal, SQLite persistence, exponential backoff, and 3-failure health warning emission—without touching live websites.
-2. **Clock Seam:** A single injected time source used by the 12-hour Cairo time scrape window scheduler, jitter/backoff calculations, and desktop Quiet Hours gate. Controlling the clock makes overnight quiet-hours transitions, post-quiet-hours non-replay guarantees, active scrape window boundaries, and exponential backoff windows 100% deterministic and instantaneous to test.
-3. **OS Notification & Tray Sink Seam:** A single trait boundary on the desktop background engine wrapping `org.freedesktop.Notifications` dispatch and `StatusNotifierItem` badge updates. Pairing a real in-process Axum test server (backed by a temporary SQLite WAL database) with the real desktop sync/filter engine and this recording sink lets one high-level integration test verify the full end-to-end flow: HTML scrape -> server SQLite -> SSE push & `since_seq` reconnect catch-up -> local SQLite -> multi-profile filtering -> quiet-hours gating -> exact notification dispatch or silent unread badge increment.
+Runtime lifecycle and performance:
 
-### Modules to Test
+- `App::keep_running()` and `App::release_gpu_when_closed()` drop the GPU context when closed to the tray while keeping background sync, filtering, optional local scraping, tray badge updates, and notifications active.
+- Background updates use domain-scoped wakes, windowless deferral, and reactive idle loops.
+- `SecretStore` wraps KWallet and Secret Service off UI paths using slots `dev.radar.desktop.gemini-helium` and `dev.radar.desktop.radar-bridge-token`.
+- Lists in **Inbox**, **Applications**, and **Drafts** are virtualized. `Kit` and tray icons are cached, collapsed inspector panels skip layout, and filter popovers build lazily.
+- The **Filter Profile** wizard keys steps as `ff-scope-body`, `ff-keywords-body`, and `ff-limits-body`, and uses `Spring::NONE` with cached `still_kit`. Sidebar **Sources** rows avoid spring lag.
 
-- **Platform Parsers & Scraper Engine:** Tested through the Outbound HTTP Transport and Clock seams against realistic HTML fixtures (including missing budgets on Khamsat, malformed Arabic HTML, `304 Not Modified`, duplicate `(platform, external_id)` handling, 3x `403`/`429` backoff + health alert, and 3x zero-result parse alert).
-- **Server HTTP/SSE & Control API:** Tested directly against the real Axum application with a temporary SQLite WAL database (`GET /jobs?since_seq=N`, live SSE streaming, schedule updates, global pause, and per-platform toggle).
-- **Filter Engine & Text Normalization:** Tested via public profile evaluation and dry-run APIs covering Arabic/English normalization, ANY/ALL includes, excludes, budget bounds with and without `allow_missing_budget`, max offers count, and multi-profile OR composition.
-- **Desktop Sync, Local Fallback & Quiet Hours Engine:** Tested end-to-end against the real test server using the Clock and OS Notification/Tray Sink seams (covering disconnect/reconnect catch-up without duplicates, quiet-hours suppression with no popup storm on exit, and switching a platform to local scraping fallback).
-- **Manual Verification Boundary (Not Unit-Mocked):** Thin Rune UI rendering, `App::release_gpu_when_closed()` VRAM drop verification, KWallet Secret Service storage, `systemd --user` autostart, and KDE Plasma tray/notification click activation are verified manually on CachyOS KDE Plasma.
+### Views and navigation
 
-### Prior Art
+Sidebar views (6):
 
-- None — this is a greenfield Cargo workspace; the tests defined here establish the project's testing conventions.
+- **Inbox**: Split Inspector job feed with FTS5 search, multi-select filters, deferred arrival banner, **Propose**, **Prefill**, **Track**, **Refresh details**, and note popover.
+- **Bookmarked**: Saved jobs sharing the Split Inspector and note popover.
+- **Notes**: Auto-saving editor backed by `jobs.notes` and unlinked `proposals.notes` (`600 ms` debounce, immediate flush on blur, selection change, `Ctrl+Enter`, and quit).
+- **Applications**: **Sent** (auto-detected proposals, quota strip, local outcome and pinning) and **Drafts** (auto-saved composer drafts, ranked review queue, **Prefill**, **Delete**).
+- **Tracked**: **Active** (capped at 25) and **Stopped** tabs with a vertical change-history timeline.
+- **Analytics**: Tabbed deck with **Overview**, **Market**, and **Profiles** tabs on an isolated `UTC+2` clock helper.
 
-## Out of Scope
+The sidebar also contains **Filters** with multi-select **Sources** rows and a 3-step **Filter Profile** wizard dialog (**Scope**, **Keywords**, **Limits & Review**) with live match preview.
 
-- **Unattended Auto-Apply:** Automatically submitting proposals without explicit human approval is permanently excluded due to platform ToS violations, account ban risk, wasted bidding credits, and heavy browser automation overhead.
-- **V2 Assisted Apply Implementation:** *(Historically out of scope for v1; now implemented across `v0.4.0` + `#14` + `#19` — see [ADR 0001](adr/0001-backlog-reconciliation.md).)* Calling the `gemini-helium` API to draft proposals from proposals/templates/system prompts and building the Manifest V3 companion browser extension to pre-fill platform forms for manual submission.
-- **V2 Analytics Dashboard:** Charts, market trends, budget distributions, and bid-volume analytics UI are deferred to v2 (v1 only collects and retains the raw structured job history).
-- **Additional Freelance Platforms:** Upwork and any platforms beyond Mostaql, Khamsat, Nafezly, and Kafiil are out of scope for v1.
-- **Re-Polling Existing Jobs:** Automatic discovery re-polling of all listings remains out of scope. Explicit opt-in Track Project monitoring (`#18`) and manual Stage 2 Refresh details (`#29`) are implemented per [ADR 0001](adr/0001-backlog-reconciliation.md).
-- **Arabic RTL UI Localization:** V1 desktop UI is English-only (though job content and filter normalization handle Arabic text); full Arabic RTL UI localization is deferred to a future release.
-- **Non-CachyOS / Non-KDE Desktop Targets:** Windows, macOS, GNOME Wayland, and other window managers are out of scope for v1.
-- **Headless Browser Scraping:** Playwright, Puppeteer, or embedded Chromium scraping is excluded to preserve minimal memory footprint and avoid heavy server dependencies.
-- **Public Internet Exposure:** Public HTTP listeners, custom domains, reverse proxies, and Let's Encrypt TLS automation are excluded in favor of Tailscale-only access.
+### Settings tabs
 
-## Further Notes
+The modal **Settings** dialog has 8 tabs organized in 4 groups:
 
-- **Triage Label:** Apply `ready-for-agent` when publishing this specification to the project issue tracker.
-- **Rune Pre-Release Pinning:** Because `anomalyco/rune` (open-sourced December 17, 2026) is pre-release with no tagged releases, pin an exact verified `dev` git commit in the Cargo workspace and upgrade deliberately to insulate against API churn.
-- **Gemini Helium Free Tier Privacy (V2 Planning):** When implementing v2 assisted apply on the `gemini-helium` API Free Tier, keep confidential client NDAs, private credentials, or sensitive personal data out of prompts and templates, as Google's Free Tier terms permit prompts and responses to be used to improve Google products.
-- **Azure Student Lifecycle:** Monitor the $50 Azure Cost Management alert and track the 12-month free B-series VM window and annual student credit renewal; standard outbound IPv4 charges (~$3.65/month) draw from the $100/year student credit rather than free VM hours.
+- General: **Appearance** (theme mode and motion), **Notifications** (per-platform alert mute, Cairo quiet hours, delivery controls, test notification).
+- Data and scraping: **Sources** (per-platform enable toggles, health status, **Copy health report**), **Server** (`Remote` or `Local` mode, Tailscale URL, Cairo scrape window, pause and resume controls, local residential IP controls), **Storage** (local DB info, settings JSON export and import, desktop backup, **Export server backup**, history cleanup).
+- Connections: **Connections** (default drafting mode, Gemini API key, model, custom base URL, thinking level, temperature, max output tokens, Test Connection, and loopback WebSocket bridge settings).
+- Workflow: **Prompts** (prompt templates, system prompts, freelancer personas), **Prefill** (static templates, pricing position %, extra days, scoring policy, client screening, workload limits, safety limits, job preferences, Mostaql bid quota, decision history).
+
+### Keyboard shortcuts
+
+Global shortcuts: `Command+K` (command palette), `Command+,` (**Settings**), `Command+N` (new filter profile), `Command+W` (flush notes and close window to tray), `Command+Q` (quit), and Rune's sidebar toggle.
+
+Single-key shortcuts (blocked when menus, modals, dialogs, or text inputs are active): `J` and `K` (move selection), `B` (bookmark), `T` (track), `O` (open in browser), `A` (trigger **Prefill**), `N` (toggle note popover), and `Escape` (dismiss topmost overlay).
+
+### Loopback WebSocket bridge and extension
+
+`radar-desktop` hosts `ws://127.0.0.1:8788` (`protocol_version: 1`) with bearer token auth within `2s`, origin pinning for `chrome-extension://` and `moz-extension://`, `20s` keepalive pings, close codes `4001` (displaced) and `4002` (auth failed), and three commands: `ai_generate` (with `launched_tab` and `CloseLaunchedTab`), `auth_fetch`, and `autofill_proposal`.
+
+Read-only HTTPS GET `auth_fetch` allowlists match in both `crates/radar-core/src/bridge_protocol.rs` and `extension/src/entities/marketplace/hosts.ts`:
+
+- `mostaql.com`: `/`, `/dashboard/bids`, `/project/`, `/projects`, `/u/`
+- `khamsat.com`: `/user/`, `/requests`
+- `nafezly.com`: `/`, `/project/`, `/projects`, `/u/`, `/my/`, `/deals/`
+- `kafiil.com`: `/u/`, `/user/`, `/project/`, `/projects`
+
+The root `"/"` entry matches only the exact root path. Embedded credentials, explicit ports, fragments, and path traversal sequences are rejected.
+
+## Testing and snapshot verification
+
+Integration tests use real SQLite WAL databases, the real Axum router and SSE stream, recorded fixtures, and the real filter engine across three boundary seams:
+
+1. `HttpTransport`: injects recorded HTML and JSON plus simulated `202`, `304`, `403`, and `429` responses offline.
+2. `Clock`: drives Cairo scrape windows, jitter, backoff, and overnight quiet hours deterministically.
+3. `NotificationTraySink`: records desktop notifications, **Prefill** actions, and tray badge updates.
+
+CI runs:
+
+- Hygiene: `cargo fmt --all --check`, fixture `<script>` check on `.html` files, systemd unit checks, `cargo tree --locked -p radar-server` Rune-free check, `desktop-file-validate`, SVG and PNG icon parity checks, and an isolated `install.sh` smoke test.
+- Server suite: `cargo clippy --locked -p radar-core -p radar-storage -p radar-server --all-targets --no-deps -- -D warnings` and `cargo nextest run --profile ci --locked -p radar-core -p radar-storage -p radar-server --no-fail-fast`.
+- Coverage: `cargo llvm-cov nextest --profile ci --locked -p radar-core -p radar-storage -p radar-server --lcov --output-path lcov.info`.
+- Desktop suite: `cargo clippy --locked -p radar-desktop --all-targets --no-deps -- -D warnings`, `cargo nextest run --profile ci --locked --no-fail-fast -p radar-desktop`, and headless PNG plus JSON element-tree checks via `--snap`, `--tree`, `--scene`, `--settle`, and `--size 1280x800` across scenes including `inbox`, `settings`, `settings-sources`, `settings-storage`, `settings-connections`, `settings-prompts`, `settings-prefill`, `prefill-preview`, `filter-form`, `cmd-palette`, `composer`, `applications`, and `applications-drafts`.
+- Extension suite: `pnpm install --frozen-lockfile`, `pnpm run typecheck`, `pnpm test`, `pnpm run build`, and `pnpm run build:firefox`.
+
+Manual checks on CachyOS KDE Plasma cover GPU VRAM drop on close, KWallet round-trips, `systemd --user` autostart, and live notification click routing.
+
+## Deployment and scope boundaries
+
+- Off-VM `x86_64-unknown-linux-gnu` release builds run in `.github/workflows/build-server.yml` and `.github/workflows/release.yml` so BoringSSL and Rust do not OOM a 1 GB VM.
+- Target host is an Azure for Students B2ats v2 or B1s Linux VM with a deny-all inbound NSG, one Standard Public IPv4 for outbound scraping egress, Tailscale-only access, and a $50 budget alert.
+- Permanent and current exclusions: unattended auto-apply, Playwright, Puppeteer, embedded Chromium, automatic discovery re-polling of all listings, platforms beyond the four listed above, public internet exposure, Arabic RTL UI localization, and non-CachyOS or non-KDE desktop targets.

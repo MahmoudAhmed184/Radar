@@ -1,28 +1,66 @@
-# HTML Fixtures & Live Probe Results (Dec 22, 2026)
+# Fixtures and live probe results
 
-Every platform was probed with a single plain HTTP GET using `wreq 0.16.5` + `wreq-util 0.2.1` (`Profile::Chrome136` TLS/JA3/JA4 + HTTP/2 emulation, no headless browser, no challenge solving):
+This directory stores 20 offline fixtures (`1,388` lines total, excluding this file) used by `radar-core`, `radar-server`, and `radar-desktop` tests.
+
+Regenerate the file list and count:
+
+```sh
+find fixtures -type f ! -name README.md | sort
+find fixtures -type f ! -name README.md | wc -l
+```
+
+## Live probe results (Dec 22, 2026)
+
+On Dec 22, 2026, each marketplace was probed with a single plain HTTP GET using `wreq 0.16.5` and `wreq-util 0.2.1` (`Profile::Chrome136`, no headless browser, no challenge solving). Current `WreqTransport::chrome_default()` and `probe_live` use `Profile::Chrome149`:
 
 ```sh
 cargo run -p radar-core --example probe_live
 ```
 
-## Live Probe Outcomes
-
-| Platform | Endpoint | Status | Server / WAF Header | Bytes | Result |
+| Platform | Endpoint | Status | Server or WAF header | Bytes | Result |
 | --- | --- | --- | --- | --- | --- |
-| **Mostaql** | `https://mostaql.com/projects` | `202` | `server: awselb/2.0`, `x-amzn-waf-action: challenge` | 2,387 | **Blocked** (AWS WAF JS challenge) |
-| **Khamsat** | `https://khamsat.com/requests` (moved from `/community/requests`) | `202` | `server: awselb/2.0`, `x-amzn-waf-action: challenge` | 2,387 | **Blocked** (AWS WAF JS challenge) |
-| **Nafezly** | `https://nafezly.com/projects` | `403` | `server: cloudflare`, `cf-mitigated: challenge` | 5,854 | **Blocked** (Cloudflare "Just a moment..." challenge) |
-| **Kafiil** | `https://kafiil.com/projects` | `200` | `server: cloudflare` (no challenge) | 190,736 | **Live HTML captured** |
+| **Mostaql** | `https://mostaql.com/projects` | `202` | `server: awselb/2.0`, `x-amzn-waf-action: challenge` | 2,387 | Blocked (AWS WAF JS challenge) |
+| **Khamsat** | `https://khamsat.com/requests` | `202` | `server: awselb/2.0`, `x-amzn-waf-action: challenge` | 2,387 | Blocked (AWS WAF JS challenge) |
+| **Nafezly** | `https://nafezly.com/projects` | `403` | `server: cloudflare`, `cf-mitigated: challenge` | 5,854 | Blocked (Cloudflare challenge) |
+| **Kafiil** | `https://kafiil.com/projects` | `200` | `server: cloudflare` (no challenge) | 190,736 | Live HTML captured |
 
-## Fixture Provenance
+The scraper detects HTTP `403`, `429`, and `202`, `x-amzn-waf-action`, `cf-mitigated`, and challenge markers with single-pass compiled regexes, applies per-platform exponential backoff, and raises a health warning after 3 consecutive blocks. Switch blocked platforms to **Local** mode in **Settings > Server** (or toggle individual platforms in **Settings > Sources**) to use the desktop residential IP.
 
-- `kafiil/list.html`, `kafiil/detail.html`: Captured directly from live `https://kafiil.com/projects` and `https://kafiil.com/project/26920` on 2026-12-22, sanitized to strip `<script>`, `<style>`, comments, avatar URLs, profile URLs, user display names, and competing bid sections.
-- `mostaql/list.html`, `mostaql/detail.html`: Derived from `MahmoudAhmed184/Rasid` (`tests/fixtures/mostaql/listing-modern.html` and `tests/fixtures/mostaql/project.html`), matching live Mostaql project rows (`tr.project-row`) and metadata rows (`.meta-row`).
-- `khamsat/list.html`, `khamsat/detail.html`: `list.html` derived from `deved234/rased` (`tests/fixtures/khamsat-requests-2026-12.html`, Dec 2026 `<ol id="topics">` markup); `detail.html` derived from `MahmoudAhmed184/Rasid` (`tests/fixtures/khamsat/project.html`).
-- `nafezly/list.html`, `nafezly/detail.html`: Derived from `MahmoudAhmed184/Rasid` (`tests/fixtures/nafezly/listing.html` and `tests/fixtures/nafezly/project.html`).
-- `mostaql/detail_recurring.html`: Sanitized from live Mostaql recurring contract (`نوع المشروع: عقد متجدد`, `يتجدد كل: شهر`, `.profile_card` `مالك` role) captured via authenticated browser session on 2026-12-25.
-- `kafiil/detail_completed.html`, `kafiil/detail_in_progress.html`, `kafiil/detail_cancelled.html`: Sanitized from live Kafiil detail pages (`26886` completed with `إكتمل فى`, `23831` in-progress with `تم بدأ العمل`, `26500` cancelled with `.steps .step.current.active.closed` `تم الإلغاء` and `صاحب المشروع` owner block) captured via authenticated browser session on 2026-12-25.
-- `khamsat/detail_closed.html`: Sanitized from live Khamsat closed request (`612000`, `p.topic-facts span.row-label` `مغلق` and `p.topic-facts a.user-link`) captured via authenticated browser session on 2026-12-25.
+## Fixture inventory (20 files)
 
-The scraper engine detects all three anti-bot gates (`403`, `429`, `202 x-amzn-waf-action`, `cf-mitigated`, and Cloudflare challenge body markers), applies exponential backoff per platform, and emits a **Scraper Health Warning** after 3 consecutive blocks so the user can switch blocked platforms to local residential-IP fallback in Settings & Health.
+All HTML fixtures are sanitized to contain no `<script>` tags (enforced by CI).
+
+### Bridge protocol (1 file)
+
+- `bridge/messages.json`: sample `protocol_version: 1` loopback WebSocket bridge envelopes verified by `crates/radar-core/tests/bridge_contract_tests.rs`.
+
+### Mostaql (6 files)
+
+- `mostaql/list.html`: modern project listing rows (`tr.project-row`), derived from `MahmoudAhmed184/Rasid`.
+- `mostaql/detail.html`: project detail metadata (`.meta-row`), derived from `MahmoudAhmed184/Rasid`.
+- `mostaql/detail_client_card.html`: project detail page with client metrics card used by `scoring_tests.rs` and `scoring_e2e_and_ui_tests.rs`.
+- `mostaql/detail_recurring.html`: sanitized recurring contract detail page captured on 2026-12-25.
+- `mostaql_dashboard_bids_page1.json`: sample `/dashboard/bids` JSON response used by `ui_applications_tests.rs`.
+- `mostaql_homepage_quota.html`: sample dashboard quota HTML snippet used by `ui_applications_tests.rs`.
+
+### Khamsat (4 files)
+
+- `khamsat/list.html`: `/requests` listing (`<ol id="topics">`), derived from `deved234/rased`.
+- `khamsat/detail.html`: request detail page, derived from `MahmoudAhmed184/Rasid`.
+- `khamsat/detail_closed.html`: sanitized closed request (`612000`) captured on 2026-12-25.
+- `khamsat_request_proposals.html`: sample user request proposals page used by `ui_applications_tests.rs`.
+
+### Nafezly (3 files)
+
+- `nafezly/list.html`: project listing, derived from `MahmoudAhmed184/Rasid`.
+- `nafezly/detail.html`: project detail page, derived from `MahmoudAhmed184/Rasid`.
+- `nafezly_my_offers.html`: sample submitted offers page used by `ui_applications_tests.rs`.
+
+### Kafiil (6 files)
+
+- `kafiil/list.html`: sanitized listing captured from `https://kafiil.com/projects` on 2026-12-22.
+- `kafiil/detail.html`: sanitized detail page captured from `https://kafiil.com/project/26920` on 2026-12-22.
+- `kafiil/detail_completed.html`: sanitized completed project (`26886`) captured on 2026-12-25.
+- `kafiil/detail_in_progress.html`: sanitized in-progress project (`23831`) captured on 2026-12-25.
+- `kafiil/detail_cancelled.html`: sanitized cancelled project (`26500`) captured on 2026-12-25.
+- `kafiil_my_bids.html`: sample submitted bids page used by `ui_applications_tests.rs`.
