@@ -1,11 +1,11 @@
 use crate::actions::validate_external_url;
 use crate::ui::theme::tray_icon_rgba;
 use radar_core::{
-    HealthWarning, NotificationTraySink, PREFILL_NOTIFICATION_ACTION_ID,
+    HealthWarning, MonitoringMode, NotificationTraySink, PREFILL_NOTIFICATION_ACTION_ID,
     PREFILL_NOTIFICATION_ACTION_LABEL, Platform, ScrapedJob, TrackedEvent,
     format_coalesced_tracking_summary, should_attach_prefill_notification_action,
 };
-use rune::Tray;
+use rune::{Tray, TrayItem};
 use rune_notify::{Notification, Urgency};
 use std::sync::{
     Arc, Mutex,
@@ -25,12 +25,83 @@ fn next_test_notification_key() -> String {
     format!("radar-test-notification-{seq}")
 }
 
+/// Builds the OS system tray menu items for the current monitoring mode, scraper pause state,
+/// and desktop alert mute state (#77).
+pub fn tray_menu(mode: MonitoringMode, scraper_paused: bool, alerts_paused: bool) -> Vec<TrayItem> {
+    let alerts_label = if alerts_paused {
+        "Resume Alerts"
+    } else {
+        "Pause Alerts"
+    };
+    let mut items = vec![
+        TrayItem::action("open", "Open Inbox"),
+        TrayItem::action("toggle-alerts", alerts_label),
+    ];
+    match mode {
+        MonitoringMode::Radar => {
+            items.push(TrayItem::action(
+                "toggle-scraper",
+                if scraper_paused {
+                    "Resume Server Scraping"
+                } else {
+                    "Pause Server Scraping"
+                },
+            ));
+        }
+        MonitoringMode::Local => {
+            items.push(TrayItem::action(
+                "toggle-scraper",
+                if scraper_paused {
+                    "Resume Local Scraping"
+                } else {
+                    "Pause Local Scraping"
+                },
+            ));
+        }
+    }
+    items.push(TrayItem::Separator);
+    items.push(TrayItem::action("quit", "Quit"));
+    items
+}
+
+/// Builds the coalesced cross-platform wake-up job summary notification payload (#77).
+/// Returns `None` when `counts` has no non-zero entries.
+pub fn build_wake_job_summary_notification(counts: &[(Platform, usize)]) -> Option<Notification> {
+    let non_zero: Vec<(Platform, usize)> = counts
+        .iter()
+        .copied()
+        .filter(|(_, count)| *count > 0)
+        .collect();
+    let total: usize = non_zero.iter().map(|(_, count)| *count).sum();
+    if total == 0 {
+        return None;
+    }
+    let noun = if total == 1 { "job" } else { "jobs" };
+    let title = format!("{total} new {noun} since wake");
+    let breakdown: Vec<String> = non_zero
+        .iter()
+        .map(|(p, c)| format!("{} ({c})", p.display_name()))
+        .collect();
+    let body = format!(
+        "Found across {}. Open Radar to review.",
+        breakdown.join(", ")
+    );
+    let note = Notification::new("job-wake-summary", title)
+        .body(body)
+        .info("view", "inbox")
+        .urgency(Urgency::Normal)
+        .sound(true)
+        .expires_after(JOB_NOTIFICATION_EXPIRE_AFTER);
+    Some(note)
+}
+
 /// Production cross-platform OS notification & system tray sink backed by `rune-notify`
 /// (FDO Notifications / portal on Linux, WinRT Toast on Windows, `UNUserNotificationCenter`
 /// on macOS) and `rune::Tray`.
 pub struct RuneNotificationTraySink {
     tray: Arc<Mutex<Option<Tray>>>,
     last_badge: Mutex<Option<u32>>,
+    last_menu: Mutex<Option<(MonitoringMode, bool, bool)>>,
 }
 
 impl RuneNotificationTraySink {
@@ -38,6 +109,7 @@ impl RuneNotificationTraySink {
         Self {
             tray,
             last_badge: Mutex::new(None),
+            last_menu: Mutex::new(None),
         }
     }
 }
@@ -119,6 +191,13 @@ impl NotificationTraySink for RuneNotificationTraySink {
             .sound(true)
             .expires_after(JOB_NOTIFICATION_EXPIRE_AFTER);
         post_notification("job_summary", &key, &note)
+    }
+
+    fn notify_wake_job_summary(&self, counts: &[(Platform, usize)]) -> Result<(), String> {
+        let Some(note) = build_wake_job_summary_notification(counts) else {
+            return Ok(());
+        };
+        post_notification("wake_job_summary", "job-wake-summary", &note)
     }
 
     fn notify_health_warning(&self, warning: &HealthWarning) -> Result<(), String> {
@@ -272,6 +351,22 @@ impl NotificationTraySink for RuneNotificationTraySink {
             if prev.is_none_or(|p| (p > 0) != has_unread) {
                 let _ = tray.set_icon(tray_icon_rgba(has_unread));
             }
+        }
+    }
+
+    fn sync_tray_menu(&self, mode: MonitoringMode, scraper_paused: bool, alerts_paused: bool) {
+        let next = (mode, scraper_paused, alerts_paused);
+        {
+            let last = self.last_menu.lock().expect("last_menu mutex");
+            if *last == Some(next) {
+                return;
+            }
+        }
+        if let Ok(guard) = self.tray.lock()
+            && let Some(tray) = guard.as_ref()
+        {
+            tray.set_menu(tray_menu(mode, scraper_paused, alerts_paused));
+            *self.last_menu.lock().expect("last_menu mutex") = Some(next);
         }
     }
 }

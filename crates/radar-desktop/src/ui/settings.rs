@@ -102,6 +102,7 @@ fn format_source_line(
     local_on: bool,
     health: Option<&PlatformHealth>,
     status: HealthStatus,
+    now_ms: i64,
 ) -> (String, String) {
     if !platform_enabled {
         let detail = if local_on {
@@ -117,6 +118,15 @@ fn format_source_line(
         }
         if s.local_paused {
             return ("Paused".into(), "Local scraping paused".into());
+        }
+        let now_utc =
+            chrono::DateTime::from_timestamp_millis(now_ms).unwrap_or_else(chrono::Utc::now);
+        let (local_start, local_end) = s.synced_local_window();
+        if !is_within_cairo_window(now_utc, local_start, local_end) {
+            return (
+                "Idle".into(),
+                format!("Waiting for {local_start} to {local_end} Cairo time"),
+            );
         }
         let code = health
             .and_then(|h| h.last_http_status)
@@ -1054,7 +1064,7 @@ fn sources_pane(s: &AppState, k: &Kit, now_ms: i64) -> El {
             let (health, local_on) = s.platform_health_record(plat);
             let status = s.platform_effective_health(plat);
             let (code, mut detail) =
-                format_source_line(s, plat, platform_enabled, local_on, health, status);
+                format_source_line(s, plat, platform_enabled, local_on, health, status, now_ms);
             if platform_enabled && alerts_muted {
                 detail.push_str(" · Alerts muted");
             }

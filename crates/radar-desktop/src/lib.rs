@@ -4,6 +4,7 @@ pub mod bridge;
 pub mod desktop_sink;
 pub mod engine;
 pub mod notification_prefill;
+pub mod power;
 pub mod proposal_sync;
 pub mod scoring;
 pub mod secrets;
@@ -25,6 +26,7 @@ pub use bridge::{
 };
 pub use desktop_sink::{
     JOB_NOTIFICATION_EXPIRE_AFTER, RuneNotificationTraySink, build_job_notification,
+    build_wake_job_summary_notification, tray_menu,
 };
 pub use engine::{
     DesktopEngine, DesktopRefreshOutcome, DetailRefreshRoute, LocalTrackingLoopState,
@@ -35,6 +37,9 @@ pub use notification_prefill::{
     NotificationClickRoute, NotificationPrefillDeps, NotificationPrefillOutcome,
     classify_notification_click, handle_notification_prefill,
 };
+#[cfg(target_os = "linux")]
+pub use power::run_linux_sleep_wake_listener;
+pub use power::{PowerEvent, classify_prepare_for_sleep};
 pub use proposal_sync::{
     AuthFetchFuture, AuthFetchPort, KAFIIL_BIDS_MAX_PAGES, KHAMSAT_MAX_CANDIDATE_REQUESTS,
     MOSTAQL_BIDS_MAX_PAGES, NAFEZLY_OFFERS_MAX_PAGES, PROPOSAL_AUTO_SYNC_INTERVAL,

@@ -1,3 +1,4 @@
+use crate::power::PowerEvent;
 use crate::sync_client::{ServerClient, SyncClientError, validate_server_url};
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use eventsource_stream::Eventsource;
@@ -18,7 +19,7 @@ use radar_core::{
     next_tracked_poll_interval, resolve_notification_state, truncate_utc_secs,
 };
 use radar_storage::{DesktopStore, StorageError, SyncState};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicU8, Ordering},
@@ -188,6 +189,38 @@ impl ConnectionTracker {
     }
 }
 
+/// Maximum number of completed suspend/resume spans retained for `OutageGap` exclusion (#77).
+const MAX_RECORDED_SLEEP_SPANS: usize = 16;
+/// Default delay before the first platform recovery discovery poll after system wake (#77).
+const DEFAULT_WAKE_STAGGER_BASE: Duration = Duration::from_secs(2);
+/// Default spacing between consecutive platforms' recovery discovery polls after wake (#77).
+const DEFAULT_WAKE_STAGGER_STEP: Duration = Duration::from_secs(3);
+/// Maximum extra time to wait for slow platforms before flushing coalesced wake alerts (#77).
+const DEFAULT_WAKE_COALESCE_TIMEOUT: Duration = Duration::from_secs(30);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SleepSignal {
+    suspended: bool,
+    wake_seq: u64,
+}
+
+#[derive(Debug)]
+struct WakeAlertCoalescer {
+    wake_seq: u64,
+    pending_platforms: BTreeSet<Platform>,
+    counts: BTreeMap<Platform, usize>,
+    job_ids: Vec<i64>,
+}
+
+#[derive(Debug, Default)]
+struct SleepWakeState {
+    suspended: bool,
+    wake_seq: u64,
+    suspended_at: Option<DateTime<Utc>>,
+    sleep_spans: Vec<(DateTime<Utc>, DateTime<Utc>)>,
+    wake_coalesce: Option<WakeAlertCoalescer>,
+}
+
 /// Desktop background engine coordinating:
 /// - A single active [`MonitoringMode`] (`radar` or `local`) at any time
 /// - `radar`: Catch-up sync, live SSE, remote controls, and optional Local IP fallback
@@ -205,6 +238,11 @@ pub struct DesktopEngine {
     /// Tracks `(mode, platform)` pairs that have completed at least one poll in the current
     /// desktop session so restarting in Local mode never emits a false outage-gap warning (#27).
     local_session_polled: Arc<Mutex<BTreeSet<(MonitoringMode, Platform)>>>,
+    sleep_state: Arc<Mutex<SleepWakeState>>,
+    sleep_signal_tx: Arc<watch::Sender<SleepSignal>>,
+    wake_stagger_base: Duration,
+    wake_stagger_step: Duration,
+    wake_coalesce_timeout: Duration,
     pending_toasts: Arc<Mutex<Vec<String>>>,
     moli_gate: PriorityGate,
     browser_fallback: Option<BrowserFallback>,
@@ -223,6 +261,10 @@ impl DesktopEngine {
         sink: Arc<dyn NotificationTraySink>,
     ) -> Self {
         let (url_changed_tx, _) = watch::channel(0_u64);
+        let (sleep_signal_tx, _) = watch::channel(SleepSignal {
+            suspended: false,
+            wake_seq: 0,
+        });
         let sync = store.get_sync_state().ok();
         let initial_mode = sync
             .as_ref()
@@ -247,6 +289,11 @@ impl DesktopEngine {
             tracker: Arc::new(Mutex::new(ConnectionTracker::new(initial_mode))),
             quiet_seed: Arc::new(Mutex::new(BTreeSet::new())),
             local_session_polled: Arc::new(Mutex::new(BTreeSet::new())),
+            sleep_state: Arc::new(Mutex::new(SleepWakeState::default())),
+            sleep_signal_tx: Arc::new(sleep_signal_tx),
+            wake_stagger_base: DEFAULT_WAKE_STAGGER_BASE,
+            wake_stagger_step: DEFAULT_WAKE_STAGGER_STEP,
+            wake_coalesce_timeout: DEFAULT_WAKE_COALESCE_TIMEOUT,
             pending_toasts: Arc::new(Mutex::new(Vec::new())),
             moli_gate: PriorityGate::new(),
             browser_fallback: None,
@@ -256,6 +303,290 @@ impl DesktopEngine {
             dirty_domains: Arc::new(AtomicU8::new(0)),
             ui_wake: Arc::new(Mutex::new(None)),
         }
+    }
+
+    /// Overrides post-wake recovery stagger and alert-coalescing timeout (primarily for tests).
+    pub fn with_wake_timing(
+        mut self,
+        stagger_base: Duration,
+        stagger_step: Duration,
+        coalesce_timeout: Duration,
+    ) -> Self {
+        self.wake_stagger_base = stagger_base;
+        self.wake_stagger_step = stagger_step;
+        self.wake_coalesce_timeout = coalesce_timeout;
+        self
+    }
+
+    pub fn is_suspended(&self) -> bool {
+        self.sleep_state
+            .lock()
+            .expect("sleep_state mutex")
+            .suspended
+    }
+
+    pub fn recorded_sleep_spans(&self) -> Vec<(DateTime<Utc>, DateTime<Utc>)> {
+        self.sleep_state
+            .lock()
+            .expect("sleep_state mutex")
+            .sleep_spans
+            .clone()
+    }
+
+    /// Computes total seconds within `[prev_success_at, now]` covered by recorded system suspend
+    /// intervals so `OutageGap` detection ignores normal sleep spans (#77).
+    pub fn recorded_sleep_overlap_secs(
+        &self,
+        prev_success_at: Option<DateTime<Utc>>,
+        now: DateTime<Utc>,
+    ) -> u64 {
+        let Some(prev) = prev_success_at else {
+            return 0;
+        };
+        if now <= prev {
+            return 0;
+        }
+        let spans = self.recorded_sleep_spans();
+        let mut clipped: Vec<(DateTime<Utc>, DateTime<Utc>)> = spans
+            .into_iter()
+            .filter_map(|(s, e)| {
+                let start = s.max(prev);
+                let end = e.min(now);
+                (end > start).then_some((start, end))
+            })
+            .collect();
+        if clipped.is_empty() {
+            return 0;
+        }
+        clipped.sort_by_key(|(s, _)| *s);
+        let mut merged_secs = 0_u64;
+        let mut cur_start = clipped[0].0;
+        let mut cur_end = clipped[0].1;
+        for (s, e) in clipped.into_iter().skip(1) {
+            if s <= cur_end {
+                if e > cur_end {
+                    cur_end = e;
+                }
+            } else {
+                merged_secs = merged_secs.saturating_add(
+                    u64::try_from(cur_end.signed_duration_since(cur_start).num_seconds())
+                        .unwrap_or(0),
+                );
+                cur_start = s;
+                cur_end = e;
+            }
+        }
+        merged_secs.saturating_add(
+            u64::try_from(cur_end.signed_duration_since(cur_start).num_seconds()).unwrap_or(0),
+        )
+    }
+
+    /// Handles a system power-state transition (`PrepareForSleep(true)` / `PrepareForSleep(false)`):
+    /// - `Suspend`: cancels in-flight local scrapes/tracked polls and records the suspend timestamp.
+    /// - `Resume`: records the completed sleep span (for `OutageGap` suppression), arms wake-up
+    ///   alert coalescing, staggers desktop-owned tracked polls, and wakes coordinator loops to
+    ///   run staggered recovery discovery polls (#77).
+    pub fn handle_power_event(&self, event: PowerEvent) {
+        let now = self.clock.now_utc();
+        match event {
+            PowerEvent::Suspend => {
+                let signal = {
+                    let mut st = self.sleep_state.lock().expect("sleep_state mutex");
+                    if st.suspended {
+                        return;
+                    }
+                    st.suspended = true;
+                    st.suspended_at = Some(now);
+                    st.wake_coalesce = None;
+                    SleepSignal {
+                        suspended: true,
+                        wake_seq: st.wake_seq,
+                    }
+                };
+                let _ = self.sleep_signal_tx.send(signal);
+                self.local_config_notify.notify_waiters();
+            }
+            PowerEvent::Resume => {
+                let active_mode = self.monitoring_mode();
+                let local_paused = active_mode == MonitoringMode::Local
+                    && self
+                        .store
+                        .get_sync_state()
+                        .is_ok_and(|sync| sync.local_paused);
+                let pending_platforms: BTreeSet<Platform> = if local_paused {
+                    BTreeSet::new()
+                } else {
+                    Platform::ALL
+                        .into_iter()
+                        .filter(|p| {
+                            self.is_platform_enabled(*p)
+                                && self.is_local_ip_enabled(active_mode, *p)
+                        })
+                        .collect()
+                };
+                let signal = {
+                    let mut st = self.sleep_state.lock().expect("sleep_state mutex");
+                    if let Some(start) = st.suspended_at.take()
+                        && now > start
+                    {
+                        st.sleep_spans.push((start, now));
+                        if st.sleep_spans.len() > MAX_RECORDED_SLEEP_SPANS {
+                            let overflow = st.sleep_spans.len() - MAX_RECORDED_SLEEP_SPANS;
+                            st.sleep_spans.drain(0..overflow);
+                        }
+                    }
+                    st.suspended = false;
+                    st.wake_seq = st.wake_seq.wrapping_add(1);
+                    st.wake_coalesce =
+                        (!pending_platforms.is_empty()).then(|| WakeAlertCoalescer {
+                            wake_seq: st.wake_seq,
+                            pending_platforms,
+                            counts: BTreeMap::new(),
+                            job_ids: Vec::new(),
+                        });
+                    SleepSignal {
+                        suspended: false,
+                        wake_seq: st.wake_seq,
+                    }
+                };
+
+                if Platform::ALL
+                    .into_iter()
+                    .any(|p| self.should_poll_tracked_locally(active_mode, p))
+                    && let Err(err) = self.store.stagger_tracked_next_polls(now)
+                {
+                    warn!(error = %err, "failed to stagger local tracked polls on system wake");
+                }
+
+                let _ = self.sleep_signal_tx.send(signal);
+                self.local_config_notify.notify_waiters();
+            }
+        }
+    }
+
+    /// Flushes any buffered post-wake job summary alerts immediately (#77).
+    pub fn flush_wake_job_summary(&self) {
+        self.flush_wake_job_summary_for_seq(None);
+    }
+
+    fn flush_wake_job_summary_for_seq(&self, expected_seq: Option<u64>) {
+        let completed = {
+            let mut st = self.sleep_state.lock().expect("sleep_state mutex");
+            let should_take = st
+                .wake_coalesce
+                .as_ref()
+                .is_some_and(|wc| expected_seq.is_none_or(|seq| wc.wake_seq == seq));
+            if should_take {
+                st.wake_coalesce.take()
+            } else {
+                None
+            }
+        };
+        if let Some(wc) = completed {
+            self.dispatch_wake_job_summary(wc);
+        }
+    }
+
+    fn record_wake_poll_result(
+        &self,
+        platform: Platform,
+        still_enabled: bool,
+        dispatch_candidates: &[(i64, ScrapedJob, Vec<String>)],
+    ) -> bool {
+        let (handled, completed) = {
+            let mut st = self.sleep_state.lock().expect("sleep_state mutex");
+            if let Some(wc) = st.wake_coalesce.as_mut()
+                && wc.pending_platforms.remove(&platform)
+            {
+                if still_enabled && !dispatch_candidates.is_empty() {
+                    *wc.counts.entry(platform).or_insert(0) += dispatch_candidates.len();
+                    wc.job_ids
+                        .extend(dispatch_candidates.iter().map(|(id, _, _)| *id));
+                }
+                let done = if wc.pending_platforms.is_empty() {
+                    st.wake_coalesce.take()
+                } else {
+                    None
+                };
+                (true, done)
+            } else {
+                (false, None)
+            }
+        };
+        if let Some(wc) = completed {
+            self.dispatch_wake_job_summary(wc);
+        }
+        handled
+    }
+
+    fn drop_platform_from_wake_coalescer(&self, platform: Platform) {
+        let completed = {
+            let mut st = self.sleep_state.lock().expect("sleep_state mutex");
+            if let Some(wc) = st.wake_coalesce.as_mut()
+                && wc.pending_platforms.remove(&platform)
+                && wc.pending_platforms.is_empty()
+            {
+                st.wake_coalesce.take()
+            } else {
+                None
+            }
+        };
+        if let Some(wc) = completed {
+            self.dispatch_wake_job_summary(wc);
+        }
+    }
+
+    fn dispatch_wake_job_summary(&self, wc: WakeAlertCoalescer) {
+        let counts: Vec<(Platform, usize)> = Platform::ALL
+            .into_iter()
+            .filter_map(|p| {
+                wc.counts
+                    .get(&p)
+                    .copied()
+                    .filter(|c| *c > 0)
+                    .map(|c| (p, c))
+            })
+            .collect();
+        if counts.is_empty() {
+            return;
+        }
+        if let Err(err) = self.sink.notify_wake_job_summary(&counts) {
+            warn!(
+                kind = "wake_job_summary",
+                error = %err,
+                "recording failed wake summary notification state"
+            );
+            let _ = self
+                .store
+                .set_notification_state_batch(&wc.job_ids, NotificationState::Failed);
+        }
+    }
+
+    /// Synchronizes the system tray menu with the current persisted monitoring mode,
+    /// active scraper pause state, and desktop alert mute state (#77).
+    pub fn sync_tray_menu(&self) {
+        let Ok(sync) = self.store.get_sync_state() else {
+            return;
+        };
+        let mode = self.monitoring_mode();
+        let scraper_paused = match mode {
+            MonitoringMode::Local => sync.local_paused,
+            MonitoringMode::Radar => self
+                .cached_server_health()
+                .is_some_and(|h| h.config.global_paused),
+        };
+        self.sink
+            .sync_tray_menu(mode, scraper_paused, sync.alerts_paused);
+    }
+
+    /// Persists desktop alert mute state and synchronizes the system tray menu immediately (#77).
+    pub fn set_alerts_paused(&self, paused: bool) -> Result<(), String> {
+        self.store
+            .set_alerts_paused(paused)
+            .map_err(|e| e.to_string())?;
+        self.sync_tray_menu();
+        self.notify_ui_domains(UiDirty::CONFIG);
+        Ok(())
     }
 
     pub fn with_moli_gate(mut self, gate: PriorityGate) -> Self {
@@ -481,16 +812,28 @@ impl DesktopEngine {
     }
 
     /// Switches the active monitoring mode, resets `last_listing_ids_json`,
+    /// queues active local tracked watches for remote handoff when switching `Local -> Radar` (#77),
     /// bumps the monotonic generation so in-flight work from the previous mode is ignored,
-    /// and notifies the mode coordinator to tear down the previous mode before starting the next.
+    /// updates the system tray menu, and notifies the mode coordinator to tear down the previous
+    /// mode before starting the next.
     pub fn set_monitoring_mode(&self, mode: MonitoringMode) -> Result<u64, String> {
+        let prev_mode = self.monitoring_mode();
         self.store
             .set_monitoring_mode(mode)
             .map_err(|e| e.to_string())?;
+        if prev_mode == MonitoringMode::Local && mode == MonitoringMode::Radar {
+            self.store
+                .queue_active_tracked_for_remote_sync()
+                .map_err(|e| e.to_string())?;
+        }
         self.local_session_polled
             .lock()
             .expect("local_session_polled mutex")
             .clear();
+        self.sleep_state
+            .lock()
+            .expect("sleep_state mutex")
+            .wake_coalesce = None;
         let generation = {
             let mut t = self.tracker.lock().expect("connection tracker mutex");
             t.generation = t.generation.wrapping_add(1);
@@ -502,6 +845,7 @@ impl DesktopEngine {
         };
         let _ = self.url_changed_tx.send(generation);
         self.local_config_notify.notify_waiters();
+        self.sync_tray_menu();
         self.notify_ui_domains(UiDirty::CONFIG | UiDirty::HEALTH);
         Ok(generation)
     }
@@ -510,13 +854,16 @@ impl DesktopEngine {
         self.store
             .set_local_paused(paused)
             .map_err(|e| e.to_string())?;
-        if !paused {
+        if paused {
+            self.flush_wake_job_summary();
+        } else {
             self.local_session_polled
                 .lock()
                 .expect("local_session_polled mutex")
                 .retain(|(m, _)| *m != MonitoringMode::Local);
         }
         self.local_config_notify.notify_waiters();
+        self.sync_tray_menu();
         self.notify_ui_domains(UiDirty::CONFIG | UiDirty::HEALTH);
         Ok(())
     }
@@ -1234,11 +1581,26 @@ impl DesktopEngine {
                 self.notify_ui_domains(UiDirty::HEALTH);
             }
             ServerEvent::Config { config } => {
-                {
+                let global_paused = config.global_paused;
+                let had_snapshot = {
                     let mut t = self.tracker.lock().expect("connection tracker mutex");
                     if let Some(snapshot) = t.last_health.as_mut() {
                         snapshot.config = config;
+                        true
+                    } else {
+                        false
                     }
+                };
+                if had_snapshot {
+                    self.sync_tray_menu();
+                } else if self.monitoring_mode() == MonitoringMode::Radar {
+                    let alerts_paused = self
+                        .store
+                        .get_sync_state()
+                        .map(|s| s.alerts_paused)
+                        .unwrap_or(false);
+                    self.sink
+                        .sync_tray_menu(MonitoringMode::Radar, global_paused, alerts_paused);
                 }
                 self.notify_ui_domains(UiDirty::HEALTH);
             }
@@ -1287,6 +1649,9 @@ impl DesktopEngine {
         mode: MonitoringMode,
         platform: Platform,
     ) -> Result<usize, String> {
+        if self.is_suspended() {
+            return Ok(0);
+        }
         if !self.is_platform_enabled(platform) {
             return Ok(0);
         }
@@ -1330,11 +1695,14 @@ impl DesktopEngine {
             .expect("local_session_polled mutex")
             .contains(&(mode, platform));
         // Disable outage gap check on the first poll of a desktop session in Local/fallback mode
-        // so normal app restarts stay quiet.
+        // so normal app restarts stay quiet, and exclude recorded system sleep spans (#77).
         let check_outage_gap = already_polled_this_session;
+        let sleep_span_secs =
+            self.recorded_sleep_overlap_secs(entry.health.last_success_at, self.clock.now_utc());
         let coverage_cfg = CoverageCheckConfig {
             configured_poll_interval: Duration::from_secs(45),
             check_outage_gap,
+            sleep_span_secs,
         };
         let prev_status = entry.health.status;
         let prev_error = entry.health.last_error.clone();
@@ -1343,8 +1711,23 @@ impl DesktopEngine {
             LocalScraperStoreAdapter::new(self, mode, job_source, dispatch_mode, quiet_seed);
         let scraper =
             ScraperEngine::for_local_fallback(Arc::clone(&self.transport), Arc::clone(&self.clock));
-        let result = scraper
-            .poll_platform_with_coverage(
+        let mut sleep_rx = self.sleep_signal_tx.subscribe();
+        let result = tokio::select! {
+            biased;
+            _ = sleep_rx.wait_for(|s| s.suspended) => {
+                let (inserted, _) = adapter.into_results();
+                if inserted > 0 {
+                    self.refresh_unread_badge();
+                    self.notify_ui_domains(UiDirty::JOBS);
+                }
+                info!(
+                    mode = %mode,
+                    platform = %platform,
+                    "cancelled in-flight local scrape on system suspend"
+                );
+                return Ok(inserted);
+            }
+            res = scraper.poll_platform_with_coverage(
                 platform,
                 entry.health,
                 &adapter,
@@ -1353,8 +1736,8 @@ impl DesktopEngine {
                 &window_start,
                 &window_end,
                 coverage_cfg,
-            )
-            .await;
+            ) => res,
+        };
 
         let (inserted, dispatch_candidates) = adapter.into_results();
 
@@ -1375,6 +1758,8 @@ impl DesktopEngine {
 
         // Re-check enabled flag after async poll in case the platform was disabled mid-flight.
         let still_enabled = self.is_platform_enabled(platform);
+        let handled_by_wake =
+            self.record_wake_poll_result(platform, still_enabled, &dispatch_candidates);
         if !still_enabled && inserted == 0 {
             return Ok(0);
         }
@@ -1383,7 +1768,7 @@ impl DesktopEngine {
             self.refresh_unread_badge();
         }
 
-        if still_enabled {
+        if still_enabled && !handled_by_wake {
             match dispatch_candidates.len() {
                 0 => {}
                 1..=3 => {
@@ -1517,6 +1902,8 @@ impl DesktopEngine {
             for (idx, platform) in Platform::ALL.into_iter().enumerate() {
                 let engine = self.clone();
                 let mut stop = mode_stop_rx.clone();
+                let mut sleep_rx = engine.sleep_signal_tx.subscribe();
+                let mut last_wake_seq = sleep_rx.borrow().wake_seq;
                 let initial_delay = if active_mode == MonitoringMode::Local {
                     LOCAL_STAGGER_STEP.saturating_mul(idx as u32)
                 } else {
@@ -1531,11 +1918,47 @@ impl DesktopEngine {
                                     return;
                                 }
                             }
+                            _ = sleep_rx.changed() => {}
                         }
                     }
                     loop {
                         if *stop.borrow() {
                             break;
+                        }
+                        if sleep_rx.borrow().suspended {
+                            tokio::select! {
+                                res = sleep_rx.wait_for(|s| !s.suspended) => {
+                                    if res.is_err() {
+                                        break;
+                                    }
+                                }
+                                _ = stop.changed() => {
+                                    if *stop.borrow() {
+                                        break;
+                                    }
+                                }
+                            }
+                            continue;
+                        }
+                        let cur_wake_seq = sleep_rx.borrow().wake_seq;
+                        if cur_wake_seq != last_wake_seq {
+                            last_wake_seq = cur_wake_seq;
+                            let wake_delay = engine
+                                .wake_stagger_base
+                                .saturating_add(engine.wake_stagger_step.saturating_mul(idx as u32));
+                            if !wake_delay.is_zero() {
+                                tokio::select! {
+                                    _ = tokio::time::sleep(wake_delay) => {}
+                                    _ = sleep_rx.wait_for(|s| s.suspended || s.wake_seq != cur_wake_seq) => {
+                                        continue;
+                                    }
+                                    _ = stop.changed() => {
+                                        if *stop.borrow() {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
                         }
                         // Sleep reactively with zero timer wakeups / SQLite polls when local scraping
                         // is disabled for this platform (e.g. default Radar server mode).
@@ -1552,6 +1975,7 @@ impl DesktopEngine {
                             }
                             tokio::select! {
                                 _ = notified => continue,
+                                _ = sleep_rx.changed() => continue,
                                 _ = stop.changed() => {
                                     if *stop.borrow() {
                                         break;
@@ -1573,6 +1997,9 @@ impl DesktopEngine {
                                 "local scraper poll failed"
                             );
                         }
+                        if sleep_rx.borrow().suspended {
+                            continue;
+                        }
                         let wait = {
                             let mut rng = rand::rng();
                             next_jittered_poll_interval(&mut rng)
@@ -1580,6 +2007,60 @@ impl DesktopEngine {
                         tokio::select! {
                             _ = tokio::time::sleep(wait) => {}
                             _ = notified => {}
+                            _ = sleep_rx.changed() => {}
+                            _ = stop.changed() => {
+                                if *stop.borrow() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+
+            // Bounded wake-coalescing safety flush task so slow/stalled platforms never block
+            // wake summary notifications indefinitely (#77).
+            {
+                let engine = self.clone();
+                let mut stop = mode_stop_rx.clone();
+                let mut sleep_rx = engine.sleep_signal_tx.subscribe();
+                let mut last_wake_seq = sleep_rx.borrow().wake_seq;
+                tasks.spawn(async move {
+                    loop {
+                        if *stop.borrow() {
+                            break;
+                        }
+                        tokio::select! {
+                            res = sleep_rx.changed() => {
+                                if res.is_err() {
+                                    break;
+                                }
+                            }
+                            _ = stop.changed() => {
+                                if *stop.borrow() {
+                                    break;
+                                }
+                                continue;
+                            }
+                        }
+                        let sig = *sleep_rx.borrow();
+                        if sig.suspended || sig.wake_seq == last_wake_seq {
+                            continue;
+                        }
+                        last_wake_seq = sig.wake_seq;
+                        let deadline = engine
+                            .wake_stagger_base
+                            .saturating_add(
+                                engine
+                                    .wake_stagger_step
+                                    .saturating_mul(Platform::ALL.len() as u32),
+                            )
+                            .saturating_add(engine.wake_coalesce_timeout);
+                        tokio::select! {
+                            _ = tokio::time::sleep(deadline) => {
+                                engine.flush_wake_job_summary_for_seq(Some(sig.wake_seq));
+                            }
+                            _ = sleep_rx.changed() => {}
                             _ = stop.changed() => {
                                 if *stop.borrow() {
                                     break;
@@ -1594,11 +2075,50 @@ impl DesktopEngine {
             {
                 let engine = self.clone();
                 let mut stop = mode_stop_rx.clone();
+                let mut sleep_rx = engine.sleep_signal_tx.subscribe();
+                let mut last_wake_seq = sleep_rx.borrow().wake_seq;
                 tasks.spawn(async move {
                     let mut tracking_state = LocalTrackingLoopState::new();
                     loop {
                         if *stop.borrow() {
                             break;
+                        }
+                        if sleep_rx.borrow().suspended {
+                            tokio::select! {
+                                res = sleep_rx.wait_for(|s| !s.suspended) => {
+                                    if res.is_err() {
+                                        break;
+                                    }
+                                }
+                                _ = stop.changed() => {
+                                    if *stop.borrow() {
+                                        break;
+                                    }
+                                }
+                            }
+                            continue;
+                        }
+                        let cur_wake_seq = sleep_rx.borrow().wake_seq;
+                        if cur_wake_seq != last_wake_seq {
+                            last_wake_seq = cur_wake_seq;
+                            let wake_delay = engine.wake_stagger_base.saturating_add(
+                                engine
+                                    .wake_stagger_step
+                                    .saturating_mul(Platform::ALL.len() as u32),
+                            );
+                            if !wake_delay.is_zero() {
+                                tokio::select! {
+                                    _ = tokio::time::sleep(wake_delay) => {}
+                                    _ = sleep_rx.wait_for(|s| s.suspended || s.wake_seq != cur_wake_seq) => {
+                                        continue;
+                                    }
+                                    _ = stop.changed() => {
+                                        if *stop.borrow() {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
                         }
                         let notified = engine.local_config_notify.notified();
                         tokio::pin!(notified);
@@ -1606,10 +2126,12 @@ impl DesktopEngine {
                         let any_owned = Platform::ALL
                             .into_iter()
                             .any(|p| engine.should_poll_tracked_locally(active_mode, p));
-                        if let Err(err) = engine
-                            .run_local_tracking_tick(active_mode, &mut tracking_state)
-                            .await
-                        {
+                        let tick_res = tokio::select! {
+                            biased;
+                            _ = sleep_rx.wait_for(|s| s.suspended) => continue,
+                            res = engine.run_local_tracking_tick(active_mode, &mut tracking_state) => res,
+                        };
+                        if let Err(err) = tick_res {
                             warn!(
                                 mode = %active_mode,
                                 error = %err,
@@ -1626,6 +2148,7 @@ impl DesktopEngine {
                             tokio::select! {
                                 _ = tokio::time::sleep(Duration::from_secs(3600)) => continue,
                                 _ = notified => continue,
+                                _ = sleep_rx.changed() => continue,
                                 _ = stop.changed() => {
                                     if *stop.borrow() {
                                         break;
@@ -1637,6 +2160,7 @@ impl DesktopEngine {
                         tokio::select! {
                             _ = tokio::time::sleep(Duration::from_secs(30)) => {}
                             _ = notified => {}
+                            _ = sleep_rx.changed() => {}
                             _ = stop.changed() => {
                                 if *stop.borrow() {
                                     break;
@@ -1754,6 +2278,7 @@ impl DesktopEngine {
                 .lock()
                 .expect("local_session_polled mutex")
                 .retain(|(_, p)| *p != platform);
+            self.drop_platform_from_wake_coalescer(platform);
         } else if reenabled_with_local_poll {
             self.arm_quiet_seed(platform);
             self.local_session_polled
@@ -1803,6 +2328,9 @@ impl DesktopEngine {
         self.store
             .set_local_scraper_enabled(mode, platform, local_enabled)
             .map_err(|e| e.to_string())?;
+        if !local_enabled {
+            self.drop_platform_from_wake_coalescer(platform);
+        }
         self.local_config_notify.notify_waiters();
         self.notify_ui_domains(UiDirty::CONFIG | UiDirty::HEALTH);
 
@@ -1896,11 +2424,11 @@ impl DesktopEngine {
         Ok(reconciled)
     }
 
-    fn apply_config_if_current(&self, generation: u64, cfg: ServerConfig) {
+    fn apply_config_if_current(&self, generation: u64, cfg: ServerConfig) -> bool {
         let updated = {
             let mut t = self.tracker.lock().expect("connection tracker mutex");
             if t.generation != generation {
-                return;
+                return false;
             }
             if let Some(snapshot) = t.last_health.as_mut() {
                 snapshot.config = cfg;
@@ -1910,8 +2438,10 @@ impl DesktopEngine {
             }
         };
         if updated {
+            self.sync_tray_menu();
             self.notify_ui_domains(UiDirty::HEALTH);
         }
+        updated
     }
 
     pub async fn fetch_server_health(&self) -> Result<ServerHealthSnapshot, SyncClientError> {
@@ -1968,6 +2498,7 @@ impl DesktopEngine {
                     true
                 };
                 if updated {
+                    self.sync_tray_menu();
                     self.notify_ui_domains(UiDirty::HEALTH);
                 }
                 Ok(snapshot)
@@ -2016,7 +2547,19 @@ impl DesktopEngine {
         let (generation, url) = self.capture_target()?;
         let client = self.server_client(url)?;
         let cfg = client.set_paused(paused).await?;
-        self.apply_config_if_current(generation, cfg.clone());
+        let updated = self.apply_config_if_current(generation, cfg.clone());
+        if !updated
+            && self.current_generation() == generation
+            && self.monitoring_mode() == MonitoringMode::Radar
+        {
+            let alerts_paused = self
+                .store
+                .get_sync_state()
+                .map(|s| s.alerts_paused)
+                .unwrap_or(false);
+            self.sink
+                .sync_tray_menu(MonitoringMode::Radar, cfg.global_paused, alerts_paused);
+        }
         Ok(cfg)
     }
 
@@ -2508,6 +3051,21 @@ impl DesktopEngine {
                     flushed += 1;
                 }
                 Err(SyncClientError::ServerStatus {
+                    status: 404, body, ..
+                }) if row.is_tracked => {
+                    info!(
+                        platform = %row.platform,
+                        external_id = %row.external_id,
+                        error = %body,
+                        "tracked job absent from radar-server (HTTP 404); clearing sync_pending"
+                    );
+                    let _ = self.store.clear_tracked_sync_pending(
+                        row.platform,
+                        &row.external_id,
+                        row.client_updated_at,
+                    );
+                }
+                Err(SyncClientError::ServerStatus {
                     status: 409, body, ..
                 }) => {
                     warn!(platform = %row.platform, external_id = %row.external_id, error = %body, "tracked sync hit 25-job cap");
@@ -2893,6 +3451,9 @@ impl DesktopEngine {
         mode: MonitoringMode,
         platform: Platform,
     ) -> Result<usize, String> {
+        if self.is_suspended() {
+            return Ok(0);
+        }
         if !self.should_poll_tracked_locally(mode, platform) {
             return Ok(0);
         }
@@ -2979,9 +3540,29 @@ impl DesktopEngine {
 
         let scraper =
             ScraperEngine::for_local_fallback(Arc::clone(&self.transport), Arc::clone(&self.clock));
-        let outcome = scraper
-            .fetch_tracked_detail(tracked.platform, &existing_job.job.url, priority)
-            .await;
+        let outcome = if priority == MoliPriority::BackgroundTrack {
+            if self.is_suspended() {
+                return Err("suspended".to_string());
+            }
+            let mut sleep_rx = self.sleep_signal_tx.subscribe();
+            tokio::select! {
+                biased;
+                _ = sleep_rx.wait_for(|s| s.suspended) => {
+                    info!(
+                        mode = %mode,
+                        platform = %tracked.platform,
+                        external_id = %tracked.external_id,
+                        "cancelled in-flight local tracked poll on system suspend"
+                    );
+                    return Err("suspended".to_string());
+                }
+                res = scraper.fetch_tracked_detail(tracked.platform, &existing_job.job.url, priority) => res,
+            }
+        } else {
+            scraper
+                .fetch_tracked_detail(tracked.platform, &existing_job.job.url, priority)
+                .await
+        };
 
         let mut health_updated = false;
         if let TrackingFetchOutcome::Blocked {

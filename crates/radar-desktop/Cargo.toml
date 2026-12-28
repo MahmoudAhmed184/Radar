@@ -29,6 +29,7 @@ wreq.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 rune = { workspace = true, features = ["dbus", "x11"] }
+zbus = { version = "5", default-features = false, features = ["tokio"] }
 
 [target.'cfg(not(target_os = "linux"))'.dependencies]
 open.workspace = true

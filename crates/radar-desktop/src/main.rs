@@ -13,7 +13,7 @@ use radar_desktop::{AutostartPort, DesktopEngine, RuneNotificationTraySink, Secr
 use radar_storage::DesktopStore;
 use rune::{
     App, AppSpec, ColorScheme, KeyEvent, QuitReason, QuitResponse, ResizeSync, Titlebar, Tray,
-    TrayEvent, TrayItem, TraySpec, Tx,
+    TrayEvent, TraySpec, Tx,
 };
 use rune_notify::{Click, Identity};
 use std::cell::RefCell;
@@ -71,43 +71,6 @@ fn apply_app_icon() {
     if let Err(err) = rune::set_app_icon(APP_ICON_PNG) {
         tracing::warn!(error = %err, "failed to apply app icon");
     }
-}
-
-fn tray_menu(mode: MonitoringMode, scraper_paused: bool, alerts_paused: bool) -> Vec<TrayItem> {
-    let alerts_label = if alerts_paused {
-        "Resume Alerts"
-    } else {
-        "Pause Alerts"
-    };
-    let mut items = vec![
-        TrayItem::action("open", "Open Inbox"),
-        TrayItem::action("toggle-alerts", alerts_label),
-    ];
-    match mode {
-        MonitoringMode::Radar => {
-            items.push(TrayItem::action(
-                "toggle-scraper",
-                if scraper_paused {
-                    "Resume Server Scraping"
-                } else {
-                    "Pause Server Scraping"
-                },
-            ));
-        }
-        MonitoringMode::Local => {
-            items.push(TrayItem::action(
-                "toggle-scraper",
-                if scraper_paused {
-                    "Resume Local Scraping"
-                } else {
-                    "Pause Local Scraping"
-                },
-            ));
-        }
-    }
-    items.push(TrayItem::Separator);
-    items.push(TrayItem::action("quit", "Quit"));
-    items
 }
 
 fn main() {
@@ -246,6 +209,14 @@ fn main() {
         rt.spawn(async move {
             coord_engine.run_mode_coordinator(coord_rx).await;
         });
+        #[cfg(target_os = "linux")]
+        {
+            let power_engine = engine.clone();
+            let power_rx = shutdown_rx.clone();
+            rt.spawn(async move {
+                radar_desktop::run_linux_sleep_wake_listener(power_engine, power_rx).await;
+            });
+        }
 
         let mut app_state =
             AppState::from_engine(engine.clone(), rt.handle().clone(), secret_store_ready);
@@ -575,6 +546,37 @@ fn main() {
             ("settings-sources-light", |s: &mut AppState| {
                 s.seed_demo_data();
                 s.theme_mode = ThemeMode::Light;
+                s.open_settings(SettingsTab::Sources);
+            }),
+            ("settings-sources-local-idle", |s: &mut AppState| {
+                s.seed_demo_data();
+                s.set_monitoring_mode(MonitoringMode::Local);
+                let (start, end) =
+                    if radar_core::is_within_cairo_window(chrono::Utc::now(), "09:00", "21:00") {
+                        ("22:00", "04:00")
+                    } else {
+                        ("09:00", "21:00")
+                    };
+                s.local_start_input = rune::TextEdit::new(start);
+                s.local_end_input = rune::TextEdit::new(end);
+                s.save_local_window();
+                s.dismiss_all_toasts();
+                s.open_settings(SettingsTab::Sources);
+            }),
+            ("settings-sources-local-idle-light", |s: &mut AppState| {
+                s.seed_demo_data();
+                s.theme_mode = ThemeMode::Light;
+                s.set_monitoring_mode(MonitoringMode::Local);
+                let (start, end) =
+                    if radar_core::is_within_cairo_window(chrono::Utc::now(), "09:00", "21:00") {
+                        ("22:00", "04:00")
+                    } else {
+                        ("09:00", "21:00")
+                    };
+                s.local_start_input = rune::TextEdit::new(start);
+                s.local_end_input = rune::TextEdit::new(end);
+                s.save_local_window();
+                s.dismiss_all_toasts();
                 s.open_settings(SettingsTab::Sources);
             }),
             ("settings-sources-warning", |s: &mut AppState| {
@@ -1164,7 +1166,6 @@ fn main() {
         let tray_app = handle.clone();
         let tray_engine = live_engine_opt.clone();
         let tray_rt_handle = rt_opt.as_ref().map(|r| r.handle().clone());
-        let tray_ref = Arc::clone(&tray_slot);
         let initial_unread = live_engine_opt
             .as_ref()
             .and_then(|e| e.store.unread_inbox_count().ok())
@@ -1188,7 +1189,7 @@ fn main() {
                 1 => "Radar: 1 unread job".to_string(),
                 n => format!("Radar: {n} unread jobs"),
             })
-            .menu(tray_menu(
+            .menu(radar_desktop::tray_menu(
                 initial_mode,
                 initial_scraper_paused,
                 initial_paused,
@@ -1213,18 +1214,7 @@ fn main() {
                         && let Ok(sync) = eng.store.get_sync_state()
                     {
                         let next = !sync.alerts_paused;
-                        let _ = eng.store.set_alerts_paused(next);
-                        let scraper_paused = match sync.monitoring_mode {
-                            MonitoringMode::Local => sync.local_paused,
-                            MonitoringMode::Radar => eng
-                                .cached_server_health()
-                                .is_some_and(|h| h.config.global_paused),
-                        };
-                        if let Ok(guard) = tray_ref.lock()
-                            && let Some(tray) = guard.as_ref()
-                        {
-                            tray.set_menu(tray_menu(sync.monitoring_mode, scraper_paused, next));
-                        }
+                        let _ = eng.set_alerts_paused(next);
                         tray_app.update(move |s: &mut AppState, tx: &mut Tx| {
                             s.alerts_paused = next;
                             s.push_toast(
@@ -1247,15 +1237,6 @@ fn main() {
                             MonitoringMode::Local => {
                                 let next = !sync.local_paused;
                                 let _ = eng.set_local_paused(next);
-                                if let Ok(guard) = tray_ref.lock()
-                                    && let Some(tray) = guard.as_ref()
-                                {
-                                    tray.set_menu(tray_menu(
-                                        MonitoringMode::Local,
-                                        next,
-                                        sync.alerts_paused,
-                                    ));
-                                }
                                 tray_app.update(move |s: &mut AppState, tx: &mut Tx| {
                                     s.local_paused = next;
                                     s.push_toast(
@@ -1274,32 +1255,12 @@ fn main() {
                                     .cached_server_health()
                                     .is_some_and(|h| h.config.global_paused);
                                 let eng_bg = eng.clone();
-                                let tray_ref_bg = Arc::clone(&tray_ref);
                                 let tray_app_bg = tray_app.clone();
-                                let fallback_alerts_paused = sync.alerts_paused;
                                 if let Some(handle) = &tray_rt_handle {
                                     handle.spawn(async move {
                                         match eng_bg.set_server_paused(next).await {
                                             Ok(cfg) => {
                                                 let paused = cfg.global_paused;
-                                                let (mode, alerts_paused) = eng_bg
-                                                    .store
-                                                    .get_sync_state()
-                                                    .map(|s| (s.monitoring_mode, s.alerts_paused))
-                                                    .unwrap_or((
-                                                        MonitoringMode::Radar,
-                                                        fallback_alerts_paused,
-                                                    ));
-                                                if mode == MonitoringMode::Radar
-                                                    && let Ok(guard) = tray_ref_bg.lock()
-                                                    && let Some(tray) = guard.as_ref()
-                                                {
-                                                    tray.set_menu(tray_menu(
-                                                        MonitoringMode::Radar,
-                                                        paused,
-                                                        alerts_paused,
-                                                    ));
-                                                }
                                                 tray_app_bg.update(
                                                     move |s: &mut AppState, tx: &mut Tx| {
                                                         s.apply_tray_server_pause_result(

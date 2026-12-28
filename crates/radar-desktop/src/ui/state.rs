@@ -5094,6 +5094,7 @@ impl AppState {
             Ok(result) => {
                 let (added, replaced, removed) = result.preview.counts_for_mode(mode);
                 let _ = engine.set_monitoring_mode(export.monitoring_mode);
+                engine.sync_tray_menu();
                 let _ = engine.reload_moli_config();
                 if let Ok(prefill_cfg) = engine.store.get_prefill_settings() {
                     self.sync_prefill_settings_from_store(prefill_cfg, true);
@@ -5329,7 +5330,7 @@ impl AppState {
     pub fn toggle_alerts_paused(&mut self) {
         self.alerts_paused = !self.alerts_paused;
         if let Some(eng) = &self.engine {
-            let _ = eng.store.set_alerts_paused(self.alerts_paused);
+            let _ = eng.set_alerts_paused(self.alerts_paused);
         }
         self.push_toast(
             if self.alerts_paused {
@@ -5494,6 +5495,10 @@ impl AppState {
             },
             None,
         );
+    }
+
+    pub fn synced_local_window(&self) -> (&str, &str) {
+        (&self.synced_local_start, &self.synced_local_end)
     }
 
     pub fn save_local_window(&mut self) {
