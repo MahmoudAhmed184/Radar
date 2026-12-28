@@ -461,6 +461,7 @@ impl DesktopEngine {
         self.store
             .set_local_window(start_eet, end_eet)
             .map_err(|e| e.to_string())?;
+        self.local_config_notify.notify_waiters();
         self.notify_ui_domains(UiDirty::CONFIG);
         Ok(())
     }
@@ -1494,6 +1495,9 @@ impl DesktopEngine {
                                 }
                             }
                         }
+                        let notified = engine.local_config_notify.notified();
+                        tokio::pin!(notified);
+                        notified.as_mut().enable();
                         if let Err(err) =
                             engine.poll_local_scraper_once(active_mode, platform).await
                         {
@@ -1510,6 +1514,7 @@ impl DesktopEngine {
                         };
                         tokio::select! {
                             _ = tokio::time::sleep(wait) => {}
+                            _ = notified => {}
                             _ = stop.changed() => {
                                 if *stop.borrow() {
                                     break;
@@ -1529,6 +1534,9 @@ impl DesktopEngine {
                         if *stop.borrow() {
                             break;
                         }
+                        let notified = engine.local_config_notify.notified();
+                        tokio::pin!(notified);
+                        notified.as_mut().enable();
                         let mut any_owned = false;
                         for platform in Platform::ALL {
                             if engine.should_poll_tracked_locally(active_mode, platform) {
@@ -1537,9 +1545,6 @@ impl DesktopEngine {
                             }
                         }
                         if !any_owned {
-                            let notified = engine.local_config_notify.notified();
-                            tokio::pin!(notified);
-                            notified.as_mut().enable();
                             if Platform::ALL
                                 .into_iter()
                                 .any(|p| engine.should_poll_tracked_locally(active_mode, p))
@@ -1558,6 +1563,7 @@ impl DesktopEngine {
                         }
                         tokio::select! {
                             _ = tokio::time::sleep(Duration::from_secs(30)) => {}
+                            _ = notified => {}
                             _ = stop.changed() => {
                                 if *stop.borrow() {
                                     break;

@@ -2754,3 +2754,171 @@ async fn local_poll_failed_or_duplicate_inserts_leave_health_counters_unchanged(
     assert_eq!(h_ok.total_inserted, inserted_ok as u64);
     assert_eq!(h_ok.last_new_job_at, Some(t1));
 }
+
+#[tokio::test]
+async fn editing_local_window_wakes_sleeping_discovery_and_tracking_loops_immediately() {
+    use radar_core::{HealthStatus, TrackedSnapshot};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+    use tokio::sync::oneshot;
+
+    struct WakeProbeTransport {
+        discovery_hits: AtomicUsize,
+        tracking_hits: AtomicUsize,
+        discovery_tx: Mutex<Option<oneshot::Sender<()>>>,
+        tracking_tx: Mutex<Option<oneshot::Sender<()>>>,
+    }
+
+    impl HttpTransport for WakeProbeTransport {
+        fn get(&self, req: HttpRequest) -> BoxFuture<'_, Result<HttpResponse, TransportError>> {
+            let url = req.url;
+            if url == Platform::Mostaql.listing_url() {
+                self.discovery_hits.fetch_add(1, Ordering::SeqCst);
+                if let Some(tx) = self.discovery_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                return Box::pin(async move {
+                    Ok(HttpResponse {
+                        status: 304,
+                        url,
+                        headers: BTreeMap::new(),
+                        body: String::new(),
+                    })
+                });
+            }
+            if url.contains("mostaql.com/project/755") {
+                self.tracking_hits.fetch_add(1, Ordering::SeqCst);
+                if let Some(tx) = self.tracking_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                return Box::pin(async move {
+                    let mut headers = BTreeMap::new();
+                    headers.insert("content-type".into(), "text/html; charset=UTF-8".into());
+                    Ok(HttpResponse {
+                        status: 200,
+                        url,
+                        headers,
+                        body: r#"<html><body><div id="projectDetailsTab"><div class="carda__content"><p>Woken tracked poll</p></div><div class="meta-row"><span>حالة المشروع</span><span class="meta-value">مفتوح</span></div></div></body></html>"#.to_string(),
+                    })
+                });
+            }
+            Box::pin(async move {
+                Ok(HttpResponse {
+                    status: 304,
+                    url,
+                    headers: BTreeMap::new(),
+                    body: String::new(),
+                })
+            })
+        }
+    }
+
+    let dir = tempdir().unwrap();
+    // 22:30 UTC == 00:30 Cairo (outside 09:00..21:00 local window)
+    let night = Utc.with_ymd_and_hms(2026, 12, 23, 22, 30, 0).unwrap();
+    let clock = FakeClock::new(night);
+    let store = DesktopStore::open(dir.path().join("local_window_wake.db")).unwrap();
+    store.set_monitoring_mode(MonitoringMode::Local).unwrap();
+    store.set_local_window("09:00", "21:00").unwrap();
+    // Keep only Mostaql (idx 0, 0s startup stagger) enabled for deterministic immediate initial check.
+    for other in [Platform::Khamsat, Platform::Nafezly, Platform::Kafiil] {
+        store.set_platform_enabled(other, false).unwrap();
+    }
+
+    let mut tracked_job = make_sample_scraped_job(Platform::Mostaql, "755", "Wake Tracking Job");
+    tracked_job.url = "https://mostaql.com/project/755".into();
+    store
+        .insert_incoming_job(
+            &tracked_job,
+            JobSource::Local,
+            None,
+            &[],
+            NotificationState::Dispatched,
+        )
+        .unwrap();
+    store
+        .set_tracked_local(
+            Platform::Mostaql,
+            "755",
+            true,
+            false,
+            Some(TrackedSnapshot::from_job(&tracked_job)),
+            night - ChronoDuration::minutes(5),
+            night - ChronoDuration::minutes(5),
+            false,
+        )
+        .unwrap();
+
+    let (discovery_tx, discovery_rx) = oneshot::channel();
+    let (tracking_tx, tracking_rx) = oneshot::channel();
+    let transport = Arc::new(WakeProbeTransport {
+        discovery_hits: AtomicUsize::new(0),
+        tracking_hits: AtomicUsize::new(0),
+        discovery_tx: Mutex::new(Some(discovery_tx)),
+        tracking_tx: Mutex::new(Some(tracking_tx)),
+    });
+    let engine = DesktopEngine::new(
+        store.clone(),
+        transport.clone(),
+        clock,
+        Arc::new(RecordingSink::default()),
+    );
+
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let coord_engine = engine.clone();
+    let coord_task = tokio::spawn(async move {
+        coord_engine.run_mode_coordinator(shutdown_rx).await;
+    });
+
+    // Wait until the discovery loop has run its initial outside-window cycle (status = Idle)
+    // and both discovery (30-45s) and tracking (30s) loops are sleeping.
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let status = store
+            .list_local_scraper_state(MonitoringMode::Local)
+            .unwrap()
+            .into_iter()
+            .find(|e| e.platform == Platform::Mostaql)
+            .unwrap()
+            .health
+            .status;
+        if status == HealthStatus::Idle {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for initial outside_window Idle status"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    // Give the tracking loop a brief beat to settle into its 30s sleep as well.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(transport.discovery_hits.load(Ordering::SeqCst), 0);
+    assert_eq!(transport.tracking_hits.load(Ordering::SeqCst), 0);
+
+    // Editing the local Cairo scrape window to 24h must wake BOTH sleeping loops immediately
+    // (well below the 30-45s sleep duration).
+    let wake_started = Instant::now();
+    engine.set_local_window("00:00", "00:00").unwrap();
+
+    tokio::time::timeout(Duration::from_secs(3), async {
+        discovery_rx.await.unwrap();
+        tracking_rx.await.unwrap();
+    })
+    .await
+    .expect("editing local window must wake both discovery and tracking loops immediately");
+
+    assert!(
+        wake_started.elapsed() < Duration::from_secs(3),
+        "loops took too long to wake: {:?}",
+        wake_started.elapsed()
+    );
+    assert!(transport.discovery_hits.load(Ordering::SeqCst) >= 1);
+    assert!(transport.tracking_hits.load(Ordering::SeqCst) >= 1);
+
+    let _ = shutdown_tx.send(true);
+    tokio::time::timeout(Duration::from_secs(3), coord_task)
+        .await
+        .expect("mode coordinator should shut down cleanly")
+        .unwrap();
+}
