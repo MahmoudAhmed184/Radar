@@ -20,7 +20,8 @@ pub fn generate_bridge_token() -> String {
     out
 }
 
-/// KWallet / Linux Secret Service wrapper backed by Rune's native credentials bridge.
+/// Cross-platform system keyring wrapper backed by Rune's native credentials bridge
+/// (Keychain on macOS, Credential Manager on Windows, Secret Service / KWallet on Linux).
 /// Keeps `gemini-helium` API keys and `radar-bridge-token` strictly out of SQLite.
 #[derive(Clone)]
 pub struct SecretStore {
@@ -28,7 +29,8 @@ pub struct SecretStore {
 }
 
 impl SecretStore {
-    /// Opens the OS Secret Service (KWallet on KDE Plasma), or an in-memory store when headless.
+    /// Opens the OS system keyring (Keychain, Credential Manager, or Secret Service), or an
+    /// in-memory store when running headless.
     pub fn open_default() -> Self {
         let creds = if rune::is_headless() {
             Credentials::memory()
@@ -48,7 +50,7 @@ impl SecretStore {
         format!("{SERVICE_PREFIX}.{slot}")
     }
 
-    /// Stores a secret string in KWallet / Secret Service (call off the UI thread).
+    /// Stores a secret string in the system keyring (call off the UI thread).
     pub fn store_secret(
         &self,
         slot: &str,
@@ -59,7 +61,7 @@ impl SecretStore {
             .write(&Self::service_name(slot), account, secret.as_bytes())
     }
 
-    /// Reads a secret string from KWallet / Secret Service (call off the UI thread).
+    /// Reads a secret string from the system keyring (call off the UI thread).
     pub fn read_secret(&self, slot: &str) -> Result<Option<String>, CredentialError> {
         let opt = self.creds.read(&Self::service_name(slot))?;
         Ok(opt.map(|cred| String::from_utf8_lossy(cred.secret()).into_owned()))
@@ -99,7 +101,7 @@ impl SecretStore {
         Ok(token)
     }
 
-    /// Replaces the bridge pairing token in KWallet with a freshly generated token.
+    /// Replaces the bridge pairing token in the system keyring with a freshly generated token.
     pub fn rotate_bridge_token(&self) -> Result<String, CredentialError> {
         let token = generate_bridge_token();
         self.store_secret(BRIDGE_TOKEN_SLOT, "bridge", &token)?;

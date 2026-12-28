@@ -4,7 +4,7 @@ use radar_core::{
 };
 use radar_desktop::ui::state::{AppState, SettingsTab};
 use radar_desktop::ui::theme::tray_icon_rgba;
-use radar_desktop::{DesktopEngine, RuneNotificationTraySink, SecretStore};
+use radar_desktop::{AutostartPort, DesktopEngine, RuneNotificationTraySink, SecretStore};
 use radar_storage::DesktopStore;
 use rune::{
     App, AppSpec, KeyEvent, QuitReason, QuitResponse, Titlebar, Tray, TrayEvent, TrayItem,
@@ -158,10 +158,12 @@ fn main() {
             .with_browser_fallback(browser_fallback);
 
         let secrets = SecretStore::open_default();
-        let (kwallet_ready, gemini_key_configured) = match secrets.has_gemini_api_key() {
+        let (secret_store_ready, gemini_key_configured) = match secrets.has_gemini_api_key() {
             Ok(has_key) => (true, has_key),
             Err(_) => (false, false),
         };
+        let autostart = Arc::new(radar_desktop::SystemAutostart::default());
+        let autostart_status = autostart.status();
         let bridge_server = radar_desktop::BridgeServer::new(store.clone(), secrets.clone());
         let bridge_cfg = store.get_ai_settings().unwrap_or_default();
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -210,7 +212,9 @@ fn main() {
         });
 
         let mut app_state =
-            AppState::from_engine(engine.clone(), rt.handle().clone(), kwallet_ready);
+            AppState::from_engine(engine.clone(), rt.handle().clone(), secret_store_ready);
+        app_state.autostart = autostart;
+        app_state.autostart_status = autostart_status;
         app_state.window_open = !start_minimized;
         app_state.secrets = secrets;
         app_state.gemini_key_configured = gemini_key_configured;

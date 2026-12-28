@@ -580,7 +580,7 @@ pub fn build_privacy_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
                 .wrap(),
         )
         .child(
-            text("Keep confidential client NDAs, private credentials, and sensitive personal data out of Free Tier prompts and templates. Your API key is stored only in KWallet and never enters SQLite.")
+            text("Keep confidential client NDAs, private credentials, and sensitive personal data out of Free Tier prompts and templates. Your API key is stored only in your system keyring and never enters SQLite.")
                 .font(k.ty.small)
                 .color(k.c.text_muted)
                 .w_full()

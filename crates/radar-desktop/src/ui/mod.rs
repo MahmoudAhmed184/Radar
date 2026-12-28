@@ -35,6 +35,47 @@ use rune_kit::{
 use rune_theme_opencode::icons as ic;
 use std::time::Duration;
 
+/// Selects an OS-appropriate command shortcut label (`⌘` on macOS, `Ctrl+` elsewhere).
+pub const fn platform_shortcut_label(mac: &'static str, other: &'static str) -> &'static str {
+    if cfg!(target_os = "macos") {
+        mac
+    } else {
+        other
+    }
+}
+
+/// Selects an OS-appropriate `Keybind` slice (`⌘` on macOS, `Ctrl+` elsewhere).
+pub const fn platform_keybind(
+    mac: &'static [&'static str],
+    other: &'static [&'static str],
+) -> &'static [&'static str] {
+    if cfg!(target_os = "macos") {
+        mac
+    } else {
+        other
+    }
+}
+
+/// Formats a command chord for `is_macos` (`⌘K` / `⇧⌘B` on macOS, `Ctrl+K` / `Ctrl+Shift+B` elsewhere).
+pub fn format_command_shortcut(is_macos: bool, shift: bool, key: &str) -> String {
+    if is_macos {
+        if shift {
+            format!("⇧⌘{key}")
+        } else {
+            format!("⌘{key}")
+        }
+    } else if shift {
+        format!("Ctrl+Shift+{key}")
+    } else {
+        format!("Ctrl+{key}")
+    }
+}
+
+pub const SHORTCUT_CMD_K: &[&str] = platform_keybind(&["⌘K"], &["Ctrl+K"]);
+pub const SHORTCUT_CMD_N: &[&str] = platform_keybind(&["⌘N"], &["Ctrl+N"]);
+pub const SHORTCUT_CMD_COMMA: &[&str] = platform_keybind(&["⌘,"], &["Ctrl+,"]);
+pub const SHORTCUT_SIDEBAR_TOGGLE: &str = platform_shortcut_label("⇧⌘B", "Ctrl+Shift+B");
+
 /// Handles single-key reading shortcuts (`J`, `K`, `B`, `O`, `A`, `T`) and `Escape`
 /// overlay dismissal without needing a window `Tx` handle (#21).
 pub fn handle_shortcut_key(s: &mut AppState, ev: &KeyEvent) -> bool {
@@ -278,7 +319,7 @@ fn build_command_palette(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
             key: "cmd-new-filter",
             label: "New filter profile",
             glyph: &ic::PLUS,
-            keys: &["⌘N"],
+            keys: SHORTCUT_CMD_N,
             action: |st| st.open_new_filter(),
         },
         CmdEntry {
@@ -295,7 +336,7 @@ fn build_command_palette(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
             key: "cmd-open-settings",
             label: "Open settings",
             glyph: &ic::SETTINGS_GEAR,
-            keys: &["⌘,"],
+            keys: SHORTCUT_CMD_COMMA,
             action: |st| st.open_settings(SettingsTab::Appearance),
         },
         CmdEntry {
@@ -488,11 +529,7 @@ fn brand_mark(k: &Kit) -> El {
 
 fn build_titlebar_sidebar_toggle(open: bool, unread: bool, k: &Kit) -> El {
     let label = if open { "Hide sidebar" } else { "Show sidebar" };
-    let shortcut = if cfg!(target_os = "macos") {
-        "⇧⌘B"
-    } else {
-        "Ctrl+Shift+B"
-    };
+    let shortcut = SHORTCUT_SIDEBAR_TOGGLE;
     let mut btn = IconButton::new(&SIDEBAR)
         .variant(IconButtonVariant::GhostMuted)
         .control_size(ControlSize::Regular)
@@ -1095,4 +1132,58 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         .instant_changes()
         .instant_entrances()
         .hover_motion_within(Anim::INSTANT, Anim::INSTANT)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shortcut_labels_adapt_to_macos_vs_other_oses() {
+        assert_eq!(format_command_shortcut(true, false, "K"), "⌘K");
+        assert_eq!(format_command_shortcut(true, false, "N"), "⌘N");
+        assert_eq!(format_command_shortcut(true, false, ","), "⌘,");
+        assert_eq!(format_command_shortcut(true, true, "B"), "⇧⌘B");
+
+        assert_eq!(format_command_shortcut(false, false, "K"), "Ctrl+K");
+        assert_eq!(format_command_shortcut(false, false, "N"), "Ctrl+N");
+        assert_eq!(format_command_shortcut(false, false, ","), "Ctrl+,");
+        assert_eq!(format_command_shortcut(false, true, "B"), "Ctrl+Shift+B");
+
+        if cfg!(target_os = "macos") {
+            assert_eq!(SHORTCUT_CMD_K, &["⌘K"]);
+            assert_eq!(SHORTCUT_CMD_N, &["⌘N"]);
+            assert_eq!(SHORTCUT_CMD_COMMA, &["⌘,"]);
+            assert_eq!(SHORTCUT_SIDEBAR_TOGGLE, "⇧⌘B");
+        } else {
+            assert_eq!(SHORTCUT_CMD_K, &["Ctrl+K"]);
+            assert_eq!(SHORTCUT_CMD_N, &["Ctrl+N"]);
+            assert_eq!(SHORTCUT_CMD_COMMA, &["Ctrl+,"]);
+            assert_eq!(SHORTCUT_SIDEBAR_TOGGLE, "Ctrl+Shift+B");
+        }
+    }
+
+    #[test]
+    fn settings_search_haystacks_are_os_neutral_and_discover_autostart() {
+        assert!(SettingsTab::Appearance.matches_search("system preference"));
+        assert!(SettingsTab::Appearance.matches_search("autostart"));
+        assert!(SettingsTab::Appearance.matches_search("launch"));
+        assert!(!SettingsTab::Appearance.matches_search("kde"));
+        assert!(!SettingsTab::Appearance.matches_search("plasma"));
+
+        assert!(SettingsTab::Storage.matches_search("keyring"));
+        assert!(SettingsTab::Storage.matches_search("credential"));
+        assert!(SettingsTab::Storage.matches_search("keychain"));
+        assert!(!SettingsTab::Storage.matches_search("kwallet"));
+    }
+
+    #[test]
+    fn autostart_toggle_updates_state_via_port() {
+        let mut s = AppState::empty();
+        assert!(!s.autostart_status.is_enabled());
+        s.toggle_autostart();
+        assert!(s.autostart_status.is_enabled());
+        s.toggle_autostart();
+        assert!(!s.autostart_status.is_enabled());
+    }
 }

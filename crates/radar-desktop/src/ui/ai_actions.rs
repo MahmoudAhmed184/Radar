@@ -1780,7 +1780,7 @@ impl AppState {
             Ok(()) => {
                 self.gemini_key_configured = true;
                 self.gemini_key_input = TextEdit::new("").secure();
-                self.push_toast("Gemini API key saved to KWallet", None);
+                self.push_toast("Gemini API key saved to system keyring", None);
             }
             Err(err) => self.push_toast(format!("Failed to save key: {err}"), None),
         }
@@ -1790,7 +1790,7 @@ impl AppState {
         let _ = self.secrets.delete_gemini_api_key();
         self.gemini_key_configured = false;
         self.gemini_test_status = None;
-        self.push_toast("Gemini API key removed from KWallet", None);
+        self.push_toast("Gemini API key removed from system keyring", None);
     }
 
     pub fn save_ai_settings_inputs(&mut self) {

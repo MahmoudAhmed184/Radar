@@ -269,7 +269,7 @@ impl BridgeServer {
         result
     }
 
-    /// Rotates the KWallet pairing token, clears the pinned extension origin, and immediately
+    /// Rotates the system keyring pairing token, clears the pinned extension origin, and immediately
     /// disconnects any active client with WebSocket close code `4002`.
     pub fn rotate_token(&self) -> Result<String, String> {
         let token = self

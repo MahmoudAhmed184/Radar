@@ -18,15 +18,16 @@ pub const JOB_NOTIFICATION_EXPIRE_AFTER: Duration = Duration::from_secs(30);
 
 static TEST_NOTIFICATION_SEQ: AtomicU64 = AtomicU64::new(1);
 
-/// Returns a unique notification key for each test delivery so `rune-notify` always sends
-/// `replaces_id = 0` and KDE Plasma shows a fresh popup instead of updating an older entry.
+/// Returns a unique notification key for each test delivery so `rune-notify` always posts a
+/// fresh notification instead of updating an older entry in place.
 fn next_test_notification_key() -> String {
     let seq = TEST_NOTIFICATION_SEQ.fetch_add(1, Ordering::Relaxed);
     format!("radar-test-notification-{seq}")
 }
 
-/// Production OS notification & KDE Plasma `StatusNotifierItem` tray sink
-/// backed by `rune-notify` (`org.freedesktop.Notifications`) and `rune::Tray`.
+/// Production cross-platform OS notification & system tray sink backed by `rune-notify`
+/// (FDO Notifications / portal on Linux, WinRT Toast on Windows, `UNUserNotificationCenter`
+/// on macOS) and `rune::Tray`.
 pub struct RuneNotificationTraySink {
     tray: Arc<Mutex<Option<Tray>>>,
     last_badge: Mutex<Option<u32>>,
@@ -46,9 +47,10 @@ fn post_notification(kind: &'static str, key: &str, note: &Notification) -> Resu
         return Ok(());
     }
     let err = if !rune_notify::available() {
-        "notification backend unavailable (D-Bus daemon not ready or access denied)".to_string()
+        "notification backend unavailable (system notification service not ready or access denied)"
+            .to_string()
     } else {
-        "notification daemon rejected post or queue is full".to_string()
+        "notification service rejected post or queue is full".to_string()
     };
     tracing::warn!(
         kind,
@@ -255,14 +257,17 @@ impl NotificationTraySink for RuneNotificationTraySink {
             } else {
                 String::new()
             };
+            // `set_title` displays the count next to the macOS/Linux tray icon; Windows ignores
+            // `set_title` and surfaces unread counts through `set_tooltip` and the badged icon.
             tray.set_title(title);
             let tip = match count {
                 0 => "Radar — no unread jobs".to_string(),
                 1 => "Radar — 1 unread job".to_string(),
                 n => format!("Radar — {n} unread jobs"),
             };
-            tray.set_tooltip(tip);
-            // Regenerate the 44x44 RGBA icon only when the unread dot flips state.
+            tray.set_tooltip(tip.clone());
+            tray.set_accessibility_label(tip);
+            // Regenerate tray bitmaps only when the unread badge flips state.
             let has_unread = count > 0;
             if prev.is_none_or(|p| (p > 0) != has_unread) {
                 let _ = tray.set_icon(tray_icon_rgba(has_unread));

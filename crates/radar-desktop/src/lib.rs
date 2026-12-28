@@ -1,4 +1,5 @@
 pub mod actions;
+pub mod autostart;
 pub mod bridge;
 pub mod desktop_sink;
 pub mod engine;
@@ -13,6 +14,10 @@ pub use actions::{
     AutofillDispatchOutcome, BridgeDispatchPort, BridgeDispatchResult, BridgeFallbackOutcome,
     ClipboardPort, MemoryClipboard, PrefillTransportPort, RecordingUrlLauncher, SystemClipboard,
     SystemUrlLauncher, UrlLauncher, dispatch_bridge_with_fallback, validate_external_url,
+};
+pub use autostart::{
+    AUTOSTART_APP_ID, AUTOSTART_ARG, AUTOSTART_DISPLAY_NAME, AutostartBackend, AutostartPort,
+    AutostartStatus, LINUX_SYSTEMD_UNIT_NAME, MemoryAutostart, SystemAutostart,
 };
 pub use bridge::{
     AuthFetchDispatchResult, AutofillDispatchResult, BridgeServer, BridgeServerStatus,

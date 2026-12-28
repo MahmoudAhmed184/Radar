@@ -397,84 +397,129 @@ pub fn accent_orange(k: &Kit) -> Color {
     rune_theme_opencode::scale("ember", k.dark, 9)
 }
 
-/// Returns a cached 44×44 RGBA radar ring-and-dot tray icon tuned for both dark and light KDE panels.
-pub fn tray_icon_rgba(has_unread: bool) -> TrayIcon {
-    static IDLE: OnceLock<Vec<u8>> = OnceLock::new();
-    static UNREAD: OnceLock<Vec<u8>> = OnceLock::new();
-    const SIZE: u32 = 44;
-    let cell = if has_unread { &UNREAD } else { &IDLE };
-    let pixels = cell.get_or_init(|| {
-        let center = (SIZE as f32 - 1.0) * 0.5;
-        let ring_rgb = [226u8, 229, 235];
-        let halo_rgb = [28u8, 30, 36];
-        let core_rgb = [148u8, 163, 184];
-        let ember_rgb = [252u8, 83, 58];
-        let mut pixels = vec![0u8; (SIZE * SIZE * 4) as usize];
+/// Renders a radar ring-and-dot RGBA bitmap at `size × size` pixels.
+/// When `monochrome` is `true`, emits a pure-alpha template mask suitable for macOS menu bar
+/// `NSImage.isTemplate` rendering; otherwise renders dark/light-panel-safe color rings with an
+/// ember unread badge dot.
+pub(crate) fn render_tray_rgba(size: u32, has_unread: bool, monochrome: bool) -> Vec<u8> {
+    let scale = size as f32 / 44.0;
+    let center = (size as f32 - 1.0) * 0.5;
+    let ring_rgb = [226u8, 229, 235];
+    let halo_rgb = [28u8, 30, 36];
+    let core_rgb = [148u8, 163, 184];
+    let ember_rgb = [252u8, 83, 58];
+    let mut pixels = vec![0u8; (size * size * 4) as usize];
 
-        for y in 0..SIZE {
-            for x in 0..SIZE {
-                let dx = x as f32 - center;
-                let dy = y as f32 - center;
-                let dist = (dx * dx + dy * dy).sqrt();
+    for y in 0..size {
+        for x in 0..size {
+            let dx = (x as f32 - center) / scale;
+            let dy = (y as f32 - center) / scale;
+            let dist = (dx * dx + dy * dy).sqrt();
 
-                let outer_halo = (2.5 - (dist - 14.0).abs()).clamp(0.0, 1.0) * 0.55;
-                let inner_halo = (2.1 - (dist - 8.5).abs()).clamp(0.0, 1.0) * 0.45;
-                let outer_ring = (1.5 - (dist - 14.0).abs()).clamp(0.0, 1.0);
-                let inner_ring = (1.2 - (dist - 8.5).abs()).clamp(0.0, 1.0) * 0.9;
-                let core_halo = (4.8 - dist).clamp(0.0, 1.0) * 0.55;
+            let idx = ((y * size + x) * 4) as usize;
+            if monochrome {
+                let outer_ring = (1.6 - (dist - 14.0).abs()).clamp(0.0, 1.0);
+                let inner_ring = (1.3 - (dist - 8.5).abs()).clamp(0.0, 1.0) * 0.9;
                 let core_dot = (3.8 - dist).clamp(0.0, 1.0);
-
-                let mut r = halo_rgb[0] as f32;
-                let mut g = halo_rgb[1] as f32;
-                let mut b = halo_rgb[2] as f32;
-                let mut a = outer_halo.max(inner_halo).max(core_halo);
-
-                let ring_a = outer_ring.max(inner_ring);
-                if ring_a > 0.01 {
-                    let out_a = ring_a + a * (1.0 - ring_a);
-                    if out_a > 0.0 {
-                        r = (ring_rgb[0] as f32 * ring_a + r * a * (1.0 - ring_a)) / out_a;
-                        g = (ring_rgb[1] as f32 * ring_a + g * a * (1.0 - ring_a)) / out_a;
-                        b = (ring_rgb[2] as f32 * ring_a + b * a * (1.0 - ring_a)) / out_a;
-                        a = out_a;
-                    }
-                }
-
-                if core_dot > 0.01 {
-                    let out_a = core_dot + a * (1.0 - core_dot);
-                    let fill = if has_unread { core_rgb } else { ring_rgb };
-                    r = (fill[0] as f32 * core_dot + r * a * (1.0 - core_dot)) / out_a;
-                    g = (fill[1] as f32 * core_dot + g * a * (1.0 - core_dot)) / out_a;
-                    b = (fill[2] as f32 * core_dot + b * a * (1.0 - core_dot)) / out_a;
-                    a = out_a;
-                }
+                let mut alpha = outer_ring.max(inner_ring).max(core_dot);
 
                 if has_unread {
-                    let bdx = x as f32 - 34.0;
-                    let bdy = y as f32 - 10.0;
+                    let bdx = x as f32 / scale - 34.5;
+                    let bdy = y as f32 / scale - 9.5;
                     let bdist = (bdx * bdx + bdy * bdy).sqrt();
-                    let badge = (6.6 - bdist).clamp(0.0, 1.0);
-                    if badge > 0.02 {
-                        r = ember_rgb[0] as f32;
-                        g = ember_rgb[1] as f32;
-                        b = ember_rgb[2] as f32;
-                        a = badge.max(a);
+                    let halo_cut = (7.2 - bdist).clamp(0.0, 1.0);
+                    if halo_cut > 0.02 {
+                        alpha *= 1.0 - halo_cut;
                     }
+                    let badge = (5.4 - bdist).clamp(0.0, 1.0);
+                    alpha = alpha.max(badge);
                 }
-
-                let idx = ((y * SIZE + x) * 4) as usize;
-                pixels[idx..idx + 4].copy_from_slice(&[
-                    r.round() as u8,
-                    g.round() as u8,
-                    b.round() as u8,
-                    (a * 255.0).round() as u8,
-                ]);
+                pixels[idx..idx + 4].copy_from_slice(&[0, 0, 0, (alpha * 255.0).round() as u8]);
+                continue;
             }
-        }
-        pixels
-    });
 
-    TrayIcon::rgba(SIZE, SIZE, pixels.clone())
+            let outer_halo = (2.5 - (dist - 14.0).abs()).clamp(0.0, 1.0) * 0.55;
+            let inner_halo = (2.1 - (dist - 8.5).abs()).clamp(0.0, 1.0) * 0.45;
+            let outer_ring = (1.5 - (dist - 14.0).abs()).clamp(0.0, 1.0);
+            let inner_ring = (1.2 - (dist - 8.5).abs()).clamp(0.0, 1.0) * 0.9;
+            let core_halo = (4.8 - dist).clamp(0.0, 1.0) * 0.55;
+            let core_dot = (3.8 - dist).clamp(0.0, 1.0);
+
+            let mut r = halo_rgb[0] as f32;
+            let mut g = halo_rgb[1] as f32;
+            let mut b = halo_rgb[2] as f32;
+            let mut a = outer_halo.max(inner_halo).max(core_halo);
+
+            let ring_a = outer_ring.max(inner_ring);
+            if ring_a > 0.01 {
+                let out_a = ring_a + a * (1.0 - ring_a);
+                if out_a > 0.0 {
+                    r = (ring_rgb[0] as f32 * ring_a + r * a * (1.0 - ring_a)) / out_a;
+                    g = (ring_rgb[1] as f32 * ring_a + g * a * (1.0 - ring_a)) / out_a;
+                    b = (ring_rgb[2] as f32 * ring_a + b * a * (1.0 - ring_a)) / out_a;
+                    a = out_a;
+                }
+            }
+
+            if core_dot > 0.01 {
+                let out_a = core_dot + a * (1.0 - core_dot);
+                let fill = if has_unread { core_rgb } else { ring_rgb };
+                r = (fill[0] as f32 * core_dot + r * a * (1.0 - core_dot)) / out_a;
+                g = (fill[1] as f32 * core_dot + g * a * (1.0 - core_dot)) / out_a;
+                b = (fill[2] as f32 * core_dot + b * a * (1.0 - core_dot)) / out_a;
+                a = out_a;
+            }
+
+            if has_unread {
+                let bdx = x as f32 / scale - 34.0;
+                let bdy = y as f32 / scale - 10.0;
+                let bdist = (bdx * bdx + bdy * bdy).sqrt();
+                let badge = (6.6 - bdist).clamp(0.0, 1.0);
+                if badge > 0.02 {
+                    r = ember_rgb[0] as f32;
+                    g = ember_rgb[1] as f32;
+                    b = ember_rgb[2] as f32;
+                    a = badge.max(a);
+                }
+            }
+
+            pixels[idx..idx + 4].copy_from_slice(&[
+                r.round() as u8,
+                g.round() as u8,
+                b.round() as u8,
+                (a * 255.0).round() as u8,
+            ]);
+        }
+    }
+    pixels
+}
+
+/// Returns a cached multi-scale RGBA radar ring-and-dot tray icon tuned for macOS menu bars
+/// (monochrome template image at `1×` 22 px + `2×` 44 px) and Linux/Windows system trays
+/// (44 px + 22 px color icons with ember unread badge).
+pub fn tray_icon_rgba(has_unread: bool) -> TrayIcon {
+    static IDLE_44: OnceLock<Vec<u8>> = OnceLock::new();
+    static IDLE_22: OnceLock<Vec<u8>> = OnceLock::new();
+    static UNREAD_44: OnceLock<Vec<u8>> = OnceLock::new();
+    static UNREAD_22: OnceLock<Vec<u8>> = OnceLock::new();
+
+    let monochrome = cfg!(target_os = "macos");
+    let (cell_44, cell_22) = if has_unread {
+        (&UNREAD_44, &UNREAD_22)
+    } else {
+        (&IDLE_44, &IDLE_22)
+    };
+    let px_44 = cell_44.get_or_init(|| render_tray_rgba(44, has_unread, monochrome));
+    let px_22 = cell_22.get_or_init(|| render_tray_rgba(22, has_unread, monochrome));
+
+    if monochrome {
+        TrayIcon::rgba(22, 22, px_22.clone())
+            .with_rgba(44, 44, px_44.clone())
+            .point_size(22.0, 22.0)
+            .template(true)
+    } else {
+        TrayIcon::rgba(44, 44, px_44.clone()).with_rgba(22, 22, px_22.clone())
+    }
 }
 
 /// Color tokens for the unified split button shell (`[ main | chevron ]`).
@@ -1751,4 +1796,39 @@ pub fn decision_score_section(
         card = card.child(act);
     }
     card
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tray_icon_renders_valid_color_and_macos_monochrome_template_bitmaps() {
+        for size in [22u32, 44u32] {
+            let color_idle = render_tray_rgba(size, false, false);
+            let color_unread = render_tray_rgba(size, true, false);
+            assert_eq!(color_idle.len(), (size * size * 4) as usize);
+            assert_eq!(color_unread.len(), (size * size * 4) as usize);
+            assert_ne!(color_idle, color_unread);
+
+            let mono_idle = render_tray_rgba(size, false, true);
+            let mono_unread = render_tray_rgba(size, true, true);
+            assert_eq!(mono_idle.len(), (size * size * 4) as usize);
+            assert_eq!(mono_unread.len(), (size * size * 4) as usize);
+            assert_ne!(mono_idle, mono_unread);
+            // Monochrome template bitmaps carry alpha-only mask (RGB == 0 everywhere).
+            assert!(
+                mono_idle
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .all(|px| px[0] == 0 && px[1] == 0 && px[2] == 0)
+            );
+            assert!(mono_idle.as_chunks::<4>().0.iter().any(|px| px[3] > 200));
+            assert!(mono_unread.as_chunks::<4>().0.iter().any(|px| px[3] > 200));
+        }
+
+        let icon = tray_icon_rgba(true);
+        assert_eq!(icon.template, cfg!(target_os = "macos"));
+    }
 }

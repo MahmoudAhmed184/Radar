@@ -1384,7 +1384,7 @@ impl FromStr for JobSource {
     }
 }
 
-/// Appearance mode preference persisted in desktop SQLite (`auto` follows KDE Plasma).
+/// Appearance mode preference persisted in desktop SQLite (`auto` follows system preference).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ThemeMode {

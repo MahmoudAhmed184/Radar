@@ -516,7 +516,7 @@ pub fn view(
                 st.cmd_query = rune::TextEdit::new("");
                 st.cmd_palette_open = true;
             })
-            .child(Keybind::new(&["⌘K"]).build(k))
+            .child(Keybind::new(crate::ui::SHORTCUT_CMD_K).build(k))
     } else {
         IconButton::new(&ic::CLOSE_SMALL)
             .variant(IconButtonVariant::Ghost)

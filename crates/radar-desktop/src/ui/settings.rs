@@ -1,3 +1,4 @@
+use crate::autostart::AutostartStatus;
 use crate::engine::ServerConnectionState;
 use crate::ui::inbox::format_relative_time;
 use crate::ui::state::{AppState, SettingsTab};
@@ -247,14 +248,43 @@ fn appearance_pane(s: &AppState, k: &Kit) -> El {
         })
         .build(theme_pill_k);
 
+    let autostart_desc = match s.autostart_status {
+        AutostartStatus::Enabled(backend) => format!(
+            "Start minimized to the system tray when you sign in ({})",
+            backend.display_label()
+        ),
+        AutostartStatus::RequiresApproval(backend) => format!(
+            "Registered in {} — enable Radar in your system startup settings",
+            backend.display_label()
+        ),
+        AutostartStatus::Disabled => {
+            "Start minimized to the system tray when you sign in".to_string()
+        }
+    };
+    let autostart_switch = Switch::new(s.autostart_status.is_enabled())
+        .key("settings-autostart-toggle")
+        .label("Launch at login")
+        .hide_label()
+        .disabled(s.autostart_busy)
+        .on_toggle(|st: &mut AppState| st.toggle_autostart())
+        .build(k);
+
     group_card(
         k,
-        vec![setting_row(
-            "Theme",
-            Some("Defaults to Auto following KDE Plasma"),
-            theme_seg,
-            k,
-        )],
+        vec![
+            setting_row(
+                "Theme",
+                Some("Defaults to Auto following system preference"),
+                theme_seg,
+                k,
+            ),
+            setting_row(
+                "Launch at login",
+                Some(&autostart_desc),
+                autostart_switch,
+                k,
+            ),
+        ],
     )
 }
 
@@ -943,15 +973,15 @@ fn storage_pane(s: &AppState, k: &Kit) -> El {
                 k,
             ),
             setting_row(
-                "KWallet",
-                Some("Secret Service keyring"),
-                text(if s.kwallet_ready {
+                "System keyring",
+                Some("OS credential store"),
+                text(if s.secret_store_ready {
                     "Ready"
                 } else {
                     "Unavailable"
                 })
                 .font(k.ty.caption().mono())
-                .color(if s.kwallet_ready {
+                .color(if s.secret_store_ready {
                     success_color(k)
                 } else {
                     warning_color(k)

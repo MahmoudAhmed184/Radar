@@ -2,6 +2,7 @@ use crate::actions::{
     BridgeDispatchPort, BridgeDispatchResult, ClipboardPort, FileDialogPort, MemoryClipboard,
     PrefillTransportPort, RecordingUrlLauncher, SystemFileDialog, UrlLauncher,
 };
+use crate::autostart::{AutostartPort, AutostartStatus, MemoryAutostart};
 use crate::bridge::{BridgeServer, BridgeServerStatus};
 use crate::engine::{
     DesktopEngine, DesktopRefreshOutcome, DetailRefreshRoute, ServerConnectionState, UiDirty,
@@ -433,7 +434,9 @@ impl SettingsTab {
             return true;
         }
         let haystack = match self {
-            SettingsTab::Appearance => "appearance theme auto light dark kde plasma",
+            SettingsTab::Appearance => {
+                "appearance theme auto light dark system preference launch login autostart startup minimized tray"
+            }
             SettingsTab::Notifications => {
                 "notifications platform alerts mute mostaql khamsat nafezly kafiil desktop quiet hours silent window cairo test delivery"
             }
@@ -444,7 +447,7 @@ impl SettingsTab {
                 "server monitoring mode radar local tailscale endpoint pause schedule cairo window residential ip fallback headless browser"
             }
             SettingsTab::Storage => {
-                "storage sqlite wal kwallet keyring export import settings transfer desktop backup server backup cleanup history prune"
+                "storage sqlite wal keyring credential keychain secret store export import settings transfer desktop backup server backup cleanup history prune"
             }
             SettingsTab::Connections => {
                 "connections default drafting mode gemini api key model tokens base url thinking level temperature test connection browser bridge websocket port 8788 claude chatgpt auto-click generate pairing token origin"
@@ -710,7 +713,10 @@ pub struct AppState {
     pub local_scrapers: Vec<LocalScraperEntry>,
     toasted_coverage_warnings: BTreeSet<(Platform, i64)>,
     pub platform_preferences: Vec<PlatformPreference>,
-    pub kwallet_ready: bool,
+    pub secret_store_ready: bool,
+    pub autostart: Arc<dyn AutostartPort>,
+    pub autostart_status: AutostartStatus,
+    pub autostart_busy: bool,
     pub last_synced_seq_id: i64,
     synced_server_url: String,
     synced_local_start: String,
@@ -886,12 +892,13 @@ pub struct AppState {
     pub(crate) scoring_async_results: Arc<Mutex<Vec<ScoringAsyncResult>>>,
 }
 
-/// Completed background task results for Settings -> Storage Data actions (#28).
+/// Completed background task results for Settings -> Storage & General actions (#28, #106).
 pub(crate) enum StorageAsyncEvent {
     ExportSettingsResult(Result<std::path::PathBuf, String>),
     ImportFileLoaded(Box<Result<Option<(SettingsExport, SettingsImportPreview)>, String>>),
     DesktopBackupFinished(Result<(std::path::PathBuf, u64), String>),
     ServerBackupFinished(Result<(std::path::PathBuf, u64), String>),
+    AutostartUpdated(Result<AutostartStatus, String>),
 }
 
 impl AppState {
@@ -1007,7 +1014,10 @@ impl AppState {
             local_scrapers,
             toasted_coverage_warnings: BTreeSet::new(),
             platform_preferences,
-            kwallet_ready: true,
+            secret_store_ready: true,
+            autostart: Arc::new(MemoryAutostart::default()),
+            autostart_status: AutostartStatus::Disabled,
+            autostart_busy: false,
             last_synced_seq_id: 0,
             synced_server_url: "http://100.64.0.1:8787".to_string(),
             synced_local_start: "00:00".to_string(),
@@ -1207,12 +1217,12 @@ impl AppState {
     pub fn from_engine(
         engine: DesktopEngine,
         tokio_handle: tokio::runtime::Handle,
-        kwallet_ready: bool,
+        secret_store_ready: bool,
     ) -> Self {
         let mut s = Self::empty();
         s.engine = Some(engine);
         s.tokio_handle = Some(tokio_handle);
-        s.kwallet_ready = kwallet_ready;
+        s.secret_store_ready = secret_store_ready;
         s.reload_from_store_immediate();
         s
     }
@@ -4846,6 +4856,52 @@ impl AppState {
         self.settings_open = true;
     }
 
+    pub fn toggle_autostart(&mut self) {
+        if self.autostart_busy {
+            return;
+        }
+        let target_enabled = !self.autostart_status.is_enabled();
+        if self.engine.is_none() {
+            match self.autostart.set_enabled(target_enabled) {
+                Ok(status) => {
+                    self.autostart_status = status;
+                    self.push_autostart_status_toast(status);
+                }
+                Err(err) => {
+                    self.push_toast(format!("Failed to update launch at login: {err}"), None);
+                }
+            }
+            return;
+        }
+        let autostart = Arc::clone(&self.autostart);
+        let slot = Arc::clone(&self.storage_async_results);
+        let engine = self.engine.clone();
+        self.autostart_busy = true;
+        self.spawn_blocking_work("radar-autostart", move || {
+            let res = autostart.set_enabled(target_enabled);
+            slot.lock()
+                .expect("storage async mutex")
+                .push(StorageAsyncEvent::AutostartUpdated(res));
+            if let Some(eng) = engine {
+                eng.notify_ui_domains(UiDirty::HEALTH);
+            }
+        });
+    }
+
+    fn push_autostart_status_toast(&mut self, status: AutostartStatus) {
+        let msg = match status {
+            AutostartStatus::Enabled(backend) => {
+                format!("Launch at login enabled ({})", backend.display_label())
+            }
+            AutostartStatus::RequiresApproval(backend) => format!(
+                "Launch at login pending approval in {}",
+                backend.display_label()
+            ),
+            AutostartStatus::Disabled => "Launch at login disabled".to_string(),
+        };
+        self.push_toast(msg, None);
+    }
+
     pub fn save_quiet_hours(&mut self) {
         let start = self.quiet_start_input.text.trim().to_string();
         let end = self.quiet_end_input.text.trim().to_string();
@@ -5185,6 +5241,15 @@ impl AppState {
                 StorageAsyncEvent::ServerBackupFinished(Err(err)) => {
                     self.server_backup_in_flight = false;
                     self.push_toast(err, None);
+                }
+                StorageAsyncEvent::AutostartUpdated(Ok(status)) => {
+                    self.autostart_busy = false;
+                    self.autostart_status = status;
+                    self.push_autostart_status_toast(status);
+                }
+                StorageAsyncEvent::AutostartUpdated(Err(err)) => {
+                    self.autostart_busy = false;
+                    self.push_toast(format!("Failed to update launch at login: {err}"), None);
                 }
             }
         }

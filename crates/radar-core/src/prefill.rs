@@ -265,7 +265,7 @@ fn compute_delivery_days(
     }
 }
 
-/// D-Bus / `rune-notify` action ID for the matched job notification Prefill button.
+/// OS notification / `rune-notify` action ID for the matched job notification Prefill button.
 pub const PREFILL_NOTIFICATION_ACTION_ID: &str = "prefill";
 
 /// Human-readable button label for the matched job notification Prefill action.

@@ -129,9 +129,9 @@ pub fn connections_pane(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
             setting_row(
                 "Gemini API key",
                 Some(if s.gemini_key_configured {
-                    "Stored in KWallet (slot gemini-helium)"
+                    "Stored in system keyring (slot gemini-helium)"
                 } else {
-                    "Not configured. Stored only in KWallet"
+                    "Not configured. Stored only in system keyring"
                 }),
                 key_controls,
                 k,
@@ -351,7 +351,7 @@ pub fn connections_pane(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
             ),
             setting_row(
                 "Pairing controls",
-                Some("Token stored in KWallet (slot radar-bridge-token)"),
+                Some("Token stored in system keyring (slot radar-bridge-token)"),
                 row()
                     .gap(6.0)
                     .center_y()
