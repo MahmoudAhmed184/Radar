@@ -730,6 +730,157 @@ pub(crate) fn prefill_policy_sections(
         ],
     );
 
+    // --- Score bands (High / Mid / Low) & sub-score weights (#92) ---
+    let (high_band, mid_band) = s.apply_policy.normalized_band_thresholds();
+    let low_max = s.apply_policy.low_score_max();
+    let band_preview = if mid_band == 0 {
+        format!(
+            "High: {high_band}–100 · Mid: 0–{} · Low: none",
+            high_band.saturating_sub(1)
+        )
+    } else if mid_band == high_band {
+        format!("High: {high_band}–100 · Mid: none · Low: 0–{low_max}")
+    } else {
+        format!(
+            "High: {high_band}–100 · Mid: {mid_band}–{} · Low: 0–{low_max}",
+            high_band.saturating_sub(1)
+        )
+    };
+    let (wt_pct, wf_pct, wb_pct) = s.apply_policy.score_weights().normalized_percentages();
+    let weights_preview = format!(
+        "Effective normalized weights: Client {wt_pct}% · Fit {wf_pct}% · Budget {wb_pct}%"
+    );
+
+    let bands_and_weights_card = group_card(
+        k,
+        vec![
+            setting_row(
+                "High band minimum",
+                Some(
+                    "Offline and refined scores at or above this value are classified High (default 80).",
+                ),
+                num_row(
+                    TextInput::new(&s.pol_high_threshold_input)
+                        .label("High band minimum")
+                        .placeholder("80")
+                        .width(Some(88.0))
+                        .on_edit(|st: &mut AppState| &mut st.pol_high_threshold_input)
+                        .on_change(|st: &mut AppState, _| st.save_scoring_policy_instant(false))
+                        .on_submit(|st: &mut AppState, _| st.save_scoring_policy_instant(true))
+                        .build(k)
+                        .key("pol-high-threshold-input"),
+                    "/ 100",
+                ),
+                k,
+            ),
+            setting_row(
+                "Mid band minimum",
+                Some("Scores from this up to High are classified Mid (default 65)."),
+                num_row(
+                    TextInput::new(&s.pol_mid_threshold_input)
+                        .label("Mid band minimum")
+                        .placeholder("65")
+                        .width(Some(88.0))
+                        .on_edit(|st: &mut AppState| &mut st.pol_mid_threshold_input)
+                        .on_change(|st: &mut AppState, _| st.on_mid_threshold_input_changed(false))
+                        .on_submit(|st: &mut AppState, _| st.on_mid_threshold_input_changed(true))
+                        .build(k)
+                        .key("pol-mid-threshold-input"),
+                    "/ 100",
+                ),
+                k,
+            ),
+            setting_row(
+                "Low band maximum",
+                Some("Scores at or below this value are classified Low (stays synced to Mid − 1)."),
+                num_row(
+                    TextInput::new(&s.pol_low_threshold_input)
+                        .label("Low band maximum")
+                        .placeholder("64")
+                        .width(Some(88.0))
+                        .on_edit(|st: &mut AppState| &mut st.pol_low_threshold_input)
+                        .on_change(|st: &mut AppState, _| st.on_low_threshold_input_changed(false))
+                        .on_submit(|st: &mut AppState, _| st.on_low_threshold_input_changed(true))
+                        .build(k)
+                        .key("pol-low-threshold-input"),
+                    "/ 100",
+                ),
+                k,
+            ),
+            setting_row(
+                "Band ranges",
+                Some(&band_preview),
+                rune::el().size(0.0, 0.0),
+                k,
+            )
+            .key("pol-band-preview"),
+            setting_row(
+                "Client trust weight",
+                Some(
+                    "Relative weight for client hiring rate, age, activity, and rating (default 35).",
+                ),
+                num_row(
+                    TextInput::new(&s.pol_weight_client_trust_input)
+                        .label("Client trust weight")
+                        .placeholder("35")
+                        .width(Some(88.0))
+                        .on_edit(|st: &mut AppState| &mut st.pol_weight_client_trust_input)
+                        .on_change(|st: &mut AppState, _| st.save_scoring_policy_instant(false))
+                        .on_submit(|st: &mut AppState, _| st.save_scoring_policy_instant(true))
+                        .build(k)
+                        .key("pol-weight-client-trust-input"),
+                    "weight",
+                ),
+                k,
+            ),
+            setting_row(
+                "Fit weight",
+                Some(
+                    "Relative weight for skill overlap, language, timeline, and scope fit (default 40).",
+                ),
+                num_row(
+                    TextInput::new(&s.pol_weight_fit_input)
+                        .label("Fit weight")
+                        .placeholder("40")
+                        .width(Some(88.0))
+                        .on_edit(|st: &mut AppState| &mut st.pol_weight_fit_input)
+                        .on_change(|st: &mut AppState, _| st.save_scoring_policy_instant(false))
+                        .on_submit(|st: &mut AppState, _| st.save_scoring_policy_instant(true))
+                        .build(k)
+                        .key("pol-weight-fit-input"),
+                    "weight",
+                ),
+                k,
+            ),
+            setting_row(
+                "Budget weight",
+                Some(
+                    "Relative weight for budget range fit, daily rate, and average offer alignment (default 25).",
+                ),
+                num_row(
+                    TextInput::new(&s.pol_weight_budget_input)
+                        .label("Budget weight")
+                        .placeholder("25")
+                        .width(Some(88.0))
+                        .on_edit(|st: &mut AppState| &mut st.pol_weight_budget_input)
+                        .on_change(|st: &mut AppState, _| st.save_scoring_policy_instant(false))
+                        .on_submit(|st: &mut AppState, _| st.save_scoring_policy_instant(true))
+                        .build(k)
+                        .key("pol-weight-budget-input"),
+                    "weight",
+                ),
+                k,
+            ),
+            setting_row(
+                "Weight normalization",
+                Some(&weights_preview),
+                rune::el().size(0.0, 0.0),
+                k,
+            )
+            .key("pol-weights-preview"),
+        ],
+    );
+
     // --- Client screening ---
     let screening_card = group_card(
         k,
@@ -1367,6 +1518,12 @@ pub(crate) fn prefill_policy_sections(
                 k,
             ))
             .child(policy_card),
+        col()
+            .key("settings-score-bands-section")
+            .w_full()
+            .gap(8.0)
+            .child(section_header("Score bands & weights", None, k))
+            .child(bands_and_weights_card),
         col()
             .key("settings-client-screening-section")
             .w_full()

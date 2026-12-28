@@ -4,8 +4,9 @@ use chrono::{Duration, Utc};
 use radar_core::{
     ApplyAuditEntry, ApplyDecisionKind, ApplyDecisionRecord, ApplyPolicy, ClientMetrics,
     DraftStatus, ExecutionMode, FreelancerProfile, GeminiLlmClient, LinterFlag, PREFILL_TTL_SECS,
-    Platform, PrefillFormLimits, PrefillRequest, ProposalDraft, compute_prefill_numbers,
-    generate_uuid_v4, lint_proposal_draft, truncate_utc_secs,
+    Platform, PrefillFormLimits, PrefillRequest, ProposalDraft, ScoreTier, compute_prefill_numbers,
+    compute_weighted_score, generate_uuid_v4, lint_proposal_draft, score_job_static,
+    truncate_utc_secs,
 };
 use radar_storage::DraftSaveOutcome;
 use rune::TextEdit;
@@ -125,6 +126,12 @@ impl AppState {
             &self.fp_khamsat_cats_input,
             &self.pol_min_score_input,
             &self.pol_draft_threshold_input,
+            &self.pol_high_threshold_input,
+            &self.pol_mid_threshold_input,
+            &self.pol_low_threshold_input,
+            &self.pol_weight_client_trust_input,
+            &self.pol_weight_fit_input,
+            &self.pol_weight_budget_input,
             &self.pol_min_hiring_rate_input,
             &self.pol_min_age_days_input,
             &self.pol_daily_cap_input,
@@ -155,6 +162,12 @@ impl AppState {
         self.fp_available = fp.available;
         self.pol_min_score_input = TextEdit::new(pol.min_llm_score.to_string());
         self.pol_draft_threshold_input = TextEdit::new(pol.draft_threshold.to_string());
+        self.pol_high_threshold_input = TextEdit::new(pol.high_score_threshold.to_string());
+        self.pol_mid_threshold_input = TextEdit::new(pol.mid_score_threshold.to_string());
+        self.pol_low_threshold_input = TextEdit::new(pol.low_score_max().to_string());
+        self.pol_weight_client_trust_input = TextEdit::new(pol.weight_client_trust.to_string());
+        self.pol_weight_fit_input = TextEdit::new(pol.weight_fit.to_string());
+        self.pol_weight_budget_input = TextEdit::new(pol.weight_budget.to_string());
         self.pol_min_hiring_rate_input = TextEdit::new(format_opt_f64(Some(pol.min_hiring_rate)));
         self.pol_min_age_days_input = TextEdit::new(pol.min_account_age_days.to_string());
         self.pol_daily_cap_input = TextEdit::new(pol.daily_cap_cairo.to_string());
@@ -228,6 +241,27 @@ impl AppState {
                 &self.pol_draft_threshold_input.text,
                 u32::from(pol.draft_threshold),
             )
+            && eq_u32(
+                &self.pol_high_threshold_input.text,
+                u32::from(pol.high_score_threshold),
+            )
+            && eq_u32(
+                &self.pol_mid_threshold_input.text,
+                u32::from(pol.mid_score_threshold),
+            )
+            && eq_u32(
+                &self.pol_low_threshold_input.text,
+                u32::from(pol.low_score_max()),
+            )
+            && eq_u32(
+                &self.pol_weight_client_trust_input.text,
+                u32::from(pol.weight_client_trust),
+            )
+            && eq_u32(&self.pol_weight_fit_input.text, u32::from(pol.weight_fit))
+            && eq_u32(
+                &self.pol_weight_budget_input.text,
+                u32::from(pol.weight_budget),
+            )
             && eq_opt_f64(
                 &self.pol_min_hiring_rate_input.text,
                 Some(pol.min_hiring_rate),
@@ -289,6 +323,19 @@ impl AppState {
             &self.pol_draft_threshold_input.text,
             "Minimum score to draft",
         )?;
+        let high_score_threshold =
+            parse_req_u8_pct(&self.pol_high_threshold_input.text, "High band minimum")?;
+        let mid_score_threshold =
+            parse_req_u8_pct(&self.pol_mid_threshold_input.text, "Mid band minimum")?;
+        if mid_score_threshold > high_score_threshold {
+            return Err("Mid band minimum cannot exceed High band minimum.".into());
+        }
+        let weight_client_trust = parse_req_u8_pct(
+            &self.pol_weight_client_trust_input.text,
+            "Client trust weight",
+        )?;
+        let weight_fit = parse_req_u8_pct(&self.pol_weight_fit_input.text, "Fit weight")?;
+        let weight_budget = parse_req_u8_pct(&self.pol_weight_budget_input.text, "Budget weight")?;
         let min_hiring_rate = self
             .pol_min_hiring_rate_input
             .text
@@ -335,6 +382,11 @@ impl AppState {
         let mut next_pol = self.apply_policy.clone();
         next_pol.min_llm_score = min_llm_score;
         next_pol.draft_threshold = draft_threshold;
+        next_pol.high_score_threshold = high_score_threshold;
+        next_pol.mid_score_threshold = mid_score_threshold;
+        next_pol.weight_client_trust = weight_client_trust;
+        next_pol.weight_fit = weight_fit;
+        next_pol.weight_budget = weight_budget;
         next_pol.min_hiring_rate = min_hiring_rate;
         next_pol.min_account_age_days = min_account_age_days;
         next_pol.daily_cap_cairo = daily_cap_cairo;
@@ -434,8 +486,118 @@ impl AppState {
             }
         }
 
-        if self.scoring_save_seq == seq && toast_on_error {
-            self.sync_scoring_inputs_from_models();
+        if self.scoring_save_seq == seq {
+            self.recompute_visible_scores_for_policy(now);
+            if toast_on_error {
+                self.sync_scoring_inputs_from_models();
+            }
+        }
+    }
+
+    /// Synchronizes the paired Low band ceiling (`mid - 1`) when the Mid band minimum is edited.
+    pub fn on_mid_threshold_input_changed(&mut self, toast_on_error: bool) {
+        if let Ok(mid) = self.pol_mid_threshold_input.text.trim().parse::<u8>()
+            && mid <= 100
+        {
+            self.pol_low_threshold_input = TextEdit::new(mid.saturating_sub(1).to_string());
+        }
+        self.save_scoring_policy_instant(toast_on_error);
+    }
+
+    /// Synchronizes the paired Mid band minimum (`low + 1`) when the Low band ceiling is edited.
+    pub fn on_low_threshold_input_changed(&mut self, toast_on_error: bool) {
+        let parsed = self.pol_low_threshold_input.text.trim().parse::<u8>();
+        match parsed {
+            Ok(low) if low < 100 => {
+                self.pol_mid_threshold_input = TextEdit::new((low + 1).to_string());
+                self.save_scoring_policy_instant(toast_on_error);
+            }
+            _ => {
+                if toast_on_error {
+                    self.sync_scoring_inputs_from_models();
+                    self.push_toast("Low band maximum must be between 0 and 99.", None);
+                }
+            }
+        }
+    }
+
+    /// Re-applies updated band thresholds and sub-score weights to cached decisions so the Inbox
+    /// updates immediately without requiring any API call (`#92`).
+    fn recompute_visible_scores_for_policy(&mut self, now: chrono::DateTime<Utc>) {
+        let weights = self.apply_policy.score_weights();
+        for job in &self.jobs {
+            if let Some(existing) = self.apply_decisions.get_mut(&job.id)
+                && existing.llm_refined
+                && let Some(ref sub) = existing.sub_scores
+            {
+                let sc = compute_weighted_score(sub, weights);
+                existing.score = Some(sc);
+                existing.score_tier = Some(self.apply_policy.classify_tier(sc));
+                existing.decision = self
+                    .apply_policy
+                    .derive_decision(existing.stage1_passed, sc);
+                continue;
+            }
+            let metrics = job
+                .job
+                .client_metrics_json
+                .as_deref()
+                .and_then(ClientMetrics::from_json_str);
+            let s1 = radar_core::evaluate_stage1_gates(
+                &job.job,
+                metrics.as_ref(),
+                &self.freelancer_profile,
+                &self.apply_policy,
+                &radar_core::Stage1Context {
+                    now,
+                    platform_enabled: self.is_platform_enabled(job.job.platform),
+                    sync_state: None,
+                    cairo_day_actions_count: 0,
+                    last_action_at: None,
+                    enforce_account_guardrails: false,
+                },
+            );
+            let static_out = score_job_static(
+                &job.job,
+                metrics.as_ref(),
+                &self.freelancer_profile,
+                &self.apply_policy,
+                self.prefill_settings,
+                Some(&s1),
+                now,
+            );
+            let hash =
+                radar_core::compute_job_content_hash(&job.job, metrics.as_ref(), job.detail_status);
+            let rec = ApplyDecisionRecord {
+                id: self
+                    .apply_decisions
+                    .get(&job.id)
+                    .map(|d| d.id)
+                    .unwrap_or(job.id),
+                job_id: job.id,
+                rules_version: self.apply_policy.rules_version,
+                profile_version: self.freelancer_profile.profile_version,
+                stage1_passed: s1.passed,
+                gate_failures: s1.failures,
+                score: Some(static_out.score),
+                sub_scores: Some(static_out.sub_scores),
+                score_tier: Some(static_out.tier),
+                decision: static_out.decision,
+                rationale: Some(static_out.rationale),
+                top_reasons: static_out.top_reasons,
+                risk_flags: static_out.risk_flags,
+                suggested_bid: static_out.suggested_bid,
+                suggested_days: static_out.suggested_days,
+                model_name: None,
+                job_content_hash: Some(hash),
+                thinking_level: None,
+                llm_refined: false,
+                evaluated_at: truncate_utc_secs(now),
+            };
+            if let Some(engine) = &self.engine {
+                let _ = engine.store.upsert_apply_decision(&rec);
+            }
+            self.apply_decisions.insert(job.id, rec);
         }
     }
 
@@ -715,7 +877,7 @@ impl AppState {
             self.tokio_handle.clone(),
             self.ai_http_transport.clone(),
         ) else {
-            // Headless/demo mode: run Stage 1 deterministically in-memory.
+            // Headless/demo mode: run Stage 1 + deterministic static scoring in-memory.
             let now = Utc::now();
             let metrics = job
                 .job
@@ -736,6 +898,15 @@ impl AppState {
                     enforce_account_guardrails: self.apply_policy.enforce_account_guardrails,
                 },
             );
+            let static_out = score_job_static(
+                &job.job,
+                metrics.as_ref(),
+                &self.freelancer_profile,
+                &self.apply_policy,
+                self.prefill_settings,
+                Some(&s1),
+                now,
+            );
             let job_content_hash =
                 radar_core::compute_job_content_hash(&job.job, metrics.as_ref(), job.detail_status);
             let rec = ApplyDecisionRecord {
@@ -744,37 +915,31 @@ impl AppState {
                 rules_version: self.apply_policy.rules_version,
                 profile_version: self.freelancer_profile.profile_version,
                 stage1_passed: s1.passed,
-                gate_failures: s1.failures.clone(),
-                score: s1.passed.then_some(84),
-                sub_scores: s1.passed.then_some(radar_core::ScoreSubScores {
-                    client_trust: 85,
-                    fit: 86,
-                    budget: 80,
-                }),
-                decision: if s1.passed {
-                    ApplyDecisionKind::Apply
-                } else {
-                    ApplyDecisionKind::Skip
-                },
-                rationale: Some(if s1.passed {
-                    "Passed Stage 1 hard gates (demo score).".into()
-                } else {
-                    s1.failures
-                        .iter()
-                        .map(|f| f.summary())
-                        .collect::<Vec<_>>()
-                        .join("; ")
-                }),
-                risk_flags: Vec::new(),
-                suggested_bid: job.job.budget_min,
-                suggested_days: job.job.duration_days,
+                gate_failures: s1.failures,
+                score: Some(static_out.score),
+                sub_scores: Some(static_out.sub_scores),
+                score_tier: Some(static_out.tier),
+                decision: static_out.decision,
+                rationale: Some(static_out.rationale),
+                top_reasons: static_out.top_reasons,
+                risk_flags: static_out.risk_flags,
+                suggested_bid: static_out.suggested_bid,
+                suggested_days: static_out.suggested_days,
                 model_name: None,
                 job_content_hash: Some(job_content_hash),
                 thinking_level: None,
+                llm_refined: false,
                 evaluated_at: truncate_utc_secs(now),
             };
             self.apply_decisions.insert(job_id, rec);
-            self.push_toast("Job scored", None);
+            self.push_toast(
+                format!(
+                    "Scored {}/100 ({} · Static)",
+                    static_out.score,
+                    static_out.tier.display_name()
+                ),
+                None,
+            );
             return;
         };
 
@@ -922,15 +1087,16 @@ impl AppState {
                     self.scoring_in_flight_jobs.remove(&job_id);
                     match *result {
                         Ok(outcome) => {
+                            let prov = outcome.decision.provenance().display_name();
+                            let tier_str = outcome
+                                .decision
+                                .effective_tier(&self.apply_policy)
+                                .map(|t| t.display_name())
+                                .unwrap_or_else(|| outcome.decision.decision.display_name());
                             let label = outcome
                                 .decision
                                 .score
-                                .map(|sc| {
-                                    format!(
-                                        "Scored {sc}/100 ({})",
-                                        outcome.decision.decision.display_name()
-                                    )
-                                })
+                                .map(|sc| format!("Scored {sc}/100 ({tier_str} · {prov})"))
                                 .unwrap_or_else(|| {
                                     format!("Stage 1: {}", outcome.decision.decision.display_name())
                                 });
@@ -1050,17 +1216,24 @@ impl AppState {
                         fit: 94,
                         budget: 88,
                     }),
+                    score_tier: Some(ScoreTier::High),
                     decision: ApplyDecisionKind::Apply,
                     rationale: Some(
                         "Strong Rust + MV3 extension fit with a 78% hiring rate client and $500–$1,000 USD budget."
                             .into(),
                     ),
+                    top_reasons: vec![
+                        "Strong skill match (Rust, TypeScript)".into(),
+                        "Good hiring rate (78%)".into(),
+                        "Budget $500–$1,000 fits target range".into(),
+                    ],
                     risk_flags: vec!["2 ongoing communications".into()],
                     suggested_bid: Some(700.0),
                     suggested_days: Some(7),
                     model_name: Some(radar_core::DEFAULT_GEMINI_MODEL_ID.into()),
                     job_content_hash: None,
                     thinking_level: Some(radar_core::ThinkingLevel::Low),
+                    llm_refined: true,
                     evaluated_at: now - Duration::minutes(12),
                 },
             );
@@ -1075,21 +1248,27 @@ impl AppState {
                     gate_failures: Vec::new(),
                     score: Some(72),
                     sub_scores: Some(radar_core::ScoreSubScores {
-                        client_trust: 65,
+                        client_trust: 70,
                         fit: 78,
                         budget: 74,
                     }),
+                    score_tier: Some(ScoreTier::Mid),
                     decision: ApplyDecisionKind::Review,
                     rationale: Some(
-                        "Good TypeScript dashboard match, but Nafezly client metrics are unavailable; review manually before prefill."
+                        "Mid (72/100 · Review): Matches target skill (TypeScript); Client metrics neutral on Nafezly."
                             .into(),
                     ),
-                    risk_flags: vec!["Client metrics N/A on Nafezly".into()],
+                    top_reasons: vec![
+                        "Matches target skill (TypeScript)".into(),
+                        "Budget fits target range".into(),
+                    ],
+                    risk_flags: vec!["Missing client metrics".into()],
                     suggested_bid: Some(420.0),
                     suggested_days: Some(10),
-                    model_name: Some(radar_core::DEFAULT_GEMINI_MODEL_ID.into()),
+                    model_name: None,
                     job_content_hash: None,
-                    thinking_level: Some(radar_core::ThinkingLevel::Low),
+                    thinking_level: None,
+                    llm_refined: false,
                     evaluated_at: now - Duration::minutes(25),
                 },
             );

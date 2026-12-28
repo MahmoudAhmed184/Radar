@@ -88,6 +88,11 @@ fn import_settings_and_cleanup_dialogs_render_counts_and_modes() {
         moli_process_timeout_secs: 40,
         proxy_mode: radar_core::ProxyMode::Direct,
         proxy_custom_url: None,
+        high_score_threshold: radar_core::DEFAULT_HIGH_SCORE_THRESHOLD,
+        mid_score_threshold: radar_core::DEFAULT_MID_SCORE_THRESHOLD,
+        weight_client_trust: radar_core::DEFAULT_WEIGHT_CLIENT_TRUST,
+        weight_fit: radar_core::DEFAULT_WEIGHT_FIT,
+        weight_budget: radar_core::DEFAULT_WEIGHT_BUDGET,
     };
     s.pending_settings_import = Some((
         export,

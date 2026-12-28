@@ -11,8 +11,8 @@ use radar_core::{
     build_stage2b_draft_prompt, classify_http_or_bridge_pause, compute_job_content_hash,
     compute_prefill_numbers, evaluate_cheap_job_gates, evaluate_stage1_gates,
     fetch_lazy_client_profile, generate_uuid_v4, lazy_client_profile_url, lint_proposal_draft,
-    parse_and_validate_score_response, resolve_final_decision, select_scoring_style_examples,
-    should_auto_draft, truncate_utc_secs, validate_bid_and_duration,
+    merge_static_and_llm_refinement, parse_and_validate_score_response, score_job_static,
+    select_scoring_style_examples, should_auto_draft, truncate_utc_secs, validate_bid_and_duration,
 };
 use radar_storage::{DesktopStore, DraftSaveOutcome};
 
@@ -89,7 +89,7 @@ pub fn trigger_fail_fast_pause(
     }
 }
 
-/// Result of running Stage 1 -> Stage 2a -> optional Stage 2b for one job.
+/// Result of running Stage 1 -> static scoring -> optional Stage 2a refinement -> optional Stage 2b.
 #[derive(Debug, Clone)]
 pub struct EvaluateJobOutcome {
     pub decision: ApplyDecisionRecord,
@@ -98,8 +98,143 @@ pub struct EvaluateJobOutcome {
     pub blocked_by_user_edit: Option<i64>,
 }
 
-/// Runs the full desktop-only Stage 1 -> optional lazy client-profile fetch -> Stage 2a
-/// structured scoring -> optional Stage 2b style-matched drafting workflow (`#23`).
+/// Evaluates and persists a deterministic offline static score for a job with pre-loaded
+/// profile/policy/pricing context (used synchronously on job arrival with zero API calls, `#92`).
+///
+/// Preserves an existing `llm_refined = true` decision when `(rules_version, profile_version,
+/// job_content_hash)` already matches.
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_job_static_with_context(
+    store: &DesktopStore,
+    job: &DesktopJob,
+    profile: &FreelancerProfile,
+    policy: &ApplyPolicy,
+    pricing: PrefillPricingConfig,
+    platform_enabled: bool,
+    enforce_account_guardrails: bool,
+    now: DateTime<Utc>,
+) -> Result<ApplyDecisionRecord, String> {
+    let now = truncate_utc_secs(now);
+    let metrics = job
+        .job
+        .client_metrics_json
+        .as_deref()
+        .and_then(ClientMetrics::from_json_str);
+    let job_content_hash = compute_job_content_hash(&job.job, metrics.as_ref(), job.detail_status);
+
+    if let Ok(Some(existing)) = store.get_cached_static_apply_decision(
+        job.id,
+        policy.rules_version,
+        profile.profile_version,
+        &job_content_hash,
+    ) && existing.llm_refined
+    {
+        return Ok(existing);
+    }
+
+    let sync_state = if enforce_account_guardrails {
+        store.get_proposal_sync_state(job.job.platform).ok()
+    } else {
+        None
+    };
+    let cairo_day_count = if policy.daily_cap_cairo > 0 && enforce_account_guardrails {
+        store
+            .count_cairo_day_actions(job.job.platform, now)
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    let last_action_at = if policy.cooldown_base_secs > 0 && enforce_account_guardrails {
+        store
+            .latest_platform_action_at(job.job.platform)
+            .ok()
+            .flatten()
+    } else {
+        None
+    };
+
+    let stage1 = evaluate_stage1_gates(
+        &job.job,
+        metrics.as_ref(),
+        profile,
+        policy,
+        &Stage1Context {
+            now,
+            platform_enabled,
+            sync_state: sync_state.as_ref(),
+            cairo_day_actions_count: cairo_day_count,
+            last_action_at,
+            enforce_account_guardrails,
+        },
+    );
+    let static_out = score_job_static(
+        &job.job,
+        metrics.as_ref(),
+        profile,
+        policy,
+        pricing,
+        Some(&stage1),
+        now,
+    );
+
+    store
+        .upsert_apply_decision(&ApplyDecisionRecord {
+            id: 0,
+            job_id: job.id,
+            rules_version: policy.rules_version,
+            profile_version: profile.profile_version,
+            stage1_passed: stage1.passed,
+            gate_failures: stage1.failures,
+            score: Some(static_out.score),
+            sub_scores: Some(static_out.sub_scores),
+            score_tier: Some(static_out.tier),
+            decision: static_out.decision,
+            rationale: Some(static_out.rationale),
+            top_reasons: static_out.top_reasons,
+            risk_flags: static_out.risk_flags,
+            suggested_bid: static_out.suggested_bid,
+            suggested_days: static_out.suggested_days,
+            model_name: None,
+            job_content_hash: Some(job_content_hash),
+            thinking_level: None,
+            llm_refined: false,
+            evaluated_at: now,
+        })
+        .map_err(|e| e.to_string())
+}
+
+/// Evaluates and persists a deterministic offline static score for one job with zero API calls (`#92`).
+pub fn evaluate_job_static(
+    store: &DesktopStore,
+    job: &DesktopJob,
+    enforce_account_guardrails: bool,
+    now: DateTime<Utc>,
+) -> Result<ApplyDecisionRecord, String> {
+    let profile = store.get_freelancer_profile().map_err(|e| e.to_string())?;
+    let policy = store.get_apply_policy().map_err(|e| e.to_string())?;
+    let pricing = store.get_prefill_settings().unwrap_or_default();
+    let platform_enabled = store
+        .list_platform_preferences()
+        .unwrap_or_default()
+        .into_iter()
+        .find(|p| p.platform == job.job.platform)
+        .map(|p| p.enabled)
+        .unwrap_or(true);
+    evaluate_job_static_with_context(
+        store,
+        job,
+        &profile,
+        &policy,
+        pricing,
+        platform_enabled,
+        enforce_account_guardrails,
+        now,
+    )
+}
+
+/// Runs the full desktop-only Stage 1 -> optional lazy client-profile fetch -> deterministic
+/// static scoring -> optional Stage 2a semantic refinement -> optional Stage 2b drafting workflow
+/// (`#23`, `#92`).
 #[allow(clippy::too_many_arguments)]
 pub async fn evaluate_and_draft_job(
     store: &DesktopStore,
@@ -116,6 +251,7 @@ pub async fn evaluate_and_draft_job(
     let now = truncate_utc_secs(clock.now_utc());
     let profile = store.get_freelancer_profile().map_err(|e| e.to_string())?;
     let policy = store.get_apply_policy().map_err(|e| e.to_string())?;
+    let pricing = store.get_prefill_settings().unwrap_or_default();
     let ai_cfg = store.get_ai_settings().unwrap_or_default();
     let prefs = store.list_platform_preferences().unwrap_or_default();
     let platform_enabled = prefs
@@ -159,7 +295,7 @@ pub async fn evaluate_and_draft_job(
         }
     }
 
-    // 2. Stage 1 deterministic hard gates (runs before any LLM call).
+    // 2. Stage 1 deterministic hard gates + static scoring (zero API calls).
     let stage1 = evaluate_stage1_gates(
         &job.job,
         metrics.as_ref(),
@@ -185,6 +321,16 @@ pub async fn evaluate_and_draft_job(
         .map(|n| n.min(STAGE2A_MAX_OUTPUT_TOKENS))
         .unwrap_or(STAGE2A_MAX_OUTPUT_TOKENS);
 
+    let static_out = score_job_static(
+        &job.job,
+        metrics.as_ref(),
+        &profile,
+        &policy,
+        pricing,
+        Some(&stage1),
+        now,
+    );
+
     if !stage1.passed {
         let decision = store
             .upsert_apply_decision(&ApplyDecisionRecord {
@@ -194,23 +340,19 @@ pub async fn evaluate_and_draft_job(
                 profile_version: profile.profile_version,
                 stage1_passed: false,
                 gate_failures: stage1.failures.clone(),
-                score: None,
-                sub_scores: None,
+                score: Some(static_out.score),
+                sub_scores: Some(static_out.sub_scores),
+                score_tier: Some(static_out.tier),
                 decision: ApplyDecisionKind::Skip,
-                rationale: Some(
-                    stage1
-                        .failures
-                        .iter()
-                        .map(|f| f.summary())
-                        .collect::<Vec<_>>()
-                        .join("; "),
-                ),
-                risk_flags: Vec::new(),
-                suggested_bid: None,
-                suggested_days: None,
+                rationale: Some(static_out.rationale.clone()),
+                top_reasons: static_out.top_reasons,
+                risk_flags: static_out.risk_flags,
+                suggested_bid: static_out.suggested_bid,
+                suggested_days: static_out.suggested_days,
                 model_name: None,
                 job_content_hash: Some(job_content_hash),
                 thinking_level: None,
+                llm_refined: false,
                 evaluated_at: now,
             })
             .map_err(|e| e.to_string())?;
@@ -225,7 +367,7 @@ pub async fn evaluate_and_draft_job(
             profile_version: profile.profile_version,
             rules_version: policy.rules_version,
             llm_model: None,
-            score: None,
+            score: decision.score,
             rationale: decision.rationale.clone(),
             prompt_excerpt: None,
             response_excerpt: None,
@@ -246,119 +388,187 @@ pub async fn evaluate_and_draft_job(
         });
     }
 
-    // 3. Stage 2a cache lookup by `(job_id, rules_version, profile_version, job_content_hash, model_name, thinking_level)`.
-    let (decision, from_cache) = if let Ok(Some(cached)) = store.get_cached_apply_decision(
+    // 3. Optional Stage 2a semantic refinement (or offline static-only when `llm` is `None`).
+    let (decision, from_cache) = if let Some(llm) = llm {
+        if let Ok(Some(cached)) = store.get_cached_apply_decision(
+            job.id,
+            policy.rules_version,
+            profile.profile_version,
+            &job_content_hash,
+            &ai_cfg.gemini_model_id,
+            stage2a_thinking_level,
+        ) && cached.stage1_passed
+            && cached.llm_refined
+        {
+            (cached, true)
+        } else {
+            let (sys_prompt, user_prompt) =
+                build_stage2a_scoring_prompt(&job.job, metrics.as_ref(), &profile);
+            let req = ScoreLlmRequest {
+                model_id: ai_cfg.gemini_model_id.clone(),
+                system_prompt: sys_prompt,
+                user_prompt: user_prompt.clone(),
+                thinking_level: stage2a_thinking_level,
+                max_output_tokens: stage2a_max_tokens,
+            };
+            let raw_output = match llm.score_job(&req).await {
+                Ok(out) => out,
+                Err(err) => {
+                    let err_msg = err.to_string();
+                    let _ = store.append_apply_audit_log(&ApplyAuditEntry {
+                        id: 0,
+                        job_key: job.job.composite_key(),
+                        stage_reached: "stage2a_error".to_string(),
+                        gate_failure_reasons: Vec::new(),
+                        client_metrics_snapshot_json: metrics
+                            .as_ref()
+                            .and_then(ClientMetrics::to_json_if_non_empty),
+                        profile_version: profile.profile_version,
+                        rules_version: policy.rules_version,
+                        llm_model: Some(req.model_id.clone()),
+                        score: Some(static_out.score),
+                        rationale: Some(static_out.rationale.clone()),
+                        prompt_excerpt: Some(user_prompt),
+                        response_excerpt: Some(err_msg.clone()),
+                        system_prompt_id: policy.system_prompt_id,
+                        style_example_ids: Vec::new(),
+                        linter_flags: Vec::new(),
+                        action_taken: "llm_error".to_string(),
+                        credit_balance_before: credit_before,
+                        credit_balance_after: credit_before,
+                        error_code: Some("llm_call_failed".to_string()),
+                        occurred_at: now,
+                    });
+                    return Err(err_msg);
+                }
+            };
+
+            let parsed = match parse_and_validate_score_response(&raw_output) {
+                Ok(val) => val,
+                Err(parse_err) => {
+                    let trigger = PauseTrigger::SchemaMismatch {
+                        detail: parse_err.to_string(),
+                    };
+                    let _ = store.append_apply_audit_log(&ApplyAuditEntry {
+                        id: 0,
+                        job_key: job.job.composite_key(),
+                        stage_reached: "stage2a_schema_error".to_string(),
+                        gate_failure_reasons: Vec::new(),
+                        client_metrics_snapshot_json: metrics
+                            .as_ref()
+                            .and_then(ClientMetrics::to_json_if_non_empty),
+                        profile_version: profile.profile_version,
+                        rules_version: policy.rules_version,
+                        llm_model: Some(req.model_id.clone()),
+                        score: Some(static_out.score),
+                        rationale: Some(static_out.rationale.clone()),
+                        prompt_excerpt: Some(user_prompt),
+                        response_excerpt: Some(raw_output),
+                        system_prompt_id: policy.system_prompt_id,
+                        style_example_ids: Vec::new(),
+                        linter_flags: Vec::new(),
+                        action_taken: "reject_malformed_score".to_string(),
+                        credit_balance_before: credit_before,
+                        credit_balance_after: credit_before,
+                        error_code: Some(trigger.code().to_string()),
+                        occurred_at: now,
+                    });
+                    trigger_fail_fast_pause(store, sink, &trigger, &job.job.composite_key(), now);
+                    return Err(parse_err.to_string());
+                }
+            };
+
+            let merged = merge_static_and_llm_refinement(
+                &job.job,
+                &static_out,
+                &parsed,
+                &stage1,
+                &policy,
+                pricing,
+            );
+            let mut final_decision = merged.decision;
+            let mut risk_flags = merged.risk_flags;
+            // Validate numeric bid & duration bounds without distorting estimates.
+            if merged.suggested_bid.is_some() || merged.suggested_days.is_some() {
+                let bid_check = validate_bid_and_duration(
+                    &job.job,
+                    &profile,
+                    merged.suggested_bid,
+                    merged.suggested_days,
+                );
+                if !bid_check.valid {
+                    for r in bid_check.reasons {
+                        if !risk_flags.contains(&r) {
+                            risk_flags.push(r);
+                        }
+                    }
+                    if final_decision == ApplyDecisionKind::Apply {
+                        final_decision = ApplyDecisionKind::Review;
+                    }
+                }
+            }
+
+            let saved = store
+                .upsert_apply_decision(&ApplyDecisionRecord {
+                    id: 0,
+                    job_id: job.id,
+                    rules_version: policy.rules_version,
+                    profile_version: profile.profile_version,
+                    stage1_passed: true,
+                    gate_failures: Vec::new(),
+                    score: Some(merged.score),
+                    sub_scores: Some(merged.sub_scores),
+                    score_tier: Some(merged.tier),
+                    decision: final_decision,
+                    rationale: Some(merged.rationale),
+                    top_reasons: merged.top_reasons,
+                    risk_flags,
+                    suggested_bid: merged.suggested_bid,
+                    suggested_days: merged.suggested_days,
+                    model_name: Some(req.model_id.clone()),
+                    job_content_hash: Some(job_content_hash.clone()),
+                    thinking_level: Some(stage2a_thinking_level),
+                    llm_refined: true,
+                    evaluated_at: now,
+                })
+                .map_err(|e| e.to_string())?;
+
+            let _ = store.append_apply_audit_log(&ApplyAuditEntry {
+                id: 0,
+                job_key: job.job.composite_key(),
+                stage_reached: "stage2a_refined".to_string(),
+                gate_failure_reasons: Vec::new(),
+                client_metrics_snapshot_json: metrics
+                    .as_ref()
+                    .and_then(ClientMetrics::to_json_if_non_empty),
+                profile_version: profile.profile_version,
+                rules_version: policy.rules_version,
+                llm_model: Some(req.model_id),
+                score: saved.score,
+                rationale: saved.rationale.clone(),
+                prompt_excerpt: Some(user_prompt),
+                response_excerpt: Some(raw_output),
+                system_prompt_id: policy.system_prompt_id,
+                style_example_ids: Vec::new(),
+                linter_flags: Vec::new(),
+                action_taken: format!("decision_{}", saved.decision.as_str()),
+                credit_balance_before: credit_before,
+                credit_balance_after: credit_before,
+                error_code: None,
+                occurred_at: now,
+            });
+
+            (saved, false)
+        }
+    } else if let Ok(Some(cached)) = store.get_cached_static_apply_decision(
         job.id,
         policy.rules_version,
         profile.profile_version,
         &job_content_hash,
-        &ai_cfg.gemini_model_id,
-        stage2a_thinking_level,
     ) && cached.stage1_passed
     {
         (cached, true)
     } else {
-        let Some(llm) = llm else {
-            return Err("Add a Gemini API key in Settings -> Connections to score jobs.".into());
-        };
-        let (sys_prompt, user_prompt) =
-            build_stage2a_scoring_prompt(&job.job, metrics.as_ref(), &profile);
-        let req = ScoreLlmRequest {
-            model_id: ai_cfg.gemini_model_id.clone(),
-            system_prompt: sys_prompt,
-            user_prompt: user_prompt.clone(),
-            thinking_level: stage2a_thinking_level,
-            max_output_tokens: stage2a_max_tokens,
-        };
-        let raw_output = match llm.score_job(&req).await {
-            Ok(out) => out,
-            Err(err) => {
-                let err_msg = err.to_string();
-                let _ = store.append_apply_audit_log(&ApplyAuditEntry {
-                    id: 0,
-                    job_key: job.job.composite_key(),
-                    stage_reached: "stage2a_error".to_string(),
-                    gate_failure_reasons: Vec::new(),
-                    client_metrics_snapshot_json: metrics
-                        .as_ref()
-                        .and_then(ClientMetrics::to_json_if_non_empty),
-                    profile_version: profile.profile_version,
-                    rules_version: policy.rules_version,
-                    llm_model: Some(req.model_id.clone()),
-                    score: None,
-                    rationale: None,
-                    prompt_excerpt: Some(user_prompt),
-                    response_excerpt: Some(err_msg.clone()),
-                    system_prompt_id: policy.system_prompt_id,
-                    style_example_ids: Vec::new(),
-                    linter_flags: Vec::new(),
-                    action_taken: "llm_error".to_string(),
-                    credit_balance_before: credit_before,
-                    credit_balance_after: credit_before,
-                    error_code: Some("llm_call_failed".to_string()),
-                    occurred_at: now,
-                });
-                return Err(err_msg);
-            }
-        };
-
-        let parsed = match parse_and_validate_score_response(&raw_output) {
-            Ok(val) => val,
-            Err(parse_err) => {
-                let trigger = PauseTrigger::SchemaMismatch {
-                    detail: parse_err.to_string(),
-                };
-                let _ = store.append_apply_audit_log(&ApplyAuditEntry {
-                    id: 0,
-                    job_key: job.job.composite_key(),
-                    stage_reached: "stage2a_schema_error".to_string(),
-                    gate_failure_reasons: Vec::new(),
-                    client_metrics_snapshot_json: metrics
-                        .as_ref()
-                        .and_then(ClientMetrics::to_json_if_non_empty),
-                    profile_version: profile.profile_version,
-                    rules_version: policy.rules_version,
-                    llm_model: Some(req.model_id.clone()),
-                    score: None,
-                    rationale: None,
-                    prompt_excerpt: Some(user_prompt),
-                    response_excerpt: Some(raw_output),
-                    system_prompt_id: policy.system_prompt_id,
-                    style_example_ids: Vec::new(),
-                    linter_flags: Vec::new(),
-                    action_taken: "reject_malformed_score".to_string(),
-                    credit_balance_before: credit_before,
-                    credit_balance_after: credit_before,
-                    error_code: Some(trigger.code().to_string()),
-                    occurred_at: now,
-                });
-                trigger_fail_fast_pause(store, sink, &trigger, &job.job.composite_key(), now);
-                return Err(parse_err.to_string());
-            }
-        };
-
-        let mut final_decision = resolve_final_decision(&stage1, &parsed, &policy);
-        let mut risk_flags = parsed.risk_flags.clone();
-        // Validate numeric bid & duration bounds without distorting estimates.
-        if parsed.suggested_bid.is_some() || parsed.suggested_days.is_some() {
-            let bid_check = validate_bid_and_duration(
-                &job.job,
-                &profile,
-                parsed.suggested_bid,
-                parsed.suggested_days,
-            );
-            if !bid_check.valid {
-                for r in bid_check.reasons {
-                    if !risk_flags.contains(&r) {
-                        risk_flags.push(r);
-                    }
-                }
-                if final_decision == ApplyDecisionKind::Apply {
-                    final_decision = ApplyDecisionKind::Review;
-                }
-            }
-        }
-
         let saved = store
             .upsert_apply_decision(&ApplyDecisionRecord {
                 id: 0,
@@ -367,51 +577,51 @@ pub async fn evaluate_and_draft_job(
                 profile_version: profile.profile_version,
                 stage1_passed: true,
                 gate_failures: Vec::new(),
-                score: Some(parsed.score),
-                sub_scores: Some(parsed.sub_scores),
-                decision: final_decision,
-                rationale: Some(parsed.rationale.clone()),
-                risk_flags,
-                suggested_bid: parsed.suggested_bid,
-                suggested_days: parsed.suggested_days,
-                model_name: Some(req.model_id.clone()),
-                job_content_hash: Some(job_content_hash.clone()),
-                thinking_level: Some(stage2a_thinking_level),
+                score: Some(static_out.score),
+                sub_scores: Some(static_out.sub_scores),
+                score_tier: Some(static_out.tier),
+                decision: static_out.decision,
+                rationale: Some(static_out.rationale),
+                top_reasons: static_out.top_reasons,
+                risk_flags: static_out.risk_flags,
+                suggested_bid: static_out.suggested_bid,
+                suggested_days: static_out.suggested_days,
+                model_name: None,
+                job_content_hash: Some(job_content_hash),
+                thinking_level: None,
+                llm_refined: false,
                 evaluated_at: now,
             })
             .map_err(|e| e.to_string())?;
-
         let _ = store.append_apply_audit_log(&ApplyAuditEntry {
             id: 0,
             job_key: job.job.composite_key(),
-            stage_reached: "stage2a_scored".to_string(),
+            stage_reached: "stage1_static_scored".to_string(),
             gate_failure_reasons: Vec::new(),
             client_metrics_snapshot_json: metrics
                 .as_ref()
                 .and_then(ClientMetrics::to_json_if_non_empty),
             profile_version: profile.profile_version,
             rules_version: policy.rules_version,
-            llm_model: Some(req.model_id),
+            llm_model: None,
             score: saved.score,
             rationale: saved.rationale.clone(),
-            prompt_excerpt: Some(user_prompt),
-            response_excerpt: Some(raw_output),
+            prompt_excerpt: None,
+            response_excerpt: None,
             system_prompt_id: policy.system_prompt_id,
             style_example_ids: Vec::new(),
             linter_flags: Vec::new(),
-            action_taken: format!("decision_{}", saved.decision.as_str()),
+            action_taken: format!("static_{}", saved.decision.as_str()),
             credit_balance_before: credit_before,
             credit_balance_after: credit_before,
             error_code: None,
             occurred_at: now,
         });
-
         (saved, false)
     };
 
     // 4. Optional Stage 2b style-matched drafting (reuses already-loaded profile/policy/ai_cfg/credit).
-    //    Skip auto-drafting on cache hits when a draft already exists so repeated Score clicks
-    //    never waste an LLM call or overwrite an existing auto-generated draft.
+    //    Skip auto-drafting when offline (`llm` is `None`) or on cache hits when a draft already exists.
     let skip_auto_draft_existing = from_cache
         && store
             .list_drafts_for_job(job.id)
@@ -420,13 +630,8 @@ pub async fn evaluate_and_draft_job(
     if allow_drafting
         && !skip_auto_draft_existing
         && should_auto_draft(decision.decision, decision.score, &policy)
+        && let Some(llm) = llm
     {
-        let Some(llm) = llm else {
-            return Err(
-                "Add a Gemini API key in Settings -> Connections to generate a proposal draft."
-                    .into(),
-            );
-        };
         let draft_outcome = draft_proposal_for_job_inner(
             store,
             llm,

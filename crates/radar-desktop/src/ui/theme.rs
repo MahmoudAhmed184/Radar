@@ -1,4 +1,7 @@
-use radar_core::{ApplyDecisionKind, ApplyDecisionRecord, HealthStatus, Platform, ThemeMode};
+use radar_core::{
+    ApplyDecisionKind, ApplyDecisionRecord, ApplyPolicy, HealthStatus, Platform, ScoreTier,
+    ThemeMode,
+};
 use rune::{
     Align, Anim, Color, Cursor, Direction, El, GrowthSpec, Icon, ScrollSpec, Spring, TextEdit,
     TextStyle, TrayIcon, Tx, col, edge, el, icon, row, spacer, text,
@@ -1702,13 +1705,17 @@ pub struct ScoreSectionKeys {
     pub card: &'static str,
     pub decision_badge: &'static str,
     pub score_badge: &'static str,
+    pub tier_badge: &'static str,
+    pub provenance_badge: &'static str,
     pub rationale: Option<&'static str>,
 }
 
-/// Renders the Stage 2a score badge, sub-scores, rationale, and gate/risk flags in inspector rails.
+/// Renders the static / Stage 2a score badge, quality tier, provenance, sub-scores, top reasons,
+/// rationale, and gate/risk flags in inspector rails (`#23`, `#92`).
 pub fn decision_score_section(
     keys: ScoreSectionKeys,
     dec: &ApplyDecisionRecord,
+    policy: &ApplyPolicy,
     show_risk_flags: bool,
     trailing_action: Option<El>,
     k: &Kit,
@@ -1718,30 +1725,56 @@ pub fn decision_score_section(
         ApplyDecisionKind::Review => BadgeVariant::Warning,
         ApplyDecisionKind::Skip => BadgeVariant::Danger,
     };
-    let mut header = row()
+    let tier = dec.effective_tier(policy);
+    let tier_variant = match tier {
+        Some(ScoreTier::High) => BadgeVariant::Success,
+        Some(ScoreTier::Mid) => BadgeVariant::Warning,
+        Some(ScoreTier::Low) | None => BadgeVariant::Subtle,
+    };
+    let prov = dec.provenance();
+
+    let header = row()
         .w_full()
         .min_w(0.0)
         .gap(6.0)
         .center_y()
-        .flex_wrap()
         .child(rail_section_label("SCORE", k))
         .child(spacer())
+        .child(
+            Badge::new(prov.display_name())
+                .variant(if prov.is_llm_refined() {
+                    BadgeVariant::Success
+                } else {
+                    BadgeVariant::Subtle
+                })
+                .build(k)
+                .key(keys.provenance_badge),
+        );
+
+    let mut badges_row = row()
+        .w_full()
+        .min_w(0.0)
+        .gap(5.0)
+        .center_y()
+        .flex_wrap()
         .child(
             Badge::new(dec.decision.display_name())
                 .variant(dec_variant)
                 .build(k)
                 .key(keys.decision_badge),
         );
+    if let Some(t) = tier {
+        badges_row = badges_row.child(
+            Badge::new(t.display_name())
+                .variant(tier_variant)
+                .build(k)
+                .key(keys.tier_badge),
+        );
+    }
     if let Some(sc) = dec.score {
-        header = header.child(
+        badges_row = badges_row.child(
             Badge::new(format!("{sc}/100"))
-                .variant(if sc >= 80 {
-                    BadgeVariant::Success
-                } else if sc >= 65 {
-                    BadgeVariant::Warning
-                } else {
-                    BadgeVariant::Subtle
-                })
+                .variant(tier_variant)
                 .build(k)
                 .key(keys.score_badge),
         );
@@ -1751,8 +1784,9 @@ pub fn decision_score_section(
         .key(keys.card)
         .w_full()
         .min_w(0.0)
-        .gap(8.0)
-        .child(header);
+        .gap(6.0)
+        .child(header)
+        .child(badges_row);
     if let Some(sub) = &dec.sub_scores {
         card = card.child(
             text(format!(
@@ -1765,13 +1799,15 @@ pub fn decision_score_section(
             .wrap(),
         );
     }
-    if let Some(rat) = dec
+    let summary_text = dec
         .rationale
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-    {
-        let mut rat_el = text(rat.to_string())
+        .map(ToOwned::to_owned)
+        .or_else(|| (!dec.top_reasons.is_empty()).then(|| dec.top_reasons.join(" · ")));
+    if let Some(rat) = summary_text {
+        let mut rat_el = text(rat)
             .font(k.ty.small)
             .color(k.c.text_base)
             .w_full()

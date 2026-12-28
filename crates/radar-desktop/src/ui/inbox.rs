@@ -10,9 +10,9 @@ use crate::ui::theme::{
 };
 use chrono::{DateTime, Utc};
 use radar_core::{
-    ApplyDecisionKind, ApplyDecisionRecord, ClientMetrics, DesktopJob, DetailFetchStatus,
-    MetricValue, Platform, ProjectType, ProjectTypeFilter, ScrapedJob, TrackedEvent, TrackedJob,
-    TrackedSnapshot, TrackingState,
+    ApplyDecisionKind, ApplyDecisionRecord, ApplyPolicy, ClientMetrics, DesktopJob,
+    DetailFetchStatus, MetricValue, Platform, ProjectType, ProjectTypeFilter, ScrapedJob,
+    TrackedEvent, TrackedJob, TrackedSnapshot, TrackingState,
 };
 use rune::{Cx, Direction, El, ScrollPos, ScrollSpec, Tx, col, el, icon, row, spacer, text};
 use rune_kit::{
@@ -1070,9 +1070,13 @@ pub fn view(
                 ApplyDecisionKind::Review => BadgeVariant::Warning,
                 ApplyDecisionKind::Skip => BadgeVariant::Danger,
             };
+            let tier_part = dec
+                .effective_tier(&s.apply_policy)
+                .map(|t| format!(" · {}", t.display_name()))
+                .unwrap_or_default();
             let label = dec
                 .score
-                .map(|sc| format!("{} · {sc}", dec.decision.display_name()))
+                .map(|sc| format!("{}{} · {sc}", dec.decision.display_name(), tier_part))
                 .unwrap_or_else(|| dec.decision.display_name().to_string());
             sub_row = sub_row.child(
                 Badge::new(label)
@@ -1310,6 +1314,7 @@ pub fn view(
                 source_label,
                 &fetched_age,
                 s.apply_decisions.get(&item_id),
+                &s.apply_policy,
                 s.scoring_in_flight_jobs.contains(&item_id),
                 tracking_history_section,
                 k,
@@ -1490,14 +1495,26 @@ fn three_state_u32_chip(val: &MetricValue<u32>, fallback: Option<u32>, k: &Kit) 
     }
 }
 
-/// Renders the Stage 2a decision score, rationale, and gate-failure strip in the Inbox detail pane (#23).
+/// Renders the static / Stage 2a decision score, rationale, and gate-failure strip in the Inbox detail pane (#23, #92).
 fn build_decision_score_section(
     job_id: i64,
     decision: Option<&ApplyDecisionRecord>,
+    policy: &ApplyPolicy,
     scoring: bool,
     k: &Kit,
 ) -> El {
-    let score_btn = Button::new(if scoring { "Scoring…" } else { "Score" })
+    let btn_label = if scoring {
+        "Scoring…"
+    } else if let Some(dec) = decision {
+        if dec.llm_refined {
+            "Re-score"
+        } else {
+            "Refine with AI"
+        }
+    } else {
+        "Score"
+    };
+    let score_btn = Button::new(btn_label)
         .icon(&ic::PROMPT)
         .variant(ButtonVariant::Neutral)
         .control_size(ControlSize::Small)
@@ -1522,9 +1539,12 @@ fn build_decision_score_section(
             card: "detail-decision-card",
             decision_badge: "detail-decision-badge",
             score_badge: "detail-score-badge",
+            tier_badge: "detail-tier-badge",
+            provenance_badge: "detail-score-provenance-badge",
             rationale: Some("detail-decision-rationale"),
         },
         dec,
+        policy,
         true,
         Some(score_btn),
         k,
@@ -1543,6 +1563,7 @@ fn build_inspector_rail(
     source_label: &str,
     fetched_age: &str,
     decision: Option<&ApplyDecisionRecord>,
+    policy: &ApplyPolicy,
     scoring: bool,
     tracking_history: Option<El>,
     k: &Kit,
@@ -1671,7 +1692,7 @@ fn build_inspector_rail(
         k,
     ));
 
-    let scoring_section = build_decision_score_section(item.id, decision, scoring, k);
+    let scoring_section = build_decision_score_section(item.id, decision, policy, scoring, k);
 
     let sync_group = col()
         .w_full()

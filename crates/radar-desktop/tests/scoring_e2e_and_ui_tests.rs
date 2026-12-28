@@ -3,11 +3,13 @@ use radar_core::{
     AccountReadback, ApplyDecisionKind, AutofillStatus, BoxFuture, Clock, DraftLlmRequest,
     DraftStatus, HealthWarning, HttpRequest, HttpResponse, HttpTransport, JobSource, LlmClient,
     LlmError, NotificationState, NotificationTraySink, Platform, PrefillPricingConfig,
-    PrefillRequest, ScoreLlmRequest, ScrapedJob, TransportError, parser_for,
+    PrefillRequest, ScoreLlmRequest, ScoreProvenance, ScoreTier, ScrapedJob, TransportError,
+    parser_for,
 };
 use radar_desktop::ui::state::{AppState, ApplicationsTab, SettingsTab, SidebarView};
 use radar_desktop::{
-    AutofillDispatchOutcome, SubmissionBridge, evaluate_and_draft_job, handoff_draft_to_prefill,
+    AutofillDispatchOutcome, DesktopEngine, SubmissionBridge, evaluate_and_draft_job,
+    handoff_draft_to_prefill,
 };
 use radar_storage::DesktopStore;
 use rune::{Env, Runtime};
@@ -180,21 +182,36 @@ async fn e2e_scrape_score_cache_draft_prefill_and_fail_fast_pause_on_auth_error(
         score_calls: AtomicUsize::new(0),
         draft_calls: AtomicUsize::new(0),
         score_json: r#"{
-            "score": 88,
-            "client_trust_score": 84,
-            "fit_score": 92,
-            "budget_score": 86,
-            "decision": "apply",
-            "rationale": "Strong Rust + SQLite match and 75% hiring rate.",
-            "risk_flags": [],
-            "suggested_bid": 340,
-            "suggested_days": 10
+            "semantic_fit_delta": 8,
+            "budget_realism_delta": 4,
+            "hidden_risk_flags": ["Requires WAL snapshot tests"],
+            "estimated_days": 14,
+            "rationale": "Strong implicit Rust + SQLite desktop fit with realistic budget."
         }"#
         .into(),
         draft_text: "I reviewed your Rust and SQLite requirements carefully and can deliver the service with automated tests within 10 days.".into(),
     };
 
-    // First run calls Stage 2a + Stage 2b and queues a clean draft.
+    // Offline static run (`llm = None`) succeeds with zero API calls and marks StaticOnly provenance.
+    let static_run = evaluate_and_draft_job(
+        &store, &clock, &NoopHttp, None, None, &sink, &dj, true, true, false,
+    )
+    .await
+    .unwrap();
+    assert!(!static_run.from_cache);
+    assert!(!static_run.decision.llm_refined);
+    assert_eq!(
+        static_run.decision.provenance(),
+        ScoreProvenance::StaticOnly
+    );
+    assert!(static_run.decision.score.is_some());
+    assert!(static_run.decision.score_tier.is_some());
+    assert!(!static_run.decision.top_reasons.is_empty());
+    assert!(static_run.draft.is_none());
+    assert_eq!(llm.score_calls.load(Ordering::SeqCst), 0);
+
+    // Next run with `llm = Some(&llm)` upgrades StaticOnly to LlmRefined (merging semantic deltas
+    // while keeping Rust-owned client_trust & suggested_bid) and queues a clean draft.
     let out1 = evaluate_and_draft_job(
         &store,
         &clock,
@@ -210,8 +227,25 @@ async fn e2e_scrape_score_cache_draft_prefill_and_fail_fast_pause_on_auth_error(
     .await
     .unwrap();
     assert!(!out1.from_cache);
+    assert!(out1.decision.llm_refined);
+    assert_eq!(out1.decision.provenance(), ScoreProvenance::LlmRefined);
     assert_eq!(out1.decision.decision, ApplyDecisionKind::Apply);
-    assert_eq!(out1.decision.score, Some(88));
+    assert_eq!(out1.decision.score_tier, Some(ScoreTier::High));
+    assert_eq!(
+        out1.decision.sub_scores.as_ref().unwrap().client_trust,
+        static_run
+            .decision
+            .sub_scores
+            .as_ref()
+            .unwrap()
+            .client_trust
+    );
+    assert!(
+        out1.decision
+            .risk_flags
+            .iter()
+            .any(|f| f == "Requires WAL snapshot tests")
+    );
     assert_eq!(llm.score_calls.load(Ordering::SeqCst), 1);
     assert_eq!(llm.draft_calls.load(Ordering::SeqCst), 1);
     let draft = out1.draft.expect("queued draft produced");
@@ -226,27 +260,31 @@ async fn e2e_scrape_score_cache_draft_prefill_and_fail_fast_pause_on_auth_error(
     .await
     .unwrap();
     assert!(out2.from_cache);
+    assert!(out2.decision.llm_refined);
     assert!(out2.draft.is_none());
     assert_eq!(llm.score_calls.load(Ordering::SeqCst), 1);
     assert_eq!(llm.draft_calls.load(Ordering::SeqCst), 1);
 
-    // Cache miss with `llm = None` fails cleanly without appending a `stage2a_error` audit row.
+    // Changing `thinking_level` invalidates LLM cache, so `llm = Some` calls Gemini again.
     let mut ai_cfg = store.get_ai_settings().unwrap();
     ai_cfg.gemini_thinking_level = radar_core::ThinkingLevel::Minimal;
     store.update_ai_settings(&ai_cfg).unwrap();
-    let audit_before = store.list_apply_audit_log(100).unwrap().len();
-    let miss_err = evaluate_and_draft_job(
-        &store, &clock, &NoopHttp, None, None, &sink, &dj, true, false, false,
+    let out_min = evaluate_and_draft_job(
+        &store,
+        &clock,
+        &NoopHttp,
+        None,
+        Some(&llm),
+        &sink,
+        &dj,
+        true,
+        false,
+        false,
     )
-    .await;
-    assert!(miss_err.is_err());
-    let audit_after = store.list_apply_audit_log(100).unwrap();
-    assert_eq!(audit_after.len(), audit_before);
-    assert!(
-        !audit_after
-            .iter()
-            .any(|e| e.stage_reached == "stage2a_error")
-    );
+    .await
+    .unwrap();
+    assert!(!out_min.from_cache);
+    assert_eq!(llm.score_calls.load(Ordering::SeqCst), 2);
 
     // Restore `Low` thinking level; changing `detail_status` also invalidates cache.
     ai_cfg.gemini_thinking_level = radar_core::ThinkingLevel::Low;
@@ -272,7 +310,7 @@ async fn e2e_scrape_score_cache_draft_prefill_and_fail_fast_pause_on_auth_error(
     .await
     .unwrap();
     assert!(!out3.from_cache);
-    assert_eq!(llm.score_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(llm.score_calls.load(Ordering::SeqCst), 3);
 
     // Pre-fill in Browser handoff via SubmissionBridge syncs DOM readback & marks prefilled.
     let bridge_ok = MockBridge {
@@ -308,7 +346,7 @@ async fn e2e_scrape_score_cache_draft_prefill_and_fail_fast_pause_on_auth_error(
     );
     assert_eq!(
         bridge_ok.captured_reqs.lock().unwrap()[0].amount,
-        Some(340.0)
+        static_run.decision.suggested_bid
     );
 
     // Auth failure (LoginRequired) immediately pauses global policy and sends notification.
@@ -377,6 +415,25 @@ fn headless_ui_settings_prefill_instant_save_and_applications_drafts_review_queu
     assert_eq!(state.apply_policy.active_project_limit, 4);
     assert_eq!(state.freelancer_profile.active_project_cap, 4);
 
+    // Editable High / Mid / Low band thresholds and sub-score weights persist & sync lockstep.
+    state.pol_high_threshold_input = rune::TextEdit::new("78");
+    state.save_scoring_policy_instant(false);
+    assert_eq!(state.apply_policy.high_score_threshold, 78);
+
+    state.pol_low_threshold_input = rune::TextEdit::new("54");
+    state.on_low_threshold_input_changed(false);
+    assert_eq!(state.apply_policy.mid_score_threshold, 55);
+    assert_eq!(state.pol_mid_threshold_input.text, "55");
+    assert_eq!(state.apply_policy.low_score_max(), 54);
+
+    state.pol_weight_client_trust_input = rune::TextEdit::new("20");
+    state.pol_weight_fit_input = rune::TextEdit::new("55");
+    state.pol_weight_budget_input = rune::TextEdit::new("25");
+    state.save_scoring_policy_instant(false);
+    assert_eq!(state.apply_policy.weight_client_trust, 20);
+    assert_eq!(state.apply_policy.weight_fit, 55);
+    assert_eq!(state.apply_policy.weight_budget, 25);
+
     // Render Settings -> Prefill headless and verify key controls exist.
     state.open_settings(SettingsTab::Prefill);
     let mut rt = Runtime::new(
@@ -389,6 +446,15 @@ fn headless_ui_settings_prefill_instant_save_and_applications_drafts_review_queu
         rt.frame(1.0 / 60.0);
     }
     assert!(rt.find("settings-scoring-policy-section").is_some());
+    assert!(rt.find("settings-score-bands-section").is_some());
+    assert!(rt.find("pol-high-threshold-input").is_some());
+    assert!(rt.find("pol-mid-threshold-input").is_some());
+    assert!(rt.find("pol-low-threshold-input").is_some());
+    assert!(rt.find("pol-band-preview").is_some());
+    assert!(rt.find("pol-weight-client-trust-input").is_some());
+    assert!(rt.find("pol-weight-fit-input").is_some());
+    assert!(rt.find("pol-weight-budget-input").is_some());
+    assert!(rt.find("pol-weights-preview").is_some());
     assert!(rt.find("settings-client-screening-section").is_some());
     assert!(rt.find("settings-client-workload-section").is_some());
     assert!(rt.find("settings-safety-limits-section").is_some());
@@ -421,10 +487,95 @@ fn headless_ui_settings_prefill_instant_save_and_applications_drafts_review_queu
         rt.frame(1.0 / 60.0);
     }
     assert!(rt.find("draft-score-breakdown").is_some());
+    assert!(rt.find("draft-detail-tier-badge").is_some());
+    assert!(rt.find("draft-detail-provenance-badge").is_some());
     assert!(rt.find("draft-linter-flags").is_some());
     assert!(rt.find("draft-inline-editor").is_some());
     assert!(rt.find("draft-prefill-2").is_some());
     assert!(rt.find("draft-regenerate-confirm").is_some());
+
+    // 3. Inbox inspector displays tier + static/LLM provenance badges cleanly.
+    rt.update(|st, _| {
+        st.draft_regenerate_confirm = None;
+        st.sidebar_view = SidebarView::Inbox;
+        st.select_job(1);
+    });
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(rt.find("detail-decision-card").is_some());
+    assert!(rt.find("detail-tier-badge").is_some());
+    assert!(rt.find("detail-score-provenance-badge").is_some());
+}
+
+#[test]
+fn desktop_engine_scores_scraped_jobs_statically_on_arrival_offline() {
+    let dir = tempdir().unwrap();
+    let store = DesktopStore::open(dir.path().join("arrival.db")).unwrap();
+    let now = Utc.with_ymd_and_hms(2026, 12, 28, 12, 0, 0).unwrap();
+    let engine = DesktopEngine::new(
+        store.clone(),
+        std::sync::Arc::new(NoopHttp),
+        std::sync::Arc::new(FixedClock(now)),
+        std::sync::Arc::new(RecordingSink::new()),
+    );
+
+    // Arrival of a Nafezly job with no inline client metrics must score offline as Mid/High (never Low).
+    let nafezly_job = ScrapedJob {
+        platform: Platform::Nafezly,
+        external_id: "naf-92".into(),
+        title: "Build Rust CLI Data Processor".into(),
+        description: "Need a clean Rust command line utility with unit tests.".into(),
+        url: "https://nafezly.com/project/naf-92".into(),
+        budget_min: Some(250.0),
+        budget_max: Some(500.0),
+        currency: Some("USD".into()),
+        budget_raw: Some("$250 - $500".into()),
+        category: Some("برمجة وتطوير".into()),
+        skills: vec!["Rust".into()],
+        offers_count: Some(2),
+        offers_count_is_lower_bound: false,
+        project_type: Some(radar_core::ProjectType::Fixed),
+        renew_every: None,
+        renew_raw: None,
+        duration_raw: Some("7 أيام".into()),
+        duration_days: Some(7),
+        project_status: None,
+        client_metrics_json: None,
+        attachments_json: None,
+        last_activity_at: None,
+        agreed_price: None,
+        agreed_duration_days: None,
+        views_count: None,
+        work_started_at: None,
+        completed_at: None,
+        category_id: None,
+        posted_at: Some(now - Duration::minutes(5)),
+        posted_raw: None,
+        scraped_at: now,
+    };
+
+    let inserted = engine
+        .ingest_job_with_mode(
+            &nafezly_job,
+            JobSource::LocalFallback,
+            None,
+            radar_core::NotificationDispatchMode::CatchUp,
+        )
+        .unwrap()
+        .expect("job inserted");
+
+    let decisions = store.list_latest_apply_decisions().unwrap();
+    let dec = decisions
+        .get(&inserted.id)
+        .expect("static decision persisted synchronously on arrival");
+    assert!(!dec.llm_refined);
+    assert_eq!(dec.provenance(), ScoreProvenance::StaticOnly);
+    assert!(dec.score.is_some());
+    assert_ne!(dec.score_tier, Some(ScoreTier::Low));
+    assert!(dec.suggested_bid.is_some());
+    assert_eq!(dec.suggested_days, Some(7));
+    assert!((2..=3).contains(&dec.top_reasons.len()));
 }
 
 #[test]

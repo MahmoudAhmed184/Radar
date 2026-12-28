@@ -4,15 +4,16 @@ use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use eventsource_stream::Eventsource;
 use futures_util::StreamExt;
 use radar_core::{
-    BrowserFallback, BrowserFallbackConfig, BrowserFallbackEnvOverrides, Clock, CompiledProfile,
-    CoverageCheckConfig, CursorExpiredPayload, DeleteTrackedRequest, DesktopJob, DetailFetchMeta,
-    DetailFetchStatus, DetailRefreshOutcome, FilterProfile, HealthWarning, HttpTransport,
-    JobSource, MoliPriority, MonitoringMode, NotificationDispatchMode, NotificationState,
-    NotificationTraySink, Platform, PlatformHealth, PriorityGate, ProxyCredentials, ProxyMode,
-    QuietHoursConfig, RefreshCooldown, RefreshCooldownReason, ResolvedProxy, ScrapedJob,
-    ScraperEngine, ScraperStore, ServerConfig, ServerEvent, ServerHealthSnapshot,
-    TRACKED_EVENT_RETENTION_DAYS, TrackedCheckResponse, TrackedEvent, TrackedEventKind, TrackedJob,
-    TrackedSnapshot, TrackingFetchOutcome, TrackingState, UpsertTrackedRequest, WreqTransport,
+    ApplyPolicy, BrowserFallback, BrowserFallbackConfig, BrowserFallbackEnvOverrides, Clock,
+    CompiledProfile, CoverageCheckConfig, CursorExpiredPayload, DeleteTrackedRequest, DesktopJob,
+    DetailFetchMeta, DetailFetchStatus, DetailRefreshOutcome, FilterProfile, FreelancerProfile,
+    HealthWarning, HttpTransport, JobSource, MoliPriority, MonitoringMode,
+    NotificationDispatchMode, NotificationState, NotificationTraySink, Platform, PlatformHealth,
+    PrefillPricingConfig, PriorityGate, ProxyCredentials, ProxyMode, QuietHoursConfig,
+    RefreshCooldown, RefreshCooldownReason, ResolvedProxy, ScrapedJob, ScraperEngine, ScraperStore,
+    ServerConfig, ServerEvent, ServerHealthSnapshot, TRACKED_EVENT_RETENTION_DAYS,
+    TrackedCheckResponse, TrackedEvent, TrackedEventKind, TrackedJob, TrackedSnapshot,
+    TrackingFetchOutcome, TrackingState, UpsertTrackedRequest, WreqTransport,
     apply_detail_block_to_health, check_detail_refresh_cooldown, check_detail_refresh_deferral,
     check_tracking_manual_cooldown, evaluate_compiled_profiles, evaluate_profiles,
     evaluate_tracking_age_caps, evaluate_tracking_poll_outcome, is_within_cairo_window,
@@ -55,6 +56,9 @@ struct BatchIngestContext {
     quiet: QuietHoursConfig,
     platform_enabled: [bool; 4],
     platform_alerts_muted: [bool; 4],
+    freelancer_profile: FreelancerProfile,
+    apply_policy: ApplyPolicy,
+    prefill_settings: PrefillPricingConfig,
 }
 
 impl BatchIngestContext {
@@ -72,6 +76,9 @@ impl BatchIngestContext {
                 platform_alerts_muted[idx] = pref.alerts_muted;
             }
         }
+        let freelancer_profile = store.get_freelancer_profile().unwrap_or_default();
+        let apply_policy = store.get_apply_policy().unwrap_or_default();
+        let prefill_settings = store.get_prefill_settings().unwrap_or_default();
         Ok(Self {
             profiles,
             compiled,
@@ -80,6 +87,9 @@ impl BatchIngestContext {
             quiet,
             platform_enabled,
             platform_alerts_muted,
+            freelancer_profile,
+            apply_policy,
+            prefill_settings,
         })
     }
 }
@@ -1170,6 +1180,7 @@ impl DesktopEngine {
         };
 
         if let Some(mut dj) = inserted {
+            self.score_job_statically_on_arrival(&dj, batch_ctx);
             if mode == NotificationDispatchMode::Live
                 && notif_state == NotificationState::Dispatched
                 && let Err(err) = self.sink.notify_job(job, &matched_names)
@@ -1193,6 +1204,38 @@ impl DesktopEngine {
         }
 
         Ok(None)
+    }
+
+    /// Runs deterministic static scoring synchronously on arrival or detail enrichment at zero
+    /// token cost (`#92`), preserving any existing LLM-refined decision for the same content hash.
+    fn score_job_statically_on_arrival(
+        &self,
+        dj: &DesktopJob,
+        batch_ctx: Option<&BatchIngestContext>,
+    ) {
+        let now = self.clock.now_utc();
+        let res = if let Some(ctx) = batch_ctx {
+            crate::scoring::evaluate_job_static_with_context(
+                &self.store,
+                dj,
+                &ctx.freelancer_profile,
+                &ctx.apply_policy,
+                ctx.prefill_settings,
+                ctx.platform_enabled[platform_slot(dj.job.platform)],
+                false,
+                now,
+            )
+        } else {
+            crate::scoring::evaluate_job_static(&self.store, dj, false, now)
+        };
+        if let Err(err) = res {
+            warn!(
+                job_id = dj.id,
+                key = %dj.job.composite_key(),
+                error = %err,
+                "failed to compute static score on arrival"
+            );
+        }
     }
 
     /// Refreshes the system tray unread Inbox count badge immediately and returns the count.
@@ -1583,16 +1626,13 @@ impl DesktopEngine {
                     .store
                     .get_job_by_composite_key(job.job.platform, &job.job.external_id)
                 {
-                    if self
-                        .store
-                        .upsert_server_job(
-                            &job,
-                            JobSource::Server,
-                            &[],
-                            NotificationState::NotMatched,
-                        )
-                        .is_ok()
-                    {
+                    if let Ok((upserted, _)) = self.store.upsert_server_job(
+                        &job,
+                        JobSource::Server,
+                        &[],
+                        NotificationState::NotMatched,
+                    ) {
+                        self.score_job_statically_on_arrival(&upserted, None);
                         self.notify_ui_domains(UiDirty::JOBS);
                     }
                     return;
@@ -2696,6 +2736,7 @@ impl DesktopEngine {
                         };
                     }
                 };
+                self.score_job_statically_on_arrival(&upserted, None);
                 self.notify_ui();
                 if upserted.detail_status == DetailFetchStatus::Deferred {
                     DesktopRefreshOutcome::Deferred(upserted)
@@ -2853,6 +2894,7 @@ impl DesktopEngine {
                     &meta,
                 ) {
                     Ok(Some(updated)) => {
+                        self.score_job_statically_on_arrival(&updated, None);
                         self.notify_ui();
                         DesktopRefreshOutcome::Refreshed(updated)
                     }

@@ -460,7 +460,7 @@ impl SettingsTab {
                 "prompts prompt templates system prompts personas writing language tone experience portfolio restore defaults"
             }
             SettingsTab::Prefill => {
-                "prefill templates bid defaults price position extra delivery days scoring policy pause minimum score apply draft system prompt past proposal examples client screening hiring rate account age new clients missing stats budget workload limits open in-progress conversations offers safety limits daily action limit cairo cooldown minimum bids remaining maximum active projects job preferences skills languages excluded keywords khamsat mostaql bid quota decision history"
+                "prefill templates bid defaults price position extra delivery days scoring policy pause minimum score apply draft high mid low band threshold tier weight client trust fit budget static refined system prompt past proposal examples client screening hiring rate account age new clients missing stats budget workload limits open in-progress conversations offers safety limits daily action limit cairo cooldown minimum bids remaining maximum active projects job preferences skills languages excluded keywords khamsat mostaql bid quota decision history"
             }
         };
         haystack.contains(&q)
@@ -888,6 +888,12 @@ pub struct AppState {
     pub fp_available: bool,
     pub pol_min_score_input: TextEdit,
     pub pol_draft_threshold_input: TextEdit,
+    pub pol_high_threshold_input: TextEdit,
+    pub pol_mid_threshold_input: TextEdit,
+    pub pol_low_threshold_input: TextEdit,
+    pub pol_weight_client_trust_input: TextEdit,
+    pub pol_weight_fit_input: TextEdit,
+    pub pol_weight_budget_input: TextEdit,
     pub pol_min_hiring_rate_input: TextEdit,
     pub pol_min_age_days_input: TextEdit,
     pub pol_daily_cap_input: TextEdit,
@@ -1214,6 +1220,14 @@ impl AppState {
             fp_available: default_fp.available,
             pol_min_score_input: TextEdit::new(default_pol.min_llm_score.to_string()),
             pol_draft_threshold_input: TextEdit::new(default_pol.draft_threshold.to_string()),
+            pol_high_threshold_input: TextEdit::new(default_pol.high_score_threshold.to_string()),
+            pol_mid_threshold_input: TextEdit::new(default_pol.mid_score_threshold.to_string()),
+            pol_low_threshold_input: TextEdit::new(default_pol.low_score_max().to_string()),
+            pol_weight_client_trust_input: TextEdit::new(
+                default_pol.weight_client_trust.to_string(),
+            ),
+            pol_weight_fit_input: TextEdit::new(default_pol.weight_fit.to_string()),
+            pol_weight_budget_input: TextEdit::new(default_pol.weight_budget.to_string()),
             pol_min_hiring_rate_input: TextEdit::new(format!("{:.0}", default_pol.min_hiring_rate)),
             pol_min_age_days_input: TextEdit::new(default_pol.min_account_age_days.to_string()),
             pol_daily_cap_input: TextEdit::new(default_pol.daily_cap_cairo.to_string()),
@@ -2035,6 +2049,9 @@ impl AppState {
             } else {
                 self.apply_store_jobs(jobs);
             }
+        }
+        if load_jobs && let Ok(decisions) = engine.store.list_latest_apply_decisions() {
+            self.apply_decisions = decisions;
         }
         // Only hold the full dry-run archive while the Filter Profile modal is open.
         if self.filter_form_open && load_jobs {

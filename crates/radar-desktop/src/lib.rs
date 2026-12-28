@@ -50,7 +50,8 @@ pub use proposal_sync::{
 };
 pub use scoring::{
     EvaluateJobOutcome, SubmissionBridge, apply_account_readback, draft_proposal_for_job,
-    evaluate_and_draft_job, handoff_draft_to_prefill, trigger_fail_fast_pause,
+    evaluate_and_draft_job, evaluate_job_static, evaluate_job_static_with_context,
+    handoff_draft_to_prefill, trigger_fail_fast_pause,
 };
 pub use secrets::{
     BRIDGE_TOKEN_SLOT, GEMINI_API_KEY_SLOT, PROXY_CREDENTIALS_SLOT, SecretStore,
