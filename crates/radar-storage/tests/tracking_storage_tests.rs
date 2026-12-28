@@ -677,3 +677,101 @@ fn desktop_store_record_local_tracked_poll_with_detail_is_atomic() {
         .unwrap();
     assert_eq!(after_fail_job.job.offers_count, Some(14));
 }
+
+#[test]
+fn desktop_queue_active_tracked_for_remote_sync_and_clear_sync_pending() {
+    let dir = tempdir().unwrap();
+    let store = DesktopStore::open(dir.path().join("desktop_remote_queue.db")).unwrap();
+    let t0 = DateTime::parse_from_rfc3339("2026-06-01T10:00:00Z")
+        .unwrap()
+        .with_timezone(&Utc);
+
+    let j_active = sample_job(Platform::Mostaql, "901", t0);
+    let mut j_closed_applied = sample_job(Platform::Mostaql, "902", t0);
+    j_closed_applied.project_status = Some(radar_core::ProjectStatus::Closed);
+    let j_stopped = sample_job(Platform::Mostaql, "903", t0);
+
+    for (job, applied) in [
+        (&j_active, false),
+        (&j_closed_applied, true),
+        (&j_stopped, false),
+    ] {
+        store
+            .insert_incoming_job(
+                job,
+                JobSource::Local,
+                None,
+                &[],
+                NotificationState::NotMatched,
+            )
+            .unwrap();
+        store
+            .set_tracked_local(
+                job.platform,
+                &job.external_id,
+                true,
+                applied,
+                Some(TrackedSnapshot::from_job(job)),
+                t0,
+                t0,
+                false,
+            )
+            .unwrap();
+    }
+    // Untrack 903 so it is stopped.
+    store
+        .set_tracked_local(Platform::Mostaql, "903", false, false, None, t0, t0, false)
+        .unwrap();
+
+    // Active (901) + slow_poll (902) get queued with bumped ownership_epoch; stopped (903) is untouched.
+    let queued = store.queue_active_tracked_for_remote_sync().unwrap();
+    assert_eq!(queued, 2);
+
+    let r901 = store
+        .get_tracked(Platform::Mostaql, "901")
+        .unwrap()
+        .unwrap();
+    let r902 = store
+        .get_tracked(Platform::Mostaql, "902")
+        .unwrap()
+        .unwrap();
+    let r903 = store
+        .get_tracked(Platform::Mostaql, "903")
+        .unwrap()
+        .unwrap();
+    assert!(r901.sync_pending && r901.ownership_epoch == 1);
+    assert!(r902.sync_pending && r902.ownership_epoch == 1);
+    assert!(!r903.sync_pending && r903.ownership_epoch == 0);
+
+    // Clearing sync_pending with stale timestamp preserves newer local writes.
+    let t1 = t0 + Duration::seconds(30);
+    store
+        .set_tracked_applied_local(Platform::Mostaql, "901", true, t1, true)
+        .unwrap();
+    assert!(
+        !store
+            .clear_tracked_sync_pending(Platform::Mostaql, "901", t0)
+            .unwrap()
+    );
+    assert!(
+        store
+            .get_tracked(Platform::Mostaql, "901")
+            .unwrap()
+            .unwrap()
+            .sync_pending
+    );
+
+    // Clearing with matching timestamp clears sync_pending = 0.
+    assert!(
+        store
+            .clear_tracked_sync_pending(Platform::Mostaql, "901", t1)
+            .unwrap()
+    );
+    assert!(
+        !store
+            .get_tracked(Platform::Mostaql, "901")
+            .unwrap()
+            .unwrap()
+            .sync_pending
+    );
+}

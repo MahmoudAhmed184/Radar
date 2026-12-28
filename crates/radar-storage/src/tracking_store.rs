@@ -1149,6 +1149,43 @@ impl DesktopStore {
         Ok(rows)
     }
 
+    /// Marks active desktop watches as `sync_pending = 1` and bumps `ownership_epoch` when
+    /// switching from `Local` back to `Radar` mode so locally created/updated watches hand off
+    /// to `radar-server` without stale-timestamp rejections or duplicate baseline events (#77).
+    pub fn queue_active_tracked_for_remote_sync(&self) -> Result<usize, StorageError> {
+        let conn = self.conn.lock().expect("desktop db mutex poisoned");
+        let changed = conn.execute(
+            "UPDATE tracked_jobs
+             SET ownership_epoch = ownership_epoch + 1, sync_pending = 1
+             WHERE is_tracked = 1 AND tracking_state IN ('active', 'slow_poll')",
+            [],
+        )?;
+        Ok(changed)
+    }
+
+    /// Clears `sync_pending = 0` for `(platform, external_id)` after a terminal server-missing
+    /// response (e.g., HTTP `404` for a locally scraped job absent from `radar-server`),
+    /// preserving `sync_pending = 1` if a newer local mutation was written concurrently (#77).
+    pub fn clear_tracked_sync_pending(
+        &self,
+        platform: Platform,
+        external_id: &str,
+        expected_client_updated_at: DateTime<Utc>,
+    ) -> Result<bool, StorageError> {
+        let conn = self.conn.lock().expect("desktop db mutex poisoned");
+        let expected = format_utc_secs(truncate_utc_secs(expected_client_updated_at));
+        let changed = conn.execute(
+            "UPDATE tracked_jobs
+             SET sync_pending = 0
+             WHERE platform = ?1
+               AND external_id = ?2
+               AND sync_pending = 1
+               AND client_updated_at <= ?3",
+            params![platform.as_str(), external_id, expected],
+        )?;
+        Ok(changed > 0)
+    }
+
     pub fn list_tracked_events(
         &self,
         platform: Platform,
