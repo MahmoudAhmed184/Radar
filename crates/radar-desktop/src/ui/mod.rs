@@ -235,7 +235,7 @@ pub fn poll(s: &mut AppState, now: f64, tx: &mut Tx) -> bool {
     let analytics_drained = s.drain_analytics_async_result();
     let bridge_drained = s.drain_bridge_async_result();
     let prefill_drained = s.drain_prefill_async_results();
-    let delivery_ai_drained = s.drain_delivery_ai_async_result();
+    let offer_estimate_drained = s.drain_offer_estimate_async_result();
     let test_drained = s.drain_gemini_test_async_result();
     let storage_drained = s.drain_storage_async_results();
     let proposals_synced = s.drain_proposal_sync_results();
@@ -255,7 +255,7 @@ pub fn poll(s: &mut AppState, now: f64, tx: &mut Tx) -> bool {
         || analytics_drained
         || bridge_drained
         || prefill_drained
-        || delivery_ai_drained
+        || offer_estimate_drained
         || test_drained
         || storage_drained
         || proposals_synced

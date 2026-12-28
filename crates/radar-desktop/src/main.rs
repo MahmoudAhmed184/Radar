@@ -927,6 +927,29 @@ fn main() {
                 );
                 s.open_prefill_preview(1);
             }),
+            ("inbox-ai-estimate", |s: &mut AppState| {
+                s.seed_demo_data();
+                if let Some(j) = s.jobs.iter_mut().find(|j| j.id == 1) {
+                    j.job.budget_min = None;
+                    j.job.budget_max = None;
+                    j.job.budget_raw = None;
+                    j.job.currency = None;
+                    j.job.duration_days = None;
+                    j.job.duration_raw = None;
+                }
+                s.job_estimates.insert(
+                    1,
+                    radar_core::JobOfferEstimate {
+                        job_id: 1,
+                        delivery_days: Some(9),
+                        bid_min_usd: Some(80),
+                        bid_max_usd: Some(160),
+                        rationale: "MV3 browser extension with RTL popup UI and keyword filtering fits a 9-day MENA freelance scope.".into(),
+                        confidence: radar_core::DeliveryEstimateConfidence::High,
+                        estimated_at: chrono::Utc::now(),
+                    },
+                );
+            }),
             ("prefill-preview-historical", |s: &mut AppState| {
                 s.seed_demo_data();
                 let now = chrono::Utc::now();

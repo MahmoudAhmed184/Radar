@@ -49,14 +49,50 @@ pub fn connections_pane(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
         })
         .build(k, layer);
 
+    let estimate_mode_options = [
+        SelectOption::new("direct_api", "Gemini API"),
+        SelectOption::new("web_bridge", "Browser bridge"),
+    ];
+    let current_estimate_mode = match s.ai_settings.estimate_execution_mode {
+        ExecutionMode::DirectApi => "direct_api",
+        ExecutionMode::WebBridge | ExecutionMode::Prefill => "web_bridge",
+    };
+    let estimate_mode_select =
+        Select::options("settings-estimate-mode-select", estimate_mode_options)
+            .label("AI estimation mode")
+            .appearance(SelectAppearance::Field)
+            .control_size(ControlSize::Regular)
+            .width(168.0)
+            .current(Some(current_estimate_mode))
+            .open_state(&s.settings_estimate_mode_select, |st: &mut AppState| {
+                &mut st.settings_estimate_mode_select
+            })
+            .on_choose(|st: &mut AppState, id, _: &mut Tx| {
+                st.ai_settings.estimate_execution_mode = if id == "web_bridge" {
+                    ExecutionMode::WebBridge
+                } else {
+                    ExecutionMode::DirectApi
+                };
+                st.save_ai_settings_inputs();
+            })
+            .build(k, layer);
+
     let defaults_card = group_card(
         k,
-        vec![setting_row(
-            "Default drafting mode",
-            Some("Pre-selected whenever you open the composer for a new draft"),
-            default_mode_select,
-            k,
-        )],
+        vec![
+            setting_row(
+                "Default drafting mode",
+                Some("Pre-selected whenever you open the composer for a new draft"),
+                default_mode_select,
+                k,
+            ),
+            setting_row(
+                "AI estimation mode",
+                Some("Provider used when estimating missing budget and delivery days"),
+                estimate_mode_select,
+                k,
+            ),
+        ],
     );
 
     // --- Gemini API ---

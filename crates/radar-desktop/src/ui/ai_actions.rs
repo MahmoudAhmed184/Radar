@@ -10,10 +10,10 @@ use radar_core::{
     BridgeTarget, DEFAULT_GEMINI_MODEL_ID, DraftStatus, ExecutionMode, GeminiRequest,
     MAX_STYLE_EXAMPLES, PREFILL_TTL_SECS, Platform, PrefillFormLimits, PrefillRequest,
     ProposalDraft, ProposalOutcome, ProposalRecord, ProposalStatus, ProposalSyncOutcome,
-    ProposalSyncState, build_bridge_prompt, compute_prefill_numbers, generate_uuid_v4,
-    generate_with_gemini, lint_proposal_draft, render_prompt_with_examples_and_persona,
-    select_scoring_style_examples, test_gemini_connection_with_base, truncate_utc_secs,
-    validate_custom_base_url, validate_proposal_auto_sync_settings,
+    ProposalSyncState, build_bridge_prompt, generate_uuid_v4, generate_with_gemini,
+    lint_proposal_draft, render_prompt_with_examples_and_persona, select_scoring_style_examples,
+    test_gemini_connection_with_base, truncate_utc_secs, validate_custom_base_url,
+    validate_proposal_auto_sync_settings,
 };
 use radar_storage::normalize_note;
 use rune::TextEdit;
@@ -230,6 +230,9 @@ impl AppState {
         if let Ok(drafts) = engine.store.list_drafts() {
             self.all_drafts = drafts;
         }
+        if let Ok(estimates) = engine.store.list_job_estimates() {
+            self.job_estimates = estimates;
+        }
         if let Some(srv) = &self.bridge_server {
             self.bridge_status = srv.status();
         }
@@ -320,16 +323,33 @@ impl AppState {
                 )
             };
 
-        let computed = compute_prefill_numbers(
-            &job.job,
-            self.prefill_settings,
-            PrefillFormLimits::default(),
-        );
-        let formula_bid_hint = computed.bid_usd.map(|b| format!("formula ${b}"));
-        let formula_days_hint = computed.delivery_days.map(|d| match job.job.duration_days {
-            Some(base) if d > base => format!("{base} + {} extra", d - base),
-            _ => format!("{d} days"),
-        });
+        let est = self.compute_prefill_estimate_for_job(&job.job, job.id);
+        let computed = est.numbers;
+        let formula_bid_hint = match (computed.bid_usd, est.bid_source) {
+            (Some(b), radar_core::BidEstimateSource::AiEstimate) => est
+                .bid_range_usd
+                .map(|(lo, hi)| {
+                    if lo == hi {
+                        format!("AI ~${lo}")
+                    } else {
+                        format!("AI ~${lo}–${hi}")
+                    }
+                })
+                .or_else(|| Some(format!("AI ${b}"))),
+            (Some(b), _) => Some(format!("formula ${b}")),
+            (None, _) => None,
+        };
+        let formula_days_hint = match (computed.delivery_days, est.delivery.source) {
+            (Some(d), radar_core::DeliveryEstimateSource::AiEstimate) => Some(format!("AI {d}d")),
+            (Some(d), radar_core::DeliveryEstimateSource::HistoricalMedian) => {
+                Some(format!("median {d}d"))
+            }
+            (Some(d), _) => Some(match job.job.duration_days {
+                Some(base) if d > base => format!("{base} + {} extra", d - base),
+                _ => format!("{d} days"),
+            }),
+            (None, _) => None,
+        };
         let init_bid = draft
             .as_ref()
             .and_then(|d| d.suggested_bid)
@@ -402,52 +422,17 @@ impl AppState {
         self.recompute_composer_preview();
     }
 
-    /// Computes and fills Bid (USD) and Delivery (days) inside the open Propose modal.
+    /// Runs on-demand AI estimation (budget range + delivery days) for the open Propose modal,
+    /// persisting the result on the job and filling Bid (USD) & Delivery (days) (`#62`).
     pub fn estimate_composer_offer(&mut self) {
         let Some(job_id) = self.composer.as_ref().map(|c| c.job_id) else {
             return;
         };
-        let Some(job) = self.jobs.iter().find(|j| j.id == job_id).cloned() else {
-            return;
-        };
-        let computed = compute_prefill_numbers(
-            &job.job,
-            self.prefill_settings,
-            PrefillFormLimits::default(),
-        );
-        let fallback_bid = computed.bid_usd.map(|v| v as f64).or_else(|| {
-            match (job.job.budget_min, job.job.budget_max) {
-                (Some(lo), Some(hi)) if lo > 0.0 && hi >= lo => Some(((lo + hi) * 0.5).round()),
-                (Some(lo), _) if lo > 0.0 => Some(lo.round()),
-                (_, Some(hi)) if hi > 0.0 => Some(hi.round()),
-                _ => None,
-            }
-        });
-        let fallback_days = computed.delivery_days.or(job.job.duration_days);
-
-        let mut updated = false;
-        if let Some(comp) = self.composer.as_mut() {
-            if let Some(bid) = fallback_bid {
-                comp.bid_input = TextEdit::new(format!("{bid:.0}"));
-                updated = true;
-            }
-            if let Some(days) = fallback_days {
-                comp.days_input = TextEdit::new(days.to_string());
-                updated = true;
-            }
-        }
-        self.push_toast(
-            if updated {
-                "Offer estimated"
-            } else {
-                "No budget or duration found to estimate"
-            },
-            None,
-        );
+        self.request_job_offer_ai_estimate(job_id);
     }
 
-    /// Calculates Bid (USD) and Delivery (days) using the exact formula from Settings → Prefill
-    /// (with no midpoint or raw-duration fallback).
+    /// Deterministically calculates Bid (USD) and Delivery (days) offline using Settings → Prefill
+    /// formula and local historical medians (zero AI calls, `#32`, `#62`).
     pub fn calculate_composer_offer(&mut self) {
         let Some(job_id) = self.composer.as_ref().map(|c| c.job_id) else {
             return;
@@ -455,34 +440,45 @@ impl AppState {
         let Some(job) = self.jobs.iter().find(|j| j.id == job_id).cloned() else {
             return;
         };
-        let computed = compute_prefill_numbers(
-            &job.job,
-            self.prefill_settings,
-            PrefillFormLimits::default(),
-        );
+        let est = self.compute_deterministic_prefill_estimate_for_job(&job.job);
+        let computed = est.numbers;
         let mut updated = false;
         if let Some(comp) = self.composer.as_mut() {
             if let Some(bid) = computed.bid_usd {
                 comp.bid_input = TextEdit::new(bid.to_string());
+                comp.formula_bid_hint = Some(format!("formula ${bid}"));
                 updated = true;
             }
             if let Some(days) = computed.delivery_days {
                 comp.days_input = TextEdit::new(days.to_string());
+                comp.formula_days_hint = Some(match est.delivery.source {
+                    radar_core::DeliveryEstimateSource::HistoricalMedian => {
+                        format!("median {days}d")
+                    }
+                    _ => match job.job.duration_days {
+                        Some(base) if days > base => format!("{base} + {} extra", days - base),
+                        _ => format!("{days} days"),
+                    },
+                });
                 updated = true;
             }
         }
         let msg = if updated {
-            "Calculated from Prefill settings".to_string()
+            if est.delivery.source == radar_core::DeliveryEstimateSource::HistoricalMedian {
+                "Calculated from Prefill settings & historical median".to_string()
+            } else {
+                "Calculated from Prefill settings".to_string()
+            }
         } else {
             let mut reasons = Vec::new();
             if let Some(r) = computed.bid_skip_reason {
-                reasons.push(r.to_string());
+                reasons.push(r.display_label());
             }
             if let Some(r) = computed.duration_skip_reason {
-                reasons.push(r.to_string());
+                reasons.push(r.display_label());
             }
             if reasons.is_empty() {
-                "Nothing to calculate with Prefill formula".to_string()
+                "Nothing to calculate deterministically".to_string()
             } else {
                 format!("Cannot calculate: {}", reasons.join("; "))
             }
@@ -1780,20 +1776,15 @@ impl AppState {
         if let Some(key) = self.pending_gemini_key_save.take() {
             self.commit_gemini_api_key(&key);
         }
-        if let Some(job_id) = self.pending_delivery_ai_estimate.take()
-            && self
-                .prefill_preview
-                .as_ref()
-                .is_some_and(|p| p.job_id == job_id)
-        {
-            self.start_prefill_ai_delivery_estimate();
+        if let Some(job_id) = self.pending_offer_ai_estimate.take() {
+            self.start_job_offer_ai_estimate(job_id);
         }
     }
 
     pub fn cancel_gemini_privacy_dialog(&mut self) {
         self.gemini_privacy_dialog_open = false;
         self.pending_gemini_key_save = None;
-        self.pending_delivery_ai_estimate = None;
+        self.pending_offer_ai_estimate = None;
     }
 
     fn commit_gemini_api_key(&mut self, key: &str) {

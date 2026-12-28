@@ -562,7 +562,8 @@ fn preview_shows_historical_median_provenance_and_hides_ai_button_for_recurring(
     assert!(rendered.contains("Historical median"), "got: {rendered}");
     assert!(rendered.contains("Medium confidence"), "got: {rendered}");
     assert!(rendered.contains("3 won proposals"), "got: {rendered}");
-    assert!(rt.find("prefill-preview-ai-estimate-btn").is_some());
+    // Prefill Preview is pure read-only preview (no AI estimate button inside Preview).
+    assert!(rt.find("prefill-preview-ai-estimate-btn").is_none());
 
     // Clicking Prefill in preview dispatches 14 days without calling AI.
     tap(&mut rt, "prefill-preview-apply-btn");
@@ -570,7 +571,7 @@ fn preview_shows_historical_median_provenance_and_hides_ai_button_for_recurring(
     assert_eq!(calls.len(), 1);
     assert_eq!(calls[0].delivery_days, Some(14));
 
-    // Recurring job omits delivery days AND hides Estimate with AI button.
+    // Recurring job omits delivery days in preview.
     rt.update(|st, _| {
         let j = st.jobs.iter_mut().find(|j| j.id == 1).unwrap();
         j.job.project_type = Some(radar_core::ProjectType::Recurring);
@@ -579,29 +580,40 @@ fn preview_shows_historical_median_provenance_and_hides_ai_button_for_recurring(
     for _ in 0..3 {
         rt.frame(1.0 / 60.0);
     }
-    assert!(rt.find("prefill-preview-ai-estimate-btn").is_none());
     assert!(all_text(&rt).contains("Delivery: Blank (recurring contract)"));
 }
 
 #[test]
-fn preview_on_demand_ai_via_web_bridge_clamps_dispatches_resets_and_falls_back_offline() {
+fn toolbar_estimate_persists_on_job_fills_inbox_cards_preview_prefill_and_propose() {
     let mut s = demo_state();
-    // Use Kafiil job (verified baseline 1..=90) with missing duration.
+    // Use Kafiil job (verified baseline 1..=90) with unlisted budget and missing duration.
     let kafiil_id = s
         .jobs
         .iter_mut()
         .find(|j| j.job.platform == Platform::Kafiil)
         .map(|j| {
             j.job.duration_days = None;
+            j.job.duration_raw = None;
+            j.job.budget_min = None;
+            j.job.budget_max = None;
+            j.job.currency = None;
             j.job.project_type = Some(radar_core::ProjectType::Fixed);
             j.id
         })
         .unwrap();
+    s.selected_job_id = Some(kafiil_id);
+    s.sync_prefill_settings_from_store(
+        radar_core::PrefillPricingConfig {
+            price_position_pct: 50,
+            extra_days: 0,
+        },
+        true,
+    );
 
     let bridge = Arc::new(FakeBridgeDispatch::new(
         radar_desktop::BridgeDispatchResult::Completed {
             request_id: "est-1".into(),
-            output: "```json\n{\"delivery_days\": 120, \"rationale\": \"Large Kafiil platform build.\", \"confidence\": \"high\"}\n```".into(),
+            output: "```json\n{\"delivery_days\": 120, \"bid_min_usd\": 40, \"bid_max_usd\": 80, \"rationale\": \"Large Kafiil platform build.\", \"confidence\": \"high\"}\n```".into(),
             tab_url: None,
         },
     ));
@@ -611,47 +623,61 @@ fn preview_on_demand_ai_via_web_bridge_clamps_dispatches_resets_and_falls_back_o
             tab_url: Some("https://kafiil.com/project/26920".into()),
         },
     ));
-    s.ai_settings.default_execution_mode = ExecutionMode::WebBridge;
+    // Independent AI estimation mode setting uses WebBridge even if drafting mode differs.
+    s.ai_settings.default_execution_mode = ExecutionMode::DirectApi;
+    s.ai_settings.estimate_execution_mode = ExecutionMode::WebBridge;
     s.ai_settings.bridge_enabled = true;
     s.bridge_dispatch = Some(bridge.clone());
     s.prefill_transport = Some(transport.clone());
 
     let mut rt = Runtime::new(s, view, (1280.0, 800.0), Env::default());
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert_eq!(bridge.call_count(), 0);
+    assert!(rt.find("detail-estimate-btn").is_some());
+
+    // Click toolbar Estimate icon -> clamps 120 to 90 days on Kafiil, persists ~$40-$80 & 90d on job,
+    // and fills Inbox Budget/Duration cards + rationale banner!
+    tap(&mut rt, "detail-estimate-btn");
+    assert_eq!(bridge.call_count(), 1);
+    let inbox_text = all_text(&rt);
+    assert!(inbox_text.contains("~$40–$80"), "got: {inbox_text}");
+    assert!(inbox_text.contains("~90d"), "got: {inbox_text}");
+    assert!(
+        inbox_text.contains("Large Kafiil platform build."),
+        "got: {inbox_text}"
+    );
+    assert!(rt.find("inbox-ai-estimate-banner").is_some());
+
+    // Opening and closing Prefill Preview preserves the estimate and shows read-only provenance.
     rt.update(|st, _| st.open_prefill_preview(kafiil_id));
     for _ in 0..3 {
         rt.frame(1.0 / 60.0);
     }
-    // Zero silent AI calls on opening Preview!
-    assert_eq!(bridge.call_count(), 0);
-    assert!(all_text(&rt).contains("Delivery: Blank (missing duration)"));
-
-    // Click Estimate with AI -> clamped to 90 days on Kafiil, rationale + AI estimate shown.
-    tap(&mut rt, "prefill-preview-ai-estimate-btn");
-    assert_eq!(bridge.call_count(), 1);
-    let ai_text = all_text(&rt);
-    assert!(ai_text.contains("Delivery: 90 days"), "got: {ai_text}");
-    assert!(ai_text.contains("AI estimate"), "got: {ai_text}");
-    assert!(ai_text.contains("High confidence"), "got: {ai_text}");
+    let preview_text = all_text(&rt);
+    assert!(preview_text.contains("Bid: $60"), "got: {preview_text}");
     assert!(
-        ai_text.contains("Large Kafiil platform build."),
-        "got: {ai_text}"
+        preview_text.contains("Delivery: 90 days"),
+        "got: {preview_text}"
     );
-    assert!(rt.find("prefill-preview-reset-days-btn").is_some());
+    assert!(preview_text.contains("AI estimate"), "got: {preview_text}");
+    assert!(rt.find("prefill-preview-ai-estimate-btn").is_none());
 
-    // Reset restores deterministic blank estimate cleanly.
-    tap(&mut rt, "prefill-preview-reset-days-btn");
-    assert!(all_text(&rt).contains("Delivery: Blank (missing duration)"));
-    assert!(rt.find("prefill-preview-reset-days-btn").is_none());
-
-    // Re-estimate with AI and click Prefill -> dispatches clamped 90 days!
-    tap(&mut rt, "prefill-preview-ai-estimate-btn");
-    assert_eq!(bridge.call_count(), 2);
+    // Clicking Prefill dispatches persisted AI bid ($60 at 50% of $40-$80) and clamped 90 days!
     tap(&mut rt, "prefill-preview-apply-btn");
     let calls = transport.calls();
     assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].amount, Some(60.0));
     assert_eq!(calls[0].delivery_days, Some(90));
 
-    // Offline bridge fallback keeps deterministic estimate intact and displays inline error.
+    // Estimate stays persisted on the job after closing preview; Clear removes it cleanly.
+    assert!(rt.state.job_estimates.contains_key(&kafiil_id));
+    tap(&mut rt, "detail-clear-estimate-btn");
+    assert!(!rt.state.job_estimates.contains_key(&kafiil_id));
+    assert!(rt.find("inbox-ai-estimate-banner").is_none());
+
+    // Offline bridge fallback keeps deterministic estimate intact.
     rt.update(|st, _| {
         st.bridge_dispatch = Some(Arc::new(FakeBridgeDispatch::new(
             radar_desktop::BridgeDispatchResult::Offline,
@@ -665,22 +691,21 @@ fn preview_on_demand_ai_via_web_bridge_clamps_dispatches_resets_and_falls_back_o
             },
             true,
         );
-        st.open_prefill_preview(kafiil_id);
     });
     for _ in 0..3 {
         rt.frame(1.0 / 60.0);
     }
-    tap(&mut rt, "prefill-preview-ai-estimate-btn");
-    let offline_text = all_text(&rt);
-    assert!(
-        offline_text.contains("Delivery: 10 days"),
-        "got: {offline_text}"
-    );
-    assert!(rt.find("prefill-preview-ai-error").is_some());
+    tap(&mut rt, "detail-estimate-btn");
+    assert!(!rt.state.job_estimates.contains_key(&kafiil_id));
+    rt.update(|st, _| st.open_prefill_preview(kafiil_id));
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(all_text(&rt).contains("Delivery: 10 days"));
 }
 
 #[test]
-fn preview_direct_gemini_respects_privacy_confirmation_and_makes_zero_silent_calls() {
+fn toolbar_direct_gemini_estimate_respects_privacy_confirmation_and_makes_zero_silent_calls() {
     let rt_tokio = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(1)
         .enable_all()
@@ -693,10 +718,11 @@ fn preview_direct_gemini_respects_privacy_confirmation_and_makes_zero_silent_cal
         j.job.duration_days = None;
         j.job.project_type = Some(radar_core::ProjectType::Fixed);
     }
+    s.selected_job_id = Some(1);
     let http = Arc::new(FakeGeminiHttp::new(
-        r#"{"candidates":[{"finishReason":"STOP","content":{"parts":[{"text":"{\"delivery_days\": 12, \"rationale\": \"Moderate backend and UI scope.\", \"confidence\": \"medium\"}"}]}}]}"#,
+        r#"{"candidates":[{"finishReason":"STOP","content":{"parts":[{"text":"{\"delivery_days\": 12, \"bid_min_usd\": 80, \"bid_max_usd\": 160, \"rationale\": \"Moderate backend and UI scope.\", \"confidence\": \"medium\"}"}]}}]}"#,
     ));
-    s.ai_settings.default_execution_mode = ExecutionMode::DirectApi;
+    s.ai_settings.estimate_execution_mode = ExecutionMode::DirectApi;
     s.ai_settings.gemini_privacy_confirmed = false;
     s.secrets.store_gemini_api_key("test-key").unwrap();
     s.ai_http_transport = Some(http.clone());
@@ -704,15 +730,14 @@ fn preview_direct_gemini_respects_privacy_confirmation_and_makes_zero_silent_cal
 
     let mut rt = Runtime::new(s, view, (1280.0, 800.0), Env::default());
     rt.poll = Some(radar_desktop::ui::poll);
-    rt.update(|st, _| st.open_prefill_preview(1));
     for _ in 0..3 {
         rt.frame(1.0 / 60.0);
     }
-    // Zero silent API calls on open.
+    // Zero silent API calls on load.
     assert_eq!(http.call_count(), 0);
 
-    // First click opens privacy confirmation dialog with ZERO HTTP calls.
-    tap(&mut rt, "prefill-preview-ai-estimate-btn");
+    // First click on toolbar Estimate icon opens privacy dialog with ZERO HTTP calls.
+    tap(&mut rt, "detail-estimate-btn");
     assert!(rt.state.gemini_privacy_dialog_open);
     assert_eq!(http.call_count(), 0);
 
@@ -722,8 +747,8 @@ fn preview_direct_gemini_respects_privacy_confirmation_and_makes_zero_silent_cal
     assert!(!rt.state.ai_settings.gemini_privacy_confirmed);
     assert_eq!(http.call_count(), 0);
 
-    // Clicking Estimate with AI again and confirming triggers exactly 1 Direct Gemini call.
-    tap(&mut rt, "prefill-preview-ai-estimate-btn");
+    // Clicking toolbar Estimate again and confirming triggers exactly 1 Direct Gemini call.
+    tap(&mut rt, "detail-estimate-btn");
     assert!(rt.state.gemini_privacy_dialog_open);
     tap(&mut rt, "gemini-privacy-confirm");
     assert!(!rt.state.gemini_privacy_dialog_open);
@@ -731,20 +756,18 @@ fn preview_direct_gemini_respects_privacy_confirmation_and_makes_zero_silent_cal
 
     for _ in 0..40 {
         rt.frame(1.0 / 60.0);
-        if rt
-            .state
-            .prefill_preview
-            .as_ref()
-            .is_some_and(|p| p.delivery_estimate.days == Some(12))
-        {
+        if rt.state.job_estimates.contains_key(&1) {
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
     assert_eq!(http.call_count(), 1);
+    let est = rt.state.job_estimates.get(&1).unwrap();
+    assert_eq!(est.delivery_days, Some(12));
+    assert_eq!(est.bid_min_usd, Some(80));
+    assert_eq!(est.bid_max_usd, Some(160));
     let rendered = all_text(&rt);
-    assert!(rendered.contains("Delivery: 12 days"), "got: {rendered}");
-    assert!(rendered.contains("AI estimate"), "got: {rendered}");
+    assert!(rendered.contains("~12d"), "got: {rendered}");
     assert!(
         rendered.contains("Moderate backend and UI scope."),
         "got: {rendered}"

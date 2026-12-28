@@ -989,10 +989,35 @@ pub fn view(
                 .build(k)
                 .key("refresh-detail-btn")
         };
+        let is_estimating = s.estimating_job_id == Some(item_id);
+        let saved_estimate = s.job_estimates.get(&item_id);
+        let estimate_btn = IconButton::new(&ic::PROMPT)
+            .variant(IconButtonVariant::Ghost)
+            .control_size(ControlSize::Regular)
+            .label(if is_estimating {
+                "Estimating budget & duration"
+            } else if saved_estimate.is_some() {
+                "Re-estimate budget & duration with AI"
+            } else {
+                "Estimate budget & duration with AI"
+            })
+            .help(if is_estimating {
+                "Estimating with AI…"
+            } else if saved_estimate.is_some() {
+                "Re-estimate budget & delivery days with AI"
+            } else {
+                "Estimate budget & delivery days with AI"
+            })
+            .disabled(is_estimating)
+            .on_press(move |st: &mut AppState| st.request_job_offer_ai_estimate(item_id))
+            .build(k)
+            .key("detail-estimate-btn");
+
         let mut detail_top = detail_top
             .child(note_btn)
             .child(track_btn)
             .child(refresh_btn)
+            .child(estimate_btn)
             .child(crate::ui::prefill::split_button(
                 s,
                 item_id,
@@ -1157,19 +1182,37 @@ pub fn view(
                     .or_else(|| item.job.renew_raw.clone())
                     .unwrap_or_else(|| "—".into());
                 ("Renewal", val, "Recurring".to_string())
+            } else if let Some(ai_days) = saved_estimate.and_then(|e| e.delivery_days) {
+                let sub = match item.job.duration_days {
+                    Some(orig) => format!("AI estimate · listed {orig}d"),
+                    None => "AI estimate".to_string(),
+                };
+                ("Duration", format!("~{ai_days}d"), sub)
+            } else if let Some(d) = item.job.duration_days {
+                ("Duration", format!("{d}d"), String::new())
+            } else if let Some(ref raw) = item.job.duration_raw {
+                ("Duration", raw.clone(), String::new())
+            } else if let Some(hist) = s.historical_duration_stats_for_job(&item.job) {
+                (
+                    "Duration",
+                    format!("~{}d", hist.median_days),
+                    format!("Median ({} jobs)", hist.sample_count),
+                )
             } else {
-                let main = item
-                    .job
-                    .duration_days
-                    .map(|d| format!("{d}d"))
-                    .or_else(|| item.job.duration_raw.clone())
-                    .unwrap_or_else(|| "—".into());
-                ("Duration", main, String::new())
+                ("Duration", "—".to_string(), String::new())
             };
 
-        let budget_sub = match item.job.project_type {
-            Some(ProjectType::Recurring) => "Recurring · USD",
-            _ => "Fixed · USD",
+        let (budget_main, budget_sub) = if item.job.budget_min.is_none()
+            && item.job.budget_max.is_none()
+            && let Some(ai_range) = saved_estimate.and_then(|e| e.bid_range_label())
+        {
+            (ai_range, "AI estimate · USD")
+        } else {
+            let sub = match item.job.project_type {
+                Some(ProjectType::Recurring) => "Recurring · USD",
+                _ => "Fixed · USD",
+            };
+            (format_budget_full(item), sub)
         };
         let offers_val = item.job.offers_count_label().unwrap_or_else(|| "—".into());
         let offers_sub = match item.job.offers_count {
@@ -1223,7 +1266,7 @@ pub fn view(
             vec![
                 kpi_cell(
                     "Budget",
-                    format_budget_full(item),
+                    budget_main,
                     text(budget_sub)
                         .font(k.ty.small)
                         .color(k.c.text_faint)
@@ -1349,10 +1392,54 @@ pub fn view(
                     .dir(Direction::Auto),
             );
         }
-        reading_col = reading_col
-            .child(meta_strip)
-            .child(desc_body)
-            .child(skills_row);
+        reading_col = reading_col.child(meta_strip);
+        if let Some(est) = saved_estimate {
+            let conf_variant = match est.confidence {
+                radar_core::DeliveryEstimateConfidence::High => BadgeVariant::Success,
+                radar_core::DeliveryEstimateConfidence::Medium => BadgeVariant::Subtle,
+                radar_core::DeliveryEstimateConfidence::Low => BadgeVariant::Warning,
+            };
+            let banner = row()
+                .key("inbox-ai-estimate-banner")
+                .w_full()
+                .min_w(0.0)
+                .px(12.0)
+                .py(8.0)
+                .gap(8.0)
+                .center_y()
+                .radius(k.radius.md)
+                .fill(k.c.bg_base)
+                .border(0.5, k.c.border_muted)
+                .child(
+                    Badge::new("AI estimate")
+                        .variant(BadgeVariant::Neutral)
+                        .build(k),
+                )
+                .child(
+                    Badge::new(est.confidence.display_label())
+                        .variant(conf_variant)
+                        .build(k),
+                )
+                .child(
+                    text(est.rationale.clone())
+                        .font(k.ty.small)
+                        .color(k.c.text_muted)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .wrap()
+                        .key("inbox-ai-estimate-rationale"),
+                )
+                .child(
+                    Button::new("Clear")
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Mini)
+                        .on_press(move |st: &mut AppState| st.clear_job_offer_estimate(item_id))
+                        .build(k)
+                        .key("detail-clear-estimate-btn"),
+                );
+            reading_col = reading_col.child(banner);
+        }
+        reading_col = reading_col.child(desc_body).child(skills_row);
 
         let body_scroll = split_inspector_body(
             format!("inbox-detail-scroll-{item_id}"),

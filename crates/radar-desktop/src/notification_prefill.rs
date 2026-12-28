@@ -337,12 +337,14 @@ pub fn handle_notification_prefill(
         .estimate_historical_duration_for_job(&job.job)
         .ok()
         .flatten();
+    let saved_ai_estimate = deps.store.get_job_estimate(job.id).ok().flatten();
     let estimate_input = DeliveryEstimateInput {
         pricing,
         profile_extra_days: None,
         profile_name: None,
         form_limits: PrefillFormLimits::default(),
         historical_stats: historical_stats.as_ref(),
+        saved_ai_estimate: saved_ai_estimate.as_ref(),
     };
     let now = deps.clock.now_utc();
     let request_id = generate_uuid_v4();
@@ -350,7 +352,6 @@ pub fn handle_notification_prefill(
         &job.job,
         &proposal_text,
         &estimate_input,
-        None,
         now,
         request_id,
     ) {

@@ -247,19 +247,25 @@ pub fn build_dialog(s: &AppState, k: &Kit, win_w: f32, win_h: f32, layer: &mut V
                     .gap(8.0)
                     .center_y()
                     .child(
-                        Button::new("Estimate")
-                            .variant(ButtonVariant::Neutral)
-                            .control_size(ControlSize::Regular)
-                            .help("Fill bid and delivery days from job budget and duration")
-                            .on_press(|st: &mut AppState| st.estimate_composer_offer())
-                            .build(k)
-                            .key("composer-estimate-btn"),
+                        Button::new(if s.estimating_job_id == Some(comp.job_id) {
+                            "Estimating…"
+                        } else {
+                            "Estimate"
+                        })
+                        .icon(&ic::PROMPT)
+                        .variant(ButtonVariant::Neutral)
+                        .control_size(ControlSize::Regular)
+                        .disabled(s.estimating_job_id == Some(comp.job_id))
+                        .help("Estimate budget range and delivery days with AI (saved on job)")
+                        .on_press(|st: &mut AppState| st.estimate_composer_offer())
+                        .build(k)
+                        .key("composer-estimate-btn"),
                     )
                     .child(
                         Button::new("Calculate")
                             .variant(ButtonVariant::Neutral)
                             .control_size(ControlSize::Regular)
-                            .help("Calculate bid and delivery days from Settings → Prefill formula")
+                            .help("Calculate deterministically from job budget, duration, or historical median")
                             .on_press(|st: &mut AppState| st.calculate_composer_offer())
                             .build(k)
                             .key("composer-calculate-btn"),
