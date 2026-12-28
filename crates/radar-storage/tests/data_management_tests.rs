@@ -774,7 +774,7 @@ fn notification_and_proposal_auto_sync_settings_persist_validate_and_migrate_fro
     let ver: i64 = conn
         .query_row("PRAGMA user_version;", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(ver, 28);
+    assert!(ver >= 28, "expected user_version >= 28, got {ver}");
     assert_eq!(
         migrated
             .get_sync_state()

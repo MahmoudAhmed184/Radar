@@ -899,33 +899,36 @@ fn row_to_sync_state(r: &rusqlite::Row<'_>) -> rusqlite::Result<ProposalSyncStat
 
 pub(crate) fn get_ai_settings_conn(conn: &Connection) -> Result<AiSettings, StorageError> {
     conn.query_row(
-        "SELECT default_execution_mode, default_bridge_target, auto_click_generate,
-                gemini_model_id, gemini_base_url, gemini_thinking_level, gemini_temperature,
-                gemini_temperature_enabled, gemini_max_output_tokens, gemini_max_tokens_enabled,
-                gemini_privacy_confirmed, bridge_enabled, bridge_port, bridge_pinned_origin,
-                proposal_auto_sync_enabled, proposal_auto_sync_interval_mins,
-                proposal_post_prefill_delay_secs
+        "SELECT default_execution_mode, estimate_execution_mode, default_bridge_target,
+                auto_click_generate, gemini_model_id, gemini_base_url, gemini_thinking_level,
+                gemini_temperature, gemini_temperature_enabled, gemini_max_output_tokens,
+                gemini_max_tokens_enabled, gemini_privacy_confirmed, bridge_enabled,
+                bridge_port, bridge_pinned_origin, proposal_auto_sync_enabled,
+                proposal_auto_sync_interval_mins, proposal_post_prefill_delay_secs
          FROM ai_settings WHERE id = 1",
         [],
         |r| {
             let mode_raw: String = r.get(0)?;
-            let target_raw: String = r.get(1)?;
-            let model_raw: String = r.get(3)?;
-            let base_raw: Option<String> = r.get(4)?;
-            let thinking_raw: String = r.get(5)?;
-            let temp_val: f64 = r.get(6)?;
-            let temp_enabled: bool = r.get::<_, i64>(7)? != 0;
-            let max_tok: i64 = r.get(8)?;
-            let max_tok_enabled: bool = r.get::<_, i64>(9)? != 0;
-            let port: i64 = r.get(12)?;
-            let sync_interval_raw: i64 = r.get(15)?;
-            let prefill_delay_raw: i64 = r.get(16)?;
+            let est_mode_raw: String = r.get(1)?;
+            let target_raw: String = r.get(2)?;
+            let model_raw: String = r.get(4)?;
+            let base_raw: Option<String> = r.get(5)?;
+            let thinking_raw: String = r.get(6)?;
+            let temp_val: f64 = r.get(7)?;
+            let temp_enabled: bool = r.get::<_, i64>(8)? != 0;
+            let max_tok: i64 = r.get(9)?;
+            let max_tok_enabled: bool = r.get::<_, i64>(10)? != 0;
+            let port: i64 = r.get(13)?;
+            let sync_interval_raw: i64 = r.get(16)?;
+            let prefill_delay_raw: i64 = r.get(17)?;
             Ok(AiSettings {
                 default_execution_mode: ExecutionMode::from_str(&mode_raw)
                     .unwrap_or(ExecutionMode::WebBridge),
+                estimate_execution_mode: ExecutionMode::from_str(&est_mode_raw)
+                    .unwrap_or(ExecutionMode::DirectApi),
                 default_bridge_target: BridgeTarget::from_str(&target_raw)
                     .unwrap_or(BridgeTarget::Claude),
-                auto_click_generate: r.get::<_, i64>(2)? != 0,
+                auto_click_generate: r.get::<_, i64>(3)? != 0,
                 gemini_model_id: if model_raw.trim().is_empty() {
                     DEFAULT_GEMINI_MODEL_ID.to_string()
                 } else {
@@ -939,11 +942,11 @@ pub(crate) fn get_ai_settings_conn(conn: &Connection) -> Result<AiSettings, Stor
                     u32::try_from(max_tok.clamp(16, 65_536))
                         .unwrap_or(GEMINI_DEFAULT_MAX_OUTPUT_TOKENS)
                 }),
-                gemini_privacy_confirmed: r.get::<_, i64>(10)? != 0,
-                bridge_enabled: r.get::<_, i64>(11)? != 0,
+                gemini_privacy_confirmed: r.get::<_, i64>(11)? != 0,
+                bridge_enabled: r.get::<_, i64>(12)? != 0,
                 bridge_port: u16::try_from(port.clamp(1, 65535)).unwrap_or(8788),
-                bridge_pinned_origin: r.get(13)?,
-                proposal_auto_sync_enabled: r.get::<_, i64>(14)? != 0,
+                bridge_pinned_origin: r.get(14)?,
+                proposal_auto_sync_enabled: r.get::<_, i64>(15)? != 0,
                 proposal_auto_sync_interval_mins: clamp_proposal_auto_sync_interval_mins(
                     u32::try_from(sync_interval_raw)
                         .unwrap_or(DEFAULT_PROPOSAL_AUTO_SYNC_INTERVAL_MINS),
@@ -982,25 +985,27 @@ pub(crate) fn update_ai_settings_conn(
     conn.execute(
         "UPDATE ai_settings SET
             default_execution_mode = ?1,
-            default_bridge_target = ?2,
-            auto_click_generate = ?3,
-            gemini_model_id = ?4,
-            gemini_base_url = ?5,
-            gemini_thinking_level = ?6,
-            gemini_temperature = ?7,
-            gemini_temperature_enabled = ?8,
-            gemini_max_output_tokens = ?9,
-            gemini_max_tokens_enabled = ?10,
-            gemini_privacy_confirmed = ?11,
-            bridge_enabled = ?12,
-            bridge_port = ?13,
-            bridge_pinned_origin = ?14,
-            proposal_auto_sync_enabled = ?15,
-            proposal_auto_sync_interval_mins = ?16,
-            proposal_post_prefill_delay_secs = ?17
+            estimate_execution_mode = ?2,
+            default_bridge_target = ?3,
+            auto_click_generate = ?4,
+            gemini_model_id = ?5,
+            gemini_base_url = ?6,
+            gemini_thinking_level = ?7,
+            gemini_temperature = ?8,
+            gemini_temperature_enabled = ?9,
+            gemini_max_output_tokens = ?10,
+            gemini_max_tokens_enabled = ?11,
+            gemini_privacy_confirmed = ?12,
+            bridge_enabled = ?13,
+            bridge_port = ?14,
+            bridge_pinned_origin = ?15,
+            proposal_auto_sync_enabled = ?16,
+            proposal_auto_sync_interval_mins = ?17,
+            proposal_post_prefill_delay_secs = ?18
          WHERE id = 1",
         params![
             s.default_execution_mode.as_str(),
+            s.estimate_execution_mode.as_str(),
             s.default_bridge_target.as_str(),
             s.auto_click_generate as i64,
             model_id,

@@ -2,14 +2,15 @@ use crate::proposal_store::{row_to_draft, table_exists};
 use crate::{DesktopStore, StorageError, ensure_column, parse_dt};
 use chrono::{DateTime, Utc};
 use radar_core::{
-    DefaultTemplate, DesktopJob, DraftStatus, ExecutionMode, HistoricalDurationKind,
-    HistoricalDurationSample, HistoricalDurationStats, MIN_HISTORICAL_DURATION_SAMPLES, Platform,
-    PrefillPricingConfig, ProposalDraft, ResolvedDefaultTemplate, ScrapedJob, TemplateMatchReason,
-    compute_historical_duration_stats, format_utc_secs, job_category_lookup_keys,
-    normalize_template_category, validate_default_template,
+    DefaultTemplate, DeliveryEstimateConfidence, DesktopJob, DraftStatus, ExecutionMode,
+    HistoricalDurationKind, HistoricalDurationSample, HistoricalDurationStats, JobOfferEstimate,
+    MIN_HISTORICAL_DURATION_SAMPLES, Platform, PrefillPricingConfig, ProposalDraft,
+    ResolvedDefaultTemplate, ScrapedJob, TemplateMatchReason, compute_historical_duration_stats,
+    format_utc_secs, job_category_lookup_keys, normalize_template_category,
+    validate_default_template,
 };
 use rusqlite::{Connection, ErrorCode, OptionalExtension, TransactionBehavior, params};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::str::FromStr;
 
 /// Parameters for atomically queueing a Prefill draft (`#19`).
@@ -225,6 +226,41 @@ pub(crate) fn migrate_v12_to_v13(conn: &mut Connection) -> Result<(), StorageErr
         )?;
     }
     tx.pragma_update(None, "user_version", 13_i64)?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// Additive `v28 -> v29` migration (`#62`):
+/// - Adds `ai_settings.estimate_execution_mode` (default `'direct_api'`) so AI offer estimation
+///   has its own independent backend setting.
+/// - Creates `job_estimates` keyed by `job_id` (`ON DELETE CASCADE`) to persist on-demand AI
+///   delivery-days and MENA USD budget estimates without overwriting scraped job columns.
+pub(crate) fn migrate_v28_to_v29(conn: &mut Connection) -> Result<(), StorageError> {
+    let version: i64 = conn.query_row("PRAGMA user_version;", [], |r| r.get(0))?;
+    if version >= 29 {
+        return Ok(());
+    }
+    let tx = conn.transaction()?;
+    if table_exists(&tx, "ai_settings")? {
+        ensure_column(
+            &tx,
+            "ai_settings",
+            "estimate_execution_mode",
+            "ALTER TABLE ai_settings ADD COLUMN estimate_execution_mode TEXT NOT NULL DEFAULT 'direct_api'",
+        )?;
+    }
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS job_estimates (
+             job_id INTEGER PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,
+             delivery_days INTEGER,
+             bid_min_usd INTEGER,
+             bid_max_usd INTEGER,
+             rationale TEXT NOT NULL,
+             confidence TEXT NOT NULL,
+             estimated_at TEXT NOT NULL
+         );",
+    )?;
+    tx.pragma_update(None, "user_version", 29_i64)?;
     tx.commit()?;
     Ok(())
 }
@@ -947,4 +983,90 @@ impl DesktopStore {
             MIN_HISTORICAL_DURATION_SAMPLES,
         ))
     }
+
+    // --- `#62` Persisted Per-Job AI Offer Estimates (`job_estimates`) ---
+
+    pub fn upsert_job_estimate(
+        &self,
+        est: &JobOfferEstimate,
+    ) -> Result<JobOfferEstimate, StorageError> {
+        let conn = self.conn.lock().expect("desktop db mutex poisoned");
+        let ts = format_utc_secs(est.estimated_at);
+        conn.execute(
+            "INSERT INTO job_estimates (
+                job_id, delivery_days, bid_min_usd, bid_max_usd, rationale, confidence, estimated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(job_id) DO UPDATE SET
+                delivery_days = excluded.delivery_days,
+                bid_min_usd = excluded.bid_min_usd,
+                bid_max_usd = excluded.bid_max_usd,
+                rationale = excluded.rationale,
+                confidence = excluded.confidence,
+                estimated_at = excluded.estimated_at",
+            params![
+                est.job_id,
+                est.delivery_days.map(i64::from),
+                est.bid_min_usd,
+                est.bid_max_usd,
+                est.rationale,
+                est.confidence.as_str(),
+                ts,
+            ],
+        )?;
+        Ok(est.clone())
+    }
+
+    pub fn get_job_estimate(&self, job_id: i64) -> Result<Option<JobOfferEstimate>, StorageError> {
+        let conn = self.conn.lock().expect("desktop db mutex poisoned");
+        conn.query_row(
+            "SELECT job_id, delivery_days, bid_min_usd, bid_max_usd, rationale, confidence, estimated_at
+             FROM job_estimates WHERE job_id = ?1",
+            params![job_id],
+            row_to_job_estimate,
+        )
+        .optional()
+        .map_err(StorageError::from)
+    }
+
+    pub fn list_job_estimates(&self) -> Result<BTreeMap<i64, JobOfferEstimate>, StorageError> {
+        let conn = self.conn.lock().expect("desktop db mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT job_id, delivery_days, bid_min_usd, bid_max_usd, rationale, confidence, estimated_at
+             FROM job_estimates",
+        )?;
+        let rows = stmt.query_map([], row_to_job_estimate)?;
+        let mut out = BTreeMap::new();
+        for row in rows {
+            let est = row?;
+            out.insert(est.job_id, est);
+        }
+        Ok(out)
+    }
+
+    pub fn delete_job_estimate(&self, job_id: i64) -> Result<bool, StorageError> {
+        let conn = self.conn.lock().expect("desktop db mutex poisoned");
+        let deleted = conn.execute(
+            "DELETE FROM job_estimates WHERE job_id = ?1",
+            params![job_id],
+        )?;
+        Ok(deleted > 0)
+    }
+}
+
+fn row_to_job_estimate(r: &rusqlite::Row<'_>) -> rusqlite::Result<JobOfferEstimate> {
+    let days_raw: Option<i64> = r.get(1)?;
+    let conf_raw: String = r.get(5)?;
+    let est_at_raw: String = r.get(6)?;
+    Ok(JobOfferEstimate {
+        job_id: r.get(0)?,
+        delivery_days: days_raw
+            .and_then(|d| u32::try_from(d).ok())
+            .filter(|d| *d > 0),
+        bid_min_usd: r.get(2)?,
+        bid_max_usd: r.get(3)?,
+        rationale: r.get(4)?,
+        confidence: DeliveryEstimateConfidence::from_str(&conf_raw)
+            .unwrap_or(DeliveryEstimateConfidence::Medium),
+        estimated_at: parse_dt(Some(est_at_raw)).unwrap_or_else(Utc::now),
+    })
 }

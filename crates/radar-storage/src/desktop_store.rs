@@ -438,6 +438,7 @@ impl DesktopStore {
         migrate_v25_to_v26(&mut conn)?;
         crate::scoring_store::migrate_v26_to_v27(&mut conn)?;
         migrate_v27_to_v28(&mut conn)?;
+        crate::prefill_store::migrate_v28_to_v29(&mut conn)?;
         crate::analytics::normalize_job_timestamps(&mut conn)?;
 
         Ok(Self {

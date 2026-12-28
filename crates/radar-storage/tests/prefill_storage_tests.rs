@@ -865,3 +865,57 @@ fn historical_duration_aggregation_combines_won_proposals_and_completed_kafiil_w
     assert_eq!(stats.median_days, 12);
     assert_eq!(stats.budget_band, Some(radar_core::BudgetBand::Usd250To499));
 }
+
+#[test]
+fn v28_to_v29_migration_persists_estimate_mode_and_job_estimates_with_cascade_delete() {
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("v29_estimates.db");
+    let store = DesktopStore::open(&db_path).unwrap();
+
+    // Default estimate_execution_mode is DirectApi and persists independently from default_execution_mode.
+    let mut ai = store.get_ai_settings().unwrap();
+    assert_eq!(
+        ai.default_execution_mode,
+        radar_core::ExecutionMode::WebBridge
+    );
+    assert_eq!(
+        ai.estimate_execution_mode,
+        radar_core::ExecutionMode::DirectApi
+    );
+    ai.estimate_execution_mode = radar_core::ExecutionMode::WebBridge;
+    store.update_ai_settings(&ai).unwrap();
+    let reloaded = store.get_ai_settings().unwrap();
+    assert_eq!(
+        reloaded.estimate_execution_mode,
+        radar_core::ExecutionMode::WebBridge
+    );
+
+    // Upsert, list, update, and cascade-delete job_estimates without touching scraped job columns.
+    let job_id = insert_job(&store, Platform::Khamsat, "7001", Some("تسويق رقمي"));
+    let now = Utc.with_ymd_and_hms(2026, 12, 28, 12, 0, 0).unwrap();
+    let est = radar_core::JobOfferEstimate {
+        job_id,
+        delivery_days: Some(7),
+        bid_min_usd: Some(25),
+        bid_max_usd: Some(60),
+        rationale: "Small campaign across targeted channels.".into(),
+        confidence: radar_core::DeliveryEstimateConfidence::Medium,
+        estimated_at: now,
+    };
+    store.upsert_job_estimate(&est).unwrap();
+    assert_eq!(store.get_job_estimate(job_id).unwrap(), Some(est.clone()));
+    assert_eq!(store.list_job_estimates().unwrap().get(&job_id), Some(&est));
+
+    // Delete estimate explicitly works.
+    assert!(store.delete_job_estimate(job_id).unwrap());
+    assert!(store.get_job_estimate(job_id).unwrap().is_none());
+
+    // Re-insert and delete the job row -> ON DELETE CASCADE cleans up job_estimates.
+    store.upsert_job_estimate(&est).unwrap();
+    let conn = Connection::open(&db_path).unwrap();
+    conn.execute("PRAGMA foreign_keys = ON;", []).unwrap();
+    conn.execute("DELETE FROM jobs WHERE id = ?1", [job_id])
+        .unwrap();
+    drop(conn);
+    assert!(store.get_job_estimate(job_id).unwrap().is_none());
+}
