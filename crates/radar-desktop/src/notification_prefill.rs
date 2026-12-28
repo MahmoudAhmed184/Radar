@@ -3,7 +3,7 @@ use crate::actions::{
     validate_external_url,
 };
 use radar_core::{
-    AutofillStatus, Clock, NotificationClickAction, NotificationTraySink,
+    AutofillStatus, Clock, DeliveryEstimateInput, NotificationClickAction, NotificationTraySink,
     PREFILL_NOTIFICATION_ACTION_ID, Platform, PrefillFormLimits, PrefillRequest, generate_uuid_v4,
     validate_prefill_url,
 };
@@ -332,13 +332,25 @@ pub fn handle_notification_prefill(
     };
 
     let pricing = deps.store.get_prefill_settings().unwrap_or_default();
+    let historical_stats = deps
+        .store
+        .estimate_historical_duration_for_job(&job.job)
+        .ok()
+        .flatten();
+    let estimate_input = DeliveryEstimateInput {
+        pricing,
+        profile_extra_days: None,
+        profile_name: None,
+        form_limits: PrefillFormLimits::default(),
+        historical_stats: historical_stats.as_ref(),
+    };
     let now = deps.clock.now_utc();
     let request_id = generate_uuid_v4();
-    let req = match PrefillRequest::build(
+    let req = match PrefillRequest::build_with_estimate(
         &job.job,
         &proposal_text,
-        pricing,
-        PrefillFormLimits::default(),
+        &estimate_input,
+        None,
         now,
         request_id,
     ) {

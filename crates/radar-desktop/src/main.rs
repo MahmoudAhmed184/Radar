@@ -927,6 +927,47 @@ fn main() {
                 );
                 s.open_prefill_preview(1);
             }),
+            ("prefill-preview-historical", |s: &mut AppState| {
+                s.seed_demo_data();
+                let now = chrono::Utc::now();
+                if let Some(j) = s.jobs.iter_mut().find(|j| j.id == 1) {
+                    j.job.duration_days = None;
+                    j.job.duration_raw = None;
+                    j.job.budget_min = Some(250.0);
+                    j.job.budget_max = Some(450.0);
+                    j.job.category = Some("برمجة، تطوير المواقع والتطبيقات".into());
+                }
+                for (i, days) in [(901, 10), (902, 14), (903, 18), (904, 12)] {
+                    s.sent_applications.push(radar_core::ProposalRecord {
+                        id: i,
+                        job_id: None,
+                        platform: radar_core::Platform::Mostaql,
+                        external_job_id: Some(i.to_string()),
+                        external_bid_id: Some(format!("bid-{i}")),
+                        source: radar_core::ProposalOrigin::Manual,
+                        project_title: format!("Won Project {i}"),
+                        project_url: format!("https://mostaql.com/project/{i}"),
+                        status: radar_core::ProposalStatus::Completed,
+                        raw_status: None,
+                        bid_amount: Some(320.0),
+                        currency: Some("USD".into()),
+                        duration_days: Some(days),
+                        body: Some("Completed".into()),
+                        notes: None,
+                        submitted_at: Some(now),
+                        last_seen_at: Some(now),
+                        is_hidden: false,
+                        is_pinned: false,
+                        language: Some("en".into()),
+                        skills: vec![],
+                        category: Some("programming_development".into()),
+                        outcome: Some(radar_core::ProposalOutcome::Won),
+                        created_at: now,
+                        updated_at: now,
+                    });
+                }
+                s.open_prefill_preview(1);
+            }),
             ("settings-storage", |s: &mut AppState| {
                 s.seed_demo_data();
                 s.open_settings(SettingsTab::Storage);

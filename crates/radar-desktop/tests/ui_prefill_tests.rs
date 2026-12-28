@@ -416,3 +416,337 @@ fn settings_templates_pricing_instant_save_validation_and_clamping() {
     assert!(!s.settings_open);
     assert_eq!(s.prefill_settings.extra_days, 12);
 }
+
+struct FakeBridgeDispatch {
+    response: Mutex<radar_desktop::BridgeDispatchResult>,
+    calls: Mutex<usize>,
+}
+
+impl FakeBridgeDispatch {
+    fn new(res: radar_desktop::BridgeDispatchResult) -> Self {
+        Self {
+            response: Mutex::new(res),
+            calls: Mutex::new(0),
+        }
+    }
+
+    fn call_count(&self) -> usize {
+        *self.calls.lock().unwrap()
+    }
+}
+
+impl radar_desktop::BridgeDispatchPort for FakeBridgeDispatch {
+    fn is_connected(&self) -> bool {
+        true
+    }
+
+    fn dispatch_ai_generate(
+        &self,
+        _request_id: &str,
+        _provider: radar_core::BridgeTarget,
+        _prompt: &str,
+        _auto_click: bool,
+    ) -> radar_desktop::BridgeDispatchResult {
+        *self.calls.lock().unwrap() += 1;
+        self.response.lock().unwrap().clone()
+    }
+}
+
+struct FakeGeminiHttp {
+    response_body: String,
+    calls: Mutex<usize>,
+}
+
+impl FakeGeminiHttp {
+    fn new(body: impl Into<String>) -> Self {
+        Self {
+            response_body: body.into(),
+            calls: Mutex::new(0),
+        }
+    }
+
+    fn call_count(&self) -> usize {
+        *self.calls.lock().unwrap()
+    }
+}
+
+impl radar_core::HttpTransport for FakeGeminiHttp {
+    fn get(
+        &self,
+        _req: radar_core::HttpRequest,
+    ) -> radar_core::BoxFuture<'_, Result<radar_core::HttpResponse, radar_core::TransportError>>
+    {
+        unreachable!()
+    }
+
+    fn post(
+        &self,
+        _req: radar_core::HttpRequest,
+    ) -> radar_core::BoxFuture<'_, Result<radar_core::HttpResponse, radar_core::TransportError>>
+    {
+        *self.calls.lock().unwrap() += 1;
+        let body = self.response_body.clone();
+        Box::pin(async move {
+            Ok(radar_core::HttpResponse {
+                status: 200,
+                url: "https://generativelanguage.googleapis.com".into(),
+                headers: std::collections::BTreeMap::new(),
+                body,
+            })
+        })
+    }
+}
+
+#[test]
+fn preview_shows_historical_median_provenance_and_hides_ai_button_for_recurring() {
+    let mut s = demo_state();
+    let now = chrono::Utc::now();
+    // Make job 1 missing duration in Programming & Dev ($250-$450 USD).
+    {
+        let j = s.jobs.iter_mut().find(|j| j.id == 1).unwrap();
+        j.job.duration_days = None;
+        j.job.duration_raw = None;
+        j.job.project_type = Some(radar_core::ProjectType::Fixed);
+        j.job.budget_min = Some(250.0);
+        j.job.budget_max = Some(450.0);
+        j.job.currency = Some("USD".into());
+        j.job.category = Some("برمجة، تطوير المواقع والتطبيقات".into());
+    }
+    // Clear seeded proposals so only our 3 controlled won proposals match: [10, 14, 22] => median 14.
+    s.sent_applications.clear();
+    for (id, days) in [(801, 10), (802, 14), (803, 22)] {
+        s.sent_applications.push(radar_core::ProposalRecord {
+            id,
+            job_id: None,
+            platform: Platform::Mostaql,
+            external_job_id: Some(id.to_string()),
+            external_bid_id: Some(format!("bid-{id}")),
+            source: radar_core::ProposalOrigin::Manual,
+            project_title: format!("Won {id}"),
+            project_url: format!("https://mostaql.com/project/{id}"),
+            status: radar_core::ProposalStatus::Completed,
+            raw_status: None,
+            bid_amount: Some(320.0),
+            currency: Some("USD".into()),
+            duration_days: Some(days),
+            body: Some("Proposal".into()),
+            notes: None,
+            submitted_at: Some(now),
+            last_seen_at: Some(now),
+            is_hidden: false,
+            is_pinned: false,
+            language: Some("en".into()),
+            skills: vec![],
+            category: Some("Programming, Web & Apps".into()),
+            outcome: Some(radar_core::ProposalOutcome::Won),
+            created_at: now,
+            updated_at: now,
+        });
+    }
+    let transport = Arc::new(FakePrefillTransport::new(
+        AutofillDispatchOutcome::Prefilled {
+            request_id: String::new(),
+            tab_url: Some("https://mostaql.com/project/1293010-design".into()),
+        },
+    ));
+    s.prefill_transport = Some(transport.clone());
+
+    let mut rt = Runtime::new(s, view, (1280.0, 800.0), Env::default());
+    rt.update(|st, _| st.open_prefill_preview(1));
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+
+    let rendered = all_text(&rt);
+    assert!(rendered.contains("Delivery: 14 days"), "got: {rendered}");
+    assert!(rendered.contains("Historical median"), "got: {rendered}");
+    assert!(rendered.contains("Medium confidence"), "got: {rendered}");
+    assert!(rendered.contains("3 won proposals"), "got: {rendered}");
+    assert!(rt.find("prefill-preview-ai-estimate-btn").is_some());
+
+    // Clicking Prefill in preview dispatches 14 days without calling AI.
+    tap(&mut rt, "prefill-preview-apply-btn");
+    let calls = transport.calls();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].delivery_days, Some(14));
+
+    // Recurring job omits delivery days AND hides Estimate with AI button.
+    rt.update(|st, _| {
+        let j = st.jobs.iter_mut().find(|j| j.id == 1).unwrap();
+        j.job.project_type = Some(radar_core::ProjectType::Recurring);
+        st.open_prefill_preview(1);
+    });
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(rt.find("prefill-preview-ai-estimate-btn").is_none());
+    assert!(all_text(&rt).contains("Delivery: Blank (recurring contract)"));
+}
+
+#[test]
+fn preview_on_demand_ai_via_web_bridge_clamps_dispatches_resets_and_falls_back_offline() {
+    let mut s = demo_state();
+    // Use Kafiil job (verified baseline 1..=90) with missing duration.
+    let kafiil_id = s
+        .jobs
+        .iter_mut()
+        .find(|j| j.job.platform == Platform::Kafiil)
+        .map(|j| {
+            j.job.duration_days = None;
+            j.job.project_type = Some(radar_core::ProjectType::Fixed);
+            j.id
+        })
+        .unwrap();
+
+    let bridge = Arc::new(FakeBridgeDispatch::new(
+        radar_desktop::BridgeDispatchResult::Completed {
+            request_id: "est-1".into(),
+            output: "```json\n{\"delivery_days\": 120, \"rationale\": \"Large Kafiil platform build.\", \"confidence\": \"high\"}\n```".into(),
+            tab_url: None,
+        },
+    ));
+    let transport = Arc::new(FakePrefillTransport::new(
+        AutofillDispatchOutcome::Prefilled {
+            request_id: String::new(),
+            tab_url: Some("https://kafiil.com/project/26920".into()),
+        },
+    ));
+    s.ai_settings.default_execution_mode = ExecutionMode::WebBridge;
+    s.ai_settings.bridge_enabled = true;
+    s.bridge_dispatch = Some(bridge.clone());
+    s.prefill_transport = Some(transport.clone());
+
+    let mut rt = Runtime::new(s, view, (1280.0, 800.0), Env::default());
+    rt.update(|st, _| st.open_prefill_preview(kafiil_id));
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+    // Zero silent AI calls on opening Preview!
+    assert_eq!(bridge.call_count(), 0);
+    assert!(all_text(&rt).contains("Delivery: Blank (missing duration)"));
+
+    // Click Estimate with AI -> clamped to 90 days on Kafiil, rationale + AI estimate shown.
+    tap(&mut rt, "prefill-preview-ai-estimate-btn");
+    assert_eq!(bridge.call_count(), 1);
+    let ai_text = all_text(&rt);
+    assert!(ai_text.contains("Delivery: 90 days"), "got: {ai_text}");
+    assert!(ai_text.contains("AI estimate"), "got: {ai_text}");
+    assert!(ai_text.contains("High confidence"), "got: {ai_text}");
+    assert!(
+        ai_text.contains("Large Kafiil platform build."),
+        "got: {ai_text}"
+    );
+    assert!(rt.find("prefill-preview-reset-days-btn").is_some());
+
+    // Reset restores deterministic blank estimate cleanly.
+    tap(&mut rt, "prefill-preview-reset-days-btn");
+    assert!(all_text(&rt).contains("Delivery: Blank (missing duration)"));
+    assert!(rt.find("prefill-preview-reset-days-btn").is_none());
+
+    // Re-estimate with AI and click Prefill -> dispatches clamped 90 days!
+    tap(&mut rt, "prefill-preview-ai-estimate-btn");
+    assert_eq!(bridge.call_count(), 2);
+    tap(&mut rt, "prefill-preview-apply-btn");
+    let calls = transport.calls();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].delivery_days, Some(90));
+
+    // Offline bridge fallback keeps deterministic estimate intact and displays inline error.
+    rt.update(|st, _| {
+        st.bridge_dispatch = Some(Arc::new(FakeBridgeDispatch::new(
+            radar_desktop::BridgeDispatchResult::Offline,
+        )));
+        let j = st.jobs.iter_mut().find(|j| j.id == kafiil_id).unwrap();
+        j.job.duration_days = Some(7);
+        st.sync_prefill_settings_from_store(
+            radar_core::PrefillPricingConfig {
+                price_position_pct: 0,
+                extra_days: 3,
+            },
+            true,
+        );
+        st.open_prefill_preview(kafiil_id);
+    });
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+    tap(&mut rt, "prefill-preview-ai-estimate-btn");
+    let offline_text = all_text(&rt);
+    assert!(
+        offline_text.contains("Delivery: 10 days"),
+        "got: {offline_text}"
+    );
+    assert!(rt.find("prefill-preview-ai-error").is_some());
+}
+
+#[test]
+fn preview_direct_gemini_respects_privacy_confirmation_and_makes_zero_silent_calls() {
+    let rt_tokio = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+
+    let mut s = demo_state();
+    {
+        let j = s.jobs.iter_mut().find(|j| j.id == 1).unwrap();
+        j.job.duration_days = None;
+        j.job.project_type = Some(radar_core::ProjectType::Fixed);
+    }
+    let http = Arc::new(FakeGeminiHttp::new(
+        r#"{"candidates":[{"finishReason":"STOP","content":{"parts":[{"text":"{\"delivery_days\": 12, \"rationale\": \"Moderate backend and UI scope.\", \"confidence\": \"medium\"}"}]}}]}"#,
+    ));
+    s.ai_settings.default_execution_mode = ExecutionMode::DirectApi;
+    s.ai_settings.gemini_privacy_confirmed = false;
+    s.secrets.store_gemini_api_key("test-key").unwrap();
+    s.ai_http_transport = Some(http.clone());
+    s.tokio_handle = Some(rt_tokio.handle().clone());
+
+    let mut rt = Runtime::new(s, view, (1280.0, 800.0), Env::default());
+    rt.poll = Some(radar_desktop::ui::poll);
+    rt.update(|st, _| st.open_prefill_preview(1));
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+    // Zero silent API calls on open.
+    assert_eq!(http.call_count(), 0);
+
+    // First click opens privacy confirmation dialog with ZERO HTTP calls.
+    tap(&mut rt, "prefill-preview-ai-estimate-btn");
+    assert!(rt.state.gemini_privacy_dialog_open);
+    assert_eq!(http.call_count(), 0);
+
+    // Cancelling privacy dialog aborts with ZERO HTTP calls.
+    tap(&mut rt, "gemini-privacy-cancel");
+    assert!(!rt.state.gemini_privacy_dialog_open);
+    assert!(!rt.state.ai_settings.gemini_privacy_confirmed);
+    assert_eq!(http.call_count(), 0);
+
+    // Clicking Estimate with AI again and confirming triggers exactly 1 Direct Gemini call.
+    tap(&mut rt, "prefill-preview-ai-estimate-btn");
+    assert!(rt.state.gemini_privacy_dialog_open);
+    tap(&mut rt, "gemini-privacy-confirm");
+    assert!(!rt.state.gemini_privacy_dialog_open);
+    assert!(rt.state.ai_settings.gemini_privacy_confirmed);
+
+    for _ in 0..40 {
+        rt.frame(1.0 / 60.0);
+        if rt
+            .state
+            .prefill_preview
+            .as_ref()
+            .is_some_and(|p| p.delivery_estimate.days == Some(12))
+        {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(http.call_count(), 1);
+    let rendered = all_text(&rt);
+    assert!(rendered.contains("Delivery: 12 days"), "got: {rendered}");
+    assert!(rendered.contains("AI estimate"), "got: {rendered}");
+    assert!(
+        rendered.contains("Moderate backend and UI scope."),
+        "got: {rendered}"
+    );
+}

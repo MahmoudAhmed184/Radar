@@ -1,14 +1,20 @@
-use crate::actions::AutofillDispatchOutcome;
+use crate::actions::{AutofillDispatchOutcome, BridgeDispatchResult};
 use crate::ui::state::{AppState, SettingsTab, ToastItem};
 use crate::ui::theme::{
-    SplitButtonPalette, apply_split_segment_skin, split_button_shell, split_menu_item,
+    SplitButtonPalette, apply_split_segment_skin, danger_color, split_button_shell, split_menu_item,
 };
 use chrono::{Duration, Utc};
 use radar_core::{
-    DEFAULT_TEMPLATE_MAX_CHARS, DraftStatus, ExecutionMode, PREFILL_TTL_SECS, PrefillFormLimits,
-    PrefillNumbers, PrefillRequest, ResolvedDefaultTemplate, TemplateMatchReason,
-    compute_prefill_numbers, generate_uuid_v4, job_category_lookup_keys,
-    normalize_template_category, validate_prefill_url,
+    DEFAULT_TEMPLATE_MAX_CHARS, DeliveryDaysEstimate, DeliveryEstimateConfidence,
+    DeliveryEstimateInput, DeliveryEstimateSource, DraftStatus, ExecutionMode, GeminiRequest,
+    HistoricalDurationKind, HistoricalDurationSample, HistoricalDurationStats,
+    MIN_HISTORICAL_DURATION_SAMPLES, PREFILL_TTL_SECS, Platform, PrefillFormLimits, PrefillNumbers,
+    PrefillRequest, ProjectStatus, ProjectType, ProposalOutcome, ProposalStatus,
+    ResolvedDefaultTemplate, ScrapedJob, TemplateMatchReason, build_delivery_estimate_prompt,
+    compute_historical_duration_stats, compute_prefill_numbers_with_estimate,
+    delivery_estimate_response_schema, generate_uuid_v4, generate_with_gemini,
+    job_category_lookup_keys, normalize_custom_base_url, normalize_template_category,
+    parse_ai_delivery_estimate, validate_prefill_url,
 };
 use radar_storage::{QueuePrefillDraftParams, QueuePrefillResult};
 use rune::{Direction, El, ScrollSpec, col, el, icon, row, spacer, text};
@@ -17,8 +23,9 @@ use rune_kit::{
     Popover, ScrollBar,
 };
 use rune_theme_opencode::icons as ic;
+use std::collections::HashSet;
 
-/// Preview modal state for Prefill (`#19`, `#32`).
+/// Preview modal state for Prefill (`#19`, `#32`, `#62`).
 #[derive(Debug, Clone)]
 pub struct PrefillPreviewState {
     pub job_id: i64,
@@ -26,7 +33,13 @@ pub struct PrefillPreviewState {
     pub platform: radar_core::Platform,
     pub job_url: String,
     pub numbers: PrefillNumbers,
+    pub delivery_estimate: DeliveryDaysEstimate,
+    pub deterministic_estimate: DeliveryDaysEstimate,
     pub resolved: ResolvedDefaultTemplate,
+    pub is_recurring: bool,
+    pub ai_estimating: bool,
+    pub ai_error: Option<String>,
+    pub ai_seq: Option<u64>,
 }
 
 /// Pending confirmation when triggering Prefill on an already-applied job (`is_applied == true`).
@@ -34,6 +47,7 @@ pub struct PrefillPreviewState {
 pub struct PrefillAlreadyAppliedDialog {
     pub job_id: i64,
     pub job_title: String,
+    pub delivery_days_override: Option<Option<u32>>,
 }
 
 /// Pending confirmation when an active `queued` draft has `user_edited = 1`.
@@ -41,6 +55,7 @@ pub struct PrefillAlreadyAppliedDialog {
 pub struct PrefillOverwriteDialog {
     pub job_id: i64,
     pub job_title: String,
+    pub delivery_days_override: Option<Option<u32>>,
 }
 
 /// Background completion event delivered from the `#14` bridge transport.
@@ -51,6 +66,13 @@ pub(crate) struct PrefillAsyncResult {
     pub draft_id: Option<i64>,
     pub preserve_draft_on_failure: bool,
     pub outcome: AutofillDispatchOutcome,
+}
+
+/// Background completion event for optional on-demand AI delivery-days estimation (`#62`).
+pub(crate) struct DeliveryAiAsyncResult {
+    pub seq: u64,
+    pub job_id: i64,
+    pub result: Result<DeliveryDaysEstimate, String>,
 }
 
 /// Resolves the best matching static `DefaultTemplate` from the in-memory list when no engine
@@ -173,12 +195,14 @@ pub fn split_button(
 }
 
 /// Renders the **Prefill Preview** modal showing the resolved static template,
-/// match reason, optional bid amount, and `Direction::Auto` body preview.
+/// match reason, computed bid, structured delivery-days estimate with provenance/rationale,
+/// optional on-demand **Estimate with AI** action, and `Direction::Auto` body preview.
 pub fn build_preview_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
     let Some(ref preview) = s.prefill_preview else {
         return;
     };
     let job_id = preview.job_id;
+    let preview_days_override = Some(preview.delivery_estimate.days);
     let match_badge = match preview.resolved.reason {
         TemplateMatchReason::CategoryMatch => Badge::new("Category match")
             .variant(BadgeVariant::Success)
@@ -197,8 +221,8 @@ pub fn build_preview_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
         (None, None) => ("Bid: Blank".to_string(), BadgeVariant::Subtle),
     };
     let (days_label, days_variant) = match (
-        preview.numbers.delivery_days,
-        preview.numbers.duration_skip_reason,
+        preview.delivery_estimate.days,
+        preview.delivery_estimate.skip_reason,
     ) {
         (Some(1), _) => ("Delivery: 1 day".to_string(), BadgeVariant::Subtle),
         (Some(days), _) => (format!("Delivery: {days} days"), BadgeVariant::Subtle),
@@ -209,7 +233,103 @@ pub fn build_preview_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
         (None, None) => ("Delivery: Blank".to_string(), BadgeVariant::Subtle),
     };
 
-    let header_meta = col()
+    let mut badge_row = row()
+        .w_full()
+        .gap(6.0)
+        .center_y()
+        .flex_wrap()
+        .child(
+            Badge::new(bid_label)
+                .variant(bid_variant)
+                .build(k)
+                .key("prefill-preview-bid-badge"),
+        )
+        .child(
+            Badge::new(days_label)
+                .variant(days_variant)
+                .build(k)
+                .key("prefill-preview-days-badge"),
+        );
+
+    if preview.delivery_estimate.source != DeliveryEstimateSource::Blank {
+        let (src_label, src_variant) = match preview.delivery_estimate.source {
+            DeliveryEstimateSource::ParsedDuration => (
+                preview.delivery_estimate.source.display_label(),
+                BadgeVariant::Subtle,
+            ),
+            DeliveryEstimateSource::HistoricalMedian => (
+                preview.delivery_estimate.source.display_label(),
+                BadgeVariant::Success,
+            ),
+            DeliveryEstimateSource::AiEstimate => (
+                preview.delivery_estimate.source.display_label(),
+                BadgeVariant::Neutral,
+            ),
+            DeliveryEstimateSource::Blank => ("Blank", BadgeVariant::Subtle),
+        };
+        badge_row = badge_row.child(
+            Badge::new(src_label)
+                .variant(src_variant)
+                .build(k)
+                .key("prefill-preview-days-source-badge"),
+        );
+    }
+
+    if let Some(conf) = preview.delivery_estimate.confidence {
+        let conf_variant = match conf {
+            DeliveryEstimateConfidence::High => BadgeVariant::Success,
+            DeliveryEstimateConfidence::Medium => BadgeVariant::Subtle,
+            DeliveryEstimateConfidence::Low => BadgeVariant::Warning,
+        };
+        badge_row = badge_row.child(
+            Badge::new(conf.display_label())
+                .variant(conf_variant)
+                .build(k)
+                .key("prefill-preview-days-confidence-badge"),
+        );
+    }
+
+    let mut estimate_bar = row().w_full().gap(8.0).center_y().child(
+        col().grow(1.0).min_w(0.0).gap(2.0).child(
+            text(preview.delivery_estimate.rationale.clone())
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .w_full()
+                .wrap()
+                .key("prefill-preview-days-rationale"),
+        ),
+    );
+
+    if !preview.is_recurring {
+        if preview.delivery_estimate.source == DeliveryEstimateSource::AiEstimate {
+            estimate_bar = estimate_bar.child(
+                Button::new("Reset")
+                    .icon(&ic::REFRESH)
+                    .variant(ButtonVariant::Ghost)
+                    .control_size(ControlSize::Small)
+                    .on_press(|st: &mut AppState| st.reset_prefill_preview_delivery_estimate())
+                    .build(k)
+                    .key("prefill-preview-reset-days-btn"),
+            );
+        }
+        let ai_label = if preview.ai_estimating {
+            "Estimating…"
+        } else {
+            "Estimate with AI"
+        };
+        estimate_bar = estimate_bar.child(
+            Button::new(ai_label)
+                .icon(&ic::PROMPT)
+                .variant(ButtonVariant::Neutral)
+                .control_size(ControlSize::Small)
+                .disabled(preview.ai_estimating)
+                .on_press(|st: &mut AppState| st.request_prefill_ai_delivery_estimate())
+                .build(k)
+                .key("prefill-preview-ai-estimate-btn"),
+        );
+    }
+
+    let mut header_meta = col()
         .w_full()
         .gap(6.0)
         .child(
@@ -234,25 +354,19 @@ pub fn build_preview_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
                 .wrap()
                 .dir(Direction::Auto),
         )
-        .child(
-            row()
+        .child(badge_row)
+        .child(estimate_bar);
+
+    if let Some(ref err) = preview.ai_error {
+        header_meta = header_meta.child(
+            text(err.clone())
+                .font(k.ty.small)
+                .color(danger_color(k))
                 .w_full()
-                .gap(6.0)
-                .center_y()
-                .flex_wrap()
-                .child(
-                    Badge::new(bid_label)
-                        .variant(bid_variant)
-                        .build(k)
-                        .key("prefill-preview-bid-badge"),
-                )
-                .child(
-                    Badge::new(days_label)
-                        .variant(days_variant)
-                        .build(k)
-                        .key("prefill-preview-days-badge"),
-                ),
+                .wrap()
+                .key("prefill-preview-ai-error"),
         );
+    }
 
     let body_box = col()
         .key("prefill-preview-body-scroll")
@@ -332,7 +446,7 @@ pub fn build_preview_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
                 .variant(ButtonVariant::Contrast)
                 .on_press(move |st: &mut AppState| {
                     st.prefill_preview = None;
-                    st.trigger_prefill(job_id);
+                    st.execute_prefill_with_override(job_id, false, false, preview_days_override);
                 })
                 .build(k)
                 .key("prefill-preview-apply-btn"),
@@ -340,7 +454,7 @@ pub fn build_preview_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
 
     Dialog::new("prefill-preview", "Prefill Preview")
         .open(true)
-        .width(640.0)
+        .width(660.0)
         .fit()
         .body_padded(true)
         .on_close(|st: &mut AppState| st.prefill_preview = None)
@@ -356,6 +470,7 @@ pub fn build_already_applied_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) 
         return;
     };
     let job_id = dlg.job_id;
+    let delivery_override = dlg.delivery_days_override;
     let body = col()
         .w_full()
         .gap(8.0)
@@ -395,7 +510,7 @@ pub fn build_already_applied_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) 
                 .variant(ButtonVariant::Neutral)
                 .on_press(move |st: &mut AppState| {
                     st.prefill_already_applied = None;
-                    st.execute_prefill(job_id, false, true);
+                    st.execute_prefill_with_override(job_id, false, true, delivery_override);
                 })
                 .build(k)
                 .key("prefill-already-applied-confirm"),
@@ -418,6 +533,7 @@ pub fn build_overwrite_user_edited_dialog(s: &AppState, k: &Kit, layer: &mut Vec
         return;
     };
     let job_id = dlg.job_id;
+    let delivery_override = dlg.delivery_days_override;
     let body = text(format!(
         "A queued Prefill draft for \"{}\" has been manually edited. Overwrite it with the static template?",
         dlg.job_title
@@ -444,7 +560,7 @@ pub fn build_overwrite_user_edited_dialog(s: &AppState, k: &Kit, layer: &mut Vec
                 .variant(ButtonVariant::Danger)
                 .on_press(move |st: &mut AppState| {
                     st.prefill_overwrite_confirm = None;
-                    st.execute_prefill(job_id, true, true);
+                    st.execute_prefill_with_override(job_id, true, true, delivery_override);
                 })
                 .build(k)
                 .key("prefill-overwrite-confirm"),
@@ -478,6 +594,144 @@ impl AppState {
         }
     }
 
+    /// Computes local historical duration stats for `job` using SQLite when an engine is attached
+    /// or in-memory proposals & completed Kafiil jobs in headless/demo mode (`#62`).
+    pub fn historical_duration_stats_for_job(
+        &self,
+        job: &ScrapedJob,
+    ) -> Option<HistoricalDurationStats> {
+        if let Some(engine) = &self.engine {
+            return engine
+                .store
+                .estimate_historical_duration_for_job(job)
+                .ok()
+                .flatten();
+        }
+        let mut samples = Vec::new();
+        let mut seen_job_ids: HashSet<i64> = HashSet::new();
+        let mut seen_platform_ext: HashSet<(Platform, String)> = HashSet::new();
+
+        for p in &self.sent_applications {
+            let Some(days) = p.duration_days.filter(|d| *d > 0) else {
+                continue;
+            };
+            let is_won = p.outcome == Some(ProposalOutcome::Won)
+                || (p.outcome.is_none()
+                    && matches!(
+                        p.status,
+                        ProposalStatus::InProgress | ProposalStatus::Completed
+                    ));
+            if !is_won {
+                continue;
+            }
+            if let Some(jid) = p.job_id {
+                seen_job_ids.insert(jid);
+            }
+            if let Some(ext) = p
+                .external_job_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                seen_platform_ext.insert((p.platform, ext.to_string()));
+            }
+            let linked_job = p
+                .job_id
+                .and_then(|jid| self.jobs.iter().find(|j| j.id == jid));
+            let category = p
+                .category
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .or_else(|| linked_job.and_then(|j| j.job.category.clone()));
+            let prop_cur_ok = p
+                .currency
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .is_none_or(|c| c.eq_ignore_ascii_case("USD"));
+            let budget_usd = if prop_cur_ok {
+                p.bid_amount.filter(|v| v.is_finite() && *v > 0.0)
+            } else {
+                None
+            }
+            .or_else(|| {
+                linked_job.and_then(|j| {
+                    let cur_ok = j
+                        .job
+                        .currency
+                        .as_deref()
+                        .map(str::trim)
+                        .is_some_and(|c| c.eq_ignore_ascii_case("USD"));
+                    if !cur_ok {
+                        return None;
+                    }
+                    j.job.agreed_price.filter(|v| v.is_finite() && *v > 0.0).or(
+                        match (j.job.budget_min, j.job.budget_max) {
+                            (Some(a), Some(b)) if a > 0.0 && b >= a => Some((a + b) * 0.5),
+                            (Some(a), None) if a > 0.0 => Some(a),
+                            (None, Some(b)) if b > 0.0 => Some(b),
+                            _ => None,
+                        },
+                    )
+                })
+            });
+            samples.push(HistoricalDurationSample {
+                platform: p.platform,
+                category,
+                budget_usd,
+                duration_days: days,
+                kind: HistoricalDurationKind::WonProposal,
+            });
+        }
+
+        for j in &self.jobs {
+            if j.job.platform != Platform::Kafiil
+                || j.job.project_status != Some(ProjectStatus::Completed)
+            {
+                continue;
+            }
+            let Some(days) = j.job.agreed_duration_days.filter(|d| *d > 0) else {
+                continue;
+            };
+            if seen_job_ids.contains(&j.id)
+                || seen_platform_ext
+                    .contains(&(Platform::Kafiil, j.job.external_id.trim().to_string()))
+            {
+                continue;
+            }
+            let cur_ok = j
+                .job
+                .currency
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .is_none_or(|c| c.eq_ignore_ascii_case("USD"));
+            let budget_usd = if cur_ok {
+                j.job.agreed_price.filter(|v| v.is_finite() && *v > 0.0).or(
+                    match (j.job.budget_min, j.job.budget_max) {
+                        (Some(a), Some(b)) if a > 0.0 && b >= a => Some((a + b) * 0.5),
+                        (Some(a), None) if a > 0.0 => Some(a),
+                        (None, Some(b)) if b > 0.0 => Some(b),
+                        _ => None,
+                    },
+                )
+            } else {
+                None
+            };
+            samples.push(HistoricalDurationSample {
+                platform: Platform::Kafiil,
+                category: j.job.category.clone(),
+                budget_usd,
+                duration_days: days,
+                kind: HistoricalDurationKind::CompletedKafiilAgreed,
+            });
+        }
+
+        compute_historical_duration_stats(job, &samples, MIN_HISTORICAL_DURATION_SAMPLES)
+    }
+
     pub fn open_prefill_preview(&mut self, job_id: i64) {
         let Some(job) = self.jobs.iter().find(|j| j.id == job_id).cloned() else {
             return;
@@ -488,19 +742,304 @@ impl AppState {
             self.push_missing_template_toast();
             return;
         };
-        let numbers = compute_prefill_numbers(
-            &job.job,
-            self.prefill_settings,
-            PrefillFormLimits::default(),
-        );
+        let historical_stats = self.historical_duration_stats_for_job(&job.job);
+        let input = DeliveryEstimateInput {
+            pricing: self.prefill_settings,
+            profile_extra_days: None,
+            profile_name: None,
+            form_limits: PrefillFormLimits::default(),
+            historical_stats: historical_stats.as_ref(),
+        };
+        let (numbers, delivery_estimate) = compute_prefill_numbers_with_estimate(&job.job, &input);
         self.prefill_preview = Some(PrefillPreviewState {
             job_id: job.id,
             job_title: job.job.title,
             platform: job.job.platform,
             job_url: job.job.url,
             numbers,
+            deterministic_estimate: delivery_estimate.clone(),
+            delivery_estimate,
             resolved,
+            is_recurring: job.job.project_type == Some(ProjectType::Recurring),
+            ai_estimating: false,
+            ai_error: None,
+            ai_seq: None,
         });
+    }
+
+    /// Reverts an AI delivery-days estimate in **Prefill Preview** back to the deterministic estimate.
+    pub fn reset_prefill_preview_delivery_estimate(&mut self) {
+        if let Some(preview) = self.prefill_preview.as_mut() {
+            preview.delivery_estimate = preview.deterministic_estimate.clone();
+            preview.numbers.delivery_days = preview.delivery_estimate.days;
+            preview.numbers.duration_skip_reason = preview.delivery_estimate.skip_reason;
+            preview.ai_error = None;
+            preview.ai_estimating = false;
+            preview.ai_seq = None;
+        }
+    }
+
+    /// Entry point for the optional **Estimate with AI** button inside **Prefill Preview** (`#62`).
+    /// Strictly on-demand (never runs automatically), respects the Gemini Free Tier privacy
+    /// confirmation, reuses Direct Gemini or browser Web Bridge, clamps output to platform limits,
+    /// and falls back safely to deterministic behavior offline.
+    pub fn request_prefill_ai_delivery_estimate(&mut self) {
+        let Some((job_id, is_recurring, already_running)) = self
+            .prefill_preview
+            .as_ref()
+            .map(|p| (p.job_id, p.is_recurring, p.ai_estimating))
+        else {
+            return;
+        };
+        if is_recurring || already_running {
+            return;
+        }
+        let use_direct = self.ai_settings.default_execution_mode == ExecutionMode::DirectApi;
+        if use_direct && !self.ai_settings.gemini_privacy_confirmed {
+            self.pending_delivery_ai_estimate = Some(job_id);
+            self.gemini_privacy_dialog_open = true;
+            return;
+        }
+        self.start_prefill_ai_delivery_estimate();
+    }
+
+    pub(crate) fn start_prefill_ai_delivery_estimate(&mut self) {
+        let Some((job_id, platform, is_recurring)) = self
+            .prefill_preview
+            .as_ref()
+            .map(|p| (p.job_id, p.platform, p.is_recurring))
+        else {
+            return;
+        };
+        if is_recurring {
+            return;
+        }
+        let Some(job) = self.jobs.iter().find(|j| j.id == job_id).cloned() else {
+            return;
+        };
+        let historical_stats = self.historical_duration_stats_for_job(&job.job);
+        let form_limits = PrefillFormLimits::default();
+        let prompt =
+            build_delivery_estimate_prompt(&job.job, historical_stats.as_ref(), form_limits);
+
+        let use_direct = self.ai_settings.default_execution_mode == ExecutionMode::DirectApi;
+        if use_direct {
+            let api_key = self.secrets.read_gemini_api_key().ok().flatten();
+            let Some(api_key) = api_key.filter(|k| !k.trim().is_empty()) else {
+                let msg =
+                    "Gemini API key is missing. Add it in Settings → Connections.".to_string();
+                if let Some(p) = self.prefill_preview.as_mut() {
+                    p.ai_error = Some(msg.clone());
+                }
+                self.push_toast(msg, None);
+                return;
+            };
+            let Some(transport) = self.ai_http_transport.clone() else {
+                let msg =
+                    "Direct Gemini transport unavailable offline — keeping deterministic estimate."
+                        .to_string();
+                if let Some(p) = self.prefill_preview.as_mut() {
+                    p.ai_error = Some(msg.clone());
+                }
+                self.push_toast(msg, None);
+                return;
+            };
+            let Some(rt) = self.tokio_handle.clone() else {
+                let msg = "Async runtime unavailable — keeping deterministic estimate.".to_string();
+                if let Some(p) = self.prefill_preview.as_mut() {
+                    p.ai_error = Some(msg.clone());
+                }
+                self.push_toast(msg, None);
+                return;
+            };
+
+            let seq = self.next_in_flight_seq;
+            self.next_in_flight_seq = self.next_in_flight_seq.wrapping_add(1);
+            if let Some(p) = self.prefill_preview.as_mut() {
+                p.ai_estimating = true;
+                p.ai_error = None;
+                p.ai_seq = Some(seq);
+            }
+
+            let mut req = GeminiRequest::new(
+                api_key,
+                &self.ai_settings.gemini_model_id,
+                prompt.system,
+                prompt.user,
+            );
+            req.base_url = normalize_custom_base_url(self.ai_settings.gemini_base_url.as_deref());
+            req.thinking_level = Some(self.ai_settings.gemini_thinking_level);
+            req.temperature = self.ai_settings.gemini_temperature;
+            req.max_output_tokens = Some(
+                self.ai_settings
+                    .gemini_max_output_tokens
+                    .unwrap_or(2048)
+                    .clamp(512, 2048),
+            );
+            req.response_mime_type = Some("application/json".to_string());
+            req.response_schema = Some(delivery_estimate_response_schema());
+
+            let slot = std::sync::Arc::clone(&self.delivery_ai_async_result);
+            let engine_opt = self.engine.clone();
+            rt.spawn(async move {
+                let res = match generate_with_gemini(transport.as_ref(), &req).await {
+                    Ok(resp) => parse_ai_delivery_estimate(&resp.output, platform, form_limits),
+                    Err(err) => Err(err.to_string()),
+                };
+                *slot.lock().expect("delivery ai result mutex") = Some(DeliveryAiAsyncResult {
+                    seq,
+                    job_id,
+                    result: res,
+                });
+                if let Some(eng) = engine_opt {
+                    eng.notify_ui();
+                }
+            });
+            return;
+        }
+
+        // Browser Web Bridge mode.
+        if !self.ai_settings.bridge_enabled {
+            let msg = "Browser bridge is disabled in Settings → Connections — keeping deterministic estimate.".to_string();
+            if let Some(p) = self.prefill_preview.as_mut() {
+                p.ai_error = Some(msg.clone());
+            }
+            self.push_toast(msg, None);
+            return;
+        }
+
+        let target = self.ai_settings.default_bridge_target;
+        let auto_click = self.ai_settings.auto_click_generate;
+        let req_id = format!("est-days-{}", Utc::now().timestamp_millis());
+
+        if let (Some(srv), Some(rt)) = (self.bridge_server.clone(), self.tokio_handle.clone()) {
+            let seq = self.next_in_flight_seq;
+            self.next_in_flight_seq = self.next_in_flight_seq.wrapping_add(1);
+            if let Some(p) = self.prefill_preview.as_mut() {
+                p.ai_estimating = true;
+                p.ai_error = None;
+                p.ai_seq = Some(seq);
+            }
+            let slot = std::sync::Arc::clone(&self.delivery_ai_async_result);
+            let engine_opt = self.engine.clone();
+            let bridge_prompt = prompt.bridge_text;
+            rt.spawn(async move {
+                let outcome = srv
+                    .dispatch_ai_generate_with_launch(&req_id, target, &bridge_prompt, auto_click)
+                    .await;
+                let res = match outcome {
+                    BridgeDispatchResult::Completed { output, .. } => {
+                        parse_ai_delivery_estimate(&output, platform, form_limits)
+                    }
+                    BridgeDispatchResult::Offline => {
+                        Err("Radar Companion is offline — keeping deterministic estimate.".into())
+                    }
+                    BridgeDispatchResult::Expired => Err(
+                        "Browser bridge request timed out — keeping deterministic estimate.".into(),
+                    ),
+                    BridgeDispatchResult::PermissionRequired { provider } => Err(format!(
+                        "Grant {} permission in Radar Companion.",
+                        provider.display_name()
+                    )),
+                    BridgeDispatchResult::SelectorFailed { reason, .. }
+                    | BridgeDispatchResult::Failed { reason, .. } => Err(reason),
+                    BridgeDispatchResult::Injected { .. }
+                    | BridgeDispatchResult::Clicked { .. } => {
+                        Err("Bridge did not return a completed estimate.".into())
+                    }
+                };
+                *slot.lock().expect("delivery ai result mutex") = Some(DeliveryAiAsyncResult {
+                    seq,
+                    job_id,
+                    result: res,
+                });
+                if let Some(eng) = engine_opt {
+                    eng.notify_ui();
+                }
+            });
+            return;
+        }
+
+        if let Some(port) = self.bridge_dispatch.clone() {
+            let outcome =
+                port.dispatch_ai_generate(&req_id, target, &prompt.bridge_text, auto_click);
+            let res = match outcome {
+                BridgeDispatchResult::Completed { output, .. } => {
+                    parse_ai_delivery_estimate(&output, platform, form_limits)
+                }
+                BridgeDispatchResult::Offline => {
+                    Err("Radar Companion is offline — keeping deterministic estimate.".into())
+                }
+                BridgeDispatchResult::Expired => {
+                    Err("Browser bridge request timed out — keeping deterministic estimate.".into())
+                }
+                BridgeDispatchResult::PermissionRequired { provider } => Err(format!(
+                    "Grant {} permission in Radar Companion.",
+                    provider.display_name()
+                )),
+                BridgeDispatchResult::SelectorFailed { reason, .. }
+                | BridgeDispatchResult::Failed { reason, .. } => Err(reason),
+                BridgeDispatchResult::Injected { .. } | BridgeDispatchResult::Clicked { .. } => {
+                    Err("Bridge did not return a completed estimate.".into())
+                }
+            };
+            self.apply_delivery_ai_estimate_result(job_id, None, res);
+            return;
+        }
+
+        let msg = "Radar Companion is offline — keeping deterministic estimate.".to_string();
+        if let Some(p) = self.prefill_preview.as_mut() {
+            p.ai_error = Some(msg.clone());
+        }
+        self.push_toast(msg, None);
+    }
+
+    fn apply_delivery_ai_estimate_result(
+        &mut self,
+        job_id: i64,
+        expected_seq: Option<u64>,
+        res: Result<DeliveryDaysEstimate, String>,
+    ) {
+        let matches_preview = self.prefill_preview.as_ref().is_some_and(|p| {
+            p.job_id == job_id && expected_seq.is_none_or(|seq| p.ai_seq == Some(seq))
+        });
+        if !matches_preview {
+            return;
+        }
+        match res {
+            Ok(est) => {
+                if let Some(p) = self.prefill_preview.as_mut() {
+                    p.ai_estimating = false;
+                    p.ai_seq = None;
+                    p.ai_error = None;
+                    p.numbers.delivery_days = est.days;
+                    p.numbers.duration_skip_reason = est.skip_reason;
+                    p.delivery_estimate = est;
+                }
+                self.push_toast("Delivery days estimated with AI", None);
+            }
+            Err(err) => {
+                if let Some(p) = self.prefill_preview.as_mut() {
+                    p.ai_estimating = false;
+                    p.ai_seq = None;
+                    p.ai_error = Some(err.clone());
+                }
+                self.push_toast(format!("AI estimation failed: {err}"), None);
+            }
+        }
+    }
+
+    pub fn drain_delivery_ai_async_result(&mut self) -> bool {
+        let item = self
+            .delivery_ai_async_result
+            .lock()
+            .expect("delivery ai result mutex")
+            .take();
+        let Some(item) = item else {
+            return false;
+        };
+        self.apply_delivery_ai_estimate_result(item.job_id, Some(item.seq), item.result);
+        true
     }
 
     pub fn copy_and_open_from_preview(&mut self) {
@@ -537,6 +1076,21 @@ impl AppState {
         allow_overwrite_user_edited: bool,
         skip_already_applied_confirm: bool,
     ) {
+        self.execute_prefill_with_override(
+            job_id,
+            allow_overwrite_user_edited,
+            skip_already_applied_confirm,
+            None,
+        );
+    }
+
+    pub(crate) fn execute_prefill_with_override(
+        &mut self,
+        job_id: i64,
+        allow_overwrite_user_edited: bool,
+        skip_already_applied_confirm: bool,
+        delivery_days_override: Option<Option<u32>>,
+    ) {
         let Some(job) = self.jobs.iter().find(|j| j.id == job_id).cloned() else {
             return;
         };
@@ -545,6 +1099,7 @@ impl AppState {
             self.prefill_already_applied = Some(PrefillAlreadyAppliedDialog {
                 job_id: job.id,
                 job_title: job.job.title,
+                delivery_days_override,
             });
             return;
         }
@@ -562,11 +1117,19 @@ impl AppState {
             .map(|e| e.now_utc())
             .unwrap_or_else(Utc::now);
         let request_id = generate_uuid_v4();
-        let req = match PrefillRequest::build(
+        let historical_stats = self.historical_duration_stats_for_job(&job.job);
+        let estimate_input = DeliveryEstimateInput {
+            pricing: self.prefill_settings,
+            profile_extra_days: None,
+            profile_name: None,
+            form_limits: PrefillFormLimits::default(),
+            historical_stats: historical_stats.as_ref(),
+        };
+        let req = match PrefillRequest::build_with_estimate(
             &job.job,
             &resolved.template.body,
-            self.prefill_settings,
-            PrefillFormLimits::default(),
+            &estimate_input,
+            delivery_days_override,
             now,
             request_id.clone(),
         ) {
@@ -602,6 +1165,7 @@ impl AppState {
                     self.prefill_overwrite_confirm = Some(PrefillOverwriteDialog {
                         job_id: job.id,
                         job_title: job.job.title,
+                        delivery_days_override,
                     });
                     return;
                 }
@@ -627,6 +1191,7 @@ impl AppState {
                     self.prefill_overwrite_confirm = Some(PrefillOverwriteDialog {
                         job_id: job.id,
                         job_title: job.job.title,
+                        delivery_days_override,
                     });
                     return;
                 }

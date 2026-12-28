@@ -1780,11 +1780,20 @@ impl AppState {
         if let Some(key) = self.pending_gemini_key_save.take() {
             self.commit_gemini_api_key(&key);
         }
+        if let Some(job_id) = self.pending_delivery_ai_estimate.take()
+            && self
+                .prefill_preview
+                .as_ref()
+                .is_some_and(|p| p.job_id == job_id)
+        {
+            self.start_prefill_ai_delivery_estimate();
+        }
     }
 
     pub fn cancel_gemini_privacy_dialog(&mut self) {
         self.gemini_privacy_dialog_open = false;
         self.pending_gemini_key_save = None;
+        self.pending_delivery_ai_estimate = None;
     }
 
     fn commit_gemini_api_key(&mut self, key: &str) {

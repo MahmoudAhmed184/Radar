@@ -12,7 +12,8 @@ use crate::proposal_sync::{AuthFetchPort, ProposalSyncRunResult};
 use crate::secrets::SecretStore;
 use crate::sync_client::validate_server_url;
 use crate::ui::prefill::{
-    PrefillAlreadyAppliedDialog, PrefillAsyncResult, PrefillOverwriteDialog, PrefillPreviewState,
+    DeliveryAiAsyncResult, PrefillAlreadyAppliedDialog, PrefillAsyncResult, PrefillOverwriteDialog,
+    PrefillPreviewState,
 };
 use crate::ui::scoring_actions::ScoringAsyncResult;
 use crate::ui::settings_templates::{DefaultTemplateEditorState, PersonaEditorState};
@@ -813,6 +814,7 @@ pub struct AppState {
     pub composer_target_select: SelectState,
     pub gemini_privacy_dialog_open: bool,
     pub pending_gemini_key_save: Option<String>,
+    pub pending_delivery_ai_estimate: Option<i64>,
     pub gemini_key_configured: bool,
     pub gemini_key_input: TextEdit,
     pub gemini_model_input: TextEdit,
@@ -880,6 +882,7 @@ pub struct AppState {
     pub prefill_overwrite_confirm: Option<PrefillOverwriteDialog>,
     pub prefill_transport: Option<Arc<dyn PrefillTransportPort>>,
     pub(crate) prefill_async_results: Arc<Mutex<Vec<PrefillAsyncResult>>>,
+    pub(crate) delivery_ai_async_result: Arc<Mutex<Option<DeliveryAiAsyncResult>>>,
 
     // Client-metric scoring, drafting policy, and ranked prefill queue (#23)
     pub freelancer_profile: FreelancerProfile,
@@ -1149,6 +1152,7 @@ impl AppState {
             composer_target_select: SelectState::default(),
             gemini_privacy_dialog_open: false,
             pending_gemini_key_save: None,
+            pending_delivery_ai_estimate: None,
             gemini_key_configured: false,
             gemini_key_input: TextEdit::new("").secure(),
             gemini_model_input: TextEdit::new(DEFAULT_GEMINI_MODEL_ID),
@@ -1212,6 +1216,7 @@ impl AppState {
             prefill_overwrite_confirm: None,
             prefill_transport: None,
             prefill_async_results: Arc::new(Mutex::new(Vec::new())),
+            delivery_ai_async_result: Arc::new(Mutex::new(None)),
             fp_min_budget_input: TextEdit::new(
                 default_fp
                     .min_budget
