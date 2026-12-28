@@ -381,7 +381,7 @@ fn headless_ui_settings_prefill_instant_save_and_applications_drafts_review_queu
     // 1. Settings -> Prefill: scoring policy instant-save + revert on invalid leave.
     let mut state = AppState::empty();
     state.seed_demo_data();
-    state.open_settings(SettingsTab::Prefill);
+    state.open_settings(SettingsTab::Scoring);
     assert!(state.any_explicit_editor_dirty().is_none());
 
     // Valid edit persists immediately on instant-save.
@@ -434,8 +434,8 @@ fn headless_ui_settings_prefill_instant_save_and_applications_drafts_review_queu
     assert_eq!(state.apply_policy.weight_fit, 55);
     assert_eq!(state.apply_policy.weight_budget, 25);
 
-    // Render Settings -> Prefill headless and verify key controls exist.
-    state.open_settings(SettingsTab::Prefill);
+    // Render Settings -> Scoring headless and verify key controls + disabled #145 slot exist.
+    state.open_settings(SettingsTab::Scoring);
     let mut rt = Runtime::new(
         state,
         radar_desktop::ui::view,
@@ -445,6 +445,9 @@ fn headless_ui_settings_prefill_instant_save_and_applications_drafts_review_queu
     for _ in 0..3 {
         rt.frame(1.0 / 60.0);
     }
+    assert!(rt.find("settings-scoring-model-section").is_some());
+    assert!(rt.find("scoring-model-enabled-toggle").is_some());
+    assert!(rt.find("scoring-model-issue-link").is_some());
     assert!(rt.find("settings-scoring-policy-section").is_some());
     assert!(rt.find("settings-score-bands-section").is_some());
     assert!(rt.find("pol-high-threshold-input").is_some());

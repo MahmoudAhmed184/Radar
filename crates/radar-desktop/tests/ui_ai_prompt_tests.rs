@@ -88,13 +88,13 @@ fn settings_crud_validation_delete_confirmation_and_command_palette_manage_promp
     rt.poll = Some(poll);
     rt.frame(0.0);
 
-    // Command palette "Manage prompts…" jumps directly to Settings -> Prompts.
+    // Command palette "Manage prompts…" jumps directly to Settings -> Drafting.
     rt.state.cmd_palette_open = true;
     rt.settle_all();
     rt.frame(1.0 / 60.0);
     tap(&mut rt, "cmd-manage-prompts");
     assert!(rt.state.settings_open);
-    assert_eq!(rt.state.settings_tab, SettingsTab::Prompts);
+    assert_eq!(rt.state.settings_tab, SettingsTab::Drafting);
 
     // Inline validation: blank fields and duplicate case-insensitive names fail.
     rt.state.open_new_template_editor();

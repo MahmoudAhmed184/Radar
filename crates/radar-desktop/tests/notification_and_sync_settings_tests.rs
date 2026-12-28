@@ -389,8 +389,8 @@ fn settings_notifications_and_connections_ui_controls_validate_persist_and_signa
     assert!(SettingsTab::Notifications.matches_search("coverage gap"));
     assert!(SettingsTab::Notifications.matches_search("batch threshold"));
     assert!(SettingsTab::Notifications.matches_search("tray badge"));
-    assert!(SettingsTab::Connections.matches_search("auto-sync"));
-    assert!(SettingsTab::Connections.matches_search("post-prefill"));
+    assert!(SettingsTab::Applications.matches_search("auto-sync"));
+    assert!(SettingsTab::Applications.matches_search("post-prefill"));
 
     // Invalid batch threshold rejected; valid persisted.
     rt.state.notification_batch_threshold_input = rune::TextEdit::new("1");
@@ -419,8 +419,8 @@ fn settings_notifications_and_connections_ui_controls_validate_persist_and_signa
     assert!(saved_np.coverage_gap_os_alerts);
     assert!(!saved_np.sound_enabled);
 
-    // Switch to Connections tab and verify proposal auto-sync controls.
-    rt.update(|s, _| s.open_settings(SettingsTab::Connections));
+    // Switch to Applications tab and verify proposal auto-sync controls.
+    rt.update(|s, _| s.open_settings(SettingsTab::Applications));
     settle_frames(&mut rt, 4);
     for key in [
         "proposal-auto-sync-toggle",
@@ -433,7 +433,7 @@ fn settings_notifications_and_connections_ui_controls_validate_persist_and_signa
             rt.elements()
                 .iter()
                 .any(|e| !e.exiting && e.key.as_deref() == Some(key)),
-            "missing Connections control key: {key}"
+            "missing Applications control key: {key}"
         );
     }
 
@@ -449,7 +449,7 @@ fn settings_notifications_and_connections_ui_controls_validate_persist_and_signa
 
     // Invalid interval/delay rejected without overwriting DB.
     rt.state.proposal_auto_sync_interval_input = rune::TextEdit::new("4");
-    rt.state.save_ai_settings_inputs();
+    rt.state.save_application_sync_settings();
     assert!(rt.state.proposal_auto_sync_error.is_some());
     assert_eq!(
         store
@@ -461,7 +461,7 @@ fn settings_notifications_and_connections_ui_controls_validate_persist_and_signa
 
     rt.state.proposal_auto_sync_interval_input = rune::TextEdit::new("25");
     rt.state.proposal_post_prefill_delay_input = rune::TextEdit::new("700");
-    rt.state.save_ai_settings_inputs();
+    rt.state.save_application_sync_settings();
     assert!(rt.state.proposal_auto_sync_error.is_some());
     assert_eq!(
         store
@@ -473,7 +473,7 @@ fn settings_notifications_and_connections_ui_controls_validate_persist_and_signa
 
     // Valid values persist & signal coordinator live.
     rt.state.proposal_post_prefill_delay_input = rune::TextEdit::new("180");
-    rt.state.save_ai_settings_inputs();
+    rt.state.save_application_sync_settings();
     assert!(rt.state.proposal_auto_sync_error.is_none());
     let saved_ai = store.get_ai_settings().unwrap();
     assert_eq!(saved_ai.proposal_auto_sync_interval_mins, 25);

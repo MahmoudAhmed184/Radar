@@ -283,10 +283,11 @@ fn settings_modal_theme_modes_server_errors_and_local_fallback() {
 
     tap(&mut rt, "btn-settings");
     assert!(rt.state.settings_open);
-    assert_eq!(rt.state.settings_tab, SettingsTab::Appearance);
+    assert_eq!(rt.state.settings_tab, SettingsTab::General);
     assert_eq!(rt.state.theme_mode, ThemeMode::Auto);
 
-    // Switch theme via native pill SegmentedControl.
+    // Switch theme via native pill SegmentedControl in Appearance.
+    tap(&mut rt, "settings-tab-appearance");
     tap(&mut rt, "theme-light");
     assert_eq!(rt.state.theme_mode, ThemeMode::Light);
     tap(&mut rt, "theme-dark");
@@ -301,6 +302,10 @@ fn settings_modal_theme_modes_server_errors_and_local_fallback() {
     assert!(has_elem(&rt, "quiet-end"));
 
     // Server tab rejects invalid URL with toast and toggles Local IP fallback.
+    rt.update(|_, tx| tx.scroll_to_y("settings-nav-scroll", 400.0));
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
     tap(&mut rt, "settings-tab-server");
     rt.state.server_url_input = TextEdit::new("ftp://bad.example");
     tap(&mut rt, "server-url-save");
@@ -2833,16 +2838,12 @@ fn settings_server_browser_fallback_card_visibility_controls_validation_and_env_
     for entry in &mut s.local_scrapers {
         entry.enabled = false;
     }
-    s.open_settings(SettingsTab::Server);
+    // Browser fallback card always lives in Settings -> Network regardless of Remote/Local mode.
+    s.open_settings(SettingsTab::Network);
     let mut rt = Runtime::new(s, view, (1280.0, 800.0), env);
     rt.poll = Some(poll);
     rt.frame(0.0);
 
-    // Remote mode with no Local IP platforms enabled hides the fallback card.
-    assert!(!has_elem(&rt, "browser-fallback-card"));
-
-    // Enabling Local residential IP on Mostaql shows the card in Remote mode.
-    tap(&mut rt, "fb-mostaql");
     assert!(has_elem(&rt, "browser-fallback-card"));
     assert!(has_elem(&rt, "moli-enabled-toggle"));
     assert!(has_elem(&rt, "moli-path-input"));
@@ -2850,9 +2851,7 @@ fn settings_server_browser_fallback_card_visibility_controls_validation_and_env_
     assert!(has_elem(&rt, "moli-process-timeout-input"));
     assert!(!has_elem(&rt, "moli-env-override-notice"));
 
-    // Switching to Local mode always renders the card; missing binary displays install instructions.
-    tap(&mut rt, "mode-local");
-    assert!(has_elem(&rt, "browser-fallback-card"));
+    // Missing binary displays install instructions.
     rt.state.moli_path_input = TextEdit::new("/nonexistent/radar-test-moli");
     tap(&mut rt, "moli-path-save-btn");
     assert!(has_elem(&rt, "moli-install-instructions"));
@@ -2892,7 +2891,7 @@ fn settings_server_browser_fallback_card_visibility_controls_validation_and_env_
     };
     overridden.moli_path_input = TextEdit::new("/opt/env/moli");
     overridden.refresh_browser_fallback_status();
-    overridden.open_settings(SettingsTab::Server);
+    overridden.open_settings(SettingsTab::Network);
     let mut rt_override = Runtime::new(overridden, view, (1280.0, 800.0), env);
     rt_override.poll = Some(poll);
     rt_override.frame(0.0);
@@ -2905,21 +2904,21 @@ fn settings_server_browser_fallback_card_visibility_controls_validation_and_env_
         radar_core::BrowserFallbackStatus::DisabledByEnv
     );
 
-    // Settings search matches "moli" to the Server tab.
+    // Settings search matches "moli" to the Network tab.
     let mut searched = init_demo();
-    searched.open_settings(SettingsTab::Server);
+    searched.open_settings(SettingsTab::Network);
     searched.settings_search_input = TextEdit::new("moli");
     let mut rt_search = Runtime::new(searched, view, (1280.0, 800.0), env);
     rt_search.poll = Some(poll);
     rt_search.frame(0.0);
-    assert!(has_elem(&rt_search, "settings-tab-server"));
+    assert!(has_elem(&rt_search, "settings-tab-network"));
 
     // Layout remains valid at compact 960x620 viewport (including install instructions).
     let mut compact = init_demo();
     compact.set_monitoring_mode(radar_core::MonitoringMode::Local);
     compact.moli_path_input = TextEdit::new("/nonexistent/radar-test-moli");
     compact.save_moli_settings();
-    compact.open_settings(SettingsTab::Server);
+    compact.open_settings(SettingsTab::Network);
     let mut rt_compact = Runtime::new(compact, view, (960.0, 620.0), env);
     rt_compact.poll = Some(poll);
     rt_compact.frame(0.0);
@@ -3025,6 +3024,10 @@ fn sources_shows_local_cairo_wait_window_and_settings_sync_tray_menu() {
     assert_eq!(rt.state.synced_local_window(), ("09:00", "21:00"));
 
     // Navigate to Sources while outside the 09:00..21:00 Cairo window -> shows waiting copy.
+    rt.update(|_, tx| tx.scroll_to_y("settings-nav-scroll", 400.0));
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
     tap(&mut rt, "settings-tab-sources");
     let mostaql_row = text_inside(&rt, "health-row-mostaql");
     assert!(
@@ -3058,6 +3061,10 @@ fn sources_shows_local_cairo_wait_window_and_settings_sync_tray_menu() {
         sink.tray_syncs.lock().unwrap().last().copied(),
         Some((MonitoringMode::Local, true, false))
     );
+    rt.update(|_, tx| tx.scroll_to_y("settings-nav-scroll", 0.0));
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
     tap(&mut rt, "settings-tab-notifications");
     tap(&mut rt, "settings-alerts-toggle");
     assert_eq!(
@@ -3121,7 +3128,7 @@ fn settings_server_proxy_card_controls_validation_and_keyring_auth() {
 
     let mut state = AppState::from_engine(engine, tokio_rt.handle().clone(), true);
     state.secrets = SecretStore::in_memory();
-    state.open_settings(SettingsTab::Server);
+    state.open_settings(SettingsTab::Network);
     let env = Env {
         system_dark: true,
         scale: 1.0,
@@ -3209,14 +3216,14 @@ fn settings_server_proxy_card_controls_validation_and_keyring_auth() {
     assert!(fallback.proxy_config().custom_credentials.is_none());
     assert_eq!(rt.state.monitoring_mode, MonitoringMode::Radar);
 
-    // Settings search matches "proxy" to the Server tab.
+    // Settings search matches "proxy" to the Network tab.
     let mut searched = init_demo();
-    searched.open_settings(SettingsTab::Server);
+    searched.open_settings(SettingsTab::Network);
     searched.settings_search_input = TextEdit::new("proxy");
     let mut rt_search = Runtime::new(searched, view, (1280.0, 800.0), env);
     rt_search.poll = Some(poll);
     rt_search.frame(0.0);
-    assert!(has_elem(&rt_search, "settings-tab-server"));
+    assert!(has_elem(&rt_search, "settings-tab-network"));
 
     // Compact 960x620 viewport keeps proxy card within horizontal bounds without overflow.
     let mut compact = init_demo();
@@ -3225,7 +3232,7 @@ fn settings_server_proxy_card_controls_validation_and_keyring_auth() {
     compact.proxy_url_input = TextEdit::new("socks5h://127.0.0.1:1080");
     compact.proxy_credentials_configured = true;
     compact.refresh_proxy_status();
-    compact.open_settings(SettingsTab::Server);
+    compact.open_settings(SettingsTab::Network);
     let mut rt_compact = Runtime::new(compact, view, (960.0, 620.0), env);
     rt_compact.poll = Some(poll);
     rt_compact.frame(0.0);

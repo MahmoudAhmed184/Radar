@@ -252,7 +252,7 @@ async fn appearance_inbox_analytics_and_prefill_settings_persist_and_apply_live(
         system_dark: true,
         scale: 1.0,
     };
-    s.open_settings(SettingsTab::Prefill);
+    s.open_settings(SettingsTab::Scoring);
     let mut rt = Runtime::new(s, view, (1280.0 * 1.25, 800.0 * 1.25), env);
     let pump = |rt: &mut Runtime<AppState>| {
         for _ in 0..4 {
@@ -260,7 +260,7 @@ async fn appearance_inbox_analytics_and_prefill_settings_persist_and_apply_live(
         }
     };
     pump(&mut rt);
-    let all_prefill = rt.elements();
+    let all_scoring = rt.elements();
     let has_key = |els: &[rune::ElementInfo], k: &str| {
         els.iter()
             .any(|e| e.key.as_deref() == Some(k) && !e.exiting)
@@ -272,11 +272,10 @@ async fn appearance_inbox_analytics_and_prefill_settings_persist_and_apply_live(
                     || e.label.as_deref().is_some_and(|t| t.contains(needle)))
         })
     };
-    assert!(has_key(&all_prefill, "pol-max-example-chars-input"));
-    assert!(has_key(&all_prefill, "pol-quota-stale-hours-input"));
+    assert!(has_key(&all_scoring, "pol-quota-stale-hours-input"));
     // Check Mostaql quota row itself is NOT "Out of date" (Kafiil/Nafezly also have none -> disabled by 0!).
     assert!(
-        !has_text(&all_prefill, "Out of date"),
+        !has_text(&all_scoring, "Out of date"),
         "quota_stale_hours=0 must disable Out of date badge on stale quotas"
     );
 
@@ -293,49 +292,71 @@ async fn appearance_inbox_analytics_and_prefill_settings_persist_and_apply_live(
         "new draft should preselect style examples when default_include_style_examples is on"
     );
 
-    // 9. close_cold_launched_tab persists and Connections/Prompts/Appearance/Storage render cleanly.
+    // 9. close_cold_launched_tab persists and General/Appearance/Inbox/Analytics/Bridge/Drafting/Maintenance render cleanly.
     rt.update(|st, _| {
         st.close_composer();
         st.toggle_close_cold_launched_tab();
         assert!(!st.ai_settings.close_cold_launched_tab);
         assert!(!store.get_ai_settings().unwrap().close_cold_launched_tab);
-        st.open_settings(SettingsTab::Appearance);
+        st.open_settings(SettingsTab::General);
     });
     pump(&mut rt);
-    let app_els = rt.elements();
+    let gen_els = rt.elements();
     for key in [
-        "settings-ui-zoom-seg",
         "settings-start-minimized-toggle",
         "settings-preferred-browser-input",
         "settings-preferred-browser-save-btn",
-        "settings-inbox-auto-read-toggle",
-        "settings-inbox-deferred-banner-toggle",
-        "settings-analytics-tz-seg",
     ] {
-        assert!(has_key(&app_els, key), "missing {key} in Appearance tab");
+        assert!(has_key(&gen_els, key), "missing {key} in General tab");
     }
     assert!(
-        has_text(&app_els, "Preferred browser"),
-        "missing Preferred browser row in Appearance tab"
+        has_text(&gen_els, "Preferred browser"),
+        "missing Preferred browser row in General tab"
     );
 
     rt.update(|st, _| {
-        st.settings_tab = SettingsTab::Connections;
+        st.settings_tab = SettingsTab::Appearance;
+    });
+    pump(&mut rt);
+    assert!(has_key(&rt.elements(), "settings-ui-zoom-seg"));
+
+    rt.update(|st, _| {
+        st.settings_tab = SettingsTab::Inbox;
+    });
+    pump(&mut rt);
+    let inbox_els = rt.elements();
+    assert!(has_key(&inbox_els, "settings-inbox-auto-read-toggle"));
+    assert!(has_key(&inbox_els, "settings-inbox-deferred-banner-toggle"));
+
+    rt.update(|st, _| {
+        st.settings_tab = SettingsTab::Analytics;
+    });
+    pump(&mut rt);
+    assert!(has_key(&rt.elements(), "settings-analytics-tz-seg"));
+    assert!(has_key(
+        &rt.elements(),
+        "settings-analytics-range-reset-btn"
+    ));
+
+    rt.update(|st, _| {
+        st.settings_tab = SettingsTab::Bridge;
     });
     pump(&mut rt);
     assert!(has_key(&rt.elements(), "bridge-close-launched-tab-toggle"));
 
     rt.update(|st, _| {
-        st.settings_tab = SettingsTab::Prompts;
+        st.settings_tab = SettingsTab::Drafting;
     });
     pump(&mut rt);
+    let drafting_els = rt.elements();
     assert!(has_key(
-        &rt.elements(),
+        &drafting_els,
         "prompts-default-include-examples-toggle"
     ));
+    assert!(has_key(&drafting_els, "pol-max-example-chars-input"));
 
     rt.update(|st, _| {
-        st.settings_tab = SettingsTab::Storage;
+        st.settings_tab = SettingsTab::Maintenance;
     });
     pump(&mut rt);
     let storage_els = rt.elements();
@@ -344,7 +365,10 @@ async fn appearance_inbox_analytics_and_prefill_settings_persist_and_apply_live(
         "storage-auto-prune-seg",
         "storage-tracked-retention-input",
     ] {
-        assert!(has_key(&storage_els, key), "missing {key} in Storage tab");
+        assert!(
+            has_key(&storage_els, key),
+            "missing {key} in Maintenance tab"
+        );
     }
 
     // Check Analytics renders Cairo label when switched.

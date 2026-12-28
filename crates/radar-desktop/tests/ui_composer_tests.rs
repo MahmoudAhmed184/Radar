@@ -144,7 +144,7 @@ fn inbox_draft_button_composer_switcher_examples_and_save_to_submitted_dialog() 
         }
     }
     rt.update(|st, _| {
-        st.ai_settings.estimate_execution_mode = radar_core::EstimateExecutionMode::WebBridge;
+        st.ai_settings.estimates.mode = radar_core::EstimateExecutionMode::WebBridge;
         st.ai_settings.bridge_enabled = true;
         st.bridge_dispatch = Some(std::sync::Arc::new(ComposerEstimateBridge));
     });
@@ -259,28 +259,17 @@ fn settings_drafting_privacy_dialog_key_controls_and_storage_tab_clean() {
         scale: 1.0,
     };
     let mut state = init_demo();
-    state.open_settings(SettingsTab::Connections);
+    state.open_settings(SettingsTab::Providers);
     let mut rt = Runtime::new(state, view, (1220.0, 760.0), env);
     rt.poll = Some(poll);
     rt.frame(0.0);
 
-    assert!(has_elem(&rt, "settings-default-mode-select-trigger"));
     assert!(has_elem(&rt, "gemini-key-input"));
     assert!(has_elem(&rt, "gemini-key-save-btn"));
-    assert!(has_elem(&rt, "gemini-model-input"));
-    assert!(has_elem(&rt, "gemini-thinking-select-trigger"));
-    assert!(has_elem(&rt, "gemini-temp-enable"));
-    assert!(has_elem(&rt, "gemini-max-tokens-input"));
+    assert!(has_elem(&rt, "gemini-base-url-input"));
+    assert!(has_elem(&rt, "providers-privacy-status"));
+    assert!(has_elem(&rt, "providers-privacy-btn"));
     assert!(has_elem(&rt, "gemini-test-btn"));
-    assert!(has_elem(&rt, "bridge-enabled-toggle"));
-    assert!(has_elem(&rt, "bridge-port-input"));
-    assert!(has_elem(&rt, "bridge-autoclick-toggle"));
-    assert!(has_elem(&rt, "bridge-copy-token-btn"));
-    assert!(has_elem(&rt, "bridge-rotate-token-btn"));
-    assert!(has_elem(&rt, "bridge-reset-origin-btn"));
-    assert!(has_elem(&rt, "bridge-install-chrome-btn"));
-    assert!(has_elem(&rt, "bridge-install-firefox-btn"));
-    assert!(has_elem(&rt, "bridge-install-releases-btn"));
 
     // First Gemini key save triggers one-time privacy confirmation dialog.
     rt.state.gemini_key_input = TextEdit::new("AIza-fake-test-key");
@@ -294,8 +283,21 @@ fn settings_drafting_privacy_dialog_key_controls_and_storage_tab_clean() {
     assert!(rt.state.gemini_key_configured);
     assert!(has_elem(&rt, "gemini-key-delete-btn"));
 
-    // Editable system prompts & prompt templates live in Prompts and open focused editor modals.
-    tap(&mut rt, "settings-tab-prompts");
+    // Bridge tab owns bridge enable/port/auto-click/pairing/extension controls.
+    tap(&mut rt, "settings-tab-bridge");
+    assert!(has_elem(&rt, "bridge-enabled-toggle"));
+    assert!(has_elem(&rt, "bridge-port-input"));
+    assert!(has_elem(&rt, "bridge-autoclick-toggle"));
+    assert!(has_elem(&rt, "bridge-copy-token-btn"));
+    assert!(has_elem(&rt, "bridge-rotate-token-btn"));
+    assert!(has_elem(&rt, "bridge-reset-origin-btn"));
+    assert!(has_elem(&rt, "bridge-install-chrome-btn"));
+    assert!(has_elem(&rt, "bridge-install-firefox-btn"));
+    assert!(has_elem(&rt, "bridge-install-releases-btn"));
+
+    // Editable system prompts & prompt templates live in Drafting and open focused editor modals.
+    tap(&mut rt, "settings-tab-drafting");
+    assert!(has_elem(&rt, "drafting-mode-select-trigger"));
     assert!(has_elem(&rt, "sp-edit-1"));
     assert!(has_elem(&rt, "tpl-edit-1"));
 
@@ -325,8 +327,12 @@ fn settings_drafting_privacy_dialog_key_controls_and_storage_tab_clean() {
     tap(&mut rt, "tpl-editor-save");
     assert!(rt.state.tpl_editor.is_none());
 
-    // Storage tab keeps human-friendly labels and omits raw SQLite table names.
-    tap(&mut rt, "settings-tab-storage");
+    // Maintenance tab keeps human-friendly labels and omits raw SQLite table names.
+    rt.update(|_, tx| tx.scroll_to_y("settings-nav-scroll", 400.0));
+    for _ in 0..4 {
+        rt.frame(1.0 / 60.0);
+    }
+    tap(&mut rt, "settings-tab-maintenance");
     let storage_txt = text_inside(&rt, "settings-modal-body");
     for forbidden in [
         "past_proposals",
@@ -337,7 +343,7 @@ fn settings_drafting_privacy_dialog_key_controls_and_storage_tab_clean() {
     ] {
         assert!(
             !storage_txt.contains(forbidden),
-            "raw table name '{forbidden}' leaked into Storage tab"
+            "raw table name '{forbidden}' leaked into Maintenance tab"
         );
     }
 }
@@ -352,7 +358,7 @@ fn propose_after_prefill_draft_dispatches_via_browser_bridge_without_requiring_g
     let now = Utc::now();
     // Simulate a job whose latest draft was created by Prefill (`execution_mode: Prefill`),
     // with Browser bridge as the default execution mode and NO Gemini API key configured.
-    state.ai_settings.default_execution_mode = ExecutionMode::WebBridge;
+    state.ai_settings.drafting.mode = ExecutionMode::WebBridge;
     state.all_drafts.push(ProposalDraft {
         id: 99,
         job_id: Some(1),
@@ -508,7 +514,7 @@ fn settings_connections_companion_extension_install_links_work() {
     let mut state = init_demo();
     let url_rec = radar_desktop::actions::RecordingUrlLauncher::default();
     state.url_launcher = std::sync::Arc::new(url_rec.clone());
-    state.open_settings(SettingsTab::Connections);
+    state.open_settings(SettingsTab::Bridge);
     let mut rt = Runtime::new(state, view, (1280.0, 800.0), env);
     rt.poll = Some(poll);
     rt.frame(0.0);

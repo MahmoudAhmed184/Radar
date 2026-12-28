@@ -284,7 +284,7 @@ fn unsaved_dialog_stay_discard_save_success_and_save_error() {
     assert_eq!(rt.state.profiles[0].min_budget, Some(250.0));
 
     // 5. System Prompt editor: closing with invalid empty name auto-attempts save, toasts error, and closes.
-    rt.state.open_settings(SettingsTab::Prompts);
+    rt.state.open_settings(SettingsTab::Drafting);
     rt.state.open_edit_system_prompt_editor(1);
     rt.state.sys_prompt_editor.as_mut().unwrap().name = TextEdit::new("   ");
     rt.state.request_close_system_prompt_editor();
@@ -319,7 +319,7 @@ fn switch_item_settings_tab_and_sidebar_view_guards() {
 
     // Settings tab switch while SystemPrompt editor is dirty auto-saves and switches without dialog.
     s.close_filter_form();
-    s.open_settings(SettingsTab::Prompts);
+    s.open_settings(SettingsTab::Drafting);
     s.open_edit_system_prompt_editor(1);
     s.sys_prompt_editor.as_mut().unwrap().body = TextEdit::new("Dirty prompt body");
     s.request_switch_settings_tab(SettingsTab::Appearance);

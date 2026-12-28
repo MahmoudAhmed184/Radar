@@ -624,8 +624,8 @@ fn toolbar_estimate_persists_on_job_fills_inbox_cards_preview_prefill_and_propos
         },
     ));
     // Independent AI estimation mode setting uses WebBridge even if drafting mode differs.
-    s.ai_settings.default_execution_mode = ExecutionMode::DirectApi;
-    s.ai_settings.estimate_execution_mode = radar_core::EstimateExecutionMode::WebBridge;
+    s.ai_settings.drafting.mode = ExecutionMode::DirectApi;
+    s.ai_settings.estimates.mode = radar_core::EstimateExecutionMode::WebBridge;
     s.ai_settings.bridge_enabled = true;
     s.bridge_dispatch = Some(bridge.clone());
     s.prefill_transport = Some(transport.clone());
@@ -722,7 +722,7 @@ fn toolbar_direct_gemini_estimate_respects_privacy_confirmation_and_makes_zero_s
     let http = Arc::new(FakeGeminiHttp::new(
         r#"{"candidates":[{"finishReason":"STOP","content":{"parts":[{"text":"{\"delivery_days\": 12, \"bid_min_usd\": 80, \"bid_max_usd\": 160, \"confidence_score\": 74, \"rationale\": \"Moderate backend and UI scope.\", \"confidence\": \"medium\"}"}]}}]}"#,
     ));
-    s.ai_settings.estimate_execution_mode = radar_core::EstimateExecutionMode::DirectApi;
+    s.ai_settings.estimates.mode = radar_core::EstimateExecutionMode::DirectApi;
     s.ai_settings.gemini_privacy_confirmed = false;
     s.secrets.store_gemini_api_key("test-key").unwrap();
     s.ai_http_transport = Some(http.clone());
@@ -813,7 +813,7 @@ fn toolbar_gemini_decisions_mode_calls_decisions_api_and_persists_calibrated_sco
             "usage": { "total_input_tokens": 510, "total_output_tokens": 0 }
         }"#,
     ));
-    s.ai_settings.estimate_execution_mode = radar_core::EstimateExecutionMode::GeminiDecisions;
+    s.ai_settings.estimates.mode = radar_core::EstimateExecutionMode::GeminiDecisions;
     s.ai_settings.gemini_privacy_confirmed = true;
     s.secrets.store_gemini_api_key("test-key").unwrap();
     s.ai_http_transport = Some(http.clone());
@@ -899,7 +899,7 @@ fn toolbar_direct_gemini_falls_back_cleanly_when_search_grounding_hits_429() {
     let http = Arc::new(SearchFallbackHttp {
         requests: Mutex::new(Vec::new()),
     });
-    s.ai_settings.estimate_execution_mode = radar_core::EstimateExecutionMode::DirectApi;
+    s.ai_settings.estimates.mode = radar_core::EstimateExecutionMode::DirectApi;
     s.ai_settings.gemini_privacy_confirmed = true;
     s.secrets.store_gemini_api_key("test-key").unwrap();
     s.ai_http_transport = Some(http.clone());

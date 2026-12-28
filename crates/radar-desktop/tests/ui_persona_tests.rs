@@ -68,7 +68,7 @@ fn assert_no_oob_or_zero_interactive(rt: &Runtime<AppState>, width: f32, height:
 #[test]
 fn persona_crud_delete_guards_unsaved_guard_and_shortcut_blocking() {
     let mut s = init_demo();
-    s.open_settings(SettingsTab::Prompts);
+    s.open_settings(SettingsTab::Drafting);
     let default_id = s.default_persona().unwrap().id.clone();
     let other_id = s
         .personas

@@ -115,6 +115,9 @@ fn import_settings_and_cleanup_dialogs_render_counts_and_modes() {
         cleanup_cutoff_days: radar_core::DEFAULT_CLEANUP_CUTOFF_DAYS,
         history_auto_prune_schedule: radar_core::HistoryAutoPruneSchedule::Off,
         tracked_event_retention_days: radar_core::DEFAULT_TRACKED_EVENT_RETENTION_DAYS,
+        drafting_model_config: radar_core::DraftingModelConfig::default(),
+        estimate_model_config: radar_core::EstimateModelConfig::default(),
+        scoring_model_config: radar_core::ScoringModelConfig::default(),
     };
     s.pending_settings_import = Some((
         export,
@@ -153,7 +156,7 @@ fn import_settings_and_cleanup_dialogs_render_counts_and_modes() {
     rt.update(|st, _| {
         st.monitoring_mode = MonitoringMode::Local;
         st.auto_vacuum_mode = AutoVacuumMode::None;
-        st.open_settings(SettingsTab::Storage);
+        st.open_settings(SettingsTab::Maintenance);
     });
     for _ in 0..4 {
         rt.frame(1.0 / 60.0);
