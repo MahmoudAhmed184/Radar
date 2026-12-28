@@ -903,6 +903,22 @@ pub(crate) fn prefill_policy_sections(
         k,
         vec![
             setting_row(
+                "Enforce account guardrails",
+                Some(
+                    "Block scoring when bid balance hits your floor (Mostaql & Kafiil) or active projects hit your cap.",
+                ),
+                Switch::new(s.pol_enforce_account_guardrails)
+                    .key("pol-enforce-account-guardrails-toggle")
+                    .label("Enforce account guardrails")
+                    .hide_label()
+                    .on_toggle(|st: &mut AppState| {
+                        st.pol_enforce_account_guardrails = !st.pol_enforce_account_guardrails;
+                        st.save_scoring_policy_instant(true);
+                    })
+                    .build(k),
+                k,
+            ),
+            setting_row(
                 "Daily action limit",
                 Some(
                     "Maximum automated scoring or prefill actions per platform each day. Resets at midnight Cairo time (0 = no limit).",

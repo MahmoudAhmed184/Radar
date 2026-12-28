@@ -145,11 +145,14 @@ fn composer_persona_picker_is_per_draft_and_keeps_prompt_private() {
     let rust_persona = s.personas.iter().find(|p| !p.is_default).unwrap().clone();
     let unused_persona = s.personas.iter().find(|p| p.is_default).unwrap().clone();
 
+    // Job #1 is predominantly English, so Composer auto-selects the matching English persona
+    // while leaving the global default (Arabic) untouched.
     s.open_composer_for_job(1);
     assert_eq!(
         s.composer.as_ref().and_then(|c| c.persona_id.as_deref()),
-        Some(default_id.as_str())
+        Some(rust_persona.id.as_str())
     );
+    assert_eq!(s.default_persona().unwrap().id, default_id);
 
     // Override persona for this draft only — global default must stay unchanged.
     s.set_composer_persona(rust_persona.id.clone());
