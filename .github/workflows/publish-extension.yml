@@ -1,0 +1,235 @@
+name: Publish Extension
+
+on:
+  push:
+    tags:
+      - "v*"
+      - "!v*-*"
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Git ref or stable tag to package and submit (defaults to current ref)"
+        required: false
+        type: string
+      target:
+        description: "Target browser store(s)"
+        required: true
+        default: "both"
+        type: choice
+        options:
+          - both
+          - chrome
+          - firefox
+      dry_run:
+        description: "Validate store credentials and archives without uploading (--dry-run)"
+        required: true
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ inputs.ref || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  build-extension:
+    name: Build and package Radar Companion (Chrome & Firefox MV3)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      version: ${{ steps.version-check.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref || github.ref }}
+          persist-credentials: false
+
+      - name: Verify stable tag and workspace version parity
+        id: version-check
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ inputs.ref || github.ref_name }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import tomllib
+          from pathlib import Path
+
+          event_name = os.environ["EVENT_NAME"]
+          ref_name = os.environ["REF_NAME"]
+
+          cargo = tomllib.loads(Path("Cargo.toml").read_text(encoding="utf-8"))
+          cargo_ver = cargo["workspace"]["package"]["version"]
+          ext_pkg = json.loads(Path("extension/package.json").read_text(encoding="utf-8"))
+          ext_ver = ext_pkg["version"]
+
+          assert re.fullmatch(r"\d+\.\d+\.\d+", ext_ver), (
+              f"extension/package.json version must be numeric X.Y.Z, got {ext_ver!r}"
+          )
+          assert ext_ver == cargo_ver, (
+              f"Version mismatch: extension/package.json ({ext_ver}) != Cargo.toml ({cargo_ver})"
+          )
+
+          if event_name == "push":
+              assert re.fullmatch(r"v\d+\.\d+\.\d+", ref_name), (
+                  f"Stable store publishing requires a vX.Y.Z tag, got {ref_name!r}"
+              )
+              tag_ver = ref_name.removeprefix("v")
+              assert tag_ver == ext_ver, (
+                  f"Tag version ({tag_ver}) does not match extension/package.json ({ext_ver})"
+              )
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"version={ext_ver}\n")
+          print(f"OK: extension version {ext_ver} verified against Cargo.toml")
+          PY
+
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          package_json_file: extension/package.json
+          run_install: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+          cache: pnpm
+          cache-dependency-path: extension/pnpm-lock.yaml
+
+      - name: Install extension dependencies
+        working-directory: extension
+        run: pnpm install --frozen-lockfile
+
+      - name: Typecheck extension
+        working-directory: extension
+        run: pnpm run typecheck
+
+      - name: Run extension unit tests
+        working-directory: extension
+        run: pnpm test
+
+      - name: Build Chrome MV3 extension
+        working-directory: extension
+        run: pnpm run build
+
+      - name: Build Firefox MV3 extension
+        working-directory: extension
+        run: pnpm run build:firefox
+
+      - name: Package WXT Chrome, Firefox, and AMO source zips
+        working-directory: extension
+        run: |
+          set -euo pipefail
+          pnpm run zip
+          pnpm run zip:firefox
+          ls -lh dist/*.zip
+
+      - name: Upload store archives
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: extension-store-bundles
+          path: |
+            extension/dist/radar-extension-*-chrome-mv3.zip
+            extension/dist/radar-extension-*-firefox-mv3.zip
+            extension/dist/radar-extension-*-sources.zip
+          retention-days: 7
+
+  publish-extension:
+    name: Submit Radar Companion to Chrome Web Store & Firefox AMO
+    needs: build-extension
+    environment: extension-store
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref || github.ref }}
+          persist-credentials: false
+
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          package_json_file: extension/package.json
+          run_install: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+          cache: pnpm
+          cache-dependency-path: extension/pnpm-lock.yaml
+
+      - name: Install extension dependencies (for wxt submit)
+        working-directory: extension
+        run: pnpm install --frozen-lockfile
+
+      - name: Download store archives
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: extension-store-bundles
+          path: extension/dist
+
+      - name: Submit extension via wxt submit
+        working-directory: extension
+        env:
+          EXT_VERSION: ${{ needs.build-extension.outputs.version }}
+          TARGET: ${{ inputs.target || 'both' }}
+          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run || false }}
+          CHROME_EXTENSION_ID: ${{ secrets.CHROME_EXTENSION_ID }}
+          CHROME_CLIENT_ID: ${{ secrets.CHROME_CLIENT_ID }}
+          CHROME_CLIENT_SECRET: ${{ secrets.CHROME_CLIENT_SECRET }}
+          CHROME_REFRESH_TOKEN: ${{ secrets.CHROME_REFRESH_TOKEN }}
+          AMO_JWT_ISSUER: ${{ secrets.AMO_JWT_ISSUER }}
+          AMO_JWT_SECRET: ${{ secrets.AMO_JWT_SECRET }}
+        run: |
+          set -euo pipefail
+
+          CHROME_ZIP="dist/radar-extension-${EXT_VERSION}-chrome-mv3.zip"
+          FIREFOX_ZIP="dist/radar-extension-${EXT_VERSION}-firefox-mv3.zip"
+          FIREFOX_SOURCES_ZIP="dist/radar-extension-${EXT_VERSION}-sources.zip"
+
+          args=()
+          if [[ "$DRY_RUN" == "true" ]]; then
+            args+=(--dry-run)
+          fi
+
+          if [[ "$TARGET" == "both" || "$TARGET" == "chrome" ]]; then
+            [[ -f "$CHROME_ZIP" ]] || { echo "ERROR: missing $CHROME_ZIP"; exit 1; }
+            for var in CHROME_EXTENSION_ID CHROME_CLIENT_ID CHROME_CLIENT_SECRET CHROME_REFRESH_TOKEN; do
+              if [[ -z "${!var:-}" ]]; then
+                echo "ERROR: missing required GitHub Environment secret: $var"
+                exit 1
+              fi
+            done
+            args+=(
+              --chrome-zip "$CHROME_ZIP"
+              --chrome-extension-id "$CHROME_EXTENSION_ID"
+              --chrome-client-id "$CHROME_CLIENT_ID"
+              --chrome-client-secret "$CHROME_CLIENT_SECRET"
+              --chrome-refresh-token "$CHROME_REFRESH_TOKEN"
+            )
+          fi
+
+          if [[ "$TARGET" == "both" || "$TARGET" == "firefox" ]]; then
+            [[ -f "$FIREFOX_ZIP" ]] || { echo "ERROR: missing $FIREFOX_ZIP"; exit 1; }
+            [[ -f "$FIREFOX_SOURCES_ZIP" ]] || { echo "ERROR: missing $FIREFOX_SOURCES_ZIP"; exit 1; }
+            for var in AMO_JWT_ISSUER AMO_JWT_SECRET; do
+              if [[ -z "${!var:-}" ]]; then
+                echo "ERROR: missing required GitHub Environment secret: $var"
+                exit 1
+              fi
+            done
+            args+=(
+              --firefox-zip "$FIREFOX_ZIP"
+              --firefox-sources-zip "$FIREFOX_SOURCES_ZIP"
+              --firefox-extension-id "radar-companion@dev.radar.desktop"
+              --firefox-channel listed
+              --firefox-jwt-issuer "$AMO_JWT_ISSUER"
+              --firefox-jwt-secret "$AMO_JWT_SECRET"
+            )
+          fi
+
+          echo "Submitting Radar Companion v${EXT_VERSION} (target=${TARGET}, dry_run=${DRY_RUN})..."
+          pnpm exec wxt submit "${args[@]}"

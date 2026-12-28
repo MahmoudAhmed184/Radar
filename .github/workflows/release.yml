@@ -31,15 +31,43 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
-      - name: Validate release tag format
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+          persist-credentials: false
+      - name: Validate release tag format and version parity
         env:
           TAG: ${{ inputs.tag || github.ref_name }}
         run: |
+          set -euo pipefail
           if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
             echo "ERROR: release tag '$TAG' does not match ^v[0-9]+\\.[0-9]+\\.[0-9]+(-[0-9A-Za-z.-]+)?\$"
             exit 1
           fi
-          echo "OK: release tag '$TAG' is valid"
+          TAG="$TAG" python3 - <<'PY'
+          import json
+          import os
+          import re
+          import tomllib
+          from pathlib import Path
+
+          tag = os.environ["TAG"]
+          base_ver = tag.removeprefix("v").split("-", 1)[0]
+          cargo = tomllib.loads(Path("Cargo.toml").read_text(encoding="utf-8"))
+          cargo_ver = cargo["workspace"]["package"]["version"]
+          ext_pkg = json.loads(Path("extension/package.json").read_text(encoding="utf-8"))
+          ext_ver = ext_pkg["version"]
+          assert re.fullmatch(r"\d+\.\d+\.\d+", ext_ver), (
+              f"extension/package.json version must be numeric X.Y.Z, got {ext_ver!r}"
+          )
+          assert ext_ver == cargo_ver, (
+              f"Version mismatch: extension/package.json ({ext_ver}) != Cargo.toml ({cargo_ver})"
+          )
+          assert base_ver == cargo_ver, (
+              f"Tag base version ({base_ver}) does not match Cargo.toml / extension version ({cargo_ver})"
+          )
+          print(f"OK: release tag '{tag}' matches workspace and extension version {cargo_ver}")
+          PY
 
   build-server:
     name: Build radar-server release (x86_64 Linux)
@@ -311,27 +339,27 @@ jobs:
         run: pnpm run build
       - name: Build Firefox MV3 extension
         run: pnpm run build:firefox
-      - name: Package Chrome and Firefox MV3 bundles
+      - name: Package Chrome, Firefox MV3, and AMO source archives via WXT
         env:
           TAG: ${{ inputs.tag || github.ref_name }}
         run: |
           set -euo pipefail
+          pnpm run zip
+          pnpm run zip:firefox
+          EXT_VER="$(node -p "JSON.parse(require('fs').readFileSync('package.json','utf8')).version")"
           mkdir -p out
-          for target in chrome-mv3 firefox-mv3; do
-            OUT_ZIP="out/radar-extension-${TAG}-${target}.zip"
-            python3 - "dist/${target}" "${OUT_ZIP}" <<'PY'
-          import os, sys, zipfile
-          src_dir, out_zip = sys.argv[1], sys.argv[2]
-          with zipfile.ZipFile(out_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-              for root, dirs, files in os.walk(src_dir):
-                  dirs.sort()
-                  for name in sorted(files):
-                      full = os.path.join(root, name)
-                      arc = os.path.relpath(full, src_dir)
-                      zf.write(full, arc)
-          PY
-            (cd out && sha256sum "radar-extension-${TAG}-${target}.zip" > "radar-extension-${TAG}-${target}.zip.sha256")
-          done
+          cp "dist/radar-extension-${EXT_VER}-chrome-mv3.zip" "out/radar-extension-${TAG}-chrome-mv3.zip"
+          cp "dist/radar-extension-${EXT_VER}-firefox-mv3.zip" "out/radar-extension-${TAG}-firefox-mv3.zip"
+          cp "dist/radar-extension-${EXT_VER}-sources.zip" "out/radar-extension-${TAG}-firefox-sources.zip"
+          (
+            cd out
+            for f in \
+              "radar-extension-${TAG}-chrome-mv3.zip" \
+              "radar-extension-${TAG}-firefox-mv3.zip" \
+              "radar-extension-${TAG}-firefox-sources.zip"; do
+              sha256sum "$f" > "${f}.sha256"
+            done
+          )
           ls -lh out/
       - name: Upload extension release packages
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -433,8 +461,9 @@ jobs:
               - `radar-desktop-{tag}-x86_64-unknown-linux-gnu.tar.gz` — native `anomalyco/rune` (`{rune_rev}`) Linux desktop client + `radar-desktop.service` (`--user --minimized`) + `dev.radar.desktop.desktop` + `hicolor/` icons + `install.sh`
               - `radar-desktop-{tag}-x86_64-pc-windows-msvc.zip` — native `anomalyco/rune` (`{rune_rev}`) Windows desktop client (`radar-desktop.exe`)
               - `radar-desktop-{tag}-aarch64-apple-darwin.tar.gz` — native `anomalyco/rune` (`{rune_rev}`) macOS (Apple Silicon) desktop client (`radar-desktop`)
-              - `radar-extension-{tag}-chrome-mv3.zip` — **Radar Companion** Chrome Manifest V3 extension bundle
-              - `radar-extension-{tag}-firefox-mv3.zip` — **Radar Companion** Firefox Manifest V3 extension bundle
+              - `radar-extension-{tag}-chrome-mv3.zip` — **Radar Companion** Chrome Manifest V3 extension bundle (offline sideload fallback)
+              - `radar-extension-{tag}-firefox-mv3.zip` — **Radar Companion** Firefox Manifest V3 extension bundle (offline sideload fallback)
+              - `radar-extension-{tag}-firefox-sources.zip` — **Radar Companion** reproducible WXT source archive for Firefox AMO review
               - `SHA256SUMS.txt` — SHA-256 checksums for all archives
 
               ### Quick Install

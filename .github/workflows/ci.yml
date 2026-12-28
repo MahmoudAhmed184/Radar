@@ -65,6 +65,35 @@ jobs:
             exit 1
           }
           echo "OK: systemd units validated"
+      - name: Verify extension version and bridge protocol parity
+        run: |
+          python3 - <<'EOF'
+          import json
+          import re
+          import tomllib
+          from pathlib import Path
+
+          cargo = tomllib.loads(Path("Cargo.toml").read_text(encoding="utf-8"))
+          cargo_ver = cargo["workspace"]["package"]["version"]
+          ext_pkg = json.loads(Path("extension/package.json").read_text(encoding="utf-8"))
+          ext_ver = ext_pkg["version"]
+          assert re.fullmatch(r"\d+\.\d+\.\d+", ext_ver), (
+              f"extension/package.json version must be numeric X.Y.Z for store manifests, got {ext_ver!r}"
+          )
+          assert ext_ver == cargo_ver, (
+              f"Version mismatch: extension/package.json ({ext_ver}) != Cargo.toml workspace ({cargo_ver})"
+          )
+
+          rs_proto = Path("crates/radar-core/src/bridge_protocol.rs").read_text(encoding="utf-8")
+          ts_proto = Path("extension/src/bridge/protocol.ts").read_text(encoding="utf-8")
+          rs_match = re.search(r"pub\s+const\s+BRIDGE_PROTOCOL_VERSION:\s*u32\s*=\s*(\d+);", rs_proto)
+          ts_match = re.search(r"export\s+const\s+BRIDGE_PROTOCOL_VERSION\s*=\s*(\d+);", ts_proto)
+          assert rs_match and ts_match, "Missing BRIDGE_PROTOCOL_VERSION declaration"
+          assert rs_match.group(1) == ts_match.group(1), (
+              f"BRIDGE_PROTOCOL_VERSION mismatch: Rust={rs_match.group(1)}, TS={ts_match.group(1)}"
+          )
+          print(f"OK: extension version ({ext_ver}) and BRIDGE_PROTOCOL_VERSION ({rs_match.group(1)}) match workspace")
+          EOF
       - name: Verify radar-server has zero Rune dependencies
         run: |
           if cargo tree --locked -p radar-server | grep -qi 'rune'; then
@@ -591,6 +620,11 @@ jobs:
         run: pnpm run build
       - name: Build Firefox MV3 extension
         run: pnpm run build:firefox
+      - name: Package Chrome and Firefox MV3 archives (including AMO sources)
+        run: |
+          pnpm run zip
+          pnpm run zip:firefox
+          ls -lh dist/*.zip
 
   ci-required:
     name: ci-required
