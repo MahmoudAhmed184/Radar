@@ -1163,9 +1163,10 @@ impl DesktopStore {
         Ok(changed)
     }
 
-    /// Clears `sync_pending = 0` for `(platform, external_id)` after a terminal server-missing
-    /// response (e.g., HTTP `404` for a locally scraped job absent from `radar-server`),
-    /// preserving `sync_pending = 1` if a newer local mutation was written concurrently (#77).
+    /// Clears `sync_pending = 0` for `(platform, external_id)` after a terminal server response
+    /// without a returned `TrackedJob` body (e.g., HTTP `204 No Content` on `DELETE /tracked` or
+    /// HTTP `404` for a locally scraped job absent from `radar-server`), preserving
+    /// `sync_pending = 1` if a newer local mutation was written concurrently (#77, #100).
     pub fn clear_tracked_sync_pending(
         &self,
         platform: Platform,

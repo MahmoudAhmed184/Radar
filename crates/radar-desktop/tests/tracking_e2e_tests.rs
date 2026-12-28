@@ -1287,3 +1287,149 @@ async fn catch_up_tracked_events_paginates_past_500_without_skipping_rows() {
 
     srv_handle.abort();
 }
+
+#[tokio::test]
+async fn untrack_204_clears_sync_pending_in_flush_and_toggle_without_retrying() {
+    use axum::extract::Request;
+    use axum::http::Method;
+    use axum::middleware::{self, Next};
+
+    let dir = tempdir().unwrap();
+    let srv_store = ServerStore::open(dir.path().join("server_204.db")).unwrap();
+    let dsk_store = DesktopStore::open(dir.path().join("desktop_204.db")).unwrap();
+    let t0 = DateTime::parse_from_rfc3339("2026-06-01T12:00:00Z")
+        .unwrap()
+        .with_timezone(&Utc);
+    let clock = Arc::new(FixedClock(Mutex::new(t0)));
+
+    // Jobs exist on both server and desktop, but NEITHER is tracked on radar-server so
+    // DELETE /tracked/mostaql/{id} returns HTTP 204 No Content.
+    for id in ["u1", "u2"] {
+        let j = sample_job(id, t0);
+        srv_store.insert_job_if_unseen(&j).unwrap();
+        dsk_store
+            .insert_incoming_job(
+                &j,
+                JobSource::Server,
+                Some(1),
+                &[],
+                NotificationState::NotMatched,
+            )
+            .unwrap();
+    }
+
+    let delete_hits = Arc::new(AtomicUsize::new(0));
+    let hits_for_mw = Arc::clone(&delete_hits);
+    let srv_state = Arc::new(AppState::new(
+        srv_store,
+        Arc::new(NoopTransport),
+        clock.clone(),
+    ));
+    let router =
+        build_router(srv_state).layer(middleware::from_fn(move |req: Request, next: Next| {
+            let hits = Arc::clone(&hits_for_mw);
+            async move {
+                if req.method() == Method::DELETE && req.uri().path().starts_with("/tracked/") {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                }
+                next.run(req).await
+            }
+        }));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let server_url = format!("http://{}", listener.local_addr().unwrap());
+    let srv_handle = tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+
+    let sink = Arc::new(TrackingSink::default());
+    let engine = DesktopEngine::new(
+        dsk_store.clone(),
+        Arc::new(NoopTransport),
+        clock.clone(),
+        sink,
+    );
+
+    // Case 1 (offline flush path): job "u1" is tracked then untracked while offline (unreachable URL),
+    // leaving `is_tracked = false, sync_pending = true`.
+    engine.set_server_url("http://127.0.0.1:1").unwrap();
+    let (tracked_offline, _) = engine
+        .toggle_job_tracked(Platform::Mostaql, "u1", true)
+        .await
+        .unwrap();
+    assert!(tracked_offline.is_tracked);
+    assert!(tracked_offline.sync_pending);
+
+    clock.advance(Duration::seconds(5));
+    let (untracked_offline, _) = engine
+        .toggle_job_tracked(Platform::Mostaql, "u1", false)
+        .await
+        .unwrap();
+    assert!(!untracked_offline.is_tracked);
+    assert!(untracked_offline.sync_pending);
+    assert_eq!(dsk_store.list_pending_sync_tracked().unwrap().len(), 1);
+
+    // Reconnect to live radar-server and flush pending sync -> DELETE returns 204 and clears sync_pending.
+    let (generation, url) = engine.set_server_url(&server_url).unwrap();
+    let flushed_first = engine
+        .flush_pending_tracked_sync_for_generation(generation, &url)
+        .await
+        .unwrap();
+    assert_eq!(flushed_first, 1);
+    assert_eq!(delete_hits.load(Ordering::SeqCst), 1);
+    assert!(
+        dsk_store.list_pending_sync_tracked().unwrap().is_empty(),
+        "HTTP 204 from DELETE /tracked must clear sync_pending in flush"
+    );
+    assert!(
+        !dsk_store
+            .get_tracked(Platform::Mostaql, "u1")
+            .unwrap()
+            .unwrap()
+            .sync_pending
+    );
+
+    // Subsequent reconnect flush must send ZERO additional DELETE requests.
+    let flushed_second = engine
+        .flush_pending_tracked_sync_for_generation(generation, &url)
+        .await
+        .unwrap();
+    assert_eq!(flushed_second, 0);
+    assert_eq!(delete_hits.load(Ordering::SeqCst), 1);
+
+    // Case 2 (direct toggle_job_tracked path): job "u2" was tracked offline (absent from server),
+    // then untracked online via toggle_job_tracked -> DELETE returns 204 and clears sync_pending immediately.
+    dsk_store
+        .set_tracked_local(
+            Platform::Mostaql,
+            "u2",
+            true,
+            false,
+            None,
+            t0,
+            clock.now_utc(),
+            true,
+        )
+        .unwrap();
+    clock.advance(Duration::seconds(5));
+    let (untracked_online, _) = engine
+        .toggle_job_tracked(Platform::Mostaql, "u2", false)
+        .await
+        .unwrap();
+    assert!(!untracked_online.is_tracked);
+    assert!(
+        !untracked_online.sync_pending,
+        "toggle_job_tracked must clear sync_pending after HTTP 204 DELETE"
+    );
+    assert_eq!(delete_hits.load(Ordering::SeqCst), 2);
+    assert!(dsk_store.list_pending_sync_tracked().unwrap().is_empty());
+
+    // Subsequent flush must NOT resend DELETE for "u2".
+    let flushed_after_toggle = engine
+        .flush_pending_tracked_sync_for_generation(generation, &url)
+        .await
+        .unwrap();
+    assert_eq!(flushed_after_toggle, 0);
+    assert_eq!(delete_hits.load(Ordering::SeqCst), 2);
+
+    srv_handle.abort();
+}

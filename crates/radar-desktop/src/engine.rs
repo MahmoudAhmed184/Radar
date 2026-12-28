@@ -3255,6 +3255,11 @@ impl DesktopEngine {
                     flushed += 1;
                 }
                 Ok(None) => {
+                    let _ = self.store.clear_tracked_sync_pending(
+                        row.platform,
+                        &row.external_id,
+                        row.client_updated_at,
+                    );
                     flushed += 1;
                 }
                 Err(SyncClientError::ServerStatus {
@@ -3425,7 +3430,31 @@ impl DesktopEngine {
                     self.notify_ui();
                     return Err(body);
                 }
-                Ok(None) | Err(_) => {
+                Ok(None) => {
+                    let cleared = self
+                        .store
+                        .clear_tracked_sync_pending(
+                            local.platform,
+                            &local.external_id,
+                            local.client_updated_at,
+                        )
+                        .unwrap_or(false);
+                    let synced = self
+                        .store
+                        .get_tracked(local.platform, &local.external_id)
+                        .ok()
+                        .flatten()
+                        .unwrap_or_else(|| {
+                            let mut row = local;
+                            if cleared {
+                                row.sync_pending = false;
+                            }
+                            row
+                        });
+                    self.notify_ui();
+                    return Ok((synced, warn_20));
+                }
+                Err(_) => {
                     // Offline or transient failure: keep `sync_pending = true` for reconnect flush.
                 }
             }
