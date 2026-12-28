@@ -8,9 +8,10 @@ use chrono::{DateTime, Duration, Utc};
 use radar_core::{
     AutoVacuumMode, BackupResult, CleanupPreview, CleanupResult, FilterProfile, FreelancerPersona,
     MAX_SETTINGS_IMPORT_BYTES, PERSONA_MAX_COUNT, Platform, PlatformPreferenceExport,
-    PrefillPricingConfig, SETTINGS_EXPORT_SCHEMA_VERSION, SettingsExport, SettingsImportMode,
-    SettingsImportPreview, SettingsImportResult, clamp_moli_timeouts, format_utc_secs,
-    truncate_utc_secs, validate_hhmm_pair, validate_persona_export,
+    PrefillPricingConfig, ProxyMode, SETTINGS_EXPORT_SCHEMA_VERSION, SettingsExport,
+    SettingsImportMode, SettingsImportPreview, SettingsImportResult, clamp_moli_timeouts,
+    format_utc_secs, strip_proxy_credentials, truncate_utc_secs, validate_hhmm_pair,
+    validate_persona_export, validate_proxy_url,
 };
 use rusqlite::{Connection, params};
 use std::collections::HashSet;
@@ -72,6 +73,20 @@ fn validate_settings_export(export: &SettingsExport) -> Result<(), StorageError>
     if !is_legacy_v1_without_personas(export) {
         validate_persona_export(&export.personas, export.default_persona_id.as_deref())
             .map_err(StorageError::SettingsImport)?;
+    }
+    let validated_proxy_url = match export
+        .proxy_custom_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => Some(validate_proxy_url(raw).map_err(StorageError::SettingsImport)?),
+        None => None,
+    };
+    if export.proxy_mode == ProxyMode::Custom && validated_proxy_url.is_none() {
+        return Err(StorageError::SettingsImport(
+            "proxy_custom_url is required when proxy_mode is custom".to_string(),
+        ));
     }
     Ok(())
 }
@@ -669,6 +684,11 @@ impl DesktopStore {
             moli_enabled: sync.moli_enabled,
             moli_readiness_timeout_secs: sync.moli_readiness_timeout_secs,
             moli_process_timeout_secs: sync.moli_process_timeout_secs,
+            proxy_mode: sync.proxy_mode,
+            proxy_custom_url: {
+                let trimmed = sync.proxy_custom_url.trim();
+                (!trimmed.is_empty()).then(|| strip_proxy_credentials(trimmed))
+            },
         })
     }
 
@@ -734,11 +754,20 @@ impl DesktopStore {
             }
         }
 
-        // Update only included scalar preferences (never `server_base_url` or `moli_path`).
+        // Update only included scalar preferences (never `server_base_url`, `moli_path`, or secrets).
         let (moli_readiness_secs, moli_process_secs) = clamp_moli_timeouts(
             export.moli_readiness_timeout_secs,
             export.moli_process_timeout_secs,
         );
+        let normalized_proxy_url = export
+            .proxy_custom_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(validate_proxy_url)
+            .transpose()
+            .map_err(StorageError::SettingsImport)?
+            .unwrap_or_default();
         tx.execute(
             "UPDATE sync_state
              SET theme_mode = ?1,
@@ -746,7 +775,9 @@ impl DesktopStore {
                  monitoring_mode = ?3,
                  moli_enabled = ?4,
                  moli_readiness_timeout_secs = ?5,
-                 moli_process_timeout_secs = ?6
+                 moli_process_timeout_secs = ?6,
+                 proxy_mode = ?7,
+                 proxy_custom_url = ?8
              WHERE id = 1",
             params![
                 export.theme_mode.as_str(),
@@ -755,6 +786,8 @@ impl DesktopStore {
                 export.moli_enabled as i64,
                 moli_readiness_secs as i64,
                 moli_process_secs as i64,
+                export.proxy_mode.as_str(),
+                normalized_proxy_url,
             ],
         )?;
         tx.execute(

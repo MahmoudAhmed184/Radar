@@ -9,10 +9,11 @@ use radar_core::{
     DEFAULT_MOLI_PROCESS_TIMEOUT_SECS, DEFAULT_MOLI_READINESS_TIMEOUT_SECS, DesktopJob,
     DetailFetchMeta, DetailFetchStatus, FilterProfile, HealthStatus, JobCategory, JobDetailData,
     JobSource, KeywordMode, LocalScraperEntry, MonitoringMode, NotificationState, Platform,
-    PlatformHealth, ProjectStatus, ProjectType, ProjectTypeFilter, QuietHoursConfig, RenewalPeriod,
-    ScrapedJob, ServerJob, ThemeMode, clamp_moli_timeouts, evaluate_compiled_profiles,
-    format_utc_secs, merge_detail_non_destructive, normalize_moli_path, truncate_utc_secs,
-    validate_moli_timeouts,
+    PlatformHealth, ProjectStatus, ProjectType, ProjectTypeFilter, ProxyConfig, ProxyCredentials,
+    ProxyMode, QuietHoursConfig, RenewalPeriod, ScrapedJob, ServerJob, ThemeMode,
+    clamp_moli_timeouts, evaluate_compiled_profiles, format_utc_secs, merge_detail_non_destructive,
+    normalize_moli_path, strip_proxy_credentials, truncate_utc_secs, validate_moli_timeouts,
+    validate_proxy_url,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::BTreeMap;
@@ -79,6 +80,8 @@ pub struct SyncState {
     pub moli_path: String,
     pub moli_readiness_timeout_secs: u64,
     pub moli_process_timeout_secs: u64,
+    pub proxy_mode: ProxyMode,
+    pub proxy_custom_url: String,
 }
 
 impl SyncState {
@@ -93,6 +96,21 @@ impl SyncState {
             moli_path: PathBuf::from(normalize_moli_path(&self.moli_path)),
             readiness_timeout: Duration::from_secs(readiness_secs),
             process_timeout: Duration::from_secs(process_secs),
+        }
+    }
+
+    /// Builds a [`ProxyConfig`] combining persisted mode/URL with in-memory `SecretStore`
+    /// credentials (never stored in SQLite, #83).
+    pub fn proxy_config(&self, credentials: Option<ProxyCredentials>) -> ProxyConfig {
+        let custom_url = {
+            let trimmed = self.proxy_custom_url.trim();
+            (!trimmed.is_empty()).then(|| strip_proxy_credentials(trimmed))
+        };
+        ProxyConfig {
+            mode: self.proxy_mode,
+            custom_url,
+            custom_credentials: credentials,
+            no_proxy: None,
         }
     }
 }
@@ -146,7 +164,7 @@ impl DesktopStore {
         // timestamp guard instead of re-running 6 CREATE TABLEs, 3 PRAGMA table_infos,
         // 6 INSERT OR IGNOREs, and migration version checks on every startup.
         let current_ver: i64 = conn.query_row("PRAGMA user_version;", [], |r| r.get(0))?;
-        if current_ver >= 25 {
+        if current_ver >= 26 {
             crate::analytics::normalize_job_timestamps(&mut conn)?;
             return Ok(Self {
                 conn: Arc::new(Mutex::new(conn)),
@@ -393,6 +411,7 @@ impl DesktopStore {
         crate::scoring_store::migrate_v22_to_v23(&mut conn)?;
         crate::tracking_store::migrate_desktop_tracking_v23_to_v24(&mut conn)?;
         migrate_v24_to_v25(&mut conn)?;
+        migrate_v25_to_v26(&mut conn)?;
         crate::analytics::normalize_job_timestamps(&mut conn)?;
 
         Ok(Self {
@@ -1150,6 +1169,36 @@ impl DesktopStore {
             ],
         )?;
         Ok(())
+    }
+
+    /// Persists outbound proxy mode and credential-free custom proxy URL on `sync_state` (#83).
+    ///
+    /// Rejects embedded credentials in `custom_url` so proxy auth lives exclusively in `SecretStore`.
+    pub fn set_proxy_settings(
+        &self,
+        mode: ProxyMode,
+        custom_url: &str,
+    ) -> Result<String, StorageError> {
+        let trimmed = custom_url.trim();
+        let normalized = if trimmed.is_empty() {
+            if mode == ProxyMode::Custom {
+                return Err(StorageError::Validation(
+                    "Custom proxy URL is required when Custom mode is enabled.".to_string(),
+                ));
+            }
+            String::new()
+        } else {
+            validate_proxy_url(trimmed).map_err(StorageError::Validation)?
+        };
+        let conn = self.conn.lock().expect("desktop db mutex poisoned");
+        conn.execute(
+            "UPDATE sync_state
+             SET proxy_mode = ?1,
+                 proxy_custom_url = ?2
+             WHERE id = 1",
+            params![mode.as_str(), normalized],
+        )?;
+        Ok(normalized)
     }
 
     pub fn set_alerts_paused(&self, paused: bool) -> Result<(), StorageError> {
@@ -2135,6 +2184,32 @@ fn migrate_v24_to_v25(conn: &mut Connection) -> Result<(), StorageError> {
     Ok(())
 }
 
+/// Additive transactional migration `v25 -> v26` (#83).
+/// Persists outbound proxy mode and credential-free custom proxy URL on `sync_state`.
+/// Proxy authentication credentials are never stored in SQLite (they live in `SecretStore`).
+fn migrate_v25_to_v26(conn: &mut Connection) -> Result<(), StorageError> {
+    let version: i64 = conn.query_row("PRAGMA user_version;", [], |r| r.get(0))?;
+    if version >= 26 {
+        return Ok(());
+    }
+    let tx = conn.transaction()?;
+    for (col, sql) in [
+        (
+            "proxy_mode",
+            "ALTER TABLE sync_state ADD COLUMN proxy_mode TEXT NOT NULL DEFAULT 'direct'",
+        ),
+        (
+            "proxy_custom_url",
+            "ALTER TABLE sync_state ADD COLUMN proxy_custom_url TEXT NOT NULL DEFAULT ''",
+        ),
+    ] {
+        ensure_column(&tx, "sync_state", col, sql)?;
+    }
+    tx.pragma_update(None, "user_version", 26_i64)?;
+    tx.commit()?;
+    Ok(())
+}
+
 fn update_job_searchable_text_conn(
     conn: &Connection,
     job_id: i64,
@@ -2280,7 +2355,8 @@ pub(crate) fn get_sync_state_conn(conn: &Connection) -> Result<SyncState, Storag
         "SELECT server_base_url, monitoring_mode, local_paused,
                 local_window_start_eet, local_window_end_eet,
                 last_synced_seq_id, last_event_seq_id, alerts_paused, sidebar_collapsed, theme_mode,
-                moli_enabled, moli_path, moli_readiness_timeout_secs, moli_process_timeout_secs
+                moli_enabled, moli_path, moli_readiness_timeout_secs, moli_process_timeout_secs,
+                proxy_mode, proxy_custom_url
          FROM sync_state WHERE id = 1",
     )?;
     stmt.query_row([], |r| {
@@ -2289,6 +2365,8 @@ pub(crate) fn get_sync_state_conn(conn: &Connection) -> Result<SyncState, Storag
         let moli_path_raw: String = r.get(11)?;
         let readiness_raw: i64 = r.get(12)?;
         let process_raw: i64 = r.get(13)?;
+        let proxy_mode_raw = crate::col_str(r, 14)?;
+        let proxy_url_raw: String = r.get(15)?;
         let (readiness_secs, process_secs) = clamp_moli_timeouts(
             u64::try_from(readiness_raw).unwrap_or(DEFAULT_MOLI_READINESS_TIMEOUT_SECS),
             u64::try_from(process_raw).unwrap_or(DEFAULT_MOLI_PROCESS_TIMEOUT_SECS),
@@ -2312,6 +2390,12 @@ pub(crate) fn get_sync_state_conn(conn: &Connection) -> Result<SyncState, Storag
             },
             moli_readiness_timeout_secs: readiness_secs,
             moli_process_timeout_secs: process_secs,
+            proxy_mode: ProxyMode::from_str(proxy_mode_raw).unwrap_or(ProxyMode::Direct),
+            proxy_custom_url: if proxy_url_raw.trim().is_empty() {
+                String::new()
+            } else {
+                strip_proxy_credentials(&proxy_url_raw)
+            },
         })
     })
     .map_err(StorageError::from)

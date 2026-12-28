@@ -208,7 +208,7 @@ fn settings_export_import_omits_secrets_server_url_and_resets_proposal_sync_stat
     assert_eq!(clamped_sync.moli_readiness_timeout_secs, 1);
     assert_eq!(clamped_sync.moli_process_timeout_secs, 300);
 
-    // Legacy JSON omitting moli_* fields deserializes to defaults (enabled=true, 30s, 40s).
+    // Legacy JSON omitting moli_* and proxy_* fields deserializes to defaults.
     let legacy_json = r#"{
         "schema_version": 1,
         "exported_at": "2026-12-25T10:00:00Z",
@@ -223,6 +223,36 @@ fn settings_export_import_omits_secrets_server_url_and_resets_proposal_sync_stat
     assert!(legacy.moli_enabled);
     assert_eq!(legacy.moli_readiness_timeout_secs, 30);
     assert_eq!(legacy.moli_process_timeout_secs, 40);
+    assert_eq!(legacy.proxy_mode, radar_core::ProxyMode::Direct);
+    assert!(legacy.proxy_custom_url.is_none());
+
+    // Proxy export includes non-credential mode/URL, never credentials, and import rejects
+    // crafted JSON containing embedded proxy credentials.
+    dst.set_proxy_settings(
+        radar_core::ProxyMode::Custom,
+        "socks5h://proxy.example.com:1080",
+    )
+    .unwrap();
+    let proxy_exported = dst.export_settings_json().unwrap();
+    assert!(proxy_exported.contains("\"proxy_mode\": \"custom\""));
+    assert!(proxy_exported.contains("socks5h://proxy.example.com:1080"));
+    assert!(!proxy_exported.contains("password"));
+    assert!(!proxy_exported.contains("username"));
+    assert!(!proxy_exported.contains("credentials"));
+
+    let crafted_with_creds = r#"{
+        "schema_version": 1,
+        "exported_at": "2026-12-25T10:00:00Z",
+        "theme_mode": "auto",
+        "alerts_paused": false,
+        "quiet_hours_config": { "enabled": true, "start_eet": "23:00", "end_eet": "07:00" },
+        "monitoring_mode": "radar",
+        "platform_preferences": [],
+        "filter_profiles": [],
+        "proxy_mode": "custom",
+        "proxy_custom_url": "http://alice:hunter2@proxy.example.com:8080"
+    }"#;
+    assert!(parse_settings_import_json(crafted_with_creds.as_bytes()).is_err());
 
     // Verify proposal_sync_state was completely reset so stale cursors cannot break #13.
     let conn = Connection::open(&dst_path).unwrap();

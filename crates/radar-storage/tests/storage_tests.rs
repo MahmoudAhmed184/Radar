@@ -1741,7 +1741,7 @@ fn desktop_store_migrates_v24_to_v25_moli_settings_with_defaults_and_validation(
             .unwrap()
             .query_row("PRAGMA user_version;", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(ver, 25);
+        assert_eq!(ver, 26);
         let sync = store.get_sync_state().unwrap();
         assert!(sync.moli_enabled);
         assert_eq!(sync.moli_path, "moli");
@@ -1768,7 +1768,7 @@ fn desktop_store_migrates_v24_to_v25_moli_settings_with_defaults_and_validation(
         .unwrap()
         .query_row("PRAGMA user_version;", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(ver, 25);
+    assert_eq!(ver, 26);
     let migrated = store.get_sync_state().unwrap();
     assert_eq!(migrated.server_base_url, "http://100.64.5.5:8787");
     assert!(migrated.moli_enabled);
@@ -1804,4 +1804,90 @@ fn desktop_store_migrates_v24_to_v25_moli_settings_with_defaults_and_validation(
     assert_eq!(cfg.moli_path, std::path::PathBuf::from("/opt/bin/moli"));
     assert_eq!(cfg.readiness_timeout, std::time::Duration::from_secs(15));
     assert_eq!(cfg.process_timeout, std::time::Duration::from_secs(25));
+}
+
+#[test]
+fn desktop_store_migrates_v25_to_v26_proxy_settings_and_rejects_credentials_in_url() {
+    use radar_core::{ProxyCredentials, ProxyMode};
+
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("proxy_v25.db");
+    {
+        let store = DesktopStore::open(&db_path).unwrap();
+        let sync = store.get_sync_state().unwrap();
+        assert_eq!(sync.proxy_mode, ProxyMode::Direct);
+        assert!(sync.proxy_custom_url.is_empty());
+    }
+
+    // Downgrade schema to v25 (without proxy_mode / proxy_custom_url columns).
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "ALTER TABLE sync_state DROP COLUMN proxy_mode;
+             ALTER TABLE sync_state DROP COLUMN proxy_custom_url;
+             PRAGMA user_version = 25;",
+        )
+        .unwrap();
+    }
+
+    let store = DesktopStore::open(&db_path).unwrap();
+    let ver: i64 = rusqlite::Connection::open(&db_path)
+        .unwrap()
+        .query_row("PRAGMA user_version;", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(ver, 26);
+    let migrated = store.get_sync_state().unwrap();
+    assert_eq!(migrated.proxy_mode, ProxyMode::Direct);
+    assert!(migrated.proxy_custom_url.is_empty());
+
+    // Reject Custom mode without URL, invalid scheme, and embedded credentials.
+    assert!(store.set_proxy_settings(ProxyMode::Custom, "").is_err());
+    assert!(
+        store
+            .set_proxy_settings(ProxyMode::Custom, "ftp://proxy.example.com:21")
+            .is_err()
+    );
+    assert!(
+        store
+            .set_proxy_settings(
+                ProxyMode::Custom,
+                "http://alice:hunter2@proxy.example.com:8080"
+            )
+            .is_err()
+    );
+    assert_eq!(
+        store.get_sync_state().unwrap().proxy_mode,
+        ProxyMode::Direct
+    );
+
+    // Persist valid custom proxy URL and verify reload + credentials injection only in memory.
+    let saved = store
+        .set_proxy_settings(ProxyMode::Custom, "  SOCKS5H://127.0.0.1:1080/ ")
+        .unwrap();
+    assert_eq!(saved, "socks5h://127.0.0.1:1080");
+    drop(store);
+
+    let reopened = DesktopStore::open(&db_path).unwrap();
+    let sync = reopened.get_sync_state().unwrap();
+    assert_eq!(sync.proxy_mode, ProxyMode::Custom);
+    assert_eq!(sync.proxy_custom_url, "socks5h://127.0.0.1:1080");
+    let cfg = sync.proxy_config(Some(ProxyCredentials::new("alice", "secret")));
+    assert_eq!(cfg.mode, ProxyMode::Custom);
+    assert_eq!(cfg.custom_url.as_deref(), Some("socks5h://127.0.0.1:1080"));
+    assert!(cfg.custom_credentials.is_some());
+
+    // Verify SQLite schema has zero proxy credential columns.
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    let mut stmt = conn.prepare("PRAGMA table_info(sync_state)").unwrap();
+    let cols: Vec<String> = stmt
+        .query_map([], |r| r.get::<_, String>(1))
+        .unwrap()
+        .map(|r| r.unwrap())
+        .collect();
+    assert!(
+        !cols
+            .iter()
+            .any(|c| c.contains("pass") || c.contains("user") || c.contains("cred")),
+        "sync_state must never store proxy credential columns: {cols:?}"
+    );
 }
