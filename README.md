@@ -48,7 +48,7 @@ cargo run -p radar-desktop -- --snap /tmp/radar_snaps/filter-form.png --tree /tm
 cargo run -p radar-desktop -- --snap /tmp/radar_snaps/settings.png --tree /tmp/radar_snaps/settings.json --scene settings --settle --size 1280x800
 ```
 
-Verify and build the companion extension:
+Verify, build, and package the companion extension (Chrome MV3, Firefox MV3, and Firefox AMO `-sources.zip`):
 
 ```sh
 cd extension
@@ -57,7 +57,26 @@ pnpm run typecheck
 pnpm test
 pnpm run build
 pnpm run build:firefox
+pnpm run zip
+pnpm run zip:firefox
 ```
+
+## Companion extension installation & store publishing
+
+**Radar Companion** pairs with `radar-desktop` over a token-authenticated local loopback WebSocket (`ws://127.0.0.1:8788`), collects zero telemetry, and requests all AI and marketplace host permissions as opt-in `optional_host_permissions`.
+
+- **Chrome Web Store:** *Listing pending initial store approval* (once approved, automatic updates will be enabled and linked directly here and in **Settings → Connections**).
+- **Firefox Add-ons (AMO):** *Listing pending initial store approval* (`radar-companion@dev.radar.desktop`; once approved, automatic updates will be enabled and linked directly here and in **Settings → Connections**).
+- **Offline sideload fallback:** Download `radar-extension-<tag>-chrome-mv3.zip` or `radar-extension-<tag>-firefox-mv3.zip` from [GitHub Releases](https://github.com/MahmoudAhmed184/Radar/releases/latest).
+
+Store submission documentation, privacy policy, permission justifications, visual assets, reviewer build instructions, and the `BRIDGE_PROTOCOL_VERSION` compatibility contract live under [`extension/store/`](extension/store/LISTING.md):
+
+- [extension/store/PRIVACY.md](extension/store/PRIVACY.md) — zero-telemetry local-only privacy policy.
+- [extension/store/LISTING.md](extension/store/LISTING.md) — store descriptions, single-purpose statement, and permission justifications.
+- [extension/store/REVIEWER_NOTES.md](extension/store/REVIEWER_NOTES.md) — Chrome Web Store / Firefox AMO testing steps and reproducible build-from-source instructions.
+- [extension/store/PROTOCOL_COMPATIBILITY.md](extension/store/PROTOCOL_COMPATIBILITY.md) — `BRIDGE_PROTOCOL_VERSION` backward-compatibility policy for automatic store updates.
+
+Automated store submissions run via `.github/workflows/publish-extension.yml` on stable `vX.Y.Z` tags (and manual `workflow_dispatch` with a `dry_run` toggle) using `wxt submit` and credentials stored in the protected `extension-store` GitHub Environment (`CHROME_EXTENSION_ID`, `CHROME_CLIENT_ID`, `CHROME_CLIENT_SECRET`, `CHROME_REFRESH_TOKEN`, `AMO_JWT_ISSUER`, `AMO_JWT_SECRET`).
 
 ## Desktop integration and launch at login
 

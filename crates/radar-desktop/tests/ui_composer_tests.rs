@@ -278,6 +278,9 @@ fn settings_drafting_privacy_dialog_key_controls_and_storage_tab_clean() {
     assert!(has_elem(&rt, "bridge-copy-token-btn"));
     assert!(has_elem(&rt, "bridge-rotate-token-btn"));
     assert!(has_elem(&rt, "bridge-reset-origin-btn"));
+    assert!(has_elem(&rt, "bridge-install-chrome-btn"));
+    assert!(has_elem(&rt, "bridge-install-firefox-btn"));
+    assert!(has_elem(&rt, "bridge-install-releases-btn"));
 
     // First Gemini key save triggers one-time privacy confirmation dialog.
     rt.state.gemini_key_input = TextEdit::new("AIza-fake-test-key");
@@ -494,4 +497,78 @@ fn composer_body_textarea_never_overflows_behind_editor_footer() {
     // Also verify when Style bids examples list is expanded.
     tap(&mut rt, "composer-include-examples");
     assert_no_overlap(&rt, "examples expanded");
+}
+
+#[test]
+fn settings_connections_companion_extension_install_links_work() {
+    let env = Env {
+        system_dark: true,
+        scale: 1.0,
+    };
+    let mut state = init_demo();
+    let url_rec = radar_desktop::actions::RecordingUrlLauncher::default();
+    state.url_launcher = std::sync::Arc::new(url_rec.clone());
+    state.open_settings(SettingsTab::Connections);
+    let mut rt = Runtime::new(state, view, (1280.0, 800.0), env);
+    rt.poll = Some(poll);
+    rt.frame(0.0);
+
+    // Scroll Connections pane down so the Companion extension row is inside the visible modal viewport.
+    let initial_scroll = rt
+        .elements()
+        .into_iter()
+        .find(|e| !e.exiting && e.key.as_deref() == Some("settings-pane-scroll"))
+        .expect("missing settings-pane-scroll");
+    let initial_btn = rt
+        .elements()
+        .into_iter()
+        .find(|e| !e.exiting && e.key.as_deref() == Some("bridge-install-releases-btn"))
+        .expect("missing bridge-install-releases-btn");
+    let scroll_y = (initial_btn.rect[1] - initial_scroll.rect[1] - 120.0).max(0.0);
+    rt.update(|_, tx| tx.scroll_to_y("settings-pane-scroll", scroll_y));
+    for _ in 0..4 {
+        rt.frame(1.0 / 60.0);
+    }
+
+    let scroll_el = rt
+        .elements()
+        .into_iter()
+        .find(|e| !e.exiting && e.key.as_deref() == Some("settings-pane-scroll"))
+        .expect("missing settings-pane-scroll");
+
+    for key in [
+        "bridge-install-chrome-btn",
+        "bridge-install-firefox-btn",
+        "bridge-install-releases-btn",
+    ] {
+        let el = rt
+            .elements()
+            .into_iter()
+            .find(|e| !e.exiting && e.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("missing element {key}"));
+        assert!(
+            el.rect[2] > 0.0 && el.rect[3] > 0.0,
+            "{key} must have positive dimensions, got {:?}",
+            el.rect
+        );
+        assert!(
+            el.rect[0] >= scroll_el.rect[0]
+                && el.rect[0] + el.rect[2] <= scroll_el.rect[0] + scroll_el.rect[2] + 1.0,
+            "{key} must stay within settings pane width, got {:?} vs scroll {:?}",
+            el.rect,
+            scroll_el.rect
+        );
+    }
+
+    // Store buttons are disabled when store URLs are not configured yet.
+    tap(&mut rt, "bridge-install-chrome-btn");
+    tap(&mut rt, "bridge-install-firefox-btn");
+    assert!(url_rec.opened().is_empty());
+
+    // Offline GitHub Releases fallback is always active.
+    tap(&mut rt, "bridge-install-releases-btn");
+    assert_eq!(
+        url_rec.opened(),
+        vec![radar_desktop::ui::settings_ai::EXTENSION_RELEASES_URL.to_string()]
+    );
 }

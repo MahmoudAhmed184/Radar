@@ -18,6 +18,17 @@ use rune_kit::{
 };
 use rune_theme_opencode::icons as ic;
 
+/// Offline sideload fallback for Radar Companion MV3 archives on GitHub Releases.
+pub const EXTENSION_RELEASES_URL: &str = "https://github.com/MahmoudAhmed184/Radar/releases/latest";
+
+/// Direct Chrome Web Store listing URL (set via `RADAR_CHROME_WEB_STORE_URL` at build time
+/// or populated here once the Chrome Web Store listing is approved).
+pub const CHROME_WEB_STORE_URL: Option<&str> = option_env!("RADAR_CHROME_WEB_STORE_URL");
+
+/// Direct Firefox Add-ons (AMO) listing URL (set via `RADAR_FIREFOX_ADDONS_URL` at build time
+/// or populated here once the AMO listing is approved).
+pub const FIREFOX_ADDONS_URL: Option<&str> = option_env!("RADAR_FIREFOX_ADDONS_URL");
+
 /// Settings -> Connections pane (`#12`, `#14`): default drafting mode, Gemini API, and browser bridge.
 pub fn connections_pane(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
     let pill_k = pill_kit(k, 26.0, 12.0);
@@ -408,6 +419,56 @@ pub fn connections_pane(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
                             .on_press(|st: &mut AppState| st.reset_bridge_origin())
                             .build(k)
                             .key("bridge-reset-origin-btn"),
+                    ),
+                k,
+            ),
+            setting_row(
+                "Companion extension",
+                Some(
+                    if CHROME_WEB_STORE_URL.is_some() && FIREFOX_ADDONS_URL.is_some() {
+                        "Install with automatic updates, or sideload offline from GitHub Releases"
+                    } else {
+                        "Store listings pending approval · use Release ZIPs for offline sideloading"
+                    },
+                ),
+                row()
+                    .gap(6.0)
+                    .center_y()
+                    .child(
+                        Button::new("Chrome Web Store")
+                            .variant(ButtonVariant::Neutral)
+                            .control_size(ControlSize::Small)
+                            .disabled(CHROME_WEB_STORE_URL.is_none())
+                            .on_press(|st: &mut AppState| {
+                                if let Some(url) = CHROME_WEB_STORE_URL {
+                                    st.open_url_with_toast(url);
+                                }
+                            })
+                            .build(k)
+                            .key("bridge-install-chrome-btn"),
+                    )
+                    .child(
+                        Button::new("Firefox Add-ons")
+                            .variant(ButtonVariant::Neutral)
+                            .control_size(ControlSize::Small)
+                            .disabled(FIREFOX_ADDONS_URL.is_none())
+                            .on_press(|st: &mut AppState| {
+                                if let Some(url) = FIREFOX_ADDONS_URL {
+                                    st.open_url_with_toast(url);
+                                }
+                            })
+                            .build(k)
+                            .key("bridge-install-firefox-btn"),
+                    )
+                    .child(
+                        Button::new("Release ZIPs")
+                            .variant(ButtonVariant::Ghost)
+                            .control_size(ControlSize::Small)
+                            .on_press(|st: &mut AppState| {
+                                st.open_url_with_toast(EXTENSION_RELEASES_URL)
+                            })
+                            .build(k)
+                            .key("bridge-install-releases-btn"),
                     ),
                 k,
             ),
