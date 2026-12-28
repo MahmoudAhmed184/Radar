@@ -10,7 +10,10 @@ use radar_core::{
 };
 use radar_desktop::ui::state::{AppState, SettingsTab};
 use radar_desktop::ui::theme::{theme_mode_to_color_scheme, tray_icon_rgba};
-use radar_desktop::{AutostartPort, DesktopEngine, RuneNotificationTraySink, SecretStore};
+use radar_desktop::{
+    AutostartPort, DesktopEngine, RuneNotificationTraySink, SecretStore, StartupDbOutcome,
+    open_or_quarantine_store,
+};
 use radar_storage::DesktopStore;
 use rune::{
     App, AppSpec, ColorScheme, KeyEvent, QuitReason, QuitResponse, ResizeSync, Titlebar, Tray,
@@ -20,7 +23,7 @@ use rune_notify::{Click, Identity};
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
 
 const APP_ID: &str = "dev.radar.desktop";
 thread_local! {
@@ -48,6 +51,448 @@ fn default_db_path() -> PathBuf {
     ProjectDirs::from("dev", "radar", "Radar")
         .map(|d| d.data_local_dir().join("desktop.db"))
         .unwrap_or_else(|| PathBuf::from("desktop.db"))
+}
+
+struct StartupDeps {
+    rt_handle: tokio::runtime::Handle,
+    secrets: SecretStore,
+    secret_store_ready: bool,
+    gemini_key_configured: bool,
+    initial_proxy_creds: Option<radar_core::ProxyCredentials>,
+    proxy_credentials_configured: bool,
+    autostart: Arc<dyn AutostartPort>,
+    autostart_status: radar_desktop::AutostartStatus,
+}
+
+struct PreparedRuntime {
+    engine: DesktopEngine,
+    bridge_server: radar_desktop::BridgeServer,
+    bridge_enabled: bool,
+    bridge_port: u16,
+    ai_http_transport: Arc<radar_core::WreqTransport>,
+    proposal_sync_gate: radar_desktop::ProposalSyncGate,
+    proposal_sync_tx: mpsc::UnboundedSender<radar_desktop::ProposalSyncTrigger>,
+    proposal_sync_rx: Mutex<Option<mpsc::UnboundedReceiver<radar_desktop::ProposalSyncTrigger>>>,
+}
+
+fn prepare_live_runtime(
+    store: DesktopStore,
+    deps: &StartupDeps,
+    tray_slot: &Arc<Mutex<Option<Tray>>>,
+) -> PreparedRuntime {
+    // Lazily expire overdue queued Prefill drafts on startup (#19).
+    let _ = store.expire_overdue_queued_drafts(chrono::Utc::now());
+    if let Ok(url) = std::env::var("RADAR_SERVER_URL")
+        && !url.trim().is_empty()
+    {
+        match radar_desktop::validate_server_url(&url) {
+            Ok(valid) => {
+                if let Err(err) = store.set_server_base_url(&valid) {
+                    tracing::warn!(
+                        url = %valid,
+                        error = %err,
+                        "failed to persist RADAR_SERVER_URL"
+                    );
+                }
+            }
+            Err(err) => {
+                tracing::warn!(url = %url, error = %err, "ignoring invalid RADAR_SERVER_URL");
+            }
+        }
+    }
+
+    let moli_gate = PriorityGate::new();
+    let sync_snapshot = store.get_sync_state().ok();
+    let persisted_moli_cfg = sync_snapshot
+        .as_ref()
+        .map(|sync| sync.browser_fallback_config())
+        .unwrap_or_default();
+    let initial_proxy_cfg = sync_snapshot
+        .as_ref()
+        .map(|sync| sync.proxy_config(deps.initial_proxy_creds.clone()))
+        .unwrap_or_default();
+    let (browser_fallback, moli_env_overrides) =
+        BrowserFallback::from_env_with_defaults(persisted_moli_cfg);
+    let browser_fallback = browser_fallback
+        .with_priority_gate(moli_gate.clone())
+        .with_proxy_config(initial_proxy_cfg.clone());
+    let transport = Arc::new(
+        WreqTransport::chrome_default_with_proxy(initial_proxy_cfg)
+            .unwrap_or_else(|err| {
+                tracing::warn!(
+                    error = %err,
+                    "invalid persisted proxy config at startup; falling back to direct egress"
+                );
+                WreqTransport::chrome_default_with_proxy(ProxyConfig::direct())
+                    .expect("failed to init direct wreq transport")
+            })
+            .with_browser_fallback(Some(browser_fallback.clone())),
+    );
+    let clock = Arc::new(SystemClock);
+    let sink = Arc::new(RuneNotificationTraySink::new(Arc::clone(tray_slot)));
+    let engine = DesktopEngine::new(store.clone(), transport.clone(), clock, sink)
+        .with_moli_gate(moli_gate)
+        .with_browser_fallback(Some(browser_fallback))
+        .with_moli_env_overrides(moli_env_overrides)
+        .with_wreq_transport(Arc::clone(&transport));
+    let bridge_server = radar_desktop::BridgeServer::new(store.clone(), deps.secrets.clone());
+    let bridge_cfg = store.get_ai_settings().unwrap_or_default();
+    let proposal_sync_gate = radar_desktop::ProposalSyncGate::default();
+    let (proposal_sync_tx, proposal_sync_rx) = mpsc::unbounded_channel();
+
+    PreparedRuntime {
+        engine,
+        bridge_server,
+        bridge_enabled: bridge_cfg.bridge_enabled,
+        bridge_port: bridge_cfg.bridge_port,
+        ai_http_transport: transport,
+        proposal_sync_gate,
+        proposal_sync_tx,
+        proposal_sync_rx: Mutex::new(Some(proposal_sync_rx)),
+    }
+}
+
+fn attach_runtime_to_state(app_state: &mut AppState, prep: &PreparedRuntime, deps: &StartupDeps) {
+    app_state.moli_env_overrides = prep.engine.moli_env_overrides();
+    app_state.engine = Some(prep.engine.clone());
+    app_state.tokio_handle = Some(deps.rt_handle.clone());
+    app_state.secret_store_ready = deps.secret_store_ready;
+    app_state.autostart = Arc::clone(&deps.autostart);
+    app_state.autostart_status = deps.autostart_status;
+    app_state.secrets = deps.secrets.clone();
+    app_state.gemini_key_configured = deps.gemini_key_configured;
+    app_state.proxy_credentials_configured = deps.proxy_credentials_configured;
+    app_state.clipboard = Arc::new(radar_desktop::SystemClipboard);
+    app_state.url_launcher = Arc::new(radar_desktop::SystemUrlLauncher);
+    app_state.bridge_dispatch = Some(Arc::new(prep.bridge_server.clone()));
+    app_state.prefill_transport = Some(Arc::new(prep.bridge_server.clone()));
+    app_state.auth_fetch_port = Some(Arc::new(prep.bridge_server.clone()));
+    app_state.proposal_sync_gate = prep.proposal_sync_gate.clone();
+    app_state.proposal_sync_trigger = Some(prep.proposal_sync_tx.clone());
+    app_state.bridge_status = prep.bridge_server.status();
+    app_state.bridge_server = Some(prep.bridge_server.clone());
+    app_state.ai_http_transport =
+        Some(Arc::clone(&prep.ai_http_transport) as Arc<dyn radar_core::HttpTransport>);
+    app_state.reload_from_store_immediate();
+    app_state.refresh_proxy_status();
+}
+
+fn start_background_services(
+    prep: &PreparedRuntime,
+    handle: &rune::AppHandle<AppState>,
+    deps: &StartupDeps,
+    tray_slot: &Arc<Mutex<Option<Tray>>>,
+    shutdown_rx: &watch::Receiver<bool>,
+) {
+    let ui_handle = handle.clone();
+    prep.engine.set_ui_wake(Arc::new(move || {
+        ui_handle.update(|s: &mut AppState, _: &mut Tx| {
+            s.on_engine_wake();
+        });
+    }));
+
+    if prep.bridge_enabled {
+        let bs = prep.bridge_server.clone();
+        let brx = shutdown_rx.clone();
+        let port = prep.bridge_port;
+        deps.rt_handle.spawn(async move {
+            match radar_desktop::BridgeServer::bind_loopback(
+                std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+                port,
+            )
+            .await
+            {
+                Ok(listener) => {
+                    if let Err(err) = bs.serve(listener, brx).await {
+                        tracing::warn!(error = %err, "loopback bridge stopped with error");
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(port, error = %err, "failed to bind loopback bridge");
+                }
+            }
+        });
+    }
+
+    if let Some(proposal_sync_rx) = prep
+        .proposal_sync_rx
+        .lock()
+        .expect("proposal_sync_rx mutex")
+        .take()
+    {
+        let sync_engine = prep.engine.clone();
+        let sync_bridge = prep.bridge_server.clone();
+        let sync_gate = prep.proposal_sync_gate.clone();
+        let sync_shutdown = shutdown_rx.clone();
+        deps.rt_handle.spawn(async move {
+            radar_desktop::run_proposal_sync_coordinator(
+                sync_engine,
+                sync_bridge,
+                sync_gate,
+                proposal_sync_rx,
+                sync_shutdown,
+            )
+            .await;
+        });
+    }
+
+    let coord_engine = prep.engine.clone();
+    let coord_rx = shutdown_rx.clone();
+    deps.rt_handle.spawn(async move {
+        coord_engine.run_mode_coordinator(coord_rx).await;
+    });
+
+    #[cfg(target_os = "linux")]
+    {
+        let power_engine = prep.engine.clone();
+        let power_rx = shutdown_rx.clone();
+        deps.rt_handle.spawn(async move {
+            radar_desktop::run_linux_sleep_wake_listener(power_engine, power_rx).await;
+        });
+    }
+
+    let click_handle = handle.clone();
+    let click_engine = prep.engine.clone();
+    let click_bridge = prep.bridge_server.clone();
+    let click_rt_handle = deps.rt_handle.clone();
+    rune_notify::on_click(move |click: Click| {
+        let default_click_action = click_engine.notification_preferences().default_click_action;
+        let route = radar_desktop::classify_notification_click_with_action(
+            click.action(),
+            click.get("job_key"),
+            click.get("view"),
+            click.get("external_url"),
+            click.get("job_url"),
+            click.activation_token(),
+            default_click_action,
+        );
+        match route {
+            radar_desktop::NotificationClickRoute::OpenExternalUrl {
+                url,
+                activation_token,
+            } => {
+                let launcher = radar_desktop::SystemUrlLauncher;
+                if let Err(err) = radar_desktop::UrlLauncher::open_url_with_token(
+                    &launcher,
+                    &url,
+                    activation_token.as_deref(),
+                ) {
+                    tracing::warn!(url = %url, error = %err, "failed to open notification URL");
+                }
+            }
+            radar_desktop::NotificationClickRoute::Prefill {
+                job_key,
+                activation_token,
+            } => {
+                let engine = click_engine.clone();
+                let bridge = click_bridge.clone();
+                let ui_handle = click_handle.clone();
+                click_rt_handle.spawn_blocking(move || {
+                    let clock = engine.clock();
+                    let sink = engine.sink();
+                    let clipboard = radar_desktop::SystemClipboard;
+                    let launcher = radar_desktop::SystemUrlLauncher;
+                    let bridge_enabled = engine
+                        .store
+                        .get_ai_settings()
+                        .map(|cfg| cfg.bridge_enabled)
+                        .unwrap_or(true);
+                    let deps = radar_desktop::NotificationPrefillDeps {
+                        store: &engine.store,
+                        clock: clock.as_ref(),
+                        sink: sink.as_ref(),
+                        transport: &bridge,
+                        clipboard: &clipboard,
+                        launcher: &launcher,
+                        bridge_enabled,
+                    };
+                    let outcome = radar_desktop::handle_notification_prefill(
+                        &deps,
+                        &job_key,
+                        activation_token.as_deref(),
+                    );
+                    // Keep Radar closed in tray: update state silently without open()/activate().
+                    match outcome {
+                        radar_desktop::NotificationPrefillOutcome::NoOp { .. } => {}
+                        radar_desktop::NotificationPrefillOutcome::NoProposalOpenedBrowser {
+                            ..
+                        }
+                        | radar_desktop::NotificationPrefillOutcome::Dispatched { .. } => {
+                            ui_handle.update(|s: &mut AppState, _: &mut Tx| {
+                                s.reload_from_store();
+                            });
+                        }
+                        radar_desktop::NotificationPrefillOutcome::Failed {
+                            job_url,
+                            proposal_text,
+                            message,
+                            ..
+                        } => {
+                            ui_handle.update(move |s: &mut AppState, _: &mut Tx| {
+                                s.reload_from_store();
+                                s.push_toast_item(radar_desktop::ui::state::ToastItem {
+                                    message,
+                                    undo_job_id: None,
+                                    undo_proposal_id: None,
+                                    persistent: true,
+                                    copy_and_open: Some((proposal_text, job_url)),
+                                    open_templates_tab: false,
+                                    coverage_warning_platform: None,
+                                });
+                            });
+                        }
+                    }
+                });
+            }
+            radar_desktop::NotificationClickRoute::IgnoreUnknownAction { action } => {
+                tracing::warn!(
+                    action = %action,
+                    "ignoring unknown notification action"
+                );
+            }
+            radar_desktop::NotificationClickRoute::OpenWindow {
+                job_key,
+                view,
+                activation_token,
+            } => {
+                click_handle.update(move |s: &mut AppState, _: &mut Tx| {
+                    s.on_window_opened();
+                    s.open_from_notification(job_key.as_deref(), view.as_deref());
+                });
+                if let Some(tok) = activation_token {
+                    click_handle.activate(tok);
+                } else {
+                    click_handle.open();
+                }
+            }
+        }
+    });
+
+    let tray_app = handle.clone();
+    let tray_engine = prep.engine.clone();
+    let tray_rt_handle = deps.rt_handle.clone();
+    let initial_unread = prep.engine.store.unread_inbox_count().unwrap_or(0);
+    let initial_sync = prep.engine.store.get_sync_state().ok();
+    let initial_paused = initial_sync.as_ref().is_some_and(|s| s.alerts_paused);
+    let initial_mode = initial_sync
+        .as_ref()
+        .map(|s| s.monitoring_mode)
+        .unwrap_or(MonitoringMode::Radar);
+    let initial_scraper_paused = match initial_mode {
+        MonitoringMode::Local => initial_sync.as_ref().is_some_and(|s| s.local_paused),
+        _ => false,
+    };
+
+    let tray_spec = TraySpec::new(APP_ID, "Radar", tray_icon_rgba(initial_unread > 0))
+        .tooltip(match initial_unread {
+            0 => "Radar: monitoring".to_string(),
+            1 => "Radar: 1 unread job".to_string(),
+            n => format!("Radar: {n} unread jobs"),
+        })
+        .menu(radar_desktop::tray_menu(
+            initial_mode,
+            initial_scraper_paused,
+            initial_paused,
+        ));
+
+    match Tray::new(tray_spec, move |event| match event {
+        TrayEvent::Activate { token } => {
+            tray_app.update(|s: &mut AppState, _: &mut Tx| s.on_window_opened());
+            if let Some(tok) = token {
+                tray_app.activate(tok);
+            } else {
+                tray_app.open();
+            }
+        }
+        TrayEvent::Menu(id) => match id.as_str() {
+            "open" => {
+                tray_app.update(|s: &mut AppState, _: &mut Tx| s.on_window_opened());
+                tray_app.open();
+            }
+            "toggle-alerts" => {
+                if let Ok(sync) = tray_engine.store.get_sync_state() {
+                    let next = !sync.alerts_paused;
+                    let _ = tray_engine.set_alerts_paused(next);
+                    tray_app.update(move |s: &mut AppState, tx: &mut Tx| {
+                        s.alerts_paused = next;
+                        s.push_toast(
+                            if next {
+                                "Alerts muted from tray"
+                            } else {
+                                "Alerts enabled from tray"
+                            },
+                            None,
+                        );
+                        tx.request_poll();
+                    });
+                }
+            }
+            "toggle-scraper" => {
+                if let Ok(sync) = tray_engine.store.get_sync_state() {
+                    match sync.monitoring_mode {
+                        MonitoringMode::Local => {
+                            let next = !sync.local_paused;
+                            let _ = tray_engine.set_local_paused(next);
+                            tray_app.update(move |s: &mut AppState, tx: &mut Tx| {
+                                s.local_paused = next;
+                                s.push_toast(
+                                    if next {
+                                        "Local scraping paused from tray"
+                                    } else {
+                                        "Local scraping resumed from tray"
+                                    },
+                                    None,
+                                );
+                                tx.request_poll();
+                            });
+                        }
+                        MonitoringMode::Radar => {
+                            let next = !tray_engine
+                                .cached_server_health()
+                                .is_some_and(|h| h.config.global_paused);
+                            let eng_bg = tray_engine.clone();
+                            let tray_app_bg = tray_app.clone();
+                            tray_rt_handle.spawn(async move {
+                                match eng_bg.set_server_paused(next).await {
+                                    Ok(cfg) => {
+                                        let paused = cfg.global_paused;
+                                        tray_app_bg.update(move |s: &mut AppState, tx: &mut Tx| {
+                                            s.apply_tray_server_pause_result(next, Ok(paused));
+                                            tx.request_poll();
+                                        });
+                                    }
+                                    Err(err) => {
+                                        let err_msg = err.to_string();
+                                        tracing::warn!(
+                                            paused = next,
+                                            error = %err_msg,
+                                            "failed to toggle server scraping from tray"
+                                        );
+                                        tray_app_bg.update(move |s: &mut AppState, tx: &mut Tx| {
+                                            s.apply_tray_server_pause_result(next, Err(&err_msg));
+                                            tx.request_poll();
+                                        });
+                                    }
+                                }
+                            });
+                        }
+                    }
+                }
+            }
+            "quit" => {
+                tray_app.request_quit();
+            }
+            _ => {}
+        },
+        _ => {}
+    }) {
+        Ok(tray) => {
+            *tray_slot.lock().expect("tray slot mutex") = Some(tray);
+        }
+        Err(err) => {
+            eprintln!("radar-desktop: system tray unavailable: {err}");
+        }
+    }
 }
 
 /// Applies the embedded 256×256 PNG app icon for Windows (taskbar, Alt+Tab, titlebar),
@@ -102,8 +547,9 @@ fn main() {
     let mut init_state_cell: Option<AppState> = None;
     let mut rt_opt: Option<tokio::runtime::Runtime> = None;
     let mut shutdown_tx_opt: Option<watch::Sender<bool>> = None;
-    let mut live_engine_opt: Option<DesktopEngine> = None;
-    let mut bridge_server_opt: Option<radar_desktop::BridgeServer> = None;
+    let mut shutdown_rx_opt: Option<watch::Receiver<bool>> = None;
+    let mut startup_deps_opt: Option<Arc<StartupDeps>> = None;
+    let mut prepared_opt: Option<Arc<PreparedRuntime>> = None;
     let tray_slot: Arc<Mutex<Option<Tray>>> = Arc::new(Mutex::new(None));
 
     if !headless {
@@ -116,27 +562,6 @@ fn main() {
         let db_path = std::env::var("RADAR_DB_PATH")
             .map(PathBuf::from)
             .unwrap_or_else(|_| default_db_path());
-        let store = DesktopStore::open(&db_path).expect("failed to open local SQLite WAL database");
-        // Lazily expire overdue queued Prefill drafts on startup (#19).
-        let _ = store.expire_overdue_queued_drafts(chrono::Utc::now());
-        if let Ok(url) = std::env::var("RADAR_SERVER_URL")
-            && !url.trim().is_empty()
-        {
-            match radar_desktop::validate_server_url(&url) {
-                Ok(valid) => {
-                    if let Err(err) = store.set_server_base_url(&valid) {
-                        tracing::warn!(
-                            url = %valid,
-                            error = %err,
-                            "failed to persist RADAR_SERVER_URL"
-                        );
-                    }
-                }
-                Err(err) => {
-                    tracing::warn!(url = %url, error = %err, "ignoring invalid RADAR_SERVER_URL");
-                }
-            }
-        }
 
         let secrets = SecretStore::open_default();
         let (secret_store_ready, gemini_key_configured) = match secrets.has_gemini_api_key() {
@@ -145,123 +570,79 @@ fn main() {
         };
         let initial_proxy_creds = secrets.read_proxy_credentials().ok().flatten();
         let proxy_credentials_configured = initial_proxy_creds.is_some();
-
-        let moli_gate = PriorityGate::new();
-        let sync_snapshot = store.get_sync_state().ok();
-        let persisted_moli_cfg = sync_snapshot
-            .as_ref()
-            .map(|sync| sync.browser_fallback_config())
-            .unwrap_or_default();
-        let initial_proxy_cfg = sync_snapshot
-            .as_ref()
-            .map(|sync| sync.proxy_config(initial_proxy_creds))
-            .unwrap_or_default();
-        let (browser_fallback, moli_env_overrides) =
-            BrowserFallback::from_env_with_defaults(persisted_moli_cfg);
-        let browser_fallback = browser_fallback
-            .with_priority_gate(moli_gate.clone())
-            .with_proxy_config(initial_proxy_cfg.clone());
-        let transport = Arc::new(
-            WreqTransport::chrome_default_with_proxy(initial_proxy_cfg)
-                .unwrap_or_else(|err| {
-                    tracing::warn!(
-                        error = %err,
-                        "invalid persisted proxy config at startup; falling back to direct egress"
-                    );
-                    WreqTransport::chrome_default_with_proxy(ProxyConfig::direct())
-                        .expect("failed to init direct wreq transport")
-                })
-                .with_browser_fallback(Some(browser_fallback.clone())),
-        );
-        let clock = Arc::new(SystemClock);
-        let sink = Arc::new(RuneNotificationTraySink::new(Arc::clone(&tray_slot)));
-        let engine = DesktopEngine::new(store.clone(), transport.clone(), clock, sink)
-            .with_moli_gate(moli_gate)
-            .with_browser_fallback(Some(browser_fallback))
-            .with_moli_env_overrides(moli_env_overrides)
-            .with_wreq_transport(Arc::clone(&transport));
         let autostart = Arc::new(radar_desktop::SystemAutostart::default());
         let autostart_status = autostart.status();
-        let bridge_server = radar_desktop::BridgeServer::new(store.clone(), secrets.clone());
-        let bridge_cfg = store.get_ai_settings().unwrap_or_default();
+        let deps = Arc::new(StartupDeps {
+            rt_handle: rt.handle().clone(),
+            secrets,
+            secret_store_ready,
+            gemini_key_configured,
+            initial_proxy_creds,
+            proxy_credentials_configured,
+            autostart,
+            autostart_status,
+        });
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        let proposal_sync_gate = radar_desktop::ProposalSyncGate::default();
-        let (proposal_sync_tx, proposal_sync_rx) = tokio::sync::mpsc::unbounded_channel();
-        if bridge_cfg.bridge_enabled {
-            let bs = bridge_server.clone();
-            let brx = shutdown_rx.clone();
-            let port = bridge_cfg.bridge_port;
-            rt.spawn(async move {
-                match radar_desktop::BridgeServer::bind_loopback(
-                    std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
-                    port,
-                )
-                .await
-                {
-                    Ok(listener) => {
-                        if let Err(err) = bs.serve(listener, brx).await {
-                            tracing::warn!(error = %err, "loopback bridge stopped with error");
-                        }
-                    }
-                    Err(err) => {
-                        tracing::warn!(port, error = %err, "failed to bind loopback bridge");
-                    }
-                }
-            });
-        }
-        // Always spawn the coordinator so toggling auto-sync or bridge settings takes effect live.
-        let sync_engine = engine.clone();
-        let sync_bridge = bridge_server.clone();
-        let sync_gate = proposal_sync_gate.clone();
-        let sync_shutdown = shutdown_rx.clone();
-        rt.spawn(async move {
-            radar_desktop::run_proposal_sync_coordinator(
-                sync_engine,
-                sync_bridge,
-                sync_gate,
-                proposal_sync_rx,
-                sync_shutdown,
-            )
-            .await;
-        });
-        let coord_engine = engine.clone();
-        let coord_rx = shutdown_rx.clone();
-        rt.spawn(async move {
-            coord_engine.run_mode_coordinator(coord_rx).await;
-        });
-        #[cfg(target_os = "linux")]
-        {
-            let power_engine = engine.clone();
-            let power_rx = shutdown_rx.clone();
-            rt.spawn(async move {
-                radar_desktop::run_linux_sleep_wake_listener(power_engine, power_rx).await;
-            });
+
+        match open_or_quarantine_store(&db_path, chrono::Utc::now()) {
+            Ok(StartupDbOutcome::Ready(store)) => {
+                let prepared = Arc::new(prepare_live_runtime(store, &deps, &tray_slot));
+                let mut app_state = AppState::empty();
+                attach_runtime_to_state(&mut app_state, &prepared, &deps);
+                start_minimized = cli_start_minimized || app_state.start_minimized;
+                app_state.window_open = !start_minimized;
+                init_state_cell = Some(app_state);
+                prepared_opt = Some(prepared);
+            }
+            Ok(StartupDbOutcome::Quarantined {
+                db_path: corrupt_path,
+                reason,
+                quarantined_paths,
+                newest_auto_backup,
+            }) => {
+                tracing::error!(
+                    path = %corrupt_path.display(),
+                    reason = %reason,
+                    quarantined = ?quarantined_paths,
+                    "local database appears corrupted; quarantined files and awaiting user recovery"
+                );
+                // Always display the window when startup recovery is required.
+                start_minimized = false;
+                let mut app_state = AppState::empty();
+                app_state.tokio_handle = Some(deps.rt_handle.clone());
+                app_state.secret_store_ready = deps.secret_store_ready;
+                app_state.autostart = Arc::clone(&deps.autostart);
+                app_state.autostart_status = deps.autostart_status;
+                app_state.secrets = deps.secrets.clone();
+                app_state.gemini_key_configured = deps.gemini_key_configured;
+                app_state.proxy_credentials_configured = deps.proxy_credentials_configured;
+                app_state.clipboard = Arc::new(radar_desktop::SystemClipboard);
+                app_state.url_launcher = Arc::new(radar_desktop::SystemUrlLauncher);
+                app_state.window_open = true;
+                app_state.startup_recovery =
+                    Some(radar_desktop::ui::recovery::StartupRecoveryState {
+                        db_path: corrupt_path,
+                        error_reason: reason,
+                        quarantined_paths,
+                        newest_auto_backup,
+                        error_message: None,
+                        busy: false,
+                    });
+                init_state_cell = Some(app_state);
+            }
+            Err(err) => {
+                eprintln!(
+                    "radar-desktop: failed to open local database at {}: {err}",
+                    db_path.display()
+                );
+                rt.shutdown_timeout(std::time::Duration::from_secs(1));
+                std::process::exit(1);
+            }
         }
 
-        let mut app_state =
-            AppState::from_engine(engine.clone(), rt.handle().clone(), secret_store_ready);
-        app_state.autostart = autostart;
-        app_state.autostart_status = autostart_status;
-        start_minimized = cli_start_minimized || app_state.start_minimized;
-        app_state.window_open = !start_minimized;
-        app_state.secrets = secrets;
-        app_state.gemini_key_configured = gemini_key_configured;
-        app_state.proxy_credentials_configured = proxy_credentials_configured;
-        app_state.refresh_proxy_status();
-        app_state.clipboard = Arc::new(radar_desktop::SystemClipboard);
-        app_state.url_launcher = Arc::new(radar_desktop::SystemUrlLauncher);
-        app_state.bridge_dispatch = Some(Arc::new(bridge_server.clone()));
-        app_state.prefill_transport = Some(Arc::new(bridge_server.clone()));
-        app_state.auth_fetch_port = Some(Arc::new(bridge_server.clone()));
-        app_state.proposal_sync_gate = proposal_sync_gate;
-        app_state.proposal_sync_trigger = Some(proposal_sync_tx);
-        app_state.bridge_status = bridge_server.status();
-        app_state.bridge_server = Some(bridge_server.clone());
-        app_state.ai_http_transport = Some(transport);
-        init_state_cell = Some(app_state);
-        live_engine_opt = Some(engine);
-        bridge_server_opt = Some(bridge_server);
+        startup_deps_opt = Some(deps);
         shutdown_tx_opt = Some(shutdown_tx);
+        shutdown_rx_opt = Some(shutdown_rx);
         rt_opt = Some(rt);
     }
 
@@ -1033,12 +1414,85 @@ fn main() {
             }),
             ("settings-maintenance", |s: &mut AppState| {
                 s.seed_demo_data();
+                s.last_auto_backup_at = Some(chrono::Utc::now() - chrono::Duration::hours(3));
                 s.open_settings(SettingsTab::Maintenance);
             }),
             ("settings-maintenance-light", |s: &mut AppState| {
                 s.seed_demo_data();
                 s.theme_mode = ThemeMode::Light;
+                s.last_auto_backup_at = Some(chrono::Utc::now() - chrono::Duration::hours(3));
                 s.open_settings(SettingsTab::Maintenance);
+            }),
+            ("settings-maintenance-restore-dialog", |s: &mut AppState| {
+                s.seed_demo_data();
+                s.open_settings(SettingsTab::Maintenance);
+                s.pending_restore_backup = Some(radar_core::BackupValidationInfo {
+                    path: PathBuf::from(
+                        "/home/user/.local/share/radar/backups/radar-desktop-auto-20261229-010000Z.db",
+                    ),
+                    size_bytes: 2_458_624,
+                    user_version: radar_storage::CURRENT_DESKTOP_SCHEMA_VERSION,
+                    table_count: 19,
+                });
+            }),
+            ("startup-recovery", |s: &mut AppState| {
+                s.startup_recovery = Some(radar_desktop::ui::recovery::StartupRecoveryState {
+                    db_path: PathBuf::from("/home/user/.local/share/radar/desktop.db"),
+                    error_reason: "SQLITE_NOTADB: file is not a database".to_string(),
+                    quarantined_paths: vec![
+                        PathBuf::from(
+                            "/home/user/.local/share/radar/desktop.db.corrupt-20261229T013000Z",
+                        ),
+                        PathBuf::from(
+                            "/home/user/.local/share/radar/desktop.db-wal.corrupt-20261229T013000Z",
+                        ),
+                        PathBuf::from(
+                            "/home/user/.local/share/radar/desktop.db-shm.corrupt-20261229T013000Z",
+                        ),
+                    ],
+                    newest_auto_backup: Some(radar_core::BackupValidationInfo {
+                        path: PathBuf::from(
+                            "/home/user/.local/share/radar/backups/radar-desktop-auto-20261228-120000Z.db",
+                        ),
+                        size_bytes: 2_129_920,
+                        user_version: radar_storage::CURRENT_DESKTOP_SCHEMA_VERSION,
+                        table_count: 19,
+                    }),
+                    error_message: None,
+                    busy: false,
+                });
+            }),
+            ("startup-recovery-light", |s: &mut AppState| {
+                s.theme_mode = ThemeMode::Light;
+                s.startup_recovery = Some(radar_desktop::ui::recovery::StartupRecoveryState {
+                    db_path: PathBuf::from("/home/user/.local/share/radar/desktop.db"),
+                    error_reason: "PRAGMA quick_check(1) returned: *** in database main *** page 42: btreeInitPage() returns error code 11".to_string(),
+                    quarantined_paths: vec![
+                        PathBuf::from("/home/user/.local/share/radar/desktop.db.corrupt-20261229T013000Z"),
+                    ],
+                    newest_auto_backup: Some(radar_core::BackupValidationInfo {
+                        path: PathBuf::from("/home/user/.local/share/radar/backups/radar-desktop-auto-20261228-120000Z.db"),
+                        size_bytes: 2_129_920,
+                        user_version: radar_storage::CURRENT_DESKTOP_SCHEMA_VERSION,
+                        table_count: 19,
+                    }),
+                    error_message: None,
+                    busy: false,
+                });
+            }),
+            ("startup-recovery-empty", |s: &mut AppState| {
+                s.startup_recovery = Some(radar_desktop::ui::recovery::StartupRecoveryState {
+                    db_path: PathBuf::from("/home/user/.local/share/radar/desktop.db"),
+                    error_reason: "SQLITE_CORRUPT: database disk image is malformed".to_string(),
+                    quarantined_paths: vec![PathBuf::from(
+                        "/home/user/.local/share/radar/desktop.db.corrupt-20261229T013000Z",
+                    )],
+                    newest_auto_backup: None,
+                    error_message: Some(
+                        "Selected file is not a valid SQLite database.".to_string(),
+                    ),
+                    busy: false,
+                });
             }),
             ("template-editor", |s: &mut AppState| {
                 s.seed_demo_data();
@@ -1148,7 +1602,11 @@ fn main() {
         .keep_running()
         .release_gpu_when_closed()
         .release_gpu_when_minimized(std::time::Duration::from_secs(30))
-        .on_close(|s: &mut AppState, _| {
+        .on_close(|s: &mut AppState, tx: &mut Tx| {
+            if s.startup_recovery.is_some() {
+                tx.quit();
+                return;
+            }
             s.on_window_closed();
             tracing::info!("window closed to tray; GPU context released");
         })
@@ -1168,289 +1626,61 @@ fn main() {
                 h.open();
             }));
         });
-        if let Some(engine) = &live_engine_opt {
-            let ui_handle = handle.clone();
-            engine.set_ui_wake(Arc::new(move || {
-                ui_handle.update(|s: &mut AppState, _: &mut Tx| {
-                    s.on_engine_wake();
-                });
-            }));
-        }
 
-        let click_handle = handle.clone();
-        let click_engine = live_engine_opt.clone();
-        let click_bridge = bridge_server_opt.clone();
-        let click_rt_handle = rt_opt.as_ref().map(|r| r.handle().clone());
-        rune_notify::on_click(move |click: Click| {
-            let default_click_action = click_engine
-                .as_ref()
-                .map(|e| e.notification_preferences().default_click_action)
-                .unwrap_or(radar_core::NotificationClickAction::OpenWindow);
-            let route = radar_desktop::classify_notification_click_with_action(
-                click.action(),
-                click.get("job_key"),
-                click.get("view"),
-                click.get("external_url"),
-                click.get("job_url"),
-                click.activation_token(),
-                default_click_action,
-            );
-            match route {
-                radar_desktop::NotificationClickRoute::OpenExternalUrl {
-                    url,
-                    activation_token,
-                } => {
-                    let launcher = radar_desktop::SystemUrlLauncher;
-                    if let Err(err) = radar_desktop::UrlLauncher::open_url_with_token(
-                        &launcher,
-                        &url,
-                        activation_token.as_deref(),
-                    ) {
-                        tracing::warn!(url = %url, error = %err, "failed to open notification URL");
-                    }
-                }
-                radar_desktop::NotificationClickRoute::Prefill {
-                    job_key,
-                    activation_token,
-                } => {
-                    let (Some(engine), Some(bridge), Some(rt_handle)) = (
-                        click_engine.clone(),
-                        click_bridge.clone(),
-                        click_rt_handle.clone(),
-                    ) else {
-                        tracing::warn!(
-                            job_key = %job_key,
-                            "cannot run Prefill notification action without live engine/bridge"
-                        );
-                        return;
-                    };
-                    let ui_handle = click_handle.clone();
-                    rt_handle.spawn_blocking(move || {
-                        let clock = engine.clock();
-                        let sink = engine.sink();
-                        let clipboard = radar_desktop::SystemClipboard;
-                        let launcher = radar_desktop::SystemUrlLauncher;
-                        let bridge_enabled = engine
-                            .store
-                            .get_ai_settings()
-                            .map(|cfg| cfg.bridge_enabled)
-                            .unwrap_or(true);
-                        let deps = radar_desktop::NotificationPrefillDeps {
-                            store: &engine.store,
-                            clock: clock.as_ref(),
-                            sink: sink.as_ref(),
-                            transport: &bridge,
-                            clipboard: &clipboard,
-                            launcher: &launcher,
-                            bridge_enabled,
-                        };
-                        let outcome = radar_desktop::handle_notification_prefill(
-                            &deps,
-                            &job_key,
-                            activation_token.as_deref(),
-                        );
-                        // Keep Radar closed in tray: update state silently without open()/activate().
-                        match outcome {
-                            radar_desktop::NotificationPrefillOutcome::NoOp { .. } => {}
-                            radar_desktop::NotificationPrefillOutcome::NoProposalOpenedBrowser {
-                                ..
-                            }
-                            | radar_desktop::NotificationPrefillOutcome::Dispatched { .. } => {
-                                ui_handle.update(|s: &mut AppState, _: &mut Tx| {
-                                    s.reload_from_store();
-                                });
-                            }
-                            radar_desktop::NotificationPrefillOutcome::Failed {
-                                job_url,
-                                proposal_text,
-                                message,
-                                ..
-                            } => {
-                                ui_handle.update(move |s: &mut AppState, _: &mut Tx| {
-                                    s.reload_from_store();
-                                    s.push_toast_item(radar_desktop::ui::state::ToastItem {
-                                        message,
-                                        undo_job_id: None,
-                                        undo_proposal_id: None,
-                                        persistent: true,
-                                        copy_and_open: Some((proposal_text, job_url)),
-                                        open_templates_tab: false,
-                                        coverage_warning_platform: None,
-                                    });
-                                });
-                            }
+        if let (Some(prepared), Some(deps), Some(shutdown_rx)) = (
+            prepared_opt.as_ref(),
+            startup_deps_opt.as_ref(),
+            shutdown_rx_opt.as_ref(),
+        ) {
+            start_background_services(prepared, &handle, deps, &tray_slot, shutdown_rx);
+        } else if let (Some(deps), Some(shutdown_rx)) =
+            (startup_deps_opt.clone(), shutdown_rx_opt.clone())
+        {
+            // Defer BridgeServer, run_mode_coordinator, proposal sync, notifications, and tray
+            // until the user completes the startup recovery dialog (#84).
+            let wake_handle = handle.clone();
+            let finish_handle = handle.clone();
+            let finish_tray = Arc::clone(&tray_slot);
+            let started_once = Arc::new(Mutex::new(false));
+            let finish_cb: Arc<dyn Fn(DesktopStore, String) + Send + Sync> =
+                Arc::new(move |store: DesktopStore, summary_msg: String| {
+                    {
+                        let mut started = started_once.lock().expect("recovery start mutex");
+                        if *started {
+                            return;
                         }
-                    });
-                }
-                radar_desktop::NotificationClickRoute::IgnoreUnknownAction { action } => {
-                    tracing::warn!(
-                        action = %action,
-                        "ignoring unknown notification action"
+                        *started = true;
+                    }
+                    let prepared = Arc::new(prepare_live_runtime(store, &deps, &finish_tray));
+                    start_background_services(
+                        &prepared,
+                        &finish_handle,
+                        &deps,
+                        &finish_tray,
+                        &shutdown_rx,
                     );
-                }
-                radar_desktop::NotificationClickRoute::OpenWindow {
-                    job_key,
-                    view,
-                    activation_token,
-                } => {
-                    click_handle.update(move |s: &mut AppState, _: &mut Tx| {
-                        s.on_window_opened();
-                        s.open_from_notification(job_key.as_deref(), view.as_deref());
+                    let deps_ui = Arc::clone(&deps);
+                    let prep_ui = Arc::clone(&prepared);
+                    finish_handle.update(move |s: &mut AppState, tx: &mut Tx| {
+                        attach_runtime_to_state(s, &prep_ui, &deps_ui);
+                        s.startup_recovery = None;
+                        s.recovery_complete_cb = None;
+                        s.recovery_ui_wake = None;
+                        s.push_toast(summary_msg, None);
+                        tx.set_color_scheme(theme_mode_to_color_scheme(s.theme_mode));
+                        tx.request_poll();
                     });
-                    if let Some(tok) = activation_token {
-                        click_handle.activate(tok);
-                    } else {
-                        click_handle.open();
-                    }
-                }
-            }
-        });
-
-        let tray_app = handle.clone();
-        let tray_engine = live_engine_opt.clone();
-        let tray_rt_handle = rt_opt.as_ref().map(|r| r.handle().clone());
-        let initial_unread = live_engine_opt
-            .as_ref()
-            .and_then(|e| e.store.unread_inbox_count().ok())
-            .unwrap_or(0);
-        let initial_sync = live_engine_opt
-            .as_ref()
-            .and_then(|e| e.store.get_sync_state().ok());
-        let initial_paused = initial_sync.as_ref().is_some_and(|s| s.alerts_paused);
-        let initial_mode = initial_sync
-            .as_ref()
-            .map(|s| s.monitoring_mode)
-            .unwrap_or(MonitoringMode::Radar);
-        let initial_scraper_paused = match initial_mode {
-            MonitoringMode::Local => initial_sync.as_ref().is_some_and(|s| s.local_paused),
-            _ => false,
-        };
-
-        let tray_spec = TraySpec::new(APP_ID, "Radar", tray_icon_rgba(initial_unread > 0))
-            .tooltip(match initial_unread {
-                0 => "Radar: monitoring".to_string(),
-                1 => "Radar: 1 unread job".to_string(),
-                n => format!("Radar: {n} unread jobs"),
-            })
-            .menu(radar_desktop::tray_menu(
-                initial_mode,
-                initial_scraper_paused,
-                initial_paused,
-            ));
-
-        match Tray::new(tray_spec, move |event| match event {
-            TrayEvent::Activate { token } => {
-                tray_app.update(|s: &mut AppState, _: &mut Tx| s.on_window_opened());
-                if let Some(tok) = token {
-                    tray_app.activate(tok);
-                } else {
-                    tray_app.open();
-                }
-            }
-            TrayEvent::Menu(id) => match id.as_str() {
-                "open" => {
-                    tray_app.update(|s: &mut AppState, _: &mut Tx| s.on_window_opened());
-                    tray_app.open();
-                }
-                "toggle-alerts" => {
-                    if let Some(eng) = &tray_engine
-                        && let Ok(sync) = eng.store.get_sync_state()
-                    {
-                        let next = !sync.alerts_paused;
-                        let _ = eng.set_alerts_paused(next);
-                        tray_app.update(move |s: &mut AppState, tx: &mut Tx| {
-                            s.alerts_paused = next;
-                            s.push_toast(
-                                if next {
-                                    "Alerts muted from tray"
-                                } else {
-                                    "Alerts enabled from tray"
-                                },
-                                None,
-                            );
-                            tx.request_poll();
-                        });
-                    }
-                }
-                "toggle-scraper" => {
-                    if let Some(eng) = &tray_engine
-                        && let Ok(sync) = eng.store.get_sync_state()
-                    {
-                        match sync.monitoring_mode {
-                            MonitoringMode::Local => {
-                                let next = !sync.local_paused;
-                                let _ = eng.set_local_paused(next);
-                                tray_app.update(move |s: &mut AppState, tx: &mut Tx| {
-                                    s.local_paused = next;
-                                    s.push_toast(
-                                        if next {
-                                            "Local scraping paused from tray"
-                                        } else {
-                                            "Local scraping resumed from tray"
-                                        },
-                                        None,
-                                    );
-                                    tx.request_poll();
-                                });
-                            }
-                            MonitoringMode::Radar => {
-                                let next = !eng
-                                    .cached_server_health()
-                                    .is_some_and(|h| h.config.global_paused);
-                                let eng_bg = eng.clone();
-                                let tray_app_bg = tray_app.clone();
-                                if let Some(handle) = &tray_rt_handle {
-                                    handle.spawn(async move {
-                                        match eng_bg.set_server_paused(next).await {
-                                            Ok(cfg) => {
-                                                let paused = cfg.global_paused;
-                                                tray_app_bg.update(
-                                                    move |s: &mut AppState, tx: &mut Tx| {
-                                                        s.apply_tray_server_pause_result(
-                                                            next,
-                                                            Ok(paused),
-                                                        );
-                                                        tx.request_poll();
-                                                    },
-                                                );
-                                            }
-                                            Err(err) => {
-                                                let err_msg = err.to_string();
-                                                tracing::warn!(
-                                                    paused = next,
-                                                    error = %err_msg,
-                                                    "failed to toggle server scraping from tray"
-                                                );
-                                                tray_app_bg.update(
-                                                    move |s: &mut AppState, tx: &mut Tx| {
-                                                        s.apply_tray_server_pause_result(
-                                                            next,
-                                                            Err(&err_msg),
-                                                        );
-                                                        tx.request_poll();
-                                                    },
-                                                );
-                                            }
-                                        }
-                                    });
-                                }
-                            }
-                        }
-                    }
-                }
-                "quit" => {
-                    tray_app.request_quit();
-                }
-                _ => {}
-            },
-            _ => {}
-        }) {
-            Ok(tray) => {
-                *tray_slot.lock().expect("tray slot mutex") = Some(tray);
-            }
-            Err(err) => {
-                eprintln!("radar-desktop: system tray unavailable: {err}");
-            }
+                });
+            let wake_cb: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+                wake_handle.update(|s: &mut AppState, tx: &mut Tx| {
+                    s.drain_storage_async_results();
+                    tx.request_poll();
+                });
+            });
+            handle.update(move |s: &mut AppState, _: &mut Tx| {
+                s.recovery_complete_cb = Some(finish_cb);
+                s.recovery_ui_wake = Some(wake_cb);
+            });
         }
     }
 

@@ -15,6 +15,7 @@ use crate::ui::prefill::{
     OfferEstimateAsyncResult, PrefillAlreadyAppliedDialog, PrefillAsyncResult,
     PrefillOverwriteDialog, PrefillPreviewState,
 };
+use crate::ui::recovery::StartupRecoveryState;
 use crate::ui::scoring_actions::ScoringAsyncResult;
 use crate::ui::settings_templates::{DefaultTemplateEditorState, PersonaEditorState};
 use crate::ui::unsaved::{
@@ -23,9 +24,10 @@ use crate::ui::unsaved::{
 };
 use chrono::{DateTime, Duration, Utc};
 use radar_core::{
-    AiSettings, ApplyAuditEntry, ApplyDecisionRecord, ApplyPolicy, AutoVacuumMode, BridgeTarget,
-    BrowserFallback, BrowserFallbackConfig, BrowserFallbackEnvOverrides, BrowserFallbackStatus,
-    CleanupPreview, CoverageWarning, DEFAULT_CLARIFYING_TEMPLATE_BODY,
+    AiSettings, ApplyAuditEntry, ApplyDecisionRecord, ApplyPolicy, AutoVacuumMode, BackupCadence,
+    BackupResult, BackupValidationInfo, BridgeTarget, BrowserFallback, BrowserFallbackConfig,
+    BrowserFallbackEnvOverrides, BrowserFallbackStatus, CleanupPreview, CoverageWarning,
+    DEFAULT_AUTO_BACKUP_ENABLED, DEFAULT_BACKUP_RETENTION_COUNT, DEFAULT_CLARIFYING_TEMPLATE_BODY,
     DEFAULT_CLARIFYING_TEMPLATE_NAME, DEFAULT_CLEANUP_CUTOFF_DAYS,
     DEFAULT_GEMINI_DECISION_MODEL_ID, DEFAULT_GEMINI_MODEL_ID, DEFAULT_MOLI_PATH,
     DEFAULT_MOLI_PROCESS_TIMEOUT_SECS, DEFAULT_MOLI_READINESS_TIMEOUT_SECS,
@@ -41,20 +43,22 @@ use radar_core::{
     PlatformHealth, PrefillPricingConfig, ProjectType, ProjectTypeFilter, PromptTemplate,
     ProposalDraft, ProposalOrigin, ProposalOutcome, ProposalRecord, ProposalStatus,
     ProposalSyncAuthStatus, ProposalSyncState, ProxyConfig, ProxyCredentials, ProxyMode,
-    QuietHoursConfig, ScoreTier, ScrapedJob, ServerConfig, ServerHealthSnapshot, SettingsExport,
-    SettingsImportMode, SettingsImportPreview, SystemPrompt, ThemeMode, TrackedCheckResponse,
-    TrackedEvent, TrackedJob, TrackedSnapshot, TrackingState, check_tracking_manual_cooldown,
-    clamp_moli_timeouts, clamp_ui_zoom, dry_run_profile, evaluate_compiled_profiles,
-    is_within_cairo_window, normalize_moli_path, render_sanitized_health_report_json,
-    strip_proxy_credentials, validate_cleanup_cutoff_days, validate_hhmm_pair,
-    validate_moli_timeouts, validate_notification_batch_threshold, validate_proxy_url,
+    QuietHoursConfig, RestoreResult, ScoreTier, ScrapedJob, ServerConfig, ServerHealthSnapshot,
+    SettingsExport, SettingsImportMode, SettingsImportPreview, SystemPrompt, ThemeMode,
+    TrackedCheckResponse, TrackedEvent, TrackedJob, TrackedSnapshot, TrackingState,
+    check_tracking_manual_cooldown, clamp_moli_timeouts, clamp_ui_zoom, dry_run_profile,
+    evaluate_compiled_profiles, is_within_cairo_window, normalize_moli_path,
+    render_sanitized_health_report_json, strip_proxy_credentials, validate_backup_retention_count,
+    validate_cleanup_cutoff_days, validate_hhmm_pair, validate_moli_timeouts,
+    validate_notification_batch_threshold, validate_proxy_url,
     validate_tracked_event_retention_days, validate_ui_zoom,
 };
 use radar_storage::{
     AnalyticsQuery, AnalyticsReport, AnalyticsScope, AnalyticsTimeRange, AnalyticsTimezone,
-    JobListFilter, PlatformPreference, PostingTimeMode, ProfilePipelineRow, TrendMode,
-    build_analytics_report_in_memory, build_search_text_norm, normalize_note, parse_search_query,
-    parse_settings_import_json,
+    DesktopStore, JobListFilter, PlatformPreference, PostingTimeMode, ProfilePipelineRow,
+    SyncState, TrendMode, build_analytics_report_in_memory, build_search_text_norm,
+    default_backup_dir_for_db, normalize_note, parse_search_query, parse_settings_import_json,
+    restore_backup_into_path, validate_desktop_backup,
 };
 use rune::{TextEdit, Tx, WakeKey};
 use rune_kit::shell::PaneState;
@@ -540,7 +544,7 @@ impl SettingsTab {
                 "network headless browser fallback moli binary path timeout readiness process outbound proxy http https pac socks5 socks direct system custom bypass"
             }
             SettingsTab::Maintenance => {
-                "maintenance sqlite wal status auto vacuum system keyring credential keychain secret store settings transfer json export import desktop backup server backup cleanup window presets custom days automatic history prune schedule daily weekly tracked-event retention days job history cleanup"
+                "maintenance sqlite wal status auto vacuum system keyring credential keychain secret store settings transfer json export import desktop backup server backup automatic backup schedule daily weekly retention snapshot directory folder restore recovery quarantine corrupt cleanup window presets custom days automatic history prune tracked-event retention days job history cleanup"
             }
         };
         haystack.contains(&q)
@@ -960,6 +964,20 @@ pub struct AppState {
     pub pending_cleanup_preview: Option<CleanupPreview>,
     pub desktop_backup_in_flight: bool,
     pub server_backup_in_flight: bool,
+    pub auto_backup_enabled: bool,
+    pub backup_cadence: BackupCadence,
+    pub backup_retention_count: u32,
+    pub backup_retention_input: TextEdit,
+    pub backup_retention_error: Option<String>,
+    pub backup_dir: String,
+    pub effective_backup_dir_display: String,
+    pub last_auto_backup_at: Option<DateTime<Utc>>,
+    pub auto_backup_in_flight: bool,
+    pub restore_in_flight: bool,
+    pub pending_restore_backup: Option<BackupValidationInfo>,
+    pub startup_recovery: Option<StartupRecoveryState>,
+    pub recovery_complete_cb: Option<Arc<dyn Fn(DesktopStore, String) + Send + Sync>>,
+    pub recovery_ui_wake: Option<Arc<dyn Fn() + Send + Sync>>,
     pub file_dialog: Arc<dyn FileDialogPort>,
     storage_async_results: Arc<Mutex<Vec<StorageAsyncEvent>>>,
 
@@ -1056,6 +1074,11 @@ pub(crate) enum StorageAsyncEvent {
     ImportFileLoaded(Box<Result<Option<(SettingsExport, SettingsImportPreview)>, String>>),
     DesktopBackupFinished(Result<(std::path::PathBuf, u64), String>),
     ServerBackupFinished(Result<(std::path::PathBuf, u64), String>),
+    AutoBackupFinished(Result<BackupResult, String>),
+    BackupDirPicked(Result<Option<std::path::PathBuf>, String>),
+    RestoreFileValidated(Result<Option<BackupValidationInfo>, String>),
+    RestoreFinished(Result<RestoreResult, String>),
+    RecoveryFailed(String),
     AutostartUpdated(Result<AutostartStatus, String>),
     RetentionUpdated {
         days: u32,
@@ -1344,6 +1367,20 @@ impl AppState {
             pending_cleanup_preview: None,
             desktop_backup_in_flight: false,
             server_backup_in_flight: false,
+            auto_backup_enabled: DEFAULT_AUTO_BACKUP_ENABLED,
+            backup_cadence: BackupCadence::Daily,
+            backup_retention_count: DEFAULT_BACKUP_RETENTION_COUNT,
+            backup_retention_input: TextEdit::new(DEFAULT_BACKUP_RETENTION_COUNT.to_string()),
+            backup_retention_error: None,
+            backup_dir: String::new(),
+            effective_backup_dir_display: "backups/ (next to desktop.db)".to_string(),
+            last_auto_backup_at: None,
+            auto_backup_in_flight: false,
+            restore_in_flight: false,
+            pending_restore_backup: None,
+            startup_recovery: None,
+            recovery_complete_cb: None,
+            recovery_ui_wake: None,
             file_dialog: Arc::new(SystemFileDialog),
             storage_async_results: Arc::new(Mutex::new(Vec::new())),
             ui_zoom: DEFAULT_UI_ZOOM,
@@ -2260,6 +2297,7 @@ impl AppState {
         if (load_config || load_jobs)
             && let Ok(sync) = engine.store.get_sync_state()
         {
+            self.sync_backup_settings_from_store(&sync, engine.store.db_path());
             self.monitoring_mode = sync.monitoring_mode;
             self.last_synced_seq_id = sync.last_synced_seq_id;
             self.alerts_paused = sync.alerts_paused;
@@ -2533,6 +2571,8 @@ impl AppState {
             || self.unsaved_dialog.is_some()
             || self.pending_settings_import.is_some()
             || self.pending_cleanup_preview.is_some()
+            || self.pending_restore_backup.is_some()
+            || self.startup_recovery.is_some()
     }
 
     /// Returns `true` when single-key reading shortcuts (`J`, `K`, `B`, `O`, `A`, `T`)
@@ -2564,6 +2604,10 @@ impl AppState {
             self.cancel_unsaved_dialog();
             return true;
         }
+        // Startup recovery dialog is mandatory until the user restores or starts fresh (#84).
+        if self.startup_recovery.is_some() {
+            return true;
+        }
         if self.confirm_delete_system_prompt.take().is_some()
             || self.confirm_delete_prompt_template.take().is_some()
             || self.confirm_delete_default_template.take().is_some()
@@ -2584,6 +2628,7 @@ impl AppState {
         }
         if self.pending_settings_import.take().is_some()
             || self.pending_cleanup_preview.take().is_some()
+            || self.pending_restore_backup.take().is_some()
         {
             return true;
         }
@@ -5434,6 +5479,357 @@ impl AppState {
         );
     }
 
+    // --- Scheduled automatic backups, in-app restore, and startup recovery (#84) ---
+
+    pub(crate) fn sync_backup_settings_from_store(
+        &mut self,
+        sync: &SyncState,
+        db_path: &std::path::Path,
+    ) {
+        self.auto_backup_enabled = sync.auto_backup_enabled;
+        self.backup_cadence = sync.backup_cadence;
+        self.backup_retention_count = sync.backup_retention_count;
+        if !self.backup_retention_input.focused && self.backup_retention_error.is_none() {
+            self.backup_retention_input = TextEdit::new(sync.backup_retention_count.to_string());
+        }
+        self.backup_dir = sync.backup_dir.clone();
+        self.effective_backup_dir_display =
+            sync.effective_backup_dir(db_path).display().to_string();
+        self.last_auto_backup_at = sync.last_auto_backup_at;
+    }
+
+    pub fn set_auto_backup_enabled(&mut self, enabled: bool) {
+        if self.auto_backup_enabled == enabled {
+            return;
+        }
+        self.auto_backup_enabled = enabled;
+        if let Some(eng) = &self.engine {
+            if let Err(err) = eng.store.set_auto_backup_enabled(enabled) {
+                self.push_toast(format!("Failed to update backup setting: {err}"), None);
+                return;
+            }
+            eng.notify_local_config();
+        }
+        self.push_toast(
+            if enabled {
+                "Automatic backups enabled"
+            } else {
+                "Automatic backups disabled"
+            },
+            None,
+        );
+    }
+
+    pub fn set_backup_cadence(&mut self, cadence: BackupCadence) {
+        if self.backup_cadence == cadence {
+            return;
+        }
+        self.backup_cadence = cadence;
+        if let Some(eng) = &self.engine {
+            if let Err(err) = eng.store.set_backup_cadence(cadence) {
+                self.push_toast(format!("Failed to update backup schedule: {err}"), None);
+                return;
+            }
+            eng.notify_local_config();
+        }
+        self.push_toast(
+            format!("Backup schedule set to {}", cadence.display_name()),
+            None,
+        );
+    }
+
+    pub fn save_backup_retention_input(&mut self) {
+        let parsed = self.backup_retention_input.text.trim().parse::<u32>();
+        let count = match parsed
+            .map_err(|_| ())
+            .and_then(|n| validate_backup_retention_count(n).map_err(|_| ()))
+        {
+            Ok(n) => n,
+            Err(()) => {
+                let err = "Backup retention count must be between 1 and 100 snapshots.".to_string();
+                self.backup_retention_error = Some(err.clone());
+                self.push_toast(err, None);
+                return;
+            }
+        };
+        self.backup_retention_count = count;
+        self.backup_retention_input = TextEdit::new(count.to_string());
+        self.backup_retention_error = None;
+        if let Some(eng) = &self.engine {
+            if let Err(err) = eng.store.set_backup_retention_count(count) {
+                self.push_toast(format!("Failed to save backup retention: {err}"), None);
+                return;
+            }
+            eng.notify_local_config();
+        }
+        self.push_toast(format!("Backup retention set to {count} snapshots"), None);
+    }
+
+    pub fn request_choose_backup_dir(&mut self) {
+        let Some(engine) = self.engine.clone() else {
+            self.push_toast("Backup directory requires a local database.", None);
+            return;
+        };
+        let dialog = Arc::clone(&self.file_dialog);
+        let slot = Arc::clone(&self.storage_async_results);
+        self.spawn_blocking_work("radar-backup-dir", move || {
+            let picked = dialog.pick_folder("Choose automatic backup folder");
+            slot.lock()
+                .expect("storage async mutex")
+                .push(StorageAsyncEvent::BackupDirPicked(picked));
+            engine.notify_ui_domains(UiDirty::CONFIG);
+        });
+    }
+
+    pub fn reset_backup_dir(&mut self) {
+        self.backup_dir.clear();
+        if let Some(eng) = &self.engine {
+            if let Err(err) = eng.store.set_backup_dir("") {
+                self.push_toast(format!("Failed to reset backup folder: {err}"), None);
+                return;
+            }
+            self.effective_backup_dir_display = default_backup_dir_for_db(eng.store.db_path())
+                .display()
+                .to_string();
+            eng.notify_local_config();
+        } else {
+            self.effective_backup_dir_display = "backups/ (next to desktop.db)".to_string();
+        }
+        self.push_toast("Backup folder reset to default", None);
+    }
+
+    pub fn request_run_auto_backup_now(&mut self) {
+        if self.auto_backup_in_flight {
+            return;
+        }
+        let Some(engine) = self.engine.clone() else {
+            self.push_toast("Automatic backup requires a local database.", None);
+            return;
+        };
+        let slot = Arc::clone(&self.storage_async_results);
+        self.auto_backup_in_flight = true;
+        self.spawn_blocking_work("radar-auto-backup-now", move || {
+            let res = engine
+                .store
+                .create_auto_backup_at(Utc::now())
+                .map_err(|e| e.to_string());
+            slot.lock()
+                .expect("storage async mutex")
+                .push(StorageAsyncEvent::AutoBackupFinished(res));
+            engine.notify_ui_domains(UiDirty::CONFIG);
+        });
+    }
+
+    pub fn request_restore_backup(&mut self) {
+        if self.restore_in_flight {
+            return;
+        }
+        let Some(engine) = self.engine.clone() else {
+            self.push_toast("Backup restore requires a local database.", None);
+            return;
+        };
+        let dialog = Arc::clone(&self.file_dialog);
+        let slot = Arc::clone(&self.storage_async_results);
+        self.spawn_blocking_work("radar-restore-pick", move || {
+            let picked =
+                dialog.pick_open_file("Select Radar desktop backup", "SQLite database", "db");
+            let ev = match picked {
+                Ok(None) => StorageAsyncEvent::RestoreFileValidated(Ok(None)),
+                Err(err) => StorageAsyncEvent::RestoreFileValidated(Err(err)),
+                Ok(Some(path)) => match validate_desktop_backup(&path) {
+                    Ok(info) => StorageAsyncEvent::RestoreFileValidated(Ok(Some(info))),
+                    Err(err) => StorageAsyncEvent::RestoreFileValidated(Err(err.to_string())),
+                },
+            };
+            slot.lock().expect("storage async mutex").push(ev);
+            engine.notify_ui_domains(UiDirty::HEALTH);
+        });
+    }
+
+    pub fn cancel_restore_backup(&mut self) {
+        self.pending_restore_backup = None;
+    }
+
+    pub fn confirm_restore_backup_now(&mut self) {
+        let Some(info) = self.pending_restore_backup.take() else {
+            return;
+        };
+        if self.restore_in_flight {
+            return;
+        }
+        let Some(engine) = self.engine.clone() else {
+            self.push_toast("Backup restore requires a local database.", None);
+            return;
+        };
+        let slot = Arc::clone(&self.storage_async_results);
+        self.restore_in_flight = true;
+        self.spawn_blocking_work("radar-restore-apply", move || {
+            let res = engine
+                .store
+                .restore_from_backup(&info.path)
+                .map_err(|e| e.to_string())
+                .and_then(|restored| {
+                    engine.reset_after_restore()?;
+                    Ok(restored)
+                });
+            slot.lock()
+                .expect("storage async mutex")
+                .push(StorageAsyncEvent::RestoreFinished(res));
+            engine.notify_ui_domains(UiDirty::ALL);
+        });
+    }
+
+    fn finish_recovery_with_backup(&mut self, backup_path: std::path::PathBuf) {
+        let Some(rec) = self.startup_recovery.as_mut() else {
+            return;
+        };
+        if rec.busy {
+            return;
+        }
+        rec.busy = true;
+        rec.error_message = None;
+        let db_path = rec.db_path.clone();
+        let slot = Arc::clone(&self.storage_async_results);
+        let complete_cb = self.recovery_complete_cb.clone();
+        let wake_cb = self.recovery_ui_wake.clone();
+        self.spawn_blocking_work("radar-recovery-restore", move || {
+            let outcome = restore_backup_into_path(&backup_path, &db_path)
+                .and_then(|_| DesktopStore::open(&db_path));
+            match outcome {
+                Ok(store) => {
+                    let name = backup_path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| backup_path.display().to_string());
+                    let msg =
+                        format!("Database restored from {name}. Damaged files were preserved.");
+                    if let Some(cb) = complete_cb {
+                        cb(store, msg);
+                    }
+                }
+                Err(err) => {
+                    slot.lock()
+                        .expect("storage async mutex")
+                        .push(StorageAsyncEvent::RecoveryFailed(err.to_string()));
+                    if let Some(wake) = wake_cb {
+                        wake();
+                    }
+                }
+            }
+        });
+    }
+
+    pub fn trigger_recovery_restore_latest(&mut self) {
+        let Some(path) = self
+            .startup_recovery
+            .as_ref()
+            .and_then(|r| r.newest_auto_backup.as_ref())
+            .map(|b| b.path.clone())
+        else {
+            return;
+        };
+        self.finish_recovery_with_backup(path);
+    }
+
+    pub fn trigger_recovery_pick_file(&mut self) {
+        let Some(rec) = self.startup_recovery.as_mut() else {
+            return;
+        };
+        if rec.busy {
+            return;
+        }
+        rec.busy = true;
+        rec.error_message = None;
+        let db_path = rec.db_path.clone();
+        let dialog = Arc::clone(&self.file_dialog);
+        let slot = Arc::clone(&self.storage_async_results);
+        let complete_cb = self.recovery_complete_cb.clone();
+        let wake_cb = self.recovery_ui_wake.clone();
+        self.spawn_blocking_work("radar-recovery-pick", move || {
+            let picked =
+                dialog.pick_open_file("Select Radar desktop backup", "SQLite database", "db");
+            match picked {
+                Ok(None) => {
+                    // Clear busy flag by posting empty error cleared below? Use RecoveryFailed("")?
+                    // Better: dedicated reset via empty message sentinel handled cleanly.
+                    slot.lock()
+                        .expect("storage async mutex")
+                        .push(StorageAsyncEvent::RecoveryFailed(String::new()));
+                    if let Some(wake) = wake_cb {
+                        wake();
+                    }
+                }
+                Err(err) => {
+                    slot.lock()
+                        .expect("storage async mutex")
+                        .push(StorageAsyncEvent::RecoveryFailed(err));
+                    if let Some(wake) = wake_cb {
+                        wake();
+                    }
+                }
+                Ok(Some(path)) => match restore_backup_into_path(&path, &db_path)
+                    .and_then(|_| DesktopStore::open(&db_path))
+                {
+                    Ok(store) => {
+                        let name = path
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| path.display().to_string());
+                        let msg =
+                            format!("Database restored from {name}. Damaged files were preserved.");
+                        if let Some(cb) = complete_cb {
+                            cb(store, msg);
+                        }
+                    }
+                    Err(err) => {
+                        slot.lock()
+                            .expect("storage async mutex")
+                            .push(StorageAsyncEvent::RecoveryFailed(err.to_string()));
+                        if let Some(wake) = wake_cb {
+                            wake();
+                        }
+                    }
+                },
+            }
+        });
+    }
+
+    pub fn trigger_recovery_start_fresh(&mut self) {
+        let Some(rec) = self.startup_recovery.as_mut() else {
+            return;
+        };
+        if rec.busy {
+            return;
+        }
+        rec.busy = true;
+        rec.error_message = None;
+        let db_path = rec.db_path.clone();
+        let slot = Arc::clone(&self.storage_async_results);
+        let complete_cb = self.recovery_complete_cb.clone();
+        let wake_cb = self.recovery_ui_wake.clone();
+        self.spawn_blocking_work("radar-recovery-fresh", move || {
+            match DesktopStore::open(&db_path) {
+                Ok(store) => {
+                    if let Some(cb) = complete_cb {
+                        cb(
+                            store,
+                            "Started with a fresh database. Damaged files were preserved."
+                                .to_string(),
+                        );
+                    }
+                }
+                Err(err) => {
+                    slot.lock()
+                        .expect("storage async mutex")
+                        .push(StorageAsyncEvent::RecoveryFailed(err.to_string()));
+                    if let Some(wake) = wake_cb {
+                        wake();
+                    }
+                }
+            }
+        });
+    }
+
     pub fn save_tracked_event_retention_input(&mut self) {
         let parsed = self
             .tracked_event_retention_input
@@ -5911,6 +6307,77 @@ impl AppState {
                 StorageAsyncEvent::ServerBackupFinished(Err(err)) => {
                     self.server_backup_in_flight = false;
                     self.push_toast(err, None);
+                }
+                StorageAsyncEvent::AutoBackupFinished(Ok(info)) => {
+                    self.auto_backup_in_flight = false;
+                    if let Some(eng) = self.engine.clone()
+                        && let Ok(sync) = eng.store.get_sync_state()
+                    {
+                        self.sync_backup_settings_from_store(&sync, eng.store.db_path());
+                    }
+                    self.push_toast(
+                        format!("Automatic backup saved to {}", info.path.display()),
+                        None,
+                    );
+                }
+                StorageAsyncEvent::AutoBackupFinished(Err(err)) => {
+                    self.auto_backup_in_flight = false;
+                    self.push_toast(format!("Automatic backup failed: {err}"), None);
+                }
+                StorageAsyncEvent::BackupDirPicked(Ok(Some(path))) => {
+                    let path_str = path.to_string_lossy().into_owned();
+                    self.backup_dir = path_str.clone();
+                    self.effective_backup_dir_display = path_str.clone();
+                    if let Some(eng) = &self.engine {
+                        if let Err(err) = eng.store.set_backup_dir(&path_str) {
+                            self.push_toast(format!("Failed to save backup folder: {err}"), None);
+                        } else {
+                            eng.notify_local_config();
+                            self.push_toast(format!("Backup folder set to {path_str}"), None);
+                        }
+                    }
+                }
+                StorageAsyncEvent::BackupDirPicked(Ok(None)) => {}
+                StorageAsyncEvent::BackupDirPicked(Err(err)) => {
+                    self.push_toast(format!("Could not choose backup folder: {err}"), None);
+                }
+                StorageAsyncEvent::RestoreFileValidated(Ok(Some(info))) => {
+                    self.pending_restore_backup = Some(info);
+                }
+                StorageAsyncEvent::RestoreFileValidated(Ok(None)) => {}
+                StorageAsyncEvent::RestoreFileValidated(Err(err)) => {
+                    self.push_toast(format!("Invalid backup file: {err}"), None);
+                }
+                StorageAsyncEvent::RestoreFinished(Ok(res)) => {
+                    self.restore_in_flight = false;
+                    if let Some(eng) = self.engine.clone() {
+                        let _ = eng.reload_moli_config();
+                        let proxy_creds = self.secrets.read_proxy_credentials().ok().flatten();
+                        let _ = eng.reload_proxy_config(proxy_creds);
+                        if let Ok(prefill_cfg) = eng.store.get_prefill_settings() {
+                            self.sync_prefill_settings_from_store(prefill_cfg, true);
+                        }
+                    }
+                    self.reload_from_store_immediate();
+                    let note = if let Some(ref safety) = res.safety_backup_path {
+                        format!(
+                            "Database restored (safety copy saved to {}). Sync cursors reset.",
+                            safety.display()
+                        )
+                    } else {
+                        "Database restored. Sync cursors reset.".to_string()
+                    };
+                    self.push_toast(note, None);
+                }
+                StorageAsyncEvent::RestoreFinished(Err(err)) => {
+                    self.restore_in_flight = false;
+                    self.push_toast(format!("Database restore failed: {err}"), None);
+                }
+                StorageAsyncEvent::RecoveryFailed(msg) => {
+                    if let Some(rec) = self.startup_recovery.as_mut() {
+                        rec.busy = false;
+                        rec.error_message = (!msg.is_empty()).then_some(msg);
+                    }
                 }
                 StorageAsyncEvent::AutostartUpdated(Ok(status)) => {
                     self.autostart_busy = false;

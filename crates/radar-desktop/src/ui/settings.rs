@@ -7,10 +7,10 @@ use crate::ui::theme::{
     success_color, theme_mode_to_color_scheme, warning_color,
 };
 use radar_core::{
-    AnalyticsTimeRange, AnalyticsTimezone, BrowserFallbackStatus, HISTORY_CLEANUP_PRESETS,
-    HealthStatus, HistoryAutoPruneSchedule, MOLI_INSTALL_CMD_WINDOWS, MonitoringMode,
-    NotificationClickAction, Platform, PlatformHealth, ProxyMode, SettingsImportMode, ThemeMode,
-    UI_ZOOM_PRESETS, is_within_cairo_window,
+    AnalyticsTimeRange, AnalyticsTimezone, BackupCadence, BrowserFallbackStatus,
+    HISTORY_CLEANUP_PRESETS, HealthStatus, HistoryAutoPruneSchedule, MOLI_INSTALL_CMD_WINDOWS,
+    MonitoringMode, NotificationClickAction, Platform, PlatformHealth, ProxyMode,
+    SettingsImportMode, ThemeMode, UI_ZOOM_PRESETS, is_within_cairo_window,
 };
 use rune::{El, ScrollSpec, TextEdit, Tx, col, el, icon, row, spacer, text};
 use rune_kit::{
@@ -2036,6 +2036,178 @@ fn maintenance_pane(s: &AppState, k: &Kit) -> El {
     .build(k)
     .key("storage-export-desktop-backup-btn");
 
+    let restore_backup_btn = Button::new(if s.restore_in_flight {
+        "Restoring…"
+    } else {
+        "Restore backup…"
+    })
+    .variant(ButtonVariant::Neutral)
+    .control_size(ControlSize::Regular)
+    .disabled(s.restore_in_flight)
+    .on_press(|st: &mut AppState| st.request_restore_backup())
+    .build(k)
+    .key("storage-restore-backup-btn");
+
+    let auto_backup_switch = Switch::new(s.auto_backup_enabled)
+        .key("storage-auto-backup-switch")
+        .label("Automatic backups")
+        .hide_label()
+        .on_toggle(|st: &mut AppState| st.set_auto_backup_enabled(!st.auto_backup_enabled))
+        .build(k);
+
+    let backup_cadence_seg =
+        SegmentedControl::new(&["Daily", "Weekly"], Some(s.backup_cadence.index()))
+            .key("storage-backup-cadence-seg")
+            .label("Backup schedule")
+            .segment_key(0, "backup-cadence-daily")
+            .segment_key(1, "backup-cadence-weekly")
+            .fit()
+            .on_pick(|st: &mut AppState, i: usize, _: &mut Tx| {
+                st.set_backup_cadence(BackupCadence::from_index(i));
+            })
+            .build(pill_k);
+
+    let last_backup_label = match s.last_auto_backup_at {
+        Some(ts) => ts.format("%Y-%m-%d %H:%M UTC").to_string(),
+        None => "Never".to_string(),
+    };
+    let last_backup_controls = row()
+        .gap(10.0)
+        .center_y()
+        .child(
+            text(last_backup_label)
+                .font(k.ty.caption().mono())
+                .color(k.c.text_muted)
+                .key("storage-last-auto-backup-label"),
+        )
+        .child(
+            Button::new(if s.auto_backup_in_flight {
+                "Backing up…"
+            } else {
+                "Back up now"
+            })
+            .variant(ButtonVariant::Neutral)
+            .control_size(ControlSize::Small)
+            .disabled(s.auto_backup_in_flight)
+            .on_press(|st: &mut AppState| st.request_run_auto_backup_now())
+            .build(k)
+            .key("storage-auto-backup-now-btn"),
+        );
+
+    let retention_count_controls = row()
+        .gap(6.0)
+        .center_y()
+        .child(
+            TextInput::new(&s.backup_retention_input)
+                .label("Backup retention count")
+                .placeholder("7")
+                .width(Some(64.0))
+                .invalid(s.backup_retention_error.is_some())
+                .on_edit(|st: &mut AppState| &mut st.backup_retention_input)
+                .on_change(|st: &mut AppState, _| st.backup_retention_error = None)
+                .on_submit(|st: &mut AppState, _| st.save_backup_retention_input())
+                .build(k)
+                .key("storage-backup-retention-input"),
+        )
+        .child(text("snapshots").font(k.ty.small).color(k.c.text_faint))
+        .child(
+            Button::new("Save")
+                .variant(ButtonVariant::Neutral)
+                .control_size(ControlSize::Regular)
+                .on_press(|st: &mut AppState| st.save_backup_retention_input())
+                .build(k)
+                .key("storage-backup-retention-save-btn"),
+        );
+
+    let has_custom_backup_dir = !s.backup_dir.trim().is_empty();
+    let backup_dir_controls = row()
+        .w_full()
+        .min_w(0.0)
+        .gap(8.0)
+        .center_y()
+        .child(
+            text(s.effective_backup_dir_display.clone())
+                .font(k.ty.caption().mono())
+                .color(k.c.text_muted)
+                .grow(1.0)
+                .min_w(0.0)
+                .wrap()
+                .key("storage-backup-dir-label"),
+        )
+        .child(
+            Button::new("Choose folder…")
+                .variant(ButtonVariant::Neutral)
+                .control_size(ControlSize::Small)
+                .on_press(|st: &mut AppState| st.request_choose_backup_dir())
+                .build(k)
+                .key("storage-backup-dir-browse-btn"),
+        )
+        .child(
+            Button::new("Reset")
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .disabled(!has_custom_backup_dir)
+                .on_press(|st: &mut AppState| st.reset_backup_dir())
+                .build(k)
+                .key("storage-backup-dir-reset-btn"),
+        );
+
+    let backup_action_btns = row()
+        .gap(8.0)
+        .center_y()
+        .child(desktop_backup_btn)
+        .child(restore_backup_btn);
+
+    let backups_card = group_card(
+        k,
+        vec![
+            setting_row(
+                "Automatic backups",
+                Some(
+                    "Create verified WAL-safe SQLite snapshots automatically on schedule. Local backups are unencrypted.",
+                ),
+                auto_backup_switch,
+                k,
+            ),
+            setting_row(
+                "Backup schedule",
+                Some("How often automatic snapshots run while Radar is open."),
+                backup_cadence_seg,
+                k,
+            ),
+            setting_row(
+                "Last automatic backup",
+                Some("Timestamp of the most recent verified scheduled snapshot."),
+                last_backup_controls,
+                k,
+            ),
+            setting_row(
+                "Backup retention",
+                Some(s.backup_retention_error.as_deref().unwrap_or(
+                    "Keep the newest snapshots and prune older automatic backups (1–100).",
+                )),
+                retention_count_controls,
+                k,
+            ),
+            stacked_setting_row(
+                "Backup directory",
+                Some(
+                    "Defaults to backups/ next to desktop.db. Machine-local path excluded from settings export.",
+                ),
+                backup_dir_controls,
+                k,
+            ),
+            stacked_setting_row(
+                "Manual backup & restore",
+                Some(
+                    "Export a snapshot to a custom file, or validate and hot-swap a backup without restarting.",
+                ),
+                backup_action_btns,
+                k,
+            ),
+        ],
+    );
+
     let server_backup_enabled = s.monitoring_mode == MonitoringMode::Radar;
     let server_backup_desc = if server_backup_enabled {
         "Stream a consistent offline snapshot from the remote server. Backups are unencrypted."
@@ -2168,17 +2340,9 @@ fn maintenance_pane(s: &AppState, k: &Kit) -> El {
             stacked_setting_row(
                 "Settings transfer",
                 Some(
-                    "Export or import filter profiles, preferences, and alert rules as JSON. API keys, passwords, browser pairing, and server URLs are excluded. Importing resets proposal sync cursors.",
+                    "Export or import filter profiles, preferences, and alert rules as JSON. API keys, passwords, browser pairing, backup folder, and server URLs are excluded. Importing resets proposal sync cursors.",
                 ),
                 transfer_btns,
-                k,
-            ),
-            setting_row(
-                "Desktop backup",
-                Some(
-                    "Save a consistent offline SQLite snapshot to a new file. Local backups are unencrypted.",
-                ),
-                desktop_backup_btn,
                 k,
             ),
             setting_row(
@@ -2235,9 +2399,81 @@ fn maintenance_pane(s: &AppState, k: &Kit) -> El {
                 .w_full()
                 .min_w(0.0)
                 .gap(12.0)
+                .child(section_header("Backups", None, k))
+                .child(backups_card),
+        )
+        .child(
+            col()
+                .w_full()
+                .min_w(0.0)
+                .gap(12.0)
                 .child(section_header("Data", None, k))
                 .child(data_card),
         )
+}
+
+/// Confirmation dialog shown after a backup file passes read-only integrity/schema validation (#84).
+pub fn build_restore_backup_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
+    let Some(ref info) = s.pending_restore_backup else {
+        return;
+    };
+    let name = info
+        .path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| info.path.display().to_string());
+    let body = col()
+        .key("restore-backup-dialog-body")
+        .w_full()
+        .gap(10.0)
+        .child(
+            text(format!(
+                "Verified backup \"{name}\" ({} · schema v{} · {} tables) is ready to restore.",
+                crate::ui::recovery::format_bytes(info.size_bytes),
+                info.user_version,
+                info.table_count
+            ))
+            .font(k.ty.ui)
+            .color(k.c.text_base)
+            .w_full()
+            .wrap(),
+        )
+        .child(
+            text("Radar will save a pre-restore safety copy of your current database, remove stale WAL/SHM files, swap the verified backup into place, run forward migrations, reset sync cursors, and reload the UI without restarting.")
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .w_full()
+                .wrap(),
+        );
+    let footer = row()
+        .w_full()
+        .gap(8.0)
+        .child(spacer())
+        .child(
+            Button::new("Cancel")
+                .variant(ButtonVariant::Neutral)
+                .on_press(|st: &mut AppState| st.cancel_restore_backup())
+                .build(k)
+                .key("restore-backup-cancel"),
+        )
+        .child(
+            Button::new("Restore backup")
+                .variant(ButtonVariant::Danger)
+                .disabled(s.restore_in_flight)
+                .on_press(|st: &mut AppState| st.confirm_restore_backup_now())
+                .build(k)
+                .key("restore-backup-confirm"),
+        );
+
+    Dialog::alert("restore-backup-dialog", "Restore desktop backup?")
+        .open(true)
+        .width(480.0)
+        .fit()
+        .body_padded(true)
+        .on_close(|st: &mut AppState| st.cancel_restore_backup())
+        .child(body)
+        .footer(footer)
+        .build(k, layer);
 }
 
 /// Confirmation dialog showing dry-run Merge vs Replace counts before importing settings JSON (#28).

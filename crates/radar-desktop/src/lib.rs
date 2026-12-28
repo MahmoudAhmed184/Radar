@@ -6,6 +6,7 @@ pub mod engine;
 pub mod notification_prefill;
 pub mod power;
 pub mod proposal_sync;
+pub mod recovery;
 pub mod scoring;
 pub mod secrets;
 pub mod sync_client;
@@ -51,6 +52,7 @@ pub use proposal_sync::{
     sync_khamsat_proposals, sync_mostaql_proposals, sync_nafezly_proposals,
     sync_platform_proposals,
 };
+pub use recovery::{StartupDbOutcome, open_or_quarantine_store};
 pub use scoring::{
     EvaluateJobOutcome, SubmissionBridge, apply_account_readback, draft_proposal_for_job,
     evaluate_and_draft_job, evaluate_job_static, evaluate_job_static_with_context,

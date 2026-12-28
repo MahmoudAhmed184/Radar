@@ -4,7 +4,7 @@ use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use eventsource_stream::Eventsource;
 use futures_util::StreamExt;
 use radar_core::{
-    ApplyPolicy, BrowserFallback, BrowserFallbackConfig, BrowserFallbackEnvOverrides,
+    ApplyPolicy, BackupResult, BrowserFallback, BrowserFallbackConfig, BrowserFallbackEnvOverrides,
     CleanupResult, Clock, CompiledProfile, CoverageCheckConfig, CoverageWarning,
     CursorExpiredPayload, DEFAULT_TRACKED_EVENT_RETENTION_DAYS, DeleteTrackedRequest, DesktopJob,
     DetailFetchMeta, DetailFetchStatus, DetailRefreshOutcome, FilterProfile, FreelancerProfile,
@@ -973,7 +973,7 @@ impl DesktopEngine {
             .remove(&platform);
     }
 
-    fn current_generation(&self) -> u64 {
+    pub fn current_generation(&self) -> u64 {
         self.tracker
             .lock()
             .expect("connection tracker mutex")
@@ -1046,6 +1046,43 @@ impl DesktopEngine {
         self.local_config_notify.notify_waiters();
         self.sync_tray_menu();
         self.notify_ui_domains(UiDirty::CONFIG | UiDirty::HEALTH);
+        Ok(generation)
+    }
+
+    /// Resets remote sync cursors and in-memory coordinator caches after a live database
+    /// restore so active loops reconnect cleanly and replay silently with deduplication (#84).
+    pub fn reset_after_restore(&self) -> Result<u64, String> {
+        self.store.reset_sync_cursors().map_err(|e| e.to_string())?;
+        self.quiet_seed.lock().expect("quiet_seed mutex").clear();
+        self.local_session_polled
+            .lock()
+            .expect("local_session_polled mutex")
+            .clear();
+        self.notified_coverage_warnings
+            .lock()
+            .expect("notified_coverage_warnings mutex")
+            .clear();
+        self.sleep_state
+            .lock()
+            .expect("sleep_state mutex")
+            .wake_coalesce = None;
+        let sync = self.store.get_sync_state().map_err(|e| e.to_string())?;
+        self.sink
+            .apply_notification_preferences(sync.notification_preferences());
+        let generation = {
+            let mut t = self.tracker.lock().expect("connection tracker mutex");
+            t.generation = t.generation.wrapping_add(1);
+            t.monitoring_mode = sync.monitoring_mode;
+            t.last_health = None;
+            t.state = ServerConnectionState::Disconnected;
+            t.set_status("Database restored; syncing…".to_string());
+            t.generation
+        };
+        let _ = self.url_changed_tx.send(generation);
+        self.local_config_notify.notify_waiters();
+        self.sync_tray_menu();
+        self.refresh_unread_badge();
+        self.notify_ui_domains(UiDirty::ALL);
         Ok(generation)
     }
 
@@ -2401,6 +2438,7 @@ impl DesktopEngine {
                             );
                         }
                         let _ = engine.maybe_run_scheduled_history_prune();
+                        let _ = engine.maybe_run_scheduled_backup_async().await;
                         if !any_owned {
                             if Platform::ALL
                                 .into_iter()
@@ -3864,6 +3902,49 @@ impl DesktopEngine {
                 None
             }
         }
+    }
+
+    /// Runs a scheduled automatic `VACUUM INTO` desktop backup when `auto_backup_enabled` is
+    /// `true` and the configured `Daily` or `Weekly` cadence has elapsed (#84).
+    pub fn maybe_run_scheduled_backup(&self) -> Option<BackupResult> {
+        let sync = self.store.get_sync_state().ok()?;
+        if !sync.auto_backup_enabled {
+            return None;
+        }
+        let interval = sync.backup_cadence.interval_duration();
+        let now = self.clock.now_utc();
+        if let Some(last) = sync.last_auto_backup_at
+            && now.signed_duration_since(last) < interval
+        {
+            return None;
+        }
+        match self.store.create_auto_backup_at(now) {
+            Ok(res) => {
+                info!(
+                    path = %res.path.display(),
+                    size_bytes = res.size_bytes,
+                    cadence = %sync.backup_cadence,
+                    retention = sync.backup_retention_count,
+                    "created scheduled automatic desktop backup"
+                );
+                self.notify_ui_domains(UiDirty::CONFIG);
+                Some(res)
+            }
+            Err(err) => {
+                warn!(error = %err, "scheduled automatic desktop backup failed");
+                None
+            }
+        }
+    }
+
+    /// Async wrapper running [`Self::maybe_run_scheduled_backup`] on a blocking worker thread so
+    /// `VACUUM INTO` never stalls Tokio async tasks (#84).
+    pub async fn maybe_run_scheduled_backup_async(&self) -> Option<BackupResult> {
+        let eng = self.clone();
+        tokio::task::spawn_blocking(move || eng.maybe_run_scheduled_backup())
+            .await
+            .ok()
+            .flatten()
     }
 
     /// Executes one maintenance + poll tick of the desktop local tracking loop (#76):

@@ -741,6 +741,7 @@ pub trait FileDialogPort: Send + Sync {
         filter_label: &str,
         ext: &str,
     ) -> Result<Option<PathBuf>, String>;
+    fn pick_folder(&self, title: &str) -> Result<Option<PathBuf>, String>;
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -840,6 +841,14 @@ impl FileDialogPort for SystemFileDialog {
         }
         let opts = build_dialog_options(title, Some(default_name), filter_label, ext);
         block_on_future(FileDialogs::native().save(opts)).map_err(|e| e.to_string())
+    }
+
+    fn pick_folder(&self, title: &str) -> Result<Option<PathBuf>, String> {
+        if rune::is_headless() {
+            return Ok(None);
+        }
+        let opts = build_dialog_options(title, None, "", "");
+        block_on_future(FileDialogs::native().open_folder(opts)).map_err(|e| e.to_string())
     }
 }
 

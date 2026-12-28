@@ -6,6 +6,7 @@ pub mod filters;
 pub mod inbox;
 pub mod notes;
 pub mod prefill;
+pub mod recovery;
 pub mod scoring_actions;
 pub mod settings;
 pub mod settings_ai;
@@ -1114,6 +1115,8 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     settings::build_dialog(s, k, win_w, win_h, cx.unix_ms(), &mut layer);
     settings::build_import_settings_dialog(s, k, &mut layer);
     settings::build_cleanup_history_dialog(s, k, &mut layer);
+    settings::build_restore_backup_dialog(s, k, &mut layer);
+    recovery::build_dialog(s, k, &mut layer);
     settings_ai::build_system_prompt_editor(s, k, &mut layer);
     settings_ai::build_template_editor(s, k, &mut layer);
     settings_ai::build_delete_system_prompt_dialog(s, k, &mut layer);
