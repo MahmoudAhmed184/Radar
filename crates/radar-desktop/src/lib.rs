@@ -52,5 +52,8 @@ pub use scoring::{
     EvaluateJobOutcome, SubmissionBridge, apply_account_readback, draft_proposal_for_job,
     evaluate_and_draft_job, handoff_draft_to_prefill, trigger_fail_fast_pause,
 };
-pub use secrets::{BRIDGE_TOKEN_SLOT, GEMINI_API_KEY_SLOT, SecretStore, generate_bridge_token};
+pub use secrets::{
+    BRIDGE_TOKEN_SLOT, GEMINI_API_KEY_SLOT, PROXY_CREDENTIALS_SLOT, SecretStore,
+    generate_bridge_token,
+};
 pub use sync_client::{ServerClient, SyncClientError, validate_server_url};

@@ -3065,3 +3065,177 @@ fn sources_shows_local_cairo_wait_window_and_settings_sync_tray_menu() {
         Some((MonitoringMode::Local, true, true))
     );
 }
+
+#[test]
+fn settings_server_proxy_card_controls_validation_and_keyring_auth() {
+    use radar_core::{
+        BrowserFallback, HealthWarning, MonitoringMode, NotificationTraySink, ProxyMode,
+        ScrapedJob, SystemClock, WreqTransport,
+    };
+    use radar_desktop::{DesktopEngine, SecretStore};
+    use radar_storage::DesktopStore;
+    use std::sync::Arc;
+    use tempfile::tempdir;
+
+    struct NoopSink;
+    impl NotificationTraySink for NoopSink {
+        fn notify_job(&self, _: &ScrapedJob, _: &[String]) -> Result<(), String> {
+            Ok(())
+        }
+        fn notify_job_summary(&self, _: Platform, _: usize) -> Result<(), String> {
+            Ok(())
+        }
+        fn notify_health_warning(&self, _: &HealthWarning) -> Result<(), String> {
+            Ok(())
+        }
+        fn notify_admin_message(&self, _: &str, _: &str, _: Option<&str>) -> Result<(), String> {
+            Ok(())
+        }
+        fn notify_test(&self) -> Result<(), String> {
+            Ok(())
+        }
+        fn set_unread_badge(&self, _: u32) {}
+    }
+
+    let dir = tempdir().unwrap();
+    let store = DesktopStore::open(dir.path().join("ui_proxy.db")).unwrap();
+    let fallback = BrowserFallback::disabled();
+    let transport = Arc::new(
+        WreqTransport::chrome_default()
+            .unwrap()
+            .with_browser_fallback(Some(fallback.clone())),
+    );
+    let engine = DesktopEngine::new(
+        store.clone(),
+        transport.clone(),
+        Arc::new(SystemClock),
+        Arc::new(NoopSink),
+    )
+    .with_browser_fallback(Some(fallback.clone()))
+    .with_wreq_transport(Arc::clone(&transport));
+
+    let tokio_rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    let mut state = AppState::from_engine(engine, tokio_rt.handle().clone(), true);
+    state.secrets = SecretStore::in_memory();
+    state.open_settings(SettingsTab::Server);
+    let env = Env {
+        system_dark: true,
+        scale: 1.0,
+    };
+    let mut rt = Runtime::new(state, view, (1220.0, 1280.0), env);
+    rt.poll = Some(poll);
+    rt.frame(0.0);
+
+    // Default Direct mode: Network proxy card & bypass summary are visible, custom rows hidden.
+    assert!(has_elem(&rt, "proxy-settings-card"));
+    assert!(has_elem(&rt, "proxy-mode-seg"));
+    assert!(has_elem(&rt, "proxy-row-bypass"));
+    assert!(!has_elem(&rt, "proxy-row-url"));
+    assert!(!has_elem(&rt, "proxy-row-auth"));
+    let bypass_txt = text_inside(&rt, "proxy-row-bypass");
+    assert!(bypass_txt.contains("127.0.0.1") && bypass_txt.contains("100.64.0.0/10"));
+
+    // Switch to System mode: persists & updates live transport immediately.
+    tap(&mut rt, "proxy-mode-system");
+    assert_eq!(rt.state.proxy_mode, ProxyMode::System);
+    assert_eq!(
+        store.get_sync_state().unwrap().proxy_mode,
+        ProxyMode::System
+    );
+    assert_eq!(transport.proxy_config().mode, ProxyMode::System);
+    assert_eq!(fallback.proxy_config().mode, ProxyMode::System);
+
+    // Switch to Custom mode: reveals URL & keyring auth inputs.
+    tap(&mut rt, "proxy-mode-custom");
+    assert!(has_elem(&rt, "proxy-row-url"));
+    assert!(has_elem(&rt, "proxy-row-auth"));
+
+    // Embedded credentials in the URL field are rejected with an inline error.
+    rt.state.proxy_url_input = TextEdit::new("http://alice:hunter2@proxy.example.com:8080");
+    rt.frame(1.0 / 60.0);
+    tap(&mut rt, "proxy-url-save-btn");
+    assert!(rt.state.proxy_url_error.is_some());
+    assert_eq!(
+        store.get_sync_state().unwrap().proxy_mode,
+        ProxyMode::System
+    );
+
+    // Valid SOCKS5h URL saves cleanly and reloads live transport + moli.
+    rt.state.proxy_url_input = TextEdit::new("socks5h://127.0.0.1:1080");
+    rt.frame(1.0 / 60.0);
+    tap(&mut rt, "proxy-url-save-btn");
+    assert!(rt.state.proxy_url_error.is_none());
+    assert_eq!(
+        store.get_sync_state().unwrap().proxy_mode,
+        ProxyMode::Custom
+    );
+    assert_eq!(
+        store.get_sync_state().unwrap().proxy_custom_url,
+        "socks5h://127.0.0.1:1080"
+    );
+    assert_eq!(transport.proxy_config().mode, ProxyMode::Custom);
+    assert_eq!(fallback.proxy_config().mode, ProxyMode::Custom);
+
+    // Save credentials exclusively to SecretStore; inputs clear and never render plaintext secrets.
+    rt.state.proxy_username_input = TextEdit::new("alice");
+    rt.state.proxy_password_input = TextEdit::new("topsecret-pw").secure();
+    rt.frame(1.0 / 60.0);
+    tap(&mut rt, "proxy-auth-save-btn");
+    assert!(rt.state.proxy_credentials_configured);
+    assert!(rt.state.proxy_username_input.text.is_empty());
+    assert!(rt.state.proxy_password_input.text.is_empty());
+    assert!(has_elem(&rt, "proxy-auth-clear-btn"));
+    let card_txt = text_inside(&rt, "proxy-settings-card");
+    assert!(!card_txt.contains("alice") && !card_txt.contains("topsecret-pw"));
+    assert_eq!(
+        transport
+            .proxy_config()
+            .custom_credentials
+            .as_ref()
+            .map(|c| c.username.as_str()),
+        Some("alice")
+    );
+
+    // Clear credentials removes them from SecretStore and live transport immediately.
+    tap(&mut rt, "proxy-auth-clear-btn");
+    assert!(!rt.state.proxy_credentials_configured);
+    assert!(!has_elem(&rt, "proxy-auth-clear-btn"));
+    assert!(rt.state.secrets.read_proxy_credentials().unwrap().is_none());
+    assert!(transport.proxy_config().custom_credentials.is_none());
+    assert!(fallback.proxy_config().custom_credentials.is_none());
+    assert_eq!(rt.state.monitoring_mode, MonitoringMode::Radar);
+
+    // Settings search matches "proxy" to the Server tab.
+    let mut searched = init_demo();
+    searched.open_settings(SettingsTab::Server);
+    searched.settings_search_input = TextEdit::new("proxy");
+    let mut rt_search = Runtime::new(searched, view, (1280.0, 800.0), env);
+    rt_search.poll = Some(poll);
+    rt_search.frame(0.0);
+    assert!(has_elem(&rt_search, "settings-tab-server"));
+
+    // Compact 960x620 viewport keeps proxy card within horizontal bounds without overflow.
+    let mut compact = init_demo();
+    compact.set_monitoring_mode(MonitoringMode::Local);
+    compact.proxy_mode = ProxyMode::Custom;
+    compact.proxy_url_input = TextEdit::new("socks5h://127.0.0.1:1080");
+    compact.proxy_credentials_configured = true;
+    compact.refresh_proxy_status();
+    compact.open_settings(SettingsTab::Server);
+    let mut rt_compact = Runtime::new(compact, view, (960.0, 620.0), env);
+    rt_compact.poll = Some(poll);
+    rt_compact.frame(0.0);
+    assert!(has_elem(&rt_compact, "proxy-settings-card"));
+    let card_rect = rect_of(&rt_compact, "proxy-settings-card");
+    assert!(
+        card_rect[2] > 0.0
+            && card_rect[3] > 0.0
+            && card_rect[0] >= 0.0
+            && card_rect[0] + card_rect[2] <= 960.0,
+        "proxy-settings-card overflowed 960x620 viewport: {card_rect:?}"
+    );
+}

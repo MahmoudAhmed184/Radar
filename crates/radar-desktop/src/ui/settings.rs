@@ -8,7 +8,7 @@ use crate::ui::theme::{
 };
 use radar_core::{
     BrowserFallbackStatus, HISTORY_CLEANUP_PRESETS, HealthStatus, MOLI_INSTALL_CMD_WINDOWS,
-    MonitoringMode, Platform, PlatformHealth, SettingsImportMode, ThemeMode,
+    MonitoringMode, Platform, PlatformHealth, ProxyMode, SettingsImportMode, ThemeMode,
     is_within_cairo_window,
 };
 use rune::{El, ScrollSpec, TextEdit, Tx, col, el, icon, row, spacer, text};
@@ -542,6 +542,7 @@ fn server_pane(s: &AppState, k: &Kit) -> El {
                 .child(browser_fallback_card(s, k));
         }
     }
+    stack = stack.child(proxy_settings_card(s, k));
     stack
 }
 
@@ -1048,6 +1049,251 @@ fn browser_fallback_card(s: &AppState, k: &Kit) -> El {
         section = section.child(banner);
     }
     section.child(card)
+}
+
+fn proxy_settings_card(s: &AppState, k: &Kit) -> El {
+    let mode_pill_k = pill_kit(k, 28.0, 12.0);
+    let mode_seg =
+        SegmentedControl::new(&["Direct", "System", "Custom"], Some(s.proxy_mode.index()))
+            .key("proxy-mode-seg")
+            .label("Proxy mode")
+            .segment_key(0, "proxy-mode-direct")
+            .segment_key(1, "proxy-mode-system")
+            .segment_key(2, "proxy-mode-custom")
+            .fit()
+            .on_pick(|st: &mut AppState, i: usize, _: &mut Tx| {
+                st.set_proxy_mode(ProxyMode::from_index(i));
+            })
+            .build(mode_pill_k);
+
+    let mut card_rows = Vec::new();
+    card_rows.push(
+        setting_row(
+            "Proxy mode",
+            Some(s.proxy_status_summary.as_str()),
+            mode_seg,
+            k,
+        )
+        .key("proxy-row-mode"),
+    );
+
+    if s.proxy_mode == ProxyMode::Custom {
+        let url_desc = s.proxy_url_error.as_deref().unwrap_or(
+            "HTTP, HTTPS, or SOCKS5 endpoint (e.g. http://127.0.0.1:7890 or socks5h://host:1080)",
+        );
+        let url_controls = row()
+            .w_full()
+            .min_w(0.0)
+            .gap(6.0)
+            .center_y()
+            .child(
+                TextInput::new(&s.proxy_url_input)
+                    .label("Custom proxy URL")
+                    .placeholder("socks5h://127.0.0.1:1080")
+                    .width(Some(260.0))
+                    .invalid(s.proxy_url_error.is_some())
+                    .on_edit(|st: &mut AppState| &mut st.proxy_url_input)
+                    .on_change(|st: &mut AppState, _| st.proxy_url_error = None)
+                    .on_submit(|st: &mut AppState, _| st.save_proxy_settings())
+                    .build(k)
+                    .key("proxy-url-input"),
+            )
+            .child(
+                Button::new("Save")
+                    .variant(ButtonVariant::Contrast)
+                    .control_size(ControlSize::Regular)
+                    .on_press(|st: &mut AppState| st.save_proxy_settings())
+                    .build(k)
+                    .key("proxy-url-save-btn"),
+            );
+        card_rows.push(
+            col()
+                .key("proxy-row-url")
+                .w_full()
+                .min_w(0.0)
+                .px(16.0)
+                .py(14.0)
+                .gap(10.0)
+                .child(
+                    col()
+                        .gap(2.0)
+                        .w_full()
+                        .min_w(0.0)
+                        .child(
+                            text("Custom proxy URL")
+                                .font(k.ty.ui_medium)
+                                .color(k.c.text_base),
+                        )
+                        .child(
+                            text(url_desc)
+                                .font(k.ty.small)
+                                .color(if s.proxy_url_error.is_some() {
+                                    danger_color(k)
+                                } else {
+                                    k.c.text_faint
+                                })
+                                .wrap(),
+                        ),
+                )
+                .child(url_controls),
+        );
+
+        let auth_desc = if s.proxy_credentials_configured {
+            "Credentials stored in system keyring (slot proxy-auth) — excluded from SQLite, logs, and exports"
+        } else {
+            "Optional username and password stored only in system keyring"
+        };
+        let mut auth_controls = row()
+            .gap(6.0)
+            .center_y()
+            .child(
+                TextInput::new(&s.proxy_username_input)
+                    .label("Proxy username")
+                    .placeholder("Username")
+                    .width(Some(136.0))
+                    .on_edit(|st: &mut AppState| &mut st.proxy_username_input)
+                    .on_submit(|st: &mut AppState, _| st.save_proxy_credentials())
+                    .build(k)
+                    .key("proxy-username-input"),
+            )
+            .child(
+                TextInput::new(&s.proxy_password_input)
+                    .label("Proxy password")
+                    .placeholder(if s.proxy_credentials_configured {
+                        "Replace password"
+                    } else {
+                        "Password"
+                    })
+                    .width(Some(156.0))
+                    .on_edit(|st: &mut AppState| &mut st.proxy_password_input)
+                    .on_submit(|st: &mut AppState, _| st.save_proxy_credentials())
+                    .build(k)
+                    .key("proxy-password-input"),
+            )
+            .child(
+                Button::new(if s.proxy_credentials_configured {
+                    "Replace"
+                } else {
+                    "Save"
+                })
+                .variant(ButtonVariant::Neutral)
+                .control_size(ControlSize::Regular)
+                .on_press(|st: &mut AppState| st.save_proxy_credentials())
+                .build(k)
+                .key("proxy-auth-save-btn"),
+            );
+        if s.proxy_credentials_configured {
+            auth_controls = auth_controls.child(
+                Button::new("Clear")
+                    .variant(ButtonVariant::Danger)
+                    .control_size(ControlSize::Regular)
+                    .on_press(|st: &mut AppState| st.delete_proxy_credentials())
+                    .build(k)
+                    .key("proxy-auth-clear-btn"),
+            );
+        }
+        card_rows.push(
+            col()
+                .key("proxy-row-auth")
+                .w_full()
+                .min_w(0.0)
+                .px(16.0)
+                .py(14.0)
+                .gap(10.0)
+                .child(
+                    col()
+                        .gap(2.0)
+                        .w_full()
+                        .min_w(0.0)
+                        .child(
+                            text("Proxy authentication")
+                                .font(k.ty.ui_medium)
+                                .color(k.c.text_base),
+                        )
+                        .child(
+                            text(auth_desc)
+                                .font(k.ty.small)
+                                .color(k.c.text_faint)
+                                .wrap(),
+                        ),
+                )
+                .child(auth_controls),
+        );
+    }
+
+    card_rows.push(
+        col()
+            .key("proxy-row-bypass")
+            .w_full()
+            .min_w(0.0)
+            .px(16.0)
+            .py(14.0)
+            .gap(8.0)
+            .child(
+                col()
+                    .gap(2.0)
+                    .w_full()
+                    .min_w(0.0)
+                    .child(
+                        text("Always bypassed")
+                            .font(k.ty.ui_medium)
+                            .color(k.c.text_base),
+                    )
+                    .child(
+                        text("Loopback and Tailscale connections always bypass the proxy so the bridge and Radar server stay direct")
+                            .font(k.ty.small)
+                            .color(k.c.text_faint)
+                            .wrap(),
+                    ),
+            )
+            .child(
+                col()
+                    .w_full()
+                    .min_w(0.0)
+                    .px(10.0)
+                    .py(6.0)
+                    .radius(k.radius.md)
+                    .fill(k.c.layer_02)
+                    .border(0.5, k.c.border_muted)
+                    .child(
+                        text("127.0.0.1 · ::1 · localhost · 100.64.0.0/10 · fd7a:115c:a1e0::/48")
+                            .font(k.ty.caption().mono())
+                            .color(k.c.text_muted)
+                            .w_full()
+                            .min_w(0.0)
+                            .wrap()
+                            .key("proxy-bypass-summary"),
+                    ),
+            ),
+    );
+
+    let mut card = col()
+        .key("proxy-settings-card-body")
+        .w_full()
+        .min_w(0.0)
+        .radius(k.radius.lg)
+        .fill(k.c.bg_base)
+        .border(0.5, k.c.border_muted);
+    let len = card_rows.len();
+    for (idx, item) in card_rows.into_iter().enumerate() {
+        card = card.child(item);
+        if idx + 1 < len {
+            card = card.child(
+                Divider::horizontal()
+                    .build(k)
+                    .key(format!("proxy-div-{idx}")),
+            );
+        }
+    }
+
+    col()
+        .key("proxy-settings-card")
+        .w_full()
+        .min_w(0.0)
+        .gap(8.0)
+        .pt(8.0)
+        .child(section_header("Network proxy", None, k).key("proxy-section-header"))
+        .child(card)
 }
 
 fn format_opt_rel_time(ts: Option<chrono::DateTime<chrono::Utc>>, now_ms: i64) -> String {

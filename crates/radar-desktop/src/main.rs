@@ -5,7 +5,8 @@
 
 use directories::ProjectDirs;
 use radar_core::{
-    BrowserFallback, MonitoringMode, PriorityGate, SystemClock, ThemeMode, WreqTransport,
+    BrowserFallback, MonitoringMode, PriorityGate, ProxyConfig, SystemClock, ThemeMode,
+    WreqTransport,
 };
 use radar_desktop::ui::state::{AppState, SettingsTab};
 use radar_desktop::ui::theme::{theme_mode_to_color_scheme, tray_icon_rgba};
@@ -136,17 +137,39 @@ fn main() {
             }
         }
 
+        let secrets = SecretStore::open_default();
+        let (secret_store_ready, gemini_key_configured) = match secrets.has_gemini_api_key() {
+            Ok(has_key) => (true, has_key),
+            Err(_) => (false, false),
+        };
+        let initial_proxy_creds = secrets.read_proxy_credentials().ok().flatten();
+        let proxy_credentials_configured = initial_proxy_creds.is_some();
+
         let moli_gate = PriorityGate::new();
-        let persisted_moli_cfg = store
-            .get_sync_state()
+        let sync_snapshot = store.get_sync_state().ok();
+        let persisted_moli_cfg = sync_snapshot
+            .as_ref()
             .map(|sync| sync.browser_fallback_config())
+            .unwrap_or_default();
+        let initial_proxy_cfg = sync_snapshot
+            .as_ref()
+            .map(|sync| sync.proxy_config(initial_proxy_creds))
             .unwrap_or_default();
         let (browser_fallback, moli_env_overrides) =
             BrowserFallback::from_env_with_defaults(persisted_moli_cfg);
-        let browser_fallback = browser_fallback.with_priority_gate(moli_gate.clone());
+        let browser_fallback = browser_fallback
+            .with_priority_gate(moli_gate.clone())
+            .with_proxy_config(initial_proxy_cfg.clone());
         let transport = Arc::new(
-            WreqTransport::chrome_default()
-                .expect("failed to init wreq transport")
+            WreqTransport::chrome_default_with_proxy(initial_proxy_cfg)
+                .unwrap_or_else(|err| {
+                    tracing::warn!(
+                        error = %err,
+                        "invalid persisted proxy config at startup; falling back to direct egress"
+                    );
+                    WreqTransport::chrome_default_with_proxy(ProxyConfig::direct())
+                        .expect("failed to init direct wreq transport")
+                })
                 .with_browser_fallback(Some(browser_fallback.clone())),
         );
         let clock = Arc::new(SystemClock);
@@ -154,13 +177,8 @@ fn main() {
         let engine = DesktopEngine::new(store.clone(), transport.clone(), clock, sink)
             .with_moli_gate(moli_gate)
             .with_browser_fallback(Some(browser_fallback))
-            .with_moli_env_overrides(moli_env_overrides);
-
-        let secrets = SecretStore::open_default();
-        let (secret_store_ready, gemini_key_configured) = match secrets.has_gemini_api_key() {
-            Ok(has_key) => (true, has_key),
-            Err(_) => (false, false),
-        };
+            .with_moli_env_overrides(moli_env_overrides)
+            .with_wreq_transport(Arc::clone(&transport));
         let autostart = Arc::new(radar_desktop::SystemAutostart::default());
         let autostart_status = autostart.status();
         let bridge_server = radar_desktop::BridgeServer::new(store.clone(), secrets.clone());
@@ -225,6 +243,8 @@ fn main() {
         app_state.window_open = !start_minimized;
         app_state.secrets = secrets;
         app_state.gemini_key_configured = gemini_key_configured;
+        app_state.proxy_credentials_configured = proxy_credentials_configured;
+        app_state.refresh_proxy_status();
         app_state.clipboard = Arc::new(radar_desktop::SystemClipboard);
         app_state.url_launcher = Arc::new(radar_desktop::SystemUrlLauncher);
         app_state.bridge_dispatch = Some(Arc::new(bridge_server.clone()));
@@ -536,6 +556,18 @@ fn main() {
                 };
                 s.moli_path_input = rune::TextEdit::new("/opt/env/moli");
                 s.refresh_browser_fallback_status();
+                s.dismiss_all_toasts();
+                s.open_settings(SettingsTab::Server);
+            }),
+            ("settings-server-proxy-custom", |s: &mut AppState| {
+                s.seed_demo_data();
+                s.set_monitoring_mode(MonitoringMode::Local);
+                s.moli_enabled = false;
+                s.refresh_browser_fallback_status();
+                s.proxy_mode = radar_core::ProxyMode::Custom;
+                s.proxy_url_input = rune::TextEdit::new("socks5h://127.0.0.1:1080");
+                s.proxy_credentials_configured = true;
+                s.refresh_proxy_status();
                 s.dismiss_all_toasts();
                 s.open_settings(SettingsTab::Server);
             }),

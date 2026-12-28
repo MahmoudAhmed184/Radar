@@ -86,6 +86,8 @@ fn import_settings_and_cleanup_dialogs_render_counts_and_modes() {
         moli_enabled: true,
         moli_readiness_timeout_secs: 30,
         moli_process_timeout_secs: 40,
+        proxy_mode: radar_core::ProxyMode::Direct,
+        proxy_custom_url: None,
     };
     s.pending_settings_import = Some((
         export,

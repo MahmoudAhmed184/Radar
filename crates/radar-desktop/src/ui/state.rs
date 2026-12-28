@@ -35,12 +35,13 @@ use radar_core::{
     MOLI_INSTALL_CMD_WINDOWS, MonitoringMode, NotificationState, Platform, PlatformHealth,
     PrefillPricingConfig, ProjectType, ProjectTypeFilter, PromptTemplate, ProposalDraft,
     ProposalOrigin, ProposalOutcome, ProposalRecord, ProposalStatus, ProposalSyncAuthStatus,
-    ProposalSyncState, QuietHoursConfig, ScrapedJob, ServerConfig, ServerHealthSnapshot,
-    SettingsExport, SettingsImportMode, SettingsImportPreview, SystemPrompt, ThemeMode,
-    TrackedCheckResponse, TrackedEvent, TrackedJob, TrackedSnapshot, TrackingState,
-    check_tracking_manual_cooldown, clamp_moli_timeouts, dry_run_profile,
+    ProposalSyncState, ProxyConfig, ProxyCredentials, ProxyMode, QuietHoursConfig, ScrapedJob,
+    ServerConfig, ServerHealthSnapshot, SettingsExport, SettingsImportMode, SettingsImportPreview,
+    SystemPrompt, ThemeMode, TrackedCheckResponse, TrackedEvent, TrackedJob, TrackedSnapshot,
+    TrackingState, check_tracking_manual_cooldown, clamp_moli_timeouts, dry_run_profile,
     evaluate_compiled_profiles, is_within_cairo_window, normalize_moli_path,
-    render_sanitized_health_report_json, validate_hhmm_pair, validate_moli_timeouts,
+    render_sanitized_health_report_json, strip_proxy_credentials, validate_hhmm_pair,
+    validate_moli_timeouts, validate_proxy_url,
 };
 use radar_storage::{
     AnalyticsQuery, AnalyticsReport, AnalyticsScope, AnalyticsTimeRange, JobListFilter,
@@ -447,7 +448,7 @@ impl SettingsTab {
                 "sources marketplaces platforms mostaql khamsat nafezly kafiil enabled disabled health status report"
             }
             SettingsTab::Server => {
-                "server monitoring mode radar local tailscale endpoint pause schedule cairo window residential ip fallback headless browser moli timeout"
+                "server monitoring mode radar local tailscale endpoint pause schedule cairo window residential ip fallback headless browser moli timeout proxy network pac socks5 socks direct system custom bypass"
             }
             SettingsTab::Storage => {
                 "storage sqlite wal keyring credential keychain secret store export import settings transfer desktop backup server backup cleanup history prune"
@@ -723,6 +724,14 @@ pub struct AppState {
     synced_moli_readiness_secs: String,
     synced_moli_process_secs: String,
     pub browser_fallback_status: BrowserFallbackStatus,
+    pub proxy_mode: ProxyMode,
+    pub proxy_url_input: TextEdit,
+    pub proxy_url_error: Option<String>,
+    pub proxy_username_input: TextEdit,
+    pub proxy_password_input: TextEdit,
+    pub proxy_credentials_configured: bool,
+    pub proxy_status_summary: String,
+    synced_proxy_url: String,
     pub local_scrapers: Vec<LocalScraperEntry>,
     toasted_coverage_warnings: BTreeSet<(Platform, i64)>,
     pub platform_preferences: Vec<PlatformPreference>,
@@ -1041,6 +1050,19 @@ impl AppState {
                 &BrowserFallbackConfig::default(),
                 &BrowserFallbackEnvOverrides::default(),
             ),
+            proxy_mode: ProxyMode::Direct,
+            proxy_url_input: TextEdit::new(""),
+            proxy_url_error: None,
+            proxy_username_input: TextEdit::new(""),
+            proxy_password_input: TextEdit::new("").secure(),
+            proxy_credentials_configured: false,
+            proxy_status_summary: ProxyConfig::direct()
+                .resolve()
+                .map(|r| r.safe_summary())
+                .unwrap_or_else(|_| {
+                    "Direct egress — bypasses environment and OS proxies".to_string()
+                }),
+            synced_proxy_url: String::new(),
             local_scrapers,
             toasted_coverage_warnings: BTreeSet::new(),
             platform_preferences,
@@ -2086,6 +2108,19 @@ impl AppState {
                 self.synced_moli_process_secs = p_str;
             }
             self.refresh_browser_fallback_status();
+            self.proxy_mode = sync.proxy_mode;
+            let norm_proxy_url = if sync.proxy_custom_url.trim().is_empty() {
+                String::new()
+            } else {
+                strip_proxy_credentials(&sync.proxy_custom_url)
+            };
+            if norm_proxy_url != self.synced_proxy_url
+                && self.proxy_url_input.text == self.synced_proxy_url
+            {
+                self.proxy_url_input = TextEdit::new(&norm_proxy_url);
+                self.synced_proxy_url = norm_proxy_url;
+            }
+            self.refresh_proxy_status();
         }
         if load_config {
             if let Ok(quiet) = engine.store.get_quiet_hours() {
@@ -5096,6 +5131,8 @@ impl AppState {
                 let _ = engine.set_monitoring_mode(export.monitoring_mode);
                 engine.sync_tray_menu();
                 let _ = engine.reload_moli_config();
+                let proxy_creds = self.secrets.read_proxy_credentials().ok().flatten();
+                let _ = engine.reload_proxy_config(proxy_creds);
                 if let Ok(prefill_cfg) = engine.store.get_prefill_settings() {
                     self.sync_prefill_settings_from_store(prefill_cfg, true);
                 }
@@ -5657,6 +5694,144 @@ impl AppState {
             Ok(()) => self.push_toast("Copied moli install command", None),
             Err(err) => self.push_toast(format!("Failed to copy command: {err}"), None),
         }
+    }
+
+    /// Recomputes the credential-free proxy status summary shown in Settings -> Server (#83).
+    pub fn refresh_proxy_status(&mut self) {
+        let trimmed_url = self.proxy_url_input.text.trim();
+        let active_url = if !trimmed_url.is_empty() {
+            Some(strip_proxy_credentials(trimmed_url))
+        } else if !self.synced_proxy_url.is_empty() {
+            Some(self.synced_proxy_url.clone())
+        } else {
+            None
+        };
+        if self.proxy_mode == ProxyMode::Custom && active_url.is_none() {
+            self.proxy_status_summary =
+                "Enter an HTTP, HTTPS, or SOCKS5 proxy URL and click Save".to_string();
+            return;
+        }
+        let cfg = ProxyConfig {
+            mode: self.proxy_mode,
+            custom_url: active_url,
+            custom_credentials: self
+                .proxy_credentials_configured
+                .then(|| ProxyCredentials::new("configured", "configured")),
+            no_proxy: None,
+        };
+        self.proxy_status_summary = match cfg.resolve() {
+            Ok(resolved) => resolved.safe_summary(),
+            Err(err) => err,
+        };
+    }
+
+    pub fn set_proxy_mode(&mut self, mode: ProxyMode) {
+        self.proxy_mode = mode;
+        self.proxy_url_error = None;
+        if mode == ProxyMode::Custom && self.proxy_url_input.text.trim().is_empty() {
+            self.refresh_proxy_status();
+            return;
+        }
+        self.apply_proxy_settings_now(mode);
+    }
+
+    pub fn save_proxy_settings(&mut self) {
+        self.apply_proxy_settings_now(self.proxy_mode);
+    }
+
+    fn apply_proxy_settings_now(&mut self, mode: ProxyMode) {
+        let raw_url = self.proxy_url_input.text.trim().to_string();
+        let normalized_url = if raw_url.is_empty() {
+            if mode == ProxyMode::Custom {
+                let msg = "Custom proxy URL is required when Custom mode is enabled.".to_string();
+                self.proxy_url_error = Some(msg.clone());
+                self.push_toast(msg, None);
+                return;
+            }
+            String::new()
+        } else {
+            match validate_proxy_url(&raw_url) {
+                Ok(valid) => valid,
+                Err(err) => {
+                    self.proxy_url_error = Some(err.clone());
+                    self.push_toast(err, None);
+                    return;
+                }
+            }
+        };
+        self.proxy_url_error = None;
+
+        let creds = self.secrets.read_proxy_credentials().ok().flatten();
+        if let Some(engine) = &self.engine {
+            match engine.apply_proxy_settings(mode, &normalized_url, creds) {
+                Ok(resolved) => {
+                    self.proxy_status_summary = resolved.safe_summary();
+                }
+                Err(err) => {
+                    self.proxy_url_error = Some(err.clone());
+                    self.push_toast(format!("Failed to apply proxy settings: {err}"), None);
+                    return;
+                }
+            }
+        } else {
+            self.synced_proxy_url = normalized_url.clone();
+            self.refresh_proxy_status();
+        }
+
+        self.synced_proxy_url = normalized_url.clone();
+        self.proxy_url_input = TextEdit::new(&normalized_url);
+        self.proxy_mode = mode;
+        let toast = match mode {
+            ProxyMode::Direct => "Proxy mode set to Direct",
+            ProxyMode::System => "Proxy mode set to System",
+            ProxyMode::Custom => "Custom proxy settings saved",
+        };
+        self.push_toast(toast, None);
+    }
+
+    pub fn save_proxy_credentials(&mut self) {
+        let username = self.proxy_username_input.text.trim().to_string();
+        let password = self.proxy_password_input.text.clone();
+        if username.is_empty() && password.is_empty() {
+            self.push_toast("Enter a proxy username or password first", None);
+            return;
+        }
+        if username.contains(['\0', '\r', '\n']) || password.contains(['\0', '\r', '\n']) {
+            self.push_toast("Proxy credentials cannot contain control characters", None);
+            return;
+        }
+        let creds = ProxyCredentials::new(username, password);
+        match self.secrets.store_proxy_credentials(&creds) {
+            Ok(()) => {
+                self.proxy_credentials_configured = true;
+                self.proxy_username_input = TextEdit::new("");
+                self.proxy_password_input = TextEdit::new("").secure();
+                if self.proxy_mode == ProxyMode::Custom
+                    && !self.synced_proxy_url.is_empty()
+                    && let Some(engine) = &self.engine
+                {
+                    let _ = engine.reload_proxy_config(Some(creds));
+                }
+                self.refresh_proxy_status();
+                self.push_toast("Proxy credentials saved to system keyring", None);
+            }
+            Err(err) => self.push_toast(format!("Failed to save proxy credentials: {err}"), None),
+        }
+    }
+
+    pub fn delete_proxy_credentials(&mut self) {
+        let _ = self.secrets.delete_proxy_credentials();
+        self.proxy_credentials_configured = false;
+        self.proxy_username_input = TextEdit::new("");
+        self.proxy_password_input = TextEdit::new("").secure();
+        if self.proxy_mode == ProxyMode::Custom
+            && !self.synced_proxy_url.is_empty()
+            && let Some(engine) = &self.engine
+        {
+            let _ = engine.reload_proxy_config(None);
+        }
+        self.refresh_proxy_status();
+        self.push_toast("Proxy credentials removed from system keyring", None);
     }
 
     pub fn toggle_server_pause(&mut self) {

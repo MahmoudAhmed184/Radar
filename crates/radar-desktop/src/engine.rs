@@ -8,15 +8,16 @@ use radar_core::{
     CoverageCheckConfig, CursorExpiredPayload, DeleteTrackedRequest, DesktopJob, DetailFetchMeta,
     DetailFetchStatus, DetailRefreshOutcome, FilterProfile, HealthWarning, HttpTransport,
     JobSource, MoliPriority, MonitoringMode, NotificationDispatchMode, NotificationState,
-    NotificationTraySink, Platform, PlatformHealth, PriorityGate, QuietHoursConfig,
-    RefreshCooldown, RefreshCooldownReason, ScrapedJob, ScraperEngine, ScraperStore, ServerConfig,
-    ServerEvent, ServerHealthSnapshot, TRACKED_EVENT_RETENTION_DAYS, TrackedCheckResponse,
-    TrackedEvent, TrackedEventKind, TrackedJob, TrackedSnapshot, TrackingFetchOutcome,
-    TrackingState, UpsertTrackedRequest, WreqTransport, apply_detail_block_to_health,
-    check_detail_refresh_cooldown, check_detail_refresh_deferral, check_tracking_manual_cooldown,
-    evaluate_compiled_profiles, evaluate_profiles, evaluate_tracking_age_caps,
-    evaluate_tracking_poll_outcome, is_within_cairo_window, next_jittered_poll_interval,
-    next_tracked_poll_interval, resolve_notification_state, truncate_utc_secs,
+    NotificationTraySink, Platform, PlatformHealth, PriorityGate, ProxyCredentials, ProxyMode,
+    QuietHoursConfig, RefreshCooldown, RefreshCooldownReason, ResolvedProxy, ScrapedJob,
+    ScraperEngine, ScraperStore, ServerConfig, ServerEvent, ServerHealthSnapshot,
+    TRACKED_EVENT_RETENTION_DAYS, TrackedCheckResponse, TrackedEvent, TrackedEventKind, TrackedJob,
+    TrackedSnapshot, TrackingFetchOutcome, TrackingState, UpsertTrackedRequest, WreqTransport,
+    apply_detail_block_to_health, check_detail_refresh_cooldown, check_detail_refresh_deferral,
+    check_tracking_manual_cooldown, evaluate_compiled_profiles, evaluate_profiles,
+    evaluate_tracking_age_caps, evaluate_tracking_poll_outcome, is_within_cairo_window,
+    next_jittered_poll_interval, next_tracked_poll_interval, resolve_notification_state,
+    truncate_utc_secs,
 };
 use radar_storage::{DesktopStore, StorageError, SyncState};
 use std::collections::{BTreeMap, BTreeSet};
@@ -247,6 +248,7 @@ pub struct DesktopEngine {
     moli_gate: PriorityGate,
     browser_fallback: Option<BrowserFallback>,
     moli_env_overrides: BrowserFallbackEnvOverrides,
+    wreq_transport: Option<Arc<WreqTransport>>,
     url_changed_tx: Arc<watch::Sender<u64>>,
     local_config_notify: Arc<Notify>,
     dirty_domains: Arc<AtomicU8>,
@@ -298,6 +300,7 @@ impl DesktopEngine {
             moli_gate: PriorityGate::new(),
             browser_fallback: None,
             moli_env_overrides: BrowserFallbackEnvOverrides::from_env(),
+            wreq_transport: None,
             url_changed_tx: Arc::new(url_changed_tx),
             local_config_notify: Arc::new(Notify::new()),
             dirty_domains: Arc::new(AtomicU8::new(0)),
@@ -604,6 +607,15 @@ impl DesktopEngine {
         self
     }
 
+    pub fn with_wreq_transport(mut self, transport: Arc<WreqTransport>) -> Self {
+        self.wreq_transport = Some(transport);
+        self
+    }
+
+    pub fn wreq_transport(&self) -> Option<&Arc<WreqTransport>> {
+        self.wreq_transport.as_ref()
+    }
+
     pub fn browser_fallback(&self) -> Option<&BrowserFallback> {
         self.browser_fallback.as_ref()
     }
@@ -643,6 +655,59 @@ impl DesktopEngine {
             )
             .map_err(|e| e.to_string())?;
         self.reload_moli_config()
+    }
+
+    /// Re-reads persisted proxy settings from `DesktopStore`, combines them with `SecretStore`
+    /// credentials, and live-rebuilds `WreqTransport` + updates `BrowserFallback` (#83).
+    pub fn reload_proxy_config(
+        &self,
+        credentials: Option<ProxyCredentials>,
+    ) -> Result<ResolvedProxy, String> {
+        let sync = self.store.get_sync_state().map_err(|e| e.to_string())?;
+        let cfg = sync.proxy_config(credentials);
+        let resolved = if let Some(transport) = &self.wreq_transport {
+            transport
+                .update_proxy_config(cfg.clone())
+                .map_err(|e| e.to_string())?
+        } else {
+            cfg.resolve()?
+        };
+        if let Some(fb) = &self.browser_fallback {
+            fb.update_proxy_config(cfg);
+        }
+        self.notify_ui_domains(UiDirty::CONFIG);
+        Ok(resolved)
+    }
+
+    /// Validates, persists (without credentials), and live-applies outbound proxy settings (#83).
+    pub fn apply_proxy_settings(
+        &self,
+        mode: ProxyMode,
+        custom_url: &str,
+        credentials: Option<ProxyCredentials>,
+    ) -> Result<ResolvedProxy, String> {
+        let normalized_url = self
+            .store
+            .set_proxy_settings(mode, custom_url)
+            .map_err(|e| e.to_string())?;
+        let cfg = radar_core::ProxyConfig {
+            mode,
+            custom_url: (!normalized_url.is_empty()).then_some(normalized_url),
+            custom_credentials: credentials,
+            no_proxy: None,
+        };
+        let resolved = if let Some(transport) = &self.wreq_transport {
+            transport
+                .update_proxy_config(cfg.clone())
+                .map_err(|e| e.to_string())?
+        } else {
+            cfg.resolve()?
+        };
+        if let Some(fb) = &self.browser_fallback {
+            fb.update_proxy_config(cfg);
+        }
+        self.notify_ui_domains(UiDirty::CONFIG);
+        Ok(resolved)
     }
 
     pub fn monitoring_mode(&self) -> MonitoringMode {

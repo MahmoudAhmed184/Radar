@@ -3395,3 +3395,88 @@ fn tray_menu_syncs_on_mode_pause_and_sse_config_updates() {
     assert_eq!(local_items.len(), 5);
     assert_eq!(radar_items.len(), 5);
 }
+
+#[test]
+fn desktop_engine_applies_proxy_settings_live_to_transport_and_moli() {
+    use radar_core::{BrowserFallback, ProxyCredentials, ProxyMode, WreqTransport};
+    use radar_desktop::SecretStore;
+
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("proxy_live.db");
+    let store = DesktopStore::open(&db_path).unwrap();
+    let secrets = SecretStore::in_memory();
+    let fallback = BrowserFallback::disabled();
+    let transport = Arc::new(
+        WreqTransport::chrome_default()
+            .unwrap()
+            .with_browser_fallback(Some(fallback.clone())),
+    );
+    let clock = FakeClock::new(Utc.with_ymd_and_hms(2026, 12, 28, 12, 0, 0).unwrap());
+    let sink = Arc::new(RecordingSink::default());
+    let engine = DesktopEngine::new(store.clone(), transport.clone(), clock, sink)
+        .with_browser_fallback(Some(fallback.clone()))
+        .with_wreq_transport(Arc::clone(&transport));
+
+    assert_eq!(transport.proxy_config().mode, ProxyMode::Direct);
+    assert_eq!(fallback.proxy_config().mode, ProxyMode::Direct);
+
+    // Reject embedded credentials in URL without mutating persisted or live state.
+    assert!(
+        engine
+            .apply_proxy_settings(
+                ProxyMode::Custom,
+                "http://alice:hunter2@proxy.example.com:8080",
+                None
+            )
+            .is_err()
+    );
+    assert_eq!(transport.proxy_config().mode, ProxyMode::Direct);
+
+    // Store credentials exclusively in SecretStore and apply Custom SOCKS5h proxy live.
+    let creds = ProxyCredentials::new("alice", "s3cr3t-pass");
+    secrets.store_proxy_credentials(&creds).unwrap();
+    let resolved = engine
+        .apply_proxy_settings(
+            ProxyMode::Custom,
+            "socks5h://127.0.0.1:1080",
+            secrets.read_proxy_credentials().unwrap(),
+        )
+        .unwrap();
+    assert_eq!(resolved.mode, ProxyMode::Custom);
+    assert_eq!(
+        resolved.all_proxy.as_deref(),
+        Some("socks5h://127.0.0.1:1080")
+    );
+    assert!(resolved.no_proxy.contains("127.0.0.1"));
+    assert!(resolved.no_proxy.contains("100.64.0.0/10"));
+    assert!(resolved.no_proxy.contains("fd7a:115c:a1e0::/48"));
+
+    // Both WreqTransport and BrowserFallback reflect the live update immediately.
+    assert_eq!(transport.proxy_config().mode, ProxyMode::Custom);
+    assert_eq!(
+        transport.proxy_config().custom_url.as_deref(),
+        Some("socks5h://127.0.0.1:1080")
+    );
+    assert_eq!(
+        transport.proxy_config().custom_credentials,
+        Some(creds.clone())
+    );
+    assert_eq!(fallback.proxy_config().mode, ProxyMode::Custom);
+    assert_eq!(fallback.proxy_config().custom_credentials, Some(creds));
+
+    // Verify SQLite persists only mode + credential-free URL (zero secrets in DB file).
+    let sync = store.get_sync_state().unwrap();
+    assert_eq!(sync.proxy_mode, ProxyMode::Custom);
+    assert_eq!(sync.proxy_custom_url, "socks5h://127.0.0.1:1080");
+    let exported = store.export_settings_json().unwrap();
+    assert!(!exported.contains("alice"));
+    assert!(!exported.contains("s3cr3t-pass"));
+
+    // Switch live back to Direct and verify both transport and moli update immediately.
+    let direct_res = engine
+        .apply_proxy_settings(ProxyMode::Direct, "socks5h://127.0.0.1:1080", None)
+        .unwrap();
+    assert!(direct_res.is_direct());
+    assert_eq!(transport.proxy_config().mode, ProxyMode::Direct);
+    assert_eq!(fallback.proxy_config().mode, ProxyMode::Direct);
+}

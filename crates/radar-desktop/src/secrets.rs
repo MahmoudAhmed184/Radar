@@ -1,5 +1,7 @@
+use radar_core::ProxyCredentials;
 use rand::Rng;
 use rune::credentials::{CredentialError, Credentials};
+use serde::{Deserialize, Serialize};
 use std::fmt::Write as _;
 
 const SERVICE_PREFIX: &str = "dev.radar.desktop";
@@ -7,6 +9,14 @@ const SERVICE_PREFIX: &str = "dev.radar.desktop";
 pub const GEMINI_API_KEY_SLOT: &str = "gemini-helium";
 /// Canonical `#14` `SecretStore` slot for the loopback bridge bearer token (`dev.radar.desktop.radar-bridge-token`).
 pub const BRIDGE_TOKEN_SLOT: &str = "radar-bridge-token";
+/// `SecretStore` slot for custom proxy authentication (`dev.radar.desktop.proxy-auth`, #83).
+pub const PROXY_CREDENTIALS_SLOT: &str = "proxy-auth";
+
+#[derive(Serialize, Deserialize)]
+struct StoredProxyCredentials {
+    username: String,
+    password: String,
+}
 
 /// Generates a 256-bit random hex bearer token for the loopback WebSocket bridge.
 pub fn generate_bridge_token() -> String {
@@ -106,5 +116,63 @@ impl SecretStore {
         let token = generate_bridge_token();
         self.store_secret(BRIDGE_TOKEN_SLOT, "bridge", &token)?;
         Ok(token)
+    }
+
+    /// Checks whether custom proxy credentials currently exist in the keyring (without exposing them).
+    pub fn has_proxy_credentials(&self) -> Result<bool, CredentialError> {
+        Ok(self.read_proxy_credentials()?.is_some())
+    }
+
+    /// Reads custom proxy credentials from the system keyring (`dev.radar.desktop.proxy-auth`).
+    pub fn read_proxy_credentials(&self) -> Result<Option<ProxyCredentials>, CredentialError> {
+        let Some(raw) = self.read_secret(PROXY_CREDENTIALS_SLOT)? else {
+            return Ok(None);
+        };
+        let Ok(parsed) = serde_json::from_str::<StoredProxyCredentials>(&raw) else {
+            return Ok(None);
+        };
+        let creds = ProxyCredentials::new(parsed.username, parsed.password);
+        Ok((!creds.is_empty()).then_some(creds))
+    }
+
+    /// Stores custom proxy credentials exclusively in the system keyring.
+    /// Deletes the slot if both username and password are empty.
+    pub fn store_proxy_credentials(&self, creds: &ProxyCredentials) -> Result<(), CredentialError> {
+        if creds.is_empty() {
+            let _ = self.delete_proxy_credentials()?;
+            return Ok(());
+        }
+        let payload = StoredProxyCredentials {
+            username: creds.username.clone(),
+            password: creds.password.clone(),
+        };
+        let encoded = serde_json::to_string(&payload).unwrap_or_default();
+        self.store_secret(PROXY_CREDENTIALS_SLOT, "proxy", &encoded)
+    }
+
+    /// Deletes stored custom proxy credentials idempotently.
+    pub fn delete_proxy_credentials(&self) -> Result<bool, CredentialError> {
+        self.delete_secret(PROXY_CREDENTIALS_SLOT)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn proxy_credentials_round_trip_and_clear_in_secret_store() {
+        let store = SecretStore::in_memory();
+        assert!(!store.has_proxy_credentials().unwrap());
+        assert!(store.read_proxy_credentials().unwrap().is_none());
+
+        let creds = ProxyCredentials::new("alice", "s3cr3t@pw");
+        store.store_proxy_credentials(&creds).unwrap();
+        assert!(store.has_proxy_credentials().unwrap());
+        assert_eq!(store.read_proxy_credentials().unwrap(), Some(creds));
+
+        assert!(store.delete_proxy_credentials().unwrap());
+        assert!(!store.has_proxy_credentials().unwrap());
+        assert!(store.read_proxy_credentials().unwrap().is_none());
     }
 }
