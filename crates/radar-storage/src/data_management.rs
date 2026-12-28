@@ -14,7 +14,7 @@ use radar_core::{
 };
 use rusqlite::{Connection, params};
 use std::collections::HashSet;
-use std::fs::File;
+use std::fs::OpenOptions;
 use std::path::Path;
 
 /// Filename prefix for temporary server backup snapshots created inside the DB data directory.
@@ -418,6 +418,10 @@ pub fn available_disk_bytes(dir: &Path) -> Result<u64, StorageError> {
     } else {
         dir
     };
+    // Verify the path exists up front: on Windows `GetVolumePathNameW` walks up missing
+    // subdirectories to the volume root and succeeds even when `target` does not exist.
+    std::fs::metadata(target)
+        .map_err(|e| StorageError::DiskSpaceCheck(format!("{}: {e}", target.display())))?;
     fs4::available_space(target).map_err(|e| StorageError::DiskSpaceCheck(e.to_string()))
 }
 
@@ -502,7 +506,8 @@ fn backup_with_lock(
     }
 
     // Durably flush snapshot contents to disk outside the DB lock.
-    let file = File::open(dest_path)?;
+    // Open with write access because Windows `FlushFileBuffers` (`sync_all`) rejects read-only handles.
+    let file = OpenOptions::new().read(true).write(true).open(dest_path)?;
     file.sync_all()?;
     let size_bytes = file.metadata()?.len();
     drop(file);
