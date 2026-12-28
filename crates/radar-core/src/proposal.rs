@@ -13,6 +13,65 @@ pub const GEMINI_DEFAULT_TEMPERATURE: Option<f64> = None;
 pub const GEMINI_DEFAULT_MAX_OUTPUT_TOKENS: u32 = 8192;
 pub const GEMINI_TIMEOUT_SECS: u64 = 45;
 
+/// Defaults and bounds for background proposal auto-sync settings (#94).
+pub const DEFAULT_PROPOSAL_AUTO_SYNC_ENABLED: bool = true;
+pub const DEFAULT_PROPOSAL_AUTO_SYNC_INTERVAL_MINS: u32 = 15;
+pub const MIN_PROPOSAL_AUTO_SYNC_INTERVAL_MINS: u32 = 5;
+pub const MAX_PROPOSAL_AUTO_SYNC_INTERVAL_MINS: u32 = 120;
+pub const DEFAULT_PROPOSAL_POST_PREFILL_DELAY_SECS: u32 = 90;
+pub const MIN_PROPOSAL_POST_PREFILL_DELAY_SECS: u32 = 15;
+pub const MAX_PROPOSAL_POST_PREFILL_DELAY_SECS: u32 = 600;
+
+fn default_proposal_auto_sync_enabled() -> bool {
+    DEFAULT_PROPOSAL_AUTO_SYNC_ENABLED
+}
+
+fn default_proposal_auto_sync_interval_mins() -> u32 {
+    DEFAULT_PROPOSAL_AUTO_SYNC_INTERVAL_MINS
+}
+
+fn default_proposal_post_prefill_delay_secs() -> u32 {
+    DEFAULT_PROPOSAL_POST_PREFILL_DELAY_SECS
+}
+
+/// Clamps periodic proposal auto-sync interval in minutes to `[5, 120]` (#94).
+pub fn clamp_proposal_auto_sync_interval_mins(mins: u32) -> u32 {
+    mins.clamp(
+        MIN_PROPOSAL_AUTO_SYNC_INTERVAL_MINS,
+        MAX_PROPOSAL_AUTO_SYNC_INTERVAL_MINS,
+    )
+}
+
+/// Clamps post-prefill proposal sync delay in seconds to `[15, 600]` (#94).
+pub fn clamp_proposal_post_prefill_delay_secs(secs: u32) -> u32 {
+    secs.clamp(
+        MIN_PROPOSAL_POST_PREFILL_DELAY_SECS,
+        MAX_PROPOSAL_POST_PREFILL_DELAY_SECS,
+    )
+}
+
+/// Validates proposal auto-sync interval (5..=120 min) and post-prefill delay (15..=600 s) (#94).
+pub fn validate_proposal_auto_sync_settings(
+    interval_mins: u32,
+    post_prefill_delay_secs: u32,
+) -> Result<(u32, u32), String> {
+    if !(MIN_PROPOSAL_AUTO_SYNC_INTERVAL_MINS..=MAX_PROPOSAL_AUTO_SYNC_INTERVAL_MINS)
+        .contains(&interval_mins)
+    {
+        return Err(format!(
+            "Auto-sync interval must be between {MIN_PROPOSAL_AUTO_SYNC_INTERVAL_MINS} and {MAX_PROPOSAL_AUTO_SYNC_INTERVAL_MINS} minutes (got {interval_mins})."
+        ));
+    }
+    if !(MIN_PROPOSAL_POST_PREFILL_DELAY_SECS..=MAX_PROPOSAL_POST_PREFILL_DELAY_SECS)
+        .contains(&post_prefill_delay_secs)
+    {
+        return Err(format!(
+            "Post-prefill sync delay must be between {MIN_PROPOSAL_POST_PREFILL_DELAY_SECS} and {MAX_PROPOSAL_POST_PREFILL_DELAY_SECS} seconds (got {post_prefill_delay_secs})."
+        ));
+    }
+    Ok((interval_mins, post_prefill_delay_secs))
+}
+
 /// Thinking level sent in `generationConfig.thinkingConfig.thinkingLevel`.
 /// Never send legacy `thinking_budget` on Gemini 4 / Helium models (returns HTTP 400).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -577,6 +636,12 @@ pub struct AiSettings {
     pub bridge_enabled: bool,
     pub bridge_port: u16,
     pub bridge_pinned_origin: Option<String>,
+    #[serde(default = "default_proposal_auto_sync_enabled")]
+    pub proposal_auto_sync_enabled: bool,
+    #[serde(default = "default_proposal_auto_sync_interval_mins")]
+    pub proposal_auto_sync_interval_mins: u32,
+    #[serde(default = "default_proposal_post_prefill_delay_secs")]
+    pub proposal_post_prefill_delay_secs: u32,
 }
 
 impl Default for AiSettings {
@@ -594,6 +659,9 @@ impl Default for AiSettings {
             bridge_enabled: true,
             bridge_port: crate::bridge_protocol::BRIDGE_DEFAULT_PORT,
             bridge_pinned_origin: None,
+            proposal_auto_sync_enabled: DEFAULT_PROPOSAL_AUTO_SYNC_ENABLED,
+            proposal_auto_sync_interval_mins: DEFAULT_PROPOSAL_AUTO_SYNC_INTERVAL_MINS,
+            proposal_post_prefill_delay_secs: DEFAULT_PROPOSAL_POST_PREFILL_DELAY_SECS,
         }
     }
 }

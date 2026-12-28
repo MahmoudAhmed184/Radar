@@ -1,5 +1,7 @@
 use crate::browser_fallback::MoliPriority;
-use crate::model::{HealthWarning, MonitoringMode, Platform, ScrapedJob};
+use crate::model::{
+    CoverageWarning, HealthWarning, MonitoringMode, NotificationPreferences, Platform, ScrapedJob,
+};
 use crate::tracking::TrackedEvent;
 use chrono::{DateTime, Utc};
 use std::collections::BTreeMap;
@@ -173,6 +175,12 @@ pub trait NotificationTraySink: Send + Sync {
         Ok(())
     }
     fn notify_health_warning(&self, warning: &HealthWarning) -> Result<(), String>;
+    /// Sends an OS popup for a newly detected scraper coverage-gap warning when enabled (#94).
+    fn notify_coverage_gap(&self, _warning: &CoverageWarning) -> Result<(), String> {
+        Ok(())
+    }
+    /// Applies updated notification presentation preferences (sound, tray badge, click action) (#94).
+    fn apply_notification_preferences(&self, _prefs: NotificationPreferences) {}
     fn notify_admin_message(
         &self,
         title: &str,

@@ -1,8 +1,15 @@
 use crate::browser_fallback::{
     DEFAULT_MOLI_PROCESS_TIMEOUT_SECS, DEFAULT_MOLI_READINESS_TIMEOUT_SECS,
 };
-use crate::model::{FilterProfile, MonitoringMode, Platform, QuietHoursConfig, ThemeMode};
+use crate::model::{
+    DEFAULT_NOTIFICATION_BATCH_THRESHOLD, FilterProfile, MonitoringMode, NotificationClickAction,
+    Platform, QuietHoursConfig, ThemeMode,
+};
 use crate::persona::FreelancerPersona;
+use crate::proposal::{
+    DEFAULT_PROPOSAL_AUTO_SYNC_ENABLED, DEFAULT_PROPOSAL_AUTO_SYNC_INTERVAL_MINS,
+    DEFAULT_PROPOSAL_POST_PREFILL_DELAY_SECS,
+};
 use crate::proxy::ProxyMode;
 use crate::scoring::{
     DEFAULT_HIGH_SCORE_THRESHOLD, DEFAULT_MID_SCORE_THRESHOLD, DEFAULT_WEIGHT_BUDGET,
@@ -42,6 +49,26 @@ fn default_weight_fit() -> u8 {
 
 fn default_weight_budget() -> u8 {
     DEFAULT_WEIGHT_BUDGET
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_notification_batch_threshold() -> u32 {
+    DEFAULT_NOTIFICATION_BATCH_THRESHOLD
+}
+
+fn default_proposal_auto_sync_enabled() -> bool {
+    DEFAULT_PROPOSAL_AUTO_SYNC_ENABLED
+}
+
+fn default_proposal_auto_sync_interval_mins() -> u32 {
+    DEFAULT_PROPOSAL_AUTO_SYNC_INTERVAL_MINS
+}
+
+fn default_proposal_post_prefill_delay_secs() -> u32 {
+    DEFAULT_PROPOSAL_POST_PREFILL_DELAY_SECS
 }
 
 /// Current schema version for desktop settings JSON export/import (#28).
@@ -105,6 +132,26 @@ pub struct SettingsExport {
     pub weight_fit: u8,
     #[serde(default = "default_weight_budget")]
     pub weight_budget: u8,
+    #[serde(default = "default_true")]
+    pub tracked_alerts_enabled: bool,
+    #[serde(default = "default_true")]
+    pub health_warnings_enabled: bool,
+    #[serde(default)]
+    pub coverage_gap_os_alerts: bool,
+    #[serde(default = "default_true")]
+    pub notification_sound_enabled: bool,
+    #[serde(default = "default_true")]
+    pub tray_unread_badge_enabled: bool,
+    #[serde(default = "default_notification_batch_threshold")]
+    pub notification_batch_threshold: u32,
+    #[serde(default)]
+    pub notification_click_action: NotificationClickAction,
+    #[serde(default = "default_proposal_auto_sync_enabled")]
+    pub proposal_auto_sync_enabled: bool,
+    #[serde(default = "default_proposal_auto_sync_interval_mins")]
+    pub proposal_auto_sync_interval_mins: u32,
+    #[serde(default = "default_proposal_post_prefill_delay_secs")]
+    pub proposal_post_prefill_delay_secs: u32,
 }
 
 /// Strategy for applying incoming `filter_profiles` during settings import (#28).

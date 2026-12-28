@@ -1966,6 +1966,123 @@ pub struct PlatformToggleRequest {
     pub enabled: bool,
 }
 
+/// Default batch threshold at which matched job alerts switch from individual popups to a
+/// single platform summary popup (`1..threshold` individual, `>= threshold` summary) (#94).
+pub const DEFAULT_NOTIFICATION_BATCH_THRESHOLD: u32 = 4;
+pub const MIN_NOTIFICATION_BATCH_THRESHOLD: u32 = 2;
+pub const MAX_NOTIFICATION_BATCH_THRESHOLD: u32 = 50;
+
+/// Clamps the notification batch summary threshold to `[2, 50]` (#94).
+pub fn clamp_notification_batch_threshold(value: u32) -> u32 {
+    value.clamp(
+        MIN_NOTIFICATION_BATCH_THRESHOLD,
+        MAX_NOTIFICATION_BATCH_THRESHOLD,
+    )
+}
+
+/// Validates a notification batch summary threshold is within `2..=50` (#94).
+pub fn validate_notification_batch_threshold(value: u32) -> Result<u32, String> {
+    if !(MIN_NOTIFICATION_BATCH_THRESHOLD..=MAX_NOTIFICATION_BATCH_THRESHOLD).contains(&value) {
+        return Err(format!(
+            "Batch summary threshold must be between {MIN_NOTIFICATION_BATCH_THRESHOLD} and {MAX_NOTIFICATION_BATCH_THRESHOLD} (got {value})."
+        ));
+    }
+    Ok(value)
+}
+
+/// Default action executed when clicking a matched job OS notification body (#94).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NotificationClickAction {
+    /// Focus and open the Radar desktop window on the job (default).
+    #[default]
+    OpenWindow,
+    /// Open the job's marketplace URL directly in the default browser.
+    OpenJobUrl,
+}
+
+impl NotificationClickAction {
+    pub const ALL: [NotificationClickAction; 2] = [
+        NotificationClickAction::OpenWindow,
+        NotificationClickAction::OpenJobUrl,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            NotificationClickAction::OpenWindow => "open_window",
+            NotificationClickAction::OpenJobUrl => "open_job_url",
+        }
+    }
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            NotificationClickAction::OpenWindow => "Open Radar window",
+            NotificationClickAction::OpenJobUrl => "Open job URL in browser",
+        }
+    }
+
+    pub fn index(self) -> usize {
+        match self {
+            NotificationClickAction::OpenWindow => 0,
+            NotificationClickAction::OpenJobUrl => 1,
+        }
+    }
+
+    pub fn from_index(idx: usize) -> Self {
+        match idx {
+            1 => NotificationClickAction::OpenJobUrl,
+            _ => NotificationClickAction::OpenWindow,
+        }
+    }
+}
+
+impl FromStr for NotificationClickAction {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "open_window" | "open-window" | "window" => Ok(NotificationClickAction::OpenWindow),
+            "open_job_url" | "open-job-url" | "open_url" | "url" | "browser" => {
+                Ok(NotificationClickAction::OpenJobUrl)
+            }
+            other => Err(format!("unknown notification click action: {other}")),
+        }
+    }
+}
+
+/// Granular desktop notification preferences persisted in `DesktopStore` (#94).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NotificationPreferences {
+    /// Emit OS popups for high-signal updates on tracked projects.
+    pub tracked_alerts_enabled: bool,
+    /// Emit OS popups for scraper health warnings (repeated blocks / zero parses).
+    pub health_warnings_enabled: bool,
+    /// Emit an OS popup (in addition to the in-app toast) for coverage-gap warnings.
+    pub coverage_gap_os_alerts: bool,
+    /// Play system sound with OS notifications.
+    pub sound_enabled: bool,
+    /// Display unread count and unread indicator dot on the system tray icon.
+    pub tray_unread_badge_enabled: bool,
+    /// Group matched job alerts into one summary popup when a batch reaches this count (2..=50).
+    pub batch_summary_threshold: u32,
+    /// Default action when clicking a job notification body.
+    pub default_click_action: NotificationClickAction,
+}
+
+impl Default for NotificationPreferences {
+    fn default() -> Self {
+        Self {
+            tracked_alerts_enabled: true,
+            health_warnings_enabled: true,
+            coverage_gap_os_alerts: false,
+            sound_enabled: true,
+            tray_unread_badge_enabled: true,
+            batch_summary_threshold: DEFAULT_NOTIFICATION_BATCH_THRESHOLD,
+            default_click_action: NotificationClickAction::OpenWindow,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
