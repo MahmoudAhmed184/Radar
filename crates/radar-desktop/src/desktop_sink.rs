@@ -1,9 +1,11 @@
 use crate::actions::validate_external_url;
 use crate::ui::theme::tray_icon_rgba;
 use radar_core::{
-    CoverageWarning, HealthWarning, MonitoringMode, NotificationPreferences, NotificationTraySink,
-    PREFILL_NOTIFICATION_ACTION_ID, PREFILL_NOTIFICATION_ACTION_LABEL, Platform, ScrapedJob,
-    TrackedEvent, format_coalesced_tracking_summary, should_attach_prefill_notification_action,
+    ApplyPolicy, CoverageWarning, FreelancerProfile, HealthWarning, MonitoringMode,
+    NotificationPreferences, NotificationTraySink, PREFILL_NOTIFICATION_ACTION_ID,
+    PREFILL_NOTIFICATION_ACTION_LABEL, Platform, PrefillPricingConfig, ScoreTier, ScrapedJob,
+    TrackedEvent, format_coalesced_tracking_summary, score_job_static,
+    should_attach_prefill_notification_action,
 };
 use rune::{Tray, TrayItem};
 use rune_notify::{Notification, Urgency};
@@ -258,18 +260,41 @@ fn post_notification(kind: &'static str, key: &str, note: &Notification) -> Resu
     Err(err)
 }
 
-/// Builds the OS notification payload for a matched job (`#10`, `#16`).
-/// Attaches the **Prefill** button only when `#19`'s centralized platform capability gate and
-/// HTTPS URL allowlist pass.
+/// Builds the OS notification payload for a matched job (`#10`, `#16`, `#64`).
+/// Computes the instant static quality tier from already-scraped fields with zero network or LLM
+/// latency and attaches the **Prefill** button only when `#19`'s centralized platform capability
+/// gate and HTTPS URL allowlist pass.
 pub fn build_job_notification(job: &ScrapedJob, matched_profile_names: &[String]) -> Notification {
     build_job_notification_with_sound(job, matched_profile_names, true)
 }
 
 /// Variant of [`build_job_notification`] honoring the notification sound preference (#94) and
-/// attaching a validated `job_url` metadata field so body clicks can open the job URL directly.
+/// computing the instant static quality tier from already-scraped fields (#64).
 pub fn build_job_notification_with_sound(
     job: &ScrapedJob,
     matched_profile_names: &[String],
+    sound_enabled: bool,
+) -> Notification {
+    let tier = score_job_static(
+        job,
+        None,
+        &FreelancerProfile::default(),
+        &ApplyPolicy::default(),
+        PrefillPricingConfig::default(),
+        None,
+        job.scraped_at,
+    )
+    .tier;
+    build_job_notification_with_quality(job, matched_profile_names, tier, sound_enabled)
+}
+
+/// Builds the OS notification payload for a matched job with an explicit instant static
+/// [`ScoreTier`] (`#64`), honoring sound preference (`#94`) and attaching a validated `job_url`
+/// metadata field so body clicks can open the job URL directly.
+pub fn build_job_notification_with_quality(
+    job: &ScrapedJob,
+    matched_profile_names: &[String],
+    tier: ScoreTier,
     sound_enabled: bool,
 ) -> Notification {
     let profile_label = if matched_profile_names.is_empty() {
@@ -283,8 +308,9 @@ pub fn build_job_notification_with_sound(
         _ => String::new(),
     };
     let body = format!(
-        "[{}]{} — {}",
+        "[{} · {}]{} — {}",
         job.platform.display_name(),
+        tier.display_name(),
         budget,
         profile_label
     );
@@ -292,6 +318,7 @@ pub fn build_job_notification_with_sound(
     let mut note = Notification::new(&key, &job.title)
         .body(body)
         .info("job_key", job.composite_key())
+        .info("score_tier", tier.as_str())
         .urgency(Urgency::Normal)
         .sound(sound_enabled)
         .expires_after(JOB_NOTIFICATION_EXPIRE_AFTER);
@@ -312,6 +339,19 @@ impl NotificationTraySink for RuneNotificationTraySink {
         let key = format!("job-{}", job.composite_key());
         let sound_enabled = self.notification_preferences().sound_enabled;
         let note = build_job_notification_with_sound(job, matched_profile_names, sound_enabled);
+        post_notification("job", &key, &note)
+    }
+
+    fn notify_job_with_quality(
+        &self,
+        job: &ScrapedJob,
+        matched_profile_names: &[String],
+        tier: ScoreTier,
+    ) -> Result<(), String> {
+        let key = format!("job-{}", job.composite_key());
+        let sound_enabled = self.notification_preferences().sound_enabled;
+        let note =
+            build_job_notification_with_quality(job, matched_profile_names, tier, sound_enabled);
         post_notification("job", &key, &note)
     }
 

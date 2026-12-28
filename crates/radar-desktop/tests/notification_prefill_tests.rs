@@ -266,9 +266,57 @@ fn notification_builders_honor_sound_preference_and_job_url_click_action() {
     assert!(job_loud.contains("sound: true"), "{job_loud}");
     assert!(job_mute.contains("sound: false"), "{job_mute}");
     assert!(
+        job_loud.contains("score_tier")
+            && (job_loud.contains("High") || job_loud.contains("Mid") || job_loud.contains("Low")),
+        "expected instant static tier in notification payload: {job_loud}"
+    );
+    for (tier, expected) in [
+        (radar_core::ScoreTier::High, "[Mostaql · High]"),
+        (radar_core::ScoreTier::Mid, "[Mostaql · Mid]"),
+        (radar_core::ScoreTier::Low, "[Mostaql · Low]"),
+    ] {
+        let q = format!(
+            "{:?}",
+            radar_desktop::build_job_notification_with_quality(&job, &["Rust".into()], tier, true)
+        );
+        assert!(q.contains(expected), "expected {expected} in {q}");
+        assert!(
+            q.contains(&format!("\"score_tier\": \"{}\"", tier.as_str()))
+                || q.contains(tier.as_str()),
+            "expected score_tier metadata for {tier}: {q}"
+        );
+    }
+    assert!(
         job_loud.contains("job_url") && job_loud.contains("https://mostaql.com/project/555"),
         "expected validated job_url metadata: {job_loud}"
     );
+
+    // Default NotificationTraySink::notify_job_with_quality delegates cleanly to notify_job.
+    struct LegacySink(std::sync::Mutex<usize>);
+    impl NotificationTraySink for LegacySink {
+        fn notify_job(&self, _: &ScrapedJob, _: &[String]) -> Result<(), String> {
+            *self.0.lock().unwrap() += 1;
+            Ok(())
+        }
+        fn notify_job_summary(&self, _: Platform, _: usize) -> Result<(), String> {
+            Ok(())
+        }
+        fn notify_health_warning(&self, _: &HealthWarning) -> Result<(), String> {
+            Ok(())
+        }
+        fn notify_admin_message(&self, _: &str, _: &str, _: Option<&str>) -> Result<(), String> {
+            Ok(())
+        }
+        fn notify_test(&self) -> Result<(), String> {
+            Ok(())
+        }
+        fn set_unread_badge(&self, _: u32) {}
+    }
+    let legacy = LegacySink(std::sync::Mutex::new(0));
+    legacy
+        .notify_job_with_quality(&job, &[], radar_core::ScoreTier::High)
+        .unwrap();
+    assert_eq!(*legacy.0.lock().unwrap(), 1);
 
     let sum_mute = format!(
         "{:?}",

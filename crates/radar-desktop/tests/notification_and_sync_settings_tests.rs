@@ -489,3 +489,196 @@ fn settings_notifications_and_connections_ui_controls_validate_persist_and_signa
     assert!(rt.state.settings_open);
     assert_eq!(rt.state.settings_tab, SettingsTab::Sources);
 }
+
+#[tokio::test]
+async fn mute_low_quality_alerts_suppresses_low_popups_but_saves_jobs_and_notifies_mid_high() {
+    use radar_core::{
+        ApplyPolicy, FreelancerProfile, JobSource, NotificationDispatchMode, NotificationState,
+        ScoreTier,
+    };
+
+    #[derive(Default)]
+    struct QualitySink {
+        calls: Mutex<Vec<(String, ScoreTier)>>,
+    }
+    impl NotificationTraySink for QualitySink {
+        fn notify_job(&self, job: &ScrapedJob, _: &[String]) -> Result<(), String> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push((job.composite_key(), ScoreTier::Mid));
+            Ok(())
+        }
+        fn notify_job_with_quality(
+            &self,
+            job: &ScrapedJob,
+            _: &[String],
+            tier: ScoreTier,
+        ) -> Result<(), String> {
+            self.calls.lock().unwrap().push((job.composite_key(), tier));
+            Ok(())
+        }
+        fn notify_job_summary(&self, _: Platform, _: usize) -> Result<(), String> {
+            Ok(())
+        }
+        fn notify_health_warning(&self, _: &HealthWarning) -> Result<(), String> {
+            Ok(())
+        }
+        fn notify_admin_message(&self, _: &str, _: &str, _: Option<&str>) -> Result<(), String> {
+            Ok(())
+        }
+        fn notify_test(&self) -> Result<(), String> {
+            Ok(())
+        }
+        fn set_unread_badge(&self, _: u32) {}
+    }
+
+    let now = Utc.with_ymd_and_hms(2026, 12, 28, 12, 0, 0).unwrap();
+    let dir = tempdir().unwrap();
+    let store = DesktopStore::open(dir.path().join("desktop.db")).unwrap();
+    store
+        .save_freelancer_profile(
+            &FreelancerProfile {
+                min_budget: Some(300.0),
+                max_budget: Some(2000.0),
+                target_skills: vec!["Rust".into(), "SQLite".into()],
+                preferred_languages: vec!["en".into()],
+                ..FreelancerProfile::default()
+            },
+            now,
+        )
+        .unwrap();
+    store
+        .save_apply_policy(&ApplyPolicy::default(), now)
+        .unwrap();
+    store
+        .set_notification_preferences(&NotificationPreferences {
+            mute_low_quality_alerts: true,
+            ..NotificationPreferences::default()
+        })
+        .unwrap();
+
+    let sink = Arc::new(QualitySink::default());
+    let engine = DesktopEngine::new(
+        store.clone(),
+        Arc::new(StubTransport {
+            html: String::new(),
+        }),
+        Arc::new(FixedClock(now)),
+        sink.clone(),
+    );
+
+    let low_job = ScrapedJob {
+        platform: Platform::Mostaql,
+        external_id: "low-1".into(),
+        title: "Need free unpaid test wordpress blog translation".into(),
+        description: "Please do a free test first and message me on whatsapp outside the platform."
+            .into(),
+        url: "https://mostaql.com/project/low-1".into(),
+        budget_min: Some(25.0),
+        budget_max: Some(40.0),
+        currency: Some("USD".into()),
+        budget_raw: Some("$25 - $40".into()),
+        category: None,
+        skills: vec!["Translation".into()],
+        offers_count: Some(25),
+        offers_count_is_lower_bound: true,
+        project_type: None,
+        renew_every: None,
+        renew_raw: None,
+        duration_raw: None,
+        duration_days: Some(3),
+        project_status: None,
+        client_metrics_json: None,
+        attachments_json: None,
+        last_activity_at: None,
+        agreed_price: None,
+        agreed_duration_days: None,
+        views_count: None,
+        work_started_at: None,
+        completed_at: None,
+        category_id: None,
+        posted_at: Some(now),
+        posted_raw: None,
+        scraped_at: now,
+    };
+    let good_job = ScrapedJob {
+        platform: Platform::Nafezly,
+        external_id: "mid-1".into(),
+        title: "Build Rust SQLite CLI monitoring tool".into(),
+        description: "Looking for an experienced Rust and SQLite engineer.".into(),
+        url: "https://nafezly.com/project/mid-1".into(),
+        budget_min: Some(500.0),
+        budget_max: Some(900.0),
+        currency: Some("USD".into()),
+        budget_raw: Some("$500 - $900".into()),
+        category: None,
+        skills: vec!["Rust".into(), "SQLite".into()],
+        offers_count: Some(2),
+        offers_count_is_lower_bound: false,
+        project_type: None,
+        renew_every: None,
+        renew_raw: None,
+        duration_raw: None,
+        duration_days: Some(7),
+        project_status: None,
+        client_metrics_json: None,
+        attachments_json: None,
+        last_activity_at: None,
+        agreed_price: None,
+        agreed_duration_days: None,
+        views_count: None,
+        work_started_at: None,
+        completed_at: None,
+        category_id: None,
+        posted_at: Some(now),
+        posted_raw: None,
+        scraped_at: now,
+    };
+
+    let saved_low = engine
+        .ingest_job_with_mode(
+            &low_job,
+            JobSource::Server,
+            Some(1),
+            NotificationDispatchMode::Live,
+        )
+        .unwrap()
+        .expect("low job still saved to inbox");
+    assert_eq!(
+        saved_low.notification_state,
+        NotificationState::SuppressedLowQuality
+    );
+    let saved_good = engine
+        .ingest_job_with_mode(
+            &good_job,
+            JobSource::Server,
+            Some(2),
+            NotificationDispatchMode::Live,
+        )
+        .unwrap()
+        .expect("good job saved to inbox");
+    assert_eq!(saved_good.notification_state, NotificationState::Dispatched);
+
+    let calls = sink.calls.lock().unwrap().clone();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].0, "nafezly:mid-1");
+    assert_ne!(calls[0].1, ScoreTier::Low);
+
+    // Settings -> Notifications exposes the Mute Low quality job alerts toggle and persists it.
+    let mut state = AppState::from_engine(engine, tokio::runtime::Handle::current(), true);
+    state.open_settings(SettingsTab::Notifications);
+    let mut rt = Runtime::new(state, view, (1220.0, 760.0), Env::default());
+    settle_frames(&mut rt, 4);
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|e| !e.exiting && e.key.as_deref() == Some("notif-mute-low-quality-toggle")),
+        "expected notif-mute-low-quality-toggle in Notifications settings"
+    );
+    rt.update(|s, _| {
+        s.notification_prefs.mute_low_quality_alerts = false;
+        s.persist_notification_preferences();
+    });
+    assert!(!store.get_sync_state().unwrap().mute_low_quality_alerts);
+}

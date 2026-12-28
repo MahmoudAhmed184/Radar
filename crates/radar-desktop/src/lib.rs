@@ -26,9 +26,9 @@ pub use bridge::{
 };
 pub use desktop_sink::{
     JOB_NOTIFICATION_EXPIRE_AFTER, RuneNotificationTraySink, build_coverage_gap_notification,
-    build_health_warning_notification, build_job_notification, build_job_notification_with_sound,
-    build_job_summary_notification, build_wake_job_summary_notification,
-    build_wake_job_summary_notification_with_sound, tray_menu,
+    build_health_warning_notification, build_job_notification, build_job_notification_with_quality,
+    build_job_notification_with_sound, build_job_summary_notification,
+    build_wake_job_summary_notification, build_wake_job_summary_notification_with_sound, tray_menu,
 };
 pub use engine::{
     DesktopEngine, DesktopRefreshOutcome, DetailRefreshRoute, LocalTrackingLoopState,

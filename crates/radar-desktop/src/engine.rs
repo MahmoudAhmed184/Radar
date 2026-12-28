@@ -11,7 +11,7 @@ use radar_core::{
     MonitoringMode, NotificationDispatchMode, NotificationPreferences, NotificationState,
     NotificationTraySink, Platform, PlatformHealth, PrefillPricingConfig, PriorityGate,
     ProxyCredentials, ProxyMode, QuietHoursConfig, RefreshCooldown, RefreshCooldownReason,
-    ResolvedProxy, ScrapedJob, ScraperEngine, ScraperStore, ServerConfig, ServerEvent,
+    ResolvedProxy, ScoreTier, ScrapedJob, ScraperEngine, ScraperStore, ServerConfig, ServerEvent,
     ServerHealthSnapshot, TRACKED_EVENT_RETENTION_DAYS, TrackedCheckResponse, TrackedEvent,
     TrackedEventKind, TrackedJob, TrackedSnapshot, TrackingFetchOutcome, TrackingState,
     UpsertTrackedRequest, WreqTransport, apply_detail_block_to_health,
@@ -103,6 +103,9 @@ fn platform_slot(p: Platform) -> usize {
         Platform::Kafiil => 3,
     }
 }
+
+/// Alert-eligible job queued during a local scrape batch along with its instant static tier (#64).
+type LocalDispatchCandidate = (i64, ScrapedJob, Vec<String>, ScoreTier);
 
 /// Optional UI wake callback notified whenever background sync or local fallback changes state.
 pub type UiWake = Arc<dyn Fn() + Send + Sync>;
@@ -515,7 +518,7 @@ impl DesktopEngine {
         &self,
         platform: Platform,
         still_enabled: bool,
-        dispatch_candidates: &[(i64, ScrapedJob, Vec<String>)],
+        dispatch_candidates: &[LocalDispatchCandidate],
     ) -> bool {
         let (handled, completed) = {
             let mut st = self.sleep_state.lock().expect("sleep_state mutex");
@@ -525,7 +528,7 @@ impl DesktopEngine {
                 if still_enabled && !dispatch_candidates.is_empty() {
                     *wc.counts.entry(platform).or_insert(0) += dispatch_candidates.len();
                     wc.job_ids
-                        .extend(dispatch_candidates.iter().map(|(id, _, _)| *id));
+                        .extend(dispatch_candidates.iter().map(|(id, _, _, _)| *id));
                 }
                 let done = if wc.pending_platforms.is_empty() {
                     st.wake_coalesce.take()
@@ -1178,6 +1181,7 @@ impl DesktopEngine {
             detail_meta,
             None,
         )
+        .map(|opt| opt.map(|(dj, _)| dj))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1190,7 +1194,7 @@ impl DesktopEngine {
         notify_immediately: bool,
         detail_meta: Option<&DetailFetchMeta>,
         batch_ctx: Option<&BatchIngestContext>,
-    ) -> Result<Option<DesktopJob>, String> {
+    ) -> Result<Option<(DesktopJob, ScoreTier)>, String> {
         let enabled = match batch_ctx {
             Some(ctx) => ctx.platform_enabled[platform_slot(job.platform)],
             None => self
@@ -1208,74 +1212,114 @@ impl DesktopEngine {
             return Ok(None);
         }
 
-        let (matched_ids, matched_names, alert_eligible, alerts_paused, in_quiet, platform_muted) =
-            if let Some(ctx) = batch_ctx {
-                let matched_ids = evaluate_compiled_profiles(job, &ctx.compiled);
-                let matched_names: Vec<String> = if mode == NotificationDispatchMode::Live {
-                    ctx.profiles
-                        .iter()
-                        .filter(|p| matched_ids.contains(&p.id))
-                        .map(|p| p.name.clone())
-                        .collect()
-                } else {
-                    Vec::new()
-                };
-                let alert_eligible = !ctx.has_active_profiles || !matched_ids.is_empty();
-                let now = self.clock.now_utc();
-                let in_quiet = ctx.quiet.enabled
-                    && is_within_cairo_window(now, &ctx.quiet.start_eet, &ctx.quiet.end_eet);
-                (
-                    matched_ids,
-                    matched_names,
-                    alert_eligible,
-                    ctx.sync.alerts_paused,
-                    in_quiet,
-                    ctx.platform_alerts_muted[platform_slot(job.platform)],
-                )
+        let (
+            matched_ids,
+            matched_names,
+            alert_eligible,
+            alerts_paused,
+            in_quiet,
+            platform_muted,
+            mute_low_quality,
+            owned_scoring_ctx,
+        ) = if let Some(ctx) = batch_ctx {
+            let matched_ids = evaluate_compiled_profiles(job, &ctx.compiled);
+            let matched_names: Vec<String> = if mode == NotificationDispatchMode::Live {
+                ctx.profiles
+                    .iter()
+                    .filter(|p| matched_ids.contains(&p.id))
+                    .map(|p| p.name.clone())
+                    .collect()
             } else {
-                let (profiles, sync, quiet) = self
-                    .store
-                    .get_ingestion_context()
-                    .map_err(|e| e.to_string())?;
-                let has_active_profiles = profiles.iter().any(|p| p.enabled);
-                let matched_ids = evaluate_profiles(job, &profiles);
-                let matched_names: Vec<String> = if mode == NotificationDispatchMode::Live {
-                    profiles
-                        .iter()
-                        .filter(|p| matched_ids.contains(&p.id))
-                        .map(|p| p.name.clone())
-                        .collect()
-                } else {
-                    Vec::new()
-                };
-                let alert_eligible = !has_active_profiles || !matched_ids.is_empty();
-                let now = self.clock.now_utc();
-                let in_quiet =
-                    quiet.enabled && is_within_cairo_window(now, &quiet.start_eet, &quiet.end_eet);
-                let platform_muted = if alert_eligible && mode != NotificationDispatchMode::CatchUp
-                {
-                    self.store
-                        .is_platform_alerts_muted(job.platform)
-                        .map_err(|e| e.to_string())?
-                } else {
-                    false
-                };
-                (
-                    matched_ids,
-                    matched_names,
-                    alert_eligible,
-                    sync.alerts_paused,
-                    in_quiet,
-                    platform_muted,
-                )
+                Vec::new()
             };
+            let alert_eligible = !ctx.has_active_profiles || !matched_ids.is_empty();
+            let now = self.clock.now_utc();
+            let in_quiet = ctx.quiet.enabled
+                && is_within_cairo_window(now, &ctx.quiet.start_eet, &ctx.quiet.end_eet);
+            (
+                matched_ids,
+                matched_names,
+                alert_eligible,
+                ctx.sync.alerts_paused,
+                in_quiet,
+                ctx.platform_alerts_muted[platform_slot(job.platform)],
+                ctx.sync.mute_low_quality_alerts,
+                None,
+            )
+        } else {
+            let (profiles, sync, quiet) = self
+                .store
+                .get_ingestion_context()
+                .map_err(|e| e.to_string())?;
+            let has_active_profiles = profiles.iter().any(|p| p.enabled);
+            let matched_ids = evaluate_profiles(job, &profiles);
+            let matched_names: Vec<String> = if mode == NotificationDispatchMode::Live {
+                profiles
+                    .iter()
+                    .filter(|p| matched_ids.contains(&p.id))
+                    .map(|p| p.name.clone())
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let alert_eligible = !has_active_profiles || !matched_ids.is_empty();
+            let now = self.clock.now_utc();
+            let in_quiet =
+                quiet.enabled && is_within_cairo_window(now, &quiet.start_eet, &quiet.end_eet);
+            let platform_muted = if alert_eligible && mode != NotificationDispatchMode::CatchUp {
+                self.store
+                    .is_platform_alerts_muted(job.platform)
+                    .map_err(|e| e.to_string())?
+            } else {
+                false
+            };
+            let fp = self.store.get_freelancer_profile().unwrap_or_default();
+            let pol = self.store.get_apply_policy().unwrap_or_default();
+            let pricing = self.store.get_prefill_settings().unwrap_or_default();
+            (
+                matched_ids,
+                matched_names,
+                alert_eligible,
+                sync.alerts_paused,
+                in_quiet,
+                platform_muted,
+                sync.mute_low_quality_alerts,
+                Some((fp, pol, pricing)),
+            )
+        };
+
+        // Compute deterministic static tier synchronously before insert so `mute_low_quality_alerts`
+        // persists `SuppressedLowQuality` atomically and live notifications carry the instant tier
+        // with zero extra network or LLM latency (#64, #92).
+        let now = self.clock.now_utc();
+        let (scoring_fp, scoring_pol, scoring_pricing) =
+            match (batch_ctx, owned_scoring_ctx.as_ref()) {
+                (Some(ctx), _) => (
+                    &ctx.freelancer_profile,
+                    &ctx.apply_policy,
+                    ctx.prefill_settings,
+                ),
+                (None, Some((fp, pol, pricing))) => (fp, pol, *pricing),
+                (None, None) => unreachable!(),
+            };
+        let (stage1, static_out) = crate::scoring::compute_static_score_for_job(
+            job,
+            scoring_fp,
+            scoring_pol,
+            scoring_pricing,
+            enabled,
+            false,
+            now,
+        );
+        let static_tier = static_out.tier;
+        let low_quality_muted = mute_low_quality && static_tier == ScoreTier::Low;
 
         let notif_state = if !alert_eligible {
             NotificationState::NotMatched
         } else if mode == NotificationDispatchMode::CatchUp {
             NotificationState::SuppressedCatchUp
         } else {
-            resolve_notification_state(alerts_paused, in_quiet, platform_muted)
+            resolve_notification_state(alerts_paused, in_quiet, platform_muted, low_quality_muted)
         };
 
         let inserted = match detail_meta {
@@ -1297,10 +1341,27 @@ impl DesktopEngine {
         };
 
         if let Some(mut dj) = inserted {
-            self.score_job_statically_on_arrival(&dj, batch_ctx);
+            if let Err(err) = crate::scoring::persist_static_decision_for_job(
+                &self.store,
+                &dj,
+                scoring_fp,
+                scoring_pol,
+                stage1,
+                static_out,
+                now,
+            ) {
+                warn!(
+                    job_id = dj.id,
+                    key = %dj.job.composite_key(),
+                    error = %err,
+                    "failed to persist static score on arrival"
+                );
+            }
             if mode == NotificationDispatchMode::Live
                 && notif_state == NotificationState::Dispatched
-                && let Err(err) = self.sink.notify_job(job, &matched_names)
+                && let Err(err) =
+                    self.sink
+                        .notify_job_with_quality(job, &matched_names, static_tier)
             {
                 warn!(
                     kind = "job",
@@ -1317,7 +1378,7 @@ impl DesktopEngine {
                 self.refresh_unread_badge();
                 self.notify_ui_domains(UiDirty::JOBS);
             }
-            return Ok(Some(dj));
+            return Ok(Some((dj, static_tier)));
         }
 
         Ok(None)
@@ -1983,8 +2044,8 @@ impl DesktopEngine {
             if count == 0 {
                 // No alert-eligible jobs.
             } else if count < batch_threshold {
-                for (job_id, job, matched_names) in &dispatch_candidates {
-                    if let Err(err) = self.sink.notify_job(job, matched_names) {
+                for (job_id, job, matched_names, tier) in &dispatch_candidates {
+                    if let Err(err) = self.sink.notify_job_with_quality(job, matched_names, *tier) {
                         warn!(
                             kind = "job",
                             key = %job.composite_key(),
@@ -2004,7 +2065,10 @@ impl DesktopEngine {
                     error = %err,
                     "recording failed summary notification state"
                 );
-                let ids: Vec<i64> = dispatch_candidates.iter().map(|(id, _, _)| *id).collect();
+                let ids: Vec<i64> = dispatch_candidates
+                    .iter()
+                    .map(|(id, _, _, _)| *id)
+                    .collect();
                 let _ = self
                     .store
                     .set_notification_state_batch(&ids, NotificationState::Failed);
@@ -4035,7 +4099,7 @@ struct LocalScraperStoreAdapter<'a> {
     quiet_seed: bool,
     batch_ctx: Mutex<Option<BatchIngestContext>>,
     inserted_count: Mutex<usize>,
-    dispatch_candidates: Mutex<Vec<(i64, ScrapedJob, Vec<String>)>>,
+    dispatch_candidates: Mutex<Vec<LocalDispatchCandidate>>,
 }
 
 impl<'a> LocalScraperStoreAdapter<'a> {
@@ -4084,7 +4148,7 @@ impl<'a> LocalScraperStoreAdapter<'a> {
             detail,
             Some(batch_ctx),
         )?;
-        let Some(dj) = inserted else {
+        let Some((dj, static_tier)) = inserted else {
             return Ok(false);
         };
 
@@ -4102,12 +4166,12 @@ impl<'a> LocalScraperStoreAdapter<'a> {
             self.dispatch_candidates
                 .lock()
                 .expect("local dispatch_candidates mutex")
-                .push((dj.id, job.clone(), matched_names));
+                .push((dj.id, job.clone(), matched_names, static_tier));
         }
         Ok(true)
     }
 
-    fn into_results(self) -> (usize, Vec<(i64, ScrapedJob, Vec<String>)>) {
+    fn into_results(self) -> (usize, Vec<LocalDispatchCandidate>) {
         let count = self.inserted_count.into_inner().unwrap_or(0);
         let candidates = self.dispatch_candidates.into_inner().unwrap_or_default();
         (count, candidates)

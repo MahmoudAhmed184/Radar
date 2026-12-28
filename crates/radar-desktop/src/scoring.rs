@@ -7,12 +7,13 @@ use radar_core::{
     DraftLlmRequest, DraftStatus, ExecutionMode, FreelancerProfile, HttpTransport, LlmClient,
     NotificationTraySink, PREFILL_TTL_SECS, PauseTrigger, Platform, PrefillFormLimits,
     PrefillPricingConfig, PrefillRequest, ProposalDraft, STAGE2A_MAX_OUTPUT_TOKENS,
-    ScoreLlmRequest, Stage1Context, ThinkingLevel, build_stage2a_scoring_prompt,
-    build_stage2b_draft_prompt, classify_http_or_bridge_pause, compute_job_content_hash,
-    compute_prefill_numbers, evaluate_cheap_job_gates, evaluate_stage1_gates,
-    fetch_lazy_client_profile, generate_uuid_v4, lazy_client_profile_url, lint_proposal_draft,
-    merge_static_and_llm_refinement, parse_and_validate_score_response, score_job_static,
-    select_scoring_style_examples, should_auto_draft, truncate_utc_secs, validate_bid_and_duration,
+    ScoreLlmRequest, Stage1Context, Stage1Result, StaticScoreOutput, ThinkingLevel,
+    build_stage2a_scoring_prompt, build_stage2b_draft_prompt, classify_http_or_bridge_pause,
+    compute_job_content_hash, compute_prefill_numbers, evaluate_cheap_job_gates,
+    evaluate_stage1_gates, fetch_lazy_client_profile, generate_uuid_v4, lazy_client_profile_url,
+    lint_proposal_draft, merge_static_and_llm_refinement, parse_and_validate_score_response,
+    score_job_static, select_scoring_style_examples, should_auto_draft, truncate_utc_secs,
+    validate_bid_and_duration,
 };
 use radar_storage::{DesktopStore, DraftSaveOutcome};
 
@@ -98,6 +99,103 @@ pub struct EvaluateJobOutcome {
     pub blocked_by_user_edit: Option<i64>,
 }
 
+/// Runs Stage 1 gates and deterministic offline static scoring purely in memory with zero DB
+/// writes, network requests, or LLM calls (`#64`, `#92`).
+#[allow(clippy::too_many_arguments)]
+pub fn compute_static_score_for_job(
+    job: &radar_core::ScrapedJob,
+    profile: &FreelancerProfile,
+    policy: &ApplyPolicy,
+    pricing: PrefillPricingConfig,
+    platform_enabled: bool,
+    enforce_account_guardrails: bool,
+    now: DateTime<Utc>,
+) -> (Stage1Result, StaticScoreOutput) {
+    let now = truncate_utc_secs(now);
+    let metrics = job
+        .client_metrics_json
+        .as_deref()
+        .and_then(ClientMetrics::from_json_str);
+    let stage1 = evaluate_stage1_gates(
+        job,
+        metrics.as_ref(),
+        profile,
+        policy,
+        &Stage1Context {
+            now,
+            platform_enabled,
+            sync_state: None,
+            cairo_day_actions_count: 0,
+            last_action_at: None,
+            enforce_account_guardrails,
+        },
+    );
+    let static_out = score_job_static(
+        job,
+        metrics.as_ref(),
+        profile,
+        policy,
+        pricing,
+        Some(&stage1),
+        now,
+    );
+    (stage1, static_out)
+}
+
+/// Persists a precomputed deterministic static score for an ingested job while preserving any
+/// existing `llm_refined = true` decision for matching `(rules_version, profile_version, hash)`.
+#[allow(clippy::too_many_arguments)]
+pub fn persist_static_decision_for_job(
+    store: &DesktopStore,
+    job: &DesktopJob,
+    profile: &FreelancerProfile,
+    policy: &ApplyPolicy,
+    stage1: Stage1Result,
+    static_out: StaticScoreOutput,
+    now: DateTime<Utc>,
+) -> Result<ApplyDecisionRecord, String> {
+    let now = truncate_utc_secs(now);
+    let metrics = job
+        .job
+        .client_metrics_json
+        .as_deref()
+        .and_then(ClientMetrics::from_json_str);
+    let job_content_hash = compute_job_content_hash(&job.job, metrics.as_ref(), job.detail_status);
+    if let Ok(Some(existing)) = store.get_cached_static_apply_decision(
+        job.id,
+        policy.rules_version,
+        profile.profile_version,
+        &job_content_hash,
+    ) && existing.llm_refined
+    {
+        return Ok(existing);
+    }
+    store
+        .upsert_apply_decision(&ApplyDecisionRecord {
+            id: 0,
+            job_id: job.id,
+            rules_version: policy.rules_version,
+            profile_version: profile.profile_version,
+            stage1_passed: stage1.passed,
+            gate_failures: stage1.failures,
+            score: Some(static_out.score),
+            sub_scores: Some(static_out.sub_scores),
+            score_tier: Some(static_out.tier),
+            decision: static_out.decision,
+            rationale: Some(static_out.rationale),
+            top_reasons: static_out.top_reasons,
+            risk_flags: static_out.risk_flags,
+            suggested_bid: static_out.suggested_bid,
+            suggested_days: static_out.suggested_days,
+            model_name: None,
+            job_content_hash: Some(job_content_hash),
+            thinking_level: None,
+            llm_refined: false,
+            evaluated_at: now,
+        })
+        .map_err(|e| e.to_string())
+}
+
 /// Evaluates and persists a deterministic offline static score for a job with pre-loaded
 /// profile/policy/pricing context (used synchronously on job arrival with zero API calls, `#92`).
 ///
@@ -177,30 +275,7 @@ pub fn evaluate_job_static_with_context(
         now,
     );
 
-    store
-        .upsert_apply_decision(&ApplyDecisionRecord {
-            id: 0,
-            job_id: job.id,
-            rules_version: policy.rules_version,
-            profile_version: profile.profile_version,
-            stage1_passed: stage1.passed,
-            gate_failures: stage1.failures,
-            score: Some(static_out.score),
-            sub_scores: Some(static_out.sub_scores),
-            score_tier: Some(static_out.tier),
-            decision: static_out.decision,
-            rationale: Some(static_out.rationale),
-            top_reasons: static_out.top_reasons,
-            risk_flags: static_out.risk_flags,
-            suggested_bid: static_out.suggested_bid,
-            suggested_days: static_out.suggested_days,
-            model_name: None,
-            job_content_hash: Some(job_content_hash),
-            thinking_level: None,
-            llm_refined: false,
-            evaluated_at: now,
-        })
-        .map_err(|e| e.to_string())
+    persist_static_decision_for_job(store, job, profile, policy, stage1, static_out, now)
 }
 
 /// Evaluates and persists a deterministic offline static score for one job with zero API calls (`#92`).
