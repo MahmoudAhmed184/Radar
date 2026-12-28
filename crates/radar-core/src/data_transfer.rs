@@ -2,10 +2,10 @@ use crate::browser_fallback::{
     DEFAULT_MOLI_PROCESS_TIMEOUT_SECS, DEFAULT_MOLI_READINESS_TIMEOUT_SECS,
 };
 use crate::model::{
-    AnalyticsTimeRange, AnalyticsTimezone, DEFAULT_CLEANUP_CUTOFF_DAYS,
-    DEFAULT_NOTIFICATION_BATCH_THRESHOLD, DEFAULT_TRACKED_EVENT_RETENTION_DAYS, DEFAULT_UI_ZOOM,
-    FilterProfile, HistoryAutoPruneSchedule, MonitoringMode, NotificationClickAction, Platform,
-    QuietHoursConfig, ThemeMode,
+    AnalyticsTimeRange, AnalyticsTimezone, BackupCadence, DEFAULT_BACKUP_RETENTION_COUNT,
+    DEFAULT_CLEANUP_CUTOFF_DAYS, DEFAULT_NOTIFICATION_BATCH_THRESHOLD,
+    DEFAULT_TRACKED_EVENT_RETENTION_DAYS, DEFAULT_UI_ZOOM, FilterProfile, HistoryAutoPruneSchedule,
+    MonitoringMode, NotificationClickAction, Platform, QuietHoursConfig, ThemeMode,
 };
 use crate::persona::FreelancerPersona;
 use crate::proposal::{
@@ -86,6 +86,10 @@ fn default_tracked_event_retention_days() -> u32 {
     DEFAULT_TRACKED_EVENT_RETENTION_DAYS
 }
 
+fn default_backup_retention_count() -> u32 {
+    DEFAULT_BACKUP_RETENTION_COUNT
+}
+
 /// Current schema version for desktop settings JSON export/import (#28).
 pub const SETTINGS_EXPORT_SCHEMA_VERSION: u32 = 1;
 
@@ -107,8 +111,8 @@ pub struct PlatformPreferenceExport {
 /// Versioned desktop settings JSON payload (#28).
 ///
 /// Strictly omits all credentials (including proxy authentication), `SecretStore` entries,
-/// API keys, cookies, browser pairing state, `server_base_url`, machine-specific `moli_path`
-/// and `preferred_browser`, window geometry, and `proposal_sync_state`.
+/// API keys, cookies, browser pairing state, `server_base_url`, machine-specific `moli_path`,
+/// `preferred_browser`, and `backup_dir`, window geometry, and `proposal_sync_state`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SettingsExport {
     pub schema_version: u32,
@@ -191,6 +195,12 @@ pub struct SettingsExport {
     pub history_auto_prune_schedule: HistoryAutoPruneSchedule,
     #[serde(default = "default_tracked_event_retention_days")]
     pub tracked_event_retention_days: u32,
+    #[serde(default = "default_true")]
+    pub auto_backup_enabled: bool,
+    #[serde(default)]
+    pub backup_cadence: BackupCadence,
+    #[serde(default = "default_backup_retention_count")]
+    pub backup_retention_count: u32,
     #[serde(default)]
     pub drafting_model_config: DraftingModelConfig,
     #[serde(default)]
@@ -251,6 +261,32 @@ pub struct SettingsImportResult {
 pub struct BackupResult {
     pub path: PathBuf,
     pub size_bytes: u64,
+}
+
+/// Metadata for an automatic backup snapshot discovered on disk (#84).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackupSnapshotInfo {
+    pub path: PathBuf,
+    pub size_bytes: u64,
+    pub modified_at: DateTime<Utc>,
+}
+
+/// Verified metadata returned after validating a candidate desktop backup file (#84).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackupValidationInfo {
+    pub path: PathBuf,
+    pub size_bytes: u64,
+    pub user_version: i64,
+    pub table_count: usize,
+}
+
+/// Result returned after hot-swapping `DesktopStore` from a validated backup (#84).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RestoreResult {
+    pub source_path: PathBuf,
+    pub safety_backup_path: Option<PathBuf>,
+    pub migrated_from_version: i64,
+    pub current_version: i64,
 }
 
 /// SQLite `PRAGMA auto_vacuum` mode reported by `DesktopStore` (#28).

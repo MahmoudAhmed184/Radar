@@ -10,6 +10,7 @@ use radar_storage::{
 };
 use rusqlite::{Connection, params};
 use std::fs;
+use std::path::PathBuf;
 use tempfile::tempdir;
 
 fn make_job(ext_id: &str, title: &str, scraped_at: DateTime<Utc>) -> ScrapedJob {
@@ -1139,7 +1140,7 @@ fn desktop_v32_to_v33_migration_preserves_legacy_ai_settings_and_export_round_tr
         .unwrap()
         .query_row("PRAGMA user_version;", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(ver, 33);
+    assert!(ver >= 33, "expected user_version >= 33, got {ver}");
 
     let ai = src.get_ai_settings().unwrap();
     assert_eq!(ai.drafting.mode, radar_core::ExecutionMode::DirectApi);
@@ -1254,4 +1255,417 @@ fn desktop_v32_to_v33_migration_preserves_legacy_ai_settings_and_export_round_tr
         legacy_parsed.scoring_model_config,
         radar_core::ScoringModelConfig::default()
     );
+}
+
+#[test]
+fn v33_to_v34_migration_and_issue_84_export_round_trip_omit_backup_dir() {
+    use radar_core::BackupCadence;
+
+    let dir = tempdir().unwrap();
+    let src_path = dir.path().join("v33.db");
+    let dst_path = dir.path().join("dst.db");
+    let custom_backup_dir = dir.path().join("custom-backups");
+
+    // Simulate a v33 database missing the 5 v34 backup columns.
+    {
+        let _seed = DesktopStore::open(&src_path).unwrap();
+        let conn = Connection::open(&src_path).unwrap();
+        for col in [
+            "auto_backup_enabled",
+            "backup_cadence",
+            "backup_retention_count",
+            "backup_dir",
+            "last_auto_backup_at",
+        ] {
+            conn.execute(&format!("ALTER TABLE sync_state DROP COLUMN {col}"), [])
+                .unwrap();
+        }
+        conn.pragma_update(None, "user_version", 33_i64).unwrap();
+    }
+
+    let src = DesktopStore::open(&src_path).unwrap();
+    let ver: i64 = Connection::open(&src_path)
+        .unwrap()
+        .query_row("PRAGMA user_version;", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(ver, radar_storage::CURRENT_DESKTOP_SCHEMA_VERSION);
+
+    let defaults = src.get_sync_state().unwrap();
+    assert!(defaults.auto_backup_enabled);
+    assert_eq!(defaults.backup_cadence, BackupCadence::Daily);
+    assert_eq!(defaults.backup_retention_count, 7);
+    assert_eq!(defaults.backup_dir, "");
+    assert!(defaults.last_auto_backup_at.is_none());
+    assert_eq!(
+        src.effective_backup_dir().unwrap(),
+        radar_storage::default_backup_dir_for_db(&src_path)
+    );
+
+    // Customize fields including machine-specific backup_dir and last_auto_backup_at.
+    src.set_auto_backup_enabled(false).unwrap();
+    src.set_backup_cadence(BackupCadence::Weekly).unwrap();
+    src.set_backup_retention_count(12).unwrap();
+    src.set_backup_dir(&custom_backup_dir.to_string_lossy())
+        .unwrap();
+    src.set_last_auto_backup_at(Utc::now()).unwrap();
+    assert_eq!(src.effective_backup_dir().unwrap(), custom_backup_dir);
+    assert!(src.set_backup_retention_count(0).is_err());
+    assert!(src.set_backup_retention_count(101).is_err());
+
+    let json = src.export_settings_json().unwrap();
+    assert!(
+        !json.contains("backup_dir")
+            && !json.contains("last_auto_backup_at")
+            && !json.contains("custom-backups"),
+        "machine-specific backup directory and timestamp must be omitted from SettingsExport"
+    );
+
+    // Import into dst preserves dst's local backup_dir while syncing portable preferences.
+    let dst = DesktopStore::open(&dst_path).unwrap();
+    dst.set_backup_dir("/local/dst/backups").unwrap();
+    let parsed = parse_settings_import_json(json.as_bytes()).unwrap();
+    dst.import_settings(&parsed, SettingsImportMode::Replace)
+        .unwrap();
+    let imported = dst.get_sync_state().unwrap();
+    assert!(!imported.auto_backup_enabled);
+    assert_eq!(imported.backup_cadence, BackupCadence::Weekly);
+    assert_eq!(imported.backup_retention_count, 12);
+    assert_eq!(imported.backup_dir, "/local/dst/backups");
+
+    // Legacy JSON missing the new fields deserializes with safe defaults.
+    let mut legacy: serde_json::Value = serde_json::from_str(&json).unwrap();
+    let obj = legacy.as_object_mut().unwrap();
+    obj.remove("auto_backup_enabled");
+    obj.remove("backup_cadence");
+    obj.remove("backup_retention_count");
+    let legacy_parsed = parse_settings_import_json(&serde_json::to_vec(&legacy).unwrap()).unwrap();
+    assert!(legacy_parsed.auto_backup_enabled);
+    assert_eq!(legacy_parsed.backup_cadence, BackupCadence::Daily);
+    assert_eq!(legacy_parsed.backup_retention_count, 7);
+
+    // Out-of-range crafted backup_retention_count fails validation.
+    let mut tampered: serde_json::Value = serde_json::from_str(&json).unwrap();
+    tampered["backup_retention_count"] = serde_json::json!(0);
+    assert!(parse_settings_import_json(&serde_json::to_vec(&tampered).unwrap()).is_err());
+}
+
+#[test]
+fn scheduled_auto_backup_verifies_prunes_and_skips_corrupt_newest_snapshot() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("desktop.db");
+    let backup_dir = dir.path().join("my-backups");
+    let store = DesktopStore::open(&db_path).unwrap();
+    store.set_backup_dir(&backup_dir.to_string_lossy()).unwrap();
+    store.set_backup_retention_count(2).unwrap();
+
+    let t0 = chrono::DateTime::parse_from_rfc3339("2026-12-20T12:00:00Z")
+        .unwrap()
+        .with_timezone(&Utc);
+    store
+        .insert_incoming_job(
+            &make_job("auto-1", "Backup job 1", t0),
+            JobSource::LocalFallback,
+            None,
+            &[],
+            NotificationState::NotMatched,
+        )
+        .unwrap();
+
+    // Unrelated files, manual backups, pre-restore safety copies, and stale temps coexist.
+    fs::create_dir_all(&backup_dir).unwrap();
+    let manual = backup_dir.join("manual-backup.db");
+    let safety = backup_dir.join("radar-pre-restore-20261201-000000Z.db");
+    let stale_tmp = backup_dir.join("radar-desktop-auto-20261201-000000Z.db.tmp");
+    fs::write(&manual, b"manual").unwrap();
+    fs::write(&safety, b"safety").unwrap();
+    fs::write(&stale_tmp, b"partial").unwrap();
+
+    // Same-second collision produces distinct ordered snapshots and sweeps stale temp.
+    let b1 = store.create_auto_backup_at(t0).unwrap();
+    assert!(!stale_tmp.exists());
+    let b2 = store.create_auto_backup_at(t0).unwrap();
+    assert_ne!(b1.path, b2.path);
+    let b3 = store.create_auto_backup_at(t0 + Duration::days(1)).unwrap();
+
+    let remaining = radar_storage::list_auto_backups(&backup_dir);
+    assert_eq!(remaining.len(), 2);
+    assert_eq!(remaining[0].path, b3.path);
+    assert_eq!(remaining[1].path, b2.path);
+    assert!(!b1.path.exists(), "oldest auto snapshot must be pruned");
+    assert!(manual.exists(), "manual backups must never be pruned");
+    assert!(safety.exists(), "safety copies must never be pruned");
+    assert_eq!(
+        store.get_sync_state().unwrap().last_auto_backup_at,
+        Some(t0 + Duration::days(1))
+    );
+
+    // Corrupt the newest snapshot; discovery must skip it and select b2.
+    fs::write(&b3.path, b"corrupted backup bytes").unwrap();
+    let discovered = radar_storage::find_newest_verified_auto_backup(&backup_dir)
+        .expect("should fall back to verified older snapshot");
+    assert_eq!(discovered.path, b2.path);
+}
+
+#[test]
+fn validate_desktop_backup_rejects_bad_files_versions_and_missing_tables() {
+    let dir = tempdir().unwrap();
+
+    // 1. Missing file.
+    assert!(radar_storage::validate_desktop_backup(&dir.path().join("missing.db")).is_err());
+
+    // 2. Tiny / non-SQLite file.
+    let tiny = dir.path().join("tiny.db");
+    fs::write(&tiny, b"hi").unwrap();
+    assert!(radar_storage::validate_desktop_backup(&tiny).is_err());
+
+    let garbage = dir.path().join("garbage.db");
+    fs::write(&garbage, vec![b'X'; 4096]).unwrap();
+    let err = radar_storage::validate_desktop_backup(&garbage).unwrap_err();
+    assert!(err.to_string().contains("not a valid SQLite database"));
+
+    // 3. Unsupported user_version (0 and future version).
+    let zero_ver = dir.path().join("zero.db");
+    {
+        let c = Connection::open(&zero_ver).unwrap();
+        c.execute("CREATE TABLE dummy (id INTEGER PRIMARY KEY)", [])
+            .unwrap();
+        c.pragma_update(None, "user_version", 0_i64).unwrap();
+    }
+    assert!(
+        radar_storage::validate_desktop_backup(&zero_ver)
+            .unwrap_err()
+            .to_string()
+            .contains("Unsupported backup schema version 0")
+    );
+
+    let future_ver = dir.path().join("future.db");
+    {
+        let _s = DesktopStore::open(&future_ver).unwrap();
+        Connection::open(&future_ver)
+            .unwrap()
+            .pragma_update(None, "user_version", 999_i64)
+            .unwrap();
+    }
+    assert!(
+        radar_storage::validate_desktop_backup(&future_ver)
+            .unwrap_err()
+            .to_string()
+            .contains("Unsupported backup schema version 999")
+    );
+
+    // 4. Valid user_version but missing required Radar tables.
+    let missing_tables = dir.path().join("missing_tables.db");
+    {
+        let c = Connection::open(&missing_tables).unwrap();
+        c.execute("CREATE TABLE unrelated (id INTEGER PRIMARY KEY)", [])
+            .unwrap();
+        c.pragma_update(None, "user_version", 1_i64).unwrap();
+    }
+    assert!(
+        radar_storage::validate_desktop_backup(&missing_tables)
+            .unwrap_err()
+            .to_string()
+            .contains("missing required Radar tables")
+    );
+
+    // 5. Corrupt indexed data page fails integrity check.
+    let corrupt = dir.path().join("corrupt.db");
+    {
+        let s = DesktopStore::open(&corrupt).unwrap();
+        s.insert_incoming_job(
+            &make_job("IDX_CHECK_12345", "Corrupt check job", Utc::now()),
+            JobSource::LocalFallback,
+            None,
+            &[],
+            NotificationState::NotMatched,
+        )
+        .unwrap();
+    }
+    let mut bytes = fs::read(&corrupt).unwrap();
+    let needle = b"IDX_CHECK_12345";
+    let pos = bytes
+        .windows(needle.len())
+        .position(|w| w == needle)
+        .expect("needle in db");
+    bytes[pos..pos + needle.len()].copy_from_slice(b"MUT_CHECK_99999");
+    fs::write(&corrupt, bytes).unwrap();
+    let err = radar_storage::validate_desktop_backup(&corrupt).unwrap_err();
+    assert!(
+        err.to_string().contains("integrity check"),
+        "unexpected error: {err}"
+    );
+}
+
+#[test]
+fn restore_from_backup_hot_swaps_cleans_wal_saves_safety_copy_and_migrates_v33() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("desktop.db");
+    let backup_path = dir.path().join("v33-backup.db");
+    let now = Utc::now();
+
+    let store = DesktopStore::open(&db_path).unwrap();
+    let clone_handle = store.clone();
+    store
+        .insert_incoming_job(
+            &make_job("before-1", "Pre-restore job", now),
+            JobSource::LocalFallback,
+            None,
+            &[],
+            NotificationState::NotMatched,
+        )
+        .unwrap();
+    store.backup_to(&backup_path).unwrap();
+
+    // Downgrade the backup to v33 so restore exercises forward migration too.
+    {
+        let c = Connection::open(&backup_path).unwrap();
+        for col in [
+            "auto_backup_enabled",
+            "backup_cadence",
+            "backup_retention_count",
+            "backup_dir",
+            "last_auto_backup_at",
+        ] {
+            c.execute(&format!("ALTER TABLE sync_state DROP COLUMN {col}"), [])
+                .unwrap();
+        }
+        c.pragma_update(None, "user_version", 33_i64).unwrap();
+    }
+
+    // Add a newer job only in the active DB and confirm it gets captured in the safety copy.
+    store
+        .insert_incoming_job(
+            &make_job("after-2", "Active-only job", now),
+            JobSource::LocalFallback,
+            None,
+            &[],
+            NotificationState::NotMatched,
+        )
+        .unwrap();
+
+    // Self-restore must be rejected without touching the active DB.
+    assert!(store.restore_from_backup(&db_path).is_err());
+    assert!(store.has_job(Platform::Mostaql, "after-2").unwrap());
+
+    // Invalid restore must be rejected without touching the active DB.
+    let bad = dir.path().join("bad.db");
+    fs::write(&bad, b"garbage").unwrap();
+    assert!(store.restore_from_backup(&bad).is_err());
+    assert!(store.has_job(Platform::Mostaql, "after-2").unwrap());
+
+    // Valid hot-swap restore replaces live handle across all clones and migrates v33 -> v34.
+    let wal_path = PathBuf::from(format!("{}-wal", db_path.display()));
+    let shm_path = PathBuf::from(format!("{}-shm", db_path.display()));
+    // Ensure a WAL file exists prior to swap.
+    assert!(wal_path.exists() || shm_path.exists());
+
+    let res = store.restore_from_backup(&backup_path).unwrap();
+    assert_eq!(res.migrated_from_version, 33);
+    assert_eq!(
+        res.current_version,
+        radar_storage::CURRENT_DESKTOP_SCHEMA_VERSION
+    );
+    assert!(clone_handle.has_job(Platform::Mostaql, "before-1").unwrap());
+    assert!(!clone_handle.has_job(Platform::Mostaql, "after-2").unwrap());
+    assert_eq!(store.journal_mode().unwrap(), "wal");
+
+    // Pre-restore safety copy preserves the active-only job.
+    let safety_path = res.safety_backup_path.expect("safety copy created");
+    assert!(safety_path.exists());
+    let safety_store = DesktopStore::open(&safety_path).unwrap();
+    assert!(safety_store.has_job(Platform::Mostaql, "after-2").unwrap());
+}
+
+#[test]
+fn desktop_store_open_detects_notadb_and_quick_check_failures_and_quarantines() {
+    let dir = tempdir().unwrap();
+    let now = Utc::now();
+
+    // 1. SQLITE_NOTADB (random bytes before quick_check can run).
+    let notadb = dir.path().join("notadb.db");
+    let notadb_wal = PathBuf::from(format!("{}-wal", notadb.display()));
+    let notadb_shm = PathBuf::from(format!("{}-shm", notadb.display()));
+    fs::write(&notadb, b"definitely not sqlite").unwrap();
+    fs::write(&notadb_wal, b"stale wal").unwrap();
+    fs::write(&notadb_shm, b"stale shm").unwrap();
+    match DesktopStore::open(&notadb) {
+        Err(StorageError::DatabaseCorrupt { .. }) => {}
+        Err(other) => panic!("expected DatabaseCorrupt, got {other}"),
+        Ok(_) => panic!("expected DatabaseCorrupt, got Ok"),
+    }
+    let moved = radar_storage::quarantine_database_files(&notadb, now).unwrap();
+    assert_eq!(moved.len(), 3);
+    assert!(!notadb.exists() && !notadb_wal.exists() && !notadb_shm.exists());
+    assert!(moved.iter().all(|p| p.exists()));
+
+    // 2. Non-`ok` PRAGMA quick_check(1) on a DB with a valid header and corrupted B-tree data page.
+    let qc_path = dir.path().join("qc.db");
+    {
+        let s = DesktopStore::open(&qc_path).unwrap();
+        for i in 0..40 {
+            s.insert_incoming_job(
+                &make_job(
+                    &format!("QC_KEY_{i:04}"),
+                    &format!("Quick check job {i}"),
+                    now,
+                ),
+                JobSource::LocalFallback,
+                None,
+                &[],
+                NotificationState::NotMatched,
+            )
+            .unwrap();
+        }
+    }
+    let page_size = 4096usize;
+    let mut bytes = fs::read(&qc_path).unwrap();
+    let needle = b"QC_KEY_0035";
+    let pos = bytes
+        .windows(needle.len())
+        .position(|w| w == needle)
+        .expect("needle in qc db");
+    let page_start = (pos / page_size) * page_size;
+    assert!(
+        page_start >= page_size,
+        "needle should live on a non-header page"
+    );
+    bytes[page_start] = 0xFF;
+    bytes[page_start + 1] = 0xFF;
+    bytes[page_start + 2] = 0xFF;
+    bytes[page_start + 3] = 0xFF;
+    fs::write(&qc_path, bytes).unwrap();
+    match DesktopStore::open(&qc_path) {
+        Err(StorageError::DatabaseCorrupt { reason, .. }) => {
+            assert!(
+                reason.contains("quick_check")
+                    || reason.contains("malformed")
+                    || !reason.is_empty(),
+                "unexpected reason: {reason}"
+            );
+        }
+        Err(other) => panic!("expected DatabaseCorrupt for quick_check failure, got {other}"),
+        Ok(_) => panic!("expected DatabaseCorrupt for quick_check failure, got Ok"),
+    }
+
+    // 3. restore_backup_into_path restores cleanly into a fresh path after quarantine.
+    let valid_backup = dir.path().join("good.db");
+    {
+        let good = DesktopStore::open(dir.path().join("good_src.db")).unwrap();
+        good.insert_incoming_job(
+            &make_job("good-1", "Good job", now),
+            JobSource::LocalFallback,
+            None,
+            &[],
+            NotificationState::NotMatched,
+        )
+        .unwrap();
+        good.backup_to(&valid_backup).unwrap();
+    }
+    let info = radar_storage::restore_backup_into_path(&valid_backup, &notadb).unwrap();
+    assert_eq!(
+        info.user_version,
+        radar_storage::CURRENT_DESKTOP_SCHEMA_VERSION
+    );
+    let reopened = DesktopStore::open(&notadb).unwrap();
+    assert!(reopened.has_job(Platform::Mostaql, "good-1").unwrap());
 }

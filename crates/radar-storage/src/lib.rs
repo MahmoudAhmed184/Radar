@@ -18,11 +18,16 @@ pub use analytics::{
     truncate_axis_label,
 };
 pub use data_management::{
-    BACKUP_TEMP_PREFIX, BACKUP_TEMP_SUFFIX, available_disk_bytes, ensure_free_space_for_backup,
-    parse_settings_import_json, sweep_stale_backup_temps,
+    AUTO_BACKUP_PREFIX, AUTO_BACKUP_SUFFIX, BACKUP_TEMP_PREFIX, BACKUP_TEMP_SUFFIX,
+    PRE_RESTORE_BACKUP_PREFIX, available_disk_bytes, default_backup_dir_for_db,
+    ensure_free_space_for_backup, find_newest_verified_auto_backup, list_auto_backups,
+    parse_settings_import_json, prune_auto_backups, quarantine_database_files,
+    restore_backup_into_path, sweep_stale_auto_backup_temps, sweep_stale_backup_temps,
+    validate_desktop_backup,
 };
 pub use desktop_store::{
-    DesktopStore, JobListFilter, PlatformPreference, SyncState, merge_linked_note, normalize_note,
+    CURRENT_DESKTOP_SCHEMA_VERSION, DesktopStore, JobListFilter, PlatformPreference, SyncState,
+    merge_linked_note, normalize_note,
 };
 pub use persona_store::PersonaError;
 pub use prefill_store::{PrefillProposalLookup, QueuePrefillDraftParams, QueuePrefillResult};
@@ -73,6 +78,31 @@ pub enum StorageError {
     },
     #[error("could not check available disk space: {0}")]
     DiskSpaceCheck(String),
+    #[error("database appears corrupted ({path}): {reason}")]
+    DatabaseCorrupt { path: PathBuf, reason: String },
+}
+
+/// Returns `true` when `err` represents SQLite file/page corruption (`SQLITE_NOTADB` or `SQLITE_CORRUPT`).
+pub fn is_sqlite_corruption_error(err: &rusqlite::Error) -> bool {
+    matches!(
+        err,
+        rusqlite::Error::SqliteFailure(ffi, _)
+            if matches!(
+                ffi.code,
+                rusqlite::ErrorCode::NotADatabase | rusqlite::ErrorCode::DatabaseCorrupt
+            )
+    )
+}
+
+pub(crate) fn map_sqlite_err(path: &Path, err: rusqlite::Error) -> StorageError {
+    if is_sqlite_corruption_error(&err) {
+        StorageError::DatabaseCorrupt {
+            path: path.to_path_buf(),
+            reason: err.to_string(),
+        }
+    } else {
+        StorageError::Sqlite(err)
+    }
 }
 
 pub(crate) fn open_wal_connection(path: &Path) -> Result<Connection, StorageError> {
@@ -81,13 +111,33 @@ pub(crate) fn open_wal_connection(path: &Path) -> Result<Connection, StorageErro
     {
         std::fs::create_dir_all(parent)?;
     }
-    let conn = Connection::open(path)?;
+    // Reject non-SQLite files before invoking `sqlite3_open` so SQLite cannot unlink existing
+    // `-wal` / `-shm` sidecar files before `quarantine_database_files` preserves them (#84).
+    if let Ok(meta) = std::fs::metadata(path)
+        && meta.is_file()
+        && meta.len() > 0
+    {
+        use std::io::Read;
+        let mut header = [0_u8; 16];
+        let mut file = std::fs::File::open(path)?;
+        let read = file.read(&mut header)?;
+        if read < 16 || &header != b"SQLite format 3\0" {
+            return Err(StorageError::DatabaseCorrupt {
+                path: path.to_path_buf(),
+                reason: "SQLITE_NOTADB: file is not a database".to_string(),
+            });
+        }
+    }
+    let conn = Connection::open(path).map_err(|e| map_sqlite_err(path, e))?;
     // Configure `auto_vacuum = INCREMENTAL` strictly on brand-new SQLite databases
     // before any tables or pages are written. Existing `NONE` databases are left intact
     // to avoid a blocking full rewrite (#28).
-    let page_count: i64 = conn.query_row("PRAGMA page_count;", [], |r| r.get(0))?;
+    let page_count: i64 = conn
+        .query_row("PRAGMA page_count;", [], |r| r.get(0))
+        .map_err(|e| map_sqlite_err(path, e))?;
     if page_count == 0 {
-        conn.execute_batch("PRAGMA auto_vacuum = INCREMENTAL;")?;
+        conn.execute_batch("PRAGMA auto_vacuum = INCREMENTAL;")
+            .map_err(|e| map_sqlite_err(path, e))?;
     }
     // SQLite official PRAGMA docs: WAL + NORMAL durability, bounded ~2 MiB page cache,
     // and in-memory temp tables/sorts.
@@ -98,7 +148,8 @@ pub(crate) fn open_wal_connection(path: &Path) -> Result<Connection, StorageErro
          PRAGMA busy_timeout = 5000;
          PRAGMA temp_store = MEMORY;
          PRAGMA cache_size = -2000;",
-    )?;
+    )
+    .map_err(|e| map_sqlite_err(path, e))?;
     conn.set_prepared_statement_cache_capacity(96);
     Ok(conn)
 }

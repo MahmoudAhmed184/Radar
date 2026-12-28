@@ -2239,6 +2239,91 @@ pub fn validate_cleanup_cutoff_days(days: u32) -> Result<u32, String> {
     Ok(days)
 }
 
+/// Automatic desktop SQLite backup cadence (#84).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BackupCadence {
+    #[default]
+    Daily,
+    Weekly,
+}
+
+impl BackupCadence {
+    pub const ALL: [BackupCadence; 2] = [BackupCadence::Daily, BackupCadence::Weekly];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            BackupCadence::Daily => "daily",
+            BackupCadence::Weekly => "weekly",
+        }
+    }
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            BackupCadence::Daily => "Daily",
+            BackupCadence::Weekly => "Weekly",
+        }
+    }
+
+    pub fn index(self) -> usize {
+        match self {
+            BackupCadence::Daily => 0,
+            BackupCadence::Weekly => 1,
+        }
+    }
+
+    pub fn from_index(idx: usize) -> Self {
+        match idx {
+            1 => BackupCadence::Weekly,
+            _ => BackupCadence::Daily,
+        }
+    }
+
+    pub fn interval_duration(self) -> chrono::Duration {
+        match self {
+            BackupCadence::Daily => chrono::Duration::hours(24),
+            BackupCadence::Weekly => chrono::Duration::days(7),
+        }
+    }
+}
+
+impl FromStr for BackupCadence {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "daily" => Ok(Self::Daily),
+            "weekly" => Ok(Self::Weekly),
+            other => Err(format!("unknown backup cadence: {other}")),
+        }
+    }
+}
+
+impl fmt::Display for BackupCadence {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Defaults and allowed bounds for automatic desktop SQLite backups (#84).
+pub const DEFAULT_AUTO_BACKUP_ENABLED: bool = true;
+pub const DEFAULT_BACKUP_RETENTION_COUNT: u32 = 7;
+pub const MIN_BACKUP_RETENTION_COUNT: u32 = 1;
+pub const MAX_BACKUP_RETENTION_COUNT: u32 = 100;
+
+pub fn clamp_backup_retention_count(count: u32) -> u32 {
+    count.clamp(MIN_BACKUP_RETENTION_COUNT, MAX_BACKUP_RETENTION_COUNT)
+}
+
+pub fn validate_backup_retention_count(count: u32) -> Result<u32, String> {
+    if !(MIN_BACKUP_RETENTION_COUNT..=MAX_BACKUP_RETENTION_COUNT).contains(&count) {
+        return Err(format!(
+            "Backup retention count must be between {MIN_BACKUP_RETENTION_COUNT} and {MAX_BACKUP_RETENTION_COUNT} snapshots (got {count})."
+        ));
+    }
+    Ok(count)
+}
+
 /// Default and allowed bounds for tracked-event retention days (#95).
 pub const DEFAULT_TRACKED_EVENT_RETENTION_DAYS: u32 = 90;
 pub const MIN_TRACKED_EVENT_RETENTION_DAYS: u32 = 1;
@@ -2479,6 +2564,28 @@ mod tests {
         assert!(validate_tracked_event_retention_days(0).is_err());
         assert!(validate_tracked_event_retention_days(90).is_ok());
         assert!(validate_tracked_event_retention_days(3651).is_err());
+
+        for cadence in BackupCadence::ALL {
+            assert_eq!(BackupCadence::from_str(cadence.as_str()).unwrap(), cadence);
+            assert_eq!(BackupCadence::from_index(cadence.index()), cadence);
+        }
+        assert_eq!(BackupCadence::default(), BackupCadence::Daily);
+        assert_eq!(
+            BackupCadence::Daily.interval_duration(),
+            chrono::Duration::hours(24)
+        );
+        assert_eq!(
+            BackupCadence::Weekly.interval_duration(),
+            chrono::Duration::days(7)
+        );
+        assert!(BackupCadence::from_str("hourly").is_err());
+        assert!(validate_backup_retention_count(0).is_err());
+        assert!(validate_backup_retention_count(1).is_ok());
+        assert!(validate_backup_retention_count(7).is_ok());
+        assert!(validate_backup_retention_count(100).is_ok());
+        assert!(validate_backup_retention_count(101).is_err());
+        assert_eq!(clamp_backup_retention_count(0), 1);
+        assert_eq!(clamp_backup_retention_count(500), 100);
 
         // Legacy ServerConfig JSON without tracked_event_retention_days defaults to 90.
         let legacy: ServerConfig = serde_json::from_str(

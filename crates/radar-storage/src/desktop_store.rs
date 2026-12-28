@@ -2,22 +2,24 @@ use crate::proposal_store::table_exists;
 use crate::search::{
     Fts5TableSpec, append_fts5_search_predicates, build_search_text_norm, parse_search_query,
 };
-use crate::{StorageError, ensure_column, fmt_dt, open_wal_connection};
+use crate::{StorageError, ensure_column, fmt_dt, map_sqlite_err, open_wal_connection};
 use chrono::Utc;
 use radar_core::{
-    AnalyticsTimeRange, AnalyticsTimezone, BrowserFallbackConfig, CompiledProfile, CoverageWarning,
-    DEFAULT_CLEANUP_CUTOFF_DAYS, DEFAULT_MOLI_PATH, DEFAULT_MOLI_PROCESS_TIMEOUT_SECS,
-    DEFAULT_MOLI_READINESS_TIMEOUT_SECS, DEFAULT_NOTIFICATION_BATCH_THRESHOLD,
-    DEFAULT_TRACKED_EVENT_RETENTION_DAYS, DEFAULT_UI_ZOOM, DesktopJob, DetailFetchMeta,
-    DetailFetchStatus, FilterProfile, HealthStatus, HistoryAutoPruneSchedule, JobCategory,
-    JobDetailData, JobSource, KeywordMode, LocalScraperEntry, MonitoringMode,
-    NotificationClickAction, NotificationPreferences, NotificationState, Platform, PlatformHealth,
-    ProjectStatus, ProjectType, ProjectTypeFilter, ProxyConfig, ProxyCredentials, ProxyMode,
-    QuietHoursConfig, RenewalPeriod, ScrapedJob, ServerJob, ThemeMode, clamp_cleanup_cutoff_days,
+    AnalyticsTimeRange, AnalyticsTimezone, BackupCadence, BrowserFallbackConfig, CompiledProfile,
+    CoverageWarning, DEFAULT_BACKUP_RETENTION_COUNT, DEFAULT_CLEANUP_CUTOFF_DAYS,
+    DEFAULT_MOLI_PATH, DEFAULT_MOLI_PROCESS_TIMEOUT_SECS, DEFAULT_MOLI_READINESS_TIMEOUT_SECS,
+    DEFAULT_NOTIFICATION_BATCH_THRESHOLD, DEFAULT_TRACKED_EVENT_RETENTION_DAYS, DEFAULT_UI_ZOOM,
+    DesktopJob, DetailFetchMeta, DetailFetchStatus, FilterProfile, HealthStatus,
+    HistoryAutoPruneSchedule, JobCategory, JobDetailData, JobSource, KeywordMode,
+    LocalScraperEntry, MonitoringMode, NotificationClickAction, NotificationPreferences,
+    NotificationState, Platform, PlatformHealth, ProjectStatus, ProjectType, ProjectTypeFilter,
+    ProxyConfig, ProxyCredentials, ProxyMode, QuietHoursConfig, RenewalPeriod, ScrapedJob,
+    ServerJob, ThemeMode, clamp_backup_retention_count, clamp_cleanup_cutoff_days,
     clamp_moli_timeouts, clamp_notification_batch_threshold, clamp_tracked_event_retention_days,
     clamp_ui_zoom, evaluate_compiled_profiles, format_utc_secs, merge_detail_non_destructive,
-    normalize_moli_path, strip_proxy_credentials, truncate_utc_secs, validate_cleanup_cutoff_days,
-    validate_moli_timeouts, validate_notification_batch_threshold, validate_proxy_url,
+    normalize_moli_path, strip_proxy_credentials, truncate_utc_secs,
+    validate_backup_retention_count, validate_cleanup_cutoff_days, validate_moli_timeouts,
+    validate_notification_batch_threshold, validate_proxy_url,
     validate_tracked_event_retention_days, validate_ui_zoom,
 };
 use rusqlite::{Connection, OptionalExtension, params};
@@ -106,9 +108,25 @@ pub struct SyncState {
     pub history_auto_prune_schedule: HistoryAutoPruneSchedule,
     pub last_history_prune_at: Option<chrono::DateTime<Utc>>,
     pub tracked_event_retention_days: u32,
+    pub auto_backup_enabled: bool,
+    pub backup_cadence: BackupCadence,
+    pub backup_retention_count: u32,
+    pub backup_dir: String,
+    pub last_auto_backup_at: Option<chrono::DateTime<Utc>>,
 }
 
 impl SyncState {
+    /// Resolves the effective automatic backup directory (`backup_dir` when set, else `backups/`
+    /// beside `db_path`, #84).
+    pub fn effective_backup_dir(&self, db_path: &Path) -> PathBuf {
+        let trimmed = self.backup_dir.trim();
+        if trimmed.is_empty() {
+            crate::data_management::default_backup_dir_for_db(db_path)
+        } else {
+            PathBuf::from(trimmed)
+        }
+    }
+
     /// Builds a normalized [`NotificationPreferences`] snapshot from persisted `sync_state` columns.
     pub fn notification_preferences(&self) -> NotificationPreferences {
         NotificationPreferences {
@@ -180,8 +198,8 @@ const JOBS_FTS_SPEC: Fts5TableSpec<'static> = Fts5TableSpec {
 const FTS_BACKFILL_BATCH_SIZE: usize = 200;
 
 /// Latest desktop SQLite `PRAGMA user_version`. Keep in sync with the highest migration in
-/// `DesktopStore::init` so existing databases always run newly added migrations.
-const CURRENT_DESKTOP_SCHEMA_VERSION: i64 = 33;
+/// `DesktopStore::init_connection` so existing databases always run newly added migrations.
+pub const CURRENT_DESKTOP_SCHEMA_VERSION: i64 = 34;
 
 /// Local desktop SQLite (WAL mode) repository mirroring synced/fallback jobs,
 /// filter profiles, quiet hours, local fallback config, and v2 drafting tables:
@@ -196,24 +214,43 @@ impl DesktopStore {
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StorageError> {
         let path_buf = path.as_ref().to_path_buf();
         let conn = open_wal_connection(&path_buf)?;
-        Self::init(conn, path_buf)
+        let conn = Self::init_connection(conn, &path_buf)?;
+        Ok(Self {
+            conn: Arc::new(Mutex::new(conn)),
+            path: path_buf,
+        })
     }
 
     pub fn db_path(&self) -> &Path {
         &self.path
     }
 
-    fn init(mut conn: Connection, path: PathBuf) -> Result<Self, StorageError> {
+    pub(crate) fn init_connection(
+        mut conn: Connection,
+        path: &Path,
+    ) -> Result<Connection, StorageError> {
+        // Detect corrupt B-tree/index pages early before reading user_version or running
+        // migrations (#84). SQLITE_NOTADB / SQLITE_CORRUPT errors on open are already mapped
+        // to `StorageError::DatabaseCorrupt` in `open_wal_connection`.
+        let quick_check: String = conn
+            .query_row("PRAGMA quick_check(1);", [], |r| r.get(0))
+            .map_err(|e| map_sqlite_err(path, e))?;
+        if !quick_check.trim().eq_ignore_ascii_case("ok") {
+            return Err(StorageError::DatabaseCorrupt {
+                path: path.to_path_buf(),
+                reason: format!("PRAGMA quick_check(1) returned: {quick_check}"),
+            });
+        }
+
         // Fast path for already-migrated databases: 1 PRAGMA check + O(1) partial-indexed
         // timestamp guard instead of re-running 6 CREATE TABLEs, 3 PRAGMA table_infos,
         // 6 INSERT OR IGNOREs, and migration version checks on every startup.
-        let current_ver: i64 = conn.query_row("PRAGMA user_version;", [], |r| r.get(0))?;
+        let current_ver: i64 = conn
+            .query_row("PRAGMA user_version;", [], |r| r.get(0))
+            .map_err(|e| map_sqlite_err(path, e))?;
         if current_ver >= CURRENT_DESKTOP_SCHEMA_VERSION {
             crate::analytics::normalize_job_timestamps(&mut conn)?;
-            return Ok(Self {
-                conn: Arc::new(Mutex::new(conn)),
-                path,
-            });
+            return Ok(conn);
         }
 
         conn.execute_batch(
@@ -462,12 +499,10 @@ impl DesktopStore {
         migrate_v30_to_v31(&mut conn)?;
         migrate_v31_to_v32(&mut conn)?;
         crate::proposal_store::migrate_v32_to_v33(&mut conn)?;
+        migrate_v33_to_v34(&mut conn)?;
         crate::analytics::normalize_job_timestamps(&mut conn)?;
 
-        Ok(Self {
-            conn: Arc::new(Mutex::new(conn)),
-            path,
-        })
+        Ok(conn)
     }
 
     pub fn journal_mode(&self) -> Result<String, StorageError> {
@@ -1407,6 +1442,64 @@ impl DesktopStore {
             params![i64::from(validated)],
         )?;
         Ok(validated)
+    }
+
+    pub fn set_auto_backup_enabled(&self, enabled: bool) -> Result<(), StorageError> {
+        let conn = self.conn.lock().expect("desktop db mutex poisoned");
+        conn.execute(
+            "UPDATE sync_state SET auto_backup_enabled = ?1 WHERE id = 1",
+            params![enabled as i64],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_backup_cadence(&self, cadence: BackupCadence) -> Result<(), StorageError> {
+        let conn = self.conn.lock().expect("desktop db mutex poisoned");
+        conn.execute(
+            "UPDATE sync_state SET backup_cadence = ?1 WHERE id = 1",
+            params![cadence.as_str()],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_backup_retention_count(&self, count: u32) -> Result<u32, StorageError> {
+        let validated = validate_backup_retention_count(count).map_err(StorageError::Validation)?;
+        let conn = self.conn.lock().expect("desktop db mutex poisoned");
+        conn.execute(
+            "UPDATE sync_state SET backup_retention_count = ?1 WHERE id = 1",
+            params![i64::from(validated)],
+        )?;
+        Ok(validated)
+    }
+
+    pub fn set_backup_dir(&self, dir: &str) -> Result<String, StorageError> {
+        let trimmed = dir.trim().to_string();
+        let conn = self.conn.lock().expect("desktop db mutex poisoned");
+        conn.execute(
+            "UPDATE sync_state SET backup_dir = ?1 WHERE id = 1",
+            params![trimmed],
+        )?;
+        Ok(trimmed)
+    }
+
+    pub fn set_last_auto_backup_at(&self, at: chrono::DateTime<Utc>) -> Result<(), StorageError> {
+        let conn = self.conn.lock().expect("desktop db mutex poisoned");
+        conn.execute(
+            "UPDATE sync_state SET last_auto_backup_at = ?1 WHERE id = 1",
+            params![format_utc_secs(truncate_utc_secs(at))],
+        )?;
+        Ok(())
+    }
+
+    /// Resets remote sync cursors to `0` (used after restoring a backup so catch-up replays
+    /// silently and deduplicates by `(platform, external_id)`, #84).
+    pub fn reset_sync_cursors(&self) -> Result<(), StorageError> {
+        let conn = self.conn.lock().expect("desktop db mutex poisoned");
+        conn.execute(
+            "UPDATE sync_state SET last_synced_seq_id = 0, last_event_seq_id = 0 WHERE id = 1",
+            [],
+        )?;
+        Ok(())
     }
 
     /// Advances `last_synced_seq_id` monotonically without inserting a job row
@@ -2573,6 +2666,44 @@ fn migrate_v31_to_v32(conn: &mut Connection) -> Result<(), StorageError> {
     Ok(())
 }
 
+/// Additive v33 -> v34 migration adding scheduled automatic desktop backup settings (#84).
+fn migrate_v33_to_v34(conn: &mut Connection) -> Result<(), StorageError> {
+    let version: i64 = conn.query_row("PRAGMA user_version;", [], |r| r.get(0))?;
+    if version >= 34 {
+        return Ok(());
+    }
+    let tx = conn.transaction()?;
+    if table_exists(&tx, "sync_state")? {
+        for (col, sql) in [
+            (
+                "auto_backup_enabled",
+                "ALTER TABLE sync_state ADD COLUMN auto_backup_enabled INTEGER NOT NULL DEFAULT 1",
+            ),
+            (
+                "backup_cadence",
+                "ALTER TABLE sync_state ADD COLUMN backup_cadence TEXT NOT NULL DEFAULT 'daily'",
+            ),
+            (
+                "backup_retention_count",
+                "ALTER TABLE sync_state ADD COLUMN backup_retention_count INTEGER NOT NULL DEFAULT 7",
+            ),
+            (
+                "backup_dir",
+                "ALTER TABLE sync_state ADD COLUMN backup_dir TEXT NOT NULL DEFAULT ''",
+            ),
+            (
+                "last_auto_backup_at",
+                "ALTER TABLE sync_state ADD COLUMN last_auto_backup_at TEXT",
+            ),
+        ] {
+            ensure_column(&tx, "sync_state", col, sql)?;
+        }
+    }
+    tx.pragma_update(None, "user_version", 34_i64)?;
+    tx.commit()?;
+    Ok(())
+}
+
 fn update_job_searchable_text_conn(
     conn: &Connection,
     job_id: i64,
@@ -2728,7 +2859,9 @@ pub(crate) fn get_sync_state_conn(conn: &Connection) -> Result<SyncState, Storag
                 inbox_auto_mark_read, inbox_show_deferred_banner,
                 analytics_timezone, analytics_time_range,
                 cleanup_cutoff_days, history_auto_prune_schedule,
-                last_history_prune_at, tracked_event_retention_days
+                last_history_prune_at, tracked_event_retention_days,
+                auto_backup_enabled, backup_cadence, backup_retention_count,
+                backup_dir, last_auto_backup_at
          FROM sync_state WHERE id = 1",
     )?;
     stmt.query_row([], |r| {
@@ -2749,6 +2882,11 @@ pub(crate) fn get_sync_state_conn(conn: &Connection) -> Result<SyncState, Storag
         let prune_sched_raw = crate::col_str(r, 32)?;
         let last_prune_at = crate::col_dt(r, 33)?;
         let retention_days_raw: i64 = r.get(34)?;
+        let auto_backup_enabled = r.get::<_, i64>(35)? != 0;
+        let backup_cadence_raw = crate::col_str(r, 36)?;
+        let backup_retention_raw: i64 = r.get(37)?;
+        let backup_dir_raw: String = r.get(38)?;
+        let last_auto_backup_at = crate::col_dt(r, 39)?;
         let (readiness_secs, process_secs) = clamp_moli_timeouts(
             u64::try_from(readiness_raw).unwrap_or(DEFAULT_MOLI_READINESS_TIMEOUT_SECS),
             u64::try_from(process_raw).unwrap_or(DEFAULT_MOLI_PROCESS_TIMEOUT_SECS),
@@ -2761,6 +2899,9 @@ pub(crate) fn get_sync_state_conn(conn: &Connection) -> Result<SyncState, Storag
         );
         let tracked_event_retention_days = clamp_tracked_event_retention_days(
             u32::try_from(retention_days_raw).unwrap_or(DEFAULT_TRACKED_EVENT_RETENTION_DAYS),
+        );
+        let backup_retention_count = clamp_backup_retention_count(
+            u32::try_from(backup_retention_raw).unwrap_or(DEFAULT_BACKUP_RETENTION_COUNT),
         );
         Ok(SyncState {
             server_base_url: r.get(0)?,
@@ -2814,6 +2955,12 @@ pub(crate) fn get_sync_state_conn(conn: &Connection) -> Result<SyncState, Storag
                 .unwrap_or(HistoryAutoPruneSchedule::Off),
             last_history_prune_at: last_prune_at,
             tracked_event_retention_days,
+            auto_backup_enabled,
+            backup_cadence: BackupCadence::from_str(backup_cadence_raw)
+                .unwrap_or(BackupCadence::Daily),
+            backup_retention_count,
+            backup_dir: backup_dir_raw.trim().to_string(),
+            last_auto_backup_at,
         })
     })
     .map_err(StorageError::from)

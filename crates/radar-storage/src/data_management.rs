@@ -1,31 +1,55 @@
 use crate::desktop_store::{
-    get_quiet_hours_conn, get_sync_state_conn, list_filter_profiles_conn, reevaluate_all_jobs_conn,
+    CURRENT_DESKTOP_SCHEMA_VERSION, get_quiet_hours_conn, get_sync_state_conn,
+    list_filter_profiles_conn, reevaluate_all_jobs_conn,
 };
 use crate::persona_store::list_personas_conn;
 use crate::prefill_store::{get_prefill_settings_conn, set_prefill_settings_conn};
 use crate::proposal_store::{encode_opt_max_tokens, encode_opt_temp, get_ai_settings_conn};
 use crate::scoring_store::{get_apply_policy_conn, update_score_bands_and_weights_conn};
-use crate::{DesktopStore, ServerStore, StorageError};
-use chrono::{DateTime, Duration, Utc};
+use crate::{DesktopStore, ServerStore, StorageError, open_wal_connection};
+use chrono::{DateTime, Duration, NaiveDateTime, Utc};
 use radar_core::{
-    AutoVacuumMode, BackupResult, CleanupPreview, CleanupResult, FilterProfile, FreelancerPersona,
-    MAX_SETTINGS_IMPORT_BYTES, PERSONA_MAX_COUNT, Platform, PlatformPreferenceExport,
-    PrefillPricingConfig, ProxyMode, SETTINGS_EXPORT_SCHEMA_VERSION, SettingsExport,
-    SettingsImportMode, SettingsImportPreview, SettingsImportResult, clamp_moli_timeouts,
-    format_utc_secs, strip_proxy_credentials, truncate_utc_secs, validate_cleanup_cutoff_days,
+    AutoVacuumMode, BackupResult, BackupSnapshotInfo, BackupValidationInfo, CleanupPreview,
+    CleanupResult, FilterProfile, FreelancerPersona, MAX_SETTINGS_IMPORT_BYTES, PERSONA_MAX_COUNT,
+    Platform, PlatformPreferenceExport, PrefillPricingConfig, ProxyMode, RestoreResult,
+    SETTINGS_EXPORT_SCHEMA_VERSION, SettingsExport, SettingsImportMode, SettingsImportPreview,
+    SettingsImportResult, clamp_moli_timeouts, format_utc_secs, strip_proxy_credentials,
+    truncate_utc_secs, validate_backup_retention_count, validate_cleanup_cutoff_days,
     validate_hhmm_pair, validate_notification_batch_threshold, validate_persona_export,
     validate_proposal_auto_sync_settings, validate_proxy_url,
     validate_tracked_event_retention_days, validate_ui_zoom,
 };
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OpenFlags, params};
 use std::collections::HashSet;
-use std::fs::OpenOptions;
-use std::path::Path;
+use std::ffi::OsString;
+use std::fs::{File, OpenOptions};
+use std::io::Read;
+use std::path::{Path, PathBuf};
 
 /// Filename prefix for temporary server backup snapshots created inside the DB data directory.
 pub const BACKUP_TEMP_PREFIX: &str = "radar-backup-";
 /// Filename suffix for temporary server backup snapshots created inside the DB data directory.
 pub const BACKUP_TEMP_SUFFIX: &str = ".db.tmp";
+/// Filename prefix for scheduled automatic desktop backups (#84).
+pub const AUTO_BACKUP_PREFIX: &str = "radar-desktop-auto-";
+/// Filename suffix for verified automatic desktop backups (#84).
+pub const AUTO_BACKUP_SUFFIX: &str = ".db";
+/// Filename prefix for pre-restore safety copies created next to automatic backups (#84).
+pub const PRE_RESTORE_BACKUP_PREFIX: &str = "radar-pre-restore-";
+const AUTO_BACKUP_TEMP_SUFFIX: &str = ".db.tmp";
+const RESTORE_STAGE_PREFIX: &str = ".radar-restore-stage-";
+const SQLITE_HEADER_MAGIC: &[u8; 16] = b"SQLite format 3\0";
+const REQUIRED_DESKTOP_TABLES: &[&str] = &[
+    "jobs",
+    "sync_state",
+    "filter_profiles",
+    "quiet_hours_config",
+    "platform_preferences",
+    "local_scraper_state",
+    "default_templates",
+    "system_prompts",
+    "drafts",
+];
 
 /// Parses and validates a serialized `SettingsExport` payload before any database writes (#28).
 ///
@@ -118,6 +142,8 @@ fn validate_settings_export(export: &SettingsExport) -> Result<(), StorageError>
     validate_cleanup_cutoff_days(export.cleanup_cutoff_days)
         .map_err(StorageError::SettingsImport)?;
     validate_tracked_event_retention_days(export.tracked_event_retention_days)
+        .map_err(StorageError::SettingsImport)?;
+    validate_backup_retention_count(export.backup_retention_count)
         .map_err(StorageError::SettingsImport)?;
     Ok(())
 }
@@ -564,6 +590,415 @@ fn backup_with_lock(
     })
 }
 
+fn db_parent_dir(db_path: &Path) -> &Path {
+    match db_path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    }
+}
+
+fn sidecar_path(db_path: &Path, suffix: &str) -> PathBuf {
+    let mut os: OsString = db_path.as_os_str().to_os_string();
+    os.push(suffix);
+    PathBuf::from(os)
+}
+
+fn sync_parent_dir(path: &Path) {
+    #[cfg(unix)]
+    {
+        if let Ok(dir) = File::open(db_parent_dir(path)) {
+            let _ = dir.sync_all();
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+}
+
+fn unique_file_path(dir: &Path, prefix: &str, stamp: &str, suffix: &str) -> PathBuf {
+    let candidate = dir.join(format!("{prefix}{stamp}{suffix}"));
+    if !candidate.exists() {
+        return candidate;
+    }
+    for n in 1..10_000_u32 {
+        let next = dir.join(format!("{prefix}{stamp}-{n}{suffix}"));
+        if !next.exists() {
+            return next;
+        }
+    }
+    dir.join(format!("{prefix}{stamp}-overflow{suffix}"))
+}
+
+fn unique_quarantine_suffix(db_path: &Path, stamp: &str) -> String {
+    let base = format!(".corrupt-{stamp}");
+    let has_collision = |suf: &str| {
+        ["", "-wal", "-shm"].into_iter().any(|sc| {
+            std::fs::symlink_metadata(sidecar_path(&sidecar_path(db_path, sc), suf)).is_ok()
+        })
+    };
+    if !has_collision(&base) {
+        return base;
+    }
+    for n in 1..10_000_u32 {
+        let next = format!("{base}-{n}");
+        if !has_collision(&next) {
+            return next;
+        }
+    }
+    format!("{base}-overflow")
+}
+
+/// Returns the default automatic backup directory (`backups/` beside `db_path`, #84).
+pub fn default_backup_dir_for_db(db_path: &Path) -> PathBuf {
+    db_parent_dir(db_path).join("backups")
+}
+
+fn parse_auto_backup_sort_key(name: &str) -> Option<(DateTime<Utc>, u32)> {
+    let stem = name
+        .strip_prefix(AUTO_BACKUP_PREFIX)?
+        .strip_suffix(AUTO_BACKUP_SUFFIX)?;
+    let mut parts = stem.split('-');
+    let date = parts.next()?;
+    let time = parts.next()?;
+    let seq = parts
+        .next()
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(0);
+    let ts_part = format!("{date}-{time}");
+    let naive = NaiveDateTime::parse_from_str(&ts_part, "%Y%m%d-%H%M%SZ").ok()?;
+    Some((DateTime::<Utc>::from_naive_utc_and_offset(naive, Utc), seq))
+}
+
+/// Lists automatic desktop backup snapshots in `backup_dir`, sorted newest first (#84).
+///
+/// Ignores manual backups, pre-restore safety copies, temp files, and unrelated files.
+pub fn list_auto_backups(backup_dir: &Path) -> Vec<BackupSnapshotInfo> {
+    let Ok(entries) = std::fs::read_dir(backup_dir) else {
+        return Vec::new();
+    };
+    let mut keyed = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.starts_with(AUTO_BACKUP_PREFIX) || !name_str.ends_with(AUTO_BACKUP_SUFFIX) {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let (modified_at, seq) = parse_auto_backup_sort_key(name_str).unwrap_or_else(|| {
+            let mtime = meta
+                .modified()
+                .ok()
+                .map(DateTime::<Utc>::from)
+                .unwrap_or_else(Utc::now);
+            (mtime, 0)
+        });
+        keyed.push((
+            seq,
+            BackupSnapshotInfo {
+                path,
+                size_bytes: meta.len(),
+                modified_at,
+            },
+        ));
+    }
+    keyed.sort_by(|(seq_a, a), (seq_b, b)| {
+        b.modified_at
+            .cmp(&a.modified_at)
+            .then_with(|| seq_b.cmp(seq_a))
+            .then_with(|| b.path.file_name().cmp(&a.path.file_name()))
+    });
+    keyed.into_iter().map(|(_, info)| info).collect()
+}
+
+/// Removes leftover `radar-desktop-auto-*.db.tmp` staging files in `backup_dir` (#84).
+pub fn sweep_stale_auto_backup_temps(backup_dir: &Path) -> usize {
+    let Ok(entries) = std::fs::read_dir(backup_dir) else {
+        return 0;
+    };
+    let mut removed = 0usize;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if name_str.starts_with(AUTO_BACKUP_PREFIX)
+            && name_str.ends_with(AUTO_BACKUP_TEMP_SUFFIX)
+            && entry.path().is_file()
+            && std::fs::remove_file(entry.path()).is_ok()
+        {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+/// Deletes the oldest automatic backup files beyond `retention_count` (clamped to `>= 1`, #84).
+///
+/// Only files matching `radar-desktop-auto-*.db` are pruned.
+pub fn prune_auto_backups(backup_dir: &Path, retention_count: u32) -> Result<usize, StorageError> {
+    let keep = retention_count.max(1) as usize;
+    let snapshots = list_auto_backups(backup_dir);
+    let mut deleted = 0usize;
+    for snap in snapshots.into_iter().skip(keep) {
+        std::fs::remove_file(&snap.path)?;
+        deleted += 1;
+    }
+    Ok(deleted)
+}
+
+/// Validates a candidate desktop SQLite backup read-only before touching the active DB (#84).
+///
+/// Checks:
+/// - File exists, is non-empty, and starts with the SQLite 3 magic header
+/// - `PRAGMA user_version` is in `1..=CURRENT_DESKTOP_SCHEMA_VERSION`
+/// - `PRAGMA integrity_check` returns exactly `["ok"]`
+/// - Core Radar desktop tables exist
+pub fn validate_desktop_backup(path: &Path) -> Result<BackupValidationInfo, StorageError> {
+    let meta = std::fs::metadata(path).map_err(|e| {
+        StorageError::Validation(format!(
+            "Could not read backup file '{}': {e}",
+            path.display()
+        ))
+    })?;
+    if !meta.is_file() {
+        return Err(StorageError::Validation(format!(
+            "Backup path '{}' is not a regular file.",
+            path.display()
+        )));
+    }
+    let size_bytes = meta.len();
+    if size_bytes < 100 {
+        return Err(StorageError::Validation(
+            "Selected file is too small to be a valid SQLite database.".to_string(),
+        ));
+    }
+    let mut magic = [0_u8; 16];
+    let mut f = File::open(path).map_err(|e| {
+        StorageError::Validation(format!(
+            "Could not open backup file '{}': {e}",
+            path.display()
+        ))
+    })?;
+    f.read_exact(&mut magic).map_err(|e| {
+        StorageError::Validation(format!(
+            "Could not read SQLite header from '{}': {e}",
+            path.display()
+        ))
+    })?;
+    drop(f);
+    if &magic != SQLITE_HEADER_MAGIC {
+        return Err(StorageError::Validation(
+            "Selected file is not a valid SQLite database.".to_string(),
+        ));
+    }
+
+    let conn =
+        Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(|e| {
+            StorageError::Validation(format!("Could not open SQLite backup read-only: {e}"))
+        })?;
+    conn.execute_batch("PRAGMA busy_timeout = 2000; PRAGMA query_only = ON;")
+        .map_err(|e| {
+            StorageError::Validation(format!("Backup database failed to initialize: {e}"))
+        })?;
+
+    let user_version: i64 = conn
+        .query_row("PRAGMA user_version;", [], |r| r.get(0))
+        .map_err(|e| {
+            StorageError::Validation(format!("Failed to read backup schema version: {e}"))
+        })?;
+    if !(1..=CURRENT_DESKTOP_SCHEMA_VERSION).contains(&user_version) {
+        return Err(StorageError::Validation(format!(
+            "Unsupported backup schema version {user_version} (supported: 1..={CURRENT_DESKTOP_SCHEMA_VERSION})."
+        )));
+    }
+
+    let integrity_rows: Vec<String> = {
+        let mut stmt = conn
+            .prepare("PRAGMA integrity_check;")
+            .map_err(|e| StorageError::Validation(format!("Integrity check failed to run: {e}")))?;
+        stmt.query_map([], |r| r.get::<_, String>(0))
+            .map_err(|e| StorageError::Validation(format!("Integrity check query failed: {e}")))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| StorageError::Validation(format!("Integrity check failed: {e}")))?
+    };
+    if integrity_rows.len() != 1 || !integrity_rows[0].trim().eq_ignore_ascii_case("ok") {
+        let summary = integrity_rows
+            .into_iter()
+            .take(3)
+            .collect::<Vec<_>>()
+            .join("; ");
+        return Err(StorageError::Validation(format!(
+            "Backup failed SQLite integrity check: {summary}"
+        )));
+    }
+
+    let tables: HashSet<String> = {
+        let mut stmt = conn
+            .prepare(
+                "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
+            )
+            .map_err(|e| {
+                StorageError::Validation(format!("Failed to inspect backup schema: {e}"))
+            })?;
+        stmt.query_map([], |r| r.get::<_, String>(0))
+            .map_err(|e| StorageError::Validation(format!("Failed to list backup tables: {e}")))?
+            .collect::<Result<HashSet<_>, _>>()
+            .map_err(|e| StorageError::Validation(format!("Failed to read backup tables: {e}")))?
+    };
+    let missing: Vec<&str> = REQUIRED_DESKTOP_TABLES
+        .iter()
+        .copied()
+        .filter(|t| !tables.contains(*t))
+        .collect();
+    if !missing.is_empty() {
+        return Err(StorageError::Validation(format!(
+            "Backup is missing required Radar tables: {}",
+            missing.join(", ")
+        )));
+    }
+
+    Ok(BackupValidationInfo {
+        path: path.to_path_buf(),
+        size_bytes,
+        user_version,
+        table_count: tables.len(),
+    })
+}
+
+/// Returns the newest automatic backup in `backup_dir` that passes [`validate_desktop_backup`] (#84).
+pub fn find_newest_verified_auto_backup(backup_dir: &Path) -> Option<BackupValidationInfo> {
+    list_auto_backups(backup_dir)
+        .into_iter()
+        .find_map(|snap| validate_desktop_backup(&snap.path).ok())
+}
+
+/// Renames damaged `.db`, `-wal`, and `-shm` files aside with a shared timestamp suffix instead
+/// of deleting them (#84). Returns the destination paths of files that were quarantined.
+pub fn quarantine_database_files(
+    db_path: &Path,
+    now: DateTime<Utc>,
+) -> Result<Vec<PathBuf>, StorageError> {
+    let stamp = now.format("%Y%m%dT%H%M%SZ").to_string();
+    let suffix = unique_quarantine_suffix(db_path, &stamp);
+    let mut moved = Vec::new();
+    for sidecar in ["", "-wal", "-shm"] {
+        let src = sidecar_path(db_path, sidecar);
+        if std::fs::symlink_metadata(&src).is_ok() {
+            let dest = sidecar_path(&src, &suffix);
+            std::fs::rename(&src, &dest)?;
+            moved.push(dest);
+        }
+    }
+    if !moved.is_empty() {
+        sync_parent_dir(db_path);
+    }
+    Ok(moved)
+}
+
+struct StageFileGuard {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl StageFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for StageFileGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+fn remove_sidecars(db_path: &Path) -> Result<(), StorageError> {
+    for sidecar in ["-wal", "-shm"] {
+        let p = sidecar_path(db_path, sidecar);
+        match std::fs::remove_file(&p) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(StorageError::Io(err)),
+        }
+    }
+    Ok(())
+}
+
+fn copy_and_sync(src: &Path, dst: &Path) -> Result<u64, StorageError> {
+    let bytes = std::fs::copy(src, dst)?;
+    let f = OpenOptions::new().read(true).write(true).open(dst)?;
+    f.sync_all()?;
+    Ok(bytes)
+}
+
+fn stage_verified_backup(
+    backup_path: &Path,
+    target_db_path: &Path,
+    now: DateTime<Utc>,
+) -> Result<(BackupValidationInfo, StageFileGuard), StorageError> {
+    let validation = validate_desktop_backup(backup_path)?;
+    if let (Ok(src_canon), Ok(dst_canon)) = (
+        std::fs::canonicalize(backup_path),
+        std::fs::canonicalize(target_db_path),
+    ) && src_canon == dst_canon
+    {
+        return Err(StorageError::Validation(
+            "Cannot restore the active database file onto itself.".to_string(),
+        ));
+    }
+    let parent = db_parent_dir(target_db_path);
+    std::fs::create_dir_all(parent)?;
+    // Reserve space for both the staged copy and the pre-restore safety snapshot.
+    let active_bytes = std::fs::metadata(target_db_path)
+        .map(|m| m.len())
+        .unwrap_or(0);
+    let required = validation
+        .size_bytes
+        .saturating_add(active_bytes)
+        .saturating_add(4096);
+    let avail = available_disk_bytes(parent)?;
+    if avail < required {
+        return Err(StorageError::InsufficientDiskSpace {
+            available_bytes: avail,
+            required_bytes: required,
+        });
+    }
+    let stamp = now.format("%Y%m%d-%H%M%SZ").to_string();
+    let stage_path = unique_file_path(parent, RESTORE_STAGE_PREFIX, &stamp, ".db.tmp");
+    let guard = StageFileGuard::new(stage_path.clone());
+    copy_and_sync(backup_path, &stage_path)?;
+    Ok((validation, guard))
+}
+
+/// Validates and atomically installs `backup_path` at `target_db_path` when no live `DesktopStore`
+/// handle is open (used during startup corruption recovery, #84).
+pub fn restore_backup_into_path(
+    backup_path: &Path,
+    target_db_path: &Path,
+) -> Result<BackupValidationInfo, StorageError> {
+    let (validation, mut stage) = stage_verified_backup(backup_path, target_db_path, Utc::now())?;
+    remove_sidecars(target_db_path)?;
+    std::fs::rename(&stage.path, target_db_path)?;
+    stage.disarm();
+    sync_parent_dir(target_db_path);
+    Ok(validation)
+}
+
 const PROTECTED_JOB_SQL: &str = "(
     j.is_bookmarked = 1
     OR j.is_applied = 1
@@ -749,6 +1184,9 @@ impl DesktopStore {
             cleanup_cutoff_days: sync.cleanup_cutoff_days,
             history_auto_prune_schedule: sync.history_auto_prune_schedule,
             tracked_event_retention_days: sync.tracked_event_retention_days,
+            auto_backup_enabled: sync.auto_backup_enabled,
+            backup_cadence: sync.backup_cadence,
+            backup_retention_count: sync.backup_retention_count,
             drafting_model_config: ai_settings.drafting,
             estimate_model_config: ai_settings.estimates,
             scoring_model_config: ai_settings.scoring,
@@ -817,7 +1255,7 @@ impl DesktopStore {
             }
         }
 
-        // Update only included scalar preferences (never `server_base_url`, `moli_path`, `preferred_browser`, or secrets).
+        // Update only included scalar preferences (never `server_base_url`, `moli_path`, `preferred_browser`, `backup_dir`, or secrets).
         let (moli_readiness_secs, moli_process_secs) = clamp_moli_timeouts(
             export.moli_readiness_timeout_secs,
             export.moli_process_timeout_secs,
@@ -857,7 +1295,10 @@ impl DesktopStore {
                  analytics_time_range = ?22,
                  cleanup_cutoff_days = ?23,
                  history_auto_prune_schedule = ?24,
-                 tracked_event_retention_days = ?25
+                 tracked_event_retention_days = ?25,
+                 auto_backup_enabled = ?26,
+                 backup_cadence = ?27,
+                 backup_retention_count = ?28
              WHERE id = 1",
             params![
                 export.theme_mode.as_str(),
@@ -885,6 +1326,9 @@ impl DesktopStore {
                 i64::from(export.cleanup_cutoff_days),
                 export.history_auto_prune_schedule.as_str(),
                 i64::from(export.tracked_event_retention_days),
+                export.auto_backup_enabled as i64,
+                export.backup_cadence.as_str(),
+                i64::from(export.backup_retention_count),
             ],
         )?;
         let d = export.drafting_model_config.normalized();
@@ -1052,6 +1496,154 @@ impl DesktopStore {
             dest_path.as_ref(),
             Some(min_required_bytes),
         )
+    }
+
+    /// Resolves the effective automatic backup directory (`backup_dir` setting or `backups/`
+    /// beside `desktop.db`, #84).
+    pub fn effective_backup_dir(&self) -> Result<PathBuf, StorageError> {
+        let sync = self.get_sync_state()?;
+        Ok(sync.effective_backup_dir(&self.path))
+    }
+
+    /// Creates a verified automatic WAL-safe snapshot via `VACUUM INTO`, records
+    /// `last_auto_backup_at`, and prunes oldest automatic snapshots beyond `backup_retention_count`
+    /// only after the new snapshot passes integrity and schema validation (#84).
+    pub fn create_auto_backup_at(&self, now: DateTime<Utc>) -> Result<BackupResult, StorageError> {
+        let sync = self.get_sync_state()?;
+        let backup_dir = sync.effective_backup_dir(&self.path);
+        std::fs::create_dir_all(&backup_dir)?;
+        sweep_stale_auto_backup_temps(&backup_dir);
+
+        let stamp = now.format("%Y%m%d-%H%M%SZ").to_string();
+        let final_path =
+            unique_file_path(&backup_dir, AUTO_BACKUP_PREFIX, &stamp, AUTO_BACKUP_SUFFIX);
+        let tmp_name = final_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(|n| format!("{n}.tmp"))
+            .unwrap_or_else(|| format!("{AUTO_BACKUP_PREFIX}{stamp}{AUTO_BACKUP_TEMP_SUFFIX}"));
+        let tmp_path = backup_dir.join(tmp_name);
+        let mut tmp_guard = StageFileGuard::new(tmp_path.clone());
+
+        let result = backup_with_lock(&self.conn, &self.path, &tmp_path, None)?;
+        validate_desktop_backup(&tmp_path)?;
+
+        std::fs::rename(&tmp_path, &final_path)?;
+        tmp_guard.disarm();
+        sync_parent_dir(&final_path);
+
+        self.set_last_auto_backup_at(now)?;
+        prune_auto_backups(&backup_dir, sync.backup_retention_count)?;
+
+        Ok(BackupResult {
+            path: final_path,
+            size_bytes: result.size_bytes,
+        })
+    }
+
+    /// Validates `backup_path` and hot-swaps the active database file behind `self.conn` (#84):
+    /// 1. Validates magic header, schema version, `PRAGMA integrity_check`, and core tables.
+    /// 2. Stages a synced copy inside the DB directory (avoiding cross-device rename failures).
+    /// 3. Locks `self.conn`, checkpoints WAL best-effort, swaps in `Connection::open_in_memory()`
+    ///    to release the OS file descriptor, saves a pre-restore safety copy (plus any non-empty
+    ///    `-wal`/`-shm` sidecars), removes stale `-wal`/`-shm`, atomically moves the staged file
+    ///    into place, re-opens via `open_wal_connection`, runs forward migrations, and restores the
+    ///    live handle. Rolls back to the safety copy if re-open or migration fails.
+    pub fn restore_from_backup(
+        &self,
+        backup_path: impl AsRef<Path>,
+    ) -> Result<RestoreResult, StorageError> {
+        let src = backup_path.as_ref();
+        let now = Utc::now();
+        let (validation, mut stage) = stage_verified_backup(src, &self.path, now)?;
+        let safety_dir = default_backup_dir_for_db(&self.path);
+        let stamp = now.format("%Y%m%d-%H%M%SZ").to_string();
+
+        let mut guard = self.conn.lock().expect("desktop db mutex poisoned");
+
+        // Flush WAL best-effort before releasing the handle so the safety copy is self-contained.
+        let _ = guard.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+
+        // Replace live file-backed connection with in-memory DB to release OS file descriptor.
+        *guard = Connection::open_in_memory()?;
+
+        // Save pre-restore safety copy (+ non-empty sidecars if checkpoint could not drain WAL).
+        let mut safety_backup_path: Option<PathBuf> = None;
+        let mut saved_wal: Option<PathBuf> = None;
+        let mut saved_shm: Option<PathBuf> = None;
+        if self.path.exists() {
+            std::fs::create_dir_all(&safety_dir)?;
+            let safety = unique_file_path(
+                &safety_dir,
+                PRE_RESTORE_BACKUP_PREFIX,
+                &stamp,
+                AUTO_BACKUP_SUFFIX,
+            );
+            copy_and_sync(&self.path, &safety)?;
+            let wal = sidecar_path(&self.path, "-wal");
+            if std::fs::metadata(&wal).is_ok_and(|m| m.len() > 0) {
+                let wal_copy = sidecar_path(&safety, "-wal");
+                copy_and_sync(&wal, &wal_copy)?;
+                saved_wal = Some(wal_copy);
+            }
+            let shm = sidecar_path(&self.path, "-shm");
+            if std::fs::metadata(&shm).is_ok_and(|m| m.len() > 0) {
+                let shm_copy = sidecar_path(&safety, "-shm");
+                copy_and_sync(&shm, &shm_copy)?;
+                saved_shm = Some(shm_copy);
+            }
+            safety_backup_path = Some(safety);
+        }
+
+        // Clean stale sidecars before moving the verified backup into place.
+        if let Err(err) = remove_sidecars(&self.path) {
+            if let Ok(orig) = open_wal_connection(&self.path) {
+                *guard = orig;
+            }
+            return Err(err);
+        }
+
+        if let Err(err) = std::fs::rename(&stage.path, &self.path) {
+            // Re-open original database if atomic move failed.
+            if let Ok(orig) = open_wal_connection(&self.path) {
+                *guard = orig;
+            }
+            return Err(StorageError::Io(err));
+        }
+        stage.disarm();
+        sync_parent_dir(&self.path);
+
+        let reopen_res = open_wal_connection(&self.path)
+            .and_then(|conn| Self::init_connection(conn, &self.path));
+        match reopen_res {
+            Ok(migrated_conn) => {
+                *guard = migrated_conn;
+                Ok(RestoreResult {
+                    source_path: src.to_path_buf(),
+                    safety_backup_path,
+                    migrated_from_version: validation.user_version,
+                    current_version: CURRENT_DESKTOP_SCHEMA_VERSION,
+                })
+            }
+            Err(err) => {
+                // Roll back to pre-restore safety copy so callers keep a usable handle.
+                let _ = remove_sidecars(&self.path);
+                if let Some(ref safety) = safety_backup_path {
+                    let _ = copy_and_sync(safety, &self.path);
+                    if let Some(ref wal_copy) = saved_wal {
+                        let _ = copy_and_sync(wal_copy, &sidecar_path(&self.path, "-wal"));
+                    }
+                    if let Some(ref shm_copy) = saved_shm {
+                        let _ = copy_and_sync(shm_copy, &sidecar_path(&self.path, "-shm"));
+                    }
+                    sync_parent_dir(&self.path);
+                    if let Ok(orig) = open_wal_connection(&self.path) {
+                        *guard = orig;
+                    }
+                }
+                Err(err)
+            }
+        }
     }
 
     /// Reports the database's active `PRAGMA auto_vacuum` mode (#28).
