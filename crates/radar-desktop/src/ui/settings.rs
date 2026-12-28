@@ -8,8 +8,8 @@ use crate::ui::theme::{
 };
 use radar_core::{
     BrowserFallbackStatus, HISTORY_CLEANUP_PRESETS, HealthStatus, MOLI_INSTALL_CMD_WINDOWS,
-    MonitoringMode, Platform, PlatformHealth, ProxyMode, SettingsImportMode, ThemeMode,
-    is_within_cairo_window,
+    MonitoringMode, NotificationClickAction, Platform, PlatformHealth, ProxyMode,
+    SettingsImportMode, ThemeMode, is_within_cairo_window,
 };
 use rune::{El, ScrollSpec, TextEdit, Tx, col, el, icon, row, spacer, text};
 use rune_kit::{
@@ -445,6 +445,50 @@ fn notifications_pane(s: &AppState, k: &Kit) -> El {
         ),
     };
 
+    let batch_threshold_invalid = s.notification_batch_threshold_error.is_some();
+    let batch_threshold_controls = row()
+        .gap(6.0)
+        .center_y()
+        .child(
+            TextInput::new(&s.notification_batch_threshold_input)
+                .label("Batch summary threshold")
+                .placeholder("4")
+                .width(Some(60.0))
+                .invalid(batch_threshold_invalid)
+                .on_edit(|st: &mut AppState| &mut st.notification_batch_threshold_input)
+                .on_change(|st: &mut AppState, _| st.notification_batch_threshold_error = None)
+                .on_submit(|st: &mut AppState, _| st.save_notification_batch_threshold())
+                .build(k)
+                .key("notif-batch-threshold-input"),
+        )
+        .child(
+            Button::new("Save")
+                .variant(ButtonVariant::Neutral)
+                .control_size(ControlSize::Regular)
+                .on_press(|st: &mut AppState| st.save_notification_batch_threshold())
+                .build(k)
+                .key("notif-batch-threshold-save-btn"),
+        );
+    let batch_threshold_desc = s
+        .notification_batch_threshold_error
+        .as_deref()
+        .unwrap_or("Group into one summary popup at or above this count (2–50)");
+
+    let click_pill_k = pill_kit(k, 28.0, 12.0);
+    let click_action_seg = SegmentedControl::new(
+        &["Open Radar", "Open job URL"],
+        Some(s.notification_prefs.default_click_action.index()),
+    )
+    .key("notif-click-action-seg")
+    .label("Default notification click action")
+    .segment_key(0, "notif-click-open-window")
+    .segment_key(1, "notif-click-open-url")
+    .fit()
+    .on_pick(|st: &mut AppState, i: usize, _: &mut Tx| {
+        st.set_notification_click_action(NotificationClickAction::from_index(i));
+    })
+    .build(click_pill_k);
+
     col()
         .w_full()
         .min_w(0.0)
@@ -496,6 +540,117 @@ fn notifications_pane(s: &AppState, k: &Kit) -> El {
                             "Test delivery",
                             Some("Bypasses pause, quiet hours, and filter profiles"),
                             test_btn,
+                            k,
+                        ),
+                    ],
+                )),
+        )
+        .child(
+            col()
+                .w_full()
+                .min_w(0.0)
+                .gap(12.0)
+                .child(section_header("Alert types", None, k))
+                .child(group_card(
+                    k,
+                    vec![
+                        setting_row(
+                            "Tracked job alerts",
+                            Some("OS popups for high-signal updates on tracked projects"),
+                            Switch::new(s.notification_prefs.tracked_alerts_enabled)
+                                .key("notif-tracked-alerts-toggle")
+                                .label("Tracked job alerts")
+                                .hide_label()
+                                .on_toggle(|st: &mut AppState| {
+                                    st.notification_prefs.tracked_alerts_enabled =
+                                        !st.notification_prefs.tracked_alerts_enabled;
+                                    st.persist_notification_preferences();
+                                })
+                                .build(k),
+                            k,
+                        ),
+                        setting_row(
+                            "Scraper health warnings",
+                            Some("OS popups when a platform blocks or fails repeatedly"),
+                            Switch::new(s.notification_prefs.health_warnings_enabled)
+                                .key("notif-health-warnings-toggle")
+                                .label("Scraper health warnings")
+                                .hide_label()
+                                .on_toggle(|st: &mut AppState| {
+                                    st.notification_prefs.health_warnings_enabled =
+                                        !st.notification_prefs.health_warnings_enabled;
+                                    st.persist_notification_preferences();
+                                })
+                                .build(k),
+                            k,
+                        ),
+                        setting_row(
+                            "Coverage-gap OS alerts",
+                            Some("Also send an OS popup for scrape outages (in addition to in-app toast)"),
+                            Switch::new(s.notification_prefs.coverage_gap_os_alerts)
+                                .key("notif-coverage-gap-os-toggle")
+                                .label("Coverage-gap OS alerts")
+                                .hide_label()
+                                .on_toggle(|st: &mut AppState| {
+                                    st.notification_prefs.coverage_gap_os_alerts =
+                                        !st.notification_prefs.coverage_gap_os_alerts;
+                                    st.persist_notification_preferences();
+                                })
+                                .build(k),
+                            k,
+                        ),
+                    ],
+                )),
+        )
+        .child(
+            col()
+                .w_full()
+                .min_w(0.0)
+                .gap(12.0)
+                .child(section_header("Behavior", None, k))
+                .child(group_card(
+                    k,
+                    vec![
+                        setting_row(
+                            "Notification sound",
+                            Some("Play system sound with OS notifications"),
+                            Switch::new(s.notification_prefs.sound_enabled)
+                                .key("notif-sound-toggle")
+                                .label("Notification sound")
+                                .hide_label()
+                                .on_toggle(|st: &mut AppState| {
+                                    st.notification_prefs.sound_enabled =
+                                        !st.notification_prefs.sound_enabled;
+                                    st.persist_notification_preferences();
+                                })
+                                .build(k),
+                            k,
+                        ),
+                        setting_row(
+                            "Tray unread badge",
+                            Some("Show unread count and indicator dot on the system tray icon"),
+                            Switch::new(s.notification_prefs.tray_unread_badge_enabled)
+                                .key("notif-tray-badge-toggle")
+                                .label("Tray unread badge")
+                                .hide_label()
+                                .on_toggle(|st: &mut AppState| {
+                                    st.notification_prefs.tray_unread_badge_enabled =
+                                        !st.notification_prefs.tray_unread_badge_enabled;
+                                    st.persist_notification_preferences();
+                                })
+                                .build(k),
+                            k,
+                        ),
+                        setting_row(
+                            "Batch summary threshold",
+                            Some(batch_threshold_desc),
+                            batch_threshold_controls,
+                            k,
+                        ),
+                        setting_row(
+                            "Default click action",
+                            Some("Action when clicking a job notification body"),
+                            click_action_seg,
                             k,
                         ),
                     ],

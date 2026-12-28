@@ -1,9 +1,9 @@
 use crate::actions::validate_external_url;
 use crate::ui::theme::tray_icon_rgba;
 use radar_core::{
-    HealthWarning, MonitoringMode, NotificationTraySink, PREFILL_NOTIFICATION_ACTION_ID,
-    PREFILL_NOTIFICATION_ACTION_LABEL, Platform, ScrapedJob, TrackedEvent,
-    format_coalesced_tracking_summary, should_attach_prefill_notification_action,
+    CoverageWarning, HealthWarning, MonitoringMode, NotificationPreferences, NotificationTraySink,
+    PREFILL_NOTIFICATION_ACTION_ID, PREFILL_NOTIFICATION_ACTION_LABEL, Platform, ScrapedJob,
+    TrackedEvent, format_coalesced_tracking_summary, should_attach_prefill_notification_action,
 };
 use rune::{Tray, TrayItem};
 use rune_notify::{Notification, Urgency};
@@ -67,6 +67,14 @@ pub fn tray_menu(mode: MonitoringMode, scraper_paused: bool, alerts_paused: bool
 /// Builds the coalesced cross-platform wake-up job summary notification payload (#77).
 /// Returns `None` when `counts` has no non-zero entries.
 pub fn build_wake_job_summary_notification(counts: &[(Platform, usize)]) -> Option<Notification> {
+    build_wake_job_summary_notification_with_sound(counts, true)
+}
+
+/// Variant of [`build_wake_job_summary_notification`] honoring the notification sound toggle (#94).
+pub fn build_wake_job_summary_notification_with_sound(
+    counts: &[(Platform, usize)],
+    sound_enabled: bool,
+) -> Option<Notification> {
     let non_zero: Vec<(Platform, usize)> = counts
         .iter()
         .copied()
@@ -90,9 +98,71 @@ pub fn build_wake_job_summary_notification(counts: &[(Platform, usize)]) -> Opti
         .body(body)
         .info("view", "inbox")
         .urgency(Urgency::Normal)
-        .sound(true)
+        .sound(sound_enabled)
         .expires_after(JOB_NOTIFICATION_EXPIRE_AFTER);
     Some(note)
+}
+
+/// Builds the OS notification payload for a detected scraper coverage gap (#94).
+pub fn build_coverage_gap_notification(
+    warning: &CoverageWarning,
+    sound_enabled: bool,
+) -> Notification {
+    let key = format!("coverage-gap-{}", warning.platform.as_str());
+    Notification::new(
+        &key,
+        format!("Coverage Gap: {}", warning.platform.display_name()),
+    )
+    .body(&warning.message)
+    .info("view", "sources")
+    .urgency(Urgency::Normal)
+    .sound(sound_enabled)
+}
+
+/// Builds the OS notification payload for a batch job summary honoring sound preference (#94).
+pub fn build_job_summary_notification(
+    platform: Platform,
+    count: usize,
+    sound_enabled: bool,
+) -> Notification {
+    let key = format!("job-summary-{}", platform.as_str());
+    let noun = if count == 1 { "job" } else { "jobs" };
+    let title = format!("{count} new {noun} on {}", platform.display_name());
+    let body = format!(
+        "Open Radar to review {count} new {noun} from {}.",
+        platform.display_name()
+    );
+    Notification::new(&key, title)
+        .body(body)
+        .info("view", "inbox")
+        .urgency(Urgency::Normal)
+        .sound(sound_enabled)
+        .expires_after(JOB_NOTIFICATION_EXPIRE_AFTER)
+}
+
+/// Builds the OS notification payload for a scraper health warning honoring sound preference (#94).
+pub fn build_health_warning_notification(
+    warning: &HealthWarning,
+    sound_enabled: bool,
+) -> Notification {
+    let key = format!("health-{}", warning.platform.as_str());
+    Notification::new(
+        &key,
+        format!(
+            "Scraper Health Warning: {}",
+            warning.platform.display_name()
+        ),
+    )
+    .body(&warning.message)
+    .info("view", "settings")
+    .urgency(Urgency::TimeSensitive)
+    .sound(sound_enabled)
+}
+
+#[derive(Debug, Default)]
+struct BadgeRenderState {
+    last_raw_count: u32,
+    last_rendered: Option<(u32, bool)>,
 }
 
 /// Production cross-platform OS notification & system tray sink backed by `rune-notify`
@@ -100,7 +170,8 @@ pub fn build_wake_job_summary_notification(counts: &[(Platform, usize)]) -> Opti
 /// on macOS) and `rune::Tray`.
 pub struct RuneNotificationTraySink {
     tray: Arc<Mutex<Option<Tray>>>,
-    last_badge: Mutex<Option<u32>>,
+    prefs: Mutex<NotificationPreferences>,
+    badge: Mutex<BadgeRenderState>,
     last_menu: Mutex<Option<(MonitoringMode, bool, bool)>>,
 }
 
@@ -108,8 +179,62 @@ impl RuneNotificationTraySink {
     pub fn new(tray: Arc<Mutex<Option<Tray>>>) -> Self {
         Self {
             tray,
-            last_badge: Mutex::new(None),
+            prefs: Mutex::new(NotificationPreferences::default()),
+            badge: Mutex::new(BadgeRenderState::default()),
             last_menu: Mutex::new(None),
+        }
+    }
+
+    /// Returns the currently applied notification presentation preferences (#94).
+    pub fn notification_preferences(&self) -> NotificationPreferences {
+        *self.prefs.lock().expect("notification prefs mutex")
+    }
+
+    /// Returns the last rendered tray badge state `(effective_count, badge_enabled)` for tests.
+    pub fn last_rendered_badge(&self) -> Option<(u32, bool)> {
+        self.badge.lock().expect("badge mutex").last_rendered
+    }
+
+    fn render_badge(&self, raw_count: u32, badge_enabled: bool) {
+        let effective = if badge_enabled { raw_count } else { 0 };
+        let prev = {
+            let mut state = self.badge.lock().expect("badge mutex");
+            state.last_raw_count = raw_count;
+            let next = (effective, badge_enabled);
+            if state.last_rendered == Some(next) {
+                return;
+            }
+            let prev = state.last_rendered;
+            state.last_rendered = Some(next);
+            prev
+        };
+        if let Ok(guard) = self.tray.lock()
+            && let Some(tray) = guard.as_ref()
+        {
+            let title = if effective > 0 {
+                effective.to_string()
+            } else {
+                String::new()
+            };
+            // `set_title` displays the count next to the macOS/Linux tray icon; Windows ignores
+            // `set_title` and surfaces unread counts through `set_tooltip` and the badged icon.
+            tray.set_title(title);
+            let tip = if !badge_enabled {
+                "Radar".to_string()
+            } else {
+                match effective {
+                    0 => "Radar — no unread jobs".to_string(),
+                    1 => "Radar — 1 unread job".to_string(),
+                    n => format!("Radar — {n} unread jobs"),
+                }
+            };
+            tray.set_tooltip(tip.clone());
+            tray.set_accessibility_label(tip);
+            // Regenerate tray bitmaps only when the unread dot flips state.
+            let has_unread = effective > 0;
+            if prev.is_none_or(|(p, _)| (p > 0) != has_unread) {
+                let _ = tray.set_icon(tray_icon_rgba(has_unread));
+            }
         }
     }
 }
@@ -137,6 +262,16 @@ fn post_notification(kind: &'static str, key: &str, note: &Notification) -> Resu
 /// Attaches the **Prefill** button only when `#19`'s centralized platform capability gate and
 /// HTTPS URL allowlist pass.
 pub fn build_job_notification(job: &ScrapedJob, matched_profile_names: &[String]) -> Notification {
+    build_job_notification_with_sound(job, matched_profile_names, true)
+}
+
+/// Variant of [`build_job_notification`] honoring the notification sound preference (#94) and
+/// attaching a validated `job_url` metadata field so body clicks can open the job URL directly.
+pub fn build_job_notification_with_sound(
+    job: &ScrapedJob,
+    matched_profile_names: &[String],
+    sound_enabled: bool,
+) -> Notification {
     let profile_label = if matched_profile_names.is_empty() {
         "New job".to_string()
     } else {
@@ -158,8 +293,11 @@ pub fn build_job_notification(job: &ScrapedJob, matched_profile_names: &[String]
         .body(body)
         .info("job_key", job.composite_key())
         .urgency(Urgency::Normal)
-        .sound(true)
+        .sound(sound_enabled)
         .expires_after(JOB_NOTIFICATION_EXPIRE_AFTER);
+    if let Ok(valid_url) = validate_external_url(&job.url) {
+        note = note.info("job_url", valid_url);
+    }
     if should_attach_prefill_notification_action(job) {
         note = note.action(
             PREFILL_NOTIFICATION_ACTION_ID,
@@ -172,29 +310,22 @@ pub fn build_job_notification(job: &ScrapedJob, matched_profile_names: &[String]
 impl NotificationTraySink for RuneNotificationTraySink {
     fn notify_job(&self, job: &ScrapedJob, matched_profile_names: &[String]) -> Result<(), String> {
         let key = format!("job-{}", job.composite_key());
-        let note = build_job_notification(job, matched_profile_names);
+        let sound_enabled = self.notification_preferences().sound_enabled;
+        let note = build_job_notification_with_sound(job, matched_profile_names, sound_enabled);
         post_notification("job", &key, &note)
     }
 
     fn notify_job_summary(&self, platform: Platform, count: usize) -> Result<(), String> {
         let key = format!("job-summary-{}", platform.as_str());
-        let noun = if count == 1 { "job" } else { "jobs" };
-        let title = format!("{count} new {noun} on {}", platform.display_name());
-        let body = format!(
-            "Open Radar to review {count} new {noun} from {}.",
-            platform.display_name()
-        );
-        let note = Notification::new(&key, title)
-            .body(body)
-            .info("view", "inbox")
-            .urgency(Urgency::Normal)
-            .sound(true)
-            .expires_after(JOB_NOTIFICATION_EXPIRE_AFTER);
+        let sound_enabled = self.notification_preferences().sound_enabled;
+        let note = build_job_summary_notification(platform, count, sound_enabled);
         post_notification("job_summary", &key, &note)
     }
 
     fn notify_wake_job_summary(&self, counts: &[(Platform, usize)]) -> Result<(), String> {
-        let Some(note) = build_wake_job_summary_notification(counts) else {
+        let sound_enabled = self.notification_preferences().sound_enabled;
+        let Some(note) = build_wake_job_summary_notification_with_sound(counts, sound_enabled)
+        else {
             return Ok(());
         };
         post_notification("wake_job_summary", "job-wake-summary", &note)
@@ -202,18 +333,29 @@ impl NotificationTraySink for RuneNotificationTraySink {
 
     fn notify_health_warning(&self, warning: &HealthWarning) -> Result<(), String> {
         let key = format!("health-{}", warning.platform.as_str());
-        let note = Notification::new(
-            &key,
-            format!(
-                "Scraper Health Warning: {}",
-                warning.platform.display_name()
-            ),
-        )
-        .body(&warning.message)
-        .info("view", "settings")
-        .urgency(Urgency::TimeSensitive)
-        .sound(true);
+        let sound_enabled = self.notification_preferences().sound_enabled;
+        let note = build_health_warning_notification(warning, sound_enabled);
         post_notification("health_warning", &key, &note)
+    }
+
+    fn notify_coverage_gap(&self, warning: &CoverageWarning) -> Result<(), String> {
+        let key = format!("coverage-gap-{}", warning.platform.as_str());
+        let sound_enabled = self.notification_preferences().sound_enabled;
+        let note = build_coverage_gap_notification(warning, sound_enabled);
+        post_notification("coverage_gap", &key, &note)
+    }
+
+    fn apply_notification_preferences(&self, prefs: NotificationPreferences) {
+        let prev_badge_enabled = {
+            let mut guard = self.prefs.lock().expect("notification prefs mutex");
+            let prev = guard.tray_unread_badge_enabled;
+            *guard = prefs;
+            prev
+        };
+        if prev_badge_enabled != prefs.tray_unread_badge_enabled {
+            let raw_count = self.badge.lock().expect("badge mutex").last_raw_count;
+            self.render_badge(raw_count, prefs.tray_unread_badge_enabled);
+        }
     }
 
     fn notify_admin_message(
@@ -231,11 +373,12 @@ impl NotificationTraySink for RuneNotificationTraySink {
         } else {
             title.trim()
         };
+        let sound_enabled = self.notification_preferences().sound_enabled;
         let mut note = Notification::new(&key, heading)
             .body(body.trim())
             .info("view", "inbox")
             .urgency(Urgency::Normal)
-            .sound(true);
+            .sound(sound_enabled);
         if let Some(raw_url) = url
             && let Ok(valid) = validate_external_url(raw_url)
         {
@@ -255,12 +398,13 @@ impl NotificationTraySink for RuneNotificationTraySink {
         } else {
             format!("Tracked update: {}", title.trim())
         };
+        let sound_enabled = self.notification_preferences().sound_enabled;
         let note = Notification::new(&key, heading)
             .body(event.summary_line())
             .info("job_key", event.composite_key())
             .info("view", "tracked")
             .urgency(Urgency::Normal)
-            .sound(true);
+            .sound(sound_enabled);
         post_notification("tracked", &key, &note)
     }
 
@@ -278,11 +422,12 @@ impl NotificationTraySink for RuneNotificationTraySink {
         let (title, body) = format_coalesced_tracking_summary(&owned);
         // Stable summary key prevents reconnect popup storms and updates in place when supported.
         let key = "tracked-reconnect-summary";
+        let sound_enabled = self.notification_preferences().sound_enabled;
         let note = Notification::new(key, title)
             .body(body)
             .info("view", "tracked")
             .urgency(Urgency::Normal)
-            .sound(true);
+            .sound(sound_enabled);
         post_notification("tracked_summary", key, &note)
     }
 
@@ -310,48 +455,18 @@ impl NotificationTraySink for RuneNotificationTraySink {
 
     fn notify_test(&self) -> Result<(), String> {
         let key = next_test_notification_key();
+        let sound_enabled = self.notification_preferences().sound_enabled;
         let note = Notification::new(&key, "Radar test notification")
             .body("Desktop notifications are working.")
             .info("view", "inbox")
             .urgency(Urgency::Normal)
-            .sound(true);
+            .sound(sound_enabled);
         post_notification("test", &key, &note)
     }
 
     fn set_unread_badge(&self, count: u32) {
-        let prev = {
-            let mut last = self.last_badge.lock().expect("last_badge mutex");
-            if *last == Some(count) {
-                return;
-            }
-            let prev = *last;
-            *last = Some(count);
-            prev
-        };
-        if let Ok(guard) = self.tray.lock()
-            && let Some(tray) = guard.as_ref()
-        {
-            let title = if count > 0 {
-                count.to_string()
-            } else {
-                String::new()
-            };
-            // `set_title` displays the count next to the macOS/Linux tray icon; Windows ignores
-            // `set_title` and surfaces unread counts through `set_tooltip` and the badged icon.
-            tray.set_title(title);
-            let tip = match count {
-                0 => "Radar — no unread jobs".to_string(),
-                1 => "Radar — 1 unread job".to_string(),
-                n => format!("Radar — {n} unread jobs"),
-            };
-            tray.set_tooltip(tip.clone());
-            tray.set_accessibility_label(tip);
-            // Regenerate tray bitmaps only when the unread badge flips state.
-            let has_unread = count > 0;
-            if prev.is_none_or(|p| (p > 0) != has_unread) {
-                let _ = tray.set_icon(tray_icon_rgba(has_unread));
-            }
-        }
+        let badge_enabled = self.notification_preferences().tray_unread_badge_enabled;
+        self.render_badge(count, badge_enabled);
     }
 
     fn sync_tray_menu(&self, mode: MonitoringMode, scraper_paused: bool, alerts_paused: bool) {

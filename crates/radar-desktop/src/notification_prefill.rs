@@ -3,8 +3,9 @@ use crate::actions::{
     validate_external_url,
 };
 use radar_core::{
-    AutofillStatus, Clock, NotificationTraySink, PREFILL_NOTIFICATION_ACTION_ID, Platform,
-    PrefillFormLimits, PrefillRequest, generate_uuid_v4, validate_prefill_url,
+    AutofillStatus, Clock, NotificationClickAction, NotificationTraySink,
+    PREFILL_NOTIFICATION_ACTION_ID, Platform, PrefillFormLimits, PrefillRequest, generate_uuid_v4,
+    validate_prefill_url,
 };
 use radar_storage::{DesktopStore, PrefillProposalLookup};
 use std::str::FromStr;
@@ -79,7 +80,7 @@ fn parse_job_composite_key(job_key: &str) -> Option<(Platform, &str)> {
     Some((platform, external_id))
 }
 
-/// Routes a notification click (`#16`):
+/// Routes a notification click (`#16`) using default [`NotificationClickAction::OpenWindow`].
 /// - `None` (body click / `"default"` mapped by `rune-notify`): opens Radar (or external URL).
 /// - `Some("prefill")`: runs tray-preserving Prefill without raising Radar.
 /// - Any other `Some(action)`: logs and ignores (no window raise, no browser launch).
@@ -89,6 +90,29 @@ pub fn classify_notification_click(
     view: Option<&str>,
     external_url: Option<&str>,
     activation_token: Option<&str>,
+) -> NotificationClickRoute {
+    classify_notification_click_with_action(
+        action,
+        job_key,
+        view,
+        external_url,
+        None,
+        activation_token,
+        NotificationClickAction::OpenWindow,
+    )
+}
+
+/// Routes a notification click honoring the configured [`NotificationClickAction`] (#94).
+/// When `default_click_action` is [`NotificationClickAction::OpenJobUrl`] and the notification
+/// carries a validated `job_url`, clicking the body opens the job URL directly in the browser.
+pub fn classify_notification_click_with_action(
+    action: Option<&str>,
+    job_key: Option<&str>,
+    view: Option<&str>,
+    external_url: Option<&str>,
+    job_url: Option<&str>,
+    activation_token: Option<&str>,
+    default_click_action: NotificationClickAction,
 ) -> NotificationClickRoute {
     match action {
         Some(PREFILL_NOTIFICATION_ACTION_ID) => match job_key {
@@ -106,6 +130,15 @@ pub fn classify_notification_click(
         None => {
             if let Some(raw_url) = external_url
                 && let Ok(valid) = validate_external_url(raw_url)
+            {
+                return NotificationClickRoute::OpenExternalUrl {
+                    url: valid,
+                    activation_token: activation_token.map(str::to_owned),
+                };
+            }
+            if default_click_action == NotificationClickAction::OpenJobUrl
+                && let Some(raw_job_url) = job_url
+                && let Ok(valid) = validate_external_url(raw_job_url)
             {
                 return NotificationClickRoute::OpenExternalUrl {
                     url: valid,

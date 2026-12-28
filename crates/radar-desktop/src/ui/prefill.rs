@@ -873,10 +873,13 @@ impl AppState {
 
         // After a successful prefill, schedule an automatic follow-up proposal sync for that
         // platform so submitted bids are detected automatically without clicking "Sync now".
-        if matches!(
-            outcome,
-            AutofillDispatchOutcome::Prefilled { .. } | AutofillDispatchOutcome::Partial { .. }
-        ) && let Some(tx) = &self.proposal_sync_trigger
+        if self.ai_settings.bridge_enabled
+            && self.ai_settings.proposal_auto_sync_enabled
+            && matches!(
+                outcome,
+                AutofillDispatchOutcome::Prefilled { .. } | AutofillDispatchOutcome::Partial { .. }
+            )
+            && let Some(tx) = &self.proposal_sync_trigger
         {
             let target_platform = self
                 .all_drafts
@@ -884,9 +887,12 @@ impl AppState {
                 .find(|d| d.request_id.as_deref() == Some(request_id))
                 .map(|d| d.platform);
             if let Some(platform) = target_platform {
+                let delay_secs = radar_core::clamp_proposal_post_prefill_delay_secs(
+                    self.ai_settings.proposal_post_prefill_delay_secs,
+                );
                 let _ = tx.send(crate::proposal_sync::ProposalSyncTrigger::DelayedPlatform {
                     platform,
-                    delay: crate::proposal_sync::PROPOSAL_POST_PREFILL_DELAY,
+                    delay: std::time::Duration::from_secs(u64::from(delay_secs)),
                 });
             }
         }

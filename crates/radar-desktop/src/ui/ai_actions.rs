@@ -13,7 +13,7 @@ use radar_core::{
     ProposalSyncState, build_bridge_prompt, compute_prefill_numbers, generate_uuid_v4,
     generate_with_gemini, lint_proposal_draft, render_prompt_with_examples_and_persona,
     select_scoring_style_examples, test_gemini_connection_with_base, truncate_utc_secs,
-    validate_custom_base_url,
+    validate_custom_base_url, validate_proposal_auto_sync_settings,
 };
 use radar_storage::normalize_note;
 use rune::TextEdit;
@@ -176,6 +176,18 @@ impl AppState {
                 let next_port = settings.bridge_port.to_string();
                 if self.bridge_port_input.text != next_port {
                     self.bridge_port_input = TextEdit::new(next_port);
+                }
+            }
+            if !self.proposal_auto_sync_interval_input.focused {
+                let next_interval = settings.proposal_auto_sync_interval_mins.to_string();
+                if self.proposal_auto_sync_interval_input.text != next_interval {
+                    self.proposal_auto_sync_interval_input = TextEdit::new(next_interval);
+                }
+            }
+            if !self.proposal_post_prefill_delay_input.focused {
+                let next_delay = settings.proposal_post_prefill_delay_secs.to_string();
+                if self.proposal_post_prefill_delay_input.text != next_delay {
+                    self.proposal_post_prefill_delay_input = TextEdit::new(next_delay);
                 }
             }
             self.ai_settings = settings;
@@ -1831,13 +1843,80 @@ impl AppState {
         {
             self.ai_settings.bridge_port = p;
         }
+        let interval_mins = match self
+            .proposal_auto_sync_interval_input
+            .text
+            .trim()
+            .parse::<u32>()
+        {
+            Ok(v) => v,
+            Err(_) => {
+                let err = "Auto-sync interval must be a whole number between 5 and 120 minutes."
+                    .to_string();
+                self.proposal_auto_sync_error = Some(err.clone());
+                self.push_toast(err, None);
+                return;
+            }
+        };
+        let prefill_delay_secs = match self
+            .proposal_post_prefill_delay_input
+            .text
+            .trim()
+            .parse::<u32>()
+        {
+            Ok(v) => v,
+            Err(_) => {
+                let err =
+                    "Post-prefill sync delay must be a whole number between 15 and 600 seconds."
+                        .to_string();
+                self.proposal_auto_sync_error = Some(err.clone());
+                self.push_toast(err, None);
+                return;
+            }
+        };
+        if let Err(err) = validate_proposal_auto_sync_settings(interval_mins, prefill_delay_secs) {
+            self.proposal_auto_sync_error = Some(err.clone());
+            self.push_toast(err, None);
+            return;
+        }
+        self.proposal_auto_sync_error = None;
+        self.ai_settings.proposal_auto_sync_interval_mins = interval_mins;
+        self.ai_settings.proposal_post_prefill_delay_secs = prefill_delay_secs;
+        self.proposal_auto_sync_interval_input = TextEdit::new(interval_mins.to_string());
+        self.proposal_post_prefill_delay_input = TextEdit::new(prefill_delay_secs.to_string());
         if let Some(engine) = &self.engine
             && let Err(err) = engine.store.update_ai_settings(&self.ai_settings)
         {
             self.push_toast(format!("Failed to save connection settings: {err}"), None);
             return;
         }
+        if let Some(tx) = &self.proposal_sync_trigger {
+            let _ = tx.send(crate::proposal_sync::ProposalSyncTrigger::SettingsChanged);
+        }
         self.push_toast("Connection settings saved", None);
+    }
+
+    /// Toggles background proposal auto-sync independently of `bridge_enabled` and wakes the
+    /// coordinator live (#94).
+    pub fn toggle_proposal_auto_sync(&mut self) {
+        self.ai_settings.proposal_auto_sync_enabled = !self.ai_settings.proposal_auto_sync_enabled;
+        if let Some(engine) = &self.engine
+            && let Err(err) = engine.store.update_ai_settings(&self.ai_settings)
+        {
+            self.push_toast(format!("Failed to save auto-sync setting: {err}"), None);
+            return;
+        }
+        if let Some(tx) = &self.proposal_sync_trigger {
+            let _ = tx.send(crate::proposal_sync::ProposalSyncTrigger::SettingsChanged);
+        }
+        self.push_toast(
+            if self.ai_settings.proposal_auto_sync_enabled {
+                "Proposal auto-sync enabled"
+            } else {
+                "Proposal auto-sync paused"
+            },
+            None,
+        );
     }
 
     pub fn test_gemini_connection_now(&mut self) {

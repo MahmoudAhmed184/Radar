@@ -384,6 +384,89 @@ pub fn connections_pane(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
         ],
     );
 
+    let auto_sync_desc = if !s.ai_settings.bridge_enabled {
+        "Paused while the browser bridge is disabled"
+    } else {
+        "Automatically check submitted bids and quotas in the background"
+    };
+    let auto_sync_invalid = s.proposal_auto_sync_error.is_some();
+    let auto_sync_card = group_card(
+        k,
+        vec![
+            setting_row(
+                "Auto-sync proposals",
+                Some(auto_sync_desc),
+                Switch::new(s.ai_settings.proposal_auto_sync_enabled)
+                    .key("proposal-auto-sync-toggle")
+                    .label("Auto-sync proposals")
+                    .hide_label()
+                    .on_toggle(|st: &mut AppState| st.toggle_proposal_auto_sync())
+                    .build(k),
+                k,
+            ),
+            setting_row(
+                "Auto-sync interval (min)",
+                Some(s.proposal_auto_sync_error.as_deref().unwrap_or(
+                    "Periodic check interval while bridge is connected (5–120 minutes)",
+                )),
+                row()
+                    .gap(6.0)
+                    .center_y()
+                    .child(
+                        TextInput::new(&s.proposal_auto_sync_interval_input)
+                            .label("Auto-sync interval in minutes")
+                            .placeholder("15")
+                            .width(Some(64.0))
+                            .invalid(auto_sync_invalid)
+                            .on_edit(|st: &mut AppState| &mut st.proposal_auto_sync_interval_input)
+                            .on_change(|st: &mut AppState, _| st.proposal_auto_sync_error = None)
+                            .on_submit(|st: &mut AppState, _| st.save_ai_settings_inputs())
+                            .build(k)
+                            .key("proposal-auto-sync-interval-input"),
+                    )
+                    .child(
+                        Button::new("Save")
+                            .variant(ButtonVariant::Neutral)
+                            .control_size(ControlSize::Regular)
+                            .on_press(|st: &mut AppState| st.save_ai_settings_inputs())
+                            .build(k)
+                            .key("proposal-auto-sync-interval-save-btn"),
+                    ),
+                k,
+            ),
+            setting_row(
+                "Post-prefill sync delay (sec)",
+                Some(
+                    "Delay after Prefill before checking for a newly submitted bid (15–600 seconds)",
+                ),
+                row()
+                    .gap(6.0)
+                    .center_y()
+                    .child(
+                        TextInput::new(&s.proposal_post_prefill_delay_input)
+                            .label("Post-prefill sync delay in seconds")
+                            .placeholder("90")
+                            .width(Some(64.0))
+                            .invalid(auto_sync_invalid)
+                            .on_edit(|st: &mut AppState| &mut st.proposal_post_prefill_delay_input)
+                            .on_change(|st: &mut AppState, _| st.proposal_auto_sync_error = None)
+                            .on_submit(|st: &mut AppState, _| st.save_ai_settings_inputs())
+                            .build(k)
+                            .key("proposal-post-prefill-delay-input"),
+                    )
+                    .child(
+                        Button::new("Save")
+                            .variant(ButtonVariant::Neutral)
+                            .control_size(ControlSize::Regular)
+                            .on_press(|st: &mut AppState| st.save_ai_settings_inputs())
+                            .build(k)
+                            .key("proposal-post-prefill-delay-save-btn"),
+                    ),
+                k,
+            ),
+        ],
+    );
+
     col()
         .w_full()
         .gap(18.0)
@@ -407,6 +490,13 @@ pub fn connections_pane(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
                 .gap(8.0)
                 .child(section_header("Browser bridge", None, k))
                 .child(bridge_card),
+        )
+        .child(
+            col()
+                .w_full()
+                .gap(8.0)
+                .child(section_header("Proposal auto-sync", None, k))
+                .child(auto_sync_card),
         )
 }
 

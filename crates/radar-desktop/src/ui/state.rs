@@ -27,21 +27,24 @@ use radar_core::{
     CleanupPreview, CoverageWarning, DEFAULT_CLARIFYING_TEMPLATE_BODY,
     DEFAULT_CLARIFYING_TEMPLATE_NAME, DEFAULT_GEMINI_MODEL_ID, DEFAULT_MOLI_PATH,
     DEFAULT_MOLI_PROCESS_TIMEOUT_SECS, DEFAULT_MOLI_READINESS_TIMEOUT_SECS,
-    DEFAULT_SHORT_TEMPLATE_BODY, DEFAULT_SHORT_TEMPLATE_NAME, DEFAULT_SYSTEM_PROMPT_NAME,
-    DEFAULT_SYSTEM_PROMPT_TEXT, DEFAULT_TEMPLATE_BODY, DEFAULT_TEMPLATE_NAME, DefaultTemplate,
-    DesktopJob, DetailFetchStatus, DraftStatus, DryRunReport, ExecutionMode, FilterProfile,
-    FreelancerProfile, GEMINI_DEFAULT_MAX_OUTPUT_TOKENS, HISTORY_CLEANUP_PRESETS, HealthStatus,
-    HttpTransport, JobCategory, JobSource, KeywordMode, LocalScraperEntry, MOLI_INSTALL_CMD_UNIX,
-    MOLI_INSTALL_CMD_WINDOWS, MonitoringMode, NotificationState, Platform, PlatformHealth,
-    PrefillPricingConfig, ProjectType, ProjectTypeFilter, PromptTemplate, ProposalDraft,
-    ProposalOrigin, ProposalOutcome, ProposalRecord, ProposalStatus, ProposalSyncAuthStatus,
-    ProposalSyncState, ProxyConfig, ProxyCredentials, ProxyMode, QuietHoursConfig, ScrapedJob,
-    ServerConfig, ServerHealthSnapshot, SettingsExport, SettingsImportMode, SettingsImportPreview,
-    SystemPrompt, ThemeMode, TrackedCheckResponse, TrackedEvent, TrackedJob, TrackedSnapshot,
-    TrackingState, check_tracking_manual_cooldown, clamp_moli_timeouts, dry_run_profile,
+    DEFAULT_NOTIFICATION_BATCH_THRESHOLD, DEFAULT_PROPOSAL_AUTO_SYNC_INTERVAL_MINS,
+    DEFAULT_PROPOSAL_POST_PREFILL_DELAY_SECS, DEFAULT_SHORT_TEMPLATE_BODY,
+    DEFAULT_SHORT_TEMPLATE_NAME, DEFAULT_SYSTEM_PROMPT_NAME, DEFAULT_SYSTEM_PROMPT_TEXT,
+    DEFAULT_TEMPLATE_BODY, DEFAULT_TEMPLATE_NAME, DefaultTemplate, DesktopJob, DetailFetchStatus,
+    DraftStatus, DryRunReport, ExecutionMode, FilterProfile, FreelancerProfile,
+    GEMINI_DEFAULT_MAX_OUTPUT_TOKENS, HISTORY_CLEANUP_PRESETS, HealthStatus, HttpTransport,
+    JobCategory, JobSource, KeywordMode, LocalScraperEntry, MOLI_INSTALL_CMD_UNIX,
+    MOLI_INSTALL_CMD_WINDOWS, MonitoringMode, NotificationClickAction, NotificationPreferences,
+    NotificationState, Platform, PlatformHealth, PrefillPricingConfig, ProjectType,
+    ProjectTypeFilter, PromptTemplate, ProposalDraft, ProposalOrigin, ProposalOutcome,
+    ProposalRecord, ProposalStatus, ProposalSyncAuthStatus, ProposalSyncState, ProxyConfig,
+    ProxyCredentials, ProxyMode, QuietHoursConfig, ScrapedJob, ServerConfig, ServerHealthSnapshot,
+    SettingsExport, SettingsImportMode, SettingsImportPreview, SystemPrompt, ThemeMode,
+    TrackedCheckResponse, TrackedEvent, TrackedJob, TrackedSnapshot, TrackingState,
+    check_tracking_manual_cooldown, clamp_moli_timeouts, dry_run_profile,
     evaluate_compiled_profiles, is_within_cairo_window, normalize_moli_path,
     render_sanitized_health_report_json, strip_proxy_credentials, validate_hhmm_pair,
-    validate_moli_timeouts, validate_proxy_url,
+    validate_moli_timeouts, validate_notification_batch_threshold, validate_proxy_url,
 };
 use radar_storage::{
     AnalyticsQuery, AnalyticsReport, AnalyticsScope, AnalyticsTimeRange, JobListFilter,
@@ -442,7 +445,7 @@ impl SettingsTab {
                 "appearance theme auto light dark system preference launch login autostart startup minimized tray"
             }
             SettingsTab::Notifications => {
-                "notifications platform alerts mute mostaql khamsat nafezly kafiil desktop quiet hours silent window cairo test delivery"
+                "notifications platform alerts mute mostaql khamsat nafezly kafiil desktop quiet hours silent window cairo test delivery tracked health warning coverage gap os popup sound tray badge unread dot batch threshold summary click action browser url"
             }
             SettingsTab::Sources => {
                 "sources marketplaces platforms mostaql khamsat nafezly kafiil enabled disabled health status report"
@@ -454,7 +457,7 @@ impl SettingsTab {
                 "storage sqlite wal keyring credential keychain secret store export import settings transfer desktop backup server backup cleanup history prune"
             }
             SettingsTab::Connections => {
-                "connections default drafting mode gemini api key model tokens base url thinking level temperature test connection browser bridge websocket port 8788 claude chatgpt auto-click generate pairing token origin"
+                "connections default drafting mode gemini api key model tokens base url thinking level temperature test connection browser bridge websocket port 8788 claude chatgpt auto-click generate pairing token origin proposal auto-sync interval delay post-prefill"
             }
             SettingsTab::Prompts => {
                 "prompts prompt templates system prompts personas writing language tone experience portfolio restore defaults"
@@ -650,6 +653,10 @@ pub struct AppState {
     pub unread_pinned_job_id: Option<i64>,
     pub unread_inbox_count: u32,
     pub alerts_paused: bool,
+    pub notification_prefs: NotificationPreferences,
+    pub notification_batch_threshold_input: TextEdit,
+    pub notification_batch_threshold_error: Option<String>,
+    synced_notification_batch_threshold: String,
 
     // Deferred live Inbox arrivals state (#34)
     pub pending_new_job_ids: BTreeSet<i64>,
@@ -819,6 +826,9 @@ pub struct AppState {
     pub settings_default_mode_select: SelectState,
     pub settings_thinking_select: SelectState,
     pub bridge_port_input: TextEdit,
+    pub proposal_auto_sync_interval_input: TextEdit,
+    pub proposal_post_prefill_delay_input: TextEdit,
+    pub proposal_auto_sync_error: Option<String>,
     pub bridge_status: BridgeServerStatus,
     pub sys_prompt_editor: Option<SystemPromptEditorState>,
     pub tpl_editor: Option<PromptTemplateEditorState>,
@@ -985,6 +995,12 @@ impl AppState {
             unread_pinned_job_id: None,
             unread_inbox_count: 0,
             alerts_paused: false,
+            notification_prefs: NotificationPreferences::default(),
+            notification_batch_threshold_input: TextEdit::new(
+                DEFAULT_NOTIFICATION_BATCH_THRESHOLD.to_string(),
+            ),
+            notification_batch_threshold_error: None,
+            synced_notification_batch_threshold: DEFAULT_NOTIFICATION_BATCH_THRESHOLD.to_string(),
             pending_new_job_ids: BTreeSet::new(),
             deferred_jobs: BTreeMap::new(),
             list_at_top: true,
@@ -1146,6 +1162,13 @@ impl AppState {
             settings_default_mode_select: SelectState::default(),
             settings_thinking_select: SelectState::default(),
             bridge_port_input: TextEdit::new("8788"),
+            proposal_auto_sync_interval_input: TextEdit::new(
+                DEFAULT_PROPOSAL_AUTO_SYNC_INTERVAL_MINS.to_string(),
+            ),
+            proposal_post_prefill_delay_input: TextEdit::new(
+                DEFAULT_PROPOSAL_POST_PREFILL_DELAY_SECS.to_string(),
+            ),
+            proposal_auto_sync_error: None,
             bridge_status: BridgeServerStatus::default(),
             sys_prompt_editor: None,
             tpl_editor: None,
@@ -2073,6 +2096,16 @@ impl AppState {
             self.monitoring_mode = sync.monitoring_mode;
             self.last_synced_seq_id = sync.last_synced_seq_id;
             self.alerts_paused = sync.alerts_paused;
+            let notif_prefs = sync.notification_preferences();
+            let b_str = notif_prefs.batch_summary_threshold.to_string();
+            if b_str != self.synced_notification_batch_threshold
+                && self.notification_batch_threshold_input.text
+                    == self.synced_notification_batch_threshold
+            {
+                self.notification_batch_threshold_input = TextEdit::new(&b_str);
+                self.synced_notification_batch_threshold = b_str;
+            }
+            self.notification_prefs = notif_prefs;
             self.local_paused = sync.local_paused;
             self.theme_mode = sync.theme_mode;
             self.sidebar.set_open(!sync.sidebar_collapsed);
@@ -4720,7 +4753,7 @@ impl AppState {
     }
 
     pub fn open_from_notification(&mut self, job_key: Option<&str>, view: Option<&str>) {
-        if view == Some("settings") {
+        if matches!(view, Some("settings") | Some("sources")) {
             self.settings_open = true;
             self.settings_tab = SettingsTab::Sources;
             return;
@@ -5394,6 +5427,50 @@ impl AppState {
             },
             None,
         );
+    }
+
+    /// Persists the current [`NotificationPreferences`] and updates the live sink (#94).
+    pub fn persist_notification_preferences(&mut self) {
+        if let Some(eng) = &self.engine
+            && let Err(err) = eng.set_notification_preferences(&self.notification_prefs)
+        {
+            self.push_toast(format!("Failed to save notification settings: {err}"), None);
+        }
+    }
+
+    /// Updates default job notification click action and persists live (#94).
+    pub fn set_notification_click_action(&mut self, action: NotificationClickAction) {
+        self.notification_prefs.default_click_action = action;
+        self.persist_notification_preferences();
+    }
+
+    /// Validates and saves the notification batch summary threshold (`2..=50`) (#94).
+    pub fn save_notification_batch_threshold(&mut self) {
+        let raw = self.notification_batch_threshold_input.text.trim();
+        let parsed = match raw.parse::<u32>() {
+            Ok(v) => v,
+            Err(_) => {
+                let err = "Enter a whole number between 2 and 50.".to_string();
+                self.notification_batch_threshold_error = Some(err.clone());
+                self.push_toast(err, None);
+                return;
+            }
+        };
+        let threshold = match validate_notification_batch_threshold(parsed) {
+            Ok(v) => v,
+            Err(err) => {
+                self.notification_batch_threshold_error = Some(err.clone());
+                self.push_toast(err, None);
+                return;
+            }
+        };
+        self.notification_batch_threshold_error = None;
+        self.notification_prefs.batch_summary_threshold = threshold;
+        let t_str = threshold.to_string();
+        self.notification_batch_threshold_input = TextEdit::new(&t_str);
+        self.synced_notification_batch_threshold = t_str;
+        self.persist_notification_preferences();
+        self.push_toast(format!("Batch summary threshold saved ({threshold})"), None);
     }
 
     pub fn save_server_url(&mut self) {

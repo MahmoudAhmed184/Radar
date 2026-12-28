@@ -25,8 +25,10 @@ pub use bridge::{
     map_autofill_dispatch_result,
 };
 pub use desktop_sink::{
-    JOB_NOTIFICATION_EXPIRE_AFTER, RuneNotificationTraySink, build_job_notification,
-    build_wake_job_summary_notification, tray_menu,
+    JOB_NOTIFICATION_EXPIRE_AFTER, RuneNotificationTraySink, build_coverage_gap_notification,
+    build_health_warning_notification, build_job_notification, build_job_notification_with_sound,
+    build_job_summary_notification, build_wake_job_summary_notification,
+    build_wake_job_summary_notification_with_sound, tray_menu,
 };
 pub use engine::{
     DesktopEngine, DesktopRefreshOutcome, DetailRefreshRoute, LocalTrackingLoopState,
@@ -35,7 +37,8 @@ pub use engine::{
 };
 pub use notification_prefill::{
     NotificationClickRoute, NotificationPrefillDeps, NotificationPrefillOutcome,
-    classify_notification_click, handle_notification_prefill,
+    classify_notification_click, classify_notification_click_with_action,
+    handle_notification_prefill,
 };
 #[cfg(target_os = "linux")]
 pub use power::run_linux_sleep_wake_listener;

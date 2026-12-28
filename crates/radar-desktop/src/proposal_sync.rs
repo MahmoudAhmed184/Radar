@@ -4,9 +4,9 @@ use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use radar_core::{
     AuthFetchStatus, IngestResult, Platform, ProposalStatus, ProposalSyncAuthStatus,
     ProposalSyncOutcome, ProposalSyncPayload, ProposalSyncState, SyncedProposal,
-    parse_kafiil_my_bids_page, parse_khamsat_logged_in_username, parse_khamsat_request_my_proposal,
-    parse_mostaql_bids_page, parse_mostaql_homepage_quota, parse_nafezly_dashboard_offer_counts,
-    parse_nafezly_offers_page,
+    clamp_proposal_auto_sync_interval_mins, parse_kafiil_my_bids_page,
+    parse_khamsat_logged_in_username, parse_khamsat_request_my_proposal, parse_mostaql_bids_page,
+    parse_mostaql_homepage_quota, parse_nafezly_dashboard_offer_counts, parse_nafezly_offers_page,
 };
 use radar_storage::{DesktopStore, JobListFilter};
 use std::collections::HashSet;
@@ -685,6 +685,19 @@ pub async fn sync_platform_proposals(
 pub enum ProposalSyncTrigger {
     /// Post-prefill follow-up check for a specific platform after a brief delay.
     DelayedPlatform { platform: Platform, delay: Duration },
+    /// Wakes the coordinator live when auto-sync toggle or interval settings change (#94).
+    SettingsChanged,
+}
+
+fn read_auto_sync_config(store: &DesktopStore) -> (bool, Duration) {
+    match store.get_ai_settings() {
+        Ok(cfg) => {
+            let enabled = cfg.bridge_enabled && cfg.proposal_auto_sync_enabled;
+            let mins = clamp_proposal_auto_sync_interval_mins(cfg.proposal_auto_sync_interval_mins);
+            (enabled, Duration::from_secs(u64::from(mins) * 60))
+        }
+        Err(_) => (true, PROPOSAL_AUTO_SYNC_INTERVAL),
+    }
 }
 
 fn should_auto_sync_platform(store: &DesktopStore, platform: Platform, now: DateTime<Utc>) -> bool {
@@ -705,8 +718,10 @@ fn should_auto_sync_platform(store: &DesktopStore, platform: Platform, now: Date
     true
 }
 
-/// Runs automatic background proposal sync across all enabled platforms whenever the companion
-/// extension is connected, on a gentle periodic interval, and shortly after a Prefill completes.
+/// Runs automatic background proposal sync across all enabled platforms whenever both the
+/// companion extension bridge and **Auto-sync proposals** are enabled, on a configurable
+/// periodic interval, and shortly after a Prefill completes. Responds live to
+/// [`ProposalSyncTrigger::SettingsChanged`] (#94).
 pub async fn run_proposal_sync_coordinator(
     engine: DesktopEngine,
     bridge: BridgeServer,
@@ -714,16 +729,51 @@ pub async fn run_proposal_sync_coordinator(
     mut trigger_rx: mpsc::UnboundedReceiver<ProposalSyncTrigger>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
-    let mut periodic = tokio::time::interval(PROPOSAL_AUTO_SYNC_INTERVAL);
+    let (mut auto_enabled, mut current_interval) = read_auto_sync_config(&engine.store);
+    let mut periodic = tokio::time::interval_at(
+        tokio::time::Instant::now() + current_interval,
+        current_interval,
+    );
     periodic.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    // Consume the immediate first tick; initial sync runs reactively as soon as bridge connects.
-    periodic.tick().await;
 
     let mut initial_connect_synced = false;
+    let mut pending_delayed: Option<(Platform, tokio::time::Instant)> = None;
 
     loop {
         if *shutdown_rx.borrow() {
             break;
+        }
+
+        if !auto_enabled {
+            pending_delayed = None;
+            tokio::select! {
+                _ = shutdown_rx.changed() => {
+                    if *shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+                maybe_trigger = trigger_rx.recv() => {
+                    let Some(trigger) = maybe_trigger else {
+                        break;
+                    };
+                    if matches!(trigger, ProposalSyncTrigger::SettingsChanged) {
+                        let (next_enabled, next_interval) = read_auto_sync_config(&engine.store);
+                        if next_interval != current_interval {
+                            current_interval = next_interval;
+                            periodic = tokio::time::interval_at(
+                                tokio::time::Instant::now() + current_interval,
+                                current_interval,
+                            );
+                            periodic.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                        }
+                        if next_enabled && !auto_enabled {
+                            initial_connect_synced = false;
+                        }
+                        auto_enabled = next_enabled;
+                    }
+                }
+            }
+            continue;
         }
 
         if !bridge.is_connected() {
@@ -735,14 +785,28 @@ pub async fn run_proposal_sync_coordinator(
                     }
                 }
                 _ = bridge.wait_connected_forever() => {}
-                _ = trigger_rx.recv() => {
-                    // Wait until extension connects before syncing.
+                maybe_trigger = trigger_rx.recv() => {
+                    let Some(trigger) = maybe_trigger else {
+                        break;
+                    };
+                    if matches!(trigger, ProposalSyncTrigger::SettingsChanged) {
+                        let (next_enabled, next_interval) = read_auto_sync_config(&engine.store);
+                        if next_interval != current_interval {
+                            current_interval = next_interval;
+                            periodic = tokio::time::interval_at(
+                                tokio::time::Instant::now() + current_interval,
+                                current_interval,
+                            );
+                            periodic.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                        }
+                        auto_enabled = next_enabled;
+                    }
                     continue;
                 }
             }
         }
 
-        if !initial_connect_synced && bridge.is_connected() {
+        if auto_enabled && !initial_connect_synced && bridge.is_connected() {
             initial_connect_synced = true;
             // Brief settle pause so the extension finishes post-auth startup cleanly.
             tokio::select! {
@@ -753,10 +817,28 @@ pub async fn run_proposal_sync_coordinator(
                 }
                 _ = tokio::time::sleep(Duration::from_secs(2)) => {}
             }
-            if bridge.is_connected() {
+            let (still_enabled, next_interval) = read_auto_sync_config(&engine.store);
+            auto_enabled = still_enabled;
+            if next_interval != current_interval {
+                current_interval = next_interval;
+                periodic = tokio::time::interval_at(
+                    tokio::time::Instant::now() + current_interval,
+                    current_interval,
+                );
+                periodic.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            }
+            if auto_enabled && bridge.is_connected() {
                 run_auto_sync_cycle(&engine, &bridge, &gate, Platform::ALL, false).await;
             }
+            continue;
         }
+
+        let delayed_sleep = async {
+            match pending_delayed {
+                Some((_, deadline)) => tokio::time::sleep_until(deadline).await,
+                None => std::future::pending::<()>().await,
+            }
+        };
 
         tokio::select! {
             _ = shutdown_rx.changed() => {
@@ -765,8 +847,19 @@ pub async fn run_proposal_sync_coordinator(
                 }
             }
             _ = periodic.tick() => {
-                if bridge.is_connected() {
+                let (still_enabled, _) = read_auto_sync_config(&engine.store);
+                auto_enabled = still_enabled;
+                if auto_enabled && bridge.is_connected() {
                     run_auto_sync_cycle(&engine, &bridge, &gate, Platform::ALL, false).await;
+                }
+            }
+            _ = delayed_sleep => {
+                if let Some((platform, _)) = pending_delayed.take() {
+                    let (still_enabled, _) = read_auto_sync_config(&engine.store);
+                    auto_enabled = still_enabled;
+                    if auto_enabled && bridge.is_connected() {
+                        run_auto_sync_cycle(&engine, &bridge, &gate, [platform], true).await;
+                    }
                 }
             }
             maybe_trigger = trigger_rx.recv() => {
@@ -775,17 +868,24 @@ pub async fn run_proposal_sync_coordinator(
                 };
                 match trigger {
                     ProposalSyncTrigger::DelayedPlatform { platform, delay } => {
-                        tokio::select! {
-                            _ = shutdown_rx.changed() => {
-                                if *shutdown_rx.borrow() {
-                                    break;
-                                }
-                            }
-                            _ = tokio::time::sleep(delay) => {}
+                        pending_delayed = Some((platform, tokio::time::Instant::now() + delay));
+                    }
+                    ProposalSyncTrigger::SettingsChanged => {
+                        let (next_enabled, next_interval) = read_auto_sync_config(&engine.store);
+                        if next_interval != current_interval {
+                            current_interval = next_interval;
+                            periodic = tokio::time::interval_at(
+                                tokio::time::Instant::now() + current_interval,
+                                current_interval,
+                            );
+                            periodic.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                         }
-                        if bridge.is_connected() {
-                            run_auto_sync_cycle(&engine, &bridge, &gate, [platform], true).await;
+                        if !next_enabled {
+                            pending_delayed = None;
+                        } else if !auto_enabled {
+                            initial_connect_synced = false;
                         }
+                        auto_enabled = next_enabled;
                     }
                 }
             }

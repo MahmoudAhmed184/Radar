@@ -207,21 +207,22 @@ fn main() {
                     }
                 }
             });
-            let sync_engine = engine.clone();
-            let sync_bridge = bridge_server.clone();
-            let sync_gate = proposal_sync_gate.clone();
-            let sync_shutdown = shutdown_rx.clone();
-            rt.spawn(async move {
-                radar_desktop::run_proposal_sync_coordinator(
-                    sync_engine,
-                    sync_bridge,
-                    sync_gate,
-                    proposal_sync_rx,
-                    sync_shutdown,
-                )
-                .await;
-            });
         }
+        // Always spawn the coordinator so toggling auto-sync or bridge settings takes effect live.
+        let sync_engine = engine.clone();
+        let sync_bridge = bridge_server.clone();
+        let sync_gate = proposal_sync_gate.clone();
+        let sync_shutdown = shutdown_rx.clone();
+        rt.spawn(async move {
+            radar_desktop::run_proposal_sync_coordinator(
+                sync_engine,
+                sync_bridge,
+                sync_gate,
+                proposal_sync_rx,
+                sync_shutdown,
+            )
+            .await;
+        });
         let coord_engine = engine.clone();
         let coord_rx = shutdown_rx.clone();
         rt.spawn(async move {
@@ -1077,12 +1078,18 @@ fn main() {
         let click_bridge = bridge_server_opt.clone();
         let click_rt_handle = rt_opt.as_ref().map(|r| r.handle().clone());
         rune_notify::on_click(move |click: Click| {
-            let route = radar_desktop::classify_notification_click(
+            let default_click_action = click_engine
+                .as_ref()
+                .map(|e| e.notification_preferences().default_click_action)
+                .unwrap_or(radar_core::NotificationClickAction::OpenWindow);
+            let route = radar_desktop::classify_notification_click_with_action(
                 click.action(),
                 click.get("job_key"),
                 click.get("view"),
                 click.get("external_url"),
+                click.get("job_url"),
                 click.activation_token(),
+                default_click_action,
             );
             match route {
                 radar_desktop::NotificationClickRoute::OpenExternalUrl {

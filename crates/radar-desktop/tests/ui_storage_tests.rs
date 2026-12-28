@@ -93,6 +93,16 @@ fn import_settings_and_cleanup_dialogs_render_counts_and_modes() {
         weight_client_trust: radar_core::DEFAULT_WEIGHT_CLIENT_TRUST,
         weight_fit: radar_core::DEFAULT_WEIGHT_FIT,
         weight_budget: radar_core::DEFAULT_WEIGHT_BUDGET,
+        tracked_alerts_enabled: true,
+        health_warnings_enabled: true,
+        coverage_gap_os_alerts: false,
+        notification_sound_enabled: true,
+        tray_unread_badge_enabled: true,
+        notification_batch_threshold: radar_core::DEFAULT_NOTIFICATION_BATCH_THRESHOLD,
+        notification_click_action: radar_core::NotificationClickAction::OpenWindow,
+        proposal_auto_sync_enabled: radar_core::DEFAULT_PROPOSAL_AUTO_SYNC_ENABLED,
+        proposal_auto_sync_interval_mins: radar_core::DEFAULT_PROPOSAL_AUTO_SYNC_INTERVAL_MINS,
+        proposal_post_prefill_delay_secs: radar_core::DEFAULT_PROPOSAL_POST_PREFILL_DELAY_SECS,
     };
     s.pending_settings_import = Some((
         export,

@@ -247,6 +247,163 @@ fn classify_notification_click_routes_body_prefill_external_and_unknown() {
 }
 
 #[test]
+fn notification_builders_honor_sound_preference_and_job_url_click_action() {
+    use radar_core::{
+        CoverageGapKind, CoverageWarning, HealthWarning, NotificationClickAction,
+        NotificationPreferences, NotificationTraySink, WarningKind,
+    };
+    use radar_desktop::{
+        RuneNotificationTraySink, build_coverage_gap_notification,
+        build_health_warning_notification, build_job_notification_with_sound,
+        build_job_summary_notification, build_wake_job_summary_notification_with_sound,
+        classify_notification_click_with_action,
+    };
+    use std::sync::{Arc, Mutex};
+
+    let job = sample_job(Platform::Mostaql, "555", "https://mostaql.com/project/555");
+    let job_loud = format!("{:?}", build_job_notification_with_sound(&job, &[], true));
+    let job_mute = format!("{:?}", build_job_notification_with_sound(&job, &[], false));
+    assert!(job_loud.contains("sound: true"), "{job_loud}");
+    assert!(job_mute.contains("sound: false"), "{job_mute}");
+    assert!(
+        job_loud.contains("job_url") && job_loud.contains("https://mostaql.com/project/555"),
+        "expected validated job_url metadata: {job_loud}"
+    );
+
+    let sum_mute = format!(
+        "{:?}",
+        build_job_summary_notification(Platform::Nafezly, 5, false)
+    );
+    assert!(sum_mute.contains("sound: false"), "{sum_mute}");
+    let sum_loud = format!(
+        "{:?}",
+        build_job_summary_notification(Platform::Nafezly, 5, true)
+    );
+    assert!(sum_loud.contains("sound: true"), "{sum_loud}");
+
+    let wake_mute = format!(
+        "{:?}",
+        build_wake_job_summary_notification_with_sound(&[(Platform::Mostaql, 2)], false).unwrap()
+    );
+    assert!(wake_mute.contains("sound: false"), "{wake_mute}");
+
+    let hw = HealthWarning {
+        platform: Platform::Kafiil,
+        kind: WarningKind::ConsecutiveHttpBlocks,
+        consecutive_count: 3,
+        last_http_status: Some(403),
+        message: "Repeated 403 responses".into(),
+        occurred_at: Utc::now(),
+        from_local_fallback: false,
+    };
+    assert!(
+        format!("{:?}", build_health_warning_notification(&hw, false)).contains("sound: false")
+    );
+    assert!(format!("{:?}", build_health_warning_notification(&hw, true)).contains("sound: true"));
+
+    let cw = CoverageWarning {
+        kind: CoverageGapKind::OutageGap,
+        platform: Platform::Khamsat,
+        detected_at: Utc::now(),
+        previous_success_at: None,
+        gap_secs: Some(600),
+        message: "Possible 10m gap".into(),
+        acknowledged: false,
+    };
+    let cw_dbg = format!("{:?}", build_coverage_gap_notification(&cw, false));
+    assert!(cw_dbg.contains("sound: false"), "{cw_dbg}");
+    assert!(cw_dbg.contains("coverage-gap-khamsat"), "{cw_dbg}");
+    assert!(cw_dbg.contains("sources"), "{cw_dbg}");
+
+    // Default click action routing.
+    assert_eq!(
+        classify_notification_click_with_action(
+            None,
+            Some("mostaql:555"),
+            None,
+            None,
+            Some("https://mostaql.com/project/555"),
+            Some("tok-url"),
+            NotificationClickAction::OpenJobUrl,
+        ),
+        NotificationClickRoute::OpenExternalUrl {
+            url: "https://mostaql.com/project/555".into(),
+            activation_token: Some("tok-url".into()),
+        }
+    );
+    assert_eq!(
+        classify_notification_click_with_action(
+            None,
+            Some("mostaql:555"),
+            None,
+            None,
+            Some("https://mostaql.com/project/555"),
+            Some("tok-win"),
+            NotificationClickAction::OpenWindow,
+        ),
+        NotificationClickRoute::OpenWindow {
+            job_key: Some("mostaql:555".into()),
+            view: None,
+            activation_token: Some("tok-win".into()),
+        }
+    );
+    // Unsafe job_url falls back safely to OpenWindow.
+    assert_eq!(
+        classify_notification_click_with_action(
+            None,
+            Some("mostaql:555"),
+            None,
+            None,
+            Some("javascript:alert(1)"),
+            None,
+            NotificationClickAction::OpenJobUrl,
+        ),
+        NotificationClickRoute::OpenWindow {
+            job_key: Some("mostaql:555".into()),
+            view: None,
+            activation_token: None,
+        }
+    );
+    // Prefill button always routes to Prefill regardless of body click action.
+    assert_eq!(
+        classify_notification_click_with_action(
+            Some("prefill"),
+            Some("mostaql:555"),
+            None,
+            None,
+            Some("https://mostaql.com/project/555"),
+            None,
+            NotificationClickAction::OpenJobUrl,
+        ),
+        NotificationClickRoute::Prefill {
+            job_key: "mostaql:555".into(),
+            activation_token: None,
+        }
+    );
+
+    // Tray badge toggle suppresses count and restores immediately on re-enable.
+    let sink = RuneNotificationTraySink::new(Arc::new(Mutex::new(None)));
+    sink.set_unread_badge(5);
+    assert_eq!(sink.last_rendered_badge(), Some((5, true)));
+
+    let mut prefs = NotificationPreferences {
+        tray_unread_badge_enabled: false,
+        sound_enabled: false,
+        ..NotificationPreferences::default()
+    };
+    sink.apply_notification_preferences(prefs);
+    assert_eq!(sink.last_rendered_badge(), Some((0, false)));
+    assert!(!sink.notification_preferences().sound_enabled);
+
+    sink.set_unread_badge(9);
+    assert_eq!(sink.last_rendered_badge(), Some((0, false)));
+
+    prefs.tray_unread_badge_enabled = true;
+    sink.apply_notification_preferences(prefs);
+    assert_eq!(sink.last_rendered_badge(), Some((9, true)));
+}
+
+#[test]
 fn prefill_handler_marks_read_dispatches_pricing_and_preserves_applied_and_hidden() {
     let dir = tempdir().unwrap();
     let store = DesktopStore::open(dir.path().join("desktop.db")).unwrap();

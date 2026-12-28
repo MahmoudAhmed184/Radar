@@ -5,20 +5,20 @@ use eventsource_stream::Eventsource;
 use futures_util::StreamExt;
 use radar_core::{
     ApplyPolicy, BrowserFallback, BrowserFallbackConfig, BrowserFallbackEnvOverrides, Clock,
-    CompiledProfile, CoverageCheckConfig, CursorExpiredPayload, DeleteTrackedRequest, DesktopJob,
-    DetailFetchMeta, DetailFetchStatus, DetailRefreshOutcome, FilterProfile, FreelancerProfile,
-    HealthWarning, HttpTransport, JobSource, MoliPriority, MonitoringMode,
-    NotificationDispatchMode, NotificationState, NotificationTraySink, Platform, PlatformHealth,
-    PrefillPricingConfig, PriorityGate, ProxyCredentials, ProxyMode, QuietHoursConfig,
-    RefreshCooldown, RefreshCooldownReason, ResolvedProxy, ScrapedJob, ScraperEngine, ScraperStore,
-    ServerConfig, ServerEvent, ServerHealthSnapshot, TRACKED_EVENT_RETENTION_DAYS,
-    TrackedCheckResponse, TrackedEvent, TrackedEventKind, TrackedJob, TrackedSnapshot,
-    TrackingFetchOutcome, TrackingState, UpsertTrackedRequest, WreqTransport,
-    apply_detail_block_to_health, check_detail_refresh_cooldown, check_detail_refresh_deferral,
-    check_tracking_manual_cooldown, evaluate_compiled_profiles, evaluate_profiles,
-    evaluate_tracking_age_caps, evaluate_tracking_poll_outcome, is_within_cairo_window,
-    next_jittered_poll_interval, next_tracked_poll_interval, resolve_notification_state,
-    truncate_utc_secs,
+    CompiledProfile, CoverageCheckConfig, CoverageWarning, CursorExpiredPayload,
+    DeleteTrackedRequest, DesktopJob, DetailFetchMeta, DetailFetchStatus, DetailRefreshOutcome,
+    FilterProfile, FreelancerProfile, HealthWarning, HttpTransport, JobSource, MoliPriority,
+    MonitoringMode, NotificationDispatchMode, NotificationPreferences, NotificationState,
+    NotificationTraySink, Platform, PlatformHealth, PrefillPricingConfig, PriorityGate,
+    ProxyCredentials, ProxyMode, QuietHoursConfig, RefreshCooldown, RefreshCooldownReason,
+    ResolvedProxy, ScrapedJob, ScraperEngine, ScraperStore, ServerConfig, ServerEvent,
+    ServerHealthSnapshot, TRACKED_EVENT_RETENTION_DAYS, TrackedCheckResponse, TrackedEvent,
+    TrackedEventKind, TrackedJob, TrackedSnapshot, TrackingFetchOutcome, TrackingState,
+    UpsertTrackedRequest, WreqTransport, apply_detail_block_to_health,
+    check_detail_refresh_cooldown, check_detail_refresh_deferral, check_tracking_manual_cooldown,
+    evaluate_compiled_profiles, evaluate_profiles, evaluate_tracking_age_caps,
+    evaluate_tracking_poll_outcome, is_within_cairo_window, next_jittered_poll_interval,
+    next_tracked_poll_interval, resolve_notification_state, truncate_utc_secs,
 };
 use radar_storage::{DesktopStore, StorageError, SyncState};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -252,6 +252,8 @@ pub struct DesktopEngine {
     /// Tracks `(mode, platform)` pairs that have completed at least one poll in the current
     /// desktop session so restarting in Local mode never emits a false outage-gap warning (#27).
     local_session_polled: Arc<Mutex<BTreeSet<(MonitoringMode, Platform)>>>,
+    /// Tracks `(platform, detected_at_ms)` coverage-gap warnings already popped via OS alerts (#94).
+    notified_coverage_warnings: Arc<Mutex<BTreeSet<(Platform, i64)>>>,
     sleep_state: Arc<Mutex<SleepWakeState>>,
     sleep_signal_tx: Arc<watch::Sender<SleepSignal>>,
     wake_stagger_base: Duration,
@@ -285,6 +287,11 @@ impl DesktopEngine {
             .as_ref()
             .map(|s| s.monitoring_mode)
             .unwrap_or(MonitoringMode::Radar);
+        let initial_notif_prefs = sync
+            .as_ref()
+            .map(SyncState::notification_preferences)
+            .unwrap_or_default();
+        sink.apply_notification_preferences(initial_notif_prefs);
         // Reuse `WreqTransport::plain_local()` (`.no_proxy()`) for Tailscale API requests so
         // system HTTP proxy env vars can never hijack desktop <-> server traffic (#29).
         // SSE keeps a separate no-proxy client without a total request timeout.
@@ -304,6 +311,7 @@ impl DesktopEngine {
             tracker: Arc::new(Mutex::new(ConnectionTracker::new(initial_mode))),
             quiet_seed: Arc::new(Mutex::new(BTreeSet::new())),
             local_session_polled: Arc::new(Mutex::new(BTreeSet::new())),
+            notified_coverage_warnings: Arc::new(Mutex::new(BTreeSet::new())),
             sleep_state: Arc::new(Mutex::new(SleepWakeState::default())),
             sleep_signal_tx: Arc::new(sleep_signal_tx),
             wake_stagger_base: DEFAULT_WAKE_STAGGER_BASE,
@@ -603,6 +611,115 @@ impl DesktopEngine {
         self.sync_tray_menu();
         self.notify_ui_domains(UiDirty::CONFIG);
         Ok(())
+    }
+
+    /// Reads persisted granular notification preferences, falling back to defaults on error (#94).
+    pub fn notification_preferences(&self) -> NotificationPreferences {
+        self.store
+            .get_sync_state()
+            .map(|s| s.notification_preferences())
+            .unwrap_or_default()
+    }
+
+    /// Pushes persisted notification preferences live into the active [`NotificationTraySink`] (#94).
+    pub fn apply_notification_preferences_to_sink(&self) -> NotificationPreferences {
+        let prefs = self.notification_preferences();
+        self.sink.apply_notification_preferences(prefs);
+        prefs
+    }
+
+    /// Persists granular notification preferences, updates the live sink, refreshes the tray
+    /// badge, and notifies the UI (#94).
+    pub fn set_notification_preferences(
+        &self,
+        prefs: &NotificationPreferences,
+    ) -> Result<(), String> {
+        self.store
+            .set_notification_preferences(prefs)
+            .map_err(|e| e.to_string())?;
+        self.sink.apply_notification_preferences(*prefs);
+        self.refresh_unread_badge();
+        self.notify_ui_domains(UiDirty::CONFIG);
+        Ok(())
+    }
+
+    fn maybe_notify_health_warning(&self, warning: &HealthWarning) {
+        if !self.is_platform_enabled(warning.platform) {
+            info!(
+                platform = %warning.platform,
+                "suppressing health warning for disabled platform"
+            );
+            return;
+        }
+        if !self.notification_preferences().health_warnings_enabled {
+            info!(
+                platform = %warning.platform,
+                "suppressing health warning popup (disabled in notification settings)"
+            );
+            return;
+        }
+        if self.is_quiet_hours_active().unwrap_or(false) {
+            info!(
+                platform = %warning.platform,
+                "suppressing health warning popup during quiet hours"
+            );
+            return;
+        }
+        let _ = self.sink.notify_health_warning(warning);
+    }
+
+    fn maybe_notify_coverage_gap(&self, warning: &CoverageWarning) {
+        if !self.is_platform_enabled(warning.platform) {
+            return;
+        }
+        if !self.notification_preferences().coverage_gap_os_alerts {
+            return;
+        }
+        if self.is_quiet_hours_active().unwrap_or(false) {
+            return;
+        }
+        let key = (warning.platform, warning.detected_at.timestamp_millis());
+        let first_time = self
+            .notified_coverage_warnings
+            .lock()
+            .expect("notified_coverage_warnings mutex")
+            .insert(key);
+        if first_time {
+            let _ = self.sink.notify_coverage_gap(warning);
+        }
+    }
+
+    fn maybe_notify_tracked_event(&self, ev: &TrackedEvent, title: &str) {
+        if !ev.is_high_signal {
+            return;
+        }
+        if !self.notification_preferences().tracked_alerts_enabled {
+            return;
+        }
+        if self.is_quiet_hours_active().unwrap_or(false) {
+            return;
+        }
+        if self
+            .store
+            .is_platform_alerts_muted(ev.platform)
+            .unwrap_or(false)
+        {
+            return;
+        }
+        let _ = self.sink.notify_tracked_event(ev, title);
+    }
+
+    fn maybe_notify_tracked_summary(&self, events: &[TrackedEvent]) {
+        if events.is_empty() {
+            return;
+        }
+        if !self.notification_preferences().tracked_alerts_enabled {
+            return;
+        }
+        if self.is_quiet_hours_active().unwrap_or(false) {
+            return;
+        }
+        let _ = self.sink.notify_tracked_summary(events);
     }
 
     pub fn with_moli_gate(mut self, gate: PriorityGate) -> Self {
@@ -1660,6 +1777,7 @@ impl DesktopEngine {
                 );
             }
             ServerEvent::Health { health, warning } => {
+                let coverage_warning = health.unacknowledged_coverage_warning().cloned();
                 {
                     let mut t = self.tracker.lock().expect("connection tracker mutex");
                     if let Some(snapshot) = t.last_health.as_mut()
@@ -1672,19 +1790,10 @@ impl DesktopEngine {
                     }
                 }
                 if let Some(w) = warning {
-                    if !self.is_platform_enabled(w.platform) {
-                        info!(
-                            platform = %w.platform,
-                            "suppressing health warning for disabled platform"
-                        );
-                    } else if !self.is_quiet_hours_active().unwrap_or(false) {
-                        let _ = self.sink.notify_health_warning(&w);
-                    } else {
-                        info!(
-                            platform = %w.platform,
-                            "suppressing health warning popup during quiet hours"
-                        );
-                    }
+                    self.maybe_notify_health_warning(&w);
+                }
+                if let Some(cw) = coverage_warning {
+                    self.maybe_notify_coverage_gap(&cw);
                 }
                 self.notify_ui_domains(UiDirty::HEALTH);
             }
@@ -1719,15 +1828,7 @@ impl DesktopEngine {
                     event.as_deref(),
                     advance,
                 ) {
-                    if inserted
-                        && let Some(ev) = event.as_deref()
-                        && ev.is_high_signal
-                        && !self.is_quiet_hours_active().unwrap_or(false)
-                        && !self
-                            .store
-                            .is_platform_alerts_muted(ev.platform)
-                            .unwrap_or(false)
-                    {
+                    if inserted && let Some(ev) = event.as_deref() {
                         let title = ev
                             .job_title
                             .as_deref()
@@ -1740,7 +1841,7 @@ impl DesktopEngine {
                                     .map(|j| j.job.title)
                             })
                             .unwrap_or_else(|| ev.external_id.clone());
-                        let _ = self.sink.notify_tracked_event(ev, &title);
+                        self.maybe_notify_tracked_event(ev, &title);
                     }
                     self.notify_ui_domains(UiDirty::TRACKED);
                 }
@@ -1877,56 +1978,44 @@ impl DesktopEngine {
         }
 
         if still_enabled && !handled_by_wake {
-            match dispatch_candidates.len() {
-                0 => {}
-                1..=3 => {
-                    for (job_id, job, matched_names) in &dispatch_candidates {
-                        if let Err(err) = self.sink.notify_job(job, matched_names) {
-                            warn!(
-                                kind = "job",
-                                key = %job.composite_key(),
-                                error = %err,
-                                "recording failed notification state"
-                            );
-                            let _ = self
-                                .store
-                                .set_notification_state(*job_id, NotificationState::Failed);
-                        }
-                    }
-                }
-                count => {
-                    if let Err(err) = self.sink.notify_job_summary(platform, count) {
+            let batch_threshold = self.notification_preferences().batch_summary_threshold as usize;
+            let count = dispatch_candidates.len();
+            if count == 0 {
+                // No alert-eligible jobs.
+            } else if count < batch_threshold {
+                for (job_id, job, matched_names) in &dispatch_candidates {
+                    if let Err(err) = self.sink.notify_job(job, matched_names) {
                         warn!(
-                            kind = "job_summary",
-                            platform = %platform,
-                            count,
+                            kind = "job",
+                            key = %job.composite_key(),
                             error = %err,
-                            "recording failed summary notification state"
+                            "recording failed notification state"
                         );
-                        let ids: Vec<i64> =
-                            dispatch_candidates.iter().map(|(id, _, _)| *id).collect();
                         let _ = self
                             .store
-                            .set_notification_state_batch(&ids, NotificationState::Failed);
+                            .set_notification_state(*job_id, NotificationState::Failed);
                     }
                 }
+            } else if let Err(err) = self.sink.notify_job_summary(platform, count) {
+                warn!(
+                    kind = "job_summary",
+                    platform = %platform,
+                    count,
+                    error = %err,
+                    "recording failed summary notification state"
+                );
+                let ids: Vec<i64> = dispatch_candidates.iter().map(|(id, _, _)| *id).collect();
+                let _ = self
+                    .store
+                    .set_notification_state_batch(&ids, NotificationState::Failed);
             }
         }
 
         if let Some(warning) = &result.warning {
-            if !self.is_platform_enabled(warning.platform) {
-                info!(
-                    platform = %warning.platform,
-                    "suppressing health warning for disabled platform"
-                );
-            } else if !self.is_quiet_hours_active().unwrap_or(false) {
-                let _ = self.sink.notify_health_warning(warning);
-            } else {
-                info!(
-                    platform = %warning.platform,
-                    "suppressing health warning popup during quiet hours"
-                );
-            }
+            self.maybe_notify_health_warning(warning);
+        }
+        if let Some(cw) = result.health.unacknowledged_coverage_warning() {
+            self.maybe_notify_coverage_gap(cw);
         }
         let health_changed = result.skipped_reason.is_none()
             || result.warning.is_some()
@@ -2606,6 +2695,11 @@ impl DesktopEngine {
                     true
                 };
                 if updated {
+                    for p in &snapshot.platforms {
+                        if let Some(cw) = p.unacknowledged_coverage_warning() {
+                            self.maybe_notify_coverage_gap(cw);
+                        }
+                    }
                     self.sync_tray_menu();
                     self.notify_ui_domains(UiDirty::HEALTH);
                 }
@@ -2928,10 +3022,8 @@ impl DesktopEngine {
                 let _ = self
                     .store
                     .update_job_detail(platform, external_id, None, &meta);
-                if let Some(w) = warning
-                    && !self.is_quiet_hours_active().unwrap_or(false)
-                {
-                    let _ = self.sink.notify_health_warning(&w);
+                if let Some(w) = warning {
+                    self.maybe_notify_health_warning(&w);
                 }
                 self.notify_ui();
                 DesktopRefreshOutcome::Throttled(RefreshCooldown {
@@ -2959,6 +3051,9 @@ impl DesktopEngine {
 
     pub fn emit_warning_direct(&self, warning: &HealthWarning) {
         if !self.is_platform_enabled(warning.platform) {
+            return;
+        }
+        if !self.notification_preferences().health_warnings_enabled {
             return;
         }
         let _ = self.sink.notify_health_warning(warning);
@@ -3043,21 +3138,13 @@ impl DesktopEngine {
             {
                 Ok(r) => r,
                 Err(SyncClientError::ServerStatus { status: 410, .. }) => {
-                    if !high_signal_missed.is_empty()
-                        && !self.is_quiet_hours_active().unwrap_or(false)
-                    {
-                        let _ = self.sink.notify_tracked_summary(&high_signal_missed);
-                    }
+                    self.maybe_notify_tracked_summary(&high_signal_missed);
                     self.recover_tracked_snapshot_for_generation(generation, url)
                         .await?;
                     return Ok(applied);
                 }
                 Err(err) => {
-                    if !high_signal_missed.is_empty()
-                        && !self.is_quiet_hours_active().unwrap_or(false)
-                    {
-                        let _ = self.sink.notify_tracked_summary(&high_signal_missed);
-                    }
+                    self.maybe_notify_tracked_summary(&high_signal_missed);
                     if applied > 0 {
                         self.notify_ui_domains(UiDirty::TRACKED);
                     }
@@ -3208,9 +3295,7 @@ impl DesktopEngine {
 
         // Coalesced summary notification on reconnect; strictly suppressed during Quiet Hours
         // with no replay afterward.
-        if !high_signal_missed.is_empty() && !self.is_quiet_hours_active().unwrap_or(false) {
-            let _ = self.sink.notify_tracked_summary(&high_signal_missed);
-        }
+        self.maybe_notify_tracked_summary(&high_signal_missed);
         if applied > 0 {
             self.notify_ui_domains(UiDirty::TRACKED);
         }
@@ -3863,19 +3948,7 @@ impl DesktopEngine {
             let _ = self.store.save_local_scraper_health(mode, &health);
             health_updated = true;
             if let Some(w) = warning {
-                if !self.is_platform_enabled(w.platform) {
-                    info!(
-                        platform = %w.platform,
-                        "suppressing health warning for disabled platform"
-                    );
-                } else if !self.is_quiet_hours_active().unwrap_or(false) {
-                    let _ = self.sink.notify_health_warning(&w);
-                } else {
-                    info!(
-                        platform = %w.platform,
-                        "suppressing health warning popup during quiet hours"
-                    );
-                }
+                self.maybe_notify_health_warning(&w);
             }
         }
 
@@ -3905,15 +3978,8 @@ impl DesktopEngine {
             )
             .map_err(|e| e.to_string())?;
 
-        if let Some(ev) = &transition.event
-            && ev.is_high_signal
-            && !self.is_quiet_hours_active().unwrap_or(false)
-            && !self
-                .store
-                .is_platform_alerts_muted(ev.platform)
-                .unwrap_or(false)
-        {
-            let _ = self.sink.notify_tracked_event(ev, &existing_job.job.title);
+        if let Some(ev) = &transition.event {
+            self.maybe_notify_tracked_event(ev, &existing_job.job.title);
         }
 
         let mut dirty = UiDirty::TRACKED;
