@@ -2677,7 +2677,10 @@ impl DesktopEngine {
             .map_err(|e| e.to_string())?
             .ok_or_else(|| "Job is not tracked".to_string())?;
         if !self.is_platform_enabled(platform) {
-            return Err(format!("{} is disabled in Sources", platform.display_name()));
+            return Err(format!(
+                "{} is disabled in Sources",
+                platform.display_name()
+            ));
         }
         let now = self.clock.now_utc();
         let health_backoff = self

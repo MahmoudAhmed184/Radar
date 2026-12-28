@@ -2164,8 +2164,7 @@ async fn local_refresh_shares_priority_gate_and_does_not_self_deadlock_on_moli_l
     std::fs::set_permissions(&moli_script, std::fs::Permissions::from_mode(0o755)).unwrap();
 
     let moli_gate = PriorityGate::new();
-    let browser_fallback =
-        BrowserFallback::new(&moli_script).with_priority_gate(moli_gate.clone());
+    let browser_fallback = BrowserFallback::new(&moli_script).with_priority_gate(moli_gate.clone());
     let transport = Arc::new(
         WreqTransport::plain_local()
             .unwrap()
@@ -2331,13 +2330,8 @@ async fn plain_http_tracked_poll_does_not_hold_moli_gate_or_block_manual_refresh
         .unwrap();
 
     let moli_gate = PriorityGate::new();
-    let engine = DesktopEngine::new(
-        store,
-        transport,
-        clock,
-        Arc::new(RecordingSink::default()),
-    )
-    .with_moli_gate(moli_gate.clone());
+    let engine = DesktopEngine::new(store, transport, clock, Arc::new(RecordingSink::default()))
+        .with_moli_gate(moli_gate.clone());
 
     let poll_engine = engine.clone();
     let tracked_task = tokio::spawn(async move {
@@ -2440,7 +2434,10 @@ async fn local_manual_refresh_and_check_now_enforce_platform_enabled_cairo_windo
     );
 
     // 1. Disabled platform rejects BOTH local Refresh details and local Check now with 0 HTTP calls.
-    engine.set_platform_enabled(Platform::Nafezly, false).await.unwrap();
+    engine
+        .set_platform_enabled(Platform::Nafezly, false)
+        .await
+        .unwrap();
     match engine.refresh_job_detail(Platform::Nafezly, "754").await {
         DesktopRefreshOutcome::Failed {
             status: Some(409),
@@ -2471,7 +2468,10 @@ async fn local_manual_refresh_and_check_now_enforce_platform_enabled_cairo_windo
     );
 
     // Re-enable platform.
-    engine.set_platform_enabled(Platform::Nafezly, true).await.unwrap();
+    engine
+        .set_platform_enabled(Platform::Nafezly, true)
+        .await
+        .unwrap();
     let calls_after_reenable = transport.0.load(Ordering::SeqCst);
 
     // 2. Local mode defers outside local Cairo scrape window EVEN when notification quiet hours are OFF.
@@ -2505,7 +2505,9 @@ async fn local_manual_refresh_and_check_now_enforce_platform_enabled_cairo_windo
         DesktopRefreshOutcome::Refreshed(job) => {
             assert_eq!(job.detail_status, DetailFetchStatus::Ready);
         }
-        other => panic!("expected Refreshed inside 24h local Cairo window despite quiet hours, got {other:?}"),
+        other => panic!(
+            "expected Refreshed inside 24h local Cairo window despite quiet hours, got {other:?}"
+        ),
     }
     assert_eq!(transport.0.load(Ordering::SeqCst), calls_after_reenable + 1);
 
@@ -2555,7 +2557,9 @@ async fn local_manual_refresh_and_check_now_enforce_platform_enabled_cairo_windo
         DesktopRefreshOutcome::Refreshed(job) => {
             assert_eq!(job.detail_status, DetailFetchStatus::Ready);
         }
-        other => panic!("expected Refreshed while local background polling is paused, got {other:?}"),
+        other => {
+            panic!("expected Refreshed while local background polling is paused, got {other:?}")
+        }
     }
     assert_eq!(transport.0.load(Ordering::SeqCst), bg_calls_before + 1);
 
@@ -2595,10 +2599,7 @@ async fn local_poll_failed_or_duplicate_inserts_leave_health_counters_unchanged(
         fn get(&self, req: HttpRequest) -> BoxFuture<'_, Result<HttpResponse, TransportError>> {
             let is_listing = req.url == Platform::Nafezly.listing_url();
             if !is_listing {
-                if self
-                    .race_insert
-                    .load(std::sync::atomic::Ordering::SeqCst)
-                {
+                if self.race_insert.load(std::sync::atomic::Ordering::SeqCst) {
                     // Simulate another task inserting all jobs from NAFEZLY_LIST concurrently.
                     let parser = radar_core::parser_for(Platform::Nafezly);
                     for stub in parser.parse_listing(NAFEZLY_LIST) {
