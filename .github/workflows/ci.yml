@@ -382,7 +382,9 @@ jobs:
             settings-scoring settings-prefill settings-applications
             settings-sources settings-server settings-network
             settings-network-proxy-custom settings-maintenance
-            settings-maintenance-light prefill-preview prefill-preview-light
+            settings-maintenance-light settings-maintenance-restore-dialog
+            startup-recovery startup-recovery-light startup-recovery-empty
+            prefill-preview prefill-preview-light
             filter-form filter-form-light cmd-palette composer applications
             applications-light applications-drafts applications-drafts-light
             applications-empty applications-empty-light

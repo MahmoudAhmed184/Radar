@@ -115,6 +115,9 @@ fn import_settings_and_cleanup_dialogs_render_counts_and_modes() {
         cleanup_cutoff_days: radar_core::DEFAULT_CLEANUP_CUTOFF_DAYS,
         history_auto_prune_schedule: radar_core::HistoryAutoPruneSchedule::Off,
         tracked_event_retention_days: radar_core::DEFAULT_TRACKED_EVENT_RETENTION_DAYS,
+        auto_backup_enabled: radar_core::DEFAULT_AUTO_BACKUP_ENABLED,
+        backup_cadence: radar_core::BackupCadence::Daily,
+        backup_retention_count: radar_core::DEFAULT_BACKUP_RETENTION_COUNT,
         drafting_model_config: radar_core::DraftingModelConfig::default(),
         estimate_model_config: radar_core::EstimateModelConfig::default(),
         scoring_model_config: radar_core::ScoringModelConfig::default(),
@@ -188,4 +191,121 @@ fn import_settings_and_cleanup_dialogs_render_counts_and_modes() {
     assert!(cleanup_txt.contains("1 active draft"));
     tap(&mut rt, "cleanup-history-cancel");
     assert!(rt.state.pending_cleanup_preview.is_none());
+}
+
+#[test]
+fn backup_controls_restore_dialog_and_startup_recovery_ui() {
+    use radar_core::{BackupCadence, BackupValidationInfo};
+    use radar_desktop::ui::recovery::StartupRecoveryState;
+    use rune::Key;
+    use std::path::PathBuf;
+
+    let env = Env {
+        system_dark: true,
+        scale: 1.0,
+    };
+    let mut s = init_demo();
+    s.last_auto_backup_at = Some(Utc::now());
+    s.open_settings(SettingsTab::Maintenance);
+    assert!(SettingsTab::Maintenance.matches_search("automatic backup"));
+    assert!(SettingsTab::Maintenance.matches_search("restore"));
+    assert!(SettingsTab::Maintenance.matches_search("quarantine"));
+
+    let mut rt = Runtime::new(s, view, (1280.0, 800.0), env);
+    for _ in 0..4 {
+        rt.frame(1.0 / 60.0);
+    }
+
+    assert!(rt.state.auto_backup_enabled);
+    tap(&mut rt, "storage-auto-backup-switch");
+    assert!(!rt.state.auto_backup_enabled);
+    tap(&mut rt, "storage-auto-backup-switch");
+    assert!(rt.state.auto_backup_enabled);
+
+    assert_eq!(rt.state.backup_cadence, BackupCadence::Daily);
+    tap(&mut rt, "backup-cadence-weekly");
+    assert_eq!(rt.state.backup_cadence, BackupCadence::Weekly);
+
+    // Invalid retention count shows error and preserves prior value.
+    rt.update(|st, _| {
+        st.backup_retention_input = rune::TextEdit::new("0");
+        st.save_backup_retention_input();
+    });
+    assert!(rt.state.backup_retention_error.is_some());
+    assert_eq!(rt.state.backup_retention_count, 7);
+
+    rt.update(|st, _| {
+        st.backup_retention_input = rune::TextEdit::new("14");
+        st.save_backup_retention_input();
+    });
+    assert!(rt.state.backup_retention_error.is_none());
+    assert_eq!(rt.state.backup_retention_count, 14);
+
+    // Restore confirmation dialog displays metadata and cancels cleanly.
+    rt.update(|st, _| {
+        st.pending_restore_backup = Some(BackupValidationInfo {
+            path: PathBuf::from("/tmp/radar-desktop-auto-20261229-010000Z.db"),
+            size_bytes: 512_000,
+            user_version: radar_storage::CURRENT_DESKTOP_SCHEMA_VERSION,
+            table_count: 19,
+        });
+    });
+    for _ in 0..4 {
+        rt.frame(1.0 / 60.0);
+    }
+    let restore_txt = text_inside(&rt, "restore-backup-dialog-body");
+    assert!(restore_txt.contains("radar-desktop-auto-20261229-010000Z.db"));
+    assert!(restore_txt.contains(&format!(
+        "schema v{}",
+        radar_storage::CURRENT_DESKTOP_SCHEMA_VERSION
+    )));
+    tap(&mut rt, "restore-backup-cancel");
+    assert!(rt.state.pending_restore_backup.is_none());
+
+    // Startup recovery dialog with a verified backup is mandatory (Escape does not dismiss).
+    let mut rec_state = AppState::empty();
+    rec_state.startup_recovery = Some(StartupRecoveryState {
+        db_path: PathBuf::from("/tmp/desktop.db"),
+        error_reason: "SQLITE_NOTADB: file is not a database".to_string(),
+        quarantined_paths: vec![PathBuf::from("/tmp/desktop.db.corrupt-20261229T013000Z")],
+        newest_auto_backup: Some(BackupValidationInfo {
+            path: PathBuf::from("/tmp/backups/radar-desktop-auto-20261228-120000Z.db"),
+            size_bytes: 1_024_000,
+            user_version: radar_storage::CURRENT_DESKTOP_SCHEMA_VERSION,
+            table_count: 19,
+        }),
+        error_message: None,
+        busy: false,
+    });
+    assert!(rec_state.has_open_modal());
+    assert!(rec_state.dismiss_topmost_overlay());
+    assert!(
+        rec_state.startup_recovery.is_some(),
+        "Escape must not dismiss startup recovery dialog"
+    );
+
+    let mut rec_rt = Runtime::new(rec_state, view, (1280.0, 800.0), env);
+    for _ in 0..4 {
+        rec_rt.frame(1.0 / 60.0);
+    }
+    let rec_txt = text_inside(&rec_rt, "startup-recovery-dialog-body");
+    assert!(rec_txt.contains("desktop.db.corrupt-20261229T013000Z"));
+    assert!(rec_txt.contains("radar-desktop-auto-20261228-120000Z.db"));
+    assert!(!elem_of(&rec_rt, "recovery-restore-latest-btn").disabled);
+    rec_rt.key(Key::Escape.into());
+    assert!(rec_rt.state.startup_recovery.is_some());
+
+    // Without verified auto-backup, Restore newest button is disabled and inline error renders.
+    rec_rt.update(|st, _| {
+        if let Some(rec) = st.startup_recovery.as_mut() {
+            rec.newest_auto_backup = None;
+            rec.error_message = Some("Selected file is not a valid SQLite database.".to_string());
+        }
+    });
+    for _ in 0..4 {
+        rec_rt.frame(1.0 / 60.0);
+    }
+    assert!(elem_of(&rec_rt, "recovery-restore-latest-btn").disabled);
+    let err_txt = text_inside(&rec_rt, "startup-recovery-error");
+    assert!(err_txt.contains("not a valid SQLite database"));
 }
