@@ -25,9 +25,12 @@ pub const EXTENSION_RELEASES_URL: &str = "https://github.com/MahmoudAhmed184/Rad
 /// or populated here once the Chrome Web Store listing is approved).
 pub const CHROME_WEB_STORE_URL: Option<&str> = option_env!("RADAR_CHROME_WEB_STORE_URL");
 
-/// Direct Firefox Add-ons (AMO) listing URL (set via `RADAR_FIREFOX_ADDONS_URL` at build time
-/// or populated here once the AMO listing is approved).
-pub const FIREFOX_ADDONS_URL: Option<&str> = option_env!("RADAR_FIREFOX_ADDONS_URL");
+/// Direct Firefox Add-ons (AMO) listing URL (can be overridden at build time via
+/// `RADAR_FIREFOX_ADDONS_URL`).
+pub const FIREFOX_ADDONS_URL: Option<&str> = match option_env!("RADAR_FIREFOX_ADDONS_URL") {
+    Some(url) => Some(url),
+    None => Some("https://addons.mozilla.org/firefox/addon/radar-companion/"),
+};
 
 /// Settings -> Connections pane (`#12`, `#14`): default drafting mode, Gemini API, and browser bridge.
 pub fn connections_pane(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
@@ -424,13 +427,20 @@ pub fn connections_pane(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
             ),
             setting_row(
                 "Companion extension",
-                Some(
-                    if CHROME_WEB_STORE_URL.is_some() && FIREFOX_ADDONS_URL.is_some() {
+                Some(match (CHROME_WEB_STORE_URL, FIREFOX_ADDONS_URL) {
+                    (Some(_), Some(_)) => {
                         "Install with automatic updates, or sideload offline from GitHub Releases"
-                    } else {
+                    }
+                    (None, Some(_)) => {
+                        "Install on Firefox Add-ons, or use Release ZIPs for Chrome/offline sideloading"
+                    }
+                    (Some(_), None) => {
+                        "Install on Chrome Web Store, or use Release ZIPs for Firefox/offline sideloading"
+                    }
+                    (None, None) => {
                         "Store listings pending approval · use Release ZIPs for offline sideloading"
-                    },
-                ),
+                    }
+                }),
                 row()
                     .gap(6.0)
                     .center_y()

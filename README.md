@@ -65,9 +65,9 @@ pnpm run zip:firefox
 
 **Radar Companion** pairs with `radar-desktop` over a token-authenticated local loopback WebSocket (`ws://127.0.0.1:8788`), collects zero telemetry, and requests all AI and marketplace host permissions as opt-in `optional_host_permissions`.
 
-- **Chrome Web Store:** *Listing pending initial store approval* (once approved, automatic updates will be enabled and linked directly here and in **Settings → Connections**).
-- **Firefox Add-ons (AMO):** *Listing pending initial store approval* (`radar-companion@dev.radar.desktop`; once approved, automatic updates will be enabled and linked directly here and in **Settings → Connections**).
-- **Offline sideload fallback:** Download `radar-extension-<tag>-chrome-mv3.zip` or `radar-extension-<tag>-firefox-mv3.zip` from [GitHub Releases](https://github.com/MahmoudAhmed184/Radar/releases/latest).
+- **Firefox Add-ons (AMO):** [Radar Companion on Firefox Add-ons](https://addons.mozilla.org/firefox/addon/radar-companion/) (`radar-companion@dev.radar.desktop`, automatic updates enabled once initial review approves).
+- **Chrome / Chromium (offline sideload):** Download `radar-extension-<tag>-chrome-mv3.zip` from [GitHub Releases](https://github.com/MahmoudAhmed184/Radar/releases/latest) (Chrome Web Store listing optional; workflow activates automatically if `CHROME_*` secrets are added to the `extension-store` environment).
+- **Offline sideload fallback (Firefox):** Download `radar-extension-<tag>-firefox-mv3.zip` from [GitHub Releases](https://github.com/MahmoudAhmed184/Radar/releases/latest).
 
 Store submission documentation, privacy policy, permission justifications, visual assets, reviewer build instructions, and the `BRIDGE_PROTOCOL_VERSION` compatibility contract live under [`extension/store/`](extension/store/LISTING.md):
 

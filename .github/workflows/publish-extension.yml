@@ -195,40 +195,65 @@ jobs:
             args+=(--dry-run)
           fi
 
+          submitted_any=false
+
           if [[ "$TARGET" == "both" || "$TARGET" == "chrome" ]]; then
             [[ -f "$CHROME_ZIP" ]] || { echo "ERROR: missing $CHROME_ZIP"; exit 1; }
+            missing_chrome=()
             for var in CHROME_EXTENSION_ID CHROME_CLIENT_ID CHROME_CLIENT_SECRET CHROME_REFRESH_TOKEN; do
               if [[ -z "${!var:-}" ]]; then
-                echo "ERROR: missing required GitHub Environment secret: $var"
-                exit 1
+                missing_chrome+=("$var")
               fi
             done
-            args+=(
-              --chrome-zip "$CHROME_ZIP"
-              --chrome-extension-id "$CHROME_EXTENSION_ID"
-              --chrome-client-id "$CHROME_CLIENT_ID"
-              --chrome-client-secret "$CHROME_CLIENT_SECRET"
-              --chrome-refresh-token "$CHROME_REFRESH_TOKEN"
-            )
+            if [[ ${#missing_chrome[@]} -gt 0 ]]; then
+              if [[ "$TARGET" == "chrome" ]]; then
+                echo "ERROR: missing required Chrome Web Store secrets: ${missing_chrome[*]}"
+                exit 1
+              fi
+              echo "Skipping Chrome Web Store submission (unconfigured secrets: ${missing_chrome[*]})"
+            else
+              args+=(
+                --chrome-zip "$CHROME_ZIP"
+                --chrome-extension-id "$CHROME_EXTENSION_ID"
+                --chrome-client-id "$CHROME_CLIENT_ID"
+                --chrome-client-secret "$CHROME_CLIENT_SECRET"
+                --chrome-refresh-token "$CHROME_REFRESH_TOKEN"
+              )
+              submitted_any=true
+            fi
           fi
 
           if [[ "$TARGET" == "both" || "$TARGET" == "firefox" ]]; then
             [[ -f "$FIREFOX_ZIP" ]] || { echo "ERROR: missing $FIREFOX_ZIP"; exit 1; }
             [[ -f "$FIREFOX_SOURCES_ZIP" ]] || { echo "ERROR: missing $FIREFOX_SOURCES_ZIP"; exit 1; }
+            missing_firefox=()
             for var in AMO_JWT_ISSUER AMO_JWT_SECRET; do
               if [[ -z "${!var:-}" ]]; then
-                echo "ERROR: missing required GitHub Environment secret: $var"
-                exit 1
+                missing_firefox+=("$var")
               fi
             done
-            args+=(
-              --firefox-zip "$FIREFOX_ZIP"
-              --firefox-sources-zip "$FIREFOX_SOURCES_ZIP"
-              --firefox-extension-id "radar-companion@dev.radar.desktop"
-              --firefox-channel listed
-              --firefox-jwt-issuer "$AMO_JWT_ISSUER"
-              --firefox-jwt-secret "$AMO_JWT_SECRET"
-            )
+            if [[ ${#missing_firefox[@]} -gt 0 ]]; then
+              if [[ "$TARGET" == "firefox" ]]; then
+                echo "ERROR: missing required Firefox AMO secrets: ${missing_firefox[*]}"
+                exit 1
+              fi
+              echo "Skipping Firefox AMO submission (unconfigured secrets: ${missing_firefox[*]})"
+            else
+              args+=(
+                --firefox-zip "$FIREFOX_ZIP"
+                --firefox-sources-zip "$FIREFOX_SOURCES_ZIP"
+                --firefox-extension-id "radar-companion@dev.radar.desktop"
+                --firefox-channel listed
+                --firefox-jwt-issuer "$AMO_JWT_ISSUER"
+                --firefox-jwt-secret "$AMO_JWT_SECRET"
+              )
+              submitted_any=true
+            fi
+          fi
+
+          if [[ "$submitted_any" != "true" ]]; then
+            echo "ERROR: no store credentials are configured in the extension-store GitHub Environment"
+            exit 1
           fi
 
           echo "Submitting Radar Companion v${EXT_VERSION} (target=${TARGET}, dry_run=${DRY_RUN})..."

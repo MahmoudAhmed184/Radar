@@ -560,15 +560,19 @@ fn settings_connections_companion_extension_install_links_work() {
         );
     }
 
-    // Store buttons are disabled when store URLs are not configured yet.
+    // Chrome Web Store button is disabled when not configured; Firefox Add-ons & Release ZIPs open their URLs.
     tap(&mut rt, "bridge-install-chrome-btn");
-    tap(&mut rt, "bridge-install-firefox-btn");
     assert!(url_rec.opened().is_empty());
 
-    // Offline GitHub Releases fallback is always active.
+    tap(&mut rt, "bridge-install-firefox-btn");
     tap(&mut rt, "bridge-install-releases-btn");
     assert_eq!(
         url_rec.opened(),
-        vec![radar_desktop::ui::settings_ai::EXTENSION_RELEASES_URL.to_string()]
+        vec![
+            radar_desktop::ui::settings_ai::FIREFOX_ADDONS_URL
+                .expect("Firefox Add-ons URL should be configured")
+                .to_string(),
+            radar_desktop::ui::settings_ai::EXTENSION_RELEASES_URL.to_string(),
+        ]
     );
 }
