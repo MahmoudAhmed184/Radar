@@ -1,19 +1,33 @@
 use chrono::{DateTime, Duration, Utc};
 use radar_core::{
-    BoxFuture, ClientMetrics, Clock, HealthWarning, HttpRequest, HttpResponse, HttpTransport,
-    JobSource, MetricValue, MonitoringMode, NotificationState, NotificationTraySink, Platform,
-    ProjectStatus, QuietHoursConfig, ScrapedJob, TrackedEvent, TrackedEventKind,
-    TrackedFieldChange, TrackedSnapshot, TransportError, UpsertTrackedRequest,
+    BoxFuture, ClientMetrics, Clock, HealthStatus, HealthWarning, HttpRequest, HttpResponse,
+    HttpTransport, JobSource, MetricValue, MonitoringMode, NotificationState, NotificationTraySink,
+    Platform, ProjectStatus, QuietHoursConfig, ScrapedJob, TRACKED_ACTIVE_POLL_MAX_SECS,
+    TRACKED_ACTIVE_POLL_MIN_SECS, TrackStopReason, TrackedEvent, TrackedEventKind,
+    TrackedFieldChange, TrackedSnapshot, TrackingState, TransportError, UpsertTrackedRequest,
+    WarningKind,
 };
-use radar_desktop::DesktopEngine;
+use radar_desktop::{DesktopEngine, LocalTrackingLoopState};
 use radar_server::{AppState, build_router};
 use radar_storage::{DesktopStore, ServerStore};
-use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex};
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicUsize, Ordering},
+};
 use tempfile::tempdir;
 use tokio::net::TcpListener;
 
 struct FixedClock(Mutex<DateTime<Utc>>);
+impl FixedClock {
+    fn advance(&self, delta: Duration) {
+        *self.0.lock().unwrap() += delta;
+    }
+
+    fn set(&self, ts: DateTime<Utc>) {
+        *self.0.lock().unwrap() = ts;
+    }
+}
 impl Clock for FixedClock {
     fn now_utc(&self) -> DateTime<Utc> {
         *self.0.lock().unwrap()
@@ -38,6 +52,7 @@ impl HttpTransport for NoopTransport {
 struct TrackingSink {
     single_events: Mutex<Vec<TrackedEvent>>,
     summaries: Mutex<Vec<Vec<TrackedEvent>>>,
+    health_warnings: Mutex<Vec<HealthWarning>>,
 }
 
 impl NotificationTraySink for TrackingSink {
@@ -47,7 +62,8 @@ impl NotificationTraySink for TrackingSink {
     fn notify_job_summary(&self, _: Platform, _: usize) -> Result<(), String> {
         Ok(())
     }
-    fn notify_health_warning(&self, _: &HealthWarning) -> Result<(), String> {
+    fn notify_health_warning(&self, warning: &HealthWarning) -> Result<(), String> {
+        self.health_warnings.lock().unwrap().push(warning.clone());
         Ok(())
     }
     fn notify_admin_message(&self, _: &str, _: &str, _: Option<&str>) -> Result<(), String> {
@@ -348,4 +364,615 @@ async fn single_owner_fallback_handoff_pushes_baseline_without_duplicate_events(
     assert!(events.is_empty());
 
     srv_handle.abort();
+}
+
+struct ScriptedTransport {
+    responses: Mutex<VecDeque<HttpResponse>>,
+    requests: AtomicUsize,
+}
+
+impl ScriptedTransport {
+    fn new(responses: Vec<HttpResponse>) -> Self {
+        Self {
+            responses: Mutex::new(responses.into()),
+            requests: AtomicUsize::new(0),
+        }
+    }
+
+    fn hits(&self) -> usize {
+        self.requests.load(Ordering::SeqCst)
+    }
+}
+
+impl HttpTransport for ScriptedTransport {
+    fn get(&self, req: HttpRequest) -> BoxFuture<'_, Result<HttpResponse, TransportError>> {
+        self.requests.fetch_add(1, Ordering::SeqCst);
+        let next = self.responses.lock().unwrap().pop_front();
+        Box::pin(async move {
+            match next {
+                Some(mut resp) => {
+                    if resp.url.is_empty() {
+                        resp.url = req.url;
+                    }
+                    Ok(resp)
+                }
+                None => Ok(HttpResponse {
+                    status: 200,
+                    url: req.url,
+                    headers: BTreeMap::new(),
+                    body: mostaql_detail_html(2, 9, "Default detail description"),
+                }),
+            }
+        })
+    }
+}
+
+fn mostaql_detail_html(comms: u32, offers: u32, desc: &str) -> String {
+    format!(
+        r#"<html><body>
+        <div id="projectDetailsTab">
+            <div class="carda__content"><p>{desc}</p></div>
+            <div class="meta-row"><span>حالة المشروع</span><span class="meta-value">مفتوح</span></div>
+            <div class="meta-row"><span>التواصلات الجارية</span><span class="meta-value">{comms}</span></div>
+            <div class="meta-row"><span>عدد العروض</span><span class="meta-value">{offers}</span></div>
+        </div>
+        </body></html>"#
+    )
+}
+
+fn blocked_response(status: u16, retry_after: Option<&str>) -> HttpResponse {
+    let mut headers = BTreeMap::new();
+    if let Some(ra) = retry_after {
+        headers.insert("retry-after".to_string(), ra.to_string());
+    }
+    HttpResponse {
+        status,
+        url: String::new(),
+        headers,
+        body: "blocked".to_string(),
+    }
+}
+
+#[tokio::test]
+async fn local_tracking_skips_backoff_and_feeds_403_429_202_into_health_and_3_strike_warning() {
+    let dir = tempdir().unwrap();
+    let store = DesktopStore::open(dir.path().join("desktop_backoff.db")).unwrap();
+    // 12:00 UTC = 14:00 Cairo (outside default quiet hours).
+    let now = DateTime::parse_from_rfc3339("2026-06-01T12:00:00Z")
+        .unwrap()
+        .with_timezone(&Utc);
+    let clock = Arc::new(FixedClock(Mutex::new(now)));
+    let sink = Arc::new(TrackingSink::default());
+
+    store.set_monitoring_mode(MonitoringMode::Local).unwrap();
+    store.set_local_window("00:00", "00:00").unwrap();
+    store
+        .update_quiet_hours(&QuietHoursConfig {
+            enabled: false,
+            start_eet: "23:00".into(),
+            end_eet: "07:00".into(),
+        })
+        .unwrap();
+
+    for id in ["201", "202"] {
+        let j = sample_job(id, now);
+        store
+            .insert_incoming_job(
+                &j,
+                JobSource::Local,
+                None,
+                &[],
+                NotificationState::NotMatched,
+            )
+            .unwrap();
+        store
+            .set_tracked_local(
+                Platform::Mostaql,
+                id,
+                true,
+                false,
+                Some(TrackedSnapshot::from_job(&j)),
+                now,
+                now,
+                false,
+            )
+            .unwrap();
+    }
+
+    let transport = Arc::new(ScriptedTransport::new(vec![
+        blocked_response(429, Some("90")),
+        blocked_response(403, None),
+        blocked_response(202, None),
+        blocked_response(429, Some("120")),
+    ]));
+    let engine = DesktopEngine::new(
+        store.clone(),
+        transport.clone(),
+        clock.clone(),
+        sink.clone(),
+    );
+
+    // Strike 1 (HTTP 429): job 201 triggers platform backoff, halting job 202 in the same pass!
+    let polled = engine
+        .poll_local_tracked_once(MonitoringMode::Local, Platform::Mostaql)
+        .await
+        .unwrap();
+    assert_eq!(polled, 1);
+    assert_eq!(transport.hits(), 1);
+    let health1 = store
+        .get_local_scraper_health(MonitoringMode::Local, Platform::Mostaql)
+        .unwrap();
+    assert_eq!(health1.consecutive_http_failures, 1);
+    assert_eq!(health1.last_http_status, Some(429));
+    assert_eq!(health1.status, HealthStatus::Backoff);
+    assert_eq!(health1.backoff_until, Some(now + Duration::seconds(90)));
+    assert!(sink.health_warnings.lock().unwrap().is_empty());
+
+    // While backoff_until is active, poll_local_tracked_once skips completely (0 network calls).
+    let skipped = engine
+        .poll_local_tracked_once(MonitoringMode::Local, Platform::Mostaql)
+        .await
+        .unwrap();
+    assert_eq!(skipped, 0);
+    assert_eq!(transport.hits(), 1);
+
+    // Manual Check now is also blocked by platform backoff.
+    let err = engine
+        .check_tracked_now(Platform::Mostaql, "202")
+        .await
+        .unwrap_err();
+    assert!(err.contains("cooldown active"));
+    assert_eq!(transport.hits(), 1);
+
+    // Advance past strike-1 backoff -> strike 2 (HTTP 403).
+    clock.advance(Duration::seconds(91));
+    engine
+        .poll_local_tracked_once(MonitoringMode::Local, Platform::Mostaql)
+        .await
+        .unwrap();
+    assert_eq!(transport.hits(), 2);
+    let health2 = store
+        .get_local_scraper_health(MonitoringMode::Local, Platform::Mostaql)
+        .unwrap();
+    assert_eq!(health2.consecutive_http_failures, 2);
+    assert_eq!(health2.last_http_status, Some(403));
+    assert_eq!(health2.status, HealthStatus::Backoff);
+    let backoff2_until = health2.backoff_until.expect("backoff2_until");
+    assert!(backoff2_until > clock.now_utc());
+    assert!(sink.health_warnings.lock().unwrap().is_empty());
+
+    // Advance past strike-2 backoff and make job 201 due again -> strike 3 (HTTP 202) emits warning!
+    let t3 = backoff2_until + Duration::seconds(1);
+    clock.set(t3);
+    let mut t201 = store
+        .get_tracked(Platform::Mostaql, "201")
+        .unwrap()
+        .unwrap();
+    t201.next_poll_at = Some(t3);
+    store.record_local_tracked_poll(&t201, None).unwrap();
+
+    engine
+        .poll_local_tracked_once(MonitoringMode::Local, Platform::Mostaql)
+        .await
+        .unwrap();
+    assert_eq!(transport.hits(), 3);
+    let health3 = store
+        .get_local_scraper_health(MonitoringMode::Local, Platform::Mostaql)
+        .unwrap();
+    assert_eq!(health3.consecutive_http_failures, 3);
+    assert_eq!(health3.last_http_status, Some(202));
+    assert_eq!(health3.status, HealthStatus::Warning);
+    let warnings = sink.health_warnings.lock().unwrap().clone();
+    assert_eq!(warnings.len(), 1);
+    assert_eq!(warnings[0].platform, Platform::Mostaql);
+    assert_eq!(warnings[0].kind, WarningKind::ConsecutiveHttpBlocks);
+    assert_eq!(warnings[0].consecutive_count, 3);
+    assert_eq!(warnings[0].last_http_status, Some(202));
+    assert!(warnings[0].from_local_fallback);
+
+    // Also verify Radar mode with Local IP fallback updates the `Radar` mode local_scraper_state row.
+    engine.set_monitoring_mode(MonitoringMode::Radar).unwrap();
+    store
+        .set_local_scraper_enabled(MonitoringMode::Radar, Platform::Mostaql, true)
+        .unwrap();
+    let t4 = t3 + Duration::hours(2);
+    clock.set(t4);
+    let mut t202 = store
+        .get_tracked(Platform::Mostaql, "202")
+        .unwrap()
+        .unwrap();
+    t202.next_poll_at = Some(t4);
+    store.record_local_tracked_poll(&t202, None).unwrap();
+
+    engine
+        .poll_local_tracked_once(MonitoringMode::Radar, Platform::Mostaql)
+        .await
+        .unwrap();
+    assert_eq!(transport.hits(), 4);
+    let radar_health = store
+        .get_local_scraper_health(MonitoringMode::Radar, Platform::Mostaql)
+        .unwrap();
+    assert_eq!(radar_health.consecutive_http_failures, 1);
+    assert_eq!(radar_health.last_http_status, Some(429));
+    assert_eq!(
+        radar_health.backoff_until,
+        Some(t4 + Duration::seconds(120))
+    );
+}
+
+#[tokio::test]
+async fn local_tracking_age_caps_stop_background_without_network_while_check_now_runs() {
+    let dir = tempdir().unwrap();
+    let store = DesktopStore::open(dir.path().join("desktop_caps.db")).unwrap();
+    let now = DateTime::parse_from_rfc3339("2026-06-01T12:00:00Z")
+        .unwrap()
+        .with_timezone(&Utc);
+    let clock = Arc::new(FixedClock(Mutex::new(now)));
+    let sink = Arc::new(TrackingSink::default());
+
+    store.set_monitoring_mode(MonitoringMode::Local).unwrap();
+    store.set_local_window("00:00", "00:00").unwrap();
+
+    // Job 301: 46 days old -> MaxAgeCap.
+    let mut j_max_age = sample_job("301", now - Duration::days(46));
+    j_max_age.posted_at = Some(now - Duration::days(46));
+    store
+        .insert_incoming_job(
+            &j_max_age,
+            JobSource::Local,
+            None,
+            &[],
+            NotificationState::NotMatched,
+        )
+        .unwrap();
+    store
+        .set_tracked_local(
+            Platform::Mostaql,
+            "301",
+            true,
+            false,
+            Some(TrackedSnapshot::from_job(&j_max_age)),
+            now - Duration::days(46),
+            now,
+            false,
+        )
+        .unwrap();
+
+    // Job 302: 20 days old, inactive for 15 days -> InactivityCap.
+    let mut j_idle = sample_job("302", now - Duration::days(20));
+    j_idle.posted_at = Some(now - Duration::days(20));
+    store
+        .insert_incoming_job(
+            &j_idle,
+            JobSource::Local,
+            None,
+            &[],
+            NotificationState::NotMatched,
+        )
+        .unwrap();
+    let (mut t_idle, _) = store
+        .set_tracked_local(
+            Platform::Mostaql,
+            "302",
+            true,
+            false,
+            Some(TrackedSnapshot::from_job(&j_idle)),
+            now - Duration::days(20),
+            now - Duration::days(15),
+            false,
+        )
+        .unwrap();
+    t_idle.last_change_at = Some(now - Duration::days(15));
+    t_idle.next_poll_at = Some(now);
+    store.record_local_tracked_poll(&t_idle, None).unwrap();
+
+    let transport = Arc::new(ScriptedTransport::new(vec![HttpResponse {
+        status: 200,
+        url: String::new(),
+        headers: BTreeMap::new(),
+        body: mostaql_detail_html(3, 11, "Fresh manual check detail"),
+    }]));
+    let engine = DesktopEngine::new(
+        store.clone(),
+        transport.clone(),
+        clock.clone(),
+        sink.clone(),
+    );
+
+    // Background poll must stop BOTH expired/idle watches with ZERO network hits.
+    let polled = engine
+        .poll_local_tracked_once(MonitoringMode::Local, Platform::Mostaql)
+        .await
+        .unwrap();
+    assert_eq!(polled, 2);
+    assert_eq!(
+        transport.hits(),
+        0,
+        "expired/inactive background watches must not make network requests"
+    );
+
+    let after_301 = store
+        .get_tracked(Platform::Mostaql, "301")
+        .unwrap()
+        .unwrap();
+    assert_eq!(after_301.tracking_state, TrackingState::Stopped);
+    assert_eq!(after_301.stop_reason, Some(TrackStopReason::MaxAgeCap));
+    assert!(after_301.next_poll_at.is_none());
+    let evs_301 = store
+        .list_tracked_events(Platform::Mostaql, "301", 10)
+        .unwrap();
+    assert_eq!(evs_301[0].event_kind, TrackedEventKind::AutoStopped);
+
+    let after_302 = store
+        .get_tracked(Platform::Mostaql, "302")
+        .unwrap()
+        .unwrap();
+    assert_eq!(after_302.tracking_state, TrackingState::Stopped);
+    assert_eq!(after_302.stop_reason, Some(TrackStopReason::InactivityCap));
+    assert!(after_302.next_poll_at.is_none());
+    let evs_302 = store
+        .list_tracked_events(Platform::Mostaql, "302", 10)
+        .unwrap();
+    assert_eq!(evs_302[0].event_kind, TrackedEventKind::AutoStopped);
+
+    // Manual Check now on an expired watch still executes over the network and merges detail atomically.
+    let mut j_manual = sample_job("303", now - Duration::days(46));
+    j_manual.posted_at = Some(now - Duration::days(46));
+    store
+        .insert_incoming_job(
+            &j_manual,
+            JobSource::Local,
+            None,
+            &[],
+            NotificationState::NotMatched,
+        )
+        .unwrap();
+    store
+        .set_tracked_local(
+            Platform::Mostaql,
+            "303",
+            true,
+            false,
+            Some(TrackedSnapshot::from_job(&j_manual)),
+            now - Duration::days(46),
+            now,
+            false,
+        )
+        .unwrap();
+
+    let checked = engine
+        .check_tracked_now(Platform::Mostaql, "303")
+        .await
+        .unwrap();
+    assert_eq!(
+        transport.hits(),
+        1,
+        "manual Check now must still execute over the network"
+    );
+    assert_eq!(
+        checked
+            .tracked
+            .latest_snapshot
+            .as_ref()
+            .and_then(|s| s.ongoing_communications),
+        Some(3)
+    );
+    let merged_job = store
+        .get_job_by_composite_key(Platform::Mostaql, "303")
+        .unwrap()
+        .unwrap();
+    assert_eq!(merged_job.job.offers_count, Some(11));
+    assert_eq!(merged_job.job.description, "Fresh manual check detail");
+}
+
+#[tokio::test]
+async fn local_tracking_loop_staggers_startup_and_window_open_and_prunes_hourly() {
+    let dir = tempdir().unwrap();
+    let store = DesktopStore::open(dir.path().join("desktop_loop.db")).unwrap();
+    // 02:00 UTC = 05:00 Cairo (DST in June, outside 09:00-21:00 Cairo window).
+    let start_night = DateTime::parse_from_rfc3339("2026-06-01T02:00:00Z")
+        .unwrap()
+        .with_timezone(&Utc);
+    let clock = Arc::new(FixedClock(Mutex::new(start_night)));
+    let sink = Arc::new(TrackingSink::default());
+
+    store.set_monitoring_mode(MonitoringMode::Local).unwrap();
+    store.set_local_window("09:00", "21:00").unwrap();
+
+    // Insert 3 active tracked jobs all immediately due at start_night.
+    for id in ["401", "402", "403"] {
+        let j = sample_job(id, start_night);
+        store
+            .insert_incoming_job(
+                &j,
+                JobSource::Local,
+                None,
+                &[],
+                NotificationState::NotMatched,
+            )
+            .unwrap();
+        store
+            .set_tracked_local(
+                Platform::Mostaql,
+                id,
+                true,
+                false,
+                Some(TrackedSnapshot::from_job(&j)),
+                start_night,
+                start_night - Duration::minutes(1),
+                false,
+            )
+            .unwrap();
+    }
+
+    // Seed 2 old events (95d old) and 1 recent event (10d old) on job 401.
+    let snap = TrackedSnapshot::from_job(&sample_job("401", start_night));
+    let t401 = store
+        .get_tracked(Platform::Mostaql, "401")
+        .unwrap()
+        .unwrap();
+    for (days_ago, label) in [(95, "old-1"), (92, "old-2"), (10, "recent")] {
+        let ev = TrackedEvent {
+            event_seq_id: 0,
+            platform: Platform::Mostaql,
+            external_id: "401".into(),
+            event_kind: TrackedEventKind::FieldChanged,
+            changed_fields: vec![TrackedFieldChange {
+                field: "offers_count".into(),
+                label: label.into(),
+                old_value: Some("2".into()),
+                new_value: Some("3".into()),
+                is_high_signal: false,
+            }],
+            is_high_signal: false,
+            snapshot: snap.clone(),
+            recorded_at: start_night - Duration::days(days_ago),
+            job_title: Some("Project 401".into()),
+        };
+        store.record_local_tracked_poll(&t401, Some(&ev)).unwrap();
+    }
+
+    let transport = Arc::new(ScriptedTransport::new(vec![HttpResponse {
+        status: 200,
+        url: String::new(),
+        headers: BTreeMap::new(),
+        body: mostaql_detail_html(1, 7, "Staggered poll detail"),
+    }]));
+    let engine = DesktopEngine::new(
+        store.clone(),
+        transport.clone(),
+        clock.clone(),
+        sink.clone(),
+    );
+
+    let mut loop_state = LocalTrackingLoopState::new();
+
+    // 1. Startup tick (outside window): staggers next_poll_at across [5m, 10m], prunes 90d+ events, 0 HTTP calls.
+    let polled = engine
+        .run_local_tracking_tick(MonitoringMode::Local, &mut loop_state)
+        .await
+        .unwrap();
+    assert_eq!(polled, 0);
+    assert_eq!(transport.hits(), 0);
+    let n1 = store
+        .get_tracked(Platform::Mostaql, "401")
+        .unwrap()
+        .unwrap()
+        .next_poll_at
+        .unwrap();
+    let n3 = store
+        .get_tracked(Platform::Mostaql, "403")
+        .unwrap()
+        .unwrap()
+        .next_poll_at
+        .unwrap();
+    assert_eq!(
+        (n1 - start_night).num_seconds(),
+        TRACKED_ACTIVE_POLL_MIN_SECS as i64
+    );
+    assert_eq!(
+        (n3 - start_night).num_seconds(),
+        TRACKED_ACTIVE_POLL_MAX_SECS as i64
+    );
+    // Initial prune deleted the 2 events > 90d old (baseline + 10d-old remain).
+    assert_eq!(
+        store
+            .list_tracked_events(Platform::Mostaql, "401", 20)
+            .unwrap()
+            .len(),
+        2
+    );
+
+    // 2. Insert another expired event and tick after 30 minutes (< 1h): prune must NOT run yet.
+    let mid_night = start_night + Duration::minutes(30);
+    clock.set(mid_night);
+    let extra_old = TrackedEvent {
+        event_seq_id: 0,
+        platform: Platform::Mostaql,
+        external_id: "401".into(),
+        event_kind: TrackedEventKind::FieldChanged,
+        changed_fields: vec![],
+        is_high_signal: false,
+        snapshot: snap,
+        recorded_at: start_night - Duration::days(100),
+        job_title: Some("Project 401".into()),
+    };
+    let t401_cur = store
+        .get_tracked(Platform::Mostaql, "401")
+        .unwrap()
+        .unwrap();
+    store
+        .record_local_tracked_poll(&t401_cur, Some(&extra_old))
+        .unwrap();
+    engine
+        .run_local_tracking_tick(MonitoringMode::Local, &mut loop_state)
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .list_tracked_events(Platform::Mostaql, "401", 20)
+            .unwrap()
+            .len(),
+        3,
+        "pruning must wait for the 1-hour cadence"
+    );
+
+    // 3. Scrape window opens (07:00 UTC = 10:00 Cairo, inside 09:00-21:00) and > 1h elapsed:
+    // re-staggers all 3 watches from open_time (0 immediate stampede hits) AND prunes the old event!
+    let open_time = DateTime::parse_from_rfc3339("2026-06-01T07:00:00Z")
+        .unwrap()
+        .with_timezone(&Utc);
+    clock.set(open_time);
+    let open_polled = engine
+        .run_local_tracking_tick(MonitoringMode::Local, &mut loop_state)
+        .await
+        .unwrap();
+    assert_eq!(
+        open_polled, 0,
+        "window open must stagger watches instead of stampeding"
+    );
+    assert_eq!(transport.hits(), 0);
+    let open_n1 = store
+        .get_tracked(Platform::Mostaql, "401")
+        .unwrap()
+        .unwrap()
+        .next_poll_at
+        .unwrap();
+    let open_n3 = store
+        .get_tracked(Platform::Mostaql, "403")
+        .unwrap()
+        .unwrap()
+        .next_poll_at
+        .unwrap();
+    assert_eq!(
+        (open_n1 - open_time).num_seconds(),
+        TRACKED_ACTIVE_POLL_MIN_SECS as i64
+    );
+    assert_eq!(
+        (open_n3 - open_time).num_seconds(),
+        TRACKED_ACTIVE_POLL_MAX_SECS as i64
+    );
+    // Hourly prune deleted the extra 100d-old event!
+    assert_eq!(
+        store
+            .list_tracked_events(Platform::Mostaql, "401", 20)
+            .unwrap()
+            .len(),
+        2
+    );
+
+    // 4. Advance 5 minutes so ONLY the first staggered watch (401) is due -> polls exactly 1 job!
+    clock.set(open_time + Duration::seconds(TRACKED_ACTIVE_POLL_MIN_SECS as i64));
+    let due_polled = engine
+        .run_local_tracking_tick(MonitoringMode::Local, &mut loop_state)
+        .await
+        .unwrap();
+    assert_eq!(due_polled, 1);
+    assert_eq!(transport.hits(), 1);
+    let updated_401_job = store
+        .get_job_by_composite_key(Platform::Mostaql, "401")
+        .unwrap()
+        .unwrap();
+    assert_eq!(updated_401_job.job.offers_count, Some(7));
+    assert_eq!(updated_401_job.job.description, "Staggered poll detail");
 }

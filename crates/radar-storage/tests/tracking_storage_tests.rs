@@ -1,10 +1,13 @@
 use chrono::{DateTime, Duration, Utc};
 use radar_core::{
-    ClientMetrics, JobSource, MetricValue, MonitoringMode, NotificationState, Platform,
-    ProjectStatus, ScrapedJob, TRACKED_ACTIVE_HARD_CAP, TrackStopReason, TrackedEvent,
-    TrackedEventKind, TrackedSnapshot, TrackingState, UpsertTrackedRequest,
+    ClientMetrics, DetailFetchMeta, DetailFetchStatus, JobDetailData, JobSource, MetricValue,
+    MonitoringMode, NotificationState, Platform, ProjectStatus, ScrapedJob,
+    TRACKED_ACTIVE_HARD_CAP, TRACKED_ACTIVE_POLL_MAX_SECS, TRACKED_ACTIVE_POLL_MIN_SECS,
+    TrackStopReason, TrackedEvent, TrackedEventKind, TrackedFieldChange, TrackedSnapshot,
+    TrackingState, UpsertTrackedRequest, format_utc_secs,
 };
 use radar_storage::{DesktopStore, ServerStore, StorageError};
+use rusqlite::Connection;
 use tempfile::tempdir;
 
 fn sample_job(platform: Platform, external_id: &str, now: DateTime<Utc>) -> ScrapedJob {
@@ -308,4 +311,369 @@ fn desktop_store_freezes_cursor_dedups_and_replaces_optimistic_baseline() {
         .unwrap();
     assert_eq!(events.len(), 1);
     assert_eq!(events[0].event_seq_id, 44);
+}
+
+#[test]
+fn desktop_store_v23_to_v24_migration_adds_recorded_at_index_and_prunes_using_index() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("desktop_migrate_v24.db");
+    let now = DateTime::parse_from_rfc3339("2026-06-01T12:00:00Z")
+        .unwrap()
+        .with_timezone(&Utc);
+
+    // 1. Fresh DB reaches user_version >= 24 with idx_desktop_tracked_events_recorded.
+    {
+        let store = DesktopStore::open(&db_path).unwrap();
+        let job = sample_job(Platform::Mostaql, "501", now);
+        store
+            .insert_incoming_job(
+                &job,
+                JobSource::Local,
+                None,
+                &[],
+                NotificationState::NotMatched,
+            )
+            .unwrap();
+    }
+
+    // Simulate a pre-v24 (v22 and v23) database missing the index.
+    for old_ver in [22_i64, 23_i64] {
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch("DROP INDEX IF EXISTS idx_desktop_tracked_events_recorded;")
+                .unwrap();
+            conn.pragma_update(None, "user_version", old_ver).unwrap();
+        }
+        let store = DesktopStore::open(&db_path).unwrap();
+        drop(store);
+
+        let conn = Connection::open(&db_path).unwrap();
+        let ver: i64 = conn
+            .query_row("PRAGMA user_version;", [], |r| r.get(0))
+            .unwrap();
+        assert!(
+            ver >= 24,
+            "expected user_version >= 24 from v{old_ver}, got {ver}"
+        );
+        let idx_exists: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master
+                 WHERE type = 'index' AND name = 'idx_desktop_tracked_events_recorded'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(idx_exists, 1, "index must be created by v23->v24 migration");
+
+        // Verify SQLite uses the recorded_at index for pruning deletes.
+        let mut stmt = conn
+            .prepare("EXPLAIN QUERY PLAN DELETE FROM tracked_events WHERE recorded_at < ?1")
+            .unwrap();
+        let plan_lines: Vec<String> = stmt
+            .query_map([format_utc_secs(now)], |r| r.get::<_, String>(3))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert!(
+            plan_lines
+                .iter()
+                .any(|line| line.contains("idx_desktop_tracked_events_recorded")),
+            "expected DELETE plan to use idx_desktop_tracked_events_recorded, got: {plan_lines:?}"
+        );
+    }
+
+    // 2. Verify prune_tracked_events deletes strictly `< cutoff`, returns exact count, and keeps cursor untouched.
+    let store = DesktopStore::open(&db_path).unwrap();
+    let job = sample_job(Platform::Mostaql, "501", now);
+    let snap = TrackedSnapshot::from_job(&job);
+    let mk_ev = |seq: i64, days_ago: i64| TrackedEvent {
+        event_seq_id: seq,
+        platform: Platform::Mostaql,
+        external_id: "501".into(),
+        event_kind: TrackedEventKind::FieldChanged,
+        changed_fields: vec![],
+        is_high_signal: false,
+        snapshot: snap.clone(),
+        recorded_at: now - Duration::days(days_ago),
+        job_title: Some(job.title.clone()),
+    };
+
+    // Two old events (120d and 91d ago) and two retained events (90d exact boundary and 5d ago).
+    store
+        .apply_server_tracked_event(None, Some(&mk_ev(10, 120)), true)
+        .unwrap();
+    store
+        .apply_server_tracked_event(None, Some(&mk_ev(11, 91)), true)
+        .unwrap();
+    store
+        .apply_server_tracked_event(None, Some(&mk_ev(12, 90)), true)
+        .unwrap();
+    store
+        .apply_server_tracked_event(None, Some(&mk_ev(13, 5)), true)
+        .unwrap();
+    assert_eq!(store.get_sync_state().unwrap().last_event_seq_id, 13);
+
+    let cutoff = now - Duration::days(90);
+    let deleted = store.prune_tracked_events(cutoff).unwrap();
+    assert_eq!(deleted, 2);
+    let remaining = store
+        .list_tracked_events(Platform::Mostaql, "501", 20)
+        .unwrap();
+    assert_eq!(remaining.len(), 2);
+    assert!(remaining.iter().all(|e| e.recorded_at >= cutoff));
+    assert_eq!(store.get_sync_state().unwrap().last_event_seq_id, 13);
+}
+
+#[test]
+fn desktop_store_stagger_tracked_next_polls_spreads_active_and_slow_poll_only() {
+    let dir = tempdir().unwrap();
+    let store = DesktopStore::open(dir.path().join("desktop_stagger.db")).unwrap();
+    let now = DateTime::parse_from_rfc3339("2026-06-01T12:00:00Z")
+        .unwrap()
+        .with_timezone(&Utc);
+
+    // 2 active watches, 1 slow_poll watch (closed Mostaql applied), 1 stopped watch.
+    for (id, closed, enabled) in [
+        ("10", false, true),
+        ("20", false, true),
+        ("30", true, true),
+        ("40", false, false),
+    ] {
+        let mut job = sample_job(Platform::Mostaql, id, now);
+        if closed {
+            job.project_status = Some(ProjectStatus::Closed);
+            job.client_metrics_json = ClientMetrics {
+                project_status_raw: Some("مغلق".into()),
+                ..ClientMetrics::default()
+            }
+            .to_json_if_non_empty();
+        }
+        store
+            .insert_incoming_job(
+                &job,
+                JobSource::Local,
+                None,
+                &[],
+                NotificationState::NotMatched,
+            )
+            .unwrap();
+        store
+            .set_tracked_local(
+                Platform::Mostaql,
+                id,
+                enabled,
+                closed,
+                Some(TrackedSnapshot::from_job(&job)),
+                now,
+                now,
+                false,
+            )
+            .unwrap();
+    }
+
+    assert_eq!(
+        store
+            .get_tracked(Platform::Mostaql, "30")
+            .unwrap()
+            .unwrap()
+            .tracking_state,
+        TrackingState::SlowPoll
+    );
+
+    let staggered = store.stagger_tracked_next_polls(now).unwrap();
+    assert_eq!(staggered, 3);
+
+    let t10 = store
+        .get_tracked(Platform::Mostaql, "10")
+        .unwrap()
+        .unwrap()
+        .next_poll_at
+        .unwrap();
+    let t20 = store
+        .get_tracked(Platform::Mostaql, "20")
+        .unwrap()
+        .unwrap()
+        .next_poll_at
+        .unwrap();
+    let t30 = store
+        .get_tracked(Platform::Mostaql, "30")
+        .unwrap()
+        .unwrap()
+        .next_poll_at
+        .unwrap();
+    let t40 = store
+        .get_tracked(Platform::Mostaql, "40")
+        .unwrap()
+        .unwrap()
+        .next_poll_at;
+
+    assert_eq!(
+        (t10 - now).num_seconds(),
+        TRACKED_ACTIVE_POLL_MIN_SECS as i64
+    );
+    assert_eq!(
+        (t20 - now).num_seconds(),
+        ((TRACKED_ACTIVE_POLL_MIN_SECS + TRACKED_ACTIVE_POLL_MAX_SECS) / 2) as i64
+    );
+    assert_eq!(
+        (t30 - now).num_seconds(),
+        TRACKED_ACTIVE_POLL_MAX_SECS as i64
+    );
+    assert!(t40.is_none(), "stopped watch must remain unscheduled");
+}
+
+#[test]
+fn desktop_store_record_local_tracked_poll_with_detail_is_atomic() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("desktop_atomic_poll.db");
+    let store = DesktopStore::open(&db_path).unwrap();
+    let t0 = DateTime::parse_from_rfc3339("2026-06-01T10:00:00Z")
+        .unwrap()
+        .with_timezone(&Utc);
+    let t1 = t0 + Duration::minutes(10);
+
+    let job = sample_job(Platform::Mostaql, "801", t0);
+    store
+        .insert_incoming_job(
+            &job,
+            JobSource::Local,
+            None,
+            &[],
+            NotificationState::NotMatched,
+        )
+        .unwrap();
+    let (mut tracked, _) = store
+        .set_tracked_local(
+            Platform::Mostaql,
+            "801",
+            true,
+            false,
+            Some(TrackedSnapshot::from_job(&job)),
+            t0,
+            t0,
+            false,
+        )
+        .unwrap();
+
+    // 1. Happy path commits tracked_jobs, tracked_events, and jobs detail + FTS in one transaction.
+    let mut new_snap = TrackedSnapshot::from_job(&job);
+    new_snap.ongoing_communications = Some(3);
+    new_snap.offers_count = Some(14);
+    tracked.last_poll_at = Some(t1);
+    tracked.latest_snapshot = Some(new_snap.clone());
+    let ev = TrackedEvent {
+        event_seq_id: 0,
+        platform: Platform::Mostaql,
+        external_id: "801".into(),
+        event_kind: TrackedEventKind::CommsIncreased,
+        changed_fields: vec![TrackedFieldChange {
+            field: "ongoing_communications".into(),
+            label: "Ongoing comms".into(),
+            old_value: Some("0".into()),
+            new_value: Some("3".into()),
+            is_high_signal: true,
+        }],
+        is_high_signal: true,
+        snapshot: new_snap,
+        recorded_at: t1,
+        job_title: Some(job.title.clone()),
+    };
+    let detail = JobDetailData {
+        description: Some("Atomic detail merge with unique_token_76".into()),
+        offers_count: Some(14),
+        ..JobDetailData::default()
+    };
+    let meta = DetailFetchMeta::ready_at(t1);
+
+    let updated_job = store
+        .record_local_tracked_poll_with_detail(&tracked, Some(&ev), Some((&detail, &meta)))
+        .unwrap()
+        .expect("job row must be updated");
+    assert_eq!(updated_job.job.offers_count, Some(14));
+    assert_eq!(
+        updated_job.job.description,
+        "Atomic detail merge with unique_token_76"
+    );
+    assert_eq!(updated_job.detail_status, DetailFetchStatus::Ready);
+
+    let persisted_tracked = store
+        .get_tracked(Platform::Mostaql, "801")
+        .unwrap()
+        .unwrap();
+    assert!(persisted_tracked.has_unread_high_signal);
+    assert_eq!(
+        persisted_tracked
+            .latest_snapshot
+            .as_ref()
+            .unwrap()
+            .ongoing_communications,
+        Some(3)
+    );
+    assert_eq!(
+        store
+            .list_tracked_events(Platform::Mostaql, "801", 20)
+            .unwrap()
+            .len(),
+        2 // baseline + comms_increased
+    );
+    // Server cursors remain untouched in local poll path.
+    let sync = store.get_sync_state().unwrap();
+    assert_eq!(sync.last_event_seq_id, 0);
+    assert_eq!(sync.last_synced_seq_id, 0);
+
+    // 2. Rollback proof: if updating `jobs` fails mid-transaction, NEITHER `tracked_jobs` NOR
+    // `tracked_events` commits.
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER abort_jobs_update BEFORE UPDATE ON jobs
+             BEGIN
+                 SELECT RAISE(ABORT, 'simulated jobs update failure');
+             END;",
+        )
+        .unwrap();
+    }
+
+    let t2 = t1 + Duration::minutes(10);
+    let mut failing_tracked = persisted_tracked.clone();
+    failing_tracked.last_poll_at = Some(t2);
+    failing_tracked.consecutive_poll_failures = 9;
+    let failing_ev = TrackedEvent {
+        recorded_at: t2,
+        ..ev
+    };
+    let failing_detail = JobDetailData {
+        offers_count: Some(99),
+        ..JobDetailData::default()
+    };
+    let failing_meta = DetailFetchMeta::ready_at(t2);
+
+    let err = store
+        .record_local_tracked_poll_with_detail(
+            &failing_tracked,
+            Some(&failing_ev),
+            Some((&failing_detail, &failing_meta)),
+        )
+        .unwrap_err();
+    assert!(err.to_string().contains("simulated jobs update failure"));
+
+    // Confirm complete rollback across all three tables.
+    let after_fail_tracked = store
+        .get_tracked(Platform::Mostaql, "801")
+        .unwrap()
+        .unwrap();
+    assert_eq!(after_fail_tracked.last_poll_at, Some(t1));
+    assert_eq!(after_fail_tracked.consecutive_poll_failures, 0);
+    assert_eq!(
+        store
+            .list_tracked_events(Platform::Mostaql, "801", 20)
+            .unwrap()
+            .len(),
+        2
+    );
+    let after_fail_job = store
+        .get_job_by_composite_key(Platform::Mostaql, "801")
+        .unwrap()
+        .unwrap();
+    assert_eq!(after_fail_job.job.offers_count, Some(14));
 }
