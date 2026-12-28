@@ -1253,6 +1253,11 @@ impl DesktopEngine {
         };
 
         let quiet_seed = self.is_quiet_seed_armed(platform);
+        let dispatch_mode = if quiet_seed {
+            NotificationDispatchMode::CatchUp
+        } else {
+            NotificationDispatchMode::BatchDeferred
+        };
         let already_polled_this_session = self
             .local_session_polled
             .lock()
@@ -1268,10 +1273,8 @@ impl DesktopEngine {
         let prev_status = entry.health.status;
         let prev_error = entry.health.last_error.clone();
         let prev_warning_present = entry.health.coverage_warning.is_some();
-        let adapter = LocalScraperStoreAdapter {
-            store: self.store.clone(),
-            mode,
-        };
+        let adapter =
+            LocalScraperStoreAdapter::new(self, mode, job_source, dispatch_mode, quiet_seed);
         let scraper =
             ScraperEngine::for_local_fallback(Arc::clone(&self.transport), Arc::clone(&self.clock));
         let result = scraper
@@ -1287,6 +1290,8 @@ impl DesktopEngine {
             )
             .await;
 
+        let (inserted, dispatch_candidates) = adapter.into_results();
+
         if result.skipped_reason.is_none() {
             self.local_session_polled
                 .lock()
@@ -1298,83 +1303,53 @@ impl DesktopEngine {
             && result.health.last_error.is_none()
             && result.health.status == radar_core::HealthStatus::Healthy;
 
-        // Re-check enabled flag after async poll in case the platform was disabled mid-flight.
-        if !self.is_platform_enabled(platform) {
-            return Ok(0);
-        }
-
-        let dispatch_mode = if quiet_seed {
-            NotificationDispatchMode::CatchUp
-        } else {
-            NotificationDispatchMode::BatchDeferred
-        };
-        let mut inserted = 0usize;
-        let mut dispatch_candidates: Vec<(i64, ScrapedJob, Vec<String>)> = Vec::new();
-        if !result.inserted_jobs.is_empty() {
-            let batch_ctx = BatchIngestContext::load(&self.store)?;
-            for (idx, job) in result.inserted_jobs.iter().enumerate() {
-                let meta = result.inserted_details.get(idx);
-                if let Ok(Some(dj)) = self.ingest_job_with_ctx(
-                    job,
-                    job_source,
-                    None,
-                    dispatch_mode,
-                    false,
-                    meta,
-                    Some(&batch_ctx),
-                ) {
-                    inserted += 1;
-                    if !quiet_seed && dj.notification_state == NotificationState::Dispatched {
-                        let matched_names: Vec<String> = batch_ctx
-                            .profiles
-                            .iter()
-                            .filter(|p| dj.matched_profile_ids.contains(&p.id))
-                            .map(|p| p.name.clone())
-                            .collect();
-                        dispatch_candidates.push((dj.id, job.clone(), matched_names));
-                    }
-                }
-            }
-        }
-
         if quiet_seed && poll_succeeded {
             self.clear_quiet_seed(platform);
+        }
+
+        // Re-check enabled flag after async poll in case the platform was disabled mid-flight.
+        let still_enabled = self.is_platform_enabled(platform);
+        if !still_enabled && inserted == 0 {
+            return Ok(0);
         }
 
         if inserted > 0 {
             self.refresh_unread_badge();
         }
 
-        match dispatch_candidates.len() {
-            0 => {}
-            1..=3 => {
-                for (job_id, job, matched_names) in &dispatch_candidates {
-                    if let Err(err) = self.sink.notify_job(job, matched_names) {
-                        warn!(
-                            kind = "job",
-                            key = %job.composite_key(),
-                            error = %err,
-                            "recording failed notification state"
-                        );
-                        let _ = self
-                            .store
-                            .set_notification_state(*job_id, NotificationState::Failed);
+        if still_enabled {
+            match dispatch_candidates.len() {
+                0 => {}
+                1..=3 => {
+                    for (job_id, job, matched_names) in &dispatch_candidates {
+                        if let Err(err) = self.sink.notify_job(job, matched_names) {
+                            warn!(
+                                kind = "job",
+                                key = %job.composite_key(),
+                                error = %err,
+                                "recording failed notification state"
+                            );
+                            let _ = self
+                                .store
+                                .set_notification_state(*job_id, NotificationState::Failed);
+                        }
                     }
                 }
-            }
-            count => {
-                if let Err(err) = self.sink.notify_job_summary(platform, count) {
-                    warn!(
-                        kind = "job_summary",
-                        platform = %platform,
-                        count,
-                        error = %err,
-                        "recording failed summary notification state"
-                    );
-                    let ids: Vec<i64> = dispatch_candidates.iter().map(|(id, _, _)| *id).collect();
-                    let _ = self
-                        .store
-                        .set_notification_state_batch(&ids, NotificationState::Failed);
+                count => {
+                    if let Err(err) = self.sink.notify_job_summary(platform, count) {
+                        warn!(
+                            kind = "job_summary",
+                            platform = %platform,
+                            count,
+                            error = %err,
+                            "recording failed summary notification state"
+                        );
+                        let ids: Vec<i64> =
+                            dispatch_candidates.iter().map(|(id, _, _)| *id).collect();
+                        let _ = self
+                            .store
+                            .set_notification_state_batch(&ids, NotificationState::Failed);
+                    }
                 }
             }
         }
@@ -2851,26 +2826,120 @@ impl DesktopEngine {
     }
 }
 
-/// Minimal adapter so `ScraperEngine` checks local dedup and saves mode-scoped local health,
-/// while actual job insertion (with filter evaluation & quiet hours) goes through `ingest_job_inner`.
-struct LocalScraperStoreAdapter {
-    store: DesktopStore,
+/// Adapter connecting `ScraperEngine` to `DesktopEngine`'s local ingestion pipeline so
+/// deduplication, filter evaluation, quiet-hours gating, and actual SQLite inserts execute
+/// inside `ScraperStore::insert_job` / `insert_job_with_detail`. This ensures `total_inserted`
+/// and `last_new_job_at` advance strictly on real inserts (matching `CapturingServerStore`).
+struct LocalScraperStoreAdapter<'a> {
+    engine: &'a DesktopEngine,
     mode: MonitoringMode,
+    job_source: JobSource,
+    dispatch_mode: NotificationDispatchMode,
+    quiet_seed: bool,
+    batch_ctx: Mutex<Option<BatchIngestContext>>,
+    inserted_count: Mutex<usize>,
+    dispatch_candidates: Mutex<Vec<(i64, ScrapedJob, Vec<String>)>>,
 }
 
-impl ScraperStore for LocalScraperStoreAdapter {
-    fn has_job(&self, platform: Platform, external_id: &str) -> bool {
-        self.store.has_job(platform, external_id).unwrap_or(false)
+impl<'a> LocalScraperStoreAdapter<'a> {
+    fn new(
+        engine: &'a DesktopEngine,
+        mode: MonitoringMode,
+        job_source: JobSource,
+        dispatch_mode: NotificationDispatchMode,
+        quiet_seed: bool,
+    ) -> Self {
+        Self {
+            engine,
+            mode,
+            job_source,
+            dispatch_mode,
+            quiet_seed,
+            batch_ctx: Mutex::new(None),
+            inserted_count: Mutex::new(0),
+            dispatch_candidates: Mutex::new(Vec::new()),
+        }
     }
 
-    fn insert_job(&self, _job: &ScrapedJob) -> Result<bool, String> {
-        // Actual insertion happens through `DesktopEngine::ingest_job_inner` so filtering,
-        // quiet-hours gating, notifications, and tray badges all execute uniformly.
+    fn ingest_one(
+        &self,
+        job: &ScrapedJob,
+        detail: Option<&DetailFetchMeta>,
+    ) -> Result<bool, String> {
+        // Re-check enabled flag freshly so disabling a platform mid-flight skips inserting
+        // without advancing `total_inserted` or `last_new_job_at`.
+        if !self.engine.is_platform_enabled(job.platform) {
+            return Ok(false);
+        }
+
+        let mut ctx_guard = self.batch_ctx.lock().expect("local batch_ctx mutex");
+        if ctx_guard.is_none() {
+            *ctx_guard = Some(BatchIngestContext::load(&self.engine.store)?);
+        }
+        let batch_ctx = ctx_guard.as_ref().expect("batch_ctx initialized");
+
+        let inserted = self.engine.ingest_job_with_ctx(
+            job,
+            self.job_source,
+            None,
+            self.dispatch_mode,
+            false,
+            detail,
+            Some(batch_ctx),
+        )?;
+        let Some(dj) = inserted else {
+            return Ok(false);
+        };
+
+        *self
+            .inserted_count
+            .lock()
+            .expect("local inserted_count mutex") += 1;
+        if !self.quiet_seed && dj.notification_state == NotificationState::Dispatched {
+            let matched_names: Vec<String> = batch_ctx
+                .profiles
+                .iter()
+                .filter(|p| dj.matched_profile_ids.contains(&p.id))
+                .map(|p| p.name.clone())
+                .collect();
+            self.dispatch_candidates
+                .lock()
+                .expect("local dispatch_candidates mutex")
+                .push((dj.id, job.clone(), matched_names));
+        }
         Ok(true)
     }
 
+    fn into_results(self) -> (usize, Vec<(i64, ScrapedJob, Vec<String>)>) {
+        let count = self.inserted_count.into_inner().unwrap_or(0);
+        let candidates = self.dispatch_candidates.into_inner().unwrap_or_default();
+        (count, candidates)
+    }
+}
+
+impl ScraperStore for LocalScraperStoreAdapter<'_> {
+    fn has_job(&self, platform: Platform, external_id: &str) -> bool {
+        self.engine
+            .store
+            .has_job(platform, external_id)
+            .unwrap_or(false)
+    }
+
+    fn insert_job(&self, job: &ScrapedJob) -> Result<bool, String> {
+        self.ingest_one(job, None)
+    }
+
+    fn insert_job_with_detail(
+        &self,
+        job: &ScrapedJob,
+        detail: &DetailFetchMeta,
+    ) -> Result<bool, String> {
+        self.ingest_one(job, Some(detail))
+    }
+
     fn save_health(&self, health: &PlatformHealth) -> Result<(), String> {
-        self.store
+        self.engine
+            .store
             .save_local_scraper_health(self.mode, health)
             .map_err(|e| e.to_string())
     }

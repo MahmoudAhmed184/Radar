@@ -2566,3 +2566,191 @@ async fn local_manual_refresh_and_check_now_enforce_platform_enabled_cairo_windo
         .expect("explicit Check now must succeed while local background polling is paused");
     assert_eq!(transport.0.load(Ordering::SeqCst), bg_calls_before + 2);
 }
+
+#[tokio::test]
+async fn local_poll_failed_or_duplicate_inserts_leave_health_counters_unchanged() {
+    use std::process::Command;
+
+    fn exec_sql(db_path: &std::path::Path, sql: &str) {
+        let status = Command::new("python3")
+            .arg("-c")
+            .arg("import sqlite3, sys; c = sqlite3.connect(sys.argv[1]); c.executescript(sys.argv[2]); c.commit(); c.close()")
+            .arg(db_path)
+            .arg(sql)
+            .status()
+            .expect("python3 sqlite3 helper");
+        assert!(status.success(), "sqlite helper failed for: {sql}");
+    }
+
+    /// Transport that injects a concurrent duplicate insert into `DesktopStore` during Stage 2
+    /// detail fetch (right between `has_job` and `insert_job_with_detail`) when `race_insert` is set.
+    struct HookedNafezlyTransport {
+        store: DesktopStore,
+        race_insert: std::sync::atomic::AtomicBool,
+        disable_mid_flight: std::sync::atomic::AtomicBool,
+        now: DateTime<Utc>,
+    }
+
+    impl HttpTransport for HookedNafezlyTransport {
+        fn get(&self, req: HttpRequest) -> BoxFuture<'_, Result<HttpResponse, TransportError>> {
+            let is_listing = req.url == Platform::Nafezly.listing_url();
+            if !is_listing {
+                if self
+                    .race_insert
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                {
+                    // Simulate another task inserting all jobs from NAFEZLY_LIST concurrently.
+                    let parser = radar_core::parser_for(Platform::Nafezly);
+                    for stub in parser.parse_listing(NAFEZLY_LIST) {
+                        let job = ScrapedJob::merge(stub, None, self.now);
+                        let _ = self.store.insert_incoming_job(
+                            &job,
+                            JobSource::Local,
+                            None,
+                            &[],
+                            NotificationState::NotMatched,
+                        );
+                    }
+                }
+                if self
+                    .disable_mid_flight
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                {
+                    let _ = self.store.set_platform_enabled(Platform::Nafezly, false);
+                }
+            }
+            let body = if is_listing {
+                NAFEZLY_LIST
+            } else {
+                NAFEZLY_DETAIL
+            };
+            Box::pin(async move {
+                let mut headers = BTreeMap::new();
+                headers.insert("content-type".into(), "text/html; charset=UTF-8".into());
+                Ok(HttpResponse {
+                    status: 200,
+                    url: req.url,
+                    headers,
+                    body: body.to_string(),
+                })
+            })
+        }
+    }
+
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("local_health_counters.db");
+    let t0 = Utc.with_ymd_and_hms(2026, 12, 23, 10, 0, 0).unwrap();
+    let clock = FakeClock::new(t0);
+    let store = DesktopStore::open(&db_path).unwrap();
+    store.set_monitoring_mode(MonitoringMode::Local).unwrap();
+
+    let transport = Arc::new(HookedNafezlyTransport {
+        store: store.clone(),
+        race_insert: std::sync::atomic::AtomicBool::new(false),
+        disable_mid_flight: std::sync::atomic::AtomicBool::new(false),
+        now: t0,
+    });
+    let engine = DesktopEngine::new(
+        store.clone(),
+        transport.clone(),
+        clock.clone(),
+        Arc::new(RecordingSink::default()),
+    );
+
+    let read_health = || {
+        store
+            .list_local_scraper_state(MonitoringMode::Local)
+            .unwrap()
+            .into_iter()
+            .find(|e| e.platform == Platform::Nafezly)
+            .unwrap()
+            .health
+    };
+
+    // 1. Failed SQLite insert (BEFORE INSERT trigger) must leave total_inserted == 0 and last_new_job_at == None.
+    exec_sql(
+        &db_path,
+        "CREATE TRIGGER fail_jobs_insert BEFORE INSERT ON jobs
+         BEGIN SELECT RAISE(ABORT, 'simulated insert failure'); END;",
+    );
+    let inserted_on_fail = engine
+        .poll_local_scraper_once(MonitoringMode::Local, Platform::Nafezly)
+        .await
+        .unwrap();
+    assert_eq!(inserted_on_fail, 0);
+    let h_after_fail = read_health();
+    assert_eq!(
+        h_after_fail.total_inserted, 0,
+        "failed local insert must not increment total_inserted"
+    );
+    assert!(
+        h_after_fail.last_new_job_at.is_none(),
+        "failed local insert must not set last_new_job_at"
+    );
+    exec_sql(&db_path, "DROP TRIGGER fail_jobs_insert;");
+
+    // 2. Mid-flight platform disable must leave total_inserted == 0 and last_new_job_at == None.
+    clock.advance(ChronoDuration::seconds(45));
+    transport
+        .disable_mid_flight
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let inserted_on_disable = engine
+        .poll_local_scraper_once(MonitoringMode::Local, Platform::Nafezly)
+        .await
+        .unwrap();
+    assert_eq!(inserted_on_disable, 0);
+    let h_after_disable = read_health();
+    assert_eq!(h_after_disable.total_inserted, 0);
+    assert!(h_after_disable.last_new_job_at.is_none());
+    transport
+        .disable_mid_flight
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    store.set_platform_enabled(Platform::Nafezly, true).unwrap();
+
+    // 3. Concurrent duplicate insert race (between has_job and insert_job_with_detail) must leave
+    //    total_inserted == 0 and last_new_job_at == None.
+    clock.advance(ChronoDuration::seconds(45));
+    transport
+        .race_insert
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let inserted_on_dup = engine
+        .poll_local_scraper_once(MonitoringMode::Local, Platform::Nafezly)
+        .await
+        .unwrap();
+    assert_eq!(inserted_on_dup, 0);
+    let h_after_dup = read_health();
+    assert_eq!(
+        h_after_dup.total_inserted, 0,
+        "duplicate local insert must not increment total_inserted"
+    );
+    assert!(
+        h_after_dup.last_new_job_at.is_none(),
+        "duplicate local insert must not set last_new_job_at"
+    );
+
+    // 4. Clean real insert on a fresh store advances total_inserted and sets last_new_job_at.
+    let db_path_ok = dir.path().join("local_health_counters_ok.db");
+    let store_ok = DesktopStore::open(&db_path_ok).unwrap();
+    store_ok.set_monitoring_mode(MonitoringMode::Local).unwrap();
+    let t1 = t0 + ChronoDuration::minutes(2);
+    let engine_ok = DesktopEngine::new(
+        store_ok.clone(),
+        Arc::new(FixtureTransport),
+        FakeClock::new(t1),
+        Arc::new(RecordingSink::default()),
+    );
+    let inserted_ok = engine_ok
+        .poll_local_scraper_once(MonitoringMode::Local, Platform::Nafezly)
+        .await
+        .unwrap();
+    assert!(inserted_ok > 0);
+    let h_ok = store_ok
+        .list_local_scraper_state(MonitoringMode::Local)
+        .unwrap()
+        .into_iter()
+        .find(|e| e.platform == Platform::Nafezly)
+        .unwrap()
+        .health;
+    assert_eq!(h_ok.total_inserted, inserted_ok as u64);
+    assert_eq!(h_ok.last_new_job_at, Some(t1));
+}
