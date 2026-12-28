@@ -92,6 +92,8 @@ fn settings_export_import_omits_secrets_server_url_and_resets_proposal_sync_stat
         extra_days: 4,
     })
     .unwrap();
+    src.set_moli_settings(false, "/custom/machine/moli", 22, 33)
+        .unwrap();
     src.create_filter_profile(&make_profile(0, "Rust Jobs", "rust"))
         .unwrap();
 
@@ -112,6 +114,8 @@ fn settings_export_import_omits_secrets_server_url_and_resets_proposal_sync_stat
     for forbidden in [
         "server_base_url",
         "100.64.9.9",
+        "moli_path",
+        "/custom/machine/moli",
         "bridge_pinned_origin",
         "secret-origin",
         "proposal_sync_state",
@@ -128,6 +132,8 @@ fn settings_export_import_omits_secrets_server_url_and_resets_proposal_sync_stat
     let dst_path = dir.path().join("dst.db");
     let dst = DesktopStore::open(&dst_path).unwrap();
     dst.set_server_base_url("http://100.64.2.2:8787").unwrap();
+    dst.set_moli_settings(true, "/dst/local/moli", 30, 40)
+        .unwrap();
     {
         let conn = Connection::open(&dst_path).unwrap();
         conn.execute(
@@ -153,6 +159,10 @@ fn settings_export_import_omits_secrets_server_url_and_resets_proposal_sync_stat
     assert_eq!(sync.theme_mode, ThemeMode::Dark);
     assert!(sync.alerts_paused);
     assert_eq!(sync.monitoring_mode, MonitoringMode::Local);
+    assert!(!sync.moli_enabled);
+    assert_eq!(sync.moli_path, "/dst/local/moli");
+    assert_eq!(sync.moli_readiness_timeout_secs, 22);
+    assert_eq!(sync.moli_process_timeout_secs, 33);
 
     let qh = dst.get_quiet_hours().unwrap();
     assert!(!qh.enabled);
@@ -179,10 +189,12 @@ fn settings_export_import_omits_secrets_server_url_and_resets_proposal_sync_stat
         }
     );
 
-    // Out-of-range imported values clamp cleanly to 0..=100 and 0..=90.
+    // Out-of-range imported values clamp cleanly to 0..=100, 0..=90, and 1..=300 (process >= readiness).
     let mut unclamped = parsed;
     unclamped.price_position_pct = 150;
     unclamped.extra_days = 120;
+    unclamped.moli_readiness_timeout_secs = 0;
+    unclamped.moli_process_timeout_secs = 999;
     dst.import_settings(&unclamped, SettingsImportMode::Merge)
         .unwrap();
     assert_eq!(
@@ -192,6 +204,25 @@ fn settings_export_import_omits_secrets_server_url_and_resets_proposal_sync_stat
             extra_days: 90,
         }
     );
+    let clamped_sync = dst.get_sync_state().unwrap();
+    assert_eq!(clamped_sync.moli_readiness_timeout_secs, 1);
+    assert_eq!(clamped_sync.moli_process_timeout_secs, 300);
+
+    // Legacy JSON omitting moli_* fields deserializes to defaults (enabled=true, 30s, 40s).
+    let legacy_json = r#"{
+        "schema_version": 1,
+        "exported_at": "2026-12-25T10:00:00Z",
+        "theme_mode": "auto",
+        "alerts_paused": false,
+        "quiet_hours_config": { "enabled": true, "start_eet": "23:00", "end_eet": "07:00" },
+        "monitoring_mode": "radar",
+        "platform_preferences": [],
+        "filter_profiles": []
+    }"#;
+    let legacy = parse_settings_import_json(legacy_json.as_bytes()).unwrap();
+    assert!(legacy.moli_enabled);
+    assert_eq!(legacy.moli_readiness_timeout_secs, 30);
+    assert_eq!(legacy.moli_process_timeout_secs, 40);
 
     // Verify proposal_sync_state was completely reset so stale cursors cannot break #13.
     let conn = Connection::open(&dst_path).unwrap();

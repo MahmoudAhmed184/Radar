@@ -1730,3 +1730,78 @@ fn issue_85_metadata_persists_in_server_desktop_sync_and_reevaluation() {
         "expected 50+ job to be filtered out by max_offers=50"
     );
 }
+
+#[test]
+fn desktop_store_migrates_v24_to_v25_moli_settings_with_defaults_and_validation() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("moli_v24.db");
+    {
+        let store = DesktopStore::open(&db_path).unwrap();
+        let ver: i64 = rusqlite::Connection::open(&db_path)
+            .unwrap()
+            .query_row("PRAGMA user_version;", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ver, 25);
+        let sync = store.get_sync_state().unwrap();
+        assert!(sync.moli_enabled);
+        assert_eq!(sync.moli_path, "moli");
+        assert_eq!(sync.moli_readiness_timeout_secs, 30);
+        assert_eq!(sync.moli_process_timeout_secs, 40);
+    }
+
+    // Downgrade schema to simulate an existing v24 database without moli columns.
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "ALTER TABLE sync_state DROP COLUMN moli_enabled;
+             ALTER TABLE sync_state DROP COLUMN moli_path;
+             ALTER TABLE sync_state DROP COLUMN moli_readiness_timeout_secs;
+             ALTER TABLE sync_state DROP COLUMN moli_process_timeout_secs;
+             UPDATE sync_state SET server_base_url = 'http://100.64.5.5:8787' WHERE id = 1;
+             PRAGMA user_version = 24;",
+        )
+        .unwrap();
+    }
+
+    let store = DesktopStore::open(&db_path).unwrap();
+    let ver: i64 = rusqlite::Connection::open(&db_path)
+        .unwrap()
+        .query_row("PRAGMA user_version;", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(ver, 25);
+    let migrated = store.get_sync_state().unwrap();
+    assert_eq!(migrated.server_base_url, "http://100.64.5.5:8787");
+    assert!(migrated.moli_enabled);
+    assert_eq!(migrated.moli_path, "moli");
+    assert_eq!(migrated.moli_readiness_timeout_secs, 30);
+    assert_eq!(migrated.moli_process_timeout_secs, 40);
+
+    // Reject invalid timeout bounds / ordering without modifying persisted values.
+    assert!(store.set_moli_settings(false, "/opt/moli", 0, 40).is_err());
+    assert!(store.set_moli_settings(false, "/opt/moli", 50, 30).is_err());
+    assert!(
+        store
+            .set_moli_settings(false, "/opt/moli", 30, 301)
+            .is_err()
+    );
+    assert!(store.get_sync_state().unwrap().moli_enabled);
+
+    // Persist valid custom values and verify reload via fresh connection (fast-path v25).
+    store
+        .set_moli_settings(false, "  /opt/bin/moli  ", 15, 25)
+        .unwrap();
+    drop(store);
+
+    let reopened = DesktopStore::open(&db_path).unwrap();
+    let sync = reopened.get_sync_state().unwrap();
+    assert!(!sync.moli_enabled);
+    assert_eq!(sync.moli_path, "/opt/bin/moli");
+    assert_eq!(sync.moli_readiness_timeout_secs, 15);
+    assert_eq!(sync.moli_process_timeout_secs, 25);
+
+    let cfg = sync.browser_fallback_config();
+    assert!(!cfg.enabled);
+    assert_eq!(cfg.moli_path, std::path::PathBuf::from("/opt/bin/moli"));
+    assert_eq!(cfg.readiness_timeout, std::time::Duration::from_secs(15));
+    assert_eq!(cfg.process_timeout, std::time::Duration::from_secs(25));
+}

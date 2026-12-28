@@ -5,18 +5,21 @@ use crate::search::{
 use crate::{StorageError, ensure_column, fmt_dt, open_wal_connection};
 use chrono::Utc;
 use radar_core::{
-    CompiledProfile, CoverageWarning, DesktopJob, DetailFetchMeta, DetailFetchStatus,
-    FilterProfile, HealthStatus, JobCategory, JobDetailData, JobSource, KeywordMode,
-    LocalScraperEntry, MonitoringMode, NotificationState, Platform, PlatformHealth, ProjectStatus,
-    ProjectType, ProjectTypeFilter, QuietHoursConfig, RenewalPeriod, ScrapedJob, ServerJob,
-    ThemeMode, evaluate_compiled_profiles, format_utc_secs, merge_detail_non_destructive,
-    truncate_utc_secs,
+    BrowserFallbackConfig, CompiledProfile, CoverageWarning, DEFAULT_MOLI_PATH,
+    DEFAULT_MOLI_PROCESS_TIMEOUT_SECS, DEFAULT_MOLI_READINESS_TIMEOUT_SECS, DesktopJob,
+    DetailFetchMeta, DetailFetchStatus, FilterProfile, HealthStatus, JobCategory, JobDetailData,
+    JobSource, KeywordMode, LocalScraperEntry, MonitoringMode, NotificationState, Platform,
+    PlatformHealth, ProjectStatus, ProjectType, ProjectTypeFilter, QuietHoursConfig, RenewalPeriod,
+    ScrapedJob, ServerJob, ThemeMode, clamp_moli_timeouts, evaluate_compiled_profiles,
+    format_utc_secs, merge_detail_non_destructive, normalize_moli_path, truncate_utc_secs,
+    validate_moli_timeouts,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 /// Normalizes a private job or proposal note by trimming outer whitespace and mapping
 /// empty/whitespace-only strings to `None` (SQL `NULL`) while preserving internal newlines (#30).
@@ -72,6 +75,26 @@ pub struct SyncState {
     pub alerts_paused: bool,
     pub sidebar_collapsed: bool,
     pub theme_mode: ThemeMode,
+    pub moli_enabled: bool,
+    pub moli_path: String,
+    pub moli_readiness_timeout_secs: u64,
+    pub moli_process_timeout_secs: u64,
+}
+
+impl SyncState {
+    /// Builds a normalized [`BrowserFallbackConfig`] from persisted `sync_state` columns.
+    pub fn browser_fallback_config(&self) -> BrowserFallbackConfig {
+        let (readiness_secs, process_secs) = clamp_moli_timeouts(
+            self.moli_readiness_timeout_secs,
+            self.moli_process_timeout_secs,
+        );
+        BrowserFallbackConfig {
+            enabled: self.moli_enabled,
+            moli_path: PathBuf::from(normalize_moli_path(&self.moli_path)),
+            readiness_timeout: Duration::from_secs(readiness_secs),
+            process_timeout: Duration::from_secs(process_secs),
+        }
+    }
 }
 
 /// Inbox query filter used by the desktop UI and tests.
@@ -123,7 +146,7 @@ impl DesktopStore {
         // timestamp guard instead of re-running 6 CREATE TABLEs, 3 PRAGMA table_infos,
         // 6 INSERT OR IGNOREs, and migration version checks on every startup.
         let current_ver: i64 = conn.query_row("PRAGMA user_version;", [], |r| r.get(0))?;
-        if current_ver >= 24 {
+        if current_ver >= 25 {
             crate::analytics::normalize_job_timestamps(&mut conn)?;
             return Ok(Self {
                 conn: Arc::new(Mutex::new(conn)),
@@ -369,6 +392,7 @@ impl DesktopStore {
         migrate_v21_to_v22(&mut conn)?;
         crate::scoring_store::migrate_v22_to_v23(&mut conn)?;
         crate::tracking_store::migrate_desktop_tracking_v23_to_v24(&mut conn)?;
+        migrate_v24_to_v25(&mut conn)?;
         crate::analytics::normalize_job_timestamps(&mut conn)?;
 
         Ok(Self {
@@ -1096,6 +1120,34 @@ impl DesktopStore {
         conn.execute(
             "UPDATE sync_state SET local_window_start_eet = ?1, local_window_end_eet = ?2 WHERE id = 1",
             params![window_start_eet, window_end_eet],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_moli_settings(
+        &self,
+        enabled: bool,
+        moli_path: &str,
+        readiness_timeout_secs: u64,
+        process_timeout_secs: u64,
+    ) -> Result<(), StorageError> {
+        validate_moli_timeouts(readiness_timeout_secs, process_timeout_secs)
+            .map_err(StorageError::Validation)?;
+        let normalized_path = normalize_moli_path(moli_path);
+        let conn = self.conn.lock().expect("desktop db mutex poisoned");
+        conn.execute(
+            "UPDATE sync_state
+             SET moli_enabled = ?1,
+                 moli_path = ?2,
+                 moli_readiness_timeout_secs = ?3,
+                 moli_process_timeout_secs = ?4
+             WHERE id = 1",
+            params![
+                enabled as i64,
+                normalized_path,
+                readiness_timeout_secs as i64,
+                process_timeout_secs as i64,
+            ],
         )?;
         Ok(())
     }
@@ -2050,6 +2102,39 @@ fn migrate_v21_to_v22(conn: &mut Connection) -> Result<(), StorageError> {
     Ok(())
 }
 
+/// Additive transactional migration `v24 -> v25` (#78).
+/// Persists configurable headless `moli` fallback settings on `sync_state`.
+fn migrate_v24_to_v25(conn: &mut Connection) -> Result<(), StorageError> {
+    let version: i64 = conn.query_row("PRAGMA user_version;", [], |r| r.get(0))?;
+    if version >= 25 {
+        return Ok(());
+    }
+    let tx = conn.transaction()?;
+    for (col, sql) in [
+        (
+            "moli_enabled",
+            "ALTER TABLE sync_state ADD COLUMN moli_enabled INTEGER NOT NULL DEFAULT 1",
+        ),
+        (
+            "moli_path",
+            "ALTER TABLE sync_state ADD COLUMN moli_path TEXT NOT NULL DEFAULT 'moli'",
+        ),
+        (
+            "moli_readiness_timeout_secs",
+            "ALTER TABLE sync_state ADD COLUMN moli_readiness_timeout_secs INTEGER NOT NULL DEFAULT 30",
+        ),
+        (
+            "moli_process_timeout_secs",
+            "ALTER TABLE sync_state ADD COLUMN moli_process_timeout_secs INTEGER NOT NULL DEFAULT 40",
+        ),
+    ] {
+        ensure_column(&tx, "sync_state", col, sql)?;
+    }
+    tx.pragma_update(None, "user_version", 25_i64)?;
+    tx.commit()?;
+    Ok(())
+}
+
 fn update_job_searchable_text_conn(
     conn: &Connection,
     job_id: i64,
@@ -2194,12 +2279,20 @@ pub(crate) fn get_sync_state_conn(conn: &Connection) -> Result<SyncState, Storag
     let mut stmt = conn.prepare_cached(
         "SELECT server_base_url, monitoring_mode, local_paused,
                 local_window_start_eet, local_window_end_eet,
-                last_synced_seq_id, last_event_seq_id, alerts_paused, sidebar_collapsed, theme_mode
+                last_synced_seq_id, last_event_seq_id, alerts_paused, sidebar_collapsed, theme_mode,
+                moli_enabled, moli_path, moli_readiness_timeout_secs, moli_process_timeout_secs
          FROM sync_state WHERE id = 1",
     )?;
     stmt.query_row([], |r| {
         let mode_raw = crate::col_str(r, 1)?;
         let theme_raw = crate::col_str(r, 9)?;
+        let moli_path_raw: String = r.get(11)?;
+        let readiness_raw: i64 = r.get(12)?;
+        let process_raw: i64 = r.get(13)?;
+        let (readiness_secs, process_secs) = clamp_moli_timeouts(
+            u64::try_from(readiness_raw).unwrap_or(DEFAULT_MOLI_READINESS_TIMEOUT_SECS),
+            u64::try_from(process_raw).unwrap_or(DEFAULT_MOLI_PROCESS_TIMEOUT_SECS),
+        );
         Ok(SyncState {
             server_base_url: r.get(0)?,
             monitoring_mode: MonitoringMode::from_str(mode_raw).unwrap_or(MonitoringMode::Radar),
@@ -2211,6 +2304,14 @@ pub(crate) fn get_sync_state_conn(conn: &Connection) -> Result<SyncState, Storag
             alerts_paused: r.get::<_, i64>(7)? != 0,
             sidebar_collapsed: r.get::<_, i64>(8)? != 0,
             theme_mode: ThemeMode::from_str(theme_raw).unwrap_or(ThemeMode::Auto),
+            moli_enabled: r.get::<_, i64>(10)? != 0,
+            moli_path: if moli_path_raw.trim().is_empty() {
+                DEFAULT_MOLI_PATH.to_string()
+            } else {
+                moli_path_raw
+            },
+            moli_readiness_timeout_secs: readiness_secs,
+            moli_process_timeout_secs: process_secs,
         })
     })
     .map_err(StorageError::from)

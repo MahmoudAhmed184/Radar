@@ -9,8 +9,8 @@ use radar_core::{
     AutoVacuumMode, BackupResult, CleanupPreview, CleanupResult, FilterProfile, FreelancerPersona,
     MAX_SETTINGS_IMPORT_BYTES, PERSONA_MAX_COUNT, Platform, PlatformPreferenceExport,
     PrefillPricingConfig, SETTINGS_EXPORT_SCHEMA_VERSION, SettingsExport, SettingsImportMode,
-    SettingsImportPreview, SettingsImportResult, format_utc_secs, truncate_utc_secs,
-    validate_hhmm_pair, validate_persona_export,
+    SettingsImportPreview, SettingsImportResult, clamp_moli_timeouts, format_utc_secs,
+    truncate_utc_secs, validate_hhmm_pair, validate_persona_export,
 };
 use rusqlite::{Connection, params};
 use std::collections::HashSet;
@@ -666,6 +666,9 @@ impl DesktopStore {
             extra_days: prefill_cfg.extra_days,
             personas,
             default_persona_id,
+            moli_enabled: sync.moli_enabled,
+            moli_readiness_timeout_secs: sync.moli_readiness_timeout_secs,
+            moli_process_timeout_secs: sync.moli_process_timeout_secs,
         })
     }
 
@@ -731,13 +734,27 @@ impl DesktopStore {
             }
         }
 
-        // Update only included scalar preferences (never `server_base_url`).
+        // Update only included scalar preferences (never `server_base_url` or `moli_path`).
+        let (moli_readiness_secs, moli_process_secs) = clamp_moli_timeouts(
+            export.moli_readiness_timeout_secs,
+            export.moli_process_timeout_secs,
+        );
         tx.execute(
-            "UPDATE sync_state SET theme_mode = ?1, alerts_paused = ?2, monitoring_mode = ?3 WHERE id = 1",
+            "UPDATE sync_state
+             SET theme_mode = ?1,
+                 alerts_paused = ?2,
+                 monitoring_mode = ?3,
+                 moli_enabled = ?4,
+                 moli_readiness_timeout_secs = ?5,
+                 moli_process_timeout_secs = ?6
+             WHERE id = 1",
             params![
                 export.theme_mode.as_str(),
                 export.alerts_paused as i64,
                 export.monitoring_mode.as_str(),
+                export.moli_enabled as i64,
+                moli_readiness_secs as i64,
+                moli_process_secs as i64,
             ],
         )?;
         tx.execute(
