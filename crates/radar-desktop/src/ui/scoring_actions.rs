@@ -174,6 +174,7 @@ impl AppState {
         self.pol_allow_new_client = pol.allow_new_client_metrics;
         self.pol_allow_missing_client = pol.allow_missing_client_metrics;
         self.pol_allow_missing_budget = pol.allow_missing_budget;
+        self.pol_enforce_account_guardrails = pol.enforce_account_guardrails;
         self.pol_system_prompt_id = pol.system_prompt_id;
     }
 
@@ -212,6 +213,7 @@ impl AppState {
             && self.pol_allow_new_client == pol.allow_new_client_metrics
             && self.pol_allow_missing_client == pol.allow_missing_client_metrics
             && self.pol_allow_missing_budget == pol.allow_missing_budget
+            && self.pol_enforce_account_guardrails == pol.enforce_account_guardrails
             && self.pol_system_prompt_id == pol.system_prompt_id
             && eq_opt_f64(&self.fp_min_budget_input.text, fp.min_budget)
             && eq_opt_f64(&self.fp_max_budget_input.text, fp.max_budget)
@@ -346,6 +348,7 @@ impl AppState {
         next_pol.allow_new_client_metrics = self.pol_allow_new_client;
         next_pol.allow_missing_client_metrics = self.pol_allow_missing_client;
         next_pol.allow_missing_budget = self.pol_allow_missing_budget;
+        next_pol.enforce_account_guardrails = self.pol_enforce_account_guardrails;
         next_pol.system_prompt_id = self.pol_system_prompt_id;
         next_pol.style_example_limit = style_example_limit;
 
@@ -663,6 +666,7 @@ impl AppState {
                 return;
             }
         };
+        let base_url = self.ai_settings.gemini_base_url.clone();
 
         self.scoring_in_flight_jobs.insert(job_id);
         let slot = self.scoring_async_results.clone();
@@ -674,7 +678,7 @@ impl AppState {
             .and_then(ClientMetrics::from_json_str);
         self.push_toast("Regenerating draft…", None);
         handle.spawn(async move {
-            let llm = GeminiLlmClient::new(http.as_ref(), api_key);
+            let llm = GeminiLlmClient::new(http.as_ref(), api_key).with_base_url(base_url);
             let clock = engine.clock();
             let res = draft_proposal_for_job(
                 &engine.store,
@@ -729,9 +733,11 @@ impl AppState {
                     sync_state: self.proposal_sync_states.get(&job.job.platform),
                     cairo_day_actions_count: 0,
                     last_action_at: None,
-                    enforce_account_guardrails: false,
+                    enforce_account_guardrails: self.apply_policy.enforce_account_guardrails,
                 },
             );
+            let job_content_hash =
+                radar_core::compute_job_content_hash(&job.job, metrics.as_ref(), job.detail_status);
             let rec = ApplyDecisionRecord {
                 id: job_id,
                 job_id,
@@ -763,6 +769,8 @@ impl AppState {
                 suggested_bid: job.job.budget_min,
                 suggested_days: job.job.duration_days,
                 model_name: None,
+                job_content_hash: Some(job_content_hash),
+                thinking_level: None,
                 evaluated_at: truncate_utc_secs(now),
             };
             self.apply_decisions.insert(job_id, rec);
@@ -770,25 +778,23 @@ impl AppState {
             return;
         };
 
-        let api_key = match self
+        // Read optional API key without failing early: Stage 1 hard gates and cached Stage 2a
+        // decisions succeed with zero API calls and without writing `stage2a_error` audit rows.
+        let api_key = self
             .secrets
             .read_secret(crate::secrets::GEMINI_API_KEY_SLOT)
-        {
-            Ok(Some(k)) if !k.trim().is_empty() => k,
-            _ => {
-                self.push_toast(
-                    "Add a Gemini API key in Settings -> Connections to score jobs.",
-                    None,
-                );
-                return;
-            }
-        };
+            .ok()
+            .flatten()
+            .filter(|k| !k.trim().is_empty());
+        let base_url = self.ai_settings.gemini_base_url.clone();
+        let enforce_guardrails = self.apply_policy.enforce_account_guardrails;
 
         self.scoring_in_flight_jobs.insert(job_id);
         let slot = self.scoring_async_results.clone();
         self.push_toast("Scoring job…", None);
         handle.spawn(async move {
-            let llm = GeminiLlmClient::new(http.as_ref(), api_key);
+            let llm =
+                api_key.map(|k| GeminiLlmClient::new(http.as_ref(), k).with_base_url(base_url));
             let clock = engine.clock();
             let sink = engine.sink();
             let res = evaluate_and_draft_job(
@@ -796,10 +802,10 @@ impl AppState {
                 clock.as_ref(),
                 http.as_ref(),
                 None,
-                &llm,
+                llm.as_ref().map(|c| c as &dyn radar_core::LlmClient),
                 sink.as_ref(),
                 &job,
-                false,
+                enforce_guardrails,
                 true,
                 false,
             )
@@ -1053,6 +1059,8 @@ impl AppState {
                     suggested_bid: Some(700.0),
                     suggested_days: Some(7),
                     model_name: Some(radar_core::DEFAULT_GEMINI_MODEL_ID.into()),
+                    job_content_hash: None,
+                    thinking_level: Some(radar_core::ThinkingLevel::Low),
                     evaluated_at: now - Duration::minutes(12),
                 },
             );
@@ -1080,6 +1088,8 @@ impl AppState {
                     suggested_bid: Some(420.0),
                     suggested_days: Some(10),
                     model_name: Some(radar_core::DEFAULT_GEMINI_MODEL_ID.into()),
+                    job_content_hash: None,
+                    thinking_level: Some(radar_core::ThinkingLevel::Low),
                     evaluated_at: now - Duration::minutes(25),
                 },
             );

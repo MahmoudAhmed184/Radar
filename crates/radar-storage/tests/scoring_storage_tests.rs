@@ -2,7 +2,7 @@ use chrono::{Duration, TimeZone, Utc};
 use radar_core::{
     ApplyAuditEntry, ApplyDecisionKind, ApplyDecisionRecord, CachedClientProfile, ClientMetrics,
     DraftStatus, ExecutionMode, JobSource, MetricValue, NotificationState, Platform, ProposalDraft,
-    ScoreSubScores, ScrapedJob,
+    ScoreSubScores, ScrapedJob, ThinkingLevel,
 };
 use radar_storage::{DesktopStore, DraftSaveOutcome};
 use rusqlite::Connection;
@@ -219,20 +219,67 @@ fn client_profile_cache_ttls_quota_readback_decisions_user_edited_and_audit_reda
         suggested_bid: Some(420.0),
         suggested_days: Some(8),
         model_name: Some("gemini-helium".into()),
+        job_content_hash: Some("hash-v1".into()),
+        thinking_level: Some(ThinkingLevel::Low),
         evaluated_at: now,
     };
     store.upsert_apply_decision(&dec).unwrap();
     assert!(
         store
-            .get_cached_apply_decision(dj.id, 1, 1)
+            .get_cached_apply_decision(dj.id, 1, 1, "hash-v1", "gemini-helium", ThinkingLevel::Low)
             .unwrap()
             .is_some()
     );
     assert!(
         store
-            .get_cached_apply_decision(dj.id, 2, 1)
+            .get_cached_apply_decision(dj.id, 2, 1, "hash-v1", "gemini-helium", ThinkingLevel::Low)
             .unwrap()
             .is_none()
+    );
+    assert!(
+        store
+            .get_cached_apply_decision(dj.id, 1, 1, "hash-v2", "gemini-helium", ThinkingLevel::Low)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        store
+            .get_cached_apply_decision(dj.id, 1, 1, "hash-v1", "gemini-other", ThinkingLevel::Low)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        store
+            .get_cached_apply_decision(
+                dj.id,
+                1,
+                1,
+                "hash-v1",
+                "gemini-helium",
+                ThinkingLevel::Minimal
+            )
+            .unwrap()
+            .is_none()
+    );
+
+    // Updating the decision in place updates hash/model/thinking_level without duplicating rows.
+    let mut updated_dec = dec.clone();
+    updated_dec.job_content_hash = Some("hash-v2".into());
+    updated_dec.thinking_level = Some(ThinkingLevel::Minimal);
+    updated_dec.model_name = Some("gemini-other".into());
+    store.upsert_apply_decision(&updated_dec).unwrap();
+    assert!(
+        store
+            .get_cached_apply_decision(
+                dj.id,
+                1,
+                1,
+                "hash-v2",
+                "gemini-other",
+                ThinkingLevel::Minimal
+            )
+            .unwrap()
+            .is_some()
     );
 
     // Pausing policy preserves rules_version so decision cache stays valid.
@@ -332,4 +379,35 @@ fn client_profile_cache_ttls_quota_readback_decisions_user_edited_and_audit_reda
             .unwrap()
             .contains("session=abc")
     );
+}
+
+#[test]
+fn v22_to_v23_migration_adds_cache_and_guardrail_columns_with_defaults() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("desktop.db");
+    let store = DesktopStore::open(&db_path).unwrap();
+    let conn = Connection::open(&db_path).unwrap();
+    let ver: i64 = conn
+        .query_row("PRAGMA user_version;", [], |r| r.get(0))
+        .unwrap();
+    assert!(ver >= 23, "expected user_version >= 23, got {ver}");
+
+    let cols: Vec<String> = {
+        let mut stmt = conn.prepare("PRAGMA table_info(apply_decisions)").unwrap();
+        stmt.query_map([], |r| r.get::<_, String>(1))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+    };
+    assert!(cols.iter().any(|c| c == "job_content_hash"));
+    assert!(cols.iter().any(|c| c == "thinking_level"));
+
+    let mut pol = store.get_apply_policy().unwrap();
+    assert!(pol.enforce_account_guardrails);
+    pol.enforce_account_guardrails = false;
+    let saved = store
+        .save_apply_policy(&pol, utc(2026, 12, 26, 10, 0, 0))
+        .unwrap();
+    assert!(!saved.enforce_account_guardrails);
+    assert!(!store.get_apply_policy().unwrap().enforce_account_guardrails);
 }

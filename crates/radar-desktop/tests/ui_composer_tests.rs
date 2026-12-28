@@ -168,14 +168,14 @@ fn inbox_draft_button_composer_switcher_examples_and_save_to_submitted_dialog() 
         ExecutionMode::DirectApi
     );
 
-    // Include past proposals toggle defaults to OFF; enabling pre-selects style example #1 first
-    // (alongside the other demo proposals up to MAX_STYLE_EXAMPLES = 3).
+    // Include past proposals toggle defaults to OFF; enabling uses `select_scoring_style_examples`,
+    // preferring pinned/won (#1) then same-language (#3, English) ahead of Arabic (#2).
     assert!(!rt.state.composer.as_ref().unwrap().include_style_examples);
     tap(&mut rt, "composer-include-examples");
     assert!(rt.state.composer.as_ref().unwrap().include_style_examples);
     assert_eq!(
         rt.state.composer.as_ref().unwrap().selected_example_ids,
-        vec![1, 2, 3]
+        vec![1, 3, 2]
     );
 
     // Starting generation with an empty textbox must not toast "Draft saved"

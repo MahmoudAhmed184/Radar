@@ -330,6 +330,8 @@ pub struct InFlightDraftMeta {
     pub style_example_ids: Vec<i64>,
     pub persona_id: Option<String>,
     pub persona_name: Option<String>,
+    pub suggested_bid: Option<f64>,
+    pub suggested_days: Option<u32>,
     pub user_edited: bool,
 }
 
@@ -872,6 +874,7 @@ pub struct AppState {
     pub pol_allow_new_client: bool,
     pub pol_allow_missing_client: bool,
     pub pol_allow_missing_budget: bool,
+    pub pol_enforce_account_guardrails: bool,
     pub pol_system_prompt_id: Option<i64>,
     pub pol_system_prompt_select: SelectState,
     pub quota_available_bids_input: TextEdit,
@@ -1183,6 +1186,7 @@ impl AppState {
             pol_allow_new_client: default_pol.allow_new_client_metrics,
             pol_allow_missing_client: default_pol.allow_missing_client_metrics,
             pol_allow_missing_budget: default_pol.allow_missing_budget,
+            pol_enforce_account_guardrails: default_pol.enforce_account_guardrails,
             pol_system_prompt_id: default_pol.system_prompt_id,
             pol_system_prompt_select: SelectState::default(),
             scoring_save_seq: 0,

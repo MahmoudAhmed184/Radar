@@ -236,6 +236,8 @@ mod tests {
             style_example_ids: vec![],
             persona_id: None,
             persona_name: None,
+            suggested_bid: Some(675.0),
+            suggested_days: Some(12),
             user_edited: false,
         });
         s.composer.as_mut().unwrap().generating = true;
@@ -248,13 +250,27 @@ mod tests {
         // Reopen composer on job 2 before job 1's background Gemini call finishes.
         s.open_composer_for_job(2);
         s.composer.as_mut().unwrap().body = TextEdit::new("Job 2 untouched");
-        *s.ai_async_result.lock().unwrap() = Some((0, Ok("Background Gemini output".into())));
+        *s.ai_async_result.lock().unwrap() = Some((
+            0,
+            Ok("Background Gemini output with test@example.com".into()),
+        ));
         assert!(s.drain_ai_async_result());
 
         assert_eq!(s.composer.as_ref().unwrap().body.text, "Job 2 untouched");
         assert_eq!(s.all_drafts.len(), 1);
         assert_eq!(s.all_drafts[0].job_id, Some(1));
-        assert_eq!(s.all_drafts[0].draft_text, "Background Gemini output");
+        assert_eq!(
+            s.all_drafts[0].draft_text,
+            "Background Gemini output with test@example.com"
+        );
+        assert_eq!(s.all_drafts[0].suggested_bid, Some(675.0));
+        assert_eq!(s.all_drafts[0].suggested_days, Some(12));
+        assert!(
+            s.all_drafts[0]
+                .linter_flags
+                .iter()
+                .any(|f| f == "off_platform_email")
+        );
 
         // 3. Background Web Bridge offline result does NOT overwrite clipboard or launch URL.
         s.close_composer();
@@ -273,6 +289,8 @@ mod tests {
             style_example_ids: vec![],
             persona_id: None,
             persona_name: None,
+            suggested_bid: None,
+            suggested_days: None,
             user_edited: false,
         });
         *s.bridge_async_result.lock().unwrap() = Some((

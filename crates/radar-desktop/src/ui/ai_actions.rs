@@ -11,8 +11,9 @@ use radar_core::{
     MAX_STYLE_EXAMPLES, PREFILL_TTL_SECS, Platform, PrefillFormLimits, PrefillRequest,
     ProposalDraft, ProposalOutcome, ProposalRecord, ProposalStatus, ProposalSyncOutcome,
     ProposalSyncState, build_bridge_prompt, compute_prefill_numbers, generate_uuid_v4,
-    generate_with_gemini, render_prompt_with_examples_and_persona, select_style_examples,
-    test_gemini_connection_with_base, truncate_utc_secs, validate_custom_base_url,
+    generate_with_gemini, lint_proposal_draft, render_prompt_with_examples_and_persona,
+    select_scoring_style_examples, test_gemini_connection_with_base, truncate_utc_secs,
+    validate_custom_base_url,
 };
 use radar_storage::normalize_note;
 use rune::TextEdit;
@@ -265,7 +266,7 @@ impl AppState {
         });
         let (default_sys, default_tpl) = self.default_system_and_template_ids();
 
-        let default_persona_id = self.default_persona().map(|p| p.id.clone());
+        let default_persona_id = self.default_persona_for_job(&job.job).map(|p| p.id.clone());
         let normalize_composer_mode = |draft_mode: Option<ExecutionMode>| match draft_mode
             .filter(|m| *m != ExecutionMode::Prefill)
             .unwrap_or(self.ai_settings.default_execution_mode)
@@ -616,15 +617,31 @@ impl AppState {
     }
 
     pub fn toggle_composer_include_examples(&mut self) {
-        let Some((platform, turn_on)) = self
+        let Some((job_id, turn_on)) = self
             .composer
             .as_ref()
-            .map(|c| (c.platform, !c.include_style_examples))
+            .map(|c| (c.job_id, !c.include_style_examples))
         else {
             return;
         };
         let preselected = if turn_on {
-            select_style_examples(&self.sent_applications, platform, MAX_STYLE_EXAMPLES)
+            if let Some(job) = self.jobs.iter().find(|j| j.id == job_id) {
+                let limit =
+                    (self.apply_policy.style_example_limit as usize).min(MAX_STYLE_EXAMPLES);
+                select_scoring_style_examples(
+                    &job.job,
+                    &self.sent_applications,
+                    &self.default_templates,
+                    limit,
+                    self.apply_policy.max_example_chars,
+                )
+                .into_iter()
+                .filter_map(|e| e.proposal_id())
+                .take(MAX_STYLE_EXAMPLES)
+                .collect()
+            } else {
+                Vec::new()
+            }
         } else {
             Vec::new()
         };
@@ -713,6 +730,10 @@ impl AppState {
         let suggested_days = parse_composer_opt_days(&comp.days_input.text)
             .ok()
             .flatten();
+        let linter_flags: Vec<String> = lint_proposal_draft(&comp.body.text)
+            .into_iter()
+            .map(|f| f.as_str().to_string())
+            .collect();
         let draft = ProposalDraft {
             id: existing_id.unwrap_or(0),
             job_id: Some(comp.job_id),
@@ -738,7 +759,7 @@ impl AppState {
             } else {
                 Vec::new()
             },
-            linter_flags: Vec::new(),
+            linter_flags,
             persona_id,
             persona_name,
             status: DraftStatus::Draft,
@@ -755,6 +776,10 @@ impl AppState {
 
     fn persist_draft_from_meta(&mut self, meta: &InFlightDraftMeta, text: &str) -> Option<i64> {
         let now = Utc::now();
+        let linter_flags: Vec<String> = lint_proposal_draft(text)
+            .into_iter()
+            .map(|f| f.as_str().to_string())
+            .collect();
         let draft = ProposalDraft {
             id: meta.draft_id.unwrap_or(0),
             job_id: Some(meta.job_id),
@@ -768,15 +793,15 @@ impl AppState {
             execution_mode: Some(meta.mode),
             provider: meta.provider.clone(),
             prompt_snapshot: meta.prompt_snapshot.clone(),
-            suggested_bid: None,
-            suggested_days: None,
+            suggested_bid: meta.suggested_bid,
+            suggested_days: meta.suggested_days,
             currency: Some("USD".into()),
             request_id: None,
             error_reason: None,
             expires_at: None,
             user_edited: meta.user_edited,
             style_example_ids: meta.style_example_ids.clone(),
-            linter_flags: Vec::new(),
+            linter_flags,
             persona_id: meta.persona_id.clone(),
             persona_name: meta.persona_name.clone(),
             status: DraftStatus::Draft,
@@ -809,6 +834,10 @@ impl AppState {
             ExecutionMode::WebBridge => Some(target.as_str().to_string()),
             ExecutionMode::Prefill => None,
         };
+        let suggested_bid = parse_composer_opt_bid(&comp.bid_input.text).ok().flatten();
+        let suggested_days = parse_composer_opt_days(&comp.days_input.text)
+            .ok()
+            .flatten();
         InFlightDraftMeta {
             seq,
             job_id: comp.job_id,
@@ -828,6 +857,8 @@ impl AppState {
             },
             persona_id,
             persona_name,
+            suggested_bid,
+            suggested_days,
             user_edited: comp.user_edited,
         }
     }
@@ -984,6 +1015,10 @@ impl AppState {
                 && let Some(d) = self.all_drafts.iter_mut().find(|x| x.id == did)
             {
                 d.draft_text = output.clone();
+                d.linter_flags = lint_proposal_draft(&d.draft_text)
+                    .into_iter()
+                    .map(|f| f.as_str().to_string())
+                    .collect();
                 if let Some(eng) = &self.engine {
                     let _ = eng.store.update_draft(d);
                 }
@@ -1034,6 +1069,10 @@ impl AppState {
                     && let Some(d) = self.all_drafts.iter_mut().find(|x| x.id == did)
                 {
                     d.draft_text = output;
+                    d.linter_flags = lint_proposal_draft(&d.draft_text)
+                        .into_iter()
+                        .map(|f| f.as_str().to_string())
+                        .collect();
                     if let Some(eng) = &self.engine {
                         let _ = eng.store.update_draft(d);
                     }
@@ -1116,6 +1155,10 @@ impl AppState {
                         && let Some(d) = self.all_drafts.iter_mut().find(|d| d.id == draft_id)
                     {
                         d.draft_text = text;
+                        d.linter_flags = lint_proposal_draft(&d.draft_text)
+                            .into_iter()
+                            .map(|f| f.as_str().to_string())
+                            .collect();
                         if let Some(eng) = &self.engine {
                             let _ = eng.store.update_draft(d);
                         }

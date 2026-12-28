@@ -6,8 +6,9 @@ use radar_core::{
     ClientMetrics, ClientProfileParser, Clock, DEFAULT_SYSTEM_PROMPT_TEXT, DesktopJob,
     DraftLlmRequest, DraftStatus, ExecutionMode, FreelancerProfile, HttpTransport, LlmClient,
     NotificationTraySink, PREFILL_TTL_SECS, PauseTrigger, Platform, PrefillFormLimits,
-    PrefillPricingConfig, PrefillRequest, ProposalDraft, ScoreLlmRequest, Stage1Context,
-    build_stage2a_scoring_prompt, build_stage2b_draft_prompt, classify_http_or_bridge_pause,
+    PrefillPricingConfig, PrefillRequest, ProposalDraft, STAGE2A_MAX_OUTPUT_TOKENS,
+    ScoreLlmRequest, Stage1Context, ThinkingLevel, build_stage2a_scoring_prompt,
+    build_stage2b_draft_prompt, classify_http_or_bridge_pause, compute_job_content_hash,
     compute_prefill_numbers, evaluate_cheap_job_gates, evaluate_stage1_gates,
     fetch_lazy_client_profile, generate_uuid_v4, lazy_client_profile_url, lint_proposal_draft,
     parse_and_validate_score_response, resolve_final_decision, select_scoring_style_examples,
@@ -105,7 +106,7 @@ pub async fn evaluate_and_draft_job(
     clock: &dyn Clock,
     http: &dyn HttpTransport,
     profile_parser: Option<&dyn ClientProfileParser>,
-    llm: &dyn LlmClient,
+    llm: Option<&dyn LlmClient>,
     sink: &dyn NotificationTraySink,
     job: &DesktopJob,
     enforce_account_guardrails: bool,
@@ -174,6 +175,16 @@ pub async fn evaluate_and_draft_job(
         },
     );
 
+    let job_content_hash = compute_job_content_hash(&job.job, metrics.as_ref(), job.detail_status);
+    let stage2a_thinking_level = match ai_cfg.gemini_thinking_level {
+        ThinkingLevel::Minimal => ThinkingLevel::Minimal,
+        _ => ThinkingLevel::Low,
+    };
+    let stage2a_max_tokens = ai_cfg
+        .gemini_max_output_tokens
+        .map(|n| n.min(STAGE2A_MAX_OUTPUT_TOKENS))
+        .unwrap_or(STAGE2A_MAX_OUTPUT_TOKENS);
+
     if !stage1.passed {
         let decision = store
             .upsert_apply_decision(&ApplyDecisionRecord {
@@ -198,6 +209,8 @@ pub async fn evaluate_and_draft_job(
                 suggested_bid: None,
                 suggested_days: None,
                 model_name: None,
+                job_content_hash: Some(job_content_hash),
+                thinking_level: None,
                 evaluated_at: now,
             })
             .map_err(|e| e.to_string())?;
@@ -233,21 +246,29 @@ pub async fn evaluate_and_draft_job(
         });
     }
 
-    // 3. Stage 2a cache lookup by `(job_id, rules_version, profile_version)`.
-    let (decision, from_cache) = if let Ok(Some(cached)) =
-        store.get_cached_apply_decision(job.id, policy.rules_version, profile.profile_version)
-        && cached.stage1_passed
+    // 3. Stage 2a cache lookup by `(job_id, rules_version, profile_version, job_content_hash, model_name, thinking_level)`.
+    let (decision, from_cache) = if let Ok(Some(cached)) = store.get_cached_apply_decision(
+        job.id,
+        policy.rules_version,
+        profile.profile_version,
+        &job_content_hash,
+        &ai_cfg.gemini_model_id,
+        stage2a_thinking_level,
+    ) && cached.stage1_passed
     {
         (cached, true)
     } else {
+        let Some(llm) = llm else {
+            return Err("Add a Gemini API key in Settings -> Connections to score jobs.".into());
+        };
         let (sys_prompt, user_prompt) =
             build_stage2a_scoring_prompt(&job.job, metrics.as_ref(), &profile);
         let req = ScoreLlmRequest {
             model_id: ai_cfg.gemini_model_id.clone(),
             system_prompt: sys_prompt,
             user_prompt: user_prompt.clone(),
-            thinking_level: ai_cfg.gemini_thinking_level,
-            max_output_tokens: ai_cfg.gemini_max_output_tokens.unwrap_or(4096),
+            thinking_level: stage2a_thinking_level,
+            max_output_tokens: stage2a_max_tokens,
         };
         let raw_output = match llm.score_job(&req).await {
             Ok(out) => out,
@@ -354,6 +375,8 @@ pub async fn evaluate_and_draft_job(
                 suggested_bid: parsed.suggested_bid,
                 suggested_days: parsed.suggested_days,
                 model_name: Some(req.model_id.clone()),
+                job_content_hash: Some(job_content_hash.clone()),
+                thinking_level: Some(stage2a_thinking_level),
                 evaluated_at: now,
             })
             .map_err(|e| e.to_string())?;
@@ -387,7 +410,23 @@ pub async fn evaluate_and_draft_job(
     };
 
     // 4. Optional Stage 2b style-matched drafting (reuses already-loaded profile/policy/ai_cfg/credit).
-    if allow_drafting && should_auto_draft(decision.decision, decision.score, &policy) {
+    //    Skip auto-drafting on cache hits when a draft already exists so repeated Score clicks
+    //    never waste an LLM call or overwrite an existing auto-generated draft.
+    let skip_auto_draft_existing = from_cache
+        && store
+            .list_drafts_for_job(job.id)
+            .map(|drafts| !drafts.is_empty())
+            .unwrap_or(false);
+    if allow_drafting
+        && !skip_auto_draft_existing
+        && should_auto_draft(decision.decision, decision.score, &policy)
+    {
+        let Some(llm) = llm else {
+            return Err(
+                "Add a Gemini API key in Settings -> Connections to generate a proposal draft."
+                    .into(),
+            );
+        };
         let draft_outcome = draft_proposal_for_job_inner(
             store,
             llm,

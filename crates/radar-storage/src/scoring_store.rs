@@ -3,8 +3,8 @@ use chrono::{DateTime, Utc};
 use radar_core::{
     ApplyAuditEntry, ApplyDecisionKind, ApplyDecisionRecord, ApplyPolicy, CachedClientProfile,
     ClientMetrics, ClientProfileCacheStatus, FreelancerProfile, MAX_AUDIT_EXCERPT_CHARS, Platform,
-    ProposalDraft, ProposalSyncState, ScoreSubScores, Stage1GateFailure, cairo_day_bounds_utc,
-    format_utc_secs, redact_and_bound_excerpt, truncate_utc_secs,
+    ProposalDraft, ProposalSyncState, ScoreSubScores, Stage1GateFailure, ThinkingLevel,
+    cairo_day_bounds_utc, format_utc_secs, redact_and_bound_excerpt, truncate_utc_secs,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::BTreeMap;
@@ -194,6 +194,53 @@ pub(crate) fn migrate_v16_to_v17(conn: &mut Connection) -> Result<(), StorageErr
     )?;
 
     tx.pragma_update(None, "user_version", 17_i64)?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// Additive migration `v22 -> v23` for `#91`:
+/// - `apply_decisions.job_content_hash` and `apply_decisions.thinking_level` so Stage 2 detail
+///   enrichment, model changes, and thinking-level changes invalidate cached decisions without
+///   rebuilding `UNIQUE(job_id, rules_version, profile_version)`.
+/// - `apply_policies.enforce_account_guardrails` (default `1`) so account quota/cap guardrails
+///   are configurable in Settings -> Prefill instead of hardcoded off.
+pub(crate) fn migrate_v22_to_v23(conn: &mut Connection) -> Result<(), StorageError> {
+    let version: i64 = conn.query_row("PRAGMA user_version;", [], |r| r.get(0))?;
+    if version >= 23 {
+        return Ok(());
+    }
+    let tx = conn.transaction()?;
+
+    let add_col_if_missing = |table: &str, col: &str, ddl: &str| -> Result<(), StorageError> {
+        let mut stmt = tx.prepare(&format!("PRAGMA table_info({table})"))?;
+        let exists = stmt
+            .query_map([], |r| r.get::<_, String>(1))?
+            .collect::<Result<Vec<_>, _>>()?
+            .iter()
+            .any(|name| name.eq_ignore_ascii_case(col));
+        if !exists {
+            tx.execute(ddl, [])?;
+        }
+        Ok(())
+    };
+
+    add_col_if_missing(
+        "apply_decisions",
+        "job_content_hash",
+        "ALTER TABLE apply_decisions ADD COLUMN job_content_hash TEXT",
+    )?;
+    add_col_if_missing(
+        "apply_decisions",
+        "thinking_level",
+        "ALTER TABLE apply_decisions ADD COLUMN thinking_level TEXT",
+    )?;
+    add_col_if_missing(
+        "apply_policies",
+        "enforce_account_guardrails",
+        "ALTER TABLE apply_policies ADD COLUMN enforce_account_guardrails INTEGER NOT NULL DEFAULT 1",
+    )?;
+
+    tx.pragma_update(None, "user_version", 23_i64)?;
     tx.commit()?;
     Ok(())
 }
@@ -420,9 +467,10 @@ impl DesktopStore {
                 style_example_limit = ?18,
                 max_example_chars = ?19,
                 quota_stale_hours = ?20,
-                global_paused = ?21,
-                pause_reason = ?22,
-                updated_at = ?23
+                enforce_account_guardrails = ?21,
+                global_paused = ?22,
+                pause_reason = ?23,
+                updated_at = ?24
              WHERE id = 1",
             params![
                 next_ver,
@@ -445,6 +493,7 @@ impl DesktopStore {
                 i64::from(policy.style_example_limit.clamp(1, 10)),
                 policy.max_example_chars.clamp(500, 20_000) as i64,
                 i64::from(policy.quota_stale_hours),
+                i64::from(policy.enforce_account_guardrails),
                 i64::from(policy.global_paused),
                 policy.pause_reason,
                 ts_str,
@@ -612,15 +661,31 @@ impl DesktopStore {
         job_id: i64,
         rules_version: i64,
         profile_version: i64,
+        job_content_hash: &str,
+        model_name: &str,
+        thinking_level: ThinkingLevel,
     ) -> Result<Option<ApplyDecisionRecord>, StorageError> {
         let conn = self.conn.lock().expect("desktop db mutex poisoned");
         conn.query_row(
             "SELECT id, job_id, rules_version, profile_version, stage1_passed, gate_failures_json,
                     score, sub_scores_json, decision, rationale, risk_flags_json,
-                    suggested_bid, suggested_days, model_name, evaluated_at
+                    suggested_bid, suggested_days, model_name, job_content_hash, thinking_level,
+                    evaluated_at
              FROM apply_decisions
-             WHERE job_id = ?1 AND rules_version = ?2 AND profile_version = ?3",
-            params![job_id, rules_version, profile_version],
+             WHERE job_id = ?1
+               AND rules_version = ?2
+               AND profile_version = ?3
+               AND job_content_hash = ?4
+               AND model_name = ?5
+               AND thinking_level = ?6",
+            params![
+                job_id,
+                rules_version,
+                profile_version,
+                job_content_hash,
+                model_name,
+                thinking_level.as_str(),
+            ],
             row_to_decision,
         )
         .optional()
@@ -637,7 +702,8 @@ impl DesktopStore {
             "WITH ranked AS (
                  SELECT id, job_id, rules_version, profile_version, stage1_passed,
                         gate_failures_json, score, sub_scores_json, decision, rationale,
-                        risk_flags_json, suggested_bid, suggested_days, model_name, evaluated_at,
+                        risk_flags_json, suggested_bid, suggested_days, model_name,
+                        job_content_hash, thinking_level, evaluated_at,
                         ROW_NUMBER() OVER (
                             PARTITION BY job_id
                             ORDER BY evaluated_at DESC, id DESC
@@ -646,7 +712,8 @@ impl DesktopStore {
              )
              SELECT id, job_id, rules_version, profile_version, stage1_passed,
                     gate_failures_json, score, sub_scores_json, decision, rationale,
-                    risk_flags_json, suggested_bid, suggested_days, model_name, evaluated_at
+                    risk_flags_json, suggested_bid, suggested_days, model_name,
+                    job_content_hash, thinking_level, evaluated_at
              FROM ranked
              WHERE rn = 1",
         )?;
@@ -673,14 +740,16 @@ impl DesktopStore {
         let risk_json = serde_json::to_string(&rec.risk_flags)?;
         let evaluated_ts = truncate_utc_secs(rec.evaluated_at);
         let evaluated_str = format_utc_secs(evaluated_ts);
+        let thinking_str = rec.thinking_level.map(ThinkingLevel::as_str);
 
         let id: i64 = conn
             .prepare_cached(
                 "INSERT INTO apply_decisions (
                     job_id, rules_version, profile_version, stage1_passed, gate_failures_json,
                     score, sub_scores_json, decision, rationale, risk_flags_json,
-                    suggested_bid, suggested_days, model_name, evaluated_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+                    suggested_bid, suggested_days, model_name, job_content_hash, thinking_level,
+                    evaluated_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
                  ON CONFLICT(job_id, rules_version, profile_version) DO UPDATE SET
                     stage1_passed = excluded.stage1_passed,
                     gate_failures_json = excluded.gate_failures_json,
@@ -692,6 +761,8 @@ impl DesktopStore {
                     suggested_bid = excluded.suggested_bid,
                     suggested_days = excluded.suggested_days,
                     model_name = excluded.model_name,
+                    job_content_hash = excluded.job_content_hash,
+                    thinking_level = excluded.thinking_level,
                     evaluated_at = excluded.evaluated_at
                  RETURNING id",
             )?
@@ -710,6 +781,8 @@ impl DesktopStore {
                     rec.suggested_bid,
                     rec.suggested_days.map(i64::from),
                     rec.model_name,
+                    rec.job_content_hash,
+                    thinking_str,
                     evaluated_str,
                 ],
                 |r| r.get(0),
@@ -985,7 +1058,8 @@ fn get_apply_policy_conn(conn: &Connection) -> Result<ApplyPolicy, StorageError>
                 max_open_projects, max_in_progress_projects, max_ongoing_communications,
                 max_offers, allow_new_client_metrics, allow_missing_client_metrics,
                 allow_missing_budget, system_prompt_id, style_example_limit,
-                max_example_chars, quota_stale_hours, global_paused, pause_reason, updated_at
+                max_example_chars, quota_stale_hours, enforce_account_guardrails,
+                global_paused, pause_reason, updated_at
          FROM apply_policies WHERE id = 1",
         [],
         |r| {
@@ -1003,7 +1077,7 @@ fn get_apply_policy_conn(conn: &Connection) -> Result<ApplyPolicy, StorageError>
             let ex_limit: i64 = r.get(17)?;
             let ex_chars: i64 = r.get(18)?;
             let stale_h: i64 = r.get(19)?;
-            let updated_raw: String = r.get(22)?;
+            let updated_raw: String = r.get(23)?;
             Ok(ApplyPolicy {
                 rules_version: r.get(0)?,
                 min_llm_score: u8::try_from(min_score.clamp(0, 100)).unwrap_or(80),
@@ -1025,8 +1099,9 @@ fn get_apply_policy_conn(conn: &Connection) -> Result<ApplyPolicy, StorageError>
                 style_example_limit: u32::try_from(ex_limit.clamp(1, 10)).unwrap_or(3),
                 max_example_chars: usize::try_from(ex_chars.clamp(500, 20_000)).unwrap_or(6000),
                 quota_stale_hours: u32::try_from(stale_h.max(0)).unwrap_or(24),
-                global_paused: r.get::<_, i64>(20)? != 0,
-                pause_reason: r.get(21)?,
+                enforce_account_guardrails: r.get::<_, i64>(20)? != 0,
+                global_paused: r.get::<_, i64>(21)? != 0,
+                pause_reason: r.get(22)?,
                 updated_at: parse_dt(Some(updated_raw)).unwrap_or_else(Utc::now),
             })
         },
@@ -1063,6 +1138,7 @@ fn row_to_decision(r: &rusqlite::Row<'_>) -> rusqlite::Result<ApplyDecisionRecor
     let decision_raw = crate::col_str(r, 8)?;
     let risk_json = crate::col_str(r, 10)?;
     let days: Option<i64> = r.get(12)?;
+    let thinking_raw = crate::col_opt_str(r, 15)?;
     Ok(ApplyDecisionRecord {
         id: r.get(0)?,
         job_id: r.get(1)?,
@@ -1079,7 +1155,9 @@ fn row_to_decision(r: &rusqlite::Row<'_>) -> rusqlite::Result<ApplyDecisionRecor
         suggested_bid: r.get(11)?,
         suggested_days: days.and_then(|v| u32::try_from(v).ok()),
         model_name: r.get(13)?,
-        evaluated_at: crate::col_dt(r, 14)?.unwrap_or_else(Utc::now),
+        job_content_hash: r.get(14)?,
+        thinking_level: thinking_raw.and_then(|s| ThinkingLevel::from_str(s).ok()),
+        evaluated_at: crate::col_dt(r, 16)?.unwrap_or_else(Utc::now),
     })
 }
 

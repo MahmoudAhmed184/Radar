@@ -501,6 +501,11 @@ impl Platform {
         }
     }
 
+    /// Whether this marketplace enforces a finite bid quota (`Mostaql`, `Kafiil`).
+    pub fn has_bid_quota(self) -> bool {
+        matches!(self, Platform::Mostaql | Platform::Kafiil)
+    }
+
     pub fn listing_url(self) -> &'static str {
         match self {
             Platform::Mostaql => "https://mostaql.com/projects",

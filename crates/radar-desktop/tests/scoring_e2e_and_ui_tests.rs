@@ -196,7 +196,16 @@ async fn e2e_scrape_score_cache_draft_prefill_and_fail_fast_pause_on_auth_error(
 
     // First run calls Stage 2a + Stage 2b and queues a clean draft.
     let out1 = evaluate_and_draft_job(
-        &store, &clock, &NoopHttp, None, &llm, &sink, &dj, true, true, false,
+        &store,
+        &clock,
+        &NoopHttp,
+        None,
+        Some(&llm),
+        &sink,
+        &dj,
+        true,
+        true,
+        false,
     )
     .await
     .unwrap();
@@ -209,14 +218,61 @@ async fn e2e_scrape_score_cache_draft_prefill_and_fail_fast_pause_on_auth_error(
     assert_eq!(draft.status, DraftStatus::Queued);
     assert!(draft.linter_flags.is_empty());
 
-    // Second run hits Stage 2a cache (zero extra score_job calls!).
+    // Second run hits Stage 2a cache AND skips Stage 2b auto-drafting because a draft already exists
+    // — even with `llm = None` (no API key) and `allow_drafting = true`!
     let out2 = evaluate_and_draft_job(
-        &store, &clock, &NoopHttp, None, &llm, &sink, &dj, true, false, false,
+        &store, &clock, &NoopHttp, None, None, &sink, &dj, true, true, false,
     )
     .await
     .unwrap();
     assert!(out2.from_cache);
+    assert!(out2.draft.is_none());
     assert_eq!(llm.score_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(llm.draft_calls.load(Ordering::SeqCst), 1);
+
+    // Cache miss with `llm = None` fails cleanly without appending a `stage2a_error` audit row.
+    let mut ai_cfg = store.get_ai_settings().unwrap();
+    ai_cfg.gemini_thinking_level = radar_core::ThinkingLevel::Minimal;
+    store.update_ai_settings(&ai_cfg).unwrap();
+    let audit_before = store.list_apply_audit_log(100).unwrap().len();
+    let miss_err = evaluate_and_draft_job(
+        &store, &clock, &NoopHttp, None, None, &sink, &dj, true, false, false,
+    )
+    .await;
+    assert!(miss_err.is_err());
+    let audit_after = store.list_apply_audit_log(100).unwrap();
+    assert_eq!(audit_after.len(), audit_before);
+    assert!(
+        !audit_after
+            .iter()
+            .any(|e| e.stage_reached == "stage2a_error")
+    );
+
+    // Restore `Low` thinking level; changing `detail_status` also invalidates cache.
+    ai_cfg.gemini_thinking_level = radar_core::ThinkingLevel::Low;
+    store.update_ai_settings(&ai_cfg).unwrap();
+    let mut dj_enriched = dj.clone();
+    dj_enriched.detail_status = if dj.detail_status == radar_core::DetailFetchStatus::Ready {
+        radar_core::DetailFetchStatus::Deferred
+    } else {
+        radar_core::DetailFetchStatus::Ready
+    };
+    let out3 = evaluate_and_draft_job(
+        &store,
+        &clock,
+        &NoopHttp,
+        None,
+        Some(&llm),
+        &sink,
+        &dj_enriched,
+        true,
+        false,
+        false,
+    )
+    .await
+    .unwrap();
+    assert!(!out3.from_cache);
+    assert_eq!(llm.score_calls.load(Ordering::SeqCst), 2);
 
     // Pre-fill in Browser handoff via SubmissionBridge syncs DOM readback & marks prefilled.
     let bridge_ok = MockBridge {
@@ -343,6 +399,7 @@ fn headless_ui_settings_prefill_instant_save_and_applications_drafts_review_queu
     assert!(rt.find("scoring-audit-log-list").is_some());
     assert!(rt.find("pol-allow-new-client-toggle").is_some());
     assert!(rt.find("pol-allow-missing-client-toggle").is_some());
+    assert!(rt.find("pol-enforce-account-guardrails-toggle").is_some());
     assert!(rt.find("fp-active-cap-input").is_none());
     assert!(rt.find("default-tpl-empty-new-btn").is_none());
 
@@ -368,4 +425,48 @@ fn headless_ui_settings_prefill_instant_save_and_applications_drafts_review_queu
     assert!(rt.find("draft-inline-editor").is_some());
     assert!(rt.find("draft-prefill-2").is_some());
     assert!(rt.find("draft-regenerate-confirm").is_some());
+}
+
+#[test]
+fn composer_lints_drafts_keeps_inflight_offer_and_selects_scoring_examples() {
+    let mut s = AppState::empty();
+    s.seed_demo_data();
+    s.all_drafts.clear();
+
+    // Opening Composer on English job #1 auto-selects English persona instead of Arabic default.
+    s.open_composer_for_job(1);
+    let en_persona_id = s
+        .personas
+        .iter()
+        .find(|p| p.language == radar_core::PersonaLanguage::En)
+        .unwrap()
+        .id
+        .clone();
+    assert_eq!(
+        s.composer.as_ref().and_then(|c| c.persona_id.as_deref()),
+        Some(en_persona_id.as_str())
+    );
+
+    // Toggling style examples uses `select_scoring_style_examples` (prefers matching language/skills).
+    s.toggle_composer_include_examples();
+    assert!(s.composer.as_ref().unwrap().include_style_examples);
+    assert!(!s.composer.as_ref().unwrap().selected_example_ids.is_empty());
+
+    // Saving Composer draft populates `linter_flags`.
+    s.composer.as_mut().unwrap().body =
+        rune::TextEdit::new("Hi [insert timeline], contact me on whatsapp please.");
+    s.close_composer();
+    assert_eq!(s.all_drafts.len(), 1);
+    assert!(
+        s.all_drafts[0]
+            .linter_flags
+            .iter()
+            .any(|f| f == "unfilled_placeholder")
+    );
+    assert!(
+        s.all_drafts[0]
+            .linter_flags
+            .iter()
+            .any(|f| f == "off_platform_whatsapp")
+    );
 }
