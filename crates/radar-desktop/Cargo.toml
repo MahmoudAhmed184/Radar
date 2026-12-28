@@ -10,7 +10,6 @@ chrono.workspace = true
 directories.workspace = true
 eventsource-stream.workspace = true
 futures-util.workspace = true
-open.workspace = true
 radar-core.workspace = true
 radar-storage.workspace = true
 rand.workspace = true
@@ -30,6 +29,9 @@ wreq.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 rune = { workspace = true, features = ["dbus", "x11"] }
+
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+open.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 rune = { workspace = true, features = ["metal-backend", "macos-standard-menus"] }

@@ -1,8 +1,12 @@
 use radar_core::{AiGenerateStatus, AutofillStatus, BridgeTarget, PrefillRequest};
-use std::io::Write;
-use std::path::PathBuf;
+use rune::{ClipboardOffer, FileDialogOptions, FileDialogs};
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::pin::pin;
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
+use std::task::{Context, Poll, Wake, Waker};
+use sysinfo::{ProcessRefreshKind, ProcessStatus, ProcessesToUpdate, System};
 
 /// Seam 4a: Shared system clipboard port (used by `#12`, `#14`).
 pub trait ClipboardPort: Send + Sync {
@@ -10,7 +14,8 @@ pub trait ClipboardPort: Send + Sync {
     fn read_text(&self) -> Result<String, String>;
 }
 
-/// Linux clipboard implementation using `wl-copy`/`wl-paste` on Wayland with `xclip` fallback.
+/// Cross-platform system clipboard backed by Rune's native clipboard bridge
+/// (Wayland data-control / X11 on Linux, `NSPasteboard` on macOS, Win32 clipboard on Windows).
 #[derive(Debug, Default, Clone, Copy)]
 pub struct SystemClipboard;
 
@@ -19,59 +24,19 @@ impl ClipboardPort for SystemClipboard {
         if rune::is_headless() {
             return Ok(());
         }
-        if let Ok(mut child) = Command::new("wl-copy")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-        {
-            if let Some(mut stdin) = child.stdin.take() {
-                stdin
-                    .write_all(text.as_bytes())
-                    .map_err(|e| e.to_string())?;
-            }
-            let status = child.wait().map_err(|e| e.to_string())?;
-            if status.success() {
-                return Ok(());
-            }
-        }
-        if let Ok(mut child) = Command::new("xclip")
-            .args(["-selection", "clipboard"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-        {
-            if let Some(mut stdin) = child.stdin.take() {
-                stdin
-                    .write_all(text.as_bytes())
-                    .map_err(|e| e.to_string())?;
-            }
-            let status = child.wait().map_err(|e| e.to_string())?;
-            if status.success() {
-                return Ok(());
-            }
-        }
-        Err("No clipboard utility available (install wl-clipboard or xclip)".to_string())
+        let offer = ClipboardOffer::new().text(text);
+        rune::clipboard::clipboard_write_formats(offer)
+            .map_err(|err| format!("Failed to write system clipboard: {err:?}"))
     }
 
     fn read_text(&self) -> Result<String, String> {
         if rune::is_headless() {
             return Ok(String::new());
         }
-        if let Ok(output) = Command::new("wl-paste").args(["--no-newline"]).output()
-            && output.status.success()
-        {
-            return Ok(String::from_utf8_lossy(&output.stdout).into_owned());
-        }
-        if let Ok(output) = Command::new("xclip")
-            .args(["-selection", "clipboard", "-o"])
-            .output()
-            && output.status.success()
-        {
-            return Ok(String::from_utf8_lossy(&output.stdout).into_owned());
-        }
-        Err("Unable to read clipboard".to_string())
+        let bytes = rune::clipboard::clipboard_read_format("text/plain;charset=utf-8")
+            .or_else(|| rune::clipboard::clipboard_read_format("text/plain"))
+            .ok_or_else(|| "Unable to read clipboard".to_string())?;
+        Ok(String::from_utf8_lossy(&bytes).into_owned())
     }
 }
 
@@ -108,7 +73,7 @@ impl ClipboardPort for MemoryClipboard {
 pub trait UrlLauncher: Send + Sync {
     fn open_url(&self, url: &str) -> Result<(), String>;
 
-    /// Launches a validated URL forwarding an optional Wayland `XDG_ACTIVATION_TOKEN`.
+    /// Launches a validated URL, forwarding an optional Wayland `XDG_ACTIVATION_TOKEN` on Linux.
     fn open_url_with_token(&self, url: &str, activation_token: Option<&str>) -> Result<(), String> {
         let _ = activation_token;
         self.open_url(url)
@@ -126,49 +91,172 @@ pub fn validate_external_url(raw: &str) -> Result<String, String> {
 #[derive(Debug, Default, Clone, Copy)]
 pub struct SystemUrlLauncher;
 
-const BROWSER_CANDIDATES: &[&str] = &[
+#[cfg(target_os = "linux")]
+const LINUX_BROWSER_CANDIDATES: &[&str] = &[
     "helium-browser",
     "google-chrome",
     "chromium",
     "chromium-browser",
     "brave-browser",
     "firefox",
+    "microsoft-edge",
 ];
 
-/// Checks `/proc` without spawning a shell to see if a live (non-zombie)
-/// companion-capable browser process is running.
+#[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
+const MACOS_BROWSER_APPS: &[&str] = &[
+    "Helium.app",
+    "Google Chrome.app",
+    "Chromium.app",
+    "Brave Browser.app",
+    "Firefox.app",
+    "Microsoft Edge.app",
+];
+
+#[cfg_attr(not(any(test, target_os = "windows")), allow(dead_code))]
+const WINDOWS_BROWSER_EXES: &[&str] = &[
+    "helium.exe",
+    "chrome.exe",
+    "chromium.exe",
+    "brave.exe",
+    "firefox.exe",
+    "msedge.exe",
+];
+
+/// Returns whether a running OS process name corresponds to a companion-capable desktop browser,
+/// excluding background updaters, crash handlers, WebViews, and WebDriver binaries.
+pub(crate) fn is_companion_browser_process_name(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    let stem = lower.strip_suffix(".exe").unwrap_or(&lower);
+    if stem.is_empty()
+        || stem.contains("crashpad")
+        || stem.contains("updater")
+        || stem.contains("update")
+        || stem.contains("webview")
+        || stem.contains("driver")
+        || stem.contains("elevation")
+        || stem.contains("installer")
+        || stem.contains("handler")
+    {
+        return false;
+    }
+    stem.contains("helium")
+        || stem.contains("chrome")
+        || stem.contains("chromium")
+        || stem.contains("brave")
+        || stem.contains("firefox")
+        || stem == "msedge"
+        || stem.contains("microsoft-edge")
+        || stem.contains("microsoft edge")
+}
+
+/// Checks live OS processes via `sysinfo` to see if a non-zombie companion-capable browser is running.
 pub fn is_browser_running() -> bool {
-    let Ok(entries) = std::fs::read_dir("/proc") else {
+    let Ok(mut system) = System::new() else {
         return false;
     };
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let Some(s) = name.to_str() else { continue };
-        if !s.bytes().all(|b| b.is_ascii_digit()) {
-            continue;
+    system.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::nothing());
+    system.processes().values().any(|proc| {
+        if matches!(proc.status(), ProcessStatus::Zombie | ProcessStatus::Dead) {
+            return false;
         }
-        let path = entry.path();
-        if let Ok(comm) = std::fs::read_to_string(path.join("comm")) {
-            let proc_name = comm.trim().to_ascii_lowercase();
-            let is_browser = proc_name.contains("helium")
-                || proc_name.contains("chrome")
-                || proc_name.contains("chromium")
-                || proc_name.contains("brave")
-                || proc_name.contains("firefox");
-            if !is_browser {
-                continue;
+        proc.name()
+            .to_str()
+            .is_some_and(is_companion_browser_process_name)
+    })
+}
+
+#[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
+fn macos_browser_app_candidates(home: Option<&Path>) -> Vec<PathBuf> {
+    let mut out = Vec::with_capacity(MACOS_BROWSER_APPS.len() * 2);
+    for app in MACOS_BROWSER_APPS {
+        out.push(PathBuf::from("/Applications").join(app));
+    }
+    if let Some(home_dir) = home {
+        let user_apps = home_dir.join("Applications");
+        for app in MACOS_BROWSER_APPS {
+            out.push(user_apps.join(app));
+        }
+    }
+    out
+}
+
+#[cfg_attr(not(any(test, target_os = "windows")), allow(dead_code))]
+fn windows_browser_path_candidates(
+    local_app_data: Option<&Path>,
+    program_files: Option<&Path>,
+    program_files_x86: Option<&Path>,
+) -> Vec<PathBuf> {
+    let rel_paths: &[(&[&str], bool)] = &[
+        (&["Helium", "Application", "helium.exe"], true),
+        (&["Google", "Chrome", "Application", "chrome.exe"], true),
+        (&["Chromium", "Application", "chrome.exe"], true),
+        (
+            &["BraveSoftware", "Brave-Browser", "Application", "brave.exe"],
+            true,
+        ),
+        (&["Mozilla Firefox", "firefox.exe"], true),
+        (&["Microsoft", "Edge", "Application", "msedge.exe"], false),
+    ];
+    let mut out = Vec::new();
+    let roots: [Option<&Path>; 3] = [program_files, program_files_x86, local_app_data];
+    for &(segments, check_local_first) in rel_paths {
+        let ordered_roots: [Option<&Path>; 3] = if check_local_first {
+            [local_app_data, program_files, program_files_x86]
+        } else {
+            roots
+        };
+        for root in ordered_roots.into_iter().flatten() {
+            let mut path = root.to_path_buf();
+            for seg in segments {
+                path.push(seg);
             }
-            // Skip zombie ('Z') or dead ('X') processes left after a browser closes.
-            if let Ok(stat) = std::fs::read_to_string(path.join("stat"))
-                && let Some(after_comm) = stat.rsplit_once(')')
+            if !out.contains(&path) {
+                out.push(path);
+            }
+        }
+    }
+    out
+}
+
+#[cfg(target_os = "windows")]
+fn windows_registry_browser_candidates() -> Vec<PathBuf> {
+    use winreg::RegKey;
+    use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ};
+
+    let mut out = Vec::new();
+    for exe in WINDOWS_BROWSER_EXES {
+        let subkey = format!(r"Software\Microsoft\Windows\CurrentVersion\App Paths\{exe}");
+        for hive in [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE] {
+            if let Ok(key) = RegKey::predef(hive).open_subkey_with_flags(&subkey, KEY_READ)
+                && let Ok(raw) = key.get_value::<String, _>("")
             {
-                let state = after_comm.1.trim_start().as_bytes().first().copied();
-                if matches!(state, Some(b'Z' | b'X')) {
-                    continue;
+                let trimmed = raw.trim().trim_matches('"');
+                if !trimmed.is_empty() {
+                    let path = PathBuf::from(trimmed);
+                    if !out.contains(&path) {
+                        out.push(path);
+                    }
                 }
             }
-            return true;
         }
+    }
+    out
+}
+
+fn spawn_detached_browser(mut cmd: Command) -> bool {
+    if let Ok(mut child) = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        // Reap the child on a lightweight thread so closed browsers never linger as zombies.
+        let _ = std::thread::Builder::new()
+            .name("browser-reaper".into())
+            .spawn(move || {
+                let _ = child.wait();
+            });
+        return true;
     }
     false
 }
@@ -181,69 +269,125 @@ pub fn launch_browser_window(initial_url: Option<&str>) -> Result<(), String> {
         return Ok(());
     }
     let validated_url = initial_url.map(validate_external_url).transpose()?;
-    for bin in BROWSER_CANDIDATES {
-        let mut cmd = Command::new(bin);
-        if let Some(ref url) = validated_url {
-            cmd.arg(url);
-        }
-        if let Ok(mut child) = cmd
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-        {
-            // Reap the child on a lightweight thread so closed browsers never linger as zombies.
-            let _ = std::thread::Builder::new()
-                .name("browser-reaper".into())
-                .spawn(move || {
-                    let _ = child.wait();
-                });
-            return Ok(());
+
+    #[cfg(target_os = "linux")]
+    {
+        for bin in LINUX_BROWSER_CANDIDATES {
+            let mut cmd = Command::new(bin);
+            if let Some(ref url) = validated_url {
+                cmd.arg(url);
+            }
+            if spawn_detached_browser(cmd) {
+                return Ok(());
+            }
         }
     }
+
+    #[cfg(target_os = "macos")]
+    {
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        for app_path in macos_browser_app_candidates(home.as_deref()) {
+            if !app_path.exists() {
+                continue;
+            }
+            let mut cmd = Command::new("/usr/bin/open");
+            cmd.arg("-a").arg(&app_path);
+            if let Some(ref url) = validated_url {
+                cmd.arg(url);
+            }
+            if spawn_detached_browser(cmd) {
+                return Ok(());
+            }
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let mut candidates = windows_registry_browser_candidates();
+        let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+        let pf = std::env::var_os("ProgramFiles").map(PathBuf::from);
+        let pf86 = std::env::var_os("ProgramFiles(x86)").map(PathBuf::from);
+        for p in windows_browser_path_candidates(local.as_deref(), pf.as_deref(), pf86.as_deref()) {
+            if !candidates.contains(&p) {
+                candidates.push(p);
+            }
+        }
+        for path in candidates {
+            if !path.is_file() {
+                continue;
+            }
+            let mut cmd = Command::new(&path);
+            if let Some(ref url) = validated_url {
+                cmd.arg(url);
+            }
+            if spawn_detached_browser(cmd) {
+                return Ok(());
+            }
+        }
+        for exe in WINDOWS_BROWSER_EXES {
+            let mut cmd = Command::new(exe);
+            if let Some(ref url) = validated_url {
+                cmd.arg(url);
+            }
+            if spawn_detached_browser(cmd) {
+                return Ok(());
+            }
+        }
+    }
+
     Err("No supported browser found to launch Radar Companion".to_string())
 }
 
-fn spawn_xdg_open(url: &str, activation_token: Option<&str>) -> Result<(), String> {
+fn spawn_system_open_url(url: &str, activation_token: Option<&str>) -> Result<(), String> {
     let valid = validate_external_url(url)?;
     if rune::is_headless() {
         return Ok(());
     }
-    let mut cmd = Command::new("xdg-open");
-    cmd.arg(&valid)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    let token = activation_token
-        .map(str::trim)
-        .filter(|t| !t.is_empty())
-        .map(ToOwned::to_owned)
-        .or_else(|| {
-            std::env::var("XDG_ACTIVATION_TOKEN")
-                .ok()
-                .filter(|t| !t.is_empty())
-        });
-    if let Some(tok) = token {
-        cmd.env("XDG_ACTIVATION_TOKEN", tok);
+
+    #[cfg(target_os = "linux")]
+    {
+        let mut cmd = Command::new("xdg-open");
+        cmd.arg(&valid)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let token = activation_token
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(ToOwned::to_owned)
+            .or_else(|| {
+                std::env::var("XDG_ACTIVATION_TOKEN")
+                    .ok()
+                    .filter(|t| !t.is_empty())
+            });
+        if let Some(tok) = token {
+            cmd.env("XDG_ACTIVATION_TOKEN", tok);
+        }
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("Failed to open browser: {e}"))?;
+        let _ = std::thread::Builder::new()
+            .name("url-reaper".into())
+            .spawn(move || {
+                let _ = child.wait();
+            });
+        Ok(())
     }
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("Failed to open browser: {e}"))?;
-    let _ = std::thread::Builder::new()
-        .name("url-reaper".into())
-        .spawn(move || {
-            let _ = child.wait();
-        });
-    Ok(())
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = activation_token;
+        open::that_detached(&valid).map_err(|e| format!("Failed to open browser: {e}"))
+    }
 }
 
 impl UrlLauncher for SystemUrlLauncher {
     fn open_url(&self, url: &str) -> Result<(), String> {
-        spawn_xdg_open(url, None)
+        spawn_system_open_url(url, None)
     }
 
     fn open_url_with_token(&self, url: &str, activation_token: Option<&str>) -> Result<(), String> {
-        spawn_xdg_open(url, activation_token)
+        spawn_system_open_url(url, activation_token)
     }
 }
 
@@ -486,7 +630,8 @@ pub fn apply_bridge_fallback(
 
 /// Seam 4d: Native open/save file dialog port used by Settings -> Storage (#28).
 ///
-/// Uses `kdialog` (KDE Plasma) with `zenity` fallback on Linux; deterministic in tests.
+/// Backed by Rune's `native-file-dialog` (`NSOpenPanel`/`NSSavePanel` on macOS,
+/// Win32 `IFileDialog` on Windows, XDG Desktop Portal `FileChooser` on Linux); deterministic in tests.
 pub trait FileDialogPort: Send + Sync {
     fn pick_open_file(
         &self,
@@ -506,50 +651,72 @@ pub trait FileDialogPort: Send + Sync {
 #[derive(Debug, Default, Clone, Copy)]
 pub struct SystemFileDialog;
 
-impl SystemFileDialog {
-    fn run_kdialog(args: &[String]) -> Result<Option<PathBuf>, Option<String>> {
-        let output = match Command::new("kdialog").args(args).output() {
-            Ok(o) => o,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Err(None),
-            Err(err) => return Err(Some(format!("kdialog failed: {err}"))),
-        };
-        if output.status.success() {
-            let text = String::from_utf8_lossy(&output.stdout);
-            let trimmed = text.trim();
-            if trimmed.is_empty() {
-                Ok(None)
-            } else {
-                Ok(Some(PathBuf::from(trimmed)))
-            }
-        } else if output.status.code() == Some(1) {
-            // User cancelled the dialog.
-            Ok(None)
-        } else {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            Err(Some(format!("kdialog error: {}", stderr.trim())))
-        }
+struct CondvarWaker {
+    ready: Mutex<bool>,
+    cv: Condvar,
+}
+
+impl CondvarWaker {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            ready: Mutex::new(false),
+            cv: Condvar::new(),
+        })
     }
 
-    fn run_zenity(args: &[String]) -> Result<Option<PathBuf>, String> {
-        let output = Command::new("zenity")
-            .args(args)
-            .output()
-            .map_err(|e| format!("No file picker available (install kdialog or zenity): {e}"))?;
-        if output.status.success() {
-            let text = String::from_utf8_lossy(&output.stdout);
-            let trimmed = text.trim();
-            if trimmed.is_empty() {
-                Ok(None)
-            } else {
-                Ok(Some(PathBuf::from(trimmed)))
-            }
-        } else if output.status.code() == Some(1) {
-            Ok(None)
-        } else {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            Err(format!("zenity error: {}", stderr.trim()))
+    fn wait(&self) {
+        let mut ready = self.ready.lock().expect("dialog waker mutex");
+        while !*ready {
+            ready = self.cv.wait(ready).expect("dialog waker condvar");
+        }
+        *ready = false;
+    }
+}
+
+impl Wake for CondvarWaker {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        *self.ready.lock().expect("dialog waker mutex") = true;
+        self.cv.notify_one();
+    }
+}
+
+/// Polls a non-Tokio OS-backed future (such as `rune::FileDialogs::native()`) to completion on a
+/// background worker thread without requiring or nesting a Tokio runtime.
+fn block_on_future<F: Future>(fut: F) -> F::Output {
+    let signal = CondvarWaker::new();
+    let waker = Waker::from(Arc::clone(&signal));
+    let mut cx = Context::from_waker(&waker);
+    let mut fut = pin!(fut);
+    loop {
+        match fut.as_mut().poll(&mut cx) {
+            Poll::Ready(out) => return out,
+            Poll::Pending => signal.wait(),
         }
     }
+}
+
+fn build_dialog_options(
+    title: &str,
+    default_name: Option<&str>,
+    filter_label: &str,
+    ext: &str,
+) -> FileDialogOptions {
+    let mut opts = FileDialogOptions::new();
+    opts.title = title.to_string();
+    if let Some(name) = default_name
+        && !name.trim().is_empty()
+    {
+        opts.file_name = Some(name.to_string());
+    }
+    let clean_ext = ext.trim().trim_start_matches("*.").trim_start_matches('.');
+    if !clean_ext.is_empty() {
+        opts = opts.filter(filter_label, &[clean_ext]);
+    }
+    opts
 }
 
 impl FileDialogPort for SystemFileDialog {
@@ -562,27 +729,8 @@ impl FileDialogPort for SystemFileDialog {
         if rune::is_headless() {
             return Ok(None);
         }
-        let kargs = vec![
-            "--title".to_string(),
-            title.to_string(),
-            "--getopenfilename".to_string(),
-            ".".to_string(),
-            format!("*.{ext} |{filter_label} (*.{ext})"),
-        ];
-        match Self::run_kdialog(&kargs) {
-            Ok(res) => Ok(res),
-            Err(Some(err)) => Err(err),
-            Err(None) => {
-                let zargs = vec![
-                    "--file-selection".to_string(),
-                    "--title".to_string(),
-                    title.to_string(),
-                    "--file-filter".to_string(),
-                    format!("{filter_label} | *.{ext}"),
-                ];
-                Self::run_zenity(&zargs)
-            }
-        }
+        let opts = build_dialog_options(title, None, filter_label, ext);
+        block_on_future(FileDialogs::native().open(opts)).map_err(|e| e.to_string())
     }
 
     fn pick_save_file(
@@ -595,30 +743,117 @@ impl FileDialogPort for SystemFileDialog {
         if rune::is_headless() {
             return Ok(None);
         }
-        let kargs = vec![
-            "--title".to_string(),
-            title.to_string(),
-            "--getsavefilename".to_string(),
-            default_name.to_string(),
-            format!("*.{ext} |{filter_label} (*.{ext})"),
-        ];
-        match Self::run_kdialog(&kargs) {
-            Ok(res) => Ok(res),
-            Err(Some(err)) => Err(err),
-            Err(None) => {
-                let zargs = vec![
-                    "--file-selection".to_string(),
-                    "--save".to_string(),
-                    "--confirm-overwrite".to_string(),
-                    "--title".to_string(),
-                    title.to_string(),
-                    "--filename".to_string(),
-                    default_name.to_string(),
-                    "--file-filter".to_string(),
-                    format!("{filter_label} | *.{ext}"),
-                ];
-                Self::run_zenity(&zargs)
+        let opts = build_dialog_options(title, Some(default_name), filter_label, ext);
+        block_on_future(FileDialogs::native().save(opts)).map_err(|e| e.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn companion_browser_process_matching_handles_all_oses_and_skips_helpers() {
+        for expected_match in [
+            "helium-browser",
+            "helium.exe",
+            "Google Chrome",
+            "google-chrome",
+            "chrome.exe",
+            "chromium-browser",
+            "Brave Browser",
+            "brave.exe",
+            "firefox",
+            "firefox.exe",
+            "msedge.exe",
+            "Microsoft Edge",
+            "microsoft-edge",
+        ] {
+            assert!(
+                is_companion_browser_process_name(expected_match),
+                "expected `{expected_match}` to match as a companion browser"
+            );
+        }
+
+        for expected_skip in [
+            "",
+            "msedgewebview2.exe",
+            "MicrosoftEdgeUpdate.exe",
+            "chrome_crashpad_handler",
+            "chromedriver.exe",
+            "BraveUpdate.exe",
+            "elevation_service.exe",
+            "radar-desktop",
+            "systemd",
+        ] {
+            assert!(
+                !is_companion_browser_process_name(expected_skip),
+                "expected `{expected_skip}` to be excluded from browser detection"
+            );
+        }
+    }
+
+    #[test]
+    fn browser_discovery_candidates_cover_macos_and_windows_paths() {
+        let mac = macos_browser_app_candidates(Some(Path::new("/Users/tester")));
+        assert!(mac.contains(&PathBuf::from("/Applications/Google Chrome.app")));
+        assert!(mac.contains(&PathBuf::from("/Users/tester/Applications/Firefox.app")));
+
+        let win = windows_browser_path_candidates(
+            Some(Path::new(r"C:\Users\dev\AppData\Local")),
+            Some(Path::new(r"C:\Program Files")),
+            Some(Path::new(r"C:\Program Files (x86)")),
+        );
+        assert!(
+            win.iter()
+                .any(|p| p.to_string_lossy().ends_with("chrome.exe")),
+            "expected chrome.exe in Windows candidates: {win:?}"
+        );
+        assert!(
+            win.iter()
+                .any(|p| p.to_string_lossy().ends_with("firefox.exe")),
+            "expected firefox.exe in Windows candidates: {win:?}"
+        );
+        assert!(WINDOWS_BROWSER_EXES.contains(&"chrome.exe"));
+        assert!(WINDOWS_BROWSER_EXES.contains(&"helium.exe"));
+        assert!(WINDOWS_BROWSER_EXES.contains(&"firefox.exe"));
+    }
+
+    #[test]
+    fn dialog_options_normalize_extensions_and_block_on_future_wakes() {
+        let opts = build_dialog_options("Export settings", Some("settings.json"), "JSON", "*.json");
+        assert_eq!(opts.title, "Export settings");
+        assert_eq!(opts.file_name.as_deref(), Some("settings.json"));
+        assert_eq!(
+            opts.filters,
+            vec![("JSON".to_string(), vec!["json".to_string()])]
+        );
+
+        // Verify block_on_future resolves both immediate and asynchronously woken futures.
+        assert_eq!(block_on_future(async { 42 }), 42);
+        let async_val = block_on_future(AsyncDelay(Arc::new(Mutex::new(None))));
+        assert_eq!(async_val, "woken");
+    }
+
+    struct AsyncDelay(Arc<Mutex<Option<Waker>>>);
+
+    impl Future for AsyncDelay {
+        type Output = &'static str;
+
+        fn poll(self: std::pin::Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+            let mut slot = self.0.lock().unwrap();
+            if slot.is_some() {
+                return Poll::Ready("woken");
             }
+            *slot = Some(cx.waker().clone());
+            let shared = Arc::clone(&self.0);
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                if let Some(w) = shared.lock().unwrap().clone() {
+                    w.wake();
+                }
+            });
+            Poll::Pending
         }
     }
 }
