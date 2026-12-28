@@ -39,9 +39,9 @@ use radar_core::{
     NotificationPreferences, NotificationState, Platform, PlatformHealth, PrefillPricingConfig,
     ProjectType, ProjectTypeFilter, PromptTemplate, ProposalDraft, ProposalOrigin, ProposalOutcome,
     ProposalRecord, ProposalStatus, ProposalSyncAuthStatus, ProposalSyncState, ProxyConfig,
-    ProxyCredentials, ProxyMode, QuietHoursConfig, ScrapedJob, ServerConfig, ServerHealthSnapshot,
-    SettingsExport, SettingsImportMode, SettingsImportPreview, SystemPrompt, ThemeMode,
-    TrackedCheckResponse, TrackedEvent, TrackedJob, TrackedSnapshot, TrackingState,
+    ProxyCredentials, ProxyMode, QuietHoursConfig, ScoreTier, ScrapedJob, ServerConfig,
+    ServerHealthSnapshot, SettingsExport, SettingsImportMode, SettingsImportPreview, SystemPrompt,
+    ThemeMode, TrackedCheckResponse, TrackedEvent, TrackedJob, TrackedSnapshot, TrackingState,
     check_tracking_manual_cooldown, clamp_moli_timeouts, dry_run_profile,
     evaluate_compiled_profiles, is_within_cairo_window, normalize_moli_path,
     render_sanitized_health_report_json, strip_proxy_credentials, validate_hhmm_pair,
@@ -278,6 +278,25 @@ pub enum InboxTab {
     Unread,
 }
 
+/// Quality tier filter inside the Inbox filter popover (`#64`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum QualityTierFilter {
+    #[default]
+    All,
+    High,
+    Mid,
+    Low,
+}
+
+/// Sort order inside the Inbox filter popover (`#64`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum InboxSortOrder {
+    #[default]
+    Newest,
+    QualityHighFirst,
+    QualityLowFirst,
+}
+
 /// Filter pills displayed directly under search on the Tracked view.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum TrackedTab {
@@ -446,7 +465,7 @@ impl SettingsTab {
                 "appearance theme auto light dark system preference launch login autostart startup minimized tray"
             }
             SettingsTab::Notifications => {
-                "notifications platform alerts mute mostaql khamsat nafezly kafiil desktop quiet hours silent window cairo test delivery tracked health warning coverage gap os popup sound tray badge unread dot batch threshold summary click action browser url"
+                "notifications platform alerts mute mostaql khamsat nafezly kafiil desktop quiet hours silent window cairo test delivery tracked health warning coverage gap os popup sound tray badge unread dot batch threshold summary click action browser url low quality tier"
             }
             SettingsTab::Sources => {
                 "sources marketplaces platforms mostaql khamsat nafezly kafiil enabled disabled health status report"
@@ -633,6 +652,8 @@ pub struct AppState {
     pub confirm_delete_filter: Option<(i64, String)>,
     pub platform_filters: Vec<Platform>,
     pub project_type_filter: ProjectTypeFilter,
+    pub inbox_quality_filter: QualityTierFilter,
+    pub inbox_sort_order: InboxSortOrder,
     pub inbox_has_note_only: bool,
     pub inbox_tracked_only: bool,
     pub bookmarked_has_note_only: bool,
@@ -982,6 +1003,8 @@ impl AppState {
             confirm_delete_filter: None,
             platform_filters: Vec::new(),
             project_type_filter: ProjectTypeFilter::All,
+            inbox_quality_filter: QualityTierFilter::All,
+            inbox_sort_order: InboxSortOrder::Newest,
             inbox_has_note_only: false,
             inbox_tracked_only: false,
             bookmarked_has_note_only: false,
@@ -2946,6 +2969,26 @@ impl AppState {
         self.flush_pending_new_jobs();
     }
 
+    pub fn set_inbox_quality_filter(&mut self, filter: QualityTierFilter) {
+        if !self.flush_active_note() || !self.flush_active_proposal_note() {
+            return;
+        }
+        self.inbox_quality_filter = filter;
+        self.flush_pending_new_jobs();
+        self.ensure_valid_selection();
+    }
+
+    pub fn set_inbox_sort_order(&mut self, order: InboxSortOrder) {
+        self.inbox_sort_order = order;
+        self.ensure_valid_selection();
+    }
+
+    pub fn effective_quality_tier_for_job(&self, j: &DesktopJob) -> Option<ScoreTier> {
+        self.apply_decisions
+            .get(&j.id)
+            .and_then(|d| d.effective_tier(&self.apply_policy))
+    }
+
     pub fn toggle_inbox_has_note_only(&mut self) {
         self.inbox_has_note_only = !self.inbox_has_note_only;
         self.ensure_valid_selection();
@@ -2980,6 +3023,8 @@ impl AppState {
         match self.sidebar_view {
             SidebarView::Inbox => {
                 self.project_type_filter = ProjectTypeFilter::All;
+                self.inbox_quality_filter = QualityTierFilter::All;
+                self.inbox_sort_order = InboxSortOrder::Newest;
                 self.inbox_has_note_only = false;
                 self.inbox_tracked_only = false;
             }
@@ -3001,6 +3046,8 @@ impl AppState {
         match self.sidebar_view {
             SidebarView::Inbox => {
                 usize::from(self.project_type_filter != ProjectTypeFilter::All)
+                    + usize::from(self.inbox_quality_filter != QualityTierFilter::All)
+                    + usize::from(self.inbox_sort_order != InboxSortOrder::Newest)
                     + usize::from(self.inbox_has_note_only)
                     + usize::from(self.inbox_tracked_only)
             }
@@ -3559,6 +3606,9 @@ impl AppState {
                 if !self.matches_project_type(j) {
                     return false;
                 }
+                if !self.matches_quality_filter(j) {
+                    return false;
+                }
                 if self.inbox_has_note_only && !has_note() {
                     return false;
                 }
@@ -3604,6 +3654,59 @@ impl AppState {
             ProjectTypeFilter::Fixed => j.job.project_type == Some(ProjectType::Fixed),
             ProjectTypeFilter::Recurring => j.job.project_type == Some(ProjectType::Recurring),
         }
+    }
+
+    fn matches_quality_filter(&self, j: &DesktopJob) -> bool {
+        match self.inbox_quality_filter {
+            QualityTierFilter::All => true,
+            QualityTierFilter::High => {
+                self.effective_quality_tier_for_job(j) == Some(ScoreTier::High)
+            }
+            QualityTierFilter::Mid => {
+                self.effective_quality_tier_for_job(j) == Some(ScoreTier::Mid)
+            }
+            QualityTierFilter::Low => {
+                self.effective_quality_tier_for_job(j) == Some(ScoreTier::Low)
+            }
+        }
+    }
+
+    fn compare_inbox_quality(&self, a: &DesktopJob, b: &DesktopJob) -> std::cmp::Ordering {
+        let high_first = self.inbox_sort_order == InboxSortOrder::QualityHighFirst;
+        let da = self.apply_decisions.get(&a.id);
+        let db = self.apply_decisions.get(&b.id);
+        let rank_a = da
+            .and_then(|d| d.effective_tier(&self.apply_policy))
+            .map_or(0, ScoreTier::sort_rank);
+        let rank_b = db
+            .and_then(|d| d.effective_tier(&self.apply_policy))
+            .map_or(0, ScoreTier::sort_rank);
+        let tier_ord = if high_first {
+            rank_b.cmp(&rank_a)
+        } else {
+            match (rank_a, rank_b) {
+                (0, 0) => std::cmp::Ordering::Equal,
+                (0, _) => std::cmp::Ordering::Greater,
+                (_, 0) => std::cmp::Ordering::Less,
+                (ra, rb) => ra.cmp(&rb),
+            }
+        };
+        tier_ord.then_with(|| {
+            let sa = da.and_then(|d| d.score);
+            let sb = db.and_then(|d| d.score);
+            match (sa, sb) {
+                (Some(xa), Some(xb)) => {
+                    if high_first {
+                        xb.cmp(&xa)
+                    } else {
+                        xa.cmp(&xb)
+                    }
+                }
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (None, None) => std::cmp::Ordering::Equal,
+            }
+        })
     }
 
     fn job_matches_active_view_and_search(&self, j: &DesktopJob) -> bool {
@@ -3789,34 +3892,48 @@ impl AppState {
         if self.search_error.is_some() {
             return Vec::new();
         }
-        if let Some(results) = &self.search_results {
-            return results
-                .iter()
-                .enumerate()
-                .filter(|(_, j)| {
-                    (self.sidebar_view != SidebarView::Inbox
-                        || self.inbox_tab != InboxTab::Unread
-                        || self.visible_on_unread_tab(j))
-                        && self.matches_profile_filter(j)
-                        && self.matches_view_switches(j)
-                })
-                .map(|(idx, _)| idx)
-                .collect();
+        let (source, mut indices): (&[DesktopJob], Vec<usize>) =
+            if let Some(results) = &self.search_results {
+                (
+                    results,
+                    results
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, j)| {
+                            (self.sidebar_view != SidebarView::Inbox
+                                || self.inbox_tab != InboxTab::Unread
+                                || self.visible_on_unread_tab(j))
+                                && self.matches_profile_filter(j)
+                                && self.matches_view_switches(j)
+                        })
+                        .map(|(idx, _)| idx)
+                        .collect(),
+                )
+            } else {
+                (
+                    &self.jobs,
+                    self.jobs
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, j)| self.job_matches_current_view(j))
+                        .map(|(idx, _)| idx)
+                        .collect(),
+                )
+            };
+        if self.sidebar_view == SidebarView::Inbox
+            && self.inbox_sort_order != InboxSortOrder::Newest
+        {
+            indices.sort_by(|&a, &b| self.compare_inbox_quality(&source[a], &source[b]));
         }
-        self.jobs
-            .iter()
-            .enumerate()
-            .filter(|(_, j)| self.job_matches_current_view(j))
-            .map(|(idx, _)| idx)
-            .collect()
+        indices
     }
 
     pub fn visible_jobs(&self) -> Vec<&DesktopJob> {
         if self.search_error.is_some() {
             return Vec::new();
         }
-        if let Some(results) = &self.search_results {
-            return results
+        let mut out: Vec<&DesktopJob> = if let Some(results) = &self.search_results {
+            results
                 .iter()
                 .filter(|j| {
                     self.sidebar_view != SidebarView::Inbox
@@ -3824,12 +3941,19 @@ impl AppState {
                         || self.visible_on_unread_tab(j)
                 })
                 .filter(|j| self.matches_profile_filter(j) && self.matches_view_switches(j))
-                .collect();
+                .collect()
+        } else {
+            self.jobs
+                .iter()
+                .filter(|j| self.job_matches_current_view(j))
+                .collect()
+        };
+        if self.sidebar_view == SidebarView::Inbox
+            && self.inbox_sort_order != InboxSortOrder::Newest
+        {
+            out.sort_by(|a, b| self.compare_inbox_quality(a, b));
         }
-        self.jobs
-            .iter()
-            .filter(|j| self.job_matches_current_view(j))
-            .collect()
+        out
     }
 
     /// Returns `(inbox_all, inbox_unread)` counts matching the active search, platform,

@@ -1,12 +1,16 @@
-use crate::ui::state::{AppState, InboxTab, LIST_AT_TOP_THRESHOLD_PX, SidebarView, TrackedTab};
+use crate::ui::state::{
+    AppState, InboxSortOrder, InboxTab, LIST_AT_TOP_THRESHOLD_PX, QualityTierFilter, SidebarView,
+    TrackedTab,
+};
 use crate::ui::theme::{
     CardActionSpec, DETAIL_TITLE, STILL_GROWTH, ScoreSectionKeys, StickyNotePopoverSpec,
-    accent_amber, accent_blue, accent_orange, bookmark_icon, card_action_btn,
-    decision_score_section, emit_row_key, empty_state, filter_menu_trigger, filter_popover_shell,
-    filter_section_label, filter_segmented, filter_switch_card, kpi_cell, kpi_strip,
-    list_card_shell, meter_bar, note_icon_button, paragraph_prose, platform_tile, rail_kv,
-    rail_kv_text, rail_section_label, search_error_callout, split_inspector_body, status_dot,
-    sticky_note_popover, success_color, tab_pill, track_icon, warning_color,
+    accent_amber, accent_blue, accent_orange, attach_quality_tooltip, bookmark_icon,
+    card_action_btn, decision_score_section, emit_row_key, empty_state, filter_menu_trigger,
+    filter_popover_shell, filter_section_label, filter_segmented, filter_switch_card, kpi_cell,
+    kpi_strip, list_card_shell, meter_bar, note_icon_button, paragraph_prose, platform_tile,
+    quality_tier_badge, rail_kv, rail_kv_text, rail_section_label, search_error_callout,
+    split_inspector_body, status_dot, sticky_note_popover, success_color, tab_pill, track_icon,
+    warning_color,
 };
 use chrono::{DateTime, Utc};
 use radar_core::{
@@ -283,14 +287,24 @@ fn new_jobs_banner(count: usize, k: &Kit) -> El {
         .child(btn)
 }
 
-fn job_card(
-    item: &DesktopJob,
+struct JobCardCtx<'a> {
     selected: bool,
-    posted: &str,
-    tracked: Option<&TrackedJob>,
+    posted: &'a str,
+    tracked: Option<&'a TrackedJob>,
     show_stop_reason: bool,
-    k: &Kit,
-) -> El {
+    decision: Option<&'a ApplyDecisionRecord>,
+    policy: &'a ApplyPolicy,
+}
+
+fn job_card(item: &DesktopJob, ctx: JobCardCtx<'_>, k: &Kit) -> El {
+    let JobCardCtx {
+        selected,
+        posted,
+        tracked,
+        show_stop_reason,
+        decision,
+        policy,
+    } = ctx;
     let job_id = item.id;
     let unread = !item.is_read;
     let bookmarked = item.is_bookmarked;
@@ -336,6 +350,11 @@ fn job_card(
             .color(k.c.text_faint)
             .single_line(),
     );
+    if let Some(badge) = decision
+        .and_then(|dec| quality_tier_badge(format!("job-quality-badge-{job_id}"), dec, policy, k))
+    {
+        top = top.child(badge);
+    }
     if has_tracked_unread {
         top = top.child(status_dot(orange, 5.0).key(format!("job-track-unread-{job_id}")));
     }
@@ -574,7 +593,7 @@ pub fn view(
             popover_label,
             active_count,
             s.list_filter_menu_open,
-            276.0,
+            296.0,
             k,
             layer,
             |st: &mut AppState| st.toggle_list_filter_menu(),
@@ -587,7 +606,66 @@ pub fn view(
                             ProjectTypeFilter::Fixed => 1,
                             ProjectTypeFilter::Recurring => 2,
                         };
+                        let tier_idx = match s.inbox_quality_filter {
+                            QualityTierFilter::All => 0,
+                            QualityTierFilter::High => 1,
+                            QualityTierFilter::Mid => 2,
+                            QualityTierFilter::Low => 3,
+                        };
+                        let sort_idx = match s.inbox_sort_order {
+                            InboxSortOrder::Newest => 0,
+                            InboxSortOrder::QualityHighFirst => 1,
+                            InboxSortOrder::QualityLowFirst => 2,
+                        };
                         col()
+                            .child(
+                                col()
+                                    .w_full()
+                                    .gap(5.0)
+                                    .child(filter_section_label("QUALITY TIER", false, k))
+                                    .child(filter_segmented(
+                                        "inbox-tier-seg",
+                                        &["All", "High", "Mid", "Low"],
+                                        &[
+                                            "inbox-tier-all",
+                                            "inbox-tier-high",
+                                            "inbox-tier-mid",
+                                            "inbox-tier-low",
+                                        ],
+                                        tier_idx,
+                                        k,
+                                        |st: &mut AppState, idx| {
+                                            let next = match idx {
+                                                1 => QualityTierFilter::High,
+                                                2 => QualityTierFilter::Mid,
+                                                3 => QualityTierFilter::Low,
+                                                _ => QualityTierFilter::All,
+                                            };
+                                            st.set_inbox_quality_filter(next);
+                                        },
+                                    )),
+                            )
+                            .child(
+                                col()
+                                    .w_full()
+                                    .gap(5.0)
+                                    .child(filter_section_label("SORT BY", false, k))
+                                    .child(filter_segmented(
+                                        "inbox-sort-seg",
+                                        &["Newest", "High → Low", "Low → High"],
+                                        &["inbox-sort-newest", "inbox-sort-high", "inbox-sort-low"],
+                                        sort_idx,
+                                        k,
+                                        |st: &mut AppState, idx| {
+                                            let next = match idx {
+                                                1 => InboxSortOrder::QualityHighFirst,
+                                                2 => InboxSortOrder::QualityLowFirst,
+                                                _ => InboxSortOrder::Newest,
+                                            };
+                                            st.set_inbox_sort_order(next);
+                                        },
+                                    )),
+                            )
                             .child(
                                 col()
                                     .w_full()
@@ -855,10 +933,14 @@ pub fn view(
                     let (posted, _) = format_job_timestamp(&item.job, now_ms);
                     job_card(
                         item,
-                        st.selected_job_id == Some(item.id),
-                        &posted,
-                        st.tracked_for_job(item),
-                        st.sidebar_view == SidebarView::Tracked,
+                        JobCardCtx {
+                            selected: st.selected_job_id == Some(item.id),
+                            posted: &posted,
+                            tracked: st.tracked_for_job(item),
+                            show_stop_reason: st.sidebar_view == SidebarView::Tracked,
+                            decision: st.apply_decisions.get(&item.id),
+                            policy: &st.apply_policy,
+                        },
                         kit_ref,
                     )
                 },
@@ -1095,20 +1177,24 @@ pub fn view(
                 ApplyDecisionKind::Review => BadgeVariant::Warning,
                 ApplyDecisionKind::Skip => BadgeVariant::Danger,
             };
-            let tier_part = dec
-                .effective_tier(&s.apply_policy)
+            let tier = dec.effective_tier(&s.apply_policy);
+            let tier_part = tier
                 .map(|t| format!(" · {}", t.display_name()))
                 .unwrap_or_default();
             let label = dec
                 .score
                 .map(|sc| format!("{}{} · {sc}", dec.decision.display_name(), tier_part))
-                .unwrap_or_else(|| dec.decision.display_name().to_string());
-            sub_row = sub_row.child(
-                Badge::new(label)
-                    .variant(variant)
-                    .build(k)
-                    .key("detail-header-score-badge"),
-            );
+                .unwrap_or_else(|| format!("{}{}", dec.decision.display_name(), tier_part));
+            let mut badge = Badge::new(label).variant(variant);
+            if dec.llm_refined {
+                badge = badge.icon(&ic::PROMPT);
+            }
+            let badge_el = badge.build(k).key("detail-header-score-badge");
+            let badge_el = match tier {
+                Some(t) => attach_quality_tooltip(badge_el, dec, t),
+                None => badge_el,
+            };
+            sub_row = sub_row.child(badge_el);
         }
         // Compact Stage 2 detail status chip (#29): Failed / Deferred / Unsupported or Ready age.
         match item.detail_status {

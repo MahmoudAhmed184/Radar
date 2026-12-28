@@ -621,3 +621,178 @@ fn composer_lints_drafts_keeps_inflight_offer_and_selects_scoring_examples() {
             .any(|f| f == "off_platform_whatsapp")
     );
 }
+
+#[test]
+fn headless_inbox_displays_quality_badges_tooltips_filter_and_sort() {
+    use radar_desktop::ui::state::{InboxSortOrder, QualityTierFilter};
+
+    let mut s = AppState::empty();
+    s.seed_demo_data();
+    // Ensure demo jobs span High (AI refined), Mid (static), and Low (static).
+    let tiers: Vec<ScoreTier> = s
+        .jobs
+        .iter()
+        .filter_map(|j| s.effective_quality_tier_for_job(j))
+        .collect();
+    assert!(
+        tiers.contains(&ScoreTier::High),
+        "expected High tier in {tiers:?}"
+    );
+    assert!(
+        tiers.contains(&ScoreTier::Mid),
+        "expected Mid tier in {tiers:?}"
+    );
+    assert!(
+        tiers.contains(&ScoreTier::Low),
+        "expected Low tier in {tiers:?}"
+    );
+    // Khamsat job #2 has missing client metrics & budget: both sub-scores must stay strictly neutral (70).
+    let j2_dec = s
+        .apply_decisions
+        .get(&2)
+        .expect("decision for Khamsat job 2");
+    assert_eq!(j2_dec.sub_scores.as_ref().unwrap().client_trust, 70);
+    assert_eq!(j2_dec.sub_scores.as_ref().unwrap().budget, 70);
+    // Its Low tier comes solely from 0 skill overlap against target_skills (Rust/TypeScript/SQLite).
+    assert!(
+        j2_dec
+            .top_reasons
+            .iter()
+            .any(|r| r.contains("No overlap with target skills")),
+        "expected skill-overlap reason on job 2: {:?}",
+        j2_dec.top_reasons
+    );
+
+    // Verify quality filter narrows Inbox cleanly.
+    s.set_inbox_quality_filter(QualityTierFilter::High);
+    assert!(
+        s.visible_jobs()
+            .iter()
+            .all(|j| s.effective_quality_tier_for_job(j) == Some(ScoreTier::High))
+    );
+    assert_eq!(s.list_active_filter_count(), 1);
+
+    s.set_inbox_quality_filter(QualityTierFilter::Low);
+    assert!(!s.visible_jobs().is_empty());
+    assert!(
+        s.visible_jobs()
+            .iter()
+            .all(|j| s.effective_quality_tier_for_job(j) == Some(ScoreTier::Low))
+    );
+
+    // Verify sorting High -> Low and Low -> High.
+    s.set_inbox_quality_filter(QualityTierFilter::All);
+    s.set_inbox_sort_order(InboxSortOrder::QualityHighFirst);
+    let high_first_ranks: Vec<u8> = s
+        .visible_jobs()
+        .iter()
+        .filter_map(|j| {
+            s.effective_quality_tier_for_job(j)
+                .map(ScoreTier::sort_rank)
+        })
+        .collect();
+    assert!(
+        high_first_ranks.windows(2).all(|w| w[0] >= w[1]),
+        "{high_first_ranks:?}"
+    );
+
+    s.set_inbox_sort_order(InboxSortOrder::QualityLowFirst);
+    let low_first_ranks: Vec<u8> = s
+        .visible_jobs()
+        .iter()
+        .filter_map(|j| {
+            s.effective_quality_tier_for_job(j)
+                .map(ScoreTier::sort_rank)
+        })
+        .collect();
+    assert!(
+        low_first_ranks.windows(2).all(|w| w[0] <= w[1]),
+        "{low_first_ranks:?}"
+    );
+
+    // Render Inbox headless and verify row badge, header badge, tooltip reasons, and filter popover.
+    s.clear_list_filters_for_current_view();
+    assert_eq!(s.list_active_filter_count(), 0);
+    s.sidebar_view = SidebarView::Inbox;
+    s.selected_job_id = Some(1);
+    s.list_filter_menu_open = true;
+    let mut rt = Runtime::new(s, radar_desktop::ui::view, (1220.0, 760.0), Env::default());
+    for _ in 0..4 {
+        rt.frame(1.0 / 60.0);
+    }
+    let els = rt.elements();
+    let row_badge = els
+        .iter()
+        .find(|e| !e.exiting && e.key.as_deref() == Some("job-quality-badge-1"))
+        .expect("row badge for job 1");
+    assert!(
+        row_badge
+            .help
+            .as_deref()
+            .unwrap_or("")
+            .contains("AI refined"),
+        "expected AI refined tooltip on job 1 badge: {:?}",
+        row_badge.help
+    );
+    assert!(
+        row_badge.help.as_deref().unwrap_or("").contains("78%"),
+        "expected top reason in tooltip on job 1 badge: {:?}",
+        row_badge.help
+    );
+    assert!(rt.find("detail-header-score-badge").is_some());
+    assert!(rt.find("job-quality-badge-2").is_some());
+    assert!(rt.find("job-quality-badge-3").is_some());
+    assert!(rt.find("job-quality-badge-4").is_some());
+    for key in [
+        "inbox-tier-seg",
+        "inbox-tier-all",
+        "inbox-tier-high",
+        "inbox-tier-mid",
+        "inbox-tier-low",
+        "inbox-sort-seg",
+        "inbox-sort-newest",
+        "inbox-sort-high",
+        "inbox-sort-low",
+    ] {
+        assert!(
+            rt.find(key).is_some(),
+            "missing Inbox filter/sort key: {key}"
+        );
+    }
+
+    // Close filter popover and verify hovering both row and header quality badges actually opens
+    // Rune's tooltip with the top contributing signals (not occluded by the card press handler).
+    rt.update(|st, _| st.list_filter_menu_open = false);
+    rt.frame(0.01);
+    rt.frame(0.01);
+    for (badge_key, expected_substr) in [
+        ("job-quality-badge-1", "Good hiring rate (78%)"),
+        ("job-quality-badge-2", "No overlap with target skills"),
+        (
+            "detail-header-score-badge",
+            "Budget $500–$1,000 fits target range",
+        ),
+    ] {
+        let rect = rt
+            .elements()
+            .into_iter()
+            .find(|e| !e.exiting && e.key.as_deref() == Some(badge_key))
+            .map(|e| e.rect)
+            .unwrap_or_else(|| panic!("missing rect for {badge_key}"));
+        rt.pointer_move(rect[0] + rect[2] * 0.5, rect[1] + rect[3] * 0.5);
+        rt.frame(0.01);
+        rt.frame(0.6);
+        let tip = rt
+            .help_tooltip()
+            .map(|(t, _)| t.to_string())
+            .unwrap_or_else(|| {
+                panic!("tooltip did not open when hovering {badge_key} at {rect:?}")
+            });
+        assert!(
+            tip.contains(expected_substr),
+            "expected {expected_substr:?} in tooltip for {badge_key}, got {tip:?}"
+        );
+        rt.pointer_move(10.0, 10.0);
+        rt.frame(0.01);
+    }
+}

@@ -1382,6 +1382,66 @@ impl AppState {
             updated_at: now,
             ..ApplyPolicy::default()
         };
+        // Populate instant static decisions for any remaining demo jobs so Inbox showcases
+        // High (AI refined), neutral Mid (Khamsat missing data), and Low tiers side by side.
+        for dj in &self.jobs {
+            if self.apply_decisions.contains_key(&dj.id) {
+                continue;
+            }
+            let metrics = dj
+                .job
+                .client_metrics_json
+                .as_deref()
+                .and_then(ClientMetrics::from_json_str);
+            let s1 = radar_core::evaluate_stage1_gates(
+                &dj.job,
+                metrics.as_ref(),
+                &self.freelancer_profile,
+                &self.apply_policy,
+                &radar_core::Stage1Context {
+                    now,
+                    platform_enabled: self.is_platform_enabled(dj.job.platform),
+                    sync_state: None,
+                    cairo_day_actions_count: 0,
+                    last_action_at: None,
+                    enforce_account_guardrails: false,
+                },
+            );
+            let static_out = score_job_static(
+                &dj.job,
+                metrics.as_ref(),
+                &self.freelancer_profile,
+                &self.apply_policy,
+                self.prefill_settings,
+                Some(&s1),
+                now,
+            );
+            self.apply_decisions.insert(
+                dj.id,
+                ApplyDecisionRecord {
+                    id: dj.id,
+                    job_id: dj.id,
+                    rules_version: self.apply_policy.rules_version,
+                    profile_version: self.freelancer_profile.profile_version,
+                    stage1_passed: s1.passed,
+                    gate_failures: s1.failures,
+                    score: Some(static_out.score),
+                    sub_scores: Some(static_out.sub_scores),
+                    score_tier: Some(static_out.tier),
+                    decision: static_out.decision,
+                    rationale: Some(static_out.rationale),
+                    top_reasons: static_out.top_reasons,
+                    risk_flags: static_out.risk_flags,
+                    suggested_bid: static_out.suggested_bid,
+                    suggested_days: static_out.suggested_days,
+                    model_name: None,
+                    job_content_hash: None,
+                    thinking_level: None,
+                    llm_refined: false,
+                    evaluated_at: now,
+                },
+            );
+        }
         self.sync_scoring_inputs_from_models();
         self.sync_quota_inputs_from_state();
         self.selected_draft_id = Some(1);

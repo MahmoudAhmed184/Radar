@@ -599,6 +599,21 @@ fn notifications_pane(s: &AppState, k: &Kit) -> El {
                                 .build(k),
                             k,
                         ),
+                        setting_row(
+                            "Mute Low quality job alerts",
+                            Some("Still save Low-tier jobs to Inbox without firing desktop popups"),
+                            Switch::new(s.notification_prefs.mute_low_quality_alerts)
+                                .key("notif-mute-low-quality-toggle")
+                                .label("Mute Low quality job alerts")
+                                .hide_label()
+                                .on_toggle(|st: &mut AppState| {
+                                    st.notification_prefs.mute_low_quality_alerts =
+                                        !st.notification_prefs.mute_low_quality_alerts;
+                                    st.persist_notification_preferences();
+                                })
+                                .build(k),
+                            k,
+                        ),
                     ],
                 )),
         )

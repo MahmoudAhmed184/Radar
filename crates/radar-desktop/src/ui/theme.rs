@@ -1710,6 +1710,52 @@ pub struct ScoreSectionKeys {
     pub rationale: Option<&'static str>,
 }
 
+/// Maps a [`ScoreTier`] to a consistent semantic [`BadgeVariant`] across Inbox and inspector views.
+pub const fn score_tier_badge_variant(tier: ScoreTier) -> BadgeVariant {
+    match tier {
+        ScoreTier::High => BadgeVariant::Success,
+        ScoreTier::Mid => BadgeVariant::Warning,
+        ScoreTier::Low => BadgeVariant::Subtle,
+    }
+}
+
+/// Applies the compact quality-tier tooltip (header + top 2–3 contributing reasons) and accessible
+/// label to a badge element (`#64`).
+pub fn attach_quality_tooltip(el: El, dec: &ApplyDecisionRecord, tier: ScoreTier) -> El {
+    let prov = dec.provenance().display_name();
+    let header = match dec.score {
+        Some(sc) => format!("{} quality · {sc}/100 · {prov}", tier.display_name()),
+        None => format!("{} quality · {prov}", tier.display_name()),
+    };
+    let reasons = dec.tooltip_reasons();
+    let a11y_label = if reasons.is_empty() {
+        header.clone()
+    } else {
+        format!("{header} — {}", reasons.join("; "))
+    };
+    let mut out = el.help(header).label(a11y_label);
+    for reason in reasons {
+        out = out.help_row(reason);
+    }
+    out
+}
+
+/// Renders a compact **High**, **Mid**, or **Low** quality badge with a subtle indicator for
+/// LLM-refined rows and a hover tooltip listing the top 2–3 contributing signals (`#64`).
+pub fn quality_tier_badge(
+    key: String,
+    dec: &ApplyDecisionRecord,
+    policy: &ApplyPolicy,
+    k: &Kit,
+) -> Option<El> {
+    let tier = dec.effective_tier(policy)?;
+    let mut badge = Badge::new(tier.display_name()).variant(score_tier_badge_variant(tier));
+    if dec.llm_refined {
+        badge = badge.icon(&ic::PROMPT);
+    }
+    Some(attach_quality_tooltip(badge.build(k).key(key), dec, tier))
+}
+
 /// Renders the static / Stage 2a score badge, quality tier, provenance, sub-scores, top reasons,
 /// rationale, and gate/risk flags in inspector rails (`#23`, `#92`).
 pub fn decision_score_section(
@@ -1726,11 +1772,9 @@ pub fn decision_score_section(
         ApplyDecisionKind::Skip => BadgeVariant::Danger,
     };
     let tier = dec.effective_tier(policy);
-    let tier_variant = match tier {
-        Some(ScoreTier::High) => BadgeVariant::Success,
-        Some(ScoreTier::Mid) => BadgeVariant::Warning,
-        Some(ScoreTier::Low) | None => BadgeVariant::Subtle,
-    };
+    let tier_variant = tier
+        .map(score_tier_badge_variant)
+        .unwrap_or(BadgeVariant::Subtle);
     let prov = dec.provenance();
 
     let header = row()

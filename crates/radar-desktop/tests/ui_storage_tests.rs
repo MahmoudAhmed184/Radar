@@ -100,6 +100,7 @@ fn import_settings_and_cleanup_dialogs_render_counts_and_modes() {
         tray_unread_badge_enabled: true,
         notification_batch_threshold: radar_core::DEFAULT_NOTIFICATION_BATCH_THRESHOLD,
         notification_click_action: radar_core::NotificationClickAction::OpenWindow,
+        mute_low_quality_alerts: false,
         proposal_auto_sync_enabled: radar_core::DEFAULT_PROPOSAL_AUTO_SYNC_ENABLED,
         proposal_auto_sync_interval_mins: radar_core::DEFAULT_PROPOSAL_AUTO_SYNC_INTERVAL_MINS,
         proposal_post_prefill_delay_secs: radar_core::DEFAULT_PROPOSAL_POST_PREFILL_DELAY_SECS,
