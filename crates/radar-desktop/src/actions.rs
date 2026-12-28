@@ -800,8 +800,14 @@ mod tests {
     #[test]
     fn browser_discovery_candidates_cover_macos_and_windows_paths() {
         let mac = macos_browser_app_candidates(Some(Path::new("/Users/tester")));
-        assert!(mac.contains(&PathBuf::from("/Applications/Google Chrome.app")));
-        assert!(mac.contains(&PathBuf::from("/Users/tester/Applications/Firefox.app")));
+        assert!(mac.contains(&Path::new("/Applications").join("Google Chrome.app")));
+        assert!(
+            mac.contains(
+                &Path::new("/Users/tester")
+                    .join("Applications")
+                    .join("Firefox.app")
+            )
+        );
 
         let win = windows_browser_path_candidates(
             Some(Path::new(r"C:\Users\dev\AppData\Local")),

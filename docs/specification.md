@@ -26,7 +26,7 @@ Workspace lints deny `unsafe_code`, `unused_must_use`, `await_holding_lock`, `aw
 
 - `axum 0.8.9`: `http1`, `json`, `query`, `tokio` (no default features).
 - `tokio 1.55.0`: minimal per-crate features (no `full`). Both `radar-server` and `radar-desktop` run with 2 worker threads.
-- `wreq 0.16.5`: `cookies`, `gzip`, `brotli`, `deflate`, `json`, `stream`, `prefix-symbols` (`zstd` omitted).
+- `wreq 0.16.5`: `cookies`, `gzip`, `brotli`, `deflate`, `json`, `stream` (`zstd` and `prefix-symbols` omitted; `btls-sys` is the sole BoringSSL/OpenSSL C library in the workspace and `prefix-symbols` breaks macOS/Windows linking).
 - `wreq-util 0.2.1`: `emulation`.
 - `scraper 0.29.0`: synchronous `html5ever` CSS parsing so non-`Send` DOM values never cross `.await`.
 - `rusqlite 0.44.0`: `bundled`, `cache` (no default features; `cache` enables `Connection::prepare_cached`).

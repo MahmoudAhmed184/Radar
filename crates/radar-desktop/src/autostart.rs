@@ -265,14 +265,19 @@ pub fn parse_xdg_autostart_enabled(contents: &str) -> bool {
     has_exec && !hidden && gnome_enabled
 }
 
+fn is_posix_absolute(path: &Path) -> bool {
+    path.is_absolute() || path.to_str().is_some_and(|s| s.starts_with('/'))
+}
+
 /// Resolves the XDG config root (`$XDG_CONFIG_HOME` when absolute, else `$HOME/.config`).
 pub fn linux_config_dir(xdg_config_home: Option<&Path>, home: Option<&Path>) -> Option<PathBuf> {
     if let Some(xdg) = xdg_config_home
-        && xdg.is_absolute()
+        && is_posix_absolute(xdg)
     {
         return Some(xdg.to_path_buf());
     }
-    home.filter(|h| h.is_absolute()).map(|h| h.join(".config"))
+    home.filter(|h| is_posix_absolute(h))
+        .map(|h| h.join(".config"))
 }
 
 /// Resolves the Linux XDG autostart entry path (`<config>/autostart/dev.radar.desktop.desktop`).
@@ -613,11 +618,10 @@ mod tests {
     fn macos_launch_agent_plist_escapes_xml_and_round_trips_atomically() {
         let dir = tempfile::tempdir().unwrap();
         let plist_path = macos_launch_agent_path(dir.path());
-        assert!(
-            plist_path
-                .to_string_lossy()
-                .ends_with("Library/LaunchAgents/dev.radar.desktop.plist")
-        );
+        let expected_suffix = Path::new("Library")
+            .join("LaunchAgents")
+            .join("dev.radar.desktop.plist");
+        assert!(plist_path.ends_with(&expected_suffix));
 
         let exe = Path::new("/Applications/Radar & Tools/Radar.app/Contents/MacOS/radar-desktop");
         let plist = render_macos_launch_agent_plist(exe);
@@ -650,15 +654,16 @@ mod tests {
         let home = Path::new("/home/tester");
         assert_eq!(
             linux_xdg_autostart_path(Some(xdg), Some(home)),
-            Some(PathBuf::from(
-                "/tmp/custom-xdg/autostart/dev.radar.desktop.desktop"
-            ))
+            Some(xdg.join("autostart").join("dev.radar.desktop.desktop"))
         );
         assert_eq!(
             linux_systemd_user_unit_path(None, Some(home)),
-            Some(PathBuf::from(
-                "/home/tester/.config/systemd/user/radar-desktop.service"
-            ))
+            Some(
+                home.join(".config")
+                    .join("systemd")
+                    .join("user")
+                    .join("radar-desktop.service")
+            )
         );
     }
 
