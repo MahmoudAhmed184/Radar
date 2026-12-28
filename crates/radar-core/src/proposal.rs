@@ -34,6 +34,10 @@ fn default_proposal_post_prefill_delay_secs() -> u32 {
     DEFAULT_PROPOSAL_POST_PREFILL_DELAY_SECS
 }
 
+fn default_estimate_execution_mode() -> ExecutionMode {
+    ExecutionMode::DirectApi
+}
+
 /// Clamps periodic proposal auto-sync interval in minutes to `[5, 120]` (#94).
 pub fn clamp_proposal_auto_sync_interval_mins(mins: u32) -> u32 {
     mins.clamp(
@@ -625,6 +629,8 @@ pub struct ProposalDraft {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AiSettings {
     pub default_execution_mode: ExecutionMode,
+    #[serde(default = "default_estimate_execution_mode")]
+    pub estimate_execution_mode: ExecutionMode,
     pub default_bridge_target: BridgeTarget,
     pub auto_click_generate: bool,
     pub gemini_model_id: String,
@@ -648,6 +654,7 @@ impl Default for AiSettings {
     fn default() -> Self {
         Self {
             default_execution_mode: ExecutionMode::WebBridge,
+            estimate_execution_mode: ExecutionMode::DirectApi,
             default_bridge_target: BridgeTarget::Claude,
             auto_click_generate: true,
             gemini_model_id: DEFAULT_GEMINI_MODEL_ID.to_string(),
