@@ -2,7 +2,7 @@ use chrono::{Duration, TimeZone, Utc};
 use radar_core::{
     ApplyAuditEntry, ApplyDecisionKind, ApplyDecisionRecord, CachedClientProfile, ClientMetrics,
     DraftStatus, ExecutionMode, JobSource, MetricValue, NotificationState, Platform, ProposalDraft,
-    ScoreSubScores, ScrapedJob, ThinkingLevel,
+    ScoreProvenance, ScoreSubScores, ScoreTier, ScrapedJob, ThinkingLevel,
 };
 use radar_storage::{DesktopStore, DraftSaveOutcome};
 use rusqlite::Connection;
@@ -213,14 +213,17 @@ fn client_profile_cache_ttls_quota_readback_decisions_user_edited_and_audit_reda
             fit: 90,
             budget: 82,
         }),
+        score_tier: Some(ScoreTier::High),
         decision: ApplyDecisionKind::Apply,
         rationale: Some("Great fit".into()),
+        top_reasons: vec!["Strong Rust fit".into(), "Good hiring rate".into()],
         risk_flags: Vec::new(),
         suggested_bid: Some(420.0),
         suggested_days: Some(8),
         model_name: Some("gemini-helium".into()),
         job_content_hash: Some("hash-v1".into()),
         thinking_level: Some(ThinkingLevel::Low),
+        llm_refined: true,
         evaluated_at: now,
     };
     store.upsert_apply_decision(&dec).unwrap();
@@ -410,4 +413,137 @@ fn v22_to_v23_migration_adds_cache_and_guardrail_columns_with_defaults() {
         .unwrap();
     assert!(!saved.enforce_account_guardrails);
     assert!(!store.get_apply_policy().unwrap().enforce_account_guardrails);
+}
+
+#[test]
+fn v26_to_v27_migration_persists_bands_weights_tier_reasons_and_provenance() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("desktop.db");
+    let store = DesktopStore::open(&db_path).unwrap();
+    let conn = Connection::open(&db_path).unwrap();
+    let ver: i64 = conn
+        .query_row("PRAGMA user_version;", [], |r| r.get(0))
+        .unwrap();
+    assert!(ver >= 27, "expected user_version >= 27, got {ver}");
+
+    let mut pol = store.get_apply_policy().unwrap();
+    assert_eq!(pol.high_score_threshold, 80);
+    assert_eq!(pol.mid_score_threshold, 65);
+    assert_eq!(pol.weight_client_trust, 35);
+    assert_eq!(pol.weight_fit, 40);
+    assert_eq!(pol.weight_budget, 25);
+
+    // Reject inverted thresholds (mid > high).
+    let mut bad = pol.clone();
+    bad.high_score_threshold = 60;
+    bad.mid_score_threshold = 70;
+    assert!(
+        store
+            .save_apply_policy(&bad, utc(2026, 12, 27, 10, 0, 0))
+            .is_err()
+    );
+
+    // Save custom thresholds and weights and verify persistence across reopen.
+    pol.high_score_threshold = 78;
+    pol.mid_score_threshold = 55;
+    pol.weight_client_trust = 20;
+    pol.weight_fit = 50;
+    pol.weight_budget = 30;
+    store
+        .save_apply_policy(&pol, utc(2026, 12, 27, 10, 0, 0))
+        .unwrap();
+    drop(conn);
+    drop(store);
+
+    let reopened = DesktopStore::open(&db_path).unwrap();
+    let loaded = reopened.get_apply_policy().unwrap();
+    assert_eq!(loaded.high_score_threshold, 78);
+    assert_eq!(loaded.mid_score_threshold, 55);
+    assert_eq!(loaded.weight_client_trust, 20);
+    assert_eq!(loaded.weight_fit, 50);
+    assert_eq!(loaded.weight_budget, 30);
+
+    // Static-only decision persists tier, top_reasons, and llm_refined=false; does NOT hit LLM cache.
+    let now = utc(2026, 12, 27, 12, 0, 0);
+    let dj = reopened
+        .insert_incoming_job(
+            &sample_job(now),
+            JobSource::Server,
+            Some(2),
+            &[],
+            NotificationState::NotMatched,
+        )
+        .unwrap()
+        .unwrap();
+    let static_rec = ApplyDecisionRecord {
+        id: 0,
+        job_id: dj.id,
+        rules_version: loaded.rules_version,
+        profile_version: 1,
+        stage1_passed: true,
+        gate_failures: Vec::new(),
+        score: Some(74),
+        sub_scores: Some(ScoreSubScores {
+            client_trust: 70,
+            fit: 80,
+            budget: 70,
+        }),
+        score_tier: Some(ScoreTier::Mid),
+        decision: ApplyDecisionKind::Review,
+        rationale: Some(
+            "Mid (74/100 · Review): Good skill match; Budget fits target range.".into(),
+        ),
+        top_reasons: vec!["Good skill match".into(), "Budget fits target range".into()],
+        risk_flags: vec!["Missing client metrics".into()],
+        suggested_bid: Some(450.0),
+        suggested_days: Some(10),
+        model_name: None,
+        job_content_hash: Some("static-hash".into()),
+        thinking_level: None,
+        llm_refined: false,
+        evaluated_at: now,
+    };
+    reopened.upsert_apply_decision(&static_rec).unwrap();
+    let cached_static = reopened
+        .get_cached_static_apply_decision(dj.id, loaded.rules_version, 1, "static-hash")
+        .unwrap()
+        .expect("static cache hit");
+    assert_eq!(cached_static.provenance(), ScoreProvenance::StaticOnly);
+    assert_eq!(cached_static.score_tier, Some(ScoreTier::Mid));
+    assert_eq!(cached_static.top_reasons.len(), 2);
+    assert!(
+        reopened
+            .get_cached_apply_decision(
+                dj.id,
+                loaded.rules_version,
+                1,
+                "static-hash",
+                "gemini-helium",
+                ThinkingLevel::Low,
+            )
+            .unwrap()
+            .is_none(),
+        "static-only decision must not satisfy LLM-refined cache lookup"
+    );
+
+    // Simulate upgrading an existing v26 database: legacy decision rows with `model_name` get
+    // backfilled to `llm_refined = 1` during v26 -> v27 migration.
+    {
+        let mut llm_row = static_rec.clone();
+        llm_row.rules_version = loaded.rules_version + 1;
+        llm_row.model_name = Some("gemini-helium".into());
+        llm_row.llm_refined = false;
+        reopened.upsert_apply_decision(&llm_row).unwrap();
+    }
+    drop(reopened);
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute("UPDATE apply_decisions SET llm_refined = 0", [])
+            .unwrap();
+        conn.pragma_update(None, "user_version", 26_i64).unwrap();
+    }
+    let upgraded = DesktopStore::open(&db_path).unwrap();
+    let latest = upgraded.list_latest_apply_decisions().unwrap();
+    let migrated_dec = latest.get(&dj.id).expect("decision preserved");
+    assert_eq!(migrated_dec.provenance(), ScoreProvenance::LlmRefined);
 }

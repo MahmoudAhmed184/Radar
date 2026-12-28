@@ -92,6 +92,13 @@ fn settings_export_import_omits_secrets_server_url_and_resets_proposal_sync_stat
         extra_days: 4,
     })
     .unwrap();
+    let mut pol = src.get_apply_policy().unwrap();
+    pol.high_score_threshold = 76;
+    pol.mid_score_threshold = 54;
+    pol.weight_client_trust = 25;
+    pol.weight_fit = 50;
+    pol.weight_budget = 25;
+    src.save_apply_policy(&pol, Utc::now()).unwrap();
     src.set_moli_settings(false, "/custom/machine/moli", 22, 33)
         .unwrap();
     src.create_filter_profile(&make_profile(0, "Rust Jobs", "rust"))
@@ -188,6 +195,12 @@ fn settings_export_import_omits_secrets_server_url_and_resets_proposal_sync_stat
             extra_days: 4,
         }
     );
+    let imported_pol = dst.get_apply_policy().unwrap();
+    assert_eq!(imported_pol.high_score_threshold, 76);
+    assert_eq!(imported_pol.mid_score_threshold, 54);
+    assert_eq!(imported_pol.weight_client_trust, 25);
+    assert_eq!(imported_pol.weight_fit, 50);
+    assert_eq!(imported_pol.weight_budget, 25);
 
     // Out-of-range imported values clamp cleanly to 0..=100, 0..=90, and 1..=300 (process >= readiness).
     let mut unclamped = parsed;
@@ -225,6 +238,26 @@ fn settings_export_import_omits_secrets_server_url_and_resets_proposal_sync_stat
     assert_eq!(legacy.moli_process_timeout_secs, 40);
     assert_eq!(legacy.proxy_mode, radar_core::ProxyMode::Direct);
     assert!(legacy.proxy_custom_url.is_none());
+    assert_eq!(legacy.high_score_threshold, 80);
+    assert_eq!(legacy.mid_score_threshold, 65);
+    assert_eq!(legacy.weight_client_trust, 35);
+    assert_eq!(legacy.weight_fit, 40);
+    assert_eq!(legacy.weight_budget, 25);
+
+    // Reject inverted High/Mid thresholds in settings import JSON.
+    let bad_bands = r#"{
+        "schema_version": 1,
+        "exported_at": "2026-12-25T10:00:00Z",
+        "theme_mode": "auto",
+        "alerts_paused": false,
+        "quiet_hours_config": { "enabled": true, "start_eet": "23:00", "end_eet": "07:00" },
+        "monitoring_mode": "radar",
+        "platform_preferences": [],
+        "filter_profiles": [],
+        "high_score_threshold": 50,
+        "mid_score_threshold": 70
+    }"#;
+    assert!(parse_settings_import_json(bad_bands.as_bytes()).is_err());
 
     // Proxy export includes non-credential mode/URL, never credentials, and import rejects
     // crafted JSON containing embedded proxy credentials.

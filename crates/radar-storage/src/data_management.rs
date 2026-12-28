@@ -3,6 +3,7 @@ use crate::desktop_store::{
 };
 use crate::persona_store::list_personas_conn;
 use crate::prefill_store::{get_prefill_settings_conn, set_prefill_settings_conn};
+use crate::scoring_store::{get_apply_policy_conn, update_score_bands_and_weights_conn};
 use crate::{DesktopStore, ServerStore, StorageError};
 use chrono::{DateTime, Duration, Utc};
 use radar_core::{
@@ -86,6 +87,21 @@ fn validate_settings_export(export: &SettingsExport) -> Result<(), StorageError>
     if export.proxy_mode == ProxyMode::Custom && validated_proxy_url.is_none() {
         return Err(StorageError::SettingsImport(
             "proxy_custom_url is required when proxy_mode is custom".to_string(),
+        ));
+    }
+    if export.high_score_threshold > 100 || export.mid_score_threshold > 100 {
+        return Err(StorageError::SettingsImport(
+            "score band thresholds must be between 0 and 100".to_string(),
+        ));
+    }
+    if export.mid_score_threshold > export.high_score_threshold {
+        return Err(StorageError::SettingsImport(
+            "mid_score_threshold cannot exceed high_score_threshold".to_string(),
+        ));
+    }
+    if export.weight_client_trust > 100 || export.weight_fit > 100 || export.weight_budget > 100 {
+        return Err(StorageError::SettingsImport(
+            "score weights must be between 0 and 100".to_string(),
         ));
     }
     Ok(())
@@ -646,6 +662,7 @@ impl DesktopStore {
         let quiet_hours_config = get_quiet_hours_conn(&conn)?;
         let filter_profiles = list_filter_profiles_conn(&conn)?;
         let prefill_cfg = get_prefill_settings_conn(&conn)?;
+        let apply_policy = get_apply_policy_conn(&conn)?;
         let personas = list_personas_conn(&conn)?;
         let default_persona_id = personas.iter().find(|p| p.is_default).map(|p| p.id.clone());
 
@@ -689,6 +706,11 @@ impl DesktopStore {
                 let trimmed = sync.proxy_custom_url.trim();
                 (!trimmed.is_empty()).then(|| strip_proxy_credentials(trimmed))
             },
+            high_score_threshold: apply_policy.high_score_threshold,
+            mid_score_threshold: apply_policy.mid_score_threshold,
+            weight_client_trust: apply_policy.weight_client_trust,
+            weight_fit: apply_policy.weight_fit,
+            weight_budget: apply_policy.weight_budget,
         })
     }
 
@@ -818,6 +840,17 @@ impl DesktopStore {
                 price_position_pct: export.price_position_pct,
                 extra_days: export.extra_days,
             },
+        )?;
+
+        // Persist editable High/Mid/Low band thresholds and sub-score weights (#92).
+        update_score_bands_and_weights_conn(
+            &tx,
+            export.high_score_threshold,
+            export.mid_score_threshold,
+            export.weight_client_trust,
+            export.weight_fit,
+            export.weight_budget,
+            Utc::now(),
         )?;
 
         // Merge or replace freelancer personas inside the same transaction (#31).

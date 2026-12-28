@@ -1741,7 +1741,7 @@ fn desktop_store_migrates_v24_to_v25_moli_settings_with_defaults_and_validation(
             .unwrap()
             .query_row("PRAGMA user_version;", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(ver, 26);
+        assert!(ver >= 25);
         let sync = store.get_sync_state().unwrap();
         assert!(sync.moli_enabled);
         assert_eq!(sync.moli_path, "moli");
@@ -1768,7 +1768,7 @@ fn desktop_store_migrates_v24_to_v25_moli_settings_with_defaults_and_validation(
         .unwrap()
         .query_row("PRAGMA user_version;", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(ver, 26);
+    assert!(ver >= 26);
     let migrated = store.get_sync_state().unwrap();
     assert_eq!(migrated.server_base_url, "http://100.64.5.5:8787");
     assert!(migrated.moli_enabled);
@@ -1835,7 +1835,7 @@ fn desktop_store_migrates_v25_to_v26_proxy_settings_and_rejects_credentials_in_u
         .unwrap()
         .query_row("PRAGMA user_version;", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(ver, 26);
+    assert!(ver >= 26);
     let migrated = store.get_sync_state().unwrap();
     assert_eq!(migrated.proxy_mode, ProxyMode::Direct);
     assert!(migrated.proxy_custom_url.is_empty());

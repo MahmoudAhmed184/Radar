@@ -164,7 +164,7 @@ impl DesktopStore {
         // timestamp guard instead of re-running 6 CREATE TABLEs, 3 PRAGMA table_infos,
         // 6 INSERT OR IGNOREs, and migration version checks on every startup.
         let current_ver: i64 = conn.query_row("PRAGMA user_version;", [], |r| r.get(0))?;
-        if current_ver >= 26 {
+        if current_ver >= 27 {
             crate::analytics::normalize_job_timestamps(&mut conn)?;
             return Ok(Self {
                 conn: Arc::new(Mutex::new(conn)),
@@ -412,6 +412,7 @@ impl DesktopStore {
         crate::tracking_store::migrate_desktop_tracking_v23_to_v24(&mut conn)?;
         migrate_v24_to_v25(&mut conn)?;
         migrate_v25_to_v26(&mut conn)?;
+        crate::scoring_store::migrate_v26_to_v27(&mut conn)?;
         crate::analytics::normalize_job_timestamps(&mut conn)?;
 
         Ok(Self {
