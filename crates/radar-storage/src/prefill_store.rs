@@ -2,12 +2,15 @@ use crate::proposal_store::{row_to_draft, table_exists};
 use crate::{DesktopStore, StorageError, ensure_column, parse_dt};
 use chrono::{DateTime, Utc};
 use radar_core::{
-    DefaultTemplate, DesktopJob, DraftStatus, ExecutionMode, Platform, PrefillPricingConfig,
-    ProposalDraft, ResolvedDefaultTemplate, TemplateMatchReason, format_utc_secs,
-    job_category_lookup_keys, normalize_template_category, validate_default_template,
+    DefaultTemplate, DesktopJob, DraftStatus, ExecutionMode, HistoricalDurationKind,
+    HistoricalDurationSample, HistoricalDurationStats, MIN_HISTORICAL_DURATION_SAMPLES, Platform,
+    PrefillPricingConfig, ProposalDraft, ResolvedDefaultTemplate, ScrapedJob, TemplateMatchReason,
+    compute_historical_duration_stats, format_utc_secs, job_category_lookup_keys,
+    normalize_template_category, validate_default_template,
 };
 use rusqlite::{Connection, ErrorCode, OptionalExtension, TransactionBehavior, params};
 use std::collections::HashSet;
+use std::str::FromStr;
 
 /// Parameters for atomically queueing a Prefill draft (`#19`).
 #[derive(Debug, Clone)]
@@ -734,5 +737,214 @@ impl DesktopStore {
             params![status.as_str(), error_reason, now_str, request_id],
         )?;
         Ok(changed > 0)
+    }
+
+    // --- `#62` Historical Delivery-Duration Aggregation ---
+
+    /// Collects deduplicated historical delivery-duration observations from:
+    /// 1. Won `proposals` (`outcome = 'won'`, or `outcome IS NULL` with status `in_progress`/`completed`)
+    ///    having a positive `duration_days`.
+    /// 2. Completed Kafiil `jobs` having a positive parsed `agreed_duration_days` (`المدة المتفق عليها`)
+    ///    not already represented by a won proposal row.
+    pub fn list_historical_duration_samples(
+        &self,
+    ) -> Result<Vec<HistoricalDurationSample>, StorageError> {
+        let conn = self.conn.lock().expect("desktop db mutex poisoned");
+        let mut samples = Vec::new();
+        let mut seen_job_ids: HashSet<i64> = HashSet::new();
+        let mut seen_platform_ext: HashSet<(Platform, String)> = HashSet::new();
+
+        fn resolve_usd_midpoint(
+            min_v: Option<f64>,
+            max_v: Option<f64>,
+            currency: Option<&str>,
+        ) -> Option<f64> {
+            let cur = currency.map(str::trim).filter(|s| !s.is_empty())?;
+            if !cur.eq_ignore_ascii_case("USD") {
+                return None;
+            }
+            let lo = min_v.filter(|v| v.is_finite() && *v > 0.0);
+            let hi = max_v.filter(|v| v.is_finite() && *v > 0.0);
+            match (lo, hi) {
+                (Some(a), Some(b)) if b >= a => Some((a + b) * 0.5),
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => Some(b),
+                _ => None,
+            }
+        }
+
+        if table_exists(&conn, "proposals")? {
+            let mut stmt = conn.prepare(
+                "SELECT p.job_id, p.platform, p.external_job_id, p.duration_days,
+                        p.bid_amount, p.currency, p.category,
+                        j.category, j.agreed_price, j.budget_min, j.budget_max, j.currency
+                 FROM proposals p
+                 LEFT JOIN jobs j ON j.id = p.job_id
+                 WHERE p.duration_days IS NOT NULL AND p.duration_days > 0
+                   AND (
+                       p.outcome = 'won'
+                       OR (p.outcome IS NULL AND p.status IN ('in_progress', 'completed'))
+                   )",
+            )?;
+            let mut rows = stmt.query([])?;
+            while let Some(r) = rows.next()? {
+                let job_id: Option<i64> = r.get(0)?;
+                let plat_raw: String = r.get(1)?;
+                let ext_job_id: Option<String> = r.get(2)?;
+                let dur_raw: i64 = r.get(3)?;
+                let bid_amount: Option<f64> = r.get(4)?;
+                let prop_currency: Option<String> = r.get(5)?;
+                let prop_category: Option<String> = r.get(6)?;
+                let job_category: Option<String> = r.get(7)?;
+                let job_agreed_price: Option<f64> = r.get(8)?;
+                let job_budget_min: Option<f64> = r.get(9)?;
+                let job_budget_max: Option<f64> = r.get(10)?;
+                let job_currency: Option<String> = r.get(11)?;
+
+                let Ok(platform) = Platform::from_str(&plat_raw) else {
+                    continue;
+                };
+                let Ok(duration_days) = u32::try_from(dur_raw) else {
+                    continue;
+                };
+                if duration_days == 0 {
+                    continue;
+                }
+
+                if let Some(jid) = job_id {
+                    seen_job_ids.insert(jid);
+                }
+                if let Some(ext) = ext_job_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    seen_platform_ext.insert((platform, ext.to_string()));
+                }
+
+                let category = prop_category
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+                    .or_else(|| {
+                        job_category
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToOwned::to_owned)
+                    });
+
+                let prop_cur_ok = match prop_currency
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    Some(c) => c.eq_ignore_ascii_case("USD"),
+                    None => true,
+                };
+                let budget_usd = if prop_cur_ok {
+                    bid_amount.filter(|v| v.is_finite() && *v > 0.0)
+                } else {
+                    None
+                }
+                .or_else(|| {
+                    let jcur_ok = job_currency
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .is_none_or(|c| c.eq_ignore_ascii_case("USD"));
+                    if jcur_ok {
+                        job_agreed_price.filter(|v| v.is_finite() && *v > 0.0)
+                    } else {
+                        None
+                    }
+                })
+                .or_else(|| {
+                    resolve_usd_midpoint(job_budget_min, job_budget_max, job_currency.as_deref())
+                });
+
+                samples.push(HistoricalDurationSample {
+                    platform,
+                    category,
+                    budget_usd,
+                    duration_days,
+                    kind: HistoricalDurationKind::WonProposal,
+                });
+            }
+        }
+
+        if table_exists(&conn, "jobs")? {
+            let mut stmt = conn.prepare(
+                "SELECT id, external_id, category, agreed_price, budget_min, budget_max,
+                        currency, agreed_duration_days
+                 FROM jobs
+                 WHERE platform = 'kafiil'
+                   AND project_status = 'completed'
+                   AND agreed_duration_days IS NOT NULL
+                   AND agreed_duration_days > 0",
+            )?;
+            let mut rows = stmt.query([])?;
+            while let Some(r) = rows.next()? {
+                let job_id: i64 = r.get(0)?;
+                let external_id: String = r.get(1)?;
+                let category: Option<String> = r.get(2)?;
+                let agreed_price: Option<f64> = r.get(3)?;
+                let budget_min: Option<f64> = r.get(4)?;
+                let budget_max: Option<f64> = r.get(5)?;
+                let currency: Option<String> = r.get(6)?;
+                let agreed_dur_raw: i64 = r.get(7)?;
+
+                if seen_job_ids.contains(&job_id)
+                    || seen_platform_ext
+                        .contains(&(Platform::Kafiil, external_id.trim().to_string()))
+                {
+                    continue;
+                }
+                let Ok(duration_days) = u32::try_from(agreed_dur_raw) else {
+                    continue;
+                };
+                if duration_days == 0 {
+                    continue;
+                }
+
+                let cur_trimmed = currency.as_deref().map(str::trim).filter(|s| !s.is_empty());
+                let cur_ok = cur_trimmed.is_none_or(|c| c.eq_ignore_ascii_case("USD"));
+                let budget_usd = if cur_ok {
+                    agreed_price.filter(|v| v.is_finite() && *v > 0.0)
+                } else {
+                    None
+                }
+                .or_else(|| resolve_usd_midpoint(budget_min, budget_max, currency.as_deref()));
+
+                samples.push(HistoricalDurationSample {
+                    platform: Platform::Kafiil,
+                    category: category
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned),
+                    budget_usd,
+                    duration_days,
+                    kind: HistoricalDurationKind::CompletedKafiilAgreed,
+                });
+            }
+        }
+
+        Ok(samples)
+    }
+
+    /// Computes historical median delivery duration for `job` from matching won proposals and
+    /// completed Kafiil agreed durations in the same normalized category and USD budget band (`#62`).
+    pub fn estimate_historical_duration_for_job(
+        &self,
+        job: &ScrapedJob,
+    ) -> Result<Option<HistoricalDurationStats>, StorageError> {
+        let samples = self.list_historical_duration_samples()?;
+        Ok(compute_historical_duration_stats(
+            job,
+            &samples,
+            MIN_HISTORICAL_DURATION_SAMPLES,
+        ))
     }
 }

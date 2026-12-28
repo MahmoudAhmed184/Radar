@@ -624,3 +624,244 @@ fn notification_proposal_lookup_honors_status_job_id_and_template_priority() {
     assert_eq!(draft_id_of(&found), Some(queued_job));
     assert_eq!(found.proposal_text(), Some("Queued by job id"));
 }
+
+#[test]
+fn historical_duration_aggregation_combines_won_proposals_and_completed_kafiil_with_dedup() {
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("hist_dur.db");
+    let store = DesktopStore::open(&db_path).unwrap();
+    let now = Utc.with_ymd_and_hms(2026, 12, 25, 12, 0, 0).unwrap();
+
+    // Helper to insert a Kafiil job with explicit status, agreed price & agreed duration.
+    let insert_kafiil = |ext_id: &str,
+                         cat: Option<&str>,
+                         status: radar_core::ProjectStatus,
+                         agreed_price: Option<f64>,
+                         agreed_days: Option<u32>,
+                         bmin: Option<f64>,
+                         bmax: Option<f64>| {
+        let sj = ServerJob {
+            seq_id: ext_id.parse().unwrap_or(1),
+            job: ScrapedJob {
+                platform: Platform::Kafiil,
+                external_id: ext_id.into(),
+                title: format!("Kafiil {ext_id}"),
+                description: "Test".into(),
+                url: format!("https://kafiil.com/project/{ext_id}"),
+                budget_min: bmin,
+                budget_max: bmax,
+                currency: Some("USD".into()),
+                budget_raw: None,
+                category: cat.map(ToOwned::to_owned),
+                skills: vec![],
+                offers_count: None,
+                offers_count_is_lower_bound: false,
+                project_type: Some(radar_core::ProjectType::Fixed),
+                renew_every: None,
+                renew_raw: None,
+                duration_raw: None,
+                duration_days: None,
+                project_status: Some(status),
+                client_metrics_json: None,
+                attachments_json: None,
+                last_activity_at: None,
+                agreed_price,
+                agreed_duration_days: agreed_days,
+                views_count: None,
+                work_started_at: None,
+                completed_at: None,
+                category_id: None,
+                posted_at: Some(now),
+                posted_raw: None,
+                scraped_at: now,
+            },
+            detail_status: DetailFetchStatus::Ready,
+            detail_fetched_at: None,
+            detail_last_attempt_at: None,
+            detail_error: None,
+        };
+        store
+            .upsert_server_job(&sj, JobSource::Server, &[], NotificationState::NotMatched)
+            .unwrap()
+            .0
+            .id
+    };
+
+    // 1. Completed Kafiil job with agreed_duration_days = 8, agreed_price = $300 ($250-$499 band).
+    let kf1_id = insert_kafiil(
+        "5001",
+        Some("برمجه وتطوير"),
+        radar_core::ProjectStatus::Completed,
+        Some(300.0),
+        Some(8),
+        Some(200.0),
+        Some(500.0),
+    );
+    // 2. Completed Kafiil job with agreed_duration_days = 12, agreed_price = $400 ($250-$499 band).
+    let _kf2_id = insert_kafiil(
+        "5002",
+        Some("Programming, Web & Apps"),
+        radar_core::ProjectStatus::Completed,
+        Some(400.0),
+        Some(12),
+        Some(250.0),
+        Some(450.0),
+    );
+    // 3. In-progress Kafiil job must NOT be counted as completed Kafiil agreed duration.
+    let _kf_inprog = insert_kafiil(
+        "5003",
+        Some("programming_development"),
+        radar_core::ProjectStatus::InProgress,
+        Some(350.0),
+        Some(99),
+        Some(300.0),
+        Some(400.0),
+    );
+    // 4. Completed Kafiil job in a different budget band ($50-$99) must not skew $250-$499.
+    let _kf_cheap = insert_kafiil(
+        "5004",
+        Some("programming_development"),
+        radar_core::ProjectStatus::Completed,
+        Some(75.0),
+        Some(2),
+        Some(50.0),
+        Some(100.0),
+    );
+
+    let conn = Connection::open(&db_path).unwrap();
+    let insert_proposal = |job_id: Option<i64>,
+                           platform: &str,
+                           ext_job: &str,
+                           status: &str,
+                           outcome: Option<&str>,
+                           bid: Option<f64>,
+                           days: Option<u32>,
+                           cat: Option<&str>| {
+        conn.execute(
+            "INSERT INTO proposals (
+                job_id, platform, external_job_id, external_bid_id, source,
+                project_title, project_url, status, bid_amount, currency,
+                duration_days, body, category, outcome, created_at, updated_at
+             ) VALUES (
+                ?1, ?2, ?3, ?4, 'manual',
+                ?5, ?6, ?7, ?8, 'USD',
+                ?9, 'Proposal text', ?10, ?11, '2026-12-25T12:00:00Z', '2026-12-25T12:00:00Z'
+             )",
+            rusqlite::params![
+                job_id,
+                platform,
+                ext_job,
+                format!("bid-{ext_job}"),
+                format!("Proj {ext_job}"),
+                format!("https://{platform}.com/project/{ext_job}"),
+                status,
+                bid,
+                days.map(i64::from),
+                cat,
+                outcome,
+            ],
+        )
+        .unwrap();
+    };
+
+    // 5. Won proposal linked to kf1_id -> must DEDUPLICATE against kf1_id so it counts ONCE!
+    // Category is NULL on the proposal and inherited from linked job kf1_id.
+    insert_proposal(
+        Some(kf1_id),
+        "kafiil",
+        "5001",
+        "completed",
+        Some("won"),
+        Some(300.0),
+        Some(8),
+        None,
+    );
+
+    // Lost and pending proposals must be excluded.
+    insert_proposal(
+        None,
+        "mostaql",
+        "8001",
+        "excluded",
+        Some("lost"),
+        Some(300.0),
+        Some(1),
+        Some("programming_development"),
+    );
+    insert_proposal(
+        None,
+        "mostaql",
+        "8002",
+        "pending",
+        None,
+        Some(300.0),
+        Some(1),
+        Some("programming_development"),
+    );
+
+    // Target job: missing duration, Arabic category, $250-$450 USD (band $250-$499).
+    let target_job = ScrapedJob {
+        platform: Platform::Mostaql,
+        external_id: "target-1".into(),
+        title: "Need Rust backend".into(),
+        description: "Build API".into(),
+        url: "https://mostaql.com/project/9999".into(),
+        budget_min: Some(250.0),
+        budget_max: Some(450.0),
+        currency: Some("USD".into()),
+        budget_raw: Some("$250 - $450".into()),
+        category: Some("برمجة، تطوير المواقع والتطبيقات".into()),
+        skills: vec!["Rust".into()],
+        offers_count: Some(2),
+        offers_count_is_lower_bound: false,
+        project_type: Some(radar_core::ProjectType::Fixed),
+        renew_every: None,
+        renew_raw: None,
+        duration_raw: None,
+        duration_days: None,
+        project_status: None,
+        client_metrics_json: None,
+        attachments_json: None,
+        last_activity_at: None,
+        agreed_price: None,
+        agreed_duration_days: None,
+        views_count: None,
+        work_started_at: None,
+        completed_at: None,
+        category_id: None,
+        posted_at: Some(now),
+        posted_raw: None,
+        scraped_at: now,
+    };
+
+    // Only 2 deduplicated matching samples so far (kf1 won proposal = 8, kf2 completed Kafiil = 12) -> None.
+    assert!(
+        store
+            .estimate_historical_duration_for_job(&target_job)
+            .unwrap()
+            .is_none()
+    );
+
+    // Add 3rd matching won proposal (in_progress with NULL outcome -> inferred won, duration = 20).
+    insert_proposal(
+        None,
+        "nafezly",
+        "9001",
+        "in_progress",
+        None,
+        Some(320.0),
+        Some(20),
+        Some("Programming, Web & Apps"),
+    );
+
+    // Now 3 deduplicated matching samples: [8, 12, 20] -> median = 12!
+    let stats = store
+        .estimate_historical_duration_for_job(&target_job)
+        .unwrap()
+        .expect("expected historical duration stats");
+    assert_eq!(stats.sample_count, 3);
+    assert_eq!(stats.won_proposals_count, 2);
+    assert_eq!(stats.completed_kafiil_count, 1);
+    assert_eq!(stats.median_days, 12);
+    assert_eq!(stats.budget_band, Some(radar_core::BudgetBand::Usd250To499));
+}
