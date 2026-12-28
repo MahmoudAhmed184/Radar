@@ -154,7 +154,11 @@ pub fn is_browser_running() -> bool {
     let Ok(mut system) = System::new() else {
         return false;
     };
-    system.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::nothing());
+    system.refresh_processes_specifics(
+        ProcessesToUpdate::All,
+        true,
+        ProcessRefreshKind::nothing().without_tasks(),
+    );
     system.processes().values().any(|proc| {
         if matches!(proc.status(), ProcessStatus::Zombie | ProcessStatus::Dead) {
             return false;
