@@ -5,17 +5,20 @@ use crate::search::{
 use crate::{StorageError, ensure_column, fmt_dt, open_wal_connection};
 use chrono::Utc;
 use radar_core::{
-    BrowserFallbackConfig, CompiledProfile, CoverageWarning, DEFAULT_MOLI_PATH,
-    DEFAULT_MOLI_PROCESS_TIMEOUT_SECS, DEFAULT_MOLI_READINESS_TIMEOUT_SECS,
-    DEFAULT_NOTIFICATION_BATCH_THRESHOLD, DesktopJob, DetailFetchMeta, DetailFetchStatus,
-    FilterProfile, HealthStatus, JobCategory, JobDetailData, JobSource, KeywordMode,
-    LocalScraperEntry, MonitoringMode, NotificationClickAction, NotificationPreferences,
-    NotificationState, Platform, PlatformHealth, ProjectStatus, ProjectType, ProjectTypeFilter,
-    ProxyConfig, ProxyCredentials, ProxyMode, QuietHoursConfig, RenewalPeriod, ScrapedJob,
-    ServerJob, ThemeMode, clamp_moli_timeouts, clamp_notification_batch_threshold,
-    evaluate_compiled_profiles, format_utc_secs, merge_detail_non_destructive, normalize_moli_path,
-    strip_proxy_credentials, truncate_utc_secs, validate_moli_timeouts,
-    validate_notification_batch_threshold, validate_proxy_url,
+    AnalyticsTimeRange, AnalyticsTimezone, BrowserFallbackConfig, CompiledProfile, CoverageWarning,
+    DEFAULT_CLEANUP_CUTOFF_DAYS, DEFAULT_MOLI_PATH, DEFAULT_MOLI_PROCESS_TIMEOUT_SECS,
+    DEFAULT_MOLI_READINESS_TIMEOUT_SECS, DEFAULT_NOTIFICATION_BATCH_THRESHOLD,
+    DEFAULT_TRACKED_EVENT_RETENTION_DAYS, DEFAULT_UI_ZOOM, DesktopJob, DetailFetchMeta,
+    DetailFetchStatus, FilterProfile, HealthStatus, HistoryAutoPruneSchedule, JobCategory,
+    JobDetailData, JobSource, KeywordMode, LocalScraperEntry, MonitoringMode,
+    NotificationClickAction, NotificationPreferences, NotificationState, Platform, PlatformHealth,
+    ProjectStatus, ProjectType, ProjectTypeFilter, ProxyConfig, ProxyCredentials, ProxyMode,
+    QuietHoursConfig, RenewalPeriod, ScrapedJob, ServerJob, ThemeMode, clamp_cleanup_cutoff_days,
+    clamp_moli_timeouts, clamp_notification_batch_threshold, clamp_tracked_event_retention_days,
+    clamp_ui_zoom, evaluate_compiled_profiles, format_utc_secs, merge_detail_non_destructive,
+    normalize_moli_path, strip_proxy_credentials, truncate_utc_secs, validate_cleanup_cutoff_days,
+    validate_moli_timeouts, validate_notification_batch_threshold, validate_proxy_url,
+    validate_tracked_event_retention_days, validate_ui_zoom,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::BTreeMap;
@@ -66,7 +69,7 @@ pub struct PlatformPreference {
 }
 
 /// Persistent synchronization and monitoring-mode metadata on the desktop client.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct SyncState {
     pub server_base_url: String,
     pub monitoring_mode: MonitoringMode,
@@ -92,6 +95,17 @@ pub struct SyncState {
     pub notification_batch_threshold: u32,
     pub notification_click_action: NotificationClickAction,
     pub mute_low_quality_alerts: bool,
+    pub ui_zoom: f32,
+    pub start_minimized: bool,
+    pub preferred_browser: String,
+    pub inbox_auto_mark_read: bool,
+    pub inbox_show_deferred_banner: bool,
+    pub analytics_timezone: AnalyticsTimezone,
+    pub analytics_time_range: AnalyticsTimeRange,
+    pub cleanup_cutoff_days: u32,
+    pub history_auto_prune_schedule: HistoryAutoPruneSchedule,
+    pub last_history_prune_at: Option<chrono::DateTime<Utc>>,
+    pub tracked_event_retention_days: u32,
 }
 
 impl SyncState {
@@ -167,7 +181,7 @@ const FTS_BACKFILL_BATCH_SIZE: usize = 200;
 
 /// Latest desktop SQLite `PRAGMA user_version`. Keep in sync with the highest migration in
 /// `DesktopStore::init` so existing databases always run newly added migrations.
-const CURRENT_DESKTOP_SCHEMA_VERSION: i64 = 31;
+const CURRENT_DESKTOP_SCHEMA_VERSION: i64 = 32;
 
 /// Local desktop SQLite (WAL mode) repository mirroring synced/fallback jobs,
 /// filter profiles, quiet hours, local fallback config, and v2 drafting tables:
@@ -446,6 +460,7 @@ impl DesktopStore {
         migrate_v27_to_v28(&mut conn)?;
         crate::prefill_store::migrate_v28_to_v30(&mut conn)?;
         migrate_v30_to_v31(&mut conn)?;
+        migrate_v31_to_v32(&mut conn)?;
         crate::analytics::normalize_job_timestamps(&mut conn)?;
 
         Ok(Self {
@@ -1284,6 +1299,116 @@ impl DesktopStore {
             params![collapsed as i64],
         )?;
         Ok(())
+    }
+
+    pub fn set_ui_zoom(&self, zoom: f32) -> Result<f32, StorageError> {
+        let validated = validate_ui_zoom(zoom).map_err(StorageError::Validation)?;
+        let conn = self.conn.lock().expect("desktop db mutex poisoned");
+        conn.execute(
+            "UPDATE sync_state SET ui_zoom = ?1 WHERE id = 1",
+            params![f64::from(validated)],
+        )?;
+        Ok(validated)
+    }
+
+    pub fn set_start_minimized(&self, enabled: bool) -> Result<(), StorageError> {
+        let conn = self.conn.lock().expect("desktop db mutex poisoned");
+        conn.execute(
+            "UPDATE sync_state SET start_minimized = ?1 WHERE id = 1",
+            params![enabled as i64],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_preferred_browser(&self, browser: &str) -> Result<String, StorageError> {
+        let trimmed = browser.trim().to_string();
+        let conn = self.conn.lock().expect("desktop db mutex poisoned");
+        conn.execute(
+            "UPDATE sync_state SET preferred_browser = ?1 WHERE id = 1",
+            params![trimmed],
+        )?;
+        Ok(trimmed)
+    }
+
+    pub fn set_inbox_auto_mark_read(&self, enabled: bool) -> Result<(), StorageError> {
+        let conn = self.conn.lock().expect("desktop db mutex poisoned");
+        conn.execute(
+            "UPDATE sync_state SET inbox_auto_mark_read = ?1 WHERE id = 1",
+            params![enabled as i64],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_inbox_show_deferred_banner(&self, enabled: bool) -> Result<(), StorageError> {
+        let conn = self.conn.lock().expect("desktop db mutex poisoned");
+        conn.execute(
+            "UPDATE sync_state SET inbox_show_deferred_banner = ?1 WHERE id = 1",
+            params![enabled as i64],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_analytics_timezone(&self, tz: AnalyticsTimezone) -> Result<(), StorageError> {
+        let conn = self.conn.lock().expect("desktop db mutex poisoned");
+        conn.execute(
+            "UPDATE sync_state SET analytics_timezone = ?1 WHERE id = 1",
+            params![tz.as_str()],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_analytics_time_range(&self, range: AnalyticsTimeRange) -> Result<(), StorageError> {
+        let conn = self.conn.lock().expect("desktop db mutex poisoned");
+        conn.execute(
+            "UPDATE sync_state SET analytics_time_range = ?1 WHERE id = 1",
+            params![range.as_str()],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_cleanup_cutoff_days(&self, days: u32) -> Result<u32, StorageError> {
+        let validated = validate_cleanup_cutoff_days(days).map_err(StorageError::Validation)?;
+        let conn = self.conn.lock().expect("desktop db mutex poisoned");
+        conn.execute(
+            "UPDATE sync_state SET cleanup_cutoff_days = ?1 WHERE id = 1",
+            params![i64::from(validated)],
+        )?;
+        Ok(validated)
+    }
+
+    pub fn set_history_auto_prune_schedule(
+        &self,
+        schedule: HistoryAutoPruneSchedule,
+    ) -> Result<(), StorageError> {
+        let conn = self.conn.lock().expect("desktop db mutex poisoned");
+        conn.execute(
+            "UPDATE sync_state SET history_auto_prune_schedule = ?1 WHERE id = 1",
+            params![schedule.as_str()],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_last_history_prune_at(
+        &self,
+        at: chrono::DateTime<Utc>,
+    ) -> Result<(), StorageError> {
+        let conn = self.conn.lock().expect("desktop db mutex poisoned");
+        conn.execute(
+            "UPDATE sync_state SET last_history_prune_at = ?1 WHERE id = 1",
+            params![format_utc_secs(truncate_utc_secs(at))],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_tracked_event_retention_days(&self, days: u32) -> Result<u32, StorageError> {
+        let validated =
+            validate_tracked_event_retention_days(days).map_err(StorageError::Validation)?;
+        let conn = self.conn.lock().expect("desktop db mutex poisoned");
+        conn.execute(
+            "UPDATE sync_state SET tracked_event_retention_days = ?1 WHERE id = 1",
+            params![i64::from(validated)],
+        )?;
+        Ok(validated)
     }
 
     /// Advances `last_synced_seq_id` monotonically without inserting a job row
@@ -2366,6 +2491,90 @@ fn migrate_v30_to_v31(conn: &mut Connection) -> Result<(), StorageError> {
     Ok(())
 }
 
+/// Additive transactional migration `v31 -> v32` (#95).
+/// Adds missing Inbox, Analytics, retention, Composer, and desktop basics preferences.
+fn migrate_v31_to_v32(conn: &mut Connection) -> Result<(), StorageError> {
+    let version: i64 = conn.query_row("PRAGMA user_version;", [], |r| r.get(0))?;
+    if version >= 32 {
+        return Ok(());
+    }
+    let tx = conn.transaction()?;
+    for (table, col, sql) in [
+        (
+            "sync_state",
+            "ui_zoom",
+            "ALTER TABLE sync_state ADD COLUMN ui_zoom REAL NOT NULL DEFAULT 1.25",
+        ),
+        (
+            "sync_state",
+            "start_minimized",
+            "ALTER TABLE sync_state ADD COLUMN start_minimized INTEGER NOT NULL DEFAULT 0",
+        ),
+        (
+            "sync_state",
+            "preferred_browser",
+            "ALTER TABLE sync_state ADD COLUMN preferred_browser TEXT NOT NULL DEFAULT ''",
+        ),
+        (
+            "sync_state",
+            "inbox_auto_mark_read",
+            "ALTER TABLE sync_state ADD COLUMN inbox_auto_mark_read INTEGER NOT NULL DEFAULT 1",
+        ),
+        (
+            "sync_state",
+            "inbox_show_deferred_banner",
+            "ALTER TABLE sync_state ADD COLUMN inbox_show_deferred_banner INTEGER NOT NULL DEFAULT 1",
+        ),
+        (
+            "sync_state",
+            "analytics_timezone",
+            "ALTER TABLE sync_state ADD COLUMN analytics_timezone TEXT NOT NULL DEFAULT 'utc_plus_2'",
+        ),
+        (
+            "sync_state",
+            "analytics_time_range",
+            "ALTER TABLE sync_state ADD COLUMN analytics_time_range TEXT NOT NULL DEFAULT '30d'",
+        ),
+        (
+            "sync_state",
+            "cleanup_cutoff_days",
+            "ALTER TABLE sync_state ADD COLUMN cleanup_cutoff_days INTEGER NOT NULL DEFAULT 90",
+        ),
+        (
+            "sync_state",
+            "history_auto_prune_schedule",
+            "ALTER TABLE sync_state ADD COLUMN history_auto_prune_schedule TEXT NOT NULL DEFAULT 'off'",
+        ),
+        (
+            "sync_state",
+            "last_history_prune_at",
+            "ALTER TABLE sync_state ADD COLUMN last_history_prune_at TEXT",
+        ),
+        (
+            "sync_state",
+            "tracked_event_retention_days",
+            "ALTER TABLE sync_state ADD COLUMN tracked_event_retention_days INTEGER NOT NULL DEFAULT 90",
+        ),
+        (
+            "ai_settings",
+            "default_include_style_examples",
+            "ALTER TABLE ai_settings ADD COLUMN default_include_style_examples INTEGER NOT NULL DEFAULT 0",
+        ),
+        (
+            "ai_settings",
+            "close_cold_launched_tab",
+            "ALTER TABLE ai_settings ADD COLUMN close_cold_launched_tab INTEGER NOT NULL DEFAULT 1",
+        ),
+    ] {
+        if table_exists(&tx, table)? {
+            ensure_column(&tx, table, col, sql)?;
+        }
+    }
+    tx.pragma_update(None, "user_version", 32_i64)?;
+    tx.commit()?;
+    Ok(())
+}
+
 fn update_job_searchable_text_conn(
     conn: &Connection,
     job_id: i64,
@@ -2516,7 +2725,12 @@ pub(crate) fn get_sync_state_conn(conn: &Connection) -> Result<SyncState, Storag
                 tracked_alerts_enabled, health_warnings_enabled, coverage_gap_os_alerts,
                 notification_sound_enabled, tray_unread_badge_enabled,
                 notification_batch_threshold, notification_click_action,
-                mute_low_quality_alerts
+                mute_low_quality_alerts,
+                ui_zoom, start_minimized, preferred_browser,
+                inbox_auto_mark_read, inbox_show_deferred_banner,
+                analytics_timezone, analytics_time_range,
+                cleanup_cutoff_days, history_auto_prune_schedule,
+                last_history_prune_at, tracked_event_retention_days
          FROM sync_state WHERE id = 1",
     )?;
     stmt.query_row([], |r| {
@@ -2529,12 +2743,26 @@ pub(crate) fn get_sync_state_conn(conn: &Connection) -> Result<SyncState, Storag
         let proxy_url_raw: String = r.get(15)?;
         let batch_threshold_raw: i64 = r.get(21)?;
         let click_action_raw = crate::col_str(r, 22)?;
+        let ui_zoom_raw: f64 = r.get(24)?;
+        let preferred_browser_raw: String = r.get(26)?;
+        let analytics_tz_raw = crate::col_str(r, 29)?;
+        let analytics_range_raw = crate::col_str(r, 30)?;
+        let cleanup_days_raw: i64 = r.get(31)?;
+        let prune_sched_raw = crate::col_str(r, 32)?;
+        let last_prune_at = crate::col_dt(r, 33)?;
+        let retention_days_raw: i64 = r.get(34)?;
         let (readiness_secs, process_secs) = clamp_moli_timeouts(
             u64::try_from(readiness_raw).unwrap_or(DEFAULT_MOLI_READINESS_TIMEOUT_SECS),
             u64::try_from(process_raw).unwrap_or(DEFAULT_MOLI_PROCESS_TIMEOUT_SECS),
         );
         let notification_batch_threshold = clamp_notification_batch_threshold(
             u32::try_from(batch_threshold_raw).unwrap_or(DEFAULT_NOTIFICATION_BATCH_THRESHOLD),
+        );
+        let cleanup_cutoff_days = clamp_cleanup_cutoff_days(
+            u32::try_from(cleanup_days_raw).unwrap_or(DEFAULT_CLEANUP_CUTOFF_DAYS),
+        );
+        let tracked_event_retention_days = clamp_tracked_event_retention_days(
+            u32::try_from(retention_days_raw).unwrap_or(DEFAULT_TRACKED_EVENT_RETENTION_DAYS),
         );
         Ok(SyncState {
             server_base_url: r.get(0)?,
@@ -2570,6 +2798,24 @@ pub(crate) fn get_sync_state_conn(conn: &Connection) -> Result<SyncState, Storag
             notification_click_action: NotificationClickAction::from_str(click_action_raw)
                 .unwrap_or(NotificationClickAction::OpenWindow),
             mute_low_quality_alerts: r.get::<_, i64>(23)? != 0,
+            ui_zoom: if ui_zoom_raw.is_finite() {
+                clamp_ui_zoom(ui_zoom_raw as f32)
+            } else {
+                DEFAULT_UI_ZOOM
+            },
+            start_minimized: r.get::<_, i64>(25)? != 0,
+            preferred_browser: preferred_browser_raw.trim().to_string(),
+            inbox_auto_mark_read: r.get::<_, i64>(27)? != 0,
+            inbox_show_deferred_banner: r.get::<_, i64>(28)? != 0,
+            analytics_timezone: AnalyticsTimezone::from_str(analytics_tz_raw)
+                .unwrap_or(AnalyticsTimezone::UtcPlus2),
+            analytics_time_range: AnalyticsTimeRange::from_str(analytics_range_raw)
+                .unwrap_or(AnalyticsTimeRange::Days30),
+            cleanup_cutoff_days,
+            history_auto_prune_schedule: HistoryAutoPruneSchedule::from_str(prune_sched_raw)
+                .unwrap_or(HistoryAutoPruneSchedule::Off),
+            last_history_prune_at: last_prune_at,
+            tracked_event_retention_days,
         })
     })
     .map_err(StorageError::from)

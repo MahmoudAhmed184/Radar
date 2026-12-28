@@ -63,9 +63,9 @@ pub use proxy::{
     strip_proxy_credentials, validate_proxy_url,
 };
 pub use schedule::{
-    cairo_calendar_day, cairo_day_bounds_utc, compute_backoff, is_within_cairo_window,
-    next_cairo_window_start_utc, next_jittered_poll_interval, parse_hhmm_minutes,
-    resolve_cairo_local_datetime, validate_hhmm_pair,
+    cairo_calendar_day, cairo_day_bounds_utc, cairo_local_components, compute_backoff,
+    is_within_cairo_window, next_cairo_window_start_utc, next_jittered_poll_interval,
+    parse_hhmm_minutes, resolve_cairo_local_datetime, validate_hhmm_pair,
 };
 pub use scoring::*;
 pub use scraper_engine::{

@@ -112,6 +112,7 @@ fn analytics_includes_soft_hidden_and_uses_fixed_utc2_rollover() {
             scope: AnalyticsScope::All,
             profile_ids: Vec::new(),
             platforms: Vec::new(),
+            timezone: radar_core::AnalyticsTimezone::UtcPlus2,
             now_utc: now,
         })
         .unwrap();
@@ -412,6 +413,7 @@ fn analytics_multi_profile_matching_and_disabled_profiles_at_bottom() {
             scope: AnalyticsScope::All,
             profile_ids: vec![p3.id], // disabled ID must auto-drop
             platforms: Vec::new(),
+            timezone: radar_core::AnalyticsTimezone::UtcPlus2,
             now_utc: now,
         })
         .unwrap();
@@ -462,6 +464,7 @@ fn analytics_granularity_thresholds_and_zero_fill_through_today() {
                 scope: AnalyticsScope::All,
                 profile_ids: Vec::new(),
                 platforms: Vec::new(),
+                timezone: radar_core::AnalyticsTimezone::UtcPlus2,
                 now_utc: base + Duration::days(days_later),
             })
             .unwrap();
@@ -582,4 +585,87 @@ fn schema_init_normalizes_timestamps_without_backfilling_null_posted_at() {
 
     // Reopen again stays completely idempotent.
     let _store2 = DesktopStore::open(&db_path).unwrap();
+}
+
+#[test]
+fn analytics_switches_between_fixed_utc2_and_africa_cairo_dst_buckets() {
+    use radar_core::AnalyticsTimezone;
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = DesktopStore::open(dir.path().join("desktop.db")).unwrap();
+
+    // During Egypt summer DST (July 2026: Africa/Cairo is UTC+3, fixed UTC+2 is UTC+2).
+    // 2026-07-14T21:30:00Z = 23:30 Jul 14 in UTC+2, vs 00:30 Jul 15 in Africa/Cairo!
+    let now = Utc.with_ymd_and_hms(2026, 7, 15, 12, 0, 0).unwrap();
+    let summer_boundary = Utc.with_ymd_and_hms(2026, 7, 14, 21, 30, 0).unwrap();
+    store
+        .insert_incoming_job(
+            &sample_job(Platform::Mostaql, "dst1", Some(summer_boundary), now),
+            JobSource::Server,
+            None,
+            &[],
+            NotificationState::NotMatched,
+        )
+        .unwrap();
+
+    let fixed_report = store
+        .query_analytics(&AnalyticsQuery {
+            range: AnalyticsTimeRange::Days7,
+            scope: AnalyticsScope::All,
+            profile_ids: Vec::new(),
+            platforms: Vec::new(),
+            timezone: AnalyticsTimezone::UtcPlus2,
+            now_utc: now,
+        })
+        .unwrap();
+    assert_eq!(fixed_report.posting_time.by_hour[23], 1);
+    assert_eq!(fixed_report.posting_time.by_hour[0], 0);
+    assert_eq!(fixed_report.updated_hm_utc2, "14:00");
+    assert_eq!(
+        fixed_report
+            .trend
+            .iter()
+            .find(|b| b.start_date == NaiveDate::from_ymd_opt(2026, 7, 14).unwrap())
+            .unwrap()
+            .total,
+        1
+    );
+
+    let cairo_report = store
+        .query_analytics(&AnalyticsQuery {
+            range: AnalyticsTimeRange::Days7,
+            scope: AnalyticsScope::All,
+            profile_ids: Vec::new(),
+            platforms: Vec::new(),
+            timezone: AnalyticsTimezone::AfricaCairo,
+            now_utc: now,
+        })
+        .unwrap();
+    assert_eq!(cairo_report.posting_time.by_hour[0], 1);
+    assert_eq!(cairo_report.posting_time.by_hour[23], 0);
+    assert_eq!(cairo_report.updated_hm_utc2, "15:00");
+    assert_eq!(
+        cairo_report
+            .trend
+            .iter()
+            .find(|b| b.start_date == NaiveDate::from_ymd_opt(2026, 7, 15).unwrap())
+            .unwrap()
+            .total,
+        1
+    );
+
+    // Egypt spring-forward gap around midnight (last Friday of April: 2026-04-24).
+    // Querying Cairo 7d across that transition must succeed cleanly without panicking.
+    let spring_now = Utc.with_ymd_and_hms(2026, 4, 24, 10, 0, 0).unwrap();
+    let spring_report = store
+        .query_analytics(&AnalyticsQuery {
+            range: AnalyticsTimeRange::Days7,
+            scope: AnalyticsScope::All,
+            profile_ids: Vec::new(),
+            platforms: Vec::new(),
+            timezone: AnalyticsTimezone::AfricaCairo,
+            now_utc: spring_now,
+        })
+        .unwrap();
+    assert_eq!(spring_report.trend.len(), 7);
 }

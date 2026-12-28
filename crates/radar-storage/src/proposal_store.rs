@@ -904,7 +904,8 @@ pub(crate) fn get_ai_settings_conn(conn: &Connection) -> Result<AiSettings, Stor
                 gemini_temperature, gemini_temperature_enabled, gemini_max_output_tokens,
                 gemini_max_tokens_enabled, gemini_privacy_confirmed, bridge_enabled,
                 bridge_port, bridge_pinned_origin, proposal_auto_sync_enabled,
-                proposal_auto_sync_interval_mins, proposal_post_prefill_delay_secs
+                proposal_auto_sync_interval_mins, proposal_post_prefill_delay_secs,
+                default_include_style_examples, close_cold_launched_tab
          FROM ai_settings WHERE id = 1",
         [],
         |r| {
@@ -955,6 +956,8 @@ pub(crate) fn get_ai_settings_conn(conn: &Connection) -> Result<AiSettings, Stor
                     u32::try_from(prefill_delay_raw)
                         .unwrap_or(DEFAULT_PROPOSAL_POST_PREFILL_DELAY_SECS),
                 ),
+                default_include_style_examples: r.get::<_, i64>(18)? != 0,
+                close_cold_launched_tab: r.get::<_, i64>(19)? != 0,
             })
         },
     )
@@ -1001,7 +1004,9 @@ pub(crate) fn update_ai_settings_conn(
             bridge_pinned_origin = ?15,
             proposal_auto_sync_enabled = ?16,
             proposal_auto_sync_interval_mins = ?17,
-            proposal_post_prefill_delay_secs = ?18
+            proposal_post_prefill_delay_secs = ?18,
+            default_include_style_examples = ?19,
+            close_cold_launched_tab = ?20
          WHERE id = 1",
         params![
             s.default_execution_mode.as_str(),
@@ -1022,6 +1027,8 @@ pub(crate) fn update_ai_settings_conn(
             s.proposal_auto_sync_enabled as i64,
             i64::from(interval_mins),
             i64::from(prefill_delay_secs),
+            s.default_include_style_examples as i64,
+            s.close_cold_launched_tab as i64,
         ],
     )?;
     Ok(())

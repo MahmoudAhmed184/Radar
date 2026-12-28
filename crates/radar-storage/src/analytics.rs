@@ -10,7 +10,9 @@ use crate::desktop_store::DesktopStore;
 use chrono::{
     DateTime, Datelike, Duration, FixedOffset, NaiveDate, NaiveTime, TimeZone, Timelike, Utc,
 };
+use radar_core::schedule::{cairo_local_components, resolve_cairo_local_datetime};
 use radar_core::text::normalize_text;
+pub use radar_core::{AnalyticsTimeRange, AnalyticsTimezone};
 use radar_core::{DesktopJob, FilterProfile, Platform, format_utc_secs};
 use rusqlite::types::Value;
 use rusqlite::{Connection, params};
@@ -27,9 +29,29 @@ pub fn analytics_tz_offset() -> FixedOffset {
 
 /// Formats a UTC instant as `HH:MM` in fixed `UTC+02:00`.
 pub fn format_hm_utc2(dt: DateTime<Utc>) -> String {
-    dt.with_timezone(&analytics_tz_offset())
-        .format("%H:%M")
-        .to_string()
+    format_hm_in_tz(dt, AnalyticsTimezone::UtcPlus2)
+}
+
+/// Formats a UTC instant as `HH:MM` in the selected [`AnalyticsTimezone`] (#95).
+pub fn format_hm_in_tz(dt: DateTime<Utc>, tz: AnalyticsTimezone) -> String {
+    let (_, hour, _) = local_components_in_tz(dt, tz);
+    format!("{hour:02}:{:02}", dt.minute())
+}
+
+/// Converts a UTC instant into `(local_date, hour_0_to_23, weekday_mon_0_to_sun_6)`
+/// using the selected [`AnalyticsTimezone`] (#95).
+pub fn local_components_in_tz(dt: DateTime<Utc>, tz: AnalyticsTimezone) -> (NaiveDate, u32, u32) {
+    match tz {
+        AnalyticsTimezone::UtcPlus2 => {
+            let local = dt.with_timezone(&analytics_tz_offset());
+            (
+                local.date_naive(),
+                local.hour(),
+                local.weekday().num_days_from_monday(),
+            )
+        }
+        AnalyticsTimezone::AfricaCairo => cairo_local_components(dt),
+    }
 }
 
 /// Fixed USD budget bucket labels (7 half-open intervals).
@@ -42,43 +64,6 @@ pub const BUDGET_BUCKET_LABELS: [&str; 7] = [
     "$1k–$2.5k",
     "$2.5k+",
 ];
-
-/// Time range presets shown in the sticky Analytics filter bar.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum AnalyticsTimeRange {
-    Days7,
-    #[default]
-    Days30,
-    Days90,
-    All,
-}
-
-impl AnalyticsTimeRange {
-    pub const ALL: [AnalyticsTimeRange; 4] = [
-        AnalyticsTimeRange::Days7,
-        AnalyticsTimeRange::Days30,
-        AnalyticsTimeRange::Days90,
-        AnalyticsTimeRange::All,
-    ];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            AnalyticsTimeRange::Days7 => "7d",
-            AnalyticsTimeRange::Days30 => "30d",
-            AnalyticsTimeRange::Days90 => "90d",
-            AnalyticsTimeRange::All => "All",
-        }
-    }
-
-    pub fn span_days(self) -> Option<i64> {
-        match self {
-            AnalyticsTimeRange::Days7 => Some(7),
-            AnalyticsTimeRange::Days30 => Some(30),
-            AnalyticsTimeRange::Days90 => Some(90),
-            AnalyticsTimeRange::All => None,
-        }
-    }
-}
 
 /// Scope toggle between all stored jobs and jobs matching active filter profiles.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -140,6 +125,7 @@ pub struct AnalyticsQuery {
     pub profile_ids: Vec<i64>,
     /// Selected platforms (empty = all platforms).
     pub platforms: Vec<Platform>,
+    pub timezone: AnalyticsTimezone,
     pub now_utc: DateTime<Utc>,
 }
 
@@ -150,6 +136,7 @@ impl AnalyticsQuery {
             scope: AnalyticsScope::default(),
             profile_ids: Vec::new(),
             platforms: Vec::new(),
+            timezone: AnalyticsTimezone::default(),
             now_utc,
         }
     }
@@ -305,14 +292,20 @@ fn platform_index(p: Platform) -> usize {
     }
 }
 
-fn utc2_date_start_utc(date: NaiveDate) -> DateTime<Utc> {
-    let offset = analytics_tz_offset();
-    let naive = date.and_time(NaiveTime::MIN);
-    offset
-        .from_local_datetime(&naive)
-        .earliest()
-        .expect("fixed offset is unambiguous")
-        .with_timezone(&Utc)
+fn date_start_utc(date: NaiveDate, tz: AnalyticsTimezone) -> DateTime<Utc> {
+    match tz {
+        AnalyticsTimezone::UtcPlus2 => {
+            let offset = analytics_tz_offset();
+            let naive = date.and_time(NaiveTime::MIN);
+            offset
+                .from_local_datetime(&naive)
+                .earliest()
+                .expect("fixed offset is unambiguous")
+                .with_timezone(&Utc)
+        }
+        AnalyticsTimezone::AfricaCairo => resolve_cairo_local_datetime(date, NaiveTime::MIN)
+            .unwrap_or_else(|| date_start_utc(date, AnalyticsTimezone::UtcPlus2)),
+    }
 }
 
 fn monday_of_week(date: NaiveDate) -> NaiveDate {
@@ -499,16 +492,15 @@ fn build_filter_clauses(
         }
     };
     let effective_expr = format!("COALESCE({}, {})", col("posted_at"), col("scraped_at"));
-    let offset = analytics_tz_offset();
-    let today_utc2 = query.now_utc.with_timezone(&offset).date_naive();
+    let today_local = local_components_in_tz(query.now_utc, query.timezone).0;
 
     let mut clauses = Vec::new();
     let mut binds: Vec<Value> = Vec::new();
 
     if let Some(days) = query.range.span_days() {
-        let start_date = today_utc2 - Duration::days(days - 1);
-        let start_utc = utc2_date_start_utc(start_date);
-        let end_exclusive_utc = utc2_date_start_utc(today_utc2 + Duration::days(1));
+        let start_date = today_local - Duration::days(days - 1);
+        let start_utc = date_start_utc(start_date, query.timezone);
+        let end_exclusive_utc = date_start_utc(today_local + Duration::days(1), query.timezone);
         clauses.push(format!("{effective_expr} >= ?"));
         binds.push(Value::Text(format_utc_secs(start_utc)));
         clauses.push(format!("{effective_expr} < ?"));
@@ -557,8 +549,7 @@ pub(crate) fn query_analytics_conn(
     conn: &Connection,
     query: &AnalyticsQuery,
 ) -> Result<AnalyticsReport, StorageError> {
-    let offset = analytics_tz_offset();
-    let today_utc2 = query.now_utc.with_timezone(&offset).date_naive();
+    let today_utc2 = local_components_in_tz(query.now_utc, query.timezone).0;
 
     // 1. Validate requested profile against currently enabled profiles.
     let enabled_profile_ids: HashSet<i64> = {
@@ -640,10 +631,9 @@ pub(crate) fn query_analytics_conn(
             platform_counts[platform_index(platform)] += 1;
 
             if let Some(utc_dt) = parse_effective_utc(ts_raw) {
-                let local = utc_dt.with_timezone(&offset);
-                let date = local.date_naive();
-                posting_time.by_hour[local.hour() as usize] += 1;
-                posting_time.by_weekday[local.weekday().num_days_from_monday() as usize] += 1;
+                let (date, hour, weekday) = local_components_in_tz(utc_dt, query.timezone);
+                posting_time.by_hour[hour as usize] += 1;
+                posting_time.by_weekday[weekday as usize] += 1;
                 if oldest_date.is_none_or(|cur| date < cur) {
                     oldest_date = Some(date);
                 }
@@ -954,7 +944,7 @@ pub(crate) fn query_analytics_conn(
     Ok(AnalyticsReport {
         query: effective_query,
         generated_at_utc: query.now_utc,
-        updated_hm_utc2: format_hm_utc2(query.now_utc),
+        updated_hm_utc2: format_hm_in_tz(query.now_utc, query.timezone),
         granularity,
         kpi,
         trend,

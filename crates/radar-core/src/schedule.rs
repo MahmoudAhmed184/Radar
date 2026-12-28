@@ -1,6 +1,6 @@
 use chrono::{
-    DateTime, Duration as ChronoDuration, MappedLocalTime, NaiveDate, NaiveTime, TimeZone,
-    Timelike, Utc,
+    DateTime, Datelike, Duration as ChronoDuration, MappedLocalTime, NaiveDate, NaiveTime,
+    TimeZone, Timelike, Utc,
 };
 use chrono_tz::Africa::Cairo;
 use rand::RngExt;
@@ -153,6 +153,16 @@ pub fn compute_backoff(consecutive_failures: u32, retry_after_secs: Option<u64>)
 /// fall-back days) without `.unwrap()` or `.single()`.
 pub fn cairo_calendar_day(now_utc: DateTime<Utc>) -> NaiveDate {
     now_utc.with_timezone(&Cairo).date_naive()
+}
+
+/// Returns `(local_date, hour_0_to_23, weekday_mon_0_to_sun_6)` in DST-aware `Africa/Cairo`.
+pub fn cairo_local_components(dt: DateTime<Utc>) -> (NaiveDate, u32, u32) {
+    let local = dt.with_timezone(&Cairo);
+    (
+        local.date_naive(),
+        local.hour(),
+        local.weekday().num_days_from_monday(),
+    )
 }
 
 /// Returns `(day_start_utc, next_day_start_utc)` for `now_utc`'s `Africa/Cairo` calendar date.

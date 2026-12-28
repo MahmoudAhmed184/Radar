@@ -1,10 +1,11 @@
 use crate::{StorageError, ensure_column, fmt_dt, open_wal_connection};
 use chrono::{DateTime, Utc};
 use radar_core::{
-    CoverageWarning, DetailFetchMeta, DetailFetchStatus, HealthStatus, JobDetailData, Platform,
-    PlatformHealth, ProjectStatus, ProjectType, RenewalPeriod, ScrapedJob, ScraperStore,
-    ServerConfig, ServerHealthSnapshot, ServerJob, format_utc_secs, merge_detail_non_destructive,
-    truncate_utc_secs,
+    CoverageWarning, DEFAULT_TRACKED_EVENT_RETENTION_DAYS, DetailFetchMeta, DetailFetchStatus,
+    HealthStatus, JobDetailData, Platform, PlatformHealth, ProjectStatus, ProjectType,
+    RenewalPeriod, ScrapedJob, ScraperStore, ServerConfig, ServerHealthSnapshot, ServerJob,
+    clamp_tracked_event_retention_days, format_utc_secs, merge_detail_non_destructive,
+    truncate_utc_secs, validate_tracked_event_retention_days,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use std::path::{Path, PathBuf};
@@ -270,6 +271,17 @@ impl ServerStore {
         get_config_conn(&conn)
     }
 
+    pub fn update_retention_days(&self, days: u32) -> Result<ServerConfig, StorageError> {
+        let validated =
+            validate_tracked_event_retention_days(days).map_err(StorageError::Validation)?;
+        let conn = self.conn.lock().expect("server db mutex poisoned");
+        conn.execute(
+            "UPDATE server_config SET tracked_event_retention_days = ?1 WHERE id = 1",
+            params![i64::from(validated)],
+        )?;
+        get_config_conn(&conn)
+    }
+
     pub fn set_platform_enabled(
         &self,
         platform: Platform,
@@ -371,7 +383,8 @@ fn total_jobs_conn(conn: &Connection) -> Result<u64, StorageError> {
 
 fn get_config_conn(conn: &Connection) -> Result<ServerConfig, StorageError> {
     let mut stmt = conn.prepare_cached(
-        "SELECT window_start_eet, window_end_eet, global_paused, enabled_platforms_json
+        "SELECT window_start_eet, window_end_eet, global_paused, enabled_platforms_json,
+                tracked_event_retention_days
          FROM server_config WHERE id = 1",
     )?;
     stmt.query_row([], |r| {
@@ -379,13 +392,18 @@ fn get_config_conn(conn: &Connection) -> Result<ServerConfig, StorageError> {
         let end: String = r.get(1)?;
         let paused: i64 = r.get(2)?;
         let enabled_json: String = r.get(3)?;
+        let retention_days_raw: i64 = r.get(4)?;
         let enabled_platforms: Vec<Platform> =
             serde_json::from_str(&enabled_json).unwrap_or_else(|_| Platform::ALL.to_vec());
+        let tracked_event_retention_days = clamp_tracked_event_retention_days(
+            u32::try_from(retention_days_raw).unwrap_or(DEFAULT_TRACKED_EVENT_RETENTION_DAYS),
+        );
         Ok(ServerConfig {
             window_start_eet: start,
             window_end_eet: end,
             global_paused: paused != 0,
             enabled_platforms,
+            tracked_event_retention_days,
         })
     })
     .map_err(StorageError::from)
@@ -655,6 +673,25 @@ fn migrate_server_store(conn: &mut Connection) -> Result<(), StorageError> {
     if version < 6 {
         migrate_v5_to_v6(conn)?;
     }
+    let version: i64 = conn.query_row("PRAGMA user_version;", [], |r| r.get(0))?;
+    if version < 7 {
+        migrate_v6_to_v7(conn)?;
+    }
+    Ok(())
+}
+
+/// Additive transactional migration `v6 -> v7` (#95).
+/// Adds configurable `tracked_event_retention_days` (default `90`) on `server_config`.
+fn migrate_v6_to_v7(conn: &mut Connection) -> Result<(), StorageError> {
+    let tx = conn.transaction()?;
+    ensure_column(
+        &tx,
+        "server_config",
+        "tracked_event_retention_days",
+        "ALTER TABLE server_config ADD COLUMN tracked_event_retention_days INTEGER NOT NULL DEFAULT 90",
+    )?;
+    tx.pragma_update(None, "user_version", 7_i64)?;
+    tx.commit()?;
     Ok(())
 }
 

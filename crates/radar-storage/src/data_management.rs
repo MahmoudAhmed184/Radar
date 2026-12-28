@@ -12,9 +12,10 @@ use radar_core::{
     MAX_SETTINGS_IMPORT_BYTES, PERSONA_MAX_COUNT, Platform, PlatformPreferenceExport,
     PrefillPricingConfig, ProxyMode, SETTINGS_EXPORT_SCHEMA_VERSION, SettingsExport,
     SettingsImportMode, SettingsImportPreview, SettingsImportResult, clamp_moli_timeouts,
-    format_utc_secs, strip_proxy_credentials, truncate_utc_secs, validate_hhmm_pair,
-    validate_notification_batch_threshold, validate_persona_export,
+    format_utc_secs, strip_proxy_credentials, truncate_utc_secs, validate_cleanup_cutoff_days,
+    validate_hhmm_pair, validate_notification_batch_threshold, validate_persona_export,
     validate_proposal_auto_sync_settings, validate_proxy_url,
+    validate_tracked_event_retention_days, validate_ui_zoom,
 };
 use rusqlite::{Connection, params};
 use std::collections::HashSet;
@@ -113,6 +114,11 @@ fn validate_settings_export(export: &SettingsExport) -> Result<(), StorageError>
         export.proposal_post_prefill_delay_secs,
     )
     .map_err(StorageError::SettingsImport)?;
+    validate_ui_zoom(export.ui_zoom).map_err(StorageError::SettingsImport)?;
+    validate_cleanup_cutoff_days(export.cleanup_cutoff_days)
+        .map_err(StorageError::SettingsImport)?;
+    validate_tracked_event_retention_days(export.tracked_event_retention_days)
+        .map_err(StorageError::SettingsImport)?;
     Ok(())
 }
 
@@ -732,6 +738,17 @@ impl DesktopStore {
             proposal_auto_sync_enabled: ai_settings.proposal_auto_sync_enabled,
             proposal_auto_sync_interval_mins: ai_settings.proposal_auto_sync_interval_mins,
             proposal_post_prefill_delay_secs: ai_settings.proposal_post_prefill_delay_secs,
+            ui_zoom: sync.ui_zoom,
+            start_minimized: sync.start_minimized,
+            inbox_auto_mark_read: sync.inbox_auto_mark_read,
+            inbox_show_deferred_banner: sync.inbox_show_deferred_banner,
+            analytics_timezone: sync.analytics_timezone,
+            analytics_time_range: sync.analytics_time_range,
+            default_include_style_examples: ai_settings.default_include_style_examples,
+            close_cold_launched_tab: ai_settings.close_cold_launched_tab,
+            cleanup_cutoff_days: sync.cleanup_cutoff_days,
+            history_auto_prune_schedule: sync.history_auto_prune_schedule,
+            tracked_event_retention_days: sync.tracked_event_retention_days,
         })
     }
 
@@ -797,7 +814,7 @@ impl DesktopStore {
             }
         }
 
-        // Update only included scalar preferences (never `server_base_url`, `moli_path`, or secrets).
+        // Update only included scalar preferences (never `server_base_url`, `moli_path`, `preferred_browser`, or secrets).
         let (moli_readiness_secs, moli_process_secs) = clamp_moli_timeouts(
             export.moli_readiness_timeout_secs,
             export.moli_process_timeout_secs,
@@ -828,7 +845,16 @@ impl DesktopStore {
                  tray_unread_badge_enabled = ?13,
                  notification_batch_threshold = ?14,
                  notification_click_action = ?15,
-                 mute_low_quality_alerts = ?16
+                 mute_low_quality_alerts = ?16,
+                 ui_zoom = ?17,
+                 start_minimized = ?18,
+                 inbox_auto_mark_read = ?19,
+                 inbox_show_deferred_banner = ?20,
+                 analytics_timezone = ?21,
+                 analytics_time_range = ?22,
+                 cleanup_cutoff_days = ?23,
+                 history_auto_prune_schedule = ?24,
+                 tracked_event_retention_days = ?25
              WHERE id = 1",
             params![
                 export.theme_mode.as_str(),
@@ -847,18 +873,31 @@ impl DesktopStore {
                 i64::from(export.notification_batch_threshold),
                 export.notification_click_action.as_str(),
                 export.mute_low_quality_alerts as i64,
+                f64::from(export.ui_zoom),
+                export.start_minimized as i64,
+                export.inbox_auto_mark_read as i64,
+                export.inbox_show_deferred_banner as i64,
+                export.analytics_timezone.as_str(),
+                export.analytics_time_range.as_str(),
+                i64::from(export.cleanup_cutoff_days),
+                export.history_auto_prune_schedule.as_str(),
+                i64::from(export.tracked_event_retention_days),
             ],
         )?;
         tx.execute(
             "UPDATE ai_settings
              SET proposal_auto_sync_enabled = ?1,
                  proposal_auto_sync_interval_mins = ?2,
-                 proposal_post_prefill_delay_secs = ?3
+                 proposal_post_prefill_delay_secs = ?3,
+                 default_include_style_examples = ?4,
+                 close_cold_launched_tab = ?5
              WHERE id = 1",
             params![
                 export.proposal_auto_sync_enabled as i64,
                 i64::from(export.proposal_auto_sync_interval_mins),
                 i64::from(export.proposal_post_prefill_delay_secs),
+                export.default_include_style_examples as i64,
+                export.close_cold_launched_tab as i64,
             ],
         )?;
         tx.execute(

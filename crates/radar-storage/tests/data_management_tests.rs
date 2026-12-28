@@ -925,3 +925,150 @@ fn settings_export_round_trips_notification_and_auto_sync_and_accepts_legacy_v1(
         );
     }
 }
+
+#[test]
+fn v31_to_v32_migration_and_issue_95_export_round_trip_omit_preferred_browser() {
+    use radar_core::{AnalyticsTimeRange, AnalyticsTimezone, HistoryAutoPruneSchedule};
+
+    let dir = tempdir().unwrap();
+    let src_path = dir.path().join("src.db");
+    let dst_path = dir.path().join("dst.db");
+    let srv_path = dir.path().join("server.db");
+
+    // 1. ServerStore v6 -> v7 adds tracked_event_retention_days = 90 and validates bounds.
+    let srv = radar_storage::ServerStore::open(&srv_path).unwrap();
+    assert_eq!(srv.user_version().unwrap(), 7);
+    assert_eq!(srv.get_config().unwrap().tracked_event_retention_days, 90);
+    assert_eq!(
+        srv.update_retention_days(45)
+            .unwrap()
+            .tracked_event_retention_days,
+        45
+    );
+    assert!(srv.update_retention_days(0).is_err());
+
+    // 2. DesktopStore v31 -> v32 upgrade preserves defaults cleanly.
+    {
+        let _seed = DesktopStore::open(&src_path).unwrap();
+        let conn = Connection::open(&src_path).unwrap();
+        for col in [
+            "ui_zoom",
+            "start_minimized",
+            "preferred_browser",
+            "inbox_auto_mark_read",
+            "inbox_show_deferred_banner",
+            "analytics_timezone",
+            "analytics_time_range",
+            "cleanup_cutoff_days",
+            "history_auto_prune_schedule",
+            "last_history_prune_at",
+            "tracked_event_retention_days",
+        ] {
+            conn.execute(&format!("ALTER TABLE sync_state DROP COLUMN {col}"), [])
+                .unwrap();
+        }
+        for col in ["default_include_style_examples", "close_cold_launched_tab"] {
+            conn.execute(&format!("ALTER TABLE ai_settings DROP COLUMN {col}"), [])
+                .unwrap();
+        }
+        conn.pragma_update(None, "user_version", 31_i64).unwrap();
+    }
+
+    let src = DesktopStore::open(&src_path).unwrap();
+    let ver: i64 = Connection::open(&src_path)
+        .unwrap()
+        .query_row("PRAGMA user_version;", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(ver, 32);
+
+    let sync_def = src.get_sync_state().unwrap();
+    assert!((sync_def.ui_zoom - 1.25).abs() < f32::EPSILON);
+    assert!(!sync_def.start_minimized);
+    assert_eq!(sync_def.preferred_browser, "");
+    assert!(sync_def.inbox_auto_mark_read);
+    assert!(sync_def.inbox_show_deferred_banner);
+    assert_eq!(sync_def.analytics_timezone, AnalyticsTimezone::UtcPlus2);
+    assert_eq!(sync_def.analytics_time_range, AnalyticsTimeRange::Days30);
+    assert_eq!(sync_def.cleanup_cutoff_days, 90);
+    assert_eq!(
+        sync_def.history_auto_prune_schedule,
+        HistoryAutoPruneSchedule::Off
+    );
+    assert_eq!(sync_def.tracked_event_retention_days, 90);
+    let ai_def = src.get_ai_settings().unwrap();
+    assert!(!ai_def.default_include_style_examples);
+    assert!(ai_def.close_cold_launched_tab);
+
+    // 3. Customize every new field + machine-local preferred_browser; verify export omits browser.
+    src.set_ui_zoom(1.5).unwrap();
+    src.set_start_minimized(true).unwrap();
+    src.set_preferred_browser("/opt/custom/my-browser").unwrap();
+    src.set_inbox_auto_mark_read(false).unwrap();
+    src.set_inbox_show_deferred_banner(false).unwrap();
+    src.set_analytics_timezone(AnalyticsTimezone::AfricaCairo)
+        .unwrap();
+    src.set_analytics_time_range(AnalyticsTimeRange::Days90)
+        .unwrap();
+    src.set_cleanup_cutoff_days(42).unwrap();
+    src.set_history_auto_prune_schedule(HistoryAutoPruneSchedule::Weekly)
+        .unwrap();
+    src.set_tracked_event_retention_days(120).unwrap();
+    let mut ai = src.get_ai_settings().unwrap();
+    ai.default_include_style_examples = true;
+    ai.close_cold_launched_tab = false;
+    src.update_ai_settings(&ai).unwrap();
+
+    let json = src.export_settings_json().unwrap();
+    assert!(
+        !json.contains("preferred_browser") && !json.contains("/opt/custom/my-browser"),
+        "machine-local preferred_browser must be omitted from SettingsExport"
+    );
+
+    let dst = DesktopStore::open(&dst_path).unwrap();
+    dst.set_preferred_browser("/usr/bin/firefox").unwrap();
+    let parsed = parse_settings_import_json(json.as_bytes()).unwrap();
+    dst.import_settings(&parsed, SettingsImportMode::Replace)
+        .unwrap();
+
+    let imported_sync = dst.get_sync_state().unwrap();
+    assert!((imported_sync.ui_zoom - 1.5).abs() < f32::EPSILON);
+    assert!(imported_sync.start_minimized);
+    assert_eq!(
+        imported_sync.preferred_browser, "/usr/bin/firefox",
+        "import must preserve local preferred_browser"
+    );
+    assert!(!imported_sync.inbox_auto_mark_read);
+    assert!(!imported_sync.inbox_show_deferred_banner);
+    assert_eq!(
+        imported_sync.analytics_timezone,
+        AnalyticsTimezone::AfricaCairo
+    );
+    assert_eq!(
+        imported_sync.analytics_time_range,
+        AnalyticsTimeRange::Days90
+    );
+    assert_eq!(imported_sync.cleanup_cutoff_days, 42);
+    assert_eq!(
+        imported_sync.history_auto_prune_schedule,
+        HistoryAutoPruneSchedule::Weekly
+    );
+    assert_eq!(imported_sync.tracked_event_retention_days, 120);
+    let imported_ai = dst.get_ai_settings().unwrap();
+    assert!(imported_ai.default_include_style_examples);
+    assert!(!imported_ai.close_cold_launched_tab);
+
+    // 4. Out-of-range crafted imports fail validation.
+    for (field, val) in [
+        ("ui_zoom", serde_json::json!(0.5)),
+        ("ui_zoom", serde_json::json!(2.5)),
+        ("cleanup_cutoff_days", serde_json::json!(0)),
+        ("tracked_event_retention_days", serde_json::json!(0)),
+    ] {
+        let mut tampered: serde_json::Value = serde_json::from_str(&json).unwrap();
+        tampered[field] = val;
+        assert!(
+            parse_settings_import_json(&serde_json::to_vec(&tampered).unwrap()).is_err(),
+            "expected validation error for {field}"
+        );
+    }
+}
