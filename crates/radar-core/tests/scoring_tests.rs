@@ -1,16 +1,18 @@
 use chrono::{DateTime, Duration, TimeZone, Utc};
 use radar_core::{
     ApplyDecisionKind, ApplyDecisionRecord, ApplyPolicy, BoxFuture, ClientMetrics,
-    ClientProfileCacheStatus, ClientProfileParser, DefaultTemplate, DraftStatus, FreelancerPersona,
-    FreelancerProfile, GeminiLlmClient, HttpRequest, HttpResponse, HttpTransport, LinterFlag,
-    LlmClient, MetricValue, PersonaLanguage, Platform, ProposalDraft, ProposalOrigin,
-    ProposalOutcome, ProposalRecord, ProposalStatus, ProposalSyncAuthStatus, ProposalSyncState,
-    ScoreLlmRequest, ScoreSubScores, ScrapedJob, Stage1Context, Stage1GateFailure,
-    StyleExampleSource, ThinkingLevel, TransportError, build_stage2b_draft_prompt,
-    cairo_day_bounds_utc, count_timestamps_in_cairo_day, evaluate_stage1_gates,
-    fetch_lazy_client_profile, lazy_client_profile_url, lint_proposal_draft,
+    ClientProfileCacheStatus, ClientProfileParser, DefaultTemplate, DetailFetchStatus,
+    DraftLlmRequest, DraftStatus, FreelancerPersona, FreelancerProfile, GeminiLlmClient,
+    HttpRequest, HttpResponse, HttpTransport, LinterFlag, LlmClient, MetricValue, PersonaLanguage,
+    Platform, ProjectType, ProposalDraft, ProposalOrigin, ProposalOutcome, ProposalRecord,
+    ProposalStatus, ProposalSyncAuthStatus, ProposalSyncState, RECURRING_CONTRACT_GUIDANCE,
+    RenewalPeriod, STAGE2A_DESCRIPTION_MAX_CHARS, STAGE2A_MAX_OUTPUT_TOKENS, ScoreLlmRequest,
+    ScoreSubScores, ScrapedJob, Stage1Context, Stage1GateFailure, StyleExampleSource,
+    ThinkingLevel, TransportError, build_stage2a_scoring_prompt, build_stage2b_draft_prompt,
+    cairo_day_bounds_utc, compute_job_content_hash, count_timestamps_in_cairo_day,
+    evaluate_stage1_gates, fetch_lazy_client_profile, lazy_client_profile_url, lint_proposal_draft,
     parse_and_validate_score_response, parser_for, rank_drafts_for_review,
-    redact_and_bound_excerpt, resolve_final_decision, rolling_30d_bid_usage,
+    redact_and_bound_excerpt, render_prompt, resolve_final_decision, rolling_30d_bid_usage,
     select_scoring_style_examples, validate_bid_and_duration,
 };
 use std::collections::BTreeMap;
@@ -599,6 +601,8 @@ fn bid_validation_mostaql_floor_linter_redaction_and_queue_ranking() {
         suggested_bid: None,
         suggested_days: None,
         model_name: None,
+        job_content_hash: None,
+        thinking_level: None,
         evaluated_at: now,
     };
     decisions.insert(20, mk_dec(20, 85, ApplyDecisionKind::Review));
@@ -773,4 +777,312 @@ async fn lazy_profile_fetch_hook_ttls_and_gemini_single_call_no_retry() {
     let (used, next_slot) = rolling_30d_bid_usage(&[p_in, p_old], Platform::Mostaql, now);
     assert_eq!(used, 1);
     assert_eq!(next_slot, Some(now + Duration::days(20)));
+}
+
+struct CapturingTransport {
+    requests: Mutex<Vec<HttpRequest>>,
+    body: String,
+}
+
+impl HttpTransport for CapturingTransport {
+    fn get(&self, req: HttpRequest) -> BoxFuture<'_, Result<HttpResponse, TransportError>> {
+        self.requests.lock().unwrap().push(req);
+        let body = self.body.clone();
+        Box::pin(async move {
+            Ok(HttpResponse {
+                status: 200,
+                url: "https://proxy.example/ok".into(),
+                headers: BTreeMap::new(),
+                body,
+            })
+        })
+    }
+
+    fn post(&self, req: HttpRequest) -> BoxFuture<'_, Result<HttpResponse, TransportError>> {
+        self.requests.lock().unwrap().push(req);
+        let body = self.body.clone();
+        Box::pin(async move {
+            Ok(HttpResponse {
+                status: 200,
+                url: "https://proxy.example/ok".into(),
+                headers: BTreeMap::new(),
+                body,
+            })
+        })
+    }
+}
+
+#[tokio::test]
+async fn gemini_llm_client_forwards_custom_base_url_and_caps_stage2a_tokens() {
+    let transport = CapturingTransport {
+        requests: Mutex::new(Vec::new()),
+        body: r#"{"candidates":[{"content":{"parts":[{"text":"ok"}]},"finishReason":"STOP"}]}"#
+            .into(),
+    };
+    let client = GeminiLlmClient::new(&transport, "sk-test")
+        .with_base_url(Some("https://gemini-proxy.example.com/v1beta/".into()));
+
+    let _ = client
+        .score_job(&ScoreLlmRequest {
+            model_id: "gemini-helium".into(),
+            system_prompt: "sys".into(),
+            user_prompt: "usr".into(),
+            thinking_level: ThinkingLevel::Low,
+            max_output_tokens: 8192,
+        })
+        .await
+        .unwrap();
+    let _ = client
+        .draft_proposal(&DraftLlmRequest {
+            model_id: "gemini-helium".into(),
+            system_prompt: "sys".into(),
+            user_prompt: "usr".into(),
+            thinking_level: ThinkingLevel::Medium,
+            temperature: Some(0.5),
+            max_output_tokens: Some(4096),
+        })
+        .await
+        .unwrap();
+
+    let reqs = transport.requests.lock().unwrap();
+    assert_eq!(reqs.len(), 2);
+    assert_eq!(
+        reqs[0].url,
+        "https://gemini-proxy.example.com/v1beta/models/gemini-helium:generateContent"
+    );
+    assert_eq!(
+        reqs[1].url,
+        "https://gemini-proxy.example.com/v1beta/models/gemini-helium:generateContent"
+    );
+    let score_body: serde_json::Value =
+        serde_json::from_str(reqs[0].body.as_deref().unwrap()).unwrap();
+    assert_eq!(
+        score_body["generationConfig"]["maxOutputTokens"],
+        serde_json::json!(STAGE2A_MAX_OUTPUT_TOKENS)
+    );
+    let draft_body: serde_json::Value =
+        serde_json::from_str(reqs[1].body.as_deref().unwrap()).unwrap();
+    assert_eq!(
+        draft_body["generationConfig"]["maxOutputTokens"],
+        serde_json::json!(4096)
+    );
+}
+
+#[test]
+fn stage1_gates_enforce_language_days_skills_and_platform_aware_guardrails() {
+    let now = utc(2026, 12, 25, 12, 0, 0);
+    let policy = ApplyPolicy::default();
+    assert!(policy.enforce_account_guardrails);
+
+    let mut profile = FreelancerProfile {
+        preferred_languages: vec!["en".into()],
+        min_delivery_days: Some(5),
+        max_delivery_days: Some(30),
+        target_skills: vec!["Rust".into(), "Go".into()],
+        ..FreelancerProfile::default()
+    };
+
+    let mut job = sample_job(Platform::Mostaql, None);
+    job.title = "بناء موقع ووردبريس بسيط".into();
+    job.description = "نحتاج مطور عربي لتجهيز موقع شركة كامل".into();
+    job.duration_days = Some(2);
+    job.skills = vec!["PHP".into(), "HTML".into()];
+
+    let ctx_no_sync = Stage1Context {
+        now,
+        platform_enabled: true,
+        sync_state: None,
+        cairo_day_actions_count: 0,
+        last_action_at: None,
+        enforce_account_guardrails: true,
+    };
+    let res = evaluate_stage1_gates(&job, None, &profile, &policy, &ctx_no_sync);
+    assert!(!res.passed);
+    assert!(res.failures.iter().any(|f| matches!(
+        f,
+        Stage1GateFailure::PreferredLanguageMismatch { detected, .. } if detected == "ar"
+    )));
+    assert!(res.failures.iter().any(|f| matches!(
+        f,
+        Stage1GateFailure::DeliveryDaysBelowMin {
+            job_days: 2,
+            min_days: 5
+        }
+    )));
+    assert!(
+        res.failures
+            .iter()
+            .any(|f| matches!(f, Stage1GateFailure::NoTargetSkillOverlap { .. }))
+    );
+    assert!(
+        res.failures
+            .iter()
+            .any(|f| matches!(f, Stage1GateFailure::CreditBalanceMissing))
+    );
+
+    // Above max_delivery_days and empty-skills token boundary ("good" must NOT match "go").
+    job.title = "Build a good dashboard".into();
+    job.description = "Need a good UI designer".into();
+    job.duration_days = Some(45);
+    job.skills = vec![];
+    profile.preferred_languages = vec!["en".into()];
+    let res_hi = evaluate_stage1_gates(&job, None, &profile, &policy, &ctx_no_sync);
+    assert!(res_hi.failures.iter().any(|f| matches!(
+        f,
+        Stage1GateFailure::DeliveryDaysAboveMax {
+            job_days: 45,
+            max_days: 30
+        }
+    )));
+    assert!(
+        res_hi
+            .failures
+            .iter()
+            .any(|f| matches!(f, Stage1GateFailure::NoTargetSkillOverlap { .. }))
+    );
+
+    // Platform-aware credit floor: Khamsat/Nafezly ignore credit_floor & missing credit balance
+    // while still enforcing active-project caps when synced.
+    let khamsat_job = sample_job(Platform::Khamsat, None);
+    let clean_profile = FreelancerProfile::default();
+    let res_kh_none =
+        evaluate_stage1_gates(&khamsat_job, None, &clean_profile, &policy, &ctx_no_sync);
+    assert!(
+        res_kh_none.passed,
+        "unexpected failures: {:?}",
+        res_kh_none.failures
+    );
+
+    let low_active_sync = ProposalSyncState {
+        platform: Platform::Nafezly,
+        auth_status: ProposalSyncAuthStatus::Ok,
+        last_attempted_at: Some(now),
+        last_synced_at: Some(now),
+        last_error: None,
+        available_bids: Some(0),        // should be ignored on Nafezly
+        active_projects_count: Some(3), // should trigger cap hit!
+        total_bids_count: None,
+        waiting_bids_count: None,
+        max_bids_limit: None,
+        active_projects_is_manual: false,
+        quota_fetched_at: Some(now),
+        quota_warning: None,
+    };
+    let nafezly_job = sample_job(Platform::Nafezly, None);
+    let ctx_naf = Stage1Context {
+        sync_state: Some(&low_active_sync),
+        ..ctx_no_sync.clone()
+    };
+    let res_naf = evaluate_stage1_gates(&nafezly_job, None, &clean_profile, &policy, &ctx_naf);
+    assert!(!res_naf.passed);
+    assert!(
+        !res_naf
+            .failures
+            .iter()
+            .any(|f| matches!(f, Stage1GateFailure::CreditFloorReached { .. }))
+    );
+    assert!(res_naf.failures.iter().any(|f| matches!(
+        f,
+        Stage1GateFailure::ActiveProjectsCapReached {
+            active: 3,
+            limit: 3
+        }
+    )));
+
+    // Kafiil DOES enforce credit_floor (bid-quota platform).
+    let kafiil_job = sample_job(Platform::Kafiil, None);
+    let kafiil_sync = ProposalSyncState {
+        platform: Platform::Kafiil,
+        available_bids: Some(2),
+        active_projects_count: Some(0),
+        ..low_active_sync
+    };
+    let ctx_kaf = Stage1Context {
+        sync_state: Some(&kafiil_sync),
+        ..ctx_no_sync
+    };
+    let res_kaf = evaluate_stage1_gates(&kafiil_job, None, &clean_profile, &policy, &ctx_kaf);
+    assert!(res_kaf.failures.iter().any(|f| matches!(
+        f,
+        Stage1GateFailure::CreditFloorReached {
+            available: 2,
+            floor: 5
+        }
+    )));
+}
+
+#[test]
+fn job_content_hash_is_deterministic_and_sensitive_to_scoring_fields() {
+    let mut job = sample_job(Platform::Mostaql, None);
+    job.skills = vec!["SQLite".into(), "Rust".into()];
+    let h1 = compute_job_content_hash(&job, None, DetailFetchStatus::Deferred);
+    let mut reordered = job.clone();
+    reordered.skills = vec!["Rust".into(), "SQLite".into()];
+    assert_eq!(
+        h1,
+        compute_job_content_hash(&reordered, None, DetailFetchStatus::Deferred)
+    );
+    assert_ne!(
+        h1,
+        compute_job_content_hash(&job, None, DetailFetchStatus::Ready)
+    );
+
+    let mut diff_title = job.clone();
+    diff_title.title = "Different Title".into();
+    assert_ne!(
+        h1,
+        compute_job_content_hash(&diff_title, None, DetailFetchStatus::Deferred)
+    );
+
+    let mut diff_budget = job.clone();
+    diff_budget.budget_max = Some(999.0);
+    assert_ne!(
+        h1,
+        compute_job_content_hash(&diff_budget, None, DetailFetchStatus::Deferred)
+    );
+
+    let mut diff_dur = job.clone();
+    diff_dur.duration_days = Some(21);
+    assert_ne!(
+        h1,
+        compute_job_content_hash(&diff_dur, None, DetailFetchStatus::Deferred)
+    );
+
+    let m = ClientMetrics {
+        hiring_rate: MetricValue::Value(85.0),
+        ..ClientMetrics::default()
+    };
+    assert_ne!(
+        h1,
+        compute_job_content_hash(&job, Some(&m), DetailFetchStatus::Deferred)
+    );
+}
+
+#[test]
+fn stage2a_truncates_long_descriptions_and_recurring_prompts_include_suffix_and_guidance() {
+    let mut job = sample_job(Platform::Mostaql, None);
+    job.description = "أ".repeat(STAGE2A_DESCRIPTION_MAX_CHARS + 5_000);
+    job.project_type = Some(ProjectType::Recurring);
+    job.renew_every = Some(RenewalPeriod::Month);
+
+    let (_s2a_sys, s2a_user) =
+        build_stage2a_scoring_prompt(&job, None, &FreelancerProfile::default());
+    // Must stay bounded and include renewal budget suffix.
+    assert!(s2a_user.contains("/ month"));
+    assert!(s2a_user.chars().count() < STAGE2A_DESCRIPTION_MAX_CHARS + 1_000);
+
+    let (s2b_sys, s2b_user) = build_stage2b_draft_prompt(
+        "Base prompt",
+        &job,
+        None,
+        &FreelancerProfile::default(),
+        None,
+        &[],
+    );
+    assert!(s2b_user.contains("/ month"));
+    assert!(s2b_sys.contains(RECURRING_CONTRACT_GUIDANCE));
+
+    let rendered = render_prompt("Base prompt", "Budget: {budget}", &job);
+    assert!(rendered.user.contains("/ month"));
+    assert!(rendered.system.contains(RECURRING_CONTRACT_GUIDANCE));
 }
