@@ -2087,10 +2087,8 @@ pub enum AnalyticsTimezone {
 }
 
 impl AnalyticsTimezone {
-    pub const ALL: [AnalyticsTimezone; 2] = [
-        AnalyticsTimezone::UtcPlus2,
-        AnalyticsTimezone::AfricaCairo,
-    ];
+    pub const ALL: [AnalyticsTimezone; 2] =
+        [AnalyticsTimezone::UtcPlus2, AnalyticsTimezone::AfricaCairo];
 
     pub fn as_str(self) -> &'static str {
         match self {
@@ -2441,7 +2439,10 @@ mod tests {
         for range in AnalyticsTimeRange::ALL {
             assert_eq!(AnalyticsTimeRange::from_str(range.as_str()).unwrap(), range);
             let json = serde_json::to_string(&range).unwrap();
-            assert_eq!(serde_json::from_str::<AnalyticsTimeRange>(&json).unwrap(), range);
+            assert_eq!(
+                serde_json::from_str::<AnalyticsTimeRange>(&json).unwrap(),
+                range
+            );
         }
         assert_eq!(AnalyticsTimeRange::default(), AnalyticsTimeRange::Days30);
 
@@ -2459,8 +2460,16 @@ mod tests {
             assert_eq!(HistoryAutoPruneSchedule::from_index(sched.index()), sched);
         }
         assert_eq!(HistoryAutoPruneSchedule::Off.interval_duration(), None);
-        assert!(HistoryAutoPruneSchedule::Daily.interval_duration().is_some());
-        assert!(HistoryAutoPruneSchedule::Weekly.interval_duration().is_some());
+        assert!(
+            HistoryAutoPruneSchedule::Daily
+                .interval_duration()
+                .is_some()
+        );
+        assert!(
+            HistoryAutoPruneSchedule::Weekly
+                .interval_duration()
+                .is_some()
+        );
 
         assert!(validate_cleanup_cutoff_days(0).is_err());
         assert!(validate_cleanup_cutoff_days(1).is_ok());

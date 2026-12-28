@@ -1388,10 +1388,7 @@ impl DesktopStore {
         Ok(())
     }
 
-    pub fn set_last_history_prune_at(
-        &self,
-        at: chrono::DateTime<Utc>,
-    ) -> Result<(), StorageError> {
+    pub fn set_last_history_prune_at(&self, at: chrono::DateTime<Utc>) -> Result<(), StorageError> {
         let conn = self.conn.lock().expect("desktop db mutex poisoned");
         conn.execute(
             "UPDATE sync_state SET last_history_prune_at = ?1 WHERE id = 1",
