@@ -5,7 +5,8 @@ use radar_core::{
     SettingsImportMode, ThemeMode,
 };
 use radar_storage::{
-    DesktopStore, ServerStore, StorageError, parse_settings_import_json, sweep_stale_backup_temps,
+    DesktopStore, ServerStore, StorageError, available_disk_bytes, parse_settings_import_json,
+    sweep_stale_backup_temps,
 };
 use rusqlite::{Connection, params};
 use std::fs;
@@ -392,6 +393,21 @@ fn backup_to_produces_verified_wal_snapshot_and_checks_disk_and_existing() {
     fs::write(&stale, b"stale-again").unwrap();
     assert_eq!(sweep_stale_backup_temps(&srv_db), 1);
     assert!(!stale.exists());
+}
+
+#[test]
+fn available_disk_bytes_queries_filesystem_and_errors_on_missing_dir() {
+    let dir = tempdir().unwrap();
+    let free = available_disk_bytes(dir.path()).expect("tempdir disk space check");
+    assert!(free > 0, "expected positive available disk space");
+
+    let cwd_free =
+        available_disk_bytes(std::path::Path::new("")).expect("empty path defaults to .");
+    assert!(cwd_free > 0);
+
+    let missing = dir.path().join("does-not-exist-nested").join("leaf");
+    let err = available_disk_bytes(&missing).expect_err("missing dir must fail disk space check");
+    assert!(matches!(err, StorageError::DiskSpaceCheck(_)));
 }
 
 #[test]

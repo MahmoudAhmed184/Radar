@@ -14,7 +14,6 @@ use radar_storage::DesktopStore;
 use rune::{Env, QuitReason, QuitResponse, Runtime, TextEdit};
 use std::future::Future;
 use std::pin::Pin;
-use std::process::Command;
 use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},
@@ -52,14 +51,9 @@ impl HttpTransport for StubTransport {
 }
 
 fn exec_sql(db_path: &std::path::Path, sql: &str) {
-    let status = Command::new("python3")
-        .arg("-c")
-        .arg("import sqlite3, sys; c = sqlite3.connect(sys.argv[1]); c.executescript(sys.argv[2]); c.commit(); c.close()")
-        .arg(db_path)
-        .arg(sql)
-        .status()
-        .expect("python3 sqlite3 helper");
-    assert!(status.success(), "sqlite helper failed for: {sql}");
+    let conn = rusqlite::Connection::open(db_path).expect("open sqlite db for test helper");
+    conn.execute_batch(sql)
+        .unwrap_or_else(|e| panic!("sqlite helper failed for `{sql}`: {e}"));
 }
 
 fn init_demo() -> AppState {

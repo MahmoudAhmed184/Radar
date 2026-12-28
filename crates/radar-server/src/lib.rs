@@ -73,18 +73,73 @@ fn is_tailscale_v6(ip: Ipv6Addr) -> bool {
     s[0] == 0xfd7a && s[1] == 0x115c && s[2] == 0xa1e0
 }
 
-/// Queries `tailscale ip -4` (falling back to `-6`) and validates the returned address.
+fn tailscale_cli_candidates_for(
+    target_os: &str,
+    program_files: Option<&str>,
+    program_files_x86: Option<&str>,
+    local_app_data: Option<&str>,
+) -> Vec<PathBuf> {
+    let mut candidates = vec![PathBuf::from("tailscale")];
+    match target_os {
+        "macos" => {
+            candidates.push(PathBuf::from(
+                "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
+            ));
+            candidates.push(PathBuf::from("/opt/homebrew/bin/tailscale"));
+            candidates.push(PathBuf::from("/usr/local/bin/tailscale"));
+        }
+        "windows" => {
+            if let Some(pf) = program_files.filter(|s| !s.trim().is_empty()) {
+                candidates.push(PathBuf::from(pf).join("Tailscale").join("tailscale.exe"));
+            } else {
+                candidates.push(PathBuf::from(r"C:\Program Files\Tailscale\tailscale.exe"));
+            }
+            if let Some(pf86) = program_files_x86.filter(|s| !s.trim().is_empty()) {
+                candidates.push(PathBuf::from(pf86).join("Tailscale").join("tailscale.exe"));
+            }
+            if let Some(local) = local_app_data.filter(|s| !s.trim().is_empty()) {
+                candidates.push(PathBuf::from(local).join("Tailscale").join("tailscale.exe"));
+            }
+        }
+        "linux" => {
+            candidates.push(PathBuf::from("/usr/bin/tailscale"));
+            candidates.push(PathBuf::from("/usr/local/bin/tailscale"));
+        }
+        _ => {}
+    }
+    candidates
+}
+
+fn tailscale_cli_candidates() -> Vec<PathBuf> {
+    let pf = std::env::var("ProgramFiles").ok();
+    let pf86 = std::env::var("ProgramFiles(x86)").ok();
+    let local = std::env::var("LOCALAPPDATA").ok();
+    tailscale_cli_candidates_for(
+        std::env::consts::OS,
+        pf.as_deref(),
+        pf86.as_deref(),
+        local.as_deref(),
+    )
+}
+
+/// Queries `tailscale ip -4` (falling back to `-6` and default OS install paths) and validates the
+/// returned address.
 pub fn detect_tailscale_ip() -> Result<IpAddr, BindError> {
-    for flag in ["-4", "-6"] {
-        if let Ok(output) = Command::new("tailscale").args(["ip", flag]).output()
-            && output.status.success()
-        {
-            let text = String::from_utf8_lossy(&output.stdout);
-            if let Some(first_line) = text.lines().map(str::trim).find(|l| !l.is_empty())
-                && let Ok(ip) = first_line.parse::<IpAddr>()
+    for bin in tailscale_cli_candidates() {
+        if bin.components().count() > 1 && !bin.is_file() {
+            continue;
+        }
+        for flag in ["-4", "-6"] {
+            if let Ok(output) = Command::new(&bin).args(["ip", flag]).output()
+                && output.status.success()
             {
-                validate_tailscale_ip(ip)?;
-                return Ok(ip);
+                let text = String::from_utf8_lossy(&output.stdout);
+                if let Some(first_line) = text.lines().map(str::trim).find(|l| !l.is_empty())
+                    && let Ok(ip) = first_line.parse::<IpAddr>()
+                {
+                    validate_tailscale_ip(ip)?;
+                    return Ok(ip);
+                }
             }
         }
     }
@@ -1183,14 +1238,21 @@ async fn post_refresh_job_detail(
     }
 }
 
-/// Drop guard deleting the temporary backup snapshot file before releasing the single-flight lock (#28).
+/// Drop guard closing the open snapshot `File` handle and deleting the temporary backup file
+/// strictly before releasing the single-flight lock (#28).
+///
+/// Storing `file` inside the guard guarantees the OS handle is closed before `remove_file` on
+/// every normal exit, error, request cancellation, or stack unwind (preventing Windows sharing
+/// violations).
 struct TempBackupGuard {
+    file: Option<std::fs::File>,
     path: PathBuf,
     _permit: Option<OwnedMutexGuard<()>>,
 }
 
 impl Drop for TempBackupGuard {
     fn drop(&mut self) {
+        drop(self.file.take());
         if let Err(err) = std::fs::remove_file(&self.path)
             && err.kind() != std::io::ErrorKind::NotFound
         {
@@ -1218,20 +1280,20 @@ async fn post_backup_export(State(state): State<Arc<AppState>>) -> Response {
         rand::random::<u128>()
     );
     let temp_path = data_dir.join(temp_name);
-    let guard = TempBackupGuard {
-        path: temp_path.clone(),
+    let mut guard = TempBackupGuard {
+        file: None,
+        path: temp_path,
         _permit: Some(permit),
     };
 
     let store = state.store.clone();
-    let backup_path = temp_path.clone();
     let backup_res = tokio::task::spawn_blocking(move || {
-        let info = store.backup_to(&backup_path)?;
-        let file = std::fs::File::open(&backup_path)?;
-        Ok::<_, StorageError>((info, file))
+        let info = store.backup_to(&guard.path)?;
+        guard.file = Some(std::fs::File::open(&guard.path)?);
+        Ok::<_, StorageError>((info, guard))
     })
     .await;
-    let (backup, mut file) = match backup_res {
+    let (backup, mut guard) = match backup_res {
         Ok(Ok(pair)) => pair,
         Ok(Err(err @ StorageError::InsufficientDiskSpace { .. })) => {
             return api_error(StatusCode::INSUFFICIENT_STORAGE, err.to_string());
@@ -1247,12 +1309,15 @@ async fn post_backup_export(State(state): State<Arc<AppState>>) -> Response {
     let size_bytes = backup.size_bytes;
 
     // Stream chunks from a single blocking reader task (instead of one `spawn_blocking` per 64 KiB)
-    // and drop `guard` before closing `tx` so temp cleanup completes before EOF reaches the client.
+    // and drop `guard` (closing its `File` before `remove_file`) before closing `tx` so temp
+    // cleanup completes before EOF reaches the client.
     let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<Vec<u8>, std::io::Error>>(4);
     tokio::task::spawn_blocking(move || {
-        let mut guard = Some(guard);
         loop {
             let mut buf = vec![0u8; BACKUP_STREAM_CHUNK_BYTES];
+            let Some(file) = guard.file.as_mut() else {
+                break;
+            };
             match file.read(&mut buf) {
                 Ok(0) => break,
                 Ok(n) => {
@@ -1267,8 +1332,7 @@ async fn post_backup_export(State(state): State<Arc<AppState>>) -> Response {
                 }
             }
         }
-        drop(file);
-        drop(guard.take());
+        drop(guard);
         drop(tx);
     });
 
@@ -1328,4 +1392,77 @@ fn platform_disabled_response(platform: Platform) -> Response {
 
 fn api_error(status: StatusCode, message: String) -> Response {
     (status, Json(serde_json::json!({ "error": message }))).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tailscale_cli_candidates_include_os_fallback_paths() {
+        let mac = tailscale_cli_candidates_for("macos", None, None, None);
+        assert_eq!(mac[0], PathBuf::from("tailscale"));
+        assert!(
+            mac.contains(&PathBuf::from(
+                "/Applications/Tailscale.app/Contents/MacOS/Tailscale"
+            )),
+            "expected macOS app bundle CLI fallback: {mac:?}"
+        );
+
+        let win = tailscale_cli_candidates_for(
+            "windows",
+            Some(r"C:\Program Files"),
+            Some(r"C:\Program Files (x86)"),
+            Some(r"C:\Users\dev\AppData\Local"),
+        );
+        assert_eq!(win[0], PathBuf::from("tailscale"));
+        assert!(
+            win.iter()
+                .any(|p| p.to_string_lossy().ends_with("tailscale.exe")),
+            "expected Windows tailscale.exe fallback paths: {win:?}"
+        );
+        assert_eq!(win.len(), 4);
+
+        let linux = tailscale_cli_candidates_for("linux", None, None, None);
+        assert_eq!(linux[0], PathBuf::from("tailscale"));
+        assert!(linux.contains(&PathBuf::from("/usr/bin/tailscale")));
+    }
+
+    #[tokio::test]
+    async fn temp_backup_guard_closes_file_before_removing_on_drop_and_unwind() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock = Arc::new(tokio::sync::Mutex::new(()));
+
+        // 1. Normal drop while holding an open file removes the file and releases the permit.
+        let p1 = dir.path().join("radar-backup-normal.db.tmp");
+        std::fs::write(&p1, b"snapshot-1").unwrap();
+        let f1 = std::fs::File::open(&p1).unwrap();
+        let permit1 = Arc::clone(&lock).try_lock_owned().unwrap();
+        let guard1 = TempBackupGuard {
+            file: Some(f1),
+            path: p1.clone(),
+            _permit: Some(permit1),
+        };
+        assert!(Arc::clone(&lock).try_lock_owned().is_err());
+        drop(guard1);
+        assert!(!p1.exists());
+        assert!(Arc::clone(&lock).try_lock_owned().is_ok());
+
+        // 2. Stack unwind while holding an open file closes the handle, deletes file, releases lock.
+        let p2 = dir.path().join("radar-backup-unwind.db.tmp");
+        std::fs::write(&p2, b"snapshot-2").unwrap();
+        let f2 = std::fs::File::open(&p2).unwrap();
+        let permit2 = Arc::clone(&lock).try_lock_owned().unwrap();
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _guard2 = TempBackupGuard {
+                file: Some(f2),
+                path: p2.clone(),
+                _permit: Some(permit2),
+            };
+            panic!("simulated stream panic while holding TempBackupGuard");
+        }));
+        assert!(res.is_err());
+        assert!(!dir.path().join("radar-backup-unwind.db.tmp").exists());
+        assert!(Arc::clone(&lock).try_lock_owned().is_ok());
+    }
 }

@@ -1,15 +1,14 @@
 //! One-shot live probe using `wreq 0.16.5` + `wreq-util 0.2.1` (Chrome149 emulation).
 //! Sends a single plain HTTP GET per marketplace—no challenge solving, no retries, no browsers.
-//! Saves HTTP 200 HTML responses into `/tmp/radar_probe/` for inspection and sanitization.
+//! Saves HTTP 200 HTML responses into `std::env::temp_dir().join("radar_probe")` for inspection and sanitization.
 
 use radar_core::{HttpRequest, HttpTransport, Platform, WreqTransport};
 use std::fs;
-use std::path::Path;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let out_dir = Path::new("/tmp/radar_probe");
-    fs::create_dir_all(out_dir)?;
+    let out_dir = std::env::temp_dir().join("radar_probe");
+    fs::create_dir_all(&out_dir)?;
 
     let transport = WreqTransport::chrome_default()?;
 

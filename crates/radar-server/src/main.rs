@@ -1,4 +1,6 @@
 use clap::Parser;
+#[cfg(not(target_os = "linux"))]
+use directories::ProjectDirs;
 use radar_core::{BrowserFallback, PriorityGate, SystemClock, WreqTransport};
 use radar_server::{
     AppState, build_router, detect_tailscale_ip, spawn_scraper_loops, spawn_tracking_loop,
@@ -27,12 +29,22 @@ struct Args {
     port: u16,
 
     /// Path to the server SQLite database (WAL mode).
-    #[arg(
-        long,
-        env = "RADAR_DB_PATH",
-        default_value = "/var/lib/radar/server.db"
-    )]
-    db: PathBuf,
+    /// Defaults to `/var/lib/radar/server.db` on Linux and the user's local app data dir elsewhere.
+    #[arg(long, env = "RADAR_DB_PATH")]
+    db: Option<PathBuf>,
+}
+
+fn default_db_path() -> PathBuf {
+    #[cfg(target_os = "linux")]
+    {
+        PathBuf::from("/var/lib/radar/server.db")
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        ProjectDirs::from("dev", "radar", "Radar")
+            .map(|d| d.data_local_dir().join("server.db"))
+            .unwrap_or_else(|| PathBuf::from("server.db"))
+    }
 }
 
 // Limit Tokio worker threads to 2 instead of spawning one OS thread per host core
@@ -48,13 +60,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .init();
 
     let args = Args::parse();
+    let db_path = args.db.unwrap_or_else(default_db_path);
     let bind_ip = match args.bind_ip {
         Some(ip) => ip,
         None => detect_tailscale_ip().inspect_err(|err| error!("{err}"))?,
     };
     validate_tailscale_ip(bind_ip).inspect_err(|err| error!("{err}"))?;
 
-    let store = ServerStore::open(&args.db)?;
+    let store = ServerStore::open(&db_path)?;
     let moli_gate = PriorityGate::new();
     let browser_fallback =
         BrowserFallback::from_env().map(|fb| fb.with_priority_gate(moli_gate.clone()));
@@ -82,7 +95,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let addr = SocketAddr::new(bind_ip, args.port);
     let listener = TcpListener::bind(addr).await?;
-    info!(%addr, db = %args.db.display(), "radar-server listening on Tailscale IP");
+    info!(%addr, db = %db_path.display(), "radar-server listening on Tailscale IP");
 
     let router = build_router(state);
     axum::serve(listener, router)
@@ -133,5 +146,20 @@ async fn shutdown_signal() {
         () = terminate => {
             info!(signal = "SIGTERM", "shutdown signal received");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_db_path_matches_target_os_convention() {
+        let path = default_db_path();
+        assert_eq!(path.file_name().and_then(|n| n.to_str()), Some("server.db"));
+        #[cfg(target_os = "linux")]
+        assert_eq!(path, PathBuf::from("/var/lib/radar/server.db"));
+        #[cfg(not(target_os = "linux"))]
+        assert_ne!(path, PathBuf::from("/var/lib/radar/server.db"));
     }
 }

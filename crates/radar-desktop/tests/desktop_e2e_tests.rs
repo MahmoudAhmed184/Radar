@@ -2108,7 +2108,6 @@ async fn local_mode_restart_suppresses_outage_gap_while_in_session_stall_warns()
     );
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn local_refresh_shares_priority_gate_and_does_not_self_deadlock_on_moli_launch() {
     use axum::{Router, http::StatusCode, response::IntoResponse, routing::get};
@@ -2117,7 +2116,6 @@ async fn local_refresh_shares_priority_gate_and_does_not_self_deadlock_on_moli_l
         WreqTransport,
     };
     use radar_desktop::DesktopRefreshOutcome;
-    use std::os::unix::fs::PermissionsExt;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
@@ -2158,10 +2156,44 @@ async fn local_refresh_shares_priority_gate_and_does_not_self_deadlock_on_moli_l
         "html": NAFEZLY_DETAIL,
     });
     std::fs::write(&json_path, serde_json::to_vec(&moli_payload).unwrap()).unwrap();
-    let moli_script = dir.path().join("fake-moli.sh");
-    let quoted_json = format!("'{}'", json_path.to_string_lossy().replace('\'', "'\\''"));
-    std::fs::write(&moli_script, format!("#!/bin/sh\ncat {quoted_json}\n")).unwrap();
-    std::fs::set_permissions(&moli_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    #[cfg(unix)]
+    let moli_script = {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.path().join("fake-moli.sh");
+        let quoted_json = format!("'{}'", json_path.to_string_lossy().replace('\'', "'\\''"));
+        std::fs::write(&path, format!("#!/bin/sh\ncat {quoted_json}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    };
+    #[cfg(windows)]
+    let moli_script = {
+        let src_path = dir.path().join("fake_moli_e2e.rs");
+        let exe_path = dir.path().join("fake-moli.exe");
+        let cfg_path = dir.path().join("fake-moli.cfg");
+        std::fs::write(&cfg_path, json_path.to_string_lossy().as_bytes()).unwrap();
+        std::fs::write(
+            &src_path,
+            r#"
+use std::io::Write;
+fn main() {
+    let cfg = std::env::current_exe().unwrap().with_extension("cfg");
+    let json_path = std::fs::read_to_string(cfg).unwrap();
+    let bytes = std::fs::read(json_path.trim()).unwrap();
+    std::io::stdout().write_all(&bytes).unwrap();
+}
+"#,
+        )
+        .unwrap();
+        let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+        let status = std::process::Command::new(rustc)
+            .arg(&src_path)
+            .arg("-o")
+            .arg(&exe_path)
+            .status()
+            .expect("compile windows fake-moli helper");
+        assert!(status.success(), "rustc failed compiling fake-moli helper");
+        exe_path
+    };
 
     let moli_gate = PriorityGate::new();
     let browser_fallback = BrowserFallback::new(&moli_script).with_priority_gate(moli_gate.clone());
@@ -2573,17 +2605,10 @@ async fn local_manual_refresh_and_check_now_enforce_platform_enabled_cairo_windo
 
 #[tokio::test]
 async fn local_poll_failed_or_duplicate_inserts_leave_health_counters_unchanged() {
-    use std::process::Command;
-
     fn exec_sql(db_path: &std::path::Path, sql: &str) {
-        let status = Command::new("python3")
-            .arg("-c")
-            .arg("import sqlite3, sys; c = sqlite3.connect(sys.argv[1]); c.executescript(sys.argv[2]); c.commit(); c.close()")
-            .arg(db_path)
-            .arg(sql)
-            .status()
-            .expect("python3 sqlite3 helper");
-        assert!(status.success(), "sqlite helper failed for: {sql}");
+        let conn = rusqlite::Connection::open(db_path).expect("open sqlite db for test helper");
+        conn.execute_batch(sql)
+            .unwrap_or_else(|e| panic!("sqlite helper failed for `{sql}`: {e}"));
     }
 
     /// Transport that injects a concurrent duplicate insert into `DesktopStore` during Stage 2

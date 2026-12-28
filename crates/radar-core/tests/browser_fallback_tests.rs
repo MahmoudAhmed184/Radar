@@ -1,12 +1,9 @@
-#![cfg(unix)]
-
 use radar_core::{
     BrowserFallback, BrowserFallbackError, HttpRequest, HttpTransport, WreqTransport,
 };
 use serde_json::json;
 use std::collections::BTreeMap;
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -72,21 +69,165 @@ async fn write_http_response(
     let _ = stream.shutdown().await;
 }
 
+enum FakeMoliBehavior {
+    Normal,
+    OverlapCheck {
+        busy_dir: PathBuf,
+        overlap_file: PathBuf,
+        sleep_ms: u64,
+    },
+    Hang,
+}
+
+#[cfg(unix)]
 fn shell_quote(path: &Path) -> String {
     format!("'{}'", path.to_string_lossy().replace('\'', "'\\''"))
 }
 
-/// Writes a fake `moli` executable that records arguments and returns the configured JSON dump.
+#[cfg(windows)]
+const FAKE_MOLI_WIN_SRC: &str = r#"
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::PathBuf;
+use std::time::Duration;
+
+fn main() {
+    let cfg_path = std::env::current_exe()
+        .expect("current_exe")
+        .with_extension("cfg");
+    let cfg = fs::read_to_string(&cfg_path).expect("read fake-moli cfg");
+    let mut lines = cfg.lines();
+    let log_path = PathBuf::from(lines.next().expect("log_path"));
+    let json_path = PathBuf::from(lines.next().expect("json_path"));
+    let jar_path = PathBuf::from(lines.next().expect("jar_path"));
+    let mode = lines.next().unwrap_or("normal");
+    let busy_dir = lines.next().unwrap_or("").to_string();
+    let overlap_file = lines.next().unwrap_or("").to_string();
+    let sleep_ms: u64 = lines.next().unwrap_or("0").parse().unwrap_or(0);
+
+    let mut log_lines: Vec<String> = Vec::new();
+    let mut cookie_jar = String::new();
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--cookie-jar" if i + 1 < args.len() => {
+                cookie_jar = args[i + 1].clone();
+                i += 2;
+            }
+            "--wait-script" if i + 1 < args.len() => {
+                log_lines.push(format!("wait={}", args[i + 1]));
+                i += 2;
+            }
+            "--user-agent" if i + 1 < args.len() => {
+                log_lines.push(format!("ua={}", args[i + 1]));
+                i += 2;
+            }
+            "--accept-lang" if i + 1 < args.len() => {
+                log_lines.push(format!("lang={}", args[i + 1]));
+                i += 2;
+            }
+            "--timeout-ms" if i + 1 < args.len() => {
+                log_lines.push(format!("timeout={}", args[i + 1]));
+                i += 2;
+            }
+            "--dump" if i + 1 < args.len() => {
+                log_lines.push(format!("dump={}", args[i + 1]));
+                i += 2;
+            }
+            flag @ ("--disable-css" | "--disable-subframes") => {
+                log_lines.push(format!("flag={flag}"));
+                i += 1;
+            }
+            arg if arg.starts_with("http://") || arg.starts_with("https://") => {
+                log_lines.push(format!("url={arg}"));
+                i += 1;
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+    log_lines.push("launch".to_string());
+
+    let mut log_file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path)
+        .expect("open log file");
+    for line in &log_lines {
+        writeln!(log_file, "{line}").expect("write log line");
+    }
+    drop(log_file);
+
+    match mode {
+        "overlap" => {
+            let busy = PathBuf::from(&busy_dir);
+            if fs::create_dir(&busy).is_err() {
+                let mut f = OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&overlap_file)
+                    .expect("open overlap file");
+                let _ = writeln!(f, "overlap");
+            }
+            std::thread::sleep(Duration::from_millis(sleep_ms));
+            let _ = fs::remove_dir(&busy);
+        }
+        "hang" => loop {
+            std::thread::sleep(Duration::from_secs(60));
+        },
+        _ => {}
+    }
+
+    if !cookie_jar.is_empty() && jar_path.is_file() {
+        let jar_bytes = fs::read(&jar_path).expect("read jar fixture");
+        fs::write(&cookie_jar, jar_bytes).expect("write cookie jar");
+    }
+    let json_bytes = fs::read(&json_path).expect("read json fixture");
+    std::io::stdout()
+        .write_all(&json_bytes)
+        .expect("write stdout");
+}
+"#;
+
+#[cfg(windows)]
+fn compiled_fake_moli_template() -> &'static PathBuf {
+    use std::sync::OnceLock;
+    static TEMPLATE: OnceLock<(tempfile::TempDir, PathBuf)> = OnceLock::new();
+    &TEMPLATE
+        .get_or_init(|| {
+            let dir = tempdir().expect("create fake-moli build tempdir");
+            let src = dir.path().join("fake_moli.rs");
+            let exe = dir.path().join("fake_moli_template.exe");
+            fs::write(&src, FAKE_MOLI_WIN_SRC).expect("write fake_moli.rs");
+            let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+            let status = std::process::Command::new(rustc)
+                .arg(&src)
+                .arg("-o")
+                .arg(&exe)
+                .status()
+                .expect("spawn rustc for fake_moli helper");
+            assert!(
+                status.success(),
+                "failed to compile Windows fake_moli helper"
+            );
+            (dir, exe)
+        })
+        .1
+}
+
+/// Writes a cross-platform fake `moli` executable that records arguments and returns the
+/// configured JSON dump.
 fn fake_moli(
     dir: &Path,
     response: &serde_json::Value,
     cookie_jar: &str,
-    extra_script: &str,
+    behavior: FakeMoliBehavior,
 ) -> (PathBuf, PathBuf) {
     let json_path = dir.join("moli-response.json");
     let jar_fixture = dir.join("moli-jar-fixture.txt");
     let log_path = dir.join("moli-args.log");
-    let script_path = dir.join("fake-moli.sh");
 
     fs::write(
         &json_path,
@@ -95,15 +236,35 @@ fn fake_moli(
     .expect("write fake moli json");
     fs::write(&jar_fixture, cookie_jar).expect("write fake cookie jar fixture");
 
-    let mut script = String::new();
-    script.push_str("#!/bin/sh\nset -u\n");
-    script.push_str(&format!("LOG={}\n", shell_quote(&log_path)));
-    script.push_str(&format!("JSON={}\n", shell_quote(&json_path)));
-    script.push_str(&format!("JAR={}\n", shell_quote(&jar_fixture)));
-    script.push_str("log() { printf '%s\\n' \"$1\" >> \"$LOG\"; }\n");
-    script.push_str("cookie_jar=\"\"\n");
-    script.push_str(
-        r#"while [ "$#" -gt 0 ]; do
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let script_path = dir.join("fake-moli.sh");
+        let extra_script = match behavior {
+            FakeMoliBehavior::Normal => String::new(),
+            FakeMoliBehavior::OverlapCheck {
+                busy_dir,
+                overlap_file,
+                sleep_ms,
+            } => format!(
+                "if ! mkdir {} 2>/dev/null; then echo overlap >> {}; fi\nsleep {:.3}\nrmdir {} 2>/dev/null || true\n",
+                shell_quote(&busy_dir),
+                shell_quote(&overlap_file),
+                (sleep_ms as f64) / 1000.0,
+                shell_quote(&busy_dir),
+            ),
+            FakeMoliBehavior::Hang => "while :; do :; done\n".to_string(),
+        };
+
+        let mut script = String::new();
+        script.push_str("#!/bin/sh\nset -u\n");
+        script.push_str(&format!("LOG={}\n", shell_quote(&log_path)));
+        script.push_str(&format!("JSON={}\n", shell_quote(&json_path)));
+        script.push_str(&format!("JAR={}\n", shell_quote(&jar_fixture)));
+        script.push_str("log() { printf '%s\\n' \"$1\" >> \"$LOG\"; }\n");
+        script.push_str("cookie_jar=\"\"\n");
+        script.push_str(
+            r#"while [ "$#" -gt 0 ]; do
   case "$1" in
     --cookie-jar) cookie_jar="$2"; shift 2 ;;
     --wait-script) log "wait=$2"; shift 2 ;;
@@ -118,21 +279,54 @@ fn fake_moli(
 done
 log "launch"
 "#,
-    );
-    script.push_str(extra_script);
-    script.push_str(
-        "if [ -n \"$cookie_jar\" ] && [ -f \"$JAR\" ]; then cat \"$JAR\" > \"$cookie_jar\"; fi\n",
-    );
-    script.push_str("cat \"$JSON\"\n");
+        );
+        script.push_str(&extra_script);
+        script.push_str(
+            "if [ -n \"$cookie_jar\" ] && [ -f \"$JAR\" ]; then cat \"$JAR\" > \"$cookie_jar\"; fi\n",
+        );
+        script.push_str("cat \"$JSON\"\n");
 
-    fs::write(&script_path, script).expect("write fake moli script");
-    let mut permissions = fs::metadata(&script_path)
-        .expect("stat fake moli")
-        .permissions();
-    permissions.set_mode(0o755);
-    fs::set_permissions(&script_path, permissions).expect("chmod fake moli");
+        fs::write(&script_path, script).expect("write fake moli script");
+        let mut permissions = fs::metadata(&script_path)
+            .expect("stat fake moli")
+            .permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(&script_path, permissions).expect("chmod fake moli");
+        (script_path, log_path)
+    }
 
-    (script_path, log_path)
+    #[cfg(windows)]
+    {
+        let exe_path = dir.join("fake-moli.exe");
+        let cfg_path = dir.join("fake-moli.cfg");
+        fs::copy(compiled_fake_moli_template(), &exe_path).expect("copy fake-moli.exe");
+        let (mode, busy_dir, overlap_file, sleep_ms) = match behavior {
+            FakeMoliBehavior::Normal => ("normal", String::new(), String::new(), 0),
+            FakeMoliBehavior::OverlapCheck {
+                busy_dir,
+                overlap_file,
+                sleep_ms,
+            } => (
+                "overlap",
+                busy_dir.to_string_lossy().into_owned(),
+                overlap_file.to_string_lossy().into_owned(),
+                sleep_ms,
+            ),
+            FakeMoliBehavior::Hang => ("hang", String::new(), String::new(), 0),
+        };
+        let cfg = format!(
+            "{}\n{}\n{}\n{}\n{}\n{}\n{}\n",
+            log_path.display(),
+            json_path.display(),
+            jar_fixture.display(),
+            mode,
+            busy_dir,
+            overlap_file,
+            sleep_ms
+        );
+        fs::write(&cfg_path, cfg).expect("write fake-moli.cfg");
+        (exe_path, log_path)
+    }
 }
 
 fn read_log(path: &Path) -> String {
@@ -148,8 +342,12 @@ async fn moli_fetch_uses_matching_headers_flags_and_marketplace_wait_scripts() {
         "headers": [{"name": "Content-Type", "value": "text/html; charset=utf-8"}],
         "html": "<html><body><div class=\"project-row\">real job</div></body></html>"
     });
-    let (script_path, log_path) =
-        fake_moli(dir.path(), &response, "# Netscape HTTP Cookie File\n", "");
+    let (script_path, log_path) = fake_moli(
+        dir.path(),
+        &response,
+        "# Netscape HTTP Cookie File\n",
+        FakeMoliBehavior::Normal,
+    );
 
     let fallback = BrowserFallback::new(&script_path)
         .with_timeouts(Duration::from_secs(5), Duration::from_secs(10));
@@ -213,7 +411,8 @@ async fn fallback_recovers_challenge_imports_cookies_and_next_request_uses_wreq_
 # Netscape HTTP Cookie File
 127.0.0.1\tFALSE\t/\tFALSE\t9999999999\tradar_fallback\tsolved
 ";
-    let (script_path, log_path) = fake_moli(dir.path(), &response, cookie_jar, "");
+    let (script_path, log_path) =
+        fake_moli(dir.path(), &response, cookie_jar, FakeMoliBehavior::Normal);
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -316,7 +515,8 @@ async fn fallback_rejects_http_202_and_does_not_import_its_cookies() {
 # Netscape HTTP Cookie File
 127.0.0.1\tFALSE\t/\tFALSE\t9999999999\tradar_fallback\tshould_not_import
 ";
-    let (script_path, log_path) = fake_moli(dir.path(), &response, cookie_jar, "");
+    let (script_path, log_path) =
+        fake_moli(dir.path(), &response, cookie_jar, FakeMoliBehavior::Normal);
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -380,7 +580,12 @@ async fn fallback_rejects_http_200_challenge_html() {
         "headers": [{"name": "Content-Type", "value": "text/html; charset=UTF-8"}],
         "html": "<html><head><script>window.gokuProps = {};</script></head><body></body></html>"
     });
-    let (script_path, _) = fake_moli(dir.path(), &response, "# Netscape HTTP Cookie File\n", "");
+    let (script_path, _) = fake_moli(
+        dir.path(),
+        &response,
+        "# Netscape HTTP Cookie File\n",
+        FakeMoliBehavior::Normal,
+    );
     let fallback = BrowserFallback::new(&script_path)
         .with_timeouts(Duration::from_secs(5), Duration::from_secs(10));
 
@@ -399,12 +604,6 @@ async fn single_flight_lock_serializes_concurrent_browser_launches() {
     let dir = tempdir().unwrap();
     let busy_dir = dir.path().join("moli-busy");
     let overlap_file = dir.path().join("moli-overlap");
-    let extra = format!(
-        "if ! mkdir {} 2>/dev/null; then echo overlap >> {}; fi\nsleep 0.25\nrmdir {} 2>/dev/null || true\n",
-        shell_quote(&busy_dir),
-        shell_quote(&overlap_file),
-        shell_quote(&busy_dir)
-    );
     let response = json!({
         "final_url": "https://mostaql.com/projects",
         "status": 200,
@@ -415,7 +614,11 @@ async fn single_flight_lock_serializes_concurrent_browser_launches() {
         dir.path(),
         &response,
         "# Netscape HTTP Cookie File\n",
-        &extra,
+        FakeMoliBehavior::OverlapCheck {
+            busy_dir,
+            overlap_file: overlap_file.clone(),
+            sleep_ms: 250,
+        },
     );
     let fallback = BrowserFallback::new(&script_path)
         .with_timeouts(Duration::from_secs(5), Duration::from_secs(10));
@@ -449,7 +652,7 @@ async fn process_timeout_kills_hanging_browser_process() {
         dir.path(),
         &response,
         "# Netscape HTTP Cookie File\n",
-        "while :; do :; done\n",
+        FakeMoliBehavior::Hang,
     );
     let fallback = BrowserFallback::new(&script_path)
         .with_timeouts(Duration::from_secs(1), Duration::from_millis(200));

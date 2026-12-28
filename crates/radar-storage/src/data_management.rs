@@ -16,7 +16,6 @@ use rusqlite::{Connection, params};
 use std::collections::HashSet;
 use std::fs::File;
 use std::path::Path;
-use std::process::Command;
 
 /// Filename prefix for temporary server backup snapshots created inside the DB data directory.
 pub const BACKUP_TEMP_PREFIX: &str = "radar-backup-";
@@ -411,37 +410,15 @@ fn reset_proposal_sync_state_conn(conn: &Connection) -> Result<(), StorageError>
     Ok(())
 }
 
-/// Queries available bytes on the filesystem containing `dir` using POSIX `df -PB1`
-/// (zero `unsafe_code`, zero extra dependencies).
+/// Queries available bytes on the filesystem containing `dir` using cross-platform
+/// OS calls via `fs4` (`statvfs` on Unix, `GetDiskFreeSpaceExW` on Windows; zero subprocesses).
 pub fn available_disk_bytes(dir: &Path) -> Result<u64, StorageError> {
     let target = if dir.as_os_str().is_empty() {
         Path::new(".")
     } else {
         dir
     };
-    let output = Command::new("df")
-        .arg("-PB1")
-        .arg("--")
-        .arg(target)
-        .output()
-        .map_err(|e| StorageError::DiskSpaceCheck(e.to_string()))?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(StorageError::DiskSpaceCheck(stderr.trim().to_string()));
-    }
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let data_line = stdout
-        .lines()
-        .skip(1)
-        .filter(|l| !l.trim().is_empty())
-        .last()
-        .ok_or_else(|| StorageError::DiskSpaceCheck("unexpected empty df output".to_string()))?;
-    let avail_str = data_line.split_whitespace().nth(3).ok_or_else(|| {
-        StorageError::DiskSpaceCheck("missing available column in df output".to_string())
-    })?;
-    avail_str.parse::<u64>().map_err(|e| {
-        StorageError::DiskSpaceCheck(format!("invalid df byte count '{avail_str}': {e}"))
-    })
+    fs4::available_space(target).map_err(|e| StorageError::DiskSpaceCheck(e.to_string()))
 }
 
 /// Verifies sufficient free disk space in `dest_dir` before running `VACUUM INTO` for `db_path`.
@@ -509,7 +486,7 @@ fn backup_with_lock(
         Some(p) if !p.as_os_str().is_empty() => p,
         _ => Path::new("."),
     };
-    // Perform filesystem & `df` subprocess disk-space checks BEFORE locking the DB mutex.
+    // Perform filesystem & disk-space checks BEFORE locking the DB mutex.
     std::fs::create_dir_all(parent)?;
     ensure_free_space_for_backup(db_path, parent, min_required_bytes_override)?;
 

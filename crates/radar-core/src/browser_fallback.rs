@@ -2,7 +2,8 @@ use crate::platforms::is_anti_bot_block;
 use crate::seams::HttpResponse;
 use serde::Deserialize;
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::ffi::{OsStr, OsString};
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
@@ -308,18 +309,17 @@ impl BrowserFallback {
     }
 
     /// Resolves whether `moli` is present on disk or `PATH` without spawning a subprocess.
+    ///
+    /// Checks executable permissions on Unix and `moli.exe` / `PATHEXT` extensions on Windows.
     pub fn resolve_binary(&self) -> Option<PathBuf> {
-        if self.moli_path.components().count() > 1 {
-            return self.moli_path.is_file().then(|| self.moli_path.clone());
-        }
-        let path_env = std::env::var_os("PATH")?;
-        for dir in std::env::split_paths(&path_env) {
-            let candidate = dir.join(&self.moli_path);
-            if candidate.is_file() {
-                return Some(candidate);
-            }
-        }
-        None
+        let path_env = std::env::var_os("PATH");
+        let pathext_env = std::env::var_os("PATHEXT");
+        resolve_binary_with_env(
+            &self.moli_path,
+            path_env.as_deref(),
+            pathext_env.as_deref(),
+            cfg!(windows),
+        )
     }
 
     /// Inspects environment configuration and `PATH` to report headless fallback availability.
@@ -363,7 +363,10 @@ impl BrowserFallback {
         let wait_script = wait_script_for_url(url);
         let readiness_ms = self.readiness_timeout.as_millis().max(1).to_string();
 
-        let mut command = Command::new(&self.moli_path);
+        let program = self
+            .resolve_binary()
+            .unwrap_or_else(|| self.moli_path.clone());
+        let mut command = Command::new(&program);
         command
             .arg("fetch")
             .arg("--dump")
@@ -568,6 +571,131 @@ fn wait_script_for_url(url: &str) -> &'static str {
 fn stderr_snippet(bytes: &[u8]) -> String {
     let text = String::from_utf8_lossy(bytes);
     text.trim().chars().take(STDERR_SNIPPET_BYTES).collect()
+}
+
+fn is_usable_binary(path: &Path, is_windows: bool) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    if is_windows {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+fn parse_windows_pathext(pathext: Option<&OsStr>) -> Vec<String> {
+    fn push_unique(exts: &mut Vec<String>, raw: &str) {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let normalized = if trimmed.starts_with('.') {
+            trimmed.to_string()
+        } else {
+            format!(".{trimmed}")
+        };
+        if !exts
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(&normalized))
+        {
+            exts.push(normalized);
+        }
+    }
+
+    let mut exts: Vec<String> = Vec::new();
+    if let Some(raw) = pathext.and_then(OsStr::to_str) {
+        for part in raw.split(';') {
+            push_unique(&mut exts, part);
+        }
+    }
+    if exts.is_empty() {
+        for default_ext in [".COM", ".EXE", ".BAT", ".CMD"] {
+            push_unique(&mut exts, default_ext);
+        }
+    }
+    // Always ensure `.exe` is checked even if a custom PATHEXT omits it.
+    push_unique(&mut exts, ".exe");
+    exts
+}
+
+fn append_extension(base: &Path, ext: &str) -> PathBuf {
+    let mut os = OsString::from(base.as_os_str());
+    os.push(ext);
+    PathBuf::from(os)
+}
+
+fn windows_binary_candidates(base: &Path, pathext: Option<&OsStr>) -> Vec<PathBuf> {
+    let exts = parse_windows_pathext(pathext);
+    let existing_ext = base
+        .extension()
+        .and_then(OsStr::to_str)
+        .map(|e| format!(".{e}"));
+    let mut candidates = Vec::new();
+    let mut push_unique = |p: PathBuf| {
+        if !candidates.contains(&p) {
+            candidates.push(p);
+        }
+    };
+
+    if let Some(ref ext) = existing_ext
+        && exts.iter().any(|allowed| allowed.eq_ignore_ascii_case(ext))
+    {
+        push_unique(base.to_path_buf());
+        return candidates;
+    }
+
+    // Prefer `.exe` first when looking up a bare command like `moli`, followed by PATHEXT order.
+    push_unique(append_extension(base, ".exe"));
+    for ext in &exts {
+        push_unique(append_extension(base, &ext.to_ascii_lowercase()));
+        push_unique(append_extension(base, ext));
+    }
+    if existing_ext.is_some() {
+        push_unique(base.to_path_buf());
+    }
+    candidates
+}
+
+fn resolve_binary_with_env(
+    moli_path: &Path,
+    path_env: Option<&OsStr>,
+    pathext_env: Option<&OsStr>,
+    is_windows: bool,
+) -> Option<PathBuf> {
+    if moli_path.components().count() > 1 {
+        if is_windows {
+            return windows_binary_candidates(moli_path, pathext_env)
+                .into_iter()
+                .find(|candidate| is_usable_binary(candidate, true));
+        }
+        return is_usable_binary(moli_path, false).then(|| moli_path.to_path_buf());
+    }
+    let path_env = path_env?;
+    for dir in std::env::split_paths(path_env) {
+        let base = dir.join(moli_path);
+        if is_windows {
+            if let Some(found) = windows_binary_candidates(&base, pathext_env)
+                .into_iter()
+                .find(|candidate| is_usable_binary(candidate, true))
+            {
+                return Some(found);
+            }
+        } else if is_usable_binary(&base, false) {
+            return Some(base);
+        }
+    }
+    None
 }
 
 /// Returns a deferral reason when a manual Stage 2 refresh should record
@@ -844,5 +972,79 @@ mod tests {
         assert_eq!(active.load(Ordering::SeqCst), 0);
         assert!(!gate.is_busy());
         assert_eq!(gate.inner.lock().unwrap().waiters.len(), 0);
+    }
+
+    #[test]
+    fn resolve_binary_handles_windows_exe_and_pathext() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir_first = dir.path().join("first");
+        let dir_second = dir.path().join("second");
+        std::fs::create_dir_all(&dir_first).unwrap();
+        std::fs::create_dir_all(&dir_second).unwrap();
+
+        // Bare non-extension `moli` in first dir is skipped on Windows when `moli.exe` exists in second.
+        std::fs::write(dir_first.join("moli"), b"not-exe").unwrap();
+        let moli_exe = dir_second.join("moli.exe");
+        std::fs::write(&moli_exe, b"MZ").unwrap();
+
+        let path_env = std::env::join_paths([&dir_first, &dir_second]).unwrap();
+        let found = resolve_binary_with_env(
+            Path::new("moli"),
+            Some(path_env.as_os_str()),
+            Some(OsStr::new(".COM;.EXE;.BAT;.CMD")),
+            true,
+        );
+        assert_eq!(found, Some(moli_exe.clone()));
+
+        // Explicit path without `.exe` resolves to `<path>.exe` on Windows.
+        let explicit = dir_second.join("moli");
+        let found_explicit = resolve_binary_with_env(&explicit, None, None, true);
+        assert_eq!(found_explicit, Some(moli_exe));
+
+        // Custom PATHEXT resolves `.cmd` when `.exe` is absent.
+        let cmd_dir = dir.path().join("cmd_only");
+        std::fs::create_dir_all(&cmd_dir).unwrap();
+        let moli_cmd = cmd_dir.join("moli.cmd");
+        std::fs::write(&moli_cmd, b"@echo off\r\n").unwrap();
+        let cmd_path_env = std::env::join_paths([&cmd_dir]).unwrap();
+        let found_cmd = resolve_binary_with_env(
+            Path::new("moli"),
+            Some(cmd_path_env.as_os_str()),
+            Some(OsStr::new(".CMD;.BAT")),
+            true,
+        );
+        assert_eq!(found_cmd, Some(moli_cmd));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_binary_requires_executable_permission_on_unix() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let dir_non_exec = dir.path().join("non_exec");
+        let dir_exec = dir.path().join("exec");
+        std::fs::create_dir_all(&dir_non_exec).unwrap();
+        std::fs::create_dir_all(&dir_exec).unwrap();
+
+        let non_exec = dir_non_exec.join("moli");
+        std::fs::write(&non_exec, b"#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&non_exec, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let exec = dir_exec.join("moli");
+        std::fs::write(&exec, b"#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&exec, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert_eq!(resolve_binary_with_env(&non_exec, None, None, false), None);
+        assert_eq!(
+            resolve_binary_with_env(&exec, None, None, false),
+            Some(exec.clone())
+        );
+
+        let path_env = std::env::join_paths([&dir_non_exec, &dir_exec]).unwrap();
+        assert_eq!(
+            resolve_binary_with_env(Path::new("moli"), Some(path_env.as_os_str()), None, false),
+            Some(exec)
+        );
     }
 }
