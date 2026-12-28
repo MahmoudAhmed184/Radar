@@ -4,12 +4,14 @@ use crate::{DesktopStore, StorageError, ensure_column, fmt_dt, parse_dt};
 use chrono::Utc;
 use radar_core::{
     AiSettings, BridgeTarget, DEFAULT_CLARIFYING_TEMPLATE_BODY, DEFAULT_CLARIFYING_TEMPLATE_NAME,
-    DEFAULT_GEMINI_MODEL_ID, DEFAULT_SHORT_TEMPLATE_BODY, DEFAULT_SHORT_TEMPLATE_NAME,
-    DEFAULT_SYSTEM_PROMPT_NAME, DEFAULT_SYSTEM_PROMPT_TEXT, DEFAULT_TEMPLATE_BODY,
-    DEFAULT_TEMPLATE_NAME, DraftStatus, ExecutionMode, GEMINI_DEFAULT_MAX_OUTPUT_TOKENS,
-    IngestResult, Platform, PromptTemplate, ProposalDraft, ProposalOrigin, ProposalOutcome,
-    ProposalRecord, ProposalStatus, ProposalSyncAuthStatus, ProposalSyncOutcome,
-    ProposalSyncPayload, ProposalSyncState, SystemPrompt, ThinkingLevel,
+    DEFAULT_GEMINI_MODEL_ID, DEFAULT_PROPOSAL_AUTO_SYNC_INTERVAL_MINS,
+    DEFAULT_PROPOSAL_POST_PREFILL_DELAY_SECS, DEFAULT_SHORT_TEMPLATE_BODY,
+    DEFAULT_SHORT_TEMPLATE_NAME, DEFAULT_SYSTEM_PROMPT_NAME, DEFAULT_SYSTEM_PROMPT_TEXT,
+    DEFAULT_TEMPLATE_BODY, DEFAULT_TEMPLATE_NAME, DraftStatus, ExecutionMode,
+    GEMINI_DEFAULT_MAX_OUTPUT_TOKENS, IngestResult, Platform, PromptTemplate, ProposalDraft,
+    ProposalOrigin, ProposalOutcome, ProposalRecord, ProposalStatus, ProposalSyncAuthStatus,
+    ProposalSyncOutcome, ProposalSyncPayload, ProposalSyncState, SystemPrompt, ThinkingLevel,
+    clamp_proposal_auto_sync_interval_mins, clamp_proposal_post_prefill_delay_secs,
     derive_outcome_from_status, detect_job_language_fields, detect_text_language, format_utc_secs,
     truncate_utc_secs,
 };
@@ -900,7 +902,9 @@ pub(crate) fn get_ai_settings_conn(conn: &Connection) -> Result<AiSettings, Stor
         "SELECT default_execution_mode, default_bridge_target, auto_click_generate,
                 gemini_model_id, gemini_base_url, gemini_thinking_level, gemini_temperature,
                 gemini_temperature_enabled, gemini_max_output_tokens, gemini_max_tokens_enabled,
-                gemini_privacy_confirmed, bridge_enabled, bridge_port, bridge_pinned_origin
+                gemini_privacy_confirmed, bridge_enabled, bridge_port, bridge_pinned_origin,
+                proposal_auto_sync_enabled, proposal_auto_sync_interval_mins,
+                proposal_post_prefill_delay_secs
          FROM ai_settings WHERE id = 1",
         [],
         |r| {
@@ -914,6 +918,8 @@ pub(crate) fn get_ai_settings_conn(conn: &Connection) -> Result<AiSettings, Stor
             let max_tok: i64 = r.get(8)?;
             let max_tok_enabled: bool = r.get::<_, i64>(9)? != 0;
             let port: i64 = r.get(12)?;
+            let sync_interval_raw: i64 = r.get(15)?;
+            let prefill_delay_raw: i64 = r.get(16)?;
             Ok(AiSettings {
                 default_execution_mode: ExecutionMode::from_str(&mode_raw)
                     .unwrap_or(ExecutionMode::WebBridge),
@@ -937,6 +943,15 @@ pub(crate) fn get_ai_settings_conn(conn: &Connection) -> Result<AiSettings, Stor
                 bridge_enabled: r.get::<_, i64>(11)? != 0,
                 bridge_port: u16::try_from(port.clamp(1, 65535)).unwrap_or(8788),
                 bridge_pinned_origin: r.get(13)?,
+                proposal_auto_sync_enabled: r.get::<_, i64>(14)? != 0,
+                proposal_auto_sync_interval_mins: clamp_proposal_auto_sync_interval_mins(
+                    u32::try_from(sync_interval_raw)
+                        .unwrap_or(DEFAULT_PROPOSAL_AUTO_SYNC_INTERVAL_MINS),
+                ),
+                proposal_post_prefill_delay_secs: clamp_proposal_post_prefill_delay_secs(
+                    u32::try_from(prefill_delay_raw)
+                        .unwrap_or(DEFAULT_PROPOSAL_POST_PREFILL_DELAY_SECS),
+                ),
             })
         },
     )
@@ -961,6 +976,9 @@ pub(crate) fn update_ai_settings_conn(
         Some(m) => (1_i64, i64::from(m.clamp(16, 65_536))),
         None => (0_i64, i64::from(GEMINI_DEFAULT_MAX_OUTPUT_TOKENS)),
     };
+    let interval_mins = clamp_proposal_auto_sync_interval_mins(s.proposal_auto_sync_interval_mins);
+    let prefill_delay_secs =
+        clamp_proposal_post_prefill_delay_secs(s.proposal_post_prefill_delay_secs);
     conn.execute(
         "UPDATE ai_settings SET
             default_execution_mode = ?1,
@@ -976,7 +994,10 @@ pub(crate) fn update_ai_settings_conn(
             gemini_privacy_confirmed = ?11,
             bridge_enabled = ?12,
             bridge_port = ?13,
-            bridge_pinned_origin = ?14
+            bridge_pinned_origin = ?14,
+            proposal_auto_sync_enabled = ?15,
+            proposal_auto_sync_interval_mins = ?16,
+            proposal_post_prefill_delay_secs = ?17
          WHERE id = 1",
         params![
             s.default_execution_mode.as_str(),
@@ -993,6 +1014,9 @@ pub(crate) fn update_ai_settings_conn(
             s.bridge_enabled as i64,
             i64::from(s.bridge_port.max(1)),
             s.bridge_pinned_origin,
+            s.proposal_auto_sync_enabled as i64,
+            i64::from(interval_mins),
+            i64::from(prefill_delay_secs),
         ],
     )?;
     Ok(())

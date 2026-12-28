@@ -660,3 +660,232 @@ fn history_cleanup_on_legacy_auto_vacuum_none_db_leaves_mode_unchanged() {
     assert_eq!(res.auto_vacuum, AutoVacuumMode::None);
     assert_eq!(store.auto_vacuum_mode().unwrap(), AutoVacuumMode::None);
 }
+
+#[test]
+fn notification_and_proposal_auto_sync_settings_persist_validate_and_migrate_from_v27() {
+    use radar_core::{
+        DEFAULT_NOTIFICATION_BATCH_THRESHOLD, DEFAULT_PROPOSAL_AUTO_SYNC_INTERVAL_MINS,
+        DEFAULT_PROPOSAL_POST_PREFILL_DELAY_SECS, NotificationClickAction, NotificationPreferences,
+    };
+
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("notif-sync.db");
+    let store = DesktopStore::open(&db_path).unwrap();
+
+    // Fresh DB exposes safe defaults preserving legacy behavior.
+    let sync_default = store.get_sync_state().unwrap();
+    let np_default = sync_default.notification_preferences();
+    assert!(np_default.tracked_alerts_enabled);
+    assert!(np_default.health_warnings_enabled);
+    assert!(!np_default.coverage_gap_os_alerts);
+    assert!(np_default.sound_enabled);
+    assert!(np_default.tray_unread_badge_enabled);
+    assert_eq!(
+        np_default.batch_summary_threshold,
+        DEFAULT_NOTIFICATION_BATCH_THRESHOLD
+    );
+    assert_eq!(
+        np_default.default_click_action,
+        NotificationClickAction::OpenWindow
+    );
+
+    let ai_default = store.get_ai_settings().unwrap();
+    assert!(ai_default.proposal_auto_sync_enabled);
+    assert_eq!(
+        ai_default.proposal_auto_sync_interval_mins,
+        DEFAULT_PROPOSAL_AUTO_SYNC_INTERVAL_MINS
+    );
+    assert_eq!(
+        ai_default.proposal_post_prefill_delay_secs,
+        DEFAULT_PROPOSAL_POST_PREFILL_DELAY_SECS
+    );
+
+    // Invalid batch thresholds are rejected without mutating stored state.
+    for bad in [0, 1, 51, 999] {
+        let mut invalid = np_default;
+        invalid.batch_summary_threshold = bad;
+        assert!(store.set_notification_preferences(&invalid).is_err());
+    }
+
+    // Valid custom notification & proposal auto-sync settings persist across reopen.
+    let custom_np = NotificationPreferences {
+        tracked_alerts_enabled: false,
+        health_warnings_enabled: false,
+        coverage_gap_os_alerts: true,
+        sound_enabled: false,
+        tray_unread_badge_enabled: false,
+        batch_summary_threshold: 12,
+        default_click_action: NotificationClickAction::OpenJobUrl,
+    };
+    store.set_notification_preferences(&custom_np).unwrap();
+
+    let mut custom_ai = ai_default.clone();
+    custom_ai.proposal_auto_sync_enabled = false;
+    custom_ai.proposal_auto_sync_interval_mins = 30;
+    custom_ai.proposal_post_prefill_delay_secs = 240;
+    store.update_ai_settings(&custom_ai).unwrap();
+    drop(store);
+
+    let reopened = DesktopStore::open(&db_path).unwrap();
+    assert_eq!(
+        reopened
+            .get_sync_state()
+            .unwrap()
+            .notification_preferences(),
+        custom_np
+    );
+    let reopened_ai = reopened.get_ai_settings().unwrap();
+    assert!(!reopened_ai.proposal_auto_sync_enabled);
+    assert_eq!(reopened_ai.proposal_auto_sync_interval_mins, 30);
+    assert_eq!(reopened_ai.proposal_post_prefill_delay_secs, 240);
+
+    // Out-of-bounds values passed straight to update_ai_settings are clamped safely.
+    let mut clamped_ai = reopened_ai;
+    clamped_ai.proposal_auto_sync_interval_mins = 1;
+    clamped_ai.proposal_post_prefill_delay_secs = 9999;
+    reopened.update_ai_settings(&clamped_ai).unwrap();
+    let after_clamp = reopened.get_ai_settings().unwrap();
+    assert_eq!(after_clamp.proposal_auto_sync_interval_mins, 5);
+    assert_eq!(after_clamp.proposal_post_prefill_delay_secs, 600);
+    drop(reopened);
+
+    // Simulate upgrading an existing v27 DB missing all 10 new columns.
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        for (table, col) in [
+            ("sync_state", "tracked_alerts_enabled"),
+            ("sync_state", "health_warnings_enabled"),
+            ("sync_state", "coverage_gap_os_alerts"),
+            ("sync_state", "notification_sound_enabled"),
+            ("sync_state", "tray_unread_badge_enabled"),
+            ("sync_state", "notification_batch_threshold"),
+            ("sync_state", "notification_click_action"),
+            ("ai_settings", "proposal_auto_sync_enabled"),
+            ("ai_settings", "proposal_auto_sync_interval_mins"),
+            ("ai_settings", "proposal_post_prefill_delay_secs"),
+        ] {
+            conn.execute(&format!("ALTER TABLE {table} DROP COLUMN {col}"), [])
+                .unwrap();
+        }
+        conn.pragma_update(None, "user_version", 27_i64).unwrap();
+    }
+    let migrated = DesktopStore::open(&db_path).unwrap();
+    let conn = Connection::open(&db_path).unwrap();
+    let ver: i64 = conn
+        .query_row("PRAGMA user_version;", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(ver, 28);
+    assert_eq!(
+        migrated
+            .get_sync_state()
+            .unwrap()
+            .notification_preferences(),
+        np_default
+    );
+    let mig_ai = migrated.get_ai_settings().unwrap();
+    assert!(mig_ai.proposal_auto_sync_enabled);
+    assert_eq!(mig_ai.proposal_auto_sync_interval_mins, 15);
+    assert_eq!(mig_ai.proposal_post_prefill_delay_secs, 90);
+}
+
+#[test]
+fn settings_export_round_trips_notification_and_auto_sync_and_accepts_legacy_v1() {
+    use radar_core::{NotificationClickAction, NotificationPreferences};
+
+    let dir = tempdir().unwrap();
+    let src = DesktopStore::open(dir.path().join("src.db")).unwrap();
+    let custom_np = NotificationPreferences {
+        tracked_alerts_enabled: false,
+        health_warnings_enabled: false,
+        coverage_gap_os_alerts: true,
+        sound_enabled: false,
+        tray_unread_badge_enabled: false,
+        batch_summary_threshold: 9,
+        default_click_action: NotificationClickAction::OpenJobUrl,
+    };
+    src.set_notification_preferences(&custom_np).unwrap();
+    let mut ai = src.get_ai_settings().unwrap();
+    ai.proposal_auto_sync_enabled = false;
+    ai.proposal_auto_sync_interval_mins = 45;
+    ai.proposal_post_prefill_delay_secs = 180;
+    src.update_ai_settings(&ai).unwrap();
+
+    let json = src.export_settings_json().unwrap();
+    let parsed = parse_settings_import_json(json.as_bytes()).unwrap();
+    assert!(!parsed.tracked_alerts_enabled);
+    assert!(!parsed.health_warnings_enabled);
+    assert!(parsed.coverage_gap_os_alerts);
+    assert!(!parsed.notification_sound_enabled);
+    assert!(!parsed.tray_unread_badge_enabled);
+    assert_eq!(parsed.notification_batch_threshold, 9);
+    assert_eq!(
+        parsed.notification_click_action,
+        NotificationClickAction::OpenJobUrl
+    );
+    assert!(!parsed.proposal_auto_sync_enabled);
+    assert_eq!(parsed.proposal_auto_sync_interval_mins, 45);
+    assert_eq!(parsed.proposal_post_prefill_delay_secs, 180);
+
+    let dst = DesktopStore::open(dir.path().join("dst.db")).unwrap();
+    dst.import_settings(&parsed, SettingsImportMode::Replace)
+        .unwrap();
+    assert_eq!(
+        dst.get_sync_state().unwrap().notification_preferences(),
+        custom_np
+    );
+    let dst_ai = dst.get_ai_settings().unwrap();
+    assert!(!dst_ai.proposal_auto_sync_enabled);
+    assert_eq!(dst_ai.proposal_auto_sync_interval_mins, 45);
+    assert_eq!(dst_ai.proposal_post_prefill_delay_secs, 180);
+
+    // Strip all 10 new keys to simulate a legacy v1 export.
+    let mut legacy_val: serde_json::Value = serde_json::from_str(&json).unwrap();
+    let obj = legacy_val.as_object_mut().unwrap();
+    for key in [
+        "tracked_alerts_enabled",
+        "health_warnings_enabled",
+        "coverage_gap_os_alerts",
+        "notification_sound_enabled",
+        "tray_unread_badge_enabled",
+        "notification_batch_threshold",
+        "notification_click_action",
+        "proposal_auto_sync_enabled",
+        "proposal_auto_sync_interval_mins",
+        "proposal_post_prefill_delay_secs",
+    ] {
+        obj.remove(key);
+    }
+    let legacy_bytes = serde_json::to_vec(&legacy_val).unwrap();
+    let legacy_parsed = parse_settings_import_json(&legacy_bytes).unwrap();
+    assert!(legacy_parsed.tracked_alerts_enabled);
+    assert!(legacy_parsed.health_warnings_enabled);
+    assert!(!legacy_parsed.coverage_gap_os_alerts);
+    assert!(legacy_parsed.notification_sound_enabled);
+    assert!(legacy_parsed.tray_unread_badge_enabled);
+    assert_eq!(legacy_parsed.notification_batch_threshold, 4);
+    assert_eq!(
+        legacy_parsed.notification_click_action,
+        NotificationClickAction::OpenWindow
+    );
+    assert!(legacy_parsed.proposal_auto_sync_enabled);
+    assert_eq!(legacy_parsed.proposal_auto_sync_interval_mins, 15);
+    assert_eq!(legacy_parsed.proposal_post_prefill_delay_secs, 90);
+
+    // Out-of-range values in crafted imports must be rejected.
+    for (field, val) in [
+        ("notification_batch_threshold", 1_i64),
+        ("notification_batch_threshold", 51_i64),
+        ("proposal_auto_sync_interval_mins", 4_i64),
+        ("proposal_auto_sync_interval_mins", 121_i64),
+        ("proposal_post_prefill_delay_secs", 14_i64),
+        ("proposal_post_prefill_delay_secs", 601_i64),
+    ] {
+        let mut tampered: serde_json::Value = serde_json::from_str(&json).unwrap();
+        tampered[field] = serde_json::json!(val);
+        let bytes = serde_json::to_vec(&tampered).unwrap();
+        assert!(
+            parse_settings_import_json(&bytes).is_err(),
+            "expected import validation failure for {field}={val}"
+        );
+    }
+}

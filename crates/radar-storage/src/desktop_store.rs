@@ -6,14 +6,16 @@ use crate::{StorageError, ensure_column, fmt_dt, open_wal_connection};
 use chrono::Utc;
 use radar_core::{
     BrowserFallbackConfig, CompiledProfile, CoverageWarning, DEFAULT_MOLI_PATH,
-    DEFAULT_MOLI_PROCESS_TIMEOUT_SECS, DEFAULT_MOLI_READINESS_TIMEOUT_SECS, DesktopJob,
-    DetailFetchMeta, DetailFetchStatus, FilterProfile, HealthStatus, JobCategory, JobDetailData,
-    JobSource, KeywordMode, LocalScraperEntry, MonitoringMode, NotificationState, Platform,
-    PlatformHealth, ProjectStatus, ProjectType, ProjectTypeFilter, ProxyConfig, ProxyCredentials,
-    ProxyMode, QuietHoursConfig, RenewalPeriod, ScrapedJob, ServerJob, ThemeMode,
-    clamp_moli_timeouts, evaluate_compiled_profiles, format_utc_secs, merge_detail_non_destructive,
-    normalize_moli_path, strip_proxy_credentials, truncate_utc_secs, validate_moli_timeouts,
-    validate_proxy_url,
+    DEFAULT_MOLI_PROCESS_TIMEOUT_SECS, DEFAULT_MOLI_READINESS_TIMEOUT_SECS,
+    DEFAULT_NOTIFICATION_BATCH_THRESHOLD, DesktopJob, DetailFetchMeta, DetailFetchStatus,
+    FilterProfile, HealthStatus, JobCategory, JobDetailData, JobSource, KeywordMode,
+    LocalScraperEntry, MonitoringMode, NotificationClickAction, NotificationPreferences,
+    NotificationState, Platform, PlatformHealth, ProjectStatus, ProjectType, ProjectTypeFilter,
+    ProxyConfig, ProxyCredentials, ProxyMode, QuietHoursConfig, RenewalPeriod, ScrapedJob,
+    ServerJob, ThemeMode, clamp_moli_timeouts, clamp_notification_batch_threshold,
+    evaluate_compiled_profiles, format_utc_secs, merge_detail_non_destructive, normalize_moli_path,
+    strip_proxy_credentials, truncate_utc_secs, validate_moli_timeouts,
+    validate_notification_batch_threshold, validate_proxy_url,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::BTreeMap;
@@ -82,9 +84,31 @@ pub struct SyncState {
     pub moli_process_timeout_secs: u64,
     pub proxy_mode: ProxyMode,
     pub proxy_custom_url: String,
+    pub tracked_alerts_enabled: bool,
+    pub health_warnings_enabled: bool,
+    pub coverage_gap_os_alerts: bool,
+    pub notification_sound_enabled: bool,
+    pub tray_unread_badge_enabled: bool,
+    pub notification_batch_threshold: u32,
+    pub notification_click_action: NotificationClickAction,
 }
 
 impl SyncState {
+    /// Builds a normalized [`NotificationPreferences`] snapshot from persisted `sync_state` columns.
+    pub fn notification_preferences(&self) -> NotificationPreferences {
+        NotificationPreferences {
+            tracked_alerts_enabled: self.tracked_alerts_enabled,
+            health_warnings_enabled: self.health_warnings_enabled,
+            coverage_gap_os_alerts: self.coverage_gap_os_alerts,
+            sound_enabled: self.notification_sound_enabled,
+            tray_unread_badge_enabled: self.tray_unread_badge_enabled,
+            batch_summary_threshold: clamp_notification_batch_threshold(
+                self.notification_batch_threshold,
+            ),
+            default_click_action: self.notification_click_action,
+        }
+    }
+
     /// Builds a normalized [`BrowserFallbackConfig`] from persisted `sync_state` columns.
     pub fn browser_fallback_config(&self) -> BrowserFallbackConfig {
         let (readiness_secs, process_secs) = clamp_moli_timeouts(
@@ -164,7 +188,7 @@ impl DesktopStore {
         // timestamp guard instead of re-running 6 CREATE TABLEs, 3 PRAGMA table_infos,
         // 6 INSERT OR IGNOREs, and migration version checks on every startup.
         let current_ver: i64 = conn.query_row("PRAGMA user_version;", [], |r| r.get(0))?;
-        if current_ver >= 27 {
+        if current_ver >= 28 {
             crate::analytics::normalize_job_timestamps(&mut conn)?;
             return Ok(Self {
                 conn: Arc::new(Mutex::new(conn)),
@@ -413,6 +437,7 @@ impl DesktopStore {
         migrate_v24_to_v25(&mut conn)?;
         migrate_v25_to_v26(&mut conn)?;
         crate::scoring_store::migrate_v26_to_v27(&mut conn)?;
+        migrate_v27_to_v28(&mut conn)?;
         crate::analytics::normalize_job_timestamps(&mut conn)?;
 
         Ok(Self {
@@ -1207,6 +1232,37 @@ impl DesktopStore {
         conn.execute(
             "UPDATE sync_state SET alerts_paused = ?1 WHERE id = 1",
             params![paused as i64],
+        )?;
+        Ok(())
+    }
+
+    /// Persists granular notification delivery and presentation preferences on `sync_state` (#94).
+    pub fn set_notification_preferences(
+        &self,
+        prefs: &NotificationPreferences,
+    ) -> Result<(), StorageError> {
+        let threshold = validate_notification_batch_threshold(prefs.batch_summary_threshold)
+            .map_err(StorageError::Validation)?;
+        let conn = self.conn.lock().expect("desktop db mutex poisoned");
+        conn.execute(
+            "UPDATE sync_state
+             SET tracked_alerts_enabled = ?1,
+                 health_warnings_enabled = ?2,
+                 coverage_gap_os_alerts = ?3,
+                 notification_sound_enabled = ?4,
+                 tray_unread_badge_enabled = ?5,
+                 notification_batch_threshold = ?6,
+                 notification_click_action = ?7
+             WHERE id = 1",
+            params![
+                prefs.tracked_alerts_enabled as i64,
+                prefs.health_warnings_enabled as i64,
+                prefs.coverage_gap_os_alerts as i64,
+                prefs.sound_enabled as i64,
+                prefs.tray_unread_badge_enabled as i64,
+                i64::from(threshold),
+                prefs.default_click_action.as_str(),
+            ],
         )?;
         Ok(())
     }
@@ -2211,6 +2267,76 @@ fn migrate_v25_to_v26(conn: &mut Connection) -> Result<(), StorageError> {
     Ok(())
 }
 
+/// Additive transactional migration `v27 -> v28` (#94).
+/// Persists granular notification preferences on `sync_state` and proposal auto-sync
+/// settings on `ai_settings`.
+fn migrate_v27_to_v28(conn: &mut Connection) -> Result<(), StorageError> {
+    let version: i64 = conn.query_row("PRAGMA user_version;", [], |r| r.get(0))?;
+    if version >= 28 {
+        return Ok(());
+    }
+    let tx = conn.transaction()?;
+    for (table, col, sql) in [
+        (
+            "sync_state",
+            "tracked_alerts_enabled",
+            "ALTER TABLE sync_state ADD COLUMN tracked_alerts_enabled INTEGER NOT NULL DEFAULT 1",
+        ),
+        (
+            "sync_state",
+            "health_warnings_enabled",
+            "ALTER TABLE sync_state ADD COLUMN health_warnings_enabled INTEGER NOT NULL DEFAULT 1",
+        ),
+        (
+            "sync_state",
+            "coverage_gap_os_alerts",
+            "ALTER TABLE sync_state ADD COLUMN coverage_gap_os_alerts INTEGER NOT NULL DEFAULT 0",
+        ),
+        (
+            "sync_state",
+            "notification_sound_enabled",
+            "ALTER TABLE sync_state ADD COLUMN notification_sound_enabled INTEGER NOT NULL DEFAULT 1",
+        ),
+        (
+            "sync_state",
+            "tray_unread_badge_enabled",
+            "ALTER TABLE sync_state ADD COLUMN tray_unread_badge_enabled INTEGER NOT NULL DEFAULT 1",
+        ),
+        (
+            "sync_state",
+            "notification_batch_threshold",
+            "ALTER TABLE sync_state ADD COLUMN notification_batch_threshold INTEGER NOT NULL DEFAULT 4",
+        ),
+        (
+            "sync_state",
+            "notification_click_action",
+            "ALTER TABLE sync_state ADD COLUMN notification_click_action TEXT NOT NULL DEFAULT 'open_window'",
+        ),
+        (
+            "ai_settings",
+            "proposal_auto_sync_enabled",
+            "ALTER TABLE ai_settings ADD COLUMN proposal_auto_sync_enabled INTEGER NOT NULL DEFAULT 1",
+        ),
+        (
+            "ai_settings",
+            "proposal_auto_sync_interval_mins",
+            "ALTER TABLE ai_settings ADD COLUMN proposal_auto_sync_interval_mins INTEGER NOT NULL DEFAULT 15",
+        ),
+        (
+            "ai_settings",
+            "proposal_post_prefill_delay_secs",
+            "ALTER TABLE ai_settings ADD COLUMN proposal_post_prefill_delay_secs INTEGER NOT NULL DEFAULT 90",
+        ),
+    ] {
+        if table_exists(&tx, table)? {
+            ensure_column(&tx, table, col, sql)?;
+        }
+    }
+    tx.pragma_update(None, "user_version", 28_i64)?;
+    tx.commit()?;
+    Ok(())
+}
+
 fn update_job_searchable_text_conn(
     conn: &Connection,
     job_id: i64,
@@ -2357,7 +2483,10 @@ pub(crate) fn get_sync_state_conn(conn: &Connection) -> Result<SyncState, Storag
                 local_window_start_eet, local_window_end_eet,
                 last_synced_seq_id, last_event_seq_id, alerts_paused, sidebar_collapsed, theme_mode,
                 moli_enabled, moli_path, moli_readiness_timeout_secs, moli_process_timeout_secs,
-                proxy_mode, proxy_custom_url
+                proxy_mode, proxy_custom_url,
+                tracked_alerts_enabled, health_warnings_enabled, coverage_gap_os_alerts,
+                notification_sound_enabled, tray_unread_badge_enabled,
+                notification_batch_threshold, notification_click_action
          FROM sync_state WHERE id = 1",
     )?;
     stmt.query_row([], |r| {
@@ -2368,9 +2497,14 @@ pub(crate) fn get_sync_state_conn(conn: &Connection) -> Result<SyncState, Storag
         let process_raw: i64 = r.get(13)?;
         let proxy_mode_raw = crate::col_str(r, 14)?;
         let proxy_url_raw: String = r.get(15)?;
+        let batch_threshold_raw: i64 = r.get(21)?;
+        let click_action_raw = crate::col_str(r, 22)?;
         let (readiness_secs, process_secs) = clamp_moli_timeouts(
             u64::try_from(readiness_raw).unwrap_or(DEFAULT_MOLI_READINESS_TIMEOUT_SECS),
             u64::try_from(process_raw).unwrap_or(DEFAULT_MOLI_PROCESS_TIMEOUT_SECS),
+        );
+        let notification_batch_threshold = clamp_notification_batch_threshold(
+            u32::try_from(batch_threshold_raw).unwrap_or(DEFAULT_NOTIFICATION_BATCH_THRESHOLD),
         );
         Ok(SyncState {
             server_base_url: r.get(0)?,
@@ -2397,6 +2531,14 @@ pub(crate) fn get_sync_state_conn(conn: &Connection) -> Result<SyncState, Storag
             } else {
                 strip_proxy_credentials(&proxy_url_raw)
             },
+            tracked_alerts_enabled: r.get::<_, i64>(16)? != 0,
+            health_warnings_enabled: r.get::<_, i64>(17)? != 0,
+            coverage_gap_os_alerts: r.get::<_, i64>(18)? != 0,
+            notification_sound_enabled: r.get::<_, i64>(19)? != 0,
+            tray_unread_badge_enabled: r.get::<_, i64>(20)? != 0,
+            notification_batch_threshold,
+            notification_click_action: NotificationClickAction::from_str(click_action_raw)
+                .unwrap_or(NotificationClickAction::OpenWindow),
         })
     })
     .map_err(StorageError::from)

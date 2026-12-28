@@ -3,6 +3,7 @@ use crate::desktop_store::{
 };
 use crate::persona_store::list_personas_conn;
 use crate::prefill_store::{get_prefill_settings_conn, set_prefill_settings_conn};
+use crate::proposal_store::get_ai_settings_conn;
 use crate::scoring_store::{get_apply_policy_conn, update_score_bands_and_weights_conn};
 use crate::{DesktopStore, ServerStore, StorageError};
 use chrono::{DateTime, Duration, Utc};
@@ -12,7 +13,8 @@ use radar_core::{
     PrefillPricingConfig, ProxyMode, SETTINGS_EXPORT_SCHEMA_VERSION, SettingsExport,
     SettingsImportMode, SettingsImportPreview, SettingsImportResult, clamp_moli_timeouts,
     format_utc_secs, strip_proxy_credentials, truncate_utc_secs, validate_hhmm_pair,
-    validate_persona_export, validate_proxy_url,
+    validate_notification_batch_threshold, validate_persona_export,
+    validate_proposal_auto_sync_settings, validate_proxy_url,
 };
 use rusqlite::{Connection, params};
 use std::collections::HashSet;
@@ -104,6 +106,13 @@ fn validate_settings_export(export: &SettingsExport) -> Result<(), StorageError>
             "score weights must be between 0 and 100".to_string(),
         ));
     }
+    validate_notification_batch_threshold(export.notification_batch_threshold)
+        .map_err(StorageError::SettingsImport)?;
+    validate_proposal_auto_sync_settings(
+        export.proposal_auto_sync_interval_mins,
+        export.proposal_post_prefill_delay_secs,
+    )
+    .map_err(StorageError::SettingsImport)?;
     Ok(())
 }
 
@@ -663,6 +672,7 @@ impl DesktopStore {
         let filter_profiles = list_filter_profiles_conn(&conn)?;
         let prefill_cfg = get_prefill_settings_conn(&conn)?;
         let apply_policy = get_apply_policy_conn(&conn)?;
+        let ai_settings = get_ai_settings_conn(&conn)?;
         let personas = list_personas_conn(&conn)?;
         let default_persona_id = personas.iter().find(|p| p.is_default).map(|p| p.id.clone());
 
@@ -711,6 +721,16 @@ impl DesktopStore {
             weight_client_trust: apply_policy.weight_client_trust,
             weight_fit: apply_policy.weight_fit,
             weight_budget: apply_policy.weight_budget,
+            tracked_alerts_enabled: sync.tracked_alerts_enabled,
+            health_warnings_enabled: sync.health_warnings_enabled,
+            coverage_gap_os_alerts: sync.coverage_gap_os_alerts,
+            notification_sound_enabled: sync.notification_sound_enabled,
+            tray_unread_badge_enabled: sync.tray_unread_badge_enabled,
+            notification_batch_threshold: sync.notification_batch_threshold,
+            notification_click_action: sync.notification_click_action,
+            proposal_auto_sync_enabled: ai_settings.proposal_auto_sync_enabled,
+            proposal_auto_sync_interval_mins: ai_settings.proposal_auto_sync_interval_mins,
+            proposal_post_prefill_delay_secs: ai_settings.proposal_post_prefill_delay_secs,
         })
     }
 
@@ -799,7 +819,14 @@ impl DesktopStore {
                  moli_readiness_timeout_secs = ?5,
                  moli_process_timeout_secs = ?6,
                  proxy_mode = ?7,
-                 proxy_custom_url = ?8
+                 proxy_custom_url = ?8,
+                 tracked_alerts_enabled = ?9,
+                 health_warnings_enabled = ?10,
+                 coverage_gap_os_alerts = ?11,
+                 notification_sound_enabled = ?12,
+                 tray_unread_badge_enabled = ?13,
+                 notification_batch_threshold = ?14,
+                 notification_click_action = ?15
              WHERE id = 1",
             params![
                 export.theme_mode.as_str(),
@@ -810,6 +837,25 @@ impl DesktopStore {
                 moli_process_secs as i64,
                 export.proxy_mode.as_str(),
                 normalized_proxy_url,
+                export.tracked_alerts_enabled as i64,
+                export.health_warnings_enabled as i64,
+                export.coverage_gap_os_alerts as i64,
+                export.notification_sound_enabled as i64,
+                export.tray_unread_badge_enabled as i64,
+                i64::from(export.notification_batch_threshold),
+                export.notification_click_action.as_str(),
+            ],
+        )?;
+        tx.execute(
+            "UPDATE ai_settings
+             SET proposal_auto_sync_enabled = ?1,
+                 proposal_auto_sync_interval_mins = ?2,
+                 proposal_post_prefill_delay_secs = ?3
+             WHERE id = 1",
+            params![
+                export.proposal_auto_sync_enabled as i64,
+                i64::from(export.proposal_auto_sync_interval_mins),
+                i64::from(export.proposal_post_prefill_delay_secs),
             ],
         )?;
         tx.execute(
