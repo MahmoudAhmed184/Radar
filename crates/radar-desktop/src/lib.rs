@@ -27,8 +27,9 @@ pub use desktop_sink::{
     JOB_NOTIFICATION_EXPIRE_AFTER, RuneNotificationTraySink, build_job_notification,
 };
 pub use engine::{
-    DesktopEngine, DesktopRefreshOutcome, DetailRefreshRoute, PlatformSyncOutcome,
-    ServerConnectionState, desired_server_platform_enabled, resolve_detail_refresh_route,
+    DesktopEngine, DesktopRefreshOutcome, DetailRefreshRoute, LocalTrackingLoopState,
+    PlatformSyncOutcome, ServerConnectionState, desired_server_platform_enabled,
+    resolve_detail_refresh_route,
 };
 pub use notification_prefill::{
     NotificationClickRoute, NotificationPrefillDeps, NotificationPrefillOutcome,

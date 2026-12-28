@@ -1,5 +1,5 @@
 use crate::sync_client::{ServerClient, SyncClientError, validate_server_url};
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use eventsource_stream::Eventsource;
 use futures_util::StreamExt;
 use radar_core::{
@@ -9,11 +9,13 @@ use radar_core::{
     NotificationDispatchMode, NotificationState, NotificationTraySink, Platform, PlatformHealth,
     PriorityGate, QuietHoursConfig, RefreshCooldown, RefreshCooldownReason, ScrapedJob,
     ScraperEngine, ScraperStore, ServerConfig, ServerEvent, ServerHealthSnapshot,
-    TrackedCheckResponse, TrackedEvent, TrackedJob, TrackedSnapshot, UpsertTrackedRequest,
-    WreqTransport, apply_detail_block_to_health, check_detail_refresh_cooldown,
-    check_detail_refresh_deferral, check_tracking_manual_cooldown, evaluate_compiled_profiles,
-    evaluate_profiles, evaluate_tracking_poll_outcome, is_within_cairo_window,
+    TRACKED_EVENT_RETENTION_DAYS, TrackedCheckResponse, TrackedEvent, TrackedEventKind, TrackedJob,
+    TrackedSnapshot, TrackingFetchOutcome, TrackingState, UpsertTrackedRequest, WreqTransport,
+    apply_detail_block_to_health, check_detail_refresh_cooldown, check_detail_refresh_deferral,
+    check_tracking_manual_cooldown, evaluate_compiled_profiles, evaluate_profiles,
+    evaluate_tracking_age_caps, evaluate_tracking_poll_outcome, is_within_cairo_window,
     next_jittered_poll_interval, next_tracked_poll_interval, resolve_notification_state,
+    truncate_utc_secs,
 };
 use radar_storage::{DesktopStore, StorageError, SyncState};
 use std::collections::BTreeSet;
@@ -89,6 +91,21 @@ fn platform_slot(p: Platform) -> usize {
 
 /// Optional UI wake callback notified whenever background sync or local fallback changes state.
 pub type UiWake = Arc<dyn Fn() + Send + Sync>;
+
+/// Per-loop state for the desktop local tracking coordinator (#76), tracking startup stagger,
+/// scrape-window open transitions, and hourly 90-day event pruning.
+#[derive(Debug, Default)]
+pub struct LocalTrackingLoopState {
+    initialized: bool,
+    was_in_window: bool,
+    last_prune: Option<DateTime<Utc>>,
+}
+
+impl LocalTrackingLoopState {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
 
 /// Explicit outcome of syncing a desktop platform toggle to the Tailscale server.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1530,6 +1547,7 @@ impl DesktopEngine {
                 let engine = self.clone();
                 let mut stop = mode_stop_rx.clone();
                 tasks.spawn(async move {
+                    let mut tracking_state = LocalTrackingLoopState::new();
                     loop {
                         if *stop.borrow() {
                             break;
@@ -1537,12 +1555,18 @@ impl DesktopEngine {
                         let notified = engine.local_config_notify.notified();
                         tokio::pin!(notified);
                         notified.as_mut().enable();
-                        let mut any_owned = false;
-                        for platform in Platform::ALL {
-                            if engine.should_poll_tracked_locally(active_mode, platform) {
-                                any_owned = true;
-                                let _ = engine.poll_local_tracked_once(active_mode, platform).await;
-                            }
+                        let any_owned = Platform::ALL
+                            .into_iter()
+                            .any(|p| engine.should_poll_tracked_locally(active_mode, p));
+                        if let Err(err) = engine
+                            .run_local_tracking_tick(active_mode, &mut tracking_state)
+                            .await
+                        {
+                            warn!(
+                                mode = %active_mode,
+                                error = %err,
+                                "local tracking loop tick failed"
+                            );
                         }
                         if !any_owned {
                             if Platform::ALL
@@ -1552,6 +1576,7 @@ impl DesktopEngine {
                                 continue;
                             }
                             tokio::select! {
+                                _ = tokio::time::sleep(Duration::from_secs(3600)) => continue,
                                 _ = notified => continue,
                                 _ = stop.changed() => {
                                     if *stop.borrow() {
@@ -2685,10 +2710,9 @@ impl DesktopEngine {
         let now = self.clock.now_utc();
         let health_backoff = self
             .store
-            .list_local_scraper_state(mode)
+            .get_local_scraper_health(mode, platform)
             .ok()
-            .and_then(|rows| rows.into_iter().find(|e| e.platform == platform))
-            .and_then(|e| e.health.backoff_until);
+            .and_then(|h| h.backoff_until);
         if let Err(cd) =
             check_tracking_manual_cooldown(tracked.last_manual_check_at, health_backoff, now)
         {
@@ -2702,12 +2726,120 @@ impl DesktopEngine {
             .set_tracked_manual_check_at(platform, external_id, now)
             .map_err(|e| e.to_string())?
             .unwrap_or(tracked);
-        self.run_local_tracked_poll(&tracked, MoliPriority::CheckNow)
+        self.run_local_tracked_poll(mode, &tracked, MoliPriority::CheckNow)
             .await
+    }
+
+    fn is_local_platform_backed_off(
+        &self,
+        mode: MonitoringMode,
+        platform: Platform,
+        now: DateTime<Utc>,
+    ) -> bool {
+        self.store
+            .get_local_scraper_health(mode, platform)
+            .ok()
+            .and_then(|h| h.backoff_until)
+            .is_some_and(|until| now < until)
+    }
+
+    /// Runs hourly pruning of desktop `tracked_events` older than `TRACKED_EVENT_RETENTION_DAYS`
+    /// (90 days), returning the number of deleted rows (#76).
+    pub fn maybe_prune_local_tracked_events(&self, state: &mut LocalTrackingLoopState) -> usize {
+        let now = self.clock.now_utc();
+        let due = state
+            .last_prune
+            .is_none_or(|last| now.signed_duration_since(last) >= ChronoDuration::hours(1));
+        if !due {
+            return 0;
+        }
+        let cutoff = now - ChronoDuration::days(TRACKED_EVENT_RETENTION_DAYS);
+        let deleted = match self.store.prune_tracked_events(cutoff) {
+            Ok(deleted) => {
+                if deleted > 0 {
+                    info!(deleted, "pruned old local tracked events");
+                }
+                deleted
+            }
+            Err(err) => {
+                warn!(error = %err, "failed to prune old local tracked events");
+                0
+            }
+        };
+        state.last_prune = Some(now);
+        deleted
+    }
+
+    /// Executes one maintenance + poll tick of the desktop local tracking loop (#76):
+    /// - Staggers `next_poll_at` on startup and whenever the scrape window opens
+    /// - Runs hourly 90-day pruning on `tracked_events`
+    /// - Polls due tracked watches for each desktop-owned platform
+    pub async fn run_local_tracking_tick(
+        &self,
+        mode: MonitoringMode,
+        state: &mut LocalTrackingLoopState,
+    ) -> Result<usize, String> {
+        let now = self.clock.now_utc();
+        let any_owned = Platform::ALL
+            .into_iter()
+            .any(|p| self.should_poll_tracked_locally(mode, p));
+        let in_window = if !any_owned {
+            false
+        } else if mode == MonitoringMode::Local {
+            self.store.get_sync_state().ok().is_some_and(|sync| {
+                !sync.local_paused
+                    && is_within_cairo_window(
+                        now,
+                        &sync.local_window_start_eet,
+                        &sync.local_window_end_eet,
+                    )
+            })
+        } else {
+            true
+        };
+
+        if !state.initialized {
+            state.initialized = true;
+            if any_owned && let Err(err) = self.store.stagger_tracked_next_polls(now) {
+                warn!(error = %err, "failed to stagger initial local tracked poll schedule");
+            }
+            state.was_in_window = in_window;
+        } else {
+            if in_window
+                && !state.was_in_window
+                && let Err(err) = self.store.stagger_tracked_next_polls(now)
+            {
+                warn!(error = %err, "failed to stagger local tracked poll schedule on window open");
+            }
+            state.was_in_window = in_window;
+        }
+
+        self.maybe_prune_local_tracked_events(state);
+
+        if !any_owned {
+            return Ok(0);
+        }
+
+        let mut polled = 0usize;
+        for platform in Platform::ALL {
+            if self.should_poll_tracked_locally(mode, platform) {
+                match self.poll_local_tracked_once(mode, platform).await {
+                    Ok(n) => polled += n,
+                    Err(err) => warn!(
+                        mode = %mode,
+                        platform = %platform,
+                        error = %err,
+                        "local tracked poll pass failed"
+                    ),
+                }
+            }
+        }
+        Ok(polled)
     }
 
     /// Runs one pass of local tracking polls for desktop-owned `platform` without mutating
     /// `last_event_seq_id` or `last_synced_seq_id` (mode isolation!).
+    /// Skips polling while the platform has an active `backoff_until` in `local_scraper_state`.
     pub async fn poll_local_tracked_once(
         &self,
         mode: MonitoringMode,
@@ -2716,9 +2848,9 @@ impl DesktopEngine {
         if !self.should_poll_tracked_locally(mode, platform) {
             return Ok(0);
         }
+        let now = self.clock.now_utc();
         if mode == MonitoringMode::Local {
             let sync = self.store.get_sync_state().map_err(|e| e.to_string())?;
-            let now = self.clock.now_utc();
             if sync.local_paused
                 || !is_within_cairo_window(
                     now,
@@ -2729,15 +2861,20 @@ impl DesktopEngine {
                 return Ok(0);
             }
         }
-        let now = self.clock.now_utc();
+        if self.is_local_platform_backed_off(mode, platform, now) {
+            return Ok(0);
+        }
         let due = self
             .store
             .list_due_local_tracked(platform, now, 10)
             .map_err(|e| e.to_string())?;
         let mut count = 0usize;
         for tracked in due {
+            if self.is_local_platform_backed_off(mode, platform, self.clock.now_utc()) {
+                break;
+            }
             if self
-                .run_local_tracked_poll(&tracked, MoliPriority::BackgroundTrack)
+                .run_local_tracked_poll(mode, &tracked, MoliPriority::BackgroundTrack)
                 .await
                 .is_ok()
             {
@@ -2749,35 +2886,116 @@ impl DesktopEngine {
 
     async fn run_local_tracked_poll(
         &self,
+        mode: MonitoringMode,
         tracked: &TrackedJob,
         priority: MoliPriority,
     ) -> Result<TrackedCheckResponse, String> {
+        let now = truncate_utc_secs(self.clock.now_utc());
         let existing_job = self
             .store
             .get_job_by_composite_key(tracked.platform, &tracked.external_id)
             .map_err(|e| e.to_string())?
             .ok_or_else(|| format!("job {}:{} not found", tracked.platform, tracked.external_id))?;
 
+        // Fast-path age/inactivity caps before hitting the network for background polls;
+        // manual Check now (`MoliPriority::CheckNow`) remains able to run on demand.
+        if priority == MoliPriority::BackgroundTrack
+            && let Some(cap_reason) =
+                evaluate_tracking_age_caps(tracked, existing_job.job.posted_at, now)
+        {
+            let mut stopped = tracked.clone();
+            stopped.tracking_state = TrackingState::Stopped;
+            stopped.stop_reason = Some(cap_reason);
+            stopped.next_poll_at = None;
+            stopped.last_poll_at = Some(now);
+            let ev = TrackedEvent {
+                event_seq_id: 0,
+                platform: stopped.platform,
+                external_id: stopped.external_id.clone(),
+                event_kind: TrackedEventKind::AutoStopped,
+                changed_fields: Vec::new(),
+                is_high_signal: false,
+                snapshot: stopped.latest_snapshot.clone().unwrap_or_default(),
+                recorded_at: now,
+                job_title: Some(existing_job.job.title.clone()),
+            };
+            self.store
+                .record_local_tracked_poll_with_detail(&stopped, Some(&ev), None)
+                .map_err(|e| e.to_string())?;
+            self.notify_ui_domains(UiDirty::TRACKED);
+            return Ok(TrackedCheckResponse {
+                tracked: stopped,
+                event: Some(ev),
+            });
+        }
+
         let scraper =
             ScraperEngine::for_local_fallback(Arc::clone(&self.transport), Arc::clone(&self.clock));
         let outcome = scraper
             .fetch_tracked_detail(tracked.platform, &existing_job.job.url, priority)
             .await;
+
+        let mut health_updated = false;
+        if let TrackingFetchOutcome::Blocked {
+            http_status,
+            retry_after_secs,
+            ..
+        } = &outcome
+        {
+            let mut health = self
+                .store
+                .get_local_scraper_health(mode, tracked.platform)
+                .map_err(|e| e.to_string())?;
+            let (_, warning) = apply_detail_block_to_health(
+                &mut health,
+                *http_status,
+                *retry_after_secs,
+                self.clock.now_utc(),
+                true,
+            );
+            let _ = self.store.save_local_scraper_health(mode, &health);
+            health_updated = true;
+            if let Some(w) = warning {
+                if !self.is_platform_enabled(w.platform) {
+                    info!(
+                        platform = %w.platform,
+                        "suppressing health warning for disabled platform"
+                    );
+                } else if !self.is_quiet_hours_active().unwrap_or(false) {
+                    let _ = self.sink.notify_health_warning(&w);
+                } else {
+                    info!(
+                        platform = %w.platform,
+                        "suppressing health warning popup during quiet hours"
+                    );
+                }
+            }
+        }
+
         let next_interval = {
             let mut rng = rand::rng();
             next_tracked_poll_interval(tracked.tracking_state, &mut rng)
         };
-        let now = self.clock.now_utc();
+        let poll_now = self.clock.now_utc();
         let transition = evaluate_tracking_poll_outcome(
             tracked,
             existing_job.job.posted_at,
             Some(&existing_job.job.title),
             outcome,
-            now,
+            poll_now,
             next_interval,
         );
-        self.store
-            .record_local_tracked_poll(&transition.updated, transition.event.as_ref())
+        let detail_meta = transition
+            .merged_detail
+            .as_ref()
+            .map(|detail| (detail, DetailFetchMeta::ready_at(poll_now)));
+        let updated_job = self
+            .store
+            .record_local_tracked_poll_with_detail(
+                &transition.updated,
+                transition.event.as_ref(),
+                detail_meta.as_ref().map(|(d, m)| (*d, m)),
+            )
             .map_err(|e| e.to_string())?;
 
         if let Some(ev) = &transition.event
@@ -2790,18 +3008,15 @@ impl DesktopEngine {
         {
             let _ = self.sink.notify_tracked_event(ev, &existing_job.job.title);
         }
-        if let Some(detail) = &transition.merged_detail {
-            let meta = DetailFetchMeta::ready_at(now);
-            let _ = self.store.update_job_detail(
-                tracked.platform,
-                &tracked.external_id,
-                Some(detail),
-                &meta,
-            );
-            self.notify_ui_domains(UiDirty::TRACKED | UiDirty::JOBS);
-        } else {
-            self.notify_ui_domains(UiDirty::TRACKED);
+
+        let mut dirty = UiDirty::TRACKED;
+        if updated_job.is_some() {
+            dirty |= UiDirty::JOBS;
         }
+        if health_updated {
+            dirty |= UiDirty::HEALTH;
+        }
+        self.notify_ui_domains(dirty);
         Ok(TrackedCheckResponse {
             tracked: transition.updated,
             event: transition.event,
