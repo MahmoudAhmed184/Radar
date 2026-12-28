@@ -8,6 +8,7 @@
 *.png
 !deploy/desktop/hicolor/**/*.png
 !extension/public/icons/*.png
+!extension/store/assets/*.png
 extension/node_modules/
 extension/dist/
 extension/.wxt/
