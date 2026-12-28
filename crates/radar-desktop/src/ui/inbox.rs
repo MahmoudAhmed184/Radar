@@ -1416,7 +1416,7 @@ pub fn view(
                         .build(k),
                 )
                 .child(
-                    Badge::new(est.confidence.display_label())
+                    Badge::new(est.confidence_display_label())
                         .variant(conf_variant)
                         .build(k),
                 )

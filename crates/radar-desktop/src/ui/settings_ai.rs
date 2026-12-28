@@ -7,7 +7,8 @@ use crate::ui::theme::{
 use chrono::{DateTime, Utc};
 use radar_core::{
     ACTIVE_PROMPT_PLACEHOLDERS, BridgeTarget, DEFAULT_GEMINI_BASE_URL, DEFAULT_GEMINI_MODEL_ID,
-    DETAIL_PROMPT_PLACEHOLDERS, ExecutionMode, Platform, ThinkingLevel, rolling_30d_bid_usage,
+    DETAIL_PROMPT_PLACEHOLDERS, EstimateExecutionMode, ExecutionMode, Platform, ThinkingLevel,
+    rolling_30d_bid_usage,
 };
 use rune::{Direction, El, Tx, col, row, spacer, text};
 use rune_kit::{
@@ -49,31 +50,24 @@ pub fn connections_pane(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
         })
         .build(k, layer);
 
-    let estimate_mode_options = [
-        SelectOption::new("direct_api", "Gemini API"),
-        SelectOption::new("web_bridge", "Browser bridge"),
-    ];
-    let current_estimate_mode = match s.ai_settings.estimate_execution_mode {
-        ExecutionMode::DirectApi => "direct_api",
-        ExecutionMode::WebBridge | ExecutionMode::Prefill => "web_bridge",
-    };
+    let estimate_mode_options = EstimateExecutionMode::ALL
+        .into_iter()
+        .map(|m| SelectOption::new(m.as_str(), m.display_name()));
     let estimate_mode_select =
         Select::options("settings-estimate-mode-select", estimate_mode_options)
             .label("AI estimation mode")
             .appearance(SelectAppearance::Field)
             .control_size(ControlSize::Regular)
-            .width(168.0)
-            .current(Some(current_estimate_mode))
+            .width(192.0)
+            .current(Some(s.ai_settings.estimate_execution_mode.as_str()))
             .open_state(&s.settings_estimate_mode_select, |st: &mut AppState| {
                 &mut st.settings_estimate_mode_select
             })
             .on_choose(|st: &mut AppState, id, _: &mut Tx| {
-                st.ai_settings.estimate_execution_mode = if id == "web_bridge" {
-                    ExecutionMode::WebBridge
-                } else {
-                    ExecutionMode::DirectApi
-                };
-                st.save_ai_settings_inputs();
+                if let Ok(mode) = id.parse::<EstimateExecutionMode>() {
+                    st.ai_settings.estimate_execution_mode = mode;
+                    st.save_ai_settings_inputs();
+                }
             })
             .build(k, layer);
 

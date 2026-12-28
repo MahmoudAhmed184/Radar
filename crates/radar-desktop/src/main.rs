@@ -946,6 +946,7 @@ fn main() {
                         bid_max_usd: Some(160),
                         rationale: "MV3 browser extension with RTL popup UI and keyword filtering fits a 9-day MENA freelance scope.".into(),
                         confidence: radar_core::DeliveryEstimateConfidence::High,
+                        confidence_score: Some(84),
                         estimated_at: chrono::Utc::now(),
                     },
                 );

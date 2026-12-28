@@ -5,16 +5,20 @@ use crate::ui::theme::{
 };
 use chrono::{Duration, Utc};
 use radar_core::{
-    BidEstimateSource, DEFAULT_TEMPLATE_MAX_CHARS, DeliveryEstimateConfidence,
-    DeliveryEstimateInput, DeliveryEstimateSource, DraftStatus, ExecutionMode, GeminiRequest,
+    BidEstimateSource, DEFAULT_GEMINI_DECISION_MODEL_ID, DEFAULT_TEMPLATE_MAX_CHARS,
+    DeliveryEstimateConfidence, DeliveryEstimateInput, DeliveryEstimateSource, DraftStatus,
+    EstimateExecutionMode, ExecutionMode, GeminiErrorCategory, GeminiRequest,
     HistoricalDurationKind, HistoricalDurationSample, HistoricalDurationStats, JobOfferEstimate,
-    MIN_HISTORICAL_DURATION_SAMPLES, PREFILL_TTL_SECS, Platform, PrefillEstimate,
-    PrefillFormLimits, PrefillRequest, ProjectStatus, ProposalOutcome, ProposalStatus,
-    ResolvedDefaultTemplate, ScrapedJob, TemplateMatchReason, build_offer_estimate_prompt,
-    compute_historical_duration_stats, compute_prefill_numbers_with_estimate, generate_uuid_v4,
+    MIN_HISTORICAL_DURATION_SAMPLES, MIN_OBSERVED_PRICE_SAMPLES, ObservedPlatformPriceSample,
+    ObservedPlatformPriceStats, PREFILL_TTL_SECS, Platform, PrefillEstimate, PrefillFormLimits,
+    PrefillRequest, ProjectStatus, ProjectType, ProposalOutcome, ProposalStatus,
+    ResolvedDefaultTemplate, ScrapedJob, TemplateMatchReason,
+    build_offer_estimate_decision_request, build_offer_estimate_prompt,
+    compute_historical_duration_stats, compute_observed_platform_price_stats,
+    compute_prefill_numbers_with_estimate, create_gemini_decision, generate_uuid_v4,
     generate_with_gemini, job_category_lookup_keys, normalize_custom_base_url,
     normalize_template_category, offer_estimate_response_schema, parse_ai_offer_estimate,
-    validate_prefill_url,
+    parse_decision_offer_estimate, validate_prefill_url,
 };
 use radar_storage::{QueuePrefillDraftParams, QueuePrefillResult};
 use rune::{Direction, El, ScrollSpec, TextEdit, col, el, icon, row, spacer, text};
@@ -282,7 +286,7 @@ pub fn build_preview_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
             DeliveryEstimateConfidence::Low => BadgeVariant::Warning,
         };
         badge_row = badge_row.child(
-            Badge::new(conf.display_label())
+            Badge::new(conf.display_with_score(est.delivery.confidence_score))
                 .variant(conf_variant)
                 .build(k)
                 .key("prefill-preview-days-confidence-badge"),
@@ -686,6 +690,100 @@ impl AppState {
         compute_historical_duration_stats(job, &samples, MIN_HISTORICAL_DURATION_SAMPLES)
     }
 
+    /// Computes local observed USD price percentiles (`p25`, `median`, `p75`) for `job` from
+    /// SQLite when an engine is attached, or from in-memory jobs/proposals in demo/headless mode (`#62`).
+    pub fn observed_platform_price_stats_for_job(
+        &self,
+        job: &ScrapedJob,
+    ) -> Option<ObservedPlatformPriceStats> {
+        if let Some(engine) = &self.engine {
+            return engine
+                .store
+                .observe_platform_price_stats_for_job(job)
+                .ok()
+                .flatten();
+        }
+        let mut samples = Vec::new();
+        let mut seen_job_ids: HashSet<i64> = HashSet::new();
+        for p in &self.sent_applications {
+            let Some(bid) = p.bid_amount.filter(|v| v.is_finite() && *v > 0.0) else {
+                continue;
+            };
+            let is_won = p.outcome == Some(ProposalOutcome::Won)
+                || (p.outcome.is_none()
+                    && matches!(
+                        p.status,
+                        ProposalStatus::InProgress | ProposalStatus::Completed
+                    ));
+            if !is_won {
+                continue;
+            }
+            let cur_ok = p
+                .currency
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .is_none_or(|c| c.eq_ignore_ascii_case("USD"));
+            if !cur_ok {
+                continue;
+            }
+            if let Some(jid) = p.job_id {
+                seen_job_ids.insert(jid);
+            }
+            let linked_job = p
+                .job_id
+                .and_then(|jid| self.jobs.iter().find(|j| j.id == jid));
+            samples.push(ObservedPlatformPriceSample {
+                platform: p.platform,
+                category: p
+                    .category
+                    .clone()
+                    .or_else(|| linked_job.and_then(|j| j.job.category.clone())),
+                price_usd: bid,
+                is_recurring: linked_job
+                    .is_some_and(|j| j.job.project_type == Some(ProjectType::Recurring)),
+            });
+        }
+        for j in &self.jobs {
+            if seen_job_ids.contains(&j.id) {
+                continue;
+            }
+            let cur_ok = j
+                .job
+                .currency
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|c| c.eq_ignore_ascii_case("USD"));
+            if !cur_ok {
+                continue;
+            }
+            let price_usd = j
+                .job
+                .agreed_price
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .or_else(|| {
+                    let lo = j.job.budget_min.filter(|v| v.is_finite() && *v > 0.0);
+                    let hi = j.job.budget_max.filter(|v| v.is_finite() && *v > 0.0);
+                    match (lo, hi) {
+                        (Some(a), Some(b)) if b >= a => Some((a + b) * 0.5),
+                        (Some(a), None) => Some(a),
+                        (None, Some(b)) => Some(b),
+                        _ => None,
+                    }
+                });
+            let Some(price_usd) = price_usd else {
+                continue;
+            };
+            samples.push(ObservedPlatformPriceSample {
+                platform: j.job.platform,
+                category: j.job.category.clone(),
+                price_usd,
+                is_recurring: j.job.project_type == Some(ProjectType::Recurring),
+            });
+        }
+        compute_observed_platform_price_stats(job, &samples, MIN_OBSERVED_PRICE_SAMPLES)
+    }
+
     /// Computes the structured prefill estimate for `job` incorporating any persisted per-job AI
     /// estimate (`job_estimates`) and local historical duration medians (`#62`).
     pub fn compute_prefill_estimate_for_job(
@@ -776,8 +874,8 @@ impl AppState {
         if !self.jobs.iter().any(|j| j.id == job_id) {
             return;
         }
-        let use_direct = self.ai_settings.estimate_execution_mode == ExecutionMode::DirectApi;
-        if use_direct && !self.ai_settings.gemini_privacy_confirmed {
+        let uses_gemini = self.ai_settings.estimate_execution_mode.uses_gemini_api();
+        if uses_gemini && !self.ai_settings.gemini_privacy_confirmed {
             self.pending_offer_ai_estimate = Some(job_id);
             self.gemini_privacy_dialog_open = true;
             return;
@@ -790,16 +888,16 @@ impl AppState {
             return;
         };
         let historical_stats = self.historical_duration_stats_for_job(&job.job);
+        let observed_prices = self.observed_platform_price_stats_for_job(&job.job);
         let form_limits = PrefillFormLimits::default();
-        let prompt = build_offer_estimate_prompt(&job.job, historical_stats.as_ref(), form_limits);
         let now = self
             .engine
             .as_ref()
             .map(|e| e.now_utc())
             .unwrap_or_else(Utc::now);
 
-        let use_direct = self.ai_settings.estimate_execution_mode == ExecutionMode::DirectApi;
-        if use_direct {
+        let mode = self.ai_settings.estimate_execution_mode;
+        if mode.uses_gemini_api() {
             let api_key = self.secrets.read_gemini_api_key().ok().flatten();
             let Some(api_key) = api_key.filter(|k| !k.trim().is_empty()) else {
                 self.push_toast(
@@ -824,13 +922,53 @@ impl AppState {
             };
 
             self.estimating_job_id = Some(job_id);
+            let slot = std::sync::Arc::clone(&self.offer_estimate_async_result);
+            let engine_opt = self.engine.clone();
+            let scraped = job.job.clone();
+            let base_url = normalize_custom_base_url(self.ai_settings.gemini_base_url.as_deref());
+
+            if mode == EstimateExecutionMode::GeminiDecisions {
+                let dreq = build_offer_estimate_decision_request(
+                    api_key,
+                    DEFAULT_GEMINI_DECISION_MODEL_ID,
+                    base_url,
+                    &scraped,
+                    historical_stats.as_ref(),
+                    observed_prices.as_ref(),
+                    form_limits,
+                );
+                rt.spawn(async move {
+                    let res = match create_gemini_decision(transport.as_ref(), &dreq).await {
+                        Ok(resp) => {
+                            parse_decision_offer_estimate(&resp, job_id, &scraped, form_limits, now)
+                        }
+                        Err(err) => Err(err.to_string()),
+                    };
+                    *slot.lock().expect("offer estimate result mutex") =
+                        Some(OfferEstimateAsyncResult {
+                            job_id,
+                            result: res,
+                        });
+                    if let Some(eng) = engine_opt {
+                        eng.notify_ui();
+                    }
+                });
+                return;
+            }
+
+            let prompt = build_offer_estimate_prompt(
+                &scraped,
+                historical_stats.as_ref(),
+                observed_prices.as_ref(),
+                form_limits,
+            );
             let mut req = GeminiRequest::new(
                 api_key,
                 &self.ai_settings.gemini_model_id,
                 prompt.system,
                 prompt.user,
             );
-            req.base_url = normalize_custom_base_url(self.ai_settings.gemini_base_url.as_deref());
+            req.base_url = base_url;
             req.thinking_level = Some(self.ai_settings.gemini_thinking_level);
             req.temperature = self.ai_settings.gemini_temperature;
             req.max_output_tokens = Some(
@@ -841,12 +979,28 @@ impl AppState {
             );
             req.response_mime_type = Some("application/json".to_string());
             req.response_schema = Some(offer_estimate_response_schema());
+            // Attempt Google Search grounding first so Gemini can check live comparable
+            // marketplace prices; if the key has 0 search quota (429) or the model/proxy rejects
+            // search+schema (400), fall back once to local-archive-grounded generation.
+            req.google_search_grounding = true;
 
-            let slot = std::sync::Arc::clone(&self.offer_estimate_async_result);
-            let engine_opt = self.engine.clone();
-            let scraped = job.job.clone();
             rt.spawn(async move {
-                let res = match generate_with_gemini(transport.as_ref(), &req).await {
+                let first_resp = generate_with_gemini(transport.as_ref(), &req).await;
+                let final_resp = match first_resp {
+                    Ok(resp) => Ok(resp),
+                    Err(err)
+                        if matches!(
+                            err.category,
+                            GeminiErrorCategory::RateLimit | GeminiErrorCategory::Provider
+                        ) =>
+                    {
+                        let mut fallback_req = req;
+                        fallback_req.google_search_grounding = false;
+                        generate_with_gemini(transport.as_ref(), &fallback_req).await
+                    }
+                    Err(err) => Err(err),
+                };
+                let res = match final_resp {
                     Ok(resp) => {
                         parse_ai_offer_estimate(&resp.output, job_id, &scraped, form_limits, now)
                     }
@@ -863,6 +1017,13 @@ impl AppState {
             });
             return;
         }
+
+        let prompt = build_offer_estimate_prompt(
+            &job.job,
+            historical_stats.as_ref(),
+            observed_prices.as_ref(),
+            form_limits,
+        );
 
         // Browser Web Bridge mode.
         if !self.ai_settings.bridge_enabled {

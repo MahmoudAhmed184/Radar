@@ -138,13 +138,13 @@ fn inbox_draft_button_composer_switcher_examples_and_save_to_submitted_dialog() 
         ) -> radar_desktop::BridgeDispatchResult {
             radar_desktop::BridgeDispatchResult::Completed {
                 request_id: request_id.to_string(),
-                output: r#"{"delivery_days": 9, "bid_min_usd": 120, "bid_max_usd": 240, "rationale": "Scoped extension MVP.", "confidence": "high"}"#.into(),
+                output: r#"{"delivery_days": 9, "bid_min_usd": 120, "bid_max_usd": 240, "confidence_score": 85, "rationale": "Scoped extension MVP.", "confidence": "high"}"#.into(),
                 tab_url: None,
             }
         }
     }
     rt.update(|st, _| {
-        st.ai_settings.estimate_execution_mode = ExecutionMode::WebBridge;
+        st.ai_settings.estimate_execution_mode = radar_core::EstimateExecutionMode::WebBridge;
         st.ai_settings.bridge_enabled = true;
         st.bridge_dispatch = Some(std::sync::Arc::new(ComposerEstimateBridge));
     });

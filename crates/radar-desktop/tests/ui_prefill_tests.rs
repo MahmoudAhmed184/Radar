@@ -625,7 +625,7 @@ fn toolbar_estimate_persists_on_job_fills_inbox_cards_preview_prefill_and_propos
     ));
     // Independent AI estimation mode setting uses WebBridge even if drafting mode differs.
     s.ai_settings.default_execution_mode = ExecutionMode::DirectApi;
-    s.ai_settings.estimate_execution_mode = ExecutionMode::WebBridge;
+    s.ai_settings.estimate_execution_mode = radar_core::EstimateExecutionMode::WebBridge;
     s.ai_settings.bridge_enabled = true;
     s.bridge_dispatch = Some(bridge.clone());
     s.prefill_transport = Some(transport.clone());
@@ -720,9 +720,9 @@ fn toolbar_direct_gemini_estimate_respects_privacy_confirmation_and_makes_zero_s
     }
     s.selected_job_id = Some(1);
     let http = Arc::new(FakeGeminiHttp::new(
-        r#"{"candidates":[{"finishReason":"STOP","content":{"parts":[{"text":"{\"delivery_days\": 12, \"bid_min_usd\": 80, \"bid_max_usd\": 160, \"rationale\": \"Moderate backend and UI scope.\", \"confidence\": \"medium\"}"}]}}]}"#,
+        r#"{"candidates":[{"finishReason":"STOP","content":{"parts":[{"text":"{\"delivery_days\": 12, \"bid_min_usd\": 80, \"bid_max_usd\": 160, \"confidence_score\": 74, \"rationale\": \"Moderate backend and UI scope.\", \"confidence\": \"medium\"}"}]}}]}"#,
     ));
-    s.ai_settings.estimate_execution_mode = ExecutionMode::DirectApi;
+    s.ai_settings.estimate_execution_mode = radar_core::EstimateExecutionMode::DirectApi;
     s.ai_settings.gemini_privacy_confirmed = false;
     s.secrets.store_gemini_api_key("test-key").unwrap();
     s.ai_http_transport = Some(http.clone());
@@ -766,10 +766,168 @@ fn toolbar_direct_gemini_estimate_respects_privacy_confirmation_and_makes_zero_s
     assert_eq!(est.delivery_days, Some(12));
     assert_eq!(est.bid_min_usd, Some(80));
     assert_eq!(est.bid_max_usd, Some(160));
+    assert_eq!(est.confidence_score, Some(74));
     let rendered = all_text(&rt);
     assert!(rendered.contains("~12d"), "got: {rendered}");
+    assert!(rendered.contains("Medium · 74%"), "got: {rendered}");
     assert!(
         rendered.contains("Moderate backend and UI scope."),
         "got: {rendered}"
     );
+}
+
+#[test]
+fn toolbar_gemini_decisions_mode_calls_decisions_api_and_persists_calibrated_score() {
+    let rt_tokio = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+
+    let mut s = demo_state();
+    {
+        let j = s.jobs.iter_mut().find(|j| j.id == 1).unwrap();
+        j.job.budget_min = None;
+        j.job.budget_max = None;
+        j.job.budget_raw = None;
+        j.job.duration_days = None;
+        j.job.project_type = Some(radar_core::ProjectType::Fixed);
+    }
+    s.selected_job_id = Some(1);
+    let http = Arc::new(FakeGeminiHttp::new(
+        r#"{
+            "answers": {
+                "budget_band_usd": {
+                    "type": "choice",
+                    "choice": "usd_50_100",
+                    "confidence": 0.68,
+                    "probabilities": { "usd_50_100": 0.68, "usd_100_250": 0.24 }
+                },
+                "delivery_bucket": {
+                    "type": "choice",
+                    "choice": "d6_10",
+                    "confidence": 0.80,
+                    "probabilities": { "d3_5": 0.12, "d6_10": 0.80, "d11_15": 0.08 }
+                }
+            },
+            "usage": { "total_input_tokens": 510, "total_output_tokens": 0 }
+        }"#,
+    ));
+    s.ai_settings.estimate_execution_mode = radar_core::EstimateExecutionMode::GeminiDecisions;
+    s.ai_settings.gemini_privacy_confirmed = true;
+    s.secrets.store_gemini_api_key("test-key").unwrap();
+    s.ai_http_transport = Some(http.clone());
+    s.tokio_handle = Some(rt_tokio.handle().clone());
+
+    let mut rt = Runtime::new(s, view, (1280.0, 800.0), Env::default());
+    rt.poll = Some(radar_desktop::ui::poll);
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+
+    tap(&mut rt, "detail-estimate-btn");
+    for _ in 0..40 {
+        rt.frame(1.0 / 60.0);
+        if rt.state.job_estimates.contains_key(&1) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(http.call_count(), 1);
+    let est = rt.state.job_estimates.get(&1).unwrap();
+    assert_eq!(est.bid_min_usd, Some(50));
+    assert_eq!(est.bid_max_usd, Some(100));
+    assert_eq!(est.delivery_days, Some(8));
+    assert_eq!(est.confidence_score, Some(74));
+    let rendered = all_text(&rt);
+    assert!(rendered.contains("~$50–$100"), "got: {rendered}");
+    assert!(rendered.contains("High · 74%"), "got: {rendered}");
+    assert!(rendered.contains("Gemini Decisions:"), "got: {rendered}");
+}
+
+#[test]
+fn toolbar_direct_gemini_falls_back_cleanly_when_search_grounding_hits_429() {
+    struct SearchFallbackHttp {
+        requests: Mutex<Vec<String>>,
+    }
+
+    impl radar_core::HttpTransport for SearchFallbackHttp {
+        fn get(
+            &self,
+            _: radar_core::HttpRequest,
+        ) -> radar_core::BoxFuture<'_, Result<radar_core::HttpResponse, radar_core::TransportError>>
+        {
+            unreachable!()
+        }
+
+        fn post(
+            &self,
+            req: radar_core::HttpRequest,
+        ) -> radar_core::BoxFuture<'_, Result<radar_core::HttpResponse, radar_core::TransportError>>
+        {
+            let body = req.body.unwrap_or_default();
+            let has_search = body.contains("google_search");
+            self.requests.lock().unwrap().push(body);
+            Box::pin(async move {
+                if has_search {
+                    Ok(radar_core::HttpResponse {
+                        status: 429,
+                        url: req.url,
+                        headers: std::collections::BTreeMap::new(),
+                        body: r#"{"error":{"code":429,"message":"Search grounding quota exceeded","status":"RESOURCE_EXHAUSTED"}}"#.into(),
+                    })
+                } else {
+                    Ok(radar_core::HttpResponse {
+                        status: 200,
+                        url: req.url,
+                        headers: std::collections::BTreeMap::new(),
+                        body: r#"{"candidates":[{"finishReason":"STOP","content":{"parts":[{"text":"{\"delivery_days\": 6, \"bid_min_usd\": 45, \"bid_max_usd\": 90, \"confidence_score\": 79, \"rationale\": \"Fallback archive-grounded estimate.\", \"confidence\": \"high\"}"}]}}]}"#.into(),
+                    })
+                }
+            })
+        }
+    }
+
+    let rt_tokio = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+
+    let mut s = demo_state();
+    s.selected_job_id = Some(1);
+    let http = Arc::new(SearchFallbackHttp {
+        requests: Mutex::new(Vec::new()),
+    });
+    s.ai_settings.estimate_execution_mode = radar_core::EstimateExecutionMode::DirectApi;
+    s.ai_settings.gemini_privacy_confirmed = true;
+    s.secrets.store_gemini_api_key("test-key").unwrap();
+    s.ai_http_transport = Some(http.clone());
+    s.tokio_handle = Some(rt_tokio.handle().clone());
+
+    let mut rt = Runtime::new(s, view, (1280.0, 800.0), Env::default());
+    rt.poll = Some(radar_desktop::ui::poll);
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+
+    tap(&mut rt, "detail-estimate-btn");
+    for _ in 0..40 {
+        rt.frame(1.0 / 60.0);
+        if rt.state.job_estimates.contains_key(&1) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+
+    let reqs = http.requests.lock().unwrap();
+    assert_eq!(reqs.len(), 2, "expected 1 search attempt + 1 fallback");
+    assert!(reqs[0].contains("google_search"));
+    assert!(!reqs[1].contains("google_search"));
+
+    let est = rt.state.job_estimates.get(&1).unwrap();
+    assert_eq!(est.delivery_days, Some(6));
+    assert_eq!(est.bid_min_usd, Some(45));
+    assert_eq!(est.bid_max_usd, Some(90));
+    assert_eq!(est.confidence_score, Some(79));
 }
