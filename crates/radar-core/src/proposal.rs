@@ -9,6 +9,8 @@ use std::sync::LazyLock;
 /// Valid non-empty default Google AI Studio model ID (editable in Settings -> Connections).
 /// `gemini-helium` is the current December 2026 default model (replacing deprecated `gemini-2.5-flash`).
 pub const DEFAULT_GEMINI_MODEL_ID: &str = "gemini-helium";
+/// Verified live Google AI Studio Decisions API model (`POST /v1beta/decisions`, 0 output tokens).
+pub const DEFAULT_GEMINI_DECISION_MODEL_ID: &str = "gemini-decision-2";
 pub const GEMINI_DEFAULT_TEMPERATURE: Option<f64> = None;
 pub const GEMINI_DEFAULT_MAX_OUTPUT_TOKENS: u32 = 8192;
 pub const GEMINI_TIMEOUT_SECS: u64 = 45;
@@ -34,8 +36,62 @@ fn default_proposal_post_prefill_delay_secs() -> u32 {
     DEFAULT_PROPOSAL_POST_PREFILL_DELAY_SECS
 }
 
-fn default_estimate_execution_mode() -> ExecutionMode {
-    ExecutionMode::DirectApi
+/// Independent provider mode used when estimating missing budget and delivery days (`#62`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EstimateExecutionMode {
+    #[default]
+    GeminiDecisions,
+    DirectApi,
+    WebBridge,
+}
+
+impl EstimateExecutionMode {
+    pub const ALL: [EstimateExecutionMode; 3] = [
+        EstimateExecutionMode::GeminiDecisions,
+        EstimateExecutionMode::DirectApi,
+        EstimateExecutionMode::WebBridge,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            EstimateExecutionMode::GeminiDecisions => "gemini_decisions",
+            EstimateExecutionMode::DirectApi => "direct_api",
+            EstimateExecutionMode::WebBridge => "web_bridge",
+        }
+    }
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            EstimateExecutionMode::GeminiDecisions => "Gemini Decisions API",
+            EstimateExecutionMode::DirectApi => "Gemini API",
+            EstimateExecutionMode::WebBridge => "Browser bridge",
+        }
+    }
+
+    pub fn uses_gemini_api(self) -> bool {
+        matches!(
+            self,
+            EstimateExecutionMode::GeminiDecisions | EstimateExecutionMode::DirectApi
+        )
+    }
+}
+
+impl FromStr for EstimateExecutionMode {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "gemini_decisions" | "decisions" => Ok(EstimateExecutionMode::GeminiDecisions),
+            "direct_api" => Ok(EstimateExecutionMode::DirectApi),
+            "web_bridge" | "prefill" => Ok(EstimateExecutionMode::WebBridge),
+            other => Err(format!("unknown estimate execution mode: {other}")),
+        }
+    }
+}
+
+fn default_estimate_execution_mode() -> EstimateExecutionMode {
+    EstimateExecutionMode::GeminiDecisions
 }
 
 /// Clamps periodic proposal auto-sync interval in minutes to `[5, 120]` (#94).
@@ -630,7 +686,7 @@ pub struct ProposalDraft {
 pub struct AiSettings {
     pub default_execution_mode: ExecutionMode,
     #[serde(default = "default_estimate_execution_mode")]
-    pub estimate_execution_mode: ExecutionMode,
+    pub estimate_execution_mode: EstimateExecutionMode,
     pub default_bridge_target: BridgeTarget,
     pub auto_click_generate: bool,
     pub gemini_model_id: String,
@@ -654,7 +710,7 @@ impl Default for AiSettings {
     fn default() -> Self {
         Self {
             default_execution_mode: ExecutionMode::WebBridge,
-            estimate_execution_mode: ExecutionMode::DirectApi,
+            estimate_execution_mode: EstimateExecutionMode::GeminiDecisions,
             default_bridge_target: BridgeTarget::Claude,
             auto_click_generate: true,
             gemini_model_id: DEFAULT_GEMINI_MODEL_ID.to_string(),

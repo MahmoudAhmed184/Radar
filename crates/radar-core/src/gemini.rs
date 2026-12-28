@@ -123,6 +123,8 @@ pub struct GeminiRequest {
     pub max_output_tokens: Option<u32>,
     pub response_mime_type: Option<String>,
     pub response_schema: Option<serde_json::Value>,
+    /// When `true`, attaches `"tools": [{"google_search": {}}]` for Google Search grounding.
+    pub google_search_grounding: bool,
     pub timeout: Duration,
 }
 
@@ -144,6 +146,7 @@ impl GeminiRequest {
             max_output_tokens: Some(GEMINI_DEFAULT_MAX_OUTPUT_TOKENS),
             response_mime_type: None,
             response_schema: None,
+            google_search_grounding: false,
             timeout: Duration::from_secs(GEMINI_TIMEOUT_SECS),
         }
     }
@@ -153,6 +156,7 @@ impl GeminiRequest {
 pub struct GeminiResponse {
     pub output: String,
     pub finish_reason: Option<String>,
+    pub web_search_queries: Vec<String>,
 }
 
 /// Builds the Gemini `generateContent` endpoint URL for the given model ID and optional custom base URL.
@@ -207,6 +211,9 @@ pub fn build_gemini_body(req: &GeminiRequest) -> serde_json::Value {
         body["systemInstruction"] = serde_json::json!({
             "parts": [{ "text": req.system_prompt.trim() }]
         });
+    }
+    if req.google_search_grounding {
+        body["tools"] = serde_json::json!([{ "google_search": {} }]);
     }
     body
 }
@@ -369,9 +376,24 @@ pub fn parse_gemini_response(body: &str) -> Result<GeminiResponse, GeminiError> 
         ));
     }
 
+    let web_search_queries: Vec<String> = first
+        .get("groundingMetadata")
+        .and_then(|gm| gm.get("webSearchQueries"))
+        .and_then(|arr| arr.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+
     Ok(GeminiResponse {
         output,
         finish_reason,
+        web_search_queries,
     })
 }
 
@@ -446,6 +468,230 @@ pub async fn test_gemini_connection_with_base(
         return Ok(());
     }
     Err(classify_http_error(resp.status, &resp.body))
+}
+
+// --- Gemini Decisions API (`POST /v1beta/decisions`, 0 output tokens, calibrated probabilities) ---
+
+/// Single typed question evaluated by the Gemini Decisions API (`POST /v1beta/decisions`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GeminiDecisionQuestion {
+    Choice {
+        instructions: String,
+        criteria: std::collections::BTreeMap<String, String>,
+    },
+    Noul {
+        instructions: String,
+    },
+    Score {
+        instructions: String,
+        levels: Vec<String>,
+    },
+}
+
+/// Request payload for the Gemini Decisions API (`POST /v1beta/decisions`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GeminiDecisionRequest {
+    pub api_key: String,
+    pub model_id: String,
+    pub base_url: Option<String>,
+    pub input: String,
+    pub questions: std::collections::BTreeMap<String, GeminiDecisionQuestion>,
+    pub timeout: Duration,
+}
+
+/// Parsed answer for a single question returned by `POST /v1beta/decisions`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GeminiDecisionAnswer {
+    pub question_type: String,
+    pub choice: Option<String>,
+    pub noul: Option<f64>,
+    pub score: Option<f64>,
+    pub confidence: f64,
+    pub probabilities: std::collections::BTreeMap<String, f64>,
+}
+
+/// Usage metadata returned by `POST /v1beta/decisions`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct GeminiDecisionUsage {
+    pub total_input_tokens: u32,
+    pub total_output_tokens: u32,
+}
+
+/// Parsed response from `POST /v1beta/decisions`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GeminiDecisionResponse {
+    pub answers: std::collections::BTreeMap<String, GeminiDecisionAnswer>,
+    pub usage: GeminiDecisionUsage,
+}
+
+/// Builds the Gemini Decisions API endpoint URL (`{base}/v1beta/decisions`).
+pub fn gemini_decisions_endpoint_url_with_base(base_url: Option<&str>) -> String {
+    let base =
+        normalize_custom_base_url(base_url).unwrap_or_else(|| DEFAULT_GEMINI_BASE_URL.to_string());
+    format!("{base}/v1beta/decisions")
+}
+
+/// Serializes a [`GeminiDecisionRequest`] into the official `POST /v1beta/decisions` JSON body.
+pub fn build_gemini_decision_body(req: &GeminiDecisionRequest) -> serde_json::Value {
+    let model = req.model_id.trim();
+    let model = model.strip_prefix("models/").unwrap_or(model);
+    let mut questions_obj = serde_json::Map::new();
+    for (key, q) in &req.questions {
+        let q_val = match q {
+            GeminiDecisionQuestion::Choice {
+                instructions,
+                criteria,
+            } => serde_json::json!({
+                "type": "choice",
+                "instructions": instructions,
+                "criteria": criteria,
+            }),
+            GeminiDecisionQuestion::Noul { instructions } => serde_json::json!({
+                "type": "noul",
+                "instructions": instructions,
+            }),
+            GeminiDecisionQuestion::Score {
+                instructions,
+                levels,
+            } => serde_json::json!({
+                "type": "score",
+                "instructions": instructions,
+                "levels": levels,
+            }),
+        };
+        questions_obj.insert(key.clone(), q_val);
+    }
+    serde_json::json!({
+        "model": model,
+        "input": req.input,
+        "questions": serde_json::Value::Object(questions_obj),
+    })
+}
+
+/// Parses a `POST /v1beta/decisions` JSON response body.
+pub fn parse_gemini_decision_response(body: &str) -> Result<GeminiDecisionResponse, GeminiError> {
+    let payload: serde_json::Value = serde_json::from_str(body).map_err(|err| {
+        GeminiError::new(
+            GeminiErrorCategory::Provider,
+            Some(200),
+            None,
+            format!("Invalid Gemini Decisions JSON response: {err}"),
+        )
+    })?;
+    let Some(answers_obj) = payload.get("answers").and_then(|v| v.as_object()) else {
+        return Err(GeminiError::new(
+            GeminiErrorCategory::EmptyOutput,
+            Some(200),
+            None,
+            "Gemini Decisions response contained no answers.",
+        ));
+    };
+
+    let mut answers = std::collections::BTreeMap::new();
+    for (q_key, ans_val) in answers_obj {
+        let question_type = ans_val
+            .get("type")
+            .and_then(|v| v.as_str())
+            .unwrap_or("choice")
+            .to_string();
+        let choice = ans_val
+            .get("choice")
+            .and_then(|v| v.as_str())
+            .map(ToOwned::to_owned);
+        let noul = ans_val.get("noul").and_then(|v| v.as_f64());
+        let score = ans_val.get("score").and_then(|v| v.as_f64());
+        let confidence = ans_val
+            .get("confidence")
+            .and_then(|v| v.as_f64())
+            .filter(|v| v.is_finite())
+            .map(|v| v.clamp(0.0, 1.0))
+            .unwrap_or(0.0);
+        let mut probabilities = std::collections::BTreeMap::new();
+        if let Some(probs) = ans_val.get("probabilities").and_then(|v| v.as_object()) {
+            for (opt, pv) in probs {
+                if let Some(p) = pv.as_f64().filter(|v| v.is_finite()) {
+                    probabilities.insert(opt.clone(), p.clamp(0.0, 1.0));
+                }
+            }
+        }
+        answers.insert(
+            q_key.clone(),
+            GeminiDecisionAnswer {
+                question_type,
+                choice,
+                noul,
+                score,
+                confidence,
+                probabilities,
+            },
+        );
+    }
+
+    if answers.is_empty() {
+        return Err(GeminiError::new(
+            GeminiErrorCategory::EmptyOutput,
+            Some(200),
+            None,
+            "Gemini Decisions returned an empty answers map.",
+        ));
+    }
+
+    let usage_obj = payload.get("usage");
+    let usage = GeminiDecisionUsage {
+        total_input_tokens: usage_obj
+            .and_then(|u| u.get("total_input_tokens"))
+            .and_then(|v| v.as_u64())
+            .and_then(|v| u32::try_from(v).ok())
+            .unwrap_or(0),
+        total_output_tokens: usage_obj
+            .and_then(|u| u.get("total_output_tokens"))
+            .and_then(|v| v.as_u64())
+            .and_then(|v| u32::try_from(v).ok())
+            .unwrap_or(0),
+    };
+
+    Ok(GeminiDecisionResponse { answers, usage })
+}
+
+/// Executes a single Gemini Decisions API call (`POST /v1beta/decisions`) with zero retries.
+pub async fn create_gemini_decision(
+    transport: &dyn HttpTransport,
+    req: &GeminiDecisionRequest,
+) -> Result<GeminiDecisionResponse, GeminiError> {
+    if req.api_key.trim().is_empty() {
+        return Err(GeminiError::new(
+            GeminiErrorCategory::Authentication,
+            None,
+            None,
+            "Gemini API key is missing. Add it in Settings -> Connections.",
+        ));
+    }
+    if req.model_id.trim().is_empty() {
+        return Err(GeminiError::new(
+            GeminiErrorCategory::Provider,
+            None,
+            None,
+            "Gemini Decision model ID cannot be empty.",
+        ));
+    }
+    let url = gemini_decisions_endpoint_url_with_base(req.base_url.as_deref());
+    let body = build_gemini_decision_body(req).to_string();
+    let http_req = HttpRequest::post(url, body)
+        .with_header("content-type", "application/json")
+        .with_header("x-goog-api-key", req.api_key.trim())
+        .with_timeout(if req.timeout.is_zero() {
+            Duration::from_secs(GEMINI_TIMEOUT_SECS)
+        } else {
+            req.timeout
+        });
+    let resp = transport
+        .post(http_req)
+        .await
+        .map_err(map_transport_error)?;
+    if !(200..300).contains(&resp.status) {
+        return Err(classify_http_error(resp.status, &resp.body));
+    }
+    parse_gemini_decision_response(&resp.body)
 }
 
 #[cfg(test)]
@@ -645,5 +891,71 @@ mod tests {
         assert!(validate_custom_base_url("https://user:pass@proxy.example.com").is_err());
         assert!(validate_custom_base_url("https://proxy.example.com?key=1").is_err());
         assert!(validate_custom_base_url("ftp://proxy.example.com").is_err());
+    }
+
+    #[tokio::test]
+    async fn search_grounding_tool_and_decisions_api_round_trip() {
+        let mut req = GeminiRequest::new("key-1", "gemini-3.5-flash-lite", "Sys", "Find prices");
+        req.google_search_grounding = true;
+        let body = build_gemini_body(&req);
+        assert_eq!(body["tools"], serde_json::json!([{ "google_search": {} }]));
+
+        let search_resp = parse_gemini_response(
+            r#"{"candidates":[{"finishReason":"STOP","content":{"parts":[{"text":"{\"bid_min_usd\":50}"}]},"groundingMetadata":{"webSearchQueries":["mostaql flutter app price"]}}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            search_resp.web_search_queries,
+            vec!["mostaql flutter app price".to_string()]
+        );
+
+        // Gemini Decisions API POST /v1beta/decisions
+        let transport = RecordingTransport::with_http(
+            200,
+            r#"{
+                "answers": {
+                    "delivery_bucket": {
+                        "type": "choice",
+                        "choice": "d3_5",
+                        "confidence": 0.76,
+                        "probabilities": { "d1_2": 0.11, "d3_5": 0.76, "d6_10": 0.13 }
+                    }
+                },
+                "usage": { "total_input_tokens": 210, "total_output_tokens": 0 }
+            }"#,
+        );
+        let mut questions = std::collections::BTreeMap::new();
+        questions.insert(
+            "delivery_bucket".to_string(),
+            GeminiDecisionQuestion::Choice {
+                instructions: "Select timeline".into(),
+                criteria: std::collections::BTreeMap::from([
+                    ("d1_2".into(), "1-2 days".into()),
+                    ("d3_5".into(), "3-5 days".into()),
+                ]),
+            },
+        );
+        let dreq = GeminiDecisionRequest {
+            api_key: "key-dec".into(),
+            model_id: "models/gemini-decision-2".into(),
+            base_url: None,
+            input: "Flutter MVP".into(),
+            questions,
+            timeout: Duration::from_secs(30),
+        };
+        let dresp = create_gemini_decision(&transport, &dreq).await.unwrap();
+        let captured = transport.captured.lock().unwrap().take().unwrap();
+        assert_eq!(
+            captured.url,
+            "https://generativelanguage.googleapis.com/v1beta/decisions"
+        );
+        let sent_json: serde_json::Value =
+            serde_json::from_str(captured.body.as_deref().unwrap()).unwrap();
+        assert_eq!(sent_json["model"], "gemini-decision-2");
+        assert_eq!(dresp.usage.total_output_tokens, 0);
+        assert_eq!(dresp.usage.total_input_tokens, 210);
+        let ans = &dresp.answers["delivery_bucket"];
+        assert_eq!(ans.choice.as_deref(), Some("d3_5"));
+        assert!((ans.confidence - 0.76).abs() < 1e-6);
     }
 }
