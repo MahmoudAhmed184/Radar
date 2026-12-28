@@ -1129,3 +1129,161 @@ async fn local_to_remote_queues_active_watches_with_bumped_epoch_and_clears_404_
 
     srv_handle.abort();
 }
+
+#[tokio::test]
+async fn catch_up_tracked_events_paginates_past_500_without_skipping_rows() {
+    use std::collections::BTreeSet;
+
+    let dir = tempdir().unwrap();
+    let srv_store = ServerStore::open(dir.path().join("server_paginate.db")).unwrap();
+    let dsk_store = DesktopStore::open(dir.path().join("desktop_paginate.db")).unwrap();
+    // 12:00 UTC = 14:00 Cairo (outside default quiet hours).
+    let now = DateTime::parse_from_rfc3339("2026-06-01T12:00:00Z")
+        .unwrap()
+        .with_timezone(&Utc);
+    let clock = Arc::new(FixedClock(Mutex::new(now)));
+    let srv_state = Arc::new(AppState::new(
+        srv_store.clone(),
+        Arc::new(NoopTransport),
+        clock.clone(),
+    ));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let server_url = format!("http://{}", listener.local_addr().unwrap());
+    let srv_handle = tokio::spawn(async move {
+        axum::serve(listener, build_router(srv_state))
+            .await
+            .unwrap();
+    });
+
+    // Track 10 jobs and generate 1,150 additional events (1,160 total including 10 baselines),
+    // spanning 3 pages at the 500-event page limit (500 + 500 + 160).
+    let mut expected_seqs = BTreeSet::new();
+    let mut tracked_jobs = Vec::new();
+    for idx in 1..=10usize {
+        let id = format!("pg-{idx}");
+        let j = sample_job(&id, now);
+        srv_store.insert_job_if_unseen(&j).unwrap();
+        dsk_store
+            .insert_incoming_job(
+                &j,
+                JobSource::Server,
+                Some(idx as i64),
+                &[],
+                NotificationState::NotMatched,
+            )
+            .unwrap();
+        let (tracked, baseline_ev, _) = srv_store
+            .upsert_tracked(
+                Platform::Mostaql,
+                &id,
+                &UpsertTrackedRequest {
+                    client_updated_at: now,
+                    baseline_snapshot: Some(TrackedSnapshot::from_job(&j)),
+                    ..UpsertTrackedRequest::default()
+                },
+                now,
+            )
+            .unwrap();
+        if let Some(ev) = baseline_ev {
+            expected_seqs.insert(ev.event_seq_id);
+        }
+        tracked_jobs.push(tracked);
+    }
+
+    // Add 115 events per job (1,150 events), placing 1 high-signal event on each of the 3 pages.
+    let high_signal_indices = [10usize, 600usize, 1100usize];
+    for step in 0..1_150usize {
+        let tracked = &tracked_jobs[step % tracked_jobs.len()];
+        let is_high = high_signal_indices.contains(&step);
+        let ev = TrackedEvent {
+            event_seq_id: 0,
+            platform: tracked.platform,
+            external_id: tracked.external_id.clone(),
+            event_kind: if is_high {
+                TrackedEventKind::CommsIncreased
+            } else {
+                TrackedEventKind::FieldChanged
+            },
+            changed_fields: vec![TrackedFieldChange {
+                field: if is_high {
+                    "ongoing_communications".into()
+                } else {
+                    "offers_count".into()
+                },
+                label: if is_high {
+                    "Ongoing comms".into()
+                } else {
+                    "Offers".into()
+                },
+                old_value: Some(step.to_string()),
+                new_value: Some((step + 1).to_string()),
+                is_high_signal: is_high,
+            }],
+            is_high_signal: is_high,
+            snapshot: tracked.latest_snapshot.clone().unwrap_or_default(),
+            recorded_at: now + Duration::seconds((step as i64) + 1),
+            job_title: Some(format!("Project {}", tracked.external_id)),
+        };
+        let stored = srv_store
+            .record_tracked_poll_result(tracked, Some(&ev), None)
+            .unwrap()
+            .expect("expected stored tracked event");
+        expected_seqs.insert(stored.event_seq_id);
+    }
+    assert_eq!(expected_seqs.len(), 1_160);
+    let expected_latest = *expected_seqs.iter().max().unwrap();
+
+    let sink = Arc::new(TrackingSink::default());
+    let engine = DesktopEngine::new(
+        dsk_store.clone(),
+        Arc::new(NoopTransport),
+        clock,
+        sink.clone(),
+    );
+    let (generation, url) = engine.set_server_url(&server_url).unwrap();
+
+    let applied = engine
+        .catch_up_tracked_events_for_generation(generation, &url)
+        .await
+        .unwrap();
+    assert_eq!(
+        applied, 1_160,
+        "must paginate and apply all 1,160 missed events across 3 pages"
+    );
+    assert_eq!(
+        dsk_store.get_sync_state().unwrap().last_event_seq_id,
+        expected_latest
+    );
+
+    // Every single event sequence ID across all 10 watches must be present in DesktopStore.
+    let mut actual_seqs = BTreeSet::new();
+    for idx in 1..=10usize {
+        let id = format!("pg-{idx}");
+        let evs = dsk_store
+            .list_tracked_events(Platform::Mostaql, &id, 200)
+            .unwrap();
+        assert_eq!(evs.len(), 116, "watch {id} must have baseline + 115 events");
+        for ev in evs {
+            actual_seqs.insert(ev.event_seq_id);
+        }
+    }
+    assert_eq!(actual_seqs, expected_seqs);
+
+    // All 3 high-signal events (spanning pages 1, 2, and 3) coalesce into ONE summary notification.
+    let summaries = sink.summaries.lock().unwrap().clone();
+    assert_eq!(summaries.len(), 1);
+    assert_eq!(summaries[0].len(), 3);
+
+    // A follow-up catch-up sees zero new events and leaves the cursor unchanged.
+    let again = engine
+        .catch_up_tracked_events_for_generation(generation, &url)
+        .await
+        .unwrap();
+    assert_eq!(again, 0);
+    assert_eq!(
+        dsk_store.get_sync_state().unwrap().last_event_seq_id,
+        expected_latest
+    );
+
+    srv_handle.abort();
+}

@@ -20,7 +20,7 @@ use radar_core::{
     truncate_utc_secs,
 };
 use radar_storage::{DesktopStore, StorageError, SyncState};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicU8, Ordering},
@@ -32,6 +32,9 @@ use tracing::{info, warn};
 
 /// Domain bitflags indicating which slices of `AppState` changed on an engine UI wake.
 pub struct UiDirty;
+
+const TRACKED_EVENTS_PAGE_LIMIT: usize = 500;
+const MAX_TRACKED_EVENT_CATCHUP_PAGES: usize = 100;
 
 impl UiDirty {
     pub const JOBS: u8 = 1 << 0;
@@ -2933,13 +2936,30 @@ impl DesktopEngine {
     }
 
     /// Fetches missed tracking events from `GET /tracked/events?since_seq={last_event_seq_id}`,
-    /// recovers via `GET /tracked` on `410 Gone`, commits events before advancing the cursor,
-    /// and coalesces missed high-signal notifications into a single summary popup (respecting
-    /// Quiet Hours with no replay).
+    /// paginating until caught up to `latest_seq_id` (with a bounded safety cap), recovers via
+    /// `GET /tracked` on `410 Gone`, commits events before advancing the cursor, and coalesces
+    /// missed high-signal notifications into a single summary popup (respecting Quiet Hours with
+    /// no replay).
     pub async fn catch_up_tracked_events_for_generation(
         &self,
         generation: u64,
         url: &str,
+    ) -> Result<usize, SyncClientError> {
+        self.catch_up_tracked_events_for_generation_with_limits(
+            generation,
+            url,
+            TRACKED_EVENTS_PAGE_LIMIT,
+            MAX_TRACKED_EVENT_CATCHUP_PAGES,
+        )
+        .await
+    }
+
+    async fn catch_up_tracked_events_for_generation_with_limits(
+        &self,
+        generation: u64,
+        url: &str,
+        page_limit: usize,
+        max_pages: usize,
     ) -> Result<usize, SyncClientError> {
         if self.monitoring_mode() != MonitoringMode::Radar
             || self.current_generation() != generation
@@ -2947,79 +2967,201 @@ impl DesktopEngine {
             return Ok(0);
         }
         let client = self.server_client(url)?;
-        let since_seq = self
+        let mut since_seq = self
             .store
             .get_sync_state()
             .map(|s| s.last_event_seq_id)
             .unwrap_or(0);
 
-        let resp = match client.fetch_tracked_events_since(since_seq, 500).await {
-            Ok(r) => r,
-            Err(SyncClientError::ServerStatus { status: 410, .. }) => {
-                self.recover_tracked_snapshot_for_generation(generation, url)
-                    .await?;
-                return Ok(0);
-            }
-            Err(err) => return Err(err),
-        };
-
-        if self.current_generation() != generation
-            || self.monitoring_mode() != MonitoringMode::Radar
-        {
-            return Ok(0);
-        }
-
-        // Refresh latest tracked job state from snapshot when any events arrived.
-        let snapshot_rows = if !resp.events.is_empty() {
-            client.fetch_tracked().await.ok().map(|s| s.tracked)
-        } else {
-            None
-        };
-
+        let mut snapshot_rows: Option<Vec<TrackedJob>> = None;
+        let mut snapshot_map: HashMap<Platform, HashMap<String, TrackedJob>> = HashMap::new();
         let mut high_signal_missed: Vec<TrackedEvent> = Vec::new();
         let mut applied = 0usize;
-        for ev in &resp.events {
-            let matching_tracked = snapshot_rows.as_ref().and_then(|rows| {
-                rows.iter()
-                    .find(|r| r.platform == ev.platform && r.external_id == ev.external_id)
-            });
-            match self
-                .store
-                .apply_server_tracked_event(matching_tracked, Some(ev), true)
+        let mut pages_fetched = 0usize;
+        let mut latest_seq_id = since_seq;
+        let mut caught_up = false;
+        let mut commit_failed = false;
+
+        let page_limit = page_limit.max(1);
+        let max_pages = max_pages.max(1);
+
+        while pages_fetched < max_pages {
+            if self.current_generation() != generation
+                || self.monitoring_mode() != MonitoringMode::Radar
             {
-                Ok(inserted) => {
-                    if inserted {
-                        applied += 1;
-                        if ev.is_high_signal
-                            && !self
-                                .store
-                                .is_platform_alerts_muted(ev.platform)
-                                .unwrap_or(false)
-                        {
-                            let mut with_title = ev.clone();
-                            if with_title.job_title.is_none() {
-                                with_title.job_title = self
-                                    .store
-                                    .get_job_by_composite_key(ev.platform, &ev.external_id)
-                                    .ok()
-                                    .flatten()
-                                    .map(|j| j.job.title);
-                            }
-                            high_signal_missed.push(with_title);
-                        }
+                if applied > 0 {
+                    self.notify_ui_domains(UiDirty::TRACKED);
+                }
+                return Ok(applied);
+            }
+
+            let resp = match client
+                .fetch_tracked_events_since(since_seq, page_limit)
+                .await
+            {
+                Ok(r) => r,
+                Err(SyncClientError::ServerStatus { status: 410, .. }) => {
+                    if !high_signal_missed.is_empty()
+                        && !self.is_quiet_hours_active().unwrap_or(false)
+                    {
+                        let _ = self.sink.notify_tracked_summary(&high_signal_missed);
                     }
+                    self.recover_tracked_snapshot_for_generation(generation, url)
+                        .await?;
+                    return Ok(applied);
                 }
                 Err(err) => {
-                    warn!(seq = ev.event_seq_id, error = %err, "failed to commit tracked event; cursor not advanced");
-                    break;
+                    if !high_signal_missed.is_empty()
+                        && !self.is_quiet_hours_active().unwrap_or(false)
+                    {
+                        let _ = self.sink.notify_tracked_summary(&high_signal_missed);
+                    }
+                    if applied > 0 {
+                        self.notify_ui_domains(UiDirty::TRACKED);
+                    }
+                    return Err(err);
                 }
+            };
+
+            if self.current_generation() != generation
+                || self.monitoring_mode() != MonitoringMode::Radar
+            {
+                if applied > 0 {
+                    self.notify_ui_domains(UiDirty::TRACKED);
+                }
+                return Ok(applied);
+            }
+
+            pages_fetched += 1;
+            latest_seq_id = latest_seq_id.max(resp.latest_seq_id);
+
+            if resp.events.is_empty() {
+                if resp.latest_seq_id <= since_seq {
+                    caught_up = true;
+                }
+                break;
+            }
+
+            // Refresh latest tracked job state from snapshot once any events arrive,
+            // or if a subsequent page references a watch not yet present in `snapshot_map`.
+            let missing_watch = snapshot_rows.is_none()
+                || resp.events.iter().any(|ev| {
+                    snapshot_map
+                        .get(&ev.platform)
+                        .and_then(|by_id| by_id.get(ev.external_id.as_str()))
+                        .is_none()
+                });
+            if missing_watch && let Ok(snap) = client.fetch_tracked().await {
+                snapshot_map.clear();
+                for row in &snap.tracked {
+                    snapshot_map
+                        .entry(row.platform)
+                        .or_default()
+                        .insert(row.external_id.clone(), row.clone());
+                }
+                snapshot_rows = Some(snap.tracked);
+            }
+
+            let mut page_max_seq = since_seq;
+            for ev in &resp.events {
+                if self.current_generation() != generation
+                    || self.monitoring_mode() != MonitoringMode::Radar
+                {
+                    if applied > 0 {
+                        self.notify_ui_domains(UiDirty::TRACKED);
+                    }
+                    return Ok(applied);
+                }
+                let matching_tracked = snapshot_map
+                    .get(&ev.platform)
+                    .and_then(|by_id| by_id.get(ev.external_id.as_str()));
+                match self
+                    .store
+                    .apply_server_tracked_event(matching_tracked, Some(ev), true)
+                {
+                    Ok(inserted) => {
+                        page_max_seq = page_max_seq.max(ev.event_seq_id);
+                        if inserted {
+                            applied += 1;
+                            if ev.is_high_signal
+                                && !self
+                                    .store
+                                    .is_platform_alerts_muted(ev.platform)
+                                    .unwrap_or(false)
+                            {
+                                let mut with_title = ev.clone();
+                                if with_title.job_title.is_none() {
+                                    with_title.job_title = self
+                                        .store
+                                        .get_job_by_composite_key(ev.platform, &ev.external_id)
+                                        .ok()
+                                        .flatten()
+                                        .map(|j| j.job.title);
+                                }
+                                high_signal_missed.push(with_title);
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        warn!(seq = ev.event_seq_id, error = %err, "failed to commit tracked event; cursor not advanced");
+                        commit_failed = true;
+                        break;
+                    }
+                }
+            }
+
+            if commit_failed {
+                break;
+            }
+            if page_max_seq <= since_seq {
+                warn!(
+                    since_seq,
+                    page_max_seq,
+                    latest_seq_id,
+                    "tracked event catch-up page did not advance cursor; stopping pagination"
+                );
+                break;
+            }
+            since_seq = page_max_seq;
+            if since_seq >= resp.latest_seq_id {
+                caught_up = true;
+                break;
             }
         }
 
-        if let Some(rows) = snapshot_rows {
+        if !caught_up && !commit_failed && pages_fetched >= max_pages && since_seq < latest_seq_id {
+            warn!(
+                since_seq,
+                latest_seq_id,
+                pages_fetched,
+                "tracked event catch-up hit bounded page cap; preserving cursor for next pass"
+            );
+        }
+
+        // Refresh the snapshot once after multi-page catch-up so tracked_jobs reflects the
+        // latest server state without advancing the cursor past unfetched events.
+        if pages_fetched > 1
+            && snapshot_rows.is_some()
+            && self.current_generation() == generation
+            && self.monitoring_mode() == MonitoringMode::Radar
+            && let Ok(snap) = client.fetch_tracked().await
+        {
+            snapshot_rows = Some(snap.tracked);
+        }
+
+        if let Some(rows) = snapshot_rows
+            && self.current_generation() == generation
+            && self.monitoring_mode() == MonitoringMode::Radar
+        {
+            let advance_cursor = caught_up && !commit_failed;
+            let final_seq = if advance_cursor {
+                latest_seq_id.max(since_seq)
+            } else {
+                since_seq
+            };
             let _ = self
                 .store
-                .replace_tracked_snapshot(&rows, resp.latest_seq_id, true);
+                .replace_tracked_snapshot(&rows, final_seq, advance_cursor);
         }
 
         // Coalesced summary notification on reconnect; strictly suppressed during Quiet Hours
@@ -3885,5 +4027,191 @@ async fn wait_retry_or_cancel(
         _ = shutdown_rx.changed() => {
             !*shutdown_rx.borrow()
         }
+    }
+}
+
+#[cfg(test)]
+mod tracked_catchup_tests {
+    use super::*;
+    use radar_core::{BoxFuture, HttpRequest, HttpResponse, TransportError};
+    use radar_server::{AppState, build_router};
+    use radar_storage::ServerStore;
+    use tempfile::tempdir;
+    use tokio::net::TcpListener;
+
+    struct StaticClock(DateTime<Utc>);
+    impl Clock for StaticClock {
+        fn now_utc(&self) -> DateTime<Utc> {
+            self.0
+        }
+    }
+
+    struct DummyTransport;
+    impl HttpTransport for DummyTransport {
+        fn get(&self, req: HttpRequest) -> BoxFuture<'_, Result<HttpResponse, TransportError>> {
+            Box::pin(async move {
+                Ok(HttpResponse {
+                    status: 200,
+                    url: req.url,
+                    headers: BTreeMap::new(),
+                    body: String::new(),
+                })
+            })
+        }
+    }
+
+    struct DummySink;
+    impl NotificationTraySink for DummySink {
+        fn notify_job(&self, _: &ScrapedJob, _: &[String]) -> Result<(), String> {
+            Ok(())
+        }
+        fn notify_job_summary(&self, _: Platform, _: usize) -> Result<(), String> {
+            Ok(())
+        }
+        fn notify_health_warning(&self, _: &HealthWarning) -> Result<(), String> {
+            Ok(())
+        }
+        fn notify_admin_message(&self, _: &str, _: &str, _: Option<&str>) -> Result<(), String> {
+            Ok(())
+        }
+        fn notify_tracked_event(&self, _: &TrackedEvent, _: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn notify_tracked_summary(&self, _: &[TrackedEvent]) -> Result<(), String> {
+            Ok(())
+        }
+        fn notify_test(&self) -> Result<(), String> {
+            Ok(())
+        }
+        fn set_unread_badge(&self, _: u32) {}
+    }
+
+    #[tokio::test]
+    async fn tracked_catchup_page_cap_does_not_skip_unfetched_events() {
+        let dir = tempdir().unwrap();
+        let srv_store = ServerStore::open(dir.path().join("srv_cap.db")).unwrap();
+        let dsk_store = DesktopStore::open(dir.path().join("dsk_cap.db")).unwrap();
+        let now = DateTime::parse_from_rfc3339("2026-06-01T12:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let clock = Arc::new(StaticClock(now));
+        let srv_state = Arc::new(AppState::new(
+            srv_store.clone(),
+            Arc::new(DummyTransport),
+            clock.clone(),
+        ));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server_url = format!("http://{}", listener.local_addr().unwrap());
+        let srv_handle = tokio::spawn(async move {
+            axum::serve(listener, build_router(srv_state))
+                .await
+                .unwrap();
+        });
+
+        let job = ScrapedJob {
+            platform: Platform::Mostaql,
+            external_id: "cap-1".into(),
+            title: "Cap job".into(),
+            description: "Desc".into(),
+            url: "https://mostaql.com/project/cap-1".into(),
+            budget_min: Some(100.0),
+            budget_max: Some(200.0),
+            currency: Some("USD".into()),
+            budget_raw: None,
+            category: None,
+            skills: vec![],
+            offers_count: Some(1),
+            offers_count_is_lower_bound: false,
+            project_type: None,
+            renew_every: None,
+            renew_raw: None,
+            duration_raw: None,
+            duration_days: None,
+            project_status: None,
+            client_metrics_json: None,
+            attachments_json: None,
+            last_activity_at: None,
+            agreed_price: None,
+            agreed_duration_days: None,
+            views_count: None,
+            work_started_at: None,
+            completed_at: None,
+            category_id: None,
+            posted_at: Some(now),
+            posted_raw: None,
+            scraped_at: now,
+        };
+        srv_store.insert_job_if_unseen(&job).unwrap();
+        dsk_store
+            .insert_incoming_job(
+                &job,
+                JobSource::Server,
+                Some(1),
+                &[],
+                NotificationState::NotMatched,
+            )
+            .unwrap();
+        let (tracked, _, _) = srv_store
+            .upsert_tracked(
+                Platform::Mostaql,
+                "cap-1",
+                &UpsertTrackedRequest {
+                    client_updated_at: now,
+                    baseline_snapshot: Some(TrackedSnapshot::from_job(&job)),
+                    ..UpsertTrackedRequest::default()
+                },
+                now,
+            )
+            .unwrap();
+        // Record 13 more events -> 14 total (1 baseline + 13 changes).
+        for step in 1..=13i64 {
+            let ev = TrackedEvent {
+                event_seq_id: 0,
+                platform: Platform::Mostaql,
+                external_id: "cap-1".into(),
+                event_kind: TrackedEventKind::FieldChanged,
+                changed_fields: vec![],
+                is_high_signal: false,
+                snapshot: tracked.latest_snapshot.clone().unwrap_or_default(),
+                recorded_at: now + ChronoDuration::seconds(step),
+                job_title: Some("Cap job".into()),
+            };
+            srv_store
+                .record_tracked_poll_result(&tracked, Some(&ev), None)
+                .unwrap();
+        }
+
+        let engine = DesktopEngine::new(
+            dsk_store.clone(),
+            Arc::new(DummyTransport),
+            clock,
+            Arc::new(DummySink),
+        );
+        let (generation, url) = engine.set_server_url(&server_url).unwrap();
+
+        // First call capped at 2 pages * 5 events = 10 events: cursor must stop at 10, NOT 14!
+        let first = engine
+            .catch_up_tracked_events_for_generation_with_limits(generation, &url, 5, 2)
+            .await
+            .unwrap();
+        assert_eq!(first, 10);
+        assert_eq!(dsk_store.get_sync_state().unwrap().last_event_seq_id, 10);
+
+        // Second call resumes cleanly from 10 and fetches the remaining 4 events up to 14.
+        let second = engine
+            .catch_up_tracked_events_for_generation_with_limits(generation, &url, 5, 2)
+            .await
+            .unwrap();
+        assert_eq!(second, 4);
+        assert_eq!(dsk_store.get_sync_state().unwrap().last_event_seq_id, 14);
+        assert_eq!(
+            dsk_store
+                .list_tracked_events(Platform::Mostaql, "cap-1", 50)
+                .unwrap()
+                .len(),
+            14
+        );
+
+        srv_handle.abort();
     }
 }
