@@ -4,16 +4,19 @@ use radar_core::{
     ClientProfileCacheStatus, ClientProfileParser, DefaultTemplate, DetailFetchStatus,
     DraftLlmRequest, DraftStatus, FreelancerPersona, FreelancerProfile, GeminiLlmClient,
     HttpRequest, HttpResponse, HttpTransport, LinterFlag, LlmClient, MetricValue, PersonaLanguage,
-    Platform, ProjectType, ProposalDraft, ProposalOrigin, ProposalOutcome, ProposalRecord,
-    ProposalStatus, ProposalSyncAuthStatus, ProposalSyncState, RECURRING_CONTRACT_GUIDANCE,
-    RenewalPeriod, STAGE2A_DESCRIPTION_MAX_CHARS, STAGE2A_MAX_OUTPUT_TOKENS, ScoreLlmRequest,
-    ScoreSubScores, ScrapedJob, Stage1Context, Stage1GateFailure, StyleExampleSource,
-    ThinkingLevel, TransportError, build_stage2a_scoring_prompt, build_stage2b_draft_prompt,
-    cairo_day_bounds_utc, compute_job_content_hash, count_timestamps_in_cairo_day,
+    Platform, PrefillPricingConfig, ProjectType, ProposalDraft, ProposalOrigin, ProposalOutcome,
+    ProposalRecord, ProposalStatus, ProposalSyncAuthStatus, ProposalSyncState,
+    RECURRING_CONTRACT_GUIDANCE, RenewalPeriod, STAGE2A_DESCRIPTION_MAX_CHARS,
+    STAGE2A_MAX_OUTPUT_TOKENS, ScoreLlmRequest, ScoreProvenance, ScoreSubScores, ScoreTier,
+    ScoreWeights, ScrapedJob, Stage1Context, Stage1GateFailure, StyleExampleSource, ThinkingLevel,
+    TransportError, build_stage2a_scoring_prompt, build_stage2b_draft_prompt, cairo_day_bounds_utc,
+    compute_job_content_hash, compute_weighted_score, count_timestamps_in_cairo_day,
     evaluate_cheap_job_gates, evaluate_stage1_gates, fetch_lazy_client_profile,
-    lazy_client_profile_url, lint_proposal_draft, parse_and_validate_score_response, parser_for,
-    rank_drafts_for_review, redact_and_bound_excerpt, render_prompt, resolve_final_decision,
-    rolling_30d_bid_usage, select_scoring_style_examples, validate_bid_and_duration,
+    lazy_client_profile_url, lint_proposal_draft, merge_static_and_llm_refinement,
+    parse_and_validate_score_response, parser_for, rank_drafts_for_review,
+    redact_and_bound_excerpt, render_prompt, resolve_final_decision, rolling_30d_bid_usage,
+    score_job_static, select_scoring_style_examples, stage2a_response_schema,
+    validate_bid_and_duration,
 };
 use std::collections::BTreeMap;
 use std::sync::Mutex;
@@ -374,31 +377,60 @@ fn cairo_dst_daily_cap_rollover_winter_spring_and_autumn() {
 
 #[test]
 fn structured_stage2a_json_validation_and_prompt_injection_guard() {
+    // Narrowed schema omits deterministic fields (`score`, `client_trust_score`, `decision`, `suggested_bid`).
+    let schema = stage2a_response_schema();
+    let props = schema["properties"].as_object().unwrap();
+    for expected in [
+        "semantic_fit_delta",
+        "budget_realism_delta",
+        "hidden_risk_flags",
+        "estimated_days",
+        "rationale",
+    ] {
+        assert!(
+            props.contains_key(expected),
+            "missing schema key {expected}"
+        );
+    }
+    for forbidden in [
+        "score",
+        "client_trust_score",
+        "fit_score",
+        "budget_score",
+        "decision",
+        "suggested_bid",
+        "suggested_days",
+    ] {
+        assert!(
+            !props.contains_key(forbidden),
+            "deterministic field {forbidden} must not be in Stage 2a schema"
+        );
+    }
+
     let valid = r#"{
-        "score": 88,
-        "client_trust_score": 85,
-        "fit_score": 92,
-        "budget_score": 84,
-        "decision": "apply",
-        "rationale": "Strong Rust backend fit with high hiring rate.",
-        "risk_flags": ["4 competing offers"],
-        "suggested_bid": 350,
-        "suggested_days": 8
+        "semantic_fit_delta": 8,
+        "budget_realism_delta": -5,
+        "hidden_risk_flags": ["Scope mentions legacy migration not in tags"],
+        "estimated_days": 12,
+        "rationale": "Strong implicit Rust systems scope; budget is slightly tight for migration work."
     }"#;
     let parsed = parse_and_validate_score_response(valid).unwrap();
-    assert_eq!(parsed.score, 88);
-    assert_eq!(parsed.decision, ApplyDecisionKind::Apply);
-    assert_eq!(parsed.suggested_bid, Some(350.0));
-    assert_eq!(parsed.suggested_days, Some(8));
+    assert_eq!(parsed.semantic_fit_delta, 8);
+    assert_eq!(parsed.budget_realism_delta, -5);
+    assert_eq!(parsed.estimated_days, Some(12));
+    assert_eq!(parsed.hidden_risk_flags.len(), 1);
 
-    // Reject malformed, truncated, out-of-range, unknown field, and invalid decision payloads.
+    // Reject malformed, truncated, out-of-range deltas, unknown fields (including legacy score/decision), and empty rationale.
     for bad in [
         "",
         "{truncated",
-        r#"{"score":105,"client_trust_score":50,"fit_score":50,"budget_score":50,"decision":"apply","rationale":"ok","risk_flags":[]}"#,
-        r#"{"score":80,"client_trust_score":50,"fit_score":50,"budget_score":50,"decision":"auto_submit","rationale":"ok","risk_flags":[]}"#,
-        r#"{"score":80,"client_trust_score":50,"fit_score":50,"budget_score":50,"decision":"apply","rationale":"   ","risk_flags":[]}"#,
-        r#"{"score":80,"client_trust_score":50,"fit_score":50,"budget_score":50,"decision":"apply","rationale":"ok","risk_flags":[],"override_gates":true}"#,
+        r#"{"semantic_fit_delta":40,"budget_realism_delta":0,"hidden_risk_flags":[],"rationale":"ok"}"#,
+        r#"{"semantic_fit_delta":0,"budget_realism_delta":-30,"hidden_risk_flags":[],"rationale":"ok"}"#,
+        r#"{"semantic_fit_delta":0,"budget_realism_delta":0,"hidden_risk_flags":[],"estimated_days":0,"rationale":"ok"}"#,
+        r#"{"semantic_fit_delta":0,"budget_realism_delta":0,"hidden_risk_flags":[],"rationale":"   "}"#,
+        r#"{"semantic_fit_delta":0,"budget_realism_delta":0,"hidden_risk_flags":[],"rationale":"ok","score":99}"#,
+        r#"{"semantic_fit_delta":0,"budget_realism_delta":0,"hidden_risk_flags":[],"rationale":"ok","decision":"apply"}"#,
+        r#"{"semantic_fit_delta":0,"budget_realism_delta":0,"hidden_risk_flags":[],"rationale":"ok","override_gates":true}"#,
     ] {
         assert!(
             parse_and_validate_score_response(bad).is_err(),
@@ -406,7 +438,7 @@ fn structured_stage2a_json_validation_and_prompt_injection_guard() {
         );
     }
 
-    // Prompt injection returning decision="apply" CANNOT override a Stage 1 gate failure!
+    // Even a high Rust score CANNOT override a Stage 1 gate failure!
     let failed_s1 = radar_core::Stage1Result {
         passed: false,
         failures: vec![Stage1GateFailure::CreditFloorReached {
@@ -415,7 +447,7 @@ fn structured_stage2a_json_validation_and_prompt_injection_guard() {
         }],
     };
     assert_eq!(
-        resolve_final_decision(&failed_s1, &parsed, &ApplyPolicy::default()),
+        resolve_final_decision(&failed_s1, 95, &ApplyPolicy::default()),
         ApplyDecisionKind::Skip
     );
 }
@@ -636,14 +668,17 @@ fn bid_validation_mostaql_floor_linter_redaction_and_queue_ranking() {
             fit: score,
             budget: score,
         }),
+        score_tier: None,
         decision: dec,
         rationale: Some("ok".into()),
+        top_reasons: vec![],
         risk_flags: vec![],
         suggested_bid: None,
         suggested_days: None,
         model_name: None,
         job_content_hash: None,
         thinking_level: None,
+        llm_refined: false,
         evaluated_at: now,
     };
     decisions.insert(20, mk_dec(20, 85, ApplyDecisionKind::Review));
@@ -1126,4 +1161,489 @@ fn stage2a_truncates_long_descriptions_and_recurring_prompts_include_suffix_and_
     let rendered = render_prompt("Base prompt", "Budget: {budget}", &job);
     assert!(rendered.user.contains("/ month"));
     assert!(rendered.system.contains(RECURRING_CONTRACT_GUIDANCE));
+}
+
+#[test]
+fn static_scoring_computes_high_mid_low_tiers_subscores_bid_days_and_reasons_offline() {
+    let now = utc(2026, 12, 25, 12, 0, 0);
+    let profile = FreelancerProfile {
+        min_budget: Some(200.0),
+        max_budget: Some(2000.0),
+        min_delivery_days: Some(2),
+        max_delivery_days: Some(30),
+        target_skills: vec!["Rust".into(), "SQLite".into()],
+        preferred_languages: vec!["ar".into(), "en".into()],
+        ..FreelancerProfile::default()
+    };
+    let policy = ApplyPolicy::default();
+    let pricing = PrefillPricingConfig {
+        price_position_pct: 50,
+        extra_days: 3,
+    };
+
+    // High-quality Mostaql job with strong client metrics, skill match, and good budget.
+    let strong_client = ClientMetrics {
+        client_id: Some("top_client".into()),
+        client_joined_at: Some(now - Duration::days(730)),
+        hiring_rate: MetricValue::Value(85.0),
+        open_projects: MetricValue::Value(1),
+        in_progress_projects: MetricValue::Value(2),
+        ongoing_communications: MetricValue::Value(0),
+        avg_offer_amount: MetricValue::Value(420.0),
+        identity_verified: Some(true),
+        phone_verified: Some(true),
+        rating: MetricValue::Value(4.9),
+        rating_count: MetricValue::Value(12),
+        ..ClientMetrics::default()
+    };
+    let mut good_job = sample_job(Platform::Mostaql, Some(&strong_client));
+    good_job.budget_min = Some(400.0);
+    good_job.budget_max = Some(600.0);
+    good_job.duration_days = Some(7);
+    good_job.offers_count = Some(2);
+    good_job.project_type = Some(ProjectType::Fixed);
+
+    let out = score_job_static(
+        &good_job,
+        Some(&strong_client),
+        &profile,
+        &policy,
+        pricing,
+        None,
+        now,
+    );
+    assert_eq!(out.tier, ScoreTier::High);
+    assert_eq!(out.decision, ApplyDecisionKind::Apply);
+    assert!(
+        out.score >= 80,
+        "expected High score >= 80, got {}",
+        out.score
+    );
+    assert!(out.sub_scores.client_trust >= 90);
+    assert!(out.sub_scores.fit >= 85);
+    assert!(out.sub_scores.budget >= 85);
+    // Suggested bid via compute_prefill_numbers: 50% of 400..600 = 500; days = 7 + 3 = 10.
+    assert_eq!(out.suggested_bid, Some(500.0));
+    assert_eq!(out.suggested_days, Some(10));
+    assert!((2..=3).contains(&out.top_reasons.len()));
+    assert!(out.rationale.contains("High"));
+
+    // Low-quality job with bad hiring rate, no skill overlap, under-minimum budget, red-flag text.
+    let bad_client = ClientMetrics {
+        client_joined_at: Some(now - Duration::days(5)),
+        hiring_rate: MetricValue::Value(10.0),
+        open_projects: MetricValue::Value(9),
+        ongoing_communications: MetricValue::Value(8),
+        rating: MetricValue::Value(2.5),
+        rating_count: MetricValue::Value(6),
+        ..ClientMetrics::default()
+    };
+    let mut poor_job = sample_job(Platform::Mostaql, Some(&bad_client));
+    poor_job.title = "Quick WordPress landing page — free sample required".into();
+    poor_job.description =
+        "Please send a free test first and contact me on WhatsApp at +201001234567.".into();
+    poor_job.skills = vec!["WordPress".into()];
+    poor_job.budget_min = Some(25.0);
+    poor_job.budget_max = Some(50.0);
+    poor_job.duration_days = Some(45);
+    poor_job.offers_count = Some(30);
+
+    let low_out = score_job_static(
+        &poor_job,
+        Some(&bad_client),
+        &profile,
+        &policy,
+        pricing,
+        None,
+        now,
+    );
+    assert_eq!(low_out.tier, ScoreTier::Low);
+    assert_eq!(low_out.decision, ApplyDecisionKind::Skip);
+    assert!(
+        low_out.score < 65,
+        "expected Low score < 65, got {}",
+        low_out.score
+    );
+    assert!(
+        low_out
+            .risk_flags
+            .iter()
+            .any(|f| f.contains("Low hiring rate"))
+    );
+    assert!(low_out.risk_flags.iter().any(|f| f.contains("New client")));
+    assert!(
+        low_out
+            .risk_flags
+            .iter()
+            .any(|f| f.contains("High competing offers"))
+    );
+    assert!(
+        low_out
+            .risk_flags
+            .iter()
+            .any(|f| f.contains("High ongoing communications"))
+    );
+    assert!(low_out.risk_flags.iter().any(|f| f.contains("Unpaid test")));
+    assert!(
+        low_out
+            .risk_flags
+            .iter()
+            .any(|f| f.contains("Off-platform contact"))
+    );
+
+    // Stage 1 skip generates concise template rationale & gate reasons offline without LLM.
+    let failed_stage1 = radar_core::Stage1Result {
+        passed: false,
+        failures: vec![
+            Stage1GateFailure::HardExclusionMatched {
+                keyword: "wordpress".into(),
+            },
+            Stage1GateFailure::BudgetBelowMin {
+                job_max: "50".into(),
+                min_budget: "200".into(),
+            },
+        ],
+    };
+    let skip_out = score_job_static(
+        &good_job,
+        Some(&strong_client),
+        &profile,
+        &policy,
+        pricing,
+        Some(&failed_stage1),
+        now,
+    );
+    assert_eq!(skip_out.decision, ApplyDecisionKind::Skip);
+    assert!(skip_out.rationale.contains("Skipped by screening rules"));
+    assert_eq!(skip_out.top_reasons.len(), 2);
+}
+
+#[test]
+fn static_scoring_keeps_not_calculated_and_missing_metrics_neutral_never_low() {
+    let now = utc(2026, 12, 25, 12, 0, 0);
+    let profile = FreelancerProfile::default(); // no target skills, ar+en languages
+    let policy = ApplyPolicy::default();
+    let pricing = PrefillPricingConfig::default();
+
+    // 1. Nafezly / Khamsat job with ZERO client metrics, missing budget, missing duration.
+    for platform in [Platform::Nafezly, Platform::Khamsat] {
+        let mut bare_job = sample_job(platform, None);
+        bare_job.budget_min = None;
+        bare_job.budget_max = None;
+        bare_job.duration_days = None;
+        bare_job.offers_count = None;
+        bare_job.skills = Vec::new();
+
+        let out = score_job_static(&bare_job, None, &profile, &policy, pricing, None, now);
+        assert_eq!(
+            out.sub_scores.client_trust, 70,
+            "{platform} missing client metrics must remain neutral"
+        );
+        assert_eq!(
+            out.sub_scores.budget, 70,
+            "{platform} missing budget must remain neutral"
+        );
+        assert_ne!(
+            out.tier,
+            ScoreTier::Low,
+            "{platform} missing metrics must never push a job to Low on their own (score={})",
+            out.score
+        );
+        assert!(out.risk_flags.iter().any(|f| f == "Missing client metrics"));
+        assert!(out.risk_flags.iter().any(|f| f == "Missing budget"));
+    }
+
+    // 2. Mostaql brand-new client with all NotCalculated / Missing fields stays neutral.
+    let new_client = ClientMetrics {
+        client_id: Some("brand_new".into()),
+        hiring_rate: MetricValue::NotCalculated,
+        open_projects: MetricValue::NotCalculated,
+        in_progress_projects: MetricValue::Missing,
+        ongoing_communications: MetricValue::NotCalculated,
+        avg_offer_amount: MetricValue::Missing,
+        rating: MetricValue::NotCalculated,
+        rating_count: MetricValue::Missing,
+        ..ClientMetrics::default()
+    };
+    let mut new_job = sample_job(Platform::Mostaql, Some(&new_client));
+    new_job.budget_min = None;
+    new_job.budget_max = None;
+    new_job.duration_days = None;
+    new_job.offers_count = None;
+
+    let out_new = score_job_static(
+        &new_job,
+        Some(&new_client),
+        &profile,
+        &policy,
+        pricing,
+        None,
+        now,
+    );
+    assert_eq!(out_new.sub_scores.client_trust, 70);
+    assert_ne!(out_new.tier, ScoreTier::Low);
+
+    // 3. Non-USD currency, recurring contract, language mismatch, Arabic unpaid test & off-platform phrases.
+    let mut arabic_red_flag_job = sample_job(Platform::Khamsat, None);
+    arabic_red_flag_job.title = "تصميم شعار مع عينة مجانية والتواصل خارج المنصة".into();
+    arabic_red_flag_job.description = "مطلوب نموذج مجاني أولاً ثم نتواصل على تليجرام".into();
+    arabic_red_flag_job.currency = Some("SAR".into());
+    arabic_red_flag_job.project_type = Some(ProjectType::Recurring);
+    let en_only_profile = FreelancerProfile {
+        preferred_languages: vec!["en".into()],
+        ..FreelancerProfile::default()
+    };
+    let flags_out = score_job_static(
+        &arabic_red_flag_job,
+        None,
+        &en_only_profile,
+        &policy,
+        pricing,
+        None,
+        now,
+    );
+    assert!(
+        flags_out
+            .risk_flags
+            .iter()
+            .any(|f| f.contains("Non-USD currency"))
+    );
+    assert!(
+        flags_out
+            .risk_flags
+            .iter()
+            .any(|f| f.contains("Recurring contract"))
+    );
+    assert!(
+        flags_out
+            .risk_flags
+            .iter()
+            .any(|f| f.contains("Language mismatch"))
+    );
+    assert!(
+        flags_out
+            .risk_flags
+            .iter()
+            .any(|f| f.contains("Unpaid test"))
+    );
+    assert!(
+        flags_out
+            .risk_flags
+            .iter()
+            .any(|f| f.contains("Off-platform contact"))
+    );
+    assert_eq!(flags_out.suggested_bid, None);
+    assert_eq!(flags_out.suggested_days, None);
+}
+
+#[test]
+fn weight_normalization_and_band_threshold_classification() {
+    let sub = ScoreSubScores {
+        client_trust: 100,
+        fit: 50,
+        budget: 0,
+    };
+
+    // Equal non-100 weights (1, 1, 1) normalize to 1/3 each -> 50.
+    assert_eq!(
+        compute_weighted_score(
+            &sub,
+            ScoreWeights {
+                client_trust: 1,
+                fit: 1,
+                budget: 1,
+            }
+        ),
+        50
+    );
+
+    // Scaling weights by 2x produces the identical score.
+    let w1 = ScoreWeights {
+        client_trust: 2,
+        fit: 6,
+        budget: 2,
+    };
+    let w2 = ScoreWeights {
+        client_trust: 20,
+        fit: 60,
+        budget: 20,
+    };
+    assert_eq!(
+        compute_weighted_score(&sub, w1),
+        compute_weighted_score(&sub, w2)
+    );
+    assert_eq!(compute_weighted_score(&sub, w1), 50);
+
+    // Single non-zero weight isolates that sub-score completely.
+    assert_eq!(
+        compute_weighted_score(
+            &sub,
+            ScoreWeights {
+                client_trust: 100,
+                fit: 0,
+                budget: 0,
+            }
+        ),
+        100
+    );
+    assert_eq!(
+        compute_weighted_score(
+            &sub,
+            ScoreWeights {
+                client_trust: 0,
+                fit: 0,
+                budget: 50,
+            }
+        ),
+        0
+    );
+
+    // All-zero weights fall back cleanly to default weights (35, 40, 25) -> 55.
+    assert_eq!(
+        compute_weighted_score(
+            &sub,
+            ScoreWeights {
+                client_trust: 0,
+                fit: 0,
+                budget: 0,
+            }
+        ),
+        55
+    );
+    let (pt, pf, pb) = ScoreWeights {
+        client_trust: 1,
+        fit: 2,
+        budget: 1,
+    }
+    .normalized_percentages();
+    assert_eq!((pt, pf, pb), (25, 50, 25));
+
+    // Custom High / Mid / Low band thresholds.
+    let custom_policy = ApplyPolicy {
+        high_score_threshold: 75,
+        mid_score_threshold: 50,
+        ..ApplyPolicy::default()
+    };
+    assert_eq!(custom_policy.low_score_max(), 49);
+    assert_eq!(custom_policy.classify_tier(75), ScoreTier::High);
+    assert_eq!(custom_policy.classify_tier(74), ScoreTier::Mid);
+    assert_eq!(custom_policy.classify_tier(50), ScoreTier::Mid);
+    assert_eq!(custom_policy.classify_tier(49), ScoreTier::Low);
+}
+
+#[test]
+fn llm_refinement_merges_only_semantic_deltas_and_preserves_rust_owned_fields() {
+    let now = utc(2026, 12, 25, 12, 0, 0);
+    let profile = FreelancerProfile {
+        min_budget: Some(200.0),
+        target_skills: vec!["Rust".into()],
+        ..FreelancerProfile::default()
+    };
+    let policy = ApplyPolicy::default();
+    let pricing = PrefillPricingConfig {
+        price_position_pct: 50,
+        extra_days: 2,
+    };
+    let client = ClientMetrics {
+        hiring_rate: MetricValue::Value(75.0),
+        ..ClientMetrics::default()
+    };
+
+    // Case 1: Job has parsed duration_days -> LLM estimated_days is ignored; client_trust & bid untouched.
+    let mut job_with_days = sample_job(Platform::Mostaql, Some(&client));
+    job_with_days.duration_days = Some(10);
+    let static_out = score_job_static(
+        &job_with_days,
+        Some(&client),
+        &profile,
+        &policy,
+        pricing,
+        None,
+        now,
+    );
+    let stage1_ok = radar_core::Stage1Result {
+        passed: true,
+        failures: Vec::new(),
+    };
+    let refinement = parse_and_validate_score_response(
+        r#"{
+            "semantic_fit_delta": 10,
+            "budget_realism_delta": -8,
+            "hidden_risk_flags": ["Unclear deployment target"],
+            "estimated_days": 25,
+            "rationale": "Strong implicit Rust fit, but deployment scope is underspecified."
+        }"#,
+    )
+    .unwrap();
+
+    let merged = merge_static_and_llm_refinement(
+        &job_with_days,
+        &static_out,
+        &refinement,
+        &stage1_ok,
+        &policy,
+        pricing,
+    );
+    assert_eq!(merged.provenance, ScoreProvenance::LlmRefined);
+    assert_eq!(
+        merged.sub_scores.client_trust,
+        static_out.sub_scores.client_trust
+    );
+    assert_eq!(
+        merged.sub_scores.fit,
+        (static_out.sub_scores.fit as i16 + 10).clamp(0, 100) as u8
+    );
+    assert_eq!(
+        merged.sub_scores.budget,
+        (static_out.sub_scores.budget as i16 - 8).clamp(0, 100) as u8
+    );
+    assert_eq!(
+        merged.score,
+        compute_weighted_score(&merged.sub_scores, policy.score_weights())
+    );
+    assert_eq!(merged.tier, policy.classify_tier(merged.score));
+    assert_eq!(merged.decision, policy.derive_decision(true, merged.score));
+    assert_eq!(merged.suggested_bid, static_out.suggested_bid);
+    assert_eq!(merged.suggested_days, Some(12)); // 10 + 2 extra_days, NOT 25!
+    assert!(
+        merged
+            .risk_flags
+            .iter()
+            .any(|f| f == "Unclear deployment target")
+    );
+
+    // Case 2: Job is missing duration_days -> LLM estimated_days + extra_days is adopted.
+    let mut job_no_days = sample_job(Platform::Mostaql, Some(&client));
+    job_no_days.duration_days = None;
+    let static_no_days = score_job_static(
+        &job_no_days,
+        Some(&client),
+        &profile,
+        &policy,
+        pricing,
+        None,
+        now,
+    );
+    assert_eq!(static_no_days.suggested_days, None);
+    let merged_no_days = merge_static_and_llm_refinement(
+        &job_no_days,
+        &static_no_days,
+        &refinement,
+        &stage1_ok,
+        &policy,
+        pricing,
+    );
+    assert_eq!(merged_no_days.suggested_days, Some(27)); // 25 + 2 extra_days
+
+    // Case 3: Recurring job ignores LLM estimated_days too.
+    job_no_days.project_type = Some(ProjectType::Recurring);
+    let merged_rec = merge_static_and_llm_refinement(
+        &job_no_days,
+        &static_no_days,
+        &refinement,
+        &stage1_ok,
+        &policy,
+        pricing,
+    );
+    assert_eq!(merged_rec.suggested_days, None);
 }

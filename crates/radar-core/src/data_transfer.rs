@@ -4,6 +4,10 @@ use crate::browser_fallback::{
 use crate::model::{FilterProfile, MonitoringMode, Platform, QuietHoursConfig, ThemeMode};
 use crate::persona::FreelancerPersona;
 use crate::proxy::ProxyMode;
+use crate::scoring::{
+    DEFAULT_HIGH_SCORE_THRESHOLD, DEFAULT_MID_SCORE_THRESHOLD, DEFAULT_WEIGHT_BUDGET,
+    DEFAULT_WEIGHT_CLIENT_TRUST, DEFAULT_WEIGHT_FIT,
+};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -18,6 +22,26 @@ fn default_moli_readiness_timeout_secs() -> u64 {
 
 fn default_moli_process_timeout_secs() -> u64 {
     DEFAULT_MOLI_PROCESS_TIMEOUT_SECS
+}
+
+fn default_high_score_threshold() -> u8 {
+    DEFAULT_HIGH_SCORE_THRESHOLD
+}
+
+fn default_mid_score_threshold() -> u8 {
+    DEFAULT_MID_SCORE_THRESHOLD
+}
+
+fn default_weight_client_trust() -> u8 {
+    DEFAULT_WEIGHT_CLIENT_TRUST
+}
+
+fn default_weight_fit() -> u8 {
+    DEFAULT_WEIGHT_FIT
+}
+
+fn default_weight_budget() -> u8 {
+    DEFAULT_WEIGHT_BUDGET
 }
 
 /// Current schema version for desktop settings JSON export/import (#28).
@@ -71,6 +95,16 @@ pub struct SettingsExport {
     pub proxy_mode: ProxyMode,
     #[serde(default)]
     pub proxy_custom_url: Option<String>,
+    #[serde(default = "default_high_score_threshold")]
+    pub high_score_threshold: u8,
+    #[serde(default = "default_mid_score_threshold")]
+    pub mid_score_threshold: u8,
+    #[serde(default = "default_weight_client_trust")]
+    pub weight_client_trust: u8,
+    #[serde(default = "default_weight_fit")]
+    pub weight_fit: u8,
+    #[serde(default = "default_weight_budget")]
+    pub weight_budget: u8,
 }
 
 /// Strategy for applying incoming `filter_profiles` during settings import (#28).
