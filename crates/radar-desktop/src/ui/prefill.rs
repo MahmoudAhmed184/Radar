@@ -1079,10 +1079,32 @@ impl AppState {
             let engine_opt = self.engine.clone();
             let bridge_prompt = prompt.bridge_text;
             let scraped = job.job.clone();
+            let close_tab_fallback = self.ai_settings.close_cold_launched_tab;
             rt.spawn(async move {
-                let outcome = srv
-                    .dispatch_ai_generate_with_launch(&req_id, target, &bridge_prompt, auto_click)
+                let (outcome, launched_tab) = srv
+                    .dispatch_ai_generate_with_launch_info(
+                        &req_id,
+                        target,
+                        &bridge_prompt,
+                        auto_click,
+                    )
                     .await;
+                let should_close = engine_opt
+                    .as_ref()
+                    .and_then(|e| e.store.get_ai_settings().ok())
+                    .map(|s| s.close_cold_launched_tab)
+                    .unwrap_or(close_tab_fallback);
+                if launched_tab
+                    && should_close
+                    && let crate::actions::BridgeDispatchResult::Completed { ref tab_url, .. } =
+                        outcome
+                {
+                    srv.close_launched_tab(
+                        tab_url
+                            .as_deref()
+                            .unwrap_or_else(|| target.fresh_chat_url()),
+                    );
+                }
                 let res = map_offer_estimate_bridge_outcome(
                     outcome,
                     target,

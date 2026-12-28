@@ -970,7 +970,7 @@ pub fn view(
         .min_h(0.0)
         .child(list_top)
         .child(Divider::horizontal().build(k));
-    if !s.pending_new_job_ids.is_empty() {
+    if s.inbox_show_deferred_banner && !s.pending_new_job_ids.is_empty() {
         list_pane = list_pane.child(new_jobs_banner(s.pending_new_job_ids.len(), k));
     }
     list_pane = list_pane.child(list_body);

@@ -143,6 +143,8 @@ impl AppState {
             &self.pol_max_comms_input,
             &self.pol_max_offers_input,
             &self.pol_style_limit_input,
+            &self.pol_max_example_chars_input,
+            &self.pol_quota_stale_hours_input,
         ]
         .into_iter()
         .any(|input| input.focused)
@@ -184,6 +186,8 @@ impl AppState {
         self.pol_max_comms_input = TextEdit::new(format_opt_u32(pol.max_ongoing_communications));
         self.pol_max_offers_input = TextEdit::new(format_opt_u32(pol.max_offers));
         self.pol_style_limit_input = TextEdit::new(pol.style_example_limit.to_string());
+        self.pol_max_example_chars_input = TextEdit::new(pol.max_example_chars.to_string());
+        self.pol_quota_stale_hours_input = TextEdit::new(pol.quota_stale_hours.to_string());
         self.pol_allow_new_client = pol.allow_new_client_metrics;
         self.pol_allow_missing_client = pol.allow_missing_client_metrics;
         self.pol_allow_missing_budget = pol.allow_missing_budget;
@@ -285,6 +289,14 @@ impl AppState {
             )
             && eq_opt_u32(&self.pol_max_offers_input.text, pol.max_offers)
             && eq_u32(&self.pol_style_limit_input.text, pol.style_example_limit)
+            && eq_u32(
+                &self.pol_max_example_chars_input.text,
+                pol.max_example_chars as u32,
+            )
+            && eq_u32(
+                &self.pol_quota_stale_hours_input.text,
+                pol.quota_stale_hours,
+            )
     }
 
     fn sync_quota_inputs_from_state(&mut self) {
@@ -366,6 +378,17 @@ impl AppState {
         let max_offers = parse_opt_u32(&self.pol_max_offers_input.text, "Max existing offers")?;
         let style_example_limit =
             parse_req_u32(&self.pol_style_limit_input.text, "Past proposal examples")?.clamp(1, 10);
+        let max_example_chars = parse_req_u32(
+            &self.pol_max_example_chars_input.text,
+            "Max style example characters",
+        )?;
+        if !(500..=20_000).contains(&max_example_chars) {
+            return Err("Max style example characters must be between 500 and 20000.".to_string());
+        }
+        let quota_stale_hours = parse_req_u32(
+            &self.pol_quota_stale_hours_input.text,
+            "Quota staleness threshold",
+        )?;
 
         let mut next_fp = self.freelancer_profile.clone();
         next_fp.min_budget = min_budget;
@@ -403,6 +426,8 @@ impl AppState {
         next_pol.enforce_account_guardrails = self.pol_enforce_account_guardrails;
         next_pol.system_prompt_id = self.pol_system_prompt_id;
         next_pol.style_example_limit = style_example_limit;
+        next_pol.max_example_chars = max_example_chars as usize;
+        next_pol.quota_stale_hours = quota_stale_hours;
 
         Ok((next_fp, next_pol))
     }

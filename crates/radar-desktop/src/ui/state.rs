@@ -26,30 +26,32 @@ use radar_core::{
     AiSettings, ApplyAuditEntry, ApplyDecisionRecord, ApplyPolicy, AutoVacuumMode, BridgeTarget,
     BrowserFallback, BrowserFallbackConfig, BrowserFallbackEnvOverrides, BrowserFallbackStatus,
     CleanupPreview, CoverageWarning, DEFAULT_CLARIFYING_TEMPLATE_BODY,
-    DEFAULT_CLARIFYING_TEMPLATE_NAME, DEFAULT_GEMINI_MODEL_ID, DEFAULT_MOLI_PATH,
-    DEFAULT_MOLI_PROCESS_TIMEOUT_SECS, DEFAULT_MOLI_READINESS_TIMEOUT_SECS,
+    DEFAULT_CLARIFYING_TEMPLATE_NAME, DEFAULT_CLEANUP_CUTOFF_DAYS, DEFAULT_GEMINI_MODEL_ID,
+    DEFAULT_MOLI_PATH, DEFAULT_MOLI_PROCESS_TIMEOUT_SECS, DEFAULT_MOLI_READINESS_TIMEOUT_SECS,
     DEFAULT_NOTIFICATION_BATCH_THRESHOLD, DEFAULT_PROPOSAL_AUTO_SYNC_INTERVAL_MINS,
     DEFAULT_PROPOSAL_POST_PREFILL_DELAY_SECS, DEFAULT_SHORT_TEMPLATE_BODY,
     DEFAULT_SHORT_TEMPLATE_NAME, DEFAULT_SYSTEM_PROMPT_NAME, DEFAULT_SYSTEM_PROMPT_TEXT,
-    DEFAULT_TEMPLATE_BODY, DEFAULT_TEMPLATE_NAME, DefaultTemplate, DesktopJob, DetailFetchStatus,
-    DraftStatus, DryRunReport, ExecutionMode, FilterProfile, FreelancerProfile,
-    GEMINI_DEFAULT_MAX_OUTPUT_TOKENS, HISTORY_CLEANUP_PRESETS, HealthStatus, HttpTransport,
-    JobCategory, JobOfferEstimate, JobSource, KeywordMode, LocalScraperEntry,
-    MOLI_INSTALL_CMD_UNIX, MOLI_INSTALL_CMD_WINDOWS, MonitoringMode, NotificationClickAction,
-    NotificationPreferences, NotificationState, Platform, PlatformHealth, PrefillPricingConfig,
-    ProjectType, ProjectTypeFilter, PromptTemplate, ProposalDraft, ProposalOrigin, ProposalOutcome,
-    ProposalRecord, ProposalStatus, ProposalSyncAuthStatus, ProposalSyncState, ProxyConfig,
-    ProxyCredentials, ProxyMode, QuietHoursConfig, ScoreTier, ScrapedJob, ServerConfig,
-    ServerHealthSnapshot, SettingsExport, SettingsImportMode, SettingsImportPreview, SystemPrompt,
-    ThemeMode, TrackedCheckResponse, TrackedEvent, TrackedJob, TrackedSnapshot, TrackingState,
-    check_tracking_manual_cooldown, clamp_moli_timeouts, dry_run_profile,
-    evaluate_compiled_profiles, is_within_cairo_window, normalize_moli_path,
-    render_sanitized_health_report_json, strip_proxy_credentials, validate_hhmm_pair,
+    DEFAULT_TEMPLATE_BODY, DEFAULT_TEMPLATE_NAME, DEFAULT_TRACKED_EVENT_RETENTION_DAYS,
+    DEFAULT_UI_ZOOM, DefaultTemplate, DesktopJob, DetailFetchStatus, DraftStatus, DryRunReport,
+    ExecutionMode, FilterProfile, FreelancerProfile, GEMINI_DEFAULT_MAX_OUTPUT_TOKENS,
+    HealthStatus, HistoryAutoPruneSchedule, HttpTransport, JobCategory, JobOfferEstimate,
+    JobSource, KeywordMode, LocalScraperEntry, MOLI_INSTALL_CMD_UNIX, MOLI_INSTALL_CMD_WINDOWS,
+    MonitoringMode, NotificationClickAction, NotificationPreferences, NotificationState, Platform,
+    PlatformHealth, PrefillPricingConfig, ProjectType, ProjectTypeFilter, PromptTemplate,
+    ProposalDraft, ProposalOrigin, ProposalOutcome, ProposalRecord, ProposalStatus,
+    ProposalSyncAuthStatus, ProposalSyncState, ProxyConfig, ProxyCredentials, ProxyMode,
+    QuietHoursConfig, ScoreTier, ScrapedJob, ServerConfig, ServerHealthSnapshot, SettingsExport,
+    SettingsImportMode, SettingsImportPreview, SystemPrompt, ThemeMode, TrackedCheckResponse,
+    TrackedEvent, TrackedJob, TrackedSnapshot, TrackingState, check_tracking_manual_cooldown,
+    clamp_moli_timeouts, clamp_ui_zoom, dry_run_profile, evaluate_compiled_profiles,
+    is_within_cairo_window, normalize_moli_path, render_sanitized_health_report_json,
+    strip_proxy_credentials, validate_cleanup_cutoff_days, validate_hhmm_pair,
     validate_moli_timeouts, validate_notification_batch_threshold, validate_proxy_url,
+    validate_tracked_event_retention_days, validate_ui_zoom,
 };
 use radar_storage::{
-    AnalyticsQuery, AnalyticsReport, AnalyticsScope, AnalyticsTimeRange, JobListFilter,
-    PlatformPreference, PostingTimeMode, ProfilePipelineRow, TrendMode,
+    AnalyticsQuery, AnalyticsReport, AnalyticsScope, AnalyticsTimeRange, AnalyticsTimezone,
+    JobListFilter, PlatformPreference, PostingTimeMode, ProfilePipelineRow, TrendMode,
     build_analytics_report_in_memory, build_search_text_norm, normalize_note, parse_search_query,
     parse_settings_import_json,
 };
@@ -97,6 +99,9 @@ pub enum NoteSaveState {
 /// Returns `true` when live incoming jobs must be buffered behind the Inbox "N new jobs" banner
 /// instead of immediately reflowing the visible list (#34).
 pub fn should_defer_new_arrivals(s: &AppState) -> bool {
+    if !s.inbox_show_deferred_banner {
+        return false;
+    }
     !s.list_at_top
         || s.has_open_modal()
         || s.inline_editor_focused
@@ -462,7 +467,7 @@ impl SettingsTab {
         }
         let haystack = match self {
             SettingsTab::Appearance => {
-                "appearance theme auto light dark system preference launch login autostart startup minimized tray"
+                "appearance theme auto light dark system preference launch login autostart startup minimized tray zoom scale dpi browser custom executable inbox auto-read read selection deferred arrival banner analytics timezone cairo utc"
             }
             SettingsTab::Notifications => {
                 "notifications platform alerts mute mostaql khamsat nafezly kafiil desktop quiet hours silent window cairo test delivery tracked health warning coverage gap os popup sound tray badge unread dot batch threshold summary click action browser url low quality tier"
@@ -474,16 +479,16 @@ impl SettingsTab {
                 "server monitoring mode radar local tailscale endpoint pause schedule cairo window residential ip fallback headless browser moli timeout proxy network pac socks5 socks direct system custom bypass"
             }
             SettingsTab::Storage => {
-                "storage sqlite wal keyring credential keychain secret store export import settings transfer desktop backup server backup cleanup history prune"
+                "storage sqlite wal keyring credential keychain secret store export import settings transfer desktop backup server backup cleanup history prune custom days auto-prune daily weekly tracked event retention"
             }
             SettingsTab::Connections => {
-                "connections default drafting mode gemini api key model tokens base url thinking level temperature test connection browser bridge websocket port 8788 claude chatgpt auto-click generate pairing token origin proposal auto-sync interval delay post-prefill"
+                "connections default drafting mode gemini api key model tokens base url thinking level temperature test connection browser bridge websocket port 8788 claude chatgpt auto-click generate close cold-launched tab pairing token origin proposal auto-sync interval delay post-prefill"
             }
             SettingsTab::Prompts => {
-                "prompts prompt templates system prompts personas writing language tone experience portfolio restore defaults"
+                "prompts prompt templates system prompts personas writing language tone experience portfolio restore defaults style examples include"
             }
             SettingsTab::Prefill => {
-                "prefill templates bid defaults price position extra delivery days scoring policy pause minimum score apply draft high mid low band threshold tier weight client trust fit budget static refined system prompt past proposal examples client screening hiring rate account age new clients missing stats budget workload limits open in-progress conversations offers safety limits daily action limit cairo cooldown minimum bids remaining maximum active projects job preferences skills languages excluded keywords khamsat mostaql bid quota decision history"
+                "prefill templates bid defaults price position extra delivery days scoring policy pause minimum score apply draft high mid low band threshold tier weight client trust fit budget static refined system prompt past proposal examples max example chars quota stale hours client screening hiring rate account age new clients missing stats budget workload limits open in-progress conversations offers safety limits daily action limit cairo cooldown minimum bids remaining maximum active projects job preferences skills languages excluded keywords khamsat mostaql bid quota decision history"
             }
         };
         haystack.contains(&q)
@@ -875,9 +880,16 @@ pub struct AppState {
     // Read-only Analytics page state (#17)
     pub analytics: AnalyticsState,
 
-    // Settings -> Storage Data management state (#28)
+    // Settings -> Storage Data management state (#28, #95)
     pub auto_vacuum_mode: AutoVacuumMode,
     pub cleanup_cutoff_days: u32,
+    pub cleanup_cutoff_input: TextEdit,
+    pub cleanup_cutoff_error: Option<String>,
+    pub history_auto_prune_schedule: HistoryAutoPruneSchedule,
+    pub tracked_event_retention_days: u32,
+    pub tracked_event_retention_input: TextEdit,
+    pub tracked_event_retention_error: Option<String>,
+    pub(crate) synced_tracked_event_retention: String,
     pub pending_settings_import: Option<(SettingsExport, SettingsImportPreview)>,
     pub import_settings_mode: SettingsImportMode,
     pub pending_cleanup_preview: Option<CleanupPreview>,
@@ -885,6 +897,20 @@ pub struct AppState {
     pub server_backup_in_flight: bool,
     pub file_dialog: Arc<dyn FileDialogPort>,
     storage_async_results: Arc<Mutex<Vec<StorageAsyncEvent>>>,
+
+    // Appearance & desktop basics (#95)
+    pub ui_zoom: f32,
+    pub ui_zoom_input: TextEdit,
+    pub ui_zoom_error: Option<String>,
+    pub start_minimized: bool,
+    pub preferred_browser: String,
+    pub preferred_browser_select: SelectState,
+    pub preferred_browser_custom_input: TextEdit,
+    pub(crate) synced_preferred_browser: String,
+    pub inbox_auto_mark_read: bool,
+    pub inbox_show_deferred_banner: bool,
+    pub analytics_timezone: AnalyticsTimezone,
+    pub(crate) analytics_range_loaded_from_store: bool,
 
     // Named freelancer personas (#31)
     pub personas: Vec<radar_core::FreelancerPersona>,
@@ -942,6 +968,8 @@ pub struct AppState {
     pub pol_max_comms_input: TextEdit,
     pub pol_max_offers_input: TextEdit,
     pub pol_style_limit_input: TextEdit,
+    pub pol_max_example_chars_input: TextEdit,
+    pub pol_quota_stale_hours_input: TextEdit,
     pub pol_allow_new_client: bool,
     pub pol_allow_missing_client: bool,
     pub pol_allow_missing_budget: bool,
@@ -964,6 +992,10 @@ pub(crate) enum StorageAsyncEvent {
     DesktopBackupFinished(Result<(std::path::PathBuf, u64), String>),
     ServerBackupFinished(Result<(std::path::PathBuf, u64), String>),
     AutostartUpdated(Result<AutostartStatus, String>),
+    RetentionUpdated {
+        days: u32,
+        server_result: Result<(), String>,
+    },
 }
 
 impl AppState {
@@ -1220,7 +1252,16 @@ impl AppState {
             next_in_flight_seq: 1,
             analytics: AnalyticsState::new(),
             auto_vacuum_mode: AutoVacuumMode::Incremental,
-            cleanup_cutoff_days: 90,
+            cleanup_cutoff_days: DEFAULT_CLEANUP_CUTOFF_DAYS,
+            cleanup_cutoff_input: TextEdit::new(DEFAULT_CLEANUP_CUTOFF_DAYS.to_string()),
+            cleanup_cutoff_error: None,
+            history_auto_prune_schedule: HistoryAutoPruneSchedule::Off,
+            tracked_event_retention_days: DEFAULT_TRACKED_EVENT_RETENTION_DAYS,
+            tracked_event_retention_input: TextEdit::new(
+                DEFAULT_TRACKED_EVENT_RETENTION_DAYS.to_string(),
+            ),
+            tracked_event_retention_error: None,
+            synced_tracked_event_retention: DEFAULT_TRACKED_EVENT_RETENTION_DAYS.to_string(),
             pending_settings_import: None,
             import_settings_mode: SettingsImportMode::Merge,
             pending_cleanup_preview: None,
@@ -1228,6 +1269,18 @@ impl AppState {
             server_backup_in_flight: false,
             file_dialog: Arc::new(SystemFileDialog),
             storage_async_results: Arc::new(Mutex::new(Vec::new())),
+            ui_zoom: DEFAULT_UI_ZOOM,
+            ui_zoom_input: TextEdit::new(format!("{DEFAULT_UI_ZOOM:.2}")),
+            ui_zoom_error: None,
+            start_minimized: false,
+            preferred_browser: String::new(),
+            preferred_browser_select: SelectState::default(),
+            preferred_browser_custom_input: TextEdit::new(""),
+            synced_preferred_browser: String::new(),
+            inbox_auto_mark_read: true,
+            inbox_show_deferred_banner: true,
+            analytics_timezone: AnalyticsTimezone::UtcPlus2,
+            analytics_range_loaded_from_store: false,
             personas: Vec::new(),
             persona_editor: None,
             default_templates: Vec::new(),
@@ -1316,6 +1369,8 @@ impl AppState {
                     .unwrap_or_default(),
             ),
             pol_style_limit_input: TextEdit::new(default_pol.style_example_limit.to_string()),
+            pol_max_example_chars_input: TextEdit::new(default_pol.max_example_chars.to_string()),
+            pol_quota_stale_hours_input: TextEdit::new(default_pol.quota_stale_hours.to_string()),
             pol_allow_new_client: default_pol.allow_new_client_metrics,
             pol_allow_missing_client: default_pol.allow_missing_client_metrics,
             pol_allow_missing_budget: default_pol.allow_missing_budget,
@@ -1892,6 +1947,7 @@ impl AppState {
                 window_end_eet: "21:00".into(),
                 global_paused: false,
                 enabled_platforms: vec![Platform::Mostaql, Platform::Khamsat, Platform::Kafiil],
+                tracked_event_retention_days: DEFAULT_TRACKED_EVENT_RETENTION_DAYS,
             },
             platforms: vec![
                 PlatformHealth {
@@ -2205,6 +2261,42 @@ impl AppState {
                 self.synced_proxy_url = norm_proxy_url;
             }
             self.refresh_proxy_status();
+            let zoom = clamp_ui_zoom(sync.ui_zoom);
+            self.ui_zoom = zoom;
+            if !self.ui_zoom_input.focused && self.ui_zoom_error.is_none() {
+                self.ui_zoom_input = TextEdit::new(format!("{zoom:.2}"));
+            }
+            self.start_minimized = sync.start_minimized;
+            if sync.preferred_browser != self.synced_preferred_browser
+                && self.preferred_browser_custom_input.text == self.synced_preferred_browser
+            {
+                self.preferred_browser_custom_input = TextEdit::new(&sync.preferred_browser);
+                self.synced_preferred_browser = sync.preferred_browser.clone();
+            }
+            self.preferred_browser = sync.preferred_browser;
+            if let Some(srv) = &self.bridge_server {
+                srv.set_preferred_browser(&self.preferred_browser);
+            }
+            self.inbox_auto_mark_read = sync.inbox_auto_mark_read;
+            self.inbox_show_deferred_banner = sync.inbox_show_deferred_banner;
+            self.analytics_timezone = sync.analytics_timezone;
+            if !self.analytics_range_loaded_from_store || full {
+                self.analytics.time_range = sync.analytics_time_range;
+                self.analytics_range_loaded_from_store = true;
+            }
+            self.cleanup_cutoff_days = sync.cleanup_cutoff_days;
+            if !self.cleanup_cutoff_input.focused && self.cleanup_cutoff_error.is_none() {
+                self.cleanup_cutoff_input = TextEdit::new(sync.cleanup_cutoff_days.to_string());
+            }
+            self.history_auto_prune_schedule = sync.history_auto_prune_schedule;
+            self.tracked_event_retention_days = sync.tracked_event_retention_days;
+            let ret_str = sync.tracked_event_retention_days.to_string();
+            if ret_str != self.synced_tracked_event_retention
+                && self.tracked_event_retention_input.text == self.synced_tracked_event_retention
+            {
+                self.tracked_event_retention_input = TextEdit::new(&ret_str);
+                self.synced_tracked_event_retention = ret_str;
+            }
         }
         if load_config {
             if let Ok(quiet) = engine.store.get_quiet_hours() {
@@ -4625,7 +4717,7 @@ impl AppState {
             } else {
                 self.unread_pinned_job_id = None;
             }
-            if was_unread {
+            if was_unread && self.inbox_auto_mark_read {
                 self.set_job_read(job_id, true, false);
                 self.push_toast("Marked as read", None);
             }
@@ -5212,12 +5304,220 @@ impl AppState {
         );
     }
 
-    // --- Settings -> Storage Data management actions (#28) ---
+    // --- Settings -> Storage Data management actions (#28, #95) ---
 
     pub fn set_cleanup_cutoff_days(&mut self, days: u32) {
-        if HISTORY_CLEANUP_PRESETS.contains(&days) {
-            self.cleanup_cutoff_days = days;
+        let Ok(validated) = validate_cleanup_cutoff_days(days) else {
+            self.cleanup_cutoff_error =
+                Some("Cleanup window must be between 1 and 3650 days.".to_string());
+            return;
+        };
+        self.cleanup_cutoff_days = validated;
+        self.cleanup_cutoff_input = TextEdit::new(validated.to_string());
+        self.cleanup_cutoff_error = None;
+        if let Some(eng) = &self.engine {
+            let _ = eng.store.set_cleanup_cutoff_days(validated);
         }
+    }
+
+    pub fn save_cleanup_cutoff_input(&mut self) {
+        let parsed = self.cleanup_cutoff_input.text.trim().parse::<u32>();
+        match parsed {
+            Ok(days) => match validate_cleanup_cutoff_days(days) {
+                Ok(validated) => {
+                    self.set_cleanup_cutoff_days(validated);
+                    self.push_toast(format!("Cleanup window set to {validated} days"), None);
+                }
+                Err(err) => {
+                    self.cleanup_cutoff_error = Some(err.clone());
+                    self.push_toast(err, None);
+                }
+            },
+            Err(_) => {
+                let err =
+                    "Cleanup window must be a whole number between 1 and 3650 days.".to_string();
+                self.cleanup_cutoff_error = Some(err.clone());
+                self.push_toast(err, None);
+            }
+        }
+    }
+
+    pub fn set_history_auto_prune_schedule(&mut self, schedule: HistoryAutoPruneSchedule) {
+        if self.history_auto_prune_schedule == schedule {
+            return;
+        }
+        self.history_auto_prune_schedule = schedule;
+        if let Some(eng) = &self.engine {
+            let _ = eng.store.set_history_auto_prune_schedule(schedule);
+            eng.notify_local_config();
+        }
+        self.push_toast(
+            format!("Auto-prune schedule: {}", schedule.display_name()),
+            None,
+        );
+    }
+
+    pub fn save_tracked_event_retention_input(&mut self) {
+        let parsed = self
+            .tracked_event_retention_input
+            .text
+            .trim()
+            .parse::<u32>();
+        let days = match parsed
+            .map_err(|_| ())
+            .and_then(|d| validate_tracked_event_retention_days(d).map_err(|_| ()))
+        {
+            Ok(d) => d,
+            Err(()) => {
+                let err = "Tracked-event retention must be between 1 and 3650 days.".to_string();
+                self.tracked_event_retention_error = Some(err.clone());
+                self.push_toast(err, None);
+                return;
+            }
+        };
+        self.tracked_event_retention_error = None;
+        self.tracked_event_retention_days = days;
+        let s = days.to_string();
+        self.tracked_event_retention_input = TextEdit::new(&s);
+        self.synced_tracked_event_retention = s;
+        if let Some(eng) = &self.engine {
+            if let Err(err) = eng.store.set_tracked_event_retention_days(days) {
+                self.push_toast(format!("Failed to save retention: {err}"), None);
+                return;
+            }
+            if self.monitoring_mode == MonitoringMode::Radar
+                && let Some(rt) = &self.tokio_handle
+            {
+                let eng_c = eng.clone();
+                let slot = Arc::clone(&self.storage_async_results);
+                rt.spawn(async move {
+                    let server_result = eng_c
+                        .update_server_retention_days(days)
+                        .await
+                        .map(|_| ())
+                        .map_err(|e| e.to_string());
+                    slot.lock().expect("storage async mutex").push(
+                        StorageAsyncEvent::RetentionUpdated {
+                            days,
+                            server_result,
+                        },
+                    );
+                    eng_c.notify_ui_domains(UiDirty::HEALTH);
+                });
+                return;
+            }
+        }
+        self.push_toast(format!("Tracked-event retention set to {days} days"), None);
+    }
+
+    // --- Settings -> Appearance & desktop basics actions (#95) ---
+
+    pub fn set_ui_zoom(&mut self, zoom: f32) {
+        let Ok(validated) = validate_ui_zoom(zoom) else {
+            self.ui_zoom_error = Some("UI zoom must be between 0.75 and 2.00.".to_string());
+            return;
+        };
+        let rounded = (validated * 100.0).round() / 100.0;
+        self.ui_zoom = rounded;
+        self.ui_zoom_input = TextEdit::new(format!("{rounded:.2}"));
+        self.ui_zoom_error = None;
+        if let Some(eng) = &self.engine {
+            let _ = eng.store.set_ui_zoom(rounded);
+        }
+    }
+
+    pub fn save_ui_zoom_input(&mut self) {
+        let parsed = self.ui_zoom_input.text.trim().parse::<f32>();
+        match parsed {
+            Ok(z) => match validate_ui_zoom(z) {
+                Ok(validated) => {
+                    self.set_ui_zoom(validated);
+                    self.push_toast(format!("UI zoom set to {:.2}×", self.ui_zoom), None);
+                }
+                Err(err) => {
+                    self.ui_zoom_error = Some(err.clone());
+                    self.push_toast(err, None);
+                }
+            },
+            Err(_) => {
+                let err = "UI zoom must be a number between 0.75 and 2.00.".to_string();
+                self.ui_zoom_error = Some(err.clone());
+                self.push_toast(err, None);
+            }
+        }
+    }
+
+    pub fn toggle_start_minimized(&mut self) {
+        self.start_minimized = !self.start_minimized;
+        if let Some(eng) = &self.engine {
+            let _ = eng.store.set_start_minimized(self.start_minimized);
+        }
+        self.push_toast(
+            if self.start_minimized {
+                "Start minimized enabled (applies on next launch)"
+            } else {
+                "Start minimized disabled (applies on next launch)"
+            },
+            None,
+        );
+    }
+
+    pub fn set_preferred_browser(&mut self, browser: impl Into<String>) {
+        let trimmed = browser.into().trim().to_string();
+        self.preferred_browser = trimmed.clone();
+        self.preferred_browser_custom_input = TextEdit::new(&trimmed);
+        self.synced_preferred_browser = trimmed.clone();
+        if let Some(eng) = &self.engine {
+            let _ = eng.store.set_preferred_browser(&trimmed);
+        }
+        if let Some(srv) = &self.bridge_server {
+            srv.set_preferred_browser(&trimmed);
+        }
+        let msg = if trimmed.is_empty() {
+            "Preferred browser set to Auto-detect".to_string()
+        } else {
+            format!("Preferred browser set to {trimmed}")
+        };
+        self.push_toast(msg, None);
+    }
+
+    pub fn save_custom_preferred_browser(&mut self) {
+        let val = self.preferred_browser_custom_input.text.trim().to_string();
+        self.set_preferred_browser(val);
+    }
+
+    pub fn toggle_inbox_auto_mark_read(&mut self) {
+        self.inbox_auto_mark_read = !self.inbox_auto_mark_read;
+        if let Some(eng) = &self.engine {
+            let _ = eng
+                .store
+                .set_inbox_auto_mark_read(self.inbox_auto_mark_read);
+        }
+    }
+
+    pub fn toggle_inbox_show_deferred_banner(&mut self) {
+        self.inbox_show_deferred_banner = !self.inbox_show_deferred_banner;
+        if let Some(eng) = &self.engine {
+            let _ = eng
+                .store
+                .set_inbox_show_deferred_banner(self.inbox_show_deferred_banner);
+        }
+        if !self.inbox_show_deferred_banner {
+            self.flush_pending_new_jobs();
+        }
+    }
+
+    pub fn set_analytics_timezone(&mut self, tz: AnalyticsTimezone) {
+        if self.analytics_timezone == tz {
+            return;
+        }
+        self.analytics_timezone = tz;
+        if let Some(eng) = &self.engine {
+            let _ = eng.store.set_analytics_timezone(tz);
+        }
+        self.analytics.trend_hover = None;
+        self.analytics.posting_hover = None;
+        self.refresh_analytics();
     }
 
     pub fn request_export_settings(&mut self) {
@@ -5543,6 +5843,27 @@ impl AppState {
                 StorageAsyncEvent::AutostartUpdated(Err(err)) => {
                     self.autostart_busy = false;
                     self.push_toast(format!("Failed to update launch at login: {err}"), None);
+                }
+                StorageAsyncEvent::RetentionUpdated {
+                    days,
+                    server_result: Ok(()),
+                } => {
+                    if let Some(snap) = self.server_health.as_mut() {
+                        snap.config.tracked_event_retention_days = days;
+                    }
+                    self.push_toast(
+                        format!("Tracked-event retention set to {days} days (local & server)"),
+                        None,
+                    );
+                }
+                StorageAsyncEvent::RetentionUpdated {
+                    days,
+                    server_result: Err(err),
+                } => {
+                    self.push_toast(
+                        format!("Saved {days} days locally; server sync failed: {err}"),
+                        None,
+                    );
                 }
             }
         }
@@ -6291,6 +6612,11 @@ impl AppState {
 
     pub fn clear_analytics_filters(&mut self) {
         self.analytics.time_range = AnalyticsTimeRange::Days30;
+        if let Some(eng) = &self.engine {
+            let _ = eng
+                .store
+                .set_analytics_time_range(AnalyticsTimeRange::Days30);
+        }
         self.analytics.scope = AnalyticsScope::All;
         self.analytics.platforms.clear();
         self.analytics.profile_ids.clear();
@@ -6318,6 +6644,9 @@ impl AppState {
             return;
         }
         self.analytics.time_range = range;
+        if let Some(eng) = &self.engine {
+            let _ = eng.store.set_analytics_time_range(range);
+        }
         self.analytics.trend_hover = None;
         self.analytics.budget_hover = None;
         self.analytics.posting_hover = None;
@@ -6397,6 +6726,7 @@ impl AppState {
             scope: self.analytics.scope,
             profile_ids: self.analytics.profile_ids.clone(),
             platforms: self.analytics.platforms.clone(),
+            timezone: self.analytics_timezone,
             now_utc: Utc::now(),
         };
 

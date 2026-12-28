@@ -394,6 +394,19 @@ pub fn connections_pane(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
                 k,
             ),
             setting_row(
+                "Close cold-launched browser tab",
+                Some(
+                    "Close temporary browser tabs that Radar cold-launched after AI generation completes or proposal sync finishes",
+                ),
+                Switch::new(s.ai_settings.close_cold_launched_tab)
+                    .key("bridge-close-launched-tab-toggle")
+                    .label("Close cold-launched browser tab")
+                    .hide_label()
+                    .on_toggle(|st: &mut AppState| st.toggle_close_cold_launched_tab())
+                    .build(k),
+                k,
+            ),
+            setting_row(
                 "Pairing controls",
                 Some("Token stored in system keyring (slot radar-bridge-token)"),
                 row()
@@ -780,6 +793,30 @@ pub fn pane(s: &AppState, k: &Kit, _layer: &mut Vec<El>) -> El {
                 ))
                 .child(group_card(k, sp_rows)),
         )
+        .child(
+            col()
+                .w_full()
+                .gap(8.0)
+                .child(section_header("Composer defaults", None, k))
+                .child(group_card(
+                    k,
+                    vec![setting_row(
+                        "Include style examples",
+                        Some(
+                            "Pre-enable past sent proposal style examples whenever you open a brand-new Composer draft",
+                        ),
+                        Switch::new(s.ai_settings.default_include_style_examples)
+                            .key("prompts-default-include-examples-toggle")
+                            .label("Include style examples by default")
+                            .hide_label()
+                            .on_toggle(|st: &mut AppState| {
+                                st.toggle_default_include_style_examples()
+                            })
+                            .build(k),
+                        k,
+                    )],
+                )),
+        )
         .child(crate::ui::settings_templates::personas_section(s, k))
 }
 
@@ -915,6 +952,44 @@ pub(crate) fn prefill_policy_sections(
                         .build(k)
                         .key("pol-style-limit-input"),
                     "examples",
+                ),
+                k,
+            ),
+            setting_row(
+                "Max style example characters",
+                Some(
+                    "Total character budget for injected style examples (500–20000; default 6000).",
+                ),
+                num_row(
+                    TextInput::new(&s.pol_max_example_chars_input)
+                        .label("Max style example characters")
+                        .placeholder("6000")
+                        .width(Some(88.0))
+                        .on_edit(|st: &mut AppState| &mut st.pol_max_example_chars_input)
+                        .on_change(|st: &mut AppState, _| st.save_scoring_policy_instant(false))
+                        .on_submit(|st: &mut AppState, _| st.save_scoring_policy_instant(true))
+                        .build(k)
+                        .key("pol-max-example-chars-input"),
+                    "chars",
+                ),
+                k,
+            ),
+            setting_row(
+                "Quota staleness threshold",
+                Some(
+                    "Hours before synced bid quotas count as out of date (0 disables staleness checks; default 24).",
+                ),
+                num_row(
+                    TextInput::new(&s.pol_quota_stale_hours_input)
+                        .label("Quota staleness threshold")
+                        .placeholder("24")
+                        .width(Some(88.0))
+                        .on_edit(|st: &mut AppState| &mut st.pol_quota_stale_hours_input)
+                        .on_change(|st: &mut AppState, _| st.save_scoring_policy_instant(false))
+                        .on_submit(|st: &mut AppState, _| st.save_scoring_policy_instant(true))
+                        .build(k)
+                        .key("pol-quota-stale-hours-input"),
+                    "hours",
                 ),
                 k,
             ),
@@ -1487,11 +1562,14 @@ pub(crate) fn prefill_policy_sections(
     // --- Platform bid quotas & active project readouts (reusing #13 `proposal_sync_state` + `proposals`) ---
     let now_utc = DateTime::from_timestamp_millis(now_ms).unwrap_or_else(Utc::now);
     let (used_30d, _) = rolling_30d_bid_usage(&s.sent_applications, Platform::Mostaql, now_utc);
-    let is_stale_for = |st: Option<&radar_core::ProposalSyncState>| match st
-        .and_then(|st| st.quota_fetched_at.or(st.last_synced_at))
-    {
-        None => true,
-        Some(ts) => (now_utc - ts).num_hours() > i64::from(s.apply_policy.quota_stale_hours),
+    let is_stale_for = |st: Option<&radar_core::ProposalSyncState>| {
+        if s.apply_policy.quota_stale_hours == 0 {
+            return false;
+        }
+        match st.and_then(|st| st.quota_fetched_at.or(st.last_synced_at)) {
+            None => true,
+            Some(ts) => (now_utc - ts).num_hours() > i64::from(s.apply_policy.quota_stale_hours),
+        }
     };
     let mostaql_sync = s.proposal_sync_states.get(&Platform::Mostaql);
     let quota_is_stale = is_stale_for(mostaql_sync);
@@ -1522,7 +1600,8 @@ pub(crate) fn prefill_policy_sections(
             || st.waiting_bids_count.is_some()
             || st.active_projects_count.is_some()
     });
-    let kafiil_is_stale = !kafiil_has_quota || is_stale_for(kafiil_sync);
+    let kafiil_is_stale =
+        s.apply_policy.quota_stale_hours > 0 && (!kafiil_has_quota || is_stale_for(kafiil_sync));
     let kafiil_readout = if let Some(st) = kafiil_sync.filter(|_| kafiil_has_quota) {
         let mut parts = Vec::new();
         match (st.available_bids, st.max_bids_limit) {
@@ -1547,7 +1626,8 @@ pub(crate) fn prefill_policy_sections(
 
     let nafezly_sync = s.proposal_sync_states.get(&Platform::Nafezly);
     let nafezly_underway = nafezly_sync.and_then(|st| st.active_projects_count);
-    let nafezly_is_stale = nafezly_underway.is_none() || is_stale_for(nafezly_sync);
+    let nafezly_is_stale = s.apply_policy.quota_stale_hours > 0
+        && (nafezly_underway.is_none() || is_stale_for(nafezly_sync));
     let nafezly_readout = match nafezly_underway {
         Some(n) => format!("Active underway: {n}"),
         None => "Not synced yet".to_string(),

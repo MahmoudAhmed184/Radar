@@ -6,8 +6,7 @@ use crate::ui::theme::{
 };
 use radar_core::Platform;
 use radar_storage::{
-    ANALYTICS_TZ_LABEL, AnalyticsReport, AnalyticsScope, AnalyticsTimeRange, PostingTimeMode,
-    TrendMode,
+    AnalyticsReport, AnalyticsScope, AnalyticsTimeRange, PostingTimeMode, TrendMode,
 };
 use rune::{Align, Cursor, El, ScrollSpec, TextStyle, col, el, icon, row, spacer, text};
 use rune_kit::{
@@ -456,7 +455,7 @@ fn build_top_bar(
     let filter_btn = build_filter_menu(s, k, layer);
 
     let updated_label = match report {
-        Some(r) => format!("{} {ANALYTICS_TZ_LABEL}", r.updated_hm_utc2),
+        Some(r) => format!("{} {}", r.updated_hm_utc2, r.query.timezone.short_label()),
         None if s.analytics.loading => "Updating…".to_string(),
         None => "—".to_string(),
     };
@@ -580,8 +579,9 @@ fn build_volume_trend_panel(s: &AppState, report: &AnalyticsReport, compact: boo
         .center_y()
         .child(
             Badge::new(format!(
-                "{} · {ANALYTICS_TZ_LABEL}",
-                report.granularity.label()
+                "{} · {}",
+                report.granularity.label(),
+                report.query.timezone.short_label()
             ))
             .variant(BadgeVariant::Subtle)
             .mono()
@@ -591,7 +591,10 @@ fn build_volume_trend_panel(s: &AppState, report: &AnalyticsReport, compact: boo
 
     let header = card_header(
         "Job volume trend",
-        Some(format!("Posted date · {ANALYTICS_TZ_LABEL}")),
+        Some(format!(
+            "Posted date · {}",
+            report.query.timezone.short_label()
+        )),
         Some(trailing),
         k,
     );
@@ -778,7 +781,10 @@ fn build_posting_time_panel(s: &AppState, report: &AnalyticsReport, k: &Kit) -> 
 
     let header = card_header(
         "Posting time",
-        Some(format!("Grouped in {ANALYTICS_TZ_LABEL}")),
+        Some(format!(
+            "Grouped in {}",
+            report.query.timezone.short_label()
+        )),
         Some(toggle),
         k,
     );

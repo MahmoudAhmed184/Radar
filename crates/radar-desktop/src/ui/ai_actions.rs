@@ -371,6 +371,26 @@ impl AppState {
             .map(|d| d.to_string())
             .unwrap_or_default();
 
+        let (include_style_examples, selected_example_ids) = if draft.is_some() {
+            (!style_ids.is_empty(), style_ids)
+        } else if self.ai_settings.default_include_style_examples {
+            let limit = (self.apply_policy.style_example_limit as usize).min(MAX_STYLE_EXAMPLES);
+            let preselected: Vec<i64> = select_scoring_style_examples(
+                &job.job,
+                &self.sent_applications,
+                &self.default_templates,
+                limit,
+                self.apply_policy.max_example_chars,
+            )
+            .into_iter()
+            .filter_map(|e| e.proposal_id())
+            .take(MAX_STYLE_EXAMPLES)
+            .collect();
+            (true, preselected)
+        } else {
+            (false, Vec::new())
+        };
+
         self.cmd_palette_open = false;
         self.settings_open = false;
         self.filter_form_open = false;
@@ -385,8 +405,8 @@ impl AppState {
             system_prompt_id: sys_id,
             template_id: tpl_id,
             persona_id,
-            include_style_examples: !style_ids.is_empty(),
-            selected_example_ids: style_ids,
+            include_style_examples,
+            selected_example_ids,
             body: TextEdit::new(&body_text),
             bid_input: TextEdit::new(&init_bid),
             days_input: TextEdit::new(&init_days),
@@ -915,15 +935,31 @@ impl AppState {
                 let slot = std::sync::Arc::clone(&self.bridge_async_result);
                 let engine_opt = self.engine.clone();
                 let prompt_owned = bridge_prompt.clone();
+                let close_tab_fallback = self.ai_settings.close_cold_launched_tab;
                 rt.spawn(async move {
-                    let result = srv
-                        .dispatch_ai_generate_with_launch(
+                    let (result, launched_tab) = srv
+                        .dispatch_ai_generate_with_launch_info(
                             &req_id,
                             target,
                             &prompt_owned,
                             auto_click,
                         )
                         .await;
+                    let should_close = engine_opt
+                        .as_ref()
+                        .and_then(|e| e.store.get_ai_settings().ok())
+                        .map(|s| s.close_cold_launched_tab)
+                        .unwrap_or(close_tab_fallback);
+                    if launched_tab
+                        && should_close
+                        && let BridgeDispatchResult::Completed { ref tab_url, .. } = result
+                    {
+                        srv.close_launched_tab(
+                            tab_url
+                                .as_deref()
+                                .unwrap_or_else(|| target.fresh_chat_url()),
+                        );
+                    }
                     *slot.lock().expect("bridge async result mutex") =
                         Some((saved_id, target, prompt_owned, result));
                     if let Some(eng) = engine_opt {
@@ -1601,6 +1637,7 @@ impl AppState {
         let slot = std::sync::Arc::clone(&self.proposal_sync_results);
         let gate = self.proposal_sync_gate.clone();
         let launch_url = crate::proposal_sync::primary_sync_launch_url(pending[0]);
+        let close_tab_fallback = self.ai_settings.close_cold_launched_tab;
 
         rt.spawn(async move {
             let mut launched_tab = false;
@@ -1666,7 +1703,13 @@ impl AppState {
                 }
             }
 
+            let should_close = engine
+                .store
+                .get_ai_settings()
+                .map(|s| s.close_cold_launched_tab)
+                .unwrap_or(close_tab_fallback);
             if launched_tab
+                && should_close
                 && let Some(ref srv) = bridge_srv
             {
                 srv.close_launched_tab(launch_url);
@@ -1914,6 +1957,49 @@ impl AppState {
                 "Proposal auto-sync enabled"
             } else {
                 "Proposal auto-sync paused"
+            },
+            None,
+        );
+    }
+
+    /// Toggles whether brand-new Composer drafts default to including style examples (#95).
+    pub fn toggle_default_include_style_examples(&mut self) {
+        self.ai_settings.default_include_style_examples =
+            !self.ai_settings.default_include_style_examples;
+        if let Some(engine) = &self.engine
+            && let Err(err) = engine.store.update_ai_settings(&self.ai_settings)
+        {
+            self.push_toast(
+                format!("Failed to save style examples default: {err}"),
+                None,
+            );
+            return;
+        }
+        self.push_toast(
+            if self.ai_settings.default_include_style_examples {
+                "New drafts will include style examples by default"
+            } else {
+                "New drafts will start with style examples off"
+            },
+            None,
+        );
+    }
+
+    /// Toggles whether cold-launched browser tabs close automatically after `ai_generate`
+    /// completion or proposal sync (#95).
+    pub fn toggle_close_cold_launched_tab(&mut self) {
+        self.ai_settings.close_cold_launched_tab = !self.ai_settings.close_cold_launched_tab;
+        if let Some(engine) = &self.engine
+            && let Err(err) = engine.store.update_ai_settings(&self.ai_settings)
+        {
+            self.push_toast(format!("Failed to save tab close preference: {err}"), None);
+            return;
+        }
+        self.push_toast(
+            if self.ai_settings.close_cold_launched_tab {
+                "Cold-launched browser tabs will close when finished"
+            } else {
+                "Cold-launched browser tabs will stay open"
             },
             None,
         );

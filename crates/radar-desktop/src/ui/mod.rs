@@ -577,10 +577,10 @@ fn build_titlebar_inspector_toggle(open: bool, k: &Kit) -> El {
         .expanded(open)
 }
 
-pub const UI_ZOOM: f32 = 1.25;
+pub const UI_ZOOM: f32 = radar_core::DEFAULT_UI_ZOOM;
 
 pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
-    cx.zoom(UI_ZOOM);
+    cx.zoom(radar_core::clamp_ui_zoom(s.ui_zoom));
     cx.reduced_motion(true);
     s.sync_sidebar_persistence();
     let dark = resolve_dark(s.theme_mode, cx.system_dark());

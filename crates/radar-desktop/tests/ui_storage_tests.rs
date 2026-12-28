@@ -104,6 +104,17 @@ fn import_settings_and_cleanup_dialogs_render_counts_and_modes() {
         proposal_auto_sync_enabled: radar_core::DEFAULT_PROPOSAL_AUTO_SYNC_ENABLED,
         proposal_auto_sync_interval_mins: radar_core::DEFAULT_PROPOSAL_AUTO_SYNC_INTERVAL_MINS,
         proposal_post_prefill_delay_secs: radar_core::DEFAULT_PROPOSAL_POST_PREFILL_DELAY_SECS,
+        ui_zoom: radar_core::DEFAULT_UI_ZOOM,
+        start_minimized: false,
+        inbox_auto_mark_read: true,
+        inbox_show_deferred_banner: true,
+        analytics_timezone: radar_core::AnalyticsTimezone::UtcPlus2,
+        analytics_time_range: radar_core::AnalyticsTimeRange::Days30,
+        default_include_style_examples: false,
+        close_cold_launched_tab: true,
+        cleanup_cutoff_days: radar_core::DEFAULT_CLEANUP_CUTOFF_DAYS,
+        history_auto_prune_schedule: radar_core::HistoryAutoPruneSchedule::Off,
+        tracked_event_retention_days: radar_core::DEFAULT_TRACKED_EVENT_RETENTION_DAYS,
     };
     s.pending_settings_import = Some((
         export,

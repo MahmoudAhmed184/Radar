@@ -77,7 +77,8 @@ fn apply_app_icon() {
 fn main() {
     let headless = rune::is_headless();
     let args: Vec<String> = std::env::args().collect();
-    let start_minimized = args.iter().any(|a| a == "--minimized");
+    let cli_start_minimized = args.iter().any(|a| a == "--minimized");
+    let mut start_minimized = cli_start_minimized;
 
     if !headless {
         tracing_subscriber::fmt()
@@ -241,6 +242,7 @@ fn main() {
             AppState::from_engine(engine.clone(), rt.handle().clone(), secret_store_ready);
         app_state.autostart = autostart;
         app_state.autostart_status = autostart_status;
+        start_minimized = cli_start_minimized || app_state.start_minimized;
         app_state.window_open = !start_minimized;
         app_state.secrets = secrets;
         app_state.gemini_key_configured = gemini_key_configured;

@@ -7,14 +7,16 @@ use crate::ui::theme::{
     success_color, theme_mode_to_color_scheme, warning_color,
 };
 use radar_core::{
-    BrowserFallbackStatus, HISTORY_CLEANUP_PRESETS, HealthStatus, MOLI_INSTALL_CMD_WINDOWS,
-    MonitoringMode, NotificationClickAction, Platform, PlatformHealth, ProxyMode,
-    SettingsImportMode, ThemeMode, is_within_cairo_window,
+    AnalyticsTimezone, BrowserFallbackStatus, HISTORY_CLEANUP_PRESETS, HealthStatus,
+    HistoryAutoPruneSchedule, MOLI_INSTALL_CMD_WINDOWS, MonitoringMode, NotificationClickAction,
+    Platform, PlatformHealth, ProxyMode, SettingsImportMode, ThemeMode, UI_ZOOM_PRESETS,
+    is_within_cairo_window,
 };
 use rune::{El, ScrollSpec, TextEdit, Tx, col, el, icon, row, spacer, text};
 use rune_kit::{
     Badge, BadgeVariant, Button, ButtonVariant, ControlSize, Dialog, Divider, IconButton,
-    IconButtonVariant, Keybind, Kit, ScrollBar, SegmentedControl, Switch, TextInput,
+    IconButtonVariant, Keybind, Kit, ScrollBar, SegmentedControl, Select, SelectAppearance,
+    SelectOption, Switch, TextInput,
 };
 use rune_theme_opencode::icons as ic;
 
@@ -63,6 +65,35 @@ pub(crate) fn setting_row(
         .center_y()
         .child(left)
         .child(trailing)
+}
+
+pub(crate) fn stacked_setting_row(
+    label: impl Into<String>,
+    desc: Option<&str>,
+    controls: El,
+    k: &Kit,
+) -> El {
+    let mut header = col()
+        .gap(2.0)
+        .w_full()
+        .min_w(0.0)
+        .child(text(label.into()).font(k.ty.ui_medium).color(k.c.text_base));
+    if let Some(d) = desc {
+        header = header.child(
+            text(d.to_string())
+                .font(k.ty.small)
+                .color(k.c.text_faint)
+                .wrap(),
+        );
+    }
+    col()
+        .w_full()
+        .min_w(0.0)
+        .px(16.0)
+        .py(14.0)
+        .gap(10.0)
+        .child(header)
+        .child(controls)
 }
 
 pub(crate) fn section_header(title: &'static str, actions: Option<El>, k: &Kit) -> El {
@@ -244,7 +275,7 @@ fn tab_icon(tab: SettingsTab) -> &'static rune::Icon {
     }
 }
 
-fn appearance_pane(s: &AppState, k: &Kit) -> El {
+fn appearance_pane(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
     let theme_pill_k = pill_kit(k, 28.0, 14.0);
     let theme_seg = SegmentedControl::new(&["Auto", "Light", "Dark"], Some(s.theme_mode.index()))
         .key("settings-theme-seg")
@@ -260,6 +291,59 @@ fn appearance_pane(s: &AppState, k: &Kit) -> El {
             tx.set_color_scheme(theme_mode_to_color_scheme(mode));
         })
         .build(theme_pill_k);
+
+    let zoom_preset_idx = UI_ZOOM_PRESETS
+        .iter()
+        .position(|z| (*z - s.ui_zoom).abs() < 0.005);
+    let zoom_seg = SegmentedControl::new(
+        &["0.85×", "1.00×", "1.25×", "1.50×", "1.75×"],
+        zoom_preset_idx,
+    )
+    .key("settings-ui-zoom-seg")
+    .label("UI zoom preset")
+    .segment_key(0, "ui-zoom-85")
+    .segment_key(1, "ui-zoom-100")
+    .segment_key(2, "ui-zoom-125")
+    .segment_key(3, "ui-zoom-150")
+    .segment_key(4, "ui-zoom-175")
+    .fit()
+    .on_pick(|st: &mut AppState, i: usize, _: &mut Tx| {
+        if let Some(&z) = UI_ZOOM_PRESETS.get(i) {
+            st.set_ui_zoom(z);
+        }
+    })
+    .build(theme_pill_k);
+    let zoom_controls = col().w_full().min_w(0.0).gap(8.0).child(zoom_seg).child(
+        row()
+            .gap(8.0)
+            .center_y()
+            .child(
+                text("Custom")
+                    .font(k.ty.small)
+                    .color(k.c.text_faint)
+                    .single_line(),
+            )
+            .child(
+                TextInput::new(&s.ui_zoom_input)
+                    .label("Custom UI zoom")
+                    .placeholder("1.25")
+                    .width(Some(72.0))
+                    .invalid(s.ui_zoom_error.is_some())
+                    .on_edit(|st: &mut AppState| &mut st.ui_zoom_input)
+                    .on_change(|st: &mut AppState, _| st.ui_zoom_error = None)
+                    .on_submit(|st: &mut AppState, _| st.save_ui_zoom_input())
+                    .build(k)
+                    .key("settings-ui-zoom-input"),
+            )
+            .child(
+                Button::new("Apply")
+                    .variant(ButtonVariant::Neutral)
+                    .control_size(ControlSize::Regular)
+                    .on_press(|st: &mut AppState| st.save_ui_zoom_input())
+                    .build(k)
+                    .key("settings-ui-zoom-save-btn"),
+            ),
+    );
 
     let autostart_desc = match s.autostart_status {
         AutostartStatus::Enabled(backend) => format!(
@@ -282,7 +366,102 @@ fn appearance_pane(s: &AppState, k: &Kit) -> El {
         .on_toggle(|st: &mut AppState| st.toggle_autostart())
         .build(k);
 
-    group_card(
+    let start_min_switch = Switch::new(s.start_minimized)
+        .key("settings-start-minimized-toggle")
+        .label("Start minimized to tray")
+        .hide_label()
+        .on_toggle(|st: &mut AppState| st.toggle_start_minimized())
+        .build(k);
+
+    let presets = crate::actions::browser_presets();
+    let mut browser_opts: Vec<SelectOption> = presets
+        .iter()
+        .map(|(val, label)| SelectOption::new(if val.is_empty() { "auto" } else { *val }, *label))
+        .collect();
+    browser_opts.push(SelectOption::new("custom", "Custom path…"));
+    let current_browser_opt = if s.preferred_browser.trim().is_empty() {
+        "auto"
+    } else if presets
+        .iter()
+        .any(|(val, _)| !val.is_empty() && *val == s.preferred_browser.trim())
+    {
+        s.preferred_browser.trim()
+    } else {
+        "custom"
+    };
+    let browser_select = Select::options("settings-preferred-browser-select", browser_opts)
+        .label("Preferred browser")
+        .appearance(SelectAppearance::Field)
+        .control_size(ControlSize::Regular)
+        .width(152.0)
+        .current(Some(current_browser_opt))
+        .open_state(&s.preferred_browser_select, |st: &mut AppState| {
+            &mut st.preferred_browser_select
+        })
+        .on_choose(|st: &mut AppState, id, _: &mut Tx| match id {
+            "auto" => st.set_preferred_browser(""),
+            "custom" => {
+                if st.preferred_browser_custom_input.text.trim().is_empty() {
+                    st.preferred_browser_custom_input = TextEdit::new(&st.preferred_browser);
+                }
+            }
+            other => st.set_preferred_browser(other),
+        })
+        .build(k, layer);
+    let browser_controls = row()
+        .w_full()
+        .min_w(0.0)
+        .gap(6.0)
+        .center_y()
+        .child(browser_select)
+        .child(
+            TextInput::new(&s.preferred_browser_custom_input)
+                .label("Custom browser executable or path")
+                .placeholder("Custom path")
+                .width(Some(140.0))
+                .on_edit(|st: &mut AppState| &mut st.preferred_browser_custom_input)
+                .on_submit(|st: &mut AppState, _| st.save_custom_preferred_browser())
+                .build(k)
+                .key("settings-preferred-browser-input"),
+        )
+        .child(
+            Button::new("Save")
+                .variant(ButtonVariant::Neutral)
+                .control_size(ControlSize::Regular)
+                .on_press(|st: &mut AppState| st.save_custom_preferred_browser())
+                .build(k)
+                .key("settings-preferred-browser-save-btn"),
+        );
+
+    let auto_read_switch = Switch::new(s.inbox_auto_mark_read)
+        .key("settings-inbox-auto-read-toggle")
+        .label("Mark jobs read on selection")
+        .hide_label()
+        .on_toggle(|st: &mut AppState| st.toggle_inbox_auto_mark_read())
+        .build(k);
+
+    let deferred_banner_switch = Switch::new(s.inbox_show_deferred_banner)
+        .key("settings-inbox-deferred-banner-toggle")
+        .label("Show deferred arrival banner")
+        .hide_label()
+        .on_toggle(|st: &mut AppState| st.toggle_inbox_show_deferred_banner())
+        .build(k);
+
+    let tz_seg = SegmentedControl::new(
+        &["UTC+2 (fixed)", "Africa/Cairo (DST)"],
+        Some(s.analytics_timezone.index()),
+    )
+    .key("settings-analytics-tz-seg")
+    .label("Analytics timezone")
+    .segment_key(0, "analytics-tz-utc2")
+    .segment_key(1, "analytics-tz-cairo")
+    .fit()
+    .on_pick(|st: &mut AppState, i: usize, _: &mut Tx| {
+        st.set_analytics_timezone(AnalyticsTimezone::from_index(i));
+    })
+    .build(theme_pill_k);
+
+    let general_card = group_card(
         k,
         vec![
             setting_row(
@@ -291,14 +470,85 @@ fn appearance_pane(s: &AppState, k: &Kit) -> El {
                 theme_seg,
                 k,
             ),
+            stacked_setting_row(
+                "UI zoom",
+                Some(
+                    s.ui_zoom_error
+                        .as_deref()
+                        .unwrap_or("Scale interface from 0.75× to 2.00× (default 1.25×, live)"),
+                ),
+                zoom_controls,
+                k,
+            ),
             setting_row(
                 "Launch at login",
                 Some(&autostart_desc),
                 autostart_switch,
                 k,
             ),
+            setting_row(
+                "Start minimized",
+                Some("Launch directly to the system tray on startup (applies on next launch)"),
+                start_min_switch,
+                k,
+            ),
+            stacked_setting_row(
+                "Preferred browser",
+                Some(
+                    "Overrides the default browser probe order when cold-launching Radar Companion (machine-local)",
+                ),
+                browser_controls,
+                k,
+            ),
         ],
-    )
+    );
+
+    let inbox_analytics_card = group_card(
+        k,
+        vec![
+            setting_row(
+                "Auto-read on selection",
+                Some("Mark unread Inbox jobs as read immediately when clicked or selected"),
+                auto_read_switch,
+                k,
+            ),
+            setting_row(
+                "Deferred arrival banner",
+                Some(
+                    "Buffer live incoming jobs behind the banner while scrolling, editing, or viewing modals",
+                ),
+                deferred_banner_switch,
+                k,
+            ),
+            setting_row(
+                "Analytics timezone",
+                Some("Fixed UTC+2 keeps daily buckets uniform; Africa/Cairo follows Egypt DST"),
+                tz_seg,
+                k,
+            ),
+        ],
+    );
+
+    col()
+        .w_full()
+        .min_w(0.0)
+        .gap(20.0)
+        .child(
+            col()
+                .w_full()
+                .min_w(0.0)
+                .gap(12.0)
+                .child(section_header("Interface & startup", None, k))
+                .child(general_card),
+        )
+        .child(
+            col()
+                .w_full()
+                .min_w(0.0)
+                .gap(12.0)
+                .child(section_header("Inbox & analytics", None, k))
+                .child(inbox_analytics_card),
+        )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1740,9 +1990,8 @@ fn storage_pane(s: &AppState, k: &Kit) -> El {
 
     let selected_idx = HISTORY_CLEANUP_PRESETS
         .iter()
-        .position(|d| *d == s.cleanup_cutoff_days)
-        .unwrap_or(2);
-    let cutoff_seg = SegmentedControl::new(&["30d", "60d", "90d", "180d"], Some(selected_idx))
+        .position(|d| *d == s.cleanup_cutoff_days);
+    let cutoff_seg = SegmentedControl::new(&["30d", "60d", "90d", "180d"], selected_idx)
         .key("storage-cleanup-cutoff-seg")
         .label("Cleanup window")
         .segment_key(0, "cleanup-preset-30")
@@ -1756,6 +2005,82 @@ fn storage_pane(s: &AppState, k: &Kit) -> El {
             }
         })
         .build(pill_k);
+    let cutoff_controls = row()
+        .gap(8.0)
+        .center_y()
+        .child(cutoff_seg)
+        .child(
+            TextInput::new(&s.cleanup_cutoff_input)
+                .label("Custom cleanup cutoff days")
+                .placeholder("90")
+                .width(Some(64.0))
+                .invalid(s.cleanup_cutoff_error.is_some())
+                .on_edit(|st: &mut AppState| &mut st.cleanup_cutoff_input)
+                .on_change(|st: &mut AppState, _| st.cleanup_cutoff_error = None)
+                .on_submit(|st: &mut AppState, _| st.save_cleanup_cutoff_input())
+                .build(k)
+                .key("storage-cleanup-cutoff-input"),
+        )
+        .child(
+            Button::new("Save")
+                .variant(ButtonVariant::Neutral)
+                .control_size(ControlSize::Regular)
+                .on_press(|st: &mut AppState| st.save_cleanup_cutoff_input())
+                .build(k)
+                .key("storage-cleanup-cutoff-save-btn"),
+        );
+
+    let auto_prune_seg = SegmentedControl::new(
+        &["Off", "Daily", "Weekly"],
+        Some(s.history_auto_prune_schedule.index()),
+    )
+    .key("storage-auto-prune-seg")
+    .label("Automatic history prune")
+    .segment_key(0, "auto-prune-off")
+    .segment_key(1, "auto-prune-daily")
+    .segment_key(2, "auto-prune-weekly")
+    .fit()
+    .on_pick(|st: &mut AppState, i: usize, _: &mut Tx| {
+        st.set_history_auto_prune_schedule(HistoryAutoPruneSchedule::from_index(i));
+    })
+    .build(pill_k);
+
+    let retention_desc = s.tracked_event_retention_error.clone().unwrap_or_else(|| {
+        if s.monitoring_mode == MonitoringMode::Radar
+            && let Some(snap) = &s.server_health
+        {
+            format!(
+                "Prune tracked change events older than this (default 90 days · server: {} days)",
+                snap.config.tracked_event_retention_days
+            )
+        } else {
+            "Prune tracked change events older than this (default 90 days)".to_string()
+        }
+    });
+    let retention_controls = row()
+        .gap(6.0)
+        .center_y()
+        .child(
+            TextInput::new(&s.tracked_event_retention_input)
+                .label("Tracked-event retention days")
+                .placeholder("90")
+                .width(Some(72.0))
+                .invalid(s.tracked_event_retention_error.is_some())
+                .on_edit(|st: &mut AppState| &mut st.tracked_event_retention_input)
+                .on_change(|st: &mut AppState, _| st.tracked_event_retention_error = None)
+                .on_submit(|st: &mut AppState, _| st.save_tracked_event_retention_input())
+                .build(k)
+                .key("storage-tracked-retention-input"),
+        )
+        .child(text("days").font(k.ty.small).color(k.c.text_faint))
+        .child(
+            Button::new("Save")
+                .variant(ButtonVariant::Neutral)
+                .control_size(ControlSize::Regular)
+                .on_press(|st: &mut AppState| st.save_tracked_event_retention_input())
+                .build(k)
+                .key("storage-tracked-retention-save-btn"),
+        );
 
     let cleanup_btn = Button::new("Clean up history")
         .icon(&ic::TRASH)
@@ -1796,10 +2121,26 @@ fn storage_pane(s: &AppState, k: &Kit) -> El {
                 server_backup_btn,
                 k,
             ),
-            setting_row(
+            stacked_setting_row(
                 "Cleanup window",
-                Some("Prune local listings scraped earlier than the selected age"),
-                cutoff_seg,
+                Some(s.cleanup_cutoff_error.as_deref().unwrap_or(
+                    "Prune local listings scraped earlier than the selected age (1–3650 days)",
+                )),
+                cutoff_controls,
+                k,
+            ),
+            setting_row(
+                "Automatic history prune",
+                Some(
+                    "Automatically run safe job history cleanup on a schedule using the cleanup window above",
+                ),
+                auto_prune_seg,
+                k,
+            ),
+            setting_row(
+                "Tracked-event retention",
+                Some(retention_desc.as_str()),
+                retention_controls,
                 k,
             ),
             setting_row(
@@ -2225,7 +2566,7 @@ pub fn build_dialog(
         );
 
     let pane = match s.settings_tab {
-        SettingsTab::Appearance => appearance_pane(s, k).key("settings-pane-appearance"),
+        SettingsTab::Appearance => appearance_pane(s, k, layer).key("settings-pane-appearance"),
         SettingsTab::Notifications => notifications_pane(s, k).key("settings-pane-notifications"),
         SettingsTab::Sources => sources_pane(s, k, now_ms).key("settings-pane-sources"),
         SettingsTab::Server => server_pane(s, k).key("settings-pane-server"),
