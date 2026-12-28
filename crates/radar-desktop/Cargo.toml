@@ -10,6 +10,7 @@ chrono.workspace = true
 directories.workspace = true
 eventsource-stream.workspace = true
 futures-util.workspace = true
+open.workspace = true
 radar-core.workspace = true
 radar-storage.workspace = true
 rand.workspace = true
@@ -19,6 +20,7 @@ rune-theme-opencode.workspace = true
 rune-notify.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sysinfo.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["io-util", "net", "rt-multi-thread", "sync", "time"] }
 tracing.workspace = true
@@ -26,9 +28,19 @@ tracing-subscriber.workspace = true
 url.workspace = true
 wreq.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+rune = { workspace = true, features = ["dbus", "x11"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+rune = { workspace = true, features = ["metal-backend", "macos-standard-menus"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+winreg.workspace = true
+
 [dev-dependencies]
 axum.workspace = true
 radar-server.workspace = true
+rusqlite.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "net"] }
 
