@@ -103,6 +103,15 @@ impl ScoreTier {
             ScoreTier::Low => "Low",
         }
     }
+
+    /// Descending sort priority (`High = 3`, `Mid = 2`, `Low = 1`).
+    pub const fn sort_rank(self) -> u8 {
+        match self {
+            ScoreTier::High => 3,
+            ScoreTier::Mid => 2,
+            ScoreTier::Low => 1,
+        }
+    }
 }
 
 impl std::fmt::Display for ScoreTier {
@@ -931,7 +940,9 @@ pub fn evaluate_cheap_job_gates(
             let norm_job_cat = normalize_text(job_cat);
             if norm_job_cat.is_empty() || !allowed.iter().any(|a| a == &norm_job_cat) {
                 failures.push(Stage1GateFailure::KhamsatCategoryBlocked {
-                    category: if job_cat.trim().is_empty() {
+                    category: if job_cat.trim().is_empty()
+                        || job_cat.trim().eq_ignore_ascii_case("community_requests")
+                    {
                         "uncategorized".into()
                     } else {
                         job_cat.trim().to_string()
@@ -1411,6 +1422,46 @@ impl ApplyDecisionRecord {
     pub fn effective_tier(&self, policy: &ApplyPolicy) -> Option<ScoreTier> {
         self.score_tier
             .or_else(|| self.score.map(|sc| policy.classify_tier(sc)))
+            .or_else(|| {
+                self.llm_refined.then_some(match self.decision {
+                    ApplyDecisionKind::Apply => ScoreTier::High,
+                    ApplyDecisionKind::Review => ScoreTier::Mid,
+                    ApplyDecisionKind::Skip => ScoreTier::Low,
+                })
+            })
+    }
+
+    /// Returns up to 3 concise contributing signals for badge tooltips and popovers (#64):
+    /// Stage 1 gate failures take precedence when present, followed by `top_reasons`, then `rationale`.
+    pub fn tooltip_reasons(&self) -> Vec<String> {
+        if !self.gate_failures.is_empty() {
+            return self
+                .gate_failures
+                .iter()
+                .take(3)
+                .map(Stage1GateFailure::summary)
+                .collect();
+        }
+        let reasons: Vec<String> = self
+            .top_reasons
+            .iter()
+            .map(|r| r.trim())
+            .filter(|r| !r.is_empty())
+            .take(3)
+            .map(ToOwned::to_owned)
+            .collect();
+        if !reasons.is_empty() {
+            return reasons;
+        }
+        if let Some(rat) = self
+            .rationale
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return vec![rat.to_string()];
+        }
+        Vec::new()
     }
 }
 

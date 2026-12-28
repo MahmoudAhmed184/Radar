@@ -1647,3 +1647,145 @@ fn llm_refinement_merges_only_semantic_deltas_and_preserves_rust_owned_fields() 
     );
     assert_eq!(merged_rec.suggested_days, None);
 }
+
+#[test]
+fn missing_and_not_calculated_metrics_stay_neutral_and_never_force_low_tier() {
+    let now = utc(2026, 12, 28, 12, 0, 0);
+    let profile = FreelancerProfile {
+        min_budget: Some(100.0),
+        max_budget: Some(2000.0),
+        target_skills: Vec::new(),
+        preferred_languages: vec!["ar".into(), "en".into()],
+        ..FreelancerProfile::default()
+    };
+    let policy = ApplyPolicy::default();
+    let pricing = PrefillPricingConfig::default();
+
+    // Mostaql brand-new client with NotCalculated across every client card metric.
+    let new_client = ClientMetrics {
+        hiring_rate: MetricValue::NotCalculated,
+        open_projects: MetricValue::NotCalculated,
+        in_progress_projects: MetricValue::NotCalculated,
+        ongoing_communications: MetricValue::NotCalculated,
+        avg_offer_amount: MetricValue::NotCalculated,
+        rating: MetricValue::NotCalculated,
+        rating_count: MetricValue::NotCalculated,
+        ..ClientMetrics::default()
+    };
+    let mut mostaql_new = sample_job(Platform::Mostaql, Some(&new_client));
+    mostaql_new.budget_min = None;
+    mostaql_new.budget_max = None;
+    mostaql_new.offers_count = None;
+    let out_new = score_job_static(
+        &mostaql_new,
+        Some(&new_client),
+        &profile,
+        &policy,
+        pricing,
+        None,
+        now,
+    );
+    assert_ne!(
+        out_new.tier,
+        ScoreTier::Low,
+        "NotCalculated metrics must stay neutral: {out_new:?}"
+    );
+
+    // Nafezly & Khamsat with completely missing client metrics and budget.
+    for platform in [Platform::Nafezly, Platform::Khamsat] {
+        let mut job = sample_job(platform, None);
+        job.budget_min = None;
+        job.budget_max = None;
+        job.offers_count = None;
+        job.client_metrics_json = None;
+        let out = score_job_static(&job, None, &profile, &policy, pricing, None, now);
+        assert_ne!(
+            out.tier,
+            ScoreTier::Low,
+            "{platform} missing client metrics must stay neutral: {out:?}"
+        );
+    }
+}
+
+#[test]
+fn apply_decision_effective_tier_tooltip_reasons_and_sort_rank() {
+    let policy = ApplyPolicy::default();
+    let now = utc(2026, 12, 28, 12, 0, 0);
+
+    assert!(ScoreTier::High.sort_rank() > ScoreTier::Mid.sort_rank());
+    assert!(ScoreTier::Mid.sort_rank() > ScoreTier::Low.sort_rank());
+
+    // Legacy LLM-refined rows without score or score_tier project Apply/Review/Skip -> High/Mid/Low.
+    for (decision, expected_tier) in [
+        (ApplyDecisionKind::Apply, ScoreTier::High),
+        (ApplyDecisionKind::Review, ScoreTier::Mid),
+        (ApplyDecisionKind::Skip, ScoreTier::Low),
+    ] {
+        let rec = ApplyDecisionRecord {
+            id: 1,
+            job_id: 1,
+            rules_version: 1,
+            profile_version: 1,
+            stage1_passed: true,
+            gate_failures: Vec::new(),
+            score: None,
+            sub_scores: None,
+            score_tier: None,
+            decision,
+            rationale: Some("LLM decision rationale".into()),
+            top_reasons: Vec::new(),
+            risk_flags: Vec::new(),
+            suggested_bid: None,
+            suggested_days: None,
+            model_name: Some("gemini-2.5-flash".into()),
+            job_content_hash: None,
+            thinking_level: None,
+            llm_refined: true,
+            evaluated_at: now,
+        };
+        assert_eq!(rec.effective_tier(&policy), Some(expected_tier));
+        assert_eq!(
+            rec.tooltip_reasons(),
+            vec!["LLM decision rationale".to_string()]
+        );
+    }
+
+    // Stage 1 gate failures take priority in tooltip_reasons (capped at 3).
+    let gated = ApplyDecisionRecord {
+        id: 2,
+        job_id: 2,
+        rules_version: 1,
+        profile_version: 1,
+        stage1_passed: false,
+        gate_failures: vec![
+            Stage1GateFailure::MissingBudget,
+            Stage1GateFailure::HardExclusionMatched {
+                keyword: "wordpress".into(),
+            },
+            Stage1GateFailure::OffersCapExceeded {
+                offers: 30,
+                max_offers: 10,
+            },
+            Stage1GateFailure::FreelancerUnavailable,
+        ],
+        score: Some(50),
+        sub_scores: None,
+        score_tier: Some(ScoreTier::Low),
+        decision: ApplyDecisionKind::Skip,
+        rationale: Some("Skipped".into()),
+        top_reasons: vec!["Ignored static reason".into()],
+        risk_flags: Vec::new(),
+        suggested_bid: None,
+        suggested_days: None,
+        model_name: None,
+        job_content_hash: None,
+        thinking_level: None,
+        llm_refined: false,
+        evaluated_at: now,
+    };
+    let tips = gated.tooltip_reasons();
+    assert_eq!(tips.len(), 3);
+    assert_eq!(tips[0], "Missing budget");
+    assert!(tips[1].contains("wordpress"));
+    assert!(tips[2].contains("30 offers"));
+}

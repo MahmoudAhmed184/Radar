@@ -1442,6 +1442,7 @@ pub enum NotificationState {
     SuppressedQuietHours,
     SuppressedPaused,
     SuppressedPlatformMuted,
+    SuppressedLowQuality,
     SuppressedCatchUp,
     Failed,
 }
@@ -1454,6 +1455,7 @@ impl NotificationState {
             NotificationState::SuppressedQuietHours => "suppressed_quiet_hours",
             NotificationState::SuppressedPaused => "suppressed_paused",
             NotificationState::SuppressedPlatformMuted => "suppressed_platform_muted",
+            NotificationState::SuppressedLowQuality => "suppressed_low_quality",
             NotificationState::SuppressedCatchUp => "suppressed_catch_up",
             NotificationState::Failed => "failed",
         }
@@ -1470,6 +1472,7 @@ impl FromStr for NotificationState {
             "suppressed_quiet_hours" => Ok(NotificationState::SuppressedQuietHours),
             "suppressed_paused" => Ok(NotificationState::SuppressedPaused),
             "suppressed_platform_muted" => Ok(NotificationState::SuppressedPlatformMuted),
+            "suppressed_low_quality" => Ok(NotificationState::SuppressedLowQuality),
             "suppressed_catch_up" => Ok(NotificationState::SuppressedCatchUp),
             "failed" => Ok(NotificationState::Failed),
             other => Err(format!("unknown notification state: {other}")),
@@ -1478,13 +1481,14 @@ impl FromStr for NotificationState {
 }
 
 /// Resolves the [`NotificationState`] for an alert-eligible incoming job in strict
-/// precedence order: global pause > quiet hours > per-platform mute > dispatched.
+/// precedence order: global pause > quiet hours > per-platform mute > low-quality mute > dispatched.
 ///
 /// Disabled platforms (`#11`) are dropped prior to ingestion/notification evaluation.
 pub fn resolve_notification_state(
     alerts_paused: bool,
     in_quiet_hours: bool,
     platform_alerts_muted: bool,
+    low_quality_muted: bool,
 ) -> NotificationState {
     if alerts_paused {
         NotificationState::SuppressedPaused
@@ -1492,6 +1496,8 @@ pub fn resolve_notification_state(
         NotificationState::SuppressedQuietHours
     } else if platform_alerts_muted {
         NotificationState::SuppressedPlatformMuted
+    } else if low_quality_muted {
+        NotificationState::SuppressedLowQuality
     } else {
         NotificationState::Dispatched
     }
@@ -2067,6 +2073,9 @@ pub struct NotificationPreferences {
     pub batch_summary_threshold: u32,
     /// Default action when clicking a job notification body.
     pub default_click_action: NotificationClickAction,
+    /// Suppress OS popups for incoming jobs scored as `Low` while still saving them to Inbox (#64).
+    #[serde(default)]
+    pub mute_low_quality_alerts: bool,
 }
 
 impl Default for NotificationPreferences {
@@ -2079,6 +2088,7 @@ impl Default for NotificationPreferences {
             tray_unread_badge_enabled: true,
             batch_summary_threshold: DEFAULT_NOTIFICATION_BATCH_THRESHOLD,
             default_click_action: NotificationClickAction::OpenWindow,
+            mute_low_quality_alerts: false,
         }
     }
 }
@@ -2089,29 +2099,39 @@ mod tests {
 
     #[test]
     fn resolve_notification_state_enforces_strict_precedence() {
-        // Exact precedence: global paused > quiet hours > platform muted > dispatched.
-        let cases = [
-            (false, false, false, NotificationState::Dispatched),
-            (
-                false,
-                false,
-                true,
-                NotificationState::SuppressedPlatformMuted,
-            ),
-            (false, true, false, NotificationState::SuppressedQuietHours),
-            (false, true, true, NotificationState::SuppressedQuietHours),
-            (true, false, false, NotificationState::SuppressedPaused),
-            (true, false, true, NotificationState::SuppressedPaused),
-            (true, true, false, NotificationState::SuppressedPaused),
-            (true, true, true, NotificationState::SuppressedPaused),
-        ];
-        for (paused, quiet, muted, expected) in cases {
-            assert_eq!(
-                resolve_notification_state(paused, quiet, muted),
-                expected,
-                "paused={paused} quiet={quiet} muted={muted}"
-            );
+        // Exact precedence: global paused > quiet hours > platform muted > low quality muted > dispatched.
+        for paused in [false, true] {
+            for quiet in [false, true] {
+                for muted in [false, true] {
+                    for low_muted in [false, true] {
+                        let expected = if paused {
+                            NotificationState::SuppressedPaused
+                        } else if quiet {
+                            NotificationState::SuppressedQuietHours
+                        } else if muted {
+                            NotificationState::SuppressedPlatformMuted
+                        } else if low_muted {
+                            NotificationState::SuppressedLowQuality
+                        } else {
+                            NotificationState::Dispatched
+                        };
+                        assert_eq!(
+                            resolve_notification_state(paused, quiet, muted, low_muted),
+                            expected,
+                            "paused={paused} quiet={quiet} muted={muted} low_muted={low_muted}"
+                        );
+                    }
+                }
+            }
         }
+        assert_eq!(
+            NotificationState::from_str(NotificationState::SuppressedLowQuality.as_str()).unwrap(),
+            NotificationState::SuppressedLowQuality
+        );
+        assert_eq!(
+            NotificationState::SuppressedLowQuality.as_str(),
+            "suppressed_low_quality"
+        );
     }
 
     #[test]

@@ -146,6 +146,8 @@ pub struct SettingsExport {
     pub notification_batch_threshold: u32,
     #[serde(default)]
     pub notification_click_action: NotificationClickAction,
+    #[serde(default)]
+    pub mute_low_quality_alerts: bool,
     #[serde(default = "default_proposal_auto_sync_enabled")]
     pub proposal_auto_sync_enabled: bool,
     #[serde(default = "default_proposal_auto_sync_interval_mins")]

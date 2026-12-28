@@ -2,6 +2,7 @@ use crate::browser_fallback::MoliPriority;
 use crate::model::{
     CoverageWarning, HealthWarning, MonitoringMode, NotificationPreferences, Platform, ScrapedJob,
 };
+use crate::scoring::ScoreTier;
 use crate::tracking::TrackedEvent;
 use chrono::{DateTime, Utc};
 use std::collections::BTreeMap;
@@ -163,6 +164,16 @@ impl Clock for SystemClock {
 /// Seam 3: OS notification (`org.freedesktop.Notifications`) & tray badge (`StatusNotifierItem`) sink.
 pub trait NotificationTraySink: Send + Sync {
     fn notify_job(&self, job: &ScrapedJob, matched_profile_names: &[String]) -> Result<(), String>;
+    /// Dispatches a matched-job notification annotated with its instant static [`ScoreTier`] (#64).
+    /// Defaults to delegating to [`Self::notify_job`] so existing test sinks remain compatible.
+    fn notify_job_with_quality(
+        &self,
+        job: &ScrapedJob,
+        matched_profile_names: &[String],
+        _tier: ScoreTier,
+    ) -> Result<(), String> {
+        self.notify_job(job, matched_profile_names)
+    }
     fn notify_job_summary(&self, platform: Platform, count: usize) -> Result<(), String>;
     /// Coalesced cross-platform job summary notification (e.g., after waking from system sleep)
     /// listing `(platform, count)` pairs for platforms that discovered alert-eligible jobs (#77).
