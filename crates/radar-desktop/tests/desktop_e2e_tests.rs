@@ -1991,14 +1991,15 @@ async fn detail_refresh_source_mode_matrix_and_sse_upsert_preserve_state() {
     }
     assert_eq!(local_transport.0.load(Ordering::SeqCst), 1);
 
-    // 3. Local-only mode runs locally and respects quiet hours -> Deferred.
+    // 3. Local-only mode runs locally and respects the local Cairo scrape window -> Deferred.
     engine.set_monitoring_mode(MonitoringMode::Local).unwrap();
-    clock.set(Utc.with_ymd_and_hms(2026, 12, 23, 22, 30, 0).unwrap()); // 00:30 Cairo quiet hours
+    engine.set_local_window("09:00", "21:00").unwrap();
+    clock.set(Utc.with_ymd_and_hms(2026, 12, 23, 22, 30, 0).unwrap()); // 00:30 Cairo outside 09:00..21:00
     match engine.refresh_job_detail(Platform::Nafezly, "902").await {
         DesktopRefreshOutcome::Deferred(job) => {
             assert_eq!(job.detail_status, DetailFetchStatus::Deferred);
         }
-        other => panic!("expected Deferred during quiet hours, got {other:?}"),
+        other => panic!("expected Deferred outside local Cairo scrape window, got {other:?}"),
     }
     assert_eq!(local_transport.0.load(Ordering::SeqCst), 1);
 
@@ -2366,4 +2367,202 @@ async fn plain_http_tracked_poll_does_not_hold_moli_gate_or_block_manual_refresh
         .await
         .unwrap()
         .expect("tracked poll should complete cleanly");
+}
+
+#[tokio::test]
+async fn local_manual_refresh_and_check_now_enforce_platform_enabled_cairo_window_and_pause_parity()
+{
+    use radar_core::{DetailFetchMeta, DetailFetchStatus, TrackedSnapshot};
+    use radar_desktop::DesktopRefreshOutcome;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingTransport(AtomicUsize);
+    impl HttpTransport for CountingTransport {
+        fn get(&self, req: HttpRequest) -> BoxFuture<'_, Result<HttpResponse, TransportError>> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            let body = if req.url.contains("nafezly.com/projects") {
+                NAFEZLY_LIST
+            } else {
+                NAFEZLY_DETAIL
+            };
+            Box::pin(async move {
+                let mut headers = BTreeMap::new();
+                headers.insert("content-type".into(), "text/html; charset=UTF-8".into());
+                Ok(HttpResponse {
+                    status: 200,
+                    url: req.url,
+                    headers,
+                    body: body.to_string(),
+                })
+            })
+        }
+    }
+
+    let dir = tempdir().unwrap();
+    // 22:30 UTC == 00:30 Cairo (outside 09:00..21:00 local window, inside default 23:00..07:00 quiet hours)
+    let night = Utc.with_ymd_and_hms(2026, 12, 23, 22, 30, 0).unwrap();
+    let clock = FakeClock::new(night);
+    let transport = Arc::new(CountingTransport(AtomicUsize::new(0)));
+    let store = DesktopStore::open(dir.path().join("desktop.db")).unwrap();
+    store.set_monitoring_mode(MonitoringMode::Local).unwrap();
+
+    let mut seed = make_sample_scraped_job(Platform::Nafezly, "754", "Guard Test Job");
+    seed.url = "https://nafezly.com/project/754-demo".into();
+    seed.description = "Short excerpt".into();
+    store
+        .insert_incoming_job_with_detail(
+            &seed,
+            JobSource::Local,
+            None,
+            &[],
+            NotificationState::Dispatched,
+            &DetailFetchMeta::failed_at(night - ChronoDuration::minutes(5), "init fail"),
+        )
+        .unwrap();
+    store
+        .set_tracked_local(
+            Platform::Nafezly,
+            "754",
+            true,
+            false,
+            Some(TrackedSnapshot::from_job(&seed)),
+            night,
+            night,
+            false,
+        )
+        .unwrap();
+
+    let engine = DesktopEngine::new(
+        store.clone(),
+        transport.clone(),
+        clock.clone(),
+        Arc::new(RecordingSink::default()),
+    );
+
+    // 1. Disabled platform rejects BOTH local Refresh details and local Check now with 0 HTTP calls.
+    engine.set_platform_enabled(Platform::Nafezly, false).await.unwrap();
+    match engine.refresh_job_detail(Platform::Nafezly, "754").await {
+        DesktopRefreshOutcome::Failed {
+            status: Some(409),
+            error,
+            ..
+        } => {
+            assert!(error.contains("disabled"), "unexpected error: {error}");
+        }
+        other => panic!("expected 409 Failed for disabled platform, got {other:?}"),
+    }
+    let check_err = engine
+        .check_tracked_now(Platform::Nafezly, "754")
+        .await
+        .expect_err("disabled platform must reject local Check now");
+    assert!(
+        check_err.contains("disabled"),
+        "unexpected Check now error: {check_err}"
+    );
+    assert_eq!(transport.0.load(Ordering::SeqCst), 0);
+    assert!(
+        store
+            .get_tracked(Platform::Nafezly, "754")
+            .unwrap()
+            .unwrap()
+            .last_manual_check_at
+            .is_none(),
+        "rejected Check now must not consume cooldown timestamp"
+    );
+
+    // Re-enable platform.
+    engine.set_platform_enabled(Platform::Nafezly, true).await.unwrap();
+    let calls_after_reenable = transport.0.load(Ordering::SeqCst);
+
+    // 2. Local mode defers outside local Cairo scrape window EVEN when notification quiet hours are OFF.
+    store
+        .update_quiet_hours(&QuietHoursConfig {
+            enabled: false,
+            start_eet: "23:00".into(),
+            end_eet: "07:00".into(),
+        })
+        .unwrap();
+    engine.set_local_window("09:00", "21:00").unwrap();
+    match engine.refresh_job_detail(Platform::Nafezly, "754").await {
+        DesktopRefreshOutcome::Deferred(job) => {
+            assert_eq!(job.detail_status, DetailFetchStatus::Deferred);
+        }
+        other => panic!("expected Deferred outside local Cairo window, got {other:?}"),
+    }
+    assert_eq!(transport.0.load(Ordering::SeqCst), calls_after_reenable);
+
+    // 3. Local mode succeeds inside local Cairo scrape window EVEN when notification quiet hours are ON.
+    store
+        .update_quiet_hours(&QuietHoursConfig {
+            enabled: true,
+            start_eet: "00:00".into(),
+            end_eet: "00:00".into(),
+        })
+        .unwrap();
+    engine.set_local_window("00:00", "00:00").unwrap();
+    clock.advance(ChronoDuration::seconds(90));
+    match engine.refresh_job_detail(Platform::Nafezly, "754").await {
+        DesktopRefreshOutcome::Refreshed(job) => {
+            assert_eq!(job.detail_status, DetailFetchStatus::Ready);
+        }
+        other => panic!("expected Refreshed inside 24h local Cairo window despite quiet hours, got {other:?}"),
+    }
+    assert_eq!(transport.0.load(Ordering::SeqCst), calls_after_reenable + 1);
+
+    // 4. Radar mode Local residential IP fallback keeps 24h allowance even when local_window is
+    //    restricted and notification quiet hours are active.
+    engine.set_local_window("09:00", "21:00").unwrap();
+    engine.set_monitoring_mode(MonitoringMode::Radar).unwrap();
+    store
+        .set_local_scraper_enabled(MonitoringMode::Radar, Platform::Nafezly, true)
+        .unwrap();
+    clock.advance(ChronoDuration::seconds(90));
+    match engine.refresh_job_detail(Platform::Nafezly, "754").await {
+        DesktopRefreshOutcome::Refreshed(job) => {
+            assert_eq!(job.detail_status, DetailFetchStatus::Ready);
+        }
+        other => panic!("expected 24h allowance for Radar Local IP fallback, got {other:?}"),
+    }
+    assert_eq!(transport.0.load(Ordering::SeqCst), calls_after_reenable + 2);
+
+    // 5. Pause parity in Local mode: when background polling is paused, explicit Refresh details
+    //    and Check now still succeed while background discovery/tracking remain paused.
+    engine.set_monitoring_mode(MonitoringMode::Local).unwrap();
+    engine.set_local_window("00:00", "00:00").unwrap();
+    engine.set_local_paused(true).unwrap();
+
+    // Background polls stay skipped while paused.
+    let bg_calls_before = transport.0.load(Ordering::SeqCst);
+    assert_eq!(
+        engine
+            .poll_local_scraper_once(MonitoringMode::Local, Platform::Nafezly)
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        engine
+            .poll_local_tracked_once(MonitoringMode::Local, Platform::Nafezly)
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(transport.0.load(Ordering::SeqCst), bg_calls_before);
+
+    // Explicit Refresh details succeeds while paused.
+    clock.advance(ChronoDuration::seconds(90));
+    match engine.refresh_job_detail(Platform::Nafezly, "754").await {
+        DesktopRefreshOutcome::Refreshed(job) => {
+            assert_eq!(job.detail_status, DetailFetchStatus::Ready);
+        }
+        other => panic!("expected Refreshed while local background polling is paused, got {other:?}"),
+    }
+    assert_eq!(transport.0.load(Ordering::SeqCst), bg_calls_before + 1);
+
+    // Explicit Check now succeeds while paused.
+    engine
+        .check_tracked_now(Platform::Nafezly, "754")
+        .await
+        .expect("explicit Check now must succeed while local background polling is paused");
+    assert_eq!(transport.0.load(Ordering::SeqCst), bg_calls_before + 2);
 }

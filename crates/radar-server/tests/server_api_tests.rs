@@ -612,3 +612,123 @@ async fn sse_stream_closes_immediately_when_shutdown_is_already_signaled() {
 
     server_task.abort();
 }
+
+#[tokio::test]
+async fn refresh_detail_allowed_while_global_paused_when_platform_enabled() {
+    use chrono::Duration as ChronoDuration;
+    use radar_core::{DetailFetchMeta, DetailFetchStatus, ScrapedJob, ServerJob};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingDetailTransport(AtomicUsize);
+    impl HttpTransport for CountingDetailTransport {
+        fn get(&self, req: HttpRequest) -> BoxFuture<'_, Result<HttpResponse, TransportError>> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move {
+                let mut headers = BTreeMap::new();
+                headers.insert("content-type".into(), "text/html; charset=UTF-8".into());
+                Ok(HttpResponse {
+                    status: 200,
+                    url: req.url,
+                    headers,
+                    body: NAFEZLY_DETAIL.to_string(),
+                })
+            })
+        }
+    }
+
+    let dir = tempdir().unwrap();
+    let store = ServerStore::open(dir.path().join("server.db")).unwrap();
+    // 10:00 UTC == 12:00 Cairo (inside default 09:00..21:00 active window).
+    let now = Utc.with_ymd_and_hms(2026, 12, 22, 10, 0, 0).unwrap();
+    let clock = Arc::new(FixedClock(now));
+    let transport = Arc::new(CountingDetailTransport(AtomicUsize::new(0)));
+
+    let seed = ScrapedJob {
+        platform: Platform::Nafezly,
+        external_id: "905".into(),
+        title: "Paused Refresh Test".into(),
+        description: "Short excerpt".into(),
+        url: "https://nafezly.com/project/905-demo".into(),
+        budget_min: None,
+        budget_max: None,
+        currency: None,
+        budget_raw: None,
+        category: None,
+        skills: vec![],
+        offers_count: None,
+        offers_count_is_lower_bound: false,
+        project_type: None,
+        renew_every: None,
+        renew_raw: None,
+        duration_raw: None,
+        duration_days: None,
+        project_status: None,
+        client_metrics_json: None,
+        attachments_json: None,
+        last_activity_at: None,
+        agreed_price: None,
+        agreed_duration_days: None,
+        views_count: None,
+        work_started_at: None,
+        completed_at: None,
+        category_id: None,
+        posted_at: None,
+        posted_raw: None,
+        scraped_at: now,
+    };
+    store
+        .insert_job_if_unseen_with_detail(
+            &seed,
+            &DetailFetchMeta::failed_at(now - ChronoDuration::minutes(5), "init fail"),
+        )
+        .unwrap();
+
+    let state = Arc::new(AppState::new(store.clone(), transport.clone(), clock));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, build_router(Arc::clone(&state))).await;
+    });
+
+    let client = wreq::Client::builder().no_proxy().build().unwrap();
+    let pause_resp = client
+        .post(format!("{base}/control/pause"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pause_resp.status().as_u16(), 200);
+    assert!(store.get_config().unwrap().global_paused);
+
+    // Explicit Refresh details succeeds while background polling is paused.
+    let resp = client
+        .post(format!("{base}/jobs/nafezly/905/refresh-detail"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 200);
+    let refreshed: ServerJob = resp.json().await.unwrap();
+    assert_eq!(refreshed.detail_status, DetailFetchStatus::Ready);
+    assert_eq!(transport.0.load(Ordering::SeqCst), 1);
+
+    // Cooldown still applies while paused.
+    let cd = client
+        .post(format!("{base}/jobs/nafezly/905/refresh-detail"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cd.status().as_u16(), 429);
+    assert_eq!(transport.0.load(Ordering::SeqCst), 1);
+
+    // Disabled platform is still rejected while paused.
+    store
+        .set_platform_enabled(Platform::Nafezly, false)
+        .unwrap();
+    let disabled = client
+        .post(format!("{base}/jobs/nafezly/905/refresh-detail"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(disabled.status().as_u16(), 409);
+
+    server_task.abort();
+}

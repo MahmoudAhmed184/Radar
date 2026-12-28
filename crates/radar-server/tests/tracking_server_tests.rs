@@ -270,3 +270,90 @@ async fn tracked_api_enforces_25_cap_409_410_cursor_expired_and_60s_check_cooldo
 
     srv.abort();
 }
+
+#[tokio::test]
+async fn check_tracked_now_allowed_while_global_paused_and_rejects_disabled_platform() {
+    let dir = tempdir().unwrap();
+    let store = ServerStore::open(dir.path().join("server.db")).unwrap();
+    let now = DateTime::parse_from_rfc3339("2026-06-01T10:00:00Z")
+        .unwrap()
+        .with_timezone(&Utc);
+    let clock = Arc::new(ManualClock::new(now));
+    let html = r#"
+        <html><body>
+        <div id="projectDetailsTab">
+            <div class="carda__content"><p>Paused check now detail</p></div>
+            <div class="meta-row"><span>حالة المشروع</span><span class="meta-value">مفتوح</span></div>
+            <div class="meta-row"><span>التواصلات الجارية</span><span class="meta-value">1</span></div>
+        </div>
+        </body></html>
+    "#;
+    let transport = Arc::new(StaticHtmlTransport::new(html));
+    let state = Arc::new(AppState::new(store.clone(), transport, clock));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let router = build_router(state);
+    let srv = tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+    let client = wreq::Client::builder().no_proxy().build().unwrap();
+
+    let job = sample_job("500", now);
+    store.insert_job_if_unseen(&job).unwrap();
+    let track_resp = client
+        .put(format!("{base}/tracked/mostaql/500"))
+        .json(&UpsertTrackedRequest {
+            client_updated_at: now,
+            ..UpsertTrackedRequest::default()
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(track_resp.status().as_u16(), 200);
+
+    // Pause background polling globally.
+    let pause_resp = client
+        .post(format!("{base}/control/pause"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pause_resp.status().as_u16(), 200);
+    assert!(store.get_config().unwrap().global_paused);
+
+    // Explicit Check now still succeeds while global_paused is true.
+    let check_resp = client
+        .post(format!("{base}/tracked/mostaql/500/check"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(check_resp.status().as_u16(), 200);
+    let checked: TrackedCheckResponse = check_resp.json().await.unwrap();
+    assert_eq!(
+        checked
+            .tracked
+            .latest_snapshot
+            .and_then(|s| s.ongoing_communications),
+        Some(1)
+    );
+
+    // Immediate retry still hits 60s cooldown while paused.
+    let cd_resp = client
+        .post(format!("{base}/tracked/mostaql/500/check"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cd_resp.status().as_u16(), 429);
+
+    // Disabled platform is rejected with 409 Conflict even while paused.
+    store
+        .set_platform_enabled(Platform::Mostaql, false)
+        .unwrap();
+    let disabled_resp = client
+        .post(format!("{base}/tracked/mostaql/500/check"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(disabled_resp.status().as_u16(), 409);
+
+    srv.abort();
+}

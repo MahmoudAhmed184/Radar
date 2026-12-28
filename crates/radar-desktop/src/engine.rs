@@ -2114,6 +2114,14 @@ impl DesktopEngine {
             }
         };
 
+        if !self.is_platform_enabled(platform) {
+            return DesktopRefreshOutcome::Failed {
+                status: Some(409),
+                error: format!("{} is disabled in Sources", platform.display_name()),
+                job: Some(existing),
+            };
+        }
+
         let mut health = self
             .store
             .list_local_scraper_state(mode)
@@ -2128,13 +2136,31 @@ impl DesktopEngine {
             return DesktopRefreshOutcome::Throttled(cd);
         }
 
-        let in_quiet = self.is_quiet_hours_active().unwrap_or(false);
+        let outside_window = if mode == MonitoringMode::Local {
+            let sync = match self.store.get_sync_state() {
+                Ok(s) => s,
+                Err(err) => {
+                    return DesktopRefreshOutcome::Failed {
+                        status: None,
+                        error: err.to_string(),
+                        job: Some(existing),
+                    };
+                }
+            };
+            !is_within_cairo_window(
+                now,
+                &sync.local_window_start_eet,
+                &sync.local_window_end_eet,
+            )
+        } else {
+            false
+        };
         let moli_busy = self
             .browser_fallback
             .as_ref()
             .is_some_and(BrowserFallback::is_busy)
             || self.moli_gate.is_busy();
-        if let Some(reason) = check_detail_refresh_deferral(in_quiet, moli_busy) {
+        if let Some(reason) = check_detail_refresh_deferral(outside_window, moli_busy) {
             let meta = DetailFetchMeta::deferred_at(now, reason);
             if let Ok(Some(updated)) =
                 self.store
@@ -2669,6 +2695,9 @@ impl DesktopEngine {
             .get_tracked(platform, external_id)
             .map_err(|e| e.to_string())?
             .ok_or_else(|| "Job is not tracked".to_string())?;
+        if !self.is_platform_enabled(platform) {
+            return Err(format!("{} is disabled in Sources", platform.display_name()));
+        }
         let now = self.clock.now_utc();
         let health_backoff = self
             .store
