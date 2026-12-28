@@ -7,8 +7,9 @@ use crate::ui::theme::{
     success_color, theme_mode_to_color_scheme, warning_color,
 };
 use radar_core::{
-    HISTORY_CLEANUP_PRESETS, HealthStatus, MonitoringMode, Platform, PlatformHealth,
-    SettingsImportMode, ThemeMode, is_within_cairo_window,
+    BrowserFallbackStatus, HISTORY_CLEANUP_PRESETS, HealthStatus, MOLI_INSTALL_CMD_WINDOWS,
+    MonitoringMode, Platform, PlatformHealth, SettingsImportMode, ThemeMode,
+    is_within_cairo_window,
 };
 use rune::{El, ScrollSpec, TextEdit, Tx, col, el, icon, row, spacer, text};
 use rune_kit::{
@@ -505,19 +506,31 @@ fn server_pane(s: &AppState, k: &Kit) -> El {
         })
         .build(mode_pill_k);
 
-    let mut stack = col().w_full().gap(12.0).child(group_card(
-        k,
-        vec![setting_row(
-            "Monitoring mode",
-            Some("Only one monitoring mode runs at a time"),
-            mode_seg,
+    let mut stack = col().w_full().gap(12.0).child(
+        group_card(
             k,
-        )],
-    ));
+            vec![setting_row(
+                "Monitoring mode",
+                Some("Only one monitoring mode runs at a time"),
+                mode_seg,
+                k,
+            )],
+        )
+        .key("monitoring-mode-card"),
+    );
 
     match s.monitoring_mode {
-        MonitoringMode::Radar => stack = stack.child(radar_server_section(s, k)),
-        MonitoringMode::Local => stack = stack.child(local_mode_section(s, k)),
+        MonitoringMode::Radar => {
+            stack = stack.child(radar_server_section(s, k).key("radar-server-section"));
+            if s.local_scrapers.iter().any(|e| e.enabled) {
+                stack = stack.child(browser_fallback_card(s, k));
+            }
+        }
+        MonitoringMode::Local => {
+            stack = stack
+                .child(local_mode_section(s, k).key("local-mode-section"))
+                .child(browser_fallback_card(s, k));
+        }
     }
     stack
 }
@@ -720,12 +733,6 @@ fn local_mode_section(s: &AppState, k: &Kit) -> El {
                 .key("local-window-save"),
         );
 
-    let fallback_color = if s.browser_fallback_status.is_available() {
-        success_color(k)
-    } else {
-        k.c.text_faint
-    };
-
     group_card(
         k,
         vec![
@@ -758,17 +765,279 @@ fn local_mode_section(s: &AppState, k: &Kit) -> El {
                 window_controls,
                 k,
             ),
-            setting_row(
-                "Headless browser fallback",
-                Some("Used automatically when AWS WAF challenges appear"),
-                text(s.browser_fallback_status.summary())
-                    .font(k.ty.small.mono())
-                    .color(fallback_color)
-                    .wrap(),
-                k,
-            ),
         ],
     )
+}
+
+fn browser_fallback_card(s: &AppState, k: &Kit) -> El {
+    let enabled_overridden = s.moli_env_overrides.enabled.is_some();
+    let path_overridden = s.moli_env_overrides.moli_path.is_some();
+    let effective_enabled = s.effective_moli_enabled();
+    let status_color = match &s.browser_fallback_status {
+        BrowserFallbackStatus::Available(_) => success_color(k),
+        BrowserFallbackStatus::BinaryMissing(_) => warning_color(k),
+        BrowserFallbackStatus::Disabled | BrowserFallbackStatus::DisabledByEnv => k.c.text_faint,
+    };
+
+    let mut card_rows = Vec::new();
+    let active_vars = s.moli_env_overrides.active_var_names();
+    let override_banner = (!active_vars.is_empty()).then(|| {
+        row()
+            .key("moli-env-override-notice")
+            .w_full()
+            .min_w(0.0)
+            .px(14.0)
+            .py(10.0)
+            .gap(10.0)
+            .center_y()
+            .radius(k.radius.lg)
+            .fill(k.c.layer_02)
+            .border(0.5, k.c.border_muted)
+            .child(status_dot(warning_color(k), 6.0))
+            .child(
+                text(format!(
+                    "Environment override active: {} — unset to edit overridden fields here.",
+                    active_vars.join(", ")
+                ))
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .grow(1.0)
+                .min_w(0.0)
+                .wrap(),
+            )
+    });
+
+    let enable_desc = if enabled_overridden {
+        "Used when AWS WAF challenges appear · Overridden by RADAR_BROWSER_FALLBACK"
+    } else {
+        "Used automatically when AWS WAF challenges appear"
+    };
+    card_rows.push(
+        setting_row(
+            "Enable moli fallback",
+            Some(enable_desc),
+            Switch::new(effective_enabled)
+                .key("moli-enabled-toggle")
+                .label("Enable headless browser fallback")
+                .hide_label()
+                .disabled(enabled_overridden)
+                .on_toggle(|st: &mut AppState| st.toggle_moli_enabled())
+                .build(k),
+            k,
+        )
+        .key("moli-row-enable"),
+    );
+
+    let status_line = if path_overridden {
+        format!(
+            "{} · Overridden by RADAR_MOLI_PATH",
+            s.browser_fallback_status.summary()
+        )
+    } else {
+        s.browser_fallback_status.summary()
+    };
+    let path_controls = row()
+        .gap(6.0)
+        .center_y()
+        .child(
+            TextInput::new(&s.moli_path_input)
+                .label("moli binary path")
+                .placeholder("moli")
+                .width(Some(200.0))
+                .disabled(path_overridden)
+                .on_edit(|st: &mut AppState| &mut st.moli_path_input)
+                .on_submit(|st: &mut AppState, _| st.save_moli_settings())
+                .build(k)
+                .key("moli-path-input"),
+        )
+        .child(
+            Button::new("Save")
+                .variant(ButtonVariant::Neutral)
+                .control_size(ControlSize::Regular)
+                .disabled(path_overridden)
+                .on_press(|st: &mut AppState| st.save_moli_settings())
+                .build(k)
+                .key("moli-path-save-btn"),
+        );
+    card_rows.push(
+        row()
+            .key("moli-row-path")
+            .w_full()
+            .min_w(0.0)
+            .px(16.0)
+            .py(14.0)
+            .gap(16.0)
+            .center_y()
+            .child(
+                col()
+                    .gap(2.0)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .child(
+                        text("Binary path")
+                            .font(k.ty.ui_medium)
+                            .color(k.c.text_base),
+                    )
+                    .child(
+                        text(status_line)
+                            .font(k.ty.small.mono())
+                            .color(status_color)
+                            .wrap()
+                            .key("moli-resolved-status"),
+                    ),
+            )
+            .child(path_controls),
+    );
+
+    let timeout_invalid = s.moli_timeout_error.is_some();
+    let timeout_controls = row()
+        .gap(6.0)
+        .center_y()
+        .child(text("Ready").font(k.ty.small).color(k.c.text_faint))
+        .child(
+            TextInput::new(&s.moli_readiness_timeout_input)
+                .label("Readiness timeout in seconds")
+                .placeholder("30")
+                .width(Some(54.0))
+                .invalid(timeout_invalid)
+                .on_edit(|st: &mut AppState| &mut st.moli_readiness_timeout_input)
+                .on_change(|st: &mut AppState, _| st.moli_timeout_error = None)
+                .on_submit(|st: &mut AppState, _| st.save_moli_settings())
+                .build(k)
+                .key("moli-readiness-timeout-input"),
+        )
+        .child(text("Process").font(k.ty.small).color(k.c.text_faint))
+        .child(
+            TextInput::new(&s.moli_process_timeout_input)
+                .label("Process timeout in seconds")
+                .placeholder("40")
+                .width(Some(54.0))
+                .invalid(timeout_invalid)
+                .on_edit(|st: &mut AppState| &mut st.moli_process_timeout_input)
+                .on_change(|st: &mut AppState, _| st.moli_timeout_error = None)
+                .on_submit(|st: &mut AppState, _| st.save_moli_settings())
+                .build(k)
+                .key("moli-process-timeout-input"),
+        )
+        .child(
+            Button::new("Save")
+                .variant(ButtonVariant::Neutral)
+                .control_size(ControlSize::Regular)
+                .on_press(|st: &mut AppState| st.save_moli_settings())
+                .build(k)
+                .key("moli-timeouts-save-btn"),
+        );
+    card_rows.push(
+        setting_row(
+            "Timeouts",
+            Some("Readiness wait and process kill limit (1–300s)"),
+            timeout_controls,
+            k,
+        )
+        .key("moli-row-timeouts"),
+    );
+
+    if matches!(
+        s.browser_fallback_status,
+        BrowserFallbackStatus::BinaryMissing(_)
+    ) {
+        let install_display = if cfg!(windows) {
+            MOLI_INSTALL_CMD_WINDOWS.to_string()
+        } else {
+            "curl --proto '=https' --tlsv1.2 -fsSL \\\n  https://github.com/lexmount/moli/releases/latest/download/moli-installer.sh | sh"
+                .to_string()
+        };
+        card_rows.push(
+            col()
+                .key("moli-install-instructions")
+                .w_full()
+                .min_w(0.0)
+                .px(16.0)
+                .py(12.0)
+                .gap(8.0)
+                .child(
+                    row()
+                        .w_full()
+                        .min_w(0.0)
+                        .gap(12.0)
+                        .center_y()
+                        .child(
+                            col()
+                                .gap(2.0)
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .child(
+                                    text("Install moli")
+                                        .font(k.ty.ui_medium)
+                                        .color(k.c.text_base),
+                                )
+                                .child(
+                                    text("Install lexmount/moli and ensure it is on PATH, or set the binary path above.")
+                                        .font(k.ty.small)
+                                        .color(k.c.text_faint)
+                                        .wrap(),
+                                ),
+                        )
+                        .child(
+                            Button::new("Copy command")
+                                .variant(ButtonVariant::Neutral)
+                                .control_size(ControlSize::Small)
+                                .on_press(|st: &mut AppState| st.copy_moli_install_command())
+                                .build(k)
+                                .key("moli-copy-install-btn"),
+                        ),
+                )
+                .child(
+                    col()
+                        .w_full()
+                        .min_w(0.0)
+                        .px(10.0)
+                        .py(8.0)
+                        .radius(k.radius.md)
+                        .fill(k.c.layer_02)
+                        .border(0.5, k.c.border_muted)
+                        .child(
+                            text(install_display)
+                                .font(k.ty.caption().mono())
+                                .color(k.c.text_muted)
+                                .w_full()
+                                .min_w(0.0)
+                                .wrap(),
+                        ),
+                ),
+        );
+    }
+
+    let mut card = col()
+        .key("browser-fallback-card-body")
+        .w_full()
+        .min_w(0.0)
+        .radius(k.radius.lg)
+        .fill(k.c.bg_base)
+        .border(0.5, k.c.border_muted);
+    let len = card_rows.len();
+    for (idx, item) in card_rows.into_iter().enumerate() {
+        card = card.child(item);
+        if idx + 1 < len {
+            card = card.child(
+                Divider::horizontal()
+                    .build(k)
+                    .key(format!("moli-div-{idx}")),
+            );
+        }
+    }
+
+    let mut section = col()
+        .key("browser-fallback-card")
+        .w_full()
+        .min_w(0.0)
+        .gap(8.0)
+        .pt(8.0)
+        .child(section_header("Headless browser fallback", None, k).key("moli-section-header"));
+    if let Some(banner) = override_banner {
+        section = section.child(banner);
+    }
+    section.child(card)
 }
 
 fn format_opt_rel_time(ts: Option<chrono::DateTime<chrono::Utc>>, now_ms: i64) -> String {

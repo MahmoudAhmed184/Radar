@@ -83,6 +83,9 @@ fn import_settings_and_cleanup_dialogs_render_counts_and_modes() {
         extra_days: 0,
         personas: Vec::new(),
         default_persona_id: None,
+        moli_enabled: true,
+        moli_readiness_timeout_secs: 30,
+        moli_process_timeout_secs: 40,
     };
     s.pending_settings_import = Some((
         export,

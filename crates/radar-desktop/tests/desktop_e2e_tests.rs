@@ -2949,3 +2949,60 @@ async fn editing_local_window_wakes_sleeping_discovery_and_tracking_loops_immedi
         .expect("mode coordinator should shut down cleanly")
         .unwrap();
 }
+
+#[test]
+fn desktop_engine_applies_moli_settings_live_and_respects_env_overrides() {
+    use std::time::Duration;
+
+    let dir = tempdir().unwrap();
+    let store = DesktopStore::open(dir.path().join("moli_live.db")).unwrap();
+    let fallback = radar_core::BrowserFallback::disabled();
+    let overrides = radar_core::BrowserFallbackEnvOverrides {
+        enabled: None,
+        moli_path: Some(std::path::PathBuf::from("/env/override/moli")),
+    };
+    let transport = Arc::new(
+        radar_core::WreqTransport::chrome_default()
+            .unwrap()
+            .with_browser_fallback(Some(fallback.clone())),
+    );
+    let clock = FakeClock::new(Utc.with_ymd_and_hms(2026, 12, 28, 12, 0, 0).unwrap());
+    let sink = Arc::new(RecordingSink::default());
+    let engine = DesktopEngine::new(store.clone(), transport, clock, sink)
+        .with_browser_fallback(Some(fallback.clone()))
+        .with_moli_env_overrides(overrides);
+
+    assert!(!fallback.is_enabled());
+    let effective = engine
+        .apply_moli_settings(true, "/persisted/moli", 12, 24)
+        .unwrap();
+    // Env override wins for moli_path while DB keeps persisted value and live fallback enables.
+    assert!(effective.enabled);
+    assert_eq!(
+        effective.moli_path,
+        std::path::PathBuf::from("/env/override/moli")
+    );
+    assert_eq!(effective.readiness_timeout, Duration::from_secs(12));
+    assert_eq!(effective.process_timeout, Duration::from_secs(24));
+    assert_eq!(fallback.config(), effective);
+
+    let sync = store.get_sync_state().unwrap();
+    assert!(sync.moli_enabled);
+    assert_eq!(sync.moli_path, "/persisted/moli");
+    assert_eq!(sync.moli_readiness_timeout_secs, 12);
+    assert_eq!(sync.moli_process_timeout_secs, 24);
+
+    // Reloading after direct store update pushes changes into the shared live fallback handle.
+    store
+        .set_moli_settings(false, "/another/path", 8, 16)
+        .unwrap();
+    let reloaded = engine.reload_moli_config().unwrap();
+    assert!(!reloaded.enabled);
+    assert_eq!(
+        reloaded.moli_path,
+        std::path::PathBuf::from("/env/override/moli")
+    );
+    assert_eq!(reloaded.readiness_timeout, Duration::from_secs(8));
+    assert_eq!(reloaded.process_timeout, Duration::from_secs(16));
+    assert_eq!(fallback.config(), reloaded);
+}

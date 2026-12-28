@@ -23,21 +23,24 @@ use crate::ui::unsaved::{
 use chrono::{DateTime, Duration, Utc};
 use radar_core::{
     AiSettings, ApplyAuditEntry, ApplyDecisionRecord, ApplyPolicy, AutoVacuumMode, BridgeTarget,
-    BrowserFallback, BrowserFallbackStatus, CleanupPreview, CoverageWarning,
-    DEFAULT_CLARIFYING_TEMPLATE_BODY, DEFAULT_CLARIFYING_TEMPLATE_NAME, DEFAULT_GEMINI_MODEL_ID,
+    BrowserFallback, BrowserFallbackConfig, BrowserFallbackEnvOverrides, BrowserFallbackStatus,
+    CleanupPreview, CoverageWarning, DEFAULT_CLARIFYING_TEMPLATE_BODY,
+    DEFAULT_CLARIFYING_TEMPLATE_NAME, DEFAULT_GEMINI_MODEL_ID, DEFAULT_MOLI_PATH,
+    DEFAULT_MOLI_PROCESS_TIMEOUT_SECS, DEFAULT_MOLI_READINESS_TIMEOUT_SECS,
     DEFAULT_SHORT_TEMPLATE_BODY, DEFAULT_SHORT_TEMPLATE_NAME, DEFAULT_SYSTEM_PROMPT_NAME,
     DEFAULT_SYSTEM_PROMPT_TEXT, DEFAULT_TEMPLATE_BODY, DEFAULT_TEMPLATE_NAME, DefaultTemplate,
     DesktopJob, DetailFetchStatus, DraftStatus, DryRunReport, ExecutionMode, FilterProfile,
     FreelancerProfile, GEMINI_DEFAULT_MAX_OUTPUT_TOKENS, HISTORY_CLEANUP_PRESETS, HealthStatus,
-    HttpTransport, JobCategory, JobSource, KeywordMode, LocalScraperEntry, MonitoringMode,
-    NotificationState, Platform, PlatformHealth, PrefillPricingConfig, ProjectType,
-    ProjectTypeFilter, PromptTemplate, ProposalDraft, ProposalOrigin, ProposalOutcome,
-    ProposalRecord, ProposalStatus, ProposalSyncAuthStatus, ProposalSyncState, QuietHoursConfig,
-    ScrapedJob, ServerConfig, ServerHealthSnapshot, SettingsExport, SettingsImportMode,
-    SettingsImportPreview, SystemPrompt, ThemeMode, TrackedCheckResponse, TrackedEvent, TrackedJob,
-    TrackedSnapshot, TrackingState, check_tracking_manual_cooldown, dry_run_profile,
-    evaluate_compiled_profiles, is_within_cairo_window, render_sanitized_health_report_json,
-    validate_hhmm_pair,
+    HttpTransport, JobCategory, JobSource, KeywordMode, LocalScraperEntry, MOLI_INSTALL_CMD_UNIX,
+    MOLI_INSTALL_CMD_WINDOWS, MonitoringMode, NotificationState, Platform, PlatformHealth,
+    PrefillPricingConfig, ProjectType, ProjectTypeFilter, PromptTemplate, ProposalDraft,
+    ProposalOrigin, ProposalOutcome, ProposalRecord, ProposalStatus, ProposalSyncAuthStatus,
+    ProposalSyncState, QuietHoursConfig, ScrapedJob, ServerConfig, ServerHealthSnapshot,
+    SettingsExport, SettingsImportMode, SettingsImportPreview, SystemPrompt, ThemeMode,
+    TrackedCheckResponse, TrackedEvent, TrackedJob, TrackedSnapshot, TrackingState,
+    check_tracking_manual_cooldown, clamp_moli_timeouts, dry_run_profile,
+    evaluate_compiled_profiles, is_within_cairo_window, normalize_moli_path,
+    render_sanitized_health_report_json, validate_hhmm_pair, validate_moli_timeouts,
 };
 use radar_storage::{
     AnalyticsQuery, AnalyticsReport, AnalyticsScope, AnalyticsTimeRange, JobListFilter,
@@ -444,7 +447,7 @@ impl SettingsTab {
                 "sources marketplaces platforms mostaql khamsat nafezly kafiil enabled disabled health status report"
             }
             SettingsTab::Server => {
-                "server monitoring mode radar local tailscale endpoint pause schedule cairo window residential ip fallback headless browser"
+                "server monitoring mode radar local tailscale endpoint pause schedule cairo window residential ip fallback headless browser moli timeout"
             }
             SettingsTab::Storage => {
                 "storage sqlite wal keyring credential keychain secret store export import settings transfer desktop backup server backup cleanup history prune"
@@ -710,6 +713,15 @@ pub struct AppState {
     pub local_paused: bool,
     pub local_start_input: TextEdit,
     pub local_end_input: TextEdit,
+    pub moli_enabled: bool,
+    pub moli_path_input: TextEdit,
+    pub moli_readiness_timeout_input: TextEdit,
+    pub moli_process_timeout_input: TextEdit,
+    pub moli_env_overrides: BrowserFallbackEnvOverrides,
+    pub moli_timeout_error: Option<String>,
+    synced_moli_path: String,
+    synced_moli_readiness_secs: String,
+    synced_moli_process_secs: String,
     pub browser_fallback_status: BrowserFallbackStatus,
     pub local_scrapers: Vec<LocalScraperEntry>,
     toasted_coverage_warnings: BTreeSet<(Platform, i64)>,
@@ -1012,7 +1024,23 @@ impl AppState {
             local_paused: false,
             local_start_input: TextEdit::new("00:00"),
             local_end_input: TextEdit::new("00:00"),
-            browser_fallback_status: BrowserFallback::env_status(),
+            moli_enabled: true,
+            moli_path_input: TextEdit::new(DEFAULT_MOLI_PATH),
+            moli_readiness_timeout_input: TextEdit::new(
+                DEFAULT_MOLI_READINESS_TIMEOUT_SECS.to_string(),
+            ),
+            moli_process_timeout_input: TextEdit::new(
+                DEFAULT_MOLI_PROCESS_TIMEOUT_SECS.to_string(),
+            ),
+            moli_env_overrides: BrowserFallbackEnvOverrides::default(),
+            moli_timeout_error: None,
+            synced_moli_path: DEFAULT_MOLI_PATH.to_string(),
+            synced_moli_readiness_secs: DEFAULT_MOLI_READINESS_TIMEOUT_SECS.to_string(),
+            synced_moli_process_secs: DEFAULT_MOLI_PROCESS_TIMEOUT_SECS.to_string(),
+            browser_fallback_status: BrowserFallback::status_for_config(
+                &BrowserFallbackConfig::default(),
+                &BrowserFallbackEnvOverrides::default(),
+            ),
             local_scrapers,
             toasted_coverage_warnings: BTreeSet::new(),
             platform_preferences,
@@ -1222,6 +1250,7 @@ impl AppState {
         secret_store_ready: bool,
     ) -> Self {
         let mut s = Self::empty();
+        s.moli_env_overrides = engine.moli_env_overrides();
         s.engine = Some(engine);
         s.tokio_handle = Some(tokio_handle);
         s.secret_store_ready = secret_store_ready;
@@ -2028,6 +2057,35 @@ impl AppState {
                 self.local_end_input = TextEdit::new(&sync.local_window_end_eet);
                 self.synced_local_end = sync.local_window_end_eet;
             }
+            self.moli_enabled = sync.moli_enabled;
+            let norm_path = normalize_moli_path(&sync.moli_path);
+            if let Some(env_path) = &self.moli_env_overrides.moli_path {
+                let env_str = env_path.to_string_lossy().into_owned();
+                if self.moli_path_input.text != env_str {
+                    self.moli_path_input = TextEdit::new(&env_str);
+                }
+                self.synced_moli_path = norm_path;
+            } else if norm_path != self.synced_moli_path
+                && self.moli_path_input.text == self.synced_moli_path
+            {
+                self.moli_path_input = TextEdit::new(&norm_path);
+                self.synced_moli_path = norm_path;
+            }
+            let r_str = sync.moli_readiness_timeout_secs.to_string();
+            if r_str != self.synced_moli_readiness_secs
+                && self.moli_readiness_timeout_input.text == self.synced_moli_readiness_secs
+            {
+                self.moli_readiness_timeout_input = TextEdit::new(&r_str);
+                self.synced_moli_readiness_secs = r_str;
+            }
+            let p_str = sync.moli_process_timeout_secs.to_string();
+            if p_str != self.synced_moli_process_secs
+                && self.moli_process_timeout_input.text == self.synced_moli_process_secs
+            {
+                self.moli_process_timeout_input = TextEdit::new(&p_str);
+                self.synced_moli_process_secs = p_str;
+            }
+            self.refresh_browser_fallback_status();
         }
         if load_config {
             if let Ok(quiet) = engine.store.get_quiet_hours() {
@@ -2049,7 +2107,7 @@ impl AppState {
             self.local_scrapers = scrapers;
         }
         if !self.static_store_loaded {
-            self.browser_fallback_status = BrowserFallback::env_status();
+            self.refresh_browser_fallback_status();
             if let Ok(mode) = engine.store.auto_vacuum_mode() {
                 self.auto_vacuum_mode = mode;
             }
@@ -5036,6 +5094,7 @@ impl AppState {
             Ok(result) => {
                 let (added, replaced, removed) = result.preview.counts_for_mode(mode);
                 let _ = engine.set_monitoring_mode(export.monitoring_mode);
+                let _ = engine.reload_moli_config();
                 if let Ok(prefill_cfg) = engine.store.get_prefill_settings() {
                     self.sync_prefill_settings_from_store(prefill_cfg, true);
                 }
@@ -5455,6 +5514,144 @@ impl AppState {
             format!("{start}–{end} Cairo time")
         };
         self.push_toast(format!("Local scrape window updated ({desc})"), None);
+    }
+
+    pub fn effective_moli_enabled(&self) -> bool {
+        self.moli_env_overrides.enabled.unwrap_or(self.moli_enabled)
+    }
+
+    pub fn refresh_browser_fallback_status(&mut self) {
+        if let Some(engine) = &self.engine
+            && let Some(fb) = engine.browser_fallback()
+        {
+            self.browser_fallback_status = fb.status_with_overrides(&self.moli_env_overrides);
+            return;
+        }
+        let raw_readiness = self
+            .synced_moli_readiness_secs
+            .parse::<u64>()
+            .unwrap_or(DEFAULT_MOLI_READINESS_TIMEOUT_SECS);
+        let raw_process = self
+            .synced_moli_process_secs
+            .parse::<u64>()
+            .unwrap_or(DEFAULT_MOLI_PROCESS_TIMEOUT_SECS);
+        let (readiness_secs, process_secs) = clamp_moli_timeouts(raw_readiness, raw_process);
+        let cfg = BrowserFallbackConfig {
+            enabled: self.moli_enabled,
+            moli_path: std::path::PathBuf::from(normalize_moli_path(&self.synced_moli_path)),
+            readiness_timeout: std::time::Duration::from_secs(readiness_secs),
+            process_timeout: std::time::Duration::from_secs(process_secs),
+        };
+        self.browser_fallback_status =
+            BrowserFallback::status_for_config(&cfg, &self.moli_env_overrides);
+    }
+
+    pub fn toggle_moli_enabled(&mut self) {
+        if self.moli_env_overrides.enabled.is_some() {
+            self.push_toast("RADAR_BROWSER_FALLBACK overrides this toggle.", None);
+            return;
+        }
+        let next = !self.moli_enabled;
+        let (readiness_secs, process_secs) = clamp_moli_timeouts(
+            self.synced_moli_readiness_secs
+                .parse::<u64>()
+                .unwrap_or(DEFAULT_MOLI_READINESS_TIMEOUT_SECS),
+            self.synced_moli_process_secs
+                .parse::<u64>()
+                .unwrap_or(DEFAULT_MOLI_PROCESS_TIMEOUT_SECS),
+        );
+        if let Some(engine) = &self.engine
+            && let Err(err) = engine.apply_moli_settings(
+                next,
+                &self.synced_moli_path,
+                readiness_secs,
+                process_secs,
+            )
+        {
+            self.push_toast(format!("Failed to update moli setting: {err}"), None);
+            return;
+        }
+        self.moli_enabled = next;
+        self.refresh_browser_fallback_status();
+        self.push_toast(
+            if next {
+                "Headless browser fallback enabled"
+            } else {
+                "Headless browser fallback disabled"
+            },
+            None,
+        );
+    }
+
+    pub fn save_moli_settings(&mut self) {
+        let readiness_secs = match self.moli_readiness_timeout_input.text.trim().parse::<u64>() {
+            Ok(v) => v,
+            Err(_) => {
+                let msg = "Readiness timeout must be a whole number of seconds.".to_string();
+                self.moli_timeout_error = Some(msg.clone());
+                self.push_toast(msg, None);
+                return;
+            }
+        };
+        let process_secs = match self.moli_process_timeout_input.text.trim().parse::<u64>() {
+            Ok(v) => v,
+            Err(_) => {
+                let msg = "Process timeout must be a whole number of seconds.".to_string();
+                self.moli_timeout_error = Some(msg.clone());
+                self.push_toast(msg, None);
+                return;
+            }
+        };
+        if let Err(err) = validate_moli_timeouts(readiness_secs, process_secs) {
+            self.moli_timeout_error = Some(err.clone());
+            self.push_toast(err, None);
+            return;
+        }
+        self.moli_timeout_error = None;
+
+        let path_to_persist = if self.moli_env_overrides.moli_path.is_some() {
+            self.synced_moli_path.clone()
+        } else {
+            normalize_moli_path(&self.moli_path_input.text)
+        };
+        if let Some(engine) = &self.engine
+            && let Err(err) = engine.apply_moli_settings(
+                self.moli_enabled,
+                &path_to_persist,
+                readiness_secs,
+                process_secs,
+            )
+        {
+            self.push_toast(format!("Failed to save moli settings: {err}"), None);
+            return;
+        }
+
+        self.synced_moli_path = path_to_persist.clone();
+        if let Some(env_path) = &self.moli_env_overrides.moli_path {
+            self.moli_path_input = TextEdit::new(env_path.to_string_lossy().into_owned());
+        } else {
+            self.moli_path_input = TextEdit::new(&path_to_persist);
+        }
+        let r_str = readiness_secs.to_string();
+        let p_str = process_secs.to_string();
+        self.synced_moli_readiness_secs = r_str.clone();
+        self.synced_moli_process_secs = p_str.clone();
+        self.moli_readiness_timeout_input = TextEdit::new(&r_str);
+        self.moli_process_timeout_input = TextEdit::new(&p_str);
+        self.refresh_browser_fallback_status();
+        self.push_toast("Headless browser fallback settings saved", None);
+    }
+
+    pub fn copy_moli_install_command(&mut self) {
+        let cmd = if cfg!(windows) {
+            MOLI_INSTALL_CMD_WINDOWS
+        } else {
+            MOLI_INSTALL_CMD_UNIX
+        };
+        match self.clipboard.copy_text(cmd) {
+            Ok(()) => self.push_toast("Copied moli install command", None),
+            Err(err) => self.push_toast(format!("Failed to copy command: {err}"), None),
+        }
     }
 
     pub fn toggle_server_pause(&mut self) {

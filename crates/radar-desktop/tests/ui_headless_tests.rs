@@ -2821,3 +2821,116 @@ fn unread_tab_clicking_job_marks_read_and_keeps_it_shown() {
     assert!(!has_elem(&rt, "job-row-1"));
     assert!(!has_elem(&rt, "job-row-2"));
 }
+
+#[test]
+fn settings_server_browser_fallback_card_visibility_controls_validation_and_env_override() {
+    let env = Env {
+        system_dark: true,
+        scale: 1.0,
+    };
+    let mut s = init_demo();
+    // Disable all demo Local IP toggles first so Remote mode starts with none active.
+    for entry in &mut s.local_scrapers {
+        entry.enabled = false;
+    }
+    s.open_settings(SettingsTab::Server);
+    let mut rt = Runtime::new(s, view, (1280.0, 800.0), env);
+    rt.poll = Some(poll);
+    rt.frame(0.0);
+
+    // Remote mode with no Local IP platforms enabled hides the fallback card.
+    assert!(!has_elem(&rt, "browser-fallback-card"));
+
+    // Enabling Local residential IP on Mostaql shows the card in Remote mode.
+    tap(&mut rt, "fb-mostaql");
+    assert!(has_elem(&rt, "browser-fallback-card"));
+    assert!(has_elem(&rt, "moli-enabled-toggle"));
+    assert!(has_elem(&rt, "moli-path-input"));
+    assert!(has_elem(&rt, "moli-readiness-timeout-input"));
+    assert!(has_elem(&rt, "moli-process-timeout-input"));
+    assert!(!has_elem(&rt, "moli-env-override-notice"));
+
+    // Switching to Local mode always renders the card; missing binary displays install instructions.
+    tap(&mut rt, "mode-local");
+    assert!(has_elem(&rt, "browser-fallback-card"));
+    rt.state.moli_path_input = TextEdit::new("/nonexistent/radar-test-moli");
+    tap(&mut rt, "moli-path-save-btn");
+    assert!(has_elem(&rt, "moli-install-instructions"));
+    assert!(
+        text_inside(&rt, "moli-resolved-status").contains("not found"),
+        "{}",
+        text_inside(&rt, "moli-resolved-status")
+    );
+
+    // Reject invalid timeout bounds / ordering.
+    rt.state.moli_readiness_timeout_input = TextEdit::new("50");
+    rt.state.moli_process_timeout_input = TextEdit::new("20");
+    tap(&mut rt, "moli-timeouts-save-btn");
+    assert!(rt.state.moli_timeout_error.is_some());
+
+    // Valid timeout save clears the error.
+    rt.state.moli_readiness_timeout_input = TextEdit::new("15");
+    rt.state.moli_process_timeout_input = TextEdit::new("25");
+    tap(&mut rt, "moli-timeouts-save-btn");
+    assert!(rt.state.moli_timeout_error.is_none());
+
+    // Toggling off disables status and hides install instructions.
+    tap(&mut rt, "moli-enabled-toggle");
+    assert!(!rt.state.moli_enabled);
+    assert_eq!(
+        rt.state.browser_fallback_status,
+        radar_core::BrowserFallbackStatus::Disabled
+    );
+    assert!(!has_elem(&rt, "moli-install-instructions"));
+
+    // Active environment overrides display the notice and take precedence.
+    let mut overridden = init_demo();
+    overridden.set_monitoring_mode(radar_core::MonitoringMode::Local);
+    overridden.moli_env_overrides = radar_core::BrowserFallbackEnvOverrides {
+        enabled: Some(false),
+        moli_path: Some(std::path::PathBuf::from("/opt/env/moli")),
+    };
+    overridden.moli_path_input = TextEdit::new("/opt/env/moli");
+    overridden.refresh_browser_fallback_status();
+    overridden.open_settings(SettingsTab::Server);
+    let mut rt_override = Runtime::new(overridden, view, (1280.0, 800.0), env);
+    rt_override.poll = Some(poll);
+    rt_override.frame(0.0);
+    assert!(has_elem(&rt_override, "moli-env-override-notice"));
+    let notice = text_inside(&rt_override, "moli-env-override-notice");
+    assert!(notice.contains("RADAR_BROWSER_FALLBACK"), "{notice}");
+    assert!(notice.contains("RADAR_MOLI_PATH"), "{notice}");
+    assert_eq!(
+        rt_override.state.browser_fallback_status,
+        radar_core::BrowserFallbackStatus::DisabledByEnv
+    );
+
+    // Settings search matches "moli" to the Server tab.
+    let mut searched = init_demo();
+    searched.open_settings(SettingsTab::Server);
+    searched.settings_search_input = TextEdit::new("moli");
+    let mut rt_search = Runtime::new(searched, view, (1280.0, 800.0), env);
+    rt_search.poll = Some(poll);
+    rt_search.frame(0.0);
+    assert!(has_elem(&rt_search, "settings-tab-server"));
+
+    // Layout remains valid at compact 960x620 viewport (including install instructions).
+    let mut compact = init_demo();
+    compact.set_monitoring_mode(radar_core::MonitoringMode::Local);
+    compact.moli_path_input = TextEdit::new("/nonexistent/radar-test-moli");
+    compact.save_moli_settings();
+    compact.open_settings(SettingsTab::Server);
+    let mut rt_compact = Runtime::new(compact, view, (960.0, 620.0), env);
+    rt_compact.poll = Some(poll);
+    rt_compact.frame(0.0);
+    assert!(has_elem(&rt_compact, "browser-fallback-card"));
+    assert!(has_elem(&rt_compact, "moli-install-instructions"));
+    let card_rect = rect_of(&rt_compact, "browser-fallback-card");
+    assert!(
+        card_rect[2] > 0.0
+            && card_rect[3] > 0.0
+            && card_rect[0] >= 0.0
+            && card_rect[0] + card_rect[2] <= 960.0,
+        "browser-fallback-card overflowed 960x620 viewport: {card_rect:?}"
+    );
+}

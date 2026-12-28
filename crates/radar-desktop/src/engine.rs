@@ -3,19 +3,19 @@ use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use eventsource_stream::Eventsource;
 use futures_util::StreamExt;
 use radar_core::{
-    BrowserFallback, Clock, CompiledProfile, CoverageCheckConfig, CursorExpiredPayload,
-    DeleteTrackedRequest, DesktopJob, DetailFetchMeta, DetailFetchStatus, DetailRefreshOutcome,
-    FilterProfile, HealthWarning, HttpTransport, JobSource, MoliPriority, MonitoringMode,
-    NotificationDispatchMode, NotificationState, NotificationTraySink, Platform, PlatformHealth,
-    PriorityGate, QuietHoursConfig, RefreshCooldown, RefreshCooldownReason, ScrapedJob,
-    ScraperEngine, ScraperStore, ServerConfig, ServerEvent, ServerHealthSnapshot,
-    TRACKED_EVENT_RETENTION_DAYS, TrackedCheckResponse, TrackedEvent, TrackedEventKind, TrackedJob,
-    TrackedSnapshot, TrackingFetchOutcome, TrackingState, UpsertTrackedRequest, WreqTransport,
-    apply_detail_block_to_health, check_detail_refresh_cooldown, check_detail_refresh_deferral,
-    check_tracking_manual_cooldown, evaluate_compiled_profiles, evaluate_profiles,
-    evaluate_tracking_age_caps, evaluate_tracking_poll_outcome, is_within_cairo_window,
-    next_jittered_poll_interval, next_tracked_poll_interval, resolve_notification_state,
-    truncate_utc_secs,
+    BrowserFallback, BrowserFallbackConfig, BrowserFallbackEnvOverrides, Clock, CompiledProfile,
+    CoverageCheckConfig, CursorExpiredPayload, DeleteTrackedRequest, DesktopJob, DetailFetchMeta,
+    DetailFetchStatus, DetailRefreshOutcome, FilterProfile, HealthWarning, HttpTransport,
+    JobSource, MoliPriority, MonitoringMode, NotificationDispatchMode, NotificationState,
+    NotificationTraySink, Platform, PlatformHealth, PriorityGate, QuietHoursConfig,
+    RefreshCooldown, RefreshCooldownReason, ScrapedJob, ScraperEngine, ScraperStore, ServerConfig,
+    ServerEvent, ServerHealthSnapshot, TRACKED_EVENT_RETENTION_DAYS, TrackedCheckResponse,
+    TrackedEvent, TrackedEventKind, TrackedJob, TrackedSnapshot, TrackingFetchOutcome,
+    TrackingState, UpsertTrackedRequest, WreqTransport, apply_detail_block_to_health,
+    check_detail_refresh_cooldown, check_detail_refresh_deferral, check_tracking_manual_cooldown,
+    evaluate_compiled_profiles, evaluate_profiles, evaluate_tracking_age_caps,
+    evaluate_tracking_poll_outcome, is_within_cairo_window, next_jittered_poll_interval,
+    next_tracked_poll_interval, resolve_notification_state, truncate_utc_secs,
 };
 use radar_storage::{DesktopStore, StorageError, SyncState};
 use std::collections::BTreeSet;
@@ -208,6 +208,7 @@ pub struct DesktopEngine {
     pending_toasts: Arc<Mutex<Vec<String>>>,
     moli_gate: PriorityGate,
     browser_fallback: Option<BrowserFallback>,
+    moli_env_overrides: BrowserFallbackEnvOverrides,
     url_changed_tx: Arc<watch::Sender<u64>>,
     local_config_notify: Arc<Notify>,
     dirty_domains: Arc<AtomicU8>,
@@ -249,6 +250,7 @@ impl DesktopEngine {
             pending_toasts: Arc::new(Mutex::new(Vec::new())),
             moli_gate: PriorityGate::new(),
             browser_fallback: None,
+            moli_env_overrides: BrowserFallbackEnvOverrides::from_env(),
             url_changed_tx: Arc::new(url_changed_tx),
             local_config_notify: Arc::new(Notify::new()),
             dirty_domains: Arc::new(AtomicU8::new(0)),
@@ -264,6 +266,52 @@ impl DesktopEngine {
     pub fn with_browser_fallback(mut self, fallback: Option<BrowserFallback>) -> Self {
         self.browser_fallback = fallback;
         self
+    }
+
+    pub fn with_moli_env_overrides(mut self, overrides: BrowserFallbackEnvOverrides) -> Self {
+        self.moli_env_overrides = overrides;
+        self
+    }
+
+    pub fn browser_fallback(&self) -> Option<&BrowserFallback> {
+        self.browser_fallback.as_ref()
+    }
+
+    pub fn moli_env_overrides(&self) -> BrowserFallbackEnvOverrides {
+        self.moli_env_overrides.clone()
+    }
+
+    /// Re-reads persisted `moli` settings from `DesktopStore`, overlays active environment
+    /// overrides, and pushes the effective config live into the shared `BrowserFallback`.
+    pub fn reload_moli_config(&self) -> Result<BrowserFallbackConfig, String> {
+        let sync = self.store.get_sync_state().map_err(|e| e.to_string())?;
+        let effective = self
+            .moli_env_overrides
+            .apply_to(sync.browser_fallback_config());
+        if let Some(fb) = &self.browser_fallback {
+            fb.update_config(effective.clone());
+        }
+        self.notify_ui_domains(UiDirty::CONFIG);
+        Ok(effective)
+    }
+
+    /// Persists `moli` settings and applies them live (honoring active environment overrides).
+    pub fn apply_moli_settings(
+        &self,
+        enabled: bool,
+        moli_path: &str,
+        readiness_timeout_secs: u64,
+        process_timeout_secs: u64,
+    ) -> Result<BrowserFallbackConfig, String> {
+        self.store
+            .set_moli_settings(
+                enabled,
+                moli_path,
+                readiness_timeout_secs,
+                process_timeout_secs,
+            )
+            .map_err(|e| e.to_string())?;
+        self.reload_moli_config()
     }
 
     pub fn monitoring_mode(&self) -> MonitoringMode {

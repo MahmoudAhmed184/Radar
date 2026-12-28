@@ -174,18 +174,24 @@ fn main() {
         }
 
         let moli_gate = PriorityGate::new();
-        let browser_fallback =
-            BrowserFallback::from_env().map(|fb| fb.with_priority_gate(moli_gate.clone()));
+        let persisted_moli_cfg = store
+            .get_sync_state()
+            .map(|sync| sync.browser_fallback_config())
+            .unwrap_or_default();
+        let (browser_fallback, moli_env_overrides) =
+            BrowserFallback::from_env_with_defaults(persisted_moli_cfg);
+        let browser_fallback = browser_fallback.with_priority_gate(moli_gate.clone());
         let transport = Arc::new(
             WreqTransport::chrome_default()
                 .expect("failed to init wreq transport")
-                .with_browser_fallback(browser_fallback.clone()),
+                .with_browser_fallback(Some(browser_fallback.clone())),
         );
         let clock = Arc::new(SystemClock);
         let sink = Arc::new(RuneNotificationTraySink::new(Arc::clone(&tray_slot)));
         let engine = DesktopEngine::new(store.clone(), transport.clone(), clock, sink)
             .with_moli_gate(moli_gate)
-            .with_browser_fallback(browser_fallback);
+            .with_browser_fallback(Some(browser_fallback))
+            .with_moli_env_overrides(moli_env_overrides);
 
         let secrets = SecretStore::open_default();
         let (secret_store_ready, gemini_key_configured) = match secrets.has_gemini_api_key() {
@@ -541,6 +547,24 @@ fn main() {
                 s.seed_demo_data();
                 s.theme_mode = ThemeMode::Light;
                 s.set_monitoring_mode(MonitoringMode::Local);
+                s.dismiss_all_toasts();
+                s.open_settings(SettingsTab::Server);
+            }),
+            ("settings-server-remote-local-ip", |s: &mut AppState| {
+                s.seed_demo_data();
+                s.toggle_local_scraper(radar_core::Platform::Mostaql);
+                s.dismiss_all_toasts();
+                s.open_settings(SettingsTab::Server);
+            }),
+            ("settings-server-local-override", |s: &mut AppState| {
+                s.seed_demo_data();
+                s.set_monitoring_mode(MonitoringMode::Local);
+                s.moli_env_overrides = radar_core::BrowserFallbackEnvOverrides {
+                    enabled: Some(false),
+                    moli_path: Some(PathBuf::from("/opt/env/moli")),
+                };
+                s.moli_path_input = rune::TextEdit::new("/opt/env/moli");
+                s.refresh_browser_fallback_status();
                 s.dismiss_all_toasts();
                 s.open_settings(SettingsTab::Server);
             }),
