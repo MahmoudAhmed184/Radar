@@ -979,7 +979,7 @@ fn v31_to_v32_migration_and_issue_95_export_round_trip_omit_preferred_browser() 
         .unwrap()
         .query_row("PRAGMA user_version;", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(ver, 32);
+    assert!(ver >= 32, "expected user_version >= 32, got {ver}");
 
     let sync_def = src.get_sync_state().unwrap();
     assert!((sync_def.ui_zoom - 1.25).abs() < f32::EPSILON);
@@ -1071,4 +1071,187 @@ fn v31_to_v32_migration_and_issue_95_export_round_trip_omit_preferred_browser() 
             "expected validation error for {field}"
         );
     }
+}
+
+#[test]
+fn desktop_v32_to_v33_migration_preserves_legacy_ai_settings_and_export_round_trips() {
+    let dir = tempdir().unwrap();
+    let src_path = dir.path().join("v32.db");
+    let dst_path = dir.path().join("dst.db");
+
+    // 1. Create a schema and roll it back to exact v32 shape with custom legacy global settings.
+    {
+        let _seed = DesktopStore::open(&src_path).unwrap();
+        let conn = Connection::open(&src_path).unwrap();
+        conn.execute(
+            "UPDATE ai_settings SET
+                default_execution_mode = 'direct_api',
+                estimate_execution_mode = 'web_bridge',
+                default_bridge_target = 'chatgpt',
+                gemini_model_id = 'gemini-custom-legacy',
+                gemini_thinking_level = 'high',
+                gemini_temperature = 0.72,
+                gemini_temperature_enabled = 1,
+                gemini_max_output_tokens = 4096,
+                gemini_max_tokens_enabled = 1
+             WHERE id = 1",
+            [],
+        )
+        .unwrap();
+        for col in [
+            "drafting_mode",
+            "drafting_bridge_target",
+            "drafting_gemini_model_id",
+            "drafting_thinking_level",
+            "drafting_temperature",
+            "drafting_temperature_enabled",
+            "drafting_max_output_tokens",
+            "drafting_max_tokens_enabled",
+            "estimate_mode",
+            "estimate_bridge_target",
+            "estimate_decisions_model_id",
+            "estimate_gemini_model_id",
+            "estimate_thinking_level",
+            "estimate_temperature",
+            "estimate_temperature_enabled",
+            "estimate_max_output_tokens",
+            "estimate_max_tokens_enabled",
+            "scoring_model_enabled",
+            "scoring_mode",
+            "scoring_bridge_target",
+            "scoring_decisions_model_id",
+            "scoring_gemini_model_id",
+            "scoring_thinking_level",
+            "scoring_temperature",
+            "scoring_temperature_enabled",
+            "scoring_max_output_tokens",
+            "scoring_max_tokens_enabled",
+        ] {
+            conn.execute(&format!("ALTER TABLE ai_settings DROP COLUMN {col}"), [])
+                .unwrap();
+        }
+        conn.pragma_update(None, "user_version", 32_i64).unwrap();
+    }
+
+    // 2. Reopening upgrades v32 -> v33 and copies legacy globals into every per-feature slot.
+    let src = DesktopStore::open(&src_path).unwrap();
+    let ver: i64 = Connection::open(&src_path)
+        .unwrap()
+        .query_row("PRAGMA user_version;", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(ver, 33);
+
+    let ai = src.get_ai_settings().unwrap();
+    assert_eq!(ai.drafting.mode, radar_core::ExecutionMode::DirectApi);
+    assert_eq!(ai.drafting.bridge_target, radar_core::BridgeTarget::Chatgpt);
+    assert_eq!(ai.drafting.gemini_model_id, "gemini-custom-legacy");
+    assert_eq!(ai.drafting.thinking_level, radar_core::ThinkingLevel::High);
+    assert!((ai.drafting.temperature.unwrap() - 0.72).abs() < 1e-6);
+    assert_eq!(ai.drafting.max_output_tokens, Some(4096));
+
+    assert_eq!(
+        ai.estimates.mode,
+        radar_core::EstimateExecutionMode::WebBridge
+    );
+    assert_eq!(
+        ai.estimates.bridge_target,
+        radar_core::BridgeTarget::Chatgpt
+    );
+    assert_eq!(
+        ai.estimates.decisions_model_id,
+        radar_core::DEFAULT_GEMINI_DECISION_MODEL_ID
+    );
+    assert_eq!(ai.estimates.gemini_model_id, "gemini-custom-legacy");
+    assert_eq!(ai.estimates.thinking_level, radar_core::ThinkingLevel::High);
+    assert!((ai.estimates.temperature.unwrap() - 0.72).abs() < 1e-6);
+    assert_eq!(ai.estimates.max_output_tokens, Some(4096));
+
+    assert!(!ai.scoring.enabled);
+    assert_eq!(ai.scoring.bridge_target, radar_core::BridgeTarget::Chatgpt);
+    assert_eq!(ai.scoring.gemini_model_id, "gemini-custom-legacy");
+
+    // 3. Changing Drafting does NOT affect Estimates (and vice versa); Scoring stays disabled.
+    let mut updated = ai;
+    updated.drafting.mode = radar_core::ExecutionMode::WebBridge;
+    updated.drafting.bridge_target = radar_core::BridgeTarget::Gemini;
+    updated.drafting.gemini_model_id = "gemini-draft-model".into();
+    updated.drafting.thinking_level = radar_core::ThinkingLevel::Minimal;
+    updated.drafting.temperature = Some(0.2);
+    updated.drafting.max_output_tokens = Some(2048);
+
+    updated.estimates.mode = radar_core::EstimateExecutionMode::GeminiDecisions;
+    updated.estimates.bridge_target = radar_core::BridgeTarget::Claude;
+    updated.estimates.decisions_model_id = "gemini-decision-custom".into();
+    updated.estimates.gemini_model_id = "gemini-estimate-fallback".into();
+    updated.estimates.thinking_level = radar_core::ThinkingLevel::Medium;
+    updated.estimates.temperature = None;
+    updated.estimates.max_output_tokens = Some(1024);
+
+    updated.scoring.enabled = true; // normalized back to false
+    src.update_ai_settings(&updated).unwrap();
+
+    let reloaded = src.get_ai_settings().unwrap();
+    assert_eq!(reloaded.drafting.mode, radar_core::ExecutionMode::WebBridge);
+    assert_eq!(
+        reloaded.drafting.bridge_target,
+        radar_core::BridgeTarget::Gemini
+    );
+    assert_eq!(reloaded.drafting.gemini_model_id, "gemini-draft-model");
+    assert_eq!(
+        reloaded.estimates.mode,
+        radar_core::EstimateExecutionMode::GeminiDecisions
+    );
+    assert_eq!(
+        reloaded.estimates.bridge_target,
+        radar_core::BridgeTarget::Claude
+    );
+    assert_eq!(
+        reloaded.estimates.decisions_model_id,
+        "gemini-decision-custom"
+    );
+    assert_eq!(
+        reloaded.estimates.gemini_model_id,
+        "gemini-estimate-fallback"
+    );
+    assert!(!reloaded.scoring.enabled);
+
+    // 4. SettingsExport round-trips independent per-feature model configs.
+    let json = src.export_settings_json().unwrap();
+    let dst = DesktopStore::open(&dst_path).unwrap();
+    let parsed = parse_settings_import_json(json.as_bytes()).unwrap();
+    dst.import_settings(&parsed, SettingsImportMode::Replace)
+        .unwrap();
+    let dst_ai = dst.get_ai_settings().unwrap();
+    assert_eq!(dst_ai.drafting, reloaded.drafting);
+    assert_eq!(dst_ai.estimates, reloaded.estimates);
+    assert!(!dst_ai.scoring.enabled);
+
+    // 5. Legacy JSON export missing the three new fields defaults cleanly.
+    let mut legacy_val: serde_json::Value = serde_json::from_str(&json).unwrap();
+    legacy_val
+        .as_object_mut()
+        .unwrap()
+        .remove("drafting_model_config");
+    legacy_val
+        .as_object_mut()
+        .unwrap()
+        .remove("estimate_model_config");
+    legacy_val
+        .as_object_mut()
+        .unwrap()
+        .remove("scoring_model_config");
+    let legacy_parsed =
+        parse_settings_import_json(&serde_json::to_vec(&legacy_val).unwrap()).unwrap();
+    assert_eq!(
+        legacy_parsed.drafting_model_config,
+        radar_core::DraftingModelConfig::default()
+    );
+    assert_eq!(
+        legacy_parsed.estimate_model_config,
+        radar_core::EstimateModelConfig::default()
+    );
+    assert_eq!(
+        legacy_parsed.scoring_model_config,
+        radar_core::ScoringModelConfig::default()
+    );
 }

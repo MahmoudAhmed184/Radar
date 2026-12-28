@@ -10,7 +10,8 @@ use crate::model::{
 use crate::persona::FreelancerPersona;
 use crate::proposal::{
     DEFAULT_PROPOSAL_AUTO_SYNC_ENABLED, DEFAULT_PROPOSAL_AUTO_SYNC_INTERVAL_MINS,
-    DEFAULT_PROPOSAL_POST_PREFILL_DELAY_SECS,
+    DEFAULT_PROPOSAL_POST_PREFILL_DELAY_SECS, DraftingModelConfig, EstimateModelConfig,
+    ScoringModelConfig,
 };
 use crate::proxy::ProxyMode;
 use crate::scoring::{
@@ -190,6 +191,12 @@ pub struct SettingsExport {
     pub history_auto_prune_schedule: HistoryAutoPruneSchedule,
     #[serde(default = "default_tracked_event_retention_days")]
     pub tracked_event_retention_days: u32,
+    #[serde(default)]
+    pub drafting_model_config: DraftingModelConfig,
+    #[serde(default)]
+    pub estimate_model_config: EstimateModelConfig,
+    #[serde(default)]
+    pub scoring_model_config: ScoringModelConfig,
 }
 
 /// Strategy for applying incoming `filter_profiles` during settings import (#28).

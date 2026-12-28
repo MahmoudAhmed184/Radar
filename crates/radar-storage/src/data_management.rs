@@ -3,7 +3,7 @@ use crate::desktop_store::{
 };
 use crate::persona_store::list_personas_conn;
 use crate::prefill_store::{get_prefill_settings_conn, set_prefill_settings_conn};
-use crate::proposal_store::get_ai_settings_conn;
+use crate::proposal_store::{encode_opt_max_tokens, encode_opt_temp, get_ai_settings_conn};
 use crate::scoring_store::{get_apply_policy_conn, update_score_bands_and_weights_conn};
 use crate::{DesktopStore, ServerStore, StorageError};
 use chrono::{DateTime, Duration, Utc};
@@ -749,6 +749,9 @@ impl DesktopStore {
             cleanup_cutoff_days: sync.cleanup_cutoff_days,
             history_auto_prune_schedule: sync.history_auto_prune_schedule,
             tracked_event_retention_days: sync.tracked_event_retention_days,
+            drafting_model_config: ai_settings.drafting,
+            estimate_model_config: ai_settings.estimates,
+            scoring_model_config: ai_settings.scoring,
         })
     }
 
@@ -884,13 +887,49 @@ impl DesktopStore {
                 i64::from(export.tracked_event_retention_days),
             ],
         )?;
+        let d = export.drafting_model_config.normalized();
+        let (d_temp_enabled, d_temp_val) = encode_opt_temp(d.temperature);
+        let (d_max_tok_enabled, d_max_tok_val) = encode_opt_max_tokens(d.max_output_tokens);
+        let e = export.estimate_model_config.normalized();
+        let (e_temp_enabled, e_temp_val) = encode_opt_temp(e.temperature);
+        let (e_max_tok_enabled, e_max_tok_val) = encode_opt_max_tokens(e.max_output_tokens);
+        let sc = export.scoring_model_config.normalized();
+        let (sc_temp_enabled, sc_temp_val) = encode_opt_temp(sc.temperature);
+        let (sc_max_tok_enabled, sc_max_tok_val) = encode_opt_max_tokens(sc.max_output_tokens);
         tx.execute(
             "UPDATE ai_settings
              SET proposal_auto_sync_enabled = ?1,
                  proposal_auto_sync_interval_mins = ?2,
                  proposal_post_prefill_delay_secs = ?3,
                  default_include_style_examples = ?4,
-                 close_cold_launched_tab = ?5
+                 close_cold_launched_tab = ?5,
+                 drafting_mode = ?6,
+                 drafting_bridge_target = ?7,
+                 drafting_gemini_model_id = ?8,
+                 drafting_thinking_level = ?9,
+                 drafting_temperature = ?10,
+                 drafting_temperature_enabled = ?11,
+                 drafting_max_output_tokens = ?12,
+                 drafting_max_tokens_enabled = ?13,
+                 estimate_mode = ?14,
+                 estimate_bridge_target = ?15,
+                 estimate_decisions_model_id = ?16,
+                 estimate_gemini_model_id = ?17,
+                 estimate_thinking_level = ?18,
+                 estimate_temperature = ?19,
+                 estimate_temperature_enabled = ?20,
+                 estimate_max_output_tokens = ?21,
+                 estimate_max_tokens_enabled = ?22,
+                 scoring_model_enabled = ?23,
+                 scoring_mode = ?24,
+                 scoring_bridge_target = ?25,
+                 scoring_decisions_model_id = ?26,
+                 scoring_gemini_model_id = ?27,
+                 scoring_thinking_level = ?28,
+                 scoring_temperature = ?29,
+                 scoring_temperature_enabled = ?30,
+                 scoring_max_output_tokens = ?31,
+                 scoring_max_tokens_enabled = ?32
              WHERE id = 1",
             params![
                 export.proposal_auto_sync_enabled as i64,
@@ -898,6 +937,33 @@ impl DesktopStore {
                 i64::from(export.proposal_post_prefill_delay_secs),
                 export.default_include_style_examples as i64,
                 export.close_cold_launched_tab as i64,
+                d.mode.as_str(),
+                d.bridge_target.as_str(),
+                d.gemini_model_id,
+                d.thinking_level.as_str(),
+                d_temp_val,
+                d_temp_enabled,
+                d_max_tok_val,
+                d_max_tok_enabled,
+                e.mode.as_str(),
+                e.bridge_target.as_str(),
+                e.decisions_model_id,
+                e.gemini_model_id,
+                e.thinking_level.as_str(),
+                e_temp_val,
+                e_temp_enabled,
+                e_max_tok_val,
+                e_max_tok_enabled,
+                sc.enabled as i64,
+                sc.mode.as_str(),
+                sc.bridge_target.as_str(),
+                sc.decisions_model_id,
+                sc.gemini_model_id,
+                sc.thinking_level.as_str(),
+                sc_temp_val,
+                sc_temp_enabled,
+                sc_max_tok_val,
+                sc_max_tok_enabled,
             ],
         )?;
         tx.execute(

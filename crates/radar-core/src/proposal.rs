@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use std::str::FromStr;
 use std::sync::LazyLock;
 
-/// Valid non-empty default Google AI Studio model ID (editable in Settings -> Connections).
+/// Valid non-empty default Google AI Studio model ID (editable in Settings -> Drafting).
 /// `gemini-helium` is the current December 2026 default model (replacing deprecated `gemini-2.5-flash`).
 pub const DEFAULT_GEMINI_MODEL_ID: &str = "gemini-helium";
 /// Verified live Google AI Studio Decisions API model (`POST /v1beta/decisions`, 0 output tokens).
@@ -685,6 +685,236 @@ pub struct ProposalDraft {
     pub updated_at: DateTime<Utc>,
 }
 
+fn default_drafting_mode() -> ExecutionMode {
+    ExecutionMode::WebBridge
+}
+
+fn default_bridge_target() -> BridgeTarget {
+    BridgeTarget::Claude
+}
+
+fn default_gemini_model_id() -> String {
+    DEFAULT_GEMINI_MODEL_ID.to_string()
+}
+
+fn default_gemini_decision_model_id() -> String {
+    DEFAULT_GEMINI_DECISION_MODEL_ID.to_string()
+}
+
+fn default_gemini_temperature() -> Option<f64> {
+    GEMINI_DEFAULT_TEMPERATURE
+}
+
+fn default_gemini_max_output_tokens() -> Option<u32> {
+    Some(GEMINI_DEFAULT_MAX_OUTPUT_TOKENS)
+}
+
+/// Normalizes an optional Gemini temperature to `[0.0, 2.0]` (non-finite values become `None`).
+pub fn clamp_optional_gemini_temperature(temp: Option<f64>) -> Option<f64> {
+    temp.filter(|t| t.is_finite()).map(|t| t.clamp(0.0, 2.0))
+}
+
+/// Normalizes an optional Gemini `maxOutputTokens` value to `[16, 65_536]`.
+pub fn clamp_optional_gemini_max_output_tokens(tokens: Option<u32>) -> Option<u32> {
+    tokens.map(|m| m.clamp(16, 65_536))
+}
+
+/// Per-feature model execution config for Proposal Drafting (Composer, Propose, and auto-drafting).
+/// Credentials (API key, custom base URL, privacy confirmation, and bridge pairing) stay shared on [`AiSettings`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DraftingModelConfig {
+    #[serde(default = "default_drafting_mode")]
+    pub mode: ExecutionMode,
+    #[serde(default = "default_bridge_target")]
+    pub bridge_target: BridgeTarget,
+    #[serde(default = "default_gemini_model_id")]
+    pub gemini_model_id: String,
+    #[serde(default)]
+    pub thinking_level: ThinkingLevel,
+    #[serde(default = "default_gemini_temperature")]
+    pub temperature: Option<f64>,
+    #[serde(default = "default_gemini_max_output_tokens")]
+    pub max_output_tokens: Option<u32>,
+}
+
+impl Default for DraftingModelConfig {
+    fn default() -> Self {
+        Self {
+            mode: ExecutionMode::WebBridge,
+            bridge_target: BridgeTarget::Claude,
+            gemini_model_id: DEFAULT_GEMINI_MODEL_ID.to_string(),
+            thinking_level: ThinkingLevel::Low,
+            temperature: GEMINI_DEFAULT_TEMPERATURE,
+            max_output_tokens: Some(GEMINI_DEFAULT_MAX_OUTPUT_TOKENS),
+        }
+    }
+}
+
+impl DraftingModelConfig {
+    /// Normalizes legacy `ExecutionMode::Prefill` to `ExecutionMode::WebBridge`.
+    pub fn normalized_mode(&self) -> ExecutionMode {
+        match self.mode {
+            ExecutionMode::DirectApi => ExecutionMode::DirectApi,
+            ExecutionMode::WebBridge | ExecutionMode::Prefill => ExecutionMode::WebBridge,
+        }
+    }
+
+    pub fn effective_model_id(&self) -> &str {
+        let trimmed = self.gemini_model_id.trim();
+        if trimmed.is_empty() {
+            DEFAULT_GEMINI_MODEL_ID
+        } else {
+            trimmed
+        }
+    }
+
+    pub fn normalized(&self) -> Self {
+        Self {
+            mode: self.normalized_mode(),
+            bridge_target: self.bridge_target,
+            gemini_model_id: self.effective_model_id().to_string(),
+            thinking_level: self.thinking_level,
+            temperature: clamp_optional_gemini_temperature(self.temperature),
+            max_output_tokens: clamp_optional_gemini_max_output_tokens(self.max_output_tokens),
+        }
+    }
+}
+
+/// Per-feature model execution config for Offer Estimation (missing budget and delivery days).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EstimateModelConfig {
+    #[serde(default = "default_estimate_execution_mode")]
+    pub mode: EstimateExecutionMode,
+    #[serde(default = "default_bridge_target")]
+    pub bridge_target: BridgeTarget,
+    #[serde(default = "default_gemini_decision_model_id")]
+    pub decisions_model_id: String,
+    #[serde(default = "default_gemini_model_id")]
+    pub gemini_model_id: String,
+    #[serde(default)]
+    pub thinking_level: ThinkingLevel,
+    #[serde(default = "default_gemini_temperature")]
+    pub temperature: Option<f64>,
+    #[serde(default = "default_gemini_max_output_tokens")]
+    pub max_output_tokens: Option<u32>,
+}
+
+impl Default for EstimateModelConfig {
+    fn default() -> Self {
+        Self {
+            mode: EstimateExecutionMode::GeminiDecisions,
+            bridge_target: BridgeTarget::Claude,
+            decisions_model_id: DEFAULT_GEMINI_DECISION_MODEL_ID.to_string(),
+            gemini_model_id: DEFAULT_GEMINI_MODEL_ID.to_string(),
+            thinking_level: ThinkingLevel::Low,
+            temperature: GEMINI_DEFAULT_TEMPERATURE,
+            max_output_tokens: Some(GEMINI_DEFAULT_MAX_OUTPUT_TOKENS),
+        }
+    }
+}
+
+impl EstimateModelConfig {
+    pub fn effective_decisions_model_id(&self) -> &str {
+        let trimmed = self.decisions_model_id.trim();
+        if trimmed.is_empty() {
+            DEFAULT_GEMINI_DECISION_MODEL_ID
+        } else {
+            trimmed
+        }
+    }
+
+    pub fn effective_gemini_model_id(&self) -> &str {
+        let trimmed = self.gemini_model_id.trim();
+        if trimmed.is_empty() {
+            DEFAULT_GEMINI_MODEL_ID
+        } else {
+            trimmed
+        }
+    }
+
+    pub fn normalized(&self) -> Self {
+        Self {
+            mode: self.mode,
+            bridge_target: self.bridge_target,
+            decisions_model_id: self.effective_decisions_model_id().to_string(),
+            gemini_model_id: self.effective_gemini_model_id().to_string(),
+            thinking_level: self.thinking_level,
+            temperature: clamp_optional_gemini_temperature(self.temperature),
+            max_output_tokens: clamp_optional_gemini_max_output_tokens(self.max_output_tokens),
+        }
+    }
+}
+
+/// Schema-ready, disabled-by-default model execution config slot for Job Scoring refinement (#145).
+/// Zero runtime model calls are made from this slot.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ScoringModelConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_estimate_execution_mode")]
+    pub mode: EstimateExecutionMode,
+    #[serde(default = "default_bridge_target")]
+    pub bridge_target: BridgeTarget,
+    #[serde(default = "default_gemini_decision_model_id")]
+    pub decisions_model_id: String,
+    #[serde(default = "default_gemini_model_id")]
+    pub gemini_model_id: String,
+    #[serde(default)]
+    pub thinking_level: ThinkingLevel,
+    #[serde(default = "default_gemini_temperature")]
+    pub temperature: Option<f64>,
+    #[serde(default = "default_gemini_max_output_tokens")]
+    pub max_output_tokens: Option<u32>,
+}
+
+impl Default for ScoringModelConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            mode: EstimateExecutionMode::GeminiDecisions,
+            bridge_target: BridgeTarget::Claude,
+            decisions_model_id: DEFAULT_GEMINI_DECISION_MODEL_ID.to_string(),
+            gemini_model_id: DEFAULT_GEMINI_MODEL_ID.to_string(),
+            thinking_level: ThinkingLevel::Low,
+            temperature: GEMINI_DEFAULT_TEMPERATURE,
+            max_output_tokens: Some(GEMINI_DEFAULT_MAX_OUTPUT_TOKENS),
+        }
+    }
+}
+
+impl ScoringModelConfig {
+    pub fn effective_decisions_model_id(&self) -> &str {
+        let trimmed = self.decisions_model_id.trim();
+        if trimmed.is_empty() {
+            DEFAULT_GEMINI_DECISION_MODEL_ID
+        } else {
+            trimmed
+        }
+    }
+
+    pub fn effective_gemini_model_id(&self) -> &str {
+        let trimmed = self.gemini_model_id.trim();
+        if trimmed.is_empty() {
+            DEFAULT_GEMINI_MODEL_ID
+        } else {
+            trimmed
+        }
+    }
+
+    pub fn normalized(&self) -> Self {
+        Self {
+            enabled: false,
+            mode: self.mode,
+            bridge_target: self.bridge_target,
+            decisions_model_id: self.effective_decisions_model_id().to_string(),
+            gemini_model_id: self.effective_gemini_model_id().to_string(),
+            thinking_level: self.thinking_level,
+            temperature: clamp_optional_gemini_temperature(self.temperature),
+            max_output_tokens: clamp_optional_gemini_max_output_tokens(self.max_output_tokens),
+        }
+    }
+}
+
 /// Singleton drafting and bridge configuration persisted in `ai_settings` (zero secrets).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AiSettings {
@@ -712,6 +942,12 @@ pub struct AiSettings {
     pub default_include_style_examples: bool,
     #[serde(default = "default_close_cold_launched_tab")]
     pub close_cold_launched_tab: bool,
+    #[serde(default)]
+    pub drafting: DraftingModelConfig,
+    #[serde(default)]
+    pub estimates: EstimateModelConfig,
+    #[serde(default)]
+    pub scoring: ScoringModelConfig,
 }
 
 impl Default for AiSettings {
@@ -735,6 +971,9 @@ impl Default for AiSettings {
             proposal_post_prefill_delay_secs: DEFAULT_PROPOSAL_POST_PREFILL_DELAY_SECS,
             default_include_style_examples: false,
             close_cold_launched_tab: true,
+            drafting: DraftingModelConfig::default(),
+            estimates: EstimateModelConfig::default(),
+            scoring: ScoringModelConfig::default(),
         }
     }
 }
