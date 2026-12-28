@@ -1433,3 +1433,139 @@ async fn untrack_204_clears_sync_pending_in_flush_and_toggle_without_retrying() 
 
     srv_handle.abort();
 }
+
+#[tokio::test]
+async fn remote_detail_refresh_and_check_now_timeouts_exceed_moli_process_timeout() {
+    use axum::Json;
+    use axum::Router;
+    use axum::routing::{get, post};
+    use radar_core::{
+        DEFAULT_MOLI_PROCESS_TIMEOUT_SECS, DEFAULT_MOLI_READINESS_TIMEOUT_SECS, DetailFetchStatus,
+        ServerJob, TrackedCheckResponse, TrackedJob,
+    };
+    use radar_desktop::{REMOTE_MOLI_ACTION_TIMEOUT, ServerClient, SyncClientError};
+    use std::time::Duration as StdDuration;
+
+    // Static budget invariants: remote timeout must exceed server moli readiness & process timeouts.
+    assert!(
+        REMOTE_MOLI_ACTION_TIMEOUT > StdDuration::from_secs(DEFAULT_MOLI_READINESS_TIMEOUT_SECS),
+        "remote timeout {:?} must exceed moli readiness timeout ({}s)",
+        REMOTE_MOLI_ACTION_TIMEOUT,
+        DEFAULT_MOLI_READINESS_TIMEOUT_SECS
+    );
+    assert!(
+        REMOTE_MOLI_ACTION_TIMEOUT > StdDuration::from_secs(DEFAULT_MOLI_PROCESS_TIMEOUT_SECS),
+        "remote timeout {:?} must exceed moli process timeout ({}s)",
+        REMOTE_MOLI_ACTION_TIMEOUT,
+        DEFAULT_MOLI_PROCESS_TIMEOUT_SECS
+    );
+
+    // Runtime check: a client with a short default timeout (50ms) times out on /health (which has
+    // no per-request override), while refresh_job_detail and check_tracked_now both succeed past
+    // 150ms because their per-request `.timeout(REMOTE_MOLI_ACTION_TIMEOUT)` overrides the client
+    // default.
+    let now = Utc::now();
+    let sample = sample_job("slow-1", now);
+    let server_job = ServerJob {
+        seq_id: 1,
+        job: sample.clone(),
+        detail_status: DetailFetchStatus::Ready,
+        detail_fetched_at: Some(now),
+        detail_last_attempt_at: Some(now),
+        detail_error: None,
+    };
+    let tracked_resp = TrackedCheckResponse {
+        tracked: TrackedJob {
+            platform: Platform::Mostaql,
+            external_id: "slow-1".into(),
+            is_tracked: true,
+            tracking_state: TrackingState::Active,
+            stop_reason: None,
+            is_applied: false,
+            manual_retrack_on_closed: false,
+            next_poll_at: Some(now + Duration::minutes(5)),
+            last_poll_at: Some(now),
+            last_change_at: Some(now),
+            last_manual_check_at: Some(now),
+            consecutive_not_found: 0,
+            consecutive_poll_failures: 0,
+            ownership_epoch: 0,
+            client_updated_at: now,
+            first_seen_at: now,
+            latest_snapshot: Some(TrackedSnapshot::from_job(&sample)),
+            sync_pending: false,
+            has_unread_high_signal: false,
+        },
+        event: None,
+    };
+
+    let router = Router::new()
+        .route(
+            "/health",
+            get(|| async {
+                tokio::time::sleep(StdDuration::from_millis(150)).await;
+                Json(serde_json::json!({}))
+            }),
+        )
+        .route(
+            "/jobs/{platform}/{external_id}/refresh-detail",
+            post({
+                let job = server_job.clone();
+                move || {
+                    let job = job.clone();
+                    async move {
+                        tokio::time::sleep(StdDuration::from_millis(150)).await;
+                        Json(job)
+                    }
+                }
+            }),
+        )
+        .route(
+            "/tracked/{platform}/{external_id}/check",
+            post({
+                let resp = tracked_resp.clone();
+                move || {
+                    let resp = resp.clone();
+                    async move {
+                        tokio::time::sleep(StdDuration::from_millis(150)).await;
+                        Json(resp)
+                    }
+                }
+            }),
+        );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    let srv_handle = tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+
+    let short_default_client = wreq::Client::builder()
+        .no_proxy()
+        .timeout(StdDuration::from_millis(50))
+        .build()
+        .unwrap();
+    let client = ServerClient::with_client(short_default_client, &base_url);
+
+    // Control: default client timeout (50ms) fires on 150ms /health response.
+    let health_err = client
+        .fetch_health()
+        .await
+        .expect_err("expected default client timeout to fire on /health");
+    assert!(matches!(health_err, SyncClientError::Http(_)));
+
+    // Both moli-backed remote endpoints override the client default timeout and succeed at 150ms.
+    let refreshed = client
+        .refresh_job_detail(Platform::Mostaql, "slow-1")
+        .await
+        .expect("refresh_job_detail must override short client timeout");
+    assert_eq!(refreshed.job.external_id, "slow-1");
+
+    let checked = client
+        .check_tracked_now(Platform::Mostaql, "slow-1")
+        .await
+        .expect("check_tracked_now must override short client timeout");
+    assert_eq!(checked.tracked.external_id, "slow-1");
+
+    srv_handle.abort();
+}

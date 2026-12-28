@@ -56,4 +56,6 @@ pub use secrets::{
     BRIDGE_TOKEN_SLOT, GEMINI_API_KEY_SLOT, PROXY_CREDENTIALS_SLOT, SecretStore,
     generate_bridge_token,
 };
-pub use sync_client::{ServerClient, SyncClientError, validate_server_url};
+pub use sync_client::{
+    REMOTE_MOLI_ACTION_TIMEOUT, ServerClient, SyncClientError, validate_server_url,
+};

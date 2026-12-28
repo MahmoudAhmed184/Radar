@@ -1,8 +1,9 @@
 use futures_util::StreamExt;
 use radar_core::{
-    DeleteTrackedRequest, JobsPage, Platform, PlatformHealth, PlatformToggleRequest,
-    ScheduleUpdateRequest, ServerConfig, ServerHealthSnapshot, ServerJob, TrackedCheckResponse,
-    TrackedEventsResponse, TrackedJob, TrackedListResponse, UpsertTrackedRequest, WreqTransport,
+    DEFAULT_MOLI_PROCESS_TIMEOUT_SECS, DeleteTrackedRequest, JobsPage, Platform, PlatformHealth,
+    PlatformToggleRequest, ScheduleUpdateRequest, ServerConfig, ServerHealthSnapshot, ServerJob,
+    TrackedCheckResponse, TrackedEventsResponse, TrackedJob, TrackedListResponse,
+    UpsertTrackedRequest, WreqTransport,
 };
 use std::io::Write;
 use std::path::Path;
@@ -10,6 +11,15 @@ use std::time::Duration;
 use thiserror::Error;
 use url::Url;
 use wreq::Client;
+
+/// Per-request HTTP timeout for server-side actions that may invoke the `moli` headless browser
+/// fallback (`POST /jobs/.../refresh-detail` and `POST /tracked/.../check`).
+///
+/// Exceeds `DEFAULT_MOLI_PROCESS_TIMEOUT_SECS` (40s) with overhead for the initial HTTP attempt,
+/// HTML parsing, SQLite persistence, and Tailscale RTT so valid `moli` fallbacks do not trigger
+/// false client timeouts.
+pub const REMOTE_MOLI_ACTION_TIMEOUT: Duration =
+    Duration::from_secs(DEFAULT_MOLI_PROCESS_TIMEOUT_SECS + 15);
 
 /// Validates that a server base URL is an `http://` or `https://` URL with a host
 /// and no query string or fragment, returning the normalized string without a trailing slash.
@@ -144,7 +154,7 @@ impl ServerClient {
             platform.as_str(),
             external_id
         );
-        send_json(self.client.post(&url).timeout(Duration::from_secs(25))).await
+        send_json(self.client.post(&url).timeout(REMOTE_MOLI_ACTION_TIMEOUT)).await
     }
 
     pub async fn fetch_tracked(&self) -> Result<TrackedListResponse, SyncClientError> {
@@ -215,7 +225,7 @@ impl ServerClient {
             platform.as_str(),
             external_id
         );
-        send_json(self.client.post(&url).timeout(Duration::from_secs(25))).await
+        send_json(self.client.post(&url).timeout(REMOTE_MOLI_ACTION_TIMEOUT)).await
     }
 
     /// Streams a WAL-safe `VACUUM INTO` snapshot from `POST /backup/export` directly to `dest_path`
