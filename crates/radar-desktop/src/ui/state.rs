@@ -26,8 +26,9 @@ use radar_core::{
     AiSettings, ApplyAuditEntry, ApplyDecisionRecord, ApplyPolicy, AutoVacuumMode, BridgeTarget,
     BrowserFallback, BrowserFallbackConfig, BrowserFallbackEnvOverrides, BrowserFallbackStatus,
     CleanupPreview, CoverageWarning, DEFAULT_CLARIFYING_TEMPLATE_BODY,
-    DEFAULT_CLARIFYING_TEMPLATE_NAME, DEFAULT_CLEANUP_CUTOFF_DAYS, DEFAULT_GEMINI_MODEL_ID,
-    DEFAULT_MOLI_PATH, DEFAULT_MOLI_PROCESS_TIMEOUT_SECS, DEFAULT_MOLI_READINESS_TIMEOUT_SECS,
+    DEFAULT_CLARIFYING_TEMPLATE_NAME, DEFAULT_CLEANUP_CUTOFF_DAYS,
+    DEFAULT_GEMINI_DECISION_MODEL_ID, DEFAULT_GEMINI_MODEL_ID, DEFAULT_MOLI_PATH,
+    DEFAULT_MOLI_PROCESS_TIMEOUT_SECS, DEFAULT_MOLI_READINESS_TIMEOUT_SECS,
     DEFAULT_NOTIFICATION_BATCH_THRESHOLD, DEFAULT_PROPOSAL_AUTO_SYNC_INTERVAL_MINS,
     DEFAULT_PROPOSAL_POST_PREFILL_DELAY_SECS, DEFAULT_SHORT_TEMPLATE_BODY,
     DEFAULT_SHORT_TEMPLATE_NAME, DEFAULT_SYSTEM_PROMPT_NAME, DEFAULT_SYSTEM_PROMPT_TEXT,
@@ -418,41 +419,70 @@ impl PromptTemplateEditorState {
     }
 }
 
-/// Left-rail sections inside the modal Settings dialog.
+/// Left-rail sections inside the modal Settings dialog (16 feature-focused tabs, zero `&` in labels).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsTab {
+    // Ungrouped (top)
+    General,
     Appearance,
+    Inbox,
+    Analytics,
     Notifications,
+    // Models
+    Providers,
+    Bridge,
+    Drafting,
+    Estimates,
+    // Workflow
+    Scoring,
+    Prefill,
+    Applications,
+    // Monitoring
     Sources,
     Server,
-    Storage,
-    Connections,
-    Prompts,
-    Prefill,
+    Network,
+    // Ungrouped (bottom)
+    Maintenance,
 }
 
 impl SettingsTab {
-    pub const ALL: [SettingsTab; 8] = [
+    pub const ALL: [SettingsTab; 16] = [
+        SettingsTab::General,
         SettingsTab::Appearance,
+        SettingsTab::Inbox,
+        SettingsTab::Analytics,
         SettingsTab::Notifications,
+        SettingsTab::Providers,
+        SettingsTab::Bridge,
+        SettingsTab::Drafting,
+        SettingsTab::Estimates,
+        SettingsTab::Scoring,
+        SettingsTab::Prefill,
+        SettingsTab::Applications,
         SettingsTab::Sources,
         SettingsTab::Server,
-        SettingsTab::Storage,
-        SettingsTab::Connections,
-        SettingsTab::Prompts,
-        SettingsTab::Prefill,
+        SettingsTab::Network,
+        SettingsTab::Maintenance,
     ];
 
     pub fn label(self) -> &'static str {
         match self {
+            SettingsTab::General => "General",
             SettingsTab::Appearance => "Appearance",
+            SettingsTab::Inbox => "Inbox",
+            SettingsTab::Analytics => "Analytics",
             SettingsTab::Notifications => "Notifications",
+            SettingsTab::Providers => "Providers",
+            SettingsTab::Bridge => "Bridge",
+            SettingsTab::Drafting => "Drafting",
+            SettingsTab::Estimates => "Estimates",
+            SettingsTab::Scoring => "Scoring",
+            SettingsTab::Prefill => "Prefill",
+            SettingsTab::Applications => "Applications",
             SettingsTab::Sources => "Sources",
             SettingsTab::Server => "Server",
-            SettingsTab::Storage => "Storage",
-            SettingsTab::Connections => "Connections",
-            SettingsTab::Prompts => "Prompts",
-            SettingsTab::Prefill => "Prefill",
+            SettingsTab::Network => "Network",
+            SettingsTab::Maintenance => "Maintenance",
         }
     }
 
@@ -466,29 +496,51 @@ impl SettingsTab {
             return true;
         }
         let haystack = match self {
+            SettingsTab::General => {
+                "general launch login autostart startup minimized tray preferred browser custom executable path"
+            }
             SettingsTab::Appearance => {
-                "appearance theme auto light dark system preference launch login autostart startup minimized tray zoom scale dpi browser custom executable inbox auto-read read selection deferred arrival banner analytics timezone cairo utc"
+                "appearance theme auto light dark system preference zoom ui zoom scale dpi presets custom"
+            }
+            SettingsTab::Inbox => {
+                "inbox auto-read mark read selection deferred arrival banner buffer live incoming"
+            }
+            SettingsTab::Analytics => {
+                "analytics timezone utc+2 utc cairo africa/cairo dst saved time range readout reset 7d 30d 90d"
             }
             SettingsTab::Notifications => {
                 "notifications platform alerts mute mostaql khamsat nafezly kafiil desktop quiet hours silent window cairo test delivery tracked health warning coverage gap os popup sound tray badge unread dot batch threshold summary click action browser url low quality tier"
             }
+            SettingsTab::Providers => {
+                "providers gemini api key system keyring custom base url test connection privacy confirmation"
+            }
+            SettingsTab::Bridge => {
+                "bridge browser bridge websocket port 8788 pairing copy rotate token reset origin companion extension chrome web store firefox add-ons release zip auto-click generate close cold-launched tab"
+            }
+            SettingsTab::Drafting => {
+                "drafting proposal mode browser bridge gemini api target claude chatgpt model id thinking level temperature max output tokens include style examples past proposal examples count max style example characters prompt templates system prompts writing personas language tone experience portfolio restore defaults"
+            }
+            SettingsTab::Estimates => {
+                "estimates offer estimation mode gemini decisions api gemini-decision-2 fallback chat model id thinking level temperature max output tokens browser bridge target claude chatgpt price position extra delivery days example bid preview"
+            }
+            SettingsTab::Scoring => {
+                "scoring pause automatic apply draft thresholds high mid low score bands weights client trust fit budget client screening hiring rate account age new clients missing stats budget workload limits open in-progress conversations offers safety limits daily action limit cairo cooldown minimum bids remaining maximum active projects job preferences skills languages excluded keywords khamsat platform quotas quota_stale_hours staleness decision history audit refinement 145"
+            }
+            SettingsTab::Prefill => "prefill templates static plain-text default template category",
+            SettingsTab::Applications => {
+                "applications proposal auto-sync toggle interval min post-prefill sync delay sec"
+            }
             SettingsTab::Sources => {
-                "sources marketplaces platforms mostaql khamsat nafezly kafiil enabled disabled health status report"
+                "sources marketplaces platforms mostaql khamsat nafezly kafiil enabled disabled health status copy health report"
             }
             SettingsTab::Server => {
-                "server monitoring mode radar local tailscale endpoint pause schedule cairo window residential ip fallback headless browser moli timeout proxy network pac socks5 socks direct system custom bypass"
+                "server monitoring mode remote radar local tailscale endpoint 12h cairo scrape window pause resume local residential ip scrapers"
             }
-            SettingsTab::Storage => {
-                "storage sqlite wal keyring credential keychain secret store export import settings transfer desktop backup server backup cleanup history prune custom days auto-prune daily weekly tracked event retention"
+            SettingsTab::Network => {
+                "network headless browser fallback moli binary path timeout readiness process outbound proxy http https pac socks5 socks direct system custom bypass"
             }
-            SettingsTab::Connections => {
-                "connections default drafting mode gemini api key model tokens base url thinking level temperature test connection browser bridge websocket port 8788 claude chatgpt auto-click generate close cold-launched tab pairing token origin proposal auto-sync interval delay post-prefill"
-            }
-            SettingsTab::Prompts => {
-                "prompts prompt templates system prompts personas writing language tone experience portfolio restore defaults style examples include"
-            }
-            SettingsTab::Prefill => {
-                "prefill templates bid defaults price position extra delivery days scoring policy pause minimum score apply draft high mid low band threshold tier weight client trust fit budget static refined system prompt past proposal examples max example chars quota stale hours client screening hiring rate account age new clients missing stats budget workload limits open in-progress conversations offers safety limits daily action limit cairo cooldown minimum bids remaining maximum active projects job preferences skills languages excluded keywords khamsat mostaql bid quota decision history"
+            SettingsTab::Maintenance => {
+                "maintenance sqlite wal status auto vacuum system keyring credential keychain secret store settings transfer json export import desktop backup server backup cleanup window presets custom days automatic history prune schedule daily weekly tracked-event retention days job history cleanup"
             }
         };
         haystack.contains(&q)
@@ -843,17 +895,30 @@ pub struct AppState {
     pub pending_offer_ai_estimate: Option<i64>,
     pub gemini_key_configured: bool,
     pub gemini_key_input: TextEdit,
-    pub gemini_model_input: TextEdit,
     pub gemini_base_url_input: TextEdit,
     pub gemini_base_url_error: Option<String>,
-    pub gemini_temperature_enabled: bool,
-    pub gemini_temp_input: TextEdit,
-    pub gemini_max_tokens_input: TextEdit,
     pub gemini_test_status: Option<String>,
     pub gemini_testing: bool,
-    pub settings_default_mode_select: SelectState,
-    pub settings_estimate_mode_select: SelectState,
-    pub settings_thinking_select: SelectState,
+    // Per-feature model config inputs (Drafting, Estimates, disabled Scoring preview)
+    pub drafting_model_input: TextEdit,
+    pub drafting_temp_enabled: bool,
+    pub drafting_temp_input: TextEdit,
+    pub drafting_max_tokens_input: TextEdit,
+    pub drafting_mode_select: SelectState,
+    pub drafting_thinking_select: SelectState,
+    pub estimate_decisions_model_input: TextEdit,
+    pub estimate_model_input: TextEdit,
+    pub estimate_temp_enabled: bool,
+    pub estimate_temp_input: TextEdit,
+    pub estimate_max_tokens_input: TextEdit,
+    pub estimate_mode_select: SelectState,
+    pub estimate_thinking_select: SelectState,
+    pub scoring_decisions_model_input: TextEdit,
+    pub scoring_model_input: TextEdit,
+    pub scoring_temp_input: TextEdit,
+    pub scoring_max_tokens_input: TextEdit,
+    pub scoring_mode_select: SelectState,
+    pub scoring_thinking_select: SelectState,
     pub bridge_port_input: TextEdit,
     pub proposal_auto_sync_interval_input: TextEdit,
     pub proposal_post_prefill_delay_input: TextEdit,
@@ -1085,7 +1150,7 @@ impl AppState {
             theme_mode: ThemeMode::Auto,
             synced_color_scheme: None,
             settings_open: false,
-            settings_tab: SettingsTab::Appearance,
+            settings_tab: SettingsTab::General,
             settings_search_input: TextEdit::new(""),
             filter_form_open: false,
             filter_form_step: 0,
@@ -1213,17 +1278,29 @@ impl AppState {
             pending_offer_ai_estimate: None,
             gemini_key_configured: false,
             gemini_key_input: TextEdit::new("").secure(),
-            gemini_model_input: TextEdit::new(DEFAULT_GEMINI_MODEL_ID),
             gemini_base_url_input: TextEdit::new(""),
             gemini_base_url_error: None,
-            gemini_temperature_enabled: false,
-            gemini_temp_input: TextEdit::new(""),
-            gemini_max_tokens_input: TextEdit::new(GEMINI_DEFAULT_MAX_OUTPUT_TOKENS.to_string()),
             gemini_test_status: None,
             gemini_testing: false,
-            settings_default_mode_select: SelectState::default(),
-            settings_estimate_mode_select: SelectState::default(),
-            settings_thinking_select: SelectState::default(),
+            drafting_model_input: TextEdit::new(DEFAULT_GEMINI_MODEL_ID),
+            drafting_temp_enabled: false,
+            drafting_temp_input: TextEdit::new(""),
+            drafting_max_tokens_input: TextEdit::new(GEMINI_DEFAULT_MAX_OUTPUT_TOKENS.to_string()),
+            drafting_mode_select: SelectState::default(),
+            drafting_thinking_select: SelectState::default(),
+            estimate_decisions_model_input: TextEdit::new(DEFAULT_GEMINI_DECISION_MODEL_ID),
+            estimate_model_input: TextEdit::new(DEFAULT_GEMINI_MODEL_ID),
+            estimate_temp_enabled: false,
+            estimate_temp_input: TextEdit::new(""),
+            estimate_max_tokens_input: TextEdit::new(GEMINI_DEFAULT_MAX_OUTPUT_TOKENS.to_string()),
+            estimate_mode_select: SelectState::default(),
+            estimate_thinking_select: SelectState::default(),
+            scoring_decisions_model_input: TextEdit::new(DEFAULT_GEMINI_DECISION_MODEL_ID),
+            scoring_model_input: TextEdit::new(DEFAULT_GEMINI_MODEL_ID),
+            scoring_temp_input: TextEdit::new(""),
+            scoring_max_tokens_input: TextEdit::new(GEMINI_DEFAULT_MAX_OUTPUT_TOKENS.to_string()),
+            scoring_mode_select: SelectState::default(),
+            scoring_thinking_select: SelectState::default(),
             bridge_port_input: TextEdit::new("8788"),
             proposal_auto_sync_interval_input: TextEdit::new(
                 DEFAULT_PROPOSAL_AUTO_SYNC_INTERVAL_MINS.to_string(),

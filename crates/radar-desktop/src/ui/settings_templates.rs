@@ -95,10 +95,8 @@ impl DefaultTemplateEditorState {
     }
 }
 
-/// Settings -> Prefill pane (`#19`).
-/// Aggregates static Prefill templates, bid defaults, scoring policy, client screening,
-/// safety limits, job preferences, Mostaql bid quota, and decision history.
-pub fn pane(s: &AppState, k: &Kit, now_ms: i64, layer: &mut Vec<El>) -> El {
+/// Settings -> Prefill pane (`#19`): static plain-text Prefill templates only.
+pub fn pane(s: &AppState, k: &Kit) -> El {
     let rows: Vec<El> = if s.default_templates.is_empty() {
         vec![empty_state_card(
             "default-tpl-empty-state",
@@ -207,6 +205,29 @@ pub fn pane(s: &AppState, k: &Kit, now_ms: i64, layer: &mut Vec<El>) -> El {
             .collect()
     };
 
+    col()
+        .w_full()
+        .min_w(0.0)
+        .gap(8.0)
+        .child(section_header(
+            "Templates",
+            Some(
+                Button::new("New template")
+                    .icon(&ic::PLUS)
+                    .variant(ButtonVariant::Neutral)
+                    .control_size(ControlSize::Small)
+                    .on_press(|st: &mut AppState| st.open_new_default_template_editor())
+                    .build(k)
+                    .key("new-default-tpl-open-btn"),
+            ),
+            k,
+        ))
+        .child(group_card(k, rows))
+}
+
+/// Bid defaults section (Price position %, Extra delivery days, Example bid preview)
+/// rendered under Settings -> Estimates.
+pub(crate) fn bid_defaults_section(s: &AppState, k: &Kit) -> El {
     let live_example = format_pricing_example(
         &s.prefill_price_pct_input.text,
         &s.prefill_extra_days_input.text,
@@ -276,8 +297,10 @@ pub fn pane(s: &AppState, k: &Kit, now_ms: i64, layer: &mut Vec<El>) -> El {
         ],
     );
 
-    let pricing_section = col()
+    col()
+        .key("settings-bid-defaults-section")
         .w_full()
+        .min_w(0.0)
         .gap(8.0)
         .child(section_header(
             "Bid defaults",
@@ -288,38 +311,10 @@ pub fn pane(s: &AppState, k: &Kit, now_ms: i64, layer: &mut Vec<El>) -> El {
             ),
             k,
         ))
-        .child(pricing_card);
-
-    let mut stack = col()
-        .w_full()
-        .gap(18.0)
-        .child(
-            col()
-                .w_full()
-                .gap(8.0)
-                .child(section_header(
-                    "Templates",
-                    Some(
-                        Button::new("New template")
-                            .icon(&ic::PLUS)
-                            .variant(ButtonVariant::Neutral)
-                            .control_size(ControlSize::Small)
-                            .on_press(|st: &mut AppState| st.open_new_default_template_editor())
-                            .build(k)
-                            .key("new-default-tpl-open-btn"),
-                    ),
-                    k,
-                ))
-                .child(group_card(k, rows)),
-        )
-        .child(pricing_section);
-    for section in crate::ui::settings_ai::prefill_policy_sections(s, k, now_ms, layer) {
-        stack = stack.child(section);
-    }
-    stack
+        .child(pricing_card)
 }
 
-/// Writing personas CRUD section rendered under Settings -> Prompts (`#31`).
+/// Writing personas CRUD section rendered under Settings -> Drafting (`#31`).
 pub(crate) fn personas_section(s: &AppState, k: &Kit) -> El {
     let persona_rows: Vec<El> = if s.personas.is_empty() {
         vec![empty_state_card(

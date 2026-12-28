@@ -5,10 +5,10 @@ use crate::ui::theme::{
 };
 use chrono::{Duration, Utc};
 use radar_core::{
-    BidEstimateSource, DEFAULT_GEMINI_DECISION_MODEL_ID, DEFAULT_TEMPLATE_MAX_CHARS,
-    DeliveryEstimateConfidence, DeliveryEstimateInput, DeliveryEstimateSource, DraftStatus,
-    EstimateExecutionMode, ExecutionMode, GeminiErrorCategory, GeminiRequest,
-    HistoricalDurationKind, HistoricalDurationSample, HistoricalDurationStats, JobOfferEstimate,
+    BidEstimateSource, DEFAULT_TEMPLATE_MAX_CHARS, DeliveryEstimateConfidence,
+    DeliveryEstimateInput, DeliveryEstimateSource, DraftStatus, EstimateExecutionMode,
+    EstimateModelConfig, ExecutionMode, GeminiErrorCategory, GeminiRequest, HistoricalDurationKind,
+    HistoricalDurationSample, HistoricalDurationStats, JobOfferEstimate,
     MIN_HISTORICAL_DURATION_SAMPLES, MIN_OBSERVED_PRICE_SAMPLES, ObservedPlatformPriceSample,
     ObservedPlatformPriceStats, PREFILL_TTL_SECS, Platform, PrefillEstimate, PrefillFormLimits,
     PrefillRequest, ProjectStatus, ProjectType, ProposalOutcome, ProposalStatus,
@@ -899,7 +899,7 @@ impl AppState {
     }
 
     /// Entry point for on-demand AI offer estimation (reading pane toolbar Estimate icon and
-    /// Propose **Estimate** button, `#62`). Strictly on-demand, uses `ai_settings.estimate_execution_mode`,
+    /// Propose **Estimate** button, `#62`). Strictly on-demand, uses `ai_settings.estimates`,
     /// respects the Gemini Free Tier privacy confirmation, persists results per job in SQLite,
     /// and falls back safely offline without clobbering deterministic behavior.
     pub fn request_job_offer_ai_estimate(&mut self, job_id: i64) {
@@ -909,7 +909,7 @@ impl AppState {
         if !self.jobs.iter().any(|j| j.id == job_id) {
             return;
         }
-        let uses_gemini = self.ai_settings.estimate_execution_mode.uses_gemini_api();
+        let uses_gemini = self.ai_settings.estimates.mode.uses_gemini_api();
         if uses_gemini && !self.ai_settings.gemini_privacy_confirmed {
             self.pending_offer_ai_estimate = Some(job_id);
             self.gemini_privacy_dialog_open = true;
@@ -931,12 +931,13 @@ impl AppState {
             .map(|e| e.now_utc())
             .unwrap_or_else(Utc::now);
 
-        let mode = self.ai_settings.estimate_execution_mode;
+        let est_cfg = self.ai_settings.estimates.clone();
+        let mode = est_cfg.mode;
         if mode.uses_gemini_api() {
             let api_key = self.secrets.read_gemini_api_key().ok().flatten();
             let Some(api_key) = api_key.filter(|k| !k.trim().is_empty()) else {
                 self.push_toast(
-                    "Gemini API key is missing. Add it in Settings → Connections.",
+                    "Gemini API key is missing. Add it in Settings → Providers.",
                     None,
                 );
                 return;
@@ -964,9 +965,9 @@ impl AppState {
 
             if mode == EstimateExecutionMode::GeminiDecisions {
                 let dreq = build_offer_estimate_decision_request(
-                    api_key,
-                    DEFAULT_GEMINI_DECISION_MODEL_ID,
-                    base_url,
+                    api_key.clone(),
+                    est_cfg.effective_decisions_model_id(),
+                    base_url.clone(),
                     &scraped,
                     historical_stats.as_ref(),
                     observed_prices.as_ref(),
@@ -976,6 +977,26 @@ impl AppState {
                     let res = match create_gemini_decision(transport.as_ref(), &dreq).await {
                         Ok(resp) => {
                             parse_decision_offer_estimate(&resp, job_id, &scraped, form_limits, now)
+                        }
+                        Err(err)
+                            if matches!(
+                                err.category,
+                                GeminiErrorCategory::RateLimit | GeminiErrorCategory::Provider
+                            ) =>
+                        {
+                            run_direct_gemini_offer_estimate(
+                                transport.as_ref(),
+                                api_key,
+                                base_url,
+                                &est_cfg,
+                                job_id,
+                                &scraped,
+                                historical_stats.as_ref(),
+                                observed_prices.as_ref(),
+                                form_limits,
+                                now,
+                            )
+                            .await
                         }
                         Err(err) => Err(err.to_string()),
                     };
@@ -991,56 +1012,20 @@ impl AppState {
                 return;
             }
 
-            let prompt = build_offer_estimate_prompt(
-                &scraped,
-                historical_stats.as_ref(),
-                observed_prices.as_ref(),
-                form_limits,
-            );
-            let mut req = GeminiRequest::new(
-                api_key,
-                &self.ai_settings.gemini_model_id,
-                prompt.system,
-                prompt.user,
-            );
-            req.base_url = base_url;
-            req.thinking_level = Some(self.ai_settings.gemini_thinking_level);
-            req.temperature = self.ai_settings.gemini_temperature;
-            req.max_output_tokens = Some(
-                self.ai_settings
-                    .gemini_max_output_tokens
-                    .unwrap_or(2048)
-                    .clamp(512, 2048),
-            );
-            req.response_mime_type = Some("application/json".to_string());
-            req.response_schema = Some(offer_estimate_response_schema());
-            // Attempt Google Search grounding first so Gemini can check live comparable
-            // marketplace prices; if the key has 0 search quota (429) or the model/proxy rejects
-            // search+schema (400), fall back once to local-archive-grounded generation.
-            req.google_search_grounding = true;
-
             rt.spawn(async move {
-                let first_resp = generate_with_gemini(transport.as_ref(), &req).await;
-                let final_resp = match first_resp {
-                    Ok(resp) => Ok(resp),
-                    Err(err)
-                        if matches!(
-                            err.category,
-                            GeminiErrorCategory::RateLimit | GeminiErrorCategory::Provider
-                        ) =>
-                    {
-                        let mut fallback_req = req;
-                        fallback_req.google_search_grounding = false;
-                        generate_with_gemini(transport.as_ref(), &fallback_req).await
-                    }
-                    Err(err) => Err(err),
-                };
-                let res = match final_resp {
-                    Ok(resp) => {
-                        parse_ai_offer_estimate(&resp.output, job_id, &scraped, form_limits, now)
-                    }
-                    Err(err) => Err(err.to_string()),
-                };
+                let res = run_direct_gemini_offer_estimate(
+                    transport.as_ref(),
+                    api_key,
+                    base_url,
+                    &est_cfg,
+                    job_id,
+                    &scraped,
+                    historical_stats.as_ref(),
+                    observed_prices.as_ref(),
+                    form_limits,
+                    now,
+                )
+                .await;
                 *slot.lock().expect("offer estimate result mutex") =
                     Some(OfferEstimateAsyncResult {
                         job_id,
@@ -1063,13 +1048,13 @@ impl AppState {
         // Browser Web Bridge mode.
         if !self.ai_settings.bridge_enabled {
             self.push_toast(
-                "Browser bridge is disabled in Settings → Connections — keeping deterministic estimate.",
+                "Browser bridge is disabled in Settings → Bridge — keeping deterministic estimate.",
                 None,
             );
             return;
         }
 
-        let target = self.ai_settings.default_bridge_target;
+        let target = est_cfg.bridge_target;
         let auto_click = self.ai_settings.auto_click_generate;
         let req_id = format!("est-offer-{}", Utc::now().timestamp_millis());
 
@@ -1423,7 +1408,7 @@ impl AppState {
                 &req.proposal_text,
                 AutofillDispatchOutcome::Disconnected {
                     request_id: req.request_id.clone(),
-                    reason: "Browser bridge is disabled in Settings → Connections.".to_string(),
+                    reason: "Browser bridge is disabled in Settings → Bridge.".to_string(),
                 },
                 draft_id,
                 preserve_draft_on_failure,
@@ -1700,5 +1685,58 @@ impl AppState {
         } else {
             Some(norm)
         }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_direct_gemini_offer_estimate(
+    transport: &dyn radar_core::HttpTransport,
+    api_key: String,
+    base_url: Option<String>,
+    est_cfg: &EstimateModelConfig,
+    job_id: i64,
+    scraped: &ScrapedJob,
+    historical_stats: Option<&HistoricalDurationStats>,
+    observed_prices: Option<&ObservedPlatformPriceStats>,
+    form_limits: PrefillFormLimits,
+    now: chrono::DateTime<Utc>,
+) -> Result<JobOfferEstimate, String> {
+    let prompt =
+        build_offer_estimate_prompt(scraped, historical_stats, observed_prices, form_limits);
+    let mut req = GeminiRequest::new(
+        api_key,
+        est_cfg.effective_gemini_model_id(),
+        prompt.system,
+        prompt.user,
+    );
+    req.base_url = base_url;
+    req.thinking_level = Some(est_cfg.thinking_level);
+    req.temperature = est_cfg.temperature;
+    req.max_output_tokens = est_cfg.max_output_tokens;
+    req.response_mime_type = Some("application/json".to_string());
+    req.response_schema = Some(offer_estimate_response_schema());
+    // Attempt Google Search grounding first so Gemini can check live comparable
+    // marketplace prices; if the key has 0 search quota (429) or the model/proxy rejects
+    // search+schema (400), fall back once to local-archive-grounded generation.
+    req.google_search_grounding = true;
+
+    let first_resp = generate_with_gemini(transport, &req).await;
+    let final_resp = match first_resp {
+        Ok(resp) => Ok(resp),
+        Err(err)
+            if matches!(
+                err.category,
+                GeminiErrorCategory::RateLimit | GeminiErrorCategory::Provider
+            ) =>
+        {
+            let mut fallback_req = req;
+            fallback_req.google_search_grounding = false;
+            generate_with_gemini(transport, &fallback_req).await
+        }
+        Err(err) => Err(err),
+    };
+    match final_resp {
+        Ok(resp) => parse_ai_offer_estimate(&resp.output, job_id, scraped, form_limits, now),
+        Err(err) => Err(err.to_string()),
     }
 }

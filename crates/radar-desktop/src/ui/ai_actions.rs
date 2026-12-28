@@ -143,53 +143,84 @@ impl AppState {
             return;
         };
         if let Ok(settings) = engine.store.get_ai_settings() {
-            if !self.gemini_model_input.focused
-                && self.gemini_model_input.text != settings.gemini_model_id
-            {
-                self.gemini_model_input = TextEdit::new(&settings.gemini_model_id);
-            }
+            let sync_edit = |field: &mut TextEdit, next: &str| {
+                if !field.focused && field.text != next {
+                    *field = TextEdit::new(next);
+                }
+            };
             let next_base = settings.gemini_base_url.as_deref().unwrap_or("");
             if !self.gemini_base_url_input.focused && self.gemini_base_url_input.text != next_base {
                 self.gemini_base_url_input = TextEdit::new(next_base);
                 self.gemini_base_url_error = None;
             }
-            self.gemini_temperature_enabled = settings.gemini_temperature.is_some();
-            if !self.gemini_temp_input.focused {
-                let next_temp = settings
-                    .gemini_temperature
-                    .map(|t| format!("{t}"))
-                    .unwrap_or_default();
-                if self.gemini_temp_input.text != next_temp {
-                    self.gemini_temp_input = TextEdit::new(next_temp);
-                }
-            }
-            if !self.gemini_max_tokens_input.focused {
-                let next_max = settings
-                    .gemini_max_output_tokens
-                    .map(|m| m.to_string())
-                    .unwrap_or_default();
-                if self.gemini_max_tokens_input.text != next_max {
-                    self.gemini_max_tokens_input = TextEdit::new(next_max);
-                }
-            }
-            if !self.bridge_port_input.focused {
-                let next_port = settings.bridge_port.to_string();
-                if self.bridge_port_input.text != next_port {
-                    self.bridge_port_input = TextEdit::new(next_port);
-                }
-            }
-            if !self.proposal_auto_sync_interval_input.focused {
-                let next_interval = settings.proposal_auto_sync_interval_mins.to_string();
-                if self.proposal_auto_sync_interval_input.text != next_interval {
-                    self.proposal_auto_sync_interval_input = TextEdit::new(next_interval);
-                }
-            }
-            if !self.proposal_post_prefill_delay_input.focused {
-                let next_delay = settings.proposal_post_prefill_delay_secs.to_string();
-                if self.proposal_post_prefill_delay_input.text != next_delay {
-                    self.proposal_post_prefill_delay_input = TextEdit::new(next_delay);
-                }
-            }
+            // Drafting inputs
+            sync_edit(
+                &mut self.drafting_model_input,
+                &settings.drafting.gemini_model_id,
+            );
+            self.drafting_temp_enabled = settings.drafting.temperature.is_some();
+            let d_temp = settings
+                .drafting
+                .temperature
+                .map(|t| format!("{t}"))
+                .unwrap_or_default();
+            sync_edit(&mut self.drafting_temp_input, &d_temp);
+            let d_max = settings
+                .drafting
+                .max_output_tokens
+                .map(|m| m.to_string())
+                .unwrap_or_default();
+            sync_edit(&mut self.drafting_max_tokens_input, &d_max);
+            // Estimates inputs
+            sync_edit(
+                &mut self.estimate_decisions_model_input,
+                &settings.estimates.decisions_model_id,
+            );
+            sync_edit(
+                &mut self.estimate_model_input,
+                &settings.estimates.gemini_model_id,
+            );
+            self.estimate_temp_enabled = settings.estimates.temperature.is_some();
+            let e_temp = settings
+                .estimates
+                .temperature
+                .map(|t| format!("{t}"))
+                .unwrap_or_default();
+            sync_edit(&mut self.estimate_temp_input, &e_temp);
+            let e_max = settings
+                .estimates
+                .max_output_tokens
+                .map(|m| m.to_string())
+                .unwrap_or_default();
+            sync_edit(&mut self.estimate_max_tokens_input, &e_max);
+            // Scoring disabled preview inputs
+            sync_edit(
+                &mut self.scoring_decisions_model_input,
+                &settings.scoring.decisions_model_id,
+            );
+            sync_edit(
+                &mut self.scoring_model_input,
+                &settings.scoring.gemini_model_id,
+            );
+            let s_temp = settings
+                .scoring
+                .temperature
+                .map(|t| format!("{t}"))
+                .unwrap_or_default();
+            sync_edit(&mut self.scoring_temp_input, &s_temp);
+            let s_max = settings
+                .scoring
+                .max_output_tokens
+                .map(|m| m.to_string())
+                .unwrap_or_default();
+            sync_edit(&mut self.scoring_max_tokens_input, &s_max);
+            // Bridge & Applications inputs
+            let next_port = settings.bridge_port.to_string();
+            sync_edit(&mut self.bridge_port_input, &next_port);
+            let next_interval = settings.proposal_auto_sync_interval_mins.to_string();
+            sync_edit(&mut self.proposal_auto_sync_interval_input, &next_interval);
+            let next_delay = settings.proposal_post_prefill_delay_secs.to_string();
+            sync_edit(&mut self.proposal_post_prefill_delay_input, &next_delay);
             self.ai_settings = settings;
         }
         if let Ok(sps) = engine.store.list_system_prompts() {
@@ -284,7 +315,7 @@ impl AppState {
         let default_persona_id = self.default_persona_for_job(&job.job).map(|p| p.id.clone());
         let normalize_composer_mode = |draft_mode: Option<ExecutionMode>| match draft_mode
             .filter(|m| *m != ExecutionMode::Prefill)
-            .unwrap_or(self.ai_settings.default_execution_mode)
+            .unwrap_or_else(|| self.ai_settings.drafting.normalized_mode())
         {
             ExecutionMode::DirectApi => ExecutionMode::DirectApi,
             ExecutionMode::WebBridge | ExecutionMode::Prefill => ExecutionMode::WebBridge,
@@ -295,7 +326,7 @@ impl AppState {
                     .provider
                     .as_deref()
                     .and_then(|p| p.parse::<BridgeTarget>().ok())
-                    .unwrap_or(self.ai_settings.default_bridge_target);
+                    .unwrap_or(self.ai_settings.drafting.bridge_target);
                 let resolved_persona = d
                     .persona_id
                     .as_deref()
@@ -314,7 +345,7 @@ impl AppState {
             } else {
                 (
                     normalize_composer_mode(None),
-                    self.ai_settings.default_bridge_target,
+                    self.ai_settings.drafting.bridge_target,
                     default_sys,
                     default_tpl,
                     default_persona_id,
@@ -748,7 +779,7 @@ impl AppState {
         let now = Utc::now();
         let existing_id = comp.draft_id;
         let model_name = (comp.mode == ExecutionMode::DirectApi)
-            .then(|| self.ai_settings.gemini_model_id.clone());
+            .then(|| self.ai_settings.drafting.effective_model_id().to_string());
         let provider = match comp.mode {
             ExecutionMode::DirectApi => Some("gemini".to_string()),
             ExecutionMode::WebBridge => Some(comp.bridge_target.as_str().to_string()),
@@ -855,8 +886,8 @@ impl AppState {
             .or_else(|| self.default_persona());
         let persona_id = persona_snapshot.map(|p| p.id.clone());
         let persona_name = persona_snapshot.map(|p| p.name.clone());
-        let model_name =
-            (mode == ExecutionMode::DirectApi).then(|| self.ai_settings.gemini_model_id.clone());
+        let model_name = (mode == ExecutionMode::DirectApi)
+            .then(|| self.ai_settings.drafting.effective_model_id().to_string());
         let provider = match mode {
             ExecutionMode::DirectApi => Some("gemini".to_string()),
             ExecutionMode::WebBridge => Some(target.as_str().to_string()),
@@ -996,7 +1027,7 @@ impl AppState {
         let api_key = self.secrets.read_gemini_api_key().ok().flatten();
         let Some(api_key) = api_key.filter(|k| !k.trim().is_empty()) else {
             self.push_toast(
-                "Gemini API key is missing. Add it in Settings -> Connections.",
+                "Gemini API key is missing. Add it in Settings → Providers.",
                 None,
             );
             return;
@@ -1010,17 +1041,18 @@ impl AppState {
             return;
         };
         let draft_id = self.composer.as_ref().and_then(|c| c.draft_id).unwrap_or(0);
+        let drafting = &self.ai_settings.drafting;
         let mut req = GeminiRequest::new(
             api_key,
-            &self.ai_settings.gemini_model_id,
+            drafting.effective_model_id(),
             system_prompt,
             user_prompt,
         );
         req.base_url =
             radar_core::normalize_custom_base_url(self.ai_settings.gemini_base_url.as_deref());
-        req.thinking_level = Some(self.ai_settings.gemini_thinking_level);
-        req.temperature = self.ai_settings.gemini_temperature;
-        req.max_output_tokens = self.ai_settings.gemini_max_output_tokens;
+        req.thinking_level = Some(drafting.thinking_level);
+        req.temperature = drafting.temperature;
+        req.max_output_tokens = drafting.max_output_tokens;
         let meta = self.capture_in_flight_meta(mode, target);
         let seq = meta.seq;
         self.in_flight_ai = Some(meta);
@@ -1848,7 +1880,9 @@ impl AppState {
         self.push_toast("Gemini API key removed from system keyring", None);
     }
 
-    pub fn save_ai_settings_inputs(&mut self) {
+    // --- Settings -> Providers, Bridge, Drafting, Estimates, Applications actions ---
+
+    pub fn save_providers_settings(&mut self) {
         match validate_custom_base_url(&self.gemini_base_url_input.text) {
             Ok(normalized) => {
                 self.gemini_base_url_error = None;
@@ -1860,32 +1894,103 @@ impl AppState {
                 return;
             }
         }
-        let model = self.gemini_model_input.text.trim();
-        self.ai_settings.gemini_model_id = if model.is_empty() {
-            DEFAULT_GEMINI_MODEL_ID.to_string()
-        } else {
-            model.to_string()
-        };
-        if self.gemini_temperature_enabled {
-            if let Ok(t) = self.gemini_temp_input.text.trim().parse::<f64>() {
-                self.ai_settings.gemini_temperature = Some(t.clamp(0.0, 2.0));
-            } else if self.ai_settings.gemini_temperature.is_none() {
-                self.ai_settings.gemini_temperature = Some(0.4);
-            }
-        } else {
-            self.ai_settings.gemini_temperature = None;
+        if let Some(engine) = &self.engine
+            && let Err(err) = engine.store.update_ai_settings(&self.ai_settings)
+        {
+            self.push_toast(format!("Failed to save provider settings: {err}"), None);
+            return;
         }
-        let max_tok_raw = self.gemini_max_tokens_input.text.trim();
-        if max_tok_raw.is_empty() {
-            self.ai_settings.gemini_max_output_tokens = None;
-        } else if let Ok(mt) = max_tok_raw.parse::<u32>() {
-            self.ai_settings.gemini_max_output_tokens = Some(mt.clamp(16, 65_536));
-        }
+        self.push_toast("Provider settings saved", None);
+    }
+
+    pub fn save_bridge_settings(&mut self) {
         if let Ok(p) = self.bridge_port_input.text.trim().parse::<u16>()
             && p > 0
         {
             self.ai_settings.bridge_port = p;
         }
+        if let Some(engine) = &self.engine
+            && let Err(err) = engine.store.update_ai_settings(&self.ai_settings)
+        {
+            self.push_toast(format!("Failed to save bridge settings: {err}"), None);
+            return;
+        }
+        self.push_toast("Bridge settings saved", None);
+    }
+
+    pub fn save_drafting_model_settings(&mut self) {
+        let model = self.drafting_model_input.text.trim();
+        self.ai_settings.drafting.gemini_model_id = if model.is_empty() {
+            DEFAULT_GEMINI_MODEL_ID.to_string()
+        } else {
+            model.to_string()
+        };
+        if self.drafting_temp_enabled {
+            if let Ok(t) = self.drafting_temp_input.text.trim().parse::<f64>()
+                && t.is_finite()
+            {
+                self.ai_settings.drafting.temperature = Some(t.clamp(0.0, 2.0));
+            } else if self.ai_settings.drafting.temperature.is_none() {
+                self.ai_settings.drafting.temperature = Some(0.4);
+            }
+        } else {
+            self.ai_settings.drafting.temperature = None;
+        }
+        let max_tok_raw = self.drafting_max_tokens_input.text.trim();
+        if max_tok_raw.is_empty() {
+            self.ai_settings.drafting.max_output_tokens = None;
+        } else if let Ok(mt) = max_tok_raw.parse::<u32>() {
+            self.ai_settings.drafting.max_output_tokens = Some(mt.clamp(16, 65_536));
+        }
+        if let Some(engine) = &self.engine
+            && let Err(err) = engine.store.update_ai_settings(&self.ai_settings)
+        {
+            self.push_toast(format!("Failed to save drafting settings: {err}"), None);
+            return;
+        }
+        self.push_toast("Drafting settings saved", None);
+    }
+
+    pub fn save_estimate_model_settings(&mut self) {
+        let d_model = self.estimate_decisions_model_input.text.trim();
+        self.ai_settings.estimates.decisions_model_id = if d_model.is_empty() {
+            radar_core::DEFAULT_GEMINI_DECISION_MODEL_ID.to_string()
+        } else {
+            d_model.to_string()
+        };
+        let model = self.estimate_model_input.text.trim();
+        self.ai_settings.estimates.gemini_model_id = if model.is_empty() {
+            DEFAULT_GEMINI_MODEL_ID.to_string()
+        } else {
+            model.to_string()
+        };
+        if self.estimate_temp_enabled {
+            if let Ok(t) = self.estimate_temp_input.text.trim().parse::<f64>()
+                && t.is_finite()
+            {
+                self.ai_settings.estimates.temperature = Some(t.clamp(0.0, 2.0));
+            } else if self.ai_settings.estimates.temperature.is_none() {
+                self.ai_settings.estimates.temperature = Some(0.4);
+            }
+        } else {
+            self.ai_settings.estimates.temperature = None;
+        }
+        let max_tok_raw = self.estimate_max_tokens_input.text.trim();
+        if max_tok_raw.is_empty() {
+            self.ai_settings.estimates.max_output_tokens = None;
+        } else if let Ok(mt) = max_tok_raw.parse::<u32>() {
+            self.ai_settings.estimates.max_output_tokens = Some(mt.clamp(16, 65_536));
+        }
+        if let Some(engine) = &self.engine
+            && let Err(err) = engine.store.update_ai_settings(&self.ai_settings)
+        {
+            self.push_toast(format!("Failed to save estimate settings: {err}"), None);
+            return;
+        }
+        self.push_toast("Estimate settings saved", None);
+    }
+
+    pub fn save_application_sync_settings(&mut self) {
         let interval_mins = match self
             .proposal_auto_sync_interval_input
             .text
@@ -1930,13 +2035,17 @@ impl AppState {
         if let Some(engine) = &self.engine
             && let Err(err) = engine.store.update_ai_settings(&self.ai_settings)
         {
-            self.push_toast(format!("Failed to save connection settings: {err}"), None);
+            self.push_toast(format!("Failed to save sync settings: {err}"), None);
             return;
         }
         if let Some(tx) = &self.proposal_sync_trigger {
             let _ = tx.send(crate::proposal_sync::ProposalSyncTrigger::SettingsChanged);
         }
-        self.push_toast("Connection settings saved", None);
+        self.push_toast("Application sync settings saved", None);
+    }
+
+    pub fn open_gemini_privacy_dialog(&mut self) {
+        self.gemini_privacy_dialog_open = true;
     }
 
     /// Toggles background proposal auto-sync independently of `bridge_enabled` and wakes the
@@ -2025,10 +2134,10 @@ impl AppState {
             self.gemini_test_status = Some("Unavailable in preview mode".into());
             return;
         };
-        let model_id = if self.gemini_model_input.text.trim().is_empty() {
-            DEFAULT_GEMINI_MODEL_ID.to_string()
+        let model_id = if self.drafting_model_input.text.trim().is_empty() {
+            self.ai_settings.drafting.effective_model_id().to_string()
         } else {
-            self.gemini_model_input.text.trim().to_string()
+            self.drafting_model_input.text.trim().to_string()
         };
         let base_url = match validate_custom_base_url(&self.gemini_base_url_input.text) {
             Ok(url) => url,

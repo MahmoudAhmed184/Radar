@@ -200,7 +200,7 @@ pub fn handle_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
             return true;
         }
         Key::Command(',') => {
-            s.open_settings(SettingsTab::Appearance);
+            s.open_settings(SettingsTab::General);
             return true;
         }
         Key::Command('n') => {
@@ -334,7 +334,7 @@ fn build_command_palette(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
             keys: &[],
             action: |st| {
                 st.cmd_palette_open = false;
-                st.open_settings(SettingsTab::Prompts);
+                st.open_settings(SettingsTab::Drafting);
             },
         },
         CmdEntry {
@@ -342,7 +342,7 @@ fn build_command_palette(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
             label: "Open settings",
             glyph: &ic::SETTINGS_GEAR,
             keys: SHORTCUT_CMD_COMMA,
-            action: |st| st.open_settings(SettingsTab::Appearance),
+            action: |st| st.open_settings(SettingsTab::General),
         },
         CmdEntry {
             key: "cmd-go-inbox",
@@ -954,7 +954,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
                 .control_size(ControlSize::Regular)
                 .label("Settings")
                 .help("Settings")
-                .on_press(|st: &mut AppState| st.open_settings(SettingsTab::Appearance))
+                .on_press(|st: &mut AppState| st.open_settings(SettingsTab::General))
                 .build(k)
                 .key("btn-settings"),
         )
@@ -1171,15 +1171,15 @@ mod tests {
     #[test]
     fn settings_search_haystacks_are_os_neutral_and_discover_autostart() {
         assert!(SettingsTab::Appearance.matches_search("system preference"));
-        assert!(SettingsTab::Appearance.matches_search("autostart"));
-        assert!(SettingsTab::Appearance.matches_search("launch"));
-        assert!(!SettingsTab::Appearance.matches_search("kde"));
-        assert!(!SettingsTab::Appearance.matches_search("plasma"));
+        assert!(SettingsTab::General.matches_search("autostart"));
+        assert!(SettingsTab::General.matches_search("launch"));
+        assert!(!SettingsTab::General.matches_search("kde"));
+        assert!(!SettingsTab::General.matches_search("plasma"));
 
-        assert!(SettingsTab::Storage.matches_search("keyring"));
-        assert!(SettingsTab::Storage.matches_search("credential"));
-        assert!(SettingsTab::Storage.matches_search("keychain"));
-        assert!(!SettingsTab::Storage.matches_search("kwallet"));
+        assert!(SettingsTab::Maintenance.matches_search("keyring"));
+        assert!(SettingsTab::Maintenance.matches_search("credential"));
+        assert!(SettingsTab::Maintenance.matches_search("keychain"));
+        assert!(!SettingsTab::Maintenance.matches_search("kwallet"));
     }
 
     #[test]

@@ -102,7 +102,7 @@ const LINUX_BROWSER_CANDIDATES: &[&str] = &[
     "microsoft-edge",
 ];
 
-/// OS-appropriate browser presets shown in **Settings → Appearance** (#95).
+/// OS-appropriate browser presets shown in **Settings → General** (#95).
 /// Empty string `""` means auto-detect via the OS probe list.
 pub const fn browser_presets() -> &'static [(&'static str, &'static str)] {
     #[cfg(target_os = "linux")]

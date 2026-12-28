@@ -873,12 +873,12 @@ async fn draft_proposal_for_job_inner(
     );
 
     let req = DraftLlmRequest {
-        model_id: ai_cfg.gemini_model_id.clone(),
+        model_id: ai_cfg.drafting.effective_model_id().to_string(),
         system_prompt: sys_instr,
         user_prompt: user_prompt.clone(),
-        thinking_level: ai_cfg.gemini_thinking_level,
-        temperature: ai_cfg.gemini_temperature,
-        max_output_tokens: ai_cfg.gemini_max_output_tokens,
+        thinking_level: ai_cfg.drafting.thinking_level,
+        temperature: ai_cfg.drafting.temperature,
+        max_output_tokens: ai_cfg.drafting.max_output_tokens,
     };
 
     let draft_text = llm.draft_proposal(&req).await.map_err(|e| e.to_string())?;

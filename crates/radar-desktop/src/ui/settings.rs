@@ -7,10 +7,10 @@ use crate::ui::theme::{
     success_color, theme_mode_to_color_scheme, warning_color,
 };
 use radar_core::{
-    AnalyticsTimezone, BrowserFallbackStatus, HISTORY_CLEANUP_PRESETS, HealthStatus,
-    HistoryAutoPruneSchedule, MOLI_INSTALL_CMD_WINDOWS, MonitoringMode, NotificationClickAction,
-    Platform, PlatformHealth, ProxyMode, SettingsImportMode, ThemeMode, UI_ZOOM_PRESETS,
-    is_within_cairo_window,
+    AnalyticsTimeRange, AnalyticsTimezone, BrowserFallbackStatus, HISTORY_CLEANUP_PRESETS,
+    HealthStatus, HistoryAutoPruneSchedule, MOLI_INSTALL_CMD_WINDOWS, MonitoringMode,
+    NotificationClickAction, Platform, PlatformHealth, ProxyMode, SettingsImportMode, ThemeMode,
+    UI_ZOOM_PRESETS, is_within_cairo_window,
 };
 use rune::{El, ScrollSpec, TextEdit, Tx, col, el, icon, row, spacer, text};
 use rune_kit::{
@@ -264,18 +264,148 @@ fn any_source_issue(s: &AppState) -> Option<HealthStatus> {
 
 fn tab_icon(tab: SettingsTab) -> &'static rune::Icon {
     match tab {
+        SettingsTab::General => &ic::SETTINGS_GEAR,
         SettingsTab::Appearance => &ic::APPEARANCE,
+        SettingsTab::Inbox => &ic::BULLET_LIST,
+        SettingsTab::Analytics => &ic::WINDOW_ANALYTICS,
         SettingsTab::Notifications => &ic::NOTIFICATIONS,
+        SettingsTab::Providers => &ic::PROVIDERS,
+        SettingsTab::Bridge => &ic::LINK,
+        SettingsTab::Drafting => &ic::EDIT,
+        SettingsTab::Estimates => &ic::SLIDERS,
+        SettingsTab::Scoring => &ic::STATUS,
+        SettingsTab::Prefill => &ic::FILE_DOCUMENT,
+        SettingsTab::Applications => &ic::OUTLINE_LIST_CHANGELOG,
         SettingsTab::Sources => &ic::GLOBE,
         SettingsTab::Server => &ic::SERVER,
-        SettingsTab::Storage => &ic::LOCK,
-        SettingsTab::Connections => &ic::LINK,
-        SettingsTab::Prompts => &ic::PROMPT,
-        SettingsTab::Prefill => &ic::FILE_DOCUMENT,
+        SettingsTab::Network => &ic::OUTLINE_GLOBE,
+        SettingsTab::Maintenance => &ic::ARCHIVE,
     }
 }
 
-fn appearance_pane(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
+fn general_pane(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
+    let autostart_desc = match s.autostart_status {
+        AutostartStatus::Enabled(backend) => format!(
+            "Start minimized to the system tray when you sign in ({})",
+            backend.display_label()
+        ),
+        AutostartStatus::RequiresApproval(backend) => format!(
+            "Registered in {} — enable Radar in your system startup settings",
+            backend.display_label()
+        ),
+        AutostartStatus::Disabled => {
+            "Start minimized to the system tray when you sign in".to_string()
+        }
+    };
+    let autostart_switch = Switch::new(s.autostart_status.is_enabled())
+        .key("settings-autostart-toggle")
+        .label("Launch at login")
+        .hide_label()
+        .disabled(s.autostart_busy)
+        .on_toggle(|st: &mut AppState| st.toggle_autostart())
+        .build(k);
+
+    let start_min_switch = Switch::new(s.start_minimized)
+        .key("settings-start-minimized-toggle")
+        .label("Start minimized to tray")
+        .hide_label()
+        .on_toggle(|st: &mut AppState| st.toggle_start_minimized())
+        .build(k);
+
+    let presets = crate::actions::browser_presets();
+    let mut browser_opts: Vec<SelectOption> = presets
+        .iter()
+        .map(|(val, label)| SelectOption::new(if val.is_empty() { "auto" } else { *val }, *label))
+        .collect();
+    browser_opts.push(SelectOption::new("custom", "Custom path…"));
+    let current_browser_opt = if s.preferred_browser.trim().is_empty() {
+        "auto"
+    } else if presets
+        .iter()
+        .any(|(val, _)| !val.is_empty() && *val == s.preferred_browser.trim())
+    {
+        s.preferred_browser.trim()
+    } else {
+        "custom"
+    };
+    let browser_select = Select::options("settings-preferred-browser-select", browser_opts)
+        .label("Preferred browser")
+        .appearance(SelectAppearance::Field)
+        .control_size(ControlSize::Regular)
+        .width(152.0)
+        .current(Some(current_browser_opt))
+        .open_state(&s.preferred_browser_select, |st: &mut AppState| {
+            &mut st.preferred_browser_select
+        })
+        .on_choose(|st: &mut AppState, id, _: &mut Tx| match id {
+            "auto" => st.set_preferred_browser(""),
+            "custom" => {
+                if st.preferred_browser_custom_input.text.trim().is_empty() {
+                    st.preferred_browser_custom_input = TextEdit::new(&st.preferred_browser);
+                }
+            }
+            other => st.set_preferred_browser(other),
+        })
+        .build(k, layer);
+    let browser_controls = row()
+        .w_full()
+        .min_w(0.0)
+        .gap(6.0)
+        .center_y()
+        .flex_wrap()
+        .child(browser_select)
+        .child(
+            TextInput::new(&s.preferred_browser_custom_input)
+                .label("Custom browser executable or path")
+                .placeholder("Custom path")
+                .width(Some(160.0))
+                .on_edit(|st: &mut AppState| &mut st.preferred_browser_custom_input)
+                .on_submit(|st: &mut AppState, _| st.save_custom_preferred_browser())
+                .build(k)
+                .key("settings-preferred-browser-input"),
+        )
+        .child(
+            Button::new("Save")
+                .variant(ButtonVariant::Neutral)
+                .control_size(ControlSize::Regular)
+                .on_press(|st: &mut AppState| st.save_custom_preferred_browser())
+                .build(k)
+                .key("settings-preferred-browser-save-btn"),
+        );
+
+    col()
+        .w_full()
+        .min_w(0.0)
+        .gap(12.0)
+        .child(section_header("Startup and browser", None, k))
+        .child(group_card(
+            k,
+            vec![
+                setting_row(
+                    "Launch at login",
+                    Some(&autostart_desc),
+                    autostart_switch,
+                    k,
+                ),
+                setting_row(
+                    "Start minimized",
+                    Some("Launch directly to the system tray on startup (applies on next launch)"),
+                    start_min_switch,
+                    k,
+                ),
+                stacked_setting_row(
+                    "Preferred browser",
+                    Some(
+                        "Overrides the default browser probe order when cold-launching Radar Companion (machine-local)",
+                    ),
+                    browser_controls,
+                    k,
+                ),
+            ],
+        ))
+}
+
+fn appearance_pane(s: &AppState, k: &Kit) -> El {
     let theme_pill_k = pill_kit(k, 28.0, 14.0);
     let theme_seg = SegmentedControl::new(&["Auto", "Light", "Dark"], Some(s.theme_mode.index()))
         .key("settings-theme-seg")
@@ -345,94 +475,35 @@ fn appearance_pane(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
             ),
     );
 
-    let autostart_desc = match s.autostart_status {
-        AutostartStatus::Enabled(backend) => format!(
-            "Start minimized to the system tray when you sign in ({})",
-            backend.display_label()
-        ),
-        AutostartStatus::RequiresApproval(backend) => format!(
-            "Registered in {} — enable Radar in your system startup settings",
-            backend.display_label()
-        ),
-        AutostartStatus::Disabled => {
-            "Start minimized to the system tray when you sign in".to_string()
-        }
-    };
-    let autostart_switch = Switch::new(s.autostart_status.is_enabled())
-        .key("settings-autostart-toggle")
-        .label("Launch at login")
-        .hide_label()
-        .disabled(s.autostart_busy)
-        .on_toggle(|st: &mut AppState| st.toggle_autostart())
-        .build(k);
-
-    let start_min_switch = Switch::new(s.start_minimized)
-        .key("settings-start-minimized-toggle")
-        .label("Start minimized to tray")
-        .hide_label()
-        .on_toggle(|st: &mut AppState| st.toggle_start_minimized())
-        .build(k);
-
-    let presets = crate::actions::browser_presets();
-    let mut browser_opts: Vec<SelectOption> = presets
-        .iter()
-        .map(|(val, label)| SelectOption::new(if val.is_empty() { "auto" } else { *val }, *label))
-        .collect();
-    browser_opts.push(SelectOption::new("custom", "Custom path…"));
-    let current_browser_opt = if s.preferred_browser.trim().is_empty() {
-        "auto"
-    } else if presets
-        .iter()
-        .any(|(val, _)| !val.is_empty() && *val == s.preferred_browser.trim())
-    {
-        s.preferred_browser.trim()
-    } else {
-        "custom"
-    };
-    let browser_select = Select::options("settings-preferred-browser-select", browser_opts)
-        .label("Preferred browser")
-        .appearance(SelectAppearance::Field)
-        .control_size(ControlSize::Regular)
-        .width(152.0)
-        .current(Some(current_browser_opt))
-        .open_state(&s.preferred_browser_select, |st: &mut AppState| {
-            &mut st.preferred_browser_select
-        })
-        .on_choose(|st: &mut AppState, id, _: &mut Tx| match id {
-            "auto" => st.set_preferred_browser(""),
-            "custom" => {
-                if st.preferred_browser_custom_input.text.trim().is_empty() {
-                    st.preferred_browser_custom_input = TextEdit::new(&st.preferred_browser);
-                }
-            }
-            other => st.set_preferred_browser(other),
-        })
-        .build(k, layer);
-    let browser_controls = row()
+    col()
         .w_full()
         .min_w(0.0)
-        .gap(6.0)
-        .center_y()
-        .child(browser_select)
-        .child(
-            TextInput::new(&s.preferred_browser_custom_input)
-                .label("Custom browser executable or path")
-                .placeholder("Custom path")
-                .width(Some(140.0))
-                .on_edit(|st: &mut AppState| &mut st.preferred_browser_custom_input)
-                .on_submit(|st: &mut AppState, _| st.save_custom_preferred_browser())
-                .build(k)
-                .key("settings-preferred-browser-input"),
-        )
-        .child(
-            Button::new("Save")
-                .variant(ButtonVariant::Neutral)
-                .control_size(ControlSize::Regular)
-                .on_press(|st: &mut AppState| st.save_custom_preferred_browser())
-                .build(k)
-                .key("settings-preferred-browser-save-btn"),
-        );
+        .gap(12.0)
+        .child(section_header("Interface", None, k))
+        .child(group_card(
+            k,
+            vec![
+                setting_row(
+                    "Theme",
+                    Some("Defaults to Auto following system preference"),
+                    theme_seg,
+                    k,
+                ),
+                stacked_setting_row(
+                    "UI zoom",
+                    Some(
+                        s.ui_zoom_error
+                            .as_deref()
+                            .unwrap_or("Scale interface from 0.75× to 2.00× (default 1.25×, live)"),
+                    ),
+                    zoom_controls,
+                    k,
+                ),
+            ],
+        ))
+}
 
+fn inbox_pane(s: &AppState, k: &Kit) -> El {
     let auto_read_switch = Switch::new(s.inbox_auto_mark_read)
         .key("settings-inbox-auto-read-toggle")
         .label("Mark jobs read on selection")
@@ -447,6 +518,34 @@ fn appearance_pane(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
         .on_toggle(|st: &mut AppState| st.toggle_inbox_show_deferred_banner())
         .build(k);
 
+    col()
+        .w_full()
+        .min_w(0.0)
+        .gap(12.0)
+        .child(section_header("Reading behavior", None, k))
+        .child(group_card(
+            k,
+            vec![
+                setting_row(
+                    "Auto-read on selection",
+                    Some("Mark unread Inbox jobs as read immediately when clicked or selected"),
+                    auto_read_switch,
+                    k,
+                ),
+                setting_row(
+                    "Deferred arrival banner",
+                    Some(
+                        "Buffer live incoming jobs behind the banner while scrolling, editing, or viewing modals",
+                    ),
+                    deferred_banner_switch,
+                    k,
+                ),
+            ],
+        ))
+}
+
+fn analytics_pane(s: &AppState, k: &Kit) -> El {
+    let theme_pill_k = pill_kit(k, 28.0, 14.0);
     let tz_seg = SegmentedControl::new(
         &["UTC+2 (fixed)", "Africa/Cairo (DST)"],
         Some(s.analytics_timezone.index()),
@@ -461,94 +560,58 @@ fn appearance_pane(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
     })
     .build(theme_pill_k);
 
-    let general_card = group_card(
-        k,
-        vec![
-            setting_row(
-                "Theme",
-                Some("Defaults to Auto following system preference"),
-                theme_seg,
-                k,
-            ),
-            stacked_setting_row(
-                "UI zoom",
-                Some(
-                    s.ui_zoom_error
-                        .as_deref()
-                        .unwrap_or("Scale interface from 0.75× to 2.00× (default 1.25×, live)"),
-                ),
-                zoom_controls,
-                k,
-            ),
-            setting_row(
-                "Launch at login",
-                Some(&autostart_desc),
-                autostart_switch,
-                k,
-            ),
-            setting_row(
-                "Start minimized",
-                Some("Launch directly to the system tray on startup (applies on next launch)"),
-                start_min_switch,
-                k,
-            ),
-            stacked_setting_row(
-                "Preferred browser",
-                Some(
-                    "Overrides the default browser probe order when cold-launching Radar Companion (machine-local)",
-                ),
-                browser_controls,
-                k,
-            ),
-        ],
-    );
-
-    let inbox_analytics_card = group_card(
-        k,
-        vec![
-            setting_row(
-                "Auto-read on selection",
-                Some("Mark unread Inbox jobs as read immediately when clicked or selected"),
-                auto_read_switch,
-                k,
-            ),
-            setting_row(
-                "Deferred arrival banner",
-                Some(
-                    "Buffer live incoming jobs behind the banner while scrolling, editing, or viewing modals",
-                ),
-                deferred_banner_switch,
-                k,
-            ),
-            setting_row(
-                "Analytics timezone",
-                Some("Fixed UTC+2 keeps daily buckets uniform; Africa/Cairo follows Egypt DST"),
-                tz_seg,
-                k,
-            ),
-        ],
-    );
+    let range_label = match s.analytics.time_range {
+        AnalyticsTimeRange::Days7 => "Last 7 days",
+        AnalyticsTimeRange::Days30 => "Last 30 days (default)",
+        AnalyticsTimeRange::Days90 => "Last 90 days",
+        AnalyticsTimeRange::All => "All time",
+    };
+    let is_default_range = s.analytics.time_range == AnalyticsTimeRange::Days30;
+    let range_trailing = row()
+        .gap(8.0)
+        .center_y()
+        .child(
+            Badge::new(range_label)
+                .variant(BadgeVariant::Neutral)
+                .build(k)
+                .key("settings-analytics-range-badge"),
+        )
+        .child(
+            Button::new("Reset to 30 days")
+                .variant(ButtonVariant::Neutral)
+                .control_size(ControlSize::Small)
+                .disabled(is_default_range)
+                .on_press(|st: &mut AppState| {
+                    st.set_analytics_time_range(AnalyticsTimeRange::Days30);
+                })
+                .build(k)
+                .key("settings-analytics-range-reset-btn"),
+        );
 
     col()
         .w_full()
         .min_w(0.0)
-        .gap(20.0)
-        .child(
-            col()
-                .w_full()
-                .min_w(0.0)
-                .gap(12.0)
-                .child(section_header("Interface & startup", None, k))
-                .child(general_card),
-        )
-        .child(
-            col()
-                .w_full()
-                .min_w(0.0)
-                .gap(12.0)
-                .child(section_header("Inbox & analytics", None, k))
-                .child(inbox_analytics_card),
-        )
+        .gap(12.0)
+        .child(section_header("Charts and history", None, k))
+        .child(group_card(
+            k,
+            vec![
+                setting_row(
+                    "Timezone",
+                    Some("Fixed UTC+2 keeps daily buckets uniform; Africa/Cairo follows Egypt DST"),
+                    tz_seg,
+                    k,
+                ),
+                setting_row(
+                    "Saved time range",
+                    Some(
+                        "Remembered across launches and synced when you switch windows in Analytics",
+                    ),
+                    range_trailing,
+                    k,
+                ),
+            ],
+        ))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -952,18 +1015,21 @@ fn server_pane(s: &AppState, k: &Kit) -> El {
     match s.monitoring_mode {
         MonitoringMode::Radar => {
             stack = stack.child(radar_server_section(s, k).key("radar-server-section"));
-            if s.local_scrapers.iter().any(|e| e.enabled) {
-                stack = stack.child(browser_fallback_card(s, k));
-            }
         }
         MonitoringMode::Local => {
-            stack = stack
-                .child(local_mode_section(s, k).key("local-mode-section"))
-                .child(browser_fallback_card(s, k));
+            stack = stack.child(local_mode_section(s, k).key("local-mode-section"));
         }
     }
-    stack = stack.child(proxy_settings_card(s, k));
     stack
+}
+
+fn network_pane(s: &AppState, k: &Kit) -> El {
+    col()
+        .w_full()
+        .min_w(0.0)
+        .gap(20.0)
+        .child(browser_fallback_card(s, k))
+        .child(proxy_settings_card(s, k))
 }
 
 fn radar_server_section(s: &AppState, k: &Kit) -> El {
@@ -1895,7 +1961,7 @@ fn sources_pane(s: &AppState, k: &Kit, now_ms: i64) -> El {
         .child(group_card(k, rows))
 }
 
-fn storage_pane(s: &AppState, k: &Kit) -> El {
+fn maintenance_pane(s: &AppState, k: &Kit) -> El {
     let pill_k = pill_kit(k, 26.0, 12.0);
     let local_card = group_card(
         k,
@@ -2099,7 +2165,7 @@ fn storage_pane(s: &AppState, k: &Kit) -> El {
     let data_card = group_card(
         k,
         vec![
-            setting_row(
+            stacked_setting_row(
                 "Settings transfer",
                 Some(
                     "Export or import filter profiles, preferences, and alert rules as JSON. API keys, passwords, browser pairing, and server URLs are excluded. Importing resets proposal sync cursors.",
@@ -2443,20 +2509,108 @@ pub fn build_dialog(
         .key("settings-search-input");
 
     let groups: &[(&str, &[SettingsTab])] = &[
-        ("", &[SettingsTab::Appearance, SettingsTab::Notifications]),
+        (
+            "",
+            &[
+                SettingsTab::General,
+                SettingsTab::Appearance,
+                SettingsTab::Inbox,
+                SettingsTab::Analytics,
+                SettingsTab::Notifications,
+            ],
+        ),
+        (
+            "Models",
+            &[
+                SettingsTab::Providers,
+                SettingsTab::Bridge,
+                SettingsTab::Drafting,
+                SettingsTab::Estimates,
+            ],
+        ),
+        (
+            "Workflow",
+            &[
+                SettingsTab::Scoring,
+                SettingsTab::Prefill,
+                SettingsTab::Applications,
+            ],
+        ),
         (
             "Monitoring",
             &[
                 SettingsTab::Sources,
                 SettingsTab::Server,
-                SettingsTab::Storage,
+                SettingsTab::Network,
             ],
         ),
-        ("Connections", &[SettingsTab::Connections]),
-        ("Workflow", &[SettingsTab::Prompts, SettingsTab::Prefill]),
     ];
 
-    let mut nav_list = col().w_full().gap(2.0);
+    let tab_key = |tab: SettingsTab| match tab {
+        SettingsTab::General => "settings-tab-general",
+        SettingsTab::Appearance => "settings-tab-appearance",
+        SettingsTab::Inbox => "settings-tab-inbox",
+        SettingsTab::Analytics => "settings-tab-analytics",
+        SettingsTab::Notifications => "settings-tab-notifications",
+        SettingsTab::Providers => "settings-tab-providers",
+        SettingsTab::Bridge => "settings-tab-bridge",
+        SettingsTab::Drafting => "settings-tab-drafting",
+        SettingsTab::Estimates => "settings-tab-estimates",
+        SettingsTab::Scoring => "settings-tab-scoring",
+        SettingsTab::Prefill => "settings-tab-prefill",
+        SettingsTab::Applications => "settings-tab-applications",
+        SettingsTab::Sources => "settings-tab-sources",
+        SettingsTab::Server => "settings-tab-server",
+        SettingsTab::Network => "settings-tab-network",
+        SettingsTab::Maintenance => "settings-tab-maintenance",
+    };
+
+    let render_tab_row = |tab: SettingsTab| {
+        let selected = s.settings_tab == tab;
+        let mut r = row()
+            .key(tab_key(tab))
+            .role("tab")
+            .label(tab.label())
+            .w_full()
+            .h(28.0)
+            .px(10.0)
+            .gap(10.0)
+            .center_y()
+            .radius(k.radius.md)
+            .cursor(rune::Cursor::Pointer)
+            .on_press(move |st: &mut AppState| st.request_switch_settings_tab(tab))
+            .child(icon(tab_icon(tab), 15.0).color(if selected {
+                k.c.icon_base
+            } else {
+                k.c.icon_muted
+            }))
+            .child(
+                text(tab.label())
+                    .font(if selected { k.ty.ui_medium } else { k.ty.ui })
+                    .color(if selected {
+                        k.c.text_base
+                    } else {
+                        k.c.text_muted
+                    })
+                    .single_line(),
+            );
+        if tab == SettingsTab::Server {
+            r = r.child(spacer()).child(status_dot(conn_dot, 6.0));
+        } else if tab == SettingsTab::Sources
+            && let Some(c) = source_issue
+        {
+            r = r
+                .child(spacer())
+                .child(status_dot(c, 6.0).key("settings-tab-sources-dot"));
+        }
+        if selected {
+            r.fill(k.c.layer_03)
+        } else {
+            k.hover_surface(r, rune::Color::TRANSPARENT, k.c.hover, false, true)
+        }
+    };
+
+    let mut nav_list = col().w_full().gap(1.0);
     let mut any_match = false;
     for (group_idx, (group_label, tabs)) in groups.iter().enumerate() {
         let visible_tabs: Vec<SettingsTab> = tabs
@@ -2474,65 +2628,26 @@ pub fn build_dialog(
                     .font(k.ty.caption())
                     .color(k.c.text_faint)
                     .px(10.0)
-                    .pt(if group_idx == 0 { 4.0 } else { 14.0 })
-                    .pb(4.0),
+                    .pt(if group_idx == 0 { 3.0 } else { 7.0 })
+                    .pb(2.0),
             );
         }
         for tab in visible_tabs {
-            let selected = s.settings_tab == tab;
-            let key = match tab {
-                SettingsTab::Appearance => "settings-tab-appearance",
-                SettingsTab::Notifications => "settings-tab-notifications",
-                SettingsTab::Sources => "settings-tab-sources",
-                SettingsTab::Server => "settings-tab-server",
-                SettingsTab::Storage => "settings-tab-storage",
-                SettingsTab::Connections => "settings-tab-connections",
-                SettingsTab::Prompts => "settings-tab-prompts",
-                SettingsTab::Prefill => "settings-tab-prefill",
-            };
-            let mut r = row()
-                .key(key)
-                .role("tab")
-                .label(tab.label())
-                .w_full()
-                .h(34.0)
-                .px(10.0)
-                .gap(10.0)
-                .center_y()
-                .radius(k.radius.md)
-                .cursor(rune::Cursor::Pointer)
-                .on_press(move |st: &mut AppState| st.request_switch_settings_tab(tab))
-                .child(icon(tab_icon(tab), 15.0).color(if selected {
-                    k.c.icon_base
-                } else {
-                    k.c.icon_muted
-                }))
-                .child(
-                    text(tab.label())
-                        .font(if selected { k.ty.ui_medium } else { k.ty.ui })
-                        .color(if selected {
-                            k.c.text_base
-                        } else {
-                            k.c.text_muted
-                        })
-                        .single_line(),
-                );
-            if tab == SettingsTab::Server {
-                r = r.child(spacer()).child(status_dot(conn_dot, 6.0));
-            } else if tab == SettingsTab::Sources
-                && let Some(c) = source_issue
-            {
-                r = r
-                    .child(spacer())
-                    .child(status_dot(c, 6.0).key("settings-tab-sources-dot"));
-            }
-            let item = if selected {
-                r.fill(k.c.layer_03)
-            } else {
-                k.hover_surface(r, rune::Color::TRANSPARENT, k.c.hover, false, true)
-            };
-            nav_list = nav_list.child(item);
+            nav_list = nav_list.child(render_tab_row(tab));
         }
+    }
+    if SettingsTab::Maintenance.matches_search(&query) {
+        if any_match {
+            nav_list = nav_list.child(
+                col()
+                    .w_full()
+                    .pt(5.0)
+                    .pb(4.0)
+                    .child(Divider::horizontal().build(k)),
+            );
+        }
+        any_match = true;
+        nav_list = nav_list.child(render_tab_row(SettingsTab::Maintenance));
     }
     if !any_match {
         nav_list = nav_list.child(
@@ -2555,6 +2670,7 @@ pub fn build_dialog(
         .child(search_bar)
         .child(
             col()
+                .key("settings-nav-scroll")
                 .w_full()
                 .grow(1.0)
                 .min_h(0.0)
@@ -2566,20 +2682,36 @@ pub fn build_dialog(
         );
 
     let pane = match s.settings_tab {
-        SettingsTab::Appearance => appearance_pane(s, k, layer).key("settings-pane-appearance"),
+        SettingsTab::General => general_pane(s, k, layer).key("settings-pane-general"),
+        SettingsTab::Appearance => appearance_pane(s, k).key("settings-pane-appearance"),
+        SettingsTab::Inbox => inbox_pane(s, k).key("settings-pane-inbox"),
+        SettingsTab::Analytics => analytics_pane(s, k).key("settings-pane-analytics"),
         SettingsTab::Notifications => notifications_pane(s, k).key("settings-pane-notifications"),
-        SettingsTab::Sources => sources_pane(s, k, now_ms).key("settings-pane-sources"),
-        SettingsTab::Server => server_pane(s, k).key("settings-pane-server"),
-        SettingsTab::Storage => storage_pane(s, k).key("settings-pane-storage"),
-        SettingsTab::Connections => {
-            crate::ui::settings_ai::connections_pane(s, k, layer).key("settings-pane-connections")
+        SettingsTab::Providers => {
+            crate::ui::settings_ai::providers_pane(s, k).key("settings-pane-providers")
         }
-        SettingsTab::Prompts => {
-            crate::ui::settings_ai::pane(s, k, layer).key("settings-pane-prompts")
+        SettingsTab::Bridge => {
+            crate::ui::settings_ai::bridge_pane(s, k).key("settings-pane-bridge")
+        }
+        SettingsTab::Drafting => {
+            crate::ui::settings_ai::drafting_pane(s, k, layer).key("settings-pane-drafting")
+        }
+        SettingsTab::Estimates => {
+            crate::ui::settings_ai::estimates_pane(s, k, layer).key("settings-pane-estimates")
+        }
+        SettingsTab::Scoring => {
+            crate::ui::settings_ai::scoring_pane(s, k, now_ms, layer).key("settings-pane-scoring")
         }
         SettingsTab::Prefill => {
-            crate::ui::settings_templates::pane(s, k, now_ms, layer).key("settings-pane-prefill")
+            crate::ui::settings_templates::pane(s, k).key("settings-pane-prefill")
         }
+        SettingsTab::Applications => {
+            crate::ui::settings_ai::applications_pane(s, k).key("settings-pane-applications")
+        }
+        SettingsTab::Sources => sources_pane(s, k, now_ms).key("settings-pane-sources"),
+        SettingsTab::Server => server_pane(s, k).key("settings-pane-server"),
+        SettingsTab::Network => network_pane(s, k).key("settings-pane-network"),
+        SettingsTab::Maintenance => maintenance_pane(s, k).key("settings-pane-maintenance"),
     };
 
     let breadcrumb = row()

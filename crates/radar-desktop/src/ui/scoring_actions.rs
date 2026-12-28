@@ -634,7 +634,7 @@ impl AppState {
 
     pub fn toggle_scoring_global_pause(&mut self) {
         let next_paused = !self.apply_policy.global_paused;
-        let reason = next_paused.then_some("Paused manually in Settings -> Prefill");
+        let reason = next_paused.then_some("Paused manually in Settings -> Scoring");
         let now = self
             .engine
             .as_ref()
@@ -847,7 +847,7 @@ impl AppState {
             Ok(Some(k)) if !k.trim().is_empty() => k,
             _ => {
                 self.push_toast(
-                    "Add a Gemini API key in Settings -> Connections to regenerate drafts.",
+                    "Add a Gemini API key in Settings -> Providers to regenerate drafts.",
                     None,
                 );
                 return;
@@ -1019,7 +1019,7 @@ impl AppState {
                 .apply_policy
                 .pause_reason
                 .as_deref()
-                .unwrap_or("Automatic scoring and prefill are paused in Settings -> Prefill.");
+                .unwrap_or("Automatic scoring and prefill are paused in Settings -> Scoring.");
             self.push_toast(format!("Prefill paused: {reason}"), None);
             return;
         }

@@ -1,4 +1,4 @@
-use crate::ui::settings::{group_card, section_header, setting_row};
+use crate::ui::settings::{group_card, section_header, setting_row, stacked_setting_row};
 use crate::ui::state::AppState;
 use crate::ui::theme::{
     ConfirmDeleteSpec, confirm_delete_dialog, empty_state_card, pill_kit, status_dot,
@@ -6,10 +6,13 @@ use crate::ui::theme::{
 };
 use chrono::{DateTime, Utc};
 use radar_core::{
-    ACTIVE_PROMPT_PLACEHOLDERS, BridgeTarget, DEFAULT_GEMINI_BASE_URL, DEFAULT_GEMINI_MODEL_ID,
-    DETAIL_PROMPT_PLACEHOLDERS, EstimateExecutionMode, ExecutionMode, Platform, ThinkingLevel,
-    rolling_30d_bid_usage,
+    ACTIVE_PROMPT_PLACEHOLDERS, BridgeTarget, DEFAULT_GEMINI_BASE_URL,
+    DEFAULT_GEMINI_DECISION_MODEL_ID, DEFAULT_GEMINI_MODEL_ID, DETAIL_PROMPT_PLACEHOLDERS,
+    EstimateExecutionMode, ExecutionMode, Platform, ThinkingLevel, rolling_30d_bid_usage,
 };
+
+/// Tracking issue for optional model refinement during job scoring.
+pub const SCORING_MODEL_ISSUE_URL: &str = "https://github.com/MahmoudAhmed184/Radar/issues/145";
 use rune::{Direction, El, Tx, col, row, spacer, text};
 use rune_kit::{
     Badge, BadgeVariant, Button, ButtonVariant, Checkbox, ControlSize, Dialog, Field, IconButton,
@@ -32,79 +35,10 @@ pub const FIREFOX_ADDONS_URL: Option<&str> = match option_env!("RADAR_FIREFOX_AD
     None => Some("https://addons.mozilla.org/firefox/addon/radar-companion/"),
 };
 
-/// Settings -> Connections pane (`#12`, `#14`): default drafting mode, Gemini API, and browser bridge.
-pub fn connections_pane(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
-    let pill_k = pill_kit(k, 26.0, 12.0);
-
-    // --- Drafting defaults ---
-    let mode_options = [
-        SelectOption::new("web_bridge", "Browser bridge"),
-        SelectOption::new("direct_api", "Gemini API"),
-    ];
-    let current_mode = match s.ai_settings.default_execution_mode {
-        ExecutionMode::DirectApi => "direct_api",
-        ExecutionMode::WebBridge | ExecutionMode::Prefill => "web_bridge",
-    };
-    let default_mode_select = Select::options("settings-default-mode-select", mode_options)
-        .label("Default drafting mode")
-        .appearance(SelectAppearance::Field)
-        .control_size(ControlSize::Regular)
-        .width(168.0)
-        .current(Some(current_mode))
-        .open_state(&s.settings_default_mode_select, |st: &mut AppState| {
-            &mut st.settings_default_mode_select
-        })
-        .on_choose(|st: &mut AppState, id, _: &mut Tx| {
-            st.ai_settings.default_execution_mode = if id == "direct_api" {
-                ExecutionMode::DirectApi
-            } else {
-                ExecutionMode::WebBridge
-            };
-            st.save_ai_settings_inputs();
-        })
-        .build(k, layer);
-
-    let estimate_mode_options = EstimateExecutionMode::ALL
-        .into_iter()
-        .map(|m| SelectOption::new(m.as_str(), m.display_name()));
-    let estimate_mode_select =
-        Select::options("settings-estimate-mode-select", estimate_mode_options)
-            .label("AI estimation mode")
-            .appearance(SelectAppearance::Field)
-            .control_size(ControlSize::Regular)
-            .width(192.0)
-            .current(Some(s.ai_settings.estimate_execution_mode.as_str()))
-            .open_state(&s.settings_estimate_mode_select, |st: &mut AppState| {
-                &mut st.settings_estimate_mode_select
-            })
-            .on_choose(|st: &mut AppState, id, _: &mut Tx| {
-                if let Ok(mode) = id.parse::<EstimateExecutionMode>() {
-                    st.ai_settings.estimate_execution_mode = mode;
-                    st.save_ai_settings_inputs();
-                }
-            })
-            .build(k, layer);
-
-    let defaults_card = group_card(
-        k,
-        vec![
-            setting_row(
-                "Default drafting mode",
-                Some("Pre-selected whenever you open the composer for a new draft"),
-                default_mode_select,
-                k,
-            ),
-            setting_row(
-                "AI estimation mode",
-                Some("Provider used when estimating missing budget and delivery days"),
-                estimate_mode_select,
-                k,
-            ),
-        ],
-    );
-
-    // --- Gemini API ---
-    let mut key_controls = row().gap(6.0).center_y();
+/// Settings -> Providers: shared Gemini API key (system keyring), custom base URL,
+/// privacy confirmation, and Test Connection.
+pub fn providers_pane(s: &AppState, k: &Kit) -> El {
+    let mut key_controls = row().gap(6.0).center_y().flex_wrap();
     key_controls = key_controls
         .child(
             TextInput::new(&s.gemini_key_input)
@@ -142,142 +76,96 @@ pub fn connections_pane(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
         );
     }
 
-    let thinking_options = ThinkingLevel::ALL
-        .into_iter()
-        .map(|lvl| SelectOption::new(lvl.as_str(), lvl.display_name()));
-    let thinking_select = Select::options("gemini-thinking-select", thinking_options)
-        .label("Thinking level")
-        .appearance(SelectAppearance::Field)
-        .control_size(ControlSize::Regular)
-        .width(136.0)
-        .current(Some(s.ai_settings.gemini_thinking_level.as_str()))
-        .open_state(&s.settings_thinking_select, |st: &mut AppState| {
-            &mut st.settings_thinking_select
-        })
-        .on_choose(|st: &mut AppState, id, _: &mut Tx| {
-            if let Ok(lvl) = id.parse::<ThinkingLevel>() {
-                st.ai_settings.gemini_thinking_level = lvl;
-                st.save_ai_settings_inputs();
-            }
-        })
-        .build(k, layer);
-
+    let test_model = s.ai_settings.drafting.effective_model_id();
+    let default_test_status = format!(
+        "Sends a minimal generateContent ping using Drafting model {test_model} (HTTP 200 = verified)"
+    );
     let test_status = s
         .gemini_test_status
         .as_deref()
-        .unwrap_or("Sends a minimal generateContent ping (HTTP 200 = verified)");
+        .unwrap_or(&default_test_status);
+
+    let privacy_confirmed = s.ai_settings.gemini_privacy_confirmed;
+    let privacy_controls = row()
+        .gap(8.0)
+        .center_y()
+        .child(
+            Badge::new(if privacy_confirmed {
+                "Confirmed"
+            } else {
+                "Pending"
+            })
+            .variant(if privacy_confirmed {
+                BadgeVariant::Success
+            } else {
+                BadgeVariant::Warning
+            })
+            .build(k)
+            .key("providers-privacy-status"),
+        )
+        .child(
+            Button::new(if privacy_confirmed {
+                "Review notice"
+            } else {
+                "Review and confirm"
+            })
+            .variant(ButtonVariant::Neutral)
+            .control_size(ControlSize::Small)
+            .on_press(|st: &mut AppState| st.open_gemini_privacy_dialog())
+            .build(k)
+            .key("providers-privacy-btn"),
+        );
 
     let gemini_card = group_card(
         k,
         vec![
-            setting_row(
+            stacked_setting_row(
                 "Gemini API key",
                 Some(if s.gemini_key_configured {
-                    "Stored in system keyring (slot gemini-helium)"
+                    "Stored in system keyring (shared by Drafting and Estimates)"
                 } else {
                     "Not configured. Stored only in system keyring"
                 }),
                 key_controls,
                 k,
             ),
-            setting_row(
-                "Model & output limit",
-                Some("Default gemini-helium and 8192 maxOutputTokens (blank omits field)"),
-                row()
-                    .gap(6.0)
-                    .center_y()
-                    .child(
-                        TextInput::new(&s.gemini_model_input)
-                            .label("Gemini model ID")
-                            .placeholder(DEFAULT_GEMINI_MODEL_ID)
-                            .width(Some(168.0))
-                            .on_edit(|st: &mut AppState| &mut st.gemini_model_input)
-                            .build(k)
-                            .key("gemini-model-input"),
-                    )
-                    .child(
-                        TextInput::new(&s.gemini_max_tokens_input)
-                            .label("Max output tokens")
-                            .placeholder("8192")
-                            .width(Some(72.0))
-                            .on_edit(|st: &mut AppState| &mut st.gemini_max_tokens_input)
-                            .build(k)
-                            .key("gemini-max-tokens-input"),
-                    )
-                    .child(
-                        Button::new("Save")
-                            .variant(ButtonVariant::Neutral)
-                            .control_size(ControlSize::Regular)
-                            .on_press(|st: &mut AppState| st.save_ai_settings_inputs())
-                            .build(k)
-                            .key("ai-settings-save-btn"),
-                    ),
-                k,
-            ),
-            setting_row(
+            stacked_setting_row(
                 "Custom base URL",
                 Some(s.gemini_base_url_error.as_deref().unwrap_or(
                     "Optional Gemini-compatible HTTPS endpoint (blank = default Google AI Studio)",
                 )),
                 row()
+                    .w_full()
+                    .min_w(0.0)
                     .gap(6.0)
                     .center_y()
                     .child(
                         TextInput::new(&s.gemini_base_url_input)
                             .label("Custom Gemini base URL")
                             .placeholder(DEFAULT_GEMINI_BASE_URL)
-                            .width(Some(260.0))
+                            .width(None)
                             .on_edit(|st: &mut AppState| &mut st.gemini_base_url_input)
                             .build(k)
+                            .grow(1.0)
+                            .min_w(0.0)
                             .key("gemini-base-url-input"),
                     )
                     .child(
                         Button::new("Save")
                             .variant(ButtonVariant::Neutral)
                             .control_size(ControlSize::Regular)
-                            .on_press(|st: &mut AppState| st.save_ai_settings_inputs())
+                            .on_press(|st: &mut AppState| st.save_providers_settings())
                             .build(k)
                             .key("gemini-base-url-save-btn"),
                     ),
                 k,
             ),
             setting_row(
-                "Thinking level",
-                Some("Sent via generationConfig.thinkingConfig.thinkingLevel"),
-                thinking_select,
-                k,
-            ),
-            setting_row(
-                "Custom temperature",
-                Some("Omitted by default. Enable only when you need explicit control"),
-                row()
-                    .gap(8.0)
-                    .center_y()
-                    .child(
-                        Checkbox::new(s.gemini_temperature_enabled)
-                            .label("Enable temperature")
-                            .on_toggle(|st: &mut AppState| {
-                                st.gemini_temperature_enabled = !st.gemini_temperature_enabled;
-                                if st.gemini_temperature_enabled
-                                    && st.gemini_temp_input.text.trim().is_empty()
-                                {
-                                    st.gemini_temp_input = rune::TextEdit::new("0.4");
-                                }
-                                st.save_ai_settings_inputs();
-                            })
-                            .build(k)
-                            .key("gemini-temp-enable"),
-                    )
-                    .child(
-                        TextInput::new(&s.gemini_temp_input)
-                            .label("Temperature")
-                            .placeholder("0.4")
-                            .width(Some(62.0))
-                            .disabled(!s.gemini_temperature_enabled)
-                            .on_edit(|st: &mut AppState| &mut st.gemini_temp_input)
-                            .build(k)
-                            .key("gemini-temp-input"),
-                    ),
+                "Privacy confirmation",
+                Some(
+                    "Required once before sending job descriptions to Gemini API (shared across features)",
+                ),
+                privacy_controls,
                 k,
             ),
             setting_row(
@@ -298,25 +186,17 @@ pub fn connections_pane(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
         ],
     );
 
-    // --- Browser bridge (#14) ---
-    let target_idx = match s.ai_settings.default_bridge_target {
-        BridgeTarget::Claude => 0,
-        BridgeTarget::Chatgpt => 1,
-        BridgeTarget::Gemini => 2,
-    };
-    let target_seg = SegmentedControl::new(&["Claude", "ChatGPT", "Gemini"], Some(target_idx))
-        .key("bridge-target-seg")
-        .label("Default chat provider")
-        .segment_key(0, "bridge-target-claude")
-        .segment_key(1, "bridge-target-chatgpt")
-        .segment_key(2, "bridge-target-gemini")
-        .fit()
-        .on_pick(|st: &mut AppState, i: usize, _: &mut Tx| {
-            st.ai_settings.default_bridge_target = BridgeTarget::ALL[i.min(2)];
-            st.save_ai_settings_inputs();
-        })
-        .build(pill_k);
+    col()
+        .w_full()
+        .min_w(0.0)
+        .gap(12.0)
+        .child(section_header("Gemini API", None, k))
+        .child(gemini_card)
+}
 
+/// Settings -> Bridge: shared loopback browser bridge, port, pairing, extension links,
+/// auto-click Generate, and cold-launched tab closing.
+pub fn bridge_pane(s: &AppState, k: &Kit) -> El {
     let bridge_connected = s.bridge_status.connected;
     let bridge_desc = match (bridge_connected, &s.bridge_status.pinned_origin) {
         (true, Some(orig)) => format!("Connected · paired with {orig}"),
@@ -348,7 +228,7 @@ pub fn connections_pane(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
                             .hide_label()
                             .on_toggle(|st: &mut AppState| {
                                 st.ai_settings.bridge_enabled = !st.ai_settings.bridge_enabled;
-                                st.save_ai_settings_inputs();
+                                st.save_bridge_settings();
                             })
                             .build(k),
                     ),
@@ -372,13 +252,12 @@ pub fn connections_pane(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
                         Button::new("Save")
                             .variant(ButtonVariant::Neutral)
                             .control_size(ControlSize::Regular)
-                            .on_press(|st: &mut AppState| st.save_ai_settings_inputs())
+                            .on_press(|st: &mut AppState| st.save_bridge_settings())
                             .build(k)
                             .key("bridge-port-save-btn"),
                     ),
                 k,
             ),
-            setting_row("Default chat provider", None, target_seg, k),
             setting_row(
                 "Auto-click Generate",
                 Some("Click Send automatically after inserting the prompt in the chat tab"),
@@ -388,7 +267,7 @@ pub fn connections_pane(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
                     .hide_label()
                     .on_toggle(|st: &mut AppState| {
                         st.ai_settings.auto_click_generate = !st.ai_settings.auto_click_generate;
-                        st.save_ai_settings_inputs();
+                        st.save_bridge_settings();
                     })
                     .build(k),
                 k,
@@ -412,6 +291,7 @@ pub fn connections_pane(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
                 row()
                     .gap(6.0)
                     .center_y()
+                    .flex_wrap()
                     .child(
                         Button::new("Copy token")
                             .variant(ButtonVariant::Neutral)
@@ -457,6 +337,7 @@ pub fn connections_pane(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
                 row()
                     .gap(6.0)
                     .center_y()
+                    .flex_wrap()
                     .child(
                         Button::new("Chrome Web Store")
                             .variant(ButtonVariant::Neutral)
@@ -498,124 +379,322 @@ pub fn connections_pane(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
         ],
     );
 
-    let auto_sync_desc = if !s.ai_settings.bridge_enabled {
-        "Paused while the browser bridge is disabled"
-    } else {
-        "Automatically check submitted bids and quotas in the background"
+    col()
+        .w_full()
+        .min_w(0.0)
+        .gap(12.0)
+        .child(section_header("Browser bridge", None, k))
+        .child(bridge_card)
+}
+
+/// Settings -> Drafting: independent per-feature mode + model configuration, style example
+/// defaults, prompt templates, system prompts, and writing personas.
+pub fn drafting_pane(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
+    let pill_k = pill_kit(k, 26.0, 12.0);
+    let mode_options = [
+        SelectOption::new("web_bridge", "Browser bridge"),
+        SelectOption::new("direct_api", "Gemini API"),
+    ];
+    let current_mode = match s.ai_settings.drafting.normalized_mode() {
+        ExecutionMode::DirectApi => "direct_api",
+        ExecutionMode::WebBridge | ExecutionMode::Prefill => "web_bridge",
     };
-    let auto_sync_invalid = s.proposal_auto_sync_error.is_some();
-    let auto_sync_card = group_card(
+    let mode_select = Select::options("drafting-mode-select", mode_options)
+        .label("Drafting mode")
+        .appearance(SelectAppearance::Field)
+        .control_size(ControlSize::Regular)
+        .width(168.0)
+        .current(Some(current_mode))
+        .open_state(&s.drafting_mode_select, |st: &mut AppState| {
+            &mut st.drafting_mode_select
+        })
+        .on_choose(|st: &mut AppState, id, _: &mut Tx| {
+            st.ai_settings.drafting.mode = if id == "direct_api" {
+                ExecutionMode::DirectApi
+            } else {
+                ExecutionMode::WebBridge
+            };
+            st.save_drafting_model_settings();
+        })
+        .build(k, layer);
+
+    let mut model_rows = vec![setting_row(
+        "Execution mode",
+        Some("Independent provider used when opening Composer or auto-drafting proposals"),
+        mode_select,
+        k,
+    )];
+
+    if s.ai_settings.drafting.normalized_mode() == ExecutionMode::WebBridge {
+        let target_idx = match s.ai_settings.drafting.bridge_target {
+            BridgeTarget::Claude => 0,
+            BridgeTarget::Chatgpt => 1,
+            BridgeTarget::Gemini => 2,
+        };
+        let target_seg = SegmentedControl::new(&["Claude", "ChatGPT", "Gemini"], Some(target_idx))
+            .key("drafting-bridge-target-seg")
+            .label("Drafting bridge target")
+            .segment_key(0, "drafting-bridge-claude")
+            .segment_key(1, "drafting-bridge-chatgpt")
+            .segment_key(2, "drafting-bridge-gemini")
+            .fit()
+            .on_pick(|st: &mut AppState, i: usize, _: &mut Tx| {
+                st.ai_settings.drafting.bridge_target = BridgeTarget::ALL[i.min(2)];
+                st.save_drafting_model_settings();
+            })
+            .build(pill_k);
+        model_rows.push(setting_row(
+            "Bridge target",
+            Some("Browser chat provider used for proposal drafting"),
+            target_seg,
+            k,
+        ));
+    } else {
+        model_rows.push(setting_row(
+            "Gemini model ID",
+            Some("Default gemini-helium (independent from Estimates)"),
+            row()
+                .gap(6.0)
+                .center_y()
+                .child(
+                    TextInput::new(&s.drafting_model_input)
+                        .label("Drafting Gemini model ID")
+                        .placeholder(DEFAULT_GEMINI_MODEL_ID)
+                        .width(Some(180.0))
+                        .on_edit(|st: &mut AppState| &mut st.drafting_model_input)
+                        .on_submit(|st: &mut AppState, _| st.save_drafting_model_settings())
+                        .build(k)
+                        .key("drafting-model-input"),
+                )
+                .child(
+                    Button::new("Save")
+                        .variant(ButtonVariant::Neutral)
+                        .control_size(ControlSize::Regular)
+                        .on_press(|st: &mut AppState| st.save_drafting_model_settings())
+                        .build(k)
+                        .key("drafting-settings-save-btn"),
+                ),
+            k,
+        ));
+    }
+
+    let mut model_section = col()
+        .w_full()
+        .min_w(0.0)
+        .gap(8.0)
+        .child(section_header("Model", None, k))
+        .child(group_card(k, model_rows));
+
+    if s.ai_settings.drafting.normalized_mode() == ExecutionMode::DirectApi {
+        let thinking_options = ThinkingLevel::ALL
+            .into_iter()
+            .map(|lvl| SelectOption::new(lvl.as_str(), lvl.display_name()));
+        let thinking_select = Select::options("drafting-thinking-select", thinking_options)
+            .label("Drafting thinking level")
+            .appearance(SelectAppearance::Field)
+            .control_size(ControlSize::Regular)
+            .width(136.0)
+            .current(Some(s.ai_settings.drafting.thinking_level.as_str()))
+            .open_state(&s.drafting_thinking_select, |st: &mut AppState| {
+                &mut st.drafting_thinking_select
+            })
+            .on_choose(|st: &mut AppState, id, _: &mut Tx| {
+                if let Ok(lvl) = id.parse::<ThinkingLevel>() {
+                    st.ai_settings.drafting.thinking_level = lvl;
+                    st.save_drafting_model_settings();
+                }
+            })
+            .build(k, layer);
+
+        let params_card = group_card(
+            k,
+            vec![
+                setting_row(
+                    "Thinking level",
+                    Some("Sent via generationConfig.thinkingConfig.thinkingLevel"),
+                    thinking_select,
+                    k,
+                ),
+                setting_row(
+                    "Custom temperature",
+                    Some("Omitted by default. Enable only when you need explicit control"),
+                    row()
+                        .gap(8.0)
+                        .center_y()
+                        .child(
+                            Checkbox::new(s.drafting_temp_enabled)
+                                .label("Enabled")
+                                .on_toggle(|st: &mut AppState| {
+                                    st.drafting_temp_enabled = !st.drafting_temp_enabled;
+                                    if st.drafting_temp_enabled
+                                        && st.drafting_temp_input.text.trim().is_empty()
+                                    {
+                                        st.drafting_temp_input = rune::TextEdit::new("0.4");
+                                    }
+                                    st.save_drafting_model_settings();
+                                })
+                                .build(k)
+                                .key("drafting-temp-enable"),
+                        )
+                        .child(
+                            TextInput::new(&s.drafting_temp_input)
+                                .label("Drafting temperature")
+                                .placeholder("0.4")
+                                .width(Some(62.0))
+                                .disabled(!s.drafting_temp_enabled)
+                                .on_edit(|st: &mut AppState| &mut st.drafting_temp_input)
+                                .on_submit(|st: &mut AppState, _| st.save_drafting_model_settings())
+                                .build(k)
+                                .key("drafting-temp-input"),
+                        ),
+                    k,
+                ),
+                setting_row(
+                    "Max output tokens",
+                    Some("Default 8192 maxOutputTokens (blank omits field)"),
+                    row()
+                        .gap(6.0)
+                        .center_y()
+                        .child(
+                            TextInput::new(&s.drafting_max_tokens_input)
+                                .label("Drafting max output tokens")
+                                .placeholder("8192")
+                                .width(Some(88.0))
+                                .on_edit(|st: &mut AppState| &mut st.drafting_max_tokens_input)
+                                .on_submit(|st: &mut AppState, _| st.save_drafting_model_settings())
+                                .build(k)
+                                .key("drafting-max-tokens-input"),
+                        )
+                        .child(
+                            Button::new("Save")
+                                .variant(ButtonVariant::Neutral)
+                                .control_size(ControlSize::Regular)
+                                .on_press(|st: &mut AppState| st.save_drafting_model_settings())
+                                .build(k)
+                                .key("drafting-max-tokens-save-btn"),
+                        ),
+                    k,
+                ),
+            ],
+        );
+        model_section = model_section.child(
+            col()
+                .w_full()
+                .min_w(0.0)
+                .gap(8.0)
+                .pt(4.0)
+                .child(section_header("Generation parameters", None, k))
+                .child(params_card)
+                .key("drafting-gemini-params-card"),
+        );
+    }
+
+    // --- Drafting system prompt + style examples ---
+    let mut sp_select_opts = vec![SelectOption::new("default", "Active default prompt")];
+    for sp in &s.system_prompts {
+        sp_select_opts.push(SelectOption::new(sp.id.to_string(), sp.name.clone()));
+    }
+    let cur_sp_val = s
+        .pol_system_prompt_id
+        .map(|id| id.to_string())
+        .unwrap_or_else(|| "default".to_string());
+    let policy_sys_select = Select::options("scoring-sys-prompt-select", sp_select_opts)
+        .label("Drafting system prompt")
+        .appearance(SelectAppearance::Field)
+        .control_size(ControlSize::Regular)
+        .width(220.0)
+        .current(Some(cur_sp_val.as_str()))
+        .open_state(&s.pol_system_prompt_select, |st: &mut AppState| {
+            &mut st.pol_system_prompt_select
+        })
+        .on_choose(|st: &mut AppState, id, _: &mut Tx| {
+            st.pol_system_prompt_id = if id == "default" {
+                None
+            } else {
+                id.parse::<i64>().ok()
+            };
+            st.save_scoring_policy_instant(true);
+        })
+        .build(k, layer);
+
+    let unit_text = |label: &'static str| {
+        text(label)
+            .font(k.ty.small)
+            .color(k.c.text_faint)
+            .w(56.0)
+            .single_line()
+    };
+    let num_row = |input: El, unit: &'static str| {
+        row()
+            .gap(8.0)
+            .center_y()
+            .child(input)
+            .child(unit_text(unit))
+    };
+
+    let composer_defaults_card = group_card(
         k,
         vec![
             setting_row(
-                "Auto-sync proposals",
-                Some(auto_sync_desc),
-                Switch::new(s.ai_settings.proposal_auto_sync_enabled)
-                    .key("proposal-auto-sync-toggle")
-                    .label("Auto-sync proposals")
+                "Include style examples",
+                Some(
+                    "Pre-enable past sent proposal style examples whenever you open a brand-new Composer draft",
+                ),
+                Switch::new(s.ai_settings.default_include_style_examples)
+                    .key("prompts-default-include-examples-toggle")
+                    .label("Include style examples by default")
                     .hide_label()
-                    .on_toggle(|st: &mut AppState| st.toggle_proposal_auto_sync())
+                    .on_toggle(|st: &mut AppState| st.toggle_default_include_style_examples())
                     .build(k),
                 k,
             ),
             setting_row(
-                "Auto-sync interval (min)",
-                Some(s.proposal_auto_sync_error.as_deref().unwrap_or(
-                    "Periodic check interval while bridge is connected (5–120 minutes)",
-                )),
-                row()
-                    .gap(6.0)
-                    .center_y()
-                    .child(
-                        TextInput::new(&s.proposal_auto_sync_interval_input)
-                            .label("Auto-sync interval in minutes")
-                            .placeholder("15")
-                            .width(Some(64.0))
-                            .invalid(auto_sync_invalid)
-                            .on_edit(|st: &mut AppState| &mut st.proposal_auto_sync_interval_input)
-                            .on_change(|st: &mut AppState, _| st.proposal_auto_sync_error = None)
-                            .on_submit(|st: &mut AppState, _| st.save_ai_settings_inputs())
-                            .build(k)
-                            .key("proposal-auto-sync-interval-input"),
-                    )
-                    .child(
-                        Button::new("Save")
-                            .variant(ButtonVariant::Neutral)
-                            .control_size(ControlSize::Regular)
-                            .on_press(|st: &mut AppState| st.save_ai_settings_inputs())
-                            .build(k)
-                            .key("proposal-auto-sync-interval-save-btn"),
-                    ),
+                "Drafting system prompt",
+                Some("System prompt used when generating drafts from scored jobs."),
+                policy_sys_select,
                 k,
             ),
             setting_row(
-                "Post-prefill sync delay (sec)",
+                "Past proposal examples",
                 Some(
-                    "Delay after Prefill before checking for a newly submitted bid (15–600 seconds)",
+                    "Number of past sent proposals used to match your writing style (1–10; falls back to static templates).",
                 ),
-                row()
-                    .gap(6.0)
-                    .center_y()
-                    .child(
-                        TextInput::new(&s.proposal_post_prefill_delay_input)
-                            .label("Post-prefill sync delay in seconds")
-                            .placeholder("90")
-                            .width(Some(64.0))
-                            .invalid(auto_sync_invalid)
-                            .on_edit(|st: &mut AppState| &mut st.proposal_post_prefill_delay_input)
-                            .on_change(|st: &mut AppState, _| st.proposal_auto_sync_error = None)
-                            .on_submit(|st: &mut AppState, _| st.save_ai_settings_inputs())
-                            .build(k)
-                            .key("proposal-post-prefill-delay-input"),
-                    )
-                    .child(
-                        Button::new("Save")
-                            .variant(ButtonVariant::Neutral)
-                            .control_size(ControlSize::Regular)
-                            .on_press(|st: &mut AppState| st.save_ai_settings_inputs())
-                            .build(k)
-                            .key("proposal-post-prefill-delay-save-btn"),
-                    ),
+                num_row(
+                    TextInput::new(&s.pol_style_limit_input)
+                        .label("Past proposal examples")
+                        .placeholder("3")
+                        .width(Some(88.0))
+                        .on_edit(|st: &mut AppState| &mut st.pol_style_limit_input)
+                        .on_change(|st: &mut AppState, _| st.save_scoring_policy_instant(false))
+                        .on_submit(|st: &mut AppState, _| st.save_scoring_policy_instant(true))
+                        .build(k)
+                        .key("pol-style-limit-input"),
+                    "examples",
+                ),
+                k,
+            ),
+            setting_row(
+                "Max style example characters",
+                Some(
+                    "Total character budget for injected style examples (500–20000; default 6000).",
+                ),
+                num_row(
+                    TextInput::new(&s.pol_max_example_chars_input)
+                        .label("Max style example characters")
+                        .placeholder("6000")
+                        .width(Some(88.0))
+                        .on_edit(|st: &mut AppState| &mut st.pol_max_example_chars_input)
+                        .on_change(|st: &mut AppState, _| st.save_scoring_policy_instant(false))
+                        .on_submit(|st: &mut AppState, _| st.save_scoring_policy_instant(true))
+                        .build(k)
+                        .key("pol-max-example-chars-input"),
+                    "chars",
+                ),
                 k,
             ),
         ],
     );
 
-    col()
-        .w_full()
-        .gap(18.0)
-        .child(
-            col()
-                .w_full()
-                .gap(8.0)
-                .child(section_header("Defaults", None, k))
-                .child(defaults_card),
-        )
-        .child(
-            col()
-                .w_full()
-                .gap(8.0)
-                .child(section_header("Gemini API", None, k))
-                .child(gemini_card),
-        )
-        .child(
-            col()
-                .w_full()
-                .gap(8.0)
-                .child(section_header("Browser bridge", None, k))
-                .child(bridge_card),
-        )
-        .child(
-            col()
-                .w_full()
-                .gap(8.0)
-                .child(section_header("Proposal auto-sync", None, k))
-                .child(auto_sync_card),
-        )
-}
-
-/// Settings -> Prompts pane (`#21`, `#31`): prompt templates, system prompts, and writing personas.
-pub fn pane(s: &AppState, k: &Kit, _layer: &mut Vec<El>) -> El {
     // --- System prompts ---
     let sp_rows: Vec<El> = if s.system_prompts.is_empty() {
         vec![setting_row(
@@ -741,10 +820,21 @@ pub fn pane(s: &AppState, k: &Kit, _layer: &mut Vec<El>) -> El {
 
     col()
         .w_full()
+        .min_w(0.0)
         .gap(18.0)
+        .child(model_section)
         .child(
             col()
                 .w_full()
+                .min_w(0.0)
+                .gap(8.0)
+                .child(section_header("Composer defaults", None, k))
+                .child(composer_defaults_card),
+        )
+        .child(
+            col()
+                .w_full()
+                .min_w(0.0)
                 .gap(8.0)
                 .child(section_header(
                     "Prompt templates",
@@ -777,6 +867,7 @@ pub fn pane(s: &AppState, k: &Kit, _layer: &mut Vec<El>) -> El {
         .child(
             col()
                 .w_full()
+                .min_w(0.0)
                 .gap(8.0)
                 .child(section_header(
                     "System prompts",
@@ -793,41 +884,381 @@ pub fn pane(s: &AppState, k: &Kit, _layer: &mut Vec<El>) -> El {
                 ))
                 .child(group_card(k, sp_rows)),
         )
-        .child(
-            col()
-                .w_full()
-                .gap(8.0)
-                .child(section_header("Composer defaults", None, k))
-                .child(group_card(
-                    k,
-                    vec![setting_row(
-                        "Include style examples",
-                        Some(
-                            "Pre-enable past sent proposal style examples whenever you open a brand-new Composer draft",
-                        ),
-                        Switch::new(s.ai_settings.default_include_style_examples)
-                            .key("prompts-default-include-examples-toggle")
-                            .label("Include style examples by default")
-                            .hide_label()
-                            .on_toggle(|st: &mut AppState| {
-                                st.toggle_default_include_style_examples()
-                            })
-                            .build(k),
-                        k,
-                    )],
-                )),
-        )
         .child(crate::ui::settings_templates::personas_section(s, k))
 }
 
-/// Builds the prefill-only `#23` scoring, client screening, safety limits, job preferences,
-/// Mostaql bid quota, and decision history sections aggregated into Settings -> Prefill.
-pub(crate) fn prefill_policy_sections(
-    s: &AppState,
-    k: &Kit,
-    now_ms: i64,
-    layer: &mut Vec<El>,
-) -> Vec<El> {
+/// Settings -> Estimates: independent per-feature mode + model configuration (separate Decisions
+/// model ID vs fallback chat Gemini model ID or bridge target) plus bid defaults.
+pub fn estimates_pane(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
+    let pill_k = pill_kit(k, 26.0, 12.0);
+    let est_mode = s.ai_settings.estimates.mode;
+    let estimate_mode_options = EstimateExecutionMode::ALL
+        .into_iter()
+        .map(|m| SelectOption::new(m.as_str(), m.display_name()));
+    let mode_select = Select::options("estimate-mode-select", estimate_mode_options)
+        .label("Estimation mode")
+        .appearance(SelectAppearance::Field)
+        .control_size(ControlSize::Regular)
+        .width(196.0)
+        .current(Some(est_mode.as_str()))
+        .open_state(&s.estimate_mode_select, |st: &mut AppState| {
+            &mut st.estimate_mode_select
+        })
+        .on_choose(|st: &mut AppState, id, _: &mut Tx| {
+            if let Ok(mode) = id.parse::<EstimateExecutionMode>() {
+                st.ai_settings.estimates.mode = mode;
+                st.save_estimate_model_settings();
+            }
+        })
+        .build(k, layer);
+
+    let mut model_rows = vec![setting_row(
+        "Execution mode",
+        Some("Independent provider used when estimating missing budget and delivery days"),
+        mode_select,
+        k,
+    )];
+
+    match est_mode {
+        EstimateExecutionMode::WebBridge => {
+            let target_idx = match s.ai_settings.estimates.bridge_target {
+                BridgeTarget::Claude => 0,
+                BridgeTarget::Chatgpt => 1,
+                BridgeTarget::Gemini => 2,
+            };
+            let target_seg =
+                SegmentedControl::new(&["Claude", "ChatGPT", "Gemini"], Some(target_idx))
+                    .key("estimate-bridge-target-seg")
+                    .label("Estimate bridge target")
+                    .segment_key(0, "estimate-bridge-claude")
+                    .segment_key(1, "estimate-bridge-chatgpt")
+                    .segment_key(2, "estimate-bridge-gemini")
+                    .fit()
+                    .on_pick(|st: &mut AppState, i: usize, _: &mut Tx| {
+                        st.ai_settings.estimates.bridge_target = BridgeTarget::ALL[i.min(2)];
+                        st.save_estimate_model_settings();
+                    })
+                    .build(pill_k);
+            model_rows.push(setting_row(
+                "Bridge target",
+                Some("Browser chat provider used for offer estimation"),
+                target_seg,
+                k,
+            ));
+        }
+        EstimateExecutionMode::GeminiDecisions => {
+            model_rows.push(setting_row(
+                "Decisions model ID",
+                Some("Used for POST /v1beta/decisions (default gemini-decision-2)"),
+                row()
+                    .gap(6.0)
+                    .center_y()
+                    .child(
+                        TextInput::new(&s.estimate_decisions_model_input)
+                            .label("Estimates Decisions model ID")
+                            .placeholder(DEFAULT_GEMINI_DECISION_MODEL_ID)
+                            .width(Some(180.0))
+                            .on_edit(|st: &mut AppState| &mut st.estimate_decisions_model_input)
+                            .on_submit(|st: &mut AppState, _| st.save_estimate_model_settings())
+                            .build(k)
+                            .key("estimate-decisions-model-input"),
+                    )
+                    .child(
+                        Button::new("Save")
+                            .variant(ButtonVariant::Neutral)
+                            .control_size(ControlSize::Regular)
+                            .on_press(|st: &mut AppState| st.save_estimate_model_settings())
+                            .build(k)
+                            .key("estimate-settings-save-btn"),
+                    ),
+                k,
+            ));
+            model_rows.push(setting_row(
+                "Fallback Gemini model ID",
+                Some("Used if the Decisions API is unavailable or rate-limited"),
+                row()
+                    .gap(6.0)
+                    .center_y()
+                    .child(
+                        TextInput::new(&s.estimate_model_input)
+                            .label("Estimates fallback Gemini model ID")
+                            .placeholder(DEFAULT_GEMINI_MODEL_ID)
+                            .width(Some(180.0))
+                            .on_edit(|st: &mut AppState| &mut st.estimate_model_input)
+                            .on_submit(|st: &mut AppState, _| st.save_estimate_model_settings())
+                            .build(k)
+                            .key("estimate-model-input"),
+                    )
+                    .child(
+                        Button::new("Save")
+                            .variant(ButtonVariant::Neutral)
+                            .control_size(ControlSize::Regular)
+                            .on_press(|st: &mut AppState| st.save_estimate_model_settings())
+                            .build(k)
+                            .key("estimate-fallback-save-btn"),
+                    ),
+                k,
+            ));
+        }
+        EstimateExecutionMode::DirectApi => {
+            model_rows.push(setting_row(
+                "Gemini model ID",
+                Some("Default gemini-helium (independent from Drafting)"),
+                row()
+                    .gap(6.0)
+                    .center_y()
+                    .child(
+                        TextInput::new(&s.estimate_model_input)
+                            .label("Estimates Gemini model ID")
+                            .placeholder(DEFAULT_GEMINI_MODEL_ID)
+                            .width(Some(180.0))
+                            .on_edit(|st: &mut AppState| &mut st.estimate_model_input)
+                            .on_submit(|st: &mut AppState, _| st.save_estimate_model_settings())
+                            .build(k)
+                            .key("estimate-model-input"),
+                    )
+                    .child(
+                        Button::new("Save")
+                            .variant(ButtonVariant::Neutral)
+                            .control_size(ControlSize::Regular)
+                            .on_press(|st: &mut AppState| st.save_estimate_model_settings())
+                            .build(k)
+                            .key("estimate-settings-save-btn"),
+                    ),
+                k,
+            ));
+        }
+    }
+
+    let mut model_section = col()
+        .w_full()
+        .min_w(0.0)
+        .gap(8.0)
+        .child(section_header("Model", None, k))
+        .child(group_card(k, model_rows));
+
+    if est_mode.uses_gemini_api() {
+        let thinking_options = ThinkingLevel::ALL
+            .into_iter()
+            .map(|lvl| SelectOption::new(lvl.as_str(), lvl.display_name()));
+        let thinking_select = Select::options("estimate-thinking-select", thinking_options)
+            .label("Estimates thinking level")
+            .appearance(SelectAppearance::Field)
+            .control_size(ControlSize::Regular)
+            .width(136.0)
+            .current(Some(s.ai_settings.estimates.thinking_level.as_str()))
+            .open_state(&s.estimate_thinking_select, |st: &mut AppState| {
+                &mut st.estimate_thinking_select
+            })
+            .on_choose(|st: &mut AppState, id, _: &mut Tx| {
+                if let Ok(lvl) = id.parse::<ThinkingLevel>() {
+                    st.ai_settings.estimates.thinking_level = lvl;
+                    st.save_estimate_model_settings();
+                }
+            })
+            .build(k, layer);
+
+        let params_title = if est_mode == EstimateExecutionMode::GeminiDecisions {
+            "Fallback generation parameters"
+        } else {
+            "Generation parameters"
+        };
+        let params_card = group_card(
+            k,
+            vec![
+                setting_row(
+                    "Thinking level",
+                    Some("Sent via generationConfig.thinkingConfig.thinkingLevel"),
+                    thinking_select,
+                    k,
+                ),
+                setting_row(
+                    "Custom temperature",
+                    Some("Omitted by default. Enable only when you need explicit control"),
+                    row()
+                        .gap(8.0)
+                        .center_y()
+                        .child(
+                            Checkbox::new(s.estimate_temp_enabled)
+                                .label("Enabled")
+                                .on_toggle(|st: &mut AppState| {
+                                    st.estimate_temp_enabled = !st.estimate_temp_enabled;
+                                    if st.estimate_temp_enabled
+                                        && st.estimate_temp_input.text.trim().is_empty()
+                                    {
+                                        st.estimate_temp_input = rune::TextEdit::new("0.4");
+                                    }
+                                    st.save_estimate_model_settings();
+                                })
+                                .build(k)
+                                .key("estimate-temp-enable"),
+                        )
+                        .child(
+                            TextInput::new(&s.estimate_temp_input)
+                                .label("Estimates temperature")
+                                .placeholder("0.4")
+                                .width(Some(62.0))
+                                .disabled(!s.estimate_temp_enabled)
+                                .on_edit(|st: &mut AppState| &mut st.estimate_temp_input)
+                                .on_submit(|st: &mut AppState, _| st.save_estimate_model_settings())
+                                .build(k)
+                                .key("estimate-temp-input"),
+                        ),
+                    k,
+                ),
+                setting_row(
+                    "Max output tokens",
+                    Some("Default 8192 maxOutputTokens (blank omits field)"),
+                    row()
+                        .gap(6.0)
+                        .center_y()
+                        .child(
+                            TextInput::new(&s.estimate_max_tokens_input)
+                                .label("Estimates max output tokens")
+                                .placeholder("8192")
+                                .width(Some(88.0))
+                                .on_edit(|st: &mut AppState| &mut st.estimate_max_tokens_input)
+                                .on_submit(|st: &mut AppState, _| st.save_estimate_model_settings())
+                                .build(k)
+                                .key("estimate-max-tokens-input"),
+                        )
+                        .child(
+                            Button::new("Save")
+                                .variant(ButtonVariant::Neutral)
+                                .control_size(ControlSize::Regular)
+                                .on_press(|st: &mut AppState| st.save_estimate_model_settings())
+                                .build(k)
+                                .key("estimate-max-tokens-save-btn"),
+                        ),
+                    k,
+                ),
+            ],
+        );
+        model_section = model_section.child(
+            col()
+                .w_full()
+                .min_w(0.0)
+                .gap(8.0)
+                .pt(4.0)
+                .child(section_header(params_title, None, k))
+                .child(params_card)
+                .key("estimate-gemini-params-card"),
+        );
+    }
+
+    col()
+        .w_full()
+        .min_w(0.0)
+        .gap(18.0)
+        .child(model_section)
+        .child(crate::ui::settings_templates::bid_defaults_section(s, k))
+}
+
+/// Settings -> Applications: proposal auto-sync toggle, interval, and post-prefill delay.
+pub fn applications_pane(s: &AppState, k: &Kit) -> El {
+    let auto_sync_desc = if !s.ai_settings.bridge_enabled {
+        "Paused while the browser bridge is disabled"
+    } else {
+        "Automatically check submitted bids and quotas in the background"
+    };
+    let auto_sync_invalid = s.proposal_auto_sync_error.is_some();
+    let auto_sync_card = group_card(
+        k,
+        vec![
+            setting_row(
+                "Auto-sync proposals",
+                Some(auto_sync_desc),
+                Switch::new(s.ai_settings.proposal_auto_sync_enabled)
+                    .key("proposal-auto-sync-toggle")
+                    .label("Auto-sync proposals")
+                    .hide_label()
+                    .on_toggle(|st: &mut AppState| st.toggle_proposal_auto_sync())
+                    .build(k),
+                k,
+            ),
+            setting_row(
+                "Auto-sync interval (min)",
+                Some(s.proposal_auto_sync_error.as_deref().unwrap_or(
+                    "Periodic check interval while bridge is connected (5–120 minutes)",
+                )),
+                row()
+                    .gap(6.0)
+                    .center_y()
+                    .child(
+                        TextInput::new(&s.proposal_auto_sync_interval_input)
+                            .label("Auto-sync interval in minutes")
+                            .placeholder("15")
+                            .width(Some(64.0))
+                            .invalid(auto_sync_invalid)
+                            .on_edit(|st: &mut AppState| &mut st.proposal_auto_sync_interval_input)
+                            .on_change(|st: &mut AppState, _| st.proposal_auto_sync_error = None)
+                            .on_submit(|st: &mut AppState, _| st.save_application_sync_settings())
+                            .build(k)
+                            .key("proposal-auto-sync-interval-input"),
+                    )
+                    .child(
+                        Button::new("Save")
+                            .variant(ButtonVariant::Neutral)
+                            .control_size(ControlSize::Regular)
+                            .on_press(|st: &mut AppState| st.save_application_sync_settings())
+                            .build(k)
+                            .key("proposal-auto-sync-interval-save-btn"),
+                    ),
+                k,
+            ),
+            setting_row(
+                "Post-prefill sync delay (sec)",
+                Some(
+                    "Delay after Prefill before checking for a newly submitted bid (15–600 seconds)",
+                ),
+                row()
+                    .gap(6.0)
+                    .center_y()
+                    .child(
+                        TextInput::new(&s.proposal_post_prefill_delay_input)
+                            .label("Post-prefill sync delay in seconds")
+                            .placeholder("90")
+                            .width(Some(64.0))
+                            .invalid(auto_sync_invalid)
+                            .on_edit(|st: &mut AppState| &mut st.proposal_post_prefill_delay_input)
+                            .on_change(|st: &mut AppState, _| st.proposal_auto_sync_error = None)
+                            .on_submit(|st: &mut AppState, _| st.save_application_sync_settings())
+                            .build(k)
+                            .key("proposal-post-prefill-delay-input"),
+                    )
+                    .child(
+                        Button::new("Save")
+                            .variant(ButtonVariant::Neutral)
+                            .control_size(ControlSize::Regular)
+                            .on_press(|st: &mut AppState| st.save_application_sync_settings())
+                            .build(k)
+                            .key("proposal-post-prefill-delay-save-btn"),
+                    ),
+                k,
+            ),
+        ],
+    );
+
+    col()
+        .w_full()
+        .min_w(0.0)
+        .gap(12.0)
+        .child(section_header("Proposal auto-sync", None, k))
+        .child(auto_sync_card)
+}
+
+/// Settings -> Scoring: deterministic scoring policy, score bands and weights, screening,
+/// workload limits, safety limits, job preferences, quotas, decision history, and the disabled
+/// schema-ready job scoring refinement slot tracked by issue #145.
+pub fn scoring_pane(s: &AppState, k: &Kit, now_ms: i64, layer: &mut Vec<El>) -> El {
+    let mut stack = col().w_full().min_w(0.0).gap(18.0);
+    for section in scoring_policy_sections(s, k, now_ms, layer) {
+        stack = stack.child(section);
+    }
+    stack
+}
+
+fn scoring_policy_sections(s: &AppState, k: &Kit, now_ms: i64, layer: &mut Vec<El>) -> Vec<El> {
     let unit_text = |label: &'static str| {
         text(label)
             .font(k.ty.small)
@@ -843,34 +1274,123 @@ pub(crate) fn prefill_policy_sections(
             .child(unit_text(unit))
     };
 
-    // --- Scoring policy ---
-    let mut sp_select_opts = vec![SelectOption::new("default", "Active default prompt")];
-    for sp in &s.system_prompts {
-        sp_select_opts.push(SelectOption::new(sp.id.to_string(), sp.name.clone()));
-    }
-    let cur_sp_val = s
-        .pol_system_prompt_id
-        .map(|id| id.to_string())
-        .unwrap_or_else(|| "default".to_string());
-    let policy_sys_select = Select::options("scoring-sys-prompt-select", sp_select_opts)
-        .label("Drafting system prompt")
+    // --- Disabled schema-ready job scoring refinement slot (#145) ---
+    let scoring_mode_options = EstimateExecutionMode::ALL
+        .into_iter()
+        .map(|m| SelectOption::new(m.as_str(), m.display_name()));
+    let scoring_mode_select = Select::options("scoring-model-mode-select", scoring_mode_options)
+        .label("Scoring refinement mode")
         .appearance(SelectAppearance::Field)
         .control_size(ControlSize::Regular)
-        .width(220.0)
-        .current(Some(cur_sp_val.as_str()))
-        .open_state(&s.pol_system_prompt_select, |st: &mut AppState| {
-            &mut st.pol_system_prompt_select
-        })
-        .on_choose(|st: &mut AppState, id, _: &mut Tx| {
-            st.pol_system_prompt_id = if id == "default" {
-                None
-            } else {
-                id.parse::<i64>().ok()
-            };
-            st.save_scoring_policy_instant(true);
+        .width(196.0)
+        .disabled(true)
+        .current(Some(s.ai_settings.scoring.mode.as_str()))
+        .open_state(&s.scoring_mode_select, |st: &mut AppState| {
+            &mut st.scoring_mode_select
         })
         .build(k, layer);
+    let scoring_thinking_options = ThinkingLevel::ALL
+        .into_iter()
+        .map(|lvl| SelectOption::new(lvl.as_str(), lvl.display_name()));
+    let scoring_thinking_select =
+        Select::options("scoring-model-thinking-select", scoring_thinking_options)
+            .label("Scoring refinement thinking level")
+            .appearance(SelectAppearance::Field)
+            .control_size(ControlSize::Regular)
+            .width(136.0)
+            .disabled(true)
+            .current(Some(s.ai_settings.scoring.thinking_level.as_str()))
+            .open_state(&s.scoring_thinking_select, |st: &mut AppState| {
+                &mut st.scoring_thinking_select
+            })
+            .build(k, layer);
+    let scoring_model_card = group_card(
+        k,
+        vec![
+            setting_row(
+                "Enable model refinement",
+                Some(
+                    "Job scoring is deterministic right now. Optional model refinement is tracked in issue #145 and makes zero runtime calls.",
+                ),
+                Switch::new(false)
+                    .key("scoring-model-enabled-toggle")
+                    .label("Enable job scoring refinement")
+                    .hide_label()
+                    .disabled(true)
+                    .build(k),
+                k,
+            ),
+            setting_row(
+                "Refinement mode",
+                Some("Schema-ready provider slot (disabled until issue #145)"),
+                scoring_mode_select,
+                k,
+            ),
+            setting_row(
+                "Decisions model ID",
+                Some("Reserved for POST /v1beta/decisions refinement"),
+                TextInput::new(&s.scoring_decisions_model_input)
+                    .label("Scoring Decisions model ID")
+                    .placeholder(DEFAULT_GEMINI_DECISION_MODEL_ID)
+                    .width(Some(180.0))
+                    .disabled(true)
+                    .on_edit(|st: &mut AppState| &mut st.scoring_decisions_model_input)
+                    .build(k)
+                    .key("scoring-model-decisions-input"),
+                k,
+            ),
+            setting_row(
+                "Fallback Gemini model ID",
+                Some("Reserved chat Gemini model ID and thinking level"),
+                row()
+                    .gap(6.0)
+                    .center_y()
+                    .flex_wrap()
+                    .child(
+                        TextInput::new(&s.scoring_model_input)
+                            .label("Scoring Gemini model ID")
+                            .placeholder(DEFAULT_GEMINI_MODEL_ID)
+                            .width(Some(160.0))
+                            .disabled(true)
+                            .on_edit(|st: &mut AppState| &mut st.scoring_model_input)
+                            .build(k)
+                            .key("scoring-model-gemini-input"),
+                    )
+                    .child(scoring_thinking_select),
+                k,
+            ),
+            setting_row(
+                "Temperature and output limit",
+                Some("Reserved generation limits (disabled until issue #145)"),
+                row()
+                    .gap(6.0)
+                    .center_y()
+                    .child(
+                        TextInput::new(&s.scoring_temp_input)
+                            .label("Scoring temperature")
+                            .placeholder("Default")
+                            .width(Some(72.0))
+                            .disabled(true)
+                            .on_edit(|st: &mut AppState| &mut st.scoring_temp_input)
+                            .build(k)
+                            .key("scoring-model-temp-input"),
+                    )
+                    .child(
+                        TextInput::new(&s.scoring_max_tokens_input)
+                            .label("Scoring max output tokens")
+                            .placeholder("8192")
+                            .width(Some(72.0))
+                            .disabled(true)
+                            .on_edit(|st: &mut AppState| &mut st.scoring_max_tokens_input)
+                            .build(k)
+                            .key("scoring-model-max-tokens-input"),
+                    ),
+                k,
+            ),
+        ],
+    );
 
+    // --- Scoring policy ---
     let pause_desc = if s.apply_policy.global_paused {
         s.apply_policy
             .pause_reason
@@ -927,50 +1447,6 @@ pub(crate) fn prefill_policy_sections(
                         .build(k)
                         .key("pol-draft-threshold-input"),
                     "/ 100",
-                ),
-                k,
-            ),
-            setting_row(
-                "Drafting system prompt",
-                Some("System prompt used when generating drafts from scored jobs."),
-                policy_sys_select,
-                k,
-            ),
-            setting_row(
-                "Past proposal examples",
-                Some(
-                    "Number of past sent proposals used to match your writing style (1–10; falls back to static templates).",
-                ),
-                num_row(
-                    TextInput::new(&s.pol_style_limit_input)
-                        .label("Past proposal examples")
-                        .placeholder("3")
-                        .width(Some(88.0))
-                        .on_edit(|st: &mut AppState| &mut st.pol_style_limit_input)
-                        .on_change(|st: &mut AppState, _| st.save_scoring_policy_instant(false))
-                        .on_submit(|st: &mut AppState, _| st.save_scoring_policy_instant(true))
-                        .build(k)
-                        .key("pol-style-limit-input"),
-                    "examples",
-                ),
-                k,
-            ),
-            setting_row(
-                "Max style example characters",
-                Some(
-                    "Total character budget for injected style examples (500–20000; default 6000).",
-                ),
-                num_row(
-                    TextInput::new(&s.pol_max_example_chars_input)
-                        .label("Max style example characters")
-                        .placeholder("6000")
-                        .width(Some(88.0))
-                        .on_edit(|st: &mut AppState| &mut st.pol_max_example_chars_input)
-                        .on_change(|st: &mut AppState, _| st.save_scoring_policy_instant(false))
-                        .on_submit(|st: &mut AppState, _| st.save_scoring_policy_instant(true))
-                        .build(k)
-                        .key("pol-max-example-chars-input"),
-                    "chars",
                 ),
                 k,
             ),
@@ -1419,7 +1895,7 @@ pub(crate) fn prefill_policy_sections(
             setting_row(
                 "Available for new projects",
                 Some(
-                    "Turn off to skip all jobs during screening. Writing personas stay in Settings → Prompts.",
+                    "Turn off to skip all jobs during screening. Writing personas stay in Settings → Drafting.",
                 ),
                 Switch::new(s.fp_available)
                     .key("fp-available-toggle")
@@ -1776,6 +2252,36 @@ pub(crate) fn prefill_policy_sections(
 
     vec![
         col()
+            .key("settings-scoring-model-section")
+            .w_full()
+            .min_w(0.0)
+            .gap(8.0)
+            .child(section_header(
+                "Job scoring refinement",
+                Some(
+                    row()
+                        .gap(6.0)
+                        .center_y()
+                        .child(
+                            Badge::new("Coming soon")
+                                .variant(BadgeVariant::Subtle)
+                                .build(k),
+                        )
+                        .child(
+                            Button::new("Issue #145")
+                                .variant(ButtonVariant::Ghost)
+                                .control_size(ControlSize::Small)
+                                .on_press(|st: &mut AppState| {
+                                    st.open_url_with_toast(SCORING_MODEL_ISSUE_URL);
+                                })
+                                .build(k)
+                                .key("scoring-model-issue-link"),
+                        ),
+                ),
+                k,
+            ))
+            .child(scoring_model_card),
+        col()
             .key("settings-scoring-policy-section")
             .w_full()
             .gap(8.0)
@@ -1793,7 +2299,7 @@ pub(crate) fn prefill_policy_sections(
             .key("settings-score-bands-section")
             .w_full()
             .gap(8.0)
-            .child(section_header("Score bands & weights", None, k))
+            .child(section_header("Score bands and weights", None, k))
             .child(bands_and_weights_card),
         col()
             .key("settings-client-screening-section")
@@ -1824,7 +2330,7 @@ pub(crate) fn prefill_policy_sections(
             .w_full()
             .gap(8.0)
             .child(section_header(
-                "Platform quotas & activity",
+                "Platform quotas and activity",
                 Some(
                     Button::new("Update")
                         .variant(ButtonVariant::Neutral)

@@ -511,12 +511,29 @@ fn main() {
             }),
             ("settings", |s: &mut AppState| {
                 s.seed_demo_data();
-                s.open_settings(SettingsTab::Appearance);
+                s.open_settings(SettingsTab::General);
+            }),
+            ("settings-general", |s: &mut AppState| {
+                s.seed_demo_data();
+                s.open_settings(SettingsTab::General);
             }),
             ("settings-light", |s: &mut AppState| {
                 s.seed_demo_data();
                 s.theme_mode = ThemeMode::Light;
+                s.open_settings(SettingsTab::General);
+            }),
+            ("settings-appearance", |s: &mut AppState| {
+                s.seed_demo_data();
                 s.open_settings(SettingsTab::Appearance);
+            }),
+            ("settings-inbox", |s: &mut AppState| {
+                s.seed_demo_data();
+                s.open_settings(SettingsTab::Inbox);
+            }),
+            ("settings-analytics", |s: &mut AppState| {
+                s.seed_demo_data();
+                s.analytics.time_range = radar_storage::AnalyticsTimeRange::Days90;
+                s.open_settings(SettingsTab::Analytics);
             }),
             ("settings-notifications", |s: &mut AppState| {
                 s.seed_demo_data();
@@ -550,9 +567,8 @@ fn main() {
                 s.dismiss_all_toasts();
                 s.open_settings(SettingsTab::Server);
             }),
-            ("settings-server-local-override", |s: &mut AppState| {
+            ("settings-network", |s: &mut AppState| {
                 s.seed_demo_data();
-                s.set_monitoring_mode(MonitoringMode::Local);
                 s.moli_env_overrides = radar_core::BrowserFallbackEnvOverrides {
                     enabled: Some(false),
                     moli_path: Some(PathBuf::from("/opt/env/moli")),
@@ -560,11 +576,10 @@ fn main() {
                 s.moli_path_input = rune::TextEdit::new("/opt/env/moli");
                 s.refresh_browser_fallback_status();
                 s.dismiss_all_toasts();
-                s.open_settings(SettingsTab::Server);
+                s.open_settings(SettingsTab::Network);
             }),
-            ("settings-server-proxy-custom", |s: &mut AppState| {
+            ("settings-network-proxy-custom", |s: &mut AppState| {
                 s.seed_demo_data();
-                s.set_monitoring_mode(MonitoringMode::Local);
                 s.moli_enabled = false;
                 s.refresh_browser_fallback_status();
                 s.proxy_mode = radar_core::ProxyMode::Custom;
@@ -572,7 +587,7 @@ fn main() {
                 s.proxy_credentials_configured = true;
                 s.refresh_proxy_status();
                 s.dismiss_all_toasts();
-                s.open_settings(SettingsTab::Server);
+                s.open_settings(SettingsTab::Network);
             }),
             ("settings-sources", |s: &mut AppState| {
                 s.seed_demo_data();
@@ -832,29 +847,69 @@ fn main() {
                 s.open_composer_for_job(1);
                 s.set_composer_mode(radar_core::ExecutionMode::WebBridge);
             }),
-            ("settings-connections", |s: &mut AppState| {
+            ("settings-providers", |s: &mut AppState| {
                 s.seed_demo_data();
-                s.ai_settings.default_execution_mode = radar_core::ExecutionMode::DirectApi;
                 s.ai_settings.gemini_base_url =
                     Some("https://proxy.example.com/gemini".to_string());
                 s.gemini_base_url_input = rune::TextEdit::new("https://proxy.example.com/gemini");
                 s.dismiss_all_toasts();
-                s.open_settings(SettingsTab::Connections);
+                s.open_settings(SettingsTab::Providers);
             }),
-            ("settings-connections-light", |s: &mut AppState| {
+            ("settings-providers-light", |s: &mut AppState| {
                 s.seed_demo_data();
                 s.theme_mode = ThemeMode::Light;
-                s.ai_settings.default_execution_mode = radar_core::ExecutionMode::DirectApi;
                 s.ai_settings.gemini_base_url =
                     Some("https://proxy.example.com/gemini".to_string());
                 s.gemini_base_url_input = rune::TextEdit::new("https://proxy.example.com/gemini");
                 s.dismiss_all_toasts();
-                s.open_settings(SettingsTab::Connections);
+                s.open_settings(SettingsTab::Providers);
             }),
-            ("settings-prompts", |s: &mut AppState| {
+            ("settings-bridge", |s: &mut AppState| {
                 s.seed_demo_data();
                 s.dismiss_all_toasts();
-                s.open_settings(SettingsTab::Prompts);
+                s.open_settings(SettingsTab::Bridge);
+            }),
+            ("settings-drafting", |s: &mut AppState| {
+                s.seed_demo_data();
+                s.ai_settings.drafting.mode = radar_core::ExecutionMode::WebBridge;
+                s.dismiss_all_toasts();
+                s.open_settings(SettingsTab::Drafting);
+            }),
+            ("settings-drafting-api", |s: &mut AppState| {
+                s.seed_demo_data();
+                s.ai_settings.drafting.mode = radar_core::ExecutionMode::DirectApi;
+                s.dismiss_all_toasts();
+                s.open_settings(SettingsTab::Drafting);
+            }),
+            ("settings-estimates", |s: &mut AppState| {
+                s.seed_demo_data();
+                s.ai_settings.estimates.mode = radar_core::EstimateExecutionMode::GeminiDecisions;
+                s.sync_prefill_settings_from_store(
+                    radar_core::PrefillPricingConfig {
+                        price_position_pct: 50,
+                        extra_days: 2,
+                    },
+                    true,
+                );
+                s.dismiss_all_toasts();
+                s.open_settings(SettingsTab::Estimates);
+            }),
+            ("settings-estimates-api", |s: &mut AppState| {
+                s.seed_demo_data();
+                s.ai_settings.estimates.mode = radar_core::EstimateExecutionMode::DirectApi;
+                s.dismiss_all_toasts();
+                s.open_settings(SettingsTab::Estimates);
+            }),
+            ("settings-estimates-bridge", |s: &mut AppState| {
+                s.seed_demo_data();
+                s.ai_settings.estimates.mode = radar_core::EstimateExecutionMode::WebBridge;
+                s.dismiss_all_toasts();
+                s.open_settings(SettingsTab::Estimates);
+            }),
+            ("settings-scoring", |s: &mut AppState| {
+                s.seed_demo_data();
+                s.dismiss_all_toasts();
+                s.open_settings(SettingsTab::Scoring);
             }),
             ("settings-prefill", |s: &mut AppState| {
                 s.seed_demo_data();
@@ -868,9 +923,14 @@ fn main() {
                 s.dismiss_all_toasts();
                 s.open_settings(SettingsTab::Prefill);
             }),
+            ("settings-applications", |s: &mut AppState| {
+                s.seed_demo_data();
+                s.dismiss_all_toasts();
+                s.open_settings(SettingsTab::Applications);
+            }),
             ("settings-tpl-editor", |s: &mut AppState| {
                 s.seed_demo_data();
-                s.open_settings(SettingsTab::Prompts);
+                s.open_settings(SettingsTab::Drafting);
                 if let Some(id) = s.prompt_templates.first().map(|t| t.id) {
                     s.open_edit_template_editor(id);
                 }
@@ -878,33 +938,10 @@ fn main() {
             ("settings-tpl-editor-light", |s: &mut AppState| {
                 s.seed_demo_data();
                 s.theme_mode = ThemeMode::Light;
-                s.open_settings(SettingsTab::Prompts);
+                s.open_settings(SettingsTab::Drafting);
                 if let Some(id) = s.prompt_templates.first().map(|t| t.id) {
                     s.open_edit_template_editor(id);
                 }
-            }),
-            ("settings-prefill-pricing", |s: &mut AppState| {
-                s.seed_demo_data();
-                s.sync_prefill_settings_from_store(
-                    radar_core::PrefillPricingConfig {
-                        price_position_pct: 50,
-                        extra_days: 2,
-                    },
-                    true,
-                );
-                s.open_settings(SettingsTab::Prefill);
-            }),
-            ("settings-prefill-pricing-light", |s: &mut AppState| {
-                s.seed_demo_data();
-                s.theme_mode = ThemeMode::Light;
-                s.sync_prefill_settings_from_store(
-                    radar_core::PrefillPricingConfig {
-                        price_position_pct: 50,
-                        extra_days: 2,
-                    },
-                    true,
-                );
-                s.open_settings(SettingsTab::Prefill);
             }),
             ("prefill-preview", |s: &mut AppState| {
                 s.seed_demo_data();
@@ -994,18 +1031,18 @@ fn main() {
                 }
                 s.open_prefill_preview(1);
             }),
-            ("settings-storage", |s: &mut AppState| {
+            ("settings-maintenance", |s: &mut AppState| {
                 s.seed_demo_data();
-                s.open_settings(SettingsTab::Storage);
+                s.open_settings(SettingsTab::Maintenance);
             }),
-            ("settings-storage-light", |s: &mut AppState| {
+            ("settings-maintenance-light", |s: &mut AppState| {
                 s.seed_demo_data();
                 s.theme_mode = ThemeMode::Light;
-                s.open_settings(SettingsTab::Storage);
+                s.open_settings(SettingsTab::Maintenance);
             }),
             ("template-editor", |s: &mut AppState| {
                 s.seed_demo_data();
-                s.open_settings(SettingsTab::Prompts);
+                s.open_settings(SettingsTab::Drafting);
                 s.open_edit_template_editor(1);
             }),
             ("inbox-search", |s: &mut AppState| {
