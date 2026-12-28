@@ -1,11 +1,11 @@
-use crate::browser_fallback::BrowserFallback;
+use crate::browser_fallback::{BrowserFallback, BrowserFallbackError};
 use crate::platforms::is_anti_bot_block;
 use crate::seams::{BoxFuture, HttpRequest, HttpResponse, HttpTransport, TransportError};
 use futures_util::StreamExt;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 use wreq::cookie::Jar;
 use wreq::header::{
     ACCEPT_ENCODING, ACCEPT_LANGUAGE, HeaderMap, HeaderName, HeaderValue, IF_MODIFIED_SINCE,
@@ -200,6 +200,7 @@ impl HttpTransport for WreqTransport {
                 send_and_collect(client.get(&request_url).headers(headers), timeout).await?;
 
             if let Some(fallback) = &fallback
+                && fallback.is_enabled()
                 && is_anti_bot_block(&response)
             {
                 info!(
@@ -221,6 +222,12 @@ impl HttpTransport for WreqTransport {
                             "headless browser fallback succeeded"
                         );
                         return Ok(page.response);
+                    }
+                    Err(BrowserFallbackError::Disabled) => {
+                        debug!(
+                            url = %request_url,
+                            "headless browser fallback was disabled while request was in flight"
+                        );
                     }
                     Err(err) => {
                         warn!(

@@ -22,8 +22,12 @@ pub(crate) const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
 
 pub use bridge_protocol::*;
 pub use browser_fallback::{
-    BrowserFallback, BrowserFallbackError, BrowserFallbackStatus, BrowserPage, MoliPriority,
-    PriorityGate, PriorityPermit, check_detail_refresh_deferral,
+    BrowserFallback, BrowserFallbackConfig, BrowserFallbackEnvOverrides, BrowserFallbackError,
+    BrowserFallbackStatus, BrowserPage, DEFAULT_MOLI_PATH, DEFAULT_MOLI_PROCESS_TIMEOUT_SECS,
+    DEFAULT_MOLI_READINESS_TIMEOUT_SECS, MAX_MOLI_TIMEOUT_SECS, MIN_MOLI_TIMEOUT_SECS,
+    MOLI_INSTALL_CMD_UNIX, MOLI_INSTALL_CMD_WINDOWS, MoliPriority, PriorityGate, PriorityPermit,
+    check_detail_refresh_deferral, clamp_moli_timeouts, normalize_moli_path,
+    validate_moli_timeouts, wait_script_for_url,
 };
 pub use data_transfer::*;
 pub use filter::{

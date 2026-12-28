@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::{Arc, Mutex as StdMutex, RwLock};
 use std::time::{Duration, Instant};
 use thiserror::Error;
 use tokio::io::AsyncReadExt;
@@ -15,8 +15,24 @@ use tracing::debug;
 
 use crate::transport::{CHROME149_USER_AGENT, MOLI_ACCEPT_LANG};
 
-const DEFAULT_READINESS_TIMEOUT: Duration = Duration::from_secs(30);
-const DEFAULT_PROCESS_TIMEOUT: Duration = Duration::from_secs(40);
+/// Default executable name for the optional `moli` headless browser fallback.
+pub const DEFAULT_MOLI_PATH: &str = "moli";
+/// Default readiness wait timeout (`--timeout-ms`) in seconds.
+pub const DEFAULT_MOLI_READINESS_TIMEOUT_SECS: u64 = 30;
+/// Default outer process timeout in seconds.
+pub const DEFAULT_MOLI_PROCESS_TIMEOUT_SECS: u64 = 40;
+/// Minimum allowed timeout in seconds for Settings validation and clamping.
+pub const MIN_MOLI_TIMEOUT_SECS: u64 = 1;
+/// Maximum allowed timeout in seconds for Settings validation and clamping.
+pub const MAX_MOLI_TIMEOUT_SECS: u64 = 300;
+/// Official `lexmount/moli` installer command for Linux/macOS.
+pub const MOLI_INSTALL_CMD_UNIX: &str = "curl --proto '=https' --tlsv1.2 -fsSL https://github.com/lexmount/moli/releases/latest/download/moli-installer.sh | sh";
+/// Official `lexmount/moli` installer command for Windows PowerShell.
+pub const MOLI_INSTALL_CMD_WINDOWS: &str = r#"powershell -ExecutionPolicy ByPass -c "irm https://github.com/lexmount/moli/releases/latest/download/moli-installer.ps1 | iex""#;
+
+const DEFAULT_READINESS_TIMEOUT: Duration =
+    Duration::from_secs(DEFAULT_MOLI_READINESS_TIMEOUT_SECS);
+const DEFAULT_PROCESS_TIMEOUT: Duration = Duration::from_secs(DEFAULT_MOLI_PROCESS_TIMEOUT_SECS);
 const STDERR_SNIPPET_BYTES: usize = 500;
 
 /// Tested on AWS WAF's HTTP 202 challenge: wait until navigation completes and resolved project
@@ -26,13 +42,22 @@ const MOSTAQL_LISTING_WAIT_SCRIPT: &str = r#"document.readyState === "complete" 
 /// Tested on AWS WAF's HTTP 202 challenge: wait until navigation completes and the request list
 /// rows are present in the reloaded marketplace markup.
 const KHAMSAT_LISTING_WAIT_SCRIPT: &str = r#"document.readyState === "complete" && document.querySelectorAll("ol#requests li[id^='request-'], ol#topics li[id^='topic-']").length > 0"#;
+/// Wait until navigation completes and Nafezly project cards with project links are rendered
+/// (excluding `/project/create`), matching both live `div.project-box` and fixture `section.project-box`.
+const NAFEZLY_LISTING_WAIT_SCRIPT: &str = r#"document.readyState === "complete" && document.querySelectorAll("div.project-box a[href*='/project/']:not([href*='/project/create']), section.project-box a[href*='/project/']:not([href*='/project/create'])").length > 0"#;
+/// Wait until navigation completes and Kafiil project cards with project links are rendered.
+const KAFIIL_LISTING_WAIT_SCRIPT: &str = r##"document.readyState === "complete" && document.querySelectorAll("#projects div.project-box a[href*='/project/'], div.project-box a[href*='/project/']").length > 0"##;
 const MOSTAQL_DETAIL_WAIT_SCRIPT: &str = r##"document.readyState === "complete" && document.querySelectorAll("#projectDetailsTab, .project-post__body, .carda__content, .text-wrapper-div, .project__brief").length > 0"##;
 const KHAMSAT_DETAIL_WAIT_SCRIPT: &str = r#"document.readyState === "complete" && document.querySelectorAll("section.topic-main .post-text, .topic-main, article.replace_urls").length > 0"#;
+const NAFEZLY_DETAIL_WAIT_SCRIPT: &str = r#"document.readyState === "complete" && document.querySelectorAll("div.main-nafez-box-styles, section.main-nafez-box-styles").length > 0"#;
+const KAFIIL_DETAIL_WAIT_SCRIPT: &str = r#"document.readyState === "complete" && document.querySelectorAll("div.block table.info-table, div.block div.has-padding p").length > 0"#;
 const GENERIC_WAIT_SCRIPT: &str = r#"document.readyState === "complete" && !window.gokuProps && document.title.trim().length > 0"#;
 
 /// Errors raised while running the on-demand headless browser fallback.
 #[derive(Debug, Error)]
 pub enum BrowserFallbackError {
+    #[error("browser fallback is disabled")]
+    Disabled,
     #[error("invalid fallback URL: {0}")]
     InvalidUrl(String),
     #[error("failed to spawn browser fallback: {0}")]
@@ -64,11 +89,134 @@ pub struct BrowserPage {
     pub cookie_jar: String,
 }
 
+/// Live-mutable configuration for [`BrowserFallback`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BrowserFallbackConfig {
+    pub enabled: bool,
+    pub moli_path: PathBuf,
+    pub readiness_timeout: Duration,
+    pub process_timeout: Duration,
+}
+
+impl Default for BrowserFallbackConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            moli_path: PathBuf::from(DEFAULT_MOLI_PATH),
+            readiness_timeout: DEFAULT_READINESS_TIMEOUT,
+            process_timeout: DEFAULT_PROCESS_TIMEOUT,
+        }
+    }
+}
+
+/// Normalizes a configured `moli` path string, falling back to `DEFAULT_MOLI_PATH` when blank.
+pub fn normalize_moli_path(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        DEFAULT_MOLI_PATH.to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Validates user-configured `moli` timeouts (seconds) for Settings persistence.
+pub fn validate_moli_timeouts(readiness_secs: u64, process_secs: u64) -> Result<(), String> {
+    if !(MIN_MOLI_TIMEOUT_SECS..=MAX_MOLI_TIMEOUT_SECS).contains(&readiness_secs) {
+        return Err(format!(
+            "Readiness timeout must be between {MIN_MOLI_TIMEOUT_SECS} and {MAX_MOLI_TIMEOUT_SECS} seconds."
+        ));
+    }
+    if !(MIN_MOLI_TIMEOUT_SECS..=MAX_MOLI_TIMEOUT_SECS).contains(&process_secs) {
+        return Err(format!(
+            "Process timeout must be between {MIN_MOLI_TIMEOUT_SECS} and {MAX_MOLI_TIMEOUT_SECS} seconds."
+        ));
+    }
+    if process_secs < readiness_secs {
+        return Err(
+            "Process timeout must be greater than or equal to the readiness timeout.".to_string(),
+        );
+    }
+    Ok(())
+}
+
+/// Clamps imported or stored timeout seconds into the supported safe range.
+pub fn clamp_moli_timeouts(readiness_secs: u64, process_secs: u64) -> (u64, u64) {
+    let readiness = readiness_secs.clamp(MIN_MOLI_TIMEOUT_SECS, MAX_MOLI_TIMEOUT_SECS);
+    let process = process_secs.clamp(readiness, MAX_MOLI_TIMEOUT_SECS);
+    (readiness, process)
+}
+
+/// Explicit environment overrides parsed from `RADAR_BROWSER_FALLBACK` and `RADAR_MOLI_PATH`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BrowserFallbackEnvOverrides {
+    pub enabled: Option<bool>,
+    pub moli_path: Option<PathBuf>,
+}
+
+impl BrowserFallbackEnvOverrides {
+    /// Reads active environment overrides from process env vars.
+    pub fn from_env() -> Self {
+        let fallback_var = std::env::var_os("RADAR_BROWSER_FALLBACK");
+        let path_var = std::env::var_os("RADAR_MOLI_PATH");
+        Self::parse_from(fallback_var.as_deref(), path_var.as_deref())
+    }
+
+    /// Parses overrides from explicit optional env values (deterministic for unit tests).
+    pub fn parse_from(fallback_var: Option<&OsStr>, path_var: Option<&OsStr>) -> Self {
+        let enabled = fallback_var.and_then(OsStr::to_str).and_then(|value| {
+            match value.trim().to_ascii_lowercase().as_str() {
+                "" => None,
+                "0" | "false" | "off" | "disabled" | "no" => Some(false),
+                "1" | "true" | "on" | "enabled" | "yes" => Some(true),
+                _ => None,
+            }
+        });
+        let moli_path = path_var.and_then(|value| {
+            if let Some(text) = value.to_str() {
+                let trimmed = text.trim();
+                (!trimmed.is_empty()).then(|| PathBuf::from(trimmed))
+            } else {
+                (!value.is_empty()).then(|| PathBuf::from(value))
+            }
+        });
+        Self { enabled, moli_path }
+    }
+
+    /// Returns `true` when at least one environment variable override is active.
+    pub fn is_any_active(&self) -> bool {
+        self.enabled.is_some() || self.moli_path.is_some()
+    }
+
+    /// Applies active overrides on top of a persisted or default [`BrowserFallbackConfig`].
+    pub fn apply_to(&self, mut config: BrowserFallbackConfig) -> BrowserFallbackConfig {
+        if let Some(enabled) = self.enabled {
+            config.enabled = enabled;
+        }
+        if let Some(path) = &self.moli_path {
+            config.moli_path = path.clone();
+        }
+        config
+    }
+
+    /// Human-readable list of active override variable names, or `None` if unset.
+    pub fn active_var_names(&self) -> Vec<&'static str> {
+        let mut names = Vec::with_capacity(2);
+        if self.enabled.is_some() {
+            names.push("RADAR_BROWSER_FALLBACK");
+        }
+        if self.moli_path.is_some() {
+            names.push("RADAR_MOLI_PATH");
+        }
+        names
+    }
+}
+
 /// Availability status of the optional `moli` headless browser fallback.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BrowserFallbackStatus {
     Available(PathBuf),
     DisabledByEnv,
+    Disabled,
     BinaryMissing(PathBuf),
 }
 
@@ -85,6 +233,7 @@ impl BrowserFallbackStatus {
             BrowserFallbackStatus::DisabledByEnv => {
                 "Disabled via RADAR_BROWSER_FALLBACK".to_string()
             }
+            BrowserFallbackStatus::Disabled => "Disabled".to_string(),
             BrowserFallbackStatus::BinaryMissing(path) => {
                 format!("Unavailable ({} not found)", path.display())
             }
@@ -253,21 +402,34 @@ impl Drop for PriorityPermit {
 /// (HTTP 202 challenge responses are never treated as success).
 #[derive(Clone)]
 pub struct BrowserFallback {
-    moli_path: PathBuf,
-    readiness_timeout: Duration,
-    process_timeout: Duration,
+    config: Arc<RwLock<BrowserFallbackConfig>>,
     launch_gate: PriorityGate,
 }
 
 impl BrowserFallback {
-    /// Builds a fallback that invokes `moli` at `moli_path`.
+    /// Builds an enabled fallback that invokes `moli` at `moli_path` with default timeouts.
     pub fn new(moli_path: impl Into<PathBuf>) -> Self {
-        Self {
+        Self::from_config(BrowserFallbackConfig {
+            enabled: true,
             moli_path: moli_path.into(),
-            readiness_timeout: DEFAULT_READINESS_TIMEOUT,
-            process_timeout: DEFAULT_PROCESS_TIMEOUT,
+            ..BrowserFallbackConfig::default()
+        })
+    }
+
+    /// Builds a fallback from an explicit [`BrowserFallbackConfig`].
+    pub fn from_config(config: BrowserFallbackConfig) -> Self {
+        Self {
+            config: Arc::new(RwLock::new(config)),
             launch_gate: PriorityGate::new(),
         }
+    }
+
+    /// Builds a disabled fallback handle that can be enabled live later via [`Self::update_config`].
+    pub fn disabled() -> Self {
+        Self::from_config(BrowserFallbackConfig {
+            enabled: false,
+            ..BrowserFallbackConfig::default()
+        })
     }
 
     /// Reuses an externally shared [`PriorityGate`] so discovery, Check now, and tracking polls
@@ -277,60 +439,125 @@ impl BrowserFallback {
         self
     }
 
+    /// Builds a live fallback by overlaying `RADAR_BROWSER_FALLBACK` and `RADAR_MOLI_PATH`
+    /// onto persisted desktop defaults. Always returns a handle so toggling live works without restart.
+    pub fn from_env_with_defaults(
+        persisted: BrowserFallbackConfig,
+    ) -> (Self, BrowserFallbackEnvOverrides) {
+        let overrides = BrowserFallbackEnvOverrides::from_env();
+        let effective = overrides.apply_to(persisted);
+        (Self::from_config(effective), overrides)
+    }
+
     /// Builds the fallback from server environment:
-    /// - `RADAR_BROWSER_FALLBACK=0|false|off|disabled` disables the fallback.
+    /// - `RADAR_BROWSER_FALLBACK=0|false|off|disabled|no` disables the fallback (`None`).
     /// - `RADAR_MOLI_PATH` overrides the Moli executable path (defaults to `moli` on `PATH`).
     pub fn from_env() -> Option<Self> {
-        if let Ok(value) = std::env::var("RADAR_BROWSER_FALLBACK")
-            && matches!(
-                value.trim().to_ascii_lowercase().as_str(),
-                "0" | "false" | "off" | "disabled" | "no"
-            )
-        {
+        let overrides = BrowserFallbackEnvOverrides::from_env();
+        if overrides.enabled == Some(false) {
             return None;
         }
-        let path = std::env::var_os("RADAR_MOLI_PATH")
-            .filter(|value| !value.is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("moli"));
-        Some(Self::new(path))
+        Some(Self::from_config(
+            overrides.apply_to(BrowserFallbackConfig::default()),
+        ))
     }
 
     /// Overrides Moli's readiness timeout (`--timeout-ms`) and outer process timeout.
-    pub fn with_timeouts(mut self, readiness_timeout: Duration, process_timeout: Duration) -> Self {
-        self.readiness_timeout = readiness_timeout;
-        self.process_timeout = process_timeout;
+    pub fn with_timeouts(self, readiness_timeout: Duration, process_timeout: Duration) -> Self {
+        {
+            let mut cfg = self.config.write().expect("browser fallback config rwlock");
+            cfg.readiness_timeout = readiness_timeout;
+            cfg.process_timeout = process_timeout;
+        }
         self
     }
 
+    /// Returns a snapshot of the current live configuration.
+    pub fn config(&self) -> BrowserFallbackConfig {
+        self.config
+            .read()
+            .expect("browser fallback config rwlock")
+            .clone()
+    }
+
+    /// Replaces the live configuration atomically; takes effect immediately across all clones.
+    pub fn update_config(&self, config: BrowserFallbackConfig) {
+        *self.config.write().expect("browser fallback config rwlock") = config;
+    }
+
+    /// Returns whether the fallback is currently enabled.
+    pub fn is_enabled(&self) -> bool {
+        self.config
+            .read()
+            .expect("browser fallback config rwlock")
+            .enabled
+    }
+
+    /// Updates only the live enabled flag.
+    pub fn set_enabled(&self, enabled: bool) {
+        self.config
+            .write()
+            .expect("browser fallback config rwlock")
+            .enabled = enabled;
+    }
+
+    /// Updates only the live executable path.
+    pub fn set_moli_path(&self, moli_path: impl Into<PathBuf>) {
+        self.config
+            .write()
+            .expect("browser fallback config rwlock")
+            .moli_path = moli_path.into();
+    }
+
     /// Path to the configured Moli executable.
-    pub fn moli_path(&self) -> &std::path::Path {
-        &self.moli_path
+    pub fn moli_path(&self) -> PathBuf {
+        self.config
+            .read()
+            .expect("browser fallback config rwlock")
+            .moli_path
+            .clone()
     }
 
     /// Resolves whether `moli` is present on disk or `PATH` without spawning a subprocess.
     ///
     /// Checks executable permissions on Unix and `moli.exe` / `PATHEXT` extensions on Windows.
     pub fn resolve_binary(&self) -> Option<PathBuf> {
-        let path_env = std::env::var_os("PATH");
-        let pathext_env = std::env::var_os("PATHEXT");
-        resolve_binary_with_env(
-            &self.moli_path,
-            path_env.as_deref(),
-            pathext_env.as_deref(),
-            cfg!(windows),
-        )
+        let moli_path = self.moli_path();
+        resolve_binary_on_system(&moli_path)
+    }
+
+    /// Computes live availability status using the supplied environment override snapshot.
+    pub fn status_with_overrides(
+        &self,
+        overrides: &BrowserFallbackEnvOverrides,
+    ) -> BrowserFallbackStatus {
+        let cfg = self.config();
+        Self::status_for_config(&cfg, overrides)
+    }
+
+    /// Computes availability status for an arbitrary config + override snapshot without spawning.
+    pub fn status_for_config(
+        config: &BrowserFallbackConfig,
+        overrides: &BrowserFallbackEnvOverrides,
+    ) -> BrowserFallbackStatus {
+        let effective = overrides.apply_to(config.clone());
+        if !effective.enabled {
+            return if overrides.enabled == Some(false) {
+                BrowserFallbackStatus::DisabledByEnv
+            } else {
+                BrowserFallbackStatus::Disabled
+            };
+        }
+        match resolve_binary_on_system(&effective.moli_path) {
+            Some(path) => BrowserFallbackStatus::Available(path),
+            None => BrowserFallbackStatus::BinaryMissing(effective.moli_path),
+        }
     }
 
     /// Inspects environment configuration and `PATH` to report headless fallback availability.
     pub fn env_status() -> BrowserFallbackStatus {
-        match Self::from_env() {
-            None => BrowserFallbackStatus::DisabledByEnv,
-            Some(fb) => match fb.resolve_binary() {
-                Some(path) => BrowserFallbackStatus::Available(path),
-                None => BrowserFallbackStatus::BinaryMissing(fb.moli_path),
-            },
-        }
+        let overrides = BrowserFallbackEnvOverrides::from_env();
+        Self::status_for_config(&BrowserFallbackConfig::default(), &overrides)
     }
 
     /// Returns `true` when the single-flight `moli` browser fallback gate is currently held.
@@ -349,23 +576,33 @@ impl BrowserFallback {
         url: &str,
         priority: MoliPriority,
     ) -> Result<BrowserPage, BrowserFallbackError> {
+        if !self.is_enabled() {
+            return Err(BrowserFallbackError::Disabled);
+        }
         validate_fallback_url(url)?;
         let _guard = self.launch_gate.acquire(priority).await;
-        self.fetch_locked(url).await
+        let cfg = self.config();
+        if !cfg.enabled {
+            return Err(BrowserFallbackError::Disabled);
+        }
+        self.fetch_locked(url, &cfg).await
     }
 
-    async fn fetch_locked(&self, url: &str) -> Result<BrowserPage, BrowserFallbackError> {
+    async fn fetch_locked(
+        &self,
+        url: &str,
+        cfg: &BrowserFallbackConfig,
+    ) -> Result<BrowserPage, BrowserFallbackError> {
         let temp_dir = tempfile::Builder::new()
             .prefix("radar-moli-")
             .tempdir()
             .map_err(|err| BrowserFallbackError::TempFiles(err.to_string()))?;
         let cookie_path = temp_dir.path().join("cookies.txt");
         let wait_script = wait_script_for_url(url);
-        let readiness_ms = self.readiness_timeout.as_millis().max(1).to_string();
+        let readiness_ms = cfg.readiness_timeout.as_millis().max(1).to_string();
 
-        let program = self
-            .resolve_binary()
-            .unwrap_or_else(|| self.moli_path.clone());
+        let program =
+            resolve_binary_on_system(&cfg.moli_path).unwrap_or_else(|| cfg.moli_path.clone());
         let mut command = Command::new(&program);
         command
             .arg("fetch")
@@ -431,13 +668,13 @@ impl BrowserFallback {
         };
 
         let (status, stdout_buf, stderr_buf) =
-            match tokio::time::timeout(self.process_timeout, collect).await {
+            match tokio::time::timeout(cfg.process_timeout, collect).await {
                 Ok(Ok(collected)) => collected,
                 Ok(Err(err)) => return Err(err),
                 Err(_) => {
                     let _ = child.kill().await;
                     let _ = child.wait().await;
-                    return Err(BrowserFallbackError::Timeout(self.process_timeout));
+                    return Err(BrowserFallbackError::Timeout(cfg.process_timeout));
                 }
             };
 
@@ -545,7 +782,9 @@ fn validate_fallback_url(url: &str) -> Result<(), BrowserFallbackError> {
     }
 }
 
-fn wait_script_for_url(url: &str) -> &'static str {
+/// Selects the readiness wait script for `url`, matching rendered marketplace markup for
+/// Mostaql, Khamsat, Nafezly, and Kafiil listing and detail pages.
+pub fn wait_script_for_url(url: &str) -> &'static str {
     let Ok(parsed) = url::Url::parse(url) else {
         return GENERIC_WAIT_SCRIPT;
     };
@@ -563,9 +802,32 @@ fn wait_script_for_url(url: &str) -> &'static str {
         } else {
             KHAMSAT_DETAIL_WAIT_SCRIPT
         }
+    } else if host == "nafezly.com" || host.ends_with(".nafezly.com") {
+        if path == "/projects" || path == "/projects/" {
+            NAFEZLY_LISTING_WAIT_SCRIPT
+        } else {
+            NAFEZLY_DETAIL_WAIT_SCRIPT
+        }
+    } else if host == "kafiil.com" || host.ends_with(".kafiil.com") {
+        if path == "/projects" || path == "/projects/" {
+            KAFIIL_LISTING_WAIT_SCRIPT
+        } else {
+            KAFIIL_DETAIL_WAIT_SCRIPT
+        }
     } else {
         GENERIC_WAIT_SCRIPT
     }
+}
+
+fn resolve_binary_on_system(moli_path: &Path) -> Option<PathBuf> {
+    let path_env = std::env::var_os("PATH");
+    let pathext_env = std::env::var_os("PATHEXT");
+    resolve_binary_with_env(
+        moli_path,
+        path_env.as_deref(),
+        pathext_env.as_deref(),
+        cfg!(windows),
+    )
 }
 
 fn stderr_snippet(bytes: &[u8]) -> String {
@@ -1045,6 +1307,139 @@ mod tests {
         assert_eq!(
             resolve_binary_with_env(Path::new("moli"), Some(path_env.as_os_str()), None, false),
             Some(exec)
+        );
+    }
+
+    #[test]
+    fn env_overrides_parse_truthy_falsy_and_path_precedence() {
+        let base = BrowserFallbackConfig {
+            enabled: true,
+            moli_path: PathBuf::from("/persisted/moli"),
+            readiness_timeout: Duration::from_secs(25),
+            process_timeout: Duration::from_secs(35),
+        };
+
+        let none = BrowserFallbackEnvOverrides::parse_from(None, None);
+        assert!(!none.is_any_active());
+        assert_eq!(none.apply_to(base.clone()), base);
+
+        let blank =
+            BrowserFallbackEnvOverrides::parse_from(Some(OsStr::new("   ")), Some(OsStr::new("")));
+        assert!(!blank.is_any_active());
+        assert_eq!(blank.apply_to(base.clone()), base);
+
+        let disable_and_path = BrowserFallbackEnvOverrides::parse_from(
+            Some(OsStr::new("FALSE")),
+            Some(OsStr::new("  /override/moli  ")),
+        );
+        assert!(disable_and_path.is_any_active());
+        assert_eq!(
+            disable_and_path.active_var_names(),
+            vec!["RADAR_BROWSER_FALLBACK", "RADAR_MOLI_PATH"]
+        );
+        let applied = disable_and_path.apply_to(base.clone());
+        assert!(!applied.enabled);
+        assert_eq!(applied.moli_path, PathBuf::from("/override/moli"));
+        assert_eq!(applied.readiness_timeout, Duration::from_secs(25));
+        assert_eq!(applied.process_timeout, Duration::from_secs(35));
+
+        let enable_override = BrowserFallbackEnvOverrides::parse_from(Some(OsStr::new("1")), None);
+        let disabled_base = BrowserFallbackConfig {
+            enabled: false,
+            ..base
+        };
+        assert!(enable_override.apply_to(disabled_base.clone()).enabled);
+
+        assert_eq!(
+            BrowserFallback::status_for_config(&disabled_base, &none),
+            BrowserFallbackStatus::Disabled
+        );
+        assert_eq!(
+            BrowserFallback::status_for_config(&disabled_base, &disable_and_path),
+            BrowserFallbackStatus::DisabledByEnv
+        );
+    }
+
+    #[test]
+    fn timeout_validation_and_clamping_enforce_bounds() {
+        assert!(validate_moli_timeouts(30, 40).is_ok());
+        assert!(validate_moli_timeouts(1, 1).is_ok());
+        assert!(validate_moli_timeouts(300, 300).is_ok());
+        assert!(validate_moli_timeouts(0, 40).is_err());
+        assert!(validate_moli_timeouts(30, 301).is_err());
+        assert!(validate_moli_timeouts(45, 30).is_err());
+
+        assert_eq!(clamp_moli_timeouts(0, 0), (1, 1));
+        assert_eq!(clamp_moli_timeouts(50, 20), (50, 50));
+        assert_eq!(clamp_moli_timeouts(999, 1000), (300, 300));
+        assert_eq!(
+            normalize_moli_path("  /usr/local/bin/moli  "),
+            "/usr/local/bin/moli"
+        );
+        assert_eq!(normalize_moli_path("   "), DEFAULT_MOLI_PATH);
+    }
+
+    #[test]
+    fn wait_script_selects_dedicated_listing_and_detail_scripts_for_all_four_platforms() {
+        assert_eq!(
+            wait_script_for_url("https://mostaql.com/projects"),
+            MOSTAQL_LISTING_WAIT_SCRIPT
+        );
+        assert_eq!(
+            wait_script_for_url("https://mostaql.com/projects/?page=2"),
+            MOSTAQL_LISTING_WAIT_SCRIPT
+        );
+        assert_eq!(
+            wait_script_for_url("https://mostaql.com/project/12345-test"),
+            MOSTAQL_DETAIL_WAIT_SCRIPT
+        );
+
+        assert_eq!(
+            wait_script_for_url("https://khamsat.com/requests"),
+            KHAMSAT_LISTING_WAIT_SCRIPT
+        );
+        assert_eq!(
+            wait_script_for_url("https://khamsat.com/community/requests"),
+            KHAMSAT_LISTING_WAIT_SCRIPT
+        );
+        assert_eq!(
+            wait_script_for_url("https://khamsat.com/community/requests/801895-test"),
+            KHAMSAT_DETAIL_WAIT_SCRIPT
+        );
+
+        assert_eq!(
+            wait_script_for_url("https://nafezly.com/projects"),
+            NAFEZLY_LISTING_WAIT_SCRIPT
+        );
+        assert_eq!(
+            wait_script_for_url("https://nafezly.com/projects/?specialize=programming"),
+            NAFEZLY_LISTING_WAIT_SCRIPT
+        );
+        assert_eq!(
+            wait_script_for_url("https://nafezly.com/project/60751-test"),
+            NAFEZLY_DETAIL_WAIT_SCRIPT
+        );
+        assert_ne!(NAFEZLY_LISTING_WAIT_SCRIPT, GENERIC_WAIT_SCRIPT);
+        assert_ne!(NAFEZLY_DETAIL_WAIT_SCRIPT, GENERIC_WAIT_SCRIPT);
+
+        assert_eq!(
+            wait_script_for_url("https://kafiil.com/projects"),
+            KAFIIL_LISTING_WAIT_SCRIPT
+        );
+        assert_eq!(
+            wait_script_for_url("https://kafiil.com/projects/?category_id=203"),
+            KAFIIL_LISTING_WAIT_SCRIPT
+        );
+        assert_eq!(
+            wait_script_for_url("https://kafiil.com/project/27022-test"),
+            KAFIIL_DETAIL_WAIT_SCRIPT
+        );
+        assert_ne!(KAFIIL_LISTING_WAIT_SCRIPT, GENERIC_WAIT_SCRIPT);
+        assert_ne!(KAFIIL_DETAIL_WAIT_SCRIPT, GENERIC_WAIT_SCRIPT);
+
+        assert_eq!(
+            wait_script_for_url("https://example.com/projects"),
+            GENERIC_WAIT_SCRIPT
         );
     }
 }

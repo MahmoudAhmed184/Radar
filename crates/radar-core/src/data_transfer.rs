@@ -1,8 +1,23 @@
+use crate::browser_fallback::{
+    DEFAULT_MOLI_PROCESS_TIMEOUT_SECS, DEFAULT_MOLI_READINESS_TIMEOUT_SECS,
+};
 use crate::model::{FilterProfile, MonitoringMode, Platform, QuietHoursConfig, ThemeMode};
 use crate::persona::FreelancerPersona;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+
+fn default_moli_enabled() -> bool {
+    true
+}
+
+fn default_moli_readiness_timeout_secs() -> u64 {
+    DEFAULT_MOLI_READINESS_TIMEOUT_SECS
+}
+
+fn default_moli_process_timeout_secs() -> u64 {
+    DEFAULT_MOLI_PROCESS_TIMEOUT_SECS
+}
 
 /// Current schema version for desktop settings JSON export/import (#28).
 pub const SETTINGS_EXPORT_SCHEMA_VERSION: u32 = 1;
@@ -25,7 +40,7 @@ pub struct PlatformPreferenceExport {
 /// Versioned desktop settings JSON payload (#28).
 ///
 /// Strictly omits all credentials, `SecretStore` entries, API keys, cookies, browser pairing
-/// state, `server_base_url`, window geometry, and `proposal_sync_state`.
+/// state, `server_base_url`, machine-specific `moli_path`, window geometry, and `proposal_sync_state`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SettingsExport {
     pub schema_version: u32,
@@ -44,6 +59,12 @@ pub struct SettingsExport {
     pub personas: Vec<FreelancerPersona>,
     #[serde(default)]
     pub default_persona_id: Option<String>,
+    #[serde(default = "default_moli_enabled")]
+    pub moli_enabled: bool,
+    #[serde(default = "default_moli_readiness_timeout_secs")]
+    pub moli_readiness_timeout_secs: u64,
+    #[serde(default = "default_moli_process_timeout_secs")]
+    pub moli_process_timeout_secs: u64,
 }
 
 /// Strategy for applying incoming `filter_profiles` during settings import (#28).

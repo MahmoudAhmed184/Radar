@@ -1,5 +1,6 @@
 use radar_core::{
-    BrowserFallback, BrowserFallbackError, HttpRequest, HttpTransport, WreqTransport,
+    BrowserFallback, BrowserFallbackConfig, BrowserFallbackError, HttpRequest, HttpTransport,
+    WreqTransport, wait_script_for_url,
 };
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -669,4 +670,157 @@ async fn process_timeout_kills_hanging_browser_process() {
         elapsed < Duration::from_secs(2),
         "process timeout took too long: {elapsed:?}"
     );
+}
+
+#[tokio::test]
+async fn live_reload_enables_from_disabled_startup_switches_path_and_updates_timeouts() {
+    let dir = tempdir().unwrap();
+    let dir_a = dir.path().join("a");
+    let dir_b = dir.path().join("b");
+    fs::create_dir_all(&dir_a).unwrap();
+    fs::create_dir_all(&dir_b).unwrap();
+
+    let resp_a = json!({
+        "final_url": "http://127.0.0.1/projects",
+        "status": 200,
+        "headers": [{"name": "Content-Type", "value": "text/html; charset=utf-8"}],
+        "html": "<html><body><div class=\"project-row\">from binary A</div></body></html>"
+    });
+    let resp_b = json!({
+        "final_url": "http://127.0.0.1/projects",
+        "status": 200,
+        "headers": [{"name": "Content-Type", "value": "text/html; charset=utf-8"}],
+        "html": "<html><body><div class=\"project-row\">from binary B</div></body></html>"
+    });
+    let (script_a, log_a) = fake_moli(
+        &dir_a,
+        &resp_a,
+        "# Netscape HTTP Cookie File\n",
+        FakeMoliBehavior::Normal,
+    );
+    let (script_b, log_b) = fake_moli(
+        &dir_b,
+        &resp_b,
+        "# Netscape HTTP Cookie File\n",
+        FakeMoliBehavior::Normal,
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        for _ in 0..4 {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let _ = read_http_request(&mut stream).await;
+            write_http_response(
+                &mut stream,
+                "202 Accepted",
+                &[
+                    ("Content-Type", "text/html; charset=UTF-8"),
+                    ("x-amzn-waf-action", "challenge"),
+                    ("server", "awselb/2.0"),
+                ],
+                b"<html><body>AWS WAF challenge</body></html>",
+            )
+            .await;
+        }
+    });
+
+    // Attach BrowserFallback while disabled at startup (no restart required).
+    let fallback = BrowserFallback::disabled();
+    let transport = WreqTransport::chrome_default()
+        .unwrap()
+        .with_browser_fallback(Some(fallback.clone()));
+
+    let r_disabled = transport
+        .get(HttpRequest::get(format!("http://{addr}/projects")))
+        .await
+        .unwrap();
+    assert_eq!(r_disabled.status, 202);
+    assert!(read_log(&log_a).is_empty());
+
+    // Enable live with binary A and readiness timeout = 7s.
+    fallback.update_config(BrowserFallbackConfig {
+        enabled: true,
+        moli_path: script_a,
+        readiness_timeout: Duration::from_secs(7),
+        process_timeout: Duration::from_secs(12),
+    });
+    let r_a = transport
+        .get(HttpRequest::get(format!("http://{addr}/projects")))
+        .await
+        .unwrap();
+    assert_eq!(r_a.status, 200);
+    assert!(r_a.body.contains("from binary A"));
+    assert!(read_log(&log_a).lines().any(|line| line == "timeout=7000"));
+
+    // Switch live to binary B and readiness timeout = 13s.
+    fallback.update_config(BrowserFallbackConfig {
+        enabled: true,
+        moli_path: script_b,
+        readiness_timeout: Duration::from_secs(13),
+        process_timeout: Duration::from_secs(19),
+    });
+    let r_b = transport
+        .get(HttpRequest::get(format!("http://{addr}/projects")))
+        .await
+        .unwrap();
+    assert_eq!(r_b.status, 200);
+    assert!(r_b.body.contains("from binary B"));
+    assert!(read_log(&log_b).lines().any(|line| line == "timeout=13000"));
+
+    // Disable live again; transport returns original 202 without spawning binary B again.
+    fallback.set_enabled(false);
+    let r_disabled_again = transport
+        .get(HttpRequest::get(format!("http://{addr}/projects")))
+        .await
+        .unwrap();
+    assert_eq!(r_disabled_again.status, 202);
+    assert_eq!(
+        read_log(&log_b)
+            .lines()
+            .filter(|line| *line == "launch")
+            .count(),
+        1
+    );
+    srv.await.unwrap();
+}
+
+#[tokio::test]
+async fn moli_fetch_passes_dedicated_nafezly_and_kafiil_wait_scripts() {
+    let dir = tempdir().unwrap();
+    let response = json!({
+        "final_url": "https://nafezly.com/projects",
+        "status": 200,
+        "headers": [{"name": "Content-Type", "value": "text/html; charset=utf-8"}],
+        "html": "<html><body><div class=\"project-box\"><a href=\"/project/1\">ok</a></div></body></html>"
+    });
+    let (script_path, log_path) = fake_moli(
+        dir.path(),
+        &response,
+        "# Netscape HTTP Cookie File\n",
+        FakeMoliBehavior::Normal,
+    );
+    let fallback = BrowserFallback::new(&script_path)
+        .with_timeouts(Duration::from_secs(5), Duration::from_secs(10));
+
+    let urls = [
+        "https://nafezly.com/projects",
+        "https://nafezly.com/project/60751-sample",
+        "https://kafiil.com/projects",
+        "https://kafiil.com/project/27022-sample",
+    ];
+    for url in urls {
+        let res = fallback.fetch(url).await.expect("fallback fetch");
+        assert_eq!(res.response.status, 200);
+    }
+
+    let log = read_log(&log_path);
+    for url in urls {
+        let expected = format!("wait={}", wait_script_for_url(url));
+        assert!(
+            log.lines().any(|line| line == expected),
+            "expected wait script for {url}: {expected}\nlog:\n{log}"
+        );
+    }
+    assert_eq!(log.lines().filter(|line| *line == "launch").count(), 4);
 }
