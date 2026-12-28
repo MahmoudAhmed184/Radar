@@ -36,6 +36,10 @@ fn default_proposal_post_prefill_delay_secs() -> u32 {
     DEFAULT_PROPOSAL_POST_PREFILL_DELAY_SECS
 }
 
+fn default_close_cold_launched_tab() -> bool {
+    true
+}
+
 /// Independent provider mode used when estimating missing budget and delivery days (`#62`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -704,6 +708,10 @@ pub struct AiSettings {
     pub proposal_auto_sync_interval_mins: u32,
     #[serde(default = "default_proposal_post_prefill_delay_secs")]
     pub proposal_post_prefill_delay_secs: u32,
+    #[serde(default)]
+    pub default_include_style_examples: bool,
+    #[serde(default = "default_close_cold_launched_tab")]
+    pub close_cold_launched_tab: bool,
 }
 
 impl Default for AiSettings {
@@ -725,6 +733,8 @@ impl Default for AiSettings {
             proposal_auto_sync_enabled: DEFAULT_PROPOSAL_AUTO_SYNC_ENABLED,
             proposal_auto_sync_interval_mins: DEFAULT_PROPOSAL_AUTO_SYNC_INTERVAL_MINS,
             proposal_post_prefill_delay_secs: DEFAULT_PROPOSAL_POST_PREFILL_DELAY_SECS,
+            default_include_style_examples: false,
+            close_cold_launched_tab: true,
         }
     }
 }

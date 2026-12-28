@@ -2,8 +2,10 @@ use crate::browser_fallback::{
     DEFAULT_MOLI_PROCESS_TIMEOUT_SECS, DEFAULT_MOLI_READINESS_TIMEOUT_SECS,
 };
 use crate::model::{
-    DEFAULT_NOTIFICATION_BATCH_THRESHOLD, FilterProfile, MonitoringMode, NotificationClickAction,
-    Platform, QuietHoursConfig, ThemeMode,
+    AnalyticsTimeRange, AnalyticsTimezone, DEFAULT_CLEANUP_CUTOFF_DAYS,
+    DEFAULT_NOTIFICATION_BATCH_THRESHOLD, DEFAULT_TRACKED_EVENT_RETENTION_DAYS, DEFAULT_UI_ZOOM,
+    FilterProfile, HistoryAutoPruneSchedule, MonitoringMode, NotificationClickAction, Platform,
+    QuietHoursConfig, ThemeMode,
 };
 use crate::persona::FreelancerPersona;
 use crate::proposal::{
@@ -71,6 +73,18 @@ fn default_proposal_post_prefill_delay_secs() -> u32 {
     DEFAULT_PROPOSAL_POST_PREFILL_DELAY_SECS
 }
 
+fn default_ui_zoom() -> f32 {
+    DEFAULT_UI_ZOOM
+}
+
+fn default_cleanup_cutoff_days() -> u32 {
+    DEFAULT_CLEANUP_CUTOFF_DAYS
+}
+
+fn default_tracked_event_retention_days() -> u32 {
+    DEFAULT_TRACKED_EVENT_RETENTION_DAYS
+}
+
 /// Current schema version for desktop settings JSON export/import (#28).
 pub const SETTINGS_EXPORT_SCHEMA_VERSION: u32 = 1;
 
@@ -92,8 +106,8 @@ pub struct PlatformPreferenceExport {
 /// Versioned desktop settings JSON payload (#28).
 ///
 /// Strictly omits all credentials (including proxy authentication), `SecretStore` entries,
-/// API keys, cookies, browser pairing state, `server_base_url`, machine-specific `moli_path`,
-/// window geometry, and `proposal_sync_state`.
+/// API keys, cookies, browser pairing state, `server_base_url`, machine-specific `moli_path`
+/// and `preferred_browser`, window geometry, and `proposal_sync_state`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SettingsExport {
     pub schema_version: u32,
@@ -154,6 +168,28 @@ pub struct SettingsExport {
     pub proposal_auto_sync_interval_mins: u32,
     #[serde(default = "default_proposal_post_prefill_delay_secs")]
     pub proposal_post_prefill_delay_secs: u32,
+    #[serde(default = "default_ui_zoom")]
+    pub ui_zoom: f32,
+    #[serde(default)]
+    pub start_minimized: bool,
+    #[serde(default = "default_true")]
+    pub inbox_auto_mark_read: bool,
+    #[serde(default = "default_true")]
+    pub inbox_show_deferred_banner: bool,
+    #[serde(default)]
+    pub analytics_timezone: AnalyticsTimezone,
+    #[serde(default)]
+    pub analytics_time_range: AnalyticsTimeRange,
+    #[serde(default)]
+    pub default_include_style_examples: bool,
+    #[serde(default = "default_true")]
+    pub close_cold_launched_tab: bool,
+    #[serde(default = "default_cleanup_cutoff_days")]
+    pub cleanup_cutoff_days: u32,
+    #[serde(default)]
+    pub history_auto_prune_schedule: HistoryAutoPruneSchedule,
+    #[serde(default = "default_tracked_event_retention_days")]
+    pub tracked_event_retention_days: u32,
 }
 
 /// Strategy for applying incoming `filter_profiles` during settings import (#28).

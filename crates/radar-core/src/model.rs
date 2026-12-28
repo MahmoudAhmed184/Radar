@@ -1733,6 +1733,8 @@ pub struct ServerConfig {
     pub window_end_eet: String,
     pub global_paused: bool,
     pub enabled_platforms: Vec<Platform>,
+    #[serde(default = "default_tracked_event_retention_days")]
+    pub tracked_event_retention_days: u32,
 }
 
 impl Default for ServerConfig {
@@ -1742,6 +1744,7 @@ impl Default for ServerConfig {
             window_end_eet: "21:00".to_string(),
             global_paused: false,
             enabled_platforms: Platform::ALL.to_vec(),
+            tracked_event_retention_days: DEFAULT_TRACKED_EVENT_RETENTION_DAYS,
         }
     }
 }
@@ -1972,6 +1975,297 @@ pub struct PlatformToggleRequest {
     pub enabled: bool,
 }
 
+/// Request payload for `PUT /config/retention` (#95).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RetentionUpdateRequest {
+    pub tracked_event_retention_days: u32,
+}
+
+/// Default and allowed bounds for desktop UI zoom scale (#95).
+pub const DEFAULT_UI_ZOOM: f32 = 1.25;
+pub const MIN_UI_ZOOM: f32 = 0.75;
+pub const MAX_UI_ZOOM: f32 = 2.00;
+pub const UI_ZOOM_PRESETS: [f32; 5] = [0.85, 1.00, 1.25, 1.50, 1.75];
+
+/// Clamps a UI zoom value to `[0.75, 2.00]`, falling back to `1.25` when non-finite (#95).
+pub fn clamp_ui_zoom(value: f32) -> f32 {
+    if !value.is_finite() {
+        return DEFAULT_UI_ZOOM;
+    }
+    value.clamp(MIN_UI_ZOOM, MAX_UI_ZOOM)
+}
+
+/// Validates that a UI zoom value is finite and within `0.75..=2.00` (#95).
+pub fn validate_ui_zoom(value: f32) -> Result<f32, String> {
+    if !value.is_finite() || !(MIN_UI_ZOOM..=MAX_UI_ZOOM).contains(&value) {
+        return Err(format!(
+            "UI zoom must be between {MIN_UI_ZOOM:.2} and {MAX_UI_ZOOM:.2} (got {value})."
+        ));
+    }
+    Ok(value)
+}
+
+/// Time range presets shown in the sticky Analytics filter bar (#17, #95).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum AnalyticsTimeRange {
+    #[serde(rename = "7d")]
+    Days7,
+    #[default]
+    #[serde(rename = "30d")]
+    Days30,
+    #[serde(rename = "90d")]
+    Days90,
+    #[serde(rename = "all")]
+    All,
+}
+
+impl AnalyticsTimeRange {
+    pub const ALL: [AnalyticsTimeRange; 4] = [
+        AnalyticsTimeRange::Days7,
+        AnalyticsTimeRange::Days30,
+        AnalyticsTimeRange::Days90,
+        AnalyticsTimeRange::All,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AnalyticsTimeRange::Days7 => "7d",
+            AnalyticsTimeRange::Days30 => "30d",
+            AnalyticsTimeRange::Days90 => "90d",
+            AnalyticsTimeRange::All => "all",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            AnalyticsTimeRange::Days7 => "7d",
+            AnalyticsTimeRange::Days30 => "30d",
+            AnalyticsTimeRange::Days90 => "90d",
+            AnalyticsTimeRange::All => "All",
+        }
+    }
+
+    pub fn span_days(self) -> Option<i64> {
+        match self {
+            AnalyticsTimeRange::Days7 => Some(7),
+            AnalyticsTimeRange::Days30 => Some(30),
+            AnalyticsTimeRange::Days90 => Some(90),
+            AnalyticsTimeRange::All => None,
+        }
+    }
+}
+
+impl FromStr for AnalyticsTimeRange {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "7d" | "days7" => Ok(Self::Days7),
+            "30d" | "days30" => Ok(Self::Days30),
+            "90d" | "days90" => Ok(Self::Days90),
+            "all" => Ok(Self::All),
+            other => Err(format!("unknown analytics time range: {other}")),
+        }
+    }
+}
+
+impl fmt::Display for AnalyticsTimeRange {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Timezone mode used for Analytics date bucketing and timestamps (#95).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AnalyticsTimezone {
+    /// Fixed `UTC+02:00` offset (default, DST-invariant).
+    #[default]
+    UtcPlus2,
+    /// DST-aware `Africa/Cairo` timezone.
+    AfricaCairo,
+}
+
+impl AnalyticsTimezone {
+    pub const ALL: [AnalyticsTimezone; 2] = [
+        AnalyticsTimezone::UtcPlus2,
+        AnalyticsTimezone::AfricaCairo,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AnalyticsTimezone::UtcPlus2 => "utc_plus_2",
+            AnalyticsTimezone::AfricaCairo => "africa_cairo",
+        }
+    }
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            AnalyticsTimezone::UtcPlus2 => "UTC+2 (fixed)",
+            AnalyticsTimezone::AfricaCairo => "Africa/Cairo (DST)",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            AnalyticsTimezone::UtcPlus2 => "UTC+2",
+            AnalyticsTimezone::AfricaCairo => "Cairo",
+        }
+    }
+
+    pub fn index(self) -> usize {
+        match self {
+            AnalyticsTimezone::UtcPlus2 => 0,
+            AnalyticsTimezone::AfricaCairo => 1,
+        }
+    }
+
+    pub fn from_index(idx: usize) -> Self {
+        match idx {
+            1 => AnalyticsTimezone::AfricaCairo,
+            _ => AnalyticsTimezone::UtcPlus2,
+        }
+    }
+}
+
+impl FromStr for AnalyticsTimezone {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "utc_plus_2" | "utc+2" | "utc2" => Ok(Self::UtcPlus2),
+            "africa_cairo" | "africa/cairo" | "cairo" => Ok(Self::AfricaCairo),
+            other => Err(format!("unknown analytics timezone: {other}")),
+        }
+    }
+}
+
+impl fmt::Display for AnalyticsTimezone {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Automatic desktop job history prune cadence (#95).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HistoryAutoPruneSchedule {
+    #[default]
+    Off,
+    Daily,
+    Weekly,
+}
+
+impl HistoryAutoPruneSchedule {
+    pub const ALL: [HistoryAutoPruneSchedule; 3] = [
+        HistoryAutoPruneSchedule::Off,
+        HistoryAutoPruneSchedule::Daily,
+        HistoryAutoPruneSchedule::Weekly,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            HistoryAutoPruneSchedule::Off => "off",
+            HistoryAutoPruneSchedule::Daily => "daily",
+            HistoryAutoPruneSchedule::Weekly => "weekly",
+        }
+    }
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            HistoryAutoPruneSchedule::Off => "Off",
+            HistoryAutoPruneSchedule::Daily => "Daily",
+            HistoryAutoPruneSchedule::Weekly => "Weekly",
+        }
+    }
+
+    pub fn index(self) -> usize {
+        match self {
+            HistoryAutoPruneSchedule::Off => 0,
+            HistoryAutoPruneSchedule::Daily => 1,
+            HistoryAutoPruneSchedule::Weekly => 2,
+        }
+    }
+
+    pub fn from_index(idx: usize) -> Self {
+        match idx {
+            1 => HistoryAutoPruneSchedule::Daily,
+            2 => HistoryAutoPruneSchedule::Weekly,
+            _ => HistoryAutoPruneSchedule::Off,
+        }
+    }
+
+    pub fn interval_duration(self) -> Option<chrono::Duration> {
+        match self {
+            HistoryAutoPruneSchedule::Off => None,
+            HistoryAutoPruneSchedule::Daily => Some(chrono::Duration::hours(24)),
+            HistoryAutoPruneSchedule::Weekly => Some(chrono::Duration::days(7)),
+        }
+    }
+}
+
+impl FromStr for HistoryAutoPruneSchedule {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "off" => Ok(Self::Off),
+            "daily" => Ok(Self::Daily),
+            "weekly" => Ok(Self::Weekly),
+            other => Err(format!("unknown history auto-prune schedule: {other}")),
+        }
+    }
+}
+
+impl fmt::Display for HistoryAutoPruneSchedule {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Default and allowed bounds for desktop job history cleanup cutoff days (#95).
+pub const DEFAULT_CLEANUP_CUTOFF_DAYS: u32 = 90;
+pub const MIN_CLEANUP_CUTOFF_DAYS: u32 = 1;
+pub const MAX_CLEANUP_CUTOFF_DAYS: u32 = 3650;
+
+pub fn clamp_cleanup_cutoff_days(days: u32) -> u32 {
+    days.clamp(MIN_CLEANUP_CUTOFF_DAYS, MAX_CLEANUP_CUTOFF_DAYS)
+}
+
+pub fn validate_cleanup_cutoff_days(days: u32) -> Result<u32, String> {
+    if !(MIN_CLEANUP_CUTOFF_DAYS..=MAX_CLEANUP_CUTOFF_DAYS).contains(&days) {
+        return Err(format!(
+            "Cleanup window must be between {MIN_CLEANUP_CUTOFF_DAYS} and {MAX_CLEANUP_CUTOFF_DAYS} days (got {days})."
+        ));
+    }
+    Ok(days)
+}
+
+/// Default and allowed bounds for tracked-event retention days (#95).
+pub const DEFAULT_TRACKED_EVENT_RETENTION_DAYS: u32 = 90;
+pub const MIN_TRACKED_EVENT_RETENTION_DAYS: u32 = 1;
+pub const MAX_TRACKED_EVENT_RETENTION_DAYS: u32 = 3650;
+
+pub(crate) fn default_tracked_event_retention_days() -> u32 {
+    DEFAULT_TRACKED_EVENT_RETENTION_DAYS
+}
+
+pub fn clamp_tracked_event_retention_days(days: u32) -> u32 {
+    days.clamp(
+        MIN_TRACKED_EVENT_RETENTION_DAYS,
+        MAX_TRACKED_EVENT_RETENTION_DAYS,
+    )
+}
+
+pub fn validate_tracked_event_retention_days(days: u32) -> Result<u32, String> {
+    if !(MIN_TRACKED_EVENT_RETENTION_DAYS..=MAX_TRACKED_EVENT_RETENTION_DAYS).contains(&days) {
+        return Err(format!(
+            "Tracked-event retention must be between {MIN_TRACKED_EVENT_RETENTION_DAYS} and {MAX_TRACKED_EVENT_RETENTION_DAYS} days (got {days})."
+        ));
+    }
+    Ok(days)
+}
+
 /// Default batch threshold at which matched job alerts switch from individual popups to a
 /// single platform summary popup (`1..threshold` individual, `>= threshold` summary) (#94).
 pub const DEFAULT_NOTIFICATION_BATCH_THRESHOLD: u32 = 4;
@@ -2132,6 +2426,57 @@ mod tests {
             NotificationState::SuppressedLowQuality.as_str(),
             "suppressed_low_quality"
         );
+    }
+
+    #[test]
+    fn issue_95_setting_helpers_and_serde_defaults() {
+        assert_eq!(clamp_ui_zoom(0.1), MIN_UI_ZOOM);
+        assert_eq!(clamp_ui_zoom(9.0), MAX_UI_ZOOM);
+        assert_eq!(clamp_ui_zoom(f32::NAN), DEFAULT_UI_ZOOM);
+        assert!(validate_ui_zoom(1.5).is_ok());
+        assert!(validate_ui_zoom(0.5).is_err());
+        assert!(validate_ui_zoom(2.5).is_err());
+        assert!(validate_ui_zoom(f32::INFINITY).is_err());
+
+        for range in AnalyticsTimeRange::ALL {
+            assert_eq!(AnalyticsTimeRange::from_str(range.as_str()).unwrap(), range);
+            let json = serde_json::to_string(&range).unwrap();
+            assert_eq!(serde_json::from_str::<AnalyticsTimeRange>(&json).unwrap(), range);
+        }
+        assert_eq!(AnalyticsTimeRange::default(), AnalyticsTimeRange::Days30);
+
+        for tz in AnalyticsTimezone::ALL {
+            assert_eq!(AnalyticsTimezone::from_str(tz.as_str()).unwrap(), tz);
+            assert_eq!(AnalyticsTimezone::from_index(tz.index()), tz);
+        }
+        assert_eq!(AnalyticsTimezone::default(), AnalyticsTimezone::UtcPlus2);
+
+        for sched in HistoryAutoPruneSchedule::ALL {
+            assert_eq!(
+                HistoryAutoPruneSchedule::from_str(sched.as_str()).unwrap(),
+                sched
+            );
+            assert_eq!(HistoryAutoPruneSchedule::from_index(sched.index()), sched);
+        }
+        assert_eq!(HistoryAutoPruneSchedule::Off.interval_duration(), None);
+        assert!(HistoryAutoPruneSchedule::Daily.interval_duration().is_some());
+        assert!(HistoryAutoPruneSchedule::Weekly.interval_duration().is_some());
+
+        assert!(validate_cleanup_cutoff_days(0).is_err());
+        assert!(validate_cleanup_cutoff_days(1).is_ok());
+        assert!(validate_cleanup_cutoff_days(3650).is_ok());
+        assert!(validate_cleanup_cutoff_days(3651).is_err());
+
+        assert!(validate_tracked_event_retention_days(0).is_err());
+        assert!(validate_tracked_event_retention_days(90).is_ok());
+        assert!(validate_tracked_event_retention_days(3651).is_err());
+
+        // Legacy ServerConfig JSON without tracked_event_retention_days defaults to 90.
+        let legacy: ServerConfig = serde_json::from_str(
+            r#"{"window_start_eet":"09:00","window_end_eet":"21:00","global_paused":false,"enabled_platforms":["mostaql"]}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.tracked_event_retention_days, 90);
     }
 
     #[test]
