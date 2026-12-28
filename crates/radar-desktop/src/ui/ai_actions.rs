@@ -1826,7 +1826,7 @@ impl AppState {
         self.push_toast("Draft deleted", None);
     }
 
-    // --- Settings -> Connections & Prompts actions ---
+    // --- Settings -> Providers, Bridge, Drafting, Estimates, and Applications actions ---
 
     pub fn request_save_gemini_api_key(&mut self) {
         let key = self.gemini_key_input.text.trim().to_string();

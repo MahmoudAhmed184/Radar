@@ -945,7 +945,7 @@ pub struct AppState {
     // Read-only Analytics page state (#17)
     pub analytics: AnalyticsState,
 
-    // Settings -> Storage Data management state (#28, #95)
+    // Settings -> Maintenance Data management state (#28, #95)
     pub auto_vacuum_mode: AutoVacuumMode,
     pub cleanup_cutoff_days: u32,
     pub cleanup_cutoff_input: TextEdit,
@@ -1050,7 +1050,7 @@ pub struct AppState {
     pub(crate) scoring_async_results: Arc<Mutex<Vec<ScoringAsyncResult>>>,
 }
 
-/// Completed background task results for Settings -> Storage & General actions (#28, #106).
+/// Completed background task results for Settings -> Maintenance and General actions (#28, #106).
 pub(crate) enum StorageAsyncEvent {
     ExportSettingsResult(Result<std::path::PathBuf, String>),
     ImportFileLoaded(Box<Result<Option<(SettingsExport, SettingsImportPreview)>, String>>),
@@ -5381,7 +5381,7 @@ impl AppState {
         );
     }
 
-    // --- Settings -> Storage Data management actions (#28, #95) ---
+    // --- Settings -> Maintenance Data management actions (#28, #95) ---
 
     pub fn set_cleanup_cutoff_days(&mut self, days: u32) {
         let Ok(validated) = validate_cleanup_cutoff_days(days) else {

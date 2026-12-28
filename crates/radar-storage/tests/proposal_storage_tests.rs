@@ -165,10 +165,21 @@ fn v2_to_v3_migration_upgrades_defaults_and_persists_last_used_template_id() {
 
     let store = DesktopStore::open(&db_path).unwrap();
     let cfg = store.get_ai_settings().unwrap();
-    assert_eq!(cfg.gemini_model_id, "gemini-helium");
-    assert_eq!(cfg.gemini_thinking_level, ThinkingLevel::Low);
-    assert_eq!(cfg.gemini_temperature, None);
-    assert_eq!(cfg.gemini_max_output_tokens, Some(8192));
+    assert_eq!(cfg.drafting.gemini_model_id, "gemini-helium");
+    assert_eq!(cfg.drafting.thinking_level, ThinkingLevel::Low);
+    assert_eq!(cfg.drafting.temperature, None);
+    assert_eq!(cfg.drafting.max_output_tokens, Some(8192));
+    assert_eq!(cfg.estimates.gemini_model_id, "gemini-helium");
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    let (legacy_model, legacy_max): (String, i64) = conn
+        .query_row(
+            "SELECT gemini_model_id, gemini_max_output_tokens FROM ai_settings WHERE id = 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(legacy_model, "gemini-helium");
+    assert_eq!(legacy_max, 8192);
 
     let tpls = store.list_prompt_templates().unwrap();
     assert!(store.get_last_used_template_id().unwrap().is_none());
@@ -283,22 +294,22 @@ fn multiple_drafts_per_job_do_not_toggle_is_applied_until_saved_to_proposals() {
 
     // AI settings round-trip on the same DB.
     let mut cfg = store.get_ai_settings().unwrap();
-    assert_eq!(cfg.gemini_model_id, DEFAULT_GEMINI_MODEL_ID);
-    assert_eq!(cfg.gemini_thinking_level, ThinkingLevel::Low);
-    assert_eq!(cfg.gemini_temperature, None);
-    assert_eq!(cfg.gemini_max_output_tokens, Some(8192));
-    cfg.default_execution_mode = ExecutionMode::DirectApi;
+    assert_eq!(cfg.drafting.gemini_model_id, DEFAULT_GEMINI_MODEL_ID);
+    assert_eq!(cfg.drafting.thinking_level, ThinkingLevel::Low);
+    assert_eq!(cfg.drafting.temperature, None);
+    assert_eq!(cfg.drafting.max_output_tokens, Some(8192));
+    cfg.drafting.mode = ExecutionMode::DirectApi;
     cfg.gemini_privacy_confirmed = true;
-    cfg.gemini_thinking_level = ThinkingLevel::High;
-    cfg.gemini_temperature = Some(0.65);
-    cfg.gemini_max_output_tokens = None;
+    cfg.drafting.thinking_level = ThinkingLevel::High;
+    cfg.drafting.temperature = Some(0.65);
+    cfg.drafting.max_output_tokens = None;
     store.update_ai_settings(&cfg).unwrap();
     let reloaded = store.get_ai_settings().unwrap();
-    assert_eq!(reloaded.default_execution_mode, ExecutionMode::DirectApi);
+    assert_eq!(reloaded.drafting.mode, ExecutionMode::DirectApi);
     assert!(reloaded.gemini_privacy_confirmed);
-    assert_eq!(reloaded.gemini_thinking_level, ThinkingLevel::High);
-    assert!((reloaded.gemini_temperature.unwrap() - 0.65).abs() < 1e-6);
-    assert_eq!(reloaded.gemini_max_output_tokens, None);
+    assert_eq!(reloaded.drafting.thinking_level, ThinkingLevel::High);
+    assert!((reloaded.drafting.temperature.unwrap() - 0.65).abs() < 1e-6);
+    assert_eq!(reloaded.drafting.max_output_tokens, None);
 }
 
 fn insert_raw_proposal(db_path: &std::path::Path, rec: &ProposalRecord) -> i64 {

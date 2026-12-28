@@ -723,7 +723,7 @@ pub fn apply_bridge_fallback(
     }
 }
 
-/// Seam 4d: Native open/save file dialog port used by Settings -> Storage (#28).
+/// Seam 4d: Native open/save file dialog port used by Settings -> Maintenance (#28).
 ///
 /// Backed by Rune's `native-file-dialog` (`NSOpenPanel`/`NSSavePanel` on macOS,
 /// Win32 `IFileDialog` on Windows, XDG Desktop Portal `FileChooser` on Linux); deterministic in tests.

@@ -1098,10 +1098,7 @@ fn non_empty_or(raw: &str, default_val: &str) -> String {
 
 pub(crate) fn get_ai_settings_conn(conn: &Connection) -> Result<AiSettings, StorageError> {
     conn.query_row(
-        "SELECT default_execution_mode, estimate_execution_mode, default_bridge_target,
-                auto_click_generate, gemini_model_id, gemini_base_url, gemini_thinking_level,
-                gemini_temperature, gemini_temperature_enabled, gemini_max_output_tokens,
-                gemini_max_tokens_enabled, gemini_privacy_confirmed, bridge_enabled,
+        "SELECT auto_click_generate, gemini_base_url, gemini_privacy_confirmed, bridge_enabled,
                 bridge_port, bridge_pinned_origin, proposal_auto_sync_enabled,
                 proposal_auto_sync_interval_mins, proposal_post_prefill_delay_secs,
                 default_include_style_examples, close_cold_launched_tab,
@@ -1118,49 +1115,40 @@ pub(crate) fn get_ai_settings_conn(conn: &Connection) -> Result<AiSettings, Stor
          FROM ai_settings WHERE id = 1",
         [],
         |r| {
-            let mode_raw: String = r.get(0)?;
-            let est_mode_raw: String = r.get(1)?;
-            let target_raw: String = r.get(2)?;
-            let model_raw: String = r.get(4)?;
-            let base_raw: Option<String> = r.get(5)?;
-            let thinking_raw: String = r.get(6)?;
-            let temp_val: f64 = r.get(7)?;
-            let temp_enabled: bool = r.get::<_, i64>(8)? != 0;
-            let max_tok: i64 = r.get(9)?;
-            let max_tok_enabled: bool = r.get::<_, i64>(10)? != 0;
-            let port: i64 = r.get(13)?;
-            let sync_interval_raw: i64 = r.get(16)?;
-            let prefill_delay_raw: i64 = r.get(17)?;
+            let base_raw: Option<String> = r.get(1)?;
+            let port: i64 = r.get(4)?;
+            let sync_interval_raw: i64 = r.get(7)?;
+            let prefill_delay_raw: i64 = r.get(8)?;
 
-            let d_mode_raw: String = r.get(20)?;
-            let d_target_raw: String = r.get(21)?;
-            let d_model_raw: String = r.get(22)?;
-            let d_thinking_raw: String = r.get(23)?;
-            let d_temp_val: f64 = r.get(24)?;
-            let d_temp_enabled: bool = r.get::<_, i64>(25)? != 0;
-            let d_max_tok: i64 = r.get(26)?;
-            let d_max_tok_enabled: bool = r.get::<_, i64>(27)? != 0;
+            let d_mode_raw: String = r.get(11)?;
+            let d_target_raw: String = r.get(12)?;
+            let d_model_raw: String = r.get(13)?;
+            let d_thinking_raw: String = r.get(14)?;
+            let d_temp_val: f64 = r.get(15)?;
+            let d_temp_enabled: bool = r.get::<_, i64>(16)? != 0;
+            let d_max_tok: i64 = r.get(17)?;
+            let d_max_tok_enabled: bool = r.get::<_, i64>(18)? != 0;
 
-            let e_mode_raw: String = r.get(28)?;
-            let e_target_raw: String = r.get(29)?;
-            let e_decisions_model_raw: String = r.get(30)?;
-            let e_model_raw: String = r.get(31)?;
-            let e_thinking_raw: String = r.get(32)?;
-            let e_temp_val: f64 = r.get(33)?;
-            let e_temp_enabled: bool = r.get::<_, i64>(34)? != 0;
-            let e_max_tok: i64 = r.get(35)?;
-            let e_max_tok_enabled: bool = r.get::<_, i64>(36)? != 0;
+            let e_mode_raw: String = r.get(19)?;
+            let e_target_raw: String = r.get(20)?;
+            let e_decisions_model_raw: String = r.get(21)?;
+            let e_model_raw: String = r.get(22)?;
+            let e_thinking_raw: String = r.get(23)?;
+            let e_temp_val: f64 = r.get(24)?;
+            let e_temp_enabled: bool = r.get::<_, i64>(25)? != 0;
+            let e_max_tok: i64 = r.get(26)?;
+            let e_max_tok_enabled: bool = r.get::<_, i64>(27)? != 0;
 
-            let s_enabled: bool = r.get::<_, i64>(37)? != 0;
-            let s_mode_raw: String = r.get(38)?;
-            let s_target_raw: String = r.get(39)?;
-            let s_decisions_model_raw: String = r.get(40)?;
-            let s_model_raw: String = r.get(41)?;
-            let s_thinking_raw: String = r.get(42)?;
-            let s_temp_val: f64 = r.get(43)?;
-            let s_temp_enabled: bool = r.get::<_, i64>(44)? != 0;
-            let s_max_tok: i64 = r.get(45)?;
-            let s_max_tok_enabled: bool = r.get::<_, i64>(46)? != 0;
+            let s_enabled: bool = r.get::<_, i64>(28)? != 0;
+            let s_mode_raw: String = r.get(29)?;
+            let s_target_raw: String = r.get(30)?;
+            let s_decisions_model_raw: String = r.get(31)?;
+            let s_model_raw: String = r.get(32)?;
+            let s_thinking_raw: String = r.get(33)?;
+            let s_temp_val: f64 = r.get(34)?;
+            let s_temp_enabled: bool = r.get::<_, i64>(35)? != 0;
+            let s_max_tok: i64 = r.get(36)?;
+            let s_max_tok_enabled: bool = r.get::<_, i64>(37)? != 0;
 
             let decode_temp = |enabled: bool, v: f64| {
                 enabled
@@ -1182,24 +1170,13 @@ pub(crate) fn get_ai_settings_conn(conn: &Connection) -> Result<AiSettings, Stor
             };
 
             Ok(AiSettings {
-                default_execution_mode: ExecutionMode::from_str(&mode_raw)
-                    .unwrap_or(ExecutionMode::WebBridge),
-                estimate_execution_mode: EstimateExecutionMode::from_str(&est_mode_raw)
-                    .unwrap_or(EstimateExecutionMode::GeminiDecisions),
-                default_bridge_target: BridgeTarget::from_str(&target_raw)
-                    .unwrap_or(BridgeTarget::Claude),
-                auto_click_generate: r.get::<_, i64>(3)? != 0,
-                gemini_model_id: non_empty_or(&model_raw, DEFAULT_GEMINI_MODEL_ID),
+                auto_click_generate: r.get::<_, i64>(0)? != 0,
                 gemini_base_url: radar_core::normalize_custom_base_url(base_raw.as_deref()),
-                gemini_thinking_level: ThinkingLevel::from_str(&thinking_raw)
-                    .unwrap_or(ThinkingLevel::Low),
-                gemini_temperature: decode_temp(temp_enabled, temp_val),
-                gemini_max_output_tokens: decode_max_tok(max_tok_enabled, max_tok),
-                gemini_privacy_confirmed: r.get::<_, i64>(11)? != 0,
-                bridge_enabled: r.get::<_, i64>(12)? != 0,
+                gemini_privacy_confirmed: r.get::<_, i64>(2)? != 0,
+                bridge_enabled: r.get::<_, i64>(3)? != 0,
                 bridge_port: u16::try_from(port.clamp(1, 65535)).unwrap_or(8788),
-                bridge_pinned_origin: r.get(14)?,
-                proposal_auto_sync_enabled: r.get::<_, i64>(15)? != 0,
+                bridge_pinned_origin: r.get(5)?,
+                proposal_auto_sync_enabled: r.get::<_, i64>(6)? != 0,
                 proposal_auto_sync_interval_mins: clamp_proposal_auto_sync_interval_mins(
                     u32::try_from(sync_interval_raw)
                         .unwrap_or(DEFAULT_PROPOSAL_AUTO_SYNC_INTERVAL_MINS),
@@ -1208,8 +1185,8 @@ pub(crate) fn get_ai_settings_conn(conn: &Connection) -> Result<AiSettings, Stor
                     u32::try_from(prefill_delay_raw)
                         .unwrap_or(DEFAULT_PROPOSAL_POST_PREFILL_DELAY_SECS),
                 ),
-                default_include_style_examples: r.get::<_, i64>(18)? != 0,
-                close_cold_launched_tab: r.get::<_, i64>(19)? != 0,
+                default_include_style_examples: r.get::<_, i64>(9)? != 0,
+                close_cold_launched_tab: r.get::<_, i64>(10)? != 0,
                 drafting: DraftingModelConfig {
                     mode: drafting_mode,
                     bridge_target: BridgeTarget::from_str(&d_target_raw)
@@ -1261,10 +1238,7 @@ pub(crate) fn update_ai_settings_conn(
     conn: &Connection,
     s: &AiSettings,
 ) -> Result<(), StorageError> {
-    let model_id = non_empty_or(&s.gemini_model_id, DEFAULT_GEMINI_MODEL_ID);
     let base_url = radar_core::normalize_custom_base_url(s.gemini_base_url.as_deref());
-    let (temp_enabled, temp_val) = encode_opt_temp(s.gemini_temperature);
-    let (max_tok_enabled, max_tok_val) = encode_opt_max_tokens(s.gemini_max_output_tokens);
     let interval_mins = clamp_proposal_auto_sync_interval_mins(s.proposal_auto_sync_interval_mins);
     let prefill_delay_secs =
         clamp_proposal_post_prefill_delay_secs(s.proposal_post_prefill_delay_secs);
@@ -1283,66 +1257,48 @@ pub(crate) fn update_ai_settings_conn(
 
     conn.execute(
         "UPDATE ai_settings SET
-            default_execution_mode = ?1,
-            estimate_execution_mode = ?2,
-            default_bridge_target = ?3,
-            auto_click_generate = ?4,
-            gemini_model_id = ?5,
-            gemini_base_url = ?6,
-            gemini_thinking_level = ?7,
-            gemini_temperature = ?8,
-            gemini_temperature_enabled = ?9,
-            gemini_max_output_tokens = ?10,
-            gemini_max_tokens_enabled = ?11,
-            gemini_privacy_confirmed = ?12,
-            bridge_enabled = ?13,
-            bridge_port = ?14,
-            bridge_pinned_origin = ?15,
-            proposal_auto_sync_enabled = ?16,
-            proposal_auto_sync_interval_mins = ?17,
-            proposal_post_prefill_delay_secs = ?18,
-            default_include_style_examples = ?19,
-            close_cold_launched_tab = ?20,
-            drafting_mode = ?21,
-            drafting_bridge_target = ?22,
-            drafting_gemini_model_id = ?23,
-            drafting_thinking_level = ?24,
-            drafting_temperature = ?25,
-            drafting_temperature_enabled = ?26,
-            drafting_max_output_tokens = ?27,
-            drafting_max_tokens_enabled = ?28,
-            estimate_mode = ?29,
-            estimate_bridge_target = ?30,
-            estimate_decisions_model_id = ?31,
-            estimate_gemini_model_id = ?32,
-            estimate_thinking_level = ?33,
-            estimate_temperature = ?34,
-            estimate_temperature_enabled = ?35,
-            estimate_max_output_tokens = ?36,
-            estimate_max_tokens_enabled = ?37,
-            scoring_model_enabled = ?38,
-            scoring_mode = ?39,
-            scoring_bridge_target = ?40,
-            scoring_decisions_model_id = ?41,
-            scoring_gemini_model_id = ?42,
-            scoring_thinking_level = ?43,
-            scoring_temperature = ?44,
-            scoring_temperature_enabled = ?45,
-            scoring_max_output_tokens = ?46,
-            scoring_max_tokens_enabled = ?47
+            auto_click_generate = ?1,
+            gemini_base_url = ?2,
+            gemini_privacy_confirmed = ?3,
+            bridge_enabled = ?4,
+            bridge_port = ?5,
+            bridge_pinned_origin = ?6,
+            proposal_auto_sync_enabled = ?7,
+            proposal_auto_sync_interval_mins = ?8,
+            proposal_post_prefill_delay_secs = ?9,
+            default_include_style_examples = ?10,
+            close_cold_launched_tab = ?11,
+            drafting_mode = ?12,
+            drafting_bridge_target = ?13,
+            drafting_gemini_model_id = ?14,
+            drafting_thinking_level = ?15,
+            drafting_temperature = ?16,
+            drafting_temperature_enabled = ?17,
+            drafting_max_output_tokens = ?18,
+            drafting_max_tokens_enabled = ?19,
+            estimate_mode = ?20,
+            estimate_bridge_target = ?21,
+            estimate_decisions_model_id = ?22,
+            estimate_gemini_model_id = ?23,
+            estimate_thinking_level = ?24,
+            estimate_temperature = ?25,
+            estimate_temperature_enabled = ?26,
+            estimate_max_output_tokens = ?27,
+            estimate_max_tokens_enabled = ?28,
+            scoring_model_enabled = ?29,
+            scoring_mode = ?30,
+            scoring_bridge_target = ?31,
+            scoring_decisions_model_id = ?32,
+            scoring_gemini_model_id = ?33,
+            scoring_thinking_level = ?34,
+            scoring_temperature = ?35,
+            scoring_temperature_enabled = ?36,
+            scoring_max_output_tokens = ?37,
+            scoring_max_tokens_enabled = ?38
          WHERE id = 1",
         params![
-            s.default_execution_mode.as_str(),
-            s.estimate_execution_mode.as_str(),
-            s.default_bridge_target.as_str(),
             s.auto_click_generate as i64,
-            model_id,
             base_url,
-            s.gemini_thinking_level.as_str(),
-            temp_val,
-            temp_enabled,
-            max_tok_val,
-            max_tok_enabled,
             s.gemini_privacy_confirmed as i64,
             s.bridge_enabled as i64,
             i64::from(s.bridge_port.max(1)),

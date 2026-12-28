@@ -267,7 +267,7 @@ async fn e2e_scrape_score_cache_draft_prefill_and_fail_fast_pause_on_auth_error(
 
     // Changing `thinking_level` invalidates LLM cache, so `llm = Some` calls Gemini again.
     let mut ai_cfg = store.get_ai_settings().unwrap();
-    ai_cfg.gemini_thinking_level = radar_core::ThinkingLevel::Minimal;
+    ai_cfg.drafting.thinking_level = radar_core::ThinkingLevel::Minimal;
     store.update_ai_settings(&ai_cfg).unwrap();
     let out_min = evaluate_and_draft_job(
         &store,
@@ -287,7 +287,7 @@ async fn e2e_scrape_score_cache_draft_prefill_and_fail_fast_pause_on_auth_error(
     assert_eq!(llm.score_calls.load(Ordering::SeqCst), 2);
 
     // Restore `Low` thinking level; changing `detail_status` also invalidates cache.
-    ai_cfg.gemini_thinking_level = radar_core::ThinkingLevel::Low;
+    ai_cfg.drafting.thinking_level = radar_core::ThinkingLevel::Low;
     store.update_ai_settings(&ai_cfg).unwrap();
     let mut dj_enriched = dj.clone();
     dj_enriched.detail_status = if dj.detail_status == radar_core::DetailFetchStatus::Ready {

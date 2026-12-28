@@ -49,8 +49,8 @@ Reviewers can verify the UI, permission flow, and loopback authentication handsh
 2. Click **Grant AI sites** or **Grant marketplaces** to verify browser optional-permission prompts and status updates in the popup.
 3. Enter a local test port and token (for example, `8788` and `test-token`) and click **Save & Connect**.
    - Without a local bridge running, the extension cleanly reports a local loopback connection failure in the **Last error** card and makes zero external network requests (verifiable in the browser Network / Service Worker DevTools).
-4. With Radar Desktop running (open **Settings → Connections**, enable **Loopback WebSocket bridge**, click **Copy token**), paste the token into the extension popup and click **Save & Connect**.
-   - Both the extension popup and Radar Desktop **Settings → Connections** transition to **Connected** and display the paired extension origin.
+4. With Radar Desktop running (open **Settings → Bridge**, enable **Loopback WebSocket bridge**, click **Copy token**), paste the token into the extension popup and click **Save & Connect**.
+   - Both the extension popup and Radar Desktop **Settings → Bridge** transition to **Connected** and display the paired extension origin.
 
 ## 4. Safety Guarantees
 

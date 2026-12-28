@@ -872,21 +872,18 @@ fn v28_to_v30_migration_persists_estimate_mode_confidence_score_and_cascade_dele
     let db_path = dir.path().join("v30_estimates.db");
     let store = DesktopStore::open(&db_path).unwrap();
 
-    // Default estimate_execution_mode is GeminiDecisions and persists independently from default_execution_mode.
+    // Default estimate mode is GeminiDecisions and persists independently from drafting mode.
     let mut ai = store.get_ai_settings().unwrap();
+    assert_eq!(ai.drafting.mode, radar_core::ExecutionMode::WebBridge);
     assert_eq!(
-        ai.default_execution_mode,
-        radar_core::ExecutionMode::WebBridge
-    );
-    assert_eq!(
-        ai.estimate_execution_mode,
+        ai.estimates.mode,
         radar_core::EstimateExecutionMode::GeminiDecisions
     );
     for mode in radar_core::EstimateExecutionMode::ALL {
-        ai.estimate_execution_mode = mode;
+        ai.estimates.mode = mode;
         store.update_ai_settings(&ai).unwrap();
         let reloaded = store.get_ai_settings().unwrap();
-        assert_eq!(reloaded.estimate_execution_mode, mode);
+        assert_eq!(reloaded.estimates.mode, mode);
     }
 
     // Upsert, list, update, and cascade-delete job_estimates with numeric confidence_score.
@@ -941,15 +938,25 @@ fn reopening_existing_v28_db_upgrades_ai_settings_and_job_estimates_without_erro
     }
 
     let reopened = DesktopStore::open(&db_path).unwrap();
+    let conn = Connection::open(&db_path).unwrap();
+    let legacy_est_mode: String = conn
+        .query_row(
+            "SELECT estimate_execution_mode FROM ai_settings WHERE id = 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(legacy_est_mode, "gemini_decisions");
+    drop(conn);
     let mut ai = reopened.get_ai_settings().unwrap();
     assert_eq!(
-        ai.estimate_execution_mode,
+        ai.estimates.mode,
         radar_core::EstimateExecutionMode::GeminiDecisions
     );
-    ai.estimate_execution_mode = radar_core::EstimateExecutionMode::WebBridge;
+    ai.estimates.mode = radar_core::EstimateExecutionMode::WebBridge;
     reopened.update_ai_settings(&ai).unwrap();
     assert_eq!(
-        reopened.get_ai_settings().unwrap().estimate_execution_mode,
+        reopened.get_ai_settings().unwrap().estimates.mode,
         radar_core::EstimateExecutionMode::WebBridge
     );
     let job_id = insert_job(&reopened, Platform::Mostaql, "7099", None);

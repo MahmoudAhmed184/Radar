@@ -915,19 +915,11 @@ impl ScoringModelConfig {
     }
 }
 
-/// Singleton drafting and bridge configuration persisted in `ai_settings` (zero secrets).
+/// Singleton drafting, estimate, scoring-slot, and bridge configuration persisted in `ai_settings` (zero secrets).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AiSettings {
-    pub default_execution_mode: ExecutionMode,
-    #[serde(default = "default_estimate_execution_mode")]
-    pub estimate_execution_mode: EstimateExecutionMode,
-    pub default_bridge_target: BridgeTarget,
     pub auto_click_generate: bool,
-    pub gemini_model_id: String,
     pub gemini_base_url: Option<String>,
-    pub gemini_thinking_level: ThinkingLevel,
-    pub gemini_temperature: Option<f64>,
-    pub gemini_max_output_tokens: Option<u32>,
     pub gemini_privacy_confirmed: bool,
     pub bridge_enabled: bool,
     pub bridge_port: u16,
@@ -953,15 +945,8 @@ pub struct AiSettings {
 impl Default for AiSettings {
     fn default() -> Self {
         Self {
-            default_execution_mode: ExecutionMode::WebBridge,
-            estimate_execution_mode: EstimateExecutionMode::GeminiDecisions,
-            default_bridge_target: BridgeTarget::Claude,
             auto_click_generate: true,
-            gemini_model_id: DEFAULT_GEMINI_MODEL_ID.to_string(),
             gemini_base_url: None,
-            gemini_thinking_level: ThinkingLevel::Low,
-            gemini_temperature: GEMINI_DEFAULT_TEMPERATURE,
-            gemini_max_output_tokens: Some(GEMINI_DEFAULT_MAX_OUTPUT_TOKENS),
             gemini_privacy_confirmed: false,
             bridge_enabled: true,
             bridge_port: crate::bridge_protocol::BRIDGE_DEFAULT_PORT,

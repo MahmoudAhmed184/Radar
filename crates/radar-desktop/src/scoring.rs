@@ -387,12 +387,13 @@ pub async fn evaluate_and_draft_job(
     );
 
     let job_content_hash = compute_job_content_hash(&job.job, metrics.as_ref(), job.detail_status);
-    let stage2a_thinking_level = match ai_cfg.gemini_thinking_level {
+    let stage2a_thinking_level = match ai_cfg.drafting.thinking_level {
         ThinkingLevel::Minimal => ThinkingLevel::Minimal,
         _ => ThinkingLevel::Low,
     };
     let stage2a_max_tokens = ai_cfg
-        .gemini_max_output_tokens
+        .drafting
+        .max_output_tokens
         .map(|n| n.min(STAGE2A_MAX_OUTPUT_TOKENS))
         .unwrap_or(STAGE2A_MAX_OUTPUT_TOKENS);
 
@@ -470,7 +471,7 @@ pub async fn evaluate_and_draft_job(
             policy.rules_version,
             profile.profile_version,
             &job_content_hash,
-            &ai_cfg.gemini_model_id,
+            ai_cfg.drafting.effective_model_id(),
             stage2a_thinking_level,
         ) && cached.stage1_passed
             && cached.llm_refined
@@ -480,7 +481,7 @@ pub async fn evaluate_and_draft_job(
             let (sys_prompt, user_prompt) =
                 build_stage2a_scoring_prompt(&job.job, metrics.as_ref(), &profile);
             let req = ScoreLlmRequest {
-                model_id: ai_cfg.gemini_model_id.clone(),
+                model_id: ai_cfg.drafting.effective_model_id().to_string(),
                 system_prompt: sys_prompt,
                 user_prompt: user_prompt.clone(),
                 thinking_level: stage2a_thinking_level,

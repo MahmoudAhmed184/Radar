@@ -67,4 +67,4 @@ Located in `extension/store/assets/`:
 - `promo-small-440x280.png` — Chrome Web Store small promo tile (`440×280` PNG).
 - `promo-marquee-1400x560.png` — Chrome Web Store marquee promo tile (`1400×560` PNG).
 - `screenshot-popup-1280x800.png` — Extension popup showing loopback bridge pairing & opt-in site permissions (`1280×800` PNG).
-- `screenshot-connections-1280x800.png` — Radar Desktop **Settings → Connections** showing the loopback WebSocket bridge controls (`1280×800` PNG).
+- `screenshot-connections-1280x800.png` — Radar Desktop **Settings → Bridge** showing the loopback WebSocket bridge controls (`1280×800` PNG).

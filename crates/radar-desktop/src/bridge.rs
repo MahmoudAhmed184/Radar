@@ -26,7 +26,7 @@ const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const MAX_WS_MESSAGE_BYTES: usize = 6 * 1024 * 1024;
 const MAX_WS_FRAME_BYTES: usize = MAX_WS_MESSAGE_BYTES;
 
-/// Live status snapshot of the loopback WebSocket bridge exposed to Settings -> Connections.
+/// Live status snapshot of the loopback WebSocket bridge exposed to Settings -> Bridge.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BridgeServerStatus {
     pub running: bool,
