@@ -50,6 +50,9 @@ export function createRadarManifest(browser: string) {
           gecko: {
             id: 'radar-companion@dev.radar.desktop',
             strict_min_version: '140.0',
+            data_collection_permissions: {
+              required: ['none'],
+            },
           },
         },
   };
@@ -62,5 +65,11 @@ export default defineConfig({
   outDir: 'dist',
   outDirTemplate: '{{browser}}-mv{{manifestVersion}}',
   manifestVersion: 3,
+  zip: {
+    name: 'radar-extension',
+    artifactTemplate: '{{name}}-{{version}}-{{browser}}-{{manifestVersion}}.zip',
+    sourcesTemplate: '{{name}}-{{version}}-sources.zip',
+    excludeSources: ['store/**', 'out/**'],
+  },
   manifest: ({ browser }) => createRadarManifest(browser),
 });

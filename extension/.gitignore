@@ -2,6 +2,7 @@
 .wxt/
 .output/
 dist/
+out/
 node_modules/
 .test-dist/
 coverage/
