@@ -144,7 +144,7 @@ Routes exposed by `build_router`:
 
 ## Desktop client and UI
 
-`radar-desktop` uses `APP_ID = dev.radar.desktop`, single-instance enforcement (`rune::single_instance`), `Titlebar::new(38.0).own_frame(true)`, and `--minimized` launch-at-login helpers (`systemd --user` or XDG autostart on Linux, `LaunchAgent` plist on macOS, `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` on Windows). Environment overrides are `RADAR_DB_PATH` and `RADAR_SERVER_URL`.
+`radar-desktop` uses `APP_ID = dev.radar.desktop`, single-instance enforcement (`rune::single_instance`), embedded 256×256 app icon (`rune::set_app_icon`), `Titlebar::new(38.0).own_frame(true)`, native `ColorScheme` sync (`App::color_scheme` / `Tx::set_color_scheme`), `ResizeSync::On` (Windows drag-resize sync), `tab_visits_controls(true)` (macOS full keyboard Tab navigation), `trim_c_heap_at_rest(true)` (Linux glibc rest trim), Windows release `/SUBSYSTEM:WINDOWS` + 8 MiB MSVC stack (`crates/radar-desktop/build.rs`), and `--minimized` launch-at-login helpers (`systemd --user` or XDG autostart on Linux, `LaunchAgent` plist on macOS, `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` on Windows). Environment overrides are `RADAR_DB_PATH` and `RADAR_SERVER_URL`.
 
 Runtime lifecycle and performance:
 
