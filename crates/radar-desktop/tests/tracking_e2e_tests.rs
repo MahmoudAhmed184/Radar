@@ -976,3 +976,156 @@ async fn local_tracking_loop_staggers_startup_and_window_open_and_prunes_hourly(
     assert_eq!(updated_401_job.job.offers_count, Some(7));
     assert_eq!(updated_401_job.job.description, "Staggered poll detail");
 }
+
+#[tokio::test]
+async fn local_to_remote_queues_active_watches_with_bumped_epoch_and_clears_404_sync_pending() {
+    use radar_desktop::PowerEvent;
+
+    let dir = tempdir().unwrap();
+    let server_store = ServerStore::open(dir.path().join("server_handoff.db")).unwrap();
+    let desktop_store = DesktopStore::open(dir.path().join("desktop_handoff.db")).unwrap();
+    let t0 = DateTime::parse_from_rfc3339("2026-06-01T12:00:00Z")
+        .unwrap()
+        .with_timezone(&Utc);
+    let clock = Arc::new(FixedClock(Mutex::new(t0)));
+
+    // Server only knows job "501"; job "502" was scraped locally in Local mode and is absent from server.
+    let job_shared = sample_job("501", t0);
+    let job_local_only = sample_job("502", t0);
+    server_store.insert_job_if_unseen(&job_shared).unwrap();
+
+    let app_state = Arc::new(AppState::new(
+        server_store.clone(),
+        Arc::new(NoopTransport),
+        clock.clone(),
+    ));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base_url = format!("http://{addr}");
+    let srv_handle = tokio::spawn(async move {
+        axum::serve(listener, build_router(app_state))
+            .await
+            .unwrap();
+    });
+
+    desktop_store.set_server_base_url(&base_url).unwrap();
+    desktop_store
+        .set_monitoring_mode(MonitoringMode::Local)
+        .unwrap();
+    desktop_store.set_local_window("00:00", "00:00").unwrap();
+    desktop_store
+        .insert_incoming_job(
+            &job_shared,
+            JobSource::Local,
+            None,
+            &[],
+            NotificationState::NotMatched,
+        )
+        .unwrap();
+    desktop_store
+        .insert_incoming_job(
+            &job_local_only,
+            JobSource::Local,
+            None,
+            &[],
+            NotificationState::NotMatched,
+        )
+        .unwrap();
+
+    let sink = Arc::new(TrackingSink::default());
+    let engine = DesktopEngine::new(
+        desktop_store.clone(),
+        Arc::new(NoopTransport),
+        clock.clone(),
+        sink,
+    );
+
+    // 1. Track both jobs during Local mode -> both start with sync_pending = false, ownership_epoch = 0.
+    let (t501, _) = engine
+        .toggle_job_tracked(Platform::Mostaql, "501", true)
+        .await
+        .unwrap();
+    let (t502, _) = engine
+        .toggle_job_tracked(Platform::Mostaql, "502", true)
+        .await
+        .unwrap();
+    assert!(!t501.sync_pending);
+    assert_eq!(t501.ownership_epoch, 0);
+    assert!(!t502.sync_pending);
+    assert_eq!(t502.ownership_epoch, 0);
+
+    // 2. Suspend + 2h sleep + Resume staggers overdue tracked polls across 5–10m from wake time!
+    engine.handle_power_event(PowerEvent::Suspend);
+    let wake_at = t0 + Duration::hours(2);
+    clock.set(wake_at);
+    engine.handle_power_event(PowerEvent::Resume);
+    let w501 = desktop_store
+        .get_tracked(Platform::Mostaql, "501")
+        .unwrap()
+        .unwrap()
+        .next_poll_at
+        .unwrap();
+    let w502 = desktop_store
+        .get_tracked(Platform::Mostaql, "502")
+        .unwrap()
+        .unwrap()
+        .next_poll_at
+        .unwrap();
+    assert!(
+        w501 > wake_at && w502 > w501,
+        "wake must stagger tracked next_poll_at: {w501:?} vs {w502:?}"
+    );
+
+    // 3. Switch Local -> Radar: queues active local watches with sync_pending = 1 and bumped ownership_epoch.
+    let gen_id = engine.set_monitoring_mode(MonitoringMode::Radar).unwrap();
+    let q501 = desktop_store
+        .get_tracked(Platform::Mostaql, "501")
+        .unwrap()
+        .unwrap();
+    let q502 = desktop_store
+        .get_tracked(Platform::Mostaql, "502")
+        .unwrap()
+        .unwrap();
+    assert!(q501.sync_pending);
+    assert_eq!(q501.ownership_epoch, 1);
+    assert!(q502.sync_pending);
+    assert_eq!(q502.ownership_epoch, 1);
+
+    // 4. Flush pending sync:
+    //    - 501 (present on server) syncs cleanly with bumped ownership_epoch and NO duplicate baseline event.
+    //    - 502 (absent from server -> HTTP 404) clears sync_pending = 0 instead of retrying forever.
+    let flushed = engine
+        .flush_pending_tracked_sync_for_generation(gen_id, &base_url)
+        .await
+        .unwrap();
+    assert_eq!(flushed, 1);
+
+    let srv_501 = server_store
+        .get_tracked(Platform::Mostaql, "501")
+        .unwrap()
+        .expect("501 should be synced onto radar-server");
+    assert_eq!(srv_501.ownership_epoch, 1);
+    assert!(
+        server_store
+            .list_tracked_events_since(0, 50)
+            .unwrap()
+            .0
+            .is_empty(),
+        "bumped ownership_epoch handoff must not emit duplicate server baseline event"
+    );
+
+    assert!(
+        desktop_store
+            .list_pending_sync_tracked()
+            .unwrap()
+            .is_empty(),
+        "HTTP 404 on server-missing job 502 must clear sync_pending instead of retrying forever"
+    );
+    let after_502 = desktop_store
+        .get_tracked(Platform::Mostaql, "502")
+        .unwrap()
+        .unwrap();
+    assert!(!after_502.sync_pending);
+
+    srv_handle.abort();
+}

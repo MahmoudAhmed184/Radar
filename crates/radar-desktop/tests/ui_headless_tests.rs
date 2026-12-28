@@ -2934,3 +2934,134 @@ fn settings_server_browser_fallback_card_visibility_controls_validation_and_env_
         "browser-fallback-card overflowed 960x620 viewport: {card_rect:?}"
     );
 }
+
+#[test]
+fn sources_shows_local_cairo_wait_window_and_settings_sync_tray_menu() {
+    use radar_core::{
+        BoxFuture, Clock, HealthWarning, HttpRequest, HttpResponse, HttpTransport, MonitoringMode,
+        NotificationTraySink, ScrapedJob, TransportError,
+    };
+    use radar_desktop::DesktopEngine;
+    use radar_storage::DesktopStore;
+    use std::sync::{Arc, Mutex};
+    use tempfile::tempdir;
+
+    struct DummyTransport;
+    impl HttpTransport for DummyTransport {
+        fn get(&self, _req: HttpRequest) -> BoxFuture<'_, Result<HttpResponse, TransportError>> {
+            Box::pin(async { Err(TransportError::Network("unused".into())) })
+        }
+    }
+    struct FixedClock(chrono::DateTime<Utc>);
+    impl Clock for FixedClock {
+        fn now_utc(&self) -> chrono::DateTime<Utc> {
+            self.0
+        }
+    }
+    #[derive(Default)]
+    struct TrayRecordingSink {
+        tray_syncs: Mutex<Vec<(MonitoringMode, bool, bool)>>,
+    }
+    impl NotificationTraySink for TrayRecordingSink {
+        fn notify_job(&self, _: &ScrapedJob, _: &[String]) -> Result<(), String> {
+            Ok(())
+        }
+        fn notify_job_summary(&self, _: Platform, _: usize) -> Result<(), String> {
+            Ok(())
+        }
+        fn notify_health_warning(&self, _: &HealthWarning) -> Result<(), String> {
+            Ok(())
+        }
+        fn notify_admin_message(&self, _: &str, _: &str, _: Option<&str>) -> Result<(), String> {
+            Ok(())
+        }
+        fn notify_test(&self) -> Result<(), String> {
+            Ok(())
+        }
+        fn set_unread_badge(&self, _: u32) {}
+        fn sync_tray_menu(&self, mode: MonitoringMode, scraper_paused: bool, alerts_paused: bool) {
+            self.tray_syncs
+                .lock()
+                .unwrap()
+                .push((mode, scraper_paused, alerts_paused));
+        }
+    }
+
+    let dir = tempdir().unwrap();
+    let store = DesktopStore::open(dir.path().join("ui_tray_window.db")).unwrap();
+    let now_outside = Utc.with_ymd_and_hms(2026, 12, 28, 1, 0, 0).unwrap(); // 03:00 Cairo (outside 09:00-21:00)
+    let sink = Arc::new(TrayRecordingSink::default());
+    let engine = DesktopEngine::new(
+        store,
+        Arc::new(DummyTransport),
+        Arc::new(FixedClock(now_outside)),
+        sink.clone(),
+    );
+    let tokio_rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    let mut state = AppState::from_engine(engine, tokio_rt.handle().clone(), true);
+    state.open_settings(SettingsTab::Server);
+    let env = Env {
+        system_dark: true,
+        scale: 1.0,
+    };
+    let mut rt = Runtime::new(state, view, (1220.0, 760.0), env);
+    rt.poll = Some(poll);
+    rt.set_wall_time(UNIX_EPOCH + Duration::from_secs(now_outside.timestamp() as u64));
+    rt.frame(0.0);
+
+    // Switch to Local mode and save a 09:00..21:00 Cairo window -> syncs tray immediately!
+    tap(&mut rt, "mode-local");
+    assert_eq!(
+        sink.tray_syncs.lock().unwrap().last().copied(),
+        Some((MonitoringMode::Local, false, false))
+    );
+    rt.state.local_start_input = TextEdit::new("09:00");
+    rt.state.local_end_input = TextEdit::new("21:00");
+    tap(&mut rt, "local-window-save");
+    assert_eq!(rt.state.synced_local_window(), ("09:00", "21:00"));
+
+    // Navigate to Sources while outside the 09:00..21:00 Cairo window -> shows waiting copy.
+    tap(&mut rt, "settings-tab-sources");
+    let mostaql_row = text_inside(&rt, "health-row-mostaql");
+    assert!(
+        mostaql_row.contains("Waiting for 09:00 to 21:00 Cairo time"),
+        "expected Local Cairo wait window in Sources row, got: {mostaql_row}"
+    );
+    assert!(
+        mostaql_row.contains("Idle"),
+        "expected Idle code outside Local Cairo window, got: {mostaql_row}"
+    );
+
+    // Advance wall clock to 10:00 UTC (12:00 Cairo, inside 09:00..21:00) -> wait copy clears.
+    let now_inside = Utc.with_ymd_and_hms(2026, 12, 28, 10, 0, 0).unwrap();
+    rt.set_wall_time(UNIX_EPOCH + Duration::from_secs(now_inside.timestamp() as u64));
+    rt.notify_clock_change(ClockChangeKind::SystemClockAdjusted);
+    rt.frame(0.0);
+    let mostaql_inside = text_inside(&rt, "health-row-mostaql");
+    assert!(
+        !mostaql_inside.contains("Waiting for 09:00 to 21:00 Cairo time"),
+        "wait copy should clear inside Cairo window, got: {mostaql_inside}"
+    );
+    assert!(
+        mostaql_inside.contains("Ready"),
+        "expected Ready inside Local Cairo window, got: {mostaql_inside}"
+    );
+
+    // Toggling local pause & alerts mute in Settings immediately updates the tray sink.
+    tap(&mut rt, "settings-tab-server");
+    tap(&mut rt, "local-pause-toggle");
+    assert_eq!(
+        sink.tray_syncs.lock().unwrap().last().copied(),
+        Some((MonitoringMode::Local, true, false))
+    );
+    tap(&mut rt, "settings-tab-notifications");
+    tap(&mut rt, "settings-alerts-toggle");
+    assert_eq!(
+        sink.tray_syncs.lock().unwrap().last().copied(),
+        Some((MonitoringMode::Local, true, true))
+    );
+}

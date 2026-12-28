@@ -79,6 +79,8 @@ impl HttpTransport for FixtureTransport {
 struct RecordingSink {
     job_notifications: Mutex<Vec<(String, Vec<String>)>>,
     summary_notifications: Mutex<Vec<(Platform, usize)>>,
+    wake_summary_notifications: Mutex<Vec<Vec<(Platform, usize)>>>,
+    tray_menu_syncs: Mutex<Vec<(MonitoringMode, bool, bool)>>,
     health_warnings: Mutex<Vec<HealthWarning>>,
     badge_updates: Mutex<Vec<u32>>,
     test_calls: Mutex<usize>,
@@ -108,6 +110,16 @@ impl NotificationTraySink for RecordingSink {
         }
         Ok(())
     }
+    fn notify_wake_job_summary(&self, counts: &[(Platform, usize)]) -> Result<(), String> {
+        self.wake_summary_notifications
+            .lock()
+            .unwrap()
+            .push(counts.to_vec());
+        if let Some(err) = self.fail_summary.lock().unwrap().clone() {
+            return Err(err);
+        }
+        Ok(())
+    }
     fn notify_health_warning(&self, warning: &HealthWarning) -> Result<(), String> {
         self.health_warnings.lock().unwrap().push(warning.clone());
         if let Some(err) = self.fail_health.lock().unwrap().clone() {
@@ -132,6 +144,12 @@ impl NotificationTraySink for RecordingSink {
     }
     fn set_unread_badge(&self, count: u32) {
         self.badge_updates.lock().unwrap().push(count);
+    }
+    fn sync_tray_menu(&self, mode: MonitoringMode, scraper_paused: bool, alerts_paused: bool) {
+        self.tray_menu_syncs
+            .lock()
+            .unwrap()
+            .push((mode, scraper_paused, alerts_paused));
     }
 }
 
@@ -3005,4 +3023,375 @@ fn desktop_engine_applies_moli_settings_live_and_respects_env_overrides() {
     assert_eq!(reloaded.readiness_timeout, Duration::from_secs(8));
     assert_eq!(reloaded.process_timeout, Duration::from_secs(16));
     assert_eq!(fallback.config(), reloaded);
+}
+
+#[tokio::test]
+async fn sleep_cancels_inflight_local_fetch_and_wake_staggers_coalesces_and_suppresses_outage_gap()
+{
+    use radar_desktop::{
+        PowerEvent, build_wake_job_summary_notification, classify_prepare_for_sleep,
+    };
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    assert_eq!(classify_prepare_for_sleep(true), PowerEvent::Suspend);
+    assert_eq!(classify_prepare_for_sleep(false), PowerEvent::Resume);
+
+    // Verify cross-platform wake summary notification builder skips empty counts and formats multi-platform summary.
+    assert!(build_wake_job_summary_notification(&[]).is_none());
+    assert!(build_wake_job_summary_notification(&[(Platform::Mostaql, 0)]).is_none());
+    assert!(
+        build_wake_job_summary_notification(&[(Platform::Mostaql, 2), (Platform::Khamsat, 3)])
+            .is_some()
+    );
+
+    // --- Part A: Suspend immediately cancels an in-flight local fetch without poisoning health ---
+    struct BlockingTransport {
+        entered: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+        dropped: Arc<AtomicBool>,
+    }
+    impl HttpTransport for BlockingTransport {
+        fn get(&self, _req: HttpRequest) -> BoxFuture<'_, Result<HttpResponse, TransportError>> {
+            if let Some(tx) = self.entered.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            let dropped = Arc::clone(&self.dropped);
+            struct DropFlag(Arc<AtomicBool>);
+            impl Drop for DropFlag {
+                fn drop(&mut self) {
+                    self.0.store(true, Ordering::SeqCst);
+                }
+            }
+            Box::pin(async move {
+                let _guard = DropFlag(dropped);
+                std::future::pending::<Result<HttpResponse, TransportError>>().await
+            })
+        }
+    }
+
+    let dir_a = tempdir().unwrap();
+    let store_a = DesktopStore::open(dir_a.path().join("sleep_cancel.db")).unwrap();
+    store_a.set_monitoring_mode(MonitoringMode::Local).unwrap();
+    store_a.set_local_window("00:00", "00:00").unwrap();
+    let t0 = Utc.with_ymd_and_hms(2026, 12, 28, 8, 0, 0).unwrap();
+    let clock_a = FakeClock::new(t0);
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let dropped_flag = Arc::new(AtomicBool::new(false));
+    let blocking_transport = Arc::new(BlockingTransport {
+        entered: Mutex::new(Some(entered_tx)),
+        dropped: Arc::clone(&dropped_flag),
+    });
+    let sink_a = Arc::new(RecordingSink::default());
+    let engine_a = DesktopEngine::new(store_a.clone(), blocking_transport, clock_a.clone(), sink_a);
+
+    let eng_poll = engine_a.clone();
+    let poll_task = tokio::spawn(async move {
+        eng_poll
+            .poll_local_scraper_once(MonitoringMode::Local, Platform::Mostaql)
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(2), entered_rx)
+        .await
+        .expect("in-flight fetch should reach transport")
+        .unwrap();
+    engine_a.handle_power_event(PowerEvent::Suspend);
+    let poll_res = tokio::time::timeout(Duration::from_secs(2), poll_task)
+        .await
+        .expect("suspend must cancel in-flight fetch promptly")
+        .unwrap()
+        .unwrap();
+    assert_eq!(poll_res, 0);
+    assert!(
+        dropped_flag.load(Ordering::SeqCst),
+        "in-flight HTTP request future must be dropped on suspend"
+    );
+    let health_a = store_a
+        .get_local_scraper_health(MonitoringMode::Local, Platform::Mostaql)
+        .unwrap();
+    assert_ne!(
+        health_a.status,
+        radar_core::HealthStatus::Warning,
+        "cancelled suspend fetch must not poison platform health"
+    );
+    assert!(health_a.last_error.is_none());
+
+    // --- Part B & C: Wake staggers recovery polls across platforms and coalesces wake alerts ---
+    struct StaggerRecordingTransport {
+        listing_hits: Mutex<Vec<(Platform, Instant)>>,
+    }
+    impl HttpTransport for StaggerRecordingTransport {
+        fn get(&self, req: HttpRequest) -> BoxFuture<'_, Result<HttpResponse, TransportError>> {
+            let now_inst = Instant::now();
+            let (status, body) = if req.url == Platform::Mostaql.listing_url() {
+                self.listing_hits
+                    .lock()
+                    .unwrap()
+                    .push((Platform::Mostaql, now_inst));
+                (304, "")
+            } else if req.url == Platform::Khamsat.listing_url() {
+                self.listing_hits
+                    .lock()
+                    .unwrap()
+                    .push((Platform::Khamsat, now_inst));
+                (200, KHAMSAT_LIST)
+            } else if req.url.contains("khamsat.com/community/requests/")
+                || req.url.contains("khamsat.com/requests/")
+            {
+                (200, KHAMSAT_DETAIL)
+            } else if req.url == Platform::Nafezly.listing_url() {
+                self.listing_hits
+                    .lock()
+                    .unwrap()
+                    .push((Platform::Nafezly, now_inst));
+                (200, NAFEZLY_LIST)
+            } else if req.url.contains("nafezly.com/project/") {
+                (200, NAFEZLY_DETAIL)
+            } else if req.url == Platform::Kafiil.listing_url() {
+                self.listing_hits
+                    .lock()
+                    .unwrap()
+                    .push((Platform::Kafiil, now_inst));
+                (200, KAFIIL_LIST)
+            } else if req.url.contains("kafiil.com/project/") {
+                (200, KAFIIL_DETAIL)
+            } else {
+                (404, "")
+            };
+            let mut headers = BTreeMap::new();
+            headers.insert("content-type".into(), "text/html; charset=UTF-8".into());
+            Box::pin(async move {
+                Ok(HttpResponse {
+                    status,
+                    url: req.url,
+                    headers,
+                    body: body.to_string(),
+                })
+            })
+        }
+    }
+
+    let dir_b = tempdir().unwrap();
+    let store_b = DesktopStore::open(dir_b.path().join("wake_stagger.db")).unwrap();
+    store_b.set_monitoring_mode(MonitoringMode::Local).unwrap();
+    store_b.set_local_window("00:00", "00:00").unwrap();
+    let clock_b = FakeClock::new(t0);
+    let stagger_transport = Arc::new(StaggerRecordingTransport {
+        listing_hits: Mutex::new(Vec::new()),
+    });
+    let sink_b = Arc::new(RecordingSink::default());
+    let engine_b = DesktopEngine::new(
+        store_b.clone(),
+        stagger_transport.clone(),
+        clock_b.clone(),
+        sink_b.clone(),
+    )
+    .with_wake_timing(
+        Duration::from_millis(40),
+        Duration::from_millis(60),
+        Duration::from_secs(5),
+    );
+
+    // Start in suspended state so coordinator waits for wake, then simulate an 8h sleep + resume.
+    engine_b.handle_power_event(PowerEvent::Suspend);
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let coord_eng = engine_b.clone();
+    let coord_task = tokio::spawn(async move {
+        coord_eng.run_mode_coordinator(shutdown_rx).await;
+    });
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert!(
+        stagger_transport.listing_hits.lock().unwrap().is_empty(),
+        "no local polls may fire while suspended"
+    );
+
+    clock_b.advance(ChronoDuration::hours(8));
+    let wake_instant = Instant::now();
+    engine_b.handle_power_event(PowerEvent::Resume);
+
+    // Wait until all 4 platforms complete their staggered wake recovery poll and summary fires.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while sink_b.wake_summary_notifications.lock().unwrap().is_empty() && Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let _ = shutdown_tx.send(true);
+    tokio::time::timeout(Duration::from_secs(3), coord_task)
+        .await
+        .expect("coordinator shutdown")
+        .unwrap();
+
+    // Verify recovery polls were staggered across platforms (not fired simultaneously).
+    let hits = stagger_transport.listing_hits.lock().unwrap().clone();
+    assert!(
+        hits.len() >= 4,
+        "expected all 4 platforms to recover: {hits:?}"
+    );
+    let first_four = &hits[..4];
+    let spread = first_four
+        .last()
+        .unwrap()
+        .1
+        .saturating_duration_since(first_four.first().unwrap().1);
+    assert!(
+        spread >= Duration::from_millis(120),
+        "expected staggered recovery spread >= 120ms across 4 platforms, got {spread:?} ({first_four:?})"
+    );
+    assert!(
+        first_four[0].1.saturating_duration_since(wake_instant) >= Duration::from_millis(30),
+        "first wake recovery poll should honor base recovery delay"
+    );
+
+    // Verify ALL wake-up job notifications were coalesced into ONE single cross-platform summary!
+    assert!(
+        sink_b.job_notifications.lock().unwrap().is_empty(),
+        "wake recovery must not emit per-job alert storms"
+    );
+    assert!(
+        sink_b.summary_notifications.lock().unwrap().is_empty(),
+        "wake recovery must not emit separate per-platform summaries"
+    );
+    let wake_summaries = sink_b.wake_summary_notifications.lock().unwrap().clone();
+    assert_eq!(
+        wake_summaries.len(),
+        1,
+        "expected exactly one coalesced wake summary notification, got: {wake_summaries:?}"
+    );
+    assert!(
+        wake_summaries[0].len() >= 2,
+        "expected cross-platform counts across multiple platforms: {:?}",
+        wake_summaries[0]
+    );
+
+    // --- Part D: Recorded sleep span suppresses false OutageGap while real awake gap still warns ---
+    struct Status304Transport;
+    impl HttpTransport for Status304Transport {
+        fn get(&self, req: HttpRequest) -> BoxFuture<'_, Result<HttpResponse, TransportError>> {
+            Box::pin(async move {
+                Ok(HttpResponse {
+                    status: 304,
+                    url: req.url,
+                    headers: BTreeMap::new(),
+                    body: String::new(),
+                })
+            })
+        }
+    }
+
+    let dir_d = tempdir().unwrap();
+    let store_d = DesktopStore::open(dir_d.path().join("sleep_outage.db")).unwrap();
+    store_d.set_monitoring_mode(MonitoringMode::Local).unwrap();
+    store_d.set_local_window("00:00", "00:00").unwrap();
+    let clock_d = FakeClock::new(t0);
+    let sink_d = Arc::new(RecordingSink::default());
+    let engine_d = DesktopEngine::new(
+        store_d.clone(),
+        Arc::new(Status304Transport),
+        clock_d.clone(),
+        sink_d,
+    );
+
+    // 1. Initial in-session poll establishes healthy baseline and arms OutageGap detection.
+    engine_d
+        .poll_local_scraper_once(MonitoringMode::Local, Platform::Mostaql)
+        .await
+        .unwrap();
+    assert!(
+        store_d
+            .get_local_scraper_health(MonitoringMode::Local, Platform::Mostaql)
+            .unwrap()
+            .coverage_warning
+            .is_none()
+    );
+
+    // 2. Normal 8h overnight sleep -> NO false OutageGap warning on wake!
+    clock_d.advance(ChronoDuration::seconds(30));
+    engine_d.handle_power_event(PowerEvent::Suspend);
+    clock_d.advance(ChronoDuration::hours(8));
+    engine_d.handle_power_event(PowerEvent::Resume);
+    clock_d.advance(ChronoDuration::seconds(10));
+    engine_d
+        .poll_local_scraper_once(MonitoringMode::Local, Platform::Mostaql)
+        .await
+        .unwrap();
+    let after_sleep = store_d
+        .get_local_scraper_health(MonitoringMode::Local, Platform::Mostaql)
+        .unwrap();
+    assert!(
+        after_sleep.coverage_warning.is_none(),
+        "recorded overnight sleep must suppress false OutageGap warning: {:?}",
+        after_sleep.coverage_warning
+    );
+
+    // 3. Real 10m awake stall with NO suspend -> OutageGap warning DOES fire!
+    clock_d.advance(ChronoDuration::minutes(10));
+    engine_d
+        .poll_local_scraper_once(MonitoringMode::Local, Platform::Mostaql)
+        .await
+        .unwrap();
+    let after_stall = store_d
+        .get_local_scraper_health(MonitoringMode::Local, Platform::Mostaql)
+        .unwrap();
+    let cw = after_stall
+        .coverage_warning
+        .expect("real 10m awake outage must still fire OutageGap");
+    assert_eq!(cw.kind, radar_core::CoverageGapKind::OutageGap);
+    assert_eq!(cw.gap_secs, Some(600));
+}
+
+#[test]
+fn tray_menu_syncs_on_mode_pause_and_sse_config_updates() {
+    use radar_core::{ServerConfig, ServerEvent};
+
+    let dir = tempdir().unwrap();
+    let store = DesktopStore::open(dir.path().join("tray_sync.db")).unwrap();
+    let clock = FakeClock::new(Utc.with_ymd_and_hms(2026, 12, 28, 12, 0, 0).unwrap());
+    let sink = Arc::new(RecordingSink::default());
+    let engine = DesktopEngine::new(store, Arc::new(FixtureTransport), clock, sink.clone());
+
+    // 1. Switching to Local mode updates tray immediately.
+    engine.set_monitoring_mode(MonitoringMode::Local).unwrap();
+    assert_eq!(
+        sink.tray_menu_syncs.lock().unwrap().last().copied(),
+        Some((MonitoringMode::Local, false, false))
+    );
+
+    // 2. Toggling local pause updates tray immediately.
+    engine.set_local_paused(true).unwrap();
+    assert_eq!(
+        sink.tray_menu_syncs.lock().unwrap().last().copied(),
+        Some((MonitoringMode::Local, true, false))
+    );
+
+    // 3. Toggling alerts mute updates tray immediately.
+    engine.set_alerts_paused(true).unwrap();
+    assert_eq!(
+        sink.tray_menu_syncs.lock().unwrap().last().copied(),
+        Some((MonitoringMode::Local, true, true))
+    );
+
+    // 4. Switching back to Remote mode updates tray immediately.
+    engine.set_monitoring_mode(MonitoringMode::Radar).unwrap();
+    assert_eq!(
+        sink.tray_menu_syncs.lock().unwrap().last().copied(),
+        Some((MonitoringMode::Radar, false, true))
+    );
+
+    // 5. SSE ServerEvent::Config updates tray immediately with global_paused.
+    let cfg = ServerConfig {
+        global_paused: true,
+        ..ServerConfig::default()
+    };
+    let payload = serde_json::to_string(&ServerEvent::Config { config: cfg }).unwrap();
+    engine.handle_sse_frame("", &payload);
+    assert_eq!(
+        sink.tray_menu_syncs.lock().unwrap().last().copied(),
+        Some((MonitoringMode::Radar, true, true))
+    );
+
+    // 6. Verify radar_desktop::tray_menu builds expected items without needing a live Tray.
+    let local_items = radar_desktop::tray_menu(MonitoringMode::Local, true, true);
+    let radar_items = radar_desktop::tray_menu(MonitoringMode::Radar, false, false);
+    assert_eq!(local_items.len(), 5);
+    assert_eq!(radar_items.len(), 5);
 }
