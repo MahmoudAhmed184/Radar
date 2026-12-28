@@ -1,5 +1,7 @@
 use directories::ProjectDirs;
-use radar_core::{BrowserFallback, MonitoringMode, SystemClock, ThemeMode, WreqTransport};
+use radar_core::{
+    BrowserFallback, MonitoringMode, PriorityGate, SystemClock, ThemeMode, WreqTransport,
+};
 use radar_desktop::ui::state::{AppState, SettingsTab};
 use radar_desktop::ui::theme::tray_icon_rgba;
 use radar_desktop::{DesktopEngine, RuneNotificationTraySink, SecretStore};
@@ -141,15 +143,19 @@ fn main() {
             }
         }
 
-        let browser_fallback = BrowserFallback::from_env();
+        let moli_gate = PriorityGate::new();
+        let browser_fallback =
+            BrowserFallback::from_env().map(|fb| fb.with_priority_gate(moli_gate.clone()));
         let transport = Arc::new(
             WreqTransport::chrome_default()
                 .expect("failed to init wreq transport")
-                .with_browser_fallback(browser_fallback),
+                .with_browser_fallback(browser_fallback.clone()),
         );
         let clock = Arc::new(SystemClock);
         let sink = Arc::new(RuneNotificationTraySink::new(Arc::clone(&tray_slot)));
-        let engine = DesktopEngine::new(store.clone(), transport.clone(), clock, sink);
+        let engine = DesktopEngine::new(store.clone(), transport.clone(), clock, sink)
+            .with_moli_gate(moli_gate)
+            .with_browser_fallback(browser_fallback);
 
         let secrets = SecretStore::open_default();
         let (kwallet_ready, gemini_key_configured) = match secrets.has_gemini_api_key() {

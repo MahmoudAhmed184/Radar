@@ -2106,3 +2106,264 @@ async fn local_mode_restart_suppresses_outage_gap_while_in_session_stall_warns()
         radar_core::CoverageGapKind::OutageGap
     );
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn local_refresh_shares_priority_gate_and_does_not_self_deadlock_on_moli_launch() {
+    use axum::{Router, http::StatusCode, response::IntoResponse, routing::get};
+    use radar_core::{
+        BrowserFallback, DetailFetchMeta, DetailFetchStatus, MoliPriority, PriorityGate,
+        WreqTransport,
+    };
+    use radar_desktop::DesktopRefreshOutcome;
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    let dir = tempdir().unwrap();
+    let day = Utc.with_ymd_and_hms(2026, 12, 23, 10, 0, 0).unwrap(); // 12:00 Cairo
+    let clock = FakeClock::new(day);
+
+    // Local HTTP server that always returns AWS WAF HTTP 202 challenge so WreqTransport invokes moli.
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_srv = Arc::clone(&hits);
+    let app = Router::new().route(
+        "/project/751-demo",
+        get(move || {
+            let hits = Arc::clone(&hits_srv);
+            async move {
+                hits.fetch_add(1, Ordering::SeqCst);
+                (
+                    StatusCode::ACCEPTED,
+                    [("x-amzn-waf-action", "challenge")],
+                    "",
+                )
+                    .into_response()
+            }
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    let server_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let detail_url = format!("{base_url}/project/751-demo");
+    let json_path = dir.path().join("moli-response.json");
+    let moli_payload = serde_json::json!({
+        "final_url": detail_url,
+        "status": 200,
+        "headers": [{"name": "content-type", "value": "text/html; charset=UTF-8"}],
+        "html": NAFEZLY_DETAIL,
+    });
+    std::fs::write(&json_path, serde_json::to_vec(&moli_payload).unwrap()).unwrap();
+    let moli_script = dir.path().join("fake-moli.sh");
+    let quoted_json = format!("'{}'", json_path.to_string_lossy().replace('\'', "'\\''"));
+    std::fs::write(&moli_script, format!("#!/bin/sh\ncat {quoted_json}\n")).unwrap();
+    std::fs::set_permissions(&moli_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let moli_gate = PriorityGate::new();
+    let browser_fallback =
+        BrowserFallback::new(&moli_script).with_priority_gate(moli_gate.clone());
+    let transport = Arc::new(
+        WreqTransport::plain_local()
+            .unwrap()
+            .with_browser_fallback(Some(browser_fallback.clone())),
+    );
+
+    let store = DesktopStore::open(dir.path().join("desktop.db")).unwrap();
+    store.set_monitoring_mode(MonitoringMode::Local).unwrap();
+    let mut seed = make_sample_scraped_job(Platform::Nafezly, "751", "Moli Refresh");
+    seed.url = detail_url;
+    seed.description = "Initial excerpt".into();
+    store
+        .insert_incoming_job_with_detail(
+            &seed,
+            JobSource::Local,
+            None,
+            &[],
+            NotificationState::Dispatched,
+            &DetailFetchMeta::failed_at(day - ChronoDuration::minutes(5), "init fail"),
+        )
+        .unwrap();
+
+    let engine = DesktopEngine::new(
+        store,
+        transport,
+        clock.clone(),
+        Arc::new(RecordingSink::default()),
+    )
+    .with_moli_gate(moli_gate.clone())
+    .with_browser_fallback(Some(browser_fallback));
+
+    // 1. Holding the shared PriorityGate (as discovery running moli) defers manual refresh immediately.
+    let discovery_permit = moli_gate.acquire(MoliPriority::Discovery).await;
+    match engine.refresh_job_detail(Platform::Nafezly, "751").await {
+        DesktopRefreshOutcome::Deferred(job) => {
+            assert_eq!(job.detail_status, DetailFetchStatus::Deferred);
+            assert!(
+                job.detail_error
+                    .as_deref()
+                    .unwrap_or_default()
+                    .contains("running")
+            );
+        }
+        other => panic!("expected Deferred while shared PriorityGate is busy, got {other:?}"),
+    }
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+    drop(discovery_permit);
+
+    // 2. Once released, manual refresh hits HTTP 202 and launches moli via the SAME PriorityGate
+    //    without self-deadlocking.
+    clock.advance(ChronoDuration::seconds(90));
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(10),
+        engine.refresh_job_detail(Platform::Nafezly, "751"),
+    )
+    .await
+    .expect("manual refresh must not self-deadlock when moli acquires the shared PriorityGate");
+    match outcome {
+        DesktopRefreshOutcome::Refreshed(job) => {
+            assert_eq!(job.detail_status, DetailFetchStatus::Ready);
+            assert_eq!(job.job.budget_raw.as_deref(), Some("$100"));
+        }
+        other => panic!("expected Refreshed via moli fallback, got {other:?}"),
+    }
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    assert!(!moli_gate.is_busy());
+
+    server_task.abort();
+}
+
+#[tokio::test]
+async fn plain_http_tracked_poll_does_not_hold_moli_gate_or_block_manual_refresh() {
+    use radar_core::{DetailFetchMeta, DetailFetchStatus, PriorityGate, TrackedSnapshot};
+    use radar_desktop::DesktopRefreshOutcome;
+    use tokio::sync::{Notify, oneshot};
+
+    struct BlockingTrackedTransport {
+        entered: Mutex<Option<oneshot::Sender<()>>>,
+        release: Arc<Notify>,
+    }
+
+    impl HttpTransport for BlockingTrackedTransport {
+        fn get(&self, req: HttpRequest) -> BoxFuture<'_, Result<HttpResponse, TransportError>> {
+            let url = req.url;
+            if url.contains("mostaql.com/project/752") {
+                if let Some(tx) = self.entered.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                let release = Arc::clone(&self.release);
+                return Box::pin(async move {
+                    release.notified().await;
+                    let mut headers = BTreeMap::new();
+                    headers.insert("content-type".into(), "text/html; charset=UTF-8".into());
+                    Ok(HttpResponse {
+                        status: 200,
+                        url,
+                        headers,
+                        body: r#"<html><body><div id="projectDetailsTab"><div class="carda__content"><p>Tracked detail</p></div><div class="meta-row"><span>حالة المشروع</span><span class="meta-value">مفتوح</span></div></div></body></html>"#.to_string(),
+                    })
+                });
+            }
+            Box::pin(async move {
+                let mut headers = BTreeMap::new();
+                headers.insert("content-type".into(), "text/html; charset=UTF-8".into());
+                Ok(HttpResponse {
+                    status: 200,
+                    url,
+                    headers,
+                    body: NAFEZLY_DETAIL.to_string(),
+                })
+            })
+        }
+    }
+
+    let dir = tempdir().unwrap();
+    let day = Utc.with_ymd_and_hms(2026, 12, 23, 10, 0, 0).unwrap(); // 12:00 Cairo
+    let clock = FakeClock::new(day);
+    let (entered_tx, entered_rx) = oneshot::channel();
+    let release = Arc::new(Notify::new());
+    let transport = Arc::new(BlockingTrackedTransport {
+        entered: Mutex::new(Some(entered_tx)),
+        release: Arc::clone(&release),
+    });
+
+    let store = DesktopStore::open(dir.path().join("desktop.db")).unwrap();
+    store.set_monitoring_mode(MonitoringMode::Local).unwrap();
+
+    let mut tracked_job = make_sample_scraped_job(Platform::Mostaql, "752", "Tracked Mostaql");
+    tracked_job.url = "https://mostaql.com/project/752".into();
+    store
+        .insert_incoming_job(
+            &tracked_job,
+            JobSource::Local,
+            None,
+            &[],
+            NotificationState::Dispatched,
+        )
+        .unwrap();
+    store
+        .set_tracked_local(
+            Platform::Mostaql,
+            "752",
+            true,
+            false,
+            Some(TrackedSnapshot::from_job(&tracked_job)),
+            day,
+            day,
+            false,
+        )
+        .unwrap();
+
+    let mut detail_job = make_sample_scraped_job(Platform::Nafezly, "753", "Refresh Nafezly");
+    detail_job.url = "https://nafezly.com/project/753".into();
+    store
+        .insert_incoming_job_with_detail(
+            &detail_job,
+            JobSource::Local,
+            None,
+            &[],
+            NotificationState::Dispatched,
+            &DetailFetchMeta::failed_at(day - ChronoDuration::minutes(5), "init fail"),
+        )
+        .unwrap();
+
+    let moli_gate = PriorityGate::new();
+    let engine = DesktopEngine::new(
+        store,
+        transport,
+        clock,
+        Arc::new(RecordingSink::default()),
+    )
+    .with_moli_gate(moli_gate.clone());
+
+    let poll_engine = engine.clone();
+    let tracked_task = tokio::spawn(async move {
+        poll_engine
+            .check_tracked_now(Platform::Mostaql, "752")
+            .await
+    });
+
+    // Wait until plain HTTP tracked poll is actively in flight.
+    entered_rx.await.unwrap();
+    assert!(
+        !moli_gate.is_busy(),
+        "plain HTTP tracked poll must not acquire PriorityGate"
+    );
+
+    // Manual Refresh details must succeed immediately instead of deferring on the tracked poll.
+    match engine.refresh_job_detail(Platform::Nafezly, "753").await {
+        DesktopRefreshOutcome::Refreshed(job) => {
+            assert_eq!(job.detail_status, DetailFetchStatus::Ready);
+            assert_eq!(job.job.budget_raw.as_deref(), Some("$100"));
+        }
+        other => panic!("expected Refreshed while plain HTTP tracked poll runs, got {other:?}"),
+    }
+
+    release.notify_one();
+    tracked_task
+        .await
+        .unwrap()
+        .expect("tracked poll should complete cleanly");
+}

@@ -3,9 +3,9 @@ use chrono::{DateTime, Utc};
 use eventsource_stream::Eventsource;
 use futures_util::StreamExt;
 use radar_core::{
-    Clock, CompiledProfile, CoverageCheckConfig, CursorExpiredPayload, DeleteTrackedRequest,
-    DesktopJob, DetailFetchMeta, DetailFetchStatus, DetailRefreshOutcome, FilterProfile,
-    HealthWarning, HttpTransport, JobSource, MoliPriority, MonitoringMode,
+    BrowserFallback, Clock, CompiledProfile, CoverageCheckConfig, CursorExpiredPayload,
+    DeleteTrackedRequest, DesktopJob, DetailFetchMeta, DetailFetchStatus, DetailRefreshOutcome,
+    FilterProfile, HealthWarning, HttpTransport, JobSource, MoliPriority, MonitoringMode,
     NotificationDispatchMode, NotificationState, NotificationTraySink, Platform, PlatformHealth,
     PriorityGate, QuietHoursConfig, RefreshCooldown, RefreshCooldownReason, ScrapedJob,
     ScraperEngine, ScraperStore, ServerConfig, ServerEvent, ServerHealthSnapshot,
@@ -190,6 +190,7 @@ pub struct DesktopEngine {
     local_session_polled: Arc<Mutex<BTreeSet<(MonitoringMode, Platform)>>>,
     pending_toasts: Arc<Mutex<Vec<String>>>,
     moli_gate: PriorityGate,
+    browser_fallback: Option<BrowserFallback>,
     url_changed_tx: Arc<watch::Sender<u64>>,
     local_config_notify: Arc<Notify>,
     dirty_domains: Arc<AtomicU8>,
@@ -230,11 +231,22 @@ impl DesktopEngine {
             local_session_polled: Arc::new(Mutex::new(BTreeSet::new())),
             pending_toasts: Arc::new(Mutex::new(Vec::new())),
             moli_gate: PriorityGate::new(),
+            browser_fallback: None,
             url_changed_tx: Arc::new(url_changed_tx),
             local_config_notify: Arc::new(Notify::new()),
             dirty_domains: Arc::new(AtomicU8::new(0)),
             ui_wake: Arc::new(Mutex::new(None)),
         }
+    }
+
+    pub fn with_moli_gate(mut self, gate: PriorityGate) -> Self {
+        self.moli_gate = gate;
+        self
+    }
+
+    pub fn with_browser_fallback(mut self, fallback: Option<BrowserFallback>) -> Self {
+        self.browser_fallback = fallback;
+        self
     }
 
     pub fn monitoring_mode(&self) -> MonitoringMode {
@@ -2117,9 +2129,12 @@ impl DesktopEngine {
         }
 
         let in_quiet = self.is_quiet_hours_active().unwrap_or(false);
-        let permit = self.moli_gate.try_acquire();
-        if let Some(reason) = check_detail_refresh_deferral(in_quiet, permit.is_none()) {
-            drop(permit);
+        let moli_busy = self
+            .browser_fallback
+            .as_ref()
+            .is_some_and(BrowserFallback::is_busy)
+            || self.moli_gate.is_busy();
+        if let Some(reason) = check_detail_refresh_deferral(in_quiet, moli_busy) {
             let meta = DetailFetchMeta::deferred_at(now, reason);
             if let Ok(Some(updated)) =
                 self.store
@@ -2136,7 +2151,6 @@ impl DesktopEngine {
         let outcome = scraper
             .fetch_job_detail_with_priority(platform, &existing.job.url, MoliPriority::CheckNow)
             .await;
-        drop(permit);
 
         match outcome {
             DetailRefreshOutcome::Success { detail, fetched_at } => {
@@ -2731,7 +2745,6 @@ impl DesktopEngine {
             .map_err(|e| e.to_string())?
             .ok_or_else(|| format!("job {}:{} not found", tracked.platform, tracked.external_id))?;
 
-        let _permit = self.moli_gate.acquire(priority).await;
         let scraper =
             ScraperEngine::for_local_fallback(Arc::clone(&self.transport), Arc::clone(&self.clock));
         let outcome = scraper
