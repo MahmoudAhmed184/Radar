@@ -728,6 +728,7 @@ impl DesktopStore {
             tray_unread_badge_enabled: sync.tray_unread_badge_enabled,
             notification_batch_threshold: sync.notification_batch_threshold,
             notification_click_action: sync.notification_click_action,
+            mute_low_quality_alerts: sync.mute_low_quality_alerts,
             proposal_auto_sync_enabled: ai_settings.proposal_auto_sync_enabled,
             proposal_auto_sync_interval_mins: ai_settings.proposal_auto_sync_interval_mins,
             proposal_post_prefill_delay_secs: ai_settings.proposal_post_prefill_delay_secs,
@@ -826,7 +827,8 @@ impl DesktopStore {
                  notification_sound_enabled = ?12,
                  tray_unread_badge_enabled = ?13,
                  notification_batch_threshold = ?14,
-                 notification_click_action = ?15
+                 notification_click_action = ?15,
+                 mute_low_quality_alerts = ?16
              WHERE id = 1",
             params![
                 export.theme_mode.as_str(),
@@ -844,6 +846,7 @@ impl DesktopStore {
                 export.tray_unread_badge_enabled as i64,
                 i64::from(export.notification_batch_threshold),
                 export.notification_click_action.as_str(),
+                export.mute_low_quality_alerts as i64,
             ],
         )?;
         tx.execute(

@@ -359,6 +359,17 @@ fn desktop_store_uses_wal_creates_reserved_v2_tables_and_tracks_triage_and_curso
         after_j3.notification_state,
         NotificationState::SuppressedCatchUp
     );
+    store
+        .set_notification_state(j3.id, NotificationState::SuppressedLowQuality)
+        .unwrap();
+    assert_eq!(
+        store
+            .get_job_by_composite_key(Platform::Nafezly, "203")
+            .unwrap()
+            .unwrap()
+            .notification_state,
+        NotificationState::SuppressedLowQuality
+    );
     assert!(!after_j3.is_read && after_j3.is_bookmarked && after_j3.is_matched);
     assert_eq!(after_j3.matched_profile_ids, vec![7]);
     {

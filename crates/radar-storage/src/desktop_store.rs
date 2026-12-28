@@ -91,6 +91,7 @@ pub struct SyncState {
     pub tray_unread_badge_enabled: bool,
     pub notification_batch_threshold: u32,
     pub notification_click_action: NotificationClickAction,
+    pub mute_low_quality_alerts: bool,
 }
 
 impl SyncState {
@@ -106,6 +107,7 @@ impl SyncState {
                 self.notification_batch_threshold,
             ),
             default_click_action: self.notification_click_action,
+            mute_low_quality_alerts: self.mute_low_quality_alerts,
         }
     }
 
@@ -165,7 +167,7 @@ const FTS_BACKFILL_BATCH_SIZE: usize = 200;
 
 /// Latest desktop SQLite `PRAGMA user_version`. Keep in sync with the highest migration in
 /// `DesktopStore::init` so existing databases always run newly added migrations.
-const CURRENT_DESKTOP_SCHEMA_VERSION: i64 = 30;
+const CURRENT_DESKTOP_SCHEMA_VERSION: i64 = 31;
 
 /// Local desktop SQLite (WAL mode) repository mirroring synced/fallback jobs,
 /// filter profiles, quiet hours, local fallback config, and v2 drafting tables:
@@ -443,6 +445,7 @@ impl DesktopStore {
         crate::scoring_store::migrate_v26_to_v27(&mut conn)?;
         migrate_v27_to_v28(&mut conn)?;
         crate::prefill_store::migrate_v28_to_v30(&mut conn)?;
+        migrate_v30_to_v31(&mut conn)?;
         crate::analytics::normalize_job_timestamps(&mut conn)?;
 
         Ok(Self {
@@ -1257,7 +1260,8 @@ impl DesktopStore {
                  notification_sound_enabled = ?4,
                  tray_unread_badge_enabled = ?5,
                  notification_batch_threshold = ?6,
-                 notification_click_action = ?7
+                 notification_click_action = ?7,
+                 mute_low_quality_alerts = ?8
              WHERE id = 1",
             params![
                 prefs.tracked_alerts_enabled as i64,
@@ -1267,6 +1271,7 @@ impl DesktopStore {
                 prefs.tray_unread_badge_enabled as i64,
                 i64::from(threshold),
                 prefs.default_click_action.as_str(),
+                prefs.mute_low_quality_alerts as i64,
             ],
         )?;
         Ok(())
@@ -2342,6 +2347,25 @@ fn migrate_v27_to_v28(conn: &mut Connection) -> Result<(), StorageError> {
     Ok(())
 }
 
+/// Additive transactional migration `v30 -> v31` (#64).
+/// Adds `mute_low_quality_alerts` on `sync_state` (default `0`).
+fn migrate_v30_to_v31(conn: &mut Connection) -> Result<(), StorageError> {
+    let version: i64 = conn.query_row("PRAGMA user_version;", [], |r| r.get(0))?;
+    if version >= 31 {
+        return Ok(());
+    }
+    let tx = conn.transaction()?;
+    ensure_column(
+        &tx,
+        "sync_state",
+        "mute_low_quality_alerts",
+        "ALTER TABLE sync_state ADD COLUMN mute_low_quality_alerts INTEGER NOT NULL DEFAULT 0",
+    )?;
+    tx.pragma_update(None, "user_version", 31_i64)?;
+    tx.commit()?;
+    Ok(())
+}
+
 fn update_job_searchable_text_conn(
     conn: &Connection,
     job_id: i64,
@@ -2491,7 +2515,8 @@ pub(crate) fn get_sync_state_conn(conn: &Connection) -> Result<SyncState, Storag
                 proxy_mode, proxy_custom_url,
                 tracked_alerts_enabled, health_warnings_enabled, coverage_gap_os_alerts,
                 notification_sound_enabled, tray_unread_badge_enabled,
-                notification_batch_threshold, notification_click_action
+                notification_batch_threshold, notification_click_action,
+                mute_low_quality_alerts
          FROM sync_state WHERE id = 1",
     )?;
     stmt.query_row([], |r| {
@@ -2544,6 +2569,7 @@ pub(crate) fn get_sync_state_conn(conn: &Connection) -> Result<SyncState, Storag
             notification_batch_threshold,
             notification_click_action: NotificationClickAction::from_str(click_action_raw)
                 .unwrap_or(NotificationClickAction::OpenWindow),
+            mute_low_quality_alerts: r.get::<_, i64>(23)? != 0,
         })
     })
     .map_err(StorageError::from)

@@ -716,6 +716,7 @@ fn notification_and_proposal_auto_sync_settings_persist_validate_and_migrate_fro
         tray_unread_badge_enabled: false,
         batch_summary_threshold: 12,
         default_click_action: NotificationClickAction::OpenJobUrl,
+        mute_low_quality_alerts: true,
     };
     store.set_notification_preferences(&custom_np).unwrap();
 
@@ -760,6 +761,7 @@ fn notification_and_proposal_auto_sync_settings_persist_validate_and_migrate_fro
             ("sync_state", "tray_unread_badge_enabled"),
             ("sync_state", "notification_batch_threshold"),
             ("sync_state", "notification_click_action"),
+            ("sync_state", "mute_low_quality_alerts"),
             ("ai_settings", "proposal_auto_sync_enabled"),
             ("ai_settings", "proposal_auto_sync_interval_mins"),
             ("ai_settings", "proposal_post_prefill_delay_secs"),
@@ -774,7 +776,7 @@ fn notification_and_proposal_auto_sync_settings_persist_validate_and_migrate_fro
     let ver: i64 = conn
         .query_row("PRAGMA user_version;", [], |r| r.get(0))
         .unwrap();
-    assert!(ver >= 28, "expected user_version >= 28, got {ver}");
+    assert!(ver >= 31, "expected user_version >= 31, got {ver}");
     assert_eq!(
         migrated
             .get_sync_state()
@@ -786,6 +788,37 @@ fn notification_and_proposal_auto_sync_settings_persist_validate_and_migrate_fro
     assert!(mig_ai.proposal_auto_sync_enabled);
     assert_eq!(mig_ai.proposal_auto_sync_interval_mins, 15);
     assert_eq!(mig_ai.proposal_post_prefill_delay_secs, 90);
+    drop(migrated);
+
+    // Simulate upgrading an existing v30 DB missing only `mute_low_quality_alerts` (#64).
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute(
+            "ALTER TABLE sync_state DROP COLUMN mute_low_quality_alerts",
+            [],
+        )
+        .unwrap();
+        conn.pragma_update(None, "user_version", 30_i64).unwrap();
+    }
+    let migrated_v31 = DesktopStore::open(&db_path).unwrap();
+    let conn_v31 = Connection::open(&db_path).unwrap();
+    let ver_v31: i64 = conn_v31
+        .query_row("PRAGMA user_version;", [], |r| r.get(0))
+        .unwrap();
+    assert!(ver_v31 >= 31, "expected user_version >= 31, got {ver_v31}");
+    assert!(
+        !migrated_v31
+            .get_sync_state()
+            .unwrap()
+            .mute_low_quality_alerts
+    );
+    assert!(
+        !migrated_v31
+            .get_sync_state()
+            .unwrap()
+            .notification_preferences()
+            .mute_low_quality_alerts
+    );
 }
 
 #[test]
@@ -802,6 +835,7 @@ fn settings_export_round_trips_notification_and_auto_sync_and_accepts_legacy_v1(
         tray_unread_badge_enabled: false,
         batch_summary_threshold: 9,
         default_click_action: NotificationClickAction::OpenJobUrl,
+        mute_low_quality_alerts: true,
     };
     src.set_notification_preferences(&custom_np).unwrap();
     let mut ai = src.get_ai_settings().unwrap();
@@ -822,6 +856,7 @@ fn settings_export_round_trips_notification_and_auto_sync_and_accepts_legacy_v1(
         parsed.notification_click_action,
         NotificationClickAction::OpenJobUrl
     );
+    assert!(parsed.mute_low_quality_alerts);
     assert!(!parsed.proposal_auto_sync_enabled);
     assert_eq!(parsed.proposal_auto_sync_interval_mins, 45);
     assert_eq!(parsed.proposal_post_prefill_delay_secs, 180);
@@ -849,6 +884,7 @@ fn settings_export_round_trips_notification_and_auto_sync_and_accepts_legacy_v1(
         "tray_unread_badge_enabled",
         "notification_batch_threshold",
         "notification_click_action",
+        "mute_low_quality_alerts",
         "proposal_auto_sync_enabled",
         "proposal_auto_sync_interval_mins",
         "proposal_post_prefill_delay_secs",
