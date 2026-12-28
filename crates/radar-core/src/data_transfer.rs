@@ -3,6 +3,7 @@ use crate::browser_fallback::{
 };
 use crate::model::{FilterProfile, MonitoringMode, Platform, QuietHoursConfig, ThemeMode};
 use crate::persona::FreelancerPersona;
+use crate::proxy::ProxyMode;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -39,8 +40,9 @@ pub struct PlatformPreferenceExport {
 
 /// Versioned desktop settings JSON payload (#28).
 ///
-/// Strictly omits all credentials, `SecretStore` entries, API keys, cookies, browser pairing
-/// state, `server_base_url`, machine-specific `moli_path`, window geometry, and `proposal_sync_state`.
+/// Strictly omits all credentials (including proxy authentication), `SecretStore` entries,
+/// API keys, cookies, browser pairing state, `server_base_url`, machine-specific `moli_path`,
+/// window geometry, and `proposal_sync_state`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SettingsExport {
     pub schema_version: u32,
@@ -65,6 +67,10 @@ pub struct SettingsExport {
     pub moli_readiness_timeout_secs: u64,
     #[serde(default = "default_moli_process_timeout_secs")]
     pub moli_process_timeout_secs: u64,
+    #[serde(default)]
+    pub proxy_mode: ProxyMode,
+    #[serde(default)]
+    pub proxy_custom_url: Option<String>,
 }
 
 /// Strategy for applying incoming `filter_profiles` during settings import (#28).

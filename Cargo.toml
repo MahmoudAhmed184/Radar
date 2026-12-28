@@ -27,7 +27,7 @@ eventsource-stream = "0.2.3"
 # `prefix-symbols` (`btls-sys` is the sole OpenSSL/BoringSSL C library in this workspace,
 # and `btls-sys 0.5.6` skips archive prefixing on macOS/Windows while still emitting
 # prefixed bindgen `link_name`s).
-wreq = { version = "0.16.5", features = ["cookies", "gzip", "brotli", "deflate", "json", "stream"] }
+wreq = { version = "0.16.5", features = ["cookies", "gzip", "brotli", "deflate", "json", "socks", "stream"] }
 # `emulation-compression` is an empty feature in `wreq-util 0.2.1`.
 wreq-util = { version = "0.2.1", features = ["emulation"] }
 scraper = "0.29.0"

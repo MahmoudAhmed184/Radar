@@ -1,4 +1,5 @@
 use crate::platforms::is_anti_bot_block;
+use crate::proxy::{PROXY_ENV_VAR_NAMES, ProxyConfig, redact_proxy_url_credentials};
 use crate::seams::HttpResponse;
 use serde::Deserialize;
 use std::collections::BTreeMap;
@@ -80,6 +81,8 @@ pub enum BrowserFallbackError {
     TempFiles(String),
     #[error("failed to read browser fallback cookie jar: {0}")]
     CookieJar(String),
+    #[error("invalid proxy configuration for browser fallback: {0}")]
+    InvalidProxy(String),
 }
 
 /// Validated real marketplace page returned by the headless browser plus its Netscape cookie jar.
@@ -403,6 +406,7 @@ impl Drop for PriorityPermit {
 #[derive(Clone)]
 pub struct BrowserFallback {
     config: Arc<RwLock<BrowserFallbackConfig>>,
+    proxy_config: Arc<RwLock<ProxyConfig>>,
     launch_gate: PriorityGate,
 }
 
@@ -420,8 +424,31 @@ impl BrowserFallback {
     pub fn from_config(config: BrowserFallbackConfig) -> Self {
         Self {
             config: Arc::new(RwLock::new(config)),
+            proxy_config: Arc::new(RwLock::new(ProxyConfig::direct())),
             launch_gate: PriorityGate::new(),
         }
+    }
+
+    /// Sets the initial [`ProxyConfig`] for `moli` subprocesses.
+    pub fn with_proxy_config(self, proxy: ProxyConfig) -> Self {
+        self.update_proxy_config(proxy);
+        self
+    }
+
+    /// Returns a snapshot of the active [`ProxyConfig`] applied when spawning `moli`.
+    pub fn proxy_config(&self) -> ProxyConfig {
+        self.proxy_config
+            .read()
+            .expect("browser fallback proxy config rwlock")
+            .clone()
+    }
+
+    /// Atomically replaces the live [`ProxyConfig`] for future `moli` spawns across all clones.
+    pub fn update_proxy_config(&self, proxy: ProxyConfig) {
+        *self
+            .proxy_config
+            .write()
+            .expect("browser fallback proxy config rwlock") = proxy;
     }
 
     /// Builds a disabled fallback handle that can be enabled live later via [`Self::update_config`].
@@ -603,7 +630,24 @@ impl BrowserFallback {
 
         let program =
             resolve_binary_on_system(&cfg.moli_path).unwrap_or_else(|| cfg.moli_path.clone());
+        let resolved_proxy = self
+            .proxy_config()
+            .resolve()
+            .map_err(BrowserFallbackError::InvalidProxy)?;
+        let proxy_env_vars = resolved_proxy
+            .moli_env_vars()
+            .map_err(BrowserFallbackError::InvalidProxy)?;
+
         let mut command = Command::new(&program);
+        // Always clear inherited proxy env vars first so `direct` mode guarantees residential
+        // egress and `system`/`custom` modes inject only verified env vars (never CLI argv,
+        // avoiding `/proc/<pid>/cmdline` credential leaks, #83).
+        for var in PROXY_ENV_VAR_NAMES {
+            command.env_remove(var);
+        }
+        for (key, value) in &proxy_env_vars {
+            command.env(key, value);
+        }
         command
             .arg("fetch")
             .arg("--dump")
@@ -832,7 +876,8 @@ fn resolve_binary_on_system(moli_path: &Path) -> Option<PathBuf> {
 
 fn stderr_snippet(bytes: &[u8]) -> String {
     let text = String::from_utf8_lossy(bytes);
-    text.trim().chars().take(STDERR_SNIPPET_BYTES).collect()
+    let redacted = redact_proxy_url_credentials(text.trim());
+    redacted.chars().take(STDERR_SNIPPET_BYTES).collect()
 }
 
 fn is_usable_binary(path: &Path, is_windows: bool) -> bool {

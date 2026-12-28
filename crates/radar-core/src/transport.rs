@@ -1,9 +1,10 @@
 use crate::browser_fallback::{BrowserFallback, BrowserFallbackError};
 use crate::platforms::is_anti_bot_block;
+use crate::proxy::{ProxyConfig, ResolvedProxy, SystemProxySnapshot, redact_proxy_url_credentials};
 use crate::seams::{BoxFuture, HttpRequest, HttpResponse, HttpTransport, TransportError};
 use futures_util::StreamExt;
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use tracing::{debug, info, warn};
 use wreq::cookie::Jar;
@@ -23,53 +24,113 @@ pub(crate) const ACCEPT_ENCODING_HEADER: &str = "deflate, gzip, br";
 // Moli emits `Accept-Language: ar,en-US;q=0.9,en;q=0.8` for this bare tag list.
 pub(crate) const MOLI_ACCEPT_LANG: &str = "ar,en-US,en";
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TransportKind {
+    Browser(Profile),
+    PlainLocal,
+}
+
 /// Production outbound HTTP transport backed by `wreq` + `wreq-util`
 /// with BoringSSL TLS/JA3/JA4 and HTTP/2 browser impersonation.
+///
+/// The inner `wreq::Client` lives behind `Arc<RwLock<Client>>` while `cookie_jar` stays shared
+/// across rebuilds so proxy configuration changes take effect live without dropping session
+/// cookies or restarting the application (#83).
 #[derive(Clone)]
 pub struct WreqTransport {
-    client: Client,
+    kind: TransportKind,
+    client: Arc<RwLock<Client>>,
     cookie_jar: Arc<Jar>,
+    proxy_config: Arc<RwLock<ProxyConfig>>,
     browser_fallback: Option<BrowserFallback>,
 }
 
-impl WreqTransport {
-    /// Builds a browser-emulating HTTP transport with automatic compression, redirects, and shared cookie jar.
-    pub fn new(profile: Profile) -> Result<Self, TransportError> {
-        let cookie_jar = Arc::new(Jar::default());
-        let mut emulation = Emulation::builder()
-            .profile(profile)
-            .platform(Platform::Windows)
-            .build()
-            .into_emulation();
-        let _ = emulation.headers.remove("priority");
-        emulation.headers.insert(
-            ACCEPT_ENCODING,
-            HeaderValue::from_static(ACCEPT_ENCODING_HEADER),
-        );
-        emulation.headers.insert(
-            ACCEPT_LANGUAGE,
-            HeaderValue::from_static(ACCEPT_LANGUAGE_HEADER),
-        );
+fn build_browser_client(
+    profile: Profile,
+    cookie_jar: Arc<Jar>,
+    resolved_proxy: &ResolvedProxy,
+) -> Result<Client, TransportError> {
+    let mut emulation = Emulation::builder()
+        .profile(profile)
+        .platform(Platform::Windows)
+        .build()
+        .into_emulation();
+    let _ = emulation.headers.remove("priority");
+    emulation.headers.insert(
+        ACCEPT_ENCODING,
+        HeaderValue::from_static(ACCEPT_ENCODING_HEADER),
+    );
+    emulation.headers.insert(
+        ACCEPT_LANGUAGE,
+        HeaderValue::from_static(ACCEPT_LANGUAGE_HEADER),
+    );
 
-        let client = Client::builder()
-            .emulation(emulation)
-            .cookie_provider(Arc::clone(&cookie_jar))
-            .gzip(true)
-            .brotli(true)
-            .deflate(true)
-            .redirect(Policy::limited(10))
-            .timeout(Duration::from_secs(20))
-            .build()
-            .map_err(|err| TransportError::Network(err.to_string()))?;
+    let builder = Client::builder()
+        .emulation(emulation)
+        .cookie_provider(cookie_jar)
+        .gzip(true)
+        .brotli(true)
+        .deflate(true)
+        .redirect(Policy::limited(10))
+        .timeout(Duration::from_secs(20));
+
+    let builder = resolved_proxy
+        .apply_to_client_builder(builder)
+        .map_err(TransportError::Network)?;
+
+    builder
+        .build()
+        .map_err(|err| TransportError::Network(redact_proxy_url_credentials(&err.to_string())))
+}
+
+impl WreqTransport {
+    /// Builds a browser-emulating HTTP transport in `direct` mode (`.no_proxy()`) with automatic
+    /// compression, redirects, and shared cookie jar.
+    pub fn new(profile: Profile) -> Result<Self, TransportError> {
+        Self::new_with_proxy(profile, ProxyConfig::direct())
+    }
+
+    /// Builds a browser-emulating HTTP transport with explicit [`ProxyConfig`].
+    pub fn new_with_proxy(profile: Profile, proxy: ProxyConfig) -> Result<Self, TransportError> {
+        let resolved = proxy.resolve().map_err(TransportError::Network)?;
+        Self::new_with_resolved_proxy(profile, proxy, &resolved)
+    }
+
+    /// Builds a browser-emulating HTTP transport resolved against an explicit system snapshot
+    /// (deterministic for unit tests).
+    pub fn new_with_proxy_snapshot(
+        profile: Profile,
+        proxy: ProxyConfig,
+        snapshot: &SystemProxySnapshot,
+    ) -> Result<Self, TransportError> {
+        let resolved = proxy
+            .resolve_with_snapshot(snapshot)
+            .map_err(TransportError::Network)?;
+        Self::new_with_resolved_proxy(profile, proxy, &resolved)
+    }
+
+    fn new_with_resolved_proxy(
+        profile: Profile,
+        proxy: ProxyConfig,
+        resolved: &ResolvedProxy,
+    ) -> Result<Self, TransportError> {
+        let cookie_jar = Arc::new(Jar::default());
+        let client = build_browser_client(profile, Arc::clone(&cookie_jar), resolved)?;
         Ok(Self {
-            client,
+            kind: TransportKind::Browser(profile),
+            client: Arc::new(RwLock::new(client)),
             cookie_jar,
+            proxy_config: Arc::new(RwLock::new(proxy)),
             browser_fallback: None,
         })
     }
 
     pub fn chrome_default() -> Result<Self, TransportError> {
         Self::new(Profile::Chrome149)
+    }
+
+    pub fn chrome_default_with_proxy(proxy: ProxyConfig) -> Result<Self, TransportError> {
+        Self::new_with_proxy(Profile::Chrome149, proxy)
     }
 
     /// Builds a plain local HTTP transport with `.no_proxy()` so loopback and Tailscale
@@ -82,21 +143,91 @@ impl WreqTransport {
             .redirect(Policy::limited(10))
             .timeout(Duration::from_secs(20))
             .build()
-            .map_err(|err| TransportError::Network(err.to_string()))?;
+            .map_err(|err| {
+                TransportError::Network(redact_proxy_url_credentials(&err.to_string()))
+            })?;
         Ok(Self {
-            client,
+            kind: TransportKind::PlainLocal,
+            client: Arc::new(RwLock::new(client)),
             cookie_jar,
+            proxy_config: Arc::new(RwLock::new(ProxyConfig::direct())),
             browser_fallback: None,
         })
     }
 
     /// Returns a cloned handle to the underlying `wreq::Client` connection pool.
     pub fn client(&self) -> Client {
-        self.client.clone()
+        self.client
+            .read()
+            .expect("wreq transport client rwlock")
+            .clone()
+    }
+
+    /// Returns a snapshot of the active [`ProxyConfig`].
+    pub fn proxy_config(&self) -> ProxyConfig {
+        self.proxy_config
+            .read()
+            .expect("wreq transport proxy config rwlock")
+            .clone()
+    }
+
+    /// Rebuilds the underlying `wreq::Client` with the new [`ProxyConfig`] while preserving the
+    /// shared `cookie_jar`, and updates any attached [`BrowserFallback`].
+    ///
+    /// Takes effect immediately across all clones of this transport without restarting.
+    /// `plain_local()` transports always remain direct (`.no_proxy()`).
+    pub fn update_proxy_config(
+        &self,
+        config: ProxyConfig,
+    ) -> Result<ResolvedProxy, TransportError> {
+        let resolved = config.resolve().map_err(TransportError::Network)?;
+        self.apply_rebuilt_proxy(config, resolved)
+    }
+
+    /// Deterministic variant of [`Self::update_proxy_config`] using an explicit system snapshot.
+    pub fn update_proxy_config_with_snapshot(
+        &self,
+        config: ProxyConfig,
+        snapshot: &SystemProxySnapshot,
+    ) -> Result<ResolvedProxy, TransportError> {
+        let resolved = config
+            .resolve_with_snapshot(snapshot)
+            .map_err(TransportError::Network)?;
+        self.apply_rebuilt_proxy(config, resolved)
+    }
+
+    fn apply_rebuilt_proxy(
+        &self,
+        config: ProxyConfig,
+        resolved: ResolvedProxy,
+    ) -> Result<ResolvedProxy, TransportError> {
+        let profile = match self.kind {
+            TransportKind::Browser(p) => p,
+            TransportKind::PlainLocal => return Ok(ResolvedProxy::default()),
+        };
+
+        let new_client = build_browser_client(profile, Arc::clone(&self.cookie_jar), &resolved)?;
+        *self.client.write().expect("wreq transport client rwlock") = new_client;
+        *self
+            .proxy_config
+            .write()
+            .expect("wreq transport proxy config rwlock") = config.clone();
+        if let Some(fb) = &self.browser_fallback {
+            fb.update_proxy_config(config);
+        }
+        info!(
+            mode = %resolved.mode,
+            summary = %resolved.safe_summary(),
+            "rebuilt HTTP transport client with updated proxy configuration"
+        );
+        Ok(resolved)
     }
 
     /// Enables the on-demand headless browser fallback used only after plain HTTP hits a challenge.
     pub fn with_browser_fallback(mut self, fallback: Option<BrowserFallback>) -> Self {
+        if let Some(ref fb) = fallback {
+            fb.update_proxy_config(self.proxy_config());
+        }
         self.browser_fallback = fallback;
         self
     }
@@ -110,7 +241,7 @@ async fn send_and_collect(
         if err.is_timeout() {
             TransportError::Timeout(timeout)
         } else {
-            TransportError::Network(err.to_string())
+            TransportError::Network(redact_proxy_url_credentials(&err.to_string()))
         }
     })?;
 
@@ -136,7 +267,9 @@ async fn send_and_collect(
     let mut buf = Vec::with_capacity(initial_cap);
     let mut stream = resp.bytes_stream();
     while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|err| TransportError::Network(err.to_string()))?;
+        let chunk = chunk.map_err(|err| {
+            TransportError::Network(redact_proxy_url_credentials(&err.to_string()))
+        })?;
         let next_len = buf.len().saturating_add(chunk.len());
         if next_len > crate::MAX_BODY_BYTES {
             return Err(TransportError::BodyTooLarge(next_len));
@@ -184,7 +317,7 @@ fn build_headers(req: &HttpRequest, include_conditional: bool) -> HeaderMap {
 
 impl HttpTransport for WreqTransport {
     fn get(&self, req: HttpRequest) -> BoxFuture<'_, Result<HttpResponse, TransportError>> {
-        let client = self.client.clone();
+        let client = self.client();
         let cookie_jar = Arc::clone(&self.cookie_jar);
         let fallback = self.browser_fallback.clone();
         Box::pin(async move {
@@ -244,7 +377,7 @@ impl HttpTransport for WreqTransport {
     }
 
     fn post(&self, req: HttpRequest) -> BoxFuture<'_, Result<HttpResponse, TransportError>> {
-        let client = self.client.clone();
+        let client = self.client();
         Box::pin(async move {
             let headers = build_headers(&req, false);
             let timeout = if req.timeout.is_zero() {

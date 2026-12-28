@@ -10,6 +10,7 @@ pub mod platforms;
 pub mod prefill;
 pub mod proposal;
 pub mod proposal_sync;
+pub mod proxy;
 pub mod schedule;
 pub mod scoring;
 pub mod scraper_engine;
@@ -51,6 +52,14 @@ pub use platforms::{PlatformParser, is_anti_bot_block, parser_for};
 pub use prefill::*;
 pub use proposal::*;
 pub use proposal_sync::*;
+pub use proxy::{
+    MANDATORY_NO_PROXY, MANDATORY_NO_PROXY_ENTRIES, PROXY_ENV_VAR_NAMES, ProxyConfig,
+    ProxyCredentials, ProxyMode, ProxyResolutionSource, ResolvedProxy, StaticPacResult,
+    SystemProxySnapshot, inject_proxy_credentials, is_mandatory_bypass_ip, merge_no_proxy,
+    parse_kde_kioslaverc, parse_macos_scutil_proxy, parse_static_pac_rule,
+    parse_windows_internet_settings, redact_proxy_url_credentials, should_bypass_proxy,
+    strip_proxy_credentials, validate_proxy_url,
+};
 pub use schedule::{
     cairo_calendar_day, cairo_day_bounds_utc, compute_backoff, is_within_cairo_window,
     next_cairo_window_start_utc, next_jittered_poll_interval, parse_hhmm_minutes,
