@@ -10,10 +10,10 @@ use radar_core::{
     ScoreSubScores, ScrapedJob, Stage1Context, Stage1GateFailure, StyleExampleSource,
     ThinkingLevel, TransportError, build_stage2a_scoring_prompt, build_stage2b_draft_prompt,
     cairo_day_bounds_utc, compute_job_content_hash, count_timestamps_in_cairo_day,
-    evaluate_stage1_gates, fetch_lazy_client_profile, lazy_client_profile_url, lint_proposal_draft,
-    parse_and_validate_score_response, parser_for, rank_drafts_for_review,
-    redact_and_bound_excerpt, render_prompt, resolve_final_decision, rolling_30d_bid_usage,
-    select_scoring_style_examples, validate_bid_and_duration,
+    evaluate_cheap_job_gates, evaluate_stage1_gates, fetch_lazy_client_profile,
+    lazy_client_profile_url, lint_proposal_draft, parse_and_validate_score_response, parser_for,
+    rank_drafts_for_review, redact_and_bound_excerpt, render_prompt, resolve_final_decision,
+    rolling_30d_bid_usage, select_scoring_style_examples, validate_bid_and_duration,
 };
 use std::collections::BTreeMap;
 use std::sync::Mutex;
@@ -40,6 +40,7 @@ fn sample_job(platform: Platform, metrics: Option<&ClientMetrics>) -> ScrapedJob
         category: Some("برمجة، تطوير المواقع والتطبيقات".into()),
         skills: vec!["Rust".into(), "SQLite".into()],
         offers_count: Some(4),
+        offers_count_is_lower_bound: false,
         project_type: None,
         renew_every: None,
         renew_raw: None,
@@ -47,6 +48,14 @@ fn sample_job(platform: Platform, metrics: Option<&ClientMetrics>) -> ScrapedJob
         duration_days: Some(10),
         project_status: None,
         client_metrics_json: metrics.and_then(ClientMetrics::to_json_if_non_empty),
+        attachments_json: None,
+        last_activity_at: None,
+        agreed_price: None,
+        agreed_duration_days: None,
+        views_count: None,
+        work_started_at: None,
+        completed_at: None,
+        category_id: None,
         posted_at: Some(utc(2026, 12, 25, 10, 0, 0)),
         posted_raw: None,
         scraped_at: utc(2026, 12, 25, 10, 5, 0),
@@ -170,7 +179,7 @@ fn mostaql_detail_counts_rendered_bids_below_public_cap() {
     let detail = parser_for(Platform::Mostaql).parse_detail(&html);
     assert_eq!(detail.offers_count, Some(12));
 
-    // At the 50-bid public DOM cap, leave offers_count None so >50-bid jobs are never lowered to 50.
+    // At the 50-bid public DOM cap, record a lower bound `50+` so max_offers <= 50 rejects it.
     let mut capped_html = String::new();
     for id in 1..=50 {
         capped_html.push_str(&format!(
@@ -179,7 +188,39 @@ fn mostaql_detail_counts_rendered_bids_below_public_cap() {
     }
     let capped = format!(r#"<div id="bidsCollection-panel">{capped_html}</div>"#);
     let capped_detail = parser_for(Platform::Mostaql).parse_detail(&capped);
-    assert_eq!(capped_detail.offers_count, None);
+    assert_eq!(capped_detail.offers_count, Some(50));
+    assert!(capped_detail.offers_count_is_lower_bound);
+
+    let mut capped_job = sample_job(Platform::Mostaql, None);
+    capped_job.offers_count = capped_detail.offers_count;
+    capped_job.offers_count_is_lower_bound = capped_detail.offers_count_is_lower_bound;
+    let profile = FreelancerProfile::default();
+    let policy_50 = ApplyPolicy {
+        max_offers: Some(50),
+        ..ApplyPolicy::default()
+    };
+    let fails_50 = evaluate_cheap_job_gates(&capped_job, &profile, &policy_50, true);
+    assert!(
+        fails_50.iter().any(|f| matches!(
+            f,
+            Stage1GateFailure::OffersCapExceeded {
+                offers: 50,
+                max_offers: 50
+            }
+        )),
+        "expected OffersCapExceeded for 50+ job with max_offers=50, got {fails_50:?}"
+    );
+    let policy_51 = ApplyPolicy {
+        max_offers: Some(51),
+        ..ApplyPolicy::default()
+    };
+    let fails_51 = evaluate_cheap_job_gates(&capped_job, &profile, &policy_51, true);
+    assert!(
+        !fails_51
+            .iter()
+            .any(|f| matches!(f, Stage1GateFailure::OffersCapExceeded { .. })),
+        "expected no OffersCapExceeded for 50+ job with max_offers=51, got {fails_51:?}"
+    );
 }
 
 #[test]

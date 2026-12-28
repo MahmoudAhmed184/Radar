@@ -123,7 +123,7 @@ impl DesktopStore {
         // timestamp guard instead of re-running 6 CREATE TABLEs, 3 PRAGMA table_infos,
         // 6 INSERT OR IGNOREs, and 18 migration version checks on every startup.
         let current_ver: i64 = conn.query_row("PRAGMA user_version;", [], |r| r.get(0))?;
-        if current_ver >= 21 {
+        if current_ver >= 22 {
             crate::analytics::normalize_job_timestamps(&mut conn)?;
             return Ok(Self {
                 conn: Arc::new(Mutex::new(conn)),
@@ -366,7 +366,8 @@ impl DesktopStore {
         migrate_v18_to_v19(&mut conn)?;
         migrate_v19_to_v20(&mut conn)?;
         crate::proposal_store::migrate_v20_to_v21(&mut conn)?;
-        crate::scoring_store::migrate_v21_to_v22(&mut conn)?;
+        migrate_v21_to_v22(&mut conn)?;
+        crate::scoring_store::migrate_v22_to_v23(&mut conn)?;
         crate::analytics::normalize_job_timestamps(&mut conn)?;
 
         Ok(Self {
@@ -481,7 +482,10 @@ impl DesktopStore {
                     posted_at, posted_raw, scraped_at,
                     is_read, is_bookmarked, is_applied, is_hidden,
                     is_matched, matched_profile_ids_json, notification_state, search_text_norm,
-                    detail_status, detail_fetched_at, detail_last_attempt_at, detail_error
+                    detail_status, detail_fetched_at, detail_last_attempt_at, detail_error,
+                    attachments_json, last_activity_at, offers_count_is_lower_bound,
+                    agreed_price, agreed_duration_days, views_count,
+                    work_started_at, completed_at, category_id
                  ) VALUES (
                     ?1, ?2, ?3, ?4, ?5, ?6, ?7,
                     ?8, ?9, ?10, ?11, ?12, ?13,
@@ -490,7 +494,10 @@ impl DesktopStore {
                     ?22, ?23, ?24,
                     0, 0, 0, 0,
                     ?25, ?26, ?27, ?28,
-                    ?29, ?30, ?31, ?32
+                    ?29, ?30, ?31, ?32,
+                    ?33, ?34, ?35,
+                    ?36, ?37, ?38,
+                    ?39, ?40, ?41
                  )",
             )?
             .execute(params![
@@ -526,6 +533,15 @@ impl DesktopStore {
                 fmt_dt(detail_fetched_at),
                 fmt_dt(detail_last_attempt_at),
                 &detail.error,
+                &job.attachments_json,
+                fmt_dt(job.last_activity_at.map(truncate_utc_secs)),
+                job.offers_count_is_lower_bound as i64,
+                job.agreed_price,
+                job.agreed_duration_days.map(i64::from),
+                job.views_count.map(i64::from),
+                fmt_dt(job.work_started_at.map(truncate_utc_secs)),
+                fmt_dt(job.completed_at.map(truncate_utc_secs)),
+                job.category_id.map(i64::from),
             ])?;
 
         if changed == 0 {
@@ -615,8 +631,12 @@ impl DesktopStore {
                 client_metrics_json = ?15, posted_at = ?16, posted_raw = ?17,
                 search_text_norm = ?18,
                 detail_status = ?19, detail_fetched_at = ?20,
-                detail_last_attempt_at = ?21, detail_error = ?22
-             WHERE id = ?23",
+                detail_last_attempt_at = ?21, detail_error = ?22,
+                attachments_json = ?23, last_activity_at = ?24,
+                offers_count_is_lower_bound = ?25,
+                agreed_price = ?26, agreed_duration_days = ?27, views_count = ?28,
+                work_started_at = ?29, completed_at = ?30, category_id = ?31
+             WHERE id = ?32",
             params![
                 current.job.description,
                 current.job.budget_min,
@@ -640,6 +660,15 @@ impl DesktopStore {
                 fmt_dt(detail_fetched_at),
                 fmt_dt(detail_last_attempt_at),
                 detail_error,
+                current.job.attachments_json,
+                fmt_dt(current.job.last_activity_at.map(truncate_utc_secs)),
+                current.job.offers_count_is_lower_bound as i64,
+                current.job.agreed_price,
+                current.job.agreed_duration_days.map(i64::from),
+                current.job.views_count.map(i64::from),
+                fmt_dt(current.job.work_started_at.map(truncate_utc_secs)),
+                fmt_dt(current.job.completed_at.map(truncate_utc_secs)),
+                current.job.category_id.map(i64::from),
                 current.id,
             ],
         )?;
@@ -677,6 +706,7 @@ impl DesktopStore {
                 category: sj.job.category.clone(),
                 skills: sj.job.skills.clone(),
                 offers_count: sj.job.offers_count,
+                offers_count_is_lower_bound: sj.job.offers_count_is_lower_bound,
                 project_type: sj.job.project_type,
                 renew_every: sj.job.renew_every,
                 renew_raw: sj.job.renew_raw.clone(),
@@ -684,6 +714,14 @@ impl DesktopStore {
                 duration_days: sj.job.duration_days,
                 project_status: sj.job.project_status,
                 client_metrics_json: sj.job.client_metrics_json.clone(),
+                attachments_json: sj.job.attachments_json.clone(),
+                last_activity_at: sj.job.last_activity_at,
+                agreed_price: sj.job.agreed_price,
+                agreed_duration_days: sj.job.agreed_duration_days,
+                views_count: sj.job.views_count,
+                work_started_at: sj.job.work_started_at,
+                completed_at: sj.job.completed_at,
+                category_id: sj.job.category_id,
                 posted_at: sj.job.posted_at,
                 posted_raw: sj.job.posted_raw.clone(),
             };
@@ -728,8 +766,12 @@ impl DesktopStore {
                     client_metrics_json = ?16, posted_at = ?17, posted_raw = ?18,
                     search_text_norm = ?19,
                     detail_status = ?20, detail_fetched_at = ?21,
-                    detail_last_attempt_at = ?22, detail_error = ?23
-                 WHERE id = ?24",
+                    detail_last_attempt_at = ?22, detail_error = ?23,
+                    attachments_json = ?24, last_activity_at = ?25,
+                    offers_count_is_lower_bound = ?26,
+                    agreed_price = ?27, agreed_duration_days = ?28, views_count = ?29,
+                    work_started_at = ?30, completed_at = ?31, category_id = ?32
+                 WHERE id = ?33",
                 params![
                     server_seq_id,
                     existing.job.description,
@@ -754,6 +796,15 @@ impl DesktopStore {
                     fmt_dt(detail_fetched_at),
                     fmt_dt(detail_last_attempt_at),
                     detail_error,
+                    existing.job.attachments_json,
+                    fmt_dt(existing.job.last_activity_at.map(truncate_utc_secs)),
+                    existing.job.offers_count_is_lower_bound as i64,
+                    existing.job.agreed_price,
+                    existing.job.agreed_duration_days.map(i64::from),
+                    existing.job.views_count.map(i64::from),
+                    fmt_dt(existing.job.work_started_at.map(truncate_utc_secs)),
+                    fmt_dt(existing.job.completed_at.map(truncate_utc_secs)),
+                    existing.job.category_id.map(i64::from),
                     existing.id,
                 ],
             )?;
@@ -795,7 +846,10 @@ impl DesktopStore {
                 posted_at, posted_raw, scraped_at,
                 is_read, is_bookmarked, is_applied, is_hidden,
                 is_matched, matched_profile_ids_json, notification_state, search_text_norm,
-                detail_status, detail_fetched_at, detail_last_attempt_at, detail_error
+                detail_status, detail_fetched_at, detail_last_attempt_at, detail_error,
+                attachments_json, last_activity_at, offers_count_is_lower_bound,
+                agreed_price, agreed_duration_days, views_count,
+                work_started_at, completed_at, category_id
              ) VALUES (
                 ?1, ?2, ?3, ?4, ?5, ?6, ?7,
                 ?8, ?9, ?10, ?11, ?12, ?13,
@@ -804,7 +858,10 @@ impl DesktopStore {
                 ?22, ?23, ?24,
                 0, 0, 0, 0,
                 ?25, ?26, ?27, ?28,
-                ?29, ?30, ?31, ?32
+                ?29, ?30, ?31, ?32,
+                ?33, ?34, ?35,
+                ?36, ?37, ?38,
+                ?39, ?40, ?41
              )",
             params![
                 sj.seq_id,
@@ -839,6 +896,15 @@ impl DesktopStore {
                 fmt_dt(detail_fetched_at),
                 fmt_dt(detail_last_attempt_at),
                 sj.detail_error,
+                persisted_job.attachments_json,
+                fmt_dt(persisted_job.last_activity_at.map(truncate_utc_secs)),
+                persisted_job.offers_count_is_lower_bound as i64,
+                persisted_job.agreed_price,
+                persisted_job.agreed_duration_days.map(i64::from),
+                persisted_job.views_count.map(i64::from),
+                fmt_dt(persisted_job.work_started_at.map(truncate_utc_secs)),
+                fmt_dt(persisted_job.completed_at.map(truncate_utc_secs)),
+                persisted_job.category_id.map(i64::from),
             ],
         )?;
         let id = tx.last_insert_rowid();
@@ -1985,6 +2051,61 @@ fn migrate_v19_to_v20(conn: &mut Connection) -> Result<(), StorageError> {
     Ok(())
 }
 
+/// Additive transactional migration `v21 -> v22` (#85).
+/// Adds `attachments_json`, `last_activity_at`, `offers_count_is_lower_bound`, and Kafiil deal
+/// metadata columns (`agreed_price`, `agreed_duration_days`, `views_count`, `work_started_at`,
+/// `completed_at`, `category_id`) to `jobs`.
+fn migrate_v21_to_v22(conn: &mut Connection) -> Result<(), StorageError> {
+    let version: i64 = conn.query_row("PRAGMA user_version;", [], |r| r.get(0))?;
+    if version >= 22 {
+        return Ok(());
+    }
+    let tx = conn.transaction()?;
+    for (col, sql) in [
+        (
+            "attachments_json",
+            "ALTER TABLE jobs ADD COLUMN attachments_json TEXT",
+        ),
+        (
+            "last_activity_at",
+            "ALTER TABLE jobs ADD COLUMN last_activity_at TEXT",
+        ),
+        (
+            "offers_count_is_lower_bound",
+            "ALTER TABLE jobs ADD COLUMN offers_count_is_lower_bound INTEGER NOT NULL DEFAULT 0",
+        ),
+        (
+            "agreed_price",
+            "ALTER TABLE jobs ADD COLUMN agreed_price REAL",
+        ),
+        (
+            "agreed_duration_days",
+            "ALTER TABLE jobs ADD COLUMN agreed_duration_days INTEGER",
+        ),
+        (
+            "views_count",
+            "ALTER TABLE jobs ADD COLUMN views_count INTEGER",
+        ),
+        (
+            "work_started_at",
+            "ALTER TABLE jobs ADD COLUMN work_started_at TEXT",
+        ),
+        (
+            "completed_at",
+            "ALTER TABLE jobs ADD COLUMN completed_at TEXT",
+        ),
+        (
+            "category_id",
+            "ALTER TABLE jobs ADD COLUMN category_id INTEGER",
+        ),
+    ] {
+        ensure_column(&tx, "jobs", col, sql)?;
+    }
+    tx.pragma_update(None, "user_version", 22_i64)?;
+    tx.commit()?;
+    Ok(())
+}
+
 fn update_job_searchable_text_conn(
     conn: &Connection,
     job_id: i64,
@@ -2014,7 +2135,10 @@ fn get_desktop_job_by_id_conn(
                 is_read, is_bookmarked, is_applied, is_hidden,
                 is_matched, matched_profile_ids_json, notification_state,
                 detail_status, detail_fetched_at, detail_last_attempt_at, detail_error,
-                notes
+                notes,
+                attachments_json, last_activity_at, offers_count_is_lower_bound,
+                agreed_price, agreed_duration_days, views_count,
+                work_started_at, completed_at, category_id
          FROM jobs WHERE id = ?1",
         params![job_id],
         row_to_desktop_job,
@@ -2037,7 +2161,10 @@ fn get_desktop_job_conn(
                 is_read, is_bookmarked, is_applied, is_hidden,
                 is_matched, matched_profile_ids_json, notification_state,
                 detail_status, detail_fetched_at, detail_last_attempt_at, detail_error,
-                notes
+                notes,
+                attachments_json, last_activity_at, offers_count_is_lower_bound,
+                agreed_price, agreed_duration_days, views_count,
+                work_started_at, completed_at, category_id
          FROM jobs WHERE platform = ?1 AND external_id = ?2",
         params![platform.as_str(), external_id],
         row_to_desktop_job,
@@ -2102,7 +2229,10 @@ fn query_jobs_conn(
                 is_read, is_bookmarked, is_applied, is_hidden,
                 is_matched, matched_profile_ids_json, notification_state,
                 detail_status, detail_fetched_at, detail_last_attempt_at, detail_error,
-                notes
+                notes,
+                attachments_json, last_activity_at, offers_count_is_lower_bound,
+                agreed_price, agreed_duration_days, views_count,
+                work_started_at, completed_at, category_id
          FROM jobs
          {where_sql}
          ORDER BY COALESCE(posted_at, scraped_at) DESC, id DESC
@@ -2200,7 +2330,7 @@ pub(crate) fn reevaluate_all_jobs_conn(conn: &Connection) -> Result<usize, Stora
         let mut stmt = conn.prepare_cached(
             "SELECT id, platform, title, description, budget_min, budget_max, currency, budget_raw,
                     category, skills_json, offers_count, project_type, is_matched,
-                    matched_profile_ids_json
+                    matched_profile_ids_json, offers_count_is_lower_bound
              FROM jobs",
         )?;
         let mut rows = stmt.query([])?;
@@ -2212,6 +2342,7 @@ pub(crate) fn reevaluate_all_jobs_conn(conn: &Connection) -> Result<usize, Stora
             let project_type_raw: Option<String> = r.get(11)?;
             let was_matched = r.get::<_, i64>(12)? != 0;
             let matched_json: String = r.get(13)?;
+            let offers_lower_bound: i64 = r.get(14)?;
             let prev_ids: Vec<i64> = serde_json::from_str(&matched_json).unwrap_or_default();
 
             let job = ScrapedJob {
@@ -2227,6 +2358,7 @@ pub(crate) fn reevaluate_all_jobs_conn(conn: &Connection) -> Result<usize, Stora
                 category: r.get(8)?,
                 skills: serde_json::from_str(&skills_json).unwrap_or_default(),
                 offers_count: offers.and_then(|n| u32::try_from(n).ok()),
+                offers_count_is_lower_bound: offers_lower_bound != 0,
                 project_type: project_type_raw.and_then(|s| ProjectType::from_str(&s).ok()),
                 renew_every: None,
                 renew_raw: None,
@@ -2234,6 +2366,14 @@ pub(crate) fn reevaluate_all_jobs_conn(conn: &Connection) -> Result<usize, Stora
                 duration_days: None,
                 project_status: None,
                 client_metrics_json: None,
+                attachments_json: None,
+                last_activity_at: None,
+                agreed_price: None,
+                agreed_duration_days: None,
+                views_count: None,
+                work_started_at: None,
+                completed_at: None,
+                category_id: None,
                 posted_at: None,
                 posted_raw: None,
                 scraped_at: Utc::now(),
@@ -2279,6 +2419,10 @@ fn row_to_desktop_job(r: &rusqlite::Row<'_>) -> rusqlite::Result<DesktopJob> {
     let notif_str = crate::col_str(r, 31)?;
     let description: String = r.get(6)?;
     let detail_status_raw = crate::col_opt_str(r, 32)?;
+    let offers_lower_bound: i64 = r.get(39)?;
+    let agreed_duration_raw: Option<i64> = r.get(41)?;
+    let views_count_raw: Option<i64> = r.get(42)?;
+    let category_id_raw: Option<i64> = r.get(45)?;
     let detail_status = detail_status_raw
         .and_then(|s| DetailFetchStatus::from_str(s).ok())
         .unwrap_or(if description.trim().is_empty() {
@@ -2304,6 +2448,7 @@ fn row_to_desktop_job(r: &rusqlite::Row<'_>) -> rusqlite::Result<DesktopJob> {
             category: r.get(12)?,
             skills: serde_json::from_str(skills_json).unwrap_or_default(),
             offers_count: offers.and_then(|n| u32::try_from(n).ok()),
+            offers_count_is_lower_bound: offers_lower_bound != 0,
             project_type: project_type_raw.and_then(|s| ProjectType::from_str(s).ok()),
             renew_every: renew_every_raw.and_then(|s| RenewalPeriod::from_str(s).ok()),
             renew_raw: r.get(17)?,
@@ -2311,6 +2456,14 @@ fn row_to_desktop_job(r: &rusqlite::Row<'_>) -> rusqlite::Result<DesktopJob> {
             duration_days: duration_days_raw.and_then(|n| u32::try_from(n).ok()),
             project_status: project_status_raw.and_then(|s| ProjectStatus::from_str(s).ok()),
             client_metrics_json: r.get(21)?,
+            attachments_json: r.get(37)?,
+            last_activity_at: crate::col_dt(r, 38)?,
+            agreed_price: r.get(40)?,
+            agreed_duration_days: agreed_duration_raw.and_then(|n| u32::try_from(n).ok()),
+            views_count: views_count_raw.and_then(|n| u32::try_from(n).ok()),
+            work_started_at: crate::col_dt(r, 43)?,
+            completed_at: crate::col_dt(r, 44)?,
+            category_id: category_id_raw.and_then(|n| u32::try_from(n).ok()),
             posted_at: crate::col_dt(r, 22)?,
             posted_raw: r.get(23)?,
             scraped_at,

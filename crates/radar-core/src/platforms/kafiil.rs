@@ -3,10 +3,10 @@ use crate::model::{
 };
 use crate::platforms::{
     PlatformParser, apply_parsed_budget, element_text, parse_datetime_opt, push_unique_skill,
-    resolve_platform_url, selector,
+    resolve_platform_url, resolve_platform_url_parsed, selector,
 };
 use crate::text::{
-    clean_display_text, normalize_text, parse_budget_details, parse_duration_days,
+    clean_display_text, fold_digits, normalize_text, parse_budget_details, parse_duration_days,
     parse_offers_count, parse_project_status,
 };
 use regex::Regex;
@@ -41,6 +41,14 @@ static CURRENT_STEP_TITLE_SEL: LazyLock<Selector> =
     LazyLock::new(|| selector(".steps .step.current .title, .steps .step.closed .title"));
 static OWNER_NAME_SEL: LazyLock<Selector> =
     LazyLock::new(|| selector(".user-info-row .info a.name"));
+static OWNER_LINK_SEL: LazyLock<Selector> =
+    LazyLock::new(|| selector(".user-info-row a[href*='/u/']"));
+static LIST_CLIENT_SEL: LazyLock<Selector> =
+    LazyLock::new(|| selector("a.user[href*='/u/'], a.name[href*='/u/'], a[href*='/u/']"));
+static CLIENT_ID_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"/u/([^/?#]+)").expect("valid kafiil client id regex"));
+static VIEWS_NUM_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(\d+)").expect("valid kafiil views regex"));
 
 pub struct KafiilParser;
 
@@ -98,6 +106,29 @@ impl PlatformParser for KafiilParser {
                 .unwrap_or_default();
 
             let mut metrics = ClientMetrics::default();
+            for client_el in card.select(&LIST_CLIENT_SEL) {
+                if metrics.client_name.is_none() {
+                    let name = element_text(client_el);
+                    if !name.is_empty() {
+                        metrics.client_name = Some(name);
+                    }
+                }
+                if metrics.client_profile_url.is_none()
+                    && let Some(profile_url) = resolve_platform_url(
+                        &BASE_URL,
+                        "kafiil.com",
+                        client_el.value().attr("href"),
+                    )
+                {
+                    if let Some(caps) = CLIENT_ID_RE.captures(&profile_url) {
+                        metrics.client_id = Some(caps[1].to_string());
+                    }
+                    metrics.client_profile_url = Some(profile_url);
+                }
+                if metrics.client_name.is_some() && metrics.client_profile_url.is_some() {
+                    break;
+                }
+            }
             let project_status = link
                 .select(&STATUS_TAG_SEL)
                 .next()
@@ -186,12 +217,31 @@ impl PlatformParser for KafiilParser {
 
             if metrics.client_name.is_none()
                 && heading.contains("صاحب المشروع")
-                && let Some(name) = block
-                    .select(&OWNER_NAME_SEL)
-                    .map(element_text)
-                    .find(|t| !t.is_empty())
+                && let Some(owner_el) = block.select(&OWNER_NAME_SEL).next()
             {
-                metrics.client_name = Some(name);
+                let name = element_text(owner_el);
+                if !name.is_empty() {
+                    metrics.client_name = Some(name);
+                }
+                if let Some(profile_url) =
+                    resolve_platform_url(&BASE_URL, "kafiil.com", owner_el.value().attr("href"))
+                {
+                    if let Some(caps) = CLIENT_ID_RE.captures(&profile_url) {
+                        metrics.client_id = Some(caps[1].to_string());
+                    }
+                    metrics.client_profile_url = Some(profile_url);
+                }
+            }
+            if metrics.client_profile_url.is_none()
+                && heading.contains("صاحب المشروع")
+                && let Some(link_el) = block.select(&OWNER_LINK_SEL).next()
+                && let Some(profile_url) =
+                    resolve_platform_url(&BASE_URL, "kafiil.com", link_el.value().attr("href"))
+            {
+                if let Some(caps) = CLIENT_ID_RE.captures(&profile_url) {
+                    metrics.client_id = Some(caps[1].to_string());
+                }
+                metrics.client_profile_url = Some(profile_url);
             }
 
             if heading.contains("معلومات المشروع") {
@@ -223,14 +273,27 @@ impl PlatformParser for KafiilParser {
                     } else if label.contains("حاله المشروع") && !value.is_empty() {
                         detail.project_status = Some(parse_project_status(&value));
                         metrics.project_status_raw = Some(value);
+                    } else if label.contains("المبلغ المتفق عليه") {
+                        let parsed = parse_budget_details(&value);
+                        detail.agreed_price = parsed.min.or(parsed.max);
+                    } else if label.contains("المده المتفق عليها") {
+                        detail.agreed_duration_days = parse_duration_days(&value);
+                    } else if label.contains("المشاهدات") {
+                        let folded: String =
+                            fold_digits(&value).chars().filter(|c| *c != ',').collect();
+                        detail.views_count = VIEWS_NUM_RE
+                            .captures(&folded)
+                            .and_then(|caps| caps[1].parse::<u32>().ok());
                     } else if label.contains("اكتمل في") {
                         // Live Kafiil completed detail pages omit `<span class="tag">` and instead
                         // emit `إكتمل فى` in `table.info-table`.
                         has_completed = true;
+                        detail.completed_at = parse_datetime_opt(Some(&value));
                     } else if label.contains("تم بدا العمل") {
                         // Live Kafiil in-progress detail pages omit `<span class="tag">` and emit
                         // `تم بدأ العمل` without `إكتمل فى` in `table.info-table`.
                         has_started_work = true;
+                        detail.work_started_at = parse_datetime_opt(Some(&value));
                     } else if label.contains("تاريخ النشر") && !value.is_empty() {
                         table_date = Some(value);
                     }
@@ -277,6 +340,14 @@ impl PlatformParser for KafiilParser {
             let cat = element_text(cat_el);
             if !cat.is_empty() {
                 detail.category = Some(cat);
+            }
+            if let Some(cat_url) =
+                resolve_platform_url_parsed(&BASE_URL, "kafiil.com", cat_el.value().attr("href"))
+            {
+                detail.category_id = cat_url
+                    .query_pairs()
+                    .find(|(k, _)| k == "category_id")
+                    .and_then(|(_, v)| v.trim().parse::<u32>().ok());
             }
         }
 

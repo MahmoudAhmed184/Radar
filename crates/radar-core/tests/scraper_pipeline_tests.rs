@@ -893,6 +893,7 @@ fn scraped_job_merge_resolves_relative_times_prefers_relative_over_date_only_and
         category: None,
         skills: Vec::new(),
         offers_count: None,
+        offers_count_is_lower_bound: false,
         project_type: None,
         renew_every: None,
         renew_raw: None,
@@ -900,6 +901,14 @@ fn scraped_job_merge_resolves_relative_times_prefers_relative_over_date_only_and
         duration_days: None,
         project_status: None,
         client_metrics_json: None,
+        attachments_json: None,
+        last_activity_at: None,
+        agreed_price: None,
+        agreed_duration_days: None,
+        views_count: None,
+        work_started_at: None,
+        completed_at: None,
+        category_id: None,
         is_pinned: false,
         posted_at: None,
         posted_raw: Some("تاريخ غير معروف".into()),
@@ -1517,4 +1526,139 @@ async fn zero_overlap_requires_ten_non_pinned_ids_and_plain_202_triggers_three_s
         )
         .await;
     assert!(after_disabled.coverage_warning.is_none());
+}
+
+#[test]
+fn issue_85_fixtures_extract_client_links_attachments_deal_metrics_and_activity() {
+    use radar_core::{ClientMetrics, JobAttachment, ScrapedJob};
+
+    // 1. Khamsat detail: client link + sanitized attachments (rejecting evil.example).
+    let kh_detail = parser_for(Platform::Khamsat).parse_detail(KHAMSAT_DETAIL);
+    let kh_cm = ClientMetrics::from_json_str(kh_detail.client_metrics_json.as_deref().unwrap())
+        .expect("khamsat detail client metrics");
+    assert_eq!(kh_cm.client_id.as_deref(), Some("client"));
+    assert_eq!(
+        kh_cm.client_profile_url.as_deref(),
+        Some("https://khamsat.com/user/client")
+    );
+    assert_eq!(kh_cm.client_name.as_deref(), Some("عميل خمسات"));
+    let kh_atts: Vec<JobAttachment> =
+        serde_json::from_str(kh_detail.attachments_json.as_deref().unwrap())
+            .expect("khamsat attachments json");
+    assert_eq!(
+        kh_atts,
+        vec![JobAttachment {
+            name: "spec.pdf".into(),
+            url: "https://khamsat.com/uploads/spec.pdf".into(),
+        }]
+    );
+
+    // 2. Khamsat #proposals fallback offers_count & starting price hint (and header user ignored).
+    const KHAMSAT_PROPOSALS: &str =
+        include_str!("../../../fixtures/khamsat_request_proposals.html");
+    let kh_prop_detail = parser_for(Platform::Khamsat).parse_detail(KHAMSAT_PROPOSALS);
+    assert_eq!(kh_prop_detail.offers_count, Some(2));
+    assert_eq!(kh_prop_detail.budget_min, Some(15.0));
+    assert_eq!(kh_prop_detail.budget_max, Some(15.0));
+    assert_eq!(kh_prop_detail.currency.as_deref(), Some("USD"));
+    assert!(
+        kh_prop_detail
+            .budget_raw
+            .as_deref()
+            .is_some_and(|r| r.contains("$15"))
+    );
+    assert!(kh_prop_detail.client_metrics_json.is_none());
+
+    // 3. Khamsat listing: last_activity_at from `آخر تفاعل` / `آخر تعليق`.
+    let kh_list = parser_for(Platform::Khamsat).parse_listing(KHAMSAT_LIST);
+    assert_eq!(
+        kh_list[0].last_activity_at,
+        Some(Utc.with_ymd_and_hms(2026, 12, 12, 11, 27, 59).unwrap())
+    );
+    assert_eq!(
+        kh_list[1].last_activity_at,
+        Some(Utc.with_ymd_and_hms(2026, 12, 12, 11, 25, 3).unwrap())
+    );
+
+    // 4. Kafiil listing & detail client links + deal metrics + category_id.
+    let kf_list = parser_for(Platform::Kafiil).parse_listing(KAFIIL_LIST);
+    let kf_l_cm = ClientMetrics::from_json_str(kf_list[0].client_metrics_json.as_deref().unwrap())
+        .expect("kafiil listing client metrics");
+    assert_eq!(kf_l_cm.client_id.as_deref(), Some("example-user"));
+    assert_eq!(
+        kf_l_cm.client_profile_url.as_deref(),
+        Some("https://kafiil.com/u/example-user")
+    );
+    assert_eq!(kf_l_cm.client_name.as_deref(), Some("Example Client"));
+
+    let kf_cancelled = parser_for(Platform::Kafiil).parse_detail(KAFIIL_DETAIL_CANCELLED);
+    let kf_c_cm =
+        ClientMetrics::from_json_str(kf_cancelled.client_metrics_json.as_deref().unwrap())
+            .expect("kafiil cancelled detail client metrics");
+    assert_eq!(kf_c_cm.client_id.as_deref(), Some("example-owner"));
+    assert_eq!(
+        kf_c_cm.client_profile_url.as_deref(),
+        Some("https://kafiil.com/u/example-owner")
+    );
+    assert_eq!(kf_c_cm.client_name.as_deref(), Some("عميل كفيل التجريبي"));
+
+    let kf_open = parser_for(Platform::Kafiil).parse_detail(KAFIIL_DETAIL);
+    assert_eq!(kf_open.category_id, Some(203));
+
+    let kf_completed = parser_for(Platform::Kafiil).parse_detail(KAFIIL_DETAIL_COMPLETED);
+    assert_eq!(kf_completed.category_id, Some(202));
+    assert_eq!(kf_completed.agreed_price, Some(25.0));
+    assert_eq!(kf_completed.agreed_duration_days, Some(1));
+    assert_eq!(kf_completed.views_count, Some(3904));
+    assert_eq!(
+        kf_completed.work_started_at,
+        Some(Utc.with_ymd_and_hms(2026, 12, 14, 0, 0, 0).unwrap())
+    );
+    assert_eq!(
+        kf_completed.completed_at,
+        Some(Utc.with_ymd_and_hms(2026, 12, 14, 0, 0, 0).unwrap())
+    );
+
+    let kf_in_prog = parser_for(Platform::Kafiil).parse_detail(KAFIIL_DETAIL_IN_PROGRESS);
+    assert_eq!(kf_in_prog.agreed_price, Some(25.0));
+    assert_eq!(kf_in_prog.agreed_duration_days, Some(2));
+    assert_eq!(
+        kf_in_prog.work_started_at,
+        Some(Utc.with_ymd_and_hms(2026, 7, 25, 0, 0, 0).unwrap())
+    );
+    assert_eq!(kf_in_prog.completed_at, None);
+
+    // Merging Kafiil listing + detail without owner block keeps listing client_id/url.
+    let kf_merged = ScrapedJob::merge(kf_list[0].clone(), Some(kf_completed), Utc::now());
+    let kf_m_cm = ClientMetrics::from_json_str(kf_merged.client_metrics_json.as_deref().unwrap())
+        .expect("merged kafiil client metrics");
+    assert_eq!(kf_m_cm.client_id.as_deref(), Some("example-user"));
+    assert_eq!(
+        kf_m_cm.client_profile_url.as_deref(),
+        Some("https://kafiil.com/u/example-user")
+    );
+    assert_eq!(kf_merged.views_count, Some(3904));
+
+    // 5. Nafezly listing: client link + Stage 1 duration; detail: client link.
+    let nf_list = parser_for(Platform::Nafezly).parse_listing(NAFEZLY_LIST);
+    assert_eq!(nf_list[0].duration_days, Some(10));
+    assert_eq!(nf_list[0].duration_raw.as_deref(), Some("10 أيام"));
+    let nf_l_cm = ClientMetrics::from_json_str(nf_list[0].client_metrics_json.as_deref().unwrap())
+        .expect("nafezly listing client metrics");
+    assert_eq!(nf_l_cm.client_id.as_deref(), Some("client"));
+    assert_eq!(
+        nf_l_cm.client_profile_url.as_deref(),
+        Some("https://nafezly.com/u/client")
+    );
+    assert_eq!(nf_l_cm.client_name.as_deref(), Some("عميل نفذلي"));
+
+    let nf_detail = parser_for(Platform::Nafezly).parse_detail(NAFEZLY_DETAIL);
+    let nf_d_cm = ClientMetrics::from_json_str(nf_detail.client_metrics_json.as_deref().unwrap())
+        .expect("nafezly detail client metrics");
+    assert_eq!(nf_d_cm.client_id.as_deref(), Some("client"));
+    assert_eq!(
+        nf_d_cm.client_profile_url.as_deref(),
+        Some("https://nafezly.com/u/client")
+    );
+    assert_eq!(nf_d_cm.client_name.as_deref(), Some("عميل نفذلي"));
 }

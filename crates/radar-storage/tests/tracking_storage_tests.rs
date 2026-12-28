@@ -32,6 +32,7 @@ fn sample_job(platform: Platform, external_id: &str, now: DateTime<Utc>) -> Scra
         category: Some("Programming".into()),
         skills: vec!["Rust".into()],
         offers_count: Some(5),
+        offers_count_is_lower_bound: false,
         project_type: None,
         renew_every: None,
         renew_raw: None,
@@ -39,6 +40,14 @@ fn sample_job(platform: Platform, external_id: &str, now: DateTime<Utc>) -> Scra
         duration_days: Some(7),
         project_status: Some(ProjectStatus::Open),
         client_metrics_json: metrics.to_json_if_non_empty(),
+        attachments_json: None,
+        last_activity_at: None,
+        agreed_price: None,
+        agreed_duration_days: None,
+        views_count: None,
+        work_started_at: None,
+        completed_at: None,
+        category_id: None,
         posted_at: Some(now),
         posted_raw: None,
         scraped_at: now,
@@ -49,7 +58,7 @@ fn sample_job(platform: Platform, external_id: &str, now: DateTime<Utc>) -> Scra
 fn server_store_enforces_cap_guards_stale_writes_and_persists_prune_watermark() {
     let dir = tempdir().unwrap();
     let store = ServerStore::open(dir.path().join("server.db")).unwrap();
-    assert_eq!(store.user_version().unwrap(), 5);
+    assert_eq!(store.user_version().unwrap(), 6);
     let t0 = DateTime::parse_from_rfc3339("2026-06-01T10:00:00Z")
         .unwrap()
         .with_timezone(&Utc);

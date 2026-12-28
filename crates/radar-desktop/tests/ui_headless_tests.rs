@@ -566,6 +566,7 @@ fn inbox_rows_format_live_timestamps_for_nafezly_and_mostaql_and_refresh_on_wall
         category: None,
         skills: Vec::new(),
         offers_count: Some(2),
+        offers_count_is_lower_bound: false,
         project_type: None,
         renew_every: None,
         renew_raw: None,
@@ -573,6 +574,14 @@ fn inbox_rows_format_live_timestamps_for_nafezly_and_mostaql_and_refresh_on_wall
         duration_days: None,
         project_status: None,
         client_metrics_json: None,
+        attachments_json: None,
+        last_activity_at: None,
+        agreed_price: None,
+        agreed_duration_days: None,
+        views_count: None,
+        work_started_at: None,
+        completed_at: None,
+        category_id: None,
         posted_at: None,
         posted_raw: Some("منذ 24 ثانية".into()),
         scraped_at: base - ChronoDuration::seconds(10),
@@ -744,6 +753,7 @@ fn zero_active_filters_shows_all_jobs_and_unread_and_updates_tray_badge() {
                     category: None,
                     skills: Vec::new(),
                     offers_count: Some(1),
+                    offers_count_is_lower_bound: false,
                     project_type: None,
                     renew_every: None,
                     renew_raw: None,
@@ -751,6 +761,14 @@ fn zero_active_filters_shows_all_jobs_and_unread_and_updates_tray_badge() {
                     duration_days: None,
                     project_status: None,
                     client_metrics_json: None,
+                    attachments_json: None,
+                    last_activity_at: None,
+                    agreed_price: None,
+                    agreed_duration_days: None,
+                    views_count: None,
+                    work_started_at: None,
+                    completed_at: None,
+                    category_id: None,
                     posted_at: Some(now),
                     posted_raw: None,
                     scraped_at: now,
@@ -1500,6 +1518,7 @@ fn inbox_and_filter_dialog_render_recurring_badge_budget_raw_raw_timestamp_and_h
                 category: None,
                 skills: vec!["Rust".into()],
                 offers_count: Some(4),
+                offers_count_is_lower_bound: false,
                 project_type: Some(ProjectType::Recurring),
                 renew_every: Some(RenewalPeriod::Month),
                 renew_raw: Some("شهرياً".into()),
@@ -1507,6 +1526,14 @@ fn inbox_and_filter_dialog_render_recurring_badge_budget_raw_raw_timestamp_and_h
                 duration_days: None,
                 project_status: None,
                 client_metrics_json: None,
+                attachments_json: None,
+                last_activity_at: None,
+                agreed_price: None,
+                agreed_duration_days: None,
+                views_count: None,
+                work_started_at: None,
+                completed_at: None,
+                category_id: None,
                 posted_at: None,
                 posted_raw: Some("تاريخ غير معروف".into()),
                 scraped_at: now - ChronoDuration::hours(5),
@@ -1541,6 +1568,7 @@ fn inbox_and_filter_dialog_render_recurring_badge_budget_raw_raw_timestamp_and_h
                 category: None,
                 skills: vec![],
                 offers_count: Some(2),
+                offers_count_is_lower_bound: false,
                 project_type: Some(ProjectType::Fixed),
                 renew_every: None,
                 renew_raw: None,
@@ -1548,6 +1576,14 @@ fn inbox_and_filter_dialog_render_recurring_badge_budget_raw_raw_timestamp_and_h
                 duration_days: Some(10),
                 project_status: None,
                 client_metrics_json: None,
+                attachments_json: None,
+                last_activity_at: None,
+                agreed_price: None,
+                agreed_duration_days: None,
+                views_count: None,
+                work_started_at: None,
+                completed_at: None,
+                category_id: None,
                 posted_at: Some(now - ChronoDuration::minutes(10)),
                 posted_raw: Some("10 min ago".into()),
                 scraped_at: now,
@@ -1682,6 +1718,7 @@ fn inbox_search_queries_full_archive_beyond_500_moves_selection_and_clears_clean
                 category: None,
                 skills: vec!["AI".into()],
                 offers_count: Some(2),
+                offers_count_is_lower_bound: false,
                 project_type: None,
                 renew_every: None,
                 renew_raw: None,
@@ -1689,6 +1726,14 @@ fn inbox_search_queries_full_archive_beyond_500_moves_selection_and_clears_clean
                 duration_days: None,
                 project_status: None,
                 client_metrics_json: None,
+                attachments_json: None,
+                last_activity_at: None,
+                agreed_price: None,
+                agreed_duration_days: None,
+                views_count: None,
+                work_started_at: None,
+                completed_at: None,
+                category_id: None,
                 posted_at: Some(now),
                 posted_raw: None,
                 scraped_at: now,
@@ -1717,6 +1762,7 @@ fn inbox_search_queries_full_archive_beyond_500_moves_selection_and_clears_clean
                     category: None,
                     skills: Vec::new(),
                     offers_count: None,
+                    offers_count_is_lower_bound: false,
                     project_type: None,
                     renew_every: None,
                     renew_raw: None,
@@ -1724,6 +1770,14 @@ fn inbox_search_queries_full_archive_beyond_500_moves_selection_and_clears_clean
                     duration_days: None,
                     project_status: None,
                     client_metrics_json: None,
+                    attachments_json: None,
+                    last_activity_at: None,
+                    agreed_price: None,
+                    agreed_duration_days: None,
+                    views_count: None,
+                    work_started_at: None,
+                    completed_at: None,
+                    category_id: None,
                     posted_at: Some(now),
                     posted_raw: None,
                     scraped_at: now,
@@ -1971,6 +2025,7 @@ fn make_live_job(
             category: Some("برمجة، تطوير المواقع والتطبيقات".into()),
             skills: vec!["Rust".into()],
             offers_count: Some(2),
+            offers_count_is_lower_bound: false,
             project_type: Some(radar_core::ProjectType::Fixed),
             renew_every: None,
             renew_raw: None,
@@ -1978,6 +2033,14 @@ fn make_live_job(
             duration_days: Some(7),
             project_status: None,
             client_metrics_json: None,
+            attachments_json: None,
+            last_activity_at: None,
+            agreed_price: None,
+            agreed_duration_days: None,
+            views_count: None,
+            work_started_at: None,
+            completed_at: None,
+            category_id: None,
             posted_at: Some(now),
             posted_raw: Some("just now".into()),
             scraped_at: now,
@@ -2666,4 +2729,98 @@ fn tray_server_pause_result_preserves_state_on_error_and_updates_on_ok() {
             .message
             .contains("Failed to pause server scraping")
     );
+}
+
+#[test]
+fn inbox_renders_lower_bound_50_plus_offers() {
+    let mut s = init_demo();
+    s.jobs[0].job.offers_count = Some(50);
+    s.jobs[0].job.offers_count_is_lower_bound = true;
+    s.selected_job_id = Some(s.jobs[0].id);
+    let row_key = format!("job-row-{}", s.jobs[0].id);
+
+    let env = Env {
+        system_dark: true,
+        ..Env::default()
+    };
+    let mut rt = Runtime::new(s, view, (1280.0 * UI_ZOOM, 800.0 * UI_ZOOM), env);
+    rt.poll = Some(poll);
+    rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
+
+    let row_text = text_inside(&rt, &row_key);
+    assert!(
+        row_text.contains("50+ offers"),
+        "expected '50+ offers' in inbox row, got: {row_text}"
+    );
+    let detail_text = text_inside(&rt, "inbox-detail");
+    assert!(
+        detail_text.contains("50+"),
+        "expected '50+' in inbox detail pane, got: {detail_text}"
+    );
+}
+
+#[test]
+fn unread_tab_clicking_job_marks_read_and_keeps_it_shown() {
+    let mut s = init_demo();
+    // Make two jobs unread so we can verify switching drops the previous read job.
+    s.jobs[0].is_read = false; // id 1
+    s.jobs[1].is_read = false; // id 2
+    s.refresh_unread_count();
+    let title_1 = s.jobs[0].job.title.clone();
+    let title_2 = s.jobs[1].job.title.clone();
+
+    let env = Env {
+        system_dark: true,
+        ..Env::default()
+    };
+    let mut rt = Runtime::new(s, view, (1280.0 * UI_ZOOM, 800.0 * UI_ZOOM), env);
+    rt.poll = Some(poll);
+    rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
+
+    tap(&mut rt, "tab-unread");
+    assert_eq!(rt.state.inbox_tab, InboxTab::Unread);
+    assert_eq!(rt.state.unread_inbox_count, 2);
+    assert!(has_elem(&rt, "job-row-1"));
+    assert!(has_elem(&rt, "job-row-2"));
+
+    // Clicking unread job 1 marks it read, decrements Unread badge, AND keeps it visible & shown.
+    tap(&mut rt, "job-row-1");
+    assert_eq!(rt.state.selected_job_id, Some(1));
+    assert_eq!(rt.state.unread_inbox_count, 1);
+    assert!(rt.state.jobs.iter().find(|j| j.id == 1).unwrap().is_read);
+    assert!(!has_elem(&rt, "job-unread-dot-1"));
+    assert!(
+        has_elem(&rt, "job-row-1"),
+        "just-read job should remain visible while selected on Unread tab"
+    );
+    assert!(
+        rt.state.selected_job().is_some_and(|j| j.id == 1),
+        "selected_job() must still resolve the just-read job on Unread tab"
+    );
+    let detail_1 = text_inside(&rt, "inbox-detail");
+    assert!(
+        detail_1.contains(&title_1),
+        "expected detail pane to show clicked job '{title_1}', got: {detail_1}"
+    );
+
+    // Clicking unread job 2 pins/shows job 2 and drops previously-read job 1 from Unread list.
+    tap(&mut rt, "job-row-2");
+    assert_eq!(rt.state.selected_job_id, Some(2));
+    assert_eq!(rt.state.unread_inbox_count, 0);
+    assert!(!has_elem(&rt, "job-row-1"));
+    assert!(has_elem(&rt, "job-row-2"));
+    let detail_2 = text_inside(&rt, "inbox-detail");
+    assert!(
+        detail_2.contains(&title_2),
+        "expected detail pane to show clicked job '{title_2}', got: {detail_2}"
+    );
+
+    // Switching away and back to Unread clears the pin so read jobs are gone.
+    tap(&mut rt, "tab-inbox");
+    tap(&mut rt, "tab-unread");
+    assert_eq!(rt.state.unread_pinned_job_id, None);
+    assert!(!has_elem(&rt, "job-row-1"));
+    assert!(!has_elem(&rt, "job-row-2"));
 }

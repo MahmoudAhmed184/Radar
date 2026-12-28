@@ -1,4 +1,4 @@
-use crate::model::{ClientMetrics, MetricValue, Platform, ProjectType, ScrapedJob};
+use crate::model::{ClientMetrics, JobAttachment, MetricValue, Platform, ProjectType, ScrapedJob};
 use chrono::{DateTime, Utc};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -765,8 +765,32 @@ pub fn job_to_prompt_variables(job: &ScrapedJob) -> BTreeMap<String, String> {
     vars.insert("platform".into(), job.platform.display_name().to_string());
     vars.insert(
         "offers_count".into(),
-        job.offers_count.map(|n| n.to_string()).unwrap_or_default(),
+        job.offers_count_label().unwrap_or_default(),
     );
+    if let Some(raw_att) = job.attachments_json.as_deref()
+        && let Ok(attachments) = serde_json::from_str::<Vec<JobAttachment>>(raw_att)
+        && let Ok(base_url) = url::Url::parse(job.platform.listing_url())
+    {
+        let lines: Vec<String> = attachments
+            .into_iter()
+            .filter_map(|att| {
+                let safe_url = crate::platforms::resolve_platform_url(
+                    &base_url,
+                    job.platform.host(),
+                    Some(&att.url),
+                )?;
+                let name = att.name.trim();
+                if name.is_empty() {
+                    Some(safe_url)
+                } else {
+                    Some(format!("{name} ({safe_url})"))
+                }
+            })
+            .collect();
+        if !lines.is_empty() {
+            vars.insert("attachments".into(), lines.join("\n"));
+        }
+    }
     vars.insert(
         "duration".into(),
         job.duration_raw.clone().unwrap_or_default(),
@@ -1083,6 +1107,7 @@ mod tests {
             category: Some("Programming".into()),
             skills: vec!["Rust".into(), "SQLite".into()],
             offers_count: Some(4),
+            offers_count_is_lower_bound: false,
             project_type: None,
             renew_every: None,
             renew_raw: None,
@@ -1090,6 +1115,14 @@ mod tests {
             duration_days: None,
             project_status: None,
             client_metrics_json: None,
+            attachments_json: None,
+            last_activity_at: None,
+            agreed_price: None,
+            agreed_duration_days: None,
+            views_count: None,
+            work_started_at: None,
+            completed_at: None,
+            category_id: None,
             posted_at: Some(Utc.with_ymd_and_hms(2026, 12, 20, 14, 30, 0).unwrap()),
             posted_raw: Some("2 days ago".into()),
             scraped_at: Utc.with_ymd_and_hms(2026, 12, 22, 14, 30, 0).unwrap(),
@@ -1280,6 +1313,41 @@ mod tests {
             select_style_examples(&list, Platform::Mostaql, 3),
             vec![4, 3, 2]
         );
+    }
+
+    #[test]
+    fn prompt_variables_sanitize_attachments_and_format_lower_bound_offers() {
+        let mut job = sample_job();
+        job.platform = Platform::Khamsat;
+        job.url = "https://khamsat.com/requests/123".into();
+        job.offers_count = Some(50);
+        job.offers_count_is_lower_bound = true;
+        job.attachments_json = serde_json::to_string(&vec![
+            JobAttachment {
+                name: "spec.pdf".into(),
+                url: "https://khamsat.com/uploads/spec.pdf".into(),
+            },
+            JobAttachment {
+                name: "evil.pdf".into(),
+                url: "https://evil.example/file.pdf".into(),
+            },
+            JobAttachment {
+                name: "insecure.pdf".into(),
+                url: "http://khamsat.com/uploads/insecure.pdf".into(),
+            },
+        ])
+        .ok();
+
+        let vars = job_to_prompt_variables(&job);
+        assert_eq!(vars.get("offers_count").map(String::as_str), Some("50+"));
+        let att = vars.get("attachments").map(String::as_str).unwrap_or("");
+        assert!(att.contains("spec.pdf (https://khamsat.com/uploads/spec.pdf)"));
+        assert!(!att.contains("evil.example"));
+        assert!(!att.contains("insecure.pdf"));
+
+        let rendered = render_prompt("Be concise.", "Files:\n{attachments}", &job);
+        assert!(rendered.user.contains("BEGIN_UNTRUSTED_ATTACHMENTS"));
+        assert!(!rendered.user.contains("evil.example"));
     }
 
     #[test]

@@ -49,6 +49,8 @@ static LD_JSON_SEL: LazyLock<Selector> =
     LazyLock::new(|| selector("script[type='application/ld+json']"));
 static CLIENT_LINK_SEL: LazyLock<Selector> =
     LazyLock::new(|| selector("a[data-profile-role='owner'], a[href*='/u/']"));
+static CLIENT_ID_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"/u/([^/?#]+)").expect("valid nafezly client id regex"));
 
 pub struct NafezlyParser;
 
@@ -93,6 +95,32 @@ impl PlatformParser for NafezlyParser {
             let mut stub = ListingStub::new(Platform::Nafezly, external_id, title, url);
             stub.excerpt = excerpt;
 
+            let mut metrics = ClientMetrics::default();
+            for client_el in card.select(&CLIENT_LINK_SEL) {
+                if metrics.client_name.is_none() {
+                    let name = element_text(client_el);
+                    if !name.is_empty() {
+                        metrics.client_name = Some(name);
+                    }
+                }
+                if metrics.client_profile_url.is_none()
+                    && let Some(profile_url) = resolve_platform_url(
+                        &BASE_URL,
+                        "nafezly.com",
+                        client_el.value().attr("href"),
+                    )
+                {
+                    if let Some(caps) = CLIENT_ID_RE.captures(&profile_url) {
+                        metrics.client_id = Some(caps[1].to_string());
+                    }
+                    metrics.client_profile_url = Some(profile_url);
+                }
+                if metrics.client_name.is_some() && metrics.client_profile_url.is_some() {
+                    break;
+                }
+            }
+            stub.client_metrics_json = metrics.to_json_if_non_empty();
+
             for span in card.select(&SPAN_SEL) {
                 let text = element_text(span);
                 let norm = normalize_text(&text);
@@ -108,6 +136,12 @@ impl PlatformParser for NafezlyParser {
                         &mut stub.currency,
                         &mut stub.budget_raw,
                     );
+                }
+                if stub.duration_days.is_none()
+                    && let Some(days) = parse_duration_days(&text)
+                {
+                    stub.duration_days = Some(days);
+                    stub.duration_raw = Some(text.clone());
                 }
                 if stub.offers_count.is_none()
                     && (span.select(&BALLOT_ICON_SEL).next().is_some()
@@ -149,13 +183,28 @@ impl PlatformParser for NafezlyParser {
             }
 
             if norm.contains("بطاقه المشروع") {
-                if metrics.client_name.is_none()
-                    && let Some(name) = bx
-                        .select(&CLIENT_LINK_SEL)
-                        .map(element_text)
-                        .find(|t| !t.is_empty())
-                {
-                    metrics.client_name = Some(name);
+                for client_el in bx.select(&CLIENT_LINK_SEL) {
+                    if metrics.client_name.is_none() {
+                        let name = element_text(client_el);
+                        if !name.is_empty() {
+                            metrics.client_name = Some(name);
+                        }
+                    }
+                    if metrics.client_profile_url.is_none()
+                        && let Some(profile_url) = resolve_platform_url(
+                            &BASE_URL,
+                            "nafezly.com",
+                            client_el.value().attr("href"),
+                        )
+                    {
+                        if let Some(caps) = CLIENT_ID_RE.captures(&profile_url) {
+                            metrics.client_id = Some(caps[1].to_string());
+                        }
+                        metrics.client_profile_url = Some(profile_url);
+                    }
+                    if metrics.client_name.is_some() && metrics.client_profile_url.is_some() {
+                        break;
+                    }
                 }
                 for row in bx.select(&DIV_ROW_SEL) {
                     let cells: Vec<_> = row

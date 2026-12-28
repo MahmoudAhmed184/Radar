@@ -198,15 +198,15 @@ pub(crate) fn migrate_v16_to_v17(conn: &mut Connection) -> Result<(), StorageErr
     Ok(())
 }
 
-/// Additive migration `v21 -> v22` for `#91`:
+/// Additive migration `v22 -> v23` for `#91`:
 /// - `apply_decisions.job_content_hash` and `apply_decisions.thinking_level` so Stage 2 detail
 ///   enrichment, model changes, and thinking-level changes invalidate cached decisions without
 ///   rebuilding `UNIQUE(job_id, rules_version, profile_version)`.
 /// - `apply_policies.enforce_account_guardrails` (default `1`) so account quota/cap guardrails
 ///   are configurable in Settings -> Prefill instead of hardcoded off.
-pub(crate) fn migrate_v21_to_v22(conn: &mut Connection) -> Result<(), StorageError> {
+pub(crate) fn migrate_v22_to_v23(conn: &mut Connection) -> Result<(), StorageError> {
     let version: i64 = conn.query_row("PRAGMA user_version;", [], |r| r.get(0))?;
-    if version >= 22 {
+    if version >= 23 {
         return Ok(());
     }
     let tx = conn.transaction()?;
@@ -240,7 +240,7 @@ pub(crate) fn migrate_v21_to_v22(conn: &mut Connection) -> Result<(), StorageErr
         "ALTER TABLE apply_policies ADD COLUMN enforce_account_guardrails INTEGER NOT NULL DEFAULT 1",
     )?;
 
-    tx.pragma_update(None, "user_version", 22_i64)?;
+    tx.pragma_update(None, "user_version", 23_i64)?;
     tx.commit()?;
     Ok(())
 }

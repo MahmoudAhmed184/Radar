@@ -26,6 +26,7 @@ fn sample_job(now: chrono::DateTime<Utc>) -> ScrapedJob {
         category: Some("برمجة، تطوير المواقع والتطبيقات".into()),
         skills: vec!["Rust".into(), "SQLite".into()],
         offers_count: Some(3),
+        offers_count_is_lower_bound: false,
         project_type: None,
         renew_every: None,
         renew_raw: None,
@@ -33,6 +34,14 @@ fn sample_job(now: chrono::DateTime<Utc>) -> ScrapedJob {
         duration_days: Some(10),
         project_status: None,
         client_metrics_json: None,
+        attachments_json: None,
+        last_activity_at: None,
+        agreed_price: None,
+        agreed_duration_days: None,
+        views_count: None,
+        work_started_at: None,
+        completed_at: None,
+        category_id: None,
         posted_at: Some(now),
         posted_raw: None,
         scraped_at: now,
@@ -373,7 +382,7 @@ fn client_profile_cache_ttls_quota_readback_decisions_user_edited_and_audit_reda
 }
 
 #[test]
-fn v21_to_v22_migration_adds_cache_and_guardrail_columns_with_defaults() {
+fn v22_to_v23_migration_adds_cache_and_guardrail_columns_with_defaults() {
     let dir = tempdir().unwrap();
     let db_path = dir.path().join("desktop.db");
     let store = DesktopStore::open(&db_path).unwrap();
@@ -381,7 +390,7 @@ fn v21_to_v22_migration_adds_cache_and_guardrail_columns_with_defaults() {
     let ver: i64 = conn
         .query_row("PRAGMA user_version;", [], |r| r.get(0))
         .unwrap();
-    assert!(ver >= 22, "expected user_version >= 22, got {ver}");
+    assert!(ver >= 23, "expected user_version >= 23, got {ver}");
 
     let cols: Vec<String> = {
         let mut stmt = conn.prepare("PRAGMA table_info(apply_decisions)").unwrap();

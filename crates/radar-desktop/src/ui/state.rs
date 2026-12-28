@@ -638,6 +638,9 @@ pub struct AppState {
     pub jobs: Vec<DesktopJob>,
     pub all_jobs_archive: Vec<ScrapedJob>,
     pub selected_job_id: Option<i64>,
+    /// Keeps a job clicked on the Unread tab visible in the list and detail pane
+    /// after auto-read marks it read, until another job/tab/view is selected.
+    pub unread_pinned_job_id: Option<i64>,
     pub unread_inbox_count: u32,
     pub alerts_paused: bool,
 
@@ -944,6 +947,7 @@ impl AppState {
             jobs: Vec::new(),
             all_jobs_archive: Vec::new(),
             selected_job_id: None,
+            unread_pinned_job_id: None,
             unread_inbox_count: 0,
             alerts_paused: false,
             pending_new_job_ids: BTreeSet::new(),
@@ -1271,6 +1275,7 @@ impl AppState {
                     category: Some("برمجة، تطوير المواقع والتطبيقات".into()),
                     skills: vec!["Rust".into(), "TypeScript".into(), "Browser Extension".into()],
                     offers_count: Some(3),
+                    offers_count_is_lower_bound: false,
                     project_type: Some(ProjectType::Fixed),
                     renew_every: None,
                     renew_raw: None,
@@ -1278,6 +1283,14 @@ impl AppState {
                     duration_days: Some(15),
                     project_status: None,
                     client_metrics_json: None,
+                    attachments_json: None,
+                    last_activity_at: None,
+                    agreed_price: None,
+                    agreed_duration_days: None,
+                    views_count: None,
+                    work_started_at: None,
+                    completed_at: None,
+                    category_id: None,
                     posted_at: Some(now - Duration::minutes(18)),
                     posted_raw: Some("18 min ago".into()),
                     scraped_at: now - Duration::minutes(1),
@@ -1312,6 +1325,7 @@ impl AppState {
                     category: Some("community_requests".into()),
                     skills: vec!["SQL".into(), "PostgreSQL".into()],
                     offers_count: Some(8),
+                    offers_count_is_lower_bound: false,
                     project_type: None,
                     renew_every: None,
                     renew_raw: None,
@@ -1319,6 +1333,14 @@ impl AppState {
                     duration_days: None,
                     project_status: None,
                     client_metrics_json: None,
+                    attachments_json: None,
+                    last_activity_at: None,
+                    agreed_price: None,
+                    agreed_duration_days: None,
+                    views_count: None,
+                    work_started_at: None,
+                    completed_at: None,
+                    category_id: None,
                     posted_at: Some(now - Duration::hours(1)),
                     posted_raw: Some("1 hr ago".into()),
                     scraped_at: now - Duration::minutes(12),
@@ -1353,6 +1375,7 @@ impl AppState {
                     category: Some("برمجة، تطوير المواقع والتطبيقات".into()),
                     skills: vec!["TypeScript".into(), "REST API".into()],
                     offers_count: Some(5),
+                    offers_count_is_lower_bound: false,
                     project_type: None,
                     renew_every: None,
                     renew_raw: None,
@@ -1360,6 +1383,14 @@ impl AppState {
                     duration_days: None,
                     project_status: None,
                     client_metrics_json: None,
+                    attachments_json: None,
+                    last_activity_at: None,
+                    agreed_price: None,
+                    agreed_duration_days: None,
+                    views_count: None,
+                    work_started_at: None,
+                    completed_at: None,
+                    category_id: None,
                     posted_at: Some(now - Duration::hours(3)),
                     posted_raw: Some("3 hr ago".into()),
                     scraped_at: now - Duration::minutes(35),
@@ -1394,6 +1425,7 @@ impl AppState {
                     category: Some("كتابة, صناعة محتوي, ترجمة و لغات".into()),
                     skills: vec!["Translation".into(), "German".into()],
                     offers_count: Some(22),
+                    offers_count_is_lower_bound: false,
                     project_type: None,
                     renew_every: None,
                     renew_raw: None,
@@ -1401,6 +1433,14 @@ impl AppState {
                     duration_days: None,
                     project_status: None,
                     client_metrics_json: None,
+                    attachments_json: None,
+                    last_activity_at: None,
+                    agreed_price: None,
+                    agreed_duration_days: None,
+                    views_count: None,
+                    work_started_at: None,
+                    completed_at: None,
+                    category_id: None,
                     posted_at: Some(now - Duration::days(2)),
                     posted_raw: Some("2 days ago".into()),
                     scraped_at: now - Duration::hours(4),
@@ -2629,6 +2669,7 @@ impl AppState {
         self.analytics.filter_menu_open = false;
         self.analytics.profiles_dropdown_open = false;
         self.sidebar_view = view;
+        self.unread_pinned_job_id = None;
         self.flush_pending_new_jobs();
         match view {
             SidebarView::Applications => self.refresh_applications_search(),
@@ -2644,6 +2685,7 @@ impl AppState {
             return;
         }
         self.inbox_tab = tab;
+        self.unread_pinned_job_id = None;
         self.flush_pending_new_jobs();
     }
 
@@ -2658,6 +2700,7 @@ impl AppState {
         } else {
             Some(id)
         };
+        self.unread_pinned_job_id = None;
         self.flush_pending_new_jobs();
         match self.sidebar_view {
             SidebarView::Applications => self.refresh_applications_search(),
@@ -3318,7 +3361,7 @@ impl AppState {
             SidebarView::Inbox | SidebarView::Notes | SidebarView::Analytics => {
                 match self.inbox_tab {
                     InboxTab::Inbox => true,
-                    InboxTab::Unread => !j.is_read,
+                    InboxTab::Unread => self.visible_on_unread_tab(j),
                 }
             }
         };
@@ -3561,6 +3604,10 @@ impl AppState {
         self.applications_search_error = None;
     }
 
+    fn visible_on_unread_tab(&self, j: &DesktopJob) -> bool {
+        !j.is_read || self.unread_pinned_job_id == Some(j.id)
+    }
+
     /// Returns indices into `self.search_results.as_deref().unwrap_or(&self.jobs)` for all jobs
     /// visible in the current view (used by `El::virtual_rows_key_with` for O(1) lazy row mounting).
     pub fn visible_job_indices(&self) -> Vec<usize> {
@@ -3574,7 +3621,7 @@ impl AppState {
                 .filter(|(_, j)| {
                     (self.sidebar_view != SidebarView::Inbox
                         || self.inbox_tab != InboxTab::Unread
-                        || !j.is_read)
+                        || self.visible_on_unread_tab(j))
                         && self.matches_profile_filter(j)
                         && self.matches_view_switches(j)
                 })
@@ -3599,7 +3646,7 @@ impl AppState {
                 .filter(|j| {
                     self.sidebar_view != SidebarView::Inbox
                         || self.inbox_tab != InboxTab::Unread
-                        || !j.is_read
+                        || self.visible_on_unread_tab(j)
                 })
                 .filter(|j| self.matches_profile_filter(j) && self.matches_view_switches(j))
                 .collect();
@@ -3928,8 +3975,14 @@ impl AppState {
                 let budget = crate::ui::inbox::format_budget_short(job);
                 let offers = job
                     .job
-                    .offers_count
-                    .map(|n| format!("{n} offers"))
+                    .offers_count_label()
+                    .map(|lbl| {
+                        if lbl == "1" {
+                            "1 offer".to_string()
+                        } else {
+                            format!("{lbl} offers")
+                        }
+                    })
                     .unwrap_or_else(|| "—".to_string());
                 let hire = job
                     .job
@@ -4266,6 +4319,13 @@ impl AppState {
                 )
             });
         if let Some((was_unread, plat, ext_id, comp_key)) = found {
+            if self.sidebar_view == SidebarView::Inbox && self.inbox_tab == InboxTab::Unread {
+                if was_unread || self.unread_pinned_job_id == Some(job_id) {
+                    self.unread_pinned_job_id = Some(job_id);
+                }
+            } else {
+                self.unread_pinned_job_id = None;
+            }
             if was_unread {
                 self.set_job_read(job_id, true, false);
                 self.push_toast("Marked as read", None);
@@ -4322,6 +4382,9 @@ impl AppState {
         }
         if let Some(engine) = &self.engine {
             let _ = engine.store.set_job_read(job_id, read);
+        }
+        if announce && read && self.unread_pinned_job_id == Some(job_id) {
+            self.unread_pinned_job_id = None;
         }
         self.refresh_unread_count();
         if announce {
@@ -6020,6 +6083,7 @@ impl AppState {
                     category: Some(cat.to_string()),
                     skills: skills.iter().map(|s| (*s).to_string()).collect(),
                     offers_count: Some((idx % 12) as u32 + 1),
+                    offers_count_is_lower_bound: false,
                     project_type: Some(ProjectType::Fixed),
                     renew_every: None,
                     renew_raw: None,
@@ -6027,6 +6091,14 @@ impl AppState {
                     duration_days: None,
                     project_status: None,
                     client_metrics_json: None,
+                    attachments_json: None,
+                    last_activity_at: None,
+                    agreed_price: None,
+                    agreed_duration_days: None,
+                    views_count: None,
+                    work_started_at: None,
+                    completed_at: None,
+                    category_id: None,
                     posted_at: Some(ts),
                     posted_raw: None,
                     scraped_at: ts,

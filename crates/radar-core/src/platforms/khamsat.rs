@@ -1,8 +1,8 @@
-use crate::model::{ClientMetrics, JobDetailData, ListingStub, Platform};
+use crate::model::{ClientMetrics, JobAttachment, JobDetailData, ListingStub, Platform};
 use crate::platforms::{
     PlatformParser, element_text, parse_datetime_opt, resolve_platform_url, selector,
 };
-use crate::text::{normalize_text, parse_offers_count, parse_project_status};
+use crate::text::{normalize_text, parse_budget_details, parse_offers_count, parse_project_status};
 use regex::Regex;
 use scraper::{Html, Selector};
 use std::collections::HashSet;
@@ -34,6 +34,21 @@ static DETAIL_TIME_SEL: LazyLock<Selector> = LazyLock::new(|| {
 });
 static CLIENT_LINK_SEL: LazyLock<Selector> =
     LazyLock::new(|| selector("p.topic-facts a.user-link, a.username"));
+static CLIENT_ID_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"/user/([^/?#]+)").expect("valid khamsat client id regex"));
+static ATTACHMENTS_SEL: LazyLock<Selector> =
+    LazyLock::new(|| selector("div.attachments a[href], .attachments a[href]"));
+static PROPOSAL_ITEM_SEL: LazyLock<Selector> = LazyLock::new(|| {
+    selector(
+        "#proposals li.note[id^='proposal-'], #proposals li[id^='proposal-'], #proposals ol.notes > li",
+    )
+});
+static PROPOSAL_PRICE_SEL: LazyLock<Selector> =
+    LazyLock::new(|| selector("#proposals .proposed-service .price, #proposals span.price"));
+static LAST_ACTIVITY_TIME_SEL: LazyLock<Selector> =
+    LazyLock::new(|| selector("span.when-narrow time[datetime], .topic-last time[datetime]"));
+static LAST_ACTIVITY_LABEL_SEL: LazyLock<Selector> = LazyLock::new(|| selector("span, p"));
+static TIME_DATETIME_SEL: LazyLock<Selector> = LazyLock::new(|| selector("time[datetime]"));
 static STATUS_BADGE_SEL: LazyLock<Selector> = LazyLock::new(|| {
     selector("p.topic-facts span.row-label, span.badge, span.label, .topic-status")
 });
@@ -117,12 +132,35 @@ impl PlatformParser for KhamsatParser {
         detail.currency = None;
 
         let mut metrics = ClientMetrics::default();
-        if let Some(name) = doc
-            .select(&CLIENT_LINK_SEL)
-            .map(element_text)
-            .find(|t| !t.is_empty())
-        {
-            metrics.client_name = Some(name);
+        for el in doc.select(&CLIENT_LINK_SEL) {
+            let inside_excluded = el
+                .ancestors()
+                .filter_map(scraper::ElementRef::wrap)
+                .any(|a| {
+                    a.value().attr("id") == Some("proposals")
+                        || a.value().classes().any(|c| c == "site-header")
+                });
+            if inside_excluded {
+                continue;
+            }
+            if metrics.client_name.is_none() {
+                let name = element_text(el);
+                if !name.is_empty() {
+                    metrics.client_name = Some(name);
+                }
+            }
+            if metrics.client_profile_url.is_none()
+                && let Some(profile_url) =
+                    resolve_platform_url(&BASE_URL, "khamsat.com", el.value().attr("href"))
+            {
+                if let Some(caps) = CLIENT_ID_RE.captures(&profile_url) {
+                    metrics.client_id = Some(caps[1].to_string());
+                }
+                metrics.client_profile_url = Some(profile_url);
+            }
+            if metrics.client_name.is_some() && metrics.client_profile_url.is_some() {
+                break;
+            }
         }
         for el in doc.select(&STATUS_BADGE_SEL) {
             let raw = element_text(el);
@@ -134,6 +172,94 @@ impl PlatformParser for KhamsatParser {
             }
         }
         detail.client_metrics_json = metrics.to_json_if_non_empty();
+
+        // Sanitized same-host attachment links inside `div.attachments`.
+        let mut attachments = Vec::new();
+        let mut seen_att_urls = HashSet::new();
+        for el in doc.select(&ATTACHMENTS_SEL) {
+            let Some(safe_url) =
+                resolve_platform_url(&BASE_URL, "khamsat.com", el.value().attr("href"))
+            else {
+                continue;
+            };
+            if !seen_att_urls.insert(safe_url.clone()) {
+                continue;
+            }
+            let name = element_text(el);
+            attachments.push(JobAttachment {
+                name,
+                url: safe_url,
+            });
+        }
+        if !attachments.is_empty() {
+            detail.attachments_json = serde_json::to_string(&attachments).ok();
+        }
+
+        // Fallback offers count and starting price hints from `#proposals`.
+        if detail.offers_count.is_none() {
+            let mut seen_proposals = HashSet::new();
+            let mut unkeyed_count = 0u32;
+            for el in doc.select(&PROPOSAL_ITEM_SEL) {
+                if let Some(id) = el
+                    .value()
+                    .attr("id")
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    seen_proposals.insert(id.to_string());
+                } else {
+                    unkeyed_count += 1;
+                }
+            }
+            let total = seen_proposals.len() as u32 + unkeyed_count;
+            if total > 0 {
+                detail.offers_count = Some(total);
+            }
+        }
+        if detail.budget_min.is_none() && detail.budget_max.is_none() && detail.budget_raw.is_none()
+        {
+            let mut usd_min: Option<f64> = None;
+            let mut usd_max: Option<f64> = None;
+            let mut fallback_raw: Option<(Option<String>, String)> = None;
+            for price_el in doc.select(&PROPOSAL_PRICE_SEL) {
+                let parsed = parse_budget_details(&element_text(price_el));
+                if parsed.currency.as_deref() == Some("USD")
+                    && (parsed.min.is_some() || parsed.max.is_some())
+                {
+                    let lo = parsed.min.or(parsed.max).unwrap();
+                    let hi = parsed.max.or(parsed.min).unwrap();
+                    usd_min = Some(usd_min.map_or(lo, |cur| cur.min(lo)));
+                    usd_max = Some(usd_max.map_or(hi, |cur| cur.max(hi)));
+                } else if fallback_raw.is_none()
+                    && let Some(raw) = parsed.raw
+                {
+                    fallback_raw = Some((parsed.currency, raw));
+                }
+            }
+            if let (Some(lo), Some(hi)) = (usd_min, usd_max) {
+                detail.budget_min = Some(lo);
+                detail.budget_max = Some(hi);
+                detail.currency = Some("USD".to_string());
+                let fmt = |v: f64| {
+                    if (v - v.trunc()).abs() < 1e-9 {
+                        format!("{v:.0}")
+                    } else {
+                        format!("{v:.2}")
+                            .trim_end_matches('0')
+                            .trim_end_matches('.')
+                            .to_string()
+                    }
+                };
+                detail.budget_raw = Some(if (lo - hi).abs() < 1e-9 {
+                    format!("تبدأ من ${}", fmt(lo))
+                } else {
+                    format!("تبدأ من ${} - ${}", fmt(lo), fmt(hi))
+                });
+            } else if let Some((currency, raw)) = fallback_raw {
+                detail.currency = currency;
+                detail.budget_raw = Some(raw);
+            }
+        }
 
         // Sidebar publish date preferred; fall back to <time datetime="...">.
         let mut sidebar_date = None;
@@ -231,9 +357,29 @@ fn parse_modern_topics(doc: &Html) -> Vec<ListingStub> {
             .next()
             .and_then(|el| parse_offers_count(&element_text(el)));
 
+        let mut last_activity_at = row
+            .select(&LAST_ACTIVITY_TIME_SEL)
+            .filter_map(|el| parse_datetime_opt(el.value().attr("datetime")))
+            .max();
+        if last_activity_at.is_none() {
+            last_activity_at = row
+                .select(&LAST_ACTIVITY_LABEL_SEL)
+                .filter(|el| {
+                    let norm = normalize_text(&element_text(*el));
+                    norm.contains("اخر تفاعل") || norm.contains("اخر تعليق")
+                })
+                .filter_map(|el| {
+                    el.select(&TIME_DATETIME_SEL)
+                        .next()
+                        .and_then(|t| parse_datetime_opt(t.value().attr("datetime")))
+                })
+                .max();
+        }
+
         let mut stub = ListingStub::new(Platform::Khamsat, external_id, title, url);
         stub.category = category;
         stub.offers_count = offers_count;
+        stub.last_activity_at = last_activity_at;
         stub.posted_at = posted_at;
         stub.posted_raw = posted_raw;
         jobs.push(stub);

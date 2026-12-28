@@ -304,7 +304,9 @@ fn job_card(
         .job
         .offers_count
         .map(|n| {
-            if n == 1 {
+            if item.job.offers_count_is_lower_bound {
+                format!("{n}+ offers")
+            } else if n == 1 {
                 "1 offer".to_string()
             } else {
                 format!("{n} offers")
@@ -1165,11 +1167,7 @@ pub fn view(
             Some(ProjectType::Recurring) => "Recurring · USD",
             _ => "Fixed · USD",
         };
-        let offers_val = item
-            .job
-            .offers_count
-            .map(|n| n.to_string())
-            .unwrap_or_else(|| "—".into());
+        let offers_val = item.job.offers_count_label().unwrap_or_else(|| "—".into());
         let offers_sub = match item.job.offers_count {
             Some(0) => "Fresh",
             Some(1..=5) => "Low comp",
