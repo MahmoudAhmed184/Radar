@@ -929,7 +929,17 @@ impl AppState {
                     .await;
                 let res = match outcome {
                     BridgeDispatchResult::Completed { output, .. } => {
-                        parse_ai_delivery_estimate(&output, platform, form_limits)
+                        let parsed = parse_ai_delivery_estimate(&output, platform, form_limits);
+                        if let Err(ref err) = parsed {
+                            let preview_raw: String = output.chars().take(240).collect();
+                            tracing::warn!(
+                                target = %target.as_str(),
+                                error = %err,
+                                raw_preview = %preview_raw,
+                                "failed to parse Web Bridge AI delivery estimate"
+                            );
+                        }
+                        parsed
                     }
                     BridgeDispatchResult::Offline => {
                         Err("Radar Companion is offline — keeping deterministic estimate.".into())

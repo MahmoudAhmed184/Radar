@@ -716,7 +716,10 @@ pub fn build_delivery_estimate_prompt(
     );
 
     let user = sections.join("\n\n");
-    let bridge_text = format!("{system}\n\n{user}");
+    let bridge_text = format!(
+        "{system}\n\n{user}\n\n\
+         Format your reply as ONLY a single fenced ```json code block using standard ASCII double quotes (\") and no prose before or after."
+    );
     DeliveryEstimatePrompt {
         system,
         user,
@@ -731,19 +734,120 @@ struct RawAiDeliveryEstimate {
     confidence: String,
 }
 
-fn extract_json_object_slice(raw: &str) -> Option<&str> {
-    let trimmed = raw.trim();
-    if trimmed.starts_with('{') && trimmed.ends_with('}') {
-        return Some(trimmed);
+fn strip_invisible_json_chars(raw: &str) -> String {
+    raw.chars()
+        .filter(|&c| {
+            !matches!(
+                c,
+                '\u{FEFF}'
+                    | '\u{200B}'..='\u{200F}'
+                    | '\u{202A}'..='\u{202E}'
+                    | '\u{2066}'..='\u{2069}'
+            )
+        })
+        .collect()
+}
+
+fn normalize_typographic_quotes(raw: &str) -> String {
+    raw.chars()
+        .map(|c| match c {
+            '\u{201C}' | '\u{201D}' | '\u{201E}' | '\u{201F}' => '"',
+            _ => c,
+        })
+        .collect()
+}
+
+/// Collects candidate `{ ... }` slices from `text`, prioritizing fenced code blocks first
+/// and then every balanced `{ ... }` span so prose braces before/after the JSON never break parsing.
+fn extract_json_object_candidates(text: &str) -> Vec<&str> {
+    let mut candidates = Vec::new();
+    let trimmed = text.trim();
+
+    // 1. Prefer content inside ```...``` fenced code blocks (e.g. ```json ... ```).
+    let mut rest = trimmed;
+    while let Some(open) = rest.find("```") {
+        let after_open = &rest[open + 3..];
+        let body_start = after_open.find('\n').map(|i| i + 1).unwrap_or(0);
+        let after_lang = &after_open[body_start..];
+        let Some(close) = after_lang.find("```") else {
+            break;
+        };
+        let block = after_lang[..close].trim();
+        if block.starts_with('{') && block.ends_with('}') {
+            candidates.push(block);
+        } else if let Some(s) = block.find('{')
+            && let Some(e) = block.rfind('}')
+            && e > s
+        {
+            candidates.push(&block[s..=e]);
+        }
+        rest = &after_lang[close + 3..];
     }
-    // Handle fenced ```json ... ``` blocks returned by Web Bridge chat UIs.
-    if let Some(start) = trimmed.find('{')
-        && let Some(end) = trimmed.rfind('}')
-        && end > start
+
+    // 2. Full trimmed string if it is already a single JSON object.
+    if trimmed.starts_with('{') && trimmed.ends_with('}') && !candidates.contains(&trimmed) {
+        candidates.push(trimmed);
+    }
+
+    // 3. Balanced `{ ... }` spans starting at every `{` (handling double-quoted strings).
+    let bytes = trimmed.as_bytes();
+    for (start, &b) in bytes.iter().enumerate() {
+        if b != b'{' {
+            continue;
+        }
+        let mut depth = 0usize;
+        let mut in_string = false;
+        let mut escaped = false;
+        let mut end_idx = None;
+        for (rel_idx, ch) in trimmed[start..].char_indices() {
+            if in_string {
+                if escaped {
+                    escaped = false;
+                } else if ch == '\\' {
+                    escaped = true;
+                } else if matches!(ch, '"' | '\u{201C}' | '\u{201D}' | '\u{201E}' | '\u{201F}') {
+                    in_string = false;
+                }
+                continue;
+            }
+            match ch {
+                '"' | '\u{201C}' | '\u{201D}' | '\u{201E}' | '\u{201F}' => {
+                    in_string = true;
+                }
+                '{' => depth += 1,
+                '}' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        end_idx = Some(start + rel_idx);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(end) = end_idx {
+            let slice = &trimmed[start..=end];
+            if !candidates.contains(&slice) {
+                candidates.push(slice);
+            }
+        }
+    }
+
+    candidates
+}
+
+fn try_parse_raw_ai_delivery_estimate(candidate: &str) -> Result<RawAiDeliveryEstimate, String> {
+    if let Ok(parsed) = serde_json::from_str::<RawAiDeliveryEstimate>(candidate) {
+        return Ok(parsed);
+    }
+    let normalized = normalize_typographic_quotes(candidate);
+    if normalized != candidate
+        && let Ok(parsed) = serde_json::from_str::<RawAiDeliveryEstimate>(&normalized)
     {
-        return Some(&trimmed[start..=end]);
+        return Ok(parsed);
     }
-    None
+    serde_json::from_str::<RawAiDeliveryEstimate>(&normalized)
+        .map_err(|err| format!("Invalid AI delivery estimate JSON: {err}"))
 }
 
 /// Strictly validates an on-demand AI delivery-days JSON response and clamps `delivery_days`
@@ -753,10 +857,27 @@ pub fn parse_ai_delivery_estimate(
     platform: Platform,
     form_limits: PrefillFormLimits,
 ) -> Result<DeliveryDaysEstimate, String> {
-    let json_slice = extract_json_object_slice(raw)
-        .ok_or_else(|| "AI response did not contain a valid JSON object.".to_string())?;
-    let parsed: RawAiDeliveryEstimate = serde_json::from_str(json_slice)
-        .map_err(|err| format!("Invalid AI delivery estimate JSON: {err}"))?;
+    let cleaned = strip_invisible_json_chars(raw);
+    let candidates = extract_json_object_candidates(&cleaned);
+    if candidates.is_empty() {
+        return Err("AI response did not contain a valid JSON object.".to_string());
+    }
+    let mut parsed_opt: Option<RawAiDeliveryEstimate> = None;
+    let mut last_err = String::new();
+    for cand in candidates {
+        match try_parse_raw_ai_delivery_estimate(cand) {
+            Ok(p) => {
+                parsed_opt = Some(p);
+                break;
+            }
+            Err(err) => {
+                if last_err.is_empty() {
+                    last_err = err;
+                }
+            }
+        }
+    }
+    let parsed = parsed_opt.ok_or(last_err)?;
 
     if !(1..=3650).contains(&parsed.delivery_days) {
         return Err(format!(
@@ -2224,6 +2345,29 @@ mod tests {
         assert_eq!(fenced.days, Some(5));
         assert_eq!(fenced.confidence, Some(DeliveryEstimateConfidence::High));
         assert!(fenced.clamped);
+
+        // Claude web UI smart quotes (“...”), zero-width/BOM chars, and earlier prose braces are handled cleanly.
+        let smart_quoted = parse_ai_delivery_estimate(
+            "{\u{201C}delivery_days\u{201D}: 7, \u{201C}rationale\u{201D}: \u{201C}Flutter MVP with 3 screens and APK build.\u{201D}, \u{201C}confidence\u{201D}: \u{201C}medium\u{201D}}",
+            Platform::Mostaql,
+            PrefillFormLimits::default(),
+        )
+        .unwrap();
+        assert_eq!(smart_quoted.days, Some(7));
+        assert_eq!(
+            smart_quoted.confidence,
+            Some(DeliveryEstimateConfidence::Medium)
+        );
+
+        let with_prose_braces = parse_ai_delivery_estimate(
+            "Estimate for {Flutter MVP} project:\n\u{FEFF}{\u{200B}\"delivery_days\": 10, \"rationale\": \"Scope includes “Thalaja Chef” UI and API.\", \"confidence\": \"high\"}",
+            Platform::Mostaql,
+            PrefillFormLimits::default(),
+        )
+        .unwrap();
+        assert_eq!(with_prose_braces.days, Some(10));
+        assert!(with_prose_braces.rationale.contains("Thalaja Chef"));
+        assert!(prompt.bridge_text.contains("```json"));
 
         // Invalid outputs are rejected cleanly.
         for bad in [
