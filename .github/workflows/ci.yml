@@ -1,11 +1,13 @@
 name: CI
 
 # High-performance, high-coverage CI pipeline adapted from anomalyco/rune:
-# - Hygiene & dependency-boundary checks (fast, no heavy deps)
+# - Hygiene & Linux desktop packaging checks (Ubuntu-only: desktop-file-validate, systemd, install.sh)
 # - Server suite: clippy + nextest with mold linker and per-job shared rust-cache
 # - Coverage: cargo-llvm-cov + nextest generating LCOV artifact & step summary
-# - Desktop suite: OOM-safe Rune compile settings, clippy, nextest, and headless
+# - Desktop suite (Linux): OOM-safe Rune compile settings, clippy, nextest, and headless
 #   PNG snapshot + JSON element-tree gate (zero warnings, zero OOB/zero-size controls)
+# - Windows & macOS suites: native x86_64-pc-windows-msvc and aarch64-apple-darwin
+#   workspace clippy + nextest verification
 on:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
@@ -302,7 +304,7 @@ jobs:
           retention-days: 14
 
   desktop-suite:
-    name: Desktop Suite (Rune clippy, nextest & UI snapshots)
+    name: Desktop Suite (Linux clippy, nextest & UI snapshots)
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     env:
@@ -474,6 +476,91 @@ jobs:
           path: /tmp/ui-snapshots/
           retention-days: 14
 
+  windows-suite:
+    name: Windows Suite (x86_64-pc-windows-msvc clippy + nextest)
+    runs-on: windows-latest
+    timeout-minutes: 60
+    env:
+      CARGO_BUILD_JOBS: "2"
+      CMAKE_BUILD_PARALLEL_LEVEL: "2"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Ensure BoringSSL native build tools (LLVM, CMake, NASM, Strawberry Perl)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          if (-not (Get-Command nasm -ErrorAction SilentlyContinue)) {
+            choco install -y --no-progress nasm
+          }
+          if (Test-Path "C:\Program Files\NASM") {
+            "C:\Program Files\NASM" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          }
+          if (-not (Test-Path "C:\Program Files\LLVM\bin\libclang.dll")) {
+            choco install -y --no-progress llvm
+          }
+          if (Test-Path "C:\Program Files\LLVM\bin") {
+            "C:\Program Files\LLVM\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+            "LIBCLANG_PATH=C:\Program Files\LLVM\bin" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          }
+          if (-not (Test-Path "C:\Strawberry\perl\bin\perl.exe")) {
+            choco install -y --no-progress strawberryperl
+          }
+          if (Test-Path "C:\Strawberry\perl\bin") {
+            # Prepend Strawberry Perl ahead of Git/MSYS Perl so BoringSSL sees native Win32 paths.
+            $env:PATH = "C:\Strawberry\perl\bin;$env:PATH"
+            "C:\Strawberry\perl\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          }
+          cmake --version
+          nasm -v
+          perl -v | Select-Object -First 2
+      - name: Install pinned Rust toolchain
+        run: rustup toolchain install
+      - uses: taiki-e/install-action@b36b4e6350e00acc48a8ae693c5e5a637a0b4786 # v2.91.11
+        with:
+          tool: nextest
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: radar-windows-ci
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Clippy workspace (Windows)
+        run: cargo clippy --locked --workspace --all-targets --no-deps -- -D warnings
+      - name: Run workspace tests via nextest (Windows)
+        run: cargo nextest run --profile ci --locked --workspace --no-fail-fast
+
+  macos-suite:
+    name: macOS Suite (aarch64-apple-darwin clippy + nextest)
+    runs-on: macos-15
+    timeout-minutes: 60
+    env:
+      CARGO_BUILD_JOBS: "2"
+      CMAKE_BUILD_PARALLEL_LEVEL: "2"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Ensure BoringSSL native build tools (Xcode CLT & CMake)
+        run: |
+          xcode-select -p
+          if ! command -v cmake >/dev/null 2>&1; then
+            brew install cmake
+          fi
+          cmake --version
+      - name: Install pinned Rust toolchain
+        run: rustup toolchain install
+      - uses: taiki-e/install-action@b36b4e6350e00acc48a8ae693c5e5a637a0b4786 # v2.91.11
+        with:
+          tool: nextest
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: radar-macos-ci
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Clippy workspace (macOS)
+        run: cargo clippy --locked --workspace --all-targets --no-deps -- -D warnings
+      - name: Run workspace tests via nextest (macOS)
+        run: cargo nextest run --profile ci --locked --workspace --no-fail-fast
+
   extension-suite:
     name: Companion Extension (typecheck, test & MV3 builds)
     runs-on: ubuntu-24.04
@@ -509,7 +596,16 @@ jobs:
     name: ci-required
     runs-on: ubuntu-24.04
     if: always()
-    needs: [hygiene, server-suite, coverage, desktop-suite, extension-suite]
+    needs:
+      [
+        hygiene,
+        server-suite,
+        coverage,
+        desktop-suite,
+        windows-suite,
+        macos-suite,
+        extension-suite,
+      ]
     timeout-minutes: 5
     steps:
       - name: Verify all required CI jobs succeeded

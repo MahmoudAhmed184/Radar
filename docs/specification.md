@@ -9,7 +9,7 @@ Radar is a single Rust 2024 Cargo workspace (`version = "0.6.1"`, `rust-version 
 - `crates/radar-core`: shared domain models, boundary traits (`HttpTransport`, `Clock`, `NotificationTraySink`), `WreqTransport`, optional `moli` browser fallback, four marketplace parsers, deterministic filter engine, Cairo time schedule helpers, scoring, prefill math, Gemini client, health report sanitizer, settings export and import types, tracking logic, and WebSocket bridge protocol types.
 - `crates/radar-storage`: SQLite WAL stores (`ServerStore`, `DesktopStore`), migrations, FTS5 trigram search, analytics aggregation, settings transfer, backup helpers, and cleanup queries.
 - `crates/radar-server`: headless Axum HTTP and SSE server with zero Rune dependencies.
-- `crates/radar-desktop`: native CachyOS KDE Plasma client on Rune, background sync and local scraping coordinator, loopback WebSocket bridge, and Secret Service and KWallet integration.
+- `crates/radar-desktop`: native cross-platform client (Linux, Windows, and macOS) on Rune, background sync and local scraping coordinator, loopback WebSocket bridge, OS system keyring integration, and launch-at-login (`--minimized`) helpers.
 
 Supporting directories:
 
@@ -30,16 +30,24 @@ Workspace lints deny `unsafe_code`, `unused_must_use`, `await_holding_lock`, `aw
 - `wreq-util 0.2.1`: `emulation`.
 - `scraper 0.29.0`: synchronous `html5ever` CSS parsing so non-`Send` DOM values never cross `.await`.
 - `rusqlite 0.44.0`: `bundled`, `cache` (no default features; `cache` enables `Connection::prepare_cached`).
-- `chrono 0.4.46`, `chrono-tz 0.10.4` (`Africa/Cairo`), `regex 1.13.2`, `url 2.5.9`, `rand 0.10.5`, `serde 1.0.230`, `serde_json 1.0.157`, `clap 4.6.10`, `thiserror 2`, `tracing 0.1.45`.
+- `chrono 0.4.46`, `chrono-tz 0.10.4` (`Africa/Cairo`), `fs4 1.1.1` (cross-platform disk-space checks without `df`), `regex 1.13.2`, `url 2.5.9`, `rand 0.10.5`, `serde 1.0.230`, `serde_json 1.0.157`, `clap 4.6.10`, `thiserror 2`, `tracing 0.1.45`.
 
 ### Desktop UI stack
 
 The workspace pins `anomalyco/rune` to commit `c0c6c65f1516458136389c8c93b66e73a67eea2a` with `default-features = false`:
 
-- `rune`: `a11y-tree`, `accessibility`, `autohint`, `cpu-boot`, `css-grid`, `dbus`, `desktop-shell`, `devtools`, `embedded-fonts`, `full-runtime`, `headless`, `icons`, `json`, `partial-damage`, `png`, `retained-paint`, `text-edit`, `text-full`, `text-selection`, `tt-hinting`, `uber-shaders`, `virtual-list`, `x11`. Unused `layer-effects`, `svg`, media, spellcheck, non-Linux backends, `wayland-csd`, web, and runtime `wgsl-compiler` stay disabled. `devtools` stays enabled for debug `--snap` and `--tree` runs.
+- `rune` (workspace common): `a11y-tree`, `accessibility`, `autohint`, `cpu-boot`, `css-grid`, `desktop-shell`, `devtools`, `embedded-fonts`, `full-runtime`, `headless`, `icons`, `json`, `native-file-dialog`, `partial-damage`, `png`, `retained-paint`, `text-edit`, `text-full`, `text-selection`, `tt-hinting`, `uber-shaders`, `virtual-list`. Unused `layer-effects`, `svg`, media, spellcheck, `wayland-csd`, web, and runtime `wgsl-compiler` stay disabled. `devtools` stays enabled for debug `--snap` and `--tree` runs.
+- `rune` (target-gated in `crates/radar-desktop/Cargo.toml`): Linux enables `dbus` and `x11`; macOS enables `metal-backend` and `macos-standard-menus`; Windows uses Rune's direct Win32/DX12 stack.
+- OS action helpers in `crates/radar-desktop`: Rune native clipboard and `FileDialogs::native()` (`NSOpenPanel`/`NSSavePanel` on macOS, Win32 `IFileDialog` on Windows, XDG Desktop Portal on Linux), `sysinfo 0.40.5` (`system` feature) for live browser detection, `open 5.4.5` (`shellexecute-on-windows`, non-Linux) / `xdg-open` with `XDG_ACTIVATION_TOKEN` (Linux), and Windows `winreg 0.56.0` for `App Paths` browser discovery.
 - `rune-kit`: `menu` and `shell-layout` at workspace level, plus `chart` and `table` in `radar-desktop`. `extra-widgets` is disabled.
 - `rune-theme-opencode`: `slim-web-icons`.
-- `rune-notify`: default features for desktop notification registration and click routing.
+- `rune-notify`: default features for cross-platform desktop notifications (FDO Notifications/portal on Linux, WinRT Toast with `AppUserModelID` on Windows, `UNUserNotificationCenter` on macOS) and click/action routing.
+
+Per-OS native build prerequisites for `wreq`'s BoringSSL (`btls-sys`):
+
+- **Linux**: `build-essential`, `cmake`, `clang`, `libclang-dev`, `perl`, `pkg-config`, plus Vulkan/Wayland/XKB runtime libraries for `radar-desktop`.
+- **macOS (`aarch64-apple-darwin`)**: Xcode Command Line Tools and `cmake`.
+- **Windows (`x86_64-pc-windows-msvc`)**: MSVC Build Tools, LLVM (`libclang`), `cmake`, `nasm`, and Perl (Strawberry Perl).
 
 Release profile sets `opt-level = "s"`, `lto = "thin"`, `strip = "symbols"`, `panic = "abort"`, and `codegen-units = 4`. Large Rune crates raise `codegen-units`, and compute leaf crates (`rune-cpu-boot`, `rune-motion`, `rune-paint`, `rune-layout`, `rune-shape`, `rune-svg`) use `opt-level = 3`.
 
@@ -112,7 +120,7 @@ Notable migration milestones:
 
 ## Server HTTP and SSE API
 
-`radar-server` binds only to a Tailscale IP (`100.64.0.0/10` or `fd7a:115c:a1e0::/48`). It reads `--bind-ip` (`RADAR_BIND_IP`, auto-detected via `tailscale ip -4` when omitted), `--port` (`RADAR_PORT`, default `8787`), and `--db` (`RADAR_DB_PATH`, default `/var/lib/radar/server.db`).
+`radar-server` binds only to a Tailscale IP (`100.64.0.0/10` or `fd7a:115c:a1e0::/48`). It reads `--bind-ip` (`RADAR_BIND_IP`, auto-detected via `tailscale ip -4`/`-6` with OS default install path fallbacks when omitted), `--port` (`RADAR_PORT`, default `8787`), and `--db` (`RADAR_DB_PATH`, defaulting to `/var/lib/radar/server.db` on Linux and the user's local application data directory on macOS and Windows).
 
 Routes exposed by `build_router`:
 
@@ -136,13 +144,13 @@ Routes exposed by `build_router`:
 
 ## Desktop client and UI
 
-`radar-desktop` uses `APP_ID = dev.radar.desktop`, single-instance enforcement, `Titlebar::new(38.0).own_frame(true)`, and `--minimized` startup via `deploy/systemd/radar-desktop.service`. Environment overrides are `RADAR_DB_PATH` and `RADAR_SERVER_URL`.
+`radar-desktop` uses `APP_ID = dev.radar.desktop`, single-instance enforcement (`rune::single_instance`), `Titlebar::new(38.0).own_frame(true)`, and `--minimized` launch-at-login helpers (`systemd --user` or XDG autostart on Linux, `LaunchAgent` plist on macOS, `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` on Windows). Environment overrides are `RADAR_DB_PATH` and `RADAR_SERVER_URL`.
 
 Runtime lifecycle and performance:
 
-- `App::keep_running()` and `App::release_gpu_when_closed()` drop the GPU context when closed to the tray while keeping background sync, filtering, optional local scraping, tray badge updates, and notifications active.
+- `App::keep_running()` and `App::release_gpu_when_closed()` drop the GPU context when closed to the tray while keeping background sync, filtering, optional local scraping, tray badge/tooltip updates (monochrome template icon on macOS, tooltip fallback on Windows), and notifications active.
 - Background updates use domain-scoped wakes, windowless deferral, and reactive idle loops.
-- `SecretStore` wraps KWallet and Secret Service off UI paths using slots `dev.radar.desktop.gemini-helium` and `dev.radar.desktop.radar-bridge-token`.
+- `SecretStore` wraps the OS system keyring (`Credentials::system()`: Keychain on macOS, Credential Manager on Windows, Secret Service / KWallet on Linux) off UI paths using slots `dev.radar.desktop.gemini-helium` and `dev.radar.desktop.radar-bridge-token`.
 - Lists in **Inbox**, **Applications**, and **Drafts** are virtualized. `Kit` and tray icons are cached, collapsed inspector panels skip layout, and filter popovers build lazily.
 - The **Filter Profile** wizard keys steps as `ff-scope-body`, `ff-keywords-body`, and `ff-limits-body`, and uses `Spring::NONE` with cached `still_kit`. Sidebar **Sources** rows avoid spring lag.
 
@@ -163,7 +171,7 @@ The sidebar also contains **Filters** with multi-select **Sources** rows and a 3
 
 The modal **Settings** dialog has 8 tabs organized in 4 groups:
 
-- General: **Appearance** (theme mode and motion), **Notifications** (per-platform alert mute, Cairo quiet hours, delivery controls, test notification).
+- General: **Appearance** (theme mode and launch-at-login toggle), **Notifications** (per-platform alert mute, Cairo quiet hours, delivery controls, test notification).
 - Data and scraping: **Sources** (per-platform enable toggles, health status, **Copy health report**), **Server** (`Remote` or `Local` mode, Tailscale URL, Cairo scrape window, pause and resume controls, local residential IP controls), **Storage** (local DB info, settings JSON export and import, desktop backup, **Export server backup**, history cleanup).
 - Connections: **Connections** (default drafting mode, Gemini API key, model, custom base URL, thinking level, temperature, max output tokens, Test Connection, and loopback WebSocket bridge settings).
 - Workflow: **Prompts** (prompt templates, system prompts, freelancer personas), **Prefill** (static templates, pricing position %, extra days, scoring policy, client screening, workload limits, safety limits, job preferences, Mostaql bid quota, decision history).
@@ -197,16 +205,18 @@ Integration tests use real SQLite WAL databases, the real Axum router and SSE st
 
 CI runs:
 
-- Hygiene: `cargo fmt --all --check`, fixture `<script>` check on `.html` files, systemd unit checks, `cargo tree --locked -p radar-server` Rune-free check, `desktop-file-validate`, SVG and PNG icon parity checks, and an isolated `install.sh` smoke test.
-- Server suite: `cargo clippy --locked -p radar-core -p radar-storage -p radar-server --all-targets --no-deps -- -D warnings` and `cargo nextest run --profile ci --locked -p radar-core -p radar-storage -p radar-server --no-fail-fast`.
-- Coverage: `cargo llvm-cov nextest --profile ci --locked -p radar-core -p radar-storage -p radar-server --lcov --output-path lcov.info`.
-- Desktop suite: `cargo clippy --locked -p radar-desktop --all-targets --no-deps -- -D warnings`, `cargo nextest run --profile ci --locked --no-fail-fast -p radar-desktop`, and headless PNG plus JSON element-tree checks via `--snap`, `--tree`, `--scene`, `--settle`, and `--size 1280x800` across scenes including `inbox`, `settings`, `settings-sources`, `settings-storage`, `settings-connections`, `settings-prompts`, `settings-prefill`, `prefill-preview`, `filter-form`, `cmd-palette`, `composer`, `applications`, and `applications-drafts`.
+- Hygiene (Linux runner): `cargo fmt --all --check`, fixture `<script>` check on `.html` files, systemd unit checks, `cargo tree --locked -p radar-server` Rune-free check, `cargo deny check advisories sources --show-stats`, `desktop-file-validate`, SVG and PNG icon parity checks, and an isolated `install.sh` smoke test.
+- Server suite (Linux runner): `cargo clippy --locked -p radar-core -p radar-storage -p radar-server --all-targets --no-deps -- -D warnings` and `cargo nextest run --profile ci --locked -p radar-core -p radar-storage -p radar-server --no-fail-fast`.
+- Coverage (Linux runner): `cargo llvm-cov nextest --profile ci --locked -p radar-core -p radar-storage -p radar-server --lcov --output-path lcov.info`.
+- Desktop suite (Linux runner): `cargo clippy --locked -p radar-desktop --all-targets --no-deps -- -D warnings`, `cargo nextest run --profile ci --locked --no-fail-fast -p radar-desktop`, and headless PNG plus JSON element-tree checks via `--snap`, `--tree`, `--scene`, `--settle`, and `--size 1280x800` across scenes including `inbox`, `settings`, `settings-sources`, `settings-storage`, `settings-connections`, `settings-prompts`, `settings-prefill`, `prefill-preview`, `filter-form`, `cmd-palette`, `composer`, `applications`, and `applications-drafts`.
+- Windows suite (`x86_64-pc-windows-msvc`): `cargo clippy --locked --workspace --all-targets --no-deps -- -D warnings` and `cargo nextest run --profile ci --locked --workspace --no-fail-fast`.
+- macOS suite (`aarch64-apple-darwin`): `cargo clippy --locked --workspace --all-targets --no-deps -- -D warnings` and `cargo nextest run --profile ci --locked --workspace --no-fail-fast`.
 - Extension suite: `pnpm install --frozen-lockfile`, `pnpm run typecheck`, `pnpm test`, `pnpm run build`, and `pnpm run build:firefox`.
 
-Manual checks on CachyOS KDE Plasma cover GPU VRAM drop on close, KWallet round-trips, `systemd --user` autostart, and live notification click routing.
+Manual verification on Linux, Windows, and macOS covers GPU VRAM drop on close, system keyring round-trips, launch-at-login (`--minimized`), native file dialogs, tray rendering, and live notification click and **Prefill** action routing.
 
 ## Deployment and scope boundaries
 
 - Off-VM `x86_64-unknown-linux-gnu` release builds run in `.github/workflows/build-server.yml` and `.github/workflows/release.yml` so BoringSSL and Rust do not OOM a 1 GB VM.
 - Target host is an Azure for Students B2ats v2 or B1s Linux VM with a deny-all inbound NSG, one Standard Public IPv4 for outbound scraping egress, Tailscale-only access, and a $50 budget alert.
-- Permanent and current exclusions: unattended auto-apply, Playwright, Puppeteer, embedded Chromium, automatic discovery re-polling of all listings, platforms beyond the four listed above, public internet exposure, Arabic RTL UI localization, and non-CachyOS or non-KDE desktop targets.
+- Permanent and current exclusions: unattended auto-apply, Playwright, Puppeteer, embedded Chromium, automatic discovery re-polling of all listings, platforms beyond the four listed above, public internet exposure, and Arabic RTL UI localization.

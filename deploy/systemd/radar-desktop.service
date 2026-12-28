@@ -1,11 +1,11 @@
 [Unit]
-Description=Radar Desktop Client (KDE Plasma Tray, Zero-GPU Idle)
+Description=Radar Desktop Client (Linux System Tray, Zero-GPU Idle)
 After=graphical-session.target network-online.target
 PartOf=graphical-session.target
 
 [Service]
 Type=simple
-# Starts silently into the KDE Plasma StatusNotifierItem tray without initializing GPU.
+# Starts silently into the Linux StatusNotifierItem system tray without initializing GPU.
 ExecStart=%h/.local/bin/radar-desktop --minimized
 Restart=on-failure
 RestartSec=5

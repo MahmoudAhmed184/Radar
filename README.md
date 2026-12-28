@@ -1,27 +1,29 @@
 # Radar
 
-Radar monitors freelance job listings on Mostaql, Khamsat (requests), Nafezly, and Kafiil. It splits the work between a headless Rust server over Tailscale and a native desktop client for CachyOS on KDE Plasma.
+Radar monitors freelance job listings on Mostaql, Khamsat (requests), Nafezly, and Kafiil. It splits the work between a headless Rust server over Tailscale and a native cross-platform desktop client for Linux, Windows, and macOS.
 
-**Version:** `v0.6.1` (Rust 2024 edition, `rustc 1.100`).
+**Version:** `v0.6.1` (Rust 2024 edition, `rustc 1.101`).
 
 ## Workspace layout
 
 - `crates/radar-core`: shared domain models, boundary traits (`HttpTransport`, `Clock`, `NotificationTraySink`), `WreqTransport`, optional `moli` browser fallback, marketplace parsers, filter engine, Cairo schedule helpers, scoring, prefill math, Gemini client, and bridge protocol types.
 - `crates/radar-storage`: SQLite WAL stores (`ServerStore` at `PRAGMA user_version = 5`, `DesktopStore` at `PRAGMA user_version = 20`), FTS5 trigram search, analytics, backups, and settings export and import.
 - `crates/radar-server`: headless Axum sync, SSE, tracking, refresh, backup, and control server with zero Rune dependencies.
-- `crates/radar-desktop`: native KDE Plasma client built on pinned `anomalyco/rune` (`c0c6c65f1516458136389c8c93b66e73a67eea2a`) with `StatusNotifierItem` tray integration, desktop notifications, KWallet secrets, and a loopback WebSocket bridge (`ws://127.0.0.1:8788`).
+- `crates/radar-desktop`: native Linux, Windows, and macOS client built on pinned `anomalyco/rune` (`c0c6c65f1516458136389c8c93b66e73a67eea2a`) with OS system tray integration, native desktop notifications, OS system keyring secrets, launch-at-login (`--minimized`) helpers, and a loopback WebSocket bridge (`ws://127.0.0.1:8788`).
 - `extension/`: WXT Manifest V3 companion extension built with `pnpm` for Chrome and Firefox.
-- `deploy/desktop/`: `.desktop` entry, `hicolor` icons, `generate-icons.sh`, and user-level `install.sh`.
-- `deploy/systemd/`: `radar-server.service` and `radar-desktop.service` (`--minimized` autostart).
-- `.github/workflows/`: CI, server release build (`x86_64-unknown-linux-gnu`), and tagged release packaging.
+- `deploy/desktop/`: Linux `.desktop` entry, `hicolor` icons, `generate-icons.sh`, and user-level `install.sh`.
+- `deploy/systemd/`: Linux `radar-server.service` and `radar-desktop.service` (`--minimized` autostart).
+- `.github/workflows/`: cross-platform CI (Linux, Windows `x86_64-pc-windows-msvc`, macOS `aarch64-apple-darwin`), server release build (`x86_64-unknown-linux-gnu`), and tagged release packaging.
 
 ## Requirements
 
-- Rust `1.100` (pinned in `rust-toolchain.toml`).
-- Native build tools for BoringSSL (`cmake`, `clang`, `libclang`, `perl`, `pkg-config`).
-- Linux desktop runtime libraries for `radar-desktop` (`vulkan`, `xkbcommon`, `wayland`).
+- Rust `1.101` (pinned in `rust-toolchain.toml` without a hardcoded target triple so native Linux, Windows, and macOS toolchains install automatically).
+- Per-OS native build prerequisites for `wreq`'s BoringSSL (`btls-sys`):
+  - **Linux**: `build-essential`, `cmake`, `clang`, `libclang-dev`, `perl`, `pkg-config`, plus desktop runtime libraries (`mesa-vulkan-drivers`, `libvulkan1`, `libxkbcommon0`, `libxkbcommon-x11-0`, `libwayland-client0`).
+  - **macOS (`aarch64-apple-darwin`)**: Xcode Command Line Tools (`xcode-select --install`) and `cmake`.
+  - **Windows (`x86_64-pc-windows-msvc`)**: MSVC Build Tools (Visual Studio Build Tools with C++ workload), LLVM (`libclang`), `cmake`, `nasm`, and Perl (Strawberry Perl).
 - Node.js `>=20.19.0` and `pnpm@12.30.1` for `extension/`.
-- `rsvg-convert` if you regenerate PNG icons from SVG.
+- `rsvg-convert` if you regenerate Linux PNG icons from SVG.
 
 ## Common commands
 
@@ -57,9 +59,15 @@ pnpm run build
 pnpm run build:firefox
 ```
 
-## Desktop integration (KDE Plasma Wayland)
+## Desktop integration and launch at login
 
-Install the `.desktop` entry, `hicolor` icons, and `radar-desktop.service` user unit without root:
+`radar-desktop` supports **Launch at login** (`--minimized` zero-GPU tray startup) in **Settings > Appearance** across all three desktop operating systems:
+
+- **Linux**: uses `systemd --user` (`radar-desktop.service`) when installed, or writes an XDG autostart entry at `$XDG_CONFIG_HOME/autostart/dev.radar.desktop.desktop`.
+- **macOS**: writes a per-user `LaunchAgent` plist at `~/Library/LaunchAgents/dev.radar.desktop.plist`.
+- **Windows**: registers a per-user entry in `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`.
+
+On Linux, you can also install the `.desktop` entry, `hicolor` icons, and `radar-desktop.service` user unit without root:
 
 ```sh
 # From an extracted desktop release tarball (also installs the radar-desktop binary)
@@ -125,7 +133,7 @@ sudo systemctl status radar-server.service
 - Automatic discovery re-polling of already-scraped listings (tracking and manual refresh are opt-in).
 - Marketplaces beyond Mostaql, Khamsat, Nafezly, and Kafiil.
 - Public internet exposure, custom domains, or reverse proxies.
-- Arabic RTL UI localization and non-CachyOS or non-KDE desktop targets.
+- Arabic RTL UI localization.
 
 Do not send confidential client data in Gemini Free Tier prompts.
 
