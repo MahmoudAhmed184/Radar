@@ -36,9 +36,9 @@ pub use filter::{
     evaluate_profiles, map_job_categories, normalize_category,
 };
 pub use gemini::{
-    DEFAULT_GEMINI_BASE_URL, GeminiDecisionAnswer, GeminiDecisionQuestion, GeminiDecisionRequest,
-    GeminiDecisionResponse, GeminiDecisionUsage, GeminiError, GeminiErrorCategory, GeminiRequest,
-    GeminiResponse, build_gemini_body, build_gemini_decision_body, create_gemini_decision,
+    DEFAULT_GEMINI_BASE_URL, GeminiDecisionAnswer, GeminiDecisionChoice, GeminiDecisionRequest,
+    GeminiDecisionResponse, GeminiError, GeminiErrorCategory, GeminiRequest, GeminiResponse,
+    build_gemini_body, build_gemini_decision_body, create_gemini_decision,
     gemini_decisions_endpoint_url_with_base, gemini_endpoint_url_with_base, generate_with_gemini,
     normalize_custom_base_url, parse_gemini_decision_response, parse_gemini_response,
     test_gemini_connection_with_base, validate_custom_base_url,

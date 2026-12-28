@@ -8,7 +8,7 @@ use radar_core::{
     ObservedPlatformPriceStats, Platform, PrefillPricingConfig, ProposalDraft,
     ResolvedDefaultTemplate, ScrapedJob, TemplateMatchReason, compute_historical_duration_stats,
     compute_observed_platform_price_stats, format_utc_secs, job_category_lookup_keys,
-    normalize_template_category, validate_default_template,
+    normalize_template_category, usd_budget_midpoint, validate_default_template,
 };
 use rusqlite::{Connection, ErrorCode, OptionalExtension, TransactionBehavior, params};
 use std::collections::{BTreeMap, HashSet};
@@ -231,46 +231,10 @@ pub(crate) fn migrate_v12_to_v13(conn: &mut Connection) -> Result<(), StorageErr
     Ok(())
 }
 
-/// Additive `v28 -> v29` migration (`#62`):
-/// - Adds `ai_settings.estimate_execution_mode` (default `'direct_api'`) so AI offer estimation
-///   has its own independent backend setting.
-/// - Creates `job_estimates` keyed by `job_id` (`ON DELETE CASCADE`) to persist on-demand AI
-///   delivery-days and MENA USD budget estimates without overwriting scraped job columns.
-pub(crate) fn migrate_v28_to_v29(conn: &mut Connection) -> Result<(), StorageError> {
-    let version: i64 = conn.query_row("PRAGMA user_version;", [], |r| r.get(0))?;
-    if version >= 29 {
-        return Ok(());
-    }
-    let tx = conn.transaction()?;
-    if table_exists(&tx, "ai_settings")? {
-        ensure_column(
-            &tx,
-            "ai_settings",
-            "estimate_execution_mode",
-            "ALTER TABLE ai_settings ADD COLUMN estimate_execution_mode TEXT NOT NULL DEFAULT 'gemini_decisions'",
-        )?;
-    }
-    tx.execute_batch(
-        "CREATE TABLE IF NOT EXISTS job_estimates (
-             job_id INTEGER PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,
-             delivery_days INTEGER,
-             bid_min_usd INTEGER,
-             bid_max_usd INTEGER,
-             rationale TEXT NOT NULL,
-             confidence TEXT NOT NULL,
-             estimated_at TEXT NOT NULL
-         );",
-    )?;
-    tx.pragma_update(None, "user_version", 29_i64)?;
-    tx.commit()?;
-    Ok(())
-}
-
-/// Additive `v29 -> v30` migration (`#62`):
-/// - Idempotently ensures `ai_settings.estimate_execution_mode` and `job_estimates` exist (reconciling
-///   any database previously opened before the `CURRENT_DESKTOP_SCHEMA_VERSION` fast-path bump).
-/// - Adds `job_estimates.confidence_score` (`INTEGER`, 0..=100) for calibrated/numeric confidence.
-pub(crate) fn migrate_v29_to_v30(conn: &mut Connection) -> Result<(), StorageError> {
+/// Idempotent `v28/v29 -> v30` migration:
+/// - Ensures `ai_settings.estimate_execution_mode` exists (default `'gemini_decisions'`).
+/// - Ensures `job_estimates` exists with `confidence_score` (`ON DELETE CASCADE`).
+pub(crate) fn migrate_v28_to_v30(conn: &mut Connection) -> Result<(), StorageError> {
     let version: i64 = conn.query_row("PRAGMA user_version;", [], |r| r.get(0))?;
     if version >= 30 {
         return Ok(());
@@ -832,25 +796,6 @@ impl DesktopStore {
         let mut seen_job_ids: HashSet<i64> = HashSet::new();
         let mut seen_platform_ext: HashSet<(Platform, String)> = HashSet::new();
 
-        fn resolve_usd_midpoint(
-            min_v: Option<f64>,
-            max_v: Option<f64>,
-            currency: Option<&str>,
-        ) -> Option<f64> {
-            let cur = currency.map(str::trim).filter(|s| !s.is_empty())?;
-            if !cur.eq_ignore_ascii_case("USD") {
-                return None;
-            }
-            let lo = min_v.filter(|v| v.is_finite() && *v > 0.0);
-            let hi = max_v.filter(|v| v.is_finite() && *v > 0.0);
-            match (lo, hi) {
-                (Some(a), Some(b)) if b >= a => Some((a + b) * 0.5),
-                (Some(a), None) => Some(a),
-                (None, Some(b)) => Some(b),
-                _ => None,
-            }
-        }
-
         if table_exists(&conn, "proposals")? {
             let mut stmt = conn.prepare(
                 "SELECT p.job_id, p.platform, p.external_job_id, p.duration_days,
@@ -939,7 +884,7 @@ impl DesktopStore {
                     }
                 })
                 .or_else(|| {
-                    resolve_usd_midpoint(job_budget_min, job_budget_max, job_currency.as_deref())
+                    usd_budget_midpoint(job_budget_min, job_budget_max, job_currency.as_deref())
                 });
 
                 samples.push(HistoricalDurationSample {
@@ -993,7 +938,7 @@ impl DesktopStore {
                 } else {
                     None
                 }
-                .or_else(|| resolve_usd_midpoint(budget_min, budget_max, currency.as_deref()));
+                .or_else(|| usd_budget_midpoint(budget_min, budget_max, currency.as_deref()));
 
                 samples.push(HistoricalDurationSample {
                     platform: Platform::Kafiil,
@@ -1132,16 +1077,7 @@ impl DesktopStore {
                 }
                 let price_usd = agreed_price
                     .filter(|v| v.is_finite() && *v > 0.0)
-                    .or_else(|| {
-                        let lo = budget_min.filter(|v| v.is_finite() && *v > 0.0);
-                        let hi = budget_max.filter(|v| v.is_finite() && *v > 0.0);
-                        match (lo, hi) {
-                            (Some(a), Some(b)) if b >= a => Some((a + b) * 0.5),
-                            (Some(a), None) => Some(a),
-                            (None, Some(b)) => Some(b),
-                            _ => None,
-                        }
-                    });
+                    .or_else(|| usd_budget_midpoint(budget_min, budget_max, currency.as_deref()));
                 let Some(price_usd) = price_usd else {
                     continue;
                 };

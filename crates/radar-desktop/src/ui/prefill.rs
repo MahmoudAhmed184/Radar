@@ -18,7 +18,7 @@ use radar_core::{
     compute_prefill_numbers_with_estimate, create_gemini_decision, generate_uuid_v4,
     generate_with_gemini, job_category_lookup_keys, normalize_custom_base_url,
     normalize_template_category, offer_estimate_response_schema, parse_ai_offer_estimate,
-    parse_decision_offer_estimate, validate_prefill_url,
+    parse_decision_offer_estimate, usd_budget_midpoint, validate_prefill_url,
 };
 use radar_storage::{QueuePrefillDraftParams, QueuePrefillResult};
 use rune::{Direction, El, ScrollSpec, TextEdit, col, el, icon, row, spacer, text};
@@ -68,6 +68,46 @@ pub(crate) struct PrefillAsyncResult {
 pub(crate) struct OfferEstimateAsyncResult {
     pub job_id: i64,
     pub result: Result<JobOfferEstimate, String>,
+}
+
+fn map_offer_estimate_bridge_outcome(
+    outcome: BridgeDispatchResult,
+    target: radar_core::BridgeTarget,
+    job_id: i64,
+    scraped: &ScrapedJob,
+    form_limits: PrefillFormLimits,
+    now: chrono::DateTime<Utc>,
+) -> Result<JobOfferEstimate, String> {
+    match outcome {
+        BridgeDispatchResult::Completed { output, .. } => {
+            let parsed = parse_ai_offer_estimate(&output, job_id, scraped, form_limits, now);
+            if let Err(ref err) = parsed {
+                let preview_raw: String = output.chars().take(240).collect();
+                tracing::warn!(
+                    target = %target.as_str(),
+                    error = %err,
+                    raw_preview = %preview_raw,
+                    "failed to parse Web Bridge AI offer estimate"
+                );
+            }
+            parsed
+        }
+        BridgeDispatchResult::Offline => {
+            Err("Radar Companion is offline — keeping deterministic estimate.".into())
+        }
+        BridgeDispatchResult::Expired => {
+            Err("Browser bridge request timed out — keeping deterministic estimate.".into())
+        }
+        BridgeDispatchResult::PermissionRequired { provider } => Err(format!(
+            "Grant {} permission in Radar Companion.",
+            provider.display_name()
+        )),
+        BridgeDispatchResult::SelectorFailed { reason, .. }
+        | BridgeDispatchResult::Failed { reason, .. } => Err(reason),
+        BridgeDispatchResult::Injected { .. } | BridgeDispatchResult::Clicked { .. } => {
+            Err("Bridge did not return a completed estimate.".into())
+        }
+    }
 }
 
 /// Resolves the best matching static `DefaultTemplate` from the in-memory list when no engine
@@ -625,14 +665,16 @@ impl AppState {
                     if !cur_ok {
                         return None;
                     }
-                    j.job.agreed_price.filter(|v| v.is_finite() && *v > 0.0).or(
-                        match (j.job.budget_min, j.job.budget_max) {
-                            (Some(a), Some(b)) if a > 0.0 && b >= a => Some((a + b) * 0.5),
-                            (Some(a), None) if a > 0.0 => Some(a),
-                            (None, Some(b)) if b > 0.0 => Some(b),
-                            _ => None,
-                        },
-                    )
+                    j.job
+                        .agreed_price
+                        .filter(|v| v.is_finite() && *v > 0.0)
+                        .or_else(|| {
+                            usd_budget_midpoint(
+                                j.job.budget_min,
+                                j.job.budget_max,
+                                j.job.currency.as_deref(),
+                            )
+                        })
                 })
             });
             samples.push(HistoricalDurationSample {
@@ -667,14 +709,16 @@ impl AppState {
                 .filter(|s| !s.is_empty())
                 .is_none_or(|c| c.eq_ignore_ascii_case("USD"));
             let budget_usd = if cur_ok {
-                j.job.agreed_price.filter(|v| v.is_finite() && *v > 0.0).or(
-                    match (j.job.budget_min, j.job.budget_max) {
-                        (Some(a), Some(b)) if a > 0.0 && b >= a => Some((a + b) * 0.5),
-                        (Some(a), None) if a > 0.0 => Some(a),
-                        (None, Some(b)) if b > 0.0 => Some(b),
-                        _ => None,
-                    },
-                )
+                j.job
+                    .agreed_price
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                    .or_else(|| {
+                        usd_budget_midpoint(
+                            j.job.budget_min,
+                            j.job.budget_max,
+                            j.job.currency.as_deref(),
+                        )
+                    })
             } else {
                 None
             };
@@ -762,14 +806,11 @@ impl AppState {
                 .agreed_price
                 .filter(|v| v.is_finite() && *v > 0.0)
                 .or_else(|| {
-                    let lo = j.job.budget_min.filter(|v| v.is_finite() && *v > 0.0);
-                    let hi = j.job.budget_max.filter(|v| v.is_finite() && *v > 0.0);
-                    match (lo, hi) {
-                        (Some(a), Some(b)) if b >= a => Some((a + b) * 0.5),
-                        (Some(a), None) => Some(a),
-                        (None, Some(b)) => Some(b),
-                        _ => None,
-                    }
+                    usd_budget_midpoint(
+                        j.job.budget_min,
+                        j.job.budget_max,
+                        j.job.currency.as_deref(),
+                    )
                 });
             let Some(price_usd) = price_usd else {
                 continue;
@@ -795,8 +836,6 @@ impl AppState {
         let saved_ai = self.job_estimates.get(&job_id);
         let input = DeliveryEstimateInput {
             pricing: self.prefill_settings,
-            profile_extra_days: None,
-            profile_name: None,
             form_limits: PrefillFormLimits::default(),
             historical_stats: historical_stats.as_ref(),
             saved_ai_estimate: saved_ai,
@@ -804,8 +843,6 @@ impl AppState {
         compute_prefill_numbers_with_estimate(job, &input)
     }
 
-    /// Computes a strictly deterministic offline prefill estimate (ignoring saved AI estimates),
-    /// used by the **Calculate** button in Propose (`#62`).
     pub fn compute_deterministic_prefill_estimate_for_job(
         &self,
         job: &ScrapedJob,
@@ -813,8 +850,6 @@ impl AppState {
         let historical_stats = self.historical_duration_stats_for_job(job);
         let input = DeliveryEstimateInput {
             pricing: self.prefill_settings,
-            profile_extra_days: None,
-            profile_name: None,
             form_limits: PrefillFormLimits::default(),
             historical_stats: historical_stats.as_ref(),
             saved_ai_estimate: None,
@@ -1048,38 +1083,14 @@ impl AppState {
                 let outcome = srv
                     .dispatch_ai_generate_with_launch(&req_id, target, &bridge_prompt, auto_click)
                     .await;
-                let res = match outcome {
-                    BridgeDispatchResult::Completed { output, .. } => {
-                        let parsed =
-                            parse_ai_offer_estimate(&output, job_id, &scraped, form_limits, now);
-                        if let Err(ref err) = parsed {
-                            let preview_raw: String = output.chars().take(240).collect();
-                            tracing::warn!(
-                                target = %target.as_str(),
-                                error = %err,
-                                raw_preview = %preview_raw,
-                                "failed to parse Web Bridge AI offer estimate"
-                            );
-                        }
-                        parsed
-                    }
-                    BridgeDispatchResult::Offline => {
-                        Err("Radar Companion is offline — keeping deterministic estimate.".into())
-                    }
-                    BridgeDispatchResult::Expired => Err(
-                        "Browser bridge request timed out — keeping deterministic estimate.".into(),
-                    ),
-                    BridgeDispatchResult::PermissionRequired { provider } => Err(format!(
-                        "Grant {} permission in Radar Companion.",
-                        provider.display_name()
-                    )),
-                    BridgeDispatchResult::SelectorFailed { reason, .. }
-                    | BridgeDispatchResult::Failed { reason, .. } => Err(reason),
-                    BridgeDispatchResult::Injected { .. }
-                    | BridgeDispatchResult::Clicked { .. } => {
-                        Err("Bridge did not return a completed estimate.".into())
-                    }
-                };
+                let res = map_offer_estimate_bridge_outcome(
+                    outcome,
+                    target,
+                    job_id,
+                    &scraped,
+                    form_limits,
+                    now,
+                );
                 *slot.lock().expect("offer estimate result mutex") =
                     Some(OfferEstimateAsyncResult {
                         job_id,
@@ -1095,26 +1106,14 @@ impl AppState {
         if let Some(port) = self.bridge_dispatch.clone() {
             let outcome =
                 port.dispatch_ai_generate(&req_id, target, &prompt.bridge_text, auto_click);
-            let res = match outcome {
-                BridgeDispatchResult::Completed { output, .. } => {
-                    parse_ai_offer_estimate(&output, job_id, &job.job, form_limits, now)
-                }
-                BridgeDispatchResult::Offline => {
-                    Err("Radar Companion is offline — keeping deterministic estimate.".into())
-                }
-                BridgeDispatchResult::Expired => {
-                    Err("Browser bridge request timed out — keeping deterministic estimate.".into())
-                }
-                BridgeDispatchResult::PermissionRequired { provider } => Err(format!(
-                    "Grant {} permission in Radar Companion.",
-                    provider.display_name()
-                )),
-                BridgeDispatchResult::SelectorFailed { reason, .. }
-                | BridgeDispatchResult::Failed { reason, .. } => Err(reason),
-                BridgeDispatchResult::Injected { .. } | BridgeDispatchResult::Clicked { .. } => {
-                    Err("Bridge did not return a completed estimate.".into())
-                }
-            };
+            let res = map_offer_estimate_bridge_outcome(
+                outcome,
+                target,
+                job_id,
+                &job.job,
+                form_limits,
+                now,
+            );
             self.apply_offer_estimate_result(job_id, res);
             return;
         }
@@ -1260,8 +1259,6 @@ impl AppState {
         let saved_ai_estimate = self.job_estimates.get(&job.id);
         let estimate_input = DeliveryEstimateInput {
             pricing: self.prefill_settings,
-            profile_extra_days: None,
-            profile_name: None,
             form_limits: PrefillFormLimits::default(),
             historical_stats: historical_stats.as_ref(),
             saved_ai_estimate,

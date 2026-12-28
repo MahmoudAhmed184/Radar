@@ -340,8 +340,6 @@ pub fn handle_notification_prefill(
     let saved_ai_estimate = deps.store.get_job_estimate(job.id).ok().flatten();
     let estimate_input = DeliveryEstimateInput {
         pricing,
-        profile_extra_days: None,
-        profile_name: None,
         form_limits: PrefillFormLimits::default(),
         historical_stats: historical_stats.as_ref(),
         saved_ai_estimate: saved_ai_estimate.as_ref(),

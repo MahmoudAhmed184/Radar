@@ -1,6 +1,6 @@
 use crate::bridge_protocol::AutofillProposalPayload;
 use crate::filter::{map_job_categories, normalize_category};
-use crate::gemini::{GeminiDecisionQuestion, GeminiDecisionRequest, GeminiDecisionResponse};
+use crate::gemini::{GeminiDecisionChoice, GeminiDecisionRequest, GeminiDecisionResponse};
 use crate::model::{JobCategory, Platform, ProjectType, ScrapedJob, format_utc_secs};
 use crate::proposal::{GEMINI_TIMEOUT_SECS, sanitize_untrusted_text, wrap_untrusted_field};
 use chrono::{DateTime, Duration, Utc};
@@ -133,6 +133,27 @@ pub enum BudgetBand {
     Usd2500Plus,
 }
 
+/// Returns the representative USD midpoint for a budget range, or `None` if non-USD or invalid.
+pub fn usd_budget_midpoint(
+    min_v: Option<f64>,
+    max_v: Option<f64>,
+    currency: Option<&str>,
+) -> Option<f64> {
+    let cur = currency.map(str::trim).filter(|s| !s.is_empty())?;
+    if !cur.eq_ignore_ascii_case("USD") {
+        return None;
+    }
+    let lo = min_v.filter(|v| v.is_finite() && *v > 0.0);
+    let hi = max_v.filter(|v| v.is_finite() && *v > 0.0);
+    match (lo, hi) {
+        (Some(a), Some(b)) if b >= a => Some((a + b) * 0.5),
+        (Some(_), Some(_)) => None,
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
+}
+
 impl BudgetBand {
     pub fn from_usd(amount: f64) -> Option<Self> {
         if !amount.is_finite() || amount <= 0.0 {
@@ -155,34 +176,9 @@ impl BudgetBand {
         })
     }
 
-    /// Derives the representative USD budget band for a scraped job using its midpoint USD budget.
     pub fn for_job(job: &ScrapedJob) -> Option<Self> {
-        let cur = job.currency.as_deref().map(str::trim)?;
-        if !cur.eq_ignore_ascii_case("USD") {
-            return None;
-        }
-        let lo = job.budget_min.filter(|v| v.is_finite() && *v > 0.0);
-        let hi = job.budget_max.filter(|v| v.is_finite() && *v > 0.0);
-        let rep = match (lo, hi) {
-            (Some(a), Some(b)) if b >= a => (a + b) * 0.5,
-            (Some(_), Some(_)) => return None,
-            (Some(a), None) => a,
-            (None, Some(b)) => b,
-            (None, None) => return None,
-        };
-        Self::from_usd(rep)
-    }
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            BudgetBand::Under50 => "under_50",
-            BudgetBand::Usd50To99 => "50_99",
-            BudgetBand::Usd100To249 => "100_249",
-            BudgetBand::Usd250To499 => "250_499",
-            BudgetBand::Usd500To999 => "500_999",
-            BudgetBand::Usd1000To2499 => "1000_2499",
-            BudgetBand::Usd2500Plus => "2500_plus",
-        }
+        usd_budget_midpoint(job.budget_min, job.budget_max, job.currency.as_deref())
+            .and_then(Self::from_usd)
     }
 
     pub fn display_label(self) -> &'static str {
@@ -279,15 +275,6 @@ pub enum DeliveryEstimateSource {
 }
 
 impl DeliveryEstimateSource {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            DeliveryEstimateSource::ParsedDuration => "parsed_duration",
-            DeliveryEstimateSource::HistoricalMedian => "historical_median",
-            DeliveryEstimateSource::AiEstimate => "ai_estimate",
-            DeliveryEstimateSource::Blank => "blank",
-        }
-    }
-
     pub fn display_label(self) -> &'static str {
         match self {
             DeliveryEstimateSource::ParsedDuration => "Parsed + buffer",
@@ -373,8 +360,6 @@ pub struct DeliveryDaysEstimate {
     pub confidence_score: Option<u8>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skip_reason: Option<DurationSkipReason>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sample_count: Option<usize>,
     #[serde(default)]
     pub clamped: bool,
 }
@@ -470,7 +455,6 @@ impl JobOfferEstimate {
     }
 }
 
-/// Provenance of a computed bid amount (`#62`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BidEstimateSource {
@@ -480,17 +464,6 @@ pub enum BidEstimateSource {
     Blank,
 }
 
-impl BidEstimateSource {
-    pub fn display_label(self) -> &'static str {
-        match self {
-            BidEstimateSource::ScrapedBudget => "Listed budget",
-            BidEstimateSource::AiEstimate => "AI estimate",
-            BidEstimateSource::Blank => "Blank",
-        }
-    }
-}
-
-/// Combined structured prefill estimate covering both bid and delivery days (`#62`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PrefillEstimate {
     pub numbers: PrefillNumbers,
@@ -499,29 +472,12 @@ pub struct PrefillEstimate {
     pub delivery: DeliveryDaysEstimate,
 }
 
-/// Inputs to the deterministic + saved-AI prefill estimator (`#62`).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct DeliveryEstimateInput<'a> {
     pub pricing: PrefillPricingConfig,
-    /// Optional per-profile `extra_days` override resolved from `#63` (falls back to `pricing.extra_days`).
-    pub profile_extra_days: Option<u16>,
-    /// Optional supplying Filter Profile name for rationale provenance.
-    pub profile_name: Option<&'a str>,
     pub form_limits: PrefillFormLimits,
     pub historical_stats: Option<&'a HistoricalDurationStats>,
-    /// Optional persisted on-demand AI estimate saved on this job (`job_estimates`).
     pub saved_ai_estimate: Option<&'a JobOfferEstimate>,
-}
-
-/// Resolves effective extra delivery days: uses `#63`'s per-profile override when present,
-/// otherwise falls back to global `prefill_settings.extra_days`, clamped to `0..=90`.
-pub fn resolve_effective_extra_days(
-    profile_extra_days: Option<u16>,
-    pricing: PrefillPricingConfig,
-) -> u16 {
-    profile_extra_days
-        .unwrap_or(pricing.extra_days)
-        .min(EXTRA_DAYS_MAX)
 }
 
 /// Clamps a positive delivery-day count against live `PrefillFormLimits` (or verified platform
@@ -773,7 +729,6 @@ pub fn estimate_delivery_days(
             confidence: None,
             confidence_score: None,
             skip_reason: Some(DurationSkipReason::RecurringContract),
-            sample_count: None,
             clamped: false,
         };
     }
@@ -788,7 +743,6 @@ pub fn estimate_delivery_days(
             confidence: None,
             confidence_score: None,
             skip_reason: Some(DurationSkipReason::InvalidFormDurationRange),
-            sample_count: None,
             clamped: false,
         };
     }
@@ -805,7 +759,6 @@ pub fn estimate_delivery_days(
                 confidence: None,
                 confidence_score: None,
                 skip_reason: Some(DurationSkipReason::InvalidFormDurationRange),
-                sample_count: None,
                 clamped: false,
             };
         };
@@ -820,13 +773,12 @@ pub fn estimate_delivery_days(
             confidence: Some(ai.confidence),
             confidence_score: ai.confidence_score,
             skip_reason: None,
-            sample_count: None,
             clamped,
         };
     }
 
     if let Some(base_days) = job.duration_days.filter(|d| *d > 0) {
-        let extra = resolve_effective_extra_days(input.profile_extra_days, input.pricing);
+        let extra = input.pricing.clamped().extra_days;
         let raw = base_days.saturating_add(u32::from(extra));
         let Ok((days, clamped)) = clamp_delivery_days(raw, job.platform, input.form_limits) else {
             return DeliveryDaysEstimate {
@@ -836,20 +788,12 @@ pub fn estimate_delivery_days(
                 confidence: None,
                 confidence_score: None,
                 skip_reason: Some(DurationSkipReason::InvalidFormDurationRange),
-                sample_count: None,
                 clamped: false,
             };
         };
         let mut rationale = if extra == 0 {
             format!(
                 "Parsed project duration ({base_days} {}).",
-                if base_days == 1 { "day" } else { "days" }
-            )
-        } else if let Some(profile_name) =
-            input.profile_name.map(str::trim).filter(|s| !s.is_empty())
-        {
-            format!(
-                "Parsed {base_days} {} + {extra} extra (profile \"{profile_name}\").",
                 if base_days == 1 { "day" } else { "days" }
             )
         } else {
@@ -859,7 +803,7 @@ pub fn estimate_delivery_days(
             )
         };
         if clamped {
-            rationale.pop(); // remove trailing '.'
+            rationale.pop();
             rationale.push_str(&format_clamp_suffix(job.platform, input.form_limits, days));
             rationale.push('.');
         }
@@ -870,7 +814,6 @@ pub fn estimate_delivery_days(
             confidence: Some(DeliveryEstimateConfidence::High),
             confidence_score: None,
             skip_reason: None,
-            sample_count: None,
             clamped,
         };
     }
@@ -889,7 +832,6 @@ pub fn estimate_delivery_days(
                 confidence: None,
                 confidence_score: None,
                 skip_reason: Some(DurationSkipReason::InvalidFormDurationRange),
-                sample_count: None,
                 clamped: false,
             };
         };
@@ -924,7 +866,6 @@ pub fn estimate_delivery_days(
             confidence: Some(confidence),
             confidence_score: None,
             skip_reason: None,
-            sample_count: Some(stats.sample_count),
             clamped,
         };
     }
@@ -938,7 +879,6 @@ pub fn estimate_delivery_days(
         confidence: None,
         confidence_score: None,
         skip_reason: Some(DurationSkipReason::MissingDuration),
-        sample_count: None,
         clamped: false,
     }
 }
@@ -1241,7 +1181,7 @@ pub fn build_offer_estimate_decision_request(
     }
     questions.insert(
         "budget_band_usd".to_string(),
-        GeminiDecisionQuestion::Choice {
+        GeminiDecisionChoice {
             instructions: format!(
                 "Select the realistic MENA freelance platform USD budget range for this {} job (regional MENA rates, not US/EU).",
                 job.platform.display_name()
@@ -1268,7 +1208,7 @@ pub fn build_offer_estimate_decision_request(
         }
         questions.insert(
             "delivery_bucket".to_string(),
-            GeminiDecisionQuestion::Choice {
+            GeminiDecisionChoice {
                 instructions: format!(
                     "Select the most realistic calendar delivery timeline in days for an Arab freelance marketplace developer on {}.",
                     job.platform.display_name()
@@ -1787,8 +1727,6 @@ pub fn compute_prefill_numbers(
 ) -> PrefillNumbers {
     let input = DeliveryEstimateInput {
         pricing: cfg,
-        profile_extra_days: None,
-        profile_name: None,
         form_limits,
         historical_stats: None,
         saved_ai_estimate: None,
@@ -2147,8 +2085,6 @@ impl PrefillRequest {
     ) -> Result<Self, PrefillError> {
         let input = DeliveryEstimateInput {
             pricing,
-            profile_extra_days: None,
-            profile_name: None,
             form_limits,
             historical_stats: None,
             saved_ai_estimate: None,
@@ -2867,61 +2803,6 @@ mod tests {
     }
 
     #[test]
-    fn per_profile_extra_days_override_beats_global_and_clamps_to_max() {
-        let mut job = sample_job(
-            Platform::Mostaql,
-            "https://mostaql.com/project/9",
-            Some(300.0),
-        );
-        job.duration_days = Some(10);
-
-        // Profile override of 5 beats global extra_days=2 and records profile provenance.
-        let est = estimate_delivery_days(
-            &job,
-            &DeliveryEstimateInput {
-                pricing: PrefillPricingConfig {
-                    price_position_pct: 50,
-                    extra_days: 2,
-                },
-                profile_extra_days: Some(5),
-                profile_name: Some("Rust Desktop"),
-                ..Default::default()
-            },
-        );
-        assert_eq!(est.days, Some(15));
-        assert_eq!(est.source, DeliveryEstimateSource::ParsedDuration);
-        assert!(est.rationale.contains("Rust Desktop"));
-        assert!(est.rationale.contains("+ 5 extra"));
-
-        // Profile override of 0 beats non-zero global extra_days=7.
-        let zero_est = estimate_delivery_days(
-            &job,
-            &DeliveryEstimateInput {
-                pricing: PrefillPricingConfig {
-                    price_position_pct: 50,
-                    extra_days: 7,
-                },
-                profile_extra_days: Some(0),
-                profile_name: Some("Quick Fixes"),
-                ..Default::default()
-            },
-        );
-        assert_eq!(zero_est.days, Some(10));
-
-        // Excessive profile override clamps to EXTRA_DAYS_MAX (90).
-        assert_eq!(
-            resolve_effective_extra_days(
-                Some(250),
-                PrefillPricingConfig {
-                    price_position_pct: 0,
-                    extra_days: 3
-                }
-            ),
-            EXTRA_DAYS_MAX
-        );
-    }
-
-    #[test]
     fn historical_median_matches_category_and_budget_band_and_enforces_min_threshold() {
         // Target job: missing duration, Programming & Dev (Arabic), midpoint $300 -> $250-$499 band.
         let mut job = sample_job(
@@ -3015,7 +2896,6 @@ mod tests {
         assert_eq!(est3.days, Some(14));
         assert_eq!(est3.source, DeliveryEstimateSource::HistoricalMedian);
         assert_eq!(est3.confidence, Some(DeliveryEstimateConfidence::Medium));
-        assert_eq!(est3.sample_count, Some(3));
         assert!(est3.rationale.contains("2 won proposals"));
         assert!(est3.rationale.contains("1 completed Kafiil"));
         assert!(est3.rationale.contains("$250–$499"));
@@ -3284,23 +3164,16 @@ mod tests {
         assert!(dreq.questions.contains_key("budget_band_usd"));
         assert!(dreq.questions.contains_key("delivery_bucket"));
         // Mostaql floor ($25) filters out $5-$15 and $15-$25 buckets.
-        if let GeminiDecisionQuestion::Choice { criteria, .. } = &dreq.questions["budget_band_usd"]
-        {
-            assert!(!criteria.contains_key("usd_5_15"));
-            assert!(criteria.contains_key("usd_25_50"));
-        } else {
-            panic!("expected choice question");
-        }
+        let criteria = &dreq.questions["budget_band_usd"].criteria;
+        assert!(!criteria.contains_key("usd_5_15"));
+        assert!(criteria.contains_key("usd_25_50"));
 
         let dresp = crate::gemini::GeminiDecisionResponse {
             answers: BTreeMap::from([
                 (
                     "budget_band_usd".into(),
                     crate::gemini::GeminiDecisionAnswer {
-                        question_type: "choice".into(),
                         choice: Some("usd_25_50".into()),
-                        noul: None,
-                        score: None,
                         confidence: 0.62,
                         probabilities: BTreeMap::from([
                             ("usd_25_50".into(), 0.62),
@@ -3312,10 +3185,7 @@ mod tests {
                 (
                     "delivery_bucket".into(),
                     crate::gemini::GeminiDecisionAnswer {
-                        question_type: "choice".into(),
                         choice: Some("d3_5".into()),
-                        noul: None,
-                        score: None,
                         confidence: 0.78,
                         probabilities: BTreeMap::from([
                             ("d1_2".into(), 0.10),
@@ -3325,10 +3195,6 @@ mod tests {
                     },
                 ),
             ]),
-            usage: crate::gemini::GeminiDecisionUsage {
-                total_input_tokens: 420,
-                total_output_tokens: 0,
-            },
         };
         let est =
             parse_decision_offer_estimate(&dresp, 77, &job, PrefillFormLimits::default(), now)

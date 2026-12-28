@@ -156,7 +156,6 @@ impl GeminiRequest {
 pub struct GeminiResponse {
     pub output: String,
     pub finish_reason: Option<String>,
-    pub web_search_queries: Vec<String>,
 }
 
 /// Builds the Gemini `generateContent` endpoint URL for the given model ID and optional custom base URL.
@@ -376,24 +375,9 @@ pub fn parse_gemini_response(body: &str) -> Result<GeminiResponse, GeminiError> 
         ));
     }
 
-    let web_search_queries: Vec<String> = first
-        .get("groundingMetadata")
-        .and_then(|gm| gm.get("webSearchQueries"))
-        .and_then(|arr| arr.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToOwned::to_owned)
-                .collect()
-        })
-        .unwrap_or_default();
-
     Ok(GeminiResponse {
         output,
         finish_reason,
-        web_search_queries,
     })
 }
 
@@ -470,58 +454,38 @@ pub async fn test_gemini_connection_with_base(
     Err(classify_http_error(resp.status, &resp.body))
 }
 
-// --- Gemini Decisions API (`POST /v1beta/decisions`, 0 output tokens, calibrated probabilities) ---
+// --- Gemini Decisions API (`POST /v1beta/decisions`) ---
 
-/// Single typed question evaluated by the Gemini Decisions API (`POST /v1beta/decisions`).
+/// Choice question evaluated by the Gemini Decisions API (`POST /v1beta/decisions`).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum GeminiDecisionQuestion {
-    Choice {
-        instructions: String,
-        criteria: std::collections::BTreeMap<String, String>,
-    },
-    Noul {
-        instructions: String,
-    },
-    Score {
-        instructions: String,
-        levels: Vec<String>,
-    },
+pub struct GeminiDecisionChoice {
+    pub instructions: String,
+    pub criteria: std::collections::BTreeMap<String, String>,
 }
 
-/// Request payload for the Gemini Decisions API (`POST /v1beta/decisions`).
+/// Request payload for `POST /v1beta/decisions`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GeminiDecisionRequest {
     pub api_key: String,
     pub model_id: String,
     pub base_url: Option<String>,
     pub input: String,
-    pub questions: std::collections::BTreeMap<String, GeminiDecisionQuestion>,
+    pub questions: std::collections::BTreeMap<String, GeminiDecisionChoice>,
     pub timeout: Duration,
 }
 
-/// Parsed answer for a single question returned by `POST /v1beta/decisions`.
+/// Parsed choice answer returned by `POST /v1beta/decisions`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct GeminiDecisionAnswer {
-    pub question_type: String,
     pub choice: Option<String>,
-    pub noul: Option<f64>,
-    pub score: Option<f64>,
     pub confidence: f64,
     pub probabilities: std::collections::BTreeMap<String, f64>,
-}
-
-/// Usage metadata returned by `POST /v1beta/decisions`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct GeminiDecisionUsage {
-    pub total_input_tokens: u32,
-    pub total_output_tokens: u32,
 }
 
 /// Parsed response from `POST /v1beta/decisions`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct GeminiDecisionResponse {
     pub answers: std::collections::BTreeMap<String, GeminiDecisionAnswer>,
-    pub usage: GeminiDecisionUsage,
 }
 
 /// Builds the Gemini Decisions API endpoint URL (`{base}/v1beta/decisions`).
@@ -531,35 +495,20 @@ pub fn gemini_decisions_endpoint_url_with_base(base_url: Option<&str>) -> String
     format!("{base}/v1beta/decisions")
 }
 
-/// Serializes a [`GeminiDecisionRequest`] into the official `POST /v1beta/decisions` JSON body.
+/// Serializes a [`GeminiDecisionRequest`] into the `POST /v1beta/decisions` JSON body.
 pub fn build_gemini_decision_body(req: &GeminiDecisionRequest) -> serde_json::Value {
     let model = req.model_id.trim();
     let model = model.strip_prefix("models/").unwrap_or(model);
     let mut questions_obj = serde_json::Map::new();
     for (key, q) in &req.questions {
-        let q_val = match q {
-            GeminiDecisionQuestion::Choice {
-                instructions,
-                criteria,
-            } => serde_json::json!({
+        questions_obj.insert(
+            key.clone(),
+            serde_json::json!({
                 "type": "choice",
-                "instructions": instructions,
-                "criteria": criteria,
+                "instructions": q.instructions,
+                "criteria": q.criteria,
             }),
-            GeminiDecisionQuestion::Noul { instructions } => serde_json::json!({
-                "type": "noul",
-                "instructions": instructions,
-            }),
-            GeminiDecisionQuestion::Score {
-                instructions,
-                levels,
-            } => serde_json::json!({
-                "type": "score",
-                "instructions": instructions,
-                "levels": levels,
-            }),
-        };
-        questions_obj.insert(key.clone(), q_val);
+        );
     }
     serde_json::json!({
         "model": model,
@@ -589,17 +538,10 @@ pub fn parse_gemini_decision_response(body: &str) -> Result<GeminiDecisionRespon
 
     let mut answers = std::collections::BTreeMap::new();
     for (q_key, ans_val) in answers_obj {
-        let question_type = ans_val
-            .get("type")
-            .and_then(|v| v.as_str())
-            .unwrap_or("choice")
-            .to_string();
         let choice = ans_val
             .get("choice")
             .and_then(|v| v.as_str())
             .map(ToOwned::to_owned);
-        let noul = ans_val.get("noul").and_then(|v| v.as_f64());
-        let score = ans_val.get("score").and_then(|v| v.as_f64());
         let confidence = ans_val
             .get("confidence")
             .and_then(|v| v.as_f64())
@@ -617,10 +559,7 @@ pub fn parse_gemini_decision_response(body: &str) -> Result<GeminiDecisionRespon
         answers.insert(
             q_key.clone(),
             GeminiDecisionAnswer {
-                question_type,
                 choice,
-                noul,
-                score,
                 confidence,
                 probabilities,
             },
@@ -636,21 +575,7 @@ pub fn parse_gemini_decision_response(body: &str) -> Result<GeminiDecisionRespon
         ));
     }
 
-    let usage_obj = payload.get("usage");
-    let usage = GeminiDecisionUsage {
-        total_input_tokens: usage_obj
-            .and_then(|u| u.get("total_input_tokens"))
-            .and_then(|v| v.as_u64())
-            .and_then(|v| u32::try_from(v).ok())
-            .unwrap_or(0),
-        total_output_tokens: usage_obj
-            .and_then(|u| u.get("total_output_tokens"))
-            .and_then(|v| v.as_u64())
-            .and_then(|v| u32::try_from(v).ok())
-            .unwrap_or(0),
-    };
-
-    Ok(GeminiDecisionResponse { answers, usage })
+    Ok(GeminiDecisionResponse { answers })
 }
 
 /// Executes a single Gemini Decisions API call (`POST /v1beta/decisions`) with zero retries.
@@ -900,16 +825,6 @@ mod tests {
         let body = build_gemini_body(&req);
         assert_eq!(body["tools"], serde_json::json!([{ "google_search": {} }]));
 
-        let search_resp = parse_gemini_response(
-            r#"{"candidates":[{"finishReason":"STOP","content":{"parts":[{"text":"{\"bid_min_usd\":50}"}]},"groundingMetadata":{"webSearchQueries":["mostaql flutter app price"]}}]}"#,
-        )
-        .unwrap();
-        assert_eq!(
-            search_resp.web_search_queries,
-            vec!["mostaql flutter app price".to_string()]
-        );
-
-        // Gemini Decisions API POST /v1beta/decisions
         let transport = RecordingTransport::with_http(
             200,
             r#"{
@@ -920,14 +835,13 @@ mod tests {
                         "confidence": 0.76,
                         "probabilities": { "d1_2": 0.11, "d3_5": 0.76, "d6_10": 0.13 }
                     }
-                },
-                "usage": { "total_input_tokens": 210, "total_output_tokens": 0 }
+                }
             }"#,
         );
         let mut questions = std::collections::BTreeMap::new();
         questions.insert(
             "delivery_bucket".to_string(),
-            GeminiDecisionQuestion::Choice {
+            GeminiDecisionChoice {
                 instructions: "Select timeline".into(),
                 criteria: std::collections::BTreeMap::from([
                     ("d1_2".into(), "1-2 days".into()),
@@ -952,8 +866,6 @@ mod tests {
         let sent_json: serde_json::Value =
             serde_json::from_str(captured.body.as_deref().unwrap()).unwrap();
         assert_eq!(sent_json["model"], "gemini-decision-2");
-        assert_eq!(dresp.usage.total_output_tokens, 0);
-        assert_eq!(dresp.usage.total_input_tokens, 210);
         let ans = &dresp.answers["delivery_bucket"];
         assert_eq!(ans.choice.as_deref(), Some("d3_5"));
         assert!((ans.confidence - 0.76).abs() < 1e-6);
