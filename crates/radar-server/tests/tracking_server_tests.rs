@@ -2,15 +2,18 @@ use chrono::{DateTime, Duration, Utc};
 use eventsource_stream::Eventsource;
 use futures_util::StreamExt;
 use radar_core::{
-    BoxFuture, ClientMetrics, Clock, CursorExpiredPayload, HttpRequest, HttpResponse,
-    HttpTransport, MetricValue, Platform, ProjectStatus, ScrapedJob, TRACKED_ACTIVE_HARD_CAP,
-    TrackedCheckResponse, TrackedEventsResponse, TrackedJob, TrackedListResponse, TransportError,
-    UpsertTrackedRequest,
+    BoxFuture, ClientMetrics, Clock, CursorExpiredPayload, HealthStatus, HttpRequest, HttpResponse,
+    HttpTransport, MetricValue, Platform, ProjectStatus, ScrapedJob, ServerEvent,
+    TRACKED_ACTIVE_HARD_CAP, TrackedCheckResponse, TrackedEventsResponse, TrackedJob,
+    TrackedListResponse, TransportError, UpsertTrackedRequest,
 };
 use radar_server::{AppState, build_router};
 use radar_storage::ServerStore;
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicUsize, Ordering},
+};
 use tempfile::tempdir;
 use tokio::net::TcpListener;
 
@@ -356,4 +359,148 @@ async fn check_tracked_now_allowed_while_global_paused_and_rejects_disabled_plat
     assert_eq!(disabled_resp.status().as_u16(), 409);
 
     srv.abort();
+}
+
+struct PlatformAwareTransport {
+    mostaql_hits: AtomicUsize,
+    khamsat_hits: AtomicUsize,
+}
+
+impl PlatformAwareTransport {
+    fn new() -> Self {
+        Self {
+            mostaql_hits: AtomicUsize::new(0),
+            khamsat_hits: AtomicUsize::new(0),
+        }
+    }
+}
+
+impl HttpTransport for PlatformAwareTransport {
+    fn get(&self, req: HttpRequest) -> BoxFuture<'_, Result<HttpResponse, TransportError>> {
+        let url = req.url;
+        if url.contains("mostaql.com") {
+            self.mostaql_hits.fetch_add(1, Ordering::SeqCst);
+            let mut headers = BTreeMap::new();
+            headers.insert("retry-after".to_string(), "120".to_string());
+            Box::pin(async move {
+                Ok(HttpResponse {
+                    status: 429,
+                    url,
+                    headers,
+                    body: "rate limited".to_string(),
+                })
+            })
+        } else {
+            self.khamsat_hits.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move {
+                Ok(HttpResponse {
+                    status: 200,
+                    url,
+                    headers: BTreeMap::new(),
+                    body: r#"
+                        <html><body>
+                        <section class="topic-main">
+                            <article class="replace_urls"><p>Khamsat request detail body</p></article>
+                        </section>
+                        </body></html>
+                    "#
+                    .to_string(),
+                })
+            })
+        }
+    }
+}
+
+#[tokio::test]
+async fn tracking_pass_halts_remaining_watches_for_blocked_platform_in_same_pass() {
+    let dir = tempdir().unwrap();
+    let store = ServerStore::open(dir.path().join("server_backoff.db")).unwrap();
+    // 10:00 UTC = 13:00 Cairo (DST in June, inside default 09:00-21:00 Cairo window).
+    let now = DateTime::parse_from_rfc3339("2026-06-01T10:00:00Z")
+        .unwrap()
+        .with_timezone(&Utc);
+    let clock = Arc::new(ManualClock::new(now));
+    let transport = Arc::new(PlatformAwareTransport::new());
+    let state = Arc::new(AppState::new(
+        store.clone(),
+        transport.clone(),
+        clock.clone(),
+    ));
+    let mut events_rx = state.events_tx.subscribe();
+
+    // Seed 5 due Mostaql watches + 1 due Khamsat watch so all 6 are returned in the same pass.
+    for i in 1..=5 {
+        let job = sample_job(&format!("m{i}"), now);
+        store.insert_job_if_unseen(&job).unwrap();
+        store
+            .upsert_tracked(
+                Platform::Mostaql,
+                &job.external_id,
+                &UpsertTrackedRequest {
+                    client_updated_at: now,
+                    ..UpsertTrackedRequest::default()
+                },
+                now,
+            )
+            .unwrap();
+    }
+    let mut khamsat_job = sample_job("k1", now);
+    khamsat_job.platform = Platform::Khamsat;
+    khamsat_job.url = "https://khamsat.com/community/requests/k1".into();
+    store.insert_job_if_unseen(&khamsat_job).unwrap();
+    store
+        .upsert_tracked(
+            Platform::Khamsat,
+            "k1",
+            &UpsertTrackedRequest {
+                client_updated_at: now,
+                ..UpsertTrackedRequest::default()
+            },
+            now,
+        )
+        .unwrap();
+
+    let config = store.get_config().unwrap();
+    let polled = state
+        .run_tracking_pass_with_config(&config, now)
+        .await
+        .unwrap();
+
+    // Exactly 1 Mostaql watch was attempted (then blocked -> halting the remaining 4 Mostaql watches),
+    // while the 1 Khamsat watch on a different platform still polled cleanly.
+    assert_eq!(polled, 2);
+    assert_eq!(
+        transport.mostaql_hits.load(Ordering::SeqCst),
+        1,
+        "remaining Mostaql watches in the same pass must skip immediately after first block"
+    );
+    assert_eq!(
+        transport.khamsat_hits.load(Ordering::SeqCst),
+        1,
+        "other platforms must not be halted by Mostaql backoff"
+    );
+
+    let health = store.get_platform_health(Platform::Mostaql).unwrap();
+    assert_eq!(health.consecutive_http_failures, 1);
+    assert_eq!(health.last_http_status, Some(429));
+    assert_eq!(health.status, HealthStatus::Backoff);
+    assert_eq!(health.backoff_until, Some(now + Duration::seconds(120)));
+
+    // Verify no false 3-strike warning was broadcast during the pass.
+    while let Ok(ev) = events_rx.try_recv() {
+        if let ServerEvent::Health { warning, .. } = ev {
+            assert!(
+                warning.is_none(),
+                "single blocked pass must not escalate to 3-strike warning: {warning:?}"
+            );
+        }
+    }
+
+    // Immediate subsequent pass while backoff_until is active makes zero Mostaql calls.
+    let polled_again = state
+        .run_tracking_pass_with_config(&config, now + Duration::seconds(30))
+        .await
+        .unwrap();
+    assert_eq!(polled_again, 0);
+    assert_eq!(transport.mostaql_hits.load(Ordering::SeqCst), 1);
 }

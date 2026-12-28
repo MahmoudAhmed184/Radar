@@ -290,7 +290,7 @@ impl AppState {
         &self,
         tracked: &TrackedJob,
         priority: MoliPriority,
-    ) -> Result<TrackedCheckResponse, String> {
+    ) -> Result<TrackedPollResult, String> {
         let now = self.clock.now_utc();
         let existing_job = self
             .store
@@ -327,9 +327,12 @@ impl AppState {
                 tracked: Box::new(stopped.clone()),
                 event: stored_ev.clone().map(Box::new),
             });
-            return Ok(TrackedCheckResponse {
-                tracked: stopped,
-                event: stored_ev,
+            return Ok(TrackedPollResult {
+                response: TrackedCheckResponse {
+                    tracked: stopped,
+                    event: stored_ev,
+                },
+                blocked: false,
             });
         }
 
@@ -337,6 +340,7 @@ impl AppState {
         let outcome = engine
             .fetch_tracked_detail(tracked.platform, &existing_job.job.url, priority)
             .await;
+        let blocked = matches!(outcome, TrackingFetchOutcome::Blocked { .. });
 
         if let TrackingFetchOutcome::Blocked {
             http_status,
@@ -400,14 +404,17 @@ impl AppState {
             event: stored_ev.clone().map(Box::new),
         });
 
-        Ok(TrackedCheckResponse {
-            tracked: transition.updated,
-            event: stored_ev,
+        Ok(TrackedPollResult {
+            response: TrackedCheckResponse {
+                tracked: transition.updated,
+                event: stored_ev,
+            },
+            blocked,
         })
     }
 
     /// Runs one pass of the background tracking poll loop for due watches on server-enabled platforms.
-    async fn run_tracking_pass_with_config(
+    pub async fn run_tracking_pass_with_config(
         &self,
         config: &ServerConfig,
         now: chrono::DateTime<Utc>,
@@ -428,9 +435,9 @@ impl AppState {
             if !config.is_platform_enabled(tracked.platform) {
                 continue;
             }
+            let p_idx = platform_idx(tracked.platform);
             // Cache backoff check per platform for this pass instead of querying SQLite per watch.
-            let slot = &mut backoff_cache[platform_idx(tracked.platform)];
-            let backed_off = *slot.get_or_insert_with(|| {
+            let backed_off = *backoff_cache[p_idx].get_or_insert_with(|| {
                 self.store
                     .get_platform_health(tracked.platform)
                     .ok()
@@ -440,21 +447,34 @@ impl AppState {
             if backed_off {
                 continue;
             }
-            if let Err(err) = self
+            match self
                 .poll_tracked_job(&tracked, MoliPriority::BackgroundTrack)
                 .await
             {
-                warn!(
-                    platform = %tracked.platform,
-                    external_id = %tracked.external_id,
-                    error = %err,
-                    "tracked project poll error"
-                );
+                Ok(result) => {
+                    if result.blocked {
+                        backoff_cache[p_idx] = Some(true);
+                    }
+                }
+                Err(err) => {
+                    backoff_cache[p_idx] = None;
+                    warn!(
+                        platform = %tracked.platform,
+                        external_id = %tracked.external_id,
+                        error = %err,
+                        "tracked project poll error"
+                    );
+                }
             }
             polled += 1;
         }
         Ok(polled)
     }
+}
+
+struct TrackedPollResult {
+    response: TrackedCheckResponse,
+    blocked: bool,
 }
 
 struct CapturingServerStore<'a> {
@@ -1008,7 +1028,7 @@ async fn post_check_tracked(
         .poll_tracked_job(&tracked, MoliPriority::CheckNow)
         .await
     {
-        Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
+        Ok(result) => (StatusCode::OK, Json(result.response)).into_response(),
         Err(err) => api_error(StatusCode::BAD_GATEWAY, err),
     }
 }
