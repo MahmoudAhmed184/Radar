@@ -240,6 +240,7 @@ impl AppState {
         let coverage_cfg = CoverageCheckConfig {
             configured_poll_interval: Duration::from_secs(45),
             check_outage_gap: !skip_outage,
+            sleep_span_secs: 0,
         };
 
         // Capture inserted `ServerJob` rows directly during scraping so we broadcast their exact

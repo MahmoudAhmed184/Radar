@@ -28,13 +28,16 @@ pub fn coverage_gap_threshold_secs(configured_poll_interval: Duration) -> u64 {
         .max(DEFAULT_COVERAGE_GAP_MIN_SECS)
 }
 
-/// Per-poll configuration controlling coverage-gap detection (#27).
+/// Per-poll configuration controlling coverage-gap detection (#27, #77).
 #[derive(Debug, Clone, Copy)]
 pub struct CoverageCheckConfig {
     pub configured_poll_interval: Duration,
     /// Set to `false` immediately after global resume / platform re-enable,
     /// or on the first poll after a desktop restart in `Local` mode.
     pub check_outage_gap: bool,
+    /// Total seconds inside `[prev_success_at, now]` attributable to recorded system suspend,
+    /// subtracted before evaluating `OutageGap` (#77).
+    pub sleep_span_secs: u64,
 }
 
 impl Default for CoverageCheckConfig {
@@ -42,6 +45,7 @@ impl Default for CoverageCheckConfig {
         Self {
             configured_poll_interval: Duration::from_secs(45),
             check_outage_gap: true,
+            sleep_span_secs: 0,
         }
     }
 }
@@ -79,7 +83,8 @@ fn evaluate_outage_gap(
     }
     let prev = prev_success_at?;
     let elapsed = now.signed_duration_since(prev);
-    let gap_secs = u64::try_from(elapsed.num_seconds()).ok()?;
+    let raw_gap_secs = u64::try_from(elapsed.num_seconds()).ok()?;
+    let gap_secs = raw_gap_secs.saturating_sub(cfg.sleep_span_secs);
     let threshold_secs = coverage_gap_threshold_secs(cfg.configured_poll_interval);
     if gap_secs <= threshold_secs {
         return None;
@@ -223,12 +228,21 @@ pub fn apply_detail_block_to_health(
         kind: WarningKind::ConsecutiveHttpBlocks,
         consecutive_count: health.consecutive_http_failures,
         last_http_status: Some(http_status),
-        message: format!(
-            "{} returned {} consecutive HTTP blocks (last status {}). Switch to local fallback if datacenter IP is blocked.",
-            health.platform.display_name(),
-            health.consecutive_http_failures,
-            http_status
-        ),
+        message: if from_local_fallback {
+            format!(
+                "{} returned {} consecutive HTTP blocks (last status {}). Wait for backoff to clear or check moli and your residential network health.",
+                health.platform.display_name(),
+                health.consecutive_http_failures,
+                http_status
+            )
+        } else {
+            format!(
+                "{} returned {} consecutive HTTP blocks (last status {}). Switch to local fallback if datacenter IP is blocked.",
+                health.platform.display_name(),
+                health.consecutive_http_failures,
+                http_status
+            )
+        },
         occurred_at: now,
         from_local_fallback,
     });

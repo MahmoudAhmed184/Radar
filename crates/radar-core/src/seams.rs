@@ -1,5 +1,5 @@
 use crate::browser_fallback::MoliPriority;
-use crate::model::{HealthWarning, Platform, ScrapedJob};
+use crate::model::{HealthWarning, MonitoringMode, Platform, ScrapedJob};
 use crate::tracking::TrackedEvent;
 use chrono::{DateTime, Utc};
 use std::collections::BTreeMap;
@@ -162,6 +162,16 @@ impl Clock for SystemClock {
 pub trait NotificationTraySink: Send + Sync {
     fn notify_job(&self, job: &ScrapedJob, matched_profile_names: &[String]) -> Result<(), String>;
     fn notify_job_summary(&self, platform: Platform, count: usize) -> Result<(), String>;
+    /// Coalesced cross-platform job summary notification (e.g., after waking from system sleep)
+    /// listing `(platform, count)` pairs for platforms that discovered alert-eligible jobs (#77).
+    fn notify_wake_job_summary(&self, counts: &[(Platform, usize)]) -> Result<(), String> {
+        for (platform, count) in counts {
+            if *count > 0 {
+                self.notify_job_summary(*platform, *count)?;
+            }
+        }
+        Ok(())
+    }
     fn notify_health_warning(&self, warning: &HealthWarning) -> Result<(), String>;
     fn notify_admin_message(
         &self,
@@ -186,4 +196,7 @@ pub trait NotificationTraySink: Send + Sync {
     }
     fn notify_test(&self) -> Result<(), String>;
     fn set_unread_badge(&self, count: u32);
+    /// Synchronizes OS system tray menu items whenever monitoring mode, scraper pause state,
+    /// or desktop alert mute state changes. No-op default for headless and test sinks (#77).
+    fn sync_tray_menu(&self, _mode: MonitoringMode, _scraper_paused: bool, _alerts_paused: bool) {}
 }

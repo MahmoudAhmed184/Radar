@@ -1350,6 +1350,7 @@ async fn coverage_gap_outage_threshold_and_suppression_rules() {
             CoverageCheckConfig {
                 configured_poll_interval: Duration::from_secs(45),
                 check_outage_gap: false,
+                sleep_span_secs: 0,
             },
         )
         .await;
@@ -1661,4 +1662,128 @@ fn issue_85_fixtures_extract_client_links_attachments_deal_metrics_and_activity(
         Some("https://nafezly.com/u/client")
     );
     assert_eq!(nf_d_cm.client_name.as_deref(), Some("عميل نفذلي"));
+}
+
+#[test]
+fn three_strike_warning_branches_on_local_fallback() {
+    use radar_core::apply_detail_block_to_health;
+
+    let now = Utc.with_ymd_and_hms(2026, 12, 28, 12, 0, 0).unwrap();
+
+    // Remote mode (`from_local_fallback = false`) retains datacenter IP guidance.
+    let mut remote_health = PlatformHealth::new(Platform::Mostaql);
+    let mut remote_warning = None;
+    for _ in 0..3 {
+        let (_, w) = apply_detail_block_to_health(&mut remote_health, 403, None, now, false);
+        remote_warning = w;
+    }
+    let remote_w = remote_warning.expect("remote 3-strike warning");
+    assert!(!remote_w.from_local_fallback);
+    assert!(
+        remote_w.message.contains("Switch to local fallback")
+            && remote_w.message.contains("datacenter IP"),
+        "unexpected remote warning copy: {}",
+        remote_w.message
+    );
+
+    // Local mode (`from_local_fallback = true`) omits datacenter copy and guides backoff/moli/residential network.
+    let mut local_health = PlatformHealth::new(Platform::Mostaql);
+    let mut local_warning = None;
+    for _ in 0..3 {
+        let (_, w) = apply_detail_block_to_health(&mut local_health, 403, None, now, true);
+        local_warning = w;
+    }
+    let local_w = local_warning.expect("local 3-strike warning");
+    assert!(local_w.from_local_fallback);
+    assert!(
+        !local_w.message.to_lowercase().contains("datacenter")
+            && !local_w.message.contains("Switch to local fallback"),
+        "local warning must omit datacenter fallback copy: {}",
+        local_w.message
+    );
+    assert!(
+        local_w.message.contains("backoff")
+            && local_w.message.contains("moli")
+            && local_w.message.contains("residential network"),
+        "local warning missing expected guidance: {}",
+        local_w.message
+    );
+}
+
+#[tokio::test]
+async fn outage_gap_excludes_sleep_span_while_catching_awake_outages() {
+    use radar_core::{CoverageCheckConfig, CoverageGapKind};
+    use std::time::Duration;
+
+    let t0 = Utc.with_ymd_and_hms(2026, 12, 28, 10, 0, 0).unwrap();
+    let clock = FakeClock::new(t0);
+    let url = Platform::Mostaql.listing_url();
+    let store = MemoryScraperStore::default();
+    let transport = FakeTransport::new();
+    transport.push_response(url, html_resp(url, 304, "", &[]));
+    transport.push_response(url, html_resp(url, 304, "", &[]));
+    transport.push_response(url, html_resp(url, 304, "", &[]));
+
+    let engine = ScraperEngine::for_local_fallback(transport, clock.clone());
+    let r1 = engine
+        .poll_platform_with_coverage(
+            Platform::Mostaql,
+            PlatformHealth::new(Platform::Mostaql),
+            &store,
+            true,
+            false,
+            "00:00",
+            "00:00",
+            CoverageCheckConfig::default(),
+        )
+        .await;
+    assert!(r1.coverage_warning.is_none());
+
+    // 8h overnight sleep with only 35s awake outside sleep -> suppressed!
+    clock.advance(ChronoDuration::seconds(8 * 3600 + 35));
+    let r2 = engine
+        .poll_platform_with_coverage(
+            Platform::Mostaql,
+            r1.health,
+            &store,
+            true,
+            false,
+            "00:00",
+            "00:00",
+            CoverageCheckConfig {
+                configured_poll_interval: Duration::from_secs(45),
+                check_outage_gap: true,
+                sleep_span_secs: 8 * 3600,
+            },
+        )
+        .await;
+    assert!(
+        r2.coverage_warning.is_none(),
+        "overnight sleep must not trigger false OutageGap: {:?}",
+        r2.coverage_warning
+    );
+
+    // 8h sleep + 10m real awake outage -> fires OutageGap reporting only the 10m awake gap.
+    clock.advance(ChronoDuration::seconds(8 * 3600 + 600));
+    let r3 = engine
+        .poll_platform_with_coverage(
+            Platform::Mostaql,
+            r2.health,
+            &store,
+            true,
+            false,
+            "00:00",
+            "00:00",
+            CoverageCheckConfig {
+                configured_poll_interval: Duration::from_secs(45),
+                check_outage_gap: true,
+                sleep_span_secs: 8 * 3600,
+            },
+        )
+        .await;
+    let cw = r3
+        .coverage_warning
+        .expect("real awake outage outside sleep span must still warn");
+    assert_eq!(cw.kind, CoverageGapKind::OutageGap);
+    assert_eq!(cw.gap_secs, Some(600));
 }
