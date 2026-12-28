@@ -1,6 +1,8 @@
+#[cfg(unix)]
+use radar_core::BrowserFallback;
 use radar_core::{
-    BrowserFallback, HttpRequest, HttpTransport, ProxyConfig, ProxyCredentials, ProxyMode,
-    ProxyResolutionSource, SystemProxySnapshot, WreqTransport,
+    HttpRequest, HttpTransport, ProxyConfig, ProxyCredentials, ProxyMode, ProxyResolutionSource,
+    SystemProxySnapshot, WreqTransport,
 };
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
