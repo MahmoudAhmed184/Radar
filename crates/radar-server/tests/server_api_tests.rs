@@ -732,3 +732,126 @@ async fn refresh_detail_allowed_while_global_paused_when_platform_enabled() {
 
     server_task.abort();
 }
+
+#[tokio::test]
+async fn put_retention_validates_persists_and_drives_tracking_prune() {
+    use chrono::Duration as ChronoDuration;
+    use radar_core::{RetentionUpdateRequest, ServerConfig, ServerHealthSnapshot};
+
+    let dir = tempdir().unwrap();
+    let store = ServerStore::open(dir.path().join("server.db")).unwrap();
+    let now = Utc.with_ymd_and_hms(2026, 12, 28, 12, 0, 0).unwrap();
+    let clock = Arc::new(FixedClock(now));
+    let state = Arc::new(AppState::new(
+        store.clone(),
+        Arc::new(FixtureTransport),
+        clock,
+    ));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, build_router(state)).await;
+    });
+
+    let client = wreq::Client::builder().no_proxy().build().unwrap();
+
+    // Default retention is 90 days.
+    let initial: ServerHealthSnapshot = client
+        .get(format!("{base}/health"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(initial.config.tracked_event_retention_days, 90);
+
+    // Invalid values return 400 Bad Request.
+    for bad in [0_u32, 3651] {
+        let resp = client
+            .put(format!("{base}/config/retention"))
+            .json(&RetentionUpdateRequest {
+                tracked_event_retention_days: bad,
+            })
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 400);
+    }
+
+    // Valid update persists to SQLite and shows up on GET /health.
+    let updated: ServerConfig = client
+        .put(format!("{base}/config/retention"))
+        .json(&RetentionUpdateRequest {
+            tracked_event_retention_days: 30,
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(updated.tracked_event_retention_days, 30);
+    assert_eq!(store.get_config().unwrap().tracked_event_retention_days, 30);
+
+    // Seed one event 40 days old (older than 30d, newer than 90d) and verify pruning honors 30d.
+    let old_ts = now - ChronoDuration::days(40);
+    let old_job = radar_core::ScrapedJob {
+        platform: Platform::Mostaql,
+        external_id: "ret-1".into(),
+        title: "Retention test".into(),
+        description: "desc".into(),
+        url: "https://mostaql.com/project/ret-1".into(),
+        budget_min: None,
+        budget_max: None,
+        currency: None,
+        budget_raw: None,
+        category: None,
+        skills: Vec::new(),
+        offers_count: None,
+        offers_count_is_lower_bound: false,
+        project_type: None,
+        renew_every: None,
+        renew_raw: None,
+        duration_raw: None,
+        duration_days: None,
+        project_status: None,
+        client_metrics_json: None,
+        attachments_json: None,
+        last_activity_at: None,
+        agreed_price: None,
+        agreed_duration_days: None,
+        views_count: None,
+        work_started_at: None,
+        completed_at: None,
+        category_id: None,
+        posted_at: Some(old_ts),
+        posted_raw: None,
+        scraped_at: old_ts,
+    };
+    store.insert_job_if_unseen(&old_job).unwrap();
+    let req = radar_core::UpsertTrackedRequest {
+        is_applied: false,
+        manual_retrack_on_closed: None,
+        baseline_snapshot: None,
+        ownership_epoch: None,
+        client_updated_at: old_ts,
+        first_seen_at: Some(old_ts),
+        is_tracked: Some(true),
+        tracking_state: None,
+        stop_reason: None,
+        last_change_at: Some(old_ts),
+    };
+    store
+        .upsert_tracked(Platform::Mostaql, "ret-1", &req, old_ts)
+        .unwrap();
+    let cfg = store.get_config().unwrap();
+    let cutoff = now - ChronoDuration::days(i64::from(cfg.tracked_event_retention_days));
+    let pruned_watermark = store.prune_tracked_events(cutoff).unwrap();
+    assert!(
+        pruned_watermark >= 1,
+        "expected event 40 days old to be pruned at 30d retention, watermark={pruned_watermark}"
+    );
+
+    server_task.abort();
+}

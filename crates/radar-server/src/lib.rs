@@ -9,15 +9,16 @@ use axum::{Json, Router};
 use chrono::{Duration as ChronoDuration, Utc};
 use futures_util::Stream;
 use radar_core::{
-    BrowserFallback, Clock, CoverageCheckConfig, CursorExpiredPayload, DeleteTrackedRequest,
-    DetailFetchMeta, DetailRefreshOutcome, HttpTransport, JobsPage, MoliPriority, Platform,
-    PlatformHealth, PlatformToggleRequest, PriorityGate, ScheduleUpdateRequest, ScrapedJob,
-    ScraperEngine, ScraperStore, ServerConfig, ServerEvent, ServerJob,
-    TRACKED_EVENT_RETENTION_DAYS, TrackedCheckResponse, TrackedEventsResponse, TrackedJob,
-    TrackedSnapshot, TrackingFetchOutcome, UpsertTrackedRequest, apply_detail_block_to_health,
-    check_detail_refresh_cooldown, check_detail_refresh_deferral, check_tracking_manual_cooldown,
-    evaluate_tracking_age_caps, evaluate_tracking_poll_outcome, is_within_cairo_window,
-    next_jittered_poll_interval, next_tracked_poll_interval, validate_hhmm_pair,
+    BrowserFallback, Clock, CoverageCheckConfig, CursorExpiredPayload,
+    DEFAULT_TRACKED_EVENT_RETENTION_DAYS, DeleteTrackedRequest, DetailFetchMeta,
+    DetailRefreshOutcome, HttpTransport, JobsPage, MoliPriority, Platform, PlatformHealth,
+    PlatformToggleRequest, PriorityGate, RetentionUpdateRequest, ScheduleUpdateRequest, ScrapedJob,
+    ScraperEngine, ScraperStore, ServerConfig, ServerEvent, ServerJob, TrackedCheckResponse,
+    TrackedEventsResponse, TrackedJob, TrackedSnapshot, TrackingFetchOutcome, UpsertTrackedRequest,
+    apply_detail_block_to_health, check_detail_refresh_cooldown, check_detail_refresh_deferral,
+    check_tracking_manual_cooldown, clamp_tracked_event_retention_days, evaluate_tracking_age_caps,
+    evaluate_tracking_poll_outcome, is_within_cairo_window, next_jittered_poll_interval,
+    next_tracked_poll_interval, validate_hhmm_pair, validate_tracked_event_retention_days,
 };
 use radar_storage::{BACKUP_TEMP_PREFIX, BACKUP_TEMP_SUFFIX, ServerStore, StorageError};
 use serde::Deserialize;
@@ -550,7 +551,7 @@ fn platform_idx(platform: Platform) -> usize {
 
 /// Spawns the dedicated slower jittered tracking poll loop (#18), separate from Stage 1/2
 /// discovery loops. Staggers `next_poll_at` on startup and whenever the `Africa/Cairo` active
-/// window resumes, and periodically prunes events older than 90 days.
+/// window resumes, and periodically prunes events older than the configured retention days (#95).
 pub fn spawn_tracking_loop(
     state: Arc<AppState>,
     mut shutdown_rx: watch::Receiver<bool>,
@@ -579,10 +580,20 @@ pub fn spawn_tracking_loop(
             }
 
             if now.signed_duration_since(last_prune) >= ChronoDuration::hours(1) {
-                let cutoff = now - ChronoDuration::days(TRACKED_EVENT_RETENTION_DAYS);
+                let retention_days = config
+                    .as_ref()
+                    .map(|c| c.tracked_event_retention_days)
+                    .unwrap_or(DEFAULT_TRACKED_EVENT_RETENTION_DAYS);
+                let cutoff = now
+                    - ChronoDuration::days(i64::from(clamp_tracked_event_retention_days(
+                        retention_days,
+                    )));
                 match state.store.prune_tracked_events(cutoff) {
                     Ok(watermark) => {
-                        info!(pruned_through_seq = watermark, "pruned old tracked events");
+                        info!(
+                            pruned_through_seq = watermark,
+                            retention_days, "pruned old tracked events"
+                        );
                     }
                     Err(err) => warn!(error = %err, "failed to prune old tracked events"),
                 }
@@ -670,6 +681,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             post(post_acknowledge_gap),
         )
         .route("/config/schedule", put(put_schedule))
+        .route("/config/retention", put(put_retention))
         .route("/control/pause", post(post_pause))
         .route("/control/resume", post(post_resume))
         .route("/control/platforms/{platform}", put(put_platform_toggle))
@@ -1071,6 +1083,23 @@ async fn put_schedule(
         .store
         .update_schedule(body.window_start_eet.trim(), body.window_end_eet.trim())
     {
+        Ok(cfg) => {
+            state.broadcast_config(&cfg);
+            (StatusCode::OK, Json(cfg)).into_response()
+        }
+        Err(err) => api_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+    }
+}
+
+async fn put_retention(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<RetentionUpdateRequest>,
+) -> Response {
+    let days = match validate_tracked_event_retention_days(body.tracked_event_retention_days) {
+        Ok(d) => d,
+        Err(err) => return api_error(StatusCode::BAD_REQUEST, err),
+    };
+    match state.store.update_retention_days(days) {
         Ok(cfg) => {
             state.broadcast_config(&cfg);
             (StatusCode::OK, Json(cfg)).into_response()
