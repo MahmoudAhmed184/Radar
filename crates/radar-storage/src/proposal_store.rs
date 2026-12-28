@@ -924,8 +924,8 @@ pub(crate) fn get_ai_settings_conn(conn: &Connection) -> Result<AiSettings, Stor
             Ok(AiSettings {
                 default_execution_mode: ExecutionMode::from_str(&mode_raw)
                     .unwrap_or(ExecutionMode::WebBridge),
-                estimate_execution_mode: ExecutionMode::from_str(&est_mode_raw)
-                    .unwrap_or(ExecutionMode::DirectApi),
+                estimate_execution_mode: radar_core::EstimateExecutionMode::from_str(&est_mode_raw)
+                    .unwrap_or(radar_core::EstimateExecutionMode::GeminiDecisions),
                 default_bridge_target: BridgeTarget::from_str(&target_raw)
                     .unwrap_or(BridgeTarget::Claude),
                 auto_click_generate: r.get::<_, i64>(3)? != 0,

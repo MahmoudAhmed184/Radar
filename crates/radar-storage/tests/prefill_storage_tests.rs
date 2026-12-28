@@ -867,12 +867,12 @@ fn historical_duration_aggregation_combines_won_proposals_and_completed_kafiil_w
 }
 
 #[test]
-fn v28_to_v29_migration_persists_estimate_mode_and_job_estimates_with_cascade_delete() {
+fn v28_to_v30_migration_persists_estimate_mode_confidence_score_and_cascade_delete() {
     let dir = TempDir::new().unwrap();
-    let db_path = dir.path().join("v29_estimates.db");
+    let db_path = dir.path().join("v30_estimates.db");
     let store = DesktopStore::open(&db_path).unwrap();
 
-    // Default estimate_execution_mode is DirectApi and persists independently from default_execution_mode.
+    // Default estimate_execution_mode is GeminiDecisions and persists independently from default_execution_mode.
     let mut ai = store.get_ai_settings().unwrap();
     assert_eq!(
         ai.default_execution_mode,
@@ -880,17 +880,16 @@ fn v28_to_v29_migration_persists_estimate_mode_and_job_estimates_with_cascade_de
     );
     assert_eq!(
         ai.estimate_execution_mode,
-        radar_core::ExecutionMode::DirectApi
+        radar_core::EstimateExecutionMode::GeminiDecisions
     );
-    ai.estimate_execution_mode = radar_core::ExecutionMode::WebBridge;
-    store.update_ai_settings(&ai).unwrap();
-    let reloaded = store.get_ai_settings().unwrap();
-    assert_eq!(
-        reloaded.estimate_execution_mode,
-        radar_core::ExecutionMode::WebBridge
-    );
+    for mode in radar_core::EstimateExecutionMode::ALL {
+        ai.estimate_execution_mode = mode;
+        store.update_ai_settings(&ai).unwrap();
+        let reloaded = store.get_ai_settings().unwrap();
+        assert_eq!(reloaded.estimate_execution_mode, mode);
+    }
 
-    // Upsert, list, update, and cascade-delete job_estimates without touching scraped job columns.
+    // Upsert, list, update, and cascade-delete job_estimates with numeric confidence_score.
     let job_id = insert_job(&store, Platform::Khamsat, "7001", Some("تسويق رقمي"));
     let now = Utc.with_ymd_and_hms(2026, 12, 28, 12, 0, 0).unwrap();
     let est = radar_core::JobOfferEstimate {
@@ -900,6 +899,7 @@ fn v28_to_v29_migration_persists_estimate_mode_and_job_estimates_with_cascade_de
         bid_max_usd: Some(60),
         rationale: "Small campaign across targeted channels.".into(),
         confidence: radar_core::DeliveryEstimateConfidence::Medium,
+        confidence_score: Some(74),
         estimated_at: now,
     };
     store.upsert_job_estimate(&est).unwrap();
@@ -918,4 +918,155 @@ fn v28_to_v29_migration_persists_estimate_mode_and_job_estimates_with_cascade_de
         .unwrap();
     drop(conn);
     assert!(store.get_job_estimate(job_id).unwrap().is_none());
+}
+
+#[test]
+fn reopening_existing_v28_db_upgrades_ai_settings_and_job_estimates_without_error() {
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("legacy_v28.db");
+
+    // Seed a database, then downgrade it to the exact v28 shape (missing estimate_execution_mode
+    // and job_estimates, with PRAGMA user_version = 28) to regress the fast-path version bug.
+    {
+        let _seed = DesktopStore::open(&db_path).unwrap();
+    }
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "DROP TABLE IF EXISTS job_estimates;
+             ALTER TABLE ai_settings DROP COLUMN estimate_execution_mode;
+             PRAGMA user_version = 28;",
+        )
+        .unwrap();
+    }
+
+    let reopened = DesktopStore::open(&db_path).unwrap();
+    let mut ai = reopened.get_ai_settings().unwrap();
+    assert_eq!(
+        ai.estimate_execution_mode,
+        radar_core::EstimateExecutionMode::GeminiDecisions
+    );
+    ai.estimate_execution_mode = radar_core::EstimateExecutionMode::WebBridge;
+    reopened.update_ai_settings(&ai).unwrap();
+    assert_eq!(
+        reopened.get_ai_settings().unwrap().estimate_execution_mode,
+        radar_core::EstimateExecutionMode::WebBridge
+    );
+    let job_id = insert_job(&reopened, Platform::Mostaql, "7099", None);
+    let est = radar_core::JobOfferEstimate {
+        job_id,
+        delivery_days: Some(5),
+        bid_min_usd: Some(50),
+        bid_max_usd: Some(100),
+        rationale: "Upgraded cleanly from v28.".into(),
+        confidence: radar_core::DeliveryEstimateConfidence::High,
+        confidence_score: Some(82),
+        estimated_at: Utc.with_ymd_and_hms(2026, 12, 28, 13, 0, 0).unwrap(),
+    };
+    reopened.upsert_job_estimate(&est).unwrap();
+    assert_eq!(reopened.get_job_estimate(job_id).unwrap(), Some(est));
+}
+
+#[test]
+fn observed_platform_price_stats_aggregates_local_jobs_and_won_proposals() {
+    let dir = TempDir::new().unwrap();
+    let store = DesktopStore::open(dir.path().join("observed_prices.db")).unwrap();
+    let now = Utc.with_ymd_and_hms(2026, 12, 28, 12, 0, 0).unwrap();
+
+    for (idx, (lo, hi)) in [
+        (50.0, 100.0),
+        (100.0, 250.0),
+        (250.0, 500.0),
+        (150.0, 250.0),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let job = ScrapedJob {
+            platform: Platform::Mostaql,
+            external_id: format!("m-{idx}"),
+            title: format!("Project {idx}"),
+            description: "Build web app".into(),
+            url: format!("https://mostaql.com/project/{idx}"),
+            budget_min: Some(lo),
+            budget_max: Some(hi),
+            currency: Some("USD".into()),
+            budget_raw: None,
+            category: Some("برمجة، تطوير المواقع والتطبيقات".into()),
+            skills: vec![],
+            offers_count: None,
+            offers_count_is_lower_bound: false,
+            project_type: None,
+            renew_every: None,
+            renew_raw: None,
+            duration_raw: None,
+            duration_days: None,
+            project_status: None,
+            client_metrics_json: None,
+            attachments_json: None,
+            last_activity_at: None,
+            agreed_price: None,
+            agreed_duration_days: None,
+            views_count: None,
+            work_started_at: None,
+            completed_at: None,
+            category_id: None,
+            posted_at: Some(now),
+            posted_raw: None,
+            scraped_at: now,
+        };
+        store
+            .insert_incoming_job(
+                &job,
+                JobSource::Server,
+                None,
+                &[],
+                NotificationState::NotMatched,
+            )
+            .unwrap();
+    }
+
+    let target = ScrapedJob {
+        platform: Platform::Mostaql,
+        external_id: "m-target".into(),
+        title: "Flutter MVP".into(),
+        description: "Simple app".into(),
+        url: "https://mostaql.com/project/target".into(),
+        budget_min: None,
+        budget_max: None,
+        currency: None,
+        budget_raw: None,
+        category: Some("برمجة، تطوير المواقع والتطبيقات".into()),
+        skills: vec![],
+        offers_count: None,
+        offers_count_is_lower_bound: false,
+        project_type: None,
+        renew_every: None,
+        renew_raw: None,
+        duration_raw: None,
+        duration_days: None,
+        project_status: None,
+        client_metrics_json: None,
+        attachments_json: None,
+        last_activity_at: None,
+        agreed_price: None,
+        agreed_duration_days: None,
+        views_count: None,
+        work_started_at: None,
+        completed_at: None,
+        category_id: None,
+        posted_at: Some(now),
+        posted_raw: None,
+        scraped_at: now,
+    };
+
+    let stats = store
+        .observe_platform_price_stats_for_job(&target)
+        .unwrap()
+        .expect("expected observed price stats");
+    assert_eq!(stats.sample_count, 4);
+    assert!(stats.same_platform);
+    assert_eq!(stats.p25_usd, 175);
+    assert_eq!(stats.median_usd, 200);
+    assert_eq!(stats.p75_usd, 200);
 }

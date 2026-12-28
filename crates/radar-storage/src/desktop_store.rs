@@ -163,6 +163,10 @@ const JOBS_FTS_SPEC: Fts5TableSpec<'static> = Fts5TableSpec {
 
 const FTS_BACKFILL_BATCH_SIZE: usize = 200;
 
+/// Latest desktop SQLite `PRAGMA user_version`. Keep in sync with the highest migration in
+/// `DesktopStore::init` so existing databases always run newly added migrations.
+const CURRENT_DESKTOP_SCHEMA_VERSION: i64 = 30;
+
 /// Local desktop SQLite (WAL mode) repository mirroring synced/fallback jobs,
 /// filter profiles, quiet hours, local fallback config, and v2 drafting tables:
 /// `proposals`, `prompt_templates`, `system_prompts`, `drafts`, and `ai_settings`.
@@ -188,7 +192,7 @@ impl DesktopStore {
         // timestamp guard instead of re-running 6 CREATE TABLEs, 3 PRAGMA table_infos,
         // 6 INSERT OR IGNOREs, and migration version checks on every startup.
         let current_ver: i64 = conn.query_row("PRAGMA user_version;", [], |r| r.get(0))?;
-        if current_ver >= 28 {
+        if current_ver >= CURRENT_DESKTOP_SCHEMA_VERSION {
             crate::analytics::normalize_job_timestamps(&mut conn)?;
             return Ok(Self {
                 conn: Arc::new(Mutex::new(conn)),
@@ -439,6 +443,7 @@ impl DesktopStore {
         crate::scoring_store::migrate_v26_to_v27(&mut conn)?;
         migrate_v27_to_v28(&mut conn)?;
         crate::prefill_store::migrate_v28_to_v29(&mut conn)?;
+        crate::prefill_store::migrate_v29_to_v30(&mut conn)?;
         crate::analytics::normalize_job_timestamps(&mut conn)?;
 
         Ok(Self {

@@ -4,10 +4,11 @@ use chrono::{DateTime, Utc};
 use radar_core::{
     DefaultTemplate, DeliveryEstimateConfidence, DesktopJob, DraftStatus, ExecutionMode,
     HistoricalDurationKind, HistoricalDurationSample, HistoricalDurationStats, JobOfferEstimate,
-    MIN_HISTORICAL_DURATION_SAMPLES, Platform, PrefillPricingConfig, ProposalDraft,
+    MIN_HISTORICAL_DURATION_SAMPLES, MIN_OBSERVED_PRICE_SAMPLES, ObservedPlatformPriceSample,
+    ObservedPlatformPriceStats, Platform, PrefillPricingConfig, ProposalDraft,
     ResolvedDefaultTemplate, ScrapedJob, TemplateMatchReason, compute_historical_duration_stats,
-    format_utc_secs, job_category_lookup_keys, normalize_template_category,
-    validate_default_template,
+    compute_observed_platform_price_stats, format_utc_secs, job_category_lookup_keys,
+    normalize_template_category, validate_default_template,
 };
 use rusqlite::{Connection, ErrorCode, OptionalExtension, TransactionBehavior, params};
 use std::collections::{BTreeMap, HashSet};
@@ -246,7 +247,7 @@ pub(crate) fn migrate_v28_to_v29(conn: &mut Connection) -> Result<(), StorageErr
             &tx,
             "ai_settings",
             "estimate_execution_mode",
-            "ALTER TABLE ai_settings ADD COLUMN estimate_execution_mode TEXT NOT NULL DEFAULT 'direct_api'",
+            "ALTER TABLE ai_settings ADD COLUMN estimate_execution_mode TEXT NOT NULL DEFAULT 'gemini_decisions'",
         )?;
     }
     tx.execute_batch(
@@ -261,6 +262,47 @@ pub(crate) fn migrate_v28_to_v29(conn: &mut Connection) -> Result<(), StorageErr
          );",
     )?;
     tx.pragma_update(None, "user_version", 29_i64)?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// Additive `v29 -> v30` migration (`#62`):
+/// - Idempotently ensures `ai_settings.estimate_execution_mode` and `job_estimates` exist (reconciling
+///   any database previously opened before the `CURRENT_DESKTOP_SCHEMA_VERSION` fast-path bump).
+/// - Adds `job_estimates.confidence_score` (`INTEGER`, 0..=100) for calibrated/numeric confidence.
+pub(crate) fn migrate_v29_to_v30(conn: &mut Connection) -> Result<(), StorageError> {
+    let version: i64 = conn.query_row("PRAGMA user_version;", [], |r| r.get(0))?;
+    if version >= 30 {
+        return Ok(());
+    }
+    let tx = conn.transaction()?;
+    if table_exists(&tx, "ai_settings")? {
+        ensure_column(
+            &tx,
+            "ai_settings",
+            "estimate_execution_mode",
+            "ALTER TABLE ai_settings ADD COLUMN estimate_execution_mode TEXT NOT NULL DEFAULT 'gemini_decisions'",
+        )?;
+    }
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS job_estimates (
+             job_id INTEGER PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,
+             delivery_days INTEGER,
+             bid_min_usd INTEGER,
+             bid_max_usd INTEGER,
+             rationale TEXT NOT NULL,
+             confidence TEXT NOT NULL,
+             confidence_score INTEGER,
+             estimated_at TEXT NOT NULL
+         );",
+    )?;
+    ensure_column(
+        &tx,
+        "job_estimates",
+        "confidence_score",
+        "ALTER TABLE job_estimates ADD COLUMN confidence_score INTEGER",
+    )?;
+    tx.pragma_update(None, "user_version", 30_i64)?;
     tx.commit()?;
     Ok(())
 }
@@ -984,6 +1026,156 @@ impl DesktopStore {
         ))
     }
 
+    // --- `#62` Observed Local Platform Price Aggregation ---
+
+    /// Collects local observed USD prices from scraped `jobs` (`agreed_price` or budget midpoint)
+    /// and won `proposals` (`bid_amount`) to ground MENA price estimation in real marketplace data.
+    pub fn list_observed_platform_price_samples(
+        &self,
+    ) -> Result<Vec<ObservedPlatformPriceSample>, StorageError> {
+        let conn = self.conn.lock().expect("desktop db mutex poisoned");
+        let mut samples = Vec::new();
+        let mut seen_job_ids: HashSet<i64> = HashSet::new();
+
+        if table_exists(&conn, "proposals")? {
+            let mut stmt = conn.prepare(
+                "SELECT p.job_id, p.platform, p.category, p.bid_amount, p.currency,
+                        j.category, j.project_type
+                 FROM proposals p
+                 LEFT JOIN jobs j ON j.id = p.job_id
+                 WHERE p.bid_amount IS NOT NULL AND p.bid_amount > 0
+                   AND (
+                       p.outcome = 'won'
+                       OR (p.outcome IS NULL AND p.status IN ('in_progress', 'completed'))
+                   )",
+            )?;
+            let mut rows = stmt.query([])?;
+            while let Some(r) = rows.next()? {
+                let job_id: Option<i64> = r.get(0)?;
+                let plat_raw: String = r.get(1)?;
+                let prop_cat: Option<String> = r.get(2)?;
+                let bid: f64 = r.get(3)?;
+                let cur: Option<String> = r.get(4)?;
+                let job_cat: Option<String> = r.get(5)?;
+                let project_type_raw: Option<String> = r.get(6)?;
+
+                let Ok(platform) = Platform::from_str(&plat_raw) else {
+                    continue;
+                };
+                if !bid.is_finite() || bid <= 0.0 {
+                    continue;
+                }
+                let cur_ok = cur
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .is_none_or(|c| c.eq_ignore_ascii_case("USD"));
+                if !cur_ok {
+                    continue;
+                }
+                if let Some(jid) = job_id {
+                    seen_job_ids.insert(jid);
+                }
+                let category = prop_cat
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+                    .or_else(|| {
+                        job_cat
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToOwned::to_owned)
+                    });
+                samples.push(ObservedPlatformPriceSample {
+                    platform,
+                    category,
+                    price_usd: bid,
+                    is_recurring: project_type_raw
+                        .as_deref()
+                        .is_some_and(|t| t.eq_ignore_ascii_case("recurring")),
+                });
+            }
+        }
+
+        if table_exists(&conn, "jobs")? {
+            let mut stmt = conn.prepare(
+                "SELECT id, platform, category, agreed_price, budget_min, budget_max, currency, project_type
+                 FROM jobs
+                 WHERE (agreed_price IS NOT NULL OR budget_min IS NOT NULL OR budget_max IS NOT NULL)",
+            )?;
+            let mut rows = stmt.query([])?;
+            while let Some(r) = rows.next()? {
+                let job_id: i64 = r.get(0)?;
+                if seen_job_ids.contains(&job_id) {
+                    continue;
+                }
+                let plat_raw: String = r.get(1)?;
+                let category: Option<String> = r.get(2)?;
+                let agreed_price: Option<f64> = r.get(3)?;
+                let budget_min: Option<f64> = r.get(4)?;
+                let budget_max: Option<f64> = r.get(5)?;
+                let currency: Option<String> = r.get(6)?;
+                let project_type_raw: Option<String> = r.get(7)?;
+
+                let Ok(platform) = Platform::from_str(&plat_raw) else {
+                    continue;
+                };
+                let cur_ok = currency
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .is_some_and(|c| c.eq_ignore_ascii_case("USD"));
+                if !cur_ok {
+                    continue;
+                }
+                let price_usd = agreed_price
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                    .or_else(|| {
+                        let lo = budget_min.filter(|v| v.is_finite() && *v > 0.0);
+                        let hi = budget_max.filter(|v| v.is_finite() && *v > 0.0);
+                        match (lo, hi) {
+                            (Some(a), Some(b)) if b >= a => Some((a + b) * 0.5),
+                            (Some(a), None) => Some(a),
+                            (None, Some(b)) => Some(b),
+                            _ => None,
+                        }
+                    });
+                let Some(price_usd) = price_usd else {
+                    continue;
+                };
+                samples.push(ObservedPlatformPriceSample {
+                    platform,
+                    category: category
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned),
+                    price_usd,
+                    is_recurring: project_type_raw
+                        .as_deref()
+                        .is_some_and(|t| t.eq_ignore_ascii_case("recurring")),
+                });
+            }
+        }
+
+        Ok(samples)
+    }
+
+    /// Computes local observed USD price band (`p25`, `median`, `p75`) for `job` (`#62`).
+    pub fn observe_platform_price_stats_for_job(
+        &self,
+        job: &ScrapedJob,
+    ) -> Result<Option<ObservedPlatformPriceStats>, StorageError> {
+        let samples = self.list_observed_platform_price_samples()?;
+        Ok(compute_observed_platform_price_stats(
+            job,
+            &samples,
+            MIN_OBSERVED_PRICE_SAMPLES,
+        ))
+    }
+
     // --- `#62` Persisted Per-Job AI Offer Estimates (`job_estimates`) ---
 
     pub fn upsert_job_estimate(
@@ -994,14 +1186,15 @@ impl DesktopStore {
         let ts = format_utc_secs(est.estimated_at);
         conn.execute(
             "INSERT INTO job_estimates (
-                job_id, delivery_days, bid_min_usd, bid_max_usd, rationale, confidence, estimated_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                job_id, delivery_days, bid_min_usd, bid_max_usd, rationale, confidence, confidence_score, estimated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
              ON CONFLICT(job_id) DO UPDATE SET
                 delivery_days = excluded.delivery_days,
                 bid_min_usd = excluded.bid_min_usd,
                 bid_max_usd = excluded.bid_max_usd,
                 rationale = excluded.rationale,
                 confidence = excluded.confidence,
+                confidence_score = excluded.confidence_score,
                 estimated_at = excluded.estimated_at",
             params![
                 est.job_id,
@@ -1010,6 +1203,7 @@ impl DesktopStore {
                 est.bid_max_usd,
                 est.rationale,
                 est.confidence.as_str(),
+                est.confidence_score.map(i64::from),
                 ts,
             ],
         )?;
@@ -1019,7 +1213,7 @@ impl DesktopStore {
     pub fn get_job_estimate(&self, job_id: i64) -> Result<Option<JobOfferEstimate>, StorageError> {
         let conn = self.conn.lock().expect("desktop db mutex poisoned");
         conn.query_row(
-            "SELECT job_id, delivery_days, bid_min_usd, bid_max_usd, rationale, confidence, estimated_at
+            "SELECT job_id, delivery_days, bid_min_usd, bid_max_usd, rationale, confidence, confidence_score, estimated_at
              FROM job_estimates WHERE job_id = ?1",
             params![job_id],
             row_to_job_estimate,
@@ -1031,7 +1225,7 @@ impl DesktopStore {
     pub fn list_job_estimates(&self) -> Result<BTreeMap<i64, JobOfferEstimate>, StorageError> {
         let conn = self.conn.lock().expect("desktop db mutex poisoned");
         let mut stmt = conn.prepare(
-            "SELECT job_id, delivery_days, bid_min_usd, bid_max_usd, rationale, confidence, estimated_at
+            "SELECT job_id, delivery_days, bid_min_usd, bid_max_usd, rationale, confidence, confidence_score, estimated_at
              FROM job_estimates",
         )?;
         let rows = stmt.query_map([], row_to_job_estimate)?;
@@ -1056,7 +1250,8 @@ impl DesktopStore {
 fn row_to_job_estimate(r: &rusqlite::Row<'_>) -> rusqlite::Result<JobOfferEstimate> {
     let days_raw: Option<i64> = r.get(1)?;
     let conf_raw: String = r.get(5)?;
-    let est_at_raw: String = r.get(6)?;
+    let score_raw: Option<i64> = r.get(6)?;
+    let est_at_raw: String = r.get(7)?;
     Ok(JobOfferEstimate {
         job_id: r.get(0)?,
         delivery_days: days_raw
@@ -1067,6 +1262,7 @@ fn row_to_job_estimate(r: &rusqlite::Row<'_>) -> rusqlite::Result<JobOfferEstima
         rationale: r.get(4)?,
         confidence: DeliveryEstimateConfidence::from_str(&conf_raw)
             .unwrap_or(DeliveryEstimateConfidence::Medium),
+        confidence_score: score_raw.and_then(|s| u8::try_from(s.clamp(0, 100)).ok()),
         estimated_at: parse_dt(Some(est_at_raw)).unwrap_or_else(Utc::now),
     })
 }
