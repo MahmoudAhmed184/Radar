@@ -1120,6 +1120,7 @@ async fn disabled_platform_drops_sse_and_catchup_jobs_advances_cursor_and_suppre
             window_end_eet: "21:00".into(),
             global_paused: false,
             enabled_platforms: vec![Platform::Mostaql, Platform::Nafezly],
+            tracked_event_retention_days: 90,
         },
     })
     .unwrap();
@@ -1402,6 +1403,7 @@ async fn reconcile_fetches_fresh_snapshot_puts_only_mismatches_and_isolates_fail
                             // Nafezly=false (matches Local IP saved on!),
                             // Kafiil=true (matches enabled!).
                             enabled_platforms: vec![Platform::Mostaql, Platform::Kafiil],
+                            tracked_event_retention_days: 90,
                         },
                         platforms: Platform::ALL
                             .into_iter()
@@ -1436,6 +1438,7 @@ async fn reconcile_fetches_fresh_snapshot_puts_only_mismatches_and_isolates_fail
                                 window_end_eet: "21:00".into(),
                                 global_paused: false,
                                 enabled_platforms: vec![Platform::Khamsat, Platform::Kafiil],
+                                tracked_event_retention_days: 90,
                             })
                             .unwrap(),
                         )

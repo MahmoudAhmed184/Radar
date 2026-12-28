@@ -4,21 +4,22 @@ use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use eventsource_stream::Eventsource;
 use futures_util::StreamExt;
 use radar_core::{
-    ApplyPolicy, BrowserFallback, BrowserFallbackConfig, BrowserFallbackEnvOverrides, Clock,
-    CompiledProfile, CoverageCheckConfig, CoverageWarning, CursorExpiredPayload,
-    DeleteTrackedRequest, DesktopJob, DetailFetchMeta, DetailFetchStatus, DetailRefreshOutcome,
-    FilterProfile, FreelancerProfile, HealthWarning, HttpTransport, JobSource, MoliPriority,
+    ApplyPolicy, BrowserFallback, BrowserFallbackConfig, BrowserFallbackEnvOverrides,
+    CleanupResult, Clock, CompiledProfile, CoverageCheckConfig, CoverageWarning,
+    CursorExpiredPayload, DEFAULT_TRACKED_EVENT_RETENTION_DAYS, DeleteTrackedRequest, DesktopJob,
+    DetailFetchMeta, DetailFetchStatus, DetailRefreshOutcome, FilterProfile, FreelancerProfile,
+    HealthWarning, HistoryAutoPruneSchedule, HttpTransport, JobSource, MoliPriority,
     MonitoringMode, NotificationDispatchMode, NotificationPreferences, NotificationState,
     NotificationTraySink, Platform, PlatformHealth, PrefillPricingConfig, PriorityGate,
     ProxyCredentials, ProxyMode, QuietHoursConfig, RefreshCooldown, RefreshCooldownReason,
     ResolvedProxy, ScoreTier, ScrapedJob, ScraperEngine, ScraperStore, ServerConfig, ServerEvent,
-    ServerHealthSnapshot, TRACKED_EVENT_RETENTION_DAYS, TrackedCheckResponse, TrackedEvent,
-    TrackedEventKind, TrackedJob, TrackedSnapshot, TrackingFetchOutcome, TrackingState,
-    UpsertTrackedRequest, WreqTransport, apply_detail_block_to_health,
-    check_detail_refresh_cooldown, check_detail_refresh_deferral, check_tracking_manual_cooldown,
-    evaluate_compiled_profiles, evaluate_profiles, evaluate_tracking_age_caps,
-    evaluate_tracking_poll_outcome, is_within_cairo_window, next_jittered_poll_interval,
-    next_tracked_poll_interval, resolve_notification_state, truncate_utc_secs,
+    ServerHealthSnapshot, TrackedCheckResponse, TrackedEvent, TrackedEventKind, TrackedJob,
+    TrackedSnapshot, TrackingFetchOutcome, TrackingState, UpsertTrackedRequest, WreqTransport,
+    apply_detail_block_to_health, check_detail_refresh_cooldown, check_detail_refresh_deferral,
+    check_tracking_manual_cooldown, clamp_tracked_event_retention_days, evaluate_compiled_profiles,
+    evaluate_profiles, evaluate_tracking_age_caps, evaluate_tracking_poll_outcome,
+    is_within_cairo_window, next_jittered_poll_interval, next_tracked_poll_interval,
+    resolve_notification_state, truncate_utc_secs,
 };
 use radar_storage::{DesktopStore, StorageError, SyncState};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -2399,6 +2400,7 @@ impl DesktopEngine {
                                 "local tracking loop tick failed"
                             );
                         }
+                        let _ = engine.maybe_run_scheduled_history_prune();
                         if !any_owned {
                             if Platform::ALL
                                 .into_iter()
@@ -2797,6 +2799,10 @@ impl DesktopEngine {
         }
     }
 
+    pub fn notify_local_config(&self) {
+        self.local_config_notify.notify_waiters();
+    }
+
     pub async fn update_server_schedule(
         &self,
         start_eet: &str,
@@ -2805,6 +2811,17 @@ impl DesktopEngine {
         let (generation, url) = self.capture_target()?;
         let client = self.server_client(url)?;
         let cfg = client.update_schedule(start_eet, end_eet).await?;
+        self.apply_config_if_current(generation, cfg.clone());
+        Ok(cfg)
+    }
+
+    pub async fn update_server_retention_days(
+        &self,
+        days: u32,
+    ) -> Result<ServerConfig, SyncClientError> {
+        let (generation, url) = self.capture_target()?;
+        let client = self.server_client(url)?;
+        let cfg = client.update_retention_days(days).await?;
         self.apply_config_if_current(generation, cfg.clone());
         Ok(cfg)
     }
@@ -3776,8 +3793,8 @@ impl DesktopEngine {
             .is_some_and(|until| now < until)
     }
 
-    /// Runs hourly pruning of desktop `tracked_events` older than `TRACKED_EVENT_RETENTION_DAYS`
-    /// (90 days), returning the number of deleted rows (#76).
+    /// Runs hourly pruning of desktop `tracked_events` older than the configured retention days
+    /// (default `90`), returning the number of deleted rows (#76, #95).
     pub fn maybe_prune_local_tracked_events(&self, state: &mut LocalTrackingLoopState) -> usize {
         let now = self.clock.now_utc();
         let due = state
@@ -3786,11 +3803,19 @@ impl DesktopEngine {
         if !due {
             return 0;
         }
-        let cutoff = now - ChronoDuration::days(TRACKED_EVENT_RETENTION_DAYS);
+        let retention_days = self
+            .store
+            .get_sync_state()
+            .map(|s| s.tracked_event_retention_days)
+            .unwrap_or(DEFAULT_TRACKED_EVENT_RETENTION_DAYS);
+        let cutoff = now
+            - ChronoDuration::days(i64::from(clamp_tracked_event_retention_days(
+                retention_days,
+            )));
         let deleted = match self.store.prune_tracked_events(cutoff) {
             Ok(deleted) => {
                 if deleted > 0 {
-                    info!(deleted, "pruned old local tracked events");
+                    info!(deleted, retention_days, "pruned old local tracked events");
                 }
                 deleted
             }
@@ -3801,6 +3826,44 @@ impl DesktopEngine {
         };
         state.last_prune = Some(now);
         deleted
+    }
+
+    /// Runs automatic desktop job history pruning when `history_auto_prune_schedule` is
+    /// `Daily` or `Weekly` and the configured cadence has elapsed (#95).
+    pub fn maybe_run_scheduled_history_prune(&self) -> Option<CleanupResult> {
+        let sync = self.store.get_sync_state().ok()?;
+        if sync.history_auto_prune_schedule == HistoryAutoPruneSchedule::Off {
+            return None;
+        }
+        let interval = sync.history_auto_prune_schedule.interval_duration()?;
+        let now = self.clock.now_utc();
+        if let Some(last) = sync.last_history_prune_at
+            && now.signed_duration_since(last) < interval
+        {
+            return None;
+        }
+        match self
+            .store
+            .run_history_cleanup_at(sync.cleanup_cutoff_days, now)
+        {
+            Ok(res) => {
+                let _ = self.store.set_last_history_prune_at(now);
+                if res.deleted_count > 0 {
+                    info!(
+                        deleted = res.deleted_count,
+                        cutoff_days = sync.cleanup_cutoff_days,
+                        schedule = %sync.history_auto_prune_schedule,
+                        "ran scheduled desktop history prune"
+                    );
+                    self.notify_ui_domains(UiDirty::JOBS);
+                }
+                Some(res)
+            }
+            Err(err) => {
+                warn!(error = %err, "scheduled desktop history prune failed");
+                None
+            }
+        }
     }
 
     /// Executes one maintenance + poll tick of the desktop local tracking loop (#76):

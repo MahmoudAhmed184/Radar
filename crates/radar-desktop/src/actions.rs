@@ -102,6 +102,79 @@ const LINUX_BROWSER_CANDIDATES: &[&str] = &[
     "microsoft-edge",
 ];
 
+/// OS-appropriate browser presets shown in **Settings → Appearance** (#95).
+/// Empty string `""` means auto-detect via the OS probe list.
+pub const fn browser_presets() -> &'static [(&'static str, &'static str)] {
+    #[cfg(target_os = "linux")]
+    {
+        &[
+            ("", "Auto-detect"),
+            ("helium-browser", "Helium"),
+            ("google-chrome", "Google Chrome"),
+            ("chromium", "Chromium"),
+            ("brave-browser", "Brave"),
+            ("firefox", "Firefox"),
+            ("microsoft-edge", "Microsoft Edge"),
+        ]
+    }
+    #[cfg(target_os = "macos")]
+    {
+        &[
+            ("", "Auto-detect"),
+            ("Helium.app", "Helium"),
+            ("Google Chrome.app", "Google Chrome"),
+            ("Chromium.app", "Chromium"),
+            ("Brave Browser.app", "Brave Browser"),
+            ("Firefox.app", "Firefox"),
+            ("Microsoft Edge.app", "Microsoft Edge"),
+        ]
+    }
+    #[cfg(target_os = "windows")]
+    {
+        &[
+            ("", "Auto-detect"),
+            ("helium.exe", "Helium"),
+            ("chrome.exe", "Google Chrome"),
+            ("chromium.exe", "Chromium"),
+            ("brave.exe", "Brave"),
+            ("firefox.exe", "Firefox"),
+            ("msedge.exe", "Microsoft Edge"),
+        ]
+    }
+}
+
+/// Normalizes a user-configured preferred browser string (`""` / `"auto"` -> `None`).
+pub fn normalize_preferred_browser(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
+        None
+    } else {
+        Some(trimmed)
+    }
+}
+
+/// Builds the command used to launch an explicit preferred browser executable or macOS `.app` bundle.
+pub fn build_preferred_browser_command(preferred: &str, validated_url: Option<&str>) -> Command {
+    #[cfg(target_os = "macos")]
+    let mut cmd = {
+        let trimmed = preferred.trim_end_matches('/');
+        if trimmed.ends_with(".app") {
+            let mut c = Command::new("/usr/bin/open");
+            c.arg("-a").arg(trimmed);
+            c
+        } else {
+            Command::new(preferred)
+        }
+    };
+    #[cfg(not(target_os = "macos"))]
+    let mut cmd = Command::new(preferred);
+
+    if let Some(url) = validated_url {
+        cmd.arg(url);
+    }
+    cmd
+}
+
 #[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
 const MACOS_BROWSER_APPS: &[&str] = &[
     "Helium.app",
@@ -265,14 +338,32 @@ fn spawn_detached_browser(mut cmd: Command) -> bool {
     false
 }
 
-/// Launches the user's companion-capable browser. When cold-starting a closed browser,
-/// pass `Some(target.fresh_chat_url())` so it opens straight to the AI tab with no
-/// leftover blank New Tab and loads in parallel with the WebSocket handshake.
+/// Launches the user's companion-capable browser using the default OS probe order.
 pub fn launch_browser_window(initial_url: Option<&str>) -> Result<(), String> {
+    launch_browser_window_with_preference(initial_url, None)
+}
+
+/// Launches the user's preferred browser (when set and non-empty), overriding the hardcoded
+/// OS probe order (`helium-browser`, Chrome, Chromium, Brave, Firefox, Edge) (#95).
+/// When cold-starting a closed browser, pass `Some(target.fresh_chat_url())` so it opens
+/// straight to the AI tab with no leftover blank New Tab and loads in parallel with the
+/// WebSocket handshake.
+pub fn launch_browser_window_with_preference(
+    initial_url: Option<&str>,
+    preferred_browser: Option<&str>,
+) -> Result<(), String> {
     if rune::is_headless() {
         return Ok(());
     }
     let validated_url = initial_url.map(validate_external_url).transpose()?;
+
+    if let Some(pref) = preferred_browser.and_then(normalize_preferred_browser) {
+        let cmd = build_preferred_browser_command(pref, validated_url.as_deref());
+        if spawn_detached_browser(cmd) {
+            return Ok(());
+        }
+        return Err(format!("Failed to launch preferred browser '{pref}'"));
+    }
 
     #[cfg(target_os = "linux")]
     {
@@ -843,6 +934,39 @@ mod tests {
         assert_eq!(block_on_future(async { 42 }), 42);
         let async_val = block_on_future(AsyncDelay(Arc::new(Mutex::new(None))));
         assert_eq!(async_val, "woken");
+    }
+
+    #[test]
+    fn preferred_browser_normalization_and_command_override_probe_order() {
+        assert_eq!(normalize_preferred_browser(""), None);
+        assert_eq!(normalize_preferred_browser("   "), None);
+        assert_eq!(normalize_preferred_browser("auto"), None);
+        assert_eq!(normalize_preferred_browser("AUTO"), None);
+        assert_eq!(
+            normalize_preferred_browser("  /usr/bin/firefox  "),
+            Some("/usr/bin/firefox")
+        );
+
+        let cmd = build_preferred_browser_command(
+            "/opt/custom/my-browser",
+            Some("https://claude.ai/new"),
+        );
+        assert_eq!(cmd.get_program(), "/opt/custom/my-browser");
+        let args: Vec<_> = cmd.get_args().collect();
+        assert_eq!(args, vec!["https://claude.ai/new"]);
+
+        // Ensure browser_presets always starts with Auto-detect ("").
+        assert_eq!(browser_presets().first().map(|p| p.0), Some(""));
+
+        // Non-existent preferred browser fails explicitly instead of falling back to helium-browser.
+        let err = launch_browser_window_with_preference(
+            Some("https://claude.ai/new"),
+            Some("/nonexistent-radar-test-browser-binary"),
+        );
+        assert!(
+            err.is_err(),
+            "expected explicit error when preferred browser binary does not exist"
+        );
     }
 
     struct AsyncDelay(Arc<Mutex<Option<Waker>>>);

@@ -101,6 +101,7 @@ struct BridgeInner {
     auth_timeout: Duration,
     keepalive_interval: Duration,
     job_ttl: Duration,
+    preferred_browser: String,
 }
 
 /// Canonical `#14` loopback WebSocket bridge server hosted inside `radar-desktop`.
@@ -118,6 +119,11 @@ impl BridgeServer {
             .get_ai_settings()
             .ok()
             .and_then(|s| s.bridge_pinned_origin);
+        let preferred_browser = store
+            .get_sync_state()
+            .ok()
+            .map(|s| s.preferred_browser)
+            .unwrap_or_default();
         Self {
             inner: Arc::new(Mutex::new(BridgeInner {
                 status: BridgeServerStatus {
@@ -130,11 +136,26 @@ impl BridgeServer {
                 auth_timeout: Duration::from_secs(BRIDGE_AUTH_TIMEOUT_SECS),
                 keepalive_interval: Duration::from_secs(BRIDGE_KEEPALIVE_SECS),
                 job_ttl: Duration::from_secs(125),
+                preferred_browser,
             })),
             store,
             secrets,
             connected_notify: Arc::new(Notify::new()),
         }
+    }
+
+    /// Updates the preferred browser executable/path used when cold-launching Radar Companion (#95).
+    pub fn set_preferred_browser(&self, browser: impl Into<String>) {
+        self.inner.lock().expect("bridge mutex").preferred_browser =
+            browser.into().trim().to_string();
+    }
+
+    pub fn preferred_browser(&self) -> String {
+        self.inner
+            .lock()
+            .expect("bridge mutex")
+            .preferred_browser
+            .clone()
     }
 
     pub fn with_timeouts(
@@ -203,14 +224,26 @@ impl BridgeServer {
         if self.is_connected() {
             return (true, false);
         }
+        let pref = self.preferred_browser();
+        let pref_opt = (!pref.trim().is_empty()).then_some(pref.as_str());
         if crate::actions::is_browser_running() {
             if self.wait_connected(Duration::from_secs(2)).await {
                 return (true, false);
             }
-            let _ = crate::actions::launch_browser_window(Some(initial_url));
+            if let Err(err) =
+                crate::actions::launch_browser_window_with_preference(Some(initial_url), pref_opt)
+            {
+                tracing::warn!(error = %err, "failed to launch preferred browser for bridge");
+                return (false, false);
+            }
             (self.wait_connected(Duration::from_secs(20)).await, true)
         } else {
-            let _ = crate::actions::launch_browser_window(Some(initial_url));
+            if let Err(err) =
+                crate::actions::launch_browser_window_with_preference(Some(initial_url), pref_opt)
+            {
+                tracing::warn!(error = %err, "failed to launch preferred browser for bridge");
+                return (false, false);
+            }
             (self.wait_connected(Duration::from_secs(25)).await, true)
         }
     }
@@ -366,19 +399,36 @@ impl BridgeServer {
         prompt: &str,
         auto_click: bool,
     ) -> BridgeDispatchResult {
+        self.dispatch_ai_generate_with_launch_info(request_id, target, prompt, auto_click)
+            .await
+            .0
+    }
+
+    /// Same as [`Self::dispatch_ai_generate_with_launch`], also returning whether this call
+    /// cold-launched a fresh browser tab so callers can close it when configured (#95).
+    pub async fn dispatch_ai_generate_with_launch_info(
+        &self,
+        request_id: &str,
+        target: BridgeTarget,
+        prompt: &str,
+        auto_click: bool,
+    ) -> (BridgeDispatchResult, bool) {
         if self.is_connected() {
-            return self
+            let res = self
                 .dispatch_ai_generate_async(request_id, target, prompt, auto_click, false)
                 .await;
+            return (res, false);
         }
         let (connected, launched_tab) = self
             .ensure_connected_or_launch(target.fresh_chat_url())
             .await;
         if connected {
-            self.dispatch_ai_generate_async(request_id, target, prompt, auto_click, launched_tab)
-                .await
+            let res = self
+                .dispatch_ai_generate_async(request_id, target, prompt, auto_click, launched_tab)
+                .await;
+            (res, launched_tab)
         } else {
-            BridgeDispatchResult::Offline
+            (BridgeDispatchResult::Offline, launched_tab)
         }
     }
 
