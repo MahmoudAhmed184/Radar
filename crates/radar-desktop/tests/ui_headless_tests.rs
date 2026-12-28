@@ -967,12 +967,9 @@ fn send_test_notification_bypasses_pause_and_quiet_hours_and_reports_via_toast()
     rt.frame(0.0);
     rt.frame(1.0 / 60.0);
 
-    for (idx, expected) in [
-        Ok(()),
-        Err("org.freedesktop.DBus.Error.ServiceUnknown".to_string()),
-    ]
-    .into_iter()
-    .enumerate()
+    for (idx, expected) in [Ok(()), Err("notification service unavailable".to_string())]
+        .into_iter()
+        .enumerate()
     {
         *result.lock().unwrap() = expected.clone();
         tap(&mut rt, "send-test-notification-btn");

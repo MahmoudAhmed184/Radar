@@ -4,7 +4,7 @@ use crate::ui::inbox::format_relative_time;
 use crate::ui::state::{AppState, SettingsTab};
 use crate::ui::theme::{
     danger_color, health_dot_color, pill_kit, platform_status_indicator, platform_tile, status_dot,
-    success_color, warning_color,
+    success_color, theme_mode_to_color_scheme, warning_color,
 };
 use radar_core::{
     HISTORY_CLEANUP_PRESETS, HealthStatus, MonitoringMode, Platform, PlatformHealth,
@@ -244,7 +244,9 @@ fn appearance_pane(s: &AppState, k: &Kit) -> El {
         .fit()
         .on_pick(|st: &mut AppState, i: usize, tx: &mut Tx| {
             tx.settle();
-            st.set_theme_mode(ThemeMode::from_index(i));
+            let mode = ThemeMode::from_index(i);
+            st.set_theme_mode(mode);
+            tx.set_color_scheme(theme_mode_to_color_scheme(mode));
         })
         .build(theme_pill_k);
 

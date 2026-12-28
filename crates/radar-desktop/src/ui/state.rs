@@ -675,6 +675,7 @@ pub struct AppState {
 
     // Appearance
     pub theme_mode: ThemeMode,
+    synced_color_scheme: Option<ThemeMode>,
 
     // Modals
     pub settings_open: bool,
@@ -978,6 +979,7 @@ impl AppState {
             pending_wake_domains: 0,
             static_store_loaded: false,
             theme_mode: ThemeMode::Auto,
+            synced_color_scheme: None,
             settings_open: false,
             settings_tab: SettingsTab::Appearance,
             settings_search_input: TextEdit::new(""),
@@ -3250,6 +3252,15 @@ impl AppState {
         if let Some(eng) = &self.engine {
             let _ = eng.store.set_theme_mode(mode);
         }
+    }
+
+    /// Returns the new `ThemeMode` whenever native OS window chrome `ColorScheme` needs syncing.
+    pub fn take_pending_color_scheme(&mut self) -> Option<ThemeMode> {
+        if self.synced_color_scheme == Some(self.theme_mode) {
+            return None;
+        }
+        self.synced_color_scheme = Some(self.theme_mode);
+        Some(self.theme_mode)
     }
 
     pub fn recompute_dry_run(&mut self) {

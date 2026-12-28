@@ -1,14 +1,19 @@
+#![cfg_attr(
+    all(target_os = "windows", not(debug_assertions)),
+    windows_subsystem = "windows"
+)]
+
 use directories::ProjectDirs;
 use radar_core::{
     BrowserFallback, MonitoringMode, PriorityGate, SystemClock, ThemeMode, WreqTransport,
 };
 use radar_desktop::ui::state::{AppState, SettingsTab};
-use radar_desktop::ui::theme::tray_icon_rgba;
+use radar_desktop::ui::theme::{theme_mode_to_color_scheme, tray_icon_rgba};
 use radar_desktop::{AutostartPort, DesktopEngine, RuneNotificationTraySink, SecretStore};
 use radar_storage::DesktopStore;
 use rune::{
-    App, AppSpec, KeyEvent, QuitReason, QuitResponse, Titlebar, Tray, TrayEvent, TrayItem,
-    TraySpec, Tx,
+    App, AppSpec, ColorScheme, KeyEvent, QuitReason, QuitResponse, ResizeSync, Titlebar, Tray,
+    TrayEvent, TrayItem, TraySpec, Tx,
 };
 use rune_notify::{Click, Identity};
 use std::cell::RefCell;
@@ -42,6 +47,30 @@ fn default_db_path() -> PathBuf {
     ProjectDirs::from("dev", "radar", "Radar")
         .map(|d| d.data_local_dir().join("desktop.db"))
         .unwrap_or_else(|| PathBuf::from("desktop.db"))
+}
+
+/// Applies the embedded 256×256 PNG app icon for Windows (taskbar, Alt+Tab, titlebar),
+/// unbundled macOS runs (Dock & app switcher), and Linux compositors supporting
+/// `xdg-toplevel-icon-v1` / `_NET_WM_ICON`.
+fn apply_app_icon() {
+    #[cfg(target_os = "macos")]
+    {
+        // Packaged `.app` bundles already supply `CFBundleIconFile` via `Contents/Resources/*.icns`.
+        let bundled = std::env::current_exe()
+            .ok()
+            .and_then(|exe| Some(exe.parent()?.parent()?.join("Resources")))
+            .is_some_and(|res| {
+                res.join("icon.icns").is_file() || res.join("AppIcon.icns").is_file()
+            });
+        if bundled {
+            return;
+        }
+    }
+    const APP_ICON_PNG: &[u8] =
+        include_bytes!("../../../deploy/desktop/hicolor/256x256/apps/dev.radar.desktop.png");
+    if let Err(err) = rune::set_app_icon(APP_ICON_PNG) {
+        tracing::warn!(error = %err, "failed to apply app icon");
+    }
 }
 
 fn tray_menu(mode: MonitoringMode, scraper_paused: bool, alerts_paused: bool) -> Vec<TrayItem> {
@@ -97,6 +126,7 @@ fn main() {
         if !rune::single_instance(APP_ID) {
             return;
         }
+        apply_app_icon();
         let identity = Identity::new(APP_ID, "Radar").icon_name(APP_ID);
         if let Err(err) = rune_notify::register(&identity) {
             tracing::warn!(error = %err, "notification registration skipped");
@@ -234,6 +264,11 @@ fn main() {
         shutdown_tx_opt = Some(shutdown_tx);
         rt_opt = Some(rt);
     }
+
+    let initial_color_scheme = init_state_cell
+        .as_ref()
+        .map(|s| theme_mode_to_color_scheme(s.theme_mode))
+        .unwrap_or(ColorScheme::System);
 
     INIT_STATE.with(|cell| {
         *cell.borrow_mut() = init_state_cell;
@@ -942,7 +977,11 @@ fn main() {
     };
 
     let mut app = App::new(spec)
+        .color_scheme(initial_color_scheme)
         .titlebar(Titlebar::new(38.0).own_frame(true))
+        .resize_sync(ResizeSync::On)
+        .tab_visits_controls(true)
+        .trim_c_heap_at_rest(true)
         .keep_running()
         .release_gpu_when_closed()
         .release_gpu_when_minimized(std::time::Duration::from_secs(30))

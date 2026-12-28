@@ -123,6 +123,17 @@ pub fn resolve_dark(mode: ThemeMode, system_dark: bool) -> bool {
     }
 }
 
+/// Maps Radar's persisted `ThemeMode` to Rune's native window chrome `ColorScheme`
+/// (`DWMWA_USE_IMMERSIVE_DARK_MODE` on Windows, `NSWindow.appearance` on macOS,
+/// `_GTK_THEME_VARIANT` / portal styling on Linux).
+pub const fn theme_mode_to_color_scheme(mode: ThemeMode) -> rune::ColorScheme {
+    match mode {
+        ThemeMode::Auto => rune::ColorScheme::System,
+        ThemeMode::Light => rune::ColorScheme::Light,
+        ThemeMode::Dark => rune::ColorScheme::Dark,
+    }
+}
+
 /// Zero-motion growth specification required by `El::virtual_rows_key_with`.
 pub const STILL_GROWTH: GrowthSpec = GrowthSpec {
     spring: Spring::NONE,
@@ -1830,5 +1841,21 @@ mod tests {
 
         let icon = tray_icon_rgba(true);
         assert_eq!(icon.template, cfg!(target_os = "macos"));
+    }
+
+    #[test]
+    fn theme_mode_maps_to_native_color_scheme() {
+        assert_eq!(
+            theme_mode_to_color_scheme(ThemeMode::Auto),
+            rune::ColorScheme::System
+        );
+        assert_eq!(
+            theme_mode_to_color_scheme(ThemeMode::Light),
+            rune::ColorScheme::Light
+        );
+        assert_eq!(
+            theme_mode_to_color_scheme(ThemeMode::Dark),
+            rune::ColorScheme::Dark
+        );
     }
 }

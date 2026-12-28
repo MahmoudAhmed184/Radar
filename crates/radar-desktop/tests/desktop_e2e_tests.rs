@@ -833,7 +833,7 @@ async fn sink_errors_record_failed_without_mutating_is_read_or_badge() {
     let transport = NafezlyBatchTransport::new(4, 500);
     let sink = Arc::new(RecordingSink::default());
     *sink.fail_job.lock().unwrap() = Some("daemon rejected job".to_string());
-    *sink.fail_summary.lock().unwrap() = Some("dbus timeout".to_string());
+    *sink.fail_summary.lock().unwrap() = Some("notification service timeout".to_string());
 
     let engine = DesktopEngine::new(store.clone(), transport.clone(), clock, sink.clone());
 

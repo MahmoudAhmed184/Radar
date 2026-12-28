@@ -241,6 +241,9 @@ pub fn poll(s: &mut AppState, now: f64, tx: &mut Tx) -> bool {
     let scoring_drained = s.drain_scoring_async_results();
     let toasts_dirty = s.poll_toasts(now, tx);
     let note_dirty = s.poll_note_autosave(now, tx);
+    if let Some(mode) = s.take_pending_color_scheme() {
+        tx.set_color_scheme(theme::theme_mode_to_color_scheme(mode));
+    }
     if s.take_quit_now_request() {
         tx.quit();
     }
@@ -1026,10 +1029,10 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         .key("radar-root")
         .sidebar(&s.sidebar, |s: &mut AppState| &mut s.sidebar, sidebar)
         .titlebar(false)
-        .titlebar_inset(if cfg!(target_os = "macos") {
-            cx.titlebar_inset()
-        } else {
+        .titlebar_inset(if integrated || !cfg!(target_os = "macos") {
             0.0
+        } else {
+            cx.titlebar_inset()
         })
         .frame_inset(8.0)
         .sidebar_padding(8.0, 8.0)
