@@ -1,7 +1,7 @@
 use crate::{DesktopStore, ServerStore, StorageError, fmt_dt, parse_dt};
 use chrono::{DateTime, Utc};
 use radar_core::{
-    DetailFetchMeta, JobDetailData, Platform, ServerJob, TrackStopReason, TrackedEvent,
+    DesktopJob, DetailFetchMeta, JobDetailData, Platform, ServerJob, TrackStopReason, TrackedEvent,
     TrackedEventKind, TrackedFieldChange, TrackedJob, TrackedListResponse, TrackedSnapshot,
     TrackingState, UpsertTrackedRequest, check_track_cap, format_utc_secs, initial_tracking_state,
     staggered_initial_poll_at, truncate_utc_secs,
@@ -120,6 +120,49 @@ pub(crate) fn migrate_desktop_tracking_v8_to_v9(conn: &mut Connection) -> Result
     tx.pragma_update(None, "user_version", 9_i64)?;
     tx.commit()?;
     Ok(())
+}
+
+/// Additive transactional migration `v23 -> v24` on `DesktopStore` (#76).
+/// Adds an index on desktop `tracked_events(recorded_at)` to accelerate hourly event pruning.
+pub(crate) fn migrate_desktop_tracking_v23_to_v24(
+    conn: &mut Connection,
+) -> Result<(), StorageError> {
+    let version: i64 = conn.query_row("PRAGMA user_version;", [], |r| r.get(0))?;
+    if version >= 24 {
+        return Ok(());
+    }
+    let tx = conn.transaction()?;
+    tx.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_desktop_tracked_events_recorded
+            ON tracked_events(recorded_at);",
+    )?;
+    tx.pragma_update(None, "user_version", 24_i64)?;
+    tx.commit()?;
+    Ok(())
+}
+
+fn stagger_tracked_next_polls_conn(
+    tx: &Connection,
+    now: DateTime<Utc>,
+) -> Result<usize, StorageError> {
+    let keys: Vec<(String, String)> = {
+        let mut stmt = tx.prepare_cached(
+            "SELECT platform, external_id FROM tracked_jobs
+             WHERE is_tracked = 1 AND tracking_state IN ('active', 'slow_poll')
+             ORDER BY platform ASC, external_id ASC",
+        )?;
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<Vec<_>, _>>()?
+    };
+    let total = keys.len();
+    for (idx, (plat, ext_id)) in keys.into_iter().enumerate() {
+        let next_at = staggered_initial_poll_at(now, idx, total);
+        tx.execute(
+            "UPDATE tracked_jobs SET next_poll_at = ?1 WHERE platform = ?2 AND external_id = ?3",
+            params![format_utc_secs(next_at), plat, ext_id],
+        )?;
+    }
+    Ok(total)
 }
 
 fn row_to_server_tracked_job(r: &rusqlite::Row<'_>) -> rusqlite::Result<TrackedJob> {
@@ -770,23 +813,7 @@ impl ServerStore {
     pub fn stagger_tracked_next_polls(&self, now: DateTime<Utc>) -> Result<usize, StorageError> {
         let mut conn = self.conn.lock().expect("server db mutex poisoned");
         let tx = conn.transaction()?;
-        let keys: Vec<(String, String)> = {
-            let mut stmt = tx.prepare_cached(
-                "SELECT platform, external_id FROM tracked_jobs
-                 WHERE is_tracked = 1 AND tracking_state IN ('active', 'slow_poll')
-                 ORDER BY platform ASC, external_id ASC",
-            )?;
-            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
-                .collect::<Result<Vec<_>, _>>()?
-        };
-        let total = keys.len();
-        for (idx, (plat, ext_id)) in keys.into_iter().enumerate() {
-            let next_at = staggered_initial_poll_at(now, idx, total);
-            tx.execute(
-                "UPDATE tracked_jobs SET next_poll_at = ?1 WHERE platform = ?2 AND external_id = ?3",
-                params![format_utc_secs(next_at), plat, ext_id],
-            )?;
-        }
+        let total = stagger_tracked_next_polls_conn(&tx, now)?;
         tx.commit()?;
         Ok(total)
     }
@@ -1368,6 +1395,20 @@ impl DesktopStore {
         updated: &TrackedJob,
         event: Option<&TrackedEvent>,
     ) -> Result<(), StorageError> {
+        self.record_local_tracked_poll_with_detail(updated, event, None)
+            .map(|_| ())
+    }
+
+    /// Atomically records a local-mode or local-fallback tracking poll result, appends any
+    /// `TrackedEvent`, and optionally merges fresh detail metadata back into `jobs` within
+    /// the same SQLite transaction WITHOUT mutating `last_event_seq_id` or
+    /// `last_synced_seq_id` (mode isolation!).
+    pub fn record_local_tracked_poll_with_detail(
+        &self,
+        updated: &TrackedJob,
+        event: Option<&TrackedEvent>,
+        detail: Option<(&JobDetailData, &DetailFetchMeta)>,
+    ) -> Result<Option<DesktopJob>, StorageError> {
         let mut conn = self.conn.lock().expect("desktop db mutex poisoned");
         let tx = conn.transaction()?;
         let mut row = updated.clone();
@@ -1394,8 +1435,42 @@ impl DesktopStore {
                 ],
             )?;
         }
+        let updated_job = if let Some((detail_data, meta)) = detail {
+            crate::desktop_store::update_job_detail_conn(
+                &tx,
+                updated.platform,
+                &updated.external_id,
+                Some(detail_data),
+                meta,
+            )?
+        } else {
+            None
+        };
         tx.commit()?;
-        Ok(())
+        Ok(updated_job)
+    }
+
+    /// Staggers `next_poll_at` across the 5–10m window for all active/slow_poll watches
+    /// on local tracking loop startup or active-window resume so they don't stampede the
+    /// `moli` gate (#76).
+    pub fn stagger_tracked_next_polls(&self, now: DateTime<Utc>) -> Result<usize, StorageError> {
+        let mut conn = self.conn.lock().expect("desktop db mutex poisoned");
+        let tx = conn.transaction()?;
+        let total = stagger_tracked_next_polls_conn(&tx, now)?;
+        tx.commit()?;
+        Ok(total)
+    }
+
+    /// Prunes desktop `tracked_events` rows older than `before_utc` (`recorded_at < cutoff`)
+    /// using `idx_desktop_tracked_events_recorded` and returns the deleted row count (#76).
+    pub fn prune_tracked_events(&self, before_utc: DateTime<Utc>) -> Result<usize, StorageError> {
+        let conn = self.conn.lock().expect("desktop db mutex poisoned");
+        let cutoff = format_utc_secs(truncate_utc_secs(before_utc));
+        let deleted = conn.execute(
+            "DELETE FROM tracked_events WHERE recorded_at < ?1",
+            params![cutoff],
+        )?;
+        Ok(deleted)
     }
 
     pub fn set_tracked_manual_check_at(

@@ -121,9 +121,9 @@ impl DesktopStore {
     fn init(mut conn: Connection, path: PathBuf) -> Result<Self, StorageError> {
         // Fast path for already-migrated databases: 1 PRAGMA check + O(1) partial-indexed
         // timestamp guard instead of re-running 6 CREATE TABLEs, 3 PRAGMA table_infos,
-        // 6 INSERT OR IGNOREs, and 18 migration version checks on every startup.
+        // 6 INSERT OR IGNOREs, and migration version checks on every startup.
         let current_ver: i64 = conn.query_row("PRAGMA user_version;", [], |r| r.get(0))?;
-        if current_ver >= 22 {
+        if current_ver >= 24 {
             crate::analytics::normalize_job_timestamps(&mut conn)?;
             return Ok(Self {
                 conn: Arc::new(Mutex::new(conn)),
@@ -368,6 +368,7 @@ impl DesktopStore {
         crate::proposal_store::migrate_v20_to_v21(&mut conn)?;
         migrate_v21_to_v22(&mut conn)?;
         crate::scoring_store::migrate_v22_to_v23(&mut conn)?;
+        crate::tracking_store::migrate_desktop_tracking_v23_to_v24(&mut conn)?;
         crate::analytics::normalize_job_timestamps(&mut conn)?;
 
         Ok(Self {
@@ -594,91 +595,9 @@ impl DesktopStore {
     ) -> Result<Option<DesktopJob>, StorageError> {
         let mut conn = self.conn.lock().expect("desktop db mutex poisoned");
         let tx = conn.transaction()?;
-        let Some(mut current) = get_desktop_job_conn(&tx, platform, external_id)? else {
-            return Ok(None);
-        };
-
-        if let Some(detail) = incoming {
-            merge_detail_non_destructive(&mut current.job, detail.clone());
-        }
-        let detail_fetched_at = if meta.status == DetailFetchStatus::Ready {
-            meta.fetched_at.map(truncate_utc_secs)
-        } else {
-            current.detail_fetched_at
-        };
-        let detail_last_attempt_at = meta
-            .last_attempt_at
-            .map(truncate_utc_secs)
-            .or(current.detail_last_attempt_at);
-        let detail_error = if meta.status == DetailFetchStatus::Ready {
-            None
-        } else {
-            meta.error.clone()
-        };
-        let skills_json = serde_json::to_string(&current.job.skills)?;
-        let search_text_norm = build_search_text_norm(
-            &current.job.title,
-            &current.job.description,
-            &current.job.skills,
-        );
-
-        tx.execute(
-            "UPDATE jobs SET
-                description = ?1, budget_min = ?2, budget_max = ?3, currency = ?4,
-                budget_raw = ?5, category = ?6, skills_json = ?7, offers_count = ?8,
-                project_type = ?9, renew_every = ?10, renew_raw = ?11,
-                duration_raw = ?12, duration_days = ?13, project_status = ?14,
-                client_metrics_json = ?15, posted_at = ?16, posted_raw = ?17,
-                search_text_norm = ?18,
-                detail_status = ?19, detail_fetched_at = ?20,
-                detail_last_attempt_at = ?21, detail_error = ?22,
-                attachments_json = ?23, last_activity_at = ?24,
-                offers_count_is_lower_bound = ?25,
-                agreed_price = ?26, agreed_duration_days = ?27, views_count = ?28,
-                work_started_at = ?29, completed_at = ?30, category_id = ?31
-             WHERE id = ?32",
-            params![
-                current.job.description,
-                current.job.budget_min,
-                current.job.budget_max,
-                current.job.currency,
-                current.job.budget_raw,
-                current.job.category,
-                skills_json,
-                current.job.offers_count.map(i64::from),
-                current.job.project_type.map(ProjectType::as_str),
-                current.job.renew_every.map(RenewalPeriod::as_str),
-                current.job.renew_raw,
-                current.job.duration_raw,
-                current.job.duration_days.map(i64::from),
-                current.job.project_status.map(ProjectStatus::as_str),
-                current.job.client_metrics_json,
-                fmt_dt(current.job.posted_at),
-                current.job.posted_raw,
-                search_text_norm,
-                meta.status.as_str(),
-                fmt_dt(detail_fetched_at),
-                fmt_dt(detail_last_attempt_at),
-                detail_error,
-                current.job.attachments_json,
-                fmt_dt(current.job.last_activity_at.map(truncate_utc_secs)),
-                current.job.offers_count_is_lower_bound as i64,
-                current.job.agreed_price,
-                current.job.agreed_duration_days.map(i64::from),
-                current.job.views_count.map(i64::from),
-                fmt_dt(current.job.work_started_at.map(truncate_utc_secs)),
-                fmt_dt(current.job.completed_at.map(truncate_utc_secs)),
-                current.job.category_id.map(i64::from),
-                current.id,
-            ],
-        )?;
+        let updated = update_job_detail_conn(&tx, platform, external_id, incoming, meta)?;
         tx.commit()?;
-
-        current.detail_status = meta.status;
-        current.detail_fetched_at = detail_fetched_at;
-        current.detail_last_attempt_at = detail_last_attempt_at;
-        current.detail_error = detail_error;
-        Ok(Some(current))
+        Ok(updated)
     }
 
     /// Upserts a `ServerJob` (from `ServerEvent::Job` or `POST /refresh-detail`) into desktop
@@ -1422,6 +1341,31 @@ impl DesktopStore {
             params![cfg.enabled as i64, cfg.start_eet, cfg.end_eet],
         )?;
         Ok(())
+    }
+
+    pub fn get_local_scraper_health(
+        &self,
+        mode: MonitoringMode,
+        platform: Platform,
+    ) -> Result<PlatformHealth, StorageError> {
+        let conn = self.conn.lock().expect("desktop db mutex poisoned");
+        let mut stmt = conn.prepare_cached(
+            "SELECT mode, platform, local_ip, status, last_check_at, last_success_at,
+                    last_new_job_at, last_http_status, consecutive_http_failures,
+                    consecutive_zero_parses, backoff_until, last_etag, last_modified,
+                    last_error, total_inserted, coverage_warning_json, last_listing_ids_json
+             FROM local_scraper_state
+             WHERE mode = ?1 AND platform = ?2",
+        )?;
+        let entry = stmt
+            .query_row(
+                params![mode.as_str(), platform.as_str()],
+                row_to_local_scraper,
+            )
+            .optional()?;
+        Ok(entry
+            .map(|e| e.health)
+            .unwrap_or_else(|| PlatformHealth::new(platform)))
     }
 
     pub fn list_local_scraper_state(
@@ -2301,6 +2245,99 @@ pub(crate) fn list_filter_profiles_conn(
         out.push(row?);
     }
     Ok(out)
+}
+
+pub(crate) fn update_job_detail_conn(
+    tx: &Connection,
+    platform: Platform,
+    external_id: &str,
+    incoming: Option<&JobDetailData>,
+    meta: &DetailFetchMeta,
+) -> Result<Option<DesktopJob>, StorageError> {
+    let Some(mut current) = get_desktop_job_conn(tx, platform, external_id)? else {
+        return Ok(None);
+    };
+
+    if let Some(detail) = incoming {
+        merge_detail_non_destructive(&mut current.job, detail.clone());
+    }
+    let detail_fetched_at = if meta.status == DetailFetchStatus::Ready {
+        meta.fetched_at.map(truncate_utc_secs)
+    } else {
+        current.detail_fetched_at
+    };
+    let detail_last_attempt_at = meta
+        .last_attempt_at
+        .map(truncate_utc_secs)
+        .or(current.detail_last_attempt_at);
+    let detail_error = if meta.status == DetailFetchStatus::Ready {
+        None
+    } else {
+        meta.error.clone()
+    };
+    let skills_json = serde_json::to_string(&current.job.skills)?;
+    let search_text_norm = build_search_text_norm(
+        &current.job.title,
+        &current.job.description,
+        &current.job.skills,
+    );
+
+    tx.execute(
+        "UPDATE jobs SET
+            description = ?1, budget_min = ?2, budget_max = ?3, currency = ?4,
+            budget_raw = ?5, category = ?6, skills_json = ?7, offers_count = ?8,
+            project_type = ?9, renew_every = ?10, renew_raw = ?11,
+            duration_raw = ?12, duration_days = ?13, project_status = ?14,
+            client_metrics_json = ?15, posted_at = ?16, posted_raw = ?17,
+            search_text_norm = ?18,
+            detail_status = ?19, detail_fetched_at = ?20,
+            detail_last_attempt_at = ?21, detail_error = ?22,
+            attachments_json = ?23, last_activity_at = ?24,
+            offers_count_is_lower_bound = ?25,
+            agreed_price = ?26, agreed_duration_days = ?27, views_count = ?28,
+            work_started_at = ?29, completed_at = ?30, category_id = ?31
+         WHERE id = ?32",
+        params![
+            current.job.description,
+            current.job.budget_min,
+            current.job.budget_max,
+            current.job.currency,
+            current.job.budget_raw,
+            current.job.category,
+            skills_json,
+            current.job.offers_count.map(i64::from),
+            current.job.project_type.map(ProjectType::as_str),
+            current.job.renew_every.map(RenewalPeriod::as_str),
+            current.job.renew_raw,
+            current.job.duration_raw,
+            current.job.duration_days.map(i64::from),
+            current.job.project_status.map(ProjectStatus::as_str),
+            current.job.client_metrics_json,
+            fmt_dt(current.job.posted_at),
+            current.job.posted_raw,
+            search_text_norm,
+            meta.status.as_str(),
+            fmt_dt(detail_fetched_at),
+            fmt_dt(detail_last_attempt_at),
+            detail_error,
+            current.job.attachments_json,
+            fmt_dt(current.job.last_activity_at.map(truncate_utc_secs)),
+            current.job.offers_count_is_lower_bound as i64,
+            current.job.agreed_price,
+            current.job.agreed_duration_days.map(i64::from),
+            current.job.views_count.map(i64::from),
+            fmt_dt(current.job.work_started_at.map(truncate_utc_secs)),
+            fmt_dt(current.job.completed_at.map(truncate_utc_secs)),
+            current.job.category_id.map(i64::from),
+            current.id,
+        ],
+    )?;
+
+    current.detail_status = meta.status;
+    current.detail_fetched_at = detail_fetched_at;
+    current.detail_last_attempt_at = detail_last_attempt_at;
+    current.detail_error = detail_error;
+    Ok(Some(current))
 }
 
 fn has_active_filter_profiles_conn(conn: &Connection) -> Result<bool, StorageError> {
