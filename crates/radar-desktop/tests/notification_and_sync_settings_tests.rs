@@ -682,3 +682,405 @@ async fn mute_low_quality_alerts_suppresses_low_popups_but_saves_jobs_and_notifi
     });
     assert!(!store.get_sync_state().unwrap().mute_low_quality_alerts);
 }
+
+async fn ws_connect_mock_extension(
+    addr: std::net::SocketAddr,
+    token: &str,
+) -> tokio::net::TcpStream {
+    use radar_core::{BRIDGE_PROTOCOL_VERSION, BridgeMessage};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let req = format!(
+        "GET / HTTP/1.1\r\nHost: {addr}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nOrigin: chrome-extension://test-coord-ext\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+    );
+    stream.write_all(req.as_bytes()).await.unwrap();
+    let mut buf = vec![0u8; 4096];
+    let mut resp = Vec::new();
+    loop {
+        let n = stream.read(&mut buf).await.unwrap();
+        assert!(n > 0, "unexpected EOF waiting for HTTP 101");
+        resp.extend_from_slice(&buf[..n]);
+        if resp.windows(4).any(|w| w == b"\r\n\r\n") {
+            break;
+        }
+    }
+
+    let auth_json = serde_json::to_string(&BridgeMessage::Auth {
+        protocol_version: BRIDGE_PROTOCOL_VERSION,
+        token: token.to_string(),
+    })
+    .unwrap();
+    ws_send_text_frame(&mut stream, &auth_json).await;
+
+    let (op, data) = ws_read_single_frame(&mut stream).await;
+    assert_eq!(op, 0x1);
+    assert_eq!(
+        serde_json::from_slice::<BridgeMessage>(&data).unwrap(),
+        BridgeMessage::AuthOk {
+            protocol_version: BRIDGE_PROTOCOL_VERSION
+        }
+    );
+    stream
+}
+
+async fn ws_send_text_frame(stream: &mut tokio::net::TcpStream, text: &str) {
+    use tokio::io::AsyncWriteExt;
+    let bytes = text.as_bytes();
+    let mask = [0x37u8, 0xFA, 0x21, 0x3D];
+    let mut frame = Vec::with_capacity(14 + bytes.len());
+    frame.push(0x81);
+    if bytes.len() <= 125 {
+        frame.push(0x80 | bytes.len() as u8);
+    } else if bytes.len() <= 65_535 {
+        frame.push(0x80 | 126);
+        frame.extend_from_slice(&(bytes.len() as u16).to_be_bytes());
+    } else {
+        frame.push(0x80 | 127);
+        frame.extend_from_slice(&(bytes.len() as u64).to_be_bytes());
+    }
+    frame.extend_from_slice(&mask);
+    for (i, b) in bytes.iter().enumerate() {
+        frame.push(b ^ mask[i % 4]);
+    }
+    stream.write_all(&frame).await.unwrap();
+}
+
+async fn ws_read_single_frame(stream: &mut tokio::net::TcpStream) -> (u8, Vec<u8>) {
+    use tokio::io::AsyncReadExt;
+    let mut hdr = [0u8; 2];
+    stream.read_exact(&mut hdr).await.unwrap();
+    let op = hdr[0] & 0x0F;
+    let mut len = (hdr[1] & 0x7F) as usize;
+    if len == 126 {
+        let mut ext = [0u8; 2];
+        stream.read_exact(&mut ext).await.unwrap();
+        len = u16::from_be_bytes(ext) as usize;
+    } else if len == 127 {
+        let mut ext = [0u8; 8];
+        stream.read_exact(&mut ext).await.unwrap();
+        len = u64::from_be_bytes(ext) as usize;
+    }
+    let mut data = vec![0u8; len];
+    if len > 0 {
+        stream.read_exact(&mut data).await.unwrap();
+    }
+    (op, data)
+}
+
+fn spawn_mock_extension_auth_fetch_responder(
+    mut ws: tokio::net::TcpStream,
+    recorded_tx: mpsc::UnboundedSender<(Platform, String)>,
+) -> tokio::task::JoinHandle<()> {
+    use radar_core::{AuthFetchStatus, BRIDGE_PROTOCOL_VERSION, BridgeCommandKind, BridgeMessage};
+    tokio::spawn(async move {
+        loop {
+            let mut hdr = [0u8; 2];
+            if tokio::io::AsyncReadExt::read_exact(&mut ws, &mut hdr)
+                .await
+                .is_err()
+            {
+                break;
+            }
+            let op = hdr[0] & 0x0F;
+            let mut len = (hdr[1] & 0x7F) as usize;
+            if len == 126 {
+                let mut ext = [0u8; 2];
+                if tokio::io::AsyncReadExt::read_exact(&mut ws, &mut ext)
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+                len = u16::from_be_bytes(ext) as usize;
+            } else if len == 127 {
+                let mut ext = [0u8; 8];
+                if tokio::io::AsyncReadExt::read_exact(&mut ws, &mut ext)
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+                len = u64::from_be_bytes(ext) as usize;
+            }
+            let mut data = vec![0u8; len];
+            if len > 0
+                && tokio::io::AsyncReadExt::read_exact(&mut ws, &mut data)
+                    .await
+                    .is_err()
+            {
+                break;
+            }
+            if op == 0x8 {
+                break;
+            }
+            if op != 0x1 {
+                continue;
+            }
+            if let Ok(BridgeMessage::Command {
+                id,
+                command: BridgeCommandKind::AuthFetch,
+                auth_fetch: Some(req),
+                ..
+            }) = serde_json::from_slice::<BridgeMessage>(&data)
+            {
+                if req.url == "https://mostaql.com/dashboard/bids?page=1"
+                    || req.url == "https://nafezly.com/"
+                {
+                    let _ = recorded_tx.send((req.platform, req.url.clone()));
+                }
+                // Return a quick non-200 failure so each platform sync finishes cleanly
+                // without extra pagination or quota requests, while recording each sync start.
+                let reply = serde_json::to_string(&BridgeMessage::AuthFetchResult {
+                    id,
+                    protocol_version: BRIDGE_PROTOCOL_VERSION,
+                    status: AuthFetchStatus::Error,
+                    http_status: Some(503),
+                    content_type: Some("text/plain".into()),
+                    final_url: Some(req.url),
+                    body: None,
+                    login_detected: false,
+                    challenge_detected: false,
+                    retry_after_ms: None,
+                    error: Some("mock transient".into()),
+                })
+                .unwrap();
+                ws_send_text_frame(&mut ws, &reply).await;
+            }
+        }
+    })
+}
+
+#[tokio::test]
+async fn proposal_sync_coordinator_concurrent_multi_platform_delays_and_periodic_sync_do_not_stall()
+{
+    use radar_desktop::run_proposal_sync_coordinator_with_timing;
+    use std::net::{IpAddr, Ipv4Addr};
+
+    let dir = tempdir().unwrap();
+    let store = DesktopStore::open(dir.path().join("coord_concurrent.db")).unwrap();
+    let mut ai = store.get_ai_settings().unwrap();
+    ai.bridge_enabled = true;
+    ai.proposal_auto_sync_enabled = true;
+    ai.proposal_auto_sync_interval_mins = 5;
+    store.update_ai_settings(&ai).unwrap();
+
+    // Limit enabled platforms to Mostaql + Nafezly so event sequences are crisp and deterministic.
+    for p in Platform::ALL {
+        store
+            .set_platform_enabled(p, matches!(p, Platform::Mostaql | Platform::Nafezly))
+            .unwrap();
+    }
+
+    let secrets = SecretStore::in_memory();
+    let token = secrets.get_or_create_bridge_token().unwrap();
+    let bridge = BridgeServer::new(store.clone(), secrets);
+    let listener = BridgeServer::bind_loopback(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)
+        .await
+        .unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+    let bridge_task = {
+        let b = bridge.clone();
+        let rx = shutdown_rx.clone();
+        tokio::spawn(async move {
+            let _ = b.serve(listener, rx).await;
+        })
+    };
+
+    let engine = DesktopEngine::new(
+        store.clone(),
+        Arc::new(StubTransport {
+            html: String::new(),
+        }),
+        Arc::new(FixedClock(Utc::now())),
+        Arc::new(RecordingSink::default()),
+    );
+    let (trigger_tx, trigger_rx) = mpsc::unbounded_channel();
+    let coord_task = tokio::spawn(run_proposal_sync_coordinator_with_timing(
+        engine,
+        bridge.clone(),
+        ProposalSyncGate::default(),
+        trigger_rx,
+        shutdown_rx,
+        Duration::from_millis(20),
+        Some(Duration::from_millis(350)),
+    ));
+
+    let (fetch_tx, mut fetch_rx) = mpsc::unbounded_channel();
+    let ws = ws_connect_mock_extension(addr, &token).await;
+    let responder_task = spawn_mock_extension_auth_fetch_responder(ws, fetch_tx);
+
+    // Wait for initial-connect sync to hit both Mostaql and Nafezly.
+    let mut initial_seen = std::collections::HashSet::new();
+    while initial_seen.len() < 2 {
+        let (p, _) = tokio::time::timeout(Duration::from_secs(2), fetch_rx.recv())
+            .await
+            .expect("initial connect sync timed out")
+            .expect("initial connect sync event");
+        initial_seen.insert(p);
+    }
+    // Brief yield so the initial-connect cycle finishes cleanly before scheduling delayed triggers.
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let t_after_initial = tokio::time::Instant::now();
+
+    // Schedule a LONG delay for Mostaql (480ms, longer than the 350ms periodic interval)
+    // and a SHORT delay for Nafezly (50ms).
+    trigger_tx
+        .send(ProposalSyncTrigger::DelayedPlatform {
+            platform: Platform::Mostaql,
+            delay: Duration::from_millis(480),
+        })
+        .unwrap();
+    trigger_tx
+        .send(ProposalSyncTrigger::DelayedPlatform {
+            platform: Platform::Nafezly,
+            delay: Duration::from_millis(50),
+        })
+        .unwrap();
+
+    // 1. Nafezly's 50ms delayed sync MUST fire first — not stalled behind Mostaql's 480ms delay.
+    let (first_p, _) = tokio::time::timeout(Duration::from_secs(2), fetch_rx.recv())
+        .await
+        .expect("Nafezly delayed sync timed out")
+        .expect("Nafezly delayed sync");
+    let t_nafezly = tokio::time::Instant::now();
+    assert_eq!(first_p, Platform::Nafezly);
+    assert!(
+        t_nafezly.duration_since(t_after_initial) < Duration::from_millis(200),
+        "Nafezly short delay was stalled behind Mostaql long delay: {:?}",
+        t_nafezly.duration_since(t_after_initial)
+    );
+
+    // 2. Periodic sync (350ms) MUST fire before Mostaql's 480ms delayed sync (not stalled!).
+    let mut periodic_seen = std::collections::HashSet::new();
+    while periodic_seen.len() < 2 {
+        let (p, _) = tokio::time::timeout(Duration::from_secs(2), fetch_rx.recv())
+            .await
+            .expect("periodic sync timed out")
+            .expect("periodic sync event");
+        periodic_seen.insert(p);
+    }
+    let t_periodic = tokio::time::Instant::now();
+    assert!(
+        t_periodic.duration_since(t_after_initial) < Duration::from_millis(420),
+        "Periodic sync was stalled behind Mostaql 480ms delay: {:?}",
+        t_periodic.duration_since(t_after_initial)
+    );
+
+    // 3. Mostaql's 480ms delayed sync MUST still fire when its deadline arrives (well before 2nd periodic tick at ~640ms).
+    let (third_p, _) = tokio::time::timeout(Duration::from_secs(2), fetch_rx.recv())
+        .await
+        .expect("Mostaql delayed sync timed out")
+        .expect("Mostaql delayed sync event");
+    let t_mostaql = tokio::time::Instant::now();
+    assert_eq!(third_p, Platform::Mostaql);
+    assert!(
+        t_mostaql.duration_since(t_after_initial) >= Duration::from_millis(440),
+        "Mostaql delayed sync fired too early: {:?}",
+        t_mostaql.duration_since(t_after_initial)
+    );
+
+    shutdown_tx.send(true).unwrap();
+    responder_task.abort();
+    let _ = bridge_task.await;
+    let _ = coord_task.await;
+}
+
+#[tokio::test]
+async fn proposal_sync_coordinator_flushes_offline_triggers_on_bridge_reconnect() {
+    use radar_core::{ProposalSyncOutcome, ProposalSyncPayload};
+    use radar_desktop::run_proposal_sync_coordinator_with_timing;
+    use std::net::{IpAddr, Ipv4Addr};
+
+    let dir = tempdir().unwrap();
+    let store = DesktopStore::open(dir.path().join("coord_offline.db")).unwrap();
+    let mut ai = store.get_ai_settings().unwrap();
+    ai.bridge_enabled = true;
+    ai.proposal_auto_sync_enabled = true;
+    ai.proposal_auto_sync_interval_mins = 15;
+    store.update_ai_settings(&ai).unwrap();
+
+    // Only Mostaql enabled, and mark Mostaql as JUST synced (within 120s staleness window)
+    // so `initial_connect_synced` (`force_even_if_recent = false`) skips it.
+    // That way any Mostaql auth_fetch on reconnect proves the queued offline trigger flushed!
+    for p in Platform::ALL {
+        store
+            .set_platform_enabled(p, p == Platform::Mostaql)
+            .unwrap();
+    }
+    store
+        .ingest_synced_proposals(&ProposalSyncPayload {
+            platform: Platform::Mostaql,
+            proposals: vec![],
+            quota: None,
+            outcome: ProposalSyncOutcome::Full,
+            quota_warning: None,
+        })
+        .unwrap();
+
+    let secrets = SecretStore::in_memory();
+    let token = secrets.get_or_create_bridge_token().unwrap();
+    let bridge = BridgeServer::new(store.clone(), secrets);
+    let listener = BridgeServer::bind_loopback(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)
+        .await
+        .unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+    let bridge_task = {
+        let b = bridge.clone();
+        let rx = shutdown_rx.clone();
+        tokio::spawn(async move {
+            let _ = b.serve(listener, rx).await;
+        })
+    };
+
+    let engine = DesktopEngine::new(
+        store.clone(),
+        Arc::new(StubTransport {
+            html: String::new(),
+        }),
+        Arc::new(FixedClock(Utc::now())),
+        Arc::new(RecordingSink::default()),
+    );
+    let (trigger_tx, trigger_rx) = mpsc::unbounded_channel();
+    let coord_task = tokio::spawn(run_proposal_sync_coordinator_with_timing(
+        engine,
+        bridge.clone(),
+        ProposalSyncGate::default(),
+        trigger_rx,
+        shutdown_rx,
+        Duration::from_millis(20),
+        None,
+    ));
+
+    // Queue a DelayedPlatform trigger while the bridge is completely disconnected.
+    assert!(!bridge.is_connected());
+    trigger_tx
+        .send(ProposalSyncTrigger::DelayedPlatform {
+            platform: Platform::Mostaql,
+            delay: Duration::from_millis(30),
+        })
+        .unwrap();
+    // Let the coordinator receive and store the offline trigger in `pending_delayed`.
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    // Now connect the extension bridge and verify the queued offline trigger flushes!
+    let (fetch_tx, mut fetch_rx) = mpsc::unbounded_channel();
+    let ws = ws_connect_mock_extension(addr, &token).await;
+    let responder_task = spawn_mock_extension_auth_fetch_responder(ws, fetch_tx);
+
+    let (platform, url) = tokio::time::timeout(Duration::from_secs(2), fetch_rx.recv())
+        .await
+        .expect("offline trigger flush timed out")
+        .expect("expected offline trigger to flush on bridge reconnect");
+    assert_eq!(platform, Platform::Mostaql);
+    assert!(url.contains("mostaql.com/dashboard/bids"));
+
+    shutdown_tx.send(true).unwrap();
+    responder_task.abort();
+    let _ = bridge_task.await;
+    let _ = coord_task.await;
+}

@@ -928,10 +928,36 @@ pub async fn run_proposal_sync_coordinator(
     engine: DesktopEngine,
     bridge: BridgeServer,
     gate: ProposalSyncGate,
+    trigger_rx: mpsc::UnboundedReceiver<ProposalSyncTrigger>,
+    shutdown_rx: watch::Receiver<bool>,
+) {
+    run_proposal_sync_coordinator_with_timing(
+        engine,
+        bridge,
+        gate,
+        trigger_rx,
+        shutdown_rx,
+        Duration::from_secs(2),
+        None,
+    )
+    .await;
+}
+
+/// Configurable-timing variant of [`run_proposal_sync_coordinator`] used by integration tests
+/// to exercise initial-connect settle, periodic ticks, and multi-platform delayed triggers
+/// deterministically without multi-minute wall-clock sleeps.
+#[doc(hidden)]
+pub async fn run_proposal_sync_coordinator_with_timing(
+    engine: DesktopEngine,
+    bridge: BridgeServer,
+    gate: ProposalSyncGate,
     mut trigger_rx: mpsc::UnboundedReceiver<ProposalSyncTrigger>,
     mut shutdown_rx: watch::Receiver<bool>,
+    initial_settle_delay: Duration,
+    periodic_interval_override: Option<Duration>,
 ) {
-    let (mut auto_enabled, mut current_interval) = read_auto_sync_config(&engine.store);
+    let (mut auto_enabled, cfg_interval) = read_auto_sync_config(&engine.store);
+    let mut current_interval = periodic_interval_override.unwrap_or(cfg_interval);
     let mut periodic = tokio::time::interval_at(
         tokio::time::Instant::now() + current_interval,
         current_interval,
@@ -1043,9 +1069,10 @@ pub async fn run_proposal_sync_coordinator(
                         break;
                     }
                 }
-                _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+                _ = tokio::time::sleep(initial_settle_delay) => {}
             }
-            let (still_enabled, next_interval) = read_auto_sync_config(&engine.store);
+            let (still_enabled, cfg_interval) = read_auto_sync_config(&engine.store);
+            let next_interval = periodic_interval_override.unwrap_or(cfg_interval);
             auto_enabled = still_enabled;
             if next_interval != current_interval {
                 current_interval = next_interval;
