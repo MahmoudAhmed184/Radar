@@ -8,12 +8,12 @@ use crate::ui::unsaved::{DirtyEditor, PromptTemplateSnapshot, SystemPromptSnapsh
 use chrono::{Duration, Utc};
 use radar_core::{
     BridgeTarget, DEFAULT_GEMINI_MODEL_ID, DraftStatus, ExecutionMode, GeminiRequest,
-    MAX_STYLE_EXAMPLES, PREFILL_TTL_SECS, Platform, PrefillFormLimits, PrefillRequest,
-    ProposalDraft, ProposalOutcome, ProposalRecord, ProposalStatus, ProposalSyncOutcome,
-    ProposalSyncState, RADAR_SERVER_RESERVED_PORT, build_bridge_prompt, generate_uuid_v4,
-    generate_with_gemini, lint_proposal_draft, render_prompt_with_examples_and_persona,
-    select_scoring_style_examples, test_gemini_connection_with_base, truncate_utc_secs,
-    validate_bridge_port, validate_custom_base_url, validate_proposal_auto_sync_settings,
+    PREFILL_TTL_SECS, Platform, PrefillFormLimits, PrefillRequest, ProposalDraft, ProposalOutcome,
+    ProposalRecord, ProposalStatus, ProposalSyncOutcome, ProposalSyncState,
+    RADAR_SERVER_RESERVED_PORT, build_bridge_prompt, generate_uuid_v4, generate_with_gemini,
+    lint_proposal_draft, render_prompt_with_examples_and_persona, select_scoring_style_examples,
+    test_gemini_connection_with_base, truncate_utc_secs, validate_bridge_port,
+    validate_custom_base_url, validate_proposal_auto_sync_settings,
 };
 use radar_storage::normalize_note;
 use rune::TextEdit;
@@ -83,9 +83,11 @@ impl AppState {
             .and_then(|id| self.prompt_templates.iter().find(|t| t.id == id))
             .map(|t| t.body.as_str())
             .unwrap_or("{title}\n\n{description}");
+        let limit = self.apply_policy.effective_style_example_limit();
         let examples: Vec<&ProposalRecord> = style_example_ids
             .iter()
             .filter_map(|id| self.sent_applications.iter().find(|p| p.id == *id))
+            .take(limit)
             .collect();
         let persona = persona_override.or_else(|| self.default_persona());
         let rendered = render_prompt_with_examples_and_persona(
@@ -408,9 +410,11 @@ impl AppState {
             .unwrap_or_default();
 
         let (include_style_examples, selected_example_ids) = if draft.is_some() {
-            (!style_ids.is_empty(), style_ids)
+            let limit = self.apply_policy.effective_style_example_limit();
+            let capped: Vec<i64> = style_ids.into_iter().take(limit).collect();
+            (!capped.is_empty(), capped)
         } else if self.ai_settings.default_include_style_examples {
-            let limit = (self.apply_policy.style_example_limit as usize).min(MAX_STYLE_EXAMPLES);
+            let limit = self.apply_policy.effective_style_example_limit();
             let preselected: Vec<i64> = select_scoring_style_examples(
                 &job.job,
                 &self.sent_applications,
@@ -420,7 +424,7 @@ impl AppState {
             )
             .into_iter()
             .filter_map(|e| e.proposal_id())
-            .take(MAX_STYLE_EXAMPLES)
+            .take(limit)
             .collect();
             (true, preselected)
         } else {
@@ -690,8 +694,7 @@ impl AppState {
         };
         let preselected = if turn_on {
             if let Some(job) = self.jobs.iter().find(|j| j.id == job_id) {
-                let limit =
-                    (self.apply_policy.style_example_limit as usize).min(MAX_STYLE_EXAMPLES);
+                let limit = self.apply_policy.effective_style_example_limit();
                 select_scoring_style_examples(
                     &job.job,
                     &self.sent_applications,
@@ -701,7 +704,7 @@ impl AppState {
                 )
                 .into_iter()
                 .filter_map(|e| e.proposal_id())
-                .take(MAX_STYLE_EXAMPLES)
+                .take(limit)
                 .collect()
             } else {
                 Vec::new()
@@ -717,6 +720,7 @@ impl AppState {
     }
 
     pub fn toggle_composer_example(&mut self, proposal_id: i64) {
+        let limit = self.apply_policy.effective_style_example_limit();
         if let Some(c) = self.composer.as_mut() {
             if let Some(pos) = c
                 .selected_example_ids
@@ -724,7 +728,7 @@ impl AppState {
                 .position(|id| *id == proposal_id)
             {
                 c.selected_example_ids.remove(pos);
-            } else if c.selected_example_ids.len() < MAX_STYLE_EXAMPLES {
+            } else if c.selected_example_ids.len() < limit {
                 c.selected_example_ids.push(proposal_id);
             }
         }

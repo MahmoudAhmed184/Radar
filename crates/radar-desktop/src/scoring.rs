@@ -990,7 +990,7 @@ async fn draft_proposal_for_job_inner(
         &job.job,
         &proposals,
         &default_templates,
-        policy.style_example_limit as usize,
+        policy.effective_style_example_limit(),
         policy.max_example_chars,
     );
     let style_example_ids: Vec<i64> = examples.iter().filter_map(|e| e.proposal_id()).collect();

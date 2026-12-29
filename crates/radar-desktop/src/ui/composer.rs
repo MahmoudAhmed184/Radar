@@ -96,18 +96,19 @@ pub fn build_dialog(s: &AppState, k: &Kit, win_w: f32, win_h: f32, layer: &mut V
     let Some(ref comp) = s.composer else {
         return;
     };
+    let style_limit = s.apply_policy.effective_style_example_limit();
     let examples_count = if comp.include_style_examples {
         s.sent_applications
             .iter()
             .filter(|p| !p.is_hidden && p.body.as_deref().is_some_and(|b| !b.trim().is_empty()))
             .count()
-            .min(6)
+            .min(style_limit)
     } else {
         0
     };
     let modal_w = 800.0_f32.min((win_w - 48.0).max(0.0));
     let target_h = if examples_count > 0 {
-        516.0 + (examples_count as f32 * 28.0)
+        516.0 + (examples_count.min(6) as f32 * 28.0)
     } else {
         520.0
     };
@@ -387,7 +388,7 @@ pub fn build_dialog(s: &AppState, k: &Kit, win_w: f32, win_h: f32, layer: &mut V
         .child(editor_footer_right);
 
     let examples_overhead = if examples_count > 0 {
-        32.0 + (examples_count as f32 * 28.0)
+        32.0 + (examples_count.min(6) as f32 * 28.0)
     } else {
         0.0
     };
@@ -454,7 +455,7 @@ pub fn build_dialog(s: &AppState, k: &Kit, win_w: f32, win_h: f32, layer: &mut V
             .radius(k.radius.md)
             .fill(k.c.bg_base)
             .border(0.5, k.c.border_muted);
-        for ex in eligible_examples.iter().take(6) {
+        for ex in eligible_examples.iter().take(style_limit) {
             let ex_id = ex.id;
             let checked = comp.selected_example_ids.contains(&ex_id);
             let outcome = ex

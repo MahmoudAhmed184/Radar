@@ -197,8 +197,18 @@ impl FromStr for ThinkingLevel {
 /// Maximum Unicode scalar values sent over the web bridge prompt payload.
 pub const BRIDGE_PROMPT_MAX_CHARS: usize = 20_000;
 
-/// Maximum style example proposals pre-selected automatically in the composer.
-pub const MAX_STYLE_EXAMPLES: usize = 3;
+/// Minimum, default, and maximum number of past style-example proposals (`ApplyPolicy.style_example_limit`).
+pub const MIN_STYLE_EXAMPLE_LIMIT: u32 = 1;
+pub const DEFAULT_STYLE_EXAMPLE_LIMIT: u32 = 3;
+pub const MAX_STYLE_EXAMPLE_LIMIT: u32 = 10;
+
+/// Maximum style example proposals permitted by `ApplyPolicy.style_example_limit` (`1..=10`).
+pub const MAX_STYLE_EXAMPLES: usize = MAX_STYLE_EXAMPLE_LIMIT as usize;
+
+/// Clamps a configured style-example cap to the authoritative `1..=10` range.
+pub fn clamp_style_example_limit(limit: u32) -> u32 {
+    limit.clamp(MIN_STYLE_EXAMPLE_LIMIT, MAX_STYLE_EXAMPLE_LIMIT)
+}
 
 /// Actively scraped prompt template placeholders populated from `ScrapedJob` (10 fields).
 pub const ACTIVE_PROMPT_PLACEHOLDERS: [&str; 10] = [
@@ -1295,10 +1305,18 @@ pub fn select_style_examples(
         .collect()
 }
 
-/// Formats attached past proposals (capped at `MAX_STYLE_EXAMPLES`) as sanitized untrusted blocks.
+/// Formats attached past proposals (capped at `MAX_STYLE_EXAMPLES`, i.e. 10) as sanitized untrusted blocks.
 pub fn format_style_examples_block(examples: &[&ProposalRecord]) -> String {
+    format_style_examples_block_with_limit(examples, MAX_STYLE_EXAMPLES)
+}
+
+/// Formats attached past proposals (capped at `limit.min(MAX_STYLE_EXAMPLES)`) as sanitized untrusted blocks.
+pub fn format_style_examples_block_with_limit(
+    examples: &[&ProposalRecord],
+    limit: usize,
+) -> String {
     let mut sections = Vec::new();
-    for (idx, ex) in examples.iter().take(MAX_STYLE_EXAMPLES).enumerate() {
+    for (idx, ex) in examples.iter().take(limit.min(MAX_STYLE_EXAMPLES)).enumerate() {
         let Some(body) = ex.body.as_deref() else {
             continue;
         };
@@ -1678,6 +1696,17 @@ mod tests {
             select_style_examples(&list, Platform::Mostaql, 3),
             vec![4, 3, 2]
         );
+        // Authoritative cap allows up to 10 style examples without hardcoded 3 truncation (#93).
+        assert_eq!(
+            select_style_examples(&list, Platform::Mostaql, 5),
+            vec![4, 3, 2, 1, 5]
+        );
+        let refs: Vec<&ProposalRecord> = list.iter().collect();
+        let formatted_all = format_style_examples_block(&refs);
+        assert!(formatted_all.contains("[[BEGIN_UNTRUSTED_EXAMPLE_5]]"));
+        let formatted_two = format_style_examples_block_with_limit(&refs, 2);
+        assert!(formatted_two.contains("[[BEGIN_UNTRUSTED_EXAMPLE_2]]"));
+        assert!(!formatted_two.contains("[[BEGIN_UNTRUSTED_EXAMPLE_3]]"));
     }
 
     #[test]

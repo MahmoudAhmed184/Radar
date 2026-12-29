@@ -10,8 +10,9 @@ use crate::prefill::{
     job_category_lookup_keys,
 };
 use crate::proposal::{
-    BRIDGE_PROMPT_MAX_CHARS, DEFAULT_GEMINI_MODEL_ID, ProposalDraft, ProposalOutcome,
-    ProposalRecord, RECURRING_CONTRACT_GUIDANCE, ThinkingLevel, sanitize_untrusted_text,
+    BRIDGE_PROMPT_MAX_CHARS, DEFAULT_GEMINI_MODEL_ID, DEFAULT_STYLE_EXAMPLE_LIMIT,
+    MAX_STYLE_EXAMPLES, ProposalDraft, ProposalOutcome, ProposalRecord,
+    RECURRING_CONTRACT_GUIDANCE, ThinkingLevel, clamp_style_example_limit, sanitize_untrusted_text,
     wrap_untrusted_field,
 };
 use crate::proposal_sync::ProposalSyncState;
@@ -648,7 +649,7 @@ impl Default for ApplyPolicy {
             allow_missing_client_metrics: true,
             allow_missing_budget: true,
             system_prompt_id: None,
-            style_example_limit: 3,
+            style_example_limit: DEFAULT_STYLE_EXAMPLE_LIMIT,
             max_example_chars: DEFAULT_MAX_EXAMPLE_CHARS,
             quota_stale_hours: 24,
             enforce_account_guardrails: true,
@@ -664,6 +665,12 @@ impl ApplyPolicy {
         let high = self.high_score_threshold.min(100);
         let mid = self.mid_score_threshold.min(high);
         (high, mid)
+    }
+
+    /// Authoritative style-example cap (`1..=10`, default `3`) shared across scoring, composer,
+    /// and prompt formatting (#93).
+    pub fn effective_style_example_limit(&self) -> usize {
+        clamp_style_example_limit(self.style_example_limit) as usize
     }
 
     /// Inclusive upper bound of the `Low` quality band (`mid_score_threshold - 1`).
@@ -3055,6 +3062,7 @@ pub fn select_scoring_style_examples(
     limit: usize,
     max_total_chars: usize,
 ) -> Vec<StyleExampleSource> {
+    let limit = limit.min(MAX_STYLE_EXAMPLES);
     if limit == 0 || max_total_chars == 0 {
         return Vec::new();
     }
