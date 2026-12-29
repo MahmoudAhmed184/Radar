@@ -978,6 +978,7 @@ impl AppState {
             .filter(|k| !k.trim().is_empty());
         let base_url = self.ai_settings.gemini_base_url.clone();
         let enforce_guardrails = self.apply_policy.enforce_account_guardrails;
+        let auth_fetch = self.auth_fetch_port.clone();
 
         self.scoring_in_flight_jobs.insert(job_id);
         let slot = self.scoring_async_results.clone();
@@ -987,11 +988,13 @@ impl AppState {
                 api_key.map(|k| GeminiLlmClient::new(http.as_ref(), k).with_base_url(base_url));
             let clock = engine.clock();
             let sink = engine.sink();
+            let profile_parser = radar_core::client_profile_parser_for(job.job.platform);
             let res = evaluate_and_draft_job(
                 &engine.store,
                 clock.as_ref(),
                 http.as_ref(),
-                None,
+                auth_fetch.as_deref(),
+                profile_parser,
                 llm.as_ref().map(|c| c as &dyn radar_core::LlmClient),
                 sink.as_ref(),
                 &job,

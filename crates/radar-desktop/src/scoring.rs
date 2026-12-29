@@ -1,19 +1,21 @@
 use crate::actions::{AutofillDispatchOutcome, PrefillTransportPort};
-use crate::bridge::BridgeServer;
+use crate::bridge::{AuthFetchDispatchResult, BridgeServer};
+use crate::proposal_sync::AuthFetchPort;
 use chrono::{DateTime, Duration, Utc};
 use radar_core::{
     AccountReadback, ApplyAuditEntry, ApplyDecisionKind, ApplyDecisionRecord, ApplyPolicy,
-    ClientMetrics, ClientProfileParser, Clock, DEFAULT_SYSTEM_PROMPT_TEXT, DesktopJob,
-    DraftLlmRequest, DraftStatus, ExecutionMode, FreelancerProfile, HttpTransport, LlmClient,
-    NotificationTraySink, PREFILL_TTL_SECS, PauseTrigger, Platform, PrefillFormLimits,
-    PrefillPricingConfig, PrefillRequest, ProposalDraft, STAGE2A_MAX_OUTPUT_TOKENS,
-    ScoreLlmRequest, Stage1Context, Stage1Result, StaticScoreOutput, ThinkingLevel,
-    build_stage2a_scoring_prompt, build_stage2b_draft_prompt, classify_http_or_bridge_pause,
-    compute_job_content_hash, compute_prefill_numbers, evaluate_cheap_job_gates,
-    evaluate_stage1_gates, fetch_lazy_client_profile, generate_uuid_v4, lazy_client_profile_url,
-    lint_proposal_draft, merge_static_and_llm_refinement, parse_and_validate_score_response,
-    score_job_static, select_scoring_style_examples, should_auto_draft, truncate_utc_secs,
-    validate_bid_and_duration,
+    AuthFetchStatus, CachedClientProfile, ClientMetrics, ClientProfileParser, Clock,
+    DEFAULT_SYSTEM_PROMPT_TEXT, DesktopJob, DraftLlmRequest, DraftStatus, ExecutionMode,
+    FreelancerProfile, HttpTransport, LlmClient, NotificationTraySink, PREFILL_TTL_SECS,
+    PauseTrigger, Platform, PrefillFormLimits, PrefillPricingConfig, PrefillRequest, ProposalDraft,
+    STAGE2A_MAX_OUTPUT_TOKENS, ScoreLlmRequest, Stage1Context, Stage1Result, StaticScoreOutput,
+    ThinkingLevel, build_stage2a_scoring_prompt, build_stage2b_draft_prompt,
+    classify_http_or_bridge_pause, client_profile_requires_auth, compute_job_content_hash,
+    compute_prefill_numbers, evaluate_cheap_job_gates, evaluate_stage1_gates,
+    fetch_lazy_client_profile, generate_uuid_v4, lazy_client_profile_url, lint_proposal_draft,
+    merge_static_and_llm_refinement, needs_lazy_client_profile_fetch,
+    parse_and_validate_score_response, parse_client_profile_response, score_job_static,
+    select_scoring_style_examples, should_auto_draft, truncate_utc_secs, validate_bid_and_duration,
 };
 use radar_storage::{DesktopStore, DraftSaveOutcome};
 
@@ -307,14 +309,87 @@ pub fn evaluate_job_static(
     )
 }
 
+/// Merges a cached or fetched client profile into inline `metrics` without clearing or
+/// overwriting fields already extracted from the listing/detail page (`client_name`,
+/// `project_status_raw`, `avg_offer_amount`, `client_profile_url`, inline counts, etc.).
+pub(crate) fn merge_profile_into_metrics(
+    metrics: &mut Option<ClientMetrics>,
+    profile: ClientMetrics,
+) {
+    match metrics {
+        Some(existing) => {
+            let mut merged = profile;
+            merged.merge(existing);
+            *existing = merged;
+        }
+        None => *metrics = Some(profile),
+    }
+}
+
+async fn fetch_client_profile_via_auth_fetch(
+    auth_fetch: &dyn AuthFetchPort,
+    parser: &dyn ClientProfileParser,
+    platform: Platform,
+    client_id: &str,
+    url: &str,
+    now: DateTime<Utc>,
+) -> Option<CachedClientProfile> {
+    let req_id = format!("profile-{}-{}", platform.as_str(), generate_uuid_v4());
+    match auth_fetch.auth_fetch(&req_id, platform, url).await {
+        AuthFetchDispatchResult::Offline => None,
+        AuthFetchDispatchResult::Expired => Some(CachedClientProfile::error(
+            platform,
+            client_id,
+            None,
+            "auth_fetch timed out while fetching client profile",
+            now,
+        )),
+        AuthFetchDispatchResult::Response {
+            status,
+            http_status,
+            body,
+            login_detected,
+            challenge_detected,
+            error,
+            ..
+        } => {
+            if status == AuthFetchStatus::Ok && !login_detected && !challenge_detected {
+                let code = http_status.unwrap_or(200);
+                let text = body.as_deref().unwrap_or_default();
+                Some(parse_client_profile_response(
+                    platform, client_id, parser, code, text, now,
+                ))
+            } else {
+                let msg = error.unwrap_or_else(|| {
+                    if login_detected {
+                        "Login required while fetching client profile".to_string()
+                    } else if challenge_detected {
+                        "Challenge required while fetching client profile".to_string()
+                    } else {
+                        format!("auth_fetch failed ({status:?})")
+                    }
+                });
+                Some(CachedClientProfile::error(
+                    platform,
+                    client_id,
+                    http_status,
+                    msg,
+                    now,
+                ))
+            }
+        }
+    }
+}
+
 /// Runs the full desktop-only Stage 1 -> optional lazy client-profile fetch -> deterministic
 /// static scoring -> optional Stage 2a semantic refinement -> optional Stage 2b drafting workflow
-/// (`#23`, `#92`).
+/// (`#23`, `#89`, `#92`).
 #[allow(clippy::too_many_arguments)]
 pub async fn evaluate_and_draft_job(
     store: &DesktopStore,
     clock: &dyn Clock,
     http: &dyn HttpTransport,
+    auth_fetch: Option<&dyn AuthFetchPort>,
     profile_parser: Option<&dyn ClientProfileParser>,
     llm: Option<&dyn LlmClient>,
     sink: &dyn NotificationTraySink,
@@ -344,28 +419,84 @@ pub async fn evaluate_and_draft_job(
         .ok()
         .flatten();
 
-    // 1. Optional lazy public client-profile fetch ONLY after cheap job-level gates pass.
+    // 1. Optional lazy client-profile fetch ONLY after cheap job-level gates pass and inline
+    //    metrics still lack profile-level signals (`#89`). Route login-gated platforms (Mostaql)
+    //    through `auth_fetch` when connected; use public HTTP when public access suffices.
     let mut metrics = job
         .job
         .client_metrics_json
         .as_deref()
         .and_then(ClientMetrics::from_json_str);
     let cheap_failures = evaluate_cheap_job_gates(&job.job, &profile, &policy, platform_enabled);
-    if cheap_failures.is_empty()
-        && let Some(client_id) = metrics.as_ref().and_then(|m| m.client_id.clone())
-        && lazy_client_profile_url(job.job.platform, &client_id).is_some()
-    {
+    let lazy_target = if cheap_failures.is_empty() {
+        metrics.as_ref().and_then(|current_metrics| {
+            let client_id = current_metrics.client_id.clone()?;
+            let profile_url = lazy_client_profile_url(job.job.platform, &client_id)?;
+            needs_lazy_client_profile_fetch(job.job.platform, current_metrics)
+                .then_some((client_id, profile_url))
+        })
+    } else {
+        None
+    };
+    if let Some((client_id, profile_url)) = lazy_target {
         if let Ok(Some(cached)) = store.get_fresh_client_profile(job.job.platform, &client_id, now)
         {
             if let Some(cp) = cached.profile {
-                metrics = Some(cp);
+                merge_profile_into_metrics(&mut metrics, cp);
             }
-        } else if let Some(fetched) =
-            fetch_lazy_client_profile(http, profile_parser, job.job.platform, &client_id, now).await
-        {
-            let _ = store.upsert_cached_client_profile(&fetched);
-            if let Some(cp) = fetched.profile {
-                metrics = Some(cp);
+        } else if let Some(parser) = profile_parser.filter(|p| p.platform() == job.job.platform) {
+            let auth_connected = auth_fetch.filter(|p| p.is_connected());
+            let fetched = if client_profile_requires_auth(job.job.platform) {
+                match auth_connected {
+                    Some(port) => {
+                        fetch_client_profile_via_auth_fetch(
+                            port,
+                            parser,
+                            job.job.platform,
+                            &client_id,
+                            &profile_url,
+                            now,
+                        )
+                        .await
+                    }
+                    None => None,
+                }
+            } else {
+                let public_res = fetch_lazy_client_profile(
+                    http,
+                    Some(parser),
+                    job.job.platform,
+                    &client_id,
+                    now,
+                )
+                .await;
+                let waf_blocked = public_res.as_ref().is_some_and(|e| {
+                    e.status == radar_core::ClientProfileCacheStatus::Error
+                        && matches!(e.last_http_status, Some(202 | 403 | 429))
+                });
+                if waf_blocked && let Some(port) = auth_connected {
+                    match fetch_client_profile_via_auth_fetch(
+                        port,
+                        parser,
+                        job.job.platform,
+                        &client_id,
+                        &profile_url,
+                        now,
+                    )
+                    .await
+                    {
+                        Some(auth_entry) => Some(auth_entry),
+                        None => public_res,
+                    }
+                } else {
+                    public_res
+                }
+            };
+            if let Some(entry) = fetched {
+                let _ = store.upsert_cached_client_profile(&entry);
+                if let Some(cp) = entry.profile {
+                    merge_profile_into_metrics(&mut metrics, cp);
+                }
             }
         }
     }
