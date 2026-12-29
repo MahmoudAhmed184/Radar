@@ -354,6 +354,48 @@ impl TrackedJob {
     }
 }
 
+/// Confidence classification for a Mostaql `CommsIncreased` alert (#81).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CommsAlertConfidence {
+    Confident,
+    Uncertain,
+}
+
+const MOSTAQL_UNCERTAIN_OTHER_ACTIVE_NOTE: &str =
+    "Client has other active projects; chat may belong to another listing";
+const MOSTAQL_UNCERTAIN_MAY_HAVE_OTHER_ACTIVE_NOTE: &str =
+    "Client may have other active projects; chat may belong to another listing";
+
+fn mostaql_project_open_state(snapshot: &TrackedSnapshot) -> Option<bool> {
+    let raw = snapshot.project_status_raw.as_deref();
+    if is_mostaql_closed_status(Platform::Mostaql, snapshot.project_status, raw)
+        || is_terminal_project_status(Platform::Mostaql, snapshot.project_status, raw)
+    {
+        return Some(false);
+    }
+    let raw_status = raw.map(crate::text::parse_project_status);
+    match snapshot.project_status {
+        Some(ProjectStatus::Open) => {
+            if matches!(
+                raw_status,
+                Some(ProjectStatus::Closed | ProjectStatus::InProgress | ProjectStatus::Completed)
+            ) {
+                Some(false)
+            } else {
+                Some(true)
+            }
+        }
+        Some(ProjectStatus::Unknown) => None,
+        Some(_) => Some(false),
+        None => match raw_status {
+            Some(ProjectStatus::Open) => Some(true),
+            Some(ProjectStatus::Unknown) | None => None,
+            Some(_) => Some(false),
+        },
+    }
+}
+
 /// Append-only history event recorded on `tracked_events` (#18).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TrackedEvent {
@@ -374,23 +416,70 @@ impl TrackedEvent {
         format!("{}:{}", self.platform, self.external_id)
     }
 
+    /// Classifies a Mostaql `CommsIncreased` event as confident only when the tracked project is
+    /// open with exactly one open client project and zero in-progress client projects (#81).
+    /// Returns `None` for non-Mostaql platforms or non-`CommsIncreased` event kinds.
+    pub fn comms_alert_confidence(&self) -> Option<CommsAlertConfidence> {
+        if self.platform != Platform::Mostaql || self.event_kind != TrackedEventKind::CommsIncreased
+        {
+            return None;
+        }
+        let is_open = mostaql_project_open_state(&self.snapshot) == Some(true);
+        if is_open
+            && self.snapshot.client_open_projects == Some(1)
+            && self.snapshot.client_in_progress_projects == Some(0)
+        {
+            Some(CommsAlertConfidence::Confident)
+        } else {
+            Some(CommsAlertConfidence::Uncertain)
+        }
+    }
+
+    fn comms_uncertainty_note(&self) -> Option<&'static str> {
+        if self.comms_alert_confidence() != Some(CommsAlertConfidence::Uncertain) {
+            return None;
+        }
+        let open_state = mostaql_project_open_state(&self.snapshot);
+        let has_other_active = self.snapshot.client_open_projects.is_some_and(|n| n > 1)
+            || (open_state == Some(false)
+                && self.snapshot.client_open_projects.is_some_and(|n| n > 0))
+            || (open_state == Some(true)
+                && self
+                    .snapshot
+                    .client_in_progress_projects
+                    .is_some_and(|n| n > 0))
+            || self
+                .snapshot
+                .client_in_progress_projects
+                .is_some_and(|n| n > 1);
+        if has_other_active {
+            Some(MOSTAQL_UNCERTAIN_OTHER_ACTIVE_NOTE)
+        } else {
+            Some(MOSTAQL_UNCERTAIN_MAY_HAVE_OTHER_ACTIVE_NOTE)
+        }
+    }
+
     pub fn summary_line(&self) -> String {
-        if !self.changed_fields.is_empty() {
-            return self
-                .changed_fields
+        let base = if !self.changed_fields.is_empty() {
+            self.changed_fields
                 .iter()
                 .map(TrackedFieldChange::format_summary)
                 .collect::<Vec<_>>()
-                .join(" · ");
-        }
-        match self.event_kind {
-            TrackedEventKind::Baseline => "Tracking started".to_string(),
-            TrackedEventKind::Removed => "Listing confirmed removed or private".to_string(),
-            TrackedEventKind::AutoStopped => "Tracking auto-stopped".to_string(),
-            TrackedEventKind::PollWarning => "Temporary poll warning".to_string(),
-            TrackedEventKind::CommsIncreased => "Ongoing comms increased".to_string(),
-            TrackedEventKind::StatusChanged => "Project status changed".to_string(),
-            TrackedEventKind::FieldChanged => "Project metrics updated".to_string(),
+                .join(" · ")
+        } else {
+            match self.event_kind {
+                TrackedEventKind::Baseline => "Tracking started".to_string(),
+                TrackedEventKind::Removed => "Listing confirmed removed or private".to_string(),
+                TrackedEventKind::AutoStopped => "Tracking auto-stopped".to_string(),
+                TrackedEventKind::PollWarning => "Temporary poll warning".to_string(),
+                TrackedEventKind::CommsIncreased => "Ongoing comms increased".to_string(),
+                TrackedEventKind::StatusChanged => "Project status changed".to_string(),
+                TrackedEventKind::FieldChanged => "Project metrics updated".to_string(),
+            }
+        };
+        match self.comms_uncertainty_note() {
+            Some(note) => format!("{base} · {note}"),
+            None => base,
         }
     }
 }
