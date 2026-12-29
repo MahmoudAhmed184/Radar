@@ -1,0 +1,86 @@
+name: "radar-desktop"
+arch: "${RADAR_RPM_ARCH}"
+platform: "linux"
+version: "${RADAR_RPM_VERSION}"
+release: "${RADAR_RPM_RELEASE}"
+section: "net"
+priority: "optional"
+maintainer: "Mahmoud Ahmed <https://github.com/MahmoudAhmed184/Radar>"
+vendor: "Mahmoud Ahmed"
+description: |
+  Radar: Freelance Job Monitor
+  Native cross-platform Rune desktop client for monitoring Arabic freelance
+  marketplaces (Mostaql, Khamsat, Nafezly, Kafiil) with zero-GPU tray idle.
+homepage: "https://github.com/MahmoudAhmed184/Radar"
+license: "Proprietary"
+
+contents:
+  - src: "${RADAR_BIN_PATH}"
+    dst: "/usr/bin/radar-desktop"
+    file_info:
+      mode: 0755
+
+  - src: "deploy/desktop/dev.radar.desktop.desktop"
+    dst: "/usr/share/applications/dev.radar.desktop.desktop"
+    file_info:
+      mode: 0644
+
+  - src: "deploy/systemd/radar-desktop.service"
+    dst: "/usr/lib/systemd/user/radar-desktop.service"
+    file_info:
+      mode: 0644
+
+  - src: "deploy/desktop/hicolor/scalable/apps/dev.radar.desktop.svg"
+    dst: "/usr/share/icons/hicolor/scalable/apps/dev.radar.desktop.svg"
+    file_info:
+      mode: 0644
+
+  - src: "deploy/desktop/hicolor/16x16/apps/dev.radar.desktop.png"
+    dst: "/usr/share/icons/hicolor/16x16/apps/dev.radar.desktop.png"
+    file_info:
+      mode: 0644
+
+  - src: "deploy/desktop/hicolor/22x22/apps/dev.radar.desktop.png"
+    dst: "/usr/share/icons/hicolor/22x22/apps/dev.radar.desktop.png"
+    file_info:
+      mode: 0644
+
+  - src: "deploy/desktop/hicolor/24x24/apps/dev.radar.desktop.png"
+    dst: "/usr/share/icons/hicolor/24x24/apps/dev.radar.desktop.png"
+    file_info:
+      mode: 0644
+
+  - src: "deploy/desktop/hicolor/32x32/apps/dev.radar.desktop.png"
+    dst: "/usr/share/icons/hicolor/32x32/apps/dev.radar.desktop.png"
+    file_info:
+      mode: 0644
+
+  - src: "deploy/desktop/hicolor/48x48/apps/dev.radar.desktop.png"
+    dst: "/usr/share/icons/hicolor/48x48/apps/dev.radar.desktop.png"
+    file_info:
+      mode: 0644
+
+  - src: "deploy/desktop/hicolor/64x64/apps/dev.radar.desktop.png"
+    dst: "/usr/share/icons/hicolor/64x64/apps/dev.radar.desktop.png"
+    file_info:
+      mode: 0644
+
+  - src: "deploy/desktop/hicolor/128x128/apps/dev.radar.desktop.png"
+    dst: "/usr/share/icons/hicolor/128x128/apps/dev.radar.desktop.png"
+    file_info:
+      mode: 0644
+
+  - src: "deploy/desktop/hicolor/256x256/apps/dev.radar.desktop.png"
+    dst: "/usr/share/icons/hicolor/256x256/apps/dev.radar.desktop.png"
+    file_info:
+      mode: 0644
+
+  - src: "deploy/desktop/hicolor/512x512/apps/dev.radar.desktop.png"
+    dst: "/usr/share/icons/hicolor/512x512/apps/dev.radar.desktop.png"
+    file_info:
+      mode: 0644
+
+rpm:
+  group: "Applications/Internet"
+  compression: "zstd"
+  summary: "Native freelance job monitor desktop client for Arabic marketplaces"

@@ -50,5 +50,19 @@ rusqlite.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "net"] }
 
+[build-dependencies]
+rune-update = { workspace = true, default-features = false, features = ["win-resources"] }
+
+[package.metadata.rune.bundle]
+name = "Radar"
+id = "dev.radar.desktop"
+bin = "radar-desktop"
+copyright = "Copyright (c) 2026 Mahmoud Ahmed. All rights reserved."
+category = "Network;Utility;"
+icon = "../../deploy/desktop/hicolor/256x256/apps/dev.radar.desktop.png"
+min_macos = "13.0"
+shortcut_basename = "Radar"
+publisher = "CN=Radar"
+
 [lints]
 workspace = true
