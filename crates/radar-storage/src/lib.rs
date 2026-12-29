@@ -26,8 +26,10 @@ pub use data_management::{
     validate_desktop_backup,
 };
 pub use desktop_store::{
-    CURRENT_DESKTOP_SCHEMA_VERSION, CatchUpJobOutcome, DesktopStore, JobListFilter,
-    PlatformPreference, SyncState, merge_linked_note, normalize_note,
+    CURRENT_DESKTOP_SCHEMA_VERSION, CatchUpJobOutcome, DesktopStore, InboxCounts, InboxTabCounts,
+    JobListFilter, JobListQuery, JobPage, JobPageCursor, JobQualityFilter, JobRowProjection,
+    JobSortOrder, JobTrackedFilter, PlatformPreference, SyncState, merge_linked_note,
+    normalize_note,
 };
 pub use persona_store::PersonaError;
 pub use prefill_store::{PrefillProposalLookup, QueuePrefillDraftParams, QueuePrefillResult};
@@ -202,6 +204,25 @@ pub(crate) fn ensure_column(
 ) -> Result<(), StorageError> {
     use rusqlite::Result as SqlResult;
     let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let cols = stmt
+        .query_map([], |r| r.get::<_, String>(1))?
+        .collect::<SqlResult<Vec<_>>>()?;
+    if !cols.iter().any(|c| c == col) {
+        conn.execute(alter_sql, [])?;
+    }
+    Ok(())
+}
+
+/// Ensures a virtual/stored generated column exists on `table` using `PRAGMA table_xinfo`
+/// (since `PRAGMA table_info` omits generated columns).
+pub(crate) fn ensure_generated_column(
+    conn: &Connection,
+    table: &str,
+    col: &str,
+    alter_sql: &str,
+) -> Result<(), StorageError> {
+    use rusqlite::Result as SqlResult;
+    let mut stmt = conn.prepare(&format!("PRAGMA table_xinfo({table})"))?;
     let cols = stmt
         .query_map([], |r| r.get::<_, String>(1))?
         .collect::<SqlResult<Vec<_>>>()?;

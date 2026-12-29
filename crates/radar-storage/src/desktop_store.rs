@@ -1,13 +1,18 @@
 use crate::proposal_store::table_exists;
+use crate::scoring_store::get_apply_policy_conn;
 use crate::search::{
     Fts5TableSpec, append_fts5_search_predicates, build_search_text_norm, parse_search_query,
 };
-use crate::{StorageError, ensure_column, fmt_dt, map_sqlite_err, open_wal_connection};
+use crate::{
+    StorageError, ensure_column, ensure_generated_column, fmt_dt, map_sqlite_err,
+    open_wal_connection,
+};
 use chrono::Utc;
 use radar_core::{
     AnalyticsTimeRange, AnalyticsTimezone, BackupCadence, BrowserFallbackConfig, CompiledProfile,
     CoverageWarning, DEFAULT_BACKUP_RETENTION_COUNT, DEFAULT_CLEANUP_CUTOFF_DAYS,
-    DEFAULT_MOLI_PATH, DEFAULT_MOLI_PROCESS_TIMEOUT_SECS, DEFAULT_MOLI_READINESS_TIMEOUT_SECS,
+    DEFAULT_HIGH_SCORE_THRESHOLD, DEFAULT_MID_SCORE_THRESHOLD, DEFAULT_MOLI_PATH,
+    DEFAULT_MOLI_PROCESS_TIMEOUT_SECS, DEFAULT_MOLI_READINESS_TIMEOUT_SECS,
     DEFAULT_NOTIFICATION_BATCH_THRESHOLD, DEFAULT_TRACKED_EVENT_RETENTION_DAYS, DEFAULT_UI_ZOOM,
     DesktopJob, DetailFetchMeta, DetailFetchStatus, FilterProfile, HealthStatus,
     HistoryAutoPruneSchedule, JobCategory, JobDetailData, JobSource, KeywordMode,
@@ -217,8 +222,170 @@ pub enum JobListFilter {
     All,
 }
 
+/// Quality tier filter pushed into SQL for Inbox list and filtered tab-count queries (#148).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum JobQualityFilter {
+    #[default]
+    All,
+    High,
+    Mid,
+    Low,
+}
+
+impl JobQualityFilter {
+    fn as_tier_str(self) -> Option<&'static str> {
+        match self {
+            JobQualityFilter::All => None,
+            JobQualityFilter::High => Some("high"),
+            JobQualityFilter::Mid => Some("mid"),
+            JobQualityFilter::Low => Some("low"),
+        }
+    }
+}
+
+/// Sort order pushed into SQL for Inbox list queries (#148).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum JobSortOrder {
+    #[default]
+    Newest,
+    QualityHighFirst,
+    QualityLowFirst,
+}
+
+/// Tracked watch filter pushed into SQL for Inbox/Tracked queries (#148).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JobTrackedFilter {
+    /// Active watches (`is_tracked = 1 AND tracking_state != 'stopped'`).
+    ActiveOnly {
+        with_changes_only: bool,
+        unread_only: bool,
+    },
+    /// Stopped watches (`NOT (is_tracked = 1 AND tracking_state != 'stopped')`).
+    StoppedOnly {
+        with_changes_only: bool,
+        unread_only: bool,
+    },
+}
+
+/// Opaque row-value keyset cursor for contiguous, duplicate-free pagination (#148).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum JobPageCursor {
+    /// Keyset seek tuple for `ORDER BY sort_ts DESC, id DESC`.
+    Newest { sort_ts: String, id: i64 },
+    /// Keyset seek tuple for quality-sorted pages (`tier_rank`, `score_key`, `sort_ts`, `id`).
+    Quality {
+        tier_rank: i64,
+        score_key: i64,
+        sort_ts: String,
+        id: i64,
+    },
+}
+
+/// Controls whether list rows omit large description/JSON blobs (`ListSummary`) or load full columns (`Full`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum JobRowProjection {
+    /// Omits `description`, `client_metrics_json`, `attachments_json`, `skills_json`, and detail-only columns (#148).
+    #[default]
+    ListSummary,
+    /// Loads every `DesktopJob` column (for detail hydration, dry-run, and full-row storage queries).
+    Full,
+}
+
+/// Structured SQL query for bounded, keyset-paginated job listing and filtered tab counting (#148).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct JobListQuery {
+    pub filter: JobListFilter,
+    /// Empty = all platforms; non-empty = `platform IN (...)`.
+    pub platforms: Vec<Platform>,
+    /// Optional single sidebar Filter Profile ID (`matched_profile_ids_json` contains this ID).
+    pub profile_id: Option<i64>,
+    pub project_type: ProjectTypeFilter,
+    pub quality_tier: JobQualityFilter,
+    pub sort_order: JobSortOrder,
+    pub has_note_only: bool,
+    pub not_applied_only: bool,
+    pub tracked_filter: Option<JobTrackedFilter>,
+    /// Optional raw search query (FTS5 trigram + escaped LIKE).
+    pub search_query: Option<String>,
+    /// Column projection (`ListSummary` omits large description/JSON blobs).
+    pub projection: JobRowProjection,
+    /// Optional `(high_score_threshold, mid_score_threshold)` overriding stored `apply_policies`.
+    pub quality_thresholds: Option<(u8, u8)>,
+}
+
+impl JobListQuery {
+    /// Returns `true` when any temporary view filter, platform/profile filter, or non-empty search
+    /// narrows the Inbox below its base scope.
+    pub fn has_inbox_view_filters(&self) -> bool {
+        !self.platforms.is_empty()
+            || self.profile_id.is_some()
+            || self.project_type != ProjectTypeFilter::All
+            || self.quality_tier != JobQualityFilter::All
+            || self.has_note_only
+            || self.tracked_filter.is_some()
+            || self
+                .search_query
+                .as_deref()
+                .is_some_and(|s| !parse_search_query(s).is_empty())
+    }
+}
+
+/// Single bounded page of jobs returned by keyset pagination (#148).
+#[derive(Debug, Clone, PartialEq)]
+pub struct JobPage {
+    pub items: Vec<DesktopJob>,
+    pub next_cursor: Option<JobPageCursor>,
+    pub has_more: bool,
+}
+
+/// Unfiltered base sidebar and Inbox counts computed in one covering-index SQL aggregate (#148).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct InboxCounts {
+    /// Total jobs in the active Inbox base scope (`is_hidden = 0` [+ `is_matched = 1` when active profiles exist]).
+    pub inbox: u32,
+    /// Unread jobs in the active Inbox base scope (directly drives sidebar Inbox badge, tray badge, and unfiltered Unread tab pill).
+    pub unread: u32,
+    /// Visible bookmarked jobs (`is_hidden = 0 AND is_bookmarked = 1`).
+    pub bookmarked: u32,
+    /// Visible jobs with a non-empty private note (`is_hidden = 0 AND has_note = 1`).
+    pub job_notes: u32,
+}
+
+/// `(inbox, unread)` counts for the Inbox tab pills, optionally narrowed by temporary view filters or search (#148).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct InboxTabCounts {
+    pub inbox: u32,
+    pub unread: u32,
+}
+
+/// Shared SQL base-scope predicate reused across tab counts, `list_jobs`, search, and future bulk updates (#148).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum InboxBaseScope {
+    /// `0` enabled filter profiles: `is_hidden = 0`.
+    AllVisible,
+    /// `>0` enabled filter profiles: `is_hidden = 0 AND is_matched = 1`.
+    MatchedVisible,
+}
+
+impl InboxBaseScope {
+    pub(crate) fn resolve(conn: &Connection) -> Result<Self, StorageError> {
+        if has_active_filter_profiles_conn(conn)? {
+            Ok(Self::MatchedVisible)
+        } else {
+            Ok(Self::AllVisible)
+        }
+    }
+
+    pub(crate) fn push_sql(self, prefix: &str, clauses: &mut Vec<String>) {
+        clauses.push(format!("{prefix}is_hidden = 0"));
+        if matches!(self, Self::MatchedVisible) {
+            clauses.push(format!("{prefix}is_matched = 1"));
+        }
+    }
+}
+
 const JOBS_FTS_SPEC: Fts5TableSpec<'static> = Fts5TableSpec {
-    table_prefix: "",
+    table_prefix: "j.",
     rowid_col: "id",
     norm_col: "search_text_norm",
     platform_col: "platform",
@@ -229,7 +396,7 @@ const FTS_BACKFILL_BATCH_SIZE: usize = 200;
 
 /// Latest desktop SQLite `PRAGMA user_version`. Keep in sync with the highest migration in
 /// `DesktopStore::init_connection` so existing databases always run newly added migrations.
-pub const CURRENT_DESKTOP_SCHEMA_VERSION: i64 = 37;
+pub const CURRENT_DESKTOP_SCHEMA_VERSION: i64 = 38;
 
 /// Local desktop SQLite (WAL mode) repository mirroring synced/fallback jobs,
 /// filter profiles, quiet hours, local fallback config, and v2 drafting tables:
@@ -238,6 +405,16 @@ pub const CURRENT_DESKTOP_SCHEMA_VERSION: i64 = 37;
 pub struct DesktopStore {
     pub(crate) conn: Arc<Mutex<Connection>>,
     pub(crate) path: PathBuf,
+}
+
+impl Drop for DesktopStore {
+    fn drop(&mut self) {
+        if Arc::strong_count(&self.conn) == 1
+            && let Ok(conn) = self.conn.lock()
+        {
+            let _ = conn.execute_batch("PRAGMA optimize;");
+        }
+    }
 }
 
 impl DesktopStore {
@@ -280,6 +457,8 @@ impl DesktopStore {
             .map_err(|e| map_sqlite_err(path, e))?;
         if current_ver >= CURRENT_DESKTOP_SCHEMA_VERSION {
             crate::analytics::normalize_job_timestamps(&mut conn)?;
+            conn.execute_batch("PRAGMA optimize=0x10002;")
+                .map_err(|e| map_sqlite_err(path, e))?;
             return Ok(conn);
         }
 
@@ -434,12 +613,7 @@ impl DesktopStore {
                 )?;
             }
         }
-        // Match `list_jobs`'s `ORDER BY id DESC` so SQLite avoids a filesort on large archives.
-        conn.execute_batch(
-            "DROP INDEX IF EXISTS idx_desktop_jobs_flags;
-             CREATE INDEX IF NOT EXISTS idx_desktop_jobs_flags_id
-                ON jobs(is_hidden, is_matched, is_read, is_bookmarked, is_applied, id DESC);",
-        )?;
+        conn.execute_batch("DROP INDEX IF EXISTS idx_desktop_jobs_flags;")?;
 
         let sync_cols = {
             let mut stmt = conn.prepare("PRAGMA table_info(sync_state)")?;
@@ -533,7 +707,10 @@ impl DesktopStore {
         migrate_v34_to_v35(&mut conn)?;
         migrate_v35_to_v36(&mut conn)?;
         migrate_v36_to_v37(&mut conn)?;
+        migrate_v37_to_v38(&mut conn)?;
         crate::analytics::normalize_job_timestamps(&mut conn)?;
+        conn.execute_batch("PRAGMA optimize=0x10002;")
+            .map_err(|e| map_sqlite_err(path, e))?;
 
         Ok(conn)
     }
@@ -865,8 +1042,13 @@ impl DesktopStore {
         platform_filter: Option<Platform>,
         limit: usize,
     ) -> Result<Vec<DesktopJob>, StorageError> {
-        let conn = self.conn.lock().expect("desktop db mutex poisoned");
-        query_jobs_conn(&conn, filter, platform_filter, None, limit)
+        let query = JobListQuery {
+            filter,
+            platforms: platform_filter.into_iter().collect(),
+            projection: JobRowProjection::Full,
+            ..JobListQuery::default()
+        };
+        Ok(self.list_jobs_page(&query, None, limit)?.items)
     }
 
     /// Searches the full local desktop archive using external-content FTS5 trigram matching
@@ -879,10 +1061,86 @@ impl DesktopStore {
         query: &str,
         limit: usize,
     ) -> Result<Vec<DesktopJob>, StorageError> {
-        let parsed = parse_search_query(query);
+        let list_query = JobListQuery {
+            filter,
+            platforms: platform_filter.into_iter().collect(),
+            search_query: Some(query.to_string()),
+            projection: JobRowProjection::Full,
+            ..JobListQuery::default()
+        };
+        Ok(self.list_jobs_page(&list_query, None, limit)?.items)
+    }
+
+    /// Queries one bounded page of jobs using row-value keyset seeking (`(sort_ts, id) < (?, ?)`),
+    /// pushing Inbox/Unread/Bookmarked/Tracked/project-type/quality/search filters into SQL (#148).
+    pub fn list_jobs_page(
+        &self,
+        query: &JobListQuery,
+        cursor: Option<&JobPageCursor>,
+        limit: usize,
+    ) -> Result<JobPage, StorageError> {
         let conn = self.conn.lock().expect("desktop db mutex poisoned");
-        let search_opt = (!parsed.is_empty()).then_some(&parsed);
-        query_jobs_conn(&conn, filter, platform_filter, search_opt, limit)
+        list_jobs_page_conn(&conn, query, cursor, limit)
+    }
+
+    /// Returns `EXPLAIN QUERY PLAN` detail lines for the exact SQL executed by `inbox_counts()`.
+    pub fn explain_inbox_counts_plan(&self) -> Result<Vec<String>, StorageError> {
+        let conn = self.conn.lock().expect("desktop db mutex poisoned");
+        let scope = InboxBaseScope::resolve(&conn)?;
+        explain_plan_conn(&conn, inbox_counts_sql(scope), &[])
+    }
+
+    /// Returns `EXPLAIN QUERY PLAN` detail lines for the exact SQL executed by `list_jobs_page()`.
+    pub fn explain_list_jobs_page_plan(
+        &self,
+        query: &JobListQuery,
+        cursor: Option<&JobPageCursor>,
+        limit: usize,
+    ) -> Result<Vec<String>, StorageError> {
+        let conn = self.conn.lock().expect("desktop db mutex poisoned");
+        let (sql, bind_params) = build_job_page_sql(&conn, query, cursor, limit)?;
+        explain_plan_conn(&conn, &sql, &bind_params)
+    }
+
+    /// Returns all non-hidden jobs that have a non-empty private note, ordered newest first,
+    /// using the partial index `idx_jobs_visible_notes_sort` (#148).
+    pub fn list_jobs_with_notes(&self) -> Result<Vec<DesktopJob>, StorageError> {
+        let conn = self.conn.lock().expect("desktop db mutex poisoned");
+        let mut stmt = conn.prepare_cached(&format!(
+            "SELECT {FULL_JOB_SELECT_COLS}
+             FROM jobs j
+             WHERE j.is_hidden = 0 AND j.has_note = 1
+             ORDER BY j.sort_ts DESC, j.id DESC"
+        ))?;
+        let rows = stmt.query_map([], row_to_desktop_job)?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(StorageError::from)
+    }
+
+    /// Batch-loads full `DesktopJob` records by primary key IDs (e.g. linked draft titles).
+    pub fn get_jobs_by_ids(&self, ids: &[i64]) -> Result<BTreeMap<i64, DesktopJob>, StorageError> {
+        if ids.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        let conn = self.conn.lock().expect("desktop db mutex poisoned");
+        let placeholders = std::iter::repeat_n("?", ids.len())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql =
+            format!("SELECT {FULL_JOB_SELECT_COLS} FROM jobs j WHERE j.id IN ({placeholders})");
+        let mut stmt = conn.prepare(&sql)?;
+        let params_vec: Vec<rusqlite::types::Value> = ids
+            .iter()
+            .copied()
+            .map(rusqlite::types::Value::Integer)
+            .collect();
+        let rows = stmt.query_map(rusqlite::params_from_iter(params_vec), row_to_desktop_job)?;
+        let mut map = BTreeMap::new();
+        for row in rows {
+            let job = row?;
+            map.insert(job.id, job);
+        }
+        Ok(map)
     }
 
     pub fn get_job_by_composite_key(
@@ -1014,16 +1272,46 @@ impl DesktopStore {
         Ok((profiles, sync, quiet))
     }
 
-    pub fn unread_inbox_count(&self) -> Result<u32, StorageError> {
+    /// Computes base Inbox, Unread, Bookmarked, and Note counts in one covering-index aggregate
+    /// query using `COUNT(*) FILTER (WHERE ...)` (#148).
+    pub fn inbox_counts(&self) -> Result<InboxCounts, StorageError> {
         let conn = self.conn.lock().expect("desktop db mutex poisoned");
-        let sql = if has_active_filter_profiles_conn(&conn)? {
-            "SELECT COUNT(*) FROM jobs WHERE is_hidden = 0 AND is_matched = 1 AND is_read = 0"
-        } else {
-            "SELECT COUNT(*) FROM jobs WHERE is_hidden = 0 AND is_read = 0"
-        };
-        let mut stmt = conn.prepare_cached(sql)?;
-        let count: i64 = stmt.query_row([], |r| r.get(0))?;
-        Ok(u32::try_from(count.max(0)).unwrap_or(u32::MAX))
+        inbox_counts_conn(&conn)
+    }
+
+    /// Computes `(inbox, unread)` counts for the Inbox tab pills, applying any temporary view
+    /// filters / platform / profile / search predicates in SQL while leaving the base sidebar
+    /// badge independent (#148).
+    pub fn count_inbox_tabs(&self, query: &JobListQuery) -> Result<InboxTabCounts, StorageError> {
+        let conn = self.conn.lock().expect("desktop db mutex poisoned");
+        if !query.has_inbox_view_filters() {
+            let base = inbox_counts_conn(&conn)?;
+            return Ok(InboxTabCounts {
+                inbox: base.inbox,
+                unread: base.unread,
+            });
+        }
+        let mut scoped = query.clone();
+        scoped.filter = JobListFilter::Inbox;
+        let (where_sql, bind_params) = build_job_where_clauses(&conn, &scoped)?;
+        let sql = format!(
+            "SELECT COUNT(*), COUNT(*) FILTER (WHERE j.is_read = 0)
+             FROM jobs j
+             {where_sql}"
+        );
+        let mut stmt = conn.prepare_cached(&sql)?;
+        stmt.query_row(rusqlite::params_from_iter(bind_params), |r| {
+            Ok(InboxTabCounts {
+                inbox: u32::try_from(r.get::<_, i64>(0)?.max(0)).unwrap_or(u32::MAX),
+                unread: u32::try_from(r.get::<_, i64>(1)?.max(0)).unwrap_or(u32::MAX),
+            })
+        })
+        .map_err(StorageError::from)
+    }
+
+    /// Unfiltered Inbox unread count bound directly to `inbox_counts().unread` (#148).
+    pub fn unread_inbox_count(&self) -> Result<u32, StorageError> {
+        Ok(self.inbox_counts()?.unread)
     }
 
     pub fn get_sync_state(&self) -> Result<SyncState, StorageError> {
@@ -1402,6 +1690,7 @@ impl DesktopStore {
     /// out-of-process `--apply-update` supervisor handoff.
     pub fn checkpoint_and_close(&self) -> Result<(), StorageError> {
         let mut conn = self.conn.lock().expect("desktop db mutex poisoned");
+        let _ = conn.execute_batch("PRAGMA optimize;");
         let checkpoint_res = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
         let placeholder = Connection::open_in_memory()?;
         let old_conn = std::mem::replace(&mut *conn, placeholder);
@@ -2341,8 +2630,6 @@ fn migrate_v19_to_v20(conn: &mut Connection) -> Result<(), StorageError> {
     }
     tx.execute_batch(
         "CREATE INDEX IF NOT EXISTS idx_jobs_scraped_at ON jobs(scraped_at);
-         CREATE INDEX IF NOT EXISTS idx_jobs_visible_posted
-             ON jobs(is_hidden, COALESCE(posted_at, scraped_at) DESC, id DESC);
          CREATE INDEX IF NOT EXISTS idx_jobs_noncanonical_ts ON jobs(id)
              WHERE (posted_at IS NOT NULL AND posted_at NOT LIKE '____-__-__T__:__:__Z')
                 OR scraped_at NOT LIKE '____-__-__T__:__:__Z';",
@@ -2766,6 +3053,65 @@ fn migrate_v36_to_v37(conn: &mut Connection) -> Result<(), StorageError> {
     Ok(())
 }
 
+/// Additive v37 -> v38 migration (#148):
+/// - Adds virtual generated columns `jobs.sort_ts` (`COALESCE(posted_at, scraped_at)`) and
+///   `jobs.has_note` (`CASE WHEN notes IS NOT NULL AND TRIM(notes) != '' THEN 1 ELSE 0 END`).
+/// - Drops legacy/superseded `idx_desktop_jobs_triage`, `idx_desktop_jobs_flags_id`, and
+///   `idx_jobs_visible_posted`.
+/// - Creates covering/partial indexes for Inbox/Unread/Bookmarked/Notes counts and keyset-paginated
+///   sorting (`idx_jobs_visible_counts`, `idx_jobs_visible_sort`, `idx_jobs_visible_matched_sort`,
+///   `idx_jobs_visible_unread_sort`, `idx_jobs_visible_matched_unread_sort`,
+///   `idx_jobs_visible_bookmarked_sort`, `idx_jobs_visible_notes_sort`).
+fn migrate_v37_to_v38(conn: &mut Connection) -> Result<(), StorageError> {
+    let version: i64 = conn.query_row("PRAGMA user_version;", [], |r| r.get(0))?;
+    if version >= 38 {
+        return Ok(());
+    }
+    let tx = conn.transaction()?;
+    ensure_generated_column(
+        &tx,
+        "jobs",
+        "sort_ts",
+        "ALTER TABLE jobs ADD COLUMN sort_ts TEXT GENERATED ALWAYS AS (COALESCE(posted_at, scraped_at)) VIRTUAL",
+    )?;
+    ensure_generated_column(
+        &tx,
+        "jobs",
+        "has_note",
+        "ALTER TABLE jobs ADD COLUMN has_note INTEGER GENERATED ALWAYS AS (CASE WHEN notes IS NOT NULL AND TRIM(notes) != '' THEN 1 ELSE 0 END) VIRTUAL",
+    )?;
+    tx.execute_batch(
+        "DROP INDEX IF EXISTS idx_desktop_jobs_triage;
+         DROP INDEX IF EXISTS idx_desktop_jobs_flags_id;
+         DROP INDEX IF EXISTS idx_jobs_visible_posted;
+
+         CREATE INDEX IF NOT EXISTS idx_jobs_visible_counts
+             ON jobs(is_matched, is_read, is_bookmarked, has_note)
+             WHERE is_hidden = 0;
+         CREATE INDEX IF NOT EXISTS idx_jobs_visible_sort
+             ON jobs(sort_ts DESC, id DESC)
+             WHERE is_hidden = 0;
+         CREATE INDEX IF NOT EXISTS idx_jobs_visible_matched_sort
+             ON jobs(sort_ts DESC, id DESC)
+             WHERE is_hidden = 0 AND is_matched = 1;
+         CREATE INDEX IF NOT EXISTS idx_jobs_visible_unread_sort
+             ON jobs(sort_ts DESC, id DESC)
+             WHERE is_hidden = 0 AND is_read = 0;
+         CREATE INDEX IF NOT EXISTS idx_jobs_visible_matched_unread_sort
+             ON jobs(sort_ts DESC, id DESC)
+             WHERE is_hidden = 0 AND is_matched = 1 AND is_read = 0;
+         CREATE INDEX IF NOT EXISTS idx_jobs_visible_bookmarked_sort
+             ON jobs(sort_ts DESC, id DESC)
+             WHERE is_hidden = 0 AND is_bookmarked = 1;
+         CREATE INDEX IF NOT EXISTS idx_jobs_visible_notes_sort
+             ON jobs(sort_ts DESC, id DESC)
+             WHERE is_hidden = 0 AND has_note = 1;",
+    )?;
+    tx.pragma_update(None, "user_version", 38_i64)?;
+    tx.commit()?;
+    Ok(())
+}
+
 fn update_job_searchable_text_conn(
     conn: &Connection,
     job_id: i64,
@@ -2782,95 +3128,256 @@ fn update_job_searchable_text_conn(
     Ok(changed > 0)
 }
 
-fn get_desktop_job_by_id_conn(
-    conn: &Connection,
-    job_id: i64,
-) -> Result<Option<DesktopJob>, StorageError> {
-    conn.query_row(
-        "SELECT id, server_seq_id, source, platform, external_id, title, description, url,
-                budget_min, budget_max, currency, budget_raw, category, skills_json,
-                offers_count, project_type, renew_every, renew_raw,
-                duration_raw, duration_days, project_status, client_metrics_json,
-                posted_at, posted_raw, scraped_at,
-                is_read, is_bookmarked, is_applied, is_hidden,
-                is_matched, matched_profile_ids_json, notification_state,
-                detail_status, detail_fetched_at, detail_last_attempt_at, detail_error,
-                notes,
-                attachments_json, last_activity_at, offers_count_is_lower_bound,
-                agreed_price, agreed_duration_days, views_count,
-                work_started_at, completed_at, category_id
-         FROM jobs WHERE id = ?1",
-        params![job_id],
-        row_to_desktop_job,
-    )
-    .optional()
+const FULL_JOB_SELECT_COLS: &str =
+    "j.id, j.server_seq_id, j.source, j.platform, j.external_id, j.title, j.description, j.url,
+                j.budget_min, j.budget_max, j.currency, j.budget_raw, j.category, j.skills_json,
+                j.offers_count, j.project_type, j.renew_every, j.renew_raw,
+                j.duration_raw, j.duration_days, j.project_status, j.client_metrics_json,
+                j.posted_at, j.posted_raw, j.scraped_at,
+                j.is_read, j.is_bookmarked, j.is_applied, j.is_hidden,
+                j.is_matched, j.matched_profile_ids_json, j.notification_state,
+                j.detail_status, j.detail_fetched_at, j.detail_last_attempt_at, j.detail_error,
+                j.notes,
+                j.attachments_json, j.last_activity_at, j.offers_count_is_lower_bound,
+                j.agreed_price, j.agreed_duration_days, j.views_count,
+                j.work_started_at, j.completed_at, j.category_id";
+
+/// Lightweight list projection omitting `description`, `client_metrics_json`, `attachments_json`,
+/// `skills_json`, and detail-only columns (#148).
+const SUMMARY_JOB_SELECT_COLS: &str =
+    "j.id, j.server_seq_id, j.source, j.platform, j.external_id, j.title, j.url,
+                j.budget_min, j.budget_max, j.currency, j.budget_raw, j.category,
+                j.offers_count, j.project_type, j.renew_every, j.renew_raw,
+                j.duration_raw, j.duration_days, j.project_status,
+                j.posted_at, j.posted_raw, j.scraped_at,
+                j.is_read, j.is_bookmarked, j.is_applied, j.is_hidden,
+                j.is_matched, j.matched_profile_ids_json, j.notification_state,
+                j.detail_status, j.detail_fetched_at, j.detail_last_attempt_at, j.detail_error,
+                j.notes, j.offers_count_is_lower_bound";
+
+const FULL_JOB_COL_COUNT: usize = 46;
+const SUMMARY_JOB_COL_COUNT: usize = 35;
+
+fn inbox_counts_sql(scope: InboxBaseScope) -> &'static str {
+    match scope {
+        InboxBaseScope::AllVisible => {
+            "SELECT
+                COUNT(*),
+                COUNT(*) FILTER (WHERE is_read = 0),
+                COUNT(*) FILTER (WHERE is_bookmarked = 1),
+                COUNT(*) FILTER (WHERE has_note = 1)
+             FROM jobs
+             WHERE is_hidden = 0"
+        }
+        InboxBaseScope::MatchedVisible => {
+            "SELECT
+                COUNT(*) FILTER (WHERE is_matched = 1),
+                COUNT(*) FILTER (WHERE is_matched = 1 AND is_read = 0),
+                COUNT(*) FILTER (WHERE is_bookmarked = 1),
+                COUNT(*) FILTER (WHERE has_note = 1)
+             FROM jobs
+             WHERE is_hidden = 0"
+        }
+    }
+}
+
+fn inbox_counts_conn(conn: &Connection) -> Result<InboxCounts, StorageError> {
+    let scope = InboxBaseScope::resolve(conn)?;
+    let mut stmt = conn.prepare_cached(inbox_counts_sql(scope))?;
+    stmt.query_row([], |r| {
+        Ok(InboxCounts {
+            inbox: u32::try_from(r.get::<_, i64>(0)?.max(0)).unwrap_or(u32::MAX),
+            unread: u32::try_from(r.get::<_, i64>(1)?.max(0)).unwrap_or(u32::MAX),
+            bookmarked: u32::try_from(r.get::<_, i64>(2)?.max(0)).unwrap_or(u32::MAX),
+            job_notes: u32::try_from(r.get::<_, i64>(3)?.max(0)).unwrap_or(u32::MAX),
+        })
+    })
     .map_err(StorageError::from)
 }
 
-fn get_desktop_job_conn(
+fn explain_plan_conn(
     conn: &Connection,
-    platform: Platform,
-    external_id: &str,
-) -> Result<Option<DesktopJob>, StorageError> {
-    conn.query_row(
-        "SELECT id, server_seq_id, source, platform, external_id, title, description, url,
-                budget_min, budget_max, currency, budget_raw, category, skills_json,
-                offers_count, project_type, renew_every, renew_raw,
-                duration_raw, duration_days, project_status, client_metrics_json,
-                posted_at, posted_raw, scraped_at,
-                is_read, is_bookmarked, is_applied, is_hidden,
-                is_matched, matched_profile_ids_json, notification_state,
-                detail_status, detail_fetched_at, detail_last_attempt_at, detail_error,
-                notes,
-                attachments_json, last_activity_at, offers_count_is_lower_bound,
-                agreed_price, agreed_duration_days, views_count,
-                work_started_at, completed_at, category_id
-         FROM jobs WHERE platform = ?1 AND external_id = ?2",
-        params![platform.as_str(), external_id],
-        row_to_desktop_job,
-    )
-    .optional()
-    .map_err(StorageError::from)
+    sql: &str,
+    bind_params: &[rusqlite::types::Value],
+) -> Result<Vec<String>, StorageError> {
+    let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?;
+    let rows = stmt.query_map(
+        rusqlite::params_from_iter(bind_params.iter().cloned()),
+        |r| r.get::<_, String>(3),
+    )?;
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(StorageError::from)
 }
 
-fn query_jobs_conn(
+fn resolve_quality_thresholds(conn: &Connection, query: &JobListQuery) -> (i64, i64) {
+    if let Some((hi, mid)) = query.quality_thresholds {
+        return (i64::from(hi), i64::from(mid));
+    }
+    match get_apply_policy_conn(conn) {
+        Ok(pol) => (
+            i64::from(pol.high_score_threshold),
+            i64::from(pol.mid_score_threshold),
+        ),
+        Err(_) => (
+            i64::from(DEFAULT_HIGH_SCORE_THRESHOLD),
+            i64::from(DEFAULT_MID_SCORE_THRESHOLD),
+        ),
+    }
+}
+
+/// Correlated scalar subquery matching `ApplyDecisionRecord::effective_tier(&ApplyPolicy)` on the
+/// latest `apply_decisions` row per job (indexed by `idx_apply_decisions_job_latest`).
+fn latest_quality_tier_subquery_sql(high_thr: i64, mid_thr: i64) -> String {
+    format!(
+        "(SELECT COALESCE(
+            d.score_tier,
+            CASE
+                WHEN d.score >= {high_thr} THEN 'high'
+                WHEN d.score >= {mid_thr} THEN 'mid'
+                WHEN d.score IS NOT NULL THEN 'low'
+                WHEN d.llm_refined != 0 THEN CASE d.decision
+                    WHEN 'apply' THEN 'high'
+                    WHEN 'review' THEN 'mid'
+                    ELSE 'low'
+                END
+            END
+          )
+          FROM apply_decisions d
+          WHERE d.job_id = j.id
+          ORDER BY d.evaluated_at DESC, d.id DESC
+          LIMIT 1)"
+    )
+}
+
+const LATEST_QUALITY_SCORE_SUBQUERY_SQL: &str = "(SELECT d.score
+          FROM apply_decisions d
+          WHERE d.job_id = j.id
+          ORDER BY d.evaluated_at DESC, d.id DESC
+          LIMIT 1)";
+
+fn build_job_where_clauses(
     conn: &Connection,
-    filter: JobListFilter,
-    platform_filter: Option<Platform>,
-    search: Option<&crate::search::ParsedSearchQuery>,
-    limit: usize,
-) -> Result<Vec<DesktopJob>, StorageError> {
-    let mut clauses = Vec::new();
+    query: &JobListQuery,
+) -> Result<(String, Vec<rusqlite::types::Value>), StorageError> {
+    let mut clauses: Vec<String> = Vec::new();
     let mut bind_params: Vec<rusqlite::types::Value> = Vec::new();
 
-    match filter {
+    match query.filter {
         JobListFilter::Inbox => {
-            if has_active_filter_profiles_conn(conn)? {
-                clauses.push("is_hidden = 0 AND is_matched = 1".to_string());
-            } else {
-                clauses.push("is_hidden = 0".to_string());
-            }
+            InboxBaseScope::resolve(conn)?.push_sql("j.", &mut clauses);
         }
         JobListFilter::Unread => {
-            if has_active_filter_profiles_conn(conn)? {
-                clauses.push("is_hidden = 0 AND is_matched = 1 AND is_read = 0".to_string());
-            } else {
-                clauses.push("is_hidden = 0 AND is_read = 0".to_string());
-            }
+            InboxBaseScope::resolve(conn)?.push_sql("j.", &mut clauses);
+            clauses.push("j.is_read = 0".to_string());
         }
         JobListFilter::Bookmarked => {
-            clauses.push("is_hidden = 0 AND is_bookmarked = 1".to_string())
+            clauses.push("j.is_hidden = 0".to_string());
+            clauses.push("j.is_bookmarked = 1".to_string());
         }
-        JobListFilter::Proposals => clauses.push("is_hidden = 0 AND is_applied = 1".to_string()),
-        JobListFilter::AllVisible => clauses.push("is_hidden = 0".to_string()),
+        JobListFilter::Proposals => {
+            clauses.push("j.is_hidden = 0".to_string());
+            clauses.push("j.is_applied = 1".to_string());
+        }
+        JobListFilter::AllVisible => {
+            clauses.push("j.is_hidden = 0".to_string());
+        }
         JobListFilter::All => {}
     }
-    if let Some(p) = platform_filter {
-        clauses.push("platform = ?".to_string());
-        bind_params.push(rusqlite::types::Value::Text(p.as_str().to_string()));
+
+    if query.platforms.len() == 1 {
+        clauses.push("j.platform = ?".to_string());
+        bind_params.push(rusqlite::types::Value::Text(
+            query.platforms[0].as_str().to_string(),
+        ));
+    } else if query.platforms.len() > 1 {
+        let placeholders = std::iter::repeat_n("?", query.platforms.len())
+            .collect::<Vec<_>>()
+            .join(", ");
+        clauses.push(format!("j.platform IN ({placeholders})"));
+        for p in &query.platforms {
+            bind_params.push(rusqlite::types::Value::Text(p.as_str().to_string()));
+        }
     }
-    if let Some(parsed) = search {
-        append_fts5_search_predicates(JOBS_FTS_SPEC, parsed, &mut clauses, &mut bind_params);
+
+    if let Some(pid) = query.profile_id {
+        clauses.push(
+            "EXISTS (SELECT 1 FROM json_each(j.matched_profile_ids_json) WHERE value = ?)"
+                .to_string(),
+        );
+        bind_params.push(rusqlite::types::Value::Integer(pid));
+    }
+
+    match query.project_type {
+        ProjectTypeFilter::All => {}
+        ProjectTypeFilter::Fixed => {
+            clauses.push("j.project_type = 'fixed'".to_string());
+        }
+        ProjectTypeFilter::Recurring => {
+            clauses.push("j.project_type = 'recurring'".to_string());
+        }
+    }
+
+    if let Some(tier_str) = query.quality_tier.as_tier_str() {
+        let (high_thr, mid_thr) = resolve_quality_thresholds(conn, query);
+        clauses.push(format!(
+            "{} = ?",
+            latest_quality_tier_subquery_sql(high_thr, mid_thr)
+        ));
+        bind_params.push(rusqlite::types::Value::Text(tier_str.to_string()));
+    }
+
+    if query.has_note_only {
+        clauses.push("j.has_note = 1".to_string());
+    }
+
+    if query.not_applied_only {
+        clauses.push("j.is_applied = 0".to_string());
+    }
+
+    if let Some(tracked) = query.tracked_filter {
+        let (state_cond, with_changes_only, unread_only) = match tracked {
+            JobTrackedFilter::ActiveOnly {
+                with_changes_only,
+                unread_only,
+            } => (
+                "t.is_tracked = 1 AND t.tracking_state != 'stopped'",
+                with_changes_only,
+                unread_only,
+            ),
+            JobTrackedFilter::StoppedOnly {
+                with_changes_only,
+                unread_only,
+            } => (
+                "NOT (t.is_tracked = 1 AND t.tracking_state != 'stopped')",
+                with_changes_only,
+                unread_only,
+            ),
+        };
+        let mut t_conds = vec![
+            "t.platform = j.platform".to_string(),
+            "t.external_id = j.external_id".to_string(),
+            state_cond.to_string(),
+        ];
+        if unread_only {
+            t_conds.push("t.has_unread_high_signal != 0".to_string());
+        }
+        if with_changes_only {
+            t_conds.push(
+                "EXISTS (SELECT 1 FROM tracked_events te WHERE te.platform = j.platform AND te.external_id = j.external_id AND te.changed_fields_json != '[]')"
+                    .to_string(),
+            );
+        }
+        clauses.push(format!(
+            "EXISTS (SELECT 1 FROM tracked_jobs t WHERE {})",
+            t_conds.join(" AND ")
+        ));
+    }
+
+    if let Some(raw_search) = query.search_query.as_deref() {
+        let parsed = parse_search_query(raw_search);
+        if !parsed.is_empty() {
+            append_fts5_search_predicates(JOBS_FTS_SPEC, &parsed, &mut clauses, &mut bind_params);
+        }
     }
 
     let where_sql = if clauses.is_empty() {
@@ -2878,33 +3385,197 @@ fn query_jobs_conn(
     } else {
         format!("WHERE {}", clauses.join(" AND "))
     };
-    bind_params.push(rusqlite::types::Value::Integer(limit.clamp(1, 2000) as i64));
+    Ok((where_sql, bind_params))
+}
 
-    let sql = format!(
-        "SELECT id, server_seq_id, source, platform, external_id, title, description, url,
-                budget_min, budget_max, currency, budget_raw, category, skills_json,
-                offers_count, project_type, renew_every, renew_raw,
-                duration_raw, duration_days, project_status, client_metrics_json,
-                posted_at, posted_raw, scraped_at,
-                is_read, is_bookmarked, is_applied, is_hidden,
-                is_matched, matched_profile_ids_json, notification_state,
-                detail_status, detail_fetched_at, detail_last_attempt_at, detail_error,
-                notes,
-                attachments_json, last_activity_at, offers_count_is_lower_bound,
-                agreed_price, agreed_duration_days, views_count,
-                work_started_at, completed_at, category_id
-         FROM jobs
-         {where_sql}
-         ORDER BY COALESCE(posted_at, scraped_at) DESC, id DESC
-         LIMIT ?"
-    );
-    let mut stmt = conn.prepare_cached(&sql)?;
-    let rows = stmt.query_map(rusqlite::params_from_iter(bind_params), row_to_desktop_job)?;
-    let mut out = Vec::new();
-    for row in rows {
-        out.push(row?);
+fn build_job_page_sql(
+    conn: &Connection,
+    query: &JobListQuery,
+    cursor: Option<&JobPageCursor>,
+    limit: usize,
+) -> Result<(String, Vec<rusqlite::types::Value>), StorageError> {
+    let page_size = limit.clamp(1, 2000);
+    let fetch_limit = (page_size + 1) as i64;
+    let select_cols = match query.projection {
+        JobRowProjection::ListSummary => SUMMARY_JOB_SELECT_COLS,
+        JobRowProjection::Full => FULL_JOB_SELECT_COLS,
+    };
+
+    let (base_where, mut bind_params) = build_job_where_clauses(conn, query)?;
+
+    match query.sort_order {
+        JobSortOrder::Newest => {
+            let where_sql = if let Some(JobPageCursor::Newest { sort_ts, id }) = cursor {
+                bind_params.push(rusqlite::types::Value::Text(sort_ts.clone()));
+                bind_params.push(rusqlite::types::Value::Integer(*id));
+                if base_where.is_empty() {
+                    "WHERE (j.sort_ts, j.id) < (?, ?)".to_string()
+                } else {
+                    format!("{base_where} AND (j.sort_ts, j.id) < (?, ?)")
+                }
+            } else {
+                base_where
+            };
+            bind_params.push(rusqlite::types::Value::Integer(fetch_limit));
+            let sql = format!(
+                "SELECT {select_cols}, j.sort_ts
+                 FROM jobs j
+                 {where_sql}
+                 ORDER BY j.sort_ts DESC, j.id DESC
+                 LIMIT ?"
+            );
+            Ok((sql, bind_params))
+        }
+        JobSortOrder::QualityHighFirst | JobSortOrder::QualityLowFirst => {
+            let high_first = query.sort_order == JobSortOrder::QualityHighFirst;
+            let (high_thr, mid_thr) = resolve_quality_thresholds(conn, query);
+            let tier_expr = latest_quality_tier_subquery_sql(high_thr, mid_thr);
+            let (rank_expr, score_expr, order_sql) = if high_first {
+                (
+                    format!(
+                        "CASE {tier_expr} WHEN 'high' THEN 3 WHEN 'mid' THEN 2 WHEN 'low' THEN 1 ELSE 0 END"
+                    ),
+                    format!("COALESCE({LATEST_QUALITY_SCORE_SUBQUERY_SQL}, -1)"),
+                    "tier_rank DESC, score_key DESC, sort_ts DESC, id DESC",
+                )
+            } else {
+                (
+                    format!(
+                        "CASE {tier_expr} WHEN 'low' THEN 1 WHEN 'mid' THEN 2 WHEN 'high' THEN 3 ELSE 99 END"
+                    ),
+                    format!("COALESCE({LATEST_QUALITY_SCORE_SUBQUERY_SQL}, 999)"),
+                    "tier_rank ASC, score_key ASC, sort_ts DESC, id DESC",
+                )
+            };
+
+            let outer_where = if let Some(JobPageCursor::Quality {
+                tier_rank,
+                score_key,
+                sort_ts,
+                id,
+            }) = cursor
+            {
+                if high_first {
+                    bind_params.push(rusqlite::types::Value::Integer(*tier_rank));
+                    bind_params.push(rusqlite::types::Value::Integer(*score_key));
+                    bind_params.push(rusqlite::types::Value::Text(sort_ts.clone()));
+                    bind_params.push(rusqlite::types::Value::Integer(*id));
+                    "WHERE (tier_rank, score_key, sort_ts, id) < (?, ?, ?, ?)"
+                } else {
+                    bind_params.push(rusqlite::types::Value::Integer(*tier_rank));
+                    bind_params.push(rusqlite::types::Value::Integer(*tier_rank));
+                    bind_params.push(rusqlite::types::Value::Integer(*score_key));
+                    bind_params.push(rusqlite::types::Value::Integer(*score_key));
+                    bind_params.push(rusqlite::types::Value::Text(sort_ts.clone()));
+                    bind_params.push(rusqlite::types::Value::Integer(*id));
+                    "WHERE (tier_rank > ? OR (tier_rank = ? AND (score_key > ? OR (score_key = ? AND (sort_ts, id) < (?, ?)))))"
+                }
+            } else {
+                ""
+            };
+            bind_params.push(rusqlite::types::Value::Integer(fetch_limit));
+
+            let sql = format!(
+                "WITH scored AS (
+                     SELECT {select_cols}, j.sort_ts,
+                            {rank_expr} AS tier_rank,
+                            {score_expr} AS score_key
+                     FROM jobs j
+                     {base_where}
+                 )
+                 SELECT *
+                 FROM scored
+                 {outer_where}
+                 ORDER BY {order_sql}
+                 LIMIT ?"
+            );
+            Ok((sql, bind_params))
+        }
     }
-    Ok(out)
+}
+
+fn list_jobs_page_conn(
+    conn: &Connection,
+    query: &JobListQuery,
+    cursor: Option<&JobPageCursor>,
+    limit: usize,
+) -> Result<JobPage, StorageError> {
+    let page_size = limit.clamp(1, 2000);
+    let (sql, bind_params) = build_job_page_sql(conn, query, cursor, page_size)?;
+    let base_col_count = match query.projection {
+        JobRowProjection::ListSummary => SUMMARY_JOB_COL_COUNT,
+        JobRowProjection::Full => FULL_JOB_COL_COUNT,
+    };
+    let is_quality_sort = query.sort_order != JobSortOrder::Newest;
+
+    let mut stmt = conn.prepare_cached(&sql)?;
+    let rows = stmt.query_map(rusqlite::params_from_iter(bind_params), |r| {
+        let job = match query.projection {
+            JobRowProjection::ListSummary => row_to_desktop_job_summary(r)?,
+            JobRowProjection::Full => row_to_desktop_job(r)?,
+        };
+        let sort_ts: String = r.get(base_col_count)?;
+        let row_cursor = if is_quality_sort {
+            let tier_rank: i64 = r.get(base_col_count + 1)?;
+            let score_key: i64 = r.get(base_col_count + 2)?;
+            JobPageCursor::Quality {
+                tier_rank,
+                score_key,
+                sort_ts,
+                id: job.id,
+            }
+        } else {
+            JobPageCursor::Newest {
+                sort_ts,
+                id: job.id,
+            }
+        };
+        Ok((job, row_cursor))
+    })?;
+
+    let mut items = Vec::with_capacity(page_size);
+    let mut last_cursor: Option<JobPageCursor> = None;
+    let mut has_more = false;
+    for row in rows {
+        let (job, row_cursor) = row?;
+        if items.len() == page_size {
+            has_more = true;
+            break;
+        }
+        last_cursor = Some(row_cursor);
+        items.push(job);
+    }
+
+    Ok(JobPage {
+        items,
+        next_cursor: has_more.then_some(last_cursor).flatten(),
+        has_more,
+    })
+}
+
+fn get_desktop_job_by_id_conn(
+    conn: &Connection,
+    job_id: i64,
+) -> Result<Option<DesktopJob>, StorageError> {
+    let sql = format!("SELECT {FULL_JOB_SELECT_COLS} FROM jobs j WHERE j.id = ?1");
+    conn.prepare_cached(&sql)?
+        .query_row(params![job_id], row_to_desktop_job)
+        .optional()
+        .map_err(StorageError::from)
+}
+
+fn get_desktop_job_conn(
+    conn: &Connection,
+    platform: Platform,
+    external_id: &str,
+) -> Result<Option<DesktopJob>, StorageError> {
+    let sql = format!(
+        "SELECT {FULL_JOB_SELECT_COLS} FROM jobs j WHERE j.platform = ?1 AND j.external_id = ?2"
+    );
+    conn.prepare_cached(&sql)?
+        .query_row(params![platform.as_str(), external_id], row_to_desktop_job)
+        .optional()
+        .map_err(StorageError::from)
 }
 pub(crate) fn get_desktop_tuning_conn(conn: &Connection) -> TuningSettings {
     let raw: Result<String, _> =
@@ -3691,6 +4362,83 @@ pub(crate) fn reevaluate_all_jobs_conn(conn: &Connection) -> Result<usize, Stora
         update_stmt.execute(params![*is_matched as i64, matched_json, id])?;
     }
     Ok(pending_updates.len())
+}
+
+/// Maps a lightweight `SUMMARY_JOB_SELECT_COLS` row without touching `description`,
+/// `client_metrics_json`, `attachments_json`, `skills_json`, or detail-only columns (#148).
+fn row_to_desktop_job_summary(r: &rusqlite::Row<'_>) -> rusqlite::Result<DesktopJob> {
+    let source_str = crate::col_str(r, 2)?;
+    let platform_str = crate::col_str(r, 3)?;
+    let offers: Option<i64> = r.get(12)?;
+    let project_type_raw = crate::col_opt_str(r, 13)?;
+    let renew_every_raw = crate::col_opt_str(r, 14)?;
+    let duration_days_raw: Option<i64> = r.get(17)?;
+    let project_status_raw = crate::col_opt_str(r, 18)?;
+    let scraped_at = crate::col_dt(r, 21)?.unwrap_or_else(Utc::now);
+    let is_read: i64 = r.get(22)?;
+    let is_bookmarked: i64 = r.get(23)?;
+    let is_applied: i64 = r.get(24)?;
+    let is_hidden: i64 = r.get(25)?;
+    let is_matched: i64 = r.get(26)?;
+    let matched_json = crate::col_str(r, 27)?;
+    let notif_str = crate::col_str(r, 28)?;
+    let detail_status_raw = crate::col_opt_str(r, 29)?;
+    let offers_lower_bound: i64 = r.get(34)?;
+    let detail_status = detail_status_raw
+        .and_then(|s| DetailFetchStatus::from_str(s).ok())
+        .unwrap_or(DetailFetchStatus::Ready);
+
+    Ok(DesktopJob {
+        id: r.get(0)?,
+        server_seq_id: r.get(1)?,
+        source: JobSource::from_str(source_str).unwrap_or(JobSource::Server),
+        job: ScrapedJob {
+            platform: Platform::from_str(platform_str).unwrap_or(Platform::Mostaql),
+            external_id: r.get(4)?,
+            title: r.get(5)?,
+            description: String::new(),
+            url: r.get(6)?,
+            budget_min: r.get(7)?,
+            budget_max: r.get(8)?,
+            currency: r.get(9)?,
+            budget_raw: r.get(10)?,
+            category: r.get(11)?,
+            skills: Vec::new(),
+            offers_count: offers.and_then(|n| u32::try_from(n).ok()),
+            offers_count_is_lower_bound: offers_lower_bound != 0,
+            project_type: project_type_raw.and_then(|s| ProjectType::from_str(s).ok()),
+            renew_every: renew_every_raw.and_then(|s| RenewalPeriod::from_str(s).ok()),
+            renew_raw: r.get(15)?,
+            duration_raw: r.get(16)?,
+            duration_days: duration_days_raw.and_then(|n| u32::try_from(n).ok()),
+            project_status: project_status_raw.and_then(|s| ProjectStatus::from_str(s).ok()),
+            client_metrics_json: None,
+            attachments_json: None,
+            last_activity_at: None,
+            agreed_price: None,
+            agreed_duration_days: None,
+            views_count: None,
+            work_started_at: None,
+            completed_at: None,
+            category_id: None,
+            posted_at: crate::col_dt(r, 19)?,
+            posted_raw: r.get(20)?,
+            scraped_at,
+        },
+        is_read: is_read != 0,
+        is_bookmarked: is_bookmarked != 0,
+        is_applied: is_applied != 0,
+        is_hidden: is_hidden != 0,
+        is_matched: is_matched != 0,
+        matched_profile_ids: serde_json::from_str(matched_json).unwrap_or_default(),
+        notification_state: NotificationState::from_str(notif_str)
+            .unwrap_or(NotificationState::NotMatched),
+        detail_status,
+        detail_fetched_at: crate::col_dt(r, 30)?,
+        detail_last_attempt_at: crate::col_dt(r, 31)?,
+        detail_error: r.get(32)?,
+        notes: r.get(33)?,
+    })
 }
 
 fn row_to_desktop_job(r: &rusqlite::Row<'_>) -> rusqlite::Result<DesktopJob> {
