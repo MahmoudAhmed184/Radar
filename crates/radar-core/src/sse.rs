@@ -11,6 +11,10 @@ use std::time::Duration;
 use thiserror::Error;
 
 const UTF8_BOM: [u8; 3] = [0xEF, 0xBB, 0xBF];
+const REUSABLE_LINE_BUF_MAX_CAP: usize = 4096;
+
+/// Default maximum buffered byte size for a single SSE line or accumulated event payload (2 MiB).
+pub const DEFAULT_MAX_SSE_EVENT_BYTES: usize = crate::MAX_BODY_BYTES;
 
 /// A single decoded Server-Sent Event frame.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -26,6 +30,8 @@ pub struct SseEvent {
 pub enum SseError {
     #[error("invalid UTF-8 in SSE stream: {0}")]
     Utf8(String),
+    #[error("SSE frame exceeded maximum size ({limit} bytes)")]
+    FrameTooLarge { limit: usize },
     #[error("SSE transport error: {0}")]
     Transport(String),
 }
@@ -49,11 +55,14 @@ where
 /// Incremental SSE frame decoder wrapping an arbitrary byte-chunk [`Stream`].
 pub struct SseStream<S> {
     inner: Pin<Box<S>>,
-    raw_buf: Vec<u8>,
+    /// Stack buffer holding at most 3 incomplete leading-BOM or trailing UTF-8 bytes across chunks.
+    raw_buf: [u8; 4],
+    raw_len: usize,
     line_buf: String,
     checked_bom: bool,
     pending_cr: bool,
     eof: bool,
+    max_event_bytes: usize,
     pending_events: VecDeque<SseEvent>,
     event_type: String,
     data: String,
@@ -66,11 +75,13 @@ impl<S> SseStream<S> {
     pub fn new(inner: S) -> Self {
         Self {
             inner: Box::pin(inner),
-            raw_buf: Vec::new(),
+            raw_buf: [0; 4],
+            raw_len: 0,
             line_buf: String::new(),
             checked_bom: false,
             pending_cr: false,
             eof: false,
+            max_event_bytes: DEFAULT_MAX_SSE_EVENT_BYTES,
             pending_events: VecDeque::new(),
             event_type: String::new(),
             data: String::new(),
@@ -80,63 +91,120 @@ impl<S> SseStream<S> {
         }
     }
 
-    fn strip_leading_bom(&mut self, is_eof: bool) -> bool {
-        if self.checked_bom {
-            return true;
-        }
-        if self.raw_buf.is_empty() {
-            if is_eof {
-                self.checked_bom = true;
-            }
-            return is_eof;
-        }
-        if self.raw_buf.len() < UTF8_BOM.len() && !is_eof {
-            // Only wait for more bytes while the prefix still matches UTF-8 BOM.
-            if UTF8_BOM.starts_with(&self.raw_buf) {
-                return false;
-            }
-            self.checked_bom = true;
-            return true;
-        }
-        self.checked_bom = true;
-        if self.raw_buf.starts_with(&UTF8_BOM) {
-            self.raw_buf.drain(..UTF8_BOM.len());
-        }
-        true
+    /// Overrides the maximum buffered line/event size in bytes (default: [`DEFAULT_MAX_SSE_EVENT_BYTES`]).
+    pub fn with_max_event_bytes(mut self, max_event_bytes: usize) -> Self {
+        self.max_event_bytes = max_event_bytes.max(1);
+        self
     }
 
-    fn feed_bytes(&mut self, chunk: &[u8], is_eof: bool) -> Result<(), SseError> {
-        if !chunk.is_empty() {
-            self.raw_buf.extend_from_slice(chunk);
-        }
-        if !self.strip_leading_bom(is_eof) {
-            return Ok(());
-        }
-        if self.raw_buf.is_empty() {
-            return Ok(());
+    fn clear_partial_buffers(&mut self) {
+        self.raw_len = 0;
+        self.line_buf.clear();
+        self.event_type.clear();
+        self.data.clear();
+        self.has_data = false;
+        self.retry = None;
+    }
+
+    fn feed_bytes(&mut self, mut chunk: &[u8], is_eof: bool) -> Result<(), SseError> {
+        // Phase 1: strip at most one leading UTF-8 BOM (`EF BB BF`) without staging full chunks.
+        if !self.checked_bom {
+            if self.raw_len == 0 && chunk.is_empty() {
+                if is_eof {
+                    self.checked_bom = true;
+                }
+                return Ok(());
+            }
+            if self.raw_len == 0 && chunk.len() >= UTF8_BOM.len() {
+                self.checked_bom = true;
+                if chunk.starts_with(&UTF8_BOM) {
+                    chunk = &chunk[UTF8_BOM.len()..];
+                }
+            } else {
+                let take = (UTF8_BOM.len() - self.raw_len).min(chunk.len());
+                self.raw_buf[self.raw_len..self.raw_len + take].copy_from_slice(&chunk[..take]);
+                self.raw_len += take;
+                chunk = &chunk[take..];
+
+                if self.raw_len < UTF8_BOM.len() && !is_eof {
+                    if UTF8_BOM.starts_with(&self.raw_buf[..self.raw_len]) {
+                        return Ok(());
+                    }
+                    self.checked_bom = true;
+                } else {
+                    self.checked_bom = true;
+                    if self.raw_len == UTF8_BOM.len() && self.raw_buf[..UTF8_BOM.len()] == UTF8_BOM
+                    {
+                        self.raw_len = 0;
+                    }
+                }
+            }
         }
 
-        let valid_len = match std::str::from_utf8(&self.raw_buf) {
-            Ok(_) => self.raw_buf.len(),
+        // Phase 2: resolve any 1–3 leftover bytes in the stack buffer before zero-copy parsing.
+        while self.raw_len > 0 {
+            match std::str::from_utf8(&self.raw_buf[..self.raw_len]) {
+                Ok(_) => {
+                    let mut tmp = [0u8; 4];
+                    let n = self.raw_len;
+                    tmp[..n].copy_from_slice(&self.raw_buf[..n]);
+                    self.raw_len = 0;
+                    let s = std::str::from_utf8(&tmp[..n]).expect("validated UTF-8");
+                    self.consume_str(s)?;
+                }
+                Err(err) => {
+                    let valid_up_to = err.valid_up_to();
+                    if valid_up_to > 0 {
+                        let mut tmp = [0u8; 4];
+                        tmp[..valid_up_to].copy_from_slice(&self.raw_buf[..valid_up_to]);
+                        let rem = self.raw_len - valid_up_to;
+                        self.raw_buf.copy_within(valid_up_to..self.raw_len, 0);
+                        self.raw_len = rem;
+                        let s = std::str::from_utf8(&tmp[..valid_up_to]).expect("validated UTF-8");
+                        self.consume_str(s)?;
+                    } else if err.error_len().is_some() {
+                        return Err(SseError::Utf8(err.to_string()));
+                    } else if let Some((&first, rest)) = chunk.split_first() {
+                        self.raw_buf[self.raw_len] = first;
+                        self.raw_len += 1;
+                        chunk = rest;
+                    } else if is_eof {
+                        return Err(SseError::Utf8(err.to_string()));
+                    } else {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+
+        // Phase 3: zero-copy fast path directly over `&chunk`.
+        if chunk.is_empty() {
+            return Ok(());
+        }
+        match std::str::from_utf8(chunk) {
+            Ok(s) => self.consume_str(s),
             Err(err) => {
-                if err.error_len().is_some() || is_eof {
+                if err.error_len().is_some() {
                     return Err(SseError::Utf8(err.to_string()));
                 }
-                err.valid_up_to()
+                let valid_up_to = err.valid_up_to();
+                if valid_up_to > 0 {
+                    let s =
+                        std::str::from_utf8(&chunk[..valid_up_to]).expect("validated UTF-8 prefix");
+                    self.consume_str(s)?;
+                }
+                let tail = &chunk[valid_up_to..];
+                if is_eof {
+                    return Err(SseError::Utf8(err.to_string()));
+                }
+                self.raw_buf[..tail.len()].copy_from_slice(tail);
+                self.raw_len = tail.len();
+                Ok(())
             }
-        };
-        if valid_len == 0 {
-            return Ok(());
         }
-        let decoded: String = std::str::from_utf8(&self.raw_buf[..valid_len])
-            .expect("prefix validated above")
-            .to_owned();
-        self.raw_buf.drain(..valid_len);
-        self.consume_str(&decoded);
-        Ok(())
     }
 
-    fn consume_str(&mut self, mut s: &str) {
+    fn consume_str(&mut self, mut s: &str) -> Result<(), SseError> {
         while !s.is_empty() {
             if self.pending_cr {
                 self.pending_cr = false;
@@ -147,24 +215,50 @@ impl<S> SseStream<S> {
             }
             match s.find(['\r', '\n']) {
                 Some(idx) => {
-                    self.line_buf.push_str(&s[..idx]);
+                    let piece = &s[..idx];
                     let term = s.as_bytes()[idx];
-                    self.process_line();
+                    if self.line_buf.is_empty() {
+                        self.process_line_str(piece)?;
+                    } else {
+                        if self.line_buf.len().saturating_add(piece.len()) > self.max_event_bytes {
+                            return Err(SseError::FrameTooLarge {
+                                limit: self.max_event_bytes,
+                            });
+                        }
+                        self.line_buf.push_str(piece);
+                        let mut line = std::mem::take(&mut self.line_buf);
+                        let res = self.process_line_str(&line);
+                        line.clear();
+                        if line.capacity() <= REUSABLE_LINE_BUF_MAX_CAP {
+                            self.line_buf = line;
+                        }
+                        res?;
+                    }
                     s = &s[idx + 1..];
                     if term == b'\r' {
                         self.pending_cr = true;
                     }
                 }
                 None => {
+                    if self.line_buf.len().saturating_add(s.len()) > self.max_event_bytes {
+                        return Err(SseError::FrameTooLarge {
+                            limit: self.max_event_bytes,
+                        });
+                    }
                     self.line_buf.push_str(s);
                     break;
                 }
             }
         }
+        Ok(())
     }
 
-    fn process_line(&mut self) {
-        let line = std::mem::take(&mut self.line_buf);
+    fn process_line_str(&mut self, line: &str) -> Result<(), SseError> {
+        if line.len() > self.max_event_bytes {
+            return Err(SseError::FrameTooLarge {
+                limit: self.max_event_bytes,
+            });
+        }
         if line.is_empty() {
             if self.has_data {
                 if self.data.ends_with('\n') {
@@ -189,14 +283,14 @@ impl<S> SseStream<S> {
                 self.event_type.clear();
                 self.retry = None;
             }
-            return;
+            return Ok(());
         }
         if line.starts_with(':') {
-            return;
+            return Ok(());
         }
         let (field, raw_value) = match line.split_once(':') {
             Some((f, v)) => (f, v),
-            None => (line.as_str(), ""),
+            None => (line, ""),
         };
         let value = raw_value.strip_prefix(' ').unwrap_or(raw_value);
         match field {
@@ -205,6 +299,19 @@ impl<S> SseStream<S> {
                 self.event_type.push_str(value);
             }
             "data" => {
+                let extra = if self.has_data {
+                    value.len().saturating_add(1)
+                } else {
+                    value.len()
+                };
+                // Account for the accumulated payload (stored with a trailing `\n` popped on dispatch).
+                let current_payload_len =
+                    self.data.len().saturating_sub(usize::from(self.has_data));
+                if current_payload_len.saturating_add(extra) > self.max_event_bytes {
+                    return Err(SseError::FrameTooLarge {
+                        limit: self.max_event_bytes,
+                    });
+                }
                 self.has_data = true;
                 self.data.push_str(value);
                 self.data.push('\n');
@@ -225,6 +332,7 @@ impl<S> SseStream<S> {
             }
             _ => {}
         }
+        Ok(())
     }
 }
 
@@ -249,16 +357,19 @@ where
                 Poll::Ready(Some(Ok(chunk))) => {
                     if let Err(err) = this.feed_bytes(chunk.as_ref(), false) {
                         this.eof = true;
+                        this.clear_partial_buffers();
                         return Poll::Ready(Some(Err(err)));
                     }
                 }
                 Poll::Ready(Some(Err(err))) => {
                     this.eof = true;
+                    this.clear_partial_buffers();
                     return Poll::Ready(Some(Err(SseError::Transport(err.to_string()))));
                 }
                 Poll::Ready(None) => {
                     this.eof = true;
                     if let Err(err) = this.feed_bytes(&[], true) {
+                        this.clear_partial_buffers();
                         return Poll::Ready(Some(Err(err)));
                     }
                     if this.pending_events.is_empty() {
@@ -291,8 +402,9 @@ mod tests {
         assert_eq!(ev.event, "job");
         assert_eq!(ev.data, "hello");
 
-        // Split BOM byte-by-byte across 3 chunks.
+        // Split BOM byte-by-byte across 3 chunks, preceded by an empty chunk.
         let split = collect_chunks([
+            b"".as_slice(),
             b"\xEF".as_slice(),
             b"\xBB".as_slice(),
             b"\xBF".as_slice(),
@@ -303,6 +415,12 @@ mod tests {
         let ev = split[0].as_ref().unwrap();
         assert_eq!(ev.event, "message");
         assert_eq!(ev.data, "after-bom");
+
+        // Non-BOM 2-byte chunk containing a split multi-byte UTF-8 char at stream start.
+        let split_start =
+            collect_chunks([b":\xD8".as_slice(), b"\xA7\ndata: ok\n\n".as_slice()]).await;
+        assert_eq!(split_start.len(), 1);
+        assert_eq!(split_start[0].as_ref().unwrap().data, "ok");
     }
 
     #[tokio::test]
@@ -363,5 +481,51 @@ mod tests {
         assert_eq!(events[0].as_ref().unwrap().data, "first");
         assert_eq!(events[1].as_ref().unwrap().id, "7");
         assert_eq!(events[1].as_ref().unwrap().data, "second");
+    }
+
+    #[tokio::test]
+    async fn enforces_max_event_bytes_across_lines_chunks_and_multiline_data() {
+        // Frame within limit succeeds.
+        let ok_items: Vec<Result<Vec<u8>, &'static str>> = vec![Ok(b"data: 12345678\n\n".to_vec())];
+        let ok: Vec<_> = stream::iter(ok_items)
+            .sse_events()
+            .with_max_event_bytes(16)
+            .collect()
+            .await;
+        assert_eq!(ok.len(), 1);
+        assert_eq!(ok[0].as_ref().unwrap().data, "12345678");
+
+        // Single line exceeding limit fails cleanly with FrameTooLarge.
+        let big_line: Vec<Result<Vec<u8>, &'static str>> =
+            vec![Ok(b"data: 12345678901234567890\n\n".to_vec())];
+        let err1: Vec<_> = stream::iter(big_line)
+            .sse_events()
+            .with_max_event_bytes(16)
+            .collect()
+            .await;
+        assert_eq!(err1, vec![Err(SseError::FrameTooLarge { limit: 16 })]);
+
+        // Unterminated partial line spread across chunks exceeding limit fails immediately.
+        let split_big: Vec<Result<Vec<u8>, &'static str>> = vec![
+            Ok(b"data: 12345".to_vec()),
+            Ok(b"67890123456".to_vec()),
+            Ok(b"\n\n".to_vec()),
+        ];
+        let err2: Vec<_> = stream::iter(split_big)
+            .sse_events()
+            .with_max_event_bytes(16)
+            .collect()
+            .await;
+        assert_eq!(err2, vec![Err(SseError::FrameTooLarge { limit: 16 })]);
+
+        // Multi-line data payload exceeding limit fails cleanly.
+        let multiline_big: Vec<Result<Vec<u8>, &'static str>> =
+            vec![Ok(b"data: 123456789\ndata: 123456789\n\n".to_vec())];
+        let err3: Vec<_> = stream::iter(multiline_big)
+            .sse_events()
+            .with_max_event_bytes(16)
+            .collect()
+            .await;
+        assert_eq!(err3, vec![Err(SseError::FrameTooLarge { limit: 16 })]);
     }
 }
