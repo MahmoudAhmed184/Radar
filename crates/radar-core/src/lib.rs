@@ -78,9 +78,9 @@ pub use scoring::*;
 pub use scraper_engine::{
     CoverageCheckConfig, DEFAULT_CATCHUP_INTER_PAGE_DELAY, DEFAULT_CATCHUP_MAX_DETAIL_FETCHES,
     DEFAULT_CATCHUP_MAX_PAGES, DEFAULT_COVERAGE_GAP_MIN_SECS, DetailRefreshOutcome,
-    MIN_ZERO_OVERLAP_LISTINGS, PaginatedCatchUpConfig, PollCycleResult, ScraperEngine,
-    ScraperStore, apply_detail_block_to_health, coverage_gap_threshold_secs,
-    coverage_gap_threshold_secs_with_min,
+    MIN_ZERO_OVERLAP_LISTINGS, PaginatedCatchUpConfig, PollCycleResult,
+    RSS_FALLBACK_BLOCK_THRESHOLD, ScraperEngine, ScraperStore, apply_detail_block_to_health,
+    coverage_gap_threshold_secs, coverage_gap_threshold_secs_with_min,
 };
 pub use seams::*;
 pub use sse::{DEFAULT_MAX_SSE_EVENT_BYTES, IntoSseStream, SseError, SseEvent, SseStream};

@@ -1,7 +1,7 @@
 use crate::browser_fallback::MoliPriority;
 use crate::model::{
     CoverageGapKind, CoverageWarning, DetailFetchMeta, HealthStatus, HealthWarning, JobDetailData,
-    Platform, PlatformHealth, ScrapedJob, WarningKind, has_usable_detail,
+    ListingSourceMode, Platform, PlatformHealth, ScrapedJob, WarningKind, has_usable_detail,
 };
 use crate::platforms::{PlatformParser, is_anti_bot_block, is_private_or_removed_403, parser_for};
 use crate::schedule::{compute_backoff, is_within_cairo_window};
@@ -23,6 +23,8 @@ pub const DEFAULT_CATCHUP_MAX_PAGES: usize = 3;
 pub const DEFAULT_CATCHUP_INTER_PAGE_DELAY: Duration = Duration::from_secs(2);
 /// Default maximum Stage 2 detail HTTP requests issued during a catch-up poll (#80).
 pub const DEFAULT_CATCHUP_MAX_DETAIL_FETCHES: usize = 15;
+/// Consecutive HTML anti-bot blocks required before `rss_fallback` activates RSS discovery (#82).
+pub const RSS_FALLBACK_BLOCK_THRESHOLD: u32 = 3;
 /// Cap on persisted listing IDs used for zero-overlap detection.
 const MAX_LISTING_IDS_BASELINE: usize = 200;
 
@@ -357,6 +359,30 @@ pub struct PollCycleResult {
     pub coverage_warning: Option<CoverageWarning>,
     pub pages_fetched: usize,
     pub detail_fetches_deferred: usize,
+    pub used_rss: bool,
+}
+
+fn update_conditional_headers(
+    health: &mut PlatformHealth,
+    use_rss: bool,
+    etag: Option<String>,
+    last_modified: Option<String>,
+) {
+    if use_rss {
+        if let Some(etag) = etag {
+            health.last_rss_etag = Some(etag);
+        }
+        if let Some(lm) = last_modified {
+            health.last_rss_modified = Some(lm);
+        }
+    } else {
+        if let Some(etag) = etag {
+            health.last_etag = Some(etag);
+        }
+        if let Some(lm) = last_modified {
+            health.last_modified = Some(lm);
+        }
+    }
 }
 
 /// Shared two-stage HTTP-only scraper engine using injected `HttpTransport` and `Clock` seams.
@@ -547,6 +573,34 @@ impl ScraperEngine {
         window_end_eet: &str,
         coverage_cfg: CoverageCheckConfig,
     ) -> PollCycleResult {
+        self.poll_platform_with_source(
+            platform,
+            health,
+            store,
+            enabled,
+            global_paused,
+            window_start_eet,
+            window_end_eet,
+            coverage_cfg,
+            ListingSourceMode::HtmlOnly,
+        )
+        .await
+    }
+
+    /// Runs a single poll cycle with explicit coverage-gap config and listing source mode (#82).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn poll_platform_with_source(
+        &self,
+        platform: Platform,
+        health: PlatformHealth,
+        store: &dyn ScraperStore,
+        enabled: bool,
+        global_paused: bool,
+        window_start_eet: &str,
+        window_end_eet: &str,
+        coverage_cfg: CoverageCheckConfig,
+        source_mode: ListingSourceMode,
+    ) -> PollCycleResult {
         let parser = parser_for(platform);
         self.poll_with_parser(
             parser,
@@ -557,6 +611,7 @@ impl ScraperEngine {
             window_start_eet,
             window_end_eet,
             coverage_cfg,
+            source_mode,
         )
         .await
     }
@@ -572,11 +627,21 @@ impl ScraperEngine {
         window_start_eet: &str,
         window_end_eet: &str,
         coverage_cfg: CoverageCheckConfig,
+        source_mode: ListingSourceMode,
     ) -> PollCycleResult {
         let platform = parser.platform();
         let now = self.clock.now_utc();
         let prev_status = health.status;
         let prev_success_at = health.last_success_at;
+        let rss_url = parser.rss_url();
+        let effective_mode = if rss_url.is_some() {
+            source_mode
+        } else {
+            ListingSourceMode::HtmlOnly
+        };
+        if effective_mode != ListingSourceMode::RssFallback {
+            health.rss_fallback_active = false;
+        }
 
         if !enabled {
             health.status = HealthStatus::Disabled;
@@ -592,6 +657,7 @@ impl ScraperEngine {
                 coverage_warning: None,
                 pages_fetched: 0,
                 detail_fetches_deferred: 0,
+                used_rss: false,
             };
         }
 
@@ -607,6 +673,7 @@ impl ScraperEngine {
                 coverage_warning: None,
                 pages_fetched: 0,
                 detail_fetches_deferred: 0,
+                used_rss: false,
             };
         }
 
@@ -623,32 +690,96 @@ impl ScraperEngine {
                 coverage_warning: None,
                 pages_fetched: 0,
                 detail_fetches_deferred: 0,
+                used_rss: false,
             };
         }
 
-        if let Some(backoff_until) = health.backoff_until
-            && now < backoff_until
-        {
-            health.status = HealthStatus::Backoff;
-            let _ = store.save_health(&health);
-            return PollCycleResult {
-                platform,
-                skipped_reason: Some("backoff"),
-                inserted_jobs: Vec::new(),
-                inserted_details: Vec::new(),
-                health,
-                warning: None,
-                coverage_warning: None,
-                pages_fetched: 0,
-                detail_fetches_deferred: 0,
-            };
-        }
+        let in_backoff = health.backoff_until.is_some_and(|until| now < until);
+        let use_rss = match effective_mode {
+            ListingSourceMode::HtmlOnly => {
+                if in_backoff {
+                    health.status = HealthStatus::Backoff;
+                    let _ = store.save_health(&health);
+                    return PollCycleResult {
+                        platform,
+                        skipped_reason: Some("backoff"),
+                        inserted_jobs: Vec::new(),
+                        inserted_details: Vec::new(),
+                        health,
+                        warning: None,
+                        coverage_warning: None,
+                        pages_fetched: 0,
+                        detail_fetches_deferred: 0,
+                        used_rss: false,
+                    };
+                }
+                false
+            }
+            ListingSourceMode::RssPrimary => {
+                if in_backoff {
+                    health.status = HealthStatus::Backoff;
+                    let _ = store.save_health(&health);
+                    return PollCycleResult {
+                        platform,
+                        skipped_reason: Some("backoff"),
+                        inserted_jobs: Vec::new(),
+                        inserted_details: Vec::new(),
+                        health,
+                        warning: None,
+                        coverage_warning: None,
+                        pages_fetched: 0,
+                        detail_fetches_deferred: 0,
+                        used_rss: true,
+                    };
+                }
+                true
+            }
+            ListingSourceMode::RssFallback => {
+                if in_backoff {
+                    if health.rss_fallback_active {
+                        true
+                    } else {
+                        health.status = HealthStatus::Backoff;
+                        let _ = store.save_health(&health);
+                        return PollCycleResult {
+                            platform,
+                            skipped_reason: Some("backoff"),
+                            inserted_jobs: Vec::new(),
+                            inserted_details: Vec::new(),
+                            health,
+                            warning: None,
+                            coverage_warning: None,
+                            pages_fetched: 0,
+                            detail_fetches_deferred: 0,
+                            used_rss: false,
+                        };
+                    }
+                } else {
+                    false
+                }
+            }
+        };
+        let keep_html_backoff = use_rss && effective_mode == ListingSourceMode::RssFallback;
+
+        let target_url = if use_rss {
+            rss_url.expect("use_rss is only set when rss_url is Some")
+        } else {
+            parser.listing_url()
+        };
+        let (req_etag, req_lm) = if use_rss {
+            (
+                health.last_rss_etag.clone(),
+                health.last_rss_modified.clone(),
+            )
+        } else {
+            (health.last_etag.clone(), health.last_modified.clone())
+        };
 
         health.last_check_at = Some(now);
-        let req = HttpRequest::get(parser.listing_url())
+        let req = HttpRequest::get(target_url)
             .with_platform(platform)
-            .with_etag(health.last_etag.clone())
-            .with_last_modified(health.last_modified.clone());
+            .with_etag(req_etag)
+            .with_last_modified(req_lm);
 
         let resp = match self.transport.get(req).await {
             Ok(r) => r,
@@ -667,6 +798,7 @@ impl ScraperEngine {
                     coverage_warning: None,
                     pages_fetched: 0,
                     detail_fetches_deferred: 0,
+                    used_rss: use_rss,
                 };
             }
         };
@@ -677,16 +809,14 @@ impl ScraperEngine {
             let coverage_warning =
                 evaluate_outage_gap(&mut health, prev_status, prev_success_at, now, coverage_cfg);
             health.last_success_at = Some(now);
-            health.consecutive_http_failures = 0;
-            health.backoff_until = None;
+            if !keep_html_backoff {
+                health.consecutive_http_failures = 0;
+                health.backoff_until = None;
+                health.rss_fallback_active = false;
+            }
             health.last_error = None;
             health.status = HealthStatus::Healthy;
-            if let Some(etag) = resp.etag() {
-                health.last_etag = Some(etag);
-            }
-            if let Some(lm) = resp.last_modified() {
-                health.last_modified = Some(lm);
-            }
+            update_conditional_headers(&mut health, use_rss, resp.etag(), resp.last_modified());
             let _ = store.save_health(&health);
             return PollCycleResult {
                 platform,
@@ -698,6 +828,7 @@ impl ScraperEngine {
                 coverage_warning,
                 pages_fetched: 1,
                 detail_fetches_deferred: 0,
+                used_rss: use_rss,
             };
         }
 
@@ -711,6 +842,18 @@ impl ScraperEngine {
                 now,
                 self.from_local_fallback,
             );
+            if !use_rss
+                && effective_mode == ListingSourceMode::RssFallback
+                && health.consecutive_http_failures >= RSS_FALLBACK_BLOCK_THRESHOLD
+            {
+                health.rss_fallback_active = true;
+                if let Some(msg) = health.last_error.as_mut() {
+                    msg.push_str(" — switching to RSS fallback");
+                }
+            } else if keep_html_backoff {
+                // RSS fallback itself hit an anti-bot block; pause both until backoff expires.
+                health.rss_fallback_active = false;
+            }
             let _ = store.save_health(&health);
             // Raw response body is dropped here.
             return PollCycleResult {
@@ -723,6 +866,7 @@ impl ScraperEngine {
                 coverage_warning: None,
                 pages_fetched: 1,
                 detail_fetches_deferred: 0,
+                used_rss: use_rss,
             };
         }
 
@@ -740,27 +884,56 @@ impl ScraperEngine {
                 coverage_warning: None,
                 pages_fetched: 1,
                 detail_fetches_deferred: 0,
+                used_rss: use_rss,
             };
         }
 
         let page1_etag = resp.etag();
         let page1_lm = resp.last_modified();
 
-        // Parse Stage 1 synchronously; raw HTML is dropped immediately afterward.
-        let page1_stubs = parser.parse_listing(&resp.body);
+        // Parse Stage 1 synchronously; raw HTML/XML is dropped immediately afterward.
+        let page1_stubs = if use_rss {
+            match parser.parse_rss(&resp.body) {
+                Ok(stubs) => stubs,
+                Err(err) => {
+                    drop(resp);
+                    health.consecutive_zero_parses =
+                        health.consecutive_zero_parses.saturating_add(1);
+                    health.last_error = Some(err);
+                    health.status = HealthStatus::Warning;
+                    let _ = store.save_health(&health);
+                    return PollCycleResult {
+                        platform,
+                        skipped_reason: None,
+                        inserted_jobs: Vec::new(),
+                        inserted_details: Vec::new(),
+                        health,
+                        warning: None,
+                        coverage_warning: None,
+                        pages_fetched: 1,
+                        detail_fetches_deferred: 0,
+                        used_rss: true,
+                    };
+                }
+            }
+        } else {
+            parser.parse_listing(&resp.body)
+        };
         drop(resp);
 
         if page1_stubs.is_empty() {
-            if let Some(etag) = page1_etag {
-                health.last_etag = Some(etag);
+            update_conditional_headers(&mut health, use_rss, page1_etag, page1_lm);
+            if !keep_html_backoff {
+                health.consecutive_http_failures = 0;
+                health.backoff_until = None;
+                health.rss_fallback_active = false;
             }
-            if let Some(lm) = page1_lm {
-                health.last_modified = Some(lm);
-            }
-            health.consecutive_http_failures = 0;
-            health.backoff_until = None;
             health.consecutive_zero_parses = health.consecutive_zero_parses.saturating_add(1);
-            health.last_error = Some("parsed 0 listings from HTTP 200 response".to_string());
+            health.last_error = Some(if use_rss {
+                "parsed 0 listings from HTTP 200 RSS feed".to_string()
+            } else {
+                "parsed 0 listings from HTTP 200 response".to_string()
+            });
             health.status = if health.consecutive_zero_parses >= 3 {
                 HealthStatus::Warning
             } else {
@@ -793,13 +966,14 @@ impl ScraperEngine {
                 coverage_warning: None,
                 pages_fetched: 1,
                 detail_fetches_deferred: 0,
+                used_rss: use_rss,
             };
         }
 
         let current_ids = collect_non_pinned_ids(&page1_stubs);
         // Compute catch-up trigger independently of suppressed `CoverageWarning` alerts
         // (startup, resume, system sleep span subtraction, or `Idle` / `Disabled` transitions).
-        let supports_pagination = parser.paginated_listing_url(2).is_some();
+        let supports_pagination = !use_rss && parser.paginated_listing_url(2).is_some();
         let raw_gap_triggered = exceeds_catchup_window(prev_success_at, now, coverage_cfg);
         let zero_overlap_triggered = page_has_zero_overlap(
             &health.last_listing_ids,
@@ -884,6 +1058,7 @@ impl ScraperEngine {
                         coverage_warning: None,
                         pages_fetched,
                         detail_fetches_deferred: 0,
+                        used_rss: use_rss,
                     };
                 }
 
@@ -932,14 +1107,12 @@ impl ScraperEngine {
             }
         }
 
-        if let Some(etag) = page1_etag {
-            health.last_etag = Some(etag);
+        update_conditional_headers(&mut health, use_rss, page1_etag, page1_lm);
+        if !keep_html_backoff {
+            health.consecutive_http_failures = 0;
+            health.backoff_until = None;
+            health.rss_fallback_active = false;
         }
-        if let Some(lm) = page1_lm {
-            health.last_modified = Some(lm);
-        }
-        health.consecutive_http_failures = 0;
-        health.backoff_until = None;
 
         let outage_warning =
             evaluate_outage_gap(&mut health, prev_status, prev_success_at, now, coverage_cfg);
@@ -1088,6 +1261,7 @@ impl ScraperEngine {
             coverage_warning,
             pages_fetched,
             detail_fetches_deferred,
+            used_rss: use_rss,
         }
     }
 }
