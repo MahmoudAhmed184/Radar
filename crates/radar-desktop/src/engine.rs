@@ -680,6 +680,20 @@ impl DesktopEngine {
         Ok(())
     }
 
+    fn notification_gate_for_platform(&self, platform: Platform) -> NotificationState {
+        let alerts_paused = self
+            .store
+            .get_sync_state()
+            .map(|s| s.alerts_paused)
+            .unwrap_or(false);
+        let in_quiet = self.is_quiet_hours_active().unwrap_or(false);
+        let platform_muted = self
+            .store
+            .is_platform_alerts_muted(platform)
+            .unwrap_or(false);
+        resolve_notification_state(alerts_paused, in_quiet, platform_muted, false)
+    }
+
     fn maybe_notify_health_warning(&self, warning: &HealthWarning) {
         if !self.is_platform_enabled(warning.platform) {
             info!(
@@ -695,10 +709,12 @@ impl DesktopEngine {
             );
             return;
         }
-        if self.is_quiet_hours_active().unwrap_or(false) {
+        let gate = self.notification_gate_for_platform(warning.platform);
+        if gate != NotificationState::Dispatched {
             info!(
                 platform = %warning.platform,
-                "suppressing health warning popup during quiet hours"
+                state = ?gate,
+                "suppressing health warning popup"
             );
             return;
         }
@@ -712,7 +728,7 @@ impl DesktopEngine {
         if !self.notification_preferences().coverage_gap_os_alerts {
             return;
         }
-        if self.is_quiet_hours_active().unwrap_or(false) {
+        if self.notification_gate_for_platform(warning.platform) != NotificationState::Dispatched {
             return;
         }
         let key = (warning.platform, warning.detected_at.timestamp_millis());
@@ -730,17 +746,13 @@ impl DesktopEngine {
         if !ev.is_high_signal {
             return;
         }
+        if !self.is_platform_enabled(ev.platform) {
+            return;
+        }
         if !self.notification_preferences().tracked_alerts_enabled {
             return;
         }
-        if self.is_quiet_hours_active().unwrap_or(false) {
-            return;
-        }
-        if self
-            .store
-            .is_platform_alerts_muted(ev.platform)
-            .unwrap_or(false)
-        {
+        if self.notification_gate_for_platform(ev.platform) != NotificationState::Dispatched {
             return;
         }
         let _ = self.sink.notify_tracked_event(ev, title);
@@ -753,10 +765,36 @@ impl DesktopEngine {
         if !self.notification_preferences().tracked_alerts_enabled {
             return;
         }
-        if self.is_quiet_hours_active().unwrap_or(false) {
+        let alerts_paused = self
+            .store
+            .get_sync_state()
+            .map(|s| s.alerts_paused)
+            .unwrap_or(false);
+        let in_quiet = self.is_quiet_hours_active().unwrap_or(false);
+        if resolve_notification_state(alerts_paused, in_quiet, false, false)
+            != NotificationState::Dispatched
+        {
             return;
         }
-        let _ = self.sink.notify_tracked_summary(events);
+        let deliverable: Vec<TrackedEvent> = events
+            .iter()
+            .filter(|ev| {
+                self.is_platform_enabled(ev.platform)
+                    && resolve_notification_state(
+                        alerts_paused,
+                        in_quiet,
+                        self.store
+                            .is_platform_alerts_muted(ev.platform)
+                            .unwrap_or(false),
+                        false,
+                    ) == NotificationState::Dispatched
+            })
+            .cloned()
+            .collect();
+        if deliverable.is_empty() {
+            return;
+        }
+        let _ = self.sink.notify_tracked_summary(&deliverable);
     }
 
     pub fn with_moli_gate(mut self, gate: PriorityGate) -> Self {
@@ -3321,13 +3359,7 @@ impl DesktopEngine {
     }
 
     pub fn emit_warning_direct(&self, warning: &HealthWarning) {
-        if !self.is_platform_enabled(warning.platform) {
-            return;
-        }
-        if !self.notification_preferences().health_warnings_enabled {
-            return;
-        }
-        let _ = self.sink.notify_health_warning(warning);
+        self.maybe_notify_health_warning(warning);
     }
 
     /// Returns `true` when the desktop owns tracking polls for `(mode, platform)`:

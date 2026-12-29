@@ -930,7 +930,8 @@ async fn health_warnings_bypass_alerts_paused_outside_quiet_hours_and_suppress_d
         .set_local_scraper_enabled(MonitoringMode::Radar, Platform::Nafezly, true)
         .unwrap();
 
-    // Outside quiet hours (12:00 EET), alerts_paused = true -> warning still notifies.
+    // Outside quiet hours (12:00 EET), alerts_paused = true -> SSE, direct, and local fallback
+    // warnings are ALL suppressed under the unified `resolve_notification_state` gate (#93).
     let clock = FakeClock::new(Utc.with_ymd_and_hms(2026, 12, 23, 10, 0, 0).unwrap());
     let transport = NafezlyBatchTransport::new(0, 1);
     transport.set_status(403);
@@ -956,13 +957,32 @@ async fn health_warnings_bypass_alerts_paused_outside_quiet_hours_and_suppress_d
     })
     .unwrap();
     engine.handle_sse_data(&health_event);
-    assert_eq!(sink.health_warnings.lock().unwrap().len(), 1);
+    engine.emit_warning_direct(&warning);
+    assert_eq!(sink.health_warnings.lock().unwrap().len(), 0);
 
-    // Move INTO quiet hours (01:00 EET == 23:00 UTC), alerts_paused = false -> SSE warning suppressed.
+    // Unpause alerts while muting Mostaql -> SSE and direct warnings for Mostaql stay suppressed.
     store.set_alerts_paused(false).unwrap();
+    store
+        .set_platform_alerts_muted(Platform::Mostaql, true)
+        .unwrap();
+    engine.handle_sse_data(&health_event);
+    engine.emit_warning_direct(&warning);
+    assert_eq!(sink.health_warnings.lock().unwrap().len(), 0);
+
+    // Unmute Mostaql outside quiet hours -> SSE and direct warnings dispatch normally.
+    store
+        .set_platform_alerts_muted(Platform::Mostaql, false)
+        .unwrap();
+    engine.handle_sse_data(&health_event);
+    engine.emit_warning_direct(&warning);
+    assert_eq!(sink.health_warnings.lock().unwrap().len(), 2);
+
+    // Move INTO quiet hours (01:00 EET == 23:00 UTC), alerts_paused = false -> SSE and direct
+    // warnings are both suppressed.
     clock.set(Utc.with_ymd_and_hms(2026, 12, 23, 23, 0, 0).unwrap());
     engine.handle_sse_data(&health_event);
-    assert_eq!(sink.health_warnings.lock().unwrap().len(), 1);
+    engine.emit_warning_direct(&warning);
+    assert_eq!(sink.health_warnings.lock().unwrap().len(), 2);
 
     // Local fallback hitting 3 consecutive 403s during quiet hours updates health to Warning
     // while suppressing the OS popup.
@@ -981,9 +1001,9 @@ async fn health_warnings_bypass_alerts_paused_outside_quiet_hours_and_suppress_d
         .find(|e| e.platform == Platform::Nafezly)
         .unwrap();
     assert_eq!(nf.health.status, radar_core::HealthStatus::Warning);
-    assert_eq!(sink.health_warnings.lock().unwrap().len(), 1);
+    assert_eq!(sink.health_warnings.lock().unwrap().len(), 2);
 
-    // Outside quiet hours with alerts_paused = true, a fresh local fallback warning notifies.
+    // Outside quiet hours with alerts_paused = true, a fresh local fallback warning stays suppressed.
     store.set_alerts_paused(true).unwrap();
     clock.set(Utc.with_ymd_and_hms(2026, 12, 24, 10, 0, 0).unwrap());
     let _ = engine
@@ -991,6 +1011,15 @@ async fn health_warnings_bypass_alerts_paused_outside_quiet_hours_and_suppress_d
         .await
         .unwrap();
     assert_eq!(sink.health_warnings.lock().unwrap().len(), 2);
+
+    // Unpausing outside quiet hours allows the next local fallback warning to notify.
+    store.set_alerts_paused(false).unwrap();
+    clock.advance(ChronoDuration::hours(2));
+    let _ = engine
+        .poll_local_fallback_once(Platform::Nafezly)
+        .await
+        .unwrap();
+    assert_eq!(sink.health_warnings.lock().unwrap().len(), 3);
 }
 
 #[tokio::test]
@@ -1781,8 +1810,9 @@ async fn per_platform_alert_mute_suppresses_live_and_local_popups_without_droppi
     );
     store.set_alerts_paused(false).unwrap();
 
-    // 6. Scraper health warnings on a muted platform still notify outside quiet hours
-    //    and remain suppressed during quiet hours per #10.
+    // 6. Scraper health warnings obey the same unified `resolve_notification_state` gate:
+    //    suppressed while the platform is muted, dispatched when unmuted outside quiet hours,
+    //    and suppressed during quiet hours (#93).
     let warning = HealthWarning {
         platform: Platform::Khamsat,
         kind: radar_core::WarningKind::ConsecutiveHttpBlocks,
@@ -1798,6 +1828,16 @@ async fn per_platform_alert_mute_suppresses_live_and_local_popups_without_droppi
     })
     .unwrap();
     engine.handle_sse_data(&health_event);
+    assert_eq!(
+        sink.health_warnings.lock().unwrap().len(),
+        0,
+        "per-platform mute must silence health warnings"
+    );
+
+    store
+        .set_platform_alerts_muted(Platform::Khamsat, false)
+        .unwrap();
+    engine.handle_sse_data(&health_event);
     assert_eq!(sink.health_warnings.lock().unwrap().len(), 1);
 
     // Switch clock to quiet hours (23:00 UTC = 01:00 EET).
@@ -1808,6 +1848,9 @@ async fn per_platform_alert_mute_suppresses_live_and_local_popups_without_droppi
         1,
         "quiet hours must still silence health warnings"
     );
+    store
+        .set_platform_alerts_muted(Platform::Khamsat, true)
+        .unwrap();
     let quiet_job = radar_core::ServerJob {
         seq_id: 5,
         job: ScrapedJob {
