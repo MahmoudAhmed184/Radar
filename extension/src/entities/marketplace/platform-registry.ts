@@ -15,6 +15,14 @@ function createBasePlatformAdapter(config: {
   alreadyBidSelectors: readonly string[];
   alreadyBidTextPattern?: RegExp;
   formContainerSelectors: readonly string[];
+  isRecurringForm?: (
+    doc: Document,
+    queryFirst: (
+      doc: Document,
+      selectors: readonly string[],
+      writable?: boolean
+    ) => HTMLElement | null
+  ) => boolean;
 }): PlatformAdapter {
   const host = MARKETPLACE_HOSTS[config.id];
 
@@ -103,6 +111,9 @@ function createBasePlatformAdapter(config: {
       }
       return false;
     },
+    isRecurringForm(doc: Document): boolean {
+      return config.isRecurringForm ? config.isRecurringForm(doc, queryFirst) : false;
+    },
     findFormFields(doc: Document) {
       const body = queryFirst(doc, config.bodySelectors, true);
       const bid = queryFirst(doc, config.bidSelectors, true);
@@ -156,6 +167,59 @@ const mostaqlAdapter = createBasePlatformAdapter({
     '#my-bid',
   ],
   alreadyBidTextPattern: /لقد\s+قدمت\s+عرض|عرضك\s+على\s+هذا\s+المشروع|you\s+have\s+already\s+(?:bid|submitted)/i,
+  // Live Mostaql recurring contracts render `<input type="text" id="bid__period" value="شهر" readonly="">`
+  // (no `name="period"`) with `<label for="bid__period">يتجدد تلقائيا كل</label>` and
+  // `#project-meta-panel` containing `عقد متجدد` / `يتجدد كل` (verified on project 1301615).
+  isRecurringForm(doc, queryFirst) {
+    const period = doc.querySelector('#bid__period');
+    if (
+      period &&
+      typeof HTMLElement !== 'undefined' &&
+      period instanceof HTMLElement
+    ) {
+      const input = period as HTMLInputElement;
+      const typeAttr = (period.getAttribute?.('type') ?? '').toLowerCase();
+      const nameAttr = period.getAttribute?.('name');
+      if (
+        input.readOnly ||
+        input.disabled ||
+        period.hasAttribute?.('readonly') ||
+        period.hasAttribute?.('disabled') ||
+        (typeAttr === 'text' && nameAttr !== 'period')
+      ) {
+        return true;
+      }
+    }
+    const label = doc.querySelector('label[for="bid__period"]');
+    if (label && /يتجدد|renew/i.test(label.textContent ?? '')) {
+      return true;
+    }
+    const hasBidForm = Boolean(
+      doc.querySelector('form#project__bid, form[action*="/bid"]')
+    );
+    const hasWritableDays = Boolean(
+      queryFirst(
+        doc,
+        [
+          '#bid__period',
+          'form#project__bid input[name="period"]',
+          '#add-bid input[name="period"]',
+          'input[name="period"]',
+        ],
+        true
+      )
+    );
+    if (hasBidForm && !hasWritableDays) {
+      const metaText =
+        doc.querySelector('#project-meta-panel')?.textContent ??
+        doc.body?.textContent ??
+        '';
+      if (/عقد\s+متجدد|يتجدد\s+كل/i.test(metaText)) {
+        return true;
+      }
+    }
+    return false;
+  },
 });
 
 /**

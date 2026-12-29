@@ -195,6 +195,7 @@ const autofillDispatcher = createAutofillDispatcher({
       protocol_version: BRIDGE_PROTOCOL_VERSION,
       status: outcome.status,
       ...(outcome.fields.length > 0 ? { fields: outcome.fields } : {}),
+      ...(outcome.formLimits ? { form_limits: outcome.formLimits } : {}),
       ...(outcome.tabUrl !== undefined ? { tab_url: outcome.tabUrl } : {}),
       ...(outcome.error !== undefined ? { error: outcome.error } : {}),
     };

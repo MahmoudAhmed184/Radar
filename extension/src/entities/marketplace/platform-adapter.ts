@@ -23,6 +23,7 @@ export interface PlatformAdapter {
   matchesPage(rawUrl: string): boolean;
   detectLogin(doc: Document): boolean;
   detectAlreadyBid(doc: Document): boolean;
+  isRecurringForm?(doc: Document): boolean;
   findFormFields(doc: Document): AutofillFormFields;
 }
 

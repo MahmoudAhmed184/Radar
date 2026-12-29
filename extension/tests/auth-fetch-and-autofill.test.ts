@@ -1597,4 +1597,303 @@ describe('autofill_proposal adapters and pending store', () => {
       vi.useRealTimers();
     }
   });
+
+  it('enforces step, textarea maxLength, checkValidity(), and atomic rollback across all written fields', () => {
+    class ValidatedFakeInput extends FakeInput {
+      valid = true;
+      validationMessage = '';
+      rejectWrites = false;
+      checkValidity() {
+        return this.valid;
+      }
+    }
+    class ValidatedFakeSelect extends ValidatedFakeInput {
+      options: Array<{ value: string; disabled?: boolean }>;
+      selectedIndex = 0;
+      constructor(
+        opts: Array<{ value: string; disabled?: boolean }>,
+        initialValue = '',
+        initialIndex = 0
+      ) {
+        super(initialValue);
+        this.options = opts;
+        this.selectedIndex = initialIndex;
+      }
+    }
+
+    const prevHtmlEl = (globalThis as any).HTMLElement;
+    const prevTextArea = (globalThis as any).HTMLTextAreaElement;
+    const prevInput = (globalThis as any).HTMLInputElement;
+    const prevSelect = (globalThis as any).HTMLSelectElement;
+    (globalThis as any).HTMLElement = ValidatedFakeInput;
+    (globalThis as any).HTMLTextAreaElement = ValidatedFakeInput;
+    (globalThis as any).HTMLInputElement = ValidatedFakeInput;
+    (globalThis as any).HTMLSelectElement = ValidatedFakeSelect;
+
+    try {
+      // 1. Step snapping + live formLimits reporting on Nafezly.
+      const bodyEl = new ValidatedFakeInput('', { maxlength: '5000' });
+      const costEl = new ValidatedFakeInput('', {
+        min: '10',
+        max: '100',
+        step: '5',
+      });
+      const periodEl = new ValidatedFakeInput('', {
+        min: '1',
+        max: '90',
+        step: '2',
+      });
+      const nafezlyDoc = {
+        location: {
+          hostname: 'nafezly.com',
+          href: 'https://nafezly.com/project/60803',
+        },
+        querySelector: () => null,
+        querySelectorAll(sel: string) {
+          if (sel === '#offer_description') return [bodyEl];
+          if (sel === '#cost') return [costEl];
+          if (sel === '#period') return [periodEl];
+          return [];
+        },
+        body: { textContent: '' },
+      } as unknown as Document;
+
+      const ok = runAutofillInDocument(
+        {
+          id: 'auto-step-ok',
+          payload: {
+            platform: 'nafezly',
+            project_url: 'https://nafezly.com/project/60803',
+            body: 'Short valid proposal',
+            bid_usd: 53,
+            delivery_days: 6,
+            force_overwrite: true,
+          },
+        },
+        nafezlyDoc
+      );
+      expect(ok.status).toBe('applied');
+      expect(costEl.value).toBe('55');
+      expect(periodEl.value).toBe('7');
+      expect(ok.formLimits).toEqual({
+        body_max_length: 5000,
+        bid_min: 10,
+        bid_max: 100,
+        bid_step: 5,
+        days_min: 1,
+        days_max: 90,
+        days_step: 2,
+      });
+
+      // 2. Textarea maxLength exceeded fails validation without writing or truncating.
+      const strictBody = new ValidatedFakeInput('initial', { maxlength: '10' });
+      const strictCost = new ValidatedFakeInput('50', { min: '10', max: '100' });
+      const strictDoc = {
+        location: {
+          hostname: 'nafezly.com',
+          href: 'https://nafezly.com/project/60803',
+        },
+        querySelector: () => null,
+        querySelectorAll(sel: string) {
+          if (sel === '#offer_description') return [strictBody];
+          if (sel === '#cost') return [strictCost];
+          return [];
+        },
+        body: { textContent: '' },
+      } as unknown as Document;
+
+      const tooLong = runAutofillInDocument(
+        {
+          id: 'auto-maxlen-fail',
+          payload: {
+            platform: 'nafezly',
+            project_url: 'https://nafezly.com/project/60803',
+            body: 'This proposal text is definitely longer than ten chars',
+            bid_usd: 80,
+            force_overwrite: true,
+          },
+        },
+        strictDoc
+      );
+      expect(tooLong.status).toBe('form_not_found');
+      expect(tooLong.error).toContain('maxlength (10)');
+      expect(strictBody.value).toBe('initial');
+      expect(strictCost.value).toBe('50');
+      expect(tooLong.formLimits?.body_max_length).toBe(10);
+
+      // 3. checkValidity() failure on a later field rolls back ALL earlier writes atomically.
+      const rbBody = new ValidatedFakeInput('orig-body');
+      const rbCost = new ValidatedFakeInput('orig-cost', { min: '25' });
+      const rbDays = new ValidatedFakeInput('orig-days', { min: '1', max: '90' });
+      rbDays.valid = false;
+      rbDays.validationMessage = 'Value must match custom constraint';
+      const rbDoc = {
+        location: {
+          hostname: 'mostaql.com',
+          href: 'https://mostaql.com/project/1301610',
+        },
+        querySelector: () => null,
+        querySelectorAll(sel: string) {
+          if (sel === '#bid__details') return [rbBody];
+          if (sel === '#bid__cost') return [rbCost];
+          if (sel === '#bid__period') return [rbDays];
+          return [];
+        },
+        body: { textContent: '' },
+      } as unknown as Document;
+
+      const rolledBack = runAutofillInDocument(
+        {
+          id: 'auto-rollback-validity',
+          payload: {
+            platform: 'mostaql',
+            project_url: 'https://mostaql.com/project/1301610',
+            body: 'New body written first',
+            bid_usd: 150,
+            delivery_days: 10,
+            force_overwrite: true,
+          },
+        },
+        rbDoc
+      );
+      expect(rolledBack.status).toBe('form_not_found');
+      expect(rolledBack.error).toContain('Value must match custom constraint');
+      expect(rbBody.value).toBe('orig-body');
+      expect(rbCost.value).toBe('orig-cost');
+      expect(rbDays.value).toBe('orig-days');
+
+      // 4. Kafiil <select> reports days_min/days_max/days_step and rolls back selectedIndex on failure.
+      const kBody = new ValidatedFakeInput('');
+      const kPrice = new ValidatedFakeInput('', { min: '25' });
+      const kSelect = new ValidatedFakeSelect(
+        [
+          { value: '', disabled: true },
+          { value: '1' },
+          { value: '2' },
+          { value: '3' },
+        ],
+        '',
+        0
+      );
+      kSelect.valid = false;
+      const kDoc = {
+        location: {
+          hostname: 'kafiil.com',
+          href: 'https://kafiil.com/project/27022',
+        },
+        querySelector: () => null,
+        querySelectorAll(sel: string) {
+          if (sel === 'form[action*="/projectBid"] textarea[name="description"]')
+            return [kBody];
+          if (sel === 'form[action*="/projectBid"] input[name="price"]')
+            return [kPrice];
+          if (sel === 'form[action*="/projectBid"] select[name="duration"]')
+            return [kSelect];
+          return [];
+        },
+        body: { textContent: '' },
+      } as unknown as Document;
+
+      const kFail = runAutofillInDocument(
+        {
+          id: 'auto-kafiil-rollback',
+          payload: {
+            platform: 'kafiil',
+            project_url: 'https://kafiil.com/project/27022',
+            body: 'Kafiil body',
+            bid_usd: 100,
+            delivery_days: 2,
+            force_overwrite: true,
+          },
+        },
+        kDoc
+      );
+      expect(kFail.status).toBe('form_not_found');
+      expect(kBody.value).toBe('');
+      expect(kPrice.value).toBe('');
+      expect(kSelect.value).toBe('');
+      expect(kSelect.selectedIndex).toBe(0);
+      expect(kFail.formLimits).toEqual({
+        bid_min: 25,
+        days_min: 1,
+        days_max: 3,
+        days_step: 1,
+      });
+    } finally {
+      (globalThis as any).HTMLElement = prevHtmlEl;
+      (globalThis as any).HTMLTextAreaElement = prevTextArea;
+      (globalThis as any).HTMLInputElement = prevInput;
+      (globalThis as any).HTMLSelectElement = prevSelect;
+    }
+  });
+
+  it('detects live Mostaql recurring-contract forms and skips delivery_days cleanly', () => {
+    const prevHtmlEl = (globalThis as any).HTMLElement;
+    const prevTextArea = (globalThis as any).HTMLTextAreaElement;
+    const prevInput = (globalThis as any).HTMLInputElement;
+    (globalThis as any).HTMLElement = FakeInput;
+    (globalThis as any).HTMLTextAreaElement = FakeInput;
+    (globalThis as any).HTMLInputElement = FakeInput;
+
+    try {
+      // Mirrors live Mostaql recurring project 1301615:
+      // `<input class="form-control" type="text" id="bid__period" value="شهر" readonly="">`
+      const mBody = new FakeInput('');
+      const mCost = new FakeInput('', { min: '25', 'data-min': '25' });
+      const mPeriodReadonly = new FakeInput('شهر', {
+        type: 'text',
+        readonly: '',
+      });
+      mPeriodReadonly.readOnly = true;
+
+      const recurringDoc = {
+        location: {
+          hostname: 'mostaql.com',
+          href: 'https://mostaql.com/project/1301615',
+        },
+        querySelector(sel: string) {
+          if (sel === '#bid__period') return mPeriodReadonly;
+          if (sel === 'label[for="bid__period"]')
+            return { textContent: 'يتجدد تلقائيا كل' };
+          return null;
+        },
+        querySelectorAll(sel: string) {
+          if (sel === '#bid__details') return [mBody];
+          if (sel === '#bid__cost') return [mCost];
+          if (sel === '#bid__period') return [mPeriodReadonly];
+          return [];
+        },
+        body: { textContent: 'عقد متجدد يتجدد كل شهر' },
+      } as unknown as Document;
+
+      const res = runAutofillInDocument(
+        {
+          id: 'auto-mostaql-recurring',
+          payload: {
+            platform: 'mostaql',
+            project_url: 'https://mostaql.com/project/1301615',
+            body: 'Monthly proposal text',
+            bid_usd: 250,
+            delivery_days: 30,
+            force_overwrite: true,
+          },
+        },
+        recurringDoc
+      );
+
+      expect(res.status).toBe('applied');
+      expect(res.fields).toEqual([
+        { field: 'body', outcome: 'filled' },
+        { field: 'bid_usd', outcome: 'filled' },
+      ]);
+      expect(mBody.value).toBe('Monthly proposal text');
+      expect(mCost.value).toBe('250');
+      expect(mPeriodReadonly.value).toBe('شهر');
+      expect(res.formLimits).toEqual({ bid_min: 25 });
+    } finally {
+      (globalThis as any).HTMLElement = prevHtmlEl;
+      (globalThis as any).HTMLTextAreaElement = prevTextArea;
+      (globalThis as any).HTMLInputElement = prevInput;
+    }
+  });
 });

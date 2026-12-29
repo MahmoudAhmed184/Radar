@@ -88,6 +88,16 @@ export interface AutofillFieldResult {
   outcome: AutofillFieldOutcome;
 }
 
+export interface PrefillFormLimits {
+  bid_min?: number;
+  bid_max?: number;
+  bid_step?: number;
+  days_min?: number;
+  days_max?: number;
+  days_step?: number;
+  body_max_length?: number;
+}
+
 export type BridgeMessage =
   | { kind: 'auth'; protocol_version: number; token: string }
   | { kind: 'auth_ok'; protocol_version: number }
@@ -140,6 +150,7 @@ export type BridgeMessage =
       protocol_version: number;
       status: AutofillStatus;
       fields?: AutofillFieldResult[];
+      form_limits?: PrefillFormLimits;
       tab_url?: string;
       error?: string;
     };
