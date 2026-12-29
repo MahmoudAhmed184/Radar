@@ -172,15 +172,15 @@ fn manifest_trust_key_rotation_revocation_and_hash_mismatch_rejection() {
     let dir = tempdir().unwrap();
     let store: Arc<dyn UpdateStore> = Arc::new(FileUpdateStore::new(dir.path().join("state.json")));
 
-    let payload_v1 = b"radar-desktop-tar-zst-v0.7.0";
-    let payload_url = "https://updates.radar.dev/assets/radar-0.7.0.tar.zst";
+    let payload_v1 = b"radar-desktop-tar-zst-v99.0.0";
+    let payload_url = "https://updates.radar.dev/assets/radar-99.0.0.tar.zst";
     let manifest_url = "https://updates.radar.dev/v1/stable/linux/x86_64/latest.json";
 
     let transport = MapTransport::new();
     let m1 = sign_test_manifest(
         &kp1,
         "stable",
-        "0.7.0",
+        "99.0.0",
         1,
         payload_url,
         payload_v1,
@@ -211,11 +211,11 @@ fn manifest_trust_key_rotation_revocation_and_hash_mismatch_rejection() {
         FeedOutcome::Available(c) => *c,
         other => panic!("expected Available, got {other:?}"),
     };
-    assert_eq!(cand.offer.version, "0.7.0");
+    assert_eq!(cand.offer.version, "99.0.0");
 
     // 2. Corrupted payload bytes (hash mismatch) are rejected and temp file is deleted.
     let payload = cand.offer.payload.as_ref().unwrap();
-    transport.set_ok(payload_url, b"radar-desktop-TAMPERED-0.7.0".to_vec());
+    transport.set_ok(payload_url, b"radar-desktop-TAMPERED-99.0.0".to_vec());
     let stage_dir = dir.path().join("stage-bad-hash");
     fs::create_dir_all(&stage_dir).unwrap();
     let dl_err = engine
@@ -234,11 +234,11 @@ fn manifest_trust_key_rotation_revocation_and_hash_mismatch_rejection() {
     );
 
     // 3. Key rotation: manifest signed by key-2 verifies cleanly, while rogue key is rejected.
-    let payload_v2 = b"radar-desktop-tar-zst-v0.7.1";
+    let payload_v2 = b"radar-desktop-tar-zst-v99.0.1";
     let m2 = sign_test_manifest(
         &kp2,
         "stable",
-        "0.7.1",
+        "99.0.1",
         2,
         payload_url,
         payload_v2,
@@ -248,12 +248,12 @@ fn manifest_trust_key_rotation_revocation_and_hash_mismatch_rejection() {
     let out2 = engine
         .check_feed(linux_unpacked_platform(), &["linux-x64-zst"])
         .unwrap();
-    assert!(matches!(out2, FeedOutcome::Available(c) if c.offer.version == "0.7.1"));
+    assert!(matches!(out2, FeedOutcome::Available(c) if c.offer.version == "99.0.1"));
 
     let rogue_manifest = sign_test_manifest(
         &rogue,
         "stable",
-        "0.7.2",
+        "99.0.2",
         3,
         payload_url,
         b"rogue-payload",
@@ -283,14 +283,14 @@ fn manifest_trust_key_rotation_revocation_and_hash_mismatch_rejection() {
     )
     .with_signing_keys(revoked_set);
 
-    let m1_again = sign_test_manifest(&kp1, "stable", "0.7.3", 4, payload_url, payload_v2, None);
+    let m1_again = sign_test_manifest(&kp1, "stable", "99.0.3", 4, payload_url, payload_v2, None);
     transport.set_ok(manifest_url, m1_again.into_bytes());
     let rev_err = engine_revoked
         .check_feed(linux_unpacked_platform(), &["linux-x64-zst"])
         .unwrap_err();
     assert!(matches!(rev_err.kind(), UpdateErrorKind::Verification(_)));
 
-    let m2_again = sign_test_manifest(&kp2, "stable", "0.7.3", 4, payload_url, payload_v2, None);
+    let m2_again = sign_test_manifest(&kp2, "stable", "99.0.3", 4, payload_url, payload_v2, None);
     transport.set_ok(manifest_url, m2_again.into_bytes());
     assert!(matches!(
         engine_revoked
@@ -332,7 +332,7 @@ fn monotonic_sequence_rejects_rollback_and_equivocation_without_mutating_install
     let m10 = sign_test_manifest(
         &kp,
         "stable",
-        "0.7.5",
+        "99.1.0",
         10,
         payload_url,
         b"payload-seq-10",
@@ -350,7 +350,7 @@ fn monotonic_sequence_rejects_rollback_and_equivocation_without_mutating_install
     let m9 = sign_test_manifest(
         &kp,
         "stable",
-        "0.7.6",
+        "99.1.1",
         9,
         payload_url,
         b"payload-seq-9",
@@ -375,7 +375,7 @@ fn monotonic_sequence_rejects_rollback_and_equivocation_without_mutating_install
     let m10_alt = sign_test_manifest(
         &kp,
         "stable",
-        "0.7.5",
+        "99.1.0",
         10,
         payload_url,
         b"DIFFERENT-PAYLOAD-SEQ-10",
@@ -408,12 +408,12 @@ fn primary_feed_falls_back_to_github_releases_on_503_but_fails_closed_on_forgery
     let gh_base = "https://github.com";
     let gh_url = "https://github.com/MahmoudAhmed184/Radar/releases/latest/download/latest.json";
     let asset_url =
-        "https://github.com/MahmoudAhmed184/Radar/releases/download/v0.7.0/radar.tar.zst";
+        "https://github.com/MahmoudAhmed184/Radar/releases/download/v99.2.0/radar.tar.zst";
 
     let valid_manifest = sign_test_manifest(
         &kp,
         "stable",
-        "0.7.0",
+        "99.2.0",
         1,
         asset_url,
         b"verified-github-payload",
@@ -440,14 +440,14 @@ fn primary_feed_falls_back_to_github_releases_on_503_but_fails_closed_on_forgery
     let outcome = engine
         .check_feed(linux_unpacked_platform(), &["linux-x64-zst"])
         .unwrap();
-    assert!(matches!(outcome, FeedOutcome::Available(c) if c.offer.version == "0.7.0"));
+    assert!(matches!(outcome, FeedOutcome::Available(c) if c.offer.version == "99.2.0"));
     assert_eq!(
         notes_slot
             .lock()
             .unwrap()
             .as_ref()
             .map(|(v, n)| (v.as_str(), n.as_str())),
-        Some(("0.7.0", "Fallback release notes"))
+        Some(("99.2.0", "Fallback release notes"))
     );
     let calls = transport.recorded_calls();
     assert_eq!(calls, vec![primary_url.to_string(), gh_url.to_string()]);
@@ -466,7 +466,7 @@ fn primary_feed_falls_back_to_github_releases_on_503_but_fails_closed_on_forgery
     let outcome_net = engine_net
         .check_feed(linux_unpacked_platform(), &["linux-x64-zst"])
         .unwrap();
-    assert!(matches!(outcome_net, FeedOutcome::Available(c) if c.offer.version == "0.7.0"));
+    assert!(matches!(outcome_net, FeedOutcome::Available(c) if c.offer.version == "99.2.0"));
     assert_eq!(
         transport_net.recorded_calls(),
         vec![primary_url.to_string(), gh_url.to_string()]
@@ -566,18 +566,18 @@ fn tar_zst_delta_patching_and_fault_injection_staging_preserve_installed_binary(
             artifact: UPDATE_APP_SLUG.to_owned(),
             channel: "stable".to_owned(),
             sequence: 2,
-            version: "0.7.0".to_owned(),
+            version: "99.3.0".to_owned(),
             rollout_percent: 100,
             required: false,
             notes: Some("Delta test".to_owned()),
             targets: vec![TargetArtifactInput {
                 target_key: "linux-x64-zst".to_owned(),
-                url: "https://updates.radar.dev/v0.7.0/full.tar.zst".to_owned(),
+                url: "https://updates.radar.dev/v99.3.0/full.tar.zst".to_owned(),
                 size: v2_bytes.len() as u64,
                 checksum: v2_checksum,
                 patches: vec![DeltaArtifactInput {
                     format: PatchFormat::RunePatchV1,
-                    url: "https://updates.radar.dev/v0.7.0/delta.rnpatch".to_owned(),
+                    url: "https://updates.radar.dev/v99.3.0/delta.rnpatch".to_owned(),
                     size: patch_bytes.len() as u64,
                     checksum: patch_checksum,
                     from_sha256: v1_sha,
@@ -717,19 +717,19 @@ fn cross_language_services_update_manifest_verifies_under_rust_rune_update() {
         "app": UPDATE_APP_SLUG,
         "artifact": UPDATE_APP_SLUG,
         "channel": "stable",
-        "version": "0.9.0",
+        "version": "99.4.0",
         "sequence": 7,
         "notes": "Cross-language verified release",
         "targets": [
             {
                 "target_key": "linux-x64-zst",
-                "url": "https://updates.radar.dev/assets/radar-0.9.0.tar.zst",
+                "url": "https://updates.radar.dev/assets/radar-99.4.0.tar.zst",
                 "size": 12000000,
                 "sha256": target_sha,
                 "patches": [
                     {
                         "format": "rnpatch-v1",
-                        "url": "https://updates.radar.dev/assets/radar-0.9.0.rnpatch",
+                        "url": "https://updates.radar.dev/assets/radar-99.4.0.rnpatch",
                         "size": 320000,
                         "sha256": patch_sha,
                         "from_sha256": from_sha,
@@ -782,7 +782,7 @@ fn cross_language_services_update_manifest_verifies_under_rust_rune_update() {
         FeedOutcome::Available(c) => *c,
         other => panic!("expected Available from services/update manifest, got {other:?}"),
     };
-    assert_eq!(cand.offer.version, "0.9.0");
+    assert_eq!(cand.offer.version, "99.4.0");
     assert_eq!(cand.offer.sequence, Some(7));
     assert_eq!(
         cand.offer.notes.as_deref(),
