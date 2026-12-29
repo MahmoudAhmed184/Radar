@@ -1902,3 +1902,262 @@ fn desktop_store_migrates_v25_to_v26_proxy_settings_and_rejects_credentials_in_u
         "sync_state must never store proxy credential columns: {cols:?}"
     );
 }
+
+#[test]
+fn issue_99_upsert_server_job_advances_cursor_on_existing_jobs_in_radar_mode_only() {
+    use chrono::TimeZone;
+    use radar_core::{DetailFetchMeta, DetailFetchStatus, MonitoringMode, ServerJob};
+
+    let dir = tempdir().unwrap();
+    let desk = DesktopStore::open(dir.path().join("desktop.db")).unwrap();
+    let t0 = Utc.with_ymd_and_hms(2026, 12, 29, 10, 0, 0).unwrap();
+
+    // Seed a locally scraped job (e.g. from Local IP fallback) with no server_seq_id.
+    let mut local_job = make_job(Platform::Mostaql, "9901", "Local fallback job");
+    local_job.description = "Full local Stage 2 description".into();
+    desk.insert_incoming_job_with_detail(
+        &local_job,
+        JobSource::LocalFallback,
+        None,
+        &[],
+        NotificationState::Dispatched,
+        &DetailFetchMeta::ready_at(t0),
+    )
+    .unwrap()
+    .expect("inserted local job");
+    assert_eq!(desk.get_sync_state().unwrap().last_synced_seq_id, 0);
+
+    // Upserting the same job from ServerEvent::Job in Radar mode advances last_synced_seq_id
+    // even though the job already exists locally, and never downgrades Ready -> Failed.
+    let mut srv_failed = local_job.clone();
+    srv_failed.description = "Short Stage 1 excerpt".into();
+    srv_failed.skills = vec!["Docker".into()];
+    let sj_radar = ServerJob {
+        seq_id: 42,
+        job: srv_failed,
+        detail_status: DetailFetchStatus::Failed,
+        detail_fetched_at: None,
+        detail_last_attempt_at: Some(t0 + chrono::Duration::minutes(1)),
+        detail_error: Some("HTTP 403".into()),
+    };
+    let (upserted, was_inserted) = desk
+        .upsert_server_job(
+            &sj_radar,
+            JobSource::Server,
+            &[],
+            NotificationState::NotMatched,
+        )
+        .unwrap();
+    assert!(!was_inserted);
+    assert_eq!(upserted.server_seq_id, Some(42));
+    assert_eq!(desk.get_sync_state().unwrap().last_synced_seq_id, 42);
+    assert_eq!(upserted.detail_status, DetailFetchStatus::Ready);
+    assert_eq!(upserted.detail_error, None);
+    assert_eq!(upserted.job.description, "Full local Stage 2 description");
+    assert!(upserted.job.skills.contains(&"Docker".to_string()));
+
+    // Switching to Local mode freezes last_synced_seq_id even when seq_id > current cursor.
+    desk.set_monitoring_mode(MonitoringMode::Local).unwrap();
+    let mut sj_local = sj_radar.clone();
+    sj_local.seq_id = 99;
+    let (_, was_inserted_local) = desk
+        .upsert_server_job(
+            &sj_local,
+            JobSource::Server,
+            &[],
+            NotificationState::NotMatched,
+        )
+        .unwrap();
+    assert!(!was_inserted_local);
+    assert_eq!(desk.get_sync_state().unwrap().last_synced_seq_id, 42);
+}
+
+#[test]
+fn issue_99_catch_up_merges_stage2_details_without_downgrading_ready_or_clobbering_triage() {
+    use chrono::TimeZone;
+    use radar_core::{DetailFetchMeta, DetailFetchStatus, MonitoringMode, ServerJob};
+    use radar_storage::CatchUpJobOutcome;
+
+    let dir = tempdir().unwrap();
+    let desk = DesktopStore::open(dir.path().join("desktop.db")).unwrap();
+    let t0 = Utc.with_ymd_and_hms(2026, 12, 29, 10, 0, 0).unwrap();
+    let t1 = t0 + chrono::Duration::minutes(5);
+
+    // 1. Existing local job with Failed details and user triage/notes.
+    let mut failed_local = make_job(Platform::Mostaql, "9910", "Missing details job");
+    failed_local.description = "Short excerpt".into();
+    failed_local.skills = vec!["Rust".into()];
+    failed_local.budget_min = None;
+    failed_local.budget_max = None;
+    failed_local.client_metrics_json = None;
+    let row_a = desk
+        .insert_incoming_job_with_detail(
+            &failed_local,
+            JobSource::LocalFallback,
+            None,
+            &[7],
+            NotificationState::Dispatched,
+            &DetailFetchMeta::failed_at(t0, "timeout"),
+        )
+        .unwrap()
+        .expect("inserted failed local job");
+    desk.set_job_read(row_a.id, true).unwrap();
+    desk.set_job_bookmarked(row_a.id, true).unwrap();
+    desk.set_job_note(row_a.id, "Keep private note").unwrap();
+
+    // Catch-up delivers Ready Stage 2 details from radar-server.
+    let mut server_ready_job = failed_local.clone();
+    server_ready_job.description = "Full Stage 2 description with hypermerge99 token".into();
+    server_ready_job.skills = vec!["Tokio".into(), "SQLite".into()];
+    server_ready_job.budget_min = Some(500.0);
+    server_ready_job.budget_max = Some(1000.0);
+    server_ready_job.client_metrics_json =
+        Some(r#"{"schema_version":1,"client_name":"Omar"}"#.into());
+    server_ready_job.attachments_json =
+        Some(r#"[{"name":"brief.pdf","url":"https://mostaql.com/brief.pdf"}]"#.into());
+    let sj_a = ServerJob {
+        seq_id: 15,
+        job: server_ready_job,
+        detail_status: DetailFetchStatus::Ready,
+        detail_fetched_at: Some(t1),
+        detail_last_attempt_at: Some(t1),
+        detail_error: None,
+    };
+
+    let outcome_a = desk
+        .upsert_catch_up_server_job(
+            &sj_a,
+            JobSource::Server,
+            &[],
+            NotificationState::SuppressedCatchUp,
+        )
+        .unwrap();
+    let merged_a = match outcome_a {
+        CatchUpJobOutcome::Merged(dj) => dj,
+        other => panic!("expected Merged for enriched local job, got {other:?}"),
+    };
+    assert_eq!(merged_a.id, row_a.id);
+    assert_eq!(merged_a.server_seq_id, Some(15));
+    assert_eq!(merged_a.detail_status, DetailFetchStatus::Ready);
+    assert_eq!(merged_a.detail_fetched_at, Some(t1));
+    assert_eq!(merged_a.detail_error, None);
+    assert!(merged_a.job.description.contains("hypermerge99"));
+    assert_eq!(merged_a.job.skills, vec!["Rust", "Tokio", "SQLite"]);
+    assert_eq!(merged_a.job.budget_min, Some(500.0));
+    assert_eq!(merged_a.job.budget_max, Some(1000.0));
+    assert_eq!(
+        merged_a.job.client_metrics_json.as_deref(),
+        Some(r#"{"schema_version":1,"client_name":"Omar"}"#)
+    );
+    assert!(merged_a.is_read);
+    assert!(merged_a.is_bookmarked);
+    assert!(merged_a.is_matched);
+    assert_eq!(merged_a.matched_profile_ids, vec![7]);
+    assert_eq!(merged_a.notification_state, NotificationState::Dispatched);
+    assert_eq!(merged_a.notes.as_deref(), Some("Keep private note"));
+    assert_eq!(desk.get_sync_state().unwrap().last_synced_seq_id, 15);
+
+    // FTS5 index reflects newly merged Stage 2 description.
+    let fts_hits = desk
+        .search_jobs(JobListFilter::AllVisible, None, "hypermerge99", 20)
+        .unwrap();
+    assert_eq!(fts_hits.len(), 1);
+    assert_eq!(fts_hits[0].id, row_a.id);
+
+    // 2. Existing local job already Ready must NEVER be downgraded by Failed or Deferred catch-up.
+    let mut ready_local = make_job(Platform::Nafezly, "9911", "Already ready job");
+    ready_local.description = "Verified local Stage 2 full details".into();
+    ready_local.skills = vec!["Rust".into()];
+    ready_local.category = None;
+    ready_local.budget_min = Some(300.0);
+    desk.insert_incoming_job_with_detail(
+        &ready_local,
+        JobSource::Local,
+        None,
+        &[],
+        NotificationState::Dispatched,
+        &DetailFetchMeta::ready_at(t0),
+    )
+    .unwrap()
+    .expect("inserted ready local job");
+
+    let mut srv_failed_b = ready_local.clone();
+    srv_failed_b.description = "Truncated listing excerpt".into();
+    srv_failed_b.skills = vec!["Axum".into()];
+    srv_failed_b.category = Some("Backend".into());
+    srv_failed_b.budget_min = Some(50.0); // must NOT overwrite existing Ready budget_min
+    let sj_b_failed = ServerJob {
+        seq_id: 20,
+        job: srv_failed_b.clone(),
+        detail_status: DetailFetchStatus::Failed,
+        detail_fetched_at: None,
+        detail_last_attempt_at: Some(t1),
+        detail_error: Some("HTTP 502".into()),
+    };
+    let merged_b = match desk
+        .upsert_catch_up_server_job(
+            &sj_b_failed,
+            JobSource::Server,
+            &[],
+            NotificationState::SuppressedCatchUp,
+        )
+        .unwrap()
+    {
+        CatchUpJobOutcome::Merged(dj) => dj,
+        other => panic!("expected Merged when filling missing category/skill/seq, got {other:?}"),
+    };
+    assert_eq!(merged_b.detail_status, DetailFetchStatus::Ready);
+    assert_eq!(merged_b.detail_fetched_at, Some(t0));
+    assert_eq!(merged_b.detail_last_attempt_at, Some(t0));
+    assert_eq!(merged_b.detail_error, None);
+    assert_eq!(
+        merged_b.job.description,
+        "Verified local Stage 2 full details"
+    );
+    assert_eq!(merged_b.job.budget_min, Some(300.0));
+    assert_eq!(merged_b.job.category.as_deref(), Some("Backend"));
+    assert_eq!(merged_b.job.skills, vec!["Rust", "Axum"]);
+    assert_eq!(merged_b.server_seq_id, Some(20));
+    assert_eq!(desk.get_sync_state().unwrap().last_synced_seq_id, 20);
+
+    // Deferred catch-up also never downgrades Ready, and unchanged re-delivery skips redundant UPDATE
+    // while still advancing last_synced_seq_id in Radar mode.
+    let sj_b_deferred = ServerJob {
+        seq_id: 25,
+        job: srv_failed_b,
+        detail_status: DetailFetchStatus::Deferred,
+        detail_fetched_at: None,
+        detail_last_attempt_at: Some(t1),
+        detail_error: Some("Deferred during quiet hours".into()),
+    };
+    let outcome_b2 = desk
+        .upsert_catch_up_server_job(
+            &sj_b_deferred,
+            JobSource::Server,
+            &[],
+            NotificationState::SuppressedCatchUp,
+        )
+        .unwrap();
+    match outcome_b2 {
+        CatchUpJobOutcome::Unchanged(dj) => {
+            assert_eq!(dj.detail_status, DetailFetchStatus::Ready);
+            assert_eq!(dj.detail_error, None);
+        }
+        other => panic!("expected Unchanged for already-ready row, got {other:?}"),
+    }
+    assert_eq!(desk.get_sync_state().unwrap().last_synced_seq_id, 25);
+
+    // Cursor remains frozen in Local mode.
+    desk.set_monitoring_mode(MonitoringMode::Local).unwrap();
+    let mut sj_b_local = sj_b_deferred;
+    sj_b_local.seq_id = 80;
+    let _ = desk
+        .upsert_catch_up_server_job(
+            &sj_b_local,
+            JobSource::Server,
+            &[],
+            NotificationState::SuppressedCatchUp,
+        )
+        .unwrap();
+    assert_eq!(desk.get_sync_state().unwrap().last_synced_seq_id, 25);
+}

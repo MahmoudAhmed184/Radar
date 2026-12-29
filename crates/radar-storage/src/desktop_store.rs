@@ -70,6 +70,30 @@ pub struct PlatformPreference {
     pub alerts_muted: bool,
 }
 
+/// Outcome of inserting or non-destructively merging a `ServerJob` during Remote catch-up (#99).
+#[derive(Debug, Clone, PartialEq)]
+pub enum CatchUpJobOutcome {
+    /// Brand-new job row inserted into desktop SQLite.
+    Inserted(DesktopJob),
+    /// Existing local job row updated with non-empty Stage 2 detail fields or server metadata
+    /// without downgrading an existing `DetailFetchStatus::Ready` row.
+    Merged(DesktopJob),
+    /// Existing local job row already had equivalent or richer details; only `sync_state`
+    /// cursor advancement (in `radar` mode) was required.
+    Unchanged(DesktopJob),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExistingDetailPolicy {
+    /// Remote catch-up: never downgrade a local `DetailFetchStatus::Ready` row and never
+    /// overwrite already-populated Ready Stage 2 fields with non-Ready payloads.
+    NeverDowngradeReady,
+    /// Explicit server refresh (`POST /refresh-detail` or live `ServerEvent::Job`): preserve
+    /// local `Ready` against `Failed`/`Unsupported` while still honoring explicit `Deferred`
+    /// server responses without clobbering a non-empty description.
+    PreserveReadyExceptDeferred,
+}
+
 /// Persistent synchronization and monitoring-mode metadata on the desktop client.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SyncState {
@@ -734,7 +758,8 @@ impl DesktopStore {
 
     /// Upserts a `ServerJob` (from `ServerEvent::Job` or `POST /refresh-detail`) into desktop
     /// SQLite without overwriting triage flags, match state, or active note edits (#29, #30/#35).
-    /// Returns `(job, was_inserted)`.
+    /// Always advances `sync_state.last_synced_seq_id` in `radar` mode even when the job already
+    /// exists locally (#99). Returns `(job, was_inserted)`.
     pub fn upsert_server_job(
         &self,
         sj: &ServerJob,
@@ -745,249 +770,74 @@ impl DesktopStore {
         let mut conn = self.conn.lock().expect("desktop db mutex poisoned");
         let tx = conn.transaction()?;
 
-        if let Some(mut existing) = get_desktop_job_conn(&tx, sj.job.platform, &sj.job.external_id)?
-        {
-            let incoming = JobDetailData {
-                description: (!sj.job.description.trim().is_empty())
-                    .then(|| sj.job.description.clone()),
-                budget_min: sj.job.budget_min,
-                budget_max: sj.job.budget_max,
-                currency: sj.job.currency.clone(),
-                budget_raw: sj.job.budget_raw.clone(),
-                category: sj.job.category.clone(),
-                skills: sj.job.skills.clone(),
-                offers_count: sj.job.offers_count,
-                offers_count_is_lower_bound: sj.job.offers_count_is_lower_bound,
-                project_type: sj.job.project_type,
-                renew_every: sj.job.renew_every,
-                renew_raw: sj.job.renew_raw.clone(),
-                duration_raw: sj.job.duration_raw.clone(),
-                duration_days: sj.job.duration_days,
-                project_status: sj.job.project_status,
-                client_metrics_json: sj.job.client_metrics_json.clone(),
-                attachments_json: sj.job.attachments_json.clone(),
-                last_activity_at: sj.job.last_activity_at,
-                agreed_price: sj.job.agreed_price,
-                agreed_duration_days: sj.job.agreed_duration_days,
-                views_count: sj.job.views_count,
-                work_started_at: sj.job.work_started_at,
-                completed_at: sj.job.completed_at,
-                category_id: sj.job.category_id,
-                posted_at: sj.job.posted_at,
-                posted_raw: sj.job.posted_raw.clone(),
-            };
-            merge_detail_non_destructive(&mut existing.job, incoming);
-            let detail_fetched_at = if sj.detail_status == DetailFetchStatus::Ready {
-                sj.detail_fetched_at
-                    .map(truncate_utc_secs)
-                    .or(existing.detail_fetched_at)
-            } else {
-                existing.detail_fetched_at
-            };
-            let detail_last_attempt_at = match (
-                existing.detail_last_attempt_at,
-                sj.detail_last_attempt_at.map(truncate_utc_secs),
-            ) {
-                (Some(a), Some(b)) => Some(a.max(b)),
-                (a, b) => a.or(b),
-            };
-            let detail_error = if sj.detail_status == DetailFetchStatus::Ready {
-                None
-            } else {
-                sj.detail_error.clone()
-            };
-            let server_seq_id = existing.server_seq_id.or(Some(sj.seq_id));
-            let skills_json = serde_json::to_string(&existing.job.skills)?;
-            let search_text_norm = build_search_text_norm(
-                &existing.job.title,
-                &existing.job.description,
-                &existing.job.skills,
-            );
-
-            // Note: explicitly omit `is_read`, `is_bookmarked`, `is_applied`, `is_hidden`,
-            // `is_matched`, `matched_profile_ids_json`, `notification_state`, and any future
-            // `notes` column so server refreshes never clobber user state (#29, #30/#35).
-            tx.execute(
-                "UPDATE jobs SET
-                    server_seq_id = ?1,
-                    description = ?2, budget_min = ?3, budget_max = ?4, currency = ?5,
-                    budget_raw = ?6, category = ?7, skills_json = ?8, offers_count = ?9,
-                    project_type = ?10, renew_every = ?11, renew_raw = ?12,
-                    duration_raw = ?13, duration_days = ?14, project_status = ?15,
-                    client_metrics_json = ?16, posted_at = ?17, posted_raw = ?18,
-                    search_text_norm = ?19,
-                    detail_status = ?20, detail_fetched_at = ?21,
-                    detail_last_attempt_at = ?22, detail_error = ?23,
-                    attachments_json = ?24, last_activity_at = ?25,
-                    offers_count_is_lower_bound = ?26,
-                    agreed_price = ?27, agreed_duration_days = ?28, views_count = ?29,
-                    work_started_at = ?30, completed_at = ?31, category_id = ?32
-                 WHERE id = ?33",
-                params![
-                    server_seq_id,
-                    existing.job.description,
-                    existing.job.budget_min,
-                    existing.job.budget_max,
-                    existing.job.currency,
-                    existing.job.budget_raw,
-                    existing.job.category,
-                    skills_json,
-                    existing.job.offers_count.map(i64::from),
-                    existing.job.project_type.map(ProjectType::as_str),
-                    existing.job.renew_every.map(RenewalPeriod::as_str),
-                    existing.job.renew_raw,
-                    existing.job.duration_raw,
-                    existing.job.duration_days.map(i64::from),
-                    existing.job.project_status.map(ProjectStatus::as_str),
-                    existing.job.client_metrics_json,
-                    fmt_dt(existing.job.posted_at),
-                    existing.job.posted_raw,
-                    search_text_norm,
-                    sj.detail_status.as_str(),
-                    fmt_dt(detail_fetched_at),
-                    fmt_dt(detail_last_attempt_at),
-                    detail_error,
-                    existing.job.attachments_json,
-                    fmt_dt(existing.job.last_activity_at.map(truncate_utc_secs)),
-                    existing.job.offers_count_is_lower_bound as i64,
-                    existing.job.agreed_price,
-                    existing.job.agreed_duration_days.map(i64::from),
-                    existing.job.views_count.map(i64::from),
-                    fmt_dt(existing.job.work_started_at.map(truncate_utc_secs)),
-                    fmt_dt(existing.job.completed_at.map(truncate_utc_secs)),
-                    existing.job.category_id.map(i64::from),
-                    existing.id,
-                ],
-            )?;
-            tx.commit()?;
-
-            existing.server_seq_id = server_seq_id;
-            existing.detail_status = sj.detail_status;
-            existing.detail_fetched_at = detail_fetched_at;
-            existing.detail_last_attempt_at = detail_last_attempt_at;
-            existing.detail_error = detail_error;
-            return Ok((existing, false));
-        }
-
-        // Freeze `last_synced_seq_id` outside `radar` mode.
-        tx.execute(
+        // Advance cursor even when the job already exists locally (e.g. Local mode or Local IP
+        // fallback), strictly frozen outside `radar` mode (#99).
+        tx.prepare_cached(
             "UPDATE sync_state
              SET last_synced_seq_id = MAX(last_synced_seq_id, ?1)
              WHERE id = 1 AND monitoring_mode = 'radar'",
-            params![sj.seq_id],
-        )?;
+        )?
+        .execute(params![sj.seq_id])?;
 
-        let skills_json = serde_json::to_string(&sj.job.skills)?;
-        let matched_json = serde_json::to_string(matched_profile_ids)?;
-        let is_matched = !matched_profile_ids.is_empty();
-        let search_text_norm =
-            build_search_text_norm(&sj.job.title, &sj.job.description, &sj.job.skills);
-        let mut persisted_job = sj.job.clone();
-        persisted_job.posted_at = sj.job.posted_at.map(truncate_utc_secs);
-        persisted_job.scraped_at = truncate_utc_secs(sj.job.scraped_at);
-        let detail_fetched_at = sj.detail_fetched_at.map(truncate_utc_secs);
-        let detail_last_attempt_at = sj.detail_last_attempt_at.map(truncate_utc_secs);
+        if let Some(existing) = get_desktop_job_conn(&tx, sj.job.platform, &sj.job.external_id)? {
+            let (merged, _changed) = merge_existing_server_job_conn(
+                &tx,
+                existing,
+                sj,
+                ExistingDetailPolicy::PreserveReadyExceptDeferred,
+            )?;
+            tx.commit()?;
+            return Ok((merged, false));
+        }
 
-        tx.execute(
-            "INSERT INTO jobs (
-                server_seq_id, source, platform, external_id, title, description, url,
-                budget_min, budget_max, currency, budget_raw, category, skills_json,
-                offers_count, project_type, renew_every, renew_raw,
-                duration_raw, duration_days, project_status, client_metrics_json,
-                posted_at, posted_raw, scraped_at,
-                is_read, is_bookmarked, is_applied, is_hidden,
-                is_matched, matched_profile_ids_json, notification_state, search_text_norm,
-                detail_status, detail_fetched_at, detail_last_attempt_at, detail_error,
-                attachments_json, last_activity_at, offers_count_is_lower_bound,
-                agreed_price, agreed_duration_days, views_count,
-                work_started_at, completed_at, category_id
-             ) VALUES (
-                ?1, ?2, ?3, ?4, ?5, ?6, ?7,
-                ?8, ?9, ?10, ?11, ?12, ?13,
-                ?14, ?15, ?16, ?17,
-                ?18, ?19, ?20, ?21,
-                ?22, ?23, ?24,
-                0, 0, 0, 0,
-                ?25, ?26, ?27, ?28,
-                ?29, ?30, ?31, ?32,
-                ?33, ?34, ?35,
-                ?36, ?37, ?38,
-                ?39, ?40, ?41
-             )",
-            params![
-                sj.seq_id,
-                source.as_str(),
-                persisted_job.platform.as_str(),
-                persisted_job.external_id,
-                persisted_job.title,
-                persisted_job.description,
-                persisted_job.url,
-                persisted_job.budget_min,
-                persisted_job.budget_max,
-                persisted_job.currency,
-                persisted_job.budget_raw,
-                persisted_job.category,
-                skills_json,
-                persisted_job.offers_count.map(i64::from),
-                persisted_job.project_type.map(ProjectType::as_str),
-                persisted_job.renew_every.map(RenewalPeriod::as_str),
-                persisted_job.renew_raw,
-                persisted_job.duration_raw,
-                persisted_job.duration_days.map(i64::from),
-                persisted_job.project_status.map(ProjectStatus::as_str),
-                persisted_job.client_metrics_json,
-                fmt_dt(persisted_job.posted_at),
-                persisted_job.posted_raw,
-                format_utc_secs(persisted_job.scraped_at),
-                is_matched as i64,
-                matched_json,
-                notification_state.as_str(),
-                search_text_norm,
-                sj.detail_status.as_str(),
-                fmt_dt(detail_fetched_at),
-                fmt_dt(detail_last_attempt_at),
-                sj.detail_error,
-                persisted_job.attachments_json,
-                fmt_dt(persisted_job.last_activity_at.map(truncate_utc_secs)),
-                persisted_job.offers_count_is_lower_bound as i64,
-                persisted_job.agreed_price,
-                persisted_job.agreed_duration_days.map(i64::from),
-                persisted_job.views_count.map(i64::from),
-                fmt_dt(persisted_job.work_started_at.map(truncate_utc_secs)),
-                fmt_dt(persisted_job.completed_at.map(truncate_utc_secs)),
-                persisted_job.category_id.map(i64::from),
-            ],
-        )?;
-        let id = tx.last_insert_rowid();
-        let (is_applied, notes) = crate::proposal_store::auto_link_proposals_for_new_job(
-            &tx,
-            id,
-            persisted_job.platform,
-            &persisted_job.external_id,
-        )?;
+        let inserted =
+            insert_new_server_job_conn(&tx, sj, source, matched_profile_ids, notification_state)?;
         tx.commit()?;
+        Ok((inserted, true))
+    }
 
-        Ok((
-            DesktopJob {
-                id,
-                server_seq_id: Some(sj.seq_id),
-                source,
-                job: persisted_job,
-                is_read: false,
-                is_bookmarked: false,
-                is_applied,
-                is_hidden: false,
-                is_matched,
-                matched_profile_ids: matched_profile_ids.to_vec(),
-                notification_state,
-                detail_status: sj.detail_status,
-                detail_fetched_at,
-                detail_last_attempt_at,
-                detail_error: sj.detail_error.clone(),
-                notes,
-            },
-            true,
-        ))
+    /// Inserts an unseen `ServerJob` or non-destructively merges Stage 2 detail fields onto an
+    /// existing local job during Remote catch-up without downgrading an existing local
+    /// `DetailFetchStatus::Ready` row and without overwriting triage flags, match state,
+    /// notification state, or notes (#99). Advances `sync_state.last_synced_seq_id` in `radar`
+    /// mode even when the job already exists locally.
+    pub fn upsert_catch_up_server_job(
+        &self,
+        sj: &ServerJob,
+        source: JobSource,
+        matched_profile_ids: &[i64],
+        notification_state: NotificationState,
+    ) -> Result<CatchUpJobOutcome, StorageError> {
+        let mut conn = self.conn.lock().expect("desktop db mutex poisoned");
+        let tx = conn.transaction()?;
+
+        // Freeze `last_synced_seq_id` outside `radar` mode.
+        tx.prepare_cached(
+            "UPDATE sync_state
+             SET last_synced_seq_id = MAX(last_synced_seq_id, ?1)
+             WHERE id = 1 AND monitoring_mode = 'radar'",
+        )?
+        .execute(params![sj.seq_id])?;
+
+        if let Some(existing) = get_desktop_job_conn(&tx, sj.job.platform, &sj.job.external_id)? {
+            let (merged, changed) = merge_existing_server_job_conn(
+                &tx,
+                existing,
+                sj,
+                ExistingDetailPolicy::NeverDowngradeReady,
+            )?;
+            tx.commit()?;
+            return Ok(if changed {
+                CatchUpJobOutcome::Merged(merged)
+            } else {
+                CatchUpJobOutcome::Unchanged(merged)
+            });
+        }
+
+        let inserted =
+            insert_new_server_job_conn(&tx, sj, source, matched_profile_ids, notification_state)?;
+        tx.commit()?;
+        Ok(CatchUpJobOutcome::Inserted(inserted))
     }
 
     /// Single mandated `DesktopStore` write helper that recomputes `search_text_norm` whenever
@@ -3079,6 +2929,430 @@ pub(crate) fn list_filter_profiles_conn(
         out.push(row?);
     }
     Ok(out)
+}
+
+fn build_server_job_detail_for_existing(
+    existing: &DesktopJob,
+    sj: &ServerJob,
+    keep_ready: bool,
+) -> JobDetailData {
+    let only_if_missing_str = |cur: &Option<String>, inc: &Option<String>| {
+        if cur.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+            None
+        } else {
+            inc.clone()
+        }
+    };
+
+    if keep_ready {
+        return JobDetailData {
+            description: (existing.job.description.trim().is_empty()
+                && !sj.job.description.trim().is_empty())
+            .then(|| sj.job.description.clone()),
+            budget_min: existing
+                .job
+                .budget_min
+                .is_none()
+                .then_some(sj.job.budget_min)
+                .flatten(),
+            budget_max: existing
+                .job
+                .budget_max
+                .is_none()
+                .then_some(sj.job.budget_max)
+                .flatten(),
+            currency: only_if_missing_str(&existing.job.currency, &sj.job.currency),
+            budget_raw: only_if_missing_str(&existing.job.budget_raw, &sj.job.budget_raw),
+            category: only_if_missing_str(&existing.job.category, &sj.job.category),
+            skills: sj.job.skills.clone(),
+            offers_count: existing
+                .job
+                .offers_count
+                .is_none()
+                .then_some(sj.job.offers_count)
+                .flatten(),
+            offers_count_is_lower_bound: existing.job.offers_count.is_none()
+                && sj.job.offers_count_is_lower_bound,
+            project_type: existing
+                .job
+                .project_type
+                .is_none()
+                .then_some(sj.job.project_type)
+                .flatten(),
+            renew_every: existing
+                .job
+                .renew_every
+                .is_none()
+                .then_some(sj.job.renew_every)
+                .flatten(),
+            renew_raw: only_if_missing_str(&existing.job.renew_raw, &sj.job.renew_raw),
+            duration_raw: only_if_missing_str(&existing.job.duration_raw, &sj.job.duration_raw),
+            duration_days: existing
+                .job
+                .duration_days
+                .is_none()
+                .then_some(sj.job.duration_days)
+                .flatten(),
+            project_status: existing
+                .job
+                .project_status
+                .is_none()
+                .then_some(sj.job.project_status)
+                .flatten(),
+            client_metrics_json: only_if_missing_str(
+                &existing.job.client_metrics_json,
+                &sj.job.client_metrics_json,
+            ),
+            attachments_json: only_if_missing_str(
+                &existing.job.attachments_json,
+                &sj.job.attachments_json,
+            ),
+            last_activity_at: existing
+                .job
+                .last_activity_at
+                .is_none()
+                .then_some(sj.job.last_activity_at)
+                .flatten(),
+            agreed_price: existing
+                .job
+                .agreed_price
+                .is_none()
+                .then_some(sj.job.agreed_price)
+                .flatten(),
+            agreed_duration_days: existing
+                .job
+                .agreed_duration_days
+                .is_none()
+                .then_some(sj.job.agreed_duration_days)
+                .flatten(),
+            views_count: existing
+                .job
+                .views_count
+                .is_none()
+                .then_some(sj.job.views_count)
+                .flatten(),
+            work_started_at: existing
+                .job
+                .work_started_at
+                .is_none()
+                .then_some(sj.job.work_started_at)
+                .flatten(),
+            completed_at: existing
+                .job
+                .completed_at
+                .is_none()
+                .then_some(sj.job.completed_at)
+                .flatten(),
+            category_id: existing
+                .job
+                .category_id
+                .is_none()
+                .then_some(sj.job.category_id)
+                .flatten(),
+            posted_at: existing
+                .job
+                .posted_at
+                .is_none()
+                .then_some(sj.job.posted_at)
+                .flatten(),
+            posted_raw: only_if_missing_str(&existing.job.posted_raw, &sj.job.posted_raw),
+        };
+    }
+
+    // Never overwrite a non-empty cached description with a non-Ready (Stage 1 excerpt) payload.
+    let description = (!sj.job.description.trim().is_empty()
+        && (sj.detail_status == DetailFetchStatus::Ready
+            || existing.job.description.trim().is_empty()))
+    .then(|| sj.job.description.clone());
+
+    JobDetailData {
+        description,
+        budget_min: sj.job.budget_min,
+        budget_max: sj.job.budget_max,
+        currency: sj.job.currency.clone(),
+        budget_raw: sj.job.budget_raw.clone(),
+        category: sj.job.category.clone(),
+        skills: sj.job.skills.clone(),
+        offers_count: sj.job.offers_count,
+        offers_count_is_lower_bound: sj.job.offers_count_is_lower_bound,
+        project_type: sj.job.project_type,
+        renew_every: sj.job.renew_every,
+        renew_raw: sj.job.renew_raw.clone(),
+        duration_raw: sj.job.duration_raw.clone(),
+        duration_days: sj.job.duration_days,
+        project_status: sj.job.project_status,
+        client_metrics_json: sj.job.client_metrics_json.clone(),
+        attachments_json: sj.job.attachments_json.clone(),
+        last_activity_at: sj.job.last_activity_at,
+        agreed_price: sj.job.agreed_price,
+        agreed_duration_days: sj.job.agreed_duration_days,
+        views_count: sj.job.views_count,
+        work_started_at: sj.job.work_started_at,
+        completed_at: sj.job.completed_at,
+        category_id: sj.job.category_id,
+        posted_at: sj.job.posted_at,
+        posted_raw: sj.job.posted_raw.clone(),
+    }
+}
+
+fn merge_existing_server_job_conn(
+    tx: &Connection,
+    mut existing: DesktopJob,
+    sj: &ServerJob,
+    policy: ExistingDetailPolicy,
+) -> Result<(DesktopJob, bool), StorageError> {
+    let keep_ready = existing.detail_status == DetailFetchStatus::Ready
+        && sj.detail_status != DetailFetchStatus::Ready
+        && match policy {
+            ExistingDetailPolicy::NeverDowngradeReady => true,
+            ExistingDetailPolicy::PreserveReadyExceptDeferred => {
+                sj.detail_status != DetailFetchStatus::Deferred
+            }
+        };
+
+    let prev_job = existing.job.clone();
+    let prev_server_seq_id = existing.server_seq_id;
+    let prev_detail_status = existing.detail_status;
+    let prev_detail_fetched_at = existing.detail_fetched_at;
+    let prev_detail_last_attempt_at = existing.detail_last_attempt_at;
+    let prev_detail_error = existing.detail_error.clone();
+
+    let incoming = build_server_job_detail_for_existing(&existing, sj, keep_ready);
+    merge_detail_non_destructive(&mut existing.job, incoming);
+
+    let detail_status = if keep_ready {
+        DetailFetchStatus::Ready
+    } else {
+        sj.detail_status
+    };
+    let detail_fetched_at = if sj.detail_status == DetailFetchStatus::Ready {
+        match (
+            existing.detail_fetched_at,
+            sj.detail_fetched_at.map(truncate_utc_secs),
+        ) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => b.or(a),
+        }
+    } else {
+        existing.detail_fetched_at
+    };
+    let detail_last_attempt_at = if keep_ready {
+        existing.detail_last_attempt_at
+    } else {
+        match (
+            existing.detail_last_attempt_at,
+            sj.detail_last_attempt_at.map(truncate_utc_secs),
+        ) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        }
+    };
+    let detail_error = if detail_status == DetailFetchStatus::Ready {
+        None
+    } else {
+        sj.detail_error
+            .clone()
+            .or_else(|| existing.detail_error.clone())
+    };
+    let server_seq_id = existing.server_seq_id.or(Some(sj.seq_id));
+
+    let changed = existing.job != prev_job
+        || server_seq_id != prev_server_seq_id
+        || detail_status != prev_detail_status
+        || detail_fetched_at != prev_detail_fetched_at
+        || detail_last_attempt_at != prev_detail_last_attempt_at
+        || detail_error != prev_detail_error;
+
+    if changed {
+        let skills_json = serde_json::to_string(&existing.job.skills)?;
+        let search_text_norm = build_search_text_norm(
+            &existing.job.title,
+            &existing.job.description,
+            &existing.job.skills,
+        );
+
+        // Note: explicitly omit `is_read`, `is_bookmarked`, `is_applied`, `is_hidden`,
+        // `is_matched`, `matched_profile_ids_json`, `notification_state`, and `notes`
+        // so server syncs and refreshes never clobber user state (#29, #30/#35, #99).
+        tx.prepare_cached(
+            "UPDATE jobs SET
+                server_seq_id = ?1,
+                description = ?2, budget_min = ?3, budget_max = ?4, currency = ?5,
+                budget_raw = ?6, category = ?7, skills_json = ?8, offers_count = ?9,
+                project_type = ?10, renew_every = ?11, renew_raw = ?12,
+                duration_raw = ?13, duration_days = ?14, project_status = ?15,
+                client_metrics_json = ?16, posted_at = ?17, posted_raw = ?18,
+                search_text_norm = ?19,
+                detail_status = ?20, detail_fetched_at = ?21,
+                detail_last_attempt_at = ?22, detail_error = ?23,
+                attachments_json = ?24, last_activity_at = ?25,
+                offers_count_is_lower_bound = ?26,
+                agreed_price = ?27, agreed_duration_days = ?28, views_count = ?29,
+                work_started_at = ?30, completed_at = ?31, category_id = ?32
+             WHERE id = ?33",
+        )?
+        .execute(params![
+            server_seq_id,
+            existing.job.description,
+            existing.job.budget_min,
+            existing.job.budget_max,
+            existing.job.currency,
+            existing.job.budget_raw,
+            existing.job.category,
+            skills_json,
+            existing.job.offers_count.map(i64::from),
+            existing.job.project_type.map(ProjectType::as_str),
+            existing.job.renew_every.map(RenewalPeriod::as_str),
+            existing.job.renew_raw,
+            existing.job.duration_raw,
+            existing.job.duration_days.map(i64::from),
+            existing.job.project_status.map(ProjectStatus::as_str),
+            existing.job.client_metrics_json,
+            fmt_dt(existing.job.posted_at),
+            existing.job.posted_raw,
+            search_text_norm,
+            detail_status.as_str(),
+            fmt_dt(detail_fetched_at),
+            fmt_dt(detail_last_attempt_at),
+            detail_error,
+            existing.job.attachments_json,
+            fmt_dt(existing.job.last_activity_at.map(truncate_utc_secs)),
+            existing.job.offers_count_is_lower_bound as i64,
+            existing.job.agreed_price,
+            existing.job.agreed_duration_days.map(i64::from),
+            existing.job.views_count.map(i64::from),
+            fmt_dt(existing.job.work_started_at.map(truncate_utc_secs)),
+            fmt_dt(existing.job.completed_at.map(truncate_utc_secs)),
+            existing.job.category_id.map(i64::from),
+            existing.id,
+        ])?;
+    }
+
+    existing.server_seq_id = server_seq_id;
+    existing.detail_status = detail_status;
+    existing.detail_fetched_at = detail_fetched_at;
+    existing.detail_last_attempt_at = detail_last_attempt_at;
+    existing.detail_error = detail_error;
+    Ok((existing, changed))
+}
+
+fn insert_new_server_job_conn(
+    tx: &Connection,
+    sj: &ServerJob,
+    source: JobSource,
+    matched_profile_ids: &[i64],
+    notification_state: NotificationState,
+) -> Result<DesktopJob, StorageError> {
+    let skills_json = serde_json::to_string(&sj.job.skills)?;
+    let matched_json = serde_json::to_string(matched_profile_ids)?;
+    let is_matched = !matched_profile_ids.is_empty();
+    let search_text_norm =
+        build_search_text_norm(&sj.job.title, &sj.job.description, &sj.job.skills);
+    let mut persisted_job = sj.job.clone();
+    persisted_job.posted_at = sj.job.posted_at.map(truncate_utc_secs);
+    persisted_job.scraped_at = truncate_utc_secs(sj.job.scraped_at);
+    persisted_job.last_activity_at = sj.job.last_activity_at.map(truncate_utc_secs);
+    persisted_job.work_started_at = sj.job.work_started_at.map(truncate_utc_secs);
+    persisted_job.completed_at = sj.job.completed_at.map(truncate_utc_secs);
+    let detail_fetched_at = sj.detail_fetched_at.map(truncate_utc_secs);
+    let detail_last_attempt_at = sj.detail_last_attempt_at.map(truncate_utc_secs);
+
+    tx.prepare_cached(
+        "INSERT INTO jobs (
+            server_seq_id, source, platform, external_id, title, description, url,
+            budget_min, budget_max, currency, budget_raw, category, skills_json,
+            offers_count, project_type, renew_every, renew_raw,
+            duration_raw, duration_days, project_status, client_metrics_json,
+            posted_at, posted_raw, scraped_at,
+            is_read, is_bookmarked, is_applied, is_hidden,
+            is_matched, matched_profile_ids_json, notification_state, search_text_norm,
+            detail_status, detail_fetched_at, detail_last_attempt_at, detail_error,
+            attachments_json, last_activity_at, offers_count_is_lower_bound,
+            agreed_price, agreed_duration_days, views_count,
+            work_started_at, completed_at, category_id
+         ) VALUES (
+            ?1, ?2, ?3, ?4, ?5, ?6, ?7,
+            ?8, ?9, ?10, ?11, ?12, ?13,
+            ?14, ?15, ?16, ?17,
+            ?18, ?19, ?20, ?21,
+            ?22, ?23, ?24,
+            0, 0, 0, 0,
+            ?25, ?26, ?27, ?28,
+            ?29, ?30, ?31, ?32,
+            ?33, ?34, ?35,
+            ?36, ?37, ?38,
+            ?39, ?40, ?41
+         )",
+    )?
+    .execute(params![
+        sj.seq_id,
+        source.as_str(),
+        persisted_job.platform.as_str(),
+        persisted_job.external_id,
+        persisted_job.title,
+        persisted_job.description,
+        persisted_job.url,
+        persisted_job.budget_min,
+        persisted_job.budget_max,
+        persisted_job.currency,
+        persisted_job.budget_raw,
+        persisted_job.category,
+        skills_json,
+        persisted_job.offers_count.map(i64::from),
+        persisted_job.project_type.map(ProjectType::as_str),
+        persisted_job.renew_every.map(RenewalPeriod::as_str),
+        persisted_job.renew_raw,
+        persisted_job.duration_raw,
+        persisted_job.duration_days.map(i64::from),
+        persisted_job.project_status.map(ProjectStatus::as_str),
+        persisted_job.client_metrics_json,
+        fmt_dt(persisted_job.posted_at),
+        persisted_job.posted_raw,
+        format_utc_secs(persisted_job.scraped_at),
+        is_matched as i64,
+        matched_json,
+        notification_state.as_str(),
+        search_text_norm,
+        sj.detail_status.as_str(),
+        fmt_dt(detail_fetched_at),
+        fmt_dt(detail_last_attempt_at),
+        sj.detail_error,
+        persisted_job.attachments_json,
+        fmt_dt(persisted_job.last_activity_at),
+        persisted_job.offers_count_is_lower_bound as i64,
+        persisted_job.agreed_price,
+        persisted_job.agreed_duration_days.map(i64::from),
+        persisted_job.views_count.map(i64::from),
+        fmt_dt(persisted_job.work_started_at),
+        fmt_dt(persisted_job.completed_at),
+        persisted_job.category_id.map(i64::from),
+    ])?;
+    let id = tx.last_insert_rowid();
+    let (is_applied, notes) = crate::proposal_store::auto_link_proposals_for_new_job(
+        tx,
+        id,
+        persisted_job.platform,
+        &persisted_job.external_id,
+    )?;
+
+    Ok(DesktopJob {
+        id,
+        server_seq_id: Some(sj.seq_id),
+        source,
+        job: persisted_job,
+        is_read: false,
+        is_bookmarked: false,
+        is_applied,
+        is_hidden: false,
+        is_matched,
+        matched_profile_ids: matched_profile_ids.to_vec(),
+        notification_state,
+        detail_status: sj.detail_status,
+        detail_fetched_at,
+        detail_last_attempt_at,
+        detail_error: sj.detail_error.clone(),
+        notes,
+    })
 }
 
 pub(crate) fn update_job_detail_conn(

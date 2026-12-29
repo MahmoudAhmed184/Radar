@@ -26,8 +26,8 @@ pub use data_management::{
     validate_desktop_backup,
 };
 pub use desktop_store::{
-    CURRENT_DESKTOP_SCHEMA_VERSION, DesktopStore, JobListFilter, PlatformPreference, SyncState,
-    merge_linked_note, normalize_note,
+    CURRENT_DESKTOP_SCHEMA_VERSION, CatchUpJobOutcome, DesktopStore, JobListFilter,
+    PlatformPreference, SyncState, merge_linked_note, normalize_note,
 };
 pub use persona_store::PersonaError;
 pub use prefill_store::{PrefillProposalLookup, QueuePrefillDraftParams, QueuePrefillResult};
