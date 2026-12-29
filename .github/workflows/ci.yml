@@ -380,7 +380,8 @@ jobs:
             settings-bridge settings-drafting settings-drafting-api
             settings-estimates settings-estimates-api settings-estimates-bridge
             settings-scoring settings-prefill settings-applications
-            settings-sources settings-server settings-network
+            settings-sources settings-server settings-updates-downloading
+            settings-updates-ready settings-updates-ready-light settings-network
             settings-network-proxy-custom settings-maintenance
             settings-maintenance-light settings-maintenance-restore-dialog
             profile-detect profile-detect-light
@@ -633,6 +634,33 @@ jobs:
           pnpm run zip:firefox
           ls -lh dist/*.zip
 
+  update-service-suite:
+    name: Update Service (typecheck & tests)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: services/update
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          package_json_file: services/update/package.json
+          run_install: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+          cache: pnpm
+          cache-dependency-path: services/update/pnpm-lock.yaml
+      - name: Install update service dependencies
+        run: pnpm install --frozen-lockfile
+      - name: Typecheck update service
+        run: pnpm run typecheck
+      - name: Run update service tests
+        run: pnpm test
+
   ci-required:
     name: ci-required
     runs-on: ubuntu-24.04
@@ -646,6 +674,7 @@ jobs:
         windows-suite,
         macos-suite,
         extension-suite,
+        update-service-suite,
       ]
     timeout-minutes: 5
     steps:
