@@ -10,10 +10,10 @@ use crate::ui::theme::{
 };
 use chrono::{DateTime, Utc};
 use radar_core::{
-    ApplyDecisionKind, DesktopJob, ExecutionMode, Platform, PrefillFormLimits, ProposalDraft,
-    ProposalOutcome, ProposalRecord, ProposalStatus, ProposalSyncAuthStatus,
-    compute_applications_summary, compute_mostaql_quota_summary, compute_prefill_numbers,
-    format_countdown_minutes, rank_drafts_for_review,
+    ApplyDecisionKind, DesktopJob, ExecutionMode, Platform, ProposalDraft, ProposalOutcome,
+    ProposalRecord, ProposalStatus, ProposalSyncAuthStatus, compute_applications_summary,
+    compute_mostaql_quota_summary, compute_prefill_numbers, format_countdown_minutes,
+    rank_drafts_for_review,
 };
 use rune::{Cx, Direction, El, GridTrack, ScrollSpec, col, el, row, spacer, text};
 use rune_kit::{
@@ -1720,7 +1720,7 @@ pub fn view(
             let regenerating = job_id.is_some_and(|jid| s.scoring_in_flight_jobs.contains(&jid));
 
             let computed_nums = linked_job.map(|j| {
-                compute_prefill_numbers(&j.job, s.prefill_settings, PrefillFormLimits::default())
+                compute_prefill_numbers(&j.job, s.prefill_settings, s.form_limits_for_job(&j.job))
             });
             let eff_bid_text = d
                 .suggested_bid

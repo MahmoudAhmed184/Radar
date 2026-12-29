@@ -402,6 +402,15 @@ async fn bridge_enforces_loopback_origin_auth_pinning_displacement_rotation_and_
                     outcome: AutofillFieldOutcome::SkippedNonEmpty,
                 },
             ],
+            form_limits: Some(radar_core::PrefillFormLimits {
+                bid_min: Some(25.0),
+                bid_max: None,
+                bid_step: Some(5.0),
+                days_min: Some(1),
+                days_max: Some(60),
+                days_step: Some(1),
+                body_max_length: Some(4000),
+            }),
             tab_url: Some("https://mostaql.com/project/99".into()),
             error: None,
         })
@@ -423,10 +432,26 @@ async fn bridge_enforces_loopback_origin_auth_pinning_displacement_rotation_and_
                     outcome: AutofillFieldOutcome::SkippedNonEmpty,
                 },
             ],
+            form_limits: Some(radar_core::PrefillFormLimits {
+                bid_min: Some(25.0),
+                bid_max: None,
+                bid_step: Some(5.0),
+                days_min: Some(1),
+                days_max: Some(60),
+                days_step: Some(1),
+                body_max_length: Some(4000),
+            }),
             tab_url: Some("https://mostaql.com/project/99".into()),
             error: None,
         }
     );
+    let cached_mostaql = server
+        .form_limits_cache()
+        .resolve_for_platform(Platform::Mostaql);
+    assert_eq!(cached_mostaql.bid_min, Some(25.0));
+    assert_eq!(cached_mostaql.bid_step, Some(5.0));
+    assert_eq!(cached_mostaql.days_max, Some(60));
+    assert_eq!(cached_mostaql.body_max_length, Some(4000));
 
     // 11. Token rotation disconnects active client with 4002.
     let new_token = server.rotate_token().unwrap();

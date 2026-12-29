@@ -8,10 +8,10 @@ use crate::ui::unsaved::{DirtyEditor, PromptTemplateSnapshot, SystemPromptSnapsh
 use chrono::{Duration, Utc};
 use radar_core::{
     BridgeTarget, DEFAULT_GEMINI_MODEL_ID, DraftStatus, ExecutionMode, GeminiRequest,
-    PREFILL_TTL_SECS, Platform, PrefillFormLimits, PrefillRequest, ProposalDraft, ProposalOutcome,
-    ProposalRecord, ProposalStatus, ProposalSyncOutcome, ProposalSyncState,
-    RADAR_SERVER_RESERVED_PORT, build_bridge_prompt, generate_uuid_v4, generate_with_gemini,
-    lint_proposal_draft, render_prompt_with_examples_and_persona, select_scoring_style_examples,
+    PREFILL_TTL_SECS, Platform, PrefillRequest, ProposalDraft, ProposalOutcome, ProposalRecord,
+    ProposalStatus, ProposalSyncOutcome, ProposalSyncState, RADAR_SERVER_RESERVED_PORT,
+    build_bridge_prompt, generate_uuid_v4, generate_with_gemini, lint_proposal_draft,
+    render_prompt_with_examples_and_persona, select_scoring_style_examples,
     test_gemini_connection_with_base, truncate_utc_secs, validate_bridge_port,
     validate_custom_base_url, validate_proposal_auto_sync_settings,
 };
@@ -590,11 +590,12 @@ impl AppState {
             .map(|e| e.now_utc())
             .unwrap_or_else(Utc::now);
         let request_id = generate_uuid_v4();
+        let form_limits = self.form_limits_for_job(&job.job);
         let mut req = match PrefillRequest::build(
             &job.job,
             &body_text,
             self.prefill_settings,
-            PrefillFormLimits::default(),
+            form_limits,
             now,
             request_id.clone(),
         ) {
@@ -623,7 +624,13 @@ impl AppState {
             }
         }
         self.composer = None;
-        self.dispatch_prefill_request(req, Some(saved_id), true, "Prefilling browser…");
+        self.dispatch_prefill_request(
+            req,
+            Some(job.id),
+            Some(saved_id),
+            true,
+            "Prefilling browser…",
+        );
     }
 
     /// Closes the `Propose` modal without ever showing the Unsaved changes dialog (#35).

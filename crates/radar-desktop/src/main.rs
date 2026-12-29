@@ -180,6 +180,7 @@ fn attach_runtime_to_state(app_state: &mut AppState, prep: &PreparedRuntime, dep
     app_state.url_launcher = Arc::new(radar_desktop::SystemUrlLauncher);
     app_state.bridge_dispatch = Some(Arc::new(prep.bridge_server.clone()));
     app_state.prefill_transport = Some(Arc::new(prep.bridge_server.clone()));
+    app_state.form_limits_cache = prep.bridge_server.form_limits_cache();
     app_state.auth_fetch_port = Some(Arc::new(prep.bridge_server.clone()));
     app_state.proposal_sync_gate = prep.proposal_sync_gate.clone();
     app_state.proposal_sync_trigger = Some(prep.proposal_sync_tx.clone());
@@ -360,6 +361,7 @@ fn start_background_services(
     let click_handle = handle.clone();
     let click_engine = prep.engine.clone();
     let click_bridge = prep.bridge_server.clone();
+    let click_sync_tx = prep.proposal_sync_tx.clone();
     let click_rt_handle = deps.rt_handle.clone();
     rune_notify::on_click(move |click: Click| {
         let default_click_action = click_engine.notification_preferences().default_click_action;
@@ -392,6 +394,8 @@ fn start_background_services(
             } => {
                 let engine = click_engine.clone();
                 let bridge = click_bridge.clone();
+                let sync_tx = click_sync_tx.clone();
+                let form_limits_cache = bridge.form_limits_cache();
                 let ui_handle = click_handle.clone();
                 click_rt_handle.spawn_blocking(move || {
                     let clock = engine.clock();
@@ -411,6 +415,9 @@ fn start_background_services(
                         clipboard: &clipboard,
                         launcher: &launcher,
                         bridge_enabled,
+                        proposal_sync_trigger: Some(&sync_tx),
+                        form_limits_cache: Some(&form_limits_cache),
+                        auth_fetch: Some(&bridge),
                     };
                     let outcome = radar_desktop::handle_notification_prefill(
                         &deps,
@@ -420,6 +427,16 @@ fn start_background_services(
                     // Keep Radar closed in tray: update state silently without open()/activate().
                     match outcome {
                         radar_desktop::NotificationPrefillOutcome::NoOp { .. } => {}
+                        radar_desktop::NotificationPrefillOutcome::Dispatched {
+                            outcome:
+                                radar_desktop::AutofillDispatchOutcome::AlreadyBid { reason, .. },
+                            ..
+                        } => {
+                            ui_handle.update(move |s: &mut AppState, _: &mut Tx| {
+                                s.reload_from_store();
+                                s.push_toast(reason, None);
+                            });
+                        }
                         radar_desktop::NotificationPrefillOutcome::NoProposalOpenedBrowser {
                             ..
                         }

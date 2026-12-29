@@ -40,6 +40,7 @@ impl PrefillTransportPort for FakePrefillTransport {
         match &mut out {
             AutofillDispatchOutcome::Prefilled { request_id, .. }
             | AutofillDispatchOutcome::Partial { request_id, .. }
+            | AutofillDispatchOutcome::AlreadyBid { request_id, .. }
             | AutofillDispatchOutcome::Disconnected { request_id, .. }
             | AutofillDispatchOutcome::Expired { request_id, .. }
             | AutofillDispatchOutcome::Rejected { request_id, .. } => {
@@ -129,6 +130,7 @@ fn prefill_button_enabled_at_960x620_including_kafiil() {
         AutofillDispatchOutcome::Prefilled {
             request_id: String::new(),
             tab_url: Some("https://kafiil.com/project/26920".into()),
+            form_limits: None,
         },
     ));
     dispatch_s.prefill_transport = Some(transport.clone());
@@ -170,6 +172,7 @@ fn valid_dispatch_marks_read_and_leaves_is_applied_unchanged() {
         AutofillDispatchOutcome::Prefilled {
             request_id: String::new(),
             tab_url: Some("https://mostaql.com/project/1293010-design".into()),
+            form_limits: None,
         },
     ));
     s.prefill_transport = Some(transport.clone());
@@ -285,6 +288,7 @@ fn preview_shows_computed_bid_delivery_and_skip_reasons() {
         AutofillDispatchOutcome::Prefilled {
             request_id: String::new(),
             tab_url: Some("https://mostaql.com/project/1293010-design".into()),
+            form_limits: None,
         },
     ));
     s.prefill_transport = Some(transport.clone());
@@ -356,6 +360,7 @@ fn preview_shows_computed_bid_delivery_and_skip_reasons() {
                 field: "bid_usd".into(),
                 outcome: AutofillFieldOutcome::Missing,
             }],
+            form_limits: None,
             tab_url: None,
             error: None,
         },
@@ -547,6 +552,7 @@ fn preview_shows_historical_median_provenance_and_hides_ai_button_for_recurring(
         AutofillDispatchOutcome::Prefilled {
             request_id: String::new(),
             tab_url: Some("https://mostaql.com/project/1293010-design".into()),
+            form_limits: None,
         },
     ));
     s.prefill_transport = Some(transport.clone());
@@ -621,6 +627,7 @@ fn toolbar_estimate_persists_on_job_fills_inbox_cards_preview_prefill_and_propos
         AutofillDispatchOutcome::Prefilled {
             request_id: String::new(),
             tab_url: Some("https://kafiil.com/project/26920".into()),
+            form_limits: None,
         },
     ));
     // Independent AI estimation mode setting uses WebBridge even if drafting mode differs.
@@ -930,4 +937,277 @@ fn toolbar_direct_gemini_falls_back_cleanly_when_search_grounding_hits_429() {
     assert_eq!(est.bid_min_usd, Some(45));
     assert_eq!(est.bid_max_usd, Some(90));
     assert_eq!(est.confidence_score, Some(79));
+}
+
+struct MockAuthFetchPort {
+    connected: bool,
+    html: String,
+    calls: Mutex<Vec<String>>,
+}
+
+impl radar_desktop::AuthFetchPort for MockAuthFetchPort {
+    fn is_connected(&self) -> bool {
+        self.connected
+    }
+
+    fn auth_fetch<'a>(
+        &'a self,
+        request_id: &'a str,
+        _platform: Platform,
+        url: &'a str,
+    ) -> radar_desktop::AuthFetchFuture<'a> {
+        self.calls.lock().unwrap().push(url.to_string());
+        let req_id = request_id.to_string();
+        let body = self.html.clone();
+        let final_url = url.to_string();
+        Box::pin(async move {
+            radar_desktop::AuthFetchDispatchResult::Response {
+                request_id: req_id,
+                status: radar_core::AuthFetchStatus::Ok,
+                http_status: Some(200),
+                content_type: Some("text/html".into()),
+                final_url: Some(final_url),
+                body: Some(body),
+                login_detected: false,
+                challenge_detected: false,
+                retry_after_ms: None,
+                error: None,
+            }
+        })
+    }
+}
+
+#[test]
+fn already_bid_marks_applied_triggers_immediate_sync_preserves_draft_and_shows_info_toast() {
+    let mut s = demo_state();
+    let (sync_tx, mut sync_rx) = tokio::sync::mpsc::unbounded_channel();
+    s.proposal_sync_trigger = Some(sync_tx);
+    s.ai_settings.bridge_enabled = true;
+
+    let transport = Arc::new(FakePrefillTransport::new(
+        AutofillDispatchOutcome::AlreadyBid {
+            request_id: String::new(),
+            reason: "You have already submitted a proposal on this project.".into(),
+            tab_url: Some("https://mostaql.com/project/1293010-design".into()),
+        },
+    ));
+    s.prefill_transport = Some(transport);
+
+    let job = s
+        .jobs
+        .iter_mut()
+        .find(|j| j.job.platform == Platform::Mostaql)
+        .unwrap();
+    job.is_applied = false;
+    let job_id = job.id;
+
+    s.trigger_prefill(job_id);
+
+    // 1. jobs.is_applied becomes true immediately.
+    let updated = s.jobs.iter().find(|j| j.id == job_id).unwrap();
+    assert!(updated.is_applied);
+
+    // 2. Immediate proposal sync triggered (Duration::ZERO).
+    let trigger = sync_rx
+        .try_recv()
+        .expect("expected immediate proposal sync trigger");
+    assert!(matches!(
+        trigger,
+        radar_desktop::ProposalSyncTrigger::DelayedPlatform {
+            platform: Platform::Mostaql,
+            delay,
+        } if delay.is_zero()
+    ));
+
+    // 3. Draft is preserved in non-failed Draft state (never Failed).
+    let draft = s
+        .all_drafts
+        .iter()
+        .find(|d| d.job_id == Some(job_id) && d.execution_mode == Some(ExecutionMode::Prefill))
+        .unwrap();
+    assert_eq!(draft.status, DraftStatus::Draft);
+    assert!(draft.error_reason.is_none());
+
+    // 4. Informational toast without Copy & Open fallback.
+    let toasts = s.pending_toasts_snapshot();
+    assert_eq!(toasts.len(), 1);
+    assert!(!toasts[0].persistent);
+    assert!(toasts[0].copy_and_open.is_none());
+    assert!(toasts[0].message.contains("already submitted"));
+
+    // 5. Mapping AutofillStatus::AlreadyBid produces AutofillDispatchOutcome::AlreadyBid.
+    let mapped = map_autofill_dispatch_result(
+        "r-ab",
+        AutofillDispatchResult::Result {
+            request_id: "r-ab".into(),
+            status: AutofillStatus::AlreadyBid,
+            fields: Vec::new(),
+            form_limits: None,
+            tab_url: Some("https://mostaql.com/project/1".into()),
+            error: None,
+        },
+    );
+    assert!(matches!(
+        mapped,
+        AutofillDispatchOutcome::AlreadyBid { request_id, .. } if request_id == "r-ab"
+    ));
+}
+
+#[test]
+fn live_form_limits_cache_and_optional_auth_fetch_precheck_flow() {
+    let mut s = demo_state();
+    s.ai_settings.bridge_enabled = true;
+    let (sync_tx, mut sync_rx) = tokio::sync::mpsc::unbounded_channel();
+    s.proposal_sync_trigger = Some(sync_tx);
+
+    // 1. Live form limits returned by an autofill response populate desktop cache and clamp future calls.
+    let nafezly_job = s
+        .jobs
+        .iter_mut()
+        .find(|j| j.job.platform == Platform::Nafezly)
+        .unwrap();
+    nafezly_job.job.budget_min = Some(50.0);
+    nafezly_job.job.budget_max = Some(200.0);
+    nafezly_job.job.currency = Some("USD".into());
+    nafezly_job.job.duration_days = Some(40);
+    nafezly_job.job.project_type = Some(radar_core::ProjectType::Fixed);
+    nafezly_job.is_applied = false;
+    let nafezly_id = nafezly_job.id;
+
+    let transport_limits = Arc::new(FakePrefillTransport::new(
+        AutofillDispatchOutcome::Prefilled {
+            request_id: String::new(),
+            tab_url: None,
+            form_limits: Some(radar_core::PrefillFormLimits {
+                bid_min: Some(80.0),
+                bid_max: Some(120.0),
+                bid_step: Some(5.0),
+                days_min: Some(1),
+                days_max: Some(30),
+                days_step: Some(1),
+                body_max_length: Some(5000),
+            }),
+        },
+    ));
+    s.prefill_transport = Some(transport_limits);
+    s.trigger_prefill(nafezly_id);
+
+    let cached_job = s
+        .jobs
+        .iter()
+        .find(|j| j.id == nafezly_id)
+        .unwrap()
+        .job
+        .clone();
+    let est = s.compute_prefill_estimate_for_job(&cached_job, nafezly_id);
+    // 0% of $50-$200 = $50 -> clamped up to live job bid_min $80; 40d -> clamped to live days_max 30.
+    assert_eq!(est.numbers.bid_usd, Some(80));
+    assert_eq!(est.numbers.delivery_days, Some(30));
+
+    // 2. Optional auth_fetch pre-check detects already_bid BEFORE invoking Autofill transport!
+    let mostaql_job = s
+        .jobs
+        .iter_mut()
+        .find(|j| j.job.platform == Platform::Mostaql)
+        .unwrap();
+    mostaql_job.is_applied = false;
+    let mostaql_id = mostaql_job.id;
+
+    let precheck_already_bid = Arc::new(MockAuthFetchPort {
+        connected: true,
+        html: r#"<html><body><div id="my-bid">لقد قدمت عرضاً على هذا المشروع</div></body></html>"#
+            .into(),
+        calls: Mutex::new(Vec::new()),
+    });
+    let should_not_dispatch = Arc::new(FakePrefillTransport::new(
+        AutofillDispatchOutcome::Prefilled {
+            request_id: String::new(),
+            tab_url: None,
+            form_limits: None,
+        },
+    ));
+    s.auth_fetch_port = Some(precheck_already_bid.clone());
+    s.prefill_transport = Some(should_not_dispatch.clone());
+
+    s.trigger_prefill(mostaql_id);
+
+    assert_eq!(precheck_already_bid.calls.lock().unwrap().len(), 1);
+    assert!(
+        should_not_dispatch.calls().is_empty(),
+        "auth_fetch pre-check should short-circuit before launching browser autofill"
+    );
+    assert!(
+        s.jobs
+            .iter()
+            .find(|j| j.id == mostaql_id)
+            .unwrap()
+            .is_applied
+    );
+    let mut saw_mostaql_immediate = false;
+    while let Ok(t) = sync_rx.try_recv() {
+        if matches!(
+            t,
+            radar_desktop::ProposalSyncTrigger::DelayedPlatform {
+                platform: Platform::Mostaql,
+                delay,
+            } if delay.is_zero()
+        ) {
+            saw_mostaql_immediate = true;
+        }
+    }
+    assert!(saw_mostaql_immediate);
+}
+
+#[test]
+fn composer_prefill_already_bid_keeps_saved_draft_non_failed_marks_applied_and_syncs() {
+    let mut s = demo_state();
+    let (sync_tx, mut sync_rx) = tokio::sync::mpsc::unbounded_channel();
+    s.proposal_sync_trigger = Some(sync_tx);
+    s.ai_settings.bridge_enabled = true;
+    s.prefill_transport = Some(Arc::new(FakePrefillTransport::new(
+        AutofillDispatchOutcome::AlreadyBid {
+            request_id: String::new(),
+            reason: "You have already submitted a proposal on this project.".into(),
+            tab_url: Some("https://nafezly.com/project/60652".into()),
+        },
+    )));
+
+    let job = s
+        .jobs
+        .iter_mut()
+        .find(|j| j.job.platform == Platform::Nafezly)
+        .unwrap();
+    job.is_applied = false;
+    let job_id = job.id;
+
+    s.open_composer_for_job(job_id);
+    if let Some(comp) = s.composer.as_mut() {
+        comp.body = rune::TextEdit::new("My custom composer proposal text.");
+    }
+    s.prefill_from_composer();
+
+    assert!(s.jobs.iter().find(|j| j.id == job_id).unwrap().is_applied);
+    let saved = s
+        .all_drafts
+        .iter()
+        .find(|d| d.job_id == Some(job_id) && d.draft_text == "My custom composer proposal text.")
+        .expect("saved composer draft should exist");
+    assert_eq!(saved.status, DraftStatus::Draft);
+    assert!(saved.error_reason.is_none());
+
+    let trig = sync_rx
+        .try_recv()
+        .expect("expected immediate proposal sync trigger");
+    assert!(matches!(
+        trig,
+        radar_desktop::ProposalSyncTrigger::DelayedPlatform {
+            platform: Platform::Nafezly,
+            delay,
+        } if delay.is_zero()
+    ));
+
+    let toasts = s.pending_toasts_snapshot();
+    assert_eq!(toasts.len(), 1);
+    assert!(!toasts[0].persistent);
+    assert!(toasts[0].copy_and_open.is_none());
 }

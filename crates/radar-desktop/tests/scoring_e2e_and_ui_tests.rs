@@ -320,6 +320,7 @@ async fn e2e_scrape_score_cache_draft_prefill_and_fail_fast_pause_on_auth_error(
         outcome: Mutex::new(AutofillDispatchOutcome::Prefilled {
             request_id: "r1".into(),
             tab_url: Some(job.url.clone()),
+            form_limits: None,
         }),
         readback: Some(AccountReadback {
             platform: Platform::Mostaql,
@@ -359,6 +360,7 @@ async fn e2e_scrape_score_cache_draft_prefill_and_fail_fast_pause_on_auth_error(
             status: AutofillStatus::LoginRequired,
             reason: "Logged out on mostaql.com".into(),
             tab_url: None,
+            form_limits: None,
         }),
         readback: None,
         captured_reqs: Mutex::new(Vec::new()),
@@ -1279,4 +1281,125 @@ async fn lazy_client_profile_routing_auth_fetch_caching_and_non_destructive_merg
         ui_cached.profile.unwrap().completed_projects,
         radar_core::MetricValue::Value(6)
     );
+}
+
+#[test]
+fn handoff_draft_to_prefill_handles_already_bid_without_marking_failed_or_pausing() {
+    let dir = tempdir().unwrap();
+    let store = DesktopStore::open(dir.path().join("desktop.db")).unwrap();
+    let now = Utc.with_ymd_and_hms(2026, 12, 26, 12, 0, 0).unwrap();
+    let clock = FixedClock(now);
+    let sink = RecordingSink::new();
+
+    let job = make_job(
+        Platform::Mostaql,
+        "88099",
+        radar_core::ClientMetrics::default(),
+        now,
+    );
+    let dj = store
+        .insert_incoming_job(
+            &job,
+            JobSource::Server,
+            Some(1),
+            &[],
+            NotificationState::NotMatched,
+        )
+        .unwrap()
+        .unwrap();
+    assert!(!dj.is_applied);
+
+    let draft = store
+        .save_or_regenerate_draft(
+            &radar_core::ProposalDraft {
+                id: 0,
+                job_id: Some(dj.id),
+                platform: Platform::Mostaql,
+                external_job_id: Some(job.external_id.clone()),
+                system_prompt_id: None,
+                template_id: None,
+                prompt_template_id: None,
+                draft_text: "Experienced Rust developer ready to deliver.".into(),
+                model_name: None,
+                execution_mode: Some(radar_core::ExecutionMode::DirectApi),
+                provider: Some("gemini".into()),
+                prompt_snapshot: None,
+                suggested_bid: Some(200.0),
+                suggested_days: Some(5),
+                currency: Some("USD".into()),
+                request_id: None,
+                error_reason: None,
+                expires_at: None,
+                user_edited: false,
+                style_example_ids: Vec::new(),
+                linter_flags: Vec::new(),
+                persona_id: None,
+                persona_name: None,
+                status: DraftStatus::Queued,
+                created_at: now,
+                updated_at: now,
+            },
+            true,
+            now,
+        )
+        .unwrap();
+    let draft = match draft {
+        radar_storage::DraftSaveOutcome::Saved(d) => *d,
+        _ => panic!("expected saved draft"),
+    };
+
+    let (sync_tx, mut sync_rx) = tokio::sync::mpsc::unbounded_channel();
+    let cache = radar_desktop::PrefillFormLimitsCache::new();
+    let bridge = MockBridge {
+        outcome: Mutex::new(AutofillDispatchOutcome::AlreadyBid {
+            request_id: "ab-score-1".into(),
+            reason: "You have already submitted a proposal on this project.".into(),
+            tab_url: Some(job.url.clone()),
+        }),
+        readback: None,
+        captured_reqs: Mutex::new(Vec::new()),
+    };
+
+    let res = radar_desktop::handoff_draft_to_prefill_with_context(
+        &store,
+        &clock,
+        &bridge,
+        &sink,
+        &dj,
+        &draft,
+        PrefillPricingConfig::default(),
+        Some(&cache),
+        Some(&sync_tx),
+    )
+    .unwrap();
+    assert!(matches!(res, AutofillDispatchOutcome::AlreadyBid { .. }));
+
+    // 1. jobs.is_applied set to true immediately.
+    assert!(store.get_job_by_id(dj.id).unwrap().unwrap().is_applied);
+
+    // 2. Immediate proposal sync triggered.
+    let trig = sync_rx
+        .try_recv()
+        .expect("expected immediate proposal sync");
+    assert!(matches!(
+        trig,
+        radar_desktop::ProposalSyncTrigger::DelayedPlatform {
+            platform: Platform::Mostaql,
+            delay,
+        } if delay.is_zero()
+    ));
+
+    // 3. Draft is preserved in non-failed Draft state (not Failed).
+    let updated = store
+        .list_drafts_for_job(dj.id)
+        .unwrap()
+        .into_iter()
+        .find(|d| d.id == draft.id)
+        .unwrap();
+    assert_eq!(updated.status, DraftStatus::Draft);
+    assert!(updated.error_reason.is_none());
+
+    // 4. Global policy is NOT paused and no failure notification sent.
+    assert!(!store.get_apply_policy().unwrap().global_paused);
+    assert!(sink.prefill_failures.lock().unwrap().is_empty());
 }

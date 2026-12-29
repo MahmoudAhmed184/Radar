@@ -4,7 +4,7 @@ use chrono::{Duration, Utc};
 use radar_core::{
     ApplyAuditEntry, ApplyDecisionKind, ApplyDecisionRecord, ApplyPolicy, ClientMetrics,
     DraftStatus, ExecutionMode, FreelancerProfile, GeminiLlmClient, LinterFlag, PREFILL_TTL_SECS,
-    Platform, PrefillFormLimits, PrefillRequest, ProposalDraft, ScoreTier, compute_prefill_numbers,
+    Platform, PrefillRequest, ProposalDraft, ScoreTier, compute_prefill_numbers,
     compute_weighted_score, generate_uuid_v4, lint_proposal_draft, score_job_static,
     truncate_utc_secs,
 };
@@ -1040,11 +1040,12 @@ impl AppState {
             .map(|e| e.now_utc())
             .unwrap_or_else(Utc::now);
         let request_id = generate_uuid_v4();
+        let form_limits = self.form_limits_for_job(&job.job);
         let mut req = match PrefillRequest::build(
             &job.job,
             &draft.draft_text,
             self.prefill_settings,
-            PrefillFormLimits::default(),
+            form_limits,
             now,
             request_id.clone(),
         ) {
@@ -1056,11 +1057,7 @@ impl AppState {
         };
 
         // Respect validated draft-level suggested bid/days if set; else use #32 computed values.
-        let computed = compute_prefill_numbers(
-            &job.job,
-            self.prefill_settings,
-            PrefillFormLimits::default(),
-        );
+        let computed = compute_prefill_numbers(&job.job, self.prefill_settings, form_limits);
         req.amount = draft
             .suggested_bid
             .filter(|v| v.is_finite() && *v > 0.0)
@@ -1084,6 +1081,7 @@ impl AppState {
 
         self.dispatch_prefill_request(
             req,
+            Some(job.id),
             Some(draft_id),
             false,
             "Sending draft to browser for prefill…",

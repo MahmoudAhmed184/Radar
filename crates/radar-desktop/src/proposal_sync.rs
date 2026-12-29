@@ -11,7 +11,7 @@ use radar_core::{
     parse_nafezly_deals_page, parse_nafezly_offers_page,
 };
 use radar_storage::{DesktopStore, JobListFilter};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
@@ -922,7 +922,7 @@ pub async fn run_proposal_sync_coordinator(
     periodic.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     let mut initial_connect_synced = false;
-    let mut pending_delayed: Option<(Platform, tokio::time::Instant)> = None;
+    let mut pending_delayed: BTreeMap<Platform, tokio::time::Instant> = BTreeMap::new();
 
     loop {
         if *shutdown_rx.borrow() {
@@ -930,7 +930,7 @@ pub async fn run_proposal_sync_coordinator(
         }
 
         if !auto_enabled {
-            pending_delayed = None;
+            pending_delayed.clear();
             tokio::select! {
                 _ = shutdown_rx.changed() => {
                     if *shutdown_rx.borrow() {
@@ -941,20 +941,33 @@ pub async fn run_proposal_sync_coordinator(
                     let Some(trigger) = maybe_trigger else {
                         break;
                     };
-                    if matches!(trigger, ProposalSyncTrigger::SettingsChanged) {
-                        let (next_enabled, next_interval) = read_auto_sync_config(&engine.store);
-                        if next_interval != current_interval {
-                            current_interval = next_interval;
-                            periodic = tokio::time::interval_at(
-                                tokio::time::Instant::now() + current_interval,
-                                current_interval,
-                            );
-                            periodic.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                    match trigger {
+                        ProposalSyncTrigger::SettingsChanged => {
+                            let (next_enabled, next_interval) = read_auto_sync_config(&engine.store);
+                            if next_interval != current_interval {
+                                current_interval = next_interval;
+                                periodic = tokio::time::interval_at(
+                                    tokio::time::Instant::now() + current_interval,
+                                    current_interval,
+                                );
+                                periodic.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                            }
+                            if next_enabled && !auto_enabled {
+                                initial_connect_synced = false;
+                            }
+                            auto_enabled = next_enabled;
                         }
-                        if next_enabled && !auto_enabled {
-                            initial_connect_synced = false;
+                        ProposalSyncTrigger::DelayedPlatform { platform, delay } if delay.is_zero() => {
+                            let bridge_enabled = engine
+                                .store
+                                .get_ai_settings()
+                                .map(|cfg| cfg.bridge_enabled)
+                                .unwrap_or(true);
+                            if bridge_enabled && bridge.is_connected() {
+                                run_auto_sync_cycle(&engine, &bridge, &gate, [platform], true).await;
+                            }
                         }
-                        auto_enabled = next_enabled;
+                        ProposalSyncTrigger::DelayedPlatform { .. } => {}
                     }
                 }
             }
@@ -974,17 +987,30 @@ pub async fn run_proposal_sync_coordinator(
                     let Some(trigger) = maybe_trigger else {
                         break;
                     };
-                    if matches!(trigger, ProposalSyncTrigger::SettingsChanged) {
-                        let (next_enabled, next_interval) = read_auto_sync_config(&engine.store);
-                        if next_interval != current_interval {
-                            current_interval = next_interval;
-                            periodic = tokio::time::interval_at(
-                                tokio::time::Instant::now() + current_interval,
-                                current_interval,
-                            );
-                            periodic.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                    match trigger {
+                        ProposalSyncTrigger::SettingsChanged => {
+                            let (next_enabled, next_interval) = read_auto_sync_config(&engine.store);
+                            if next_interval != current_interval {
+                                current_interval = next_interval;
+                                periodic = tokio::time::interval_at(
+                                    tokio::time::Instant::now() + current_interval,
+                                    current_interval,
+                                );
+                                periodic.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                            }
+                            auto_enabled = next_enabled;
                         }
-                        auto_enabled = next_enabled;
+                        ProposalSyncTrigger::DelayedPlatform { platform, delay } => {
+                            let deadline = tokio::time::Instant::now() + delay;
+                            pending_delayed
+                                .entry(platform)
+                                .and_modify(|existing| {
+                                    if deadline < *existing {
+                                        *existing = deadline;
+                                    }
+                                })
+                                .or_insert(deadline);
+                        }
                     }
                     continue;
                 }
@@ -1018,8 +1044,13 @@ pub async fn run_proposal_sync_coordinator(
             continue;
         }
 
+        let next_delayed = pending_delayed
+            .iter()
+            .min_by_key(|(_, deadline)| **deadline)
+            .map(|(platform, deadline)| (*platform, *deadline));
+
         let delayed_sleep = async {
-            match pending_delayed {
+            match next_delayed {
                 Some((_, deadline)) => tokio::time::sleep_until(deadline).await,
                 None => std::future::pending::<()>().await,
             }
@@ -1039,7 +1070,8 @@ pub async fn run_proposal_sync_coordinator(
                 }
             }
             _ = delayed_sleep => {
-                if let Some((platform, _)) = pending_delayed.take() {
+                if let Some((platform, _)) = next_delayed {
+                    pending_delayed.remove(&platform);
                     let (still_enabled, _) = read_auto_sync_config(&engine.store);
                     auto_enabled = still_enabled;
                     if auto_enabled && bridge.is_connected() {
@@ -1053,7 +1085,22 @@ pub async fn run_proposal_sync_coordinator(
                 };
                 match trigger {
                     ProposalSyncTrigger::DelayedPlatform { platform, delay } => {
-                        pending_delayed = Some((platform, tokio::time::Instant::now() + delay));
+                        if delay.is_zero() {
+                            pending_delayed.remove(&platform);
+                            if bridge.is_connected() {
+                                run_auto_sync_cycle(&engine, &bridge, &gate, [platform], true).await;
+                            }
+                        } else {
+                            let deadline = tokio::time::Instant::now() + delay;
+                            pending_delayed
+                                .entry(platform)
+                                .and_modify(|existing| {
+                                    if deadline < *existing {
+                                        *existing = deadline;
+                                    }
+                                })
+                                .or_insert(deadline);
+                        }
                     }
                     ProposalSyncTrigger::SettingsChanged => {
                         let (next_enabled, next_interval) = read_auto_sync_config(&engine.store);
@@ -1066,7 +1113,7 @@ pub async fn run_proposal_sync_coordinator(
                             periodic.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                         }
                         if !next_enabled {
-                            pending_delayed = None;
+                            pending_delayed.clear();
                         } else if !auto_enabled {
                             initial_connect_synced = false;
                         }

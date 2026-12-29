@@ -2,6 +2,10 @@ use crate::actions::{
     AutofillDispatchOutcome, ClipboardPort, PrefillTransportPort, UrlLauncher,
     validate_external_url,
 };
+use crate::form_limits::{
+    PrefillFormLimitsCache, apply_precheck_to_prefill_request, run_precheck_blocking,
+};
+use crate::proposal_sync::{AuthFetchPort, ProposalSyncTrigger};
 use radar_core::{
     AutofillStatus, Clock, DeliveryEstimateInput, NotificationClickAction, NotificationTraySink,
     PREFILL_NOTIFICATION_ACTION_ID, Platform, PrefillFormLimits, PrefillRequest, generate_uuid_v4,
@@ -9,6 +13,7 @@ use radar_core::{
 };
 use radar_storage::{DesktopStore, PrefillProposalLookup};
 use std::str::FromStr;
+use std::time::Duration;
 
 /// Dependencies injected into [`handle_notification_prefill`].
 pub struct NotificationPrefillDeps<'a> {
@@ -19,6 +24,9 @@ pub struct NotificationPrefillDeps<'a> {
     pub clipboard: &'a dyn ClipboardPort,
     pub launcher: &'a dyn UrlLauncher,
     pub bridge_enabled: bool,
+    pub proposal_sync_trigger: Option<&'a tokio::sync::mpsc::UnboundedSender<ProposalSyncTrigger>>,
+    pub form_limits_cache: Option<&'a PrefillFormLimitsCache>,
+    pub auth_fetch: Option<&'a dyn AuthFetchPort>,
 }
 
 /// Pure routing decision derived from a `rune_notify::Click`.
@@ -43,13 +51,13 @@ pub enum NotificationClickRoute {
 }
 
 /// Outcome returned by [`handle_notification_prefill`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum NotificationPrefillOutcome {
     /// Job was missing, invalid key, disabled platform, or failed URL validation; no side effects.
     NoOp { reason: String },
     /// No draft or default template existed; marked read, refreshed badge, opened job URL directly.
     NoProposalOpenedBrowser { job_id: i64, job_url: String },
-    /// Dispatched to the `#14` bridge and completed (`Prefilled` or `Partial`).
+    /// Dispatched to the `#14` bridge and completed (`Prefilled`, `Partial`, or `AlreadyBid`).
     Dispatched {
         job_id: i64,
         proposal_source: &'static str,
@@ -206,14 +214,14 @@ fn format_prefill_failure_guidance(
             "Prefill needs sign-in".to_string(),
             format!("{reason}{fallback_suffix}"),
         ),
+        AutofillDispatchOutcome::AlreadyBid { reason, .. } => {
+            ("Already submitted a bid".to_string(), reason.clone())
+        }
         AutofillDispatchOutcome::Rejected {
             status: AutofillStatus::AlreadyBid,
             reason,
             ..
-        } => (
-            "Already submitted a bid".to_string(),
-            format!("{reason}{fallback_suffix}"),
-        ),
+        } => ("Already submitted a bid".to_string(), reason.clone()),
         AutofillDispatchOutcome::Rejected {
             status: AutofillStatus::FormNotFound,
             reason,
@@ -338,15 +346,40 @@ pub fn handle_notification_prefill(
         .ok()
         .flatten();
     let saved_ai_estimate = deps.store.get_job_estimate(job.id).ok().flatten();
+    let mut form_limits = deps
+        .form_limits_cache
+        .map(|cache| cache.resolve_for_job(&job.job))
+        .unwrap_or_else(|| PrefillFormLimits::baseline_for_platform(job.job.platform));
+
+    // Optional read-only `auth_fetch` pre-check on authenticated project pages before launching
+    // browser Autofill so Radar detects `already_bid` and live form limits up front (#88).
+    let precheck = if deps.bridge_enabled {
+        deps.auth_fetch
+            .filter(|port| port.is_connected())
+            .and_then(|port| run_precheck_blocking(port, job.job.platform, &valid_url))
+    } else {
+        None
+    };
+    if let Some(ref pre) = precheck
+        && !pre.form_limits.is_empty()
+    {
+        if let Some(cache) = deps.form_limits_cache {
+            cache.record_for_job(&job.job, pre.form_limits);
+            form_limits = cache.resolve_for_job(&job.job);
+        } else {
+            form_limits = pre.form_limits.merge_over(form_limits);
+        }
+    }
+
     let estimate_input = DeliveryEstimateInput {
         pricing,
-        form_limits: PrefillFormLimits::default(),
+        form_limits,
         historical_stats: historical_stats.as_ref(),
         saved_ai_estimate: saved_ai_estimate.as_ref(),
     };
     let now = deps.clock.now_utc();
     let request_id = generate_uuid_v4();
-    let req = match PrefillRequest::build_with_estimate(
+    let mut req = match PrefillRequest::build_with_estimate(
         &job.job,
         &proposal_text,
         &estimate_input,
@@ -385,15 +418,30 @@ pub fn handle_notification_prefill(
             };
         }
     };
+    if let Some(ref pre) = precheck {
+        apply_precheck_to_prefill_request(&mut req, job.job.platform, pre);
+    }
 
     let outcome = if !deps.bridge_enabled {
         AutofillDispatchOutcome::Disconnected {
             request_id: req.request_id.clone(),
             reason: "Browser bridge is disabled in Settings → Bridge.".to_string(),
         }
+    } else if precheck.as_ref().is_some_and(|pre| pre.already_bid) {
+        AutofillDispatchOutcome::AlreadyBid {
+            request_id: req.request_id.clone(),
+            reason: "You have already submitted a proposal on this project.".to_string(),
+            tab_url: None,
+        }
     } else {
         deps.transport.dispatch_autofill(&req)
     };
+
+    if let Some(limits) = outcome.form_limits()
+        && let Some(cache) = deps.form_limits_cache
+    {
+        cache.record_for_job(&job.job, limits);
+    }
 
     match &outcome {
         AutofillDispatchOutcome::Prefilled { .. } => {
@@ -416,6 +464,40 @@ pub fn handle_notification_prefill(
             let _ = deps
                 .sink
                 .notify_prefill_failure(job_key, &title, &message, Some(&valid_url));
+            NotificationPrefillOutcome::Dispatched {
+                job_id: job.id,
+                proposal_source,
+                request_id: req.request_id,
+                outcome,
+            }
+        }
+        AutofillDispatchOutcome::AlreadyBid { .. } => {
+            if let Err(err) = deps.store.set_job_applied(job.id, true) {
+                tracing::warn!(
+                    job_id = job.id,
+                    error = %err,
+                    "failed to mark job applied on notification Prefill AlreadyBid"
+                );
+            }
+            if deps.bridge_enabled
+                && let Some(tx) = deps.proposal_sync_trigger
+            {
+                let _ = tx.send(ProposalSyncTrigger::DelayedPlatform {
+                    platform: job.job.platform,
+                    delay: Duration::ZERO,
+                });
+            }
+            let (title, message) =
+                format_prefill_failure_guidance(job.job.platform, &outcome, false, false);
+            let _ = deps
+                .sink
+                .notify_prefill_failure(job_key, &title, &message, Some(&valid_url));
+            tracing::info!(
+                job_key = %job_key,
+                proposal_source,
+                request_id = %req.request_id,
+                "notification Prefill detected already_bid; marked applied and triggered proposal sync"
+            );
             NotificationPrefillOutcome::Dispatched {
                 job_id: job.id,
                 proposal_source,

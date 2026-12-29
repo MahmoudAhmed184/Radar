@@ -8,6 +8,7 @@ use crate::engine::{
     DesktopEngine, DesktopRefreshOutcome, DetailRefreshRoute, ServerConnectionState, UiDirty,
     resolve_detail_refresh_route,
 };
+use crate::form_limits::PrefillFormLimitsCache;
 use crate::proposal_sync::{AuthFetchPort, ProposalSyncRunResult};
 use crate::secrets::SecretStore;
 use crate::sync_client::validate_server_url;
@@ -1028,6 +1029,7 @@ pub struct AppState {
     pub prefill_already_applied: Option<PrefillAlreadyAppliedDialog>,
     pub prefill_overwrite_confirm: Option<PrefillOverwriteDialog>,
     pub prefill_transport: Option<Arc<dyn PrefillTransportPort>>,
+    pub form_limits_cache: PrefillFormLimitsCache,
     pub(crate) prefill_async_results: Arc<Mutex<Vec<PrefillAsyncResult>>>,
     pub job_estimates: BTreeMap<i64, JobOfferEstimate>,
     pub estimating_job_id: Option<i64>,
@@ -1442,6 +1444,7 @@ impl AppState {
             prefill_already_applied: None,
             prefill_overwrite_confirm: None,
             prefill_transport: None,
+            form_limits_cache: PrefillFormLimitsCache::new(),
             prefill_async_results: Arc::new(Mutex::new(Vec::new())),
             job_estimates: BTreeMap::new(),
             estimating_job_id: None,

@@ -1,4 +1,6 @@
-use radar_core::{AiGenerateStatus, AutofillStatus, BridgeTarget, PrefillRequest};
+use radar_core::{
+    AiGenerateStatus, AutofillStatus, BridgeTarget, PrefillFormLimits, PrefillRequest,
+};
 use rune::{ClipboardOffer, FileDialogOptions, FileDialogs};
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -561,17 +563,25 @@ pub enum BridgeDispatchResult {
 }
 
 /// Outcome returned when dispatching a `#19` Prefill `autofill_proposal` request.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum AutofillDispatchOutcome {
     /// Extension confirmed the proposal form was prefilled (`prefilled`).
     Prefilled {
         request_id: String,
         tab_url: Option<String>,
+        form_limits: Option<PrefillFormLimits>,
     },
     /// Extension filled only a subset of fields (`prefilled` with user notice).
     Partial {
         request_id: String,
         summary: String,
+        tab_url: Option<String>,
+        form_limits: Option<PrefillFormLimits>,
+    },
+    /// Extension (or read-only `auth_fetch` pre-check) detected an existing submitted bid (`#88`).
+    AlreadyBid {
+        request_id: String,
+        reason: String,
         tab_url: Option<String>,
     },
     /// Companion extension is not installed or not connected (`failed` with Copy & Open fallback).
@@ -584,7 +594,22 @@ pub enum AutofillDispatchOutcome {
         status: AutofillStatus,
         reason: String,
         tab_url: Option<String>,
+        form_limits: Option<PrefillFormLimits>,
     },
+}
+
+impl AutofillDispatchOutcome {
+    /// Returns live DOM form limits reported by the companion extension, if present (`#88`).
+    pub fn form_limits(&self) -> Option<PrefillFormLimits> {
+        match self {
+            AutofillDispatchOutcome::Prefilled { form_limits, .. }
+            | AutofillDispatchOutcome::Partial { form_limits, .. }
+            | AutofillDispatchOutcome::Rejected { form_limits, .. } => *form_limits,
+            AutofillDispatchOutcome::AlreadyBid { .. }
+            | AutofillDispatchOutcome::Disconnected { .. }
+            | AutofillDispatchOutcome::Expired { .. } => None,
+        }
+    }
 }
 
 /// Seam 4d: Companion extension prefill transport boundary for `#19` Prefill.

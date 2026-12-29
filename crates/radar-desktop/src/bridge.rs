@@ -1,6 +1,7 @@
 use crate::actions::{
     AutofillDispatchOutcome, BridgeDispatchPort, BridgeDispatchResult, PrefillTransportPort,
 };
+use crate::form_limits::PrefillFormLimitsCache;
 use crate::secrets::SecretStore;
 use chrono::Utc;
 use radar_core::{
@@ -8,7 +9,8 @@ use radar_core::{
     AuthFetchStatus, AutofillFieldResult, AutofillProposalPayload, AutofillStatus,
     BRIDGE_AUTH_TIMEOUT_SECS, BRIDGE_CLOSE_AUTH_FAILED, BRIDGE_CLOSE_DISPLACED,
     BRIDGE_KEEPALIVE_SECS, BRIDGE_PROTOCOL_VERSION, BridgeCommandKind, BridgeMessage, BridgeTarget,
-    Platform, constant_time_eq, is_allowed_auth_fetch, is_allowed_extension_origin,
+    Platform, PrefillFormLimits, constant_time_eq, is_allowed_auth_fetch,
+    is_allowed_extension_origin,
 };
 use radar_storage::DesktopStore;
 use std::collections::HashMap;
@@ -81,12 +83,13 @@ pub enum AuthFetchDispatchResult {
 }
 
 /// Outcome returned when dispatching an `autofill_proposal` command through the bridge.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum AutofillDispatchResult {
     Result {
         request_id: String,
         status: AutofillStatus,
         fields: Vec<AutofillFieldResult>,
+        form_limits: Option<PrefillFormLimits>,
         tab_url: Option<String>,
         error: Option<String>,
     },
@@ -105,6 +108,8 @@ enum PendingBridgeJob {
     },
     AutofillProposal {
         tx: oneshot::Sender<AutofillDispatchResult>,
+        platform: Platform,
+        job_key: Option<String>,
     },
 }
 
@@ -126,6 +131,7 @@ pub struct BridgeServer {
     store: DesktopStore,
     secrets: SecretStore,
     connected_notify: Arc<Notify>,
+    form_limits_cache: PrefillFormLimitsCache,
 }
 
 impl BridgeServer {
@@ -156,7 +162,13 @@ impl BridgeServer {
             store,
             secrets,
             connected_notify: Arc::new(Notify::new()),
+            form_limits_cache: PrefillFormLimitsCache::new(),
         }
+    }
+
+    /// Returns a handle to the shared live `PrefillFormLimitsCache` updated by autofill results (`#88`).
+    pub fn form_limits_cache(&self) -> PrefillFormLimitsCache {
+        self.form_limits_cache.clone()
     }
 
     /// Updates the preferred browser executable/path used when cold-launching Radar Companion (#95).
@@ -643,6 +655,19 @@ impl BridgeServer {
         request_id: &str,
         payload: AutofillProposalPayload,
     ) -> AutofillDispatchResult {
+        self.dispatch_autofill_proposal_for_job_async(request_id, payload, None)
+            .await
+    }
+
+    /// Dispatches a prefill-only `autofill_proposal` command with an optional composite `job_key`
+    /// so returned live `form_limits` are cached for both the platform and job (`#88`).
+    pub async fn dispatch_autofill_proposal_for_job_async(
+        &self,
+        request_id: &str,
+        payload: AutofillProposalPayload,
+        job_key: Option<String>,
+    ) -> AutofillDispatchResult {
+        let platform = payload.platform;
         let (outbound, rx) = {
             let mut inner = self.inner.lock().expect("bridge mutex");
             let Some(outbound) = inner.active.as_ref().map(|a| a.outbound.clone()) else {
@@ -651,7 +676,11 @@ impl BridgeServer {
             let (tx, rx) = oneshot::channel();
             inner.pending.insert(
                 request_id.to_string(),
-                PendingBridgeJob::AutofillProposal { tx },
+                PendingBridgeJob::AutofillProposal {
+                    tx,
+                    platform,
+                    job_key,
+                },
             );
             (outbound, rx)
         };
@@ -675,6 +704,7 @@ impl BridgeServer {
                 request_id: request_id.to_string(),
                 status: AutofillStatus::Unsupported,
                 fields: Vec::new(),
+                form_limits: None,
                 tab_url: None,
                 error: Some("Failed to encode autofill_proposal command".into()),
             };
@@ -1095,17 +1125,29 @@ impl BridgeServer {
                 id,
                 status,
                 fields,
+                form_limits,
                 tab_url,
                 error,
                 ..
             } => {
-                if let Some(PendingBridgeJob::AutofillProposal { tx }) =
-                    self.inner.lock().expect("bridge mutex").pending.remove(&id)
+                if let Some(PendingBridgeJob::AutofillProposal {
+                    tx,
+                    platform,
+                    job_key,
+                }) = self.inner.lock().expect("bridge mutex").pending.remove(&id)
                 {
+                    let sanitized_limits = form_limits
+                        .map(PrefillFormLimits::sanitized)
+                        .filter(|l| !l.is_empty());
+                    if let Some(limits) = sanitized_limits {
+                        self.form_limits_cache
+                            .record(platform, job_key.as_deref(), limits);
+                    }
                     let _ = tx.send(AutofillDispatchResult::Result {
                         request_id: id,
                         status,
                         fields,
+                        form_limits: sanitized_limits,
                         tab_url,
                         error,
                     });
@@ -1154,16 +1196,19 @@ pub fn map_autofill_dispatch_result(
         AutofillDispatchResult::Result {
             request_id,
             status: AutofillStatus::Applied,
+            form_limits,
             tab_url,
             ..
         } => AutofillDispatchOutcome::Prefilled {
             request_id,
             tab_url,
+            form_limits,
         },
         AutofillDispatchResult::Result {
             request_id,
             status: AutofillStatus::Partial,
             fields,
+            form_limits,
             tab_url,
             error,
         } => {
@@ -1183,8 +1228,22 @@ pub fn map_autofill_dispatch_result(
                 request_id,
                 summary,
                 tab_url,
+                form_limits,
             }
         }
+        AutofillDispatchResult::Result {
+            request_id,
+            status: AutofillStatus::AlreadyBid,
+            tab_url,
+            error,
+            ..
+        } => AutofillDispatchOutcome::AlreadyBid {
+            request_id,
+            reason: error.unwrap_or_else(|| {
+                "You have already submitted a proposal on this project.".to_string()
+            }),
+            tab_url,
+        },
         AutofillDispatchResult::Result {
             request_id,
             status: AutofillStatus::Expired,
@@ -1197,23 +1256,27 @@ pub fn map_autofill_dispatch_result(
         AutofillDispatchResult::Result {
             request_id,
             status,
+            form_limits,
             error,
             tab_url,
             ..
         } => {
             let reason = error.unwrap_or_else(|| match status {
                 AutofillStatus::LoginRequired => "Sign in to the marketplace in your browser and try again.".to_string(),
-                AutofillStatus::AlreadyBid => "You have already submitted a proposal on this project.".to_string(),
                 AutofillStatus::FormNotFound => "Could not find the proposal form on this project page.".to_string(),
                 AutofillStatus::PermissionRequired => "Grant site access for this marketplace in Radar Companion.".to_string(),
                 AutofillStatus::Unsupported => "Autofill is not supported on this page.".to_string(),
-                AutofillStatus::Applied | AutofillStatus::Partial | AutofillStatus::Expired => unreachable!(),
+                AutofillStatus::Applied
+                | AutofillStatus::Partial
+                | AutofillStatus::AlreadyBid
+                | AutofillStatus::Expired => unreachable!(),
             });
             AutofillDispatchOutcome::Rejected {
                 request_id,
                 status,
                 reason,
                 tab_url,
+                form_limits,
             }
         }
     }
@@ -1233,12 +1296,15 @@ impl PrefillTransportPort for BridgeServer {
                     status: AutofillStatus::Unsupported,
                     reason: err.to_string(),
                     tab_url: None,
+                    form_limits: None,
                 };
             }
         };
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             let server = self.clone();
             let req_id = req.request_id.clone();
+            let job_key = (!req.external_job_id.trim().is_empty())
+                .then(|| format!("{}:{}", req.platform, req.external_job_id.trim()));
             let res = run_bridge_blocking(
                 &handle,
                 async move {
@@ -1249,7 +1315,7 @@ impl PrefillTransportPort for BridgeServer {
                         return AutofillDispatchResult::Offline;
                     }
                     server
-                        .dispatch_autofill_proposal_async(&req_id, payload)
+                        .dispatch_autofill_proposal_for_job_async(&req_id, payload, job_key)
                         .await
                 },
                 AutofillDispatchResult::Offline,
@@ -1288,7 +1354,7 @@ fn fail_pending_offline(orphaned: HashMap<String, PendingBridgeJob>) {
             PendingBridgeJob::AuthFetch { tx } => {
                 let _ = tx.send(AuthFetchDispatchResult::Offline);
             }
-            PendingBridgeJob::AutofillProposal { tx } => {
+            PendingBridgeJob::AutofillProposal { tx, .. } => {
                 let _ = tx.send(AutofillDispatchResult::Offline);
             }
         }

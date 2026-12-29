@@ -486,6 +486,7 @@ fn prefill_handler_marks_read_dispatches_pricing_and_preserves_applied_and_hidde
     let transport = ScriptedTransport::new(AutofillDispatchOutcome::Prefilled {
         request_id: "ignored".into(),
         tab_url: Some("https://kafiil.com/project/26974".into()),
+        form_limits: None,
     });
     let deps = NotificationPrefillDeps {
         store: &store,
@@ -495,6 +496,9 @@ fn prefill_handler_marks_read_dispatches_pricing_and_preserves_applied_and_hidde
         clipboard: &clipboard,
         launcher: &launcher,
         bridge_enabled: true,
+        proposal_sync_trigger: None,
+        form_limits_cache: None,
+        auth_fetch: None,
     };
 
     let outcome = handle_notification_prefill(&deps, "kafiil:26974", Some("wayland-tok-1"));
@@ -536,6 +540,7 @@ fn prefill_handler_no_ops_on_missing_job_and_invalid_url() {
     let transport = ScriptedTransport::new(AutofillDispatchOutcome::Prefilled {
         request_id: "r".into(),
         tab_url: None,
+        form_limits: None,
     });
     let deps = NotificationPrefillDeps {
         store: &store,
@@ -545,6 +550,9 @@ fn prefill_handler_no_ops_on_missing_job_and_invalid_url() {
         clipboard: &clipboard,
         launcher: &launcher,
         bridge_enabled: true,
+        proposal_sync_trigger: None,
+        form_limits_cache: None,
+        auth_fetch: None,
     };
 
     assert!(matches!(
@@ -580,6 +588,7 @@ fn prefill_handler_opens_browser_silently_when_no_proposal_exists() {
     let transport = ScriptedTransport::new(AutofillDispatchOutcome::Prefilled {
         request_id: "r".into(),
         tab_url: None,
+        form_limits: None,
     });
     let job_id = insert_job(
         &store,
@@ -594,6 +603,9 @@ fn prefill_handler_opens_browser_silently_when_no_proposal_exists() {
         clipboard: &clipboard,
         launcher: &launcher,
         bridge_enabled: true,
+        proposal_sync_trigger: None,
+        form_limits_cache: None,
+        auth_fetch: None,
     };
 
     let outcome = handle_notification_prefill(&deps, "mostaql:777", Some("tok-wayland"));
@@ -648,6 +660,7 @@ fn prefill_handler_surfaces_actionable_notifications_and_fallbacks_on_bridge_fai
                 status: AutofillStatus::PermissionRequired,
                 reason: "Missing host access.".into(),
                 tab_url: Some("https://nafezly.com/project/60652".into()),
+                form_limits: None,
             },
             false,
             "site permission",
@@ -660,6 +673,7 @@ fn prefill_handler_surfaces_actionable_notifications_and_fallbacks_on_bridge_fai
                 status: AutofillStatus::Unsupported,
                 reason: "Unsupported bid form layout.".into(),
                 tab_url: None,
+                form_limits: None,
             },
             true,
             "unsupported",
@@ -695,6 +709,9 @@ fn prefill_handler_surfaces_actionable_notifications_and_fallbacks_on_bridge_fai
             clipboard: &clipboard,
             launcher: &launcher,
             bridge_enabled: true,
+            proposal_sync_trigger: None,
+            form_limits_cache: None,
+            auth_fetch: None,
         };
 
         let outcome = handle_notification_prefill(&deps, "nafezly:60652", Some("tok-fail"));
@@ -735,4 +752,167 @@ fn prefill_handler_surfaces_actionable_notifications_and_fallbacks_on_bridge_fai
             failures[0].2
         );
     }
+}
+
+struct MockPrecheckAuthFetch {
+    html: String,
+    calls: Mutex<Vec<String>>,
+}
+
+impl radar_desktop::AuthFetchPort for MockPrecheckAuthFetch {
+    fn is_connected(&self) -> bool {
+        true
+    }
+
+    fn auth_fetch<'a>(
+        &'a self,
+        request_id: &'a str,
+        _platform: Platform,
+        url: &'a str,
+    ) -> radar_desktop::AuthFetchFuture<'a> {
+        self.calls.lock().unwrap().push(url.to_string());
+        let id = request_id.to_string();
+        let body = self.html.clone();
+        let final_url = url.to_string();
+        Box::pin(async move {
+            radar_desktop::AuthFetchDispatchResult::Response {
+                request_id: id,
+                status: radar_core::AuthFetchStatus::Ok,
+                http_status: Some(200),
+                content_type: Some("text/html".into()),
+                final_url: Some(final_url),
+                body: Some(body),
+                login_detected: false,
+                challenge_detected: false,
+                retry_after_ms: None,
+                error: None,
+            }
+        })
+    }
+}
+
+#[test]
+fn prefill_handler_handles_already_bid_and_auth_fetch_precheck_cleanly() {
+    let dir = tempdir().unwrap();
+    let store = DesktopStore::open(dir.path().join("desktop.db")).unwrap();
+    let clock = FixedClock(Utc.with_ymd_and_hms(2026, 12, 25, 10, 0, 0).unwrap());
+    let sink = RecordingSink::default();
+    let clipboard = MemoryClipboard::default();
+    let launcher = RecordingUrlLauncher::default();
+    let cache = radar_desktop::PrefillFormLimitsCache::new();
+    let (sync_tx, mut sync_rx) = tokio::sync::mpsc::unbounded_channel();
+
+    store
+        .create_default_template("Default", None, "My proposal text", true)
+        .unwrap();
+    let job_id = insert_job(
+        &store,
+        1,
+        sample_job(
+            Platform::Mostaql,
+            "88001",
+            "https://mostaql.com/project/88001",
+        ),
+    );
+    assert!(!store.get_job_by_id(job_id).unwrap().unwrap().is_applied);
+
+    let transport = ScriptedTransport::new(AutofillDispatchOutcome::AlreadyBid {
+        request_id: "ab-1".into(),
+        reason: "You have already submitted a proposal on this project.".into(),
+        tab_url: Some("https://mostaql.com/project/88001".into()),
+    });
+    let deps = NotificationPrefillDeps {
+        store: &store,
+        clock: &clock,
+        sink: &sink,
+        transport: &transport,
+        clipboard: &clipboard,
+        launcher: &launcher,
+        bridge_enabled: true,
+        proposal_sync_trigger: Some(&sync_tx),
+        form_limits_cache: Some(&cache),
+        auth_fetch: None,
+    };
+
+    let outcome = handle_notification_prefill(&deps, "mostaql:88001", None);
+    assert!(matches!(
+        outcome,
+        NotificationPrefillOutcome::Dispatched {
+            outcome: AutofillDispatchOutcome::AlreadyBid { .. },
+            ..
+        }
+    ));
+    assert!(store.get_job_by_id(job_id).unwrap().unwrap().is_applied);
+    assert!(clipboard.snapshot().is_empty());
+    assert!(launcher.opened().is_empty());
+    let trigger = sync_rx
+        .try_recv()
+        .expect("expected immediate proposal sync");
+    assert!(matches!(
+        trigger,
+        radar_desktop::ProposalSyncTrigger::DelayedPlatform {
+            platform: Platform::Mostaql,
+            delay,
+        } if delay.is_zero()
+    ));
+
+    // Optional auth_fetch pre-check clamps live form limits and clears days on recurring Mostaql forms.
+    let job2_id = insert_job(
+        &store,
+        2,
+        sample_job(
+            Platform::Mostaql,
+            "88002",
+            "https://mostaql.com/project/88002",
+        ),
+    );
+    let precheck_port = MockPrecheckAuthFetch {
+        html: r#"
+        <html><body>
+          <form id="project__bid" action="https://mostaql.com/bid">
+            <input type="tel" id="bid__cost" name="cost" min="150" data-min="150" />
+            <label for="bid__period">يتجدد تلقائيا كل</label>
+            <input type="text" id="bid__period" value="شهر" readonly="" />
+            <textarea id="bid__details" name="details"></textarea>
+          </form>
+        </body></html>"#
+            .into(),
+        calls: Mutex::new(Vec::new()),
+    };
+    let transport_ok = ScriptedTransport::new(AutofillDispatchOutcome::Prefilled {
+        request_id: "ok-2".into(),
+        tab_url: Some("https://mostaql.com/project/88002".into()),
+        form_limits: None,
+    });
+    let deps2 = NotificationPrefillDeps {
+        store: &store,
+        clock: &clock,
+        sink: &sink,
+        transport: &transport_ok,
+        clipboard: &clipboard,
+        launcher: &launcher,
+        bridge_enabled: true,
+        proposal_sync_trigger: Some(&sync_tx),
+        form_limits_cache: Some(&cache),
+        auth_fetch: Some(&precheck_port),
+    };
+    let outcome2 = handle_notification_prefill(&deps2, "mostaql:88002", None);
+    assert!(matches!(
+        outcome2,
+        NotificationPrefillOutcome::Dispatched {
+            job_id: jid,
+            outcome: AutofillDispatchOutcome::Prefilled { .. },
+            ..
+        } if jid == job2_id
+    ));
+    let calls = transport_ok.calls.lock().unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].amount, Some(150.0));
+    assert_eq!(calls[0].delivery_days, None);
+    assert_eq!(
+        cache
+            .resolve(Platform::Mostaql, Some("mostaql:88002"))
+            .bid_min,
+        Some(150.0)
+    );
 }

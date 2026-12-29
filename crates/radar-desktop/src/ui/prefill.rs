@@ -1,4 +1,5 @@
 use crate::actions::{AutofillDispatchOutcome, BridgeDispatchResult};
+use crate::form_limits::{apply_precheck_to_prefill_request, run_precheck_blocking};
 use crate::ui::state::{AppState, SettingsTab, ToastItem};
 use crate::ui::theme::{
     SplitButtonPalette, apply_split_segment_skin, split_button_shell, split_menu_item,
@@ -57,6 +58,9 @@ pub struct PrefillOverwriteDialog {
 /// Background completion event delivered from the `#14` bridge transport.
 pub(crate) struct PrefillAsyncResult {
     pub request_id: String,
+    pub job_id: Option<i64>,
+    pub platform: Platform,
+    pub external_job_id: String,
     pub job_url: String,
     pub proposal_text: String,
     pub draft_id: Option<i64>,
@@ -825,8 +829,19 @@ impl AppState {
         compute_observed_platform_price_stats(job, &samples, MIN_OBSERVED_PRICE_SAMPLES)
     }
 
+    /// Resolves live-observed or baseline `PrefillFormLimits` for a job (`#88`).
+    pub fn form_limits_for_job(&self, job: &ScrapedJob) -> PrefillFormLimits {
+        self.form_limits_cache.resolve_for_job(job)
+    }
+
+    /// Resolves live-observed or baseline `PrefillFormLimits` for a platform (`#88`).
+    pub fn form_limits_for_platform(&self, platform: Platform) -> PrefillFormLimits {
+        self.form_limits_cache.resolve_for_platform(platform)
+    }
+
     /// Computes the structured prefill estimate for `job` incorporating any persisted per-job AI
-    /// estimate (`job_estimates`) and local historical duration medians (`#62`).
+    /// estimate (`job_estimates`), local historical duration medians (`#62`), and cached live
+    /// `PrefillFormLimits` (`#88`).
     pub fn compute_prefill_estimate_for_job(
         &self,
         job: &ScrapedJob,
@@ -836,7 +851,7 @@ impl AppState {
         let saved_ai = self.job_estimates.get(&job_id);
         let input = DeliveryEstimateInput {
             pricing: self.prefill_settings,
-            form_limits: PrefillFormLimits::default(),
+            form_limits: self.form_limits_for_job(job),
             historical_stats: historical_stats.as_ref(),
             saved_ai_estimate: saved_ai,
         };
@@ -850,7 +865,7 @@ impl AppState {
         let historical_stats = self.historical_duration_stats_for_job(job);
         let input = DeliveryEstimateInput {
             pricing: self.prefill_settings,
-            form_limits: PrefillFormLimits::default(),
+            form_limits: self.form_limits_for_job(job),
             historical_stats: historical_stats.as_ref(),
             saved_ai_estimate: None,
         };
@@ -924,7 +939,7 @@ impl AppState {
         };
         let historical_stats = self.historical_duration_stats_for_job(&job.job);
         let observed_prices = self.observed_platform_price_stats_for_job(&job.job);
-        let form_limits = PrefillFormLimits::default();
+        let form_limits = self.form_limits_for_job(&job.job);
         let now = self
             .engine
             .as_ref()
@@ -1152,10 +1167,11 @@ impl AppState {
                     if let Some(comp) = self.composer.as_mut()
                         && comp.job_id == job_id
                     {
+                        let form_limits = self.form_limits_cache.resolve_for_job(&job.job);
                         if let Some(ai_bid) = est.computed_bid_usd(
                             self.prefill_settings.price_position_pct,
                             job.job.platform,
-                            PrefillFormLimits::default(),
+                            form_limits,
                         ) {
                             comp.bid_input = TextEdit::new(ai_bid.to_string());
                             comp.formula_bid_hint = est
@@ -1266,7 +1282,7 @@ impl AppState {
         let saved_ai_estimate = self.job_estimates.get(&job.id);
         let estimate_input = DeliveryEstimateInput {
             pricing: self.prefill_settings,
-            form_limits: PrefillFormLimits::default(),
+            form_limits: self.form_limits_for_job(&job.job),
             historical_stats: historical_stats.as_ref(),
             saved_ai_estimate,
         };
@@ -1389,21 +1405,34 @@ impl AppState {
         } else {
             "Waiting for Radar Companion…"
         };
-        self.dispatch_prefill_request(req, None, false, pending_toast);
+        self.dispatch_prefill_request(req, Some(job.id), None, false, pending_toast);
     }
 
     /// Single shared `#14`/`#19` prefill dispatch helper reused by `#19` template Prefill,
     /// `#23` Drafts handoff, and the unified Propose modal.
+    ///
+    /// When the companion extension's `auth_fetch` port is connected, performs an optional
+    /// read-only pre-check on the authenticated project page to detect `already_bid` and
+    /// live form limits before launching Autofill (`#88`).
     pub(crate) fn dispatch_prefill_request(
         &mut self,
         req: PrefillRequest,
+        job_id: Option<i64>,
         draft_id: Option<i64>,
         preserve_draft_on_failure: bool,
         pending_toast: &str,
     ) {
+        let platform = req
+            .platform
+            .parse::<Platform>()
+            .unwrap_or(Platform::Mostaql);
+        let external_job_id = req.external_job_id.clone();
         if self.bridge_server.is_some() && !self.ai_settings.bridge_enabled {
             self.handle_prefill_outcome(
                 &req.request_id,
+                job_id,
+                platform,
+                &external_job_id,
                 &req.job_url,
                 &req.proposal_text,
                 AutofillDispatchOutcome::Disconnected {
@@ -1418,6 +1447,9 @@ impl AppState {
         let Some(transport) = self.prefill_transport.clone() else {
             self.handle_prefill_outcome(
                 &req.request_id,
+                job_id,
+                platform,
+                &external_job_id,
                 &req.job_url,
                 &req.proposal_text,
                 AutofillDispatchOutcome::Disconnected {
@@ -1430,6 +1462,36 @@ impl AppState {
             return;
         };
 
+        let auth_fetch = self.auth_fetch_port.clone();
+        let limits_cache = self.form_limits_cache.clone();
+
+        let execute_with_precheck = move |mut req: PrefillRequest| -> AutofillDispatchOutcome {
+            let job_key = (!req.external_job_id.trim().is_empty())
+                .then(|| format!("{}:{}", platform.as_str(), req.external_job_id.trim()));
+            if let Some(port) = auth_fetch.as_deref()
+                && port.is_connected()
+                && let Some(precheck) = run_precheck_blocking(port, platform, &req.job_url)
+            {
+                if !precheck.form_limits.is_empty() {
+                    limits_cache.record(platform, job_key.as_deref(), precheck.form_limits);
+                }
+                if precheck.already_bid {
+                    return AutofillDispatchOutcome::AlreadyBid {
+                        request_id: req.request_id.clone(),
+                        reason: "You have already submitted a proposal on this project."
+                            .to_string(),
+                        tab_url: None,
+                    };
+                }
+                apply_precheck_to_prefill_request(&mut req, platform, &precheck);
+            }
+            let outcome = transport.dispatch_autofill(&req);
+            if let Some(limits) = outcome.form_limits() {
+                limits_cache.record(platform, job_key.as_deref(), limits);
+            }
+            outcome
+        };
+
         if let Some(handle) = self.tokio_handle.clone() {
             let slot = self.prefill_async_results.clone();
             let engine_opt = self.engine.clone();
@@ -1438,10 +1500,13 @@ impl AppState {
             let req_id = req.request_id.clone();
             self.push_toast(pending_toast, None);
             handle.spawn_blocking(move || {
-                let outcome = transport.dispatch_autofill(&req);
+                let outcome = execute_with_precheck(req);
                 if let Ok(mut q) = slot.lock() {
                     q.push(PrefillAsyncResult {
                         request_id: req_id,
+                        job_id,
+                        platform,
+                        external_job_id,
                         job_url,
                         proposal_text,
                         draft_id,
@@ -1454,11 +1519,17 @@ impl AppState {
                 }
             });
         } else {
-            let outcome = transport.dispatch_autofill(&req);
+            let job_url = req.job_url.clone();
+            let proposal_text = req.proposal_text.clone();
+            let req_id = req.request_id.clone();
+            let outcome = execute_with_precheck(req);
             self.handle_prefill_outcome(
-                &req.request_id,
-                &req.job_url,
-                &req.proposal_text,
+                &req_id,
+                job_id,
+                platform,
+                &external_job_id,
+                &job_url,
+                &proposal_text,
                 outcome,
                 draft_id,
                 preserve_draft_on_failure,
@@ -1479,6 +1550,9 @@ impl AppState {
         for item in batch {
             self.handle_prefill_outcome(
                 &item.request_id,
+                item.job_id,
+                item.platform,
+                &item.external_job_id,
                 &item.job_url,
                 &item.proposal_text,
                 item.outcome,
@@ -1490,17 +1564,28 @@ impl AppState {
     }
 
     /// Applies an extension callback/dispatch outcome, honoring terminal-state protection
-    /// (`WHERE request_id = ? AND status = 'queued'`) and preserving saved drafts on failure.
+    /// (`WHERE request_id = ? AND status = 'queued'`), preserving saved drafts on failure,
+    /// caching observed live form limits, and handling `AlreadyBid` cleanly (`#88`).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn handle_prefill_outcome(
         &mut self,
         request_id: &str,
+        job_id: Option<i64>,
+        platform: Platform,
+        external_job_id: &str,
         job_url: &str,
         proposal_text: &str,
         outcome: AutofillDispatchOutcome,
         draft_id: Option<i64>,
         preserve_draft_on_failure: bool,
     ) {
+        if let Some(limits) = outcome.form_limits() {
+            let job_key = (!external_job_id.trim().is_empty())
+                .then(|| format!("{}:{}", platform.as_str(), external_job_id.trim()));
+            self.form_limits_cache
+                .record(platform, job_key.as_deref(), limits);
+        }
+
         let now = self
             .engine
             .as_ref()
@@ -1510,10 +1595,12 @@ impl AppState {
             &outcome,
             AutofillDispatchOutcome::Prefilled { .. } | AutofillDispatchOutcome::Partial { .. }
         );
+        let is_already_bid = matches!(&outcome, AutofillDispatchOutcome::AlreadyBid { .. });
         let (target_status, err_reason) = match &outcome {
             AutofillDispatchOutcome::Prefilled { .. } | AutofillDispatchOutcome::Partial { .. } => {
                 (DraftStatus::Prefilled, None)
             }
+            AutofillDispatchOutcome::AlreadyBid { .. } => (DraftStatus::Draft, None),
             AutofillDispatchOutcome::Disconnected { reason, .. } => {
                 (DraftStatus::Failed, Some(reason.as_str()))
             }
@@ -1525,9 +1612,18 @@ impl AppState {
             }
         };
 
+        let matched_draft_meta = draft_id
+            .and_then(|did| self.all_drafts.iter().find(|d| d.id == did))
+            .or_else(|| {
+                self.all_drafts
+                    .iter()
+                    .find(|d| d.request_id.as_deref() == Some(request_id))
+            })
+            .map(|d| (d.job_id, d.platform));
+
         let applied = if preserve_draft_on_failure {
-            // Keep saved drafts in `Draft` status on prefill failure so Retry / re-Prefill works
-            // with zero extra LLM calls.
+            // Keep saved drafts in `Draft` status on prefill failure or `AlreadyBid` so saved work
+            // is never marked `Failed`.
             let next_status = if is_success {
                 DraftStatus::Prefilled
             } else {
@@ -1538,7 +1634,11 @@ impl AppState {
                 if let Some(d) = self.all_drafts.iter_mut().find(|d| d.id == did) {
                     d.status = next_status;
                     d.request_id = Some(request_id.to_string());
-                    d.error_reason = err_reason.map(ToOwned::to_owned);
+                    d.error_reason = if is_already_bid {
+                        None
+                    } else {
+                        err_reason.map(ToOwned::to_owned)
+                    };
                     d.updated_at = now;
                     updated = Some(d.clone());
                 }
@@ -1578,9 +1678,27 @@ impl AppState {
             return;
         }
 
-        // After a successful prefill, schedule an automatic follow-up proposal sync for that
-        // platform so submitted bids are detected automatically without clicking "Sync now".
-        if self.ai_settings.bridge_enabled
+        let target_platform = matched_draft_meta.map(|(_, p)| p).unwrap_or(platform);
+        let target_job_id = job_id.or_else(|| matched_draft_meta.and_then(|(jid, _)| jid));
+
+        if is_already_bid {
+            if let Some(jid) = target_job_id {
+                if let Some(j) = self.jobs.iter_mut().find(|j| j.id == jid) {
+                    j.is_applied = true;
+                }
+                if let Some(engine) = &self.engine {
+                    let _ = engine.store.set_job_applied(jid, true);
+                }
+            }
+            if self.ai_settings.bridge_enabled
+                && let Some(tx) = &self.proposal_sync_trigger
+            {
+                let _ = tx.send(crate::proposal_sync::ProposalSyncTrigger::DelayedPlatform {
+                    platform: target_platform,
+                    delay: std::time::Duration::ZERO,
+                });
+            }
+        } else if self.ai_settings.bridge_enabled
             && self.ai_settings.proposal_auto_sync_enabled
             && matches!(
                 outcome,
@@ -1588,20 +1706,13 @@ impl AppState {
             )
             && let Some(tx) = &self.proposal_sync_trigger
         {
-            let target_platform = self
-                .all_drafts
-                .iter()
-                .find(|d| d.request_id.as_deref() == Some(request_id))
-                .map(|d| d.platform);
-            if let Some(platform) = target_platform {
-                let delay_secs = radar_core::clamp_proposal_post_prefill_delay_secs(
-                    self.ai_settings.proposal_post_prefill_delay_secs,
-                );
-                let _ = tx.send(crate::proposal_sync::ProposalSyncTrigger::DelayedPlatform {
-                    platform,
-                    delay: std::time::Duration::from_secs(u64::from(delay_secs)),
-                });
-            }
+            let delay_secs = radar_core::clamp_proposal_post_prefill_delay_secs(
+                self.ai_settings.proposal_post_prefill_delay_secs,
+            );
+            let _ = tx.send(crate::proposal_sync::ProposalSyncTrigger::DelayedPlatform {
+                platform: target_platform,
+                delay: std::time::Duration::from_secs(u64::from(delay_secs)),
+            });
         }
 
         match outcome {
@@ -1610,6 +1721,9 @@ impl AppState {
             }
             AutofillDispatchOutcome::Partial { summary, .. } => {
                 self.push_toast(format!("Prefilled with warnings: {summary}"), None);
+            }
+            AutofillDispatchOutcome::AlreadyBid { reason, .. } => {
+                self.push_toast(reason, None);
             }
             AutofillDispatchOutcome::Disconnected { reason, .. } => {
                 self.push_toast_item(ToastItem {

@@ -241,6 +241,7 @@ pub(crate) fn bid_defaults_section(s: &AppState, k: &Kit) -> El {
     let live_example = format_pricing_example(
         &s.prefill_price_pct_input.text,
         &s.prefill_extra_days_input.text,
+        s.form_limits_for_platform(Platform::Mostaql),
     );
 
     let pricing_card = group_card(
@@ -489,7 +490,7 @@ fn parse_clamped_pricing_inputs(
     })
 }
 
-fn format_pricing_example(pct_raw: &str, days_raw: &str) -> String {
+fn format_pricing_example(pct_raw: &str, days_raw: &str, form_limits: PrefillFormLimits) -> String {
     let Ok(cfg) = parse_clamped_pricing_inputs(pct_raw, days_raw) else {
         return "Enter whole numbers to preview the computed bid and delivery days.".to_string();
     };
@@ -527,7 +528,7 @@ fn format_pricing_example(pct_raw: &str, days_raw: &str) -> String {
         posted_raw: None,
         scraped_at: chrono::DateTime::UNIX_EPOCH,
     });
-    let nums = compute_prefill_numbers(sample, cfg, PrefillFormLimits::default());
+    let nums = compute_prefill_numbers(sample, cfg, form_limits);
     let bid_str = nums
         .bid_usd
         .map(|b| format!("${b}"))

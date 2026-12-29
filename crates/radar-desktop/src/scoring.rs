@@ -1,6 +1,7 @@
 use crate::actions::{AutofillDispatchOutcome, PrefillTransportPort};
 use crate::bridge::{AuthFetchDispatchResult, BridgeServer};
-use crate::proposal_sync::AuthFetchPort;
+use crate::form_limits::PrefillFormLimitsCache;
+use crate::proposal_sync::{AuthFetchPort, ProposalSyncTrigger};
 use chrono::{DateTime, Duration, Utc};
 use radar_core::{
     AccountReadback, ApplyAuditEntry, ApplyDecisionKind, ApplyDecisionRecord, ApplyPolicy,
@@ -1018,7 +1019,11 @@ async fn draft_proposal_for_job_inner(
     let linter_flag_strings: Vec<String> =
         lint_flags.iter().map(|f| f.as_str().to_string()).collect();
 
-    let computed = compute_prefill_numbers(&job.job, prefill_cfg, PrefillFormLimits::default());
+    let computed = compute_prefill_numbers(
+        &job.job,
+        prefill_cfg,
+        PrefillFormLimits::baseline_for_platform(job.job.platform),
+    );
     let suggested_bid = decision
         .and_then(|d| d.suggested_bid)
         .or_else(|| computed.bid_usd.map(|v| v as f64));
@@ -1112,6 +1117,25 @@ pub fn handoff_draft_to_prefill(
     draft: &ProposalDraft,
     pricing: PrefillPricingConfig,
 ) -> Result<AutofillDispatchOutcome, String> {
+    handoff_draft_to_prefill_with_context(
+        store, clock, bridge, sink, job, draft, pricing, None, None,
+    )
+}
+
+/// Extended version of [`handoff_draft_to_prefill`] accepting optional live `PrefillFormLimitsCache`
+/// and immediate [`ProposalSyncTrigger`] channel for `#88` `AlreadyBid` handling.
+#[allow(clippy::too_many_arguments)]
+pub fn handoff_draft_to_prefill_with_context(
+    store: &DesktopStore,
+    clock: &dyn Clock,
+    bridge: &dyn SubmissionBridge,
+    sink: &dyn NotificationTraySink,
+    job: &DesktopJob,
+    draft: &ProposalDraft,
+    pricing: PrefillPricingConfig,
+    form_limits_cache: Option<&PrefillFormLimitsCache>,
+    proposal_sync_trigger: Option<&tokio::sync::mpsc::UnboundedSender<ProposalSyncTrigger>>,
+) -> Result<AutofillDispatchOutcome, String> {
     let now = truncate_utc_secs(clock.now_utc());
     let profile = store.get_freelancer_profile().map_err(|e| e.to_string())?;
     let policy = store.get_apply_policy().map_err(|e| e.to_string())?;
@@ -1149,12 +1173,15 @@ pub fn handoff_draft_to_prefill(
         }
     }
 
+    let form_limits = form_limits_cache
+        .map(|cache| cache.resolve_for_job(&job.job))
+        .unwrap_or_else(|| PrefillFormLimits::baseline_for_platform(job.job.platform));
     let request_id = generate_uuid_v4();
     let mut req = PrefillRequest::build(
         &job.job,
         &draft.draft_text,
         pricing,
-        PrefillFormLimits::default(),
+        form_limits,
         now,
         request_id.clone(),
     )
@@ -1170,7 +1197,13 @@ pub fn handoff_draft_to_prefill(
 
     let outcome = bridge.prefill_draft(&req);
 
-    // Inspect outcome for fail-fast pause triggers (auth/WAF/timeout).
+    if let Some(limits) = outcome.form_limits()
+        && let Some(cache) = form_limits_cache
+    {
+        cache.record_for_job(&job.job, limits);
+    }
+
+    // Inspect outcome for fail-fast pause triggers (auth/WAF/timeout). Never pause on AlreadyBid.
     let pause_trigger = match &outcome {
         AutofillDispatchOutcome::Expired { reason, .. } => Some(PauseTrigger::BridgeTimeout {
             detail: reason.clone(),
@@ -1185,21 +1218,38 @@ pub fn handoff_draft_to_prefill(
     updated_draft.request_id = Some(request_id);
     updated_draft.expires_at = Some(now + Duration::seconds(PREFILL_TTL_SECS));
     updated_draft.updated_at = now;
-    match &outcome {
+    let action_taken = match &outcome {
         AutofillDispatchOutcome::Prefilled { .. } | AutofillDispatchOutcome::Partial { .. } => {
             updated_draft.status = DraftStatus::Prefilled;
             updated_draft.error_reason = None;
+            updated_draft.status.as_str().to_string()
+        }
+        AutofillDispatchOutcome::AlreadyBid { .. } => {
+            let _ = store.set_job_applied(job.id, true);
+            if let Some(tx) = proposal_sync_trigger {
+                let _ = tx.send(ProposalSyncTrigger::DelayedPlatform {
+                    platform: job.job.platform,
+                    delay: std::time::Duration::ZERO,
+                });
+            }
+            if updated_draft.status == DraftStatus::Queued {
+                updated_draft.status = DraftStatus::Draft;
+            }
+            updated_draft.error_reason = None;
+            "already_bid".to_string()
         }
         AutofillDispatchOutcome::Expired { reason, .. } => {
             updated_draft.status = DraftStatus::Expired;
             updated_draft.error_reason = Some(reason.clone());
+            updated_draft.status.as_str().to_string()
         }
         AutofillDispatchOutcome::Disconnected { reason, .. }
         | AutofillDispatchOutcome::Rejected { reason, .. } => {
             updated_draft.status = DraftStatus::Failed;
             updated_draft.error_reason = Some(reason.clone());
+            updated_draft.status.as_str().to_string()
         }
-    }
+    };
     let _ = store.update_draft(&updated_draft);
 
     let _ = store.append_apply_audit_log(&ApplyAuditEntry {
@@ -1218,7 +1268,7 @@ pub fn handoff_draft_to_prefill(
         system_prompt_id: draft.system_prompt_id,
         style_example_ids: draft.style_example_ids.clone(),
         linter_flags: draft.linter_flags.clone(),
-        action_taken: updated_draft.status.as_str().to_string(),
+        action_taken,
         credit_balance_before: credit_before,
         credit_balance_after: credit_before,
         error_code: pause_trigger.as_ref().map(|t| t.code().to_string()),

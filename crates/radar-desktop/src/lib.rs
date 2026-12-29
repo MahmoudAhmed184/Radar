@@ -3,6 +3,7 @@ pub mod autostart;
 pub mod bridge;
 pub mod desktop_sink;
 pub mod engine;
+pub mod form_limits;
 pub mod notification_prefill;
 pub mod power;
 pub mod profile_detect;
@@ -38,6 +39,10 @@ pub use engine::{
     PlatformSyncOutcome, ServerConnectionState, desired_server_platform_enabled,
     resolve_detail_refresh_route,
 };
+pub use form_limits::{
+    PrefillFormLimitsCache, apply_precheck_to_prefill_request,
+    precheck_prefill_page_via_auth_fetch, run_precheck_blocking,
+};
 pub use notification_prefill::{
     NotificationClickRoute, NotificationPrefillDeps, NotificationPrefillOutcome,
     classify_notification_click, classify_notification_click_with_action,
@@ -59,7 +64,7 @@ pub use recovery::{StartupDbOutcome, open_or_quarantine_store};
 pub use scoring::{
     EvaluateJobOutcome, SubmissionBridge, apply_account_readback, draft_proposal_for_job,
     evaluate_and_draft_job, evaluate_job_static, evaluate_job_static_with_context,
-    handoff_draft_to_prefill, trigger_fail_fast_pause,
+    handoff_draft_to_prefill, handoff_draft_to_prefill_with_context, trigger_fail_fast_pause,
 };
 pub use secrets::{
     BRIDGE_TOKEN_SLOT, GEMINI_API_KEY_SLOT, PROXY_CREDENTIALS_SLOT, SecretStore,
