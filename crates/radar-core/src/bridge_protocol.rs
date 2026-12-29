@@ -19,7 +19,7 @@ pub const AUTOFILL_TTL_MS: u64 = 5 * 60 * 1000;
 pub fn auth_fetch_allowed_prefixes(platform: Platform) -> &'static [&'static str] {
     match platform {
         Platform::Mostaql => &["/", "/dashboard/bids", "/project/", "/projects", "/u/"],
-        Platform::Khamsat => &["/user/", "/requests"],
+        Platform::Khamsat => &["/user/", "/requests", "/notifications"],
         Platform::Nafezly => &["/", "/project/", "/projects", "/u/", "/my/", "/deals/"],
         Platform::Kafiil => &["/u/", "/user/", "/project/", "/projects"],
     }
@@ -408,6 +408,12 @@ mod tests {
                 true,
             ),
             (
+                Platform::Khamsat,
+                "https://khamsat.com/notifications",
+                "GET",
+                true,
+            ),
+            (
                 Platform::Nafezly,
                 "https://nafezly.com/projects",
                 "GET",
@@ -462,6 +468,12 @@ mod tests {
             (
                 Platform::Khamsat,
                 "https://khamsat.com/requests-evil",
+                "GET",
+                false,
+            ),
+            (
+                Platform::Khamsat,
+                "https://khamsat.com/notifications-evil",
                 "GET",
                 false,
             ),

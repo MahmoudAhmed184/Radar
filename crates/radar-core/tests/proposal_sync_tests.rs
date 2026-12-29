@@ -570,3 +570,255 @@ fn derives_unambiguous_outcomes_and_detects_text_language() {
         PersonaLanguage::En
     );
 }
+
+#[test]
+fn parses_signed_in_usernames_across_all_four_platforms() {
+    use radar_core::{
+        parse_kafiil_logged_in_username, parse_logged_in_username,
+        parse_mostaql_logged_in_username, parse_nafezly_logged_in_username,
+    };
+
+    let ms_dash = read_fixture("mostaql/dashboard.html");
+    let kh_prof = read_fixture("khamsat/own_profile.html");
+    let nf_dash = read_fixture("nafezly/dashboard.html");
+    let kf_dash = read_fixture("kafiil/dashboard.html");
+
+    assert_eq!(
+        parse_mostaql_logged_in_username(&ms_dash).as_deref(),
+        Some("sample_user")
+    );
+    assert_eq!(
+        parse_logged_in_username(Platform::Mostaql, &ms_dash).as_deref(),
+        Some("sample_user")
+    );
+    assert_eq!(
+        parse_khamsat_logged_in_username(&kh_prof).as_deref(),
+        Some("sample_user")
+    );
+    assert_eq!(
+        parse_nafezly_logged_in_username(&nf_dash).as_deref(),
+        Some("sample_user")
+    );
+    assert_eq!(
+        parse_kafiil_logged_in_username(&kf_dash).as_deref(),
+        Some("sample_user")
+    );
+
+    // Signed-out pages and Nafezly notification links must return None.
+    assert_eq!(
+        parse_mostaql_logged_in_username("<html><body>Guest</body></html>"),
+        None
+    );
+    assert_eq!(
+        parse_khamsat_logged_in_username("<html><body>Guest</body></html>"),
+        None
+    );
+    assert_eq!(
+        parse_nafezly_logged_in_username(
+            r#"<a class="cairo" href="https://nafezly.com/u/other_user">إشعار من مستخدم آخر</a>"#
+        ),
+        None
+    );
+    assert_eq!(
+        parse_kafiil_logged_in_username("<html><body>Guest</body></html>"),
+        None
+    );
+}
+
+#[test]
+fn parses_own_freelancer_profiles_services_and_portfolios() {
+    use radar_core::{
+        detect_languages_from_text, merge_detected_account_defaults, parse_kafiil_own_portfolios,
+        parse_kafiil_own_profile, parse_khamsat_own_profile, parse_khamsat_own_services,
+        parse_mostaql_own_portfolio, parse_mostaql_own_profile, parse_nafezly_own_portfolio,
+        parse_nafezly_own_profile,
+    };
+
+    let mut ms =
+        parse_mostaql_own_profile(&read_fixture("mostaql/own_profile.html"), "sample_user");
+    ms.portfolio_items = parse_mostaql_own_portfolio(&read_fixture("mostaql/own_portfolio.html"));
+    assert_eq!(
+        ms.specialization.as_deref(),
+        Some("برمجة، تطوير المواقع والتطبيقات")
+    );
+    assert_eq!(ms.job_title.as_deref(), Some("مهندس برمجيات"));
+    assert!(ms.bio.as_deref().is_some_and(|b| b.contains("Full Stack")));
+    assert_eq!(ms.skills.len(), 6);
+    assert_eq!(ms.languages, vec!["ar".to_string()]);
+    assert_eq!(ms.portfolio_items.len(), 3);
+
+    let mut kh =
+        parse_khamsat_own_profile(&read_fixture("khamsat/own_profile.html"), "sample_user");
+    let (cats, svcs) = parse_khamsat_own_services(&read_fixture("khamsat/own_services.html"));
+    kh.khamsat_categories = cats;
+    kh.portfolio_items = svcs;
+    assert_eq!(kh.job_title.as_deref(), Some("مهندس برمجيات"));
+    assert_eq!(
+        kh.khamsat_categories,
+        vec![
+            "برمجة وتطوير".to_string(),
+            "ذكاء اصطناعي وتعلم الآلة".to_string()
+        ]
+    );
+    assert_eq!(kh.portfolio_items.len(), 2);
+
+    // Fallback slug mapping works even when #categories-menu is stripped.
+    let (fallback_cats, _) = parse_khamsat_own_services(
+        r#"<section id="services"><ul class="service-grid"><li class="service-card"><h3 class="service-card-title"><a href="/designing/social-media-design/123-logo">Design</a></h3></li></ul></section>"#,
+    );
+    assert_eq!(fallback_cats, vec!["تصميم".to_string()]);
+
+    let mut nf =
+        parse_nafezly_own_profile(&read_fixture("nafezly/own_profile.html"), "sample_user");
+    let (nf_spec, nf_port) =
+        parse_nafezly_own_portfolio(&read_fixture("nafezly/own_portfolio.html"));
+    nf.specialization = nf_spec;
+    nf.portfolio_items = nf_port;
+    assert_eq!(nf.job_title.as_deref(), Some("مهندس برمجيات"));
+    // Ensures .bio-old is read once and hidden .bio-new textarea is ignored.
+    assert_eq!(nf.bio.as_deref().unwrap().matches("Full Stack").count(), 1);
+    assert_eq!(nf.skills.len(), 6);
+    assert_eq!(
+        nf.specialization.as_deref(),
+        Some("برمجة، تطوير المواقع والتطبيقات")
+    );
+    // Header notification duplicate is excluded; only #main-content items are extracted.
+    assert_eq!(nf.portfolio_items.len(), 2);
+    assert!(
+        nf.portfolio_items
+            .iter()
+            .all(|i| !i.title.contains("تم قبول عرض العمل"))
+    );
+
+    let mut kf = parse_kafiil_own_profile(&read_fixture("kafiil/own_profile.html"), "sample_user");
+    kf.portfolio_items = parse_kafiil_own_portfolios(&read_fixture("kafiil/own_portfolios.html"));
+    assert_eq!(
+        kf.specialization.as_deref(),
+        Some("برمجة, تطوير المواقع و التطبيقات")
+    );
+    assert_eq!(kf.job_title.as_deref(), Some("مهندس برمجيات"));
+    // Prefers full main-column bio over truncated sidebar summary (`....`).
+    assert!(
+        kf.bio
+            .as_deref()
+            .is_some_and(|b| !b.contains("....") && b.contains("واضحة البنية"))
+    );
+    assert_eq!(kf.skills.len(), 8);
+    assert_eq!(kf.portfolio_items.len(), 2);
+
+    // Language detection avoids false positive English from isolated tech names.
+    assert_eq!(
+        detect_languages_from_text("أعمل بـ React وTypeScript وMySQL وSQLite"),
+        vec!["ar".to_string()]
+    );
+    assert_eq!(
+        detect_languages_from_text(
+            "Experienced software engineer building reliable systems for web teams."
+        ),
+        vec!["en".to_string()]
+    );
+    assert_eq!(
+        detect_languages_from_text("مطور برمجيات أتحدث English بطلاقة"),
+        vec!["ar".to_string(), "en".to_string()]
+    );
+
+    let merged = merge_detected_account_defaults(vec![ms, kh, nf, kf], Vec::new());
+    assert_eq!(merged.handles.len(), 4);
+    // Case-insensitive dedup keeps MySQL once.
+    assert_eq!(
+        merged
+            .target_skills
+            .iter()
+            .filter(|s| s.eq_ignore_ascii_case("mysql"))
+            .count(),
+        1
+    );
+    assert_eq!(merged.preferred_languages, vec!["ar".to_string()]);
+    assert!(merged.bio_seed.is_some());
+    assert!(
+        merged
+            .portfolio_seed
+            .as_deref()
+            .is_some_and(|s| s.chars().count() <= 3000)
+    );
+}
+
+#[test]
+fn parses_unused_sync_route_fixtures_and_khamsat_notification_links() {
+    use radar_core::{
+        parse_khamsat_notification_request_urls, parse_nafezly_dashboard_active_service_deals,
+        parse_nafezly_deals_page,
+    };
+
+    let proc_json =
+        parse_mostaql_bids_page(&read_fixture("mostaql/dashboard_bids_processing.json"))
+            .expect("processing json parses");
+    assert_eq!(proc_json.total_count, Some(0));
+    assert_eq!(proc_json.raw_collection_len, 0);
+
+    let proc_html =
+        parse_mostaql_bids_page(&read_fixture("mostaql/dashboard_bids_processing.html"))
+            .expect("processing html parses");
+    assert_eq!(proc_html.raw_collection_len, 0);
+    assert_eq!(proc_html.has_next_page_hint, Some(false));
+
+    let nf_dash = read_fixture("nafezly/dashboard.html");
+    assert_eq!(
+        parse_nafezly_dashboard_active_service_deals(&nf_dash),
+        Some(0)
+    );
+    assert_eq!(
+        parse_nafezly_dashboard_active_service_deals(
+            r#"<a href="https://nafezly.com/deals/list?self=1&type=service&status=pending">تحت التنفيذ 3</a>"#
+        ),
+        Some(3)
+    );
+
+    let empty_deals = parse_nafezly_deals_page(&read_fixture("nafezly/deals_list.html"))
+        .expect("empty deals parses");
+    assert!(empty_deals.proposals.is_empty());
+    assert_eq!(empty_deals.active_deals_count, 0);
+
+    let populated_deals = parse_nafezly_deals_page(
+        r#"
+        <main id="main-content">
+          <div class="card" data-offer-id="8801">
+            <a href="https://nafezly.com/project/7701-api">API Project</a>
+            <span class="badge">تحت التنفيذ</span>
+            <span>$250</span>
+            <span>مدة التنفيذ 5 أيام</span>
+          </div>
+          <div class="card">
+            <a href="https://nafezly.com/deals/list?self=0&type=project">مشاريعي</a>
+            <a href="https://nafezly.com/project/7702-buyer">My buyer project</a>
+            <span class="badge">تحت التنفيذ</span>
+          </div>
+        </main>
+        "#,
+    )
+    .expect("populated deals parses");
+    assert_eq!(populated_deals.proposals.len(), 1);
+    assert_eq!(populated_deals.active_deals_count, 1);
+    assert_eq!(
+        populated_deals.proposals[0].external_job_id.as_deref(),
+        Some("7701")
+    );
+
+    assert!(
+        parse_khamsat_notification_request_urls(&read_fixture("khamsat/notifications.html"))
+            .is_empty()
+    );
+    let discovered = parse_khamsat_notification_request_urls(
+        r#"
+        <ul id="notifications">
+          <li class="notif-row"><a href="/requests/612776-logo-design">Logo</a></li>
+          <li class="notif-row"><a href="https://khamsat.com/requests/612776-logo-design">Dup</a></li>
+          <li class="notif-row"><a href="https://khamsat.com/requests/612777-rust-bot">Bot</a></li>
+          <li class="notif-row"><a href="https://evil.example/requests/999999">Evil</a></li>
+        </ul>
+        "#,
+    );
+    assert_eq!(discovered.len(), 2);
+    assert!(discovered[0].contains("612776"));
+    assert!(discovered[1].contains("612777"));
+}

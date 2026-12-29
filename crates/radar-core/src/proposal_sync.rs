@@ -1,4 +1,6 @@
+use crate::bridge_protocol::is_allowed_auth_fetch;
 use crate::model::Platform;
+use crate::persona::PERSONA_PORTFOLIO_MAX_CHARS;
 use crate::platforms::{
     element_text, parse_datetime_opt, resolve_platform_url, resolve_platform_url_parsed, selector,
 };
@@ -11,7 +13,7 @@ use regex::Regex;
 use scraper::{ElementRef, Html, Selector};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::str::FromStr;
 use std::sync::LazyLock;
 use url::Url;
@@ -35,6 +37,15 @@ static KAFIIL_JOB_ID_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"/project/(\d+)").expect("valid kafiil job id regex"));
 static KHAMSAT_USER_HANDLE_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)^/user/([a-z0-9_.-]+)(?:/|$)").expect("valid khamsat user regex")
+});
+static MOSTAQL_USER_HANDLE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)^/u/([a-z0-9_.-]+)(?:/|$)").expect("valid mostaql user regex")
+});
+static NAFEZLY_USER_HANDLE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)^/u/([a-z0-9_.-]+)(?:/|$)").expect("valid nafezly user regex")
+});
+static KAFIIL_USER_HANDLE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)^/u(?:ser)?/([a-z0-9_.-]+)(?:/|$)").expect("valid kafiil user regex")
 });
 static FIRST_UINT_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(\d+)").expect("valid uint regex"));
@@ -106,6 +117,80 @@ static KHAMSAT_NOTE_PRICE_SEL: LazyLock<Selector> =
 static KHAMSAT_NOTE_BODY_SEL: LazyLock<Selector> =
     LazyLock::new(|| selector(".post-text .folded-text, .post-text"));
 static KHAMSAT_H1_SEL: LazyLock<Selector> = LazyLock::new(|| selector("h1"));
+static KHAMSAT_CAT_MENU_LINK_SEL: LazyLock<Selector> =
+    LazyLock::new(|| selector("#categories-menu h3 a[href]"));
+static KHAMSAT_SERVICE_LINK_SEL: LazyLock<Selector> = LazyLock::new(|| {
+    selector("#services .service-grid li.service-card h3.service-card-title a[href]")
+});
+static KHAMSAT_OWN_TITLE_SEL: LazyLock<Selector> =
+    LazyLock::new(|| selector(".profile-intro .profile-facts bdi, .profile-facts bdi"));
+static KHAMSAT_OWN_BIO_SEL: LazyLock<Selector> =
+    LazyLock::new(|| selector("#about #profile-bio .folded-text, #profile-bio .folded-text"));
+static KHAMSAT_NOTIF_REQ_LINK_SEL: LazyLock<Selector> = LazyLock::new(|| {
+    selector(
+        "#notifications li.notif-row a[href*='/requests/'], #notifications a[href*='/requests/']",
+    )
+});
+
+static MOSTAQL_OWN_USER_LINK_SEL: LazyLock<Selector> = LazyLock::new(|| {
+    selector(
+        "a.hsoub-dropdown-item-link[href*='/u/'], a.hsoub-sidebar-menu-item-link[href*='/u/'], .profile__card .profile-name a[href*='/u/'], .profile__card .profile-card--avatar a[href*='/u/']",
+    )
+});
+static MOSTAQL_OWN_SPEC_SEL: LazyLock<Selector> = LazyLock::new(|| {
+    selector(".profile-header a.go-back .go-back-label, a.go-back .go-back-label")
+});
+static MOSTAQL_OWN_TITLE_SEL: LazyLock<Selector> =
+    LazyLock::new(|| selector(".profile-header .profile-title a, .profile-title a"));
+static MOSTAQL_OWN_BIO_SEL: LazyLock<Selector> = LazyLock::new(|| {
+    selector("#about_content-panel #about_content .carda__content, #about_content .carda__content")
+});
+static MOSTAQL_OWN_SKILL_SEL: LazyLock<Selector> = LazyLock::new(|| {
+    selector(
+        "#user_skills-panel ul.skills li.skills__item a.tag bdi, #user_skills ul.skills li.skills__item a.tag",
+    )
+});
+static MOSTAQL_PORTFOLIO_LINK_SEL: LazyLock<Selector> = LazyLock::new(|| {
+    selector(
+        "#portfolio-grid .postcard__title a[href*='/portfolio/'], .postcard__title a[href*='/portfolio/']",
+    )
+});
+
+static NAFEZLY_OWN_USER_LINK_SEL: LazyLock<Selector> = LazyLock::new(|| selector("a[href*='/u/']"));
+static NAFEZLY_SERVICE_DEALS_PENDING_SEL: LazyLock<Selector> = LazyLock::new(|| {
+    selector("a[href*='/deals/list'][href*='self=1'][href*='type=service'][href*='status=pending']")
+});
+static NAFEZLY_DEALS_MAIN_SEL: LazyLock<Selector> =
+    LazyLock::new(|| selector("#main-content, main"));
+static NAFEZLY_OWN_TITLE_SEL: LazyLock<Selector> =
+    LazyLock::new(|| selector("#main-content h3.kufi, .profile-header h3.kufi"));
+static NAFEZLY_OWN_BIO_SEL: LazyLock<Selector> = LazyLock::new(|| selector(".bio-old"));
+static NAFEZLY_OWN_SKILL_SEL: LazyLock<Selector> = LazyLock::new(|| {
+    selector("#profile-stats a[href*='/freelancers/skill/'], a[href*='/freelancers/skill/']")
+});
+static NAFEZLY_PORTFOLIO_LINK_SEL: LazyLock<Selector> =
+    LazyLock::new(|| selector("#main-content a[href*='/portfolio/']"));
+static NAFEZLY_PORTFOLIO_SPEC_SEL: LazyLock<Selector> =
+    LazyLock::new(|| selector("#main-content a[href*='/portfolios?specialize=']"));
+
+static KAFIIL_HEADER_USER_LINK_SEL: LazyLock<Selector> =
+    LazyLock::new(|| selector("a.link[href*='/u/'], a.link[href*='/user/']"));
+static KAFIIL_SIDEBAR_USER_LINK_SEL: LazyLock<Selector> = LazyLock::new(|| {
+    selector(
+        ".user-info-column .name a.black-anchor[href*='/u/'], .user-info-column .name a[href*='/u/']",
+    )
+});
+static KAFIIL_OWN_SPEC_SEL: LazyLock<Selector> =
+    LazyLock::new(|| selector(".user-info-column .dashboard-sidebar-tag .theme-color"));
+static KAFIIL_OWN_INFO_SEL: LazyLock<Selector> =
+    LazyLock::new(|| selector(".user-info-column p.info-content span"));
+static KAFIIL_OWN_BIO_SEL: LazyLock<Selector> =
+    LazyLock::new(|| selector(".col-12.col-lg-9 .block .desc-font"));
+static KAFIIL_OWN_SKILL_SEL: LazyLock<Selector> = LazyLock::new(|| selector(".hashtags a.hashtag"));
+static KAFIIL_PORTFOLIO_LINK_SEL: LazyLock<Selector> = LazyLock::new(|| {
+    selector(".transformer-area .service-slider-box .info a.desc[href*='/portfolio/']")
+});
+static P_SEL: LazyLock<Selector> = LazyLock::new(|| selector("p"));
 
 /// Persisted authentication/sync status for `proposal_sync_state` (`#13`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -873,7 +958,7 @@ pub fn parse_nafezly_offers_page(
         has_next_page_hint,
         ..NafezlyOffersPage::default()
     };
-    let mut seen_keys = std::collections::HashSet::new();
+    let mut seen_keys = HashSet::new();
 
     // Inspect structured cards in a single pass; skip outer wrapper containers holding multiple distinct jobs.
     for card in scope.select(&NAFEZLY_CARD_SEL) {
@@ -1056,7 +1141,7 @@ pub fn parse_kafiil_my_bids_page(
         return Ok(page);
     };
 
-    let mut seen_keys = std::collections::HashSet::new();
+    let mut seen_keys = HashSet::new();
     for card in container.select(&KAFIIL_CARD_SEL) {
         let Some(link) = card.select(&KAFIIL_PROJECT_LINK_SEL).next() else {
             continue;
@@ -1138,32 +1223,103 @@ pub fn parse_kafiil_my_bids_page(
     Ok(page)
 }
 
-fn extract_khamsat_handle_from_href(href: &str) -> Option<String> {
+/// Result of parsing Nafezly's authenticated `/deals/list?self=2&type=all` page (`#90`).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct NafezlyDealsPage {
+    pub proposals: Vec<SyncedProposal>,
+    pub active_deals_count: u32,
+    pub has_next_page_hint: bool,
+    pub warnings: Vec<String>,
+}
+
+/// Extracted portfolio item or service listing from an authenticated freelancer profile (`#90`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DetectedPortfolioItem {
+    pub title: String,
+    pub url: String,
+}
+
+/// Parsed defaults extracted from one platform's authenticated freelancer profile (`#90`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DetectedPlatformProfile {
+    pub platform: Platform,
+    pub handle: String,
+    pub job_title: Option<String>,
+    pub specialization: Option<String>,
+    pub bio: Option<String>,
+    pub skills: Vec<String>,
+    pub languages: Vec<String>,
+    pub khamsat_categories: Vec<String>,
+    pub portfolio_items: Vec<DetectedPortfolioItem>,
+}
+
+impl DetectedPlatformProfile {
+    pub fn new(platform: Platform, handle: impl Into<String>) -> Self {
+        Self {
+            platform,
+            handle: handle.into(),
+            job_title: None,
+            specialization: None,
+            bio: None,
+            skills: Vec::new(),
+            languages: Vec::new(),
+            khamsat_categories: Vec::new(),
+            portfolio_items: Vec::new(),
+        }
+    }
+}
+
+/// Aggregated suggestions across all connected marketplace accounts (`#90`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DetectedAccountDefaults {
+    pub handles: BTreeMap<Platform, String>,
+    pub target_skills: Vec<String>,
+    pub preferred_languages: Vec<String>,
+    pub khamsat_categories: Vec<String>,
+    pub bio_seed: Option<String>,
+    pub portfolio_seed: Option<String>,
+    pub platform_profiles: Vec<DetectedPlatformProfile>,
+    pub errors: Vec<(Platform, String)>,
+}
+
+fn extract_platform_handle_from_href(
+    expected_host: &str,
+    re: &Regex,
+    href: &str,
+) -> Option<String> {
     let trimmed = href.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
     let path = if trimmed.starts_with('/') {
+        if trimmed.starts_with("//") {
+            return None;
+        }
         trimmed.split(['?', '#']).next().unwrap_or(trimmed)
     } else {
         let parsed = Url::parse(trimmed).ok()?;
+        if !matches!(parsed.scheme(), "http" | "https") {
+            return None;
+        }
         if !parsed
             .host_str()
-            .is_some_and(|h| host_matches_platform(h, "khamsat.com"))
+            .is_some_and(|h| host_matches_platform(h, expected_host))
         {
             return None;
         }
-        return KHAMSAT_USER_HANDLE_RE
-            .captures(parsed.path())
-            .map(|c| c[1].to_string());
+        return re.captures(parsed.path()).map(|c| c[1].to_string());
     };
-    KHAMSAT_USER_HANDLE_RE
-        .captures(path)
-        .map(|c| c[1].to_string())
+    re.captures(path).map(|c| c[1].to_string())
+}
+
+fn extract_khamsat_handle_from_href(href: &str) -> Option<String> {
+    extract_platform_handle_from_href("khamsat.com", &KHAMSAT_USER_HANDLE_RE, href)
 }
 
 /// Extracts the currently authenticated Khamsat user handle from an authenticated Khamsat page
 /// (e.g. `https://khamsat.com/requests`). Returns `None` if the page is not signed in.
 pub fn parse_khamsat_logged_in_username(html: &str) -> Option<String> {
     let doc = Html::parse_document(html);
-    // Priority 1: own services link `/user/<handle>/services` labeled "خدماتي".
     for a in doc.select(&KHAMSAT_USER_LINK_SEL) {
         let Some(href) = a.value().attr("href") else {
             continue;
@@ -1178,6 +1334,634 @@ pub fn parse_khamsat_logged_in_username(html: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// Extracts the currently authenticated Mostaql user handle from dashboard/header HTML (`#90`).
+pub fn parse_mostaql_logged_in_username(html: &str) -> Option<String> {
+    let doc = Html::parse_document(html);
+    for a in doc.select(&MOSTAQL_OWN_USER_LINK_SEL) {
+        let Some(href) = a.value().attr("href") else {
+            continue;
+        };
+        if let Some(handle) =
+            extract_platform_handle_from_href("mostaql.com", &MOSTAQL_USER_HANDLE_RE, href)
+        {
+            return Some(handle);
+        }
+    }
+    None
+}
+
+/// Extracts the currently authenticated Nafezly user handle from dashboard/header HTML (`#90`).
+pub fn parse_nafezly_logged_in_username(html: &str) -> Option<String> {
+    let doc = Html::parse_document(html);
+    for a in doc.select(&NAFEZLY_OWN_USER_LINK_SEL) {
+        let Some(href) = a.value().attr("href") else {
+            continue;
+        };
+        let norm_text = normalize_text(&element_text(a));
+        if norm_text.contains("حسابي الشخصي")
+            && let Some(handle) =
+                extract_platform_handle_from_href("nafezly.com", &NAFEZLY_USER_HANDLE_RE, href)
+        {
+            return Some(handle);
+        }
+    }
+    None
+}
+
+/// Extracts the currently authenticated Kafiil user handle from dashboard or `/project/my-bids` HTML (`#90`).
+pub fn parse_kafiil_logged_in_username(html: &str) -> Option<String> {
+    let doc = Html::parse_document(html);
+    for a in doc.select(&KAFIIL_HEADER_USER_LINK_SEL) {
+        let Some(href) = a.value().attr("href") else {
+            continue;
+        };
+        let norm_text = normalize_text(&element_text(a));
+        if norm_text.contains("الملف الشخصي")
+            && let Some(handle) =
+                extract_platform_handle_from_href("kafiil.com", &KAFIIL_USER_HANDLE_RE, href)
+        {
+            return Some(handle);
+        }
+    }
+    for a in doc.select(&KAFIIL_SIDEBAR_USER_LINK_SEL) {
+        let Some(href) = a.value().attr("href") else {
+            continue;
+        };
+        if let Some(handle) =
+            extract_platform_handle_from_href("kafiil.com", &KAFIIL_USER_HANDLE_RE, href)
+        {
+            return Some(handle);
+        }
+    }
+    None
+}
+
+/// Dispatches signed-in handle extraction for any supported marketplace (`#90`).
+pub fn parse_logged_in_username(platform: Platform, html: &str) -> Option<String> {
+    match platform {
+        Platform::Mostaql => parse_mostaql_logged_in_username(html),
+        Platform::Khamsat => parse_khamsat_logged_in_username(html),
+        Platform::Nafezly => parse_nafezly_logged_in_username(html),
+        Platform::Kafiil => parse_kafiil_logged_in_username(html),
+    }
+}
+
+fn join_paragraphs(container: ElementRef<'_>) -> Option<String> {
+    let paragraphs: Vec<String> = container
+        .select(&P_SEL)
+        .map(|p| clean_display_text(&element_text(p)))
+        .filter(|s| !s.is_empty())
+        .collect();
+    if !paragraphs.is_empty() {
+        return Some(paragraphs.join("\n"));
+    }
+    let flat = clean_display_text(&element_text(container));
+    (!flat.is_empty()).then_some(flat)
+}
+
+fn dedup_push(target: &mut Vec<String>, seen: &mut HashSet<String>, raw: &str) {
+    let cleaned = clean_display_text(raw);
+    if cleaned.is_empty() {
+        return;
+    }
+    let key = normalize_text(&cleaned);
+    if !key.is_empty() && seen.insert(key) {
+        target.push(cleaned);
+    }
+}
+
+/// Detects candidate preferred languages (`"ar"`, `"en"`) from profile bio text without
+/// falsely adding `"en"` solely for isolated technology names like `HTML`, `MySQL`, or `React`.
+pub fn detect_languages_from_text(text: &str) -> Vec<String> {
+    let mut langs = Vec::new();
+    if text.chars().any(|c| ('\u{0600}'..='\u{06FF}').contains(&c)) {
+        langs.push("ar".to_string());
+    }
+    let norm = normalize_text(text);
+    let explicit_en = norm.contains("english")
+        || norm.contains("انجليزي")
+        || norm.contains("انكليزي")
+        || norm.contains("الانجليزيه")
+        || norm.contains("الانكليزيه");
+    const EN_PROSE_WORDS: &[&str] = &[
+        "the",
+        "and",
+        "with",
+        "for",
+        "from",
+        "build",
+        "building",
+        "developer",
+        "engineer",
+        "software",
+        "experience",
+        "projects",
+        "years",
+        "help",
+        "team",
+        "systems",
+        "design",
+        "that",
+        "this",
+        "your",
+        "have",
+        "will",
+        "using",
+        "into",
+        "scalable",
+        "reliable",
+        "backend",
+        "frontend",
+        "working",
+        "create",
+    ];
+    let mut prose_hits = HashSet::new();
+    for token in text.split(|c: char| !c.is_ascii_alphabetic()) {
+        if token.len() < 3 {
+            continue;
+        }
+        let lower = token.to_ascii_lowercase();
+        if EN_PROSE_WORDS.contains(&lower.as_str()) {
+            prose_hits.insert(lower);
+        }
+    }
+    if explicit_en || prose_hits.len() >= 4 {
+        langs.push("en".to_string());
+    }
+    langs
+}
+
+fn default_khamsat_category_label(slug: &str) -> Option<&'static str> {
+    match slug {
+        "designing" => Some("تصميم"),
+        "programming" => Some("برمجة وتطوير"),
+        "video-design" => Some("فيديو وأنيميشن"),
+        "ai-machine-learning" => Some("ذكاء اصطناعي وتعلم الآلة"),
+        "engineering" => Some("هندسة وعمارة"),
+        "marketing" => Some("تسويق رقمي"),
+        "business" => Some("أعمال"),
+        "audio" => Some("صوتيات"),
+        "writing" => Some("كتابة وترجمة"),
+        "lifestyle" => Some("تنمية شخصية وهوايات"),
+        _ => None,
+    }
+}
+
+/// Parses the signed-in user's Mostaql own profile page (`/u/<handle>`) (`#90`).
+pub fn parse_mostaql_own_profile(html: &str, handle: &str) -> DetectedPlatformProfile {
+    let doc = Html::parse_document(html);
+    let mut out = DetectedPlatformProfile::new(Platform::Mostaql, handle.trim());
+    out.specialization = doc
+        .select(&MOSTAQL_OWN_SPEC_SEL)
+        .next()
+        .map(element_text)
+        .filter(|s| !s.is_empty());
+    out.job_title = doc
+        .select(&MOSTAQL_OWN_TITLE_SEL)
+        .next()
+        .map(element_text)
+        .filter(|s| !s.is_empty());
+    out.bio = doc
+        .select(&MOSTAQL_OWN_BIO_SEL)
+        .next()
+        .and_then(join_paragraphs);
+
+    let mut seen_skills = HashSet::new();
+    for el in doc.select(&MOSTAQL_OWN_SKILL_SEL) {
+        dedup_push(&mut out.skills, &mut seen_skills, &element_text(el));
+    }
+    if let Some(bio) = out.bio.as_deref() {
+        out.languages = detect_languages_from_text(bio);
+    }
+    out
+}
+
+/// Parses Mostaql's own portfolio grid page (`/u/<handle>/portfolio`) (`#90`).
+pub fn parse_mostaql_own_portfolio(html: &str) -> Vec<DetectedPortfolioItem> {
+    let doc = Html::parse_document(html);
+    let mut items = Vec::new();
+    let mut seen_urls = HashSet::new();
+    for a in doc.select(&MOSTAQL_PORTFOLIO_LINK_SEL) {
+        let Some(url) =
+            resolve_platform_url(&MOSTAQL_BASE_URL, "mostaql.com", a.value().attr("href"))
+        else {
+            continue;
+        };
+        if url.contains("/portfolio/create") {
+            continue;
+        }
+        let title = clean_display_text(&element_text(a));
+        if title.is_empty() || !seen_urls.insert(url.clone()) {
+            continue;
+        }
+        items.push(DetectedPortfolioItem { title, url });
+    }
+    items
+}
+
+/// Parses the signed-in user's Khamsat own profile page (`/user/<handle>`) (`#90`).
+pub fn parse_khamsat_own_profile(html: &str, handle: &str) -> DetectedPlatformProfile {
+    let doc = Html::parse_document(html);
+    let mut out = DetectedPlatformProfile::new(Platform::Khamsat, handle.trim());
+    out.job_title = doc
+        .select(&KHAMSAT_OWN_TITLE_SEL)
+        .next()
+        .map(element_text)
+        .filter(|s| !s.is_empty());
+    out.bio = doc
+        .select(&KHAMSAT_OWN_BIO_SEL)
+        .next()
+        .and_then(join_paragraphs);
+    if let Some(bio) = out.bio.as_deref() {
+        out.languages = detect_languages_from_text(bio);
+    }
+    out
+}
+
+/// Parses Khamsat's own services page (`/user/<handle>/services`) to extract service
+/// categories (using live `#categories-menu` slug→label mappings with canonical fallback)
+/// and service listing titles/URLs for persona portfolio seed text (`#90`).
+pub fn parse_khamsat_own_services(html: &str) -> (Vec<String>, Vec<DetectedPortfolioItem>) {
+    let doc = Html::parse_document(html);
+    let mut slug_to_label: BTreeMap<String, String> = BTreeMap::new();
+    for a in doc.select(&KHAMSAT_CAT_MENU_LINK_SEL) {
+        let Some(href) = a.value().attr("href") else {
+            continue;
+        };
+        let label = clean_display_text(&element_text(a));
+        if label.is_empty() {
+            continue;
+        }
+        let trimmed = href.trim().trim_matches('/');
+        if !trimmed.is_empty() && !trimmed.contains('/') {
+            slug_to_label.insert(trimmed.to_ascii_lowercase(), label);
+        }
+    }
+
+    let mut categories = Vec::new();
+    let mut seen_cats = HashSet::new();
+    let mut items = Vec::new();
+    let mut seen_urls = HashSet::new();
+
+    for a in doc.select(&KHAMSAT_SERVICE_LINK_SEL) {
+        let Some(href) = a.value().attr("href") else {
+            continue;
+        };
+        let Some(parsed_url) =
+            resolve_platform_url_parsed(&KHAMSAT_BASE_URL, "khamsat.com", Some(href))
+        else {
+            continue;
+        };
+        if let Some(first_seg) = parsed_url
+            .path()
+            .split('/')
+            .find(|seg| !seg.trim().is_empty())
+        {
+            let slug = first_seg.to_ascii_lowercase();
+            let label = slug_to_label
+                .get(&slug)
+                .map(String::as_str)
+                .or_else(|| default_khamsat_category_label(&slug));
+            if let Some(cat_label) = label {
+                dedup_push(&mut categories, &mut seen_cats, cat_label);
+            }
+        }
+        let title = clean_display_text(&element_text(a));
+        let url: String = parsed_url.into();
+        if !title.is_empty() && seen_urls.insert(url.clone()) {
+            items.push(DetectedPortfolioItem { title, url });
+        }
+    }
+
+    (categories, items)
+}
+
+/// Parses the signed-in user's Nafezly own profile page (`/u/<handle>`), reading `.bio-old`
+/// to avoid duplicating the hidden `.bio-new` edit textarea (`#90`).
+pub fn parse_nafezly_own_profile(html: &str, handle: &str) -> DetectedPlatformProfile {
+    let doc = Html::parse_document(html);
+    let mut out = DetectedPlatformProfile::new(Platform::Nafezly, handle.trim());
+    out.job_title = doc.select(&NAFEZLY_OWN_TITLE_SEL).next().and_then(|el| {
+        // Live Nafezly separates job title and country with `&nbsp;` (NBSP) and icon spans.
+        el.text()
+            .map(|seg| seg.replace('\u{00a0}', " "))
+            .map(|seg| clean_display_text(&seg))
+            .find(|s| !s.is_empty())
+    });
+    out.bio = doc
+        .select(&NAFEZLY_OWN_BIO_SEL)
+        .next()
+        .map(|el| {
+            let raw = element_text(el);
+            clean_display_text(&raw)
+        })
+        .filter(|s| !s.is_empty());
+
+    let mut seen_skills = HashSet::new();
+    for el in doc.select(&NAFEZLY_OWN_SKILL_SEL) {
+        dedup_push(&mut out.skills, &mut seen_skills, &element_text(el));
+    }
+    if let Some(bio) = out.bio.as_deref() {
+        out.languages = detect_languages_from_text(bio);
+    }
+    out
+}
+
+/// Parses Nafezly's own portfolio grid page (`/u/<handle>/portfolio`), strictly scoped to
+/// `#main-content` so header notification links are excluded (`#90`).
+pub fn parse_nafezly_own_portfolio(html: &str) -> (Option<String>, Vec<DetectedPortfolioItem>) {
+    let doc = Html::parse_document(html);
+    let specialization = doc
+        .select(&NAFEZLY_PORTFOLIO_SPEC_SEL)
+        .next()
+        .map(element_text)
+        .filter(|s| !s.is_empty());
+    let mut items = Vec::new();
+    let mut seen_urls = HashSet::new();
+    for a in doc.select(&NAFEZLY_PORTFOLIO_LINK_SEL) {
+        let Some(url) =
+            resolve_platform_url(&NAFEZLY_BASE_URL, "nafezly.com", a.value().attr("href"))
+        else {
+            continue;
+        };
+        let title = clean_display_text(&element_text(a));
+        if title.is_empty() || !seen_urls.insert(url.clone()) {
+            continue;
+        }
+        items.push(DetectedPortfolioItem { title, url });
+    }
+    (specialization, items)
+}
+
+/// Parses the signed-in user's Kafiil own profile page (`/u/<handle>`), preferring the full
+/// main-column bio over the truncated sidebar summary (`#90`).
+pub fn parse_kafiil_own_profile(html: &str, handle: &str) -> DetectedPlatformProfile {
+    let doc = Html::parse_document(html);
+    let mut out = DetectedPlatformProfile::new(Platform::Kafiil, handle.trim());
+    out.specialization = doc
+        .select(&KAFIIL_OWN_SPEC_SEL)
+        .next()
+        .map(element_text)
+        .filter(|s| !s.is_empty());
+    out.job_title = doc
+        .select(&KAFIIL_OWN_INFO_SEL)
+        .map(element_text)
+        .find(|s| !s.is_empty() && !s.contains("بائع مستوي") && !s.contains("مستوى"));
+    out.bio = doc
+        .select(&KAFIIL_OWN_BIO_SEL)
+        .next()
+        .map(element_text)
+        .filter(|s| !s.is_empty());
+
+    let mut seen_skills = HashSet::new();
+    for el in doc.select(&KAFIIL_OWN_SKILL_SEL) {
+        dedup_push(&mut out.skills, &mut seen_skills, &element_text(el));
+    }
+    if let Some(bio) = out.bio.as_deref() {
+        out.languages = detect_languages_from_text(bio);
+    }
+    out
+}
+
+/// Parses Kafiil's own portfolios page (`/u/<handle>/portfolios`) (`#90`).
+pub fn parse_kafiil_own_portfolios(html: &str) -> Vec<DetectedPortfolioItem> {
+    let doc = Html::parse_document(html);
+    let mut items = Vec::new();
+    let mut seen_urls = HashSet::new();
+    for a in doc.select(&KAFIIL_PORTFOLIO_LINK_SEL) {
+        let Some(url) =
+            resolve_platform_url(&KAFIIL_BASE_URL, "kafiil.com", a.value().attr("href"))
+        else {
+            continue;
+        };
+        let title = clean_display_text(&element_text(a));
+        if title.is_empty() || !seen_urls.insert(url.clone()) {
+            continue;
+        }
+        items.push(DetectedPortfolioItem { title, url });
+    }
+    items
+}
+
+/// Merges detected freelancer profiles across platforms into deduplicated default suggestions (`#90`).
+pub fn merge_detected_account_defaults(
+    profiles: Vec<DetectedPlatformProfile>,
+    errors: Vec<(Platform, String)>,
+) -> DetectedAccountDefaults {
+    let mut out = DetectedAccountDefaults {
+        errors,
+        ..DetectedAccountDefaults::default()
+    };
+    let mut seen_skills = HashSet::new();
+    let mut seen_langs = HashSet::new();
+    let mut seen_cats = HashSet::new();
+    let mut seen_port_keys = HashSet::new();
+    let mut portfolio_lines = Vec::new();
+    let mut best_bio: Option<String> = None;
+
+    for prof in &profiles {
+        if !prof.handle.trim().is_empty() {
+            out.handles.insert(prof.platform, prof.handle.clone());
+        }
+        for skill in &prof.skills {
+            dedup_push(&mut out.target_skills, &mut seen_skills, skill);
+        }
+        for lang in &prof.languages {
+            let code = lang.trim().to_ascii_lowercase();
+            if matches!(code.as_str(), "ar" | "en") && seen_langs.insert(code.clone()) {
+                out.preferred_languages.push(code);
+            }
+        }
+        for cat in &prof.khamsat_categories {
+            dedup_push(&mut out.khamsat_categories, &mut seen_cats, cat);
+        }
+        if let Some(bio) = prof.bio.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let replace = best_bio
+                .as_deref()
+                .is_none_or(|prev| bio.chars().count() > prev.chars().count());
+            if replace {
+                best_bio = Some(bio.to_string());
+            }
+        }
+        for item in &prof.portfolio_items {
+            let norm_title = normalize_text(&item.title);
+            let key = if norm_title.is_empty() {
+                item.url.to_ascii_lowercase()
+            } else {
+                norm_title
+            };
+            if seen_port_keys.insert(key) {
+                portfolio_lines.push(format!("- {} ({})", item.title, item.url));
+            }
+        }
+    }
+
+    out.bio_seed = best_bio;
+    if !portfolio_lines.is_empty() {
+        let mut joined = String::new();
+        for line in portfolio_lines {
+            let added = if joined.is_empty() {
+                line.chars().count()
+            } else {
+                1 + line.chars().count()
+            };
+            if joined.chars().count() + added > PERSONA_PORTFOLIO_MAX_CHARS {
+                break;
+            }
+            if !joined.is_empty() {
+                joined.push('\n');
+            }
+            joined.push_str(&line);
+        }
+        if !joined.is_empty() {
+            out.portfolio_seed = Some(joined);
+        }
+    }
+    out.platform_profiles = profiles;
+    out
+}
+
+/// Extracts the freelancer-side pending service deals counter exposed on the Nafezly dashboard
+/// (`a[href*="/deals/list"][href*="self=1"][href*="type=service"][href*="status=pending"]`).
+pub fn parse_nafezly_dashboard_active_service_deals(html: &str) -> Option<u32> {
+    let doc = Html::parse_document(html);
+    let el = doc.select(&NAFEZLY_SERVICE_DEALS_PENDING_SEL).next()?;
+    let folded = fold_digits(&element_text(el));
+    FIRST_UINT_RE
+        .captures(&folded)
+        .and_then(|c| c[1].parse::<u32>().ok())
+}
+
+/// Pure parser for Nafezly's authenticated `/deals/list?self=2&type=all` page (`#90`).
+/// Skips buyer-only entries (`self=0` or explicit buyer badges) and returns an empty result
+/// cleanly on the verified empty-state page.
+pub fn parse_nafezly_deals_page(html: &str) -> Result<NafezlyDealsPage, String> {
+    let trimmed = html.trim();
+    if trimmed.is_empty() {
+        return Err("Nafezly deals response body is empty".into());
+    }
+    let doc = Html::parse_document(trimmed);
+    let has_next_page_hint = doc.select(&GENERIC_NEXT_PAGE_SEL).next().is_some();
+    let scope = doc
+        .select(&NAFEZLY_DEALS_MAIN_SEL)
+        .next()
+        .unwrap_or_else(|| doc.root_element());
+
+    let mut page = NafezlyDealsPage {
+        has_next_page_hint,
+        ..NafezlyDealsPage::default()
+    };
+    let mut seen_keys = HashSet::new();
+
+    for card in scope.select(&NAFEZLY_CARD_SEL) {
+        let mut first_link = None;
+        let mut first_parsed_url: Option<Url> = None;
+        let mut first_job_id: Option<String> = None;
+        let mut distinct_jobs = 0usize;
+        for a in card.select(&NAFEZLY_PROJECT_LINK_SEL) {
+            let Some(parsed) = resolve_platform_url_parsed(
+                &NAFEZLY_BASE_URL,
+                "nafezly.com",
+                a.value().attr("href"),
+            ) else {
+                continue;
+            };
+            let Some(jid) = extract_job_id_from_url(Platform::Nafezly, parsed.as_str()) else {
+                continue;
+            };
+            match &first_job_id {
+                None => {
+                    first_link = Some(a);
+                    first_parsed_url = Some(parsed);
+                    first_job_id = Some(jid);
+                    distinct_jobs = 1;
+                }
+                Some(prev) if prev != &jid => {
+                    distinct_jobs = 2;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        if distinct_jobs != 1 {
+            continue;
+        }
+        let card_html = card.html();
+        let card_norm = normalize_text(&element_text(card));
+        let is_buyer_card = (card_html.contains("self=0") && !card_html.contains("self=1"))
+            || (card_norm.contains("كمشتري") && !card_norm.contains("كمنفذ"));
+        if is_buyer_card {
+            continue;
+        }
+        let (Some(link), Some(parsed_url), Some(external_job_id)) =
+            (first_link, first_parsed_url, first_job_id)
+        else {
+            continue;
+        };
+        let external_bid_id = extract_bid_id_from_attrs(card, &parsed_url);
+        if !seen_keys.insert((external_bid_id.clone(), external_job_id.clone())) {
+            continue;
+        }
+        let raw_status = card
+            .select(&STATUS_SEL)
+            .next()
+            .map(element_text)
+            .filter(|s| !s.is_empty());
+        let status = normalize_proposal_status(raw_status.as_deref(), false);
+        if status == ProposalStatus::InProgress {
+            page.active_deals_count += 1;
+        }
+        let title_clean = element_text(link);
+        let project_title = (!title_clean.is_empty()).then_some(title_clean);
+        let (bid_amount, currency) = parse_bid_amount(&element_text(card));
+        let duration_days = extract_duration_from_card(card);
+        let submitted_at = card
+            .select(&TIME_DT_SEL)
+            .next()
+            .and_then(|el| parse_datetime_opt(el.value().attr("datetime")));
+        page.proposals.push(SyncedProposal {
+            external_bid_id,
+            external_job_id: Some(external_job_id),
+            project_title,
+            project_url: Some(parsed_url.into()),
+            status,
+            raw_status,
+            bid_amount,
+            currency,
+            duration_days,
+            body: None,
+            submitted_at,
+        });
+    }
+
+    Ok(page)
+}
+
+/// Extracts unique allowlisted `/requests/<id>` URLs from Khamsat's authenticated
+/// `/notifications` page for best-effort off-Radar proposal discovery (`#90`).
+pub fn parse_khamsat_notification_request_urls(html: &str) -> Vec<String> {
+    let doc = Html::parse_document(html);
+    let mut urls = Vec::new();
+    let mut seen_ids = HashSet::new();
+    for a in doc.select(&KHAMSAT_NOTIF_REQ_LINK_SEL) {
+        let Some(resolved) =
+            resolve_platform_url(&KHAMSAT_BASE_URL, "khamsat.com", a.value().attr("href"))
+        else {
+            continue;
+        };
+        if !is_allowed_auth_fetch(Platform::Khamsat, &resolved, "GET") {
+            continue;
+        }
+        let Some(job_id) = extract_job_id_from_url(Platform::Khamsat, &resolved) else {
+            continue;
+        };
+        if seen_ids.insert(job_id) {
+            urls.push(resolved);
+        }
+    }
+    urls
 }
 
 /// Pure parser that scans a Khamsat service request page (`https://khamsat.com/requests/<id>-...`)

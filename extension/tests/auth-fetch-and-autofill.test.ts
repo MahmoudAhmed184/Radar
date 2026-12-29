@@ -56,6 +56,9 @@ describe('auth_fetch allowlist and URL guards', () => {
       validateAuthFetchUrl('khamsat', 'https://khamsat.com/requests/55').ok
     ).toBe(true);
     expect(
+      validateAuthFetchUrl('khamsat', 'https://khamsat.com/notifications').ok
+    ).toBe(true);
+    expect(
       validateAuthFetchUrl('nafezly', 'https://nafezly.com/').ok
     ).toBe(true);
     expect(
@@ -96,6 +99,9 @@ describe('auth_fetch allowlist and URL guards', () => {
     ).toBe(false);
     expect(
       validateAuthFetchUrl('khamsat', 'https://khamsat.com/requests-evil').ok
+    ).toBe(false);
+    expect(
+      validateAuthFetchUrl('khamsat', 'https://khamsat.com/notifications-evil').ok
     ).toBe(false);
     expect(
       validateAuthFetchUrl('nafezly', 'https://nafezly.com/projects-evil').ok
