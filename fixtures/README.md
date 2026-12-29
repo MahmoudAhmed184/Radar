@@ -1,6 +1,6 @@
 # Fixtures and live probe results
 
-This directory stores 20 offline fixtures (`1,388` lines total, excluding this file) used by `radar-core`, `radar-server`, and `radar-desktop` tests.
+This directory stores 22 offline fixtures (`1,484` lines total, excluding this file) used by `radar-core`, `radar-server`, and `radar-desktop` tests.
 
 Regenerate the file list and count:
 
@@ -28,7 +28,7 @@ When plain HTTP hits an anti-bot challenge on datacenter IPs (for example, HTTP 
 
 The initial Dec 22, 2026 probe (`Profile::Chrome136` from a probe VM without `moli`) saw AWS WAF HTTP `202` on Mostaql and Khamsat, Cloudflare HTTP `403` on Nafezly, and HTTP `200` on Kafiil.
 
-## Fixture inventory (20 files)
+## Fixture inventory (22 files)
 
 All HTML fixtures are sanitized to contain no `<script>` tags (enforced by CI).
 
@@ -52,17 +52,19 @@ All HTML fixtures are sanitized to contain no `<script>` tags (enforced by CI).
 - `khamsat/detail_closed.html`: sanitized closed request (`612000`) captured on 2026-12-25.
 - `khamsat_request_proposals.html`: sample user request proposals page used by `ui_applications_tests.rs`.
 
-### Nafezly (3 files)
+### Nafezly (4 files)
 
 - `nafezly/list.html`: project listing, derived from `MahmoudAhmed184/Rasid`.
 - `nafezly/detail.html`: project detail page, derived from `MahmoudAhmed184/Rasid`.
+- `nafezly/detail_forbidden_403.html`: sanitized private/removed HTTP `403` error page captured from `https://nafezly.com/project/60700` (identical heading verified on `/project/100`) on 2026-12-29.
 - `nafezly_my_offers.html`: sample submitted offers page used by `ui_applications_tests.rs`.
 
-### Kafiil (6 files)
+### Kafiil (7 files)
 
 - `kafiil/list.html`: sanitized listing captured from `https://kafiil.com/projects` on 2026-12-22.
 - `kafiil/detail.html`: sanitized detail page captured from `https://kafiil.com/project/26920` on 2026-12-22.
 - `kafiil/detail_completed.html`: sanitized completed project (`26886`) captured on 2026-12-25.
 - `kafiil/detail_in_progress.html`: sanitized in-progress project (`23831`) captured on 2026-12-25.
 - `kafiil/detail_cancelled.html`: sanitized cancelled project (`26500`) captured on 2026-12-25.
+- `kafiil/detail_forbidden_403.html`: sanitized private/removed HTTP `403` error page captured from `https://kafiil.com/project/26998` (identical heading verified on `/project/26994`) on 2026-12-29.
 - `kafiil_my_bids.html`: sample submitted bids page used by `ui_applications_tests.rs`.
