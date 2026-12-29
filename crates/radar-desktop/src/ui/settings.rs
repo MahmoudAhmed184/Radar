@@ -9,9 +9,10 @@ use crate::ui::theme::{
 use crate::updater::{CURRENT_APP_VERSION, UpdateUiStatus, format_update_bytes};
 use radar_core::{
     AnalyticsTimeRange, AnalyticsTimezone, BackupCadence, BrowserFallbackStatus,
-    HISTORY_CLEANUP_PRESETS, HealthStatus, HistoryAutoPruneSchedule, MOLI_INSTALL_CMD_WINDOWS,
-    MonitoringMode, NotificationClickAction, Platform, PlatformHealth, ProxyMode,
-    SettingsImportMode, ThemeMode, UI_ZOOM_PRESETS, UpdateChannel, is_within_cairo_window,
+    HISTORY_CLEANUP_PRESETS, HealthStatus, HistoryAutoPruneSchedule, ListingSourceMode,
+    MOLI_INSTALL_CMD_WINDOWS, MonitoringMode, NotificationClickAction, Platform, PlatformHealth,
+    ProxyMode, SettingsImportMode, ThemeMode, UI_ZOOM_PRESETS, UpdateChannel,
+    is_within_cairo_window,
 };
 use rune::{El, ScrollSpec, TextEdit, Tx, col, el, icon, row, spacer, text};
 use rune_kit::{
@@ -2098,12 +2099,22 @@ fn sources_pane(s: &AppState, k: &Kit, now_ms: i64) -> El {
         .map(|plat| {
             let platform_enabled = s.is_platform_enabled(plat);
             let alerts_muted = s.is_platform_alerts_muted(plat);
+            let source_mode = s.platform_listing_source(plat);
             let (health, local_on) = s.platform_health_record(plat);
             let status = s.platform_effective_health(plat);
             let (code, mut detail) =
                 format_source_line(s, plat, platform_enabled, local_on, health, status, now_ms);
             if platform_enabled && alerts_muted {
                 detail.push_str(" · Alerts muted");
+            }
+            if platform_enabled && plat.supports_rss() {
+                if health.is_some_and(|h| h.rss_fallback_active) {
+                    detail.push_str(" · RSS fallback active");
+                } else if source_mode == ListingSourceMode::RssPrimary {
+                    detail.push_str(" · RSS primary");
+                } else if source_mode == ListingSourceMode::RssFallback {
+                    detail.push_str(" · RSS fallback");
+                }
             }
             let last_check = format_opt_rel_time(health.and_then(|h| h.last_check_at), now_ms);
             let last_new_job = format_opt_rel_time(health.and_then(|h| h.last_new_job_at), now_ms);
@@ -2220,6 +2231,64 @@ fn sources_pane(s: &AppState, k: &Kit, now_ms: i64) -> El {
                         .child(info_cluster)
                         .child(enabled_control),
                 );
+
+            if plat.supports_rss() {
+                let source_hint = match source_mode {
+                    ListingSourceMode::HtmlOnly => "HTML listing pages only",
+                    ListingSourceMode::RssFallback => {
+                        "Switches to public RSS after repeated anti-bot blocks"
+                    }
+                    ListingSourceMode::RssPrimary => {
+                        "Polls public RSS first; details load in Stage 2"
+                    }
+                };
+                let seg_pill_k = pill_kit(k, 26.0, 12.0);
+                let seg_key = format!("src-source-seg-{}", plat.as_str());
+                let key_html = format!("src-source-{}-html", plat.as_str());
+                let key_fallback = format!("src-source-{}-fallback", plat.as_str());
+                let key_rss = format!("src-source-{}-rss", plat.as_str());
+                let source_seg =
+                    SegmentedControl::new(&["HTML", "Fallback", "RSS"], Some(source_mode.index()))
+                        .key(seg_key)
+                        .label(format!("{} listing source", plat.display_name()))
+                        .segment_key(0, key_html)
+                        .segment_key(1, key_fallback)
+                        .segment_key(2, key_rss)
+                        .fit()
+                        .on_pick(move |st: &mut AppState, i: usize, _: &mut Tx| {
+                            st.set_platform_listing_source(plat, ListingSourceMode::from_index(i));
+                        })
+                        .build(seg_pill_k);
+
+                item = item.child(
+                    row()
+                        .w_full()
+                        .min_w(0.0)
+                        .gap(12.0)
+                        .center_y()
+                        .opacity(if platform_enabled { 1.0 } else { 0.55 })
+                        .child(
+                            col()
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .gap(1.0)
+                                .child(
+                                    text("Listing source")
+                                        .font(k.ty.small)
+                                        .color(k.c.text_muted)
+                                        .single_line(),
+                                )
+                                .child(
+                                    text(source_hint)
+                                        .font(k.ty.caption())
+                                        .color(k.c.text_faint)
+                                        .truncate(),
+                                ),
+                        )
+                        .child(source_seg)
+                        .key(format!("src-source-row-{}", plat.as_str())),
+                );
+            }
 
             if let Some(gap) = active_gap {
                 let dismiss_btn = Button::new("Dismiss")

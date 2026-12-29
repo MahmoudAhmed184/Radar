@@ -39,7 +39,7 @@ use radar_core::{
     DEFAULT_UI_ZOOM, DEFAULT_UPDATE_AUTO_CHECK, DefaultTemplate, DesktopJob, DetailFetchStatus,
     DraftStatus, DryRunReport, ExecutionMode, FilterProfile, FreelancerProfile,
     GEMINI_DEFAULT_MAX_OUTPUT_TOKENS, HealthStatus, HistoryAutoPruneSchedule, HttpTransport,
-    JobCategory, JobOfferEstimate, JobSource, KeywordMode, LocalScraperEntry,
+    JobCategory, JobOfferEstimate, JobSource, KeywordMode, ListingSourceMode, LocalScraperEntry,
     MOLI_INSTALL_CMD_UNIX, MOLI_INSTALL_CMD_WINDOWS, MonitoringMode, NotificationClickAction,
     NotificationPreferences, NotificationState, Platform, PlatformHealth, PrefillPricingConfig,
     ProjectType, ProjectTypeFilter, PromptTemplate, ProposalDraft, ProposalOrigin, ProposalOutcome,
@@ -1146,6 +1146,7 @@ impl AppState {
                 platform,
                 enabled: true,
                 alerts_muted: false,
+                listing_source_mode: ListingSourceMode::HtmlOnly,
             })
             .collect();
         let quiet = QuietHoursConfig::default();
@@ -2128,6 +2129,7 @@ impl AppState {
                 enabled_platforms: vec![Platform::Mostaql, Platform::Khamsat, Platform::Kafiil],
                 tracked_event_retention_days: DEFAULT_TRACKED_EVENT_RETENTION_DAYS,
                 tuning: ServerTuning::default(),
+                listing_sources: BTreeMap::new(),
             },
             platforms: vec![
                 PlatformHealth {
@@ -2142,6 +2144,9 @@ impl AppState {
                     backoff_until: Some(now + Duration::minutes(4)),
                     last_etag: None,
                     last_modified: None,
+                    last_rss_etag: None,
+                    last_rss_modified: None,
+                    rss_fallback_active: false,
                     last_error: Some("AWS WAF challenge".into()),
                     total_inserted: 18,
                     coverage_warning: None,
@@ -2159,6 +2164,9 @@ impl AppState {
                     backoff_until: Some(now + Duration::seconds(52)),
                     last_etag: None,
                     last_modified: None,
+                    last_rss_etag: None,
+                    last_rss_modified: None,
+                    rss_fallback_active: false,
                     last_error: Some("Backoff 60s".into()),
                     total_inserted: 14,
                     coverage_warning: None,
@@ -2176,6 +2184,9 @@ impl AppState {
                     backoff_until: None,
                     last_etag: None,
                     last_modified: None,
+                    last_rss_etag: None,
+                    last_rss_modified: None,
+                    rss_fallback_active: false,
                     last_error: Some("Local residential IP".into()),
                     total_inserted: 10,
                     coverage_warning: None,
@@ -2193,6 +2204,9 @@ impl AppState {
                     backoff_until: None,
                     last_etag: Some("\"k-89\"".into()),
                     last_modified: None,
+                    last_rss_etag: None,
+                    last_rss_modified: None,
+                    rss_fallback_active: false,
                     last_error: None,
                     total_inserted: 31,
                     coverage_warning: None,
@@ -2233,6 +2247,9 @@ impl AppState {
                     backoff_until: None,
                     last_etag: Some("\"nf-4\"".into()),
                     last_modified: None,
+                    last_rss_etag: None,
+                    last_rss_modified: None,
+                    rss_fallback_active: false,
                     last_error: None,
                     total_inserted: 6,
                     coverage_warning: None,
@@ -7274,6 +7291,55 @@ impl AppState {
             .is_none_or(|p| p.enabled)
     }
 
+    pub fn platform_listing_source(&self, platform: Platform) -> ListingSourceMode {
+        if !platform.supports_rss() {
+            return ListingSourceMode::HtmlOnly;
+        }
+        self.platform_preferences
+            .iter()
+            .find(|p| p.platform == platform)
+            .map(|p| p.listing_source_mode.normalized_for(platform))
+            .unwrap_or(ListingSourceMode::HtmlOnly)
+    }
+
+    pub fn set_platform_listing_source(&mut self, platform: Platform, mode: ListingSourceMode) {
+        if !platform.supports_rss() {
+            return;
+        }
+        let normalized = mode.normalized_for(platform);
+        if self.platform_listing_source(platform) == normalized {
+            return;
+        }
+        if let Some(pref) = self
+            .platform_preferences
+            .iter_mut()
+            .find(|p| p.platform == platform)
+        {
+            pref.listing_source_mode = normalized;
+        } else {
+            self.platform_preferences.push(PlatformPreference {
+                platform,
+                enabled: true,
+                alerts_muted: false,
+                listing_source_mode: normalized,
+            });
+        }
+        if let (Some(engine), Some(rt)) = (&self.engine, &self.tokio_handle) {
+            let eng = engine.clone();
+            rt.spawn(async move {
+                let _ = eng.set_platform_listing_source(platform, normalized).await;
+            });
+        }
+        self.push_toast(
+            format!(
+                "{} listing source: {}",
+                platform.display_name(),
+                normalized.display_name()
+            ),
+            None,
+        );
+    }
+
     pub fn is_platform_alerts_muted(&self, platform: Platform) -> bool {
         self.platform_preferences
             .iter()
@@ -7301,6 +7367,7 @@ impl AppState {
                 platform,
                 enabled: true,
                 alerts_muted: next_muted,
+                listing_source_mode: ListingSourceMode::HtmlOnly,
             });
         }
         if let Some(eng) = &self.engine {
@@ -7329,6 +7396,7 @@ impl AppState {
                 platform,
                 enabled: next,
                 alerts_muted: false,
+                listing_source_mode: ListingSourceMode::HtmlOnly,
             });
         }
         if let (Some(engine), Some(rt)) = (&self.engine, &self.tokio_handle) {

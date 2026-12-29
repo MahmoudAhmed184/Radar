@@ -7,20 +7,20 @@ use radar_core::{
     CleanupResult, Clock, CompiledProfile, CoverageCheckConfig, CoverageWarning,
     CursorExpiredPayload, DEFAULT_TRACKED_EVENT_RETENTION_DAYS, DeleteTrackedRequest, DesktopJob,
     DetailFetchMeta, DetailFetchStatus, DetailRefreshOutcome, FilterProfile, FreelancerProfile,
-    HealthWarning, HistoryAutoPruneSchedule, HttpTransport, IntoSseStream, JobSource, MoliPriority,
-    MonitoringMode, NotificationDispatchMode, NotificationPreferences, NotificationState,
-    NotificationTraySink, PaginatedCatchUpConfig, Platform, PlatformHealth, PrefillPricingConfig,
-    PriorityGate, ProxyCredentials, ProxyMode, QuietHoursConfig, RefreshCooldown,
-    RefreshCooldownReason, ResolvedProxy, ScoreTier, ScrapedJob, ScraperEngine, ScraperStore,
-    ServerConfig, ServerEvent, ServerHealthSnapshot, ServerJob, ServerTuning, SseResyncPayload,
-    TrackedCheckResponse, TrackedEvent, TrackedEventKind, TrackedJob, TrackedSnapshot,
-    TrackingFetchOutcome, TrackingState, UpsertTrackedRequest, WreqTransport,
-    apply_detail_block_to_health, check_detail_refresh_cooldown, check_detail_refresh_deferral,
-    check_tracking_manual_cooldown_with_secs, clamp_tracked_event_retention_days,
-    evaluate_compiled_profiles, evaluate_profiles, evaluate_tracking_age_caps_with_days,
-    evaluate_tracking_poll_outcome_with_tuning, is_stale_khamsat_listing, is_within_cairo_window,
-    next_jittered_poll_interval_with_bounds, next_tracked_poll_interval_with_tuning,
-    resolve_notification_state, truncate_utc_secs,
+    HealthWarning, HistoryAutoPruneSchedule, HttpTransport, IntoSseStream, JobSource,
+    ListingSourceMode, MoliPriority, MonitoringMode, NotificationDispatchMode,
+    NotificationPreferences, NotificationState, NotificationTraySink, PaginatedCatchUpConfig,
+    Platform, PlatformHealth, PrefillPricingConfig, PriorityGate, ProxyCredentials, ProxyMode,
+    QuietHoursConfig, RefreshCooldown, RefreshCooldownReason, ResolvedProxy, ScoreTier, ScrapedJob,
+    ScraperEngine, ScraperStore, ServerConfig, ServerEvent, ServerHealthSnapshot, ServerJob,
+    ServerTuning, SseResyncPayload, TrackedCheckResponse, TrackedEvent, TrackedEventKind,
+    TrackedJob, TrackedSnapshot, TrackingFetchOutcome, TrackingState, UpsertTrackedRequest,
+    WreqTransport, apply_detail_block_to_health, check_detail_refresh_cooldown,
+    check_detail_refresh_deferral, check_tracking_manual_cooldown_with_secs,
+    clamp_tracked_event_retention_days, evaluate_compiled_profiles, evaluate_profiles,
+    evaluate_tracking_age_caps_with_days, evaluate_tracking_poll_outcome_with_tuning,
+    is_stale_khamsat_listing, is_within_cairo_window, next_jittered_poll_interval_with_bounds,
+    next_tracked_poll_interval_with_tuning, resolve_notification_state, truncate_utc_secs,
 };
 use radar_storage::{CatchUpJobOutcome, DesktopStore, StorageError, SyncState};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -2202,6 +2202,10 @@ impl DesktopEngine {
         let sleep_span_secs =
             self.recorded_sleep_overlap_secs(entry.health.last_success_at, self.clock.now_utc());
         let tuning = self.store.get_tuning().unwrap_or_default().server;
+        let listing_source_mode = self
+            .store
+            .get_platform_listing_source(platform)
+            .unwrap_or(ListingSourceMode::HtmlOnly);
         let coverage_cfg =
             CoverageCheckConfig::from_tuning(&tuning, check_outage_gap, sleep_span_secs);
         let prev_status = entry.health.status;
@@ -2228,7 +2232,7 @@ impl DesktopEngine {
                 );
                 return Ok(inserted);
             }
-            res = scraper.poll_platform_with_coverage(
+            res = scraper.poll_platform_with_source(
                 platform,
                 entry.health,
                 &adapter,
@@ -2237,6 +2241,7 @@ impl DesktopEngine {
                 &window_start,
                 &window_end,
                 coverage_cfg,
+                listing_source_mode,
             ) => res,
         };
 
@@ -2751,6 +2756,80 @@ impl DesktopEngine {
         }
     }
 
+    async fn sync_platform_listing_source_remote(
+        &self,
+        platform: Platform,
+        mode: ListingSourceMode,
+    ) -> PlatformSyncOutcome {
+        let (generation, url) = match self.capture_target() {
+            Ok(pair) => pair,
+            Err(err) => {
+                let msg = err.to_string();
+                self.push_toast(format!(
+                    "{} source saved locally — server will update on reconnect",
+                    platform.display_name()
+                ));
+                return PlatformSyncOutcome::SavedLocallyOffline(msg);
+            }
+        };
+        let client = match self.server_client(url) {
+            Ok(c) => c,
+            Err(err) => {
+                let msg = err.to_string();
+                self.push_toast(format!(
+                    "{} source saved locally — server will update on reconnect",
+                    platform.display_name()
+                ));
+                return PlatformSyncOutcome::SavedLocallyOffline(msg);
+            }
+        };
+        match client.set_platform_listing_source(platform, mode).await {
+            Ok(cfg) => {
+                self.apply_config_if_current(generation, cfg.clone());
+                PlatformSyncOutcome::Synced(cfg)
+            }
+            Err(err) => {
+                let msg = err.to_string();
+                warn!(
+                    platform = %platform,
+                    mode = %mode,
+                    error = %msg,
+                    "failed to sync listing source mode to server; keeping local state"
+                );
+                self.push_toast(format!(
+                    "{} source saved locally — server will update on reconnect",
+                    platform.display_name()
+                ));
+                PlatformSyncOutcome::SavedLocallyOffline(msg)
+            }
+        }
+    }
+
+    /// Persists the desktop-owned Stage 1 listing source mode for `platform` and syncs it to
+    /// `radar-server` in Remote (`Radar`) mode (#82).
+    pub async fn set_platform_listing_source(
+        &self,
+        platform: Platform,
+        mode: ListingSourceMode,
+    ) -> Result<PlatformSyncOutcome, String> {
+        let normalized = mode.normalized_for(platform);
+        self.store
+            .set_platform_listing_source(platform, normalized)
+            .map_err(|e| e.to_string())?;
+        self.local_config_notify.notify_waiters();
+        self.notify_ui_domains(UiDirty::CONFIG | UiDirty::HEALTH);
+
+        if self.monitoring_mode() == MonitoringMode::Radar && platform.supports_rss() {
+            Ok(self
+                .sync_platform_listing_source_remote(platform, normalized)
+                .await)
+        } else {
+            Ok(PlatformSyncOutcome::SavedLocallyOffline(
+                "non-radar mode".to_string(),
+            ))
+        }
+    }
+
     /// Toggles the global desktop-owned `enabled` flag for `platform`.
     /// Persists locally first, syncs `platform_enabled && !local_ip_enabled` to the remote server
     /// ONLY in `MonitoringMode::Radar`, keeps local state on failure, and quiet-seeds an immediate
@@ -2916,6 +2995,40 @@ impl DesktopEngine {
                         desired,
                         error = %err,
                         "failed to reconcile platform state on server; continuing"
+                    );
+                }
+            }
+        }
+        for platform in Platform::ALL {
+            if !platform.supports_rss() {
+                continue;
+            }
+            if self.current_generation() != generation {
+                return Ok(reconciled);
+            }
+            let desired_source = prefs
+                .iter()
+                .find(|p| p.platform == platform)
+                .map(|p| p.listing_source_mode.normalized_for(platform))
+                .unwrap_or(ListingSourceMode::HtmlOnly);
+            let actual_source = snapshot.config.listing_source_for(platform);
+            if actual_source == desired_source {
+                continue;
+            }
+            match client
+                .set_platform_listing_source(platform, desired_source)
+                .await
+            {
+                Ok(cfg) => {
+                    self.apply_config_if_current(generation, cfg);
+                    reconciled += 1;
+                }
+                Err(err) => {
+                    warn!(
+                        platform = %platform,
+                        desired_source = %desired_source,
+                        error = %err,
+                        "failed to reconcile listing source mode on server; continuing"
                     );
                 }
             }

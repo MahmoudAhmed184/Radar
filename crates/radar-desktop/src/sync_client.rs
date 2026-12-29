@@ -1,9 +1,10 @@
 use futures_util::StreamExt;
 use radar_core::{
-    DEFAULT_MOLI_PROCESS_TIMEOUT_SECS, DeleteTrackedRequest, JobsPage, Platform, PlatformHealth,
-    PlatformToggleRequest, RetentionUpdateRequest, ScheduleUpdateRequest, ServerConfig,
-    ServerHealthSnapshot, ServerJob, ServerTuning, TrackedCheckResponse, TrackedEventsResponse,
-    TrackedJob, TrackedListResponse, UpsertTrackedRequest, WreqTransport,
+    DEFAULT_MOLI_PROCESS_TIMEOUT_SECS, DeleteTrackedRequest, JobsPage, ListingSourceMode,
+    ListingSourceUpdateRequest, Platform, PlatformHealth, PlatformToggleRequest,
+    RetentionUpdateRequest, ScheduleUpdateRequest, ServerConfig, ServerHealthSnapshot, ServerJob,
+    ServerTuning, TrackedCheckResponse, TrackedEventsResponse, TrackedJob, TrackedListResponse,
+    UpsertTrackedRequest, WreqTransport,
 };
 use std::io::Write;
 use std::path::Path;
@@ -154,6 +155,22 @@ impl ServerClient {
                 .put(&url)
                 .json(&PlatformToggleRequest { enabled }),
         )
+        .await
+    }
+
+    pub async fn set_platform_listing_source(
+        &self,
+        platform: Platform,
+        listing_source_mode: ListingSourceMode,
+    ) -> Result<ServerConfig, SyncClientError> {
+        let url = format!(
+            "{}/config/platforms/{}/source",
+            self.base_url,
+            platform.as_str()
+        );
+        send_json(self.client.put(&url).json(&ListingSourceUpdateRequest {
+            listing_source_mode,
+        }))
         .await
     }
 
