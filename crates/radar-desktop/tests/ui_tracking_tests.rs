@@ -80,6 +80,12 @@ fn tracked_sidebar_button_metadata_history_and_stop_reasons() {
         "change history must not live in main reading column: hist={hist:?} scroll={scroll:?}"
     );
 
+    // Ensure the button is scrolled into view inside the inspector rail regardless of OS font metrics.
+    rt.update(move |_, tx| tx.scroll_to_y(&rail_key, 200.0));
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+
     // Clicking Check now enters the 60s cooldown state.
     tap(&mut rt, "tracked-check-now-btn");
     assert!(
