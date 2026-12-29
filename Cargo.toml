@@ -5,6 +5,7 @@ members = [
     "crates/radar-storage",
     "crates/radar-server",
     "crates/radar-desktop",
+    "tools/radar-release-tool",
 ]
 
 [workspace.package]
