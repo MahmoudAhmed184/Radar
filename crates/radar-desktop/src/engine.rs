@@ -1551,6 +1551,11 @@ impl DesktopEngine {
         Some(unread)
     }
 
+    /// Updates the system tray unread badge from an already-computed count (#148).
+    pub fn sync_unread_badge(&self, unread: u32) {
+        self.sink.set_unread_badge(unread);
+    }
+
     /// Catches up all missed server jobs starting from `last_synced_seq_id`.
     pub async fn catch_up_once(&self) -> Result<usize, SyncClientError> {
         let (generation, url) = self.capture_target()?;

@@ -10,8 +10,8 @@ use crate::ui::theme::{
 };
 use chrono::{DateTime, Utc};
 use radar_core::{
-    ApplyDecisionKind, DesktopJob, ExecutionMode, Platform, ProposalDraft, ProposalOutcome,
-    ProposalRecord, ProposalStatus, ProposalSyncAuthStatus, compute_applications_summary,
+    ApplyDecisionKind, ExecutionMode, Platform, ProposalDraft, ProposalOutcome, ProposalRecord,
+    ProposalStatus, ProposalSyncAuthStatus, compute_applications_summary,
     compute_mostaql_quota_summary, compute_prefill_numbers, format_countdown_minutes,
     rank_drafts_for_review,
 };
@@ -779,9 +779,8 @@ fn build_applications_filter_menu(s: &AppState, k: &Kit, layer: &mut Vec<El>) ->
 /// Renders the **Applications** page using Concept A (**Unified Split Inspector**),
 /// sharing Inbox's 2-pane + collapsible `232px` right rail, filter popover, KPI strip,
 /// toolbar sticky-note popover, and bare titlebar panel toggle.
-fn draft_title(d: &ProposalDraft, jobs: &[DesktopJob]) -> String {
-    d.job_id
-        .and_then(|jid| jobs.iter().find(|j| j.id == jid))
+fn draft_title(d: &ProposalDraft, s: &AppState) -> String {
+    s.linked_job_for_draft(d)
         .map(|j| j.job.title.clone())
         .unwrap_or_else(|| {
             format!(
@@ -807,7 +806,7 @@ fn draft_mode_label(d: &ProposalDraft) -> String {
 
 fn build_draft_card(d: &ProposalDraft, s: &AppState, active: bool, k: &Kit) -> El {
     let did = d.id;
-    let title = draft_title(d, &s.jobs);
+    let title = draft_title(d, s);
     let mode = draft_mode_label(d);
     let dec = d.job_id.and_then(|jid| s.apply_decisions.get(&jid));
 
@@ -1712,10 +1711,10 @@ pub fn view(
         if let Some(d) = selected {
             let did = d.id;
             let job_id = d.job_id;
-            let title = draft_title(d, &s.jobs);
+            let title = draft_title(d, s);
             let mode = draft_mode_label(d);
             let decision = job_id.and_then(|jid| s.apply_decisions.get(&jid));
-            let linked_job = job_id.and_then(|jid| s.jobs.iter().find(|j| j.id == jid));
+            let linked_job = s.linked_job_for_draft(d);
             let prefill_enabled = linked_job.is_some();
             let regenerating = job_id.is_some_and(|jid| s.scoring_in_flight_jobs.contains(&jid));
 

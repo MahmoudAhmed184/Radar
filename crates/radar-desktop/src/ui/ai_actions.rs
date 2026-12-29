@@ -268,6 +268,7 @@ impl AppState {
         if let Ok(drafts) = engine.store.list_drafts() {
             self.all_drafts = drafts;
         }
+        self.reload_draft_linked_jobs();
         if let Ok(estimates) = engine.store.list_job_estimates() {
             self.job_estimates = estimates;
         }
@@ -308,7 +309,7 @@ impl AppState {
     }
 
     fn open_composer_inner(&mut self, job_id: i64, target_draft_id: Option<i64>) {
-        let Some(job) = self.jobs.iter().find(|j| j.id == job_id).cloned() else {
+        let Some(job) = self.resolve_full_job(job_id) else {
             return;
         };
         let draft = target_draft_id.and_then(|did| {
@@ -497,7 +498,7 @@ impl AppState {
         let Some(job_id) = self.composer.as_ref().map(|c| c.job_id) else {
             return;
         };
-        let Some(job) = self.jobs.iter().find(|j| j.id == job_id).cloned() else {
+        let Some(job) = self.resolve_full_job(job_id) else {
             return;
         };
         let est = self.compute_deterministic_prefill_estimate_for_job(&job.job);
@@ -577,7 +578,7 @@ impl AppState {
                 return;
             }
         };
-        let Some(job) = self.jobs.iter().find(|j| j.id == job_id).cloned() else {
+        let Some(job) = self.resolve_full_job(job_id) else {
             self.push_toast("Job not found in local archive.", None);
             return;
         };
@@ -700,7 +701,7 @@ impl AppState {
             return;
         };
         let preselected = if turn_on {
-            if let Some(job) = self.jobs.iter().find(|j| j.id == job_id) {
+            if let Some(job) = self.resolve_full_job(job_id) {
                 let limit = self.apply_policy.effective_style_example_limit();
                 select_scoring_style_examples(
                     &job.job,
@@ -753,7 +754,7 @@ impl AppState {
 
     fn current_composer_rendered(&self) -> Option<RenderedJobPrompt> {
         let comp = self.composer.as_ref()?;
-        let job = self.jobs.iter().find(|j| j.id == comp.job_id)?;
+        let job = self.resolve_full_job(comp.job_id)?;
         let selected_persona = comp
             .persona_id
             .as_deref()
@@ -764,7 +765,7 @@ impl AppState {
             &[]
         };
         Some(self.render_job_prompt(
-            job,
+            &job,
             comp.system_prompt_id,
             comp.template_id,
             selected_persona,
@@ -1520,14 +1521,7 @@ impl AppState {
             p.notes = saved.clone();
         }
         if let Some(jid) = linked_job_id {
-            if let Some(job) = self.jobs.iter_mut().find(|j| j.id == jid) {
-                job.notes = saved.clone();
-            }
-            if let Some(results) = &mut self.search_results
-                && let Some(job) = results.iter_mut().find(|j| j.id == jid)
-            {
-                job.notes = saved.clone();
-            }
+            self.sync_local_job_note(jid, saved.clone());
             for p in &mut self.sent_applications {
                 if p.job_id == Some(jid) {
                     p.notes = saved.clone();

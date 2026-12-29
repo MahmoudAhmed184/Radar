@@ -57,11 +57,13 @@ use radar_core::{
 };
 use radar_storage::{
     AnalyticsQuery, AnalyticsReport, AnalyticsScope, AnalyticsTimeRange, AnalyticsTimezone,
-    DesktopStore, JobListFilter, PlatformPreference, PostingTimeMode, ProfilePipelineRow,
+    DesktopStore, InboxCounts, InboxTabCounts, JobListFilter, JobListQuery, JobPage, JobPageCursor,
+    JobRowProjection, JobTrackedFilter, PlatformPreference, PostingTimeMode, ProfilePipelineRow,
     SyncState, TrendMode, build_analytics_report_in_memory, build_search_text_norm,
     default_backup_dir_for_db, normalize_note, parse_search_query, parse_settings_import_json,
     restore_backup_into_path, validate_desktop_backup,
 };
+pub use radar_storage::{JobQualityFilter as QualityTierFilter, JobSortOrder as InboxSortOrder};
 use rune::{TextEdit, Tx, WakeKey};
 use rune_kit::shell::PaneState;
 use rune_kit::{SelectState, SortDir, TableState, ToastEffect, ToastEvent, ToastStack};
@@ -71,10 +73,10 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
+/// Default bounded page size for SQLite keyset-paginated job views (#148).
+pub const DEFAULT_JOBS_PAGE_SIZE: usize = 100;
 /// Auto-dismiss duration for transient action toasts.
 pub const TOAST_TIMEOUT_SECS: f64 = 3.2;
-/// Maximum matching rows loaded per full-archive SQLite FTS5 search query.
-pub const SEARCH_RESULT_LIMIT: usize = 500;
 /// Scroll-top tolerance in logical pixels for treating the Inbox list as idle at the top (#34).
 pub const LIST_AT_TOP_THRESHOLD_PX: f32 = 4.0;
 /// Debounce interval for `#30` private job note auto-save (#35).
@@ -288,25 +290,6 @@ pub fn sort_profile_pipeline_rows(rows: &mut [ProfilePipelineRow], col: &str, di
 pub enum InboxTab {
     Inbox,
     Unread,
-}
-
-/// Quality tier filter inside the Inbox filter popover (`#64`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum QualityTierFilter {
-    #[default]
-    All,
-    High,
-    Mid,
-    Low,
-}
-
-/// Sort order inside the Inbox filter popover (`#64`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum InboxSortOrder {
-    #[default]
-    Newest,
-    QualityHighFirst,
-    QualityLowFirst,
 }
 
 /// Filter pills displayed directly under search on the Tracked view.
@@ -733,6 +716,28 @@ pub struct AppState {
     pub applications_search_results_drafts: Option<Vec<ProposalDraft>>,
     pub applications_search_error: Option<String>,
     pub jobs: Vec<DesktopJob>,
+    /// Bounded keyset page size for SQLite-backed job lists (#148).
+    pub jobs_page_size: usize,
+    /// Keyset cursor pointing after the last loaded item in `self.jobs` (#148).
+    pub jobs_next_cursor: Option<JobPageCursor>,
+    /// Whether SQLite has additional rows past `self.jobs` for the current view/tab (#148).
+    pub jobs_has_more: bool,
+    /// Unfiltered base sidebar and Inbox counts from SQLite covering-index aggregate (#148).
+    pub inbox_counts: InboxCounts,
+    /// Active Inbox tab pill counts (filtered when temporary view filters or search are active,
+    /// otherwise equal to `(inbox_counts.inbox, inbox_counts.unread)`).
+    pub inbox_tab_counts_cached: InboxTabCounts,
+    /// On-demand full `DesktopJob` hydrated by PK for `self.selected_job_id` so list rows omit
+    /// large description and metadata JSON blobs (#148).
+    selected_job_detail: Option<DesktopJob>,
+    /// Job ID opened directly via notification click or Notes -> Open job when older than page 1.
+    jumped_job_id: Option<i64>,
+    /// All non-hidden jobs with private notes, loaded via `idx_jobs_visible_notes_sort` for the
+    /// Notes page and deduplicated sidebar badge (#148).
+    notes_jobs: Vec<DesktopJob>,
+    /// Full job records linked to drafts and sent proposals for Applications -> Drafts/Sent (#148).
+    pub(crate) draft_linked_jobs: BTreeMap<i64, DesktopJob>,
+    pending_inbox_scroll_top: bool,
     pub all_jobs_archive: Vec<ScrapedJob>,
     pub selected_job_id: Option<i64>,
     /// Keeps a job clicked on the Unread tab visible in the list and detail pane
@@ -1180,6 +1185,16 @@ impl AppState {
             applications_search_results_drafts: None,
             applications_search_error: None,
             jobs: Vec::new(),
+            jobs_page_size: DEFAULT_JOBS_PAGE_SIZE,
+            jobs_next_cursor: None,
+            jobs_has_more: false,
+            inbox_counts: InboxCounts::default(),
+            inbox_tab_counts_cached: InboxTabCounts::default(),
+            selected_job_detail: None,
+            jumped_job_id: None,
+            notes_jobs: Vec::new(),
+            draft_linked_jobs: BTreeMap::new(),
+            pending_inbox_scroll_top: false,
             all_jobs_archive: Vec::new(),
             selected_job_id: None,
             unread_pinned_job_id: None,
@@ -1818,9 +1833,9 @@ impl AppState {
                 is_bookmarked: false,
                 is_applied: false,
                 is_hidden: false,
-                is_matched: false,
-                matched_profile_ids: vec![],
-                notification_state: NotificationState::NotMatched,
+                is_matched: true,
+                matched_profile_ids: vec![2],
+                notification_state: NotificationState::Dispatched,
                 detail_status: DetailFetchStatus::Ready,
                 detail_fetched_at: Some(now - Duration::hours(4)),
                 detail_last_attempt_at: Some(now - Duration::hours(4)),
@@ -2341,27 +2356,38 @@ impl AppState {
         if load_config && let Ok(profiles) = engine.store.list_filter_profiles() {
             self.profiles = profiles;
         }
-        if load_jobs && let Ok(jobs) = engine.store.list_jobs(JobListFilter::AllVisible, None, 500)
-        {
-            if flush_pending {
-                self.flush_active_note();
-                self.has_loaded_initial_jobs = true;
-                self.pending_new_job_ids.clear();
-                self.deferred_jobs.clear();
-                self.jobs = jobs;
-                if self.search_query.text.trim().is_empty() {
-                    self.search_results = None;
-                    self.search_error = None;
-                    self.ensure_valid_selection();
-                } else {
-                    self.refresh_search();
-                }
-            } else {
-                self.apply_store_jobs(jobs);
-            }
-        }
         if load_jobs && let Ok(decisions) = engine.store.list_latest_apply_decisions() {
             self.apply_decisions = decisions;
+        }
+        let reload_job_view =
+            load_jobs || load_config || (load_tracked && self.sidebar_view == SidebarView::Tracked);
+        if reload_job_view {
+            if let Ok(pol) = engine.store.get_apply_policy() {
+                self.apply_policy = pol;
+            }
+            self.refresh_counts_from_store();
+            let query = self.build_current_job_list_query(false);
+            if let Ok(page) = engine
+                .store
+                .list_jobs_page(&query, None, self.jobs_page_size)
+            {
+                if flush_pending {
+                    self.flush_active_note();
+                    self.has_loaded_initial_jobs = true;
+                    self.pending_new_job_ids.clear();
+                    self.deferred_jobs.clear();
+                    self.apply_loaded_page_1(page);
+                    if self.search_query.text.trim().is_empty() {
+                        self.search_results = None;
+                        self.search_error = None;
+                        self.ensure_valid_selection();
+                    } else {
+                        self.refresh_search();
+                    }
+                } else {
+                    self.apply_store_page(page);
+                }
+            }
         }
         // Only hold the full dry-run archive while the Filter Profile modal is open.
         if self.filter_form_open && load_jobs {
@@ -2371,11 +2397,6 @@ impl AppState {
         } else if !self.filter_form_open && !self.all_jobs_archive.is_empty() {
             self.all_jobs_archive.clear();
             self.all_jobs_archive.shrink_to_fit();
-        }
-        if (load_jobs || load_config)
-            && let Ok(count) = engine.store.unread_inbox_count()
-        {
-            self.unread_inbox_count = count;
         }
         if (load_config || load_jobs)
             && let Ok(sync) = engine.store.get_sync_state()
@@ -3152,6 +3173,393 @@ impl AppState {
         outcome
     }
 
+    pub fn take_pending_inbox_scroll_top(&mut self) -> bool {
+        std::mem::take(&mut self.pending_inbox_scroll_top)
+    }
+
+    /// Builds the SQLite [`JobListQuery`] matching the active sidebar view, Inbox/Tracked tab,
+    /// platform/profile filters, temporary view switches, and optional search string (#148).
+    pub fn build_current_job_list_query(&self, include_search: bool) -> JobListQuery {
+        let search_query = if include_search && !self.search_query.text.trim().is_empty() {
+            Some(self.search_query.text.clone())
+        } else {
+            None
+        };
+        let quality_thresholds = Some((
+            self.apply_policy.high_score_threshold,
+            self.apply_policy.mid_score_threshold,
+        ));
+        match self.sidebar_view {
+            SidebarView::Inbox => JobListQuery {
+                filter: match self.inbox_tab {
+                    InboxTab::Inbox => JobListFilter::Inbox,
+                    InboxTab::Unread => JobListFilter::Unread,
+                },
+                platforms: self.platform_filters.clone(),
+                profile_id: self.active_profile_filter,
+                project_type: self.project_type_filter,
+                quality_tier: self.inbox_quality_filter,
+                sort_order: self.inbox_sort_order,
+                has_note_only: self.inbox_has_note_only,
+                not_applied_only: false,
+                tracked_filter: self
+                    .inbox_tracked_only
+                    .then_some(JobTrackedFilter::ActiveOnly {
+                        with_changes_only: false,
+                        unread_only: false,
+                    }),
+                search_query,
+                projection: JobRowProjection::ListSummary,
+                quality_thresholds,
+            },
+            SidebarView::Bookmarked => JobListQuery {
+                filter: JobListFilter::Bookmarked,
+                platforms: self.platform_filters.clone(),
+                profile_id: self.active_profile_filter,
+                project_type: ProjectTypeFilter::All,
+                quality_tier: QualityTierFilter::All,
+                sort_order: InboxSortOrder::Newest,
+                has_note_only: self.bookmarked_has_note_only,
+                not_applied_only: self.bookmarked_not_proposed_only,
+                tracked_filter: None,
+                search_query,
+                projection: JobRowProjection::ListSummary,
+                quality_thresholds: None,
+            },
+            SidebarView::Tracked => JobListQuery {
+                filter: JobListFilter::AllVisible,
+                platforms: self.platform_filters.clone(),
+                profile_id: self.active_profile_filter,
+                project_type: ProjectTypeFilter::All,
+                quality_tier: QualityTierFilter::All,
+                sort_order: InboxSortOrder::Newest,
+                has_note_only: false,
+                not_applied_only: false,
+                tracked_filter: Some(match self.tracked_tab {
+                    TrackedTab::Active => JobTrackedFilter::ActiveOnly {
+                        with_changes_only: self.tracked_with_changes_only,
+                        unread_only: self.tracked_unread_only,
+                    },
+                    TrackedTab::Stopped => JobTrackedFilter::StoppedOnly {
+                        with_changes_only: self.tracked_with_changes_only,
+                        unread_only: self.tracked_unread_only,
+                    },
+                }),
+                search_query,
+                projection: JobRowProjection::ListSummary,
+                quality_thresholds: None,
+            },
+            SidebarView::Notes | SidebarView::Applications | SidebarView::Analytics => {
+                JobListQuery {
+                    filter: JobListFilter::Inbox,
+                    platforms: self.platform_filters.clone(),
+                    profile_id: self.active_profile_filter,
+                    project_type: self.project_type_filter,
+                    quality_tier: self.inbox_quality_filter,
+                    sort_order: self.inbox_sort_order,
+                    has_note_only: self.inbox_has_note_only,
+                    not_applied_only: false,
+                    tracked_filter: self.inbox_tracked_only.then_some(
+                        JobTrackedFilter::ActiveOnly {
+                            with_changes_only: false,
+                            unread_only: false,
+                        },
+                    ),
+                    search_query: None,
+                    projection: JobRowProjection::ListSummary,
+                    quality_thresholds,
+                }
+            }
+        }
+    }
+
+    fn build_inbox_tab_count_query(&self) -> JobListQuery {
+        JobListQuery {
+            filter: JobListFilter::Inbox,
+            platforms: self.platform_filters.clone(),
+            profile_id: self.active_profile_filter,
+            project_type: self.project_type_filter,
+            quality_tier: self.inbox_quality_filter,
+            sort_order: InboxSortOrder::Newest,
+            has_note_only: self.inbox_has_note_only,
+            not_applied_only: false,
+            tracked_filter: self
+                .inbox_tracked_only
+                .then_some(JobTrackedFilter::ActiveOnly {
+                    with_changes_only: false,
+                    unread_only: false,
+                }),
+            search_query: (!self.search_query.text.trim().is_empty())
+                .then(|| self.search_query.text.clone()),
+            projection: JobRowProjection::ListSummary,
+            quality_thresholds: Some((
+                self.apply_policy.high_score_threshold,
+                self.apply_policy.mid_score_threshold,
+            )),
+        }
+    }
+
+    /// Refreshes unfiltered base counts (`InboxCounts`), binds the sidebar + OS tray badges
+    /// directly to `counts.unread`, updates `notes_jobs` when job notes exist, and updates the
+    /// active Inbox tab counts (#148).
+    pub(crate) fn refresh_counts_from_store(&mut self) {
+        let Some(engine) = self.engine.clone() else {
+            return;
+        };
+        if let Ok(counts) = engine.store.inbox_counts() {
+            self.inbox_counts = counts;
+            self.unread_inbox_count = counts.unread;
+            engine.sync_unread_badge(counts.unread);
+            if counts.job_notes > 0 {
+                if let Ok(noted) = engine.store.list_jobs_with_notes() {
+                    self.notes_jobs = noted;
+                }
+            } else if !self.notes_jobs.is_empty() {
+                self.notes_jobs.clear();
+            }
+        }
+        let tab_q = self.build_inbox_tab_count_query();
+        if !tab_q.has_inbox_view_filters() {
+            self.inbox_tab_counts_cached = InboxTabCounts {
+                inbox: self.inbox_counts.inbox,
+                unread: self.inbox_counts.unread,
+            };
+        } else if let Ok(tab_counts) = engine.store.count_inbox_tabs(&tab_q) {
+            self.inbox_tab_counts_cached = tab_counts;
+        }
+    }
+
+    /// Reloads page 1 for the active view/tab from SQLite and updates counts and selection (#148).
+    pub(crate) fn reload_current_jobs_page(&mut self) {
+        let Some(engine) = self.engine.clone() else {
+            return;
+        };
+        self.refresh_counts_from_store();
+        let query = self.build_current_job_list_query(false);
+        if let Ok(page) = engine
+            .store
+            .list_jobs_page(&query, None, self.jobs_page_size)
+        {
+            self.has_loaded_initial_jobs = true;
+            self.apply_loaded_page_1(page);
+            self.ensure_valid_selection();
+        }
+    }
+
+    /// Fetches the next bounded keyset page for the active view/tab and appends duplicate-free
+    /// rows into `self.jobs` (#148). Returns `true` if `self.jobs` or `jobs_has_more` changed.
+    pub fn load_next_jobs_page(&mut self) -> bool {
+        if !self.jobs_has_more || self.search_results.is_some() {
+            return false;
+        }
+        let (Some(engine), Some(cursor)) = (self.engine.clone(), self.jobs_next_cursor.clone())
+        else {
+            self.jobs_has_more = false;
+            return false;
+        };
+        let query = self.build_current_job_list_query(false);
+        let Ok(page) = engine
+            .store
+            .list_jobs_page(&query, Some(&cursor), self.jobs_page_size)
+        else {
+            return false;
+        };
+        let existing: BTreeSet<i64> = self.jobs.iter().map(|j| j.id).collect();
+        let mut appended = 0usize;
+        for item in page.items {
+            if !existing.contains(&item.id) {
+                self.jobs.push(item);
+                appended += 1;
+            }
+        }
+        let prev_has_more = self.jobs_has_more;
+        self.jobs_next_cursor = page.next_cursor;
+        self.jobs_has_more = page.has_more;
+        appended > 0 || prev_has_more != self.jobs_has_more
+    }
+
+    fn apply_loaded_page_1(&mut self, page: JobPage) {
+        let pinned_job = self.unread_pinned_job_id.and_then(|pid| {
+            (self.sidebar_view == SidebarView::Inbox && self.inbox_tab == InboxTab::Unread)
+                .then(|| {
+                    self.jobs.iter().find(|j| j.id == pid).cloned().or_else(|| {
+                        self.selected_job_detail
+                            .as_ref()
+                            .filter(|d| d.id == pid)
+                            .cloned()
+                    })
+                })
+                .flatten()
+        });
+
+        self.jobs = page.items;
+        self.jobs_next_cursor = page.next_cursor;
+        self.jobs_has_more = page.has_more;
+
+        if let Some(pinned) = pinned_job
+            && !pinned.is_hidden
+            && !self.jobs.iter().any(|j| j.id == pinned.id)
+        {
+            self.jobs.push(pinned);
+            if self.inbox_sort_order == InboxSortOrder::Newest {
+                self.jobs.sort_by(|a, b| {
+                    let ta = a.job.posted_at.unwrap_or(a.job.scraped_at);
+                    let tb = b.job.posted_at.unwrap_or(b.job.scraped_at);
+                    tb.cmp(&ta).then_with(|| b.id.cmp(&a.id))
+                });
+            }
+        }
+    }
+
+    /// Hydrates full `DesktopJob` details (description, skills, client_metrics, attachments) for
+    /// `self.selected_job_id` by PK lookup when backed by SQLite (#148).
+    pub(crate) fn hydrate_selected_job_detail(&mut self, force: bool) {
+        let Some(engine) = &self.engine else {
+            self.selected_job_detail = None;
+            return;
+        };
+        let Some(id) = self.selected_job_id else {
+            self.selected_job_detail = None;
+            return;
+        };
+        if !force
+            && self
+                .selected_job_detail
+                .as_ref()
+                .is_some_and(|d| d.id == id)
+        {
+            return;
+        }
+        self.selected_job_detail = engine.store.get_job_by_id(id).ok().flatten();
+    }
+
+    /// Resolves the full `DesktopJob` for `job_id` (using `selected_job_detail`, PK lookup in
+    /// SQLite, or in-memory demo slices when running without an engine) (#148).
+    pub(crate) fn resolve_full_job(&self, job_id: i64) -> Option<DesktopJob> {
+        if let Some(detail) = &self.selected_job_detail
+            && detail.id == job_id
+        {
+            return Some(detail.clone());
+        }
+        if let Some(engine) = &self.engine {
+            return engine.store.get_job_by_id(job_id).ok().flatten();
+        }
+        self.jobs
+            .iter()
+            .chain(self.search_results.iter().flatten())
+            .chain(self.notes_jobs.iter())
+            .chain(self.draft_linked_jobs.values())
+            .find(|j| j.id == job_id)
+            .cloned()
+    }
+
+    /// Resolves a draft's linked job for Applications -> Drafts (checking `draft_linked_jobs`
+    /// first so jobs older than page 1 still display their title and support Prefill).
+    pub(crate) fn linked_job_for_draft(&self, d: &ProposalDraft) -> Option<&DesktopJob> {
+        let jid = d.job_id?;
+        self.draft_linked_jobs
+            .get(&jid)
+            .or_else(|| self.jobs.iter().find(|j| j.id == jid))
+            .or_else(|| self.selected_job_detail.as_ref().filter(|j| j.id == jid))
+    }
+
+    pub(crate) fn reload_draft_linked_jobs(&mut self) {
+        let Some(engine) = &self.engine else {
+            return;
+        };
+        let mut ids: Vec<i64> = self
+            .all_drafts
+            .iter()
+            .filter_map(|d| d.job_id)
+            .chain(self.sent_applications.iter().filter_map(|p| p.job_id))
+            .collect();
+        ids.sort_unstable();
+        ids.dedup();
+        if ids.is_empty() {
+            self.draft_linked_jobs.clear();
+            return;
+        }
+        if let Ok(map) = engine.store.get_jobs_by_ids(&ids) {
+            self.draft_linked_jobs = map;
+        }
+    }
+
+    pub(crate) fn sync_local_job_read(&mut self, job_id: i64, read: bool) {
+        if let Some(j) = self.jobs.iter_mut().find(|j| j.id == job_id) {
+            j.is_read = read;
+        }
+        if let Some(results) = &mut self.search_results
+            && let Some(j) = results.iter_mut().find(|j| j.id == job_id)
+        {
+            j.is_read = read;
+        }
+        if let Some(d) = self.selected_job_detail.as_mut()
+            && d.id == job_id
+        {
+            d.is_read = read;
+        }
+        if let Some(j) = self.notes_jobs.iter_mut().find(|j| j.id == job_id) {
+            j.is_read = read;
+        }
+        if let Some(j) = self.draft_linked_jobs.get_mut(&job_id) {
+            j.is_read = read;
+        }
+    }
+
+    pub(crate) fn sync_local_job_applied(&mut self, job_id: i64, applied: bool) {
+        if let Some(j) = self.jobs.iter_mut().find(|j| j.id == job_id) {
+            j.is_applied = applied;
+        }
+        if let Some(results) = &mut self.search_results
+            && let Some(j) = results.iter_mut().find(|j| j.id == job_id)
+        {
+            j.is_applied = applied;
+        }
+        if let Some(d) = self.selected_job_detail.as_mut()
+            && d.id == job_id
+        {
+            d.is_applied = applied;
+        }
+        if let Some(j) = self.draft_linked_jobs.get_mut(&job_id) {
+            j.is_applied = applied;
+        }
+    }
+
+    pub(crate) fn sync_local_job_note(&mut self, job_id: i64, saved: Option<String>) {
+        if let Some(j) = self.jobs.iter_mut().find(|j| j.id == job_id) {
+            j.notes = saved.clone();
+        }
+        if let Some(results) = &mut self.search_results
+            && let Some(j) = results.iter_mut().find(|j| j.id == job_id)
+        {
+            j.notes = saved.clone();
+        }
+        if let Some(j) = self.deferred_jobs.get_mut(&job_id) {
+            j.notes = saved.clone();
+        }
+        if let Some(d) = self.selected_job_detail.as_mut()
+            && d.id == job_id
+        {
+            d.notes = saved.clone();
+        }
+        if let Some(j) = self.draft_linked_jobs.get_mut(&job_id) {
+            j.notes = saved.clone();
+        }
+        if let Some(note_str) = &saved {
+            if let Some(j) = self.notes_jobs.iter_mut().find(|j| j.id == job_id) {
+                j.notes = Some(note_str.clone());
+            } else if let Some(mut full) = self.resolve_full_job(job_id) {
+                full.notes = Some(note_str.clone());
+                self.notes_jobs.insert(0, full);
+            }
+        } else {
+            self.notes_jobs.retain(|j| j.id != job_id);
+        }
+        if self.engine.is_some() {
+            self.refresh_counts_from_store();
+        }
+    }
+
     /// Updates an already-loaded job in place without reordering the list or raising the
     /// deferred-arrivals banner. Preserves any active unsaved note buffer (#30, #34).
     fn apply_refreshed_job(&mut self, updated: DesktopJob) {
@@ -3166,6 +3574,18 @@ impl AppState {
             *slot = updated.clone();
         }
         if let Some(slot) = self.deferred_jobs.get_mut(&updated.id) {
+            *slot = updated.clone();
+        }
+        if self.selected_job_id == Some(updated.id) {
+            if self.engine.is_some() {
+                self.hydrate_selected_job_detail(true);
+            } else if let Some(slot) = self.selected_job_detail.as_mut() {
+                *slot = updated.clone();
+            }
+        }
+        if let Some(slot) = self.notes_jobs.iter_mut().find(|j| j.id == updated.id)
+            && !updated.job.description.is_empty()
+        {
             *slot = updated.clone();
         }
         if !preserve_active_note && self.note_job_id == Some(updated.id) {
@@ -3240,12 +3660,12 @@ impl AppState {
         true
     }
 
-    fn apply_store_jobs(&mut self, store_jobs: Vec<DesktopJob>) {
+    fn apply_store_page(&mut self, page: JobPage) {
         if !self.has_loaded_initial_jobs || !should_defer_new_arrivals(self) {
             self.has_loaded_initial_jobs = true;
             self.pending_new_job_ids.clear();
             self.deferred_jobs.clear();
-            self.jobs = store_jobs;
+            self.apply_loaded_page_1(page);
             if self.search_query.text.trim().is_empty() {
                 self.search_results = None;
                 self.search_error = None;
@@ -3257,21 +3677,59 @@ impl AppState {
         }
 
         let existing_ids: BTreeSet<i64> = self.jobs.iter().map(|j| j.id).collect();
-        // Guard against older rows sliding into the 500-row window when a visible row is hidden.
-        let min_loaded_id = (self.jobs.len() >= 500)
-            .then(|| self.jobs.iter().map(|j| j.id).min())
+        // Guard against older rows sliding into page 1 when a visible row is hidden.
+        let tail_key = (self.jobs_has_more && self.inbox_sort_order == InboxSortOrder::Newest)
+            .then(|| {
+                self.jobs
+                    .last()
+                    .map(|j| (j.job.posted_at.unwrap_or(j.job.scraped_at), j.id))
+            })
             .flatten();
 
-        for incoming in store_jobs {
+        for incoming in page.items {
             if existing_ids.contains(&incoming.id) {
                 self.apply_refreshed_job(incoming);
-            } else if min_loaded_id.is_none_or(|min_id| incoming.id > min_id) {
-                let matches = self.job_matches_active_view_and_search(&incoming);
-                let id = incoming.id;
-                self.deferred_jobs.insert(id, incoming);
-                if matches {
-                    self.pending_new_job_ids.insert(id);
+            } else {
+                let incoming_key = (
+                    incoming.job.posted_at.unwrap_or(incoming.job.scraped_at),
+                    incoming.id,
+                );
+                let is_newer_than_tail = tail_key.is_none_or(|tail| incoming_key > tail);
+                if is_newer_than_tail {
+                    let id = incoming.id;
+                    let matches = self.search_query.text.trim().is_empty()
+                        || self.job_matches_active_view_and_search(&incoming);
+                    self.deferred_jobs.insert(id, incoming);
+                    if matches {
+                        self.pending_new_job_ids.insert(id);
+                    }
                 }
+            }
+        }
+    }
+
+    fn reload_view_after_filter_change(&mut self) {
+        self.jumped_job_id = None;
+        self.pending_inbox_scroll_top = true;
+        if self.engine.is_some() {
+            self.pending_new_job_ids.clear();
+            self.deferred_jobs.clear();
+            if self.search_query.text.trim().is_empty() {
+                self.search_results = None;
+                self.search_error = None;
+                self.reload_current_jobs_page();
+            } else {
+                self.refresh_counts_from_store();
+                self.refresh_search();
+            }
+        } else {
+            self.merge_deferred_jobs_into_list();
+            if self.search_query.text.trim().is_empty() {
+                self.search_results = None;
+                self.search_error = None;
+                self.ensure_valid_selection();
+            } else {
+                self.refresh_search();
             }
         }
     }
@@ -3282,22 +3740,20 @@ impl AppState {
         let had_deferred = !self.pending_new_job_ids.is_empty() || !self.deferred_jobs.is_empty();
         self.pending_new_job_ids.clear();
         if had_deferred {
-            if let Some(engine) = self.engine.clone() {
+            if self.engine.is_some() {
                 self.deferred_jobs.clear();
-                if let Ok(jobs) = engine.store.list_jobs(JobListFilter::AllVisible, None, 500) {
-                    self.jobs = jobs;
-                    self.has_loaded_initial_jobs = true;
-                }
-                if let Ok(count) = engine.store.unread_inbox_count() {
-                    self.unread_inbox_count = count;
-                }
+                self.reload_current_jobs_page();
             } else {
                 self.merge_deferred_jobs_into_list();
             }
         }
         if self.search_query.text.trim().is_empty() {
+            let had_search = self.search_results.is_some() || self.search_error.is_some();
             self.search_results = None;
             self.search_error = None;
+            if had_search && self.engine.is_some() {
+                self.refresh_counts_from_store();
+            }
             self.ensure_valid_selection();
         } else {
             self.refresh_search();
@@ -3329,7 +3785,7 @@ impl AppState {
         self.analytics.profiles_dropdown_open = false;
         self.sidebar_view = view;
         self.unread_pinned_job_id = None;
-        self.flush_pending_new_jobs();
+        self.reload_view_after_filter_change();
         match view {
             SidebarView::Applications => self.refresh_applications_search(),
             SidebarView::Analytics => self.refresh_analytics(),
@@ -3338,14 +3794,15 @@ impl AppState {
         }
     }
 
-    /// Switches the active Inbox tab (`Inbox` | `Unread`) and flushes any deferred arrivals cleanly (#34).
+    /// Switches the active Inbox tab (`Inbox` | `Unread`), reloads page 1 from SQLite, and
+    /// flushes any deferred arrivals cleanly (#34, #148).
     pub fn set_inbox_tab(&mut self, tab: InboxTab) {
         if !self.flush_active_note() || !self.flush_active_proposal_note() {
             return;
         }
         self.inbox_tab = tab;
         self.unread_pinned_job_id = None;
-        self.flush_pending_new_jobs();
+        self.reload_view_after_filter_change();
     }
 
     /// Toggles the sidebar filter profile for the currently opened view.
@@ -3360,7 +3817,7 @@ impl AppState {
             Some(id)
         };
         self.unread_pinned_job_id = None;
-        self.flush_pending_new_jobs();
+        self.reload_view_after_filter_change();
         match self.sidebar_view {
             SidebarView::Applications => self.refresh_applications_search(),
             SidebarView::Notes => self.ensure_notes_selection_synced(),
@@ -3389,7 +3846,7 @@ impl AppState {
         (self.platform_filters.len() == 1).then(|| self.platform_filters[0])
     }
 
-    /// Toggles a platform in the multi-select sidebar `Sources` filter and flushes deferred arrivals.
+    /// Toggles a platform in the multi-select sidebar `Sources` filter and reloads page 1.
     pub fn toggle_platform_filter(&mut self, platform: Platform) {
         if !self.flush_active_note() || !self.flush_active_proposal_note() {
             return;
@@ -3405,7 +3862,7 @@ impl AppState {
                 Platform::Kafiil => 3,
             });
         }
-        self.flush_pending_new_jobs();
+        self.reload_view_after_filter_change();
         self.refresh_applications_search();
     }
 
@@ -3425,18 +3882,18 @@ impl AppState {
             return;
         }
         self.platform_filters = platforms;
-        self.flush_pending_new_jobs();
+        self.reload_view_after_filter_change();
         self.refresh_applications_search();
         self.sync_proposal_note_editor_for_selection();
     }
 
-    /// Updates the Inbox project type filter and flushes any deferred arrivals cleanly (#34).
+    /// Updates the Inbox project type filter and reloads page 1 cleanly (#34, #148).
     pub fn set_project_type_filter(&mut self, filter: ProjectTypeFilter) {
         if !self.flush_active_note() || !self.flush_active_proposal_note() {
             return;
         }
         self.project_type_filter = filter;
-        self.flush_pending_new_jobs();
+        self.reload_view_after_filter_change();
     }
 
     pub fn set_inbox_quality_filter(&mut self, filter: QualityTierFilter) {
@@ -3444,13 +3901,12 @@ impl AppState {
             return;
         }
         self.inbox_quality_filter = filter;
-        self.flush_pending_new_jobs();
-        self.ensure_valid_selection();
+        self.reload_view_after_filter_change();
     }
 
     pub fn set_inbox_sort_order(&mut self, order: InboxSortOrder) {
         self.inbox_sort_order = order;
-        self.ensure_valid_selection();
+        self.reload_view_after_filter_change();
     }
 
     pub fn effective_quality_tier_for_job(&self, j: &DesktopJob) -> Option<ScoreTier> {
@@ -3461,32 +3917,32 @@ impl AppState {
 
     pub fn toggle_inbox_has_note_only(&mut self) {
         self.inbox_has_note_only = !self.inbox_has_note_only;
-        self.ensure_valid_selection();
+        self.reload_view_after_filter_change();
     }
 
     pub fn toggle_inbox_tracked_only(&mut self) {
         self.inbox_tracked_only = !self.inbox_tracked_only;
-        self.ensure_valid_selection();
+        self.reload_view_after_filter_change();
     }
 
     pub fn toggle_bookmarked_has_note_only(&mut self) {
         self.bookmarked_has_note_only = !self.bookmarked_has_note_only;
-        self.ensure_valid_selection();
+        self.reload_view_after_filter_change();
     }
 
     pub fn toggle_bookmarked_not_proposed_only(&mut self) {
         self.bookmarked_not_proposed_only = !self.bookmarked_not_proposed_only;
-        self.ensure_valid_selection();
+        self.reload_view_after_filter_change();
     }
 
     pub fn toggle_tracked_with_changes_only(&mut self) {
         self.tracked_with_changes_only = !self.tracked_with_changes_only;
-        self.ensure_valid_selection();
+        self.reload_view_after_filter_change();
     }
 
     pub fn toggle_tracked_unread_only(&mut self) {
         self.tracked_unread_only = !self.tracked_unread_only;
-        self.ensure_valid_selection();
+        self.reload_view_after_filter_change();
     }
 
     pub fn clear_list_filters_for_current_view(&mut self) {
@@ -3508,8 +3964,7 @@ impl AppState {
             }
             SidebarView::Notes | SidebarView::Applications | SidebarView::Analytics => {}
         }
-        self.flush_pending_new_jobs();
-        self.ensure_valid_selection();
+        self.reload_view_after_filter_change();
     }
 
     pub fn list_active_filter_count(&self) -> usize {
@@ -3628,7 +4083,7 @@ impl AppState {
             return;
         }
         self.tracked_tab = tab;
-        self.ensure_valid_selection();
+        self.reload_view_after_filter_change();
     }
 
     pub fn tracked_cooldown_secs(&self, item: &DesktopJob, now_utc: DateTime<Utc>) -> Option<u64> {
@@ -3948,17 +4403,17 @@ impl AppState {
         self.dry_run = dry_run_profile(&profile, &self.all_jobs_archive, 8);
     }
 
-    /// Computes `(bookmarked, applications)` sidebar counts.
+    /// Computes `(bookmarked, applications)` sidebar counts (backed by SQLite `InboxCounts` when
+    /// an engine is attached so bookmarked jobs past page 1 are always counted accurately, #148).
     pub fn sidebar_counts(&self) -> (usize, usize) {
-        let mut bookmarked = 0usize;
-        for j in &self.jobs {
-            if j.is_hidden {
-                continue;
-            }
-            if j.is_bookmarked {
-                bookmarked += 1;
-            }
-        }
+        let bookmarked = if self.engine.is_some() {
+            self.inbox_counts.bookmarked as usize
+        } else {
+            self.jobs
+                .iter()
+                .filter(|j| !j.is_hidden && j.is_bookmarked)
+                .count()
+        };
         let applications = self
             .sent_applications
             .iter()
@@ -3995,10 +4450,8 @@ impl AppState {
     }
 
     pub fn refresh_unread_count(&mut self) {
-        if let Some(engine) = &self.engine
-            && let Some(c) = engine.refresh_unread_badge()
-        {
-            self.unread_inbox_count = c;
+        if self.engine.is_some() {
+            self.refresh_counts_from_store();
             return;
         }
         let has_active_filters = self.has_active_filters();
@@ -4007,17 +4460,6 @@ impl AppState {
             .iter()
             .filter(|j| !j.is_hidden && !j.is_read && (!has_active_filters || j.is_matched))
             .count() as u32;
-    }
-
-    pub fn current_job_list_filter(&self) -> JobListFilter {
-        match self.sidebar_view {
-            SidebarView::Bookmarked => JobListFilter::Bookmarked,
-            SidebarView::Applications => JobListFilter::Proposals,
-            SidebarView::Inbox
-            | SidebarView::Notes
-            | SidebarView::Tracked
-            | SidebarView::Analytics => JobListFilter::AllVisible,
-        }
     }
 
     pub fn matches_profile_filter(&self, j: &DesktopJob) -> bool {
@@ -4035,11 +4477,16 @@ impl AppState {
             return true;
         };
         let matched_job = job_id
-            .and_then(|jid| self.jobs.iter().find(|j| j.id == jid))
+            .and_then(|jid| {
+                self.draft_linked_jobs
+                    .get(&jid)
+                    .or_else(|| self.jobs.iter().find(|j| j.id == jid))
+            })
             .or_else(|| {
                 let ext = external_job_id?;
-                self.jobs
-                    .iter()
+                self.draft_linked_jobs
+                    .values()
+                    .chain(self.jobs.iter())
                     .find(|j| j.job.platform == platform && j.job.external_id == ext)
             });
         matched_job.is_some_and(|j| j.matched_profile_ids.contains(&pid))
@@ -4060,10 +4507,12 @@ impl AppState {
                     })
             }
             SidebarView::Inbox | SidebarView::Notes | SidebarView::Analytics => {
-                match self.inbox_tab {
-                    InboxTab::Inbox => true,
-                    InboxTab::Unread => self.visible_on_unread_tab(j),
-                }
+                let base_scope_ok = !self.has_active_filters() || j.is_matched;
+                base_scope_ok
+                    && match self.inbox_tab {
+                        InboxTab::Inbox => true,
+                        InboxTab::Unread => self.visible_on_unread_tab(j),
+                    }
             }
         };
         if !view_ok {
@@ -4208,25 +4657,27 @@ impl AppState {
         if parsed.is_empty() {
             self.search_results = None;
             self.search_error = None;
+            if self.engine.is_some() {
+                self.refresh_counts_from_store();
+            }
             self.ensure_valid_selection();
             return;
         }
 
-        if let Some(engine) = &self.engine {
-            let filter = self.current_job_list_filter();
-            match engine.store.search_jobs(
-                filter,
-                self.single_platform_filter(),
-                &self.search_query.text,
+        if let Some(engine) = self.engine.clone() {
+            let query = self.build_current_job_list_query(true);
+            match engine.store.list_jobs_page(
+                &query,
+                None,
                 self.tuning.search_result_limit as usize,
             ) {
-                Ok(rows) => {
-                    self.search_results = Some(
-                        rows.into_iter()
-                            .filter(|j| self.matches_platform_filter(j.job.platform))
-                            .collect(),
-                    );
+                Ok(page) => {
+                    self.search_results = Some(page.items);
                     self.search_error = None;
+                    let tab_q = self.build_inbox_tab_count_query();
+                    if let Ok(tab_counts) = engine.store.count_inbox_tabs(&tab_q) {
+                        self.inbox_tab_counts_cached = tab_counts;
+                    }
                 }
                 Err(err) => {
                     self.search_results = Some(Vec::new());
@@ -4259,7 +4710,7 @@ impl AppState {
         self.search_query = TextEdit::new("");
         self.search_results = None;
         self.search_error = None;
-        self.flush_pending_new_jobs();
+        self.reload_view_after_filter_change();
     }
 
     /// Executes normalized search across `Applications` (`Sent` and `Drafts`) using the shared
@@ -4365,11 +4816,33 @@ impl AppState {
         !j.is_read || self.unread_pinned_job_id == Some(j.id)
     }
 
+    fn job_visible_after_local_triage(&self, j: &DesktopJob) -> bool {
+        if j.is_hidden {
+            return false;
+        }
+        match self.sidebar_view {
+            SidebarView::Inbox if self.inbox_tab == InboxTab::Unread => {
+                self.visible_on_unread_tab(j)
+            }
+            SidebarView::Bookmarked => j.is_bookmarked,
+            _ => true,
+        }
+    }
+
     /// Returns indices into `self.search_results.as_deref().unwrap_or(&self.jobs)` for all jobs
     /// visible in the current view (used by `El::virtual_rows_key_with` for O(1) lazy row mounting).
     pub fn visible_job_indices(&self) -> Vec<usize> {
         if self.search_error.is_some() {
             return Vec::new();
+        }
+        if self.engine.is_some() {
+            let src = self.search_results.as_deref().unwrap_or(&self.jobs);
+            return src
+                .iter()
+                .enumerate()
+                .filter(|(_, j)| self.job_visible_after_local_triage(j))
+                .map(|(idx, _)| idx)
+                .collect();
         }
         let (source, mut indices): (&[DesktopJob], Vec<usize>) =
             if let Some(results) = &self.search_results {
@@ -4411,6 +4884,13 @@ impl AppState {
         if self.search_error.is_some() {
             return Vec::new();
         }
+        if self.engine.is_some() {
+            let src = self.search_results.as_deref().unwrap_or(&self.jobs);
+            return src
+                .iter()
+                .filter(|j| self.job_visible_after_local_triage(j))
+                .collect();
+        }
         let mut out: Vec<&DesktopJob> = if let Some(results) = &self.search_results {
             results
                 .iter()
@@ -4435,17 +4915,30 @@ impl AppState {
         out
     }
 
-    /// Returns `(inbox_all, inbox_unread)` counts matching the active search, platform,
-    /// project-type, and profile filters.
+    /// Returns `(inbox_all, inbox_unread)` tab pill counts.
+    ///
+    /// When backed by SQLite, returns the full-archive SQL aggregate counts (`InboxTabCounts`)
+    /// with active temporary view filters / search applied while keeping `self.unread_inbox_count`
+    /// (sidebar + tray badge) bound to the unfiltered base Inbox scope (#148).
     pub fn inbox_tab_counts(&self) -> (usize, usize) {
         if self.search_error.is_some() {
             return (0, 0);
         }
+        if self.engine.is_some() {
+            return (
+                self.inbox_tab_counts_cached.inbox as usize,
+                self.inbox_tab_counts_cached.unread as usize,
+            );
+        }
+        let has_active_filters = self.has_active_filters();
         let mut all = 0usize;
         let mut unread = 0usize;
         if let Some(results) = &self.search_results {
             for j in results {
-                if self.matches_profile_filter(j) && self.matches_view_switches(j) {
+                if (!has_active_filters || j.is_matched)
+                    && self.matches_profile_filter(j)
+                    && self.matches_view_switches(j)
+                {
                     all += 1;
                     if !j.is_read {
                         unread += 1;
@@ -4456,6 +4949,7 @@ impl AppState {
         }
         for j in &self.jobs {
             if j.is_hidden
+                || (has_active_filters && !j.is_matched)
                 || !self.matches_platform_filter(j.job.platform)
                 || !self.matches_profile_filter(j)
                 || !self.matches_view_switches(j)
@@ -4472,6 +4966,13 @@ impl AppState {
 
     /// Count of stopped tracked watches matching active platform/profile filters.
     pub fn stopped_tracked_count(&self) -> usize {
+        if self.engine.is_some() && self.active_profile_filter.is_none() {
+            return self
+                .tracked_jobs
+                .values()
+                .filter(|t| !t.is_active_watch() && self.matches_platform_filter(t.platform))
+                .count();
+        }
         self.jobs
             .iter()
             .filter(|j| {
@@ -4488,26 +4989,53 @@ impl AppState {
     pub fn ensure_valid_selection(&mut self) {
         let visible = self.visible_jobs();
         let first_id = visible.first().map(|j| j.id);
-        let valid = self
-            .selected_job_id
-            .is_some_and(|id| visible.iter().any(|j| j.id == id));
+        let jumped_valid = self
+            .jumped_job_id
+            .is_some_and(|jid| self.selected_job_id == Some(jid))
+            && self
+                .selected_job_detail
+                .as_ref()
+                .is_some_and(|d| self.selected_job_id == Some(d.id) && !d.is_hidden);
+        let valid = jumped_valid
+            || self
+                .selected_job_id
+                .is_some_and(|id| visible.iter().any(|j| j.id == id));
         if !valid {
+            self.jumped_job_id = None;
             if self.note_job_id != first_id {
                 self.flush_active_note();
             }
             self.selected_job_id = first_id;
         }
+        self.hydrate_selected_job_detail(false);
         self.sync_note_editor_for_selection();
     }
 
     pub fn selected_job(&self) -> Option<&DesktopJob> {
         let id = self.selected_job_id?;
-        self.visible_jobs().into_iter().find(|j| j.id == id)
+        let in_visible = self.visible_jobs().into_iter().find(|j| j.id == id);
+        if self.engine.is_some() {
+            if in_visible.is_some() || self.jumped_job_id == Some(id) {
+                return self
+                    .selected_job_detail
+                    .as_ref()
+                    .filter(|d| d.id == id && !d.is_hidden)
+                    .or(in_visible);
+            }
+            return None;
+        }
+        in_visible
     }
 
     fn stored_note_for_job(&self, job_id: i64) -> Option<String> {
-        self.jobs
+        if let Some(d) = &self.selected_job_detail
+            && d.id == job_id
+        {
+            return d.notes.clone();
+        }
+        self.notes_jobs
             .iter()
+            .chain(self.jobs.iter())
             .chain(self.search_results.iter().flatten())
             .chain(self.deferred_jobs.values())
             .find(|j| j.id == job_id)
@@ -4651,8 +5179,13 @@ impl AppState {
         });
         let mut job_notes_by_id: std::collections::HashMap<i64, &str> =
             std::collections::HashMap::new();
+        let note_job_slice: &[DesktopJob] = if self.engine.is_some() {
+            &self.notes_jobs
+        } else {
+            &self.jobs
+        };
 
-        for job in &self.jobs {
+        for job in note_job_slice {
             if job.is_hidden {
                 continue;
             }
@@ -4751,7 +5284,15 @@ impl AppState {
     pub fn note_entry_meta_line(&self, id: NoteEntryRef) -> String {
         match id {
             NoteEntryRef::Job(jid) => {
-                let Some(job) = self.jobs.iter().find(|j| j.id == jid) else {
+                let job_opt = if self.engine.is_some() {
+                    self.notes_jobs
+                        .iter()
+                        .find(|j| j.id == jid)
+                        .or_else(|| self.jobs.iter().find(|j| j.id == jid))
+                } else {
+                    self.jobs.iter().find(|j| j.id == jid)
+                };
+                let Some(job) = job_opt else {
                     return String::new();
                 };
                 let budget = crate::ui::inbox::format_budget_short(job);
@@ -4803,9 +5344,16 @@ impl AppState {
                     .map(str::trim)
                     .is_some_and(|s| !s.is_empty())
         });
+        let note_job_slice: &[DesktopJob] = if self.engine.is_some() {
+            &self.notes_jobs
+        } else {
+            &self.jobs
+        };
         if !has_prop_notes {
-            return self
-                .jobs
+            if self.engine.is_some() {
+                return self.inbox_counts.job_notes as usize;
+            }
+            return note_job_slice
                 .iter()
                 .filter(|j| {
                     !j.is_hidden
@@ -4818,7 +5366,7 @@ impl AppState {
         }
         let mut job_notes_by_id = std::collections::HashMap::new();
         let mut count = 0usize;
-        for job in &self.jobs {
+        for job in note_job_slice {
             if job.is_hidden {
                 continue;
             }
@@ -4967,6 +5515,10 @@ impl AppState {
                 self.active_profile_filter = None;
                 self.inbox_tab = InboxTab::Inbox;
                 self.sidebar_view = SidebarView::Inbox;
+                self.reload_view_after_filter_change();
+                if self.engine.is_some() && !self.jobs.iter().any(|j| j.id == jid) {
+                    self.jumped_job_id = Some(jid);
+                }
                 self.select_job(jid);
             }
             NoteEntryRef::Proposal(pid) => {
@@ -4984,8 +5536,15 @@ impl AppState {
         self.note_popover_open = false;
         self.notes_search_query = TextEdit::new("");
         self.sidebar_view = SidebarView::Notes;
-        if self
-            .jobs
+        if self.engine.is_some() {
+            self.refresh_counts_from_store();
+        }
+        let note_slice: &[DesktopJob] = if self.engine.is_some() {
+            &self.notes_jobs
+        } else {
+            &self.jobs
+        };
+        if note_slice
             .iter()
             .any(|j| j.id == job_id && j.notes.is_some())
         {
@@ -5035,17 +5594,7 @@ impl AppState {
             normalized
         };
 
-        if let Some(job) = self.jobs.iter_mut().find(|j| j.id == job_id) {
-            job.notes = saved.clone();
-        }
-        if let Some(results) = &mut self.search_results
-            && let Some(job) = results.iter_mut().find(|j| j.id == job_id)
-        {
-            job.notes = saved.clone();
-        }
-        if let Some(job) = self.deferred_jobs.get_mut(&job_id) {
-            job.notes = saved.clone();
-        }
+        self.sync_local_job_note(job_id, saved.clone());
         for app in &mut self.sent_applications {
             if app.job_id == Some(job_id) {
                 app.notes = saved.clone();
@@ -5084,13 +5633,18 @@ impl AppState {
                 return;
             }
             self.note_popover_open = false;
+            if self.jumped_job_id != Some(job_id) {
+                self.jumped_job_id = None;
+            }
         }
         self.selected_job_id = Some(job_id);
+        self.hydrate_selected_job_detail(false);
         self.sync_note_editor_for_selection();
         let found = self
             .jobs
             .iter()
             .chain(self.search_results.iter().flatten())
+            .chain(self.selected_job_detail.iter())
             .find(|j| j.id == job_id)
             .map(|j| {
                 (
@@ -5124,7 +5678,7 @@ impl AppState {
     }
 
     pub fn move_selection(&mut self, delta: isize) {
-        let ids: Vec<i64> = self.visible_jobs().iter().map(|j| j.id).collect();
+        let mut ids: Vec<i64> = self.visible_jobs().iter().map(|j| j.id).collect();
         if ids.is_empty() {
             return;
         }
@@ -5132,6 +5686,14 @@ impl AppState {
             .selected_job_id
             .and_then(|id| ids.iter().position(|x| *x == id))
             .unwrap_or(0);
+        if delta > 0
+            && cur_idx + 1 >= ids.len()
+            && self.jobs_has_more
+            && self.search_results.is_none()
+            && self.load_next_jobs_page()
+        {
+            ids = self.visible_jobs().iter().map(|j| j.id).collect();
+        }
         let next_idx = (cur_idx as isize + delta).clamp(0, ids.len() as isize - 1) as usize;
         if let Some(&next_id) = ids.get(next_idx) {
             self.select_job(next_id);
@@ -5154,14 +5716,7 @@ impl AppState {
     }
 
     pub fn set_job_read(&mut self, job_id: i64, read: bool, announce: bool) {
-        if let Some(job) = self.jobs.iter_mut().find(|j| j.id == job_id) {
-            job.is_read = read;
-        }
-        if let Some(results) = &mut self.search_results
-            && let Some(job) = results.iter_mut().find(|j| j.id == job_id)
-        {
-            job.is_read = read;
-        }
+        self.sync_local_job_read(job_id, read);
         if let Some(engine) = &self.engine {
             let _ = engine.store.set_job_read(job_id, read);
         }
@@ -5179,6 +5734,7 @@ impl AppState {
             .jobs
             .iter()
             .chain(self.search_results.iter().flatten())
+            .chain(self.selected_job_detail.iter())
             .find(|j| j.id == job_id)
             .map(|j| j.is_read)
         else {
@@ -5188,27 +5744,33 @@ impl AppState {
     }
 
     pub fn toggle_job_bookmarked(&mut self, job_id: i64) {
-        let next = if let Some(job) = self.jobs.iter_mut().find(|j| j.id == job_id) {
-            job.is_bookmarked = !job.is_bookmarked;
-            if let Some(results) = &mut self.search_results
-                && let Some(rjob) = results.iter_mut().find(|j| j.id == job_id)
-            {
-                rjob.is_bookmarked = job.is_bookmarked;
-            }
-            Some(job.is_bookmarked)
-        } else if let Some(results) = &mut self.search_results
-            && let Some(rjob) = results.iter_mut().find(|j| j.id == job_id)
-        {
-            rjob.is_bookmarked = !rjob.is_bookmarked;
-            Some(rjob.is_bookmarked)
-        } else {
-            None
-        };
-        let Some(next) = next else {
+        let cur = self
+            .jobs
+            .iter()
+            .chain(self.search_results.iter().flatten())
+            .chain(self.selected_job_detail.iter())
+            .find(|j| j.id == job_id)
+            .map(|j| j.is_bookmarked);
+        let Some(cur) = cur else {
             return;
         };
+        let next = !cur;
+        if let Some(job) = self.jobs.iter_mut().find(|j| j.id == job_id) {
+            job.is_bookmarked = next;
+        }
+        if let Some(results) = &mut self.search_results
+            && let Some(rjob) = results.iter_mut().find(|j| j.id == job_id)
+        {
+            rjob.is_bookmarked = next;
+        }
+        if let Some(detail) = self.selected_job_detail.as_mut()
+            && detail.id == job_id
+        {
+            detail.is_bookmarked = next;
+        }
         if let Some(engine) = &self.engine {
             let _ = engine.store.set_job_bookmarked(job_id, next);
+            self.refresh_counts_from_store();
         }
         if self.search_results.is_some() && self.sidebar_view == SidebarView::Bookmarked {
             self.refresh_search();
@@ -5235,6 +5797,11 @@ impl AppState {
         if let Some(results) = &mut self.search_results {
             results.retain(|j| j.id != job_id);
         }
+        if let Some(detail) = self.selected_job_detail.as_mut()
+            && detail.id == job_id
+        {
+            detail.is_hidden = true;
+        }
         if let Some(engine) = &self.engine {
             let _ = engine.store.set_job_hidden(job_id, true);
         }
@@ -5247,14 +5814,24 @@ impl AppState {
         if let Some(job) = self.jobs.iter_mut().find(|j| j.id == job_id) {
             job.is_hidden = false;
         }
+        if let Some(detail) = self.selected_job_detail.as_mut()
+            && detail.id == job_id
+        {
+            detail.is_hidden = false;
+        }
         if let Some(engine) = &self.engine {
             let _ = engine.store.set_job_hidden(job_id, false);
-        }
-        if self.search_results.is_some() {
+            if self.search_results.is_some() {
+                self.refresh_search();
+            } else {
+                self.reload_current_jobs_page();
+            }
+        } else if self.search_results.is_some() {
             self.refresh_search();
         }
         self.refresh_unread_count();
         self.selected_job_id = Some(job_id);
+        self.hydrate_selected_job_detail(true);
         self.dismiss_all_toasts();
     }
 
@@ -5383,11 +5960,23 @@ impl AppState {
         self.settings_open = false;
         self.close_filter_form();
         self.reload_from_store_immediate();
-        if let Some(key) = job_key
-            && let Some(job) = self.jobs.iter().find(|j| j.job.composite_key() == key)
-        {
-            self.selected_job_id = Some(job.id);
-            self.sync_note_editor_for_selection();
+        if let Some(key) = job_key {
+            if let Some(job) = self.jobs.iter().find(|j| j.job.composite_key() == key) {
+                self.jumped_job_id = None;
+                self.selected_job_id = Some(job.id);
+                self.hydrate_selected_job_detail(true);
+                self.sync_note_editor_for_selection();
+            } else if let Some(engine) = &self.engine
+                && let Some((plat_raw, ext_id)) = key.split_once(':')
+                && let Ok(plat) = plat_raw.parse::<Platform>()
+                && let Ok(Some(full)) = engine.store.get_job_by_composite_key(plat, ext_id)
+                && !full.is_hidden
+            {
+                self.jumped_job_id = Some(full.id);
+                self.selected_job_id = Some(full.id);
+                self.selected_job_detail = Some(full);
+                self.sync_note_editor_for_selection();
+            }
         }
     }
 

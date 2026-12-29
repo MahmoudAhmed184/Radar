@@ -873,7 +873,7 @@ impl AppState {
     }
 
     pub fn open_prefill_preview(&mut self, job_id: i64) {
-        let Some(job) = self.jobs.iter().find(|j| j.id == job_id).cloned() else {
+        let Some(job) = self.resolve_full_job(job_id) else {
             return;
         };
         let Some(resolved) =
@@ -903,7 +903,7 @@ impl AppState {
             .prefill_preview
             .as_ref()
             .is_some_and(|p| p.job_id == job_id)
-            && let Some(job) = self.jobs.iter().find(|j| j.id == job_id).cloned()
+            && let Some(job) = self.resolve_full_job(job_id)
         {
             let next_est = self.compute_prefill_estimate_for_job(&job.job, job_id);
             if let Some(preview) = self.prefill_preview.as_mut() {
@@ -921,7 +921,7 @@ impl AppState {
         if self.estimating_job_id == Some(job_id) {
             return;
         }
-        if !self.jobs.iter().any(|j| j.id == job_id) {
+        if self.resolve_full_job(job_id).is_none() {
             return;
         }
         let uses_gemini = self.ai_settings.estimates.mode.uses_gemini_api();
@@ -934,7 +934,7 @@ impl AppState {
     }
 
     pub(crate) fn start_job_offer_ai_estimate(&mut self, job_id: i64) {
-        let Some(job) = self.jobs.iter().find(|j| j.id == job_id).cloned() else {
+        let Some(job) = self.resolve_full_job(job_id) else {
             return;
         };
         let historical_stats = self.historical_duration_stats_for_job(&job.job);
@@ -1162,7 +1162,7 @@ impl AppState {
                 }
                 self.job_estimates.insert(job_id, est.clone());
 
-                if let Some(job) = self.jobs.iter().find(|j| j.id == job_id).cloned() {
+                if let Some(job) = self.resolve_full_job(job_id) {
                     let computed = self.compute_prefill_estimate_for_job(&job.job, job_id);
                     if let Some(preview) = self.prefill_preview.as_mut()
                         && preview.job_id == job_id
@@ -1258,7 +1258,7 @@ impl AppState {
         allow_overwrite_user_edited: bool,
         skip_already_applied_confirm: bool,
     ) {
-        let Some(job) = self.jobs.iter().find(|j| j.id == job_id).cloned() else {
+        let Some(job) = self.resolve_full_job(job_id) else {
             return;
         };
         // 1. Confirm before queueing on a job already in Applications (`is_applied == true`).
@@ -1395,9 +1395,7 @@ impl AppState {
         }
 
         // Update local read state without touching `is_applied`.
-        if let Some(j) = self.jobs.iter_mut().find(|j| j.id == job.id) {
-            j.is_read = true;
-        }
+        self.sync_local_job_read(job.id, true);
         self.refresh_unread_count();
 
         // 5. Dispatch via the shared `#14` prefill transport helper.
@@ -1688,9 +1686,7 @@ impl AppState {
 
         if is_already_bid {
             if let Some(jid) = target_job_id {
-                if let Some(j) = self.jobs.iter_mut().find(|j| j.id == jid) {
-                    j.is_applied = true;
-                }
+                self.sync_local_job_applied(jid, true);
                 if let Some(engine) = &self.engine {
                     let _ = engine.store.set_job_applied(jid, true);
                 }

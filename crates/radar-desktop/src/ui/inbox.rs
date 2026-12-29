@@ -517,12 +517,7 @@ pub fn view(
     let job_source = s.search_results.as_deref().unwrap_or(&s.jobs);
     let visible_indices = s.visible_job_indices();
     let visible_is_empty = visible_indices.is_empty();
-    let selected = s.selected_job_id.and_then(|id| {
-        visible_indices
-            .iter()
-            .filter_map(|&idx| job_source.get(idx))
-            .find(|v| v.id == id)
-    });
+    let selected = s.selected_job();
     let list_w = if compact { 280.0 } else { 324.0 };
     let now_ms = cx.unix_ms();
     let mut next_wake_ms: Option<i64> = None;
@@ -900,6 +895,8 @@ pub fn view(
         }
         let indices = Arc::new(visible_indices);
         let count = indices.len();
+        let show_load_more = s.jobs_has_more && s.search_results.is_none();
+        let total_rows = count + usize::from(show_load_more);
         let dark = k.dark;
         let key_indices = Arc::clone(&indices);
         let build_indices = Arc::clone(&indices);
@@ -912,9 +909,13 @@ pub fn view(
             .growth(STILL_GROWTH)
             .virtual_overscan(1.0, 0.5)
             .virtual_rows_key_with(
-                count,
+                total_rows,
                 88.0,
                 move |st: &AppState, i, emit| {
+                    if i == count {
+                        emit("inbox-load-more-row");
+                        return;
+                    }
                     let src = st.search_results.as_deref().unwrap_or(&st.jobs);
                     if let Some(&idx) = key_indices.get(i)
                         && let Some(item) = src.get(idx)
@@ -923,6 +924,25 @@ pub fn view(
                     }
                 },
                 move |st: &AppState, i| {
+                    let kit_ref = crate::ui::theme::kit(dark);
+                    if i == count {
+                        return col()
+                            .key("inbox-load-more-row")
+                            .w_full()
+                            .px(4.0)
+                            .py(6.0)
+                            .child(
+                                Button::new("Load more")
+                                    .variant(ButtonVariant::GhostMuted)
+                                    .control_size(ControlSize::Small)
+                                    .on_press(|app: &mut AppState| {
+                                        app.load_next_jobs_page();
+                                    })
+                                    .build(kit_ref)
+                                    .key("inbox-load-more-btn")
+                                    .w_full(),
+                            );
+                    }
                     let src = st.search_results.as_deref().unwrap_or(&st.jobs);
                     let Some(&idx) = build_indices.get(i) else {
                         return el().size(0.0, 0.0);
@@ -930,7 +950,6 @@ pub fn view(
                     let Some(item) = src.get(idx) else {
                         return el().size(0.0, 0.0);
                     };
-                    let kit_ref = crate::ui::theme::kit(dark);
                     let (posted, _) = format_job_timestamp(&item.job, now_ms);
                     job_card(
                         item,
@@ -957,6 +976,14 @@ pub fn view(
             })
             .on_scroll_offset_state(|st: &mut AppState, pos: ScrollPos, tx: &mut Tx| {
                 st.list_at_top = pos.offset[1] <= LIST_AT_TOP_THRESHOLD_PX;
+                if st.jobs_has_more
+                    && st.search_results.is_none()
+                    && pos.max[1] > 0.0
+                    && pos.max[1] - pos.offset[1] <= 320.0
+                    && st.load_next_jobs_page()
+                {
+                    return;
+                }
                 tx.live_only();
             })
             .child(rows)

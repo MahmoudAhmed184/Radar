@@ -250,6 +250,9 @@ pub fn poll(s: &mut AppState, now: f64, tx: &mut Tx) -> bool {
     if let Some(mode) = s.take_pending_color_scheme() {
         tx.set_color_scheme(theme::theme_mode_to_color_scheme(mode));
     }
+    if s.take_pending_inbox_scroll_top() {
+        tx.scroll_to("inbox-list-scroll", 0.0, 0.0);
+    }
     if updater_outcome.cancel_quit || s.take_cancel_quit_request() {
         tx.cancel_quit();
     }

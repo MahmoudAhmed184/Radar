@@ -1,5 +1,5 @@
 use crate::scoring::{draft_proposal_for_job, evaluate_and_draft_job};
-use crate::ui::state::{AppState, ToastItem};
+use crate::ui::state::{AppState, SidebarView, ToastItem};
 use chrono::{Duration, Utc};
 use radar_core::{
     ApplyAuditEntry, ApplyDecisionKind, ApplyDecisionRecord, ApplyPolicy, ClientMetrics,
@@ -542,7 +542,19 @@ impl AppState {
     /// updates immediately without requiring any API call (`#92`).
     pub(crate) fn recompute_visible_scores_for_policy(&mut self, now: chrono::DateTime<Utc>) {
         let weights = self.apply_policy.score_weights();
-        for job in &self.jobs {
+        // Hydrate full job records when backed by SQLite so static scoring and content hashes use
+        // real descriptions, skills, and client metrics rather than lightweight list rows (#148).
+        let full_jobs: Vec<radar_core::DesktopJob> = if let Some(engine) = &self.engine {
+            let ids: Vec<i64> = self.jobs.iter().map(|j| j.id).collect();
+            let by_id = engine.store.get_jobs_by_ids(&ids).unwrap_or_default();
+            self.jobs
+                .iter()
+                .map(|j| by_id.get(&j.id).cloned().unwrap_or_else(|| j.clone()))
+                .collect()
+        } else {
+            self.jobs.clone()
+        };
+        for job in &full_jobs {
             if let Some(existing) = self.apply_decisions.get_mut(&job.id)
                 && existing.llm_refined
                 && let Some(ref sub) = existing.sub_scores
@@ -553,6 +565,9 @@ impl AppState {
                 existing.decision = self
                     .apply_policy
                     .derive_decision(existing.stage1_passed, sc);
+                if let Some(engine) = &self.engine {
+                    let _ = engine.store.upsert_apply_decision(existing);
+                }
                 continue;
             }
             let metrics = job
@@ -615,6 +630,13 @@ impl AppState {
                 let _ = engine.store.upsert_apply_decision(&rec);
             }
             self.apply_decisions.insert(job.id, rec);
+        }
+        if self.engine.is_some()
+            && self.sidebar_view == SidebarView::Inbox
+            && (self.inbox_quality_filter != crate::ui::state::QualityTierFilter::All
+                || self.inbox_sort_order != crate::ui::state::InboxSortOrder::Newest)
+        {
+            self.reload_current_jobs_page();
         }
     }
 
@@ -800,7 +822,7 @@ impl AppState {
             self.push_toast("Cannot regenerate: draft is not linked to a job.", None);
             return;
         };
-        let Some(job) = self.jobs.iter().find(|j| j.id == job_id).cloned() else {
+        let Some(job) = self.resolve_full_job(job_id) else {
             self.push_toast("Linked job not found in local archive.", None);
             return;
         };
@@ -886,7 +908,7 @@ impl AppState {
 
     /// Triggers Stage 1 + Stage 2a + optional Stage 2b evaluation for a selected Inbox job.
     pub fn score_job_now(&mut self, job_id: i64) {
-        let Some(job) = self.jobs.iter().find(|j| j.id == job_id).cloned() else {
+        let Some(job) = self.resolve_full_job(job_id) else {
             return;
         };
         if self.scoring_in_flight_jobs.contains(&job_id) {
@@ -1024,11 +1046,7 @@ impl AppState {
         let Some(draft) = self.all_drafts.iter().find(|d| d.id == draft_id).cloned() else {
             return;
         };
-        let Some(job) = draft
-            .job_id
-            .and_then(|jid| self.jobs.iter().find(|j| j.id == jid))
-            .cloned()
-        else {
+        let Some(job) = draft.job_id.and_then(|jid| self.resolve_full_job(jid)) else {
             self.push_toast("Draft has no linked job URL to prefill.", None);
             return;
         };
