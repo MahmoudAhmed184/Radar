@@ -1316,7 +1316,11 @@ pub fn format_style_examples_block_with_limit(
     limit: usize,
 ) -> String {
     let mut sections = Vec::new();
-    for (idx, ex) in examples.iter().take(limit.min(MAX_STYLE_EXAMPLES)).enumerate() {
+    for (idx, ex) in examples
+        .iter()
+        .take(limit.min(MAX_STYLE_EXAMPLES))
+        .enumerate()
+    {
         let Some(body) = ex.body.as_deref() else {
             continue;
         };

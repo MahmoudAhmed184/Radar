@@ -585,7 +585,10 @@ fn style_example_limit_is_single_authoritative_cap_across_composer_and_prompt() 
         .find(|id| !comp.selected_example_ids.contains(id))
         .unwrap();
     state.toggle_composer_example(unselected_id);
-    assert_eq!(state.composer.as_ref().unwrap().selected_example_ids.len(), 5);
+    assert_eq!(
+        state.composer.as_ref().unwrap().selected_example_ids.len(),
+        5
+    );
 
     // Headless Composer UI renders exactly `style_example_limit` (5) checkboxes, not hardcoded 6.
     let mut rt = Runtime::new(state, view, (1220.0, 820.0), Env::default());
@@ -620,7 +623,8 @@ fn style_example_limit_is_single_authoritative_cap_across_composer_and_prompt() 
 }
 
 #[test]
-fn active_project_limit_does_not_overwrite_profile_cap_and_cleanup_cutoff_persists_across_restarts() {
+fn active_project_limit_does_not_overwrite_profile_cap_and_cleanup_cutoff_persists_across_restarts()
+{
     let dir = tempdir().unwrap();
     let db_path = dir.path().join("desktop.db");
     let now = Utc.with_ymd_and_hms(2026, 12, 24, 10, 0, 0).unwrap();
@@ -654,7 +658,10 @@ fn active_project_limit_does_not_overwrite_profile_cap_and_cleanup_cutoff_persis
         state.pol_active_limit_input = TextEdit::new("4");
         state.save_scoring_policy_instant(true);
         assert_eq!(store.get_apply_policy().unwrap().active_project_limit, 4);
-        assert_eq!(store.get_freelancer_profile().unwrap().active_project_cap, 1);
+        assert_eq!(
+            store.get_freelancer_profile().unwrap().active_project_cap,
+            1
+        );
 
         // Verify cleanup preset control renders in Settings -> Maintenance and persists across restarts.
         state.open_settings(SettingsTab::Maintenance);
