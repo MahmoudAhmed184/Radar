@@ -1171,7 +1171,7 @@ fn desktop_v32_to_v33_migration_preserves_legacy_ai_settings_and_export_round_tr
     assert_eq!(ai.scoring.bridge_target, radar_core::BridgeTarget::Chatgpt);
     assert_eq!(ai.scoring.gemini_model_id, "gemini-custom-legacy");
 
-    // 3. Changing Drafting does NOT affect Estimates (and vice versa); Scoring stays disabled.
+    // 3. Changing Drafting does NOT affect Estimates or Scoring; Scoring.enabled persists.
     let mut updated = ai;
     updated.drafting.mode = radar_core::ExecutionMode::WebBridge;
     updated.drafting.bridge_target = radar_core::BridgeTarget::Gemini;
@@ -1188,7 +1188,12 @@ fn desktop_v32_to_v33_migration_preserves_legacy_ai_settings_and_export_round_tr
     updated.estimates.temperature = None;
     updated.estimates.max_output_tokens = Some(1024);
 
-    updated.scoring.enabled = true; // normalized back to false
+    updated.scoring.enabled = true;
+    updated.scoring.mode = radar_core::EstimateExecutionMode::DirectApi;
+    updated.scoring.gemini_model_id = "gemini-scoring-custom".into();
+    updated.scoring.thinking_level = radar_core::ThinkingLevel::High;
+    updated.scoring.temperature = Some(0.15);
+    updated.scoring.max_output_tokens = Some(3072);
     src.update_ai_settings(&updated).unwrap();
 
     let reloaded = src.get_ai_settings().unwrap();
@@ -1214,7 +1219,18 @@ fn desktop_v32_to_v33_migration_preserves_legacy_ai_settings_and_export_round_tr
         reloaded.estimates.gemini_model_id,
         "gemini-estimate-fallback"
     );
-    assert!(!reloaded.scoring.enabled);
+    assert!(reloaded.scoring.enabled);
+    assert_eq!(
+        reloaded.scoring.mode,
+        radar_core::EstimateExecutionMode::DirectApi
+    );
+    assert_eq!(reloaded.scoring.gemini_model_id, "gemini-scoring-custom");
+    assert_eq!(
+        reloaded.scoring.thinking_level,
+        radar_core::ThinkingLevel::High
+    );
+    assert!((reloaded.scoring.temperature.unwrap() - 0.15).abs() < 1e-6);
+    assert_eq!(reloaded.scoring.max_output_tokens, Some(3072));
 
     // 4. SettingsExport round-trips independent per-feature model configs.
     let json = src.export_settings_json().unwrap();
@@ -1225,7 +1241,8 @@ fn desktop_v32_to_v33_migration_preserves_legacy_ai_settings_and_export_round_tr
     let dst_ai = dst.get_ai_settings().unwrap();
     assert_eq!(dst_ai.drafting, reloaded.drafting);
     assert_eq!(dst_ai.estimates, reloaded.estimates);
-    assert!(!dst_ai.scoring.enabled);
+    assert_eq!(dst_ai.scoring, reloaded.scoring);
+    assert!(dst_ai.scoring.enabled);
 
     // 5. Legacy JSON export missing the three new fields defaults cleanly.
     let mut legacy_val: serde_json::Value = serde_json::from_str(&json).unwrap();

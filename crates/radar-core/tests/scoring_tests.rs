@@ -6,10 +6,10 @@ use radar_core::{
     HttpRequest, HttpResponse, HttpTransport, LinterFlag, LlmClient, MetricValue, PersonaLanguage,
     Platform, PrefillPricingConfig, ProjectType, ProposalDraft, ProposalOrigin, ProposalOutcome,
     ProposalRecord, ProposalStatus, ProposalSyncAuthStatus, ProposalSyncState,
-    RECURRING_CONTRACT_GUIDANCE, RenewalPeriod, STAGE2A_DESCRIPTION_MAX_CHARS,
-    STAGE2A_MAX_OUTPUT_TOKENS, ScoreLlmRequest, ScoreProvenance, ScoreSubScores, ScoreTier,
-    ScoreWeights, ScrapedJob, Stage1Context, Stage1GateFailure, StyleExampleSource, ThinkingLevel,
-    TransportError, build_stage2a_scoring_prompt, build_stage2b_draft_prompt, cairo_day_bounds_utc,
+    RECURRING_CONTRACT_GUIDANCE, RenewalPeriod, STAGE2A_DESCRIPTION_MAX_CHARS, ScoreLlmRequest,
+    ScoreProvenance, ScoreSubScores, ScoreTier, ScoreWeights, ScrapedJob, Stage1Context,
+    Stage1GateFailure, StyleExampleSource, ThinkingLevel, TransportError,
+    build_stage2a_scoring_prompt, build_stage2b_draft_prompt, cairo_day_bounds_utc,
     client_profile_parser_for, client_profile_requires_auth, compute_job_content_hash,
     compute_weighted_score, count_timestamps_in_cairo_day, evaluate_cheap_job_gates,
     evaluate_stage1_gates, fetch_lazy_client_profile, format_client_metrics_untrusted_block,
@@ -858,6 +858,11 @@ fn bid_validation_mostaql_floor_linter_redaction_and_queue_ranking() {
         job_content_hash: None,
         thinking_level: None,
         llm_refined: false,
+        baseline_score: None,
+        baseline_sub_scores: None,
+        baseline_score_tier: None,
+        baseline_decision: None,
+        refinement_mode: None,
         evaluated_at: now,
     };
     decisions.insert(20, mk_dec(20, 85, ApplyDecisionKind::Review));
@@ -1001,7 +1006,8 @@ async fn lazy_profile_fetch_hook_ttls_and_gemini_single_call_no_retry() {
             system_prompt: "sys".into(),
             user_prompt: "usr".into(),
             thinking_level: ThinkingLevel::Low,
-            max_output_tokens: 2048,
+            temperature: None,
+            max_output_tokens: Some(2048),
         })
         .await;
     assert!(res.is_err());
@@ -1077,7 +1083,7 @@ impl HttpTransport for CapturingTransport {
 }
 
 #[tokio::test]
-async fn gemini_llm_client_forwards_custom_base_url_and_caps_stage2a_tokens() {
+async fn gemini_llm_client_forwards_custom_base_url_temperature_and_max_output_tokens() {
     let transport = CapturingTransport {
         requests: Mutex::new(Vec::new()),
         body: r#"{"candidates":[{"content":{"parts":[{"text":"ok"}]},"finishReason":"STOP"}]}"#
@@ -1091,8 +1097,9 @@ async fn gemini_llm_client_forwards_custom_base_url_and_caps_stage2a_tokens() {
             model_id: "gemini-helium".into(),
             system_prompt: "sys".into(),
             user_prompt: "usr".into(),
-            thinking_level: ThinkingLevel::Low,
-            max_output_tokens: 8192,
+            thinking_level: ThinkingLevel::High,
+            temperature: Some(0.25),
+            max_output_tokens: Some(8192),
         })
         .await
         .unwrap();
@@ -1121,8 +1128,20 @@ async fn gemini_llm_client_forwards_custom_base_url_and_caps_stage2a_tokens() {
     let score_body: serde_json::Value =
         serde_json::from_str(reqs[0].body.as_deref().unwrap()).unwrap();
     assert_eq!(
+        score_body["generationConfig"]["thinkingConfig"]["thinkingLevel"],
+        serde_json::json!("high")
+    );
+    assert!(
+        (score_body["generationConfig"]["temperature"]
+            .as_f64()
+            .unwrap()
+            - 0.25)
+            .abs()
+            < 1e-6
+    );
+    assert_eq!(
         score_body["generationConfig"]["maxOutputTokens"],
-        serde_json::json!(STAGE2A_MAX_OUTPUT_TOKENS)
+        serde_json::json!(8192)
     );
     let draft_body: serde_json::Value =
         serde_json::from_str(reqs[1].body.as_deref().unwrap()).unwrap();
@@ -1929,6 +1948,11 @@ fn apply_decision_effective_tier_tooltip_reasons_and_sort_rank() {
             job_content_hash: None,
             thinking_level: None,
             llm_refined: true,
+            baseline_score: None,
+            baseline_sub_scores: None,
+            baseline_score_tier: None,
+            baseline_decision: None,
+            refinement_mode: None,
             evaluated_at: now,
         };
         assert_eq!(rec.effective_tier(&policy), Some(expected_tier));
@@ -1969,6 +1993,11 @@ fn apply_decision_effective_tier_tooltip_reasons_and_sort_rank() {
         job_content_hash: None,
         thinking_level: None,
         llm_refined: false,
+        baseline_score: None,
+        baseline_sub_scores: None,
+        baseline_score_tier: None,
+        baseline_decision: None,
+        refinement_mode: None,
         evaluated_at: now,
     };
     let tips = gated.tooltip_reasons();
@@ -2283,4 +2312,233 @@ fn format_client_metrics_untrusted_block_serializes_all_profile_fields_and_redac
     );
     assert!(inj_block.contains("[redacted-marker]"));
     assert!(!inj_block.contains("[[BEGIN_UNTRUSTED_PROJECT]]"));
+}
+
+#[test]
+fn scoring_model_config_normalized_persists_enabled_flag_and_defaults_false() {
+    let default_cfg = radar_core::ScoringModelConfig::default();
+    assert!(!default_cfg.enabled);
+    assert!(!default_cfg.normalized().enabled);
+
+    let mut enabled_cfg = default_cfg;
+    enabled_cfg.enabled = true;
+    enabled_cfg.temperature = Some(2.9);
+    enabled_cfg.max_output_tokens = Some(100_000);
+    let norm = enabled_cfg.normalized();
+    assert!(norm.enabled);
+    assert_eq!(norm.temperature, Some(2.0));
+    assert_eq!(norm.max_output_tokens, Some(65_536));
+}
+
+#[test]
+fn stage2a_decisions_request_and_response_parsing_handles_deltas_risks_and_delivery() {
+    let now = utc(2026, 12, 30, 0, 0, 0);
+    let mut job = ScrapedJob {
+        platform: Platform::Mostaql,
+        external_id: "555".into(),
+        title: "Build Rust monitoring desktop app".into(),
+        description: "Need Rust + SQLite app with vague timeline and extra dashboards.".into(),
+        url: "https://mostaql.com/project/555".into(),
+        budget_min: Some(400.0),
+        budget_max: Some(800.0),
+        currency: Some("USD".into()),
+        budget_raw: Some("$400 - $800".into()),
+        category: None,
+        skills: vec!["Rust".into(), "SQLite".into()],
+        offers_count: Some(2),
+        offers_count_is_lower_bound: false,
+        project_type: Some(ProjectType::Fixed),
+        renew_every: None,
+        renew_raw: None,
+        duration_raw: None,
+        duration_days: None,
+        project_status: None,
+        client_metrics_json: None,
+        attachments_json: None,
+        last_activity_at: None,
+        agreed_price: None,
+        agreed_duration_days: None,
+        views_count: None,
+        work_started_at: None,
+        completed_at: None,
+        category_id: None,
+        posted_at: Some(now),
+        posted_raw: None,
+        scraped_at: now,
+    };
+    let profile = FreelancerProfile {
+        target_skills: vec!["Rust".into(), "SQLite".into()],
+        ..FreelancerProfile::default()
+    };
+    let limits = radar_core::PrefillFormLimits::baseline_for_platform(Platform::Mostaql);
+
+    // Missing duration & fixed contract includes delivery_bucket alongside the 3 scoring questions.
+    let req = radar_core::build_stage2a_decision_request(
+        "key",
+        "gemini-decision-2",
+        None,
+        &job,
+        None,
+        &profile,
+        limits,
+    );
+    assert!(req.questions.contains_key("semantic_fit_delta"));
+    assert!(req.questions.contains_key("budget_realism_delta"));
+    assert!(req.questions.contains_key("scope_risk"));
+    assert!(req.questions.contains_key("delivery_bucket"));
+    assert!(req.input.contains("[[BEGIN_UNTRUSTED_PROJECT]]"));
+
+    let mut answers = BTreeMap::new();
+    answers.insert(
+        "semantic_fit_delta".into(),
+        radar_core::GeminiDecisionAnswer {
+            choice: Some("good_fit".into()),
+            confidence: 0.70,
+            probabilities: BTreeMap::from([
+                ("neutral".into(), 0.20),
+                ("good_fit".into(), 0.60),
+                ("strong_fit".into(), 0.20),
+            ]),
+        },
+    );
+    answers.insert(
+        "budget_realism_delta".into(),
+        radar_core::GeminiDecisionAnswer {
+            choice: Some("somewhat_low".into()),
+            confidence: 0.60,
+            probabilities: BTreeMap::from([
+                ("severely_underpriced".into(), 0.20),
+                ("somewhat_low".into(), 0.60),
+                ("realistic".into(), 0.20),
+            ]),
+        },
+    );
+    answers.insert(
+        "scope_risk".into(),
+        radar_core::GeminiDecisionAnswer {
+            choice: Some("vague_scope".into()),
+            confidence: 0.55,
+            probabilities: BTreeMap::from([
+                ("vague_scope".into(), 0.55),
+                ("scope_creep".into(), 0.35),
+                ("clear_scope".into(), 0.10),
+            ]),
+        },
+    );
+    answers.insert(
+        "delivery_bucket".into(),
+        radar_core::GeminiDecisionAnswer {
+            choice: Some("d6_10".into()),
+            confidence: 0.80,
+            probabilities: BTreeMap::from([("d6_10".into(), 0.80), ("d11_15".into(), 0.20)]),
+        },
+    );
+    let parsed = radar_core::parse_decision_stage2a_response(
+        &radar_core::GeminiDecisionResponse { answers },
+        &job,
+        limits,
+    )
+    .unwrap();
+    // Weighted fit: 0*0.2 + 10*0.6 + 20*0.2 = +10.
+    assert_eq!(parsed.semantic_fit_delta, 10);
+    // Weighted budget: -20*0.2 + -10*0.6 + 0*0.2 = -10.
+    assert_eq!(parsed.budget_realism_delta, -10);
+    assert!(
+        parsed
+            .hidden_risk_flags
+            .iter()
+            .any(|f| f.contains("Vague or incomplete scope"))
+    );
+    assert!(
+        parsed
+            .hidden_risk_flags
+            .iter()
+            .any(|f| f.contains("Scope creep"))
+    );
+    // Weighted delivery days: 8*0.8 + 14*0.2 = 9.2 -> 9.
+    assert_eq!(parsed.estimated_days, Some(9));
+    assert!(parsed.rationale.starts_with("Gemini Decisions:"));
+
+    // Recurring or parsed-duration jobs omit delivery_bucket.
+    job.duration_days = Some(12);
+    let req_with_dur = radar_core::build_stage2a_decision_request(
+        "key",
+        "gemini-decision-2",
+        None,
+        &job,
+        None,
+        &profile,
+        limits,
+    );
+    assert!(!req_with_dur.questions.contains_key("delivery_bucket"));
+
+    // Missing required answer fails schema check.
+    let err = radar_core::parse_decision_stage2a_response(
+        &radar_core::GeminiDecisionResponse {
+            answers: BTreeMap::new(),
+        },
+        &job,
+        limits,
+    );
+    assert!(err.is_err());
+}
+
+#[test]
+fn stage2a_bridge_prompt_and_response_parser_handle_fences_smart_quotes_and_reject_invalid() {
+    let now = utc(2026, 12, 30, 0, 0, 0);
+    let job = ScrapedJob {
+        platform: Platform::Nafezly,
+        external_id: "777".into(),
+        title: "API integration".into(),
+        description: "Connect REST API and webhook handler.".into(),
+        url: "https://nafezly.com/project/777".into(),
+        budget_min: Some(150.0),
+        budget_max: Some(300.0),
+        currency: Some("USD".into()),
+        budget_raw: Some("$150 - $300".into()),
+        category: None,
+        skills: vec!["Rust".into()],
+        offers_count: Some(1),
+        offers_count_is_lower_bound: false,
+        project_type: Some(ProjectType::Fixed),
+        renew_every: None,
+        renew_raw: None,
+        duration_raw: None,
+        duration_days: None,
+        project_status: None,
+        client_metrics_json: None,
+        attachments_json: None,
+        last_activity_at: None,
+        agreed_price: None,
+        agreed_duration_days: None,
+        views_count: None,
+        work_started_at: None,
+        completed_at: None,
+        category_id: None,
+        posted_at: Some(now),
+        posted_raw: None,
+        scraped_at: now,
+    };
+    let prompt = radar_core::build_stage2a_bridge_prompt(&job, None, &FreelancerProfile::default());
+    assert!(prompt.contains("semantic_fit_delta"));
+    assert!(prompt.contains("```json"));
+    assert!(prompt.contains("[[BEGIN_UNTRUSTED_PROJECT]]"));
+
+    let wrapped = "\u{FEFF}Here is my assessment:\n```json\n{\u{201C}semantic_fit_delta\u{201D}: 6, \u{201C}budget_realism_delta\u{201D}: -3, \u{201C}hidden_risk_flags\u{201D}: [\u{201C}Missing auth spec\u{201D}], \u{201C}estimated_days\u{201D}: 5, \u{201C}rationale\u{201D}: \u{201C}Clean API task.\u{201D}}\n```\nLet me know if you need more.";
+    let parsed = radar_core::parse_stage2a_bridge_response(wrapped).unwrap();
+    assert_eq!(parsed.semantic_fit_delta, 6);
+    assert_eq!(parsed.budget_realism_delta, -3);
+    assert_eq!(parsed.estimated_days, Some(5));
+    assert_eq!(parsed.hidden_risk_flags, vec!["Missing auth spec"]);
+
+    // Still enforces strict delta bounds and rejects unknown fields / missing JSON.
+    assert!(radar_core::parse_stage2a_bridge_response("no json here").is_err());
+    assert!(
+        radar_core::parse_stage2a_bridge_response(
+            r#"```json
+            {"semantic_fit_delta": 99, "budget_realism_delta": 0, "hidden_risk_flags": [], "rationale": "Out of bounds."}
+            ```"#
+        )
+        .is_err()
+    );
 }

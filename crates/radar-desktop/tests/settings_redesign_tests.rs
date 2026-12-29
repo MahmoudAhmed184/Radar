@@ -265,7 +265,7 @@ fn all_16_settings_tabs_have_no_ampersand_render_expected_controls_and_route_sea
             SettingsTab::Scoring,
             &[
                 "scoring-model-enabled-toggle",
-                "scoring-model-issue-link",
+                "scoring-model-status-badge",
                 "scoring-global-pause-toggle",
                 "pol-quota-stale-hours-input",
             ],
@@ -314,27 +314,12 @@ fn all_16_settings_tabs_have_no_ampersand_render_expected_controls_and_route_sea
             for key in *keys {
                 assert!(has_elem(&rt, key), "missing {key} in {tab:?} at {w}x{h}");
             }
-            // Scoring refinement slot stays strictly disabled.
+            // Scoring refinement is enabled to toggle, off by default, and hides model controls until enabled.
             if *tab == SettingsTab::Scoring {
-                assert!(elem_of(&rt, "scoring-model-enabled-toggle").disabled);
-                assert!(elem_of(&rt, "scoring-model-mode-select-trigger").disabled);
-                assert!(elem_of(&rt, "scoring-model-thinking-select-trigger").disabled);
-                for lbl in [
-                    "Scoring Decisions model ID",
-                    "Scoring Gemini model ID",
-                    "Scoring temperature",
-                    "Scoring max output tokens",
-                ] {
-                    let input_el = rt
-                        .elements()
-                        .into_iter()
-                        .find(|e| !e.exiting && e.label.as_deref() == Some(lbl))
-                        .unwrap_or_else(|| panic!("missing disabled input labeled '{lbl}'"));
-                    assert!(
-                        input_el.disabled,
-                        "expected scoring refinement input '{lbl}' to be disabled"
-                    );
-                }
+                assert!(!elem_of(&rt, "scoring-model-enabled-toggle").disabled);
+                assert!(!has_elem(&rt, "scoring-model-mode-select-trigger"));
+                assert!(!has_elem(&rt, "scoring-gemini-params-card"));
+                assert!(!has_elem(&rt, "scoring-model-issue-link"));
             }
         }
     }
@@ -411,6 +396,65 @@ fn drafting_and_estimates_hide_irrelevant_controls_and_stay_independent() {
     assert_eq!(
         rt.state.ai_settings.drafting.gemini_model_id,
         "gemini-draft-only"
+    );
+
+    // Scoring refinement tab is independent of Drafting and Estimates across all three modes.
+    tap(&mut rt, "settings-tab-scoring");
+    assert!(!rt.state.ai_settings.scoring.enabled);
+    assert!(!has_elem(&rt, "scoring-model-mode-select-trigger"));
+    rt.update(|st, _| st.toggle_scoring_model_enabled());
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.ai_settings.scoring.enabled);
+    assert!(has_elem(&rt, "scoring-model-mode-select-trigger"));
+    assert!(has_elem(&rt, "scoring-model-decisions-input"));
+    assert!(has_elem(&rt, "scoring-model-gemini-input"));
+    assert!(has_elem(&rt, "scoring-gemini-params-card"));
+    assert!(!has_elem(&rt, "scoring-bridge-target-seg"));
+    // Unconfirmed privacy shows notice row in Gemini modes.
+    assert!(has_elem(&rt, "scoring-privacy-warning-row"));
+
+    rt.update(|st, _| {
+        st.ai_settings.scoring.mode = EstimateExecutionMode::DirectApi;
+        st.scoring_model_input = TextEdit::new("gemini-scoring-only");
+        st.scoring_temp_enabled = true;
+        st.scoring_temp_input = TextEdit::new("0.2");
+        st.scoring_max_tokens_input = TextEdit::new("2048");
+        st.save_scoring_model_settings();
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(!has_elem(&rt, "scoring-model-decisions-input"));
+    assert!(has_elem(&rt, "scoring-model-gemini-input"));
+    assert!(has_elem(&rt, "scoring-gemini-params-card"));
+    assert!(!has_elem(&rt, "scoring-bridge-target-seg"));
+    assert_eq!(
+        rt.state.ai_settings.drafting.gemini_model_id,
+        "gemini-draft-only"
+    );
+    assert_eq!(
+        rt.state.ai_settings.estimates.mode,
+        EstimateExecutionMode::WebBridge
+    );
+    assert_eq!(
+        rt.state.ai_settings.scoring.gemini_model_id,
+        "gemini-scoring-only"
+    );
+    assert!((rt.state.ai_settings.scoring.temperature.unwrap() - 0.2).abs() < 1e-6);
+    assert_eq!(rt.state.ai_settings.scoring.max_output_tokens, Some(2048));
+
+    rt.update(|st, _| {
+        st.ai_settings.scoring.mode = EstimateExecutionMode::WebBridge;
+        st.ai_settings.scoring.bridge_target = BridgeTarget::Gemini;
+        st.save_scoring_model_settings();
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(!has_elem(&rt, "scoring-model-decisions-input"));
+    assert!(!has_elem(&rt, "scoring-model-gemini-input"));
+    assert!(!has_elem(&rt, "scoring-gemini-params-card"));
+    assert!(!has_elem(&rt, "scoring-privacy-warning-row"));
+    assert!(has_elem(&rt, "scoring-bridge-target-seg"));
+    assert_eq!(
+        rt.state.ai_settings.estimates.bridge_target,
+        BridgeTarget::Chatgpt
     );
 }
 
@@ -559,13 +603,13 @@ fn ai_actions_and_prefill_dispatch_exact_per_feature_models_params_and_bridge_ta
     });
     assert_eq!(est_bridge.targets(), vec![BridgeTarget::Chatgpt]);
 
-    // 4. Scoring refinement stays disabled and emits zero model calls when scoring runs offline.
+    // 4. Scoring refinement toggle-off emits zero model calls even with HTTP and bridge configured.
     let scoring_http = RecordingHttp::with_handler(|_| {
-        panic!("scoring must make zero HTTP model calls");
+        panic!("scoring must make zero HTTP model calls when disabled");
     });
     let scoring_bridge = RecordingBridge::new("never used");
     rt.update(|st, _| {
-        st.ai_settings.scoring.enabled = true; // even if toggled in memory
+        st.ai_settings.scoring.enabled = false;
         st.ai_http_transport = Some(scoring_http.clone());
         st.bridge_dispatch = Some(scoring_bridge.clone());
         st.score_job_now(1);

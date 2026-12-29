@@ -4008,6 +4008,11 @@ fn issue_148_temporary_view_filters_keep_base_sidebar_badge_independent_of_filte
                 job_content_hash: None,
                 thinking_level: None,
                 llm_refined: false,
+                baseline_score: None,
+                baseline_sub_scores: None,
+                baseline_score_tier: None,
+                baseline_decision: None,
+                refinement_mode: None,
                 evaluated_at: now,
             })
             .unwrap();

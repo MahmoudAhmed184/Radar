@@ -2517,6 +2517,11 @@ fn issue_148_keyset_pagination_contiguous_duplicate_free_under_concurrent_insert
                 job_content_hash: None,
                 thinking_level: None,
                 llm_refined: false,
+                baseline_score: None,
+                baseline_sub_scores: None,
+                baseline_score_tier: None,
+                baseline_decision: None,
+                refinement_mode: None,
                 evaluated_at: base,
             })
             .unwrap();
@@ -2982,6 +2987,11 @@ fn issue_148_sql_pushed_filters_and_filtered_tab_counts() {
                 job_content_hash: None,
                 thinking_level: None,
                 llm_refined: false,
+                baseline_score: None,
+                baseline_sub_scores: None,
+                baseline_score_tier: None,
+                baseline_decision: None,
+                refinement_mode: None,
                 evaluated_at: base,
             })
             .unwrap();

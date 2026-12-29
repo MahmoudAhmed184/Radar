@@ -224,30 +224,76 @@ fn client_profile_cache_ttls_quota_readback_decisions_user_edited_and_audit_reda
         job_content_hash: Some("hash-v1".into()),
         thinking_level: Some(ThinkingLevel::Low),
         llm_refined: true,
+        baseline_score: Some(78),
+        baseline_sub_scores: Some(ScoreSubScores {
+            client_trust: 84,
+            fit: 80,
+            budget: 74,
+        }),
+        baseline_score_tier: Some(ScoreTier::Mid),
+        baseline_decision: Some(ApplyDecisionKind::Review),
+        refinement_mode: Some(radar_core::EstimateExecutionMode::DirectApi),
         evaluated_at: now,
     };
     store.upsert_apply_decision(&dec).unwrap();
-    assert!(
-        store
-            .get_cached_apply_decision(dj.id, 1, 1, "hash-v1", "gemini-helium", ThinkingLevel::Low)
-            .unwrap()
-            .is_some()
+    let fetched = store
+        .get_cached_apply_decision(
+            dj.id,
+            1,
+            1,
+            "hash-v1",
+            "gemini-helium",
+            Some(ThinkingLevel::Low),
+            radar_core::EstimateExecutionMode::DirectApi,
+        )
+        .unwrap()
+        .expect("cache hit");
+    assert_eq!(fetched.baseline_score, Some(78));
+    assert_eq!(fetched.baseline_score_tier, Some(ScoreTier::Mid));
+    assert_eq!(fetched.baseline_decision, Some(ApplyDecisionKind::Review));
+    assert_eq!(
+        fetched.refinement_mode,
+        Some(radar_core::EstimateExecutionMode::DirectApi)
     );
     assert!(
         store
-            .get_cached_apply_decision(dj.id, 2, 1, "hash-v1", "gemini-helium", ThinkingLevel::Low)
+            .get_cached_apply_decision(
+                dj.id,
+                2,
+                1,
+                "hash-v1",
+                "gemini-helium",
+                Some(ThinkingLevel::Low),
+                radar_core::EstimateExecutionMode::DirectApi,
+            )
             .unwrap()
             .is_none()
     );
     assert!(
         store
-            .get_cached_apply_decision(dj.id, 1, 1, "hash-v2", "gemini-helium", ThinkingLevel::Low)
+            .get_cached_apply_decision(
+                dj.id,
+                1,
+                1,
+                "hash-v2",
+                "gemini-helium",
+                Some(ThinkingLevel::Low),
+                radar_core::EstimateExecutionMode::DirectApi,
+            )
             .unwrap()
             .is_none()
     );
     assert!(
         store
-            .get_cached_apply_decision(dj.id, 1, 1, "hash-v1", "gemini-other", ThinkingLevel::Low)
+            .get_cached_apply_decision(
+                dj.id,
+                1,
+                1,
+                "hash-v1",
+                "gemini-other",
+                Some(ThinkingLevel::Low),
+                radar_core::EstimateExecutionMode::DirectApi,
+            )
             .unwrap()
             .is_none()
     );
@@ -259,17 +305,33 @@ fn client_profile_cache_ttls_quota_readback_decisions_user_edited_and_audit_reda
                 1,
                 "hash-v1",
                 "gemini-helium",
-                ThinkingLevel::Minimal
+                Some(ThinkingLevel::Minimal),
+                radar_core::EstimateExecutionMode::DirectApi,
+            )
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        store
+            .get_cached_apply_decision(
+                dj.id,
+                1,
+                1,
+                "hash-v1",
+                "gemini-helium",
+                Some(ThinkingLevel::Low),
+                radar_core::EstimateExecutionMode::GeminiDecisions,
             )
             .unwrap()
             .is_none()
     );
 
-    // Updating the decision in place updates hash/model/thinking_level without duplicating rows.
+    // Updating the decision in place updates hash/model/thinking_level/mode cleanly.
     let mut updated_dec = dec.clone();
     updated_dec.job_content_hash = Some("hash-v2".into());
-    updated_dec.thinking_level = Some(ThinkingLevel::Minimal);
-    updated_dec.model_name = Some("gemini-other".into());
+    updated_dec.thinking_level = None;
+    updated_dec.model_name = Some("gemini-decision-2".into());
+    updated_dec.refinement_mode = Some(radar_core::EstimateExecutionMode::GeminiDecisions);
     store.upsert_apply_decision(&updated_dec).unwrap();
     assert!(
         store
@@ -278,8 +340,9 @@ fn client_profile_cache_ttls_quota_readback_decisions_user_edited_and_audit_reda
                 1,
                 1,
                 "hash-v2",
-                "gemini-other",
-                ThinkingLevel::Minimal
+                "gemini-decision-2",
+                None,
+                radar_core::EstimateExecutionMode::GeminiDecisions,
             )
             .unwrap()
             .is_some()
@@ -501,6 +564,11 @@ fn v26_to_v27_migration_persists_bands_weights_tier_reasons_and_provenance() {
         job_content_hash: Some("static-hash".into()),
         thinking_level: None,
         llm_refined: false,
+        baseline_score: None,
+        baseline_sub_scores: None,
+        baseline_score_tier: None,
+        baseline_decision: None,
+        refinement_mode: None,
         evaluated_at: now,
     };
     reopened.upsert_apply_decision(&static_rec).unwrap();
@@ -519,7 +587,8 @@ fn v26_to_v27_migration_persists_bands_weights_tier_reasons_and_provenance() {
                 1,
                 "static-hash",
                 "gemini-helium",
-                ThinkingLevel::Low,
+                Some(ThinkingLevel::Low),
+                radar_core::EstimateExecutionMode::DirectApi,
             )
             .unwrap()
             .is_none(),
@@ -546,6 +615,63 @@ fn v26_to_v27_migration_persists_bands_weights_tier_reasons_and_provenance() {
     let latest = upgraded.list_latest_apply_decisions().unwrap();
     let migrated_dec = latest.get(&dj.id).expect("decision preserved");
     assert_eq!(migrated_dec.provenance(), ScoreProvenance::LlmRefined);
+
+    // Verify v38 -> v39 migration adds baseline columns and refinement_mode without losing data.
+    drop(upgraded);
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        let ver: i64 = conn
+            .query_row("PRAGMA user_version;", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ver, 39);
+        for col in [
+            "baseline_score",
+            "baseline_sub_scores_json",
+            "baseline_score_tier",
+            "baseline_decision",
+            "refinement_mode",
+        ] {
+            conn.execute(
+                &format!("ALTER TABLE apply_decisions DROP COLUMN {col}"),
+                [],
+            )
+            .unwrap();
+        }
+        conn.pragma_update(None, "user_version", 38_i64).unwrap();
+    }
+    let v39_store = DesktopStore::open(&db_path).unwrap();
+    let v39_ver: i64 = Connection::open(&db_path)
+        .unwrap()
+        .query_row("PRAGMA user_version;", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(v39_ver, 39);
+    let mut bridge_dec = static_rec.clone();
+    bridge_dec.model_name = Some("bridge:chatgpt".into());
+    bridge_dec.thinking_level = None;
+    bridge_dec.llm_refined = true;
+    bridge_dec.baseline_score = Some(74);
+    bridge_dec.baseline_sub_scores = static_rec.sub_scores.clone();
+    bridge_dec.baseline_score_tier = Some(ScoreTier::Mid);
+    bridge_dec.baseline_decision = Some(ApplyDecisionKind::Review);
+    bridge_dec.refinement_mode = Some(radar_core::EstimateExecutionMode::WebBridge);
+    v39_store.upsert_apply_decision(&bridge_dec).unwrap();
+    let bridge_hit = v39_store
+        .get_cached_apply_decision(
+            dj.id,
+            loaded.rules_version,
+            1,
+            "static-hash",
+            "bridge:chatgpt",
+            None,
+            radar_core::EstimateExecutionMode::WebBridge,
+        )
+        .unwrap()
+        .expect("bridge cache hit with NULL thinking_level");
+    assert_eq!(bridge_hit.baseline_score, Some(74));
+    assert_eq!(
+        bridge_hit.refinement_mode,
+        Some(radar_core::EstimateExecutionMode::WebBridge)
+    );
 }
 
 #[test]

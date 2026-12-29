@@ -1,15 +1,16 @@
 use chrono::{Duration, TimeZone, Utc};
 use radar_core::{
-    AccountReadback, ApplyDecisionKind, AutofillStatus, BoxFuture, Clock, DraftLlmRequest,
-    DraftStatus, HealthWarning, HttpRequest, HttpResponse, HttpTransport, JobSource, LlmClient,
-    LlmError, NotificationState, NotificationTraySink, Platform, PrefillPricingConfig,
-    PrefillRequest, ScoreLlmRequest, ScoreProvenance, ScoreTier, ScrapedJob, TransportError,
-    parser_for,
+    AccountReadback, ApplyDecisionKind, AutofillStatus, BoxFuture, BridgeTarget, Clock,
+    DraftLlmRequest, DraftStatus, EstimateExecutionMode, ExecutionMode, HealthWarning, HttpRequest,
+    HttpResponse, HttpTransport, JobSource, LlmClient, LlmError, NotificationState,
+    NotificationTraySink, Platform, PrefillPricingConfig, PrefillRequest, ScoreLlmRequest,
+    ScoreProvenance, ScoreTier, ScrapedJob, ThinkingLevel, TransportError, parser_for,
 };
+use radar_desktop::actions::{BridgeDispatchPort, BridgeDispatchResult};
 use radar_desktop::ui::state::{AppState, ApplicationsTab, SettingsTab, SidebarView};
 use radar_desktop::{
-    AutofillDispatchOutcome, DesktopEngine, SubmissionBridge, evaluate_and_draft_job,
-    handoff_draft_to_prefill,
+    AutofillDispatchOutcome, DesktopEngine, ScoringRefinementProviders, SubmissionBridge,
+    evaluate_and_draft_job, handoff_draft_to_prefill,
 };
 use radar_storage::DesktopStore;
 use rune::{Env, Runtime};
@@ -192,9 +193,19 @@ async fn e2e_scrape_score_cache_draft_prefill_and_fail_fast_pause_on_auth_error(
         draft_text: "I reviewed your Rust and SQLite requirements carefully and can deliver the service with automated tests within 10 days.".into(),
     };
 
-    // Offline static run (`llm = None`) succeeds with zero API calls and marks StaticOnly provenance.
+    // Offline / toggle-off default static run succeeds with zero API calls and StaticOnly provenance.
     let static_run = evaluate_and_draft_job(
-        &store, &clock, &NoopHttp, None, None, None, &sink, &dj, true, true, false,
+        &store,
+        &clock,
+        &NoopHttp,
+        None,
+        None,
+        ScoringRefinementProviders::default(),
+        &sink,
+        &dj,
+        true,
+        true,
+        false,
     )
     .await
     .unwrap();
@@ -206,19 +217,59 @@ async fn e2e_scrape_score_cache_draft_prefill_and_fail_fast_pause_on_auth_error(
     );
     assert!(static_run.decision.score.is_some());
     assert!(static_run.decision.score_tier.is_some());
+    assert!(static_run.decision.baseline_score.is_none());
     assert!(!static_run.decision.top_reasons.is_empty());
     assert!(static_run.draft.is_none());
+    assert!(static_run.fallback_reason.is_none());
     assert_eq!(llm.score_calls.load(Ordering::SeqCst), 0);
 
-    // Next run with `llm = Some(&llm)` upgrades StaticOnly to LlmRefined (merging semantic deltas
-    // while keeping Rust-owned client_trust & suggested_bid) and queues a clean draft.
+    // Even when an LLM provider is supplied, toggle-off (default) makes zero score or draft calls.
+    let disabled_run = evaluate_and_draft_job(
+        &store,
+        &clock,
+        &NoopHttp,
+        None,
+        None,
+        ScoringRefinementProviders {
+            llm: Some(&llm),
+            gemini_api_key: Some("sk-test"),
+            ..ScoringRefinementProviders::default()
+        },
+        &sink,
+        &dj,
+        true,
+        true,
+        false,
+    )
+    .await
+    .unwrap();
+    assert!(disabled_run.from_cache);
+    assert!(!disabled_run.decision.llm_refined);
+    assert!(disabled_run.draft.is_none());
+    assert_eq!(llm.score_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(llm.draft_calls.load(Ordering::SeqCst), 0);
+
+    // Enable Scoring (DirectApi) + Drafting (DirectApi) + privacy confirmation.
+    let mut ai_cfg = store.get_ai_settings().unwrap();
+    ai_cfg.gemini_privacy_confirmed = true;
+    ai_cfg.scoring.enabled = true;
+    ai_cfg.scoring.mode = EstimateExecutionMode::DirectApi;
+    ai_cfg.drafting.mode = ExecutionMode::DirectApi;
+    store.update_ai_settings(&ai_cfg).unwrap();
+
+    // Next run upgrades StaticOnly to LlmRefined (preserving deterministic baseline alongside
+    // refined fields and keeping Rust-owned client_trust & suggested_bid) and queues a clean draft.
     let out1 = evaluate_and_draft_job(
         &store,
         &clock,
         &NoopHttp,
         None,
         None,
-        Some(&llm),
+        ScoringRefinementProviders {
+            llm: Some(&llm),
+            gemini_api_key: Some("sk-test"),
+            ..ScoringRefinementProviders::default()
+        },
         &sink,
         &dj,
         true,
@@ -232,6 +283,23 @@ async fn e2e_scrape_score_cache_draft_prefill_and_fail_fast_pause_on_auth_error(
     assert_eq!(out1.decision.provenance(), ScoreProvenance::LlmRefined);
     assert_eq!(out1.decision.decision, ApplyDecisionKind::Apply);
     assert_eq!(out1.decision.score_tier, Some(ScoreTier::High));
+    assert_eq!(out1.decision.baseline_score, static_run.decision.score);
+    assert_eq!(
+        out1.decision.baseline_sub_scores,
+        static_run.decision.sub_scores
+    );
+    assert_eq!(
+        out1.decision.baseline_score_tier,
+        static_run.decision.score_tier
+    );
+    assert_eq!(
+        out1.decision.baseline_decision,
+        Some(static_run.decision.decision)
+    );
+    assert_eq!(
+        out1.decision.refinement_mode,
+        Some(EstimateExecutionMode::DirectApi)
+    );
     assert_eq!(
         out1.decision.sub_scores.as_ref().unwrap().client_trust,
         static_run
@@ -254,9 +322,19 @@ async fn e2e_scrape_score_cache_draft_prefill_and_fail_fast_pause_on_auth_error(
     assert!(draft.linter_flags.is_empty());
 
     // Second run hits Stage 2a cache AND skips Stage 2b auto-drafting because a draft already exists
-    // — even with `llm = None` (no API key) and `allow_drafting = true`!
+    // — even with no providers (offline) and `allow_drafting = true`!
     let out2 = evaluate_and_draft_job(
-        &store, &clock, &NoopHttp, None, None, None, &sink, &dj, true, true, false,
+        &store,
+        &clock,
+        &NoopHttp,
+        None,
+        None,
+        ScoringRefinementProviders::default(),
+        &sink,
+        &dj,
+        true,
+        true,
+        false,
     )
     .await
     .unwrap();
@@ -266,9 +344,8 @@ async fn e2e_scrape_score_cache_draft_prefill_and_fail_fast_pause_on_auth_error(
     assert_eq!(llm.score_calls.load(Ordering::SeqCst), 1);
     assert_eq!(llm.draft_calls.load(Ordering::SeqCst), 1);
 
-    // Changing `thinking_level` invalidates LLM cache, so `llm = Some` calls Gemini again.
-    let mut ai_cfg = store.get_ai_settings().unwrap();
-    ai_cfg.drafting.thinking_level = radar_core::ThinkingLevel::Minimal;
+    // Changing `scoring.thinking_level` invalidates LLM cache, so `llm = Some` calls again.
+    ai_cfg.scoring.thinking_level = ThinkingLevel::Minimal;
     store.update_ai_settings(&ai_cfg).unwrap();
     let out_min = evaluate_and_draft_job(
         &store,
@@ -276,7 +353,11 @@ async fn e2e_scrape_score_cache_draft_prefill_and_fail_fast_pause_on_auth_error(
         &NoopHttp,
         None,
         None,
-        Some(&llm),
+        ScoringRefinementProviders {
+            llm: Some(&llm),
+            gemini_api_key: Some("sk-test"),
+            ..ScoringRefinementProviders::default()
+        },
         &sink,
         &dj,
         true,
@@ -289,7 +370,7 @@ async fn e2e_scrape_score_cache_draft_prefill_and_fail_fast_pause_on_auth_error(
     assert_eq!(llm.score_calls.load(Ordering::SeqCst), 2);
 
     // Restore `Low` thinking level; changing `detail_status` also invalidates cache.
-    ai_cfg.drafting.thinking_level = radar_core::ThinkingLevel::Low;
+    ai_cfg.scoring.thinking_level = ThinkingLevel::Low;
     store.update_ai_settings(&ai_cfg).unwrap();
     let mut dj_enriched = dj.clone();
     dj_enriched.detail_status = if dj.detail_status == radar_core::DetailFetchStatus::Ready {
@@ -303,7 +384,11 @@ async fn e2e_scrape_score_cache_draft_prefill_and_fail_fast_pause_on_auth_error(
         &NoopHttp,
         None,
         None,
-        Some(&llm),
+        ScoringRefinementProviders {
+            llm: Some(&llm),
+            gemini_api_key: Some("sk-test"),
+            ..ScoringRefinementProviders::default()
+        },
         &sink,
         &dj_enriched,
         true,
@@ -453,7 +538,8 @@ fn headless_ui_settings_prefill_instant_save_and_applications_drafts_review_queu
     }
     assert!(rt.find("settings-scoring-model-section").is_some());
     assert!(rt.find("scoring-model-enabled-toggle").is_some());
-    assert!(rt.find("scoring-model-issue-link").is_some());
+    assert!(rt.find("scoring-model-status-badge").is_some());
+    assert!(rt.find("scoring-model-issue-link").is_none());
     assert!(rt.find("settings-scoring-policy-section").is_some());
     assert!(rt.find("settings-score-bands-section").is_some());
     assert!(rt.find("pol-high-threshold-input").is_some());
@@ -515,6 +601,7 @@ fn headless_ui_settings_prefill_instant_save_and_applications_drafts_review_queu
     assert!(rt.find("detail-decision-card").is_some());
     assert!(rt.find("detail-tier-badge").is_some());
     assert!(rt.find("detail-score-provenance-badge").is_some());
+    assert!(rt.find("detail-baseline-score").is_some());
 }
 
 #[test]
@@ -820,6 +907,12 @@ impl HttpTransport for ScriptedHttp {
         let res = (self.responder)(&req.url);
         Box::pin(async move { res })
     }
+
+    fn post(&self, req: HttpRequest) -> BoxFuture<'_, Result<HttpResponse, TransportError>> {
+        self.calls.lock().unwrap().push(req.url.clone());
+        let res = (self.responder)(&req.url);
+        Box::pin(async move { res })
+    }
 }
 
 struct ScriptedAuthFetch {
@@ -929,7 +1022,7 @@ async fn lazy_client_profile_routing_auth_fetch_caching_and_non_destructive_merg
         &kf_http,
         None,
         radar_core::client_profile_parser_for(Platform::Kafiil),
-        None,
+        ScoringRefinementProviders::default(),
         &sink,
         &kafiil_dj,
         false,
@@ -974,7 +1067,7 @@ async fn lazy_client_profile_routing_auth_fetch_caching_and_non_destructive_merg
         &kf_http,
         None,
         radar_core::client_profile_parser_for(Platform::Kafiil),
-        None,
+        ScoringRefinementProviders::default(),
         &sink,
         &kafiil_dj,
         false,
@@ -1038,7 +1131,7 @@ async fn lazy_client_profile_routing_auth_fetch_caching_and_non_destructive_merg
         &waf_http,
         Some(&kh_auth),
         radar_core::client_profile_parser_for(Platform::Khamsat),
-        None,
+        ScoringRefinementProviders::default(),
         &sink,
         &kh_dj,
         false,
@@ -1094,7 +1187,7 @@ async fn lazy_client_profile_routing_auth_fetch_caching_and_non_destructive_merg
         &forbid_http,
         Some(&disconnected_auth),
         radar_core::client_profile_parser_for(Platform::Mostaql),
-        None,
+        ScoringRefinementProviders::default(),
         &sink,
         &ms_dj,
         false,
@@ -1134,7 +1227,7 @@ async fn lazy_client_profile_routing_auth_fetch_caching_and_non_destructive_merg
         &forbid_http,
         Some(&ms_auth),
         radar_core::client_profile_parser_for(Platform::Mostaql),
-        None,
+        ScoringRefinementProviders::default(),
         &sink,
         &ms_dj,
         false,
@@ -1202,7 +1295,7 @@ async fn lazy_client_profile_routing_auth_fetch_caching_and_non_destructive_merg
         &forbid_http,
         Some(&never_auth),
         radar_core::client_profile_parser_for(Platform::Mostaql),
-        None,
+        ScoringRefinementProviders::default(),
         &sink,
         &ms_complete_dj,
         false,
@@ -1402,4 +1495,595 @@ fn handoff_draft_to_prefill_handles_already_bid_without_marking_failed_or_pausin
     // 4. Global policy is NOT paused and no failure notification sent.
     assert!(!store.get_apply_policy().unwrap().global_paused);
     assert!(sink.prefill_failures.lock().unwrap().is_empty());
+}
+
+struct RecordingScoringBridge {
+    connected: bool,
+    calls: Mutex<Vec<(BridgeTarget, String)>>,
+    result: Mutex<BridgeDispatchResult>,
+}
+
+impl BridgeDispatchPort for RecordingScoringBridge {
+    fn is_connected(&self) -> bool {
+        self.connected
+    }
+
+    fn dispatch_ai_generate(
+        &self,
+        request_id: &str,
+        target: BridgeTarget,
+        prompt: &str,
+        _auto_click: bool,
+    ) -> BridgeDispatchResult {
+        self.calls
+            .lock()
+            .unwrap()
+            .push((target, prompt.to_string()));
+        match self.result.lock().unwrap().clone() {
+            BridgeDispatchResult::Completed {
+                output, tab_url, ..
+            } => BridgeDispatchResult::Completed {
+                request_id: request_id.to_string(),
+                output,
+                tab_url,
+            },
+            other => other,
+        }
+    }
+}
+
+#[tokio::test]
+async fn scoring_refinement_respects_toggle_privacy_gates_all_three_modes_and_clean_fallbacks() {
+    let dir = tempdir().unwrap();
+    let store = DesktopStore::open(dir.path().join("desktop.db")).unwrap();
+    let now = Utc.with_ymd_and_hms(2026, 12, 30, 10, 0, 0).unwrap();
+    let clock = FixedClock(now);
+    let sink = RecordingSink::new();
+    store
+        .update_account_quota_readback(Platform::Mostaql, Some(12), Some(0), now)
+        .unwrap();
+
+    let dj = store
+        .insert_incoming_job(
+            &make_job(
+                Platform::Mostaql,
+                "145001",
+                radar_core::ClientMetrics::default(),
+                now,
+            ),
+            JobSource::Server,
+            Some(1),
+            &[],
+            NotificationState::NotMatched,
+        )
+        .unwrap()
+        .unwrap();
+
+    // Configure Drafting & Estimates differently from Scoring to prove strict independence.
+    let mut ai = store.get_ai_settings().unwrap();
+    ai.drafting.mode = ExecutionMode::WebBridge;
+    ai.drafting.bridge_target = BridgeTarget::Claude;
+    ai.drafting.gemini_model_id = "gemini-draft-never".into();
+    ai.estimates.mode = EstimateExecutionMode::DirectApi;
+    ai.estimates.decisions_model_id = "gemini-est-dec-never".into();
+    ai.estimates.gemini_model_id = "gemini-est-never".into();
+
+    ai.scoring.enabled = true;
+    ai.scoring.mode = EstimateExecutionMode::GeminiDecisions;
+    ai.scoring.decisions_model_id = "gemini-decision-scoring".into();
+    ai.scoring.gemini_model_id = "gemini-score-fallback".into();
+    ai.scoring.thinking_level = ThinkingLevel::High;
+    ai.scoring.temperature = Some(0.15);
+    ai.scoring.max_output_tokens = Some(4096);
+    ai.gemini_privacy_confirmed = false;
+    store.update_ai_settings(&ai).unwrap();
+
+    // 1. Privacy not confirmed -> zero HTTP calls, deterministic score persisted, fallback logged.
+    let forbid_http = ScriptedHttp {
+        calls: Mutex::new(Vec::new()),
+        responder: Box::new(|_| panic!("privacy-unconfirmed must make zero Gemini calls")),
+    };
+    let priv_out = evaluate_and_draft_job(
+        &store,
+        &clock,
+        &forbid_http,
+        None,
+        None,
+        ScoringRefinementProviders {
+            gemini_api_key: Some("sk-key"),
+            ..ScoringRefinementProviders::default()
+        },
+        &sink,
+        &dj,
+        true,
+        false,
+        false,
+    )
+    .await
+    .unwrap();
+    assert!(!priv_out.decision.llm_refined);
+    assert!(priv_out.fallback_reason.is_some());
+    assert!(forbid_http.calls.lock().unwrap().is_empty());
+    let priv_audit = store.list_apply_audit_log(1).unwrap().pop().unwrap();
+    assert_eq!(priv_audit.stage_reached, "stage2a_fallback");
+    assert_eq!(priv_audit.action_taken, "fallback_static");
+    assert_eq!(
+        priv_audit.error_code.as_deref(),
+        Some("privacy_not_confirmed")
+    );
+    assert!(!store.get_apply_policy().unwrap().global_paused);
+
+    // 2. Global pause & daily cap stop Stage 2a refinement with zero calls.
+    ai.gemini_privacy_confirmed = true;
+    store.update_ai_settings(&ai).unwrap();
+    store
+        .set_apply_policy_paused(true, Some("Manual pause"), now)
+        .unwrap();
+    let paused_out = evaluate_and_draft_job(
+        &store,
+        &clock,
+        &forbid_http,
+        None,
+        None,
+        ScoringRefinementProviders {
+            gemini_api_key: Some("sk-key"),
+            ..ScoringRefinementProviders::default()
+        },
+        &sink,
+        &dj,
+        true,
+        false,
+        false,
+    )
+    .await
+    .unwrap();
+    assert!(!paused_out.decision.stage1_passed);
+    assert!(!paused_out.decision.llm_refined);
+    assert!(forbid_http.calls.lock().unwrap().is_empty());
+    store.set_apply_policy_paused(false, None, now).unwrap();
+
+    // Daily Cairo action cap also stops Stage 2a refinement with zero calls.
+    {
+        let mut cap_pol = store.get_apply_policy().unwrap();
+        cap_pol.daily_cap_cairo = 1;
+        store.save_apply_policy(&cap_pol, now).unwrap();
+        let _ = store
+            .create_draft(&radar_core::ProposalDraft {
+                id: 0,
+                job_id: Some(dj.id),
+                platform: Platform::Mostaql,
+                external_job_id: Some("145001".into()),
+                system_prompt_id: None,
+                template_id: None,
+                prompt_template_id: None,
+                draft_text: "Prefilled draft for cap check.".into(),
+                model_name: None,
+                execution_mode: Some(ExecutionMode::Prefill),
+                provider: Some("extension".into()),
+                prompt_snapshot: None,
+                suggested_bid: Some(500.0),
+                suggested_days: Some(7),
+                currency: Some("USD".into()),
+                request_id: Some("cap-req-1".into()),
+                error_reason: None,
+                expires_at: None,
+                user_edited: false,
+                style_example_ids: Vec::new(),
+                linter_flags: Vec::new(),
+                persona_id: None,
+                persona_name: None,
+                status: DraftStatus::Prefilled,
+                created_at: now - Duration::minutes(10),
+                updated_at: now - Duration::minutes(10),
+            })
+            .unwrap();
+        let cap_out = evaluate_and_draft_job(
+            &store,
+            &clock,
+            &forbid_http,
+            None,
+            None,
+            ScoringRefinementProviders {
+                gemini_api_key: Some("sk-key"),
+                ..ScoringRefinementProviders::default()
+            },
+            &sink,
+            &dj,
+            true,
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(!cap_out.decision.stage1_passed);
+        assert!(!cap_out.decision.llm_refined);
+        assert!(forbid_http.calls.lock().unwrap().is_empty());
+        cap_pol.daily_cap_cairo = 5;
+        store.save_apply_policy(&cap_pol, now).unwrap();
+    }
+
+    // 3. Gemini Decisions API mode succeeds with custom model ID, stores baseline, caches with NULL thinking_level.
+    let dec_http = ScriptedHttp {
+        calls: Mutex::new(Vec::new()),
+        responder: Box::new(|url| {
+            assert!(url.ends_with("/v1beta/decisions"));
+            Ok(HttpResponse {
+                status: 200,
+                url: url.to_string(),
+                headers: std::collections::BTreeMap::new(),
+                body: r#"{
+                    "answers": {
+                        "semantic_fit_delta": {
+                            "type": "choice", "choice": "strong_fit", "confidence": 0.85,
+                            "probabilities": { "strong_fit": 0.85, "good_fit": 0.15 }
+                        },
+                        "budget_realism_delta": {
+                            "type": "choice", "choice": "fair_plus", "confidence": 0.80,
+                            "probabilities": { "fair_plus": 0.80, "realistic": 0.20 }
+                        },
+                        "scope_risk": {
+                            "type": "choice", "choice": "clear_scope", "confidence": 0.90,
+                            "probabilities": { "clear_scope": 0.90 }
+                        }
+                    }
+                }"#
+                .into(),
+            })
+        }),
+    };
+    let dec_out = evaluate_and_draft_job(
+        &store,
+        &clock,
+        &dec_http,
+        None,
+        None,
+        ScoringRefinementProviders {
+            gemini_api_key: Some("sk-key"),
+            ..ScoringRefinementProviders::default()
+        },
+        &sink,
+        &dj,
+        true,
+        false,
+        false,
+    )
+    .await
+    .unwrap();
+    assert!(!dec_out.from_cache);
+    assert!(dec_out.decision.llm_refined);
+    assert!(dec_out.fallback_reason.is_none());
+    assert_eq!(
+        dec_out.decision.refinement_mode,
+        Some(EstimateExecutionMode::GeminiDecisions)
+    );
+    assert_eq!(
+        dec_out.decision.model_name.as_deref(),
+        Some("gemini-decision-scoring")
+    );
+    assert_eq!(dec_out.decision.thinking_level, None);
+    assert_eq!(dec_out.decision.baseline_score, priv_out.decision.score);
+    assert!(dec_out.decision.score.unwrap() >= dec_out.decision.baseline_score.unwrap());
+    assert_eq!(dec_http.calls.lock().unwrap().len(), 1);
+
+    // Second Decisions call hits cache offline (0 HTTP calls).
+    let dec_cached = evaluate_and_draft_job(
+        &store,
+        &clock,
+        &forbid_http,
+        None,
+        None,
+        ScoringRefinementProviders::default(),
+        &sink,
+        &dj,
+        true,
+        false,
+        false,
+    )
+    .await
+    .unwrap();
+    assert!(dec_cached.from_cache);
+    assert!(dec_cached.decision.llm_refined);
+
+    // 4. Decisions 429 falls back to Scoring's fallback Gemini model ID with exact thinking/temp/maxOutputTokens.
+    let dj_fb = store
+        .insert_incoming_job(
+            &make_job(
+                Platform::Mostaql,
+                "145002",
+                radar_core::ClientMetrics::default(),
+                now,
+            ),
+            JobSource::Server,
+            Some(2),
+            &[],
+            NotificationState::NotMatched,
+        )
+        .unwrap()
+        .unwrap();
+    let captured_posts: std::sync::Arc<Mutex<Vec<(String, String)>>> =
+        std::sync::Arc::new(Mutex::new(Vec::new()));
+    struct PostRecorder {
+        posts: std::sync::Arc<Mutex<Vec<(String, String)>>>,
+        mode: &'static str,
+    }
+    impl HttpTransport for PostRecorder {
+        fn get(&self, _: HttpRequest) -> BoxFuture<'_, Result<HttpResponse, TransportError>> {
+            unreachable!()
+        }
+        fn post(&self, req: HttpRequest) -> BoxFuture<'_, Result<HttpResponse, TransportError>> {
+            self.posts
+                .lock()
+                .unwrap()
+                .push((req.url.clone(), req.body.clone().unwrap_or_default()));
+            let resp = match self.mode {
+                "decisions_429_then_gemini_ok" => {
+                    if req.url.ends_with("/v1beta/decisions") {
+                        Ok(HttpResponse {
+                            status: 429,
+                            url: req.url,
+                            headers: std::collections::BTreeMap::new(),
+                            body: r#"{"error":{"message":"rate limited"}}"#.into(),
+                        })
+                    } else {
+                        Ok(HttpResponse {
+                            status: 200,
+                            url: req.url,
+                            headers: std::collections::BTreeMap::new(),
+                            body: r#"{"candidates":[{"finishReason":"STOP","content":{"parts":[{"text":"{\"semantic_fit_delta\":10,\"budget_realism_delta\":5,\"hidden_risk_flags\":[],\"estimated_days\":null,\"rationale\":\"Fallback Gemini refined.\"}"}]}}]}"#.into(),
+                        })
+                    }
+                }
+                "malformed_json" => Ok(HttpResponse {
+                    status: 200,
+                    url: req.url,
+                    headers: std::collections::BTreeMap::new(),
+                    body: r#"{"candidates":[{"finishReason":"STOP","content":{"parts":[{"text":"{not valid json"}]}}]}"#.into(),
+                }),
+                _ => Err(TransportError::Network("offline".into())),
+            };
+            Box::pin(async move { resp })
+        }
+    }
+    let fb_http = PostRecorder {
+        posts: captured_posts.clone(),
+        mode: "decisions_429_then_gemini_ok",
+    };
+    let fb_out = evaluate_and_draft_job(
+        &store,
+        &clock,
+        &fb_http,
+        None,
+        None,
+        ScoringRefinementProviders {
+            gemini_api_key: Some("sk-key"),
+            ..ScoringRefinementProviders::default()
+        },
+        &sink,
+        &dj_fb,
+        true,
+        false,
+        false,
+    )
+    .await
+    .unwrap();
+    assert!(fb_out.decision.llm_refined);
+    assert_eq!(
+        fb_out.decision.refinement_mode,
+        Some(EstimateExecutionMode::DirectApi)
+    );
+    assert_eq!(
+        fb_out.decision.model_name.as_deref(),
+        Some("gemini-score-fallback")
+    );
+    assert_eq!(fb_out.decision.thinking_level, Some(ThinkingLevel::High));
+    assert!(fb_out.decision.baseline_score.is_some());
+    {
+        let posts = captured_posts.lock().unwrap();
+        assert_eq!(posts.len(), 2);
+        let dec_body: serde_json::Value = serde_json::from_str(&posts[0].1).unwrap();
+        assert_eq!(dec_body["model"], "gemini-decision-scoring");
+        assert!(
+            posts[1]
+                .0
+                .contains("models/gemini-score-fallback:generateContent")
+        );
+        let g_body: serde_json::Value = serde_json::from_str(&posts[1].1).unwrap();
+        assert_eq!(
+            g_body["generationConfig"]["thinkingConfig"]["thinkingLevel"],
+            "high"
+        );
+        assert!((g_body["generationConfig"]["temperature"].as_f64().unwrap() - 0.15).abs() < 1e-6);
+        assert_eq!(g_body["generationConfig"]["maxOutputTokens"], 4096);
+    }
+    let recent_logs = store.list_apply_audit_log(3).unwrap();
+    assert!(recent_logs.iter().any(|l| {
+        l.stage_reached == "stage2a_decisions_fallback"
+            && l.action_taken == "fallback_gemini_api"
+            && l.error_code.as_deref() == Some("rate_limit")
+    }));
+
+    // 5. Malformed JSON in DirectApi falls back cleanly to static score without global pause.
+    ai.scoring.mode = EstimateExecutionMode::DirectApi;
+    store.update_ai_settings(&ai).unwrap();
+    let dj_bad = store
+        .insert_incoming_job(
+            &make_job(
+                Platform::Mostaql,
+                "145003",
+                radar_core::ClientMetrics::default(),
+                now,
+            ),
+            JobSource::Server,
+            Some(3),
+            &[],
+            NotificationState::NotMatched,
+        )
+        .unwrap()
+        .unwrap();
+    let bad_http = PostRecorder {
+        posts: std::sync::Arc::new(Mutex::new(Vec::new())),
+        mode: "malformed_json",
+    };
+    let bad_out = evaluate_and_draft_job(
+        &store,
+        &clock,
+        &bad_http,
+        None,
+        None,
+        ScoringRefinementProviders {
+            gemini_api_key: Some("sk-key"),
+            ..ScoringRefinementProviders::default()
+        },
+        &sink,
+        &dj_bad,
+        true,
+        false,
+        false,
+    )
+    .await
+    .unwrap();
+    assert!(!bad_out.decision.llm_refined);
+    assert!(bad_out.fallback_reason.is_some());
+    assert!(!store.get_apply_policy().unwrap().global_paused);
+    let bad_audit = store.list_apply_audit_log(1).unwrap().pop().unwrap();
+    assert_eq!(bad_audit.stage_reached, "stage2a_fallback");
+    assert_eq!(bad_audit.error_code.as_deref(), Some("schema_mismatch"));
+
+    // 6. Browser bridge mode works without Gemini privacy confirmation or API key,
+    //    uses scoring.bridge_target independently of drafting, caches, and falls back offline.
+    ai.gemini_privacy_confirmed = false;
+    ai.scoring.mode = EstimateExecutionMode::WebBridge;
+    ai.scoring.bridge_target = BridgeTarget::Chatgpt;
+    store.update_ai_settings(&ai).unwrap();
+    let bridge_ok = RecordingScoringBridge {
+        connected: true,
+        calls: Mutex::new(Vec::new()),
+        result: Mutex::new(BridgeDispatchResult::Completed {
+            request_id: "r".into(),
+            output: "```json\n{\"semantic_fit_delta\": 9, \"budget_realism_delta\": 3, \"hidden_risk_flags\": [\"Needs QA\"], \"estimated_days\": null, \"rationale\": \"Refined via ChatGPT bridge.\"}\n```".into(),
+            tab_url: None,
+        }),
+    };
+    let br_out = evaluate_and_draft_job(
+        &store,
+        &clock,
+        &forbid_http,
+        None,
+        None,
+        ScoringRefinementProviders {
+            bridge_dispatch: Some(&bridge_ok),
+            ..ScoringRefinementProviders::default()
+        },
+        &sink,
+        &dj_bad,
+        true,
+        false,
+        false,
+    )
+    .await
+    .unwrap();
+    assert!(br_out.decision.llm_refined);
+    assert_eq!(
+        br_out.decision.refinement_mode,
+        Some(EstimateExecutionMode::WebBridge)
+    );
+    assert_eq!(
+        br_out.decision.model_name.as_deref(),
+        Some("bridge:chatgpt")
+    );
+    assert_eq!(br_out.decision.baseline_score, bad_out.decision.score);
+    assert_eq!(bridge_ok.calls.lock().unwrap()[0].0, BridgeTarget::Chatgpt);
+
+    // Offline bridge falls back cleanly without failing or pausing.
+    let dj_off = store
+        .insert_incoming_job(
+            &make_job(
+                Platform::Mostaql,
+                "145004",
+                radar_core::ClientMetrics::default(),
+                now,
+            ),
+            JobSource::Server,
+            Some(4),
+            &[],
+            NotificationState::NotMatched,
+        )
+        .unwrap()
+        .unwrap();
+    let bridge_off = RecordingScoringBridge {
+        connected: false,
+        calls: Mutex::new(Vec::new()),
+        result: Mutex::new(BridgeDispatchResult::Offline),
+    };
+    let off_out = evaluate_and_draft_job(
+        &store,
+        &clock,
+        &forbid_http,
+        None,
+        None,
+        ScoringRefinementProviders {
+            bridge_dispatch: Some(&bridge_off),
+            ..ScoringRefinementProviders::default()
+        },
+        &sink,
+        &dj_off,
+        true,
+        false,
+        false,
+    )
+    .await
+    .unwrap();
+    assert!(!off_out.decision.llm_refined);
+    assert!(off_out.fallback_reason.is_some());
+    assert!(bridge_off.calls.lock().unwrap().is_empty());
+    let off_audit = store.list_apply_audit_log(1).unwrap().pop().unwrap();
+    assert_eq!(off_audit.stage_reached, "stage2a_fallback");
+    assert_eq!(off_audit.error_code.as_deref(), Some("bridge_offline"));
+
+    // 7. score_job_now opens privacy dialog when enabled + Gemini mode + unconfirmed,
+    //    and runs Decisions refinement after confirmation (and stays quiet on cancel).
+    ai.scoring.mode = EstimateExecutionMode::GeminiDecisions;
+    ai.gemini_privacy_confirmed = false;
+    store.update_ai_settings(&ai).unwrap();
+    let engine = DesktopEngine::new(
+        store,
+        std::sync::Arc::new(NoopHttp),
+        std::sync::Arc::new(FixedClock(now)),
+        std::sync::Arc::new(RecordingSink::new()),
+    );
+    let mut ui_state = AppState::empty();
+    ui_state.engine = Some(engine.clone());
+    ui_state.tokio_handle = Some(tokio::runtime::Handle::current());
+    ui_state.ai_http_transport = Some(std::sync::Arc::new(PostRecorder {
+        posts: std::sync::Arc::new(Mutex::new(Vec::new())),
+        mode: "offline",
+    }));
+    ui_state.ai_settings = ai.clone();
+    ui_state.jobs = vec![dj_off.clone()];
+    ui_state.secrets.store_gemini_api_key("sk-ui").unwrap();
+
+    ui_state.score_job_now(dj_off.id);
+    assert!(ui_state.gemini_privacy_dialog_open);
+    assert_eq!(ui_state.pending_scoring_job, Some(dj_off.id));
+    ui_state.cancel_gemini_privacy_dialog();
+    assert!(!ui_state.gemini_privacy_dialog_open);
+    assert!(ui_state.pending_scoring_job.is_none());
+
+    ui_state.score_job_now(dj_off.id);
+    assert!(ui_state.gemini_privacy_dialog_open);
+    ui_state.confirm_gemini_privacy_dialog();
+    assert!(!ui_state.gemini_privacy_dialog_open);
+    assert!(ui_state.ai_settings.gemini_privacy_confirmed);
+    for _ in 0..50 {
+        if ui_state.drain_scoring_async_results() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(
+        ui_state
+            .pending_toasts_snapshot()
+            .iter()
+            .any(|t| t.message.contains("fallback"))
+    );
 }
