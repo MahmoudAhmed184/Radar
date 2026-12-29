@@ -1,21 +1,68 @@
 name: Release
 
+# Cross-platform release pipeline (#108):
+# - Channels:
+#     * stable:     vX.Y.Z tags -> GitHub Releases (latest) + services/update (stable)
+#     * prerelease: vX.Y.Z-* tags or workflow_dispatch -> GitHub Prerelease + services/update (beta)
+#     * nightly:    scheduled or workflow_dispatch -> GitHub Prerelease + services/update (beta, tagged)
+#     * preview:    workflow_dispatch draft build -> GitHub Draft ONLY (never mutates live update feeds)
+# - Trust boundaries:
+#     1. Untrusted build jobs (contents: read only) compile native binaries (glibc 2.31 on Linux),
+#        package bundles via pinned rune-cli (`rune bundle`), run packaged headless smoke tests,
+#        and emit immutable SHA-256 digests in GitHub Actions job outputs.
+#     2. Isolated signing jobs (`environment: release-sign`) verify every input byte with
+#        `--require-digests` before touching Apple / Windows signing credentials.
+#     3. Delta job computes optional `rnpatch-v1` patches (`fast-diff`, <75% ratio, `to_sha256`
+#        verified against signed target archives).
+#     4. Isolated publish job (`environment: release-publish`) verifies every asset with
+#        `--require-digests`, signs `latest.json` (`schema: 1`) via `rune-update-sign`, uploads
+#        release assets + `SHA256SUMS.txt` to GitHub Releases, and publishes metadata to
+#        `services/update` via GitHub Actions OIDC (`POST /api/publish`) for non-preview releases.
 on:
   push:
     tags:
       - "v*"
+  schedule:
+    # Nightly prerelease build at 03:00 UTC
+    - cron: "0 3 * * *"
   workflow_dispatch:
     inputs:
-      tag:
-        description: "Release tag to build and publish (e.g. v0.1.0-alpha.1)"
+      channel:
+        description: "Release channel (preview never mutates live update feeds)"
         required: true
+        default: "preview"
+        type: choice
+        options:
+          - preview
+          - prerelease
+          - nightly
+          - stable
+      tag:
+        description: "Optional release tag override (e.g. v0.7.0 or v0.7.0-rc.1; auto-derived for preview/nightly)"
+        required: false
+        default: ""
         type: string
+      ref:
+        description: "Optional git ref/SHA to build (defaults to current ref)"
+        required: false
+        default: ""
+        type: string
+      build_msix:
+        description: "Also package optional Windows .msix bundles"
+        required: false
+        default: false
+        type: boolean
+      generate_deltas:
+        description: "Generate optional rnpatch-v1 delta patches against up to 4 prior releases"
+        required: false
+        default: true
+        type: boolean
 
 permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ inputs.tag || github.ref_name }}
+  group: ${{ github.workflow }}-${{ inputs.channel || '' }}-${{ inputs.tag || github.ref_name }}
   cancel-in-progress: false
 
 env:
@@ -26,66 +73,283 @@ env:
   CARGO_PROFILE_TEST_STRIP: debuginfo
 
 jobs:
-  validate-tag:
-    name: Validate release tag
+  prepare:
+    name: Validate & Plan Release
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 10
+    outputs:
+      ref: ${{ steps.plan.outputs.ref }}
+      tag: ${{ steps.plan.outputs.tag }}
+      version: ${{ steps.plan.outputs.version }}
+      release_channel: ${{ steps.plan.outputs.release_channel }}
+      feed_channel: ${{ steps.plan.outputs.feed_channel }}
+      sequence: ${{ steps.plan.outputs.sequence }}
+      rune_rev: ${{ steps.plan.outputs.rune_rev }}
+      build_msix: ${{ steps.plan.outputs.build_msix }}
+      generate_deltas: ${{ steps.plan.outputs.generate_deltas }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.tag || github.ref }}
+          ref: ${{ inputs.ref || inputs.tag || github.ref }}
           persist-credentials: false
-      - name: Validate release tag format and version parity
+
+      - name: Resolve channel, tag, version parity, and monotonic sequence
+        id: plan
         env:
-          TAG: ${{ inputs.tag || github.ref_name }}
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_CHANNEL: ${{ inputs.channel || '' }}
+          INPUT_TAG: ${{ inputs.tag || '' }}
+          INPUT_REF: ${{ inputs.ref || '' }}
+          INPUT_MSIX: ${{ inputs.build_msix || false }}
+          INPUT_DELTAS: ${{ github.event_name == 'workflow_dispatch' && inputs.generate_deltas || true }}
+          GITHUB_REF: ${{ github.ref }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+          GITHUB_RUN_NUMBER: ${{ github.run_number }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
-            echo "ERROR: release tag '$TAG' does not match ^v[0-9]+\\.[0-9]+\\.[0-9]+(-[0-9A-Za-z.-]+)?\$"
-            exit 1
-          fi
-          TAG="$TAG" python3 - <<'PY'
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import datetime
           import json
           import os
           import re
+          import time
           import tomllib
+          import urllib.request
           from pathlib import Path
 
-          tag = os.environ["TAG"]
-          base_ver = tag.removeprefix("v").split("-", 1)[0]
+          event = os.environ["EVENT_NAME"]
+          input_channel = os.environ["INPUT_CHANNEL"].strip()
+          input_tag = os.environ["INPUT_TAG"].strip()
+          input_ref = os.environ["INPUT_REF"].strip()
+          gh_ref = os.environ["GITHUB_REF"].strip()
+          gh_ref_name = os.environ["GITHUB_REF_NAME"].strip()
+          run_number = os.environ["GITHUB_RUN_NUMBER"].strip()
+          repo = os.environ["GITHUB_REPOSITORY"].strip()
+          token = os.environ.get("GH_TOKEN", "").strip()
+
           cargo = tomllib.loads(Path("Cargo.toml").read_text(encoding="utf-8"))
           cargo_ver = cargo["workspace"]["package"]["version"]
+          rune_rev = cargo["workspace"]["dependencies"]["rune"]["rev"]
           ext_pkg = json.loads(Path("extension/package.json").read_text(encoding="utf-8"))
           ext_ver = ext_pkg["version"]
+
           assert re.fullmatch(r"\d+\.\d+\.\d+", ext_ver), (
               f"extension/package.json version must be numeric X.Y.Z, got {ext_ver!r}"
           )
           assert ext_ver == cargo_ver, (
               f"Version mismatch: extension/package.json ({ext_ver}) != Cargo.toml ({cargo_ver})"
           )
+
+          today = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%d")
+
+          if event == "push":
+              tag = gh_ref_name
+              ref = gh_ref
+              if "-" in tag:
+                  release_channel = "prerelease"
+              else:
+                  release_channel = "stable"
+          elif event == "schedule":
+              release_channel = "nightly"
+              tag = f"v{cargo_ver}-nightly.{today}"
+              ref = gh_ref
+          else:
+              release_channel = input_channel or "preview"
+              if input_tag:
+                  tag = input_tag
+              elif release_channel == "preview":
+                  tag = f"v{cargo_ver}-preview.{run_number}"
+              elif release_channel == "nightly":
+                  tag = f"v{cargo_ver}-nightly.{today}"
+              elif release_channel == "prerelease":
+                  tag = f"v{cargo_ver}-rc.{run_number}"
+              else:
+                  tag = f"v{cargo_ver}"
+              ref = input_ref or (input_tag if input_tag and release_channel in ("stable", "prerelease") else gh_ref)
+
+          if not re.fullmatch(r"v\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?", tag):
+              raise SystemExit(f"ERROR: invalid release tag '{tag}'")
+          if release_channel == "stable" and "-" in tag:
+              raise SystemExit(f"ERROR: stable release tag must not contain prerelease suffix: '{tag}'")
+          if release_channel in ("prerelease", "nightly", "preview") and "-" not in tag:
+              raise SystemExit(f"ERROR: {release_channel} tag must include a prerelease suffix: '{tag}'")
+
+          version = tag.removeprefix("v")
+          base_ver = version.split("-", 1)[0]
           assert base_ver == cargo_ver, (
               f"Tag base version ({base_ver}) does not match Cargo.toml / extension version ({cargo_ver})"
           )
-          print(f"OK: release tag '{tag}' matches workspace and extension version {cargo_ver}")
+
+          feed_channel = "stable" if release_channel == "stable" else "beta"
+
+          # Derive a strictly monotonic positive sequence number from prior latest.json if available.
+          prev_seq = 0
+          try:
+              headers = {"Accept": "application/vnd.github+json", "User-Agent": "radar-release-planner"}
+              if token:
+                  headers["Authorization"] = f"Bearer {token}"
+              req = urllib.request.Request(
+                  f"https://api.github.com/repos/{repo}/releases?per_page=10",
+                  headers=headers,
+              )
+              with urllib.request.urlopen(req, timeout=15) as resp:
+                  releases = json.loads(resp.read().decode("utf-8"))
+              for rel in releases:
+                  if rel.get("draft"):
+                      continue
+                  for asset in rel.get("assets") or []:
+                      if asset.get("name") == "latest.json" and asset.get("browser_download_url"):
+                          mreq = urllib.request.Request(asset["browser_download_url"], headers=headers)
+                          with urllib.request.urlopen(mreq, timeout=15) as mresp:
+                              mdoc = json.loads(mresp.read().decode("utf-8"))
+                          seq_val = int(mdoc.get("sequence") or 0)
+                          if seq_val > prev_seq:
+                              prev_seq = seq_val
+          except Exception:
+              pass
+
+          sequence = max(prev_seq + 1, int(time.time()))
+
+          print(f"ref={ref}")
+          print(f"tag={tag}")
+          print(f"version={version}")
+          print(f"release_channel={release_channel}")
+          print(f"feed_channel={feed_channel}")
+          print(f"sequence={sequence}")
+          print(f"rune_rev={rune_rev}")
+          print(f"build_msix={str(os.environ['INPUT_MSIX']).lower()}")
+          print(f"generate_deltas={str(os.environ['INPUT_DELTAS']).lower()}")
           PY
 
-  build-server:
-    name: Build radar-server release (x86_64 Linux)
-    needs: validate-tag
+  # ── Untrusted Native Desktop Build Jobs (6 targets via reusable workflow) ───
+  build-linux-x64:
+    name: Build Desktop (Linux x86_64 glibc 2.31)
+    needs: prepare
+    uses: ./.github/workflows/_build-desktop.yml
+    with:
+      ref: ${{ needs.prepare.outputs.ref }}
+      tag: ${{ needs.prepare.outputs.tag }}
+      version: ${{ needs.prepare.outputs.version }}
+      release_channel: ${{ needs.prepare.outputs.release_channel }}
+      feed_channel: ${{ needs.prepare.outputs.feed_channel }}
+      target: x86_64-unknown-linux-gnu
+      runner: ubuntu-24.04
+      artifact_name: build-desktop-linux-x64
+      update_server_url: ${{ vars.RADAR_UPDATE_SERVER_URL || '' }}
+      update_public_keys: ${{ vars.RADAR_UPDATE_PUBLIC_KEYS || '' }}
+      update_revoked_key_ids: ${{ vars.RADAR_UPDATE_REVOKED_KEY_IDS || '' }}
+
+  build-linux-arm64:
+    name: Build Desktop (Linux aarch64 glibc 2.31)
+    needs: prepare
+    uses: ./.github/workflows/_build-desktop.yml
+    with:
+      ref: ${{ needs.prepare.outputs.ref }}
+      tag: ${{ needs.prepare.outputs.tag }}
+      version: ${{ needs.prepare.outputs.version }}
+      release_channel: ${{ needs.prepare.outputs.release_channel }}
+      feed_channel: ${{ needs.prepare.outputs.feed_channel }}
+      target: aarch64-unknown-linux-gnu
+      runner: ubuntu-24.04-arm
+      artifact_name: build-desktop-linux-arm64
+      update_server_url: ${{ vars.RADAR_UPDATE_SERVER_URL || '' }}
+      update_public_keys: ${{ vars.RADAR_UPDATE_PUBLIC_KEYS || '' }}
+      update_revoked_key_ids: ${{ vars.RADAR_UPDATE_REVOKED_KEY_IDS || '' }}
+
+  build-macos-arm64:
+    name: Build Desktop (macOS aarch64)
+    needs: prepare
+    uses: ./.github/workflows/_build-desktop.yml
+    with:
+      ref: ${{ needs.prepare.outputs.ref }}
+      tag: ${{ needs.prepare.outputs.tag }}
+      version: ${{ needs.prepare.outputs.version }}
+      release_channel: ${{ needs.prepare.outputs.release_channel }}
+      feed_channel: ${{ needs.prepare.outputs.feed_channel }}
+      target: aarch64-apple-darwin
+      runner: macos-15
+      artifact_name: build-desktop-macos-arm64
+      update_server_url: ${{ vars.RADAR_UPDATE_SERVER_URL || '' }}
+      update_public_keys: ${{ vars.RADAR_UPDATE_PUBLIC_KEYS || '' }}
+      update_revoked_key_ids: ${{ vars.RADAR_UPDATE_REVOKED_KEY_IDS || '' }}
+      macos_team_id: ${{ vars.RADAR_MACOS_TEAM_ID || '' }}
+
+  build-macos-x64:
+    name: Build Desktop (macOS x86_64 + Rosetta smoke)
+    needs: prepare
+    uses: ./.github/workflows/_build-desktop.yml
+    with:
+      ref: ${{ needs.prepare.outputs.ref }}
+      tag: ${{ needs.prepare.outputs.tag }}
+      version: ${{ needs.prepare.outputs.version }}
+      release_channel: ${{ needs.prepare.outputs.release_channel }}
+      feed_channel: ${{ needs.prepare.outputs.feed_channel }}
+      target: x86_64-apple-darwin
+      runner: macos-15
+      artifact_name: build-desktop-macos-x64
+      update_server_url: ${{ vars.RADAR_UPDATE_SERVER_URL || '' }}
+      update_public_keys: ${{ vars.RADAR_UPDATE_PUBLIC_KEYS || '' }}
+      update_revoked_key_ids: ${{ vars.RADAR_UPDATE_REVOKED_KEY_IDS || '' }}
+      macos_team_id: ${{ vars.RADAR_MACOS_TEAM_ID || '' }}
+
+  build-windows-x64:
+    name: Build Desktop (Windows x86_64)
+    needs: prepare
+    uses: ./.github/workflows/_build-desktop.yml
+    with:
+      ref: ${{ needs.prepare.outputs.ref }}
+      tag: ${{ needs.prepare.outputs.tag }}
+      version: ${{ needs.prepare.outputs.version }}
+      release_channel: ${{ needs.prepare.outputs.release_channel }}
+      feed_channel: ${{ needs.prepare.outputs.feed_channel }}
+      target: x86_64-pc-windows-msvc
+      runner: windows-latest
+      artifact_name: build-desktop-windows-x64
+      build_msix: ${{ needs.prepare.outputs.build_msix == 'true' }}
+      update_server_url: ${{ vars.RADAR_UPDATE_SERVER_URL || '' }}
+      update_public_keys: ${{ vars.RADAR_UPDATE_PUBLIC_KEYS || '' }}
+      update_revoked_key_ids: ${{ vars.RADAR_UPDATE_REVOKED_KEY_IDS || '' }}
+      windows_publisher_cn: ${{ vars.RADAR_WINDOWS_PUBLISHER_CN || '' }}
+
+  build-windows-arm64:
+    name: Build Desktop (Windows aarch64)
+    needs: prepare
+    uses: ./.github/workflows/_build-desktop.yml
+    with:
+      ref: ${{ needs.prepare.outputs.ref }}
+      tag: ${{ needs.prepare.outputs.tag }}
+      version: ${{ needs.prepare.outputs.version }}
+      release_channel: ${{ needs.prepare.outputs.release_channel }}
+      feed_channel: ${{ needs.prepare.outputs.feed_channel }}
+      target: aarch64-pc-windows-msvc
+      runner: windows-11-arm
+      artifact_name: build-desktop-windows-arm64
+      build_msix: ${{ needs.prepare.outputs.build_msix == 'true' }}
+      update_server_url: ${{ vars.RADAR_UPDATE_SERVER_URL || '' }}
+      update_public_keys: ${{ vars.RADAR_UPDATE_PUBLIC_KEYS || '' }}
+      update_revoked_key_ids: ${{ vars.RADAR_UPDATE_REVOKED_KEY_IDS || '' }}
+      windows_publisher_cn: ${{ vars.RADAR_WINDOWS_PUBLISHER_CN || '' }}
+
+  # ── Headless radar-server Linux x86_64 & aarch64 (zero Rune deps) ───────────
+  build-server-x64:
+    name: Build radar-server (Linux x86_64 glibc 2.31)
+    needs: prepare
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    env:
-      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
+    timeout-minutes: 35
+    outputs:
+      digests_json: ${{ steps.emit-digests.outputs.digests_json }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.tag || github.ref }}
+          ref: ${{ needs.prepare.outputs.ref }}
           persist-credentials: false
-      - name: Install native build dependencies and mold
+      - name: Install native build deps for tests and ELF inspection
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            build-essential cmake clang libclang-dev perl pkg-config mold
+            binutils build-essential cmake clang libclang-dev perl pkg-config mold
       - name: Install pinned Rust toolchain
         run: rustup toolchain install
       - uses: taiki-e/install-action@b36b4e6350e00acc48a8ae693c5e5a637a0b4786 # v2.91.11
@@ -93,54 +357,70 @@ jobs:
           tool: nextest
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          shared-key: radar-server-release
-          save-if: false
+          shared-key: radar-server-release-x64
+          save-if: ${{ needs.prepare.outputs.release_channel == 'stable' }}
+      - name: Verify radar-server has zero Rune dependencies
+        run: |
+          if cargo tree --locked -p radar-server | grep -qi 'rune'; then
+            echo "ERROR: radar-server must not depend on Rune crates"
+            exit 1
+          fi
+          echo "OK: radar-server dependency tree is Rune-free"
       - name: Run core, storage, and server tests via nextest
-        run: cargo nextest run --profile ci --locked -p radar-core -p radar-storage -p radar-server --no-fail-fast
-      - name: Build release radar-server binary
-        run: cargo build --release --locked --target x86_64-unknown-linux-gnu -p radar-server
-      - name: Package server release tarball
         env:
-          TAG: ${{ inputs.tag || github.ref_name }}
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
+        run: cargo nextest run --profile ci --locked -p radar-core -p radar-storage -p radar-server --no-fail-fast
+      - name: Build radar-server inside glibc 2.31 container (x86_64)
+        run: |
+          ./scripts/release/build-linux-glibc231.sh \
+            --package radar-server \
+            --target x86_64-unknown-linux-gnu \
+            --target-dir target-glibc231
+      - name: Package server release tarball (x86_64)
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
         run: |
           set -euo pipefail
           PKG="radar-server-${TAG}-x86_64-unknown-linux-gnu"
           mkdir -p "dist/${PKG}" out
-          cp target/x86_64-unknown-linux-gnu/release/radar-server "dist/${PKG}/"
+          cp target-glibc231/x86_64-unknown-linux-gnu/release/radar-server "dist/${PKG}/"
           cp deploy/systemd/radar-server.service "dist/${PKG}/"
           cp README.md "dist/${PKG}/"
           cp docs/specification.md "dist/${PKG}/"
           tar -C dist -czf "out/${PKG}.tar.gz" "${PKG}"
-          (cd out && sha256sum "${PKG}.tar.gz" > "${PKG}.tar.gz.sha256")
           ls -lh out/
-      - name: Upload server release package
+      - name: Emit immutable SHA-256 digest manifest
+        id: emit-digests
+        run: |
+          python3 scripts/release/verify-digests.py emit \
+            --dir out \
+            --out out/digests.json \
+            --github-output "$GITHUB_OUTPUT" \
+            --output-key digests_json
+      - name: Upload server x86_64 package
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: release-server
+          name: release-server-x64
           path: out/
           retention-days: 7
 
-  build-desktop:
-    name: Build radar-desktop release (x86_64 Linux)
-    needs: validate-tag
-    runs-on: ubuntu-24.04
-    timeout-minutes: 60
-    env:
-      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
-      CARGO_BUILD_JOBS: "1"
-      CMAKE_BUILD_PARALLEL_LEVEL: "2"
-      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "32"
+  build-server-arm64:
+    name: Build radar-server (Linux aarch64 glibc 2.31)
+    needs: prepare
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 35
+    outputs:
+      digests_json: ${{ steps.emit-digests.outputs.digests_json }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.tag || github.ref }}
+          ref: ${{ needs.prepare.outputs.ref }}
           persist-credentials: false
-      - name: Install native build deps, mold, and Linux desktop runtime libraries
+      - name: Install native build deps for tests and ELF inspection
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            build-essential cmake clang libclang-dev perl pkg-config mold \
-            mesa-vulkan-drivers libvulkan1 libxkbcommon0 libxkbcommon-x11-0 libwayland-client0
+            binutils build-essential cmake clang libclang-dev perl pkg-config
       - name: Install pinned Rust toolchain
         run: rustup toolchain install
       - uses: taiki-e/install-action@b36b4e6350e00acc48a8ae693c5e5a637a0b4786 # v2.91.11
@@ -148,177 +428,63 @@ jobs:
           tool: nextest
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          shared-key: radar-desktop-ci
-          save-if: false
-      - name: Run desktop tests via nextest (OOM-safe Rune codegen settings from Cargo.toml)
-        shell: bash
+          shared-key: radar-server-release-arm64
+          save-if: ${{ needs.prepare.outputs.release_channel == 'stable' }}
+      - name: Verify radar-server has zero Rune dependencies
         run: |
-          set -euo pipefail
-          cargo nextest run --profile ci --locked --no-fail-fast -p radar-desktop
-      - name: Build release radar-desktop binary
-        run: |
-          cargo build --release --locked --target x86_64-unknown-linux-gnu -p radar-desktop
-      - name: Package desktop release tarball
-        env:
-          TAG: ${{ inputs.tag || github.ref_name }}
-        run: |
-          set -euo pipefail
-          PKG="radar-desktop-${TAG}-x86_64-unknown-linux-gnu"
-          mkdir -p "dist/${PKG}" out
-          cp target/x86_64-unknown-linux-gnu/release/radar-desktop "dist/${PKG}/"
-          cp deploy/systemd/radar-desktop.service "dist/${PKG}/"
-          cp deploy/desktop/dev.radar.desktop.desktop "dist/${PKG}/"
-          cp deploy/desktop/install.sh "dist/${PKG}/"
-          cp -R deploy/desktop/hicolor "dist/${PKG}/hicolor"
-          cp README.md "dist/${PKG}/"
-          tar -C dist -czf "out/${PKG}.tar.gz" "${PKG}"
-          (cd out && sha256sum "${PKG}.tar.gz" > "${PKG}.tar.gz.sha256")
-          ls -lh out/
-      - name: Upload desktop release package
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: release-desktop
-          path: out/
-          retention-days: 7
-
-  build-desktop-windows:
-    name: Build radar-desktop release (x86_64 Windows)
-    needs: validate-tag
-    runs-on: windows-latest
-    timeout-minutes: 60
-    env:
-      CARGO_BUILD_JOBS: "2"
-      CMAKE_BUILD_PARALLEL_LEVEL: "2"
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ inputs.tag || github.ref }}
-          persist-credentials: false
-      - name: Ensure BoringSSL native build tools (LLVM, CMake, NASM, Strawberry Perl)
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = "Stop"
-          if (-not (Get-Command nasm -ErrorAction SilentlyContinue)) {
-            choco install -y --no-progress nasm
-          }
-          if (Test-Path "C:\Program Files\NASM") {
-            "C:\Program Files\NASM" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
-          }
-          if (-not (Test-Path "C:\Program Files\LLVM\bin\libclang.dll")) {
-            choco install -y --no-progress llvm
-          }
-          if (Test-Path "C:\Program Files\LLVM\bin") {
-            "C:\Program Files\LLVM\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
-            "LIBCLANG_PATH=C:\Program Files\LLVM\bin" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-          }
-          if (-not (Test-Path "C:\Strawberry\perl\bin\perl.exe")) {
-            choco install -y --no-progress strawberryperl
-          }
-          if (Test-Path "C:\Strawberry\perl\bin") {
-            $env:PATH = "C:\Strawberry\perl\bin;$env:PATH"
-            "C:\Strawberry\perl\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
-          }
-      - name: Install pinned Rust toolchain
-        run: rustup toolchain install
-      - uses: taiki-e/install-action@b36b4e6350e00acc48a8ae693c5e5a637a0b4786 # v2.91.11
-        with:
-          tool: nextest
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          shared-key: radar-windows-ci
-          save-if: false
-      - name: Run desktop tests via nextest (Windows)
-        run: cargo nextest run --profile ci --locked --no-fail-fast -p radar-desktop
-      - name: Build release radar-desktop binary (Windows)
-        run: cargo build --release --locked --target x86_64-pc-windows-msvc -p radar-desktop
-      - name: Package Windows desktop release archive
-        shell: pwsh
-        env:
-          TAG: ${{ inputs.tag || github.ref_name }}
-        run: |
-          $ErrorActionPreference = "Stop"
-          $pkg = "radar-desktop-$env:TAG-x86_64-pc-windows-msvc"
-          $stage = Join-Path "dist" $pkg
-          New-Item -ItemType Directory -Force -Path $stage, "out" | Out-Null
-          Copy-Item "target/x86_64-pc-windows-msvc/release/radar-desktop.exe" $stage
-          Copy-Item "README.md" $stage
-          $zipName = "$pkg.zip"
-          $zipPath = Join-Path "out" $zipName
-          Compress-Archive -Path $stage -DestinationPath $zipPath -Force
-          $hash = (Get-FileHash $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
-          $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
-          [System.IO.File]::WriteAllText((Join-Path (Resolve-Path "out").Path "$zipName.sha256"), "$hash  $zipName`n", $utf8NoBom)
-          Get-ChildItem "out"
-      - name: Upload Windows desktop release package
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: release-desktop-windows
-          path: out/
-          retention-days: 7
-
-  build-desktop-macos:
-    name: Build radar-desktop release (aarch64 macOS)
-    needs: validate-tag
-    runs-on: macos-15
-    timeout-minutes: 60
-    env:
-      CARGO_BUILD_JOBS: "2"
-      CMAKE_BUILD_PARALLEL_LEVEL: "2"
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ inputs.tag || github.ref }}
-          persist-credentials: false
-      - name: Ensure BoringSSL native build tools (Xcode CLT & CMake)
-        run: |
-          xcode-select -p
-          if ! command -v cmake >/dev/null 2>&1; then
-            brew install cmake
+          if cargo tree --locked -p radar-server | grep -qi 'rune'; then
+            echo "ERROR: radar-server must not depend on Rune crates"
+            exit 1
           fi
-      - name: Install pinned Rust toolchain
-        run: rustup toolchain install
-      - uses: taiki-e/install-action@b36b4e6350e00acc48a8ae693c5e5a637a0b4786 # v2.91.11
-        with:
-          tool: nextest
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          shared-key: radar-macos-ci
-          save-if: false
-      - name: Run desktop tests via nextest (macOS)
-        run: cargo nextest run --profile ci --locked --no-fail-fast -p radar-desktop
-      - name: Build release radar-desktop binary (macOS)
-        run: cargo build --release --locked --target aarch64-apple-darwin -p radar-desktop
-      - name: Package macOS desktop release tarball
+          echo "OK: radar-server dependency tree is Rune-free"
+      - name: Run core, storage, and server tests via nextest
+        run: cargo nextest run --profile ci --locked -p radar-core -p radar-storage -p radar-server --no-fail-fast
+      - name: Build radar-server inside glibc 2.31 container (aarch64)
+        run: |
+          ./scripts/release/build-linux-glibc231.sh \
+            --package radar-server \
+            --target aarch64-unknown-linux-gnu \
+            --target-dir target-glibc231
+      - name: Package server release tarball (aarch64)
         env:
-          TAG: ${{ inputs.tag || github.ref_name }}
+          TAG: ${{ needs.prepare.outputs.tag }}
         run: |
           set -euo pipefail
-          PKG="radar-desktop-${TAG}-aarch64-apple-darwin"
+          PKG="radar-server-${TAG}-aarch64-unknown-linux-gnu"
           mkdir -p "dist/${PKG}" out
-          cp target/aarch64-apple-darwin/release/radar-desktop "dist/${PKG}/"
+          cp target-glibc231/aarch64-unknown-linux-gnu/release/radar-server "dist/${PKG}/"
+          cp deploy/systemd/radar-server.service "dist/${PKG}/"
           cp README.md "dist/${PKG}/"
+          cp docs/specification.md "dist/${PKG}/"
           tar -C dist -czf "out/${PKG}.tar.gz" "${PKG}"
-          (cd out && shasum -a 256 "${PKG}.tar.gz" > "${PKG}.tar.gz.sha256")
           ls -lh out/
-      - name: Upload macOS desktop release package
+      - name: Emit immutable SHA-256 digest manifest
+        id: emit-digests
+        run: |
+          python3 scripts/release/verify-digests.py emit \
+            --dir out \
+            --out out/digests.json \
+            --github-output "$GITHUB_OUTPUT" \
+            --output-key digests_json
+      - name: Upload server aarch64 package
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: release-desktop-macos
+          name: release-server-arm64
           path: out/
           retention-days: 7
 
+  # ── Companion Browser Extension (Chrome & Firefox MV3) ──────────────────────
   build-extension:
-    name: Build Radar Companion extension (Chrome & Firefox MV3)
-    needs: validate-tag
+    name: Build Radar Companion Extension (Chrome & Firefox MV3)
+    needs: prepare
     runs-on: ubuntu-24.04
     timeout-minutes: 10
-    defaults:
-      run:
-        working-directory: extension
+    outputs:
+      digests_json: ${{ steps.emit-digests.outputs.digests_json }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.tag || github.ref }}
+          ref: ${{ needs.prepare.outputs.ref }}
           persist-credentials: false
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
@@ -329,21 +495,17 @@ jobs:
           node-version: "24"
           cache: pnpm
           cache-dependency-path: extension/pnpm-lock.yaml
-      - name: Install extension dependencies
-        run: pnpm install --frozen-lockfile
-      - name: Typecheck extension
-        run: pnpm run typecheck
-      - name: Run extension unit tests
-        run: pnpm test
-      - name: Build Chrome MV3 extension
-        run: pnpm run build
-      - name: Build Firefox MV3 extension
-        run: pnpm run build:firefox
-      - name: Package Chrome, Firefox MV3, and AMO source archives via WXT
+      - name: Install, test, build, and zip extension bundles
+        working-directory: extension
         env:
-          TAG: ${{ inputs.tag || github.ref_name }}
+          TAG: ${{ needs.prepare.outputs.tag }}
         run: |
           set -euo pipefail
+          pnpm install --frozen-lockfile
+          pnpm run typecheck
+          pnpm test
+          pnpm run build
+          pnpm run build:firefox
           pnpm run zip
           pnpm run zip:firefox
           EXT_VER="$(node -p "JSON.parse(require('fs').readFileSync('package.json','utf8')).version")"
@@ -351,16 +513,15 @@ jobs:
           cp "dist/radar-extension-${EXT_VER}-chrome-mv3.zip" "out/radar-extension-${TAG}-chrome-mv3.zip"
           cp "dist/radar-extension-${EXT_VER}-firefox-mv3.zip" "out/radar-extension-${TAG}-firefox-mv3.zip"
           cp "dist/radar-extension-${EXT_VER}-sources.zip" "out/radar-extension-${TAG}-firefox-sources.zip"
-          (
-            cd out
-            for f in \
-              "radar-extension-${TAG}-chrome-mv3.zip" \
-              "radar-extension-${TAG}-firefox-mv3.zip" \
-              "radar-extension-${TAG}-firefox-sources.zip"; do
-              sha256sum "$f" > "${f}.sha256"
-            done
-          )
           ls -lh out/
+      - name: Emit immutable SHA-256 digest manifest
+        id: emit-digests
+        run: |
+          python3 scripts/release/verify-digests.py emit \
+            --dir extension/out \
+            --out extension/out/digests.json \
+            --github-output "$GITHUB_OUTPUT" \
+            --output-key digests_json
       - name: Upload extension release packages
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -368,63 +529,560 @@ jobs:
           path: extension/out/
           retention-days: 7
 
-  publish-release:
-    name: Publish GitHub Release
-    needs: [build-server, build-desktop, build-desktop-windows, build-desktop-macos, build-extension]
-    permissions:
-      contents: write
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
+  # ── Isolated macOS Code Signing & Notarization (protected release-sign env) ─
+  sign-macos:
+    name: Sign & Notarize macOS Bundles (arm64 & x86_64)
+    needs: [prepare, build-macos-arm64, build-macos-x64]
+    environment: release-sign
+    runs-on: macos-15
+    timeout-minutes: 45
+    outputs:
+      digests_json: ${{ steps.emit-digests.outputs.digests_json }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.tag || github.ref }}
+          ref: ${{ needs.prepare.outputs.ref }}
           persist-credentials: false
-      - name: Download server release package
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: release-server
-          path: assets/
-      - name: Download Linux desktop release package
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+          name: ${{ needs.build-macos-arm64.outputs.artifact_name }}
+          path: in-macos/
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: release-desktop
-          path: assets/
-      - name: Download Windows desktop release package
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: release-desktop-windows
-          path: assets/
-      - name: Download macOS desktop release package
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: release-desktop-macos
-          path: assets/
-      - name: Download extension release packages
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: release-extension
-          path: assets/
-      - name: Generate combined checksums and publish release
+          name: ${{ needs.build-macos-x64.outputs.artifact_name }}
+          path: in-macos/
+      - name: Verify untrusted macOS build artifacts (--require-digests)
         env:
-          GH_TOKEN: ${{ github.token }}
-          TAG: ${{ inputs.tag || github.ref_name }}
+          DIGESTS_ARM64: ${{ needs.build-macos-arm64.outputs.digests_json }}
+          DIGESTS_X64: ${{ needs.build-macos-x64.outputs.digests_json }}
         run: |
           set -euo pipefail
-          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
-            echo "ERROR: release tag '$TAG' does not match ^v[0-9]+\\.[0-9]+\\.[0-9]+(-[0-9A-Za-z.-]+)?\$"
-            exit 1
+          python3 scripts/release/verify-digests.py verify \
+            --dir in-macos \
+            --require-digests "$DIGESTS_ARM64" \
+            --require-digests "$DIGESTS_X64"
+      - name: Check whether Apple signing secrets are configured
+        id: apple-sign-check
+        env:
+          APPLE_SIGN_IDENTITY: ${{ secrets.APPLE_SIGN_IDENTITY }}
+          APPLE_CERTIFICATE_P12_BASE64: ${{ secrets.APPLE_CERTIFICATE_P12_BASE64 }}
+        run: |
+          if [[ -n "${APPLE_SIGN_IDENTITY:-}" && -n "${APPLE_CERTIFICATE_P12_BASE64:-}" ]]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
           fi
-          (cd assets && cat -- *.sha256 > SHA256SUMS.txt && sha256sum -c SHA256SUMS.txt)
+      - name: Install Rust toolchain for tar.zst repacking (only when signing)
+        if: steps.apple-sign-check.outputs.enabled == 'true'
+        run: |
+          set -euo pipefail
+          rustup toolchain install
+          cargo build --release --locked -p radar-release-tool
+      - name: Sign, notarize, staple, and repack macOS bundles
+        env:
+          APPLE_SIGN_IDENTITY: ${{ secrets.APPLE_SIGN_IDENTITY }}
+          APPLE_CERTIFICATE_P12_BASE64: ${{ secrets.APPLE_CERTIFICATE_P12_BASE64 }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_NOTARY_KEY_P8_BASE64: ${{ secrets.APPLE_NOTARY_KEY_P8_BASE64 }}
+          APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          APPLE_NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
+        run: |
+          set -euo pipefail
+          mkdir -p signed-macos
+
+          if [[ -z "${APPLE_SIGN_IDENTITY:-}" || -z "${APPLE_CERTIFICATE_P12_BASE64:-}" ]]; then
+            echo "::notice::Apple signing secrets not configured in release-sign; keeping verified ad-hoc macOS bundles."
+            for arch in aarch64 x86_64; do
+              cp "in-macos/radar-desktop-macos-${arch}.dmg" signed-macos/
+              cp "in-macos/radar-desktop-macos-${arch}.app.zip" signed-macos/
+              cp "in-macos/radar-desktop-macos-${arch}.tar.zst" signed-macos/
+            done
+            exit 0
+          fi
+
+          # Create ephemeral keychain for Developer ID Application certificate
+          KEYCHAIN_PATH="${RUNNER_TEMP}/radar-sign.keychain-db"
+          KEYCHAIN_PASS="$(openssl rand -base64 32)"
+          P12_PATH="${RUNNER_TEMP}/apple-dev-id.p12"
+          printf '%s' "$APPLE_CERTIFICATE_P12_BASE64" | base64 --decode > "$P12_PATH"
+          security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security import "$P12_PATH" -k "$KEYCHAIN_PATH" -P "$APPLE_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security list-keychains -d user -s "$KEYCHAIN_PATH" login.keychain-db
+
+          NOTARIZE=false
+          NOTARY_KEY_PATH="${RUNNER_TEMP}/AuthKey.p8"
+          if [[ -n "${APPLE_NOTARY_KEY_P8_BASE64:-}" && -n "${APPLE_NOTARY_KEY_ID:-}" && -n "${APPLE_NOTARY_ISSUER_ID:-}" ]]; then
+            printf '%s' "$APPLE_NOTARY_KEY_P8_BASE64" | base64 --decode > "$NOTARY_KEY_PATH"
+            chmod 600 "$NOTARY_KEY_PATH"
+            NOTARIZE=true
+          fi
+
+          for arch in aarch64 x86_64; do
+            work="${RUNNER_TEMP}/sign-macos-${arch}"
+            rm -rf "$work"
+            mkdir -p "$work"
+            tar -C "$work" -xf "in-macos/radar-desktop-macos-${arch}.app-stage.tar"
+            app="${work}/Radar.app"
+
+            codesign --force --deep --options runtime --timestamp \
+              --keychain "$KEYCHAIN_PATH" \
+              --sign "$APPLE_SIGN_IDENTITY" \
+              "$app"
+            codesign --verify --deep --strict --verbose=2 "$app"
+
+            app_zip="signed-macos/radar-desktop-macos-${arch}.app.zip"
+            dmg_path="signed-macos/radar-desktop-macos-${arch}.dmg"
+            zst_path="signed-macos/radar-desktop-macos-${arch}.tar.zst"
+
+            ditto -c -k --keepParent "$app" "$app_zip"
+            if [[ "$NOTARIZE" == "true" ]]; then
+              xcrun notarytool submit "$app_zip" \
+                --key "$NOTARY_KEY_PATH" \
+                --key-id "$APPLE_NOTARY_KEY_ID" \
+                --issuer "$APPLE_NOTARY_ISSUER_ID" \
+                --wait
+              xcrun stapler staple "$app"
+              xcrun stapler validate "$app"
+              rm -f "$app_zip"
+              ditto -c -k --keepParent "$app" "$app_zip"
+              spctl --assess --type execute --verbose "$app"
+            fi
+
+            # Build .dmg from signed (+ stapled) Radar.app
+            dmg_stage="${work}/dmg-stage"
+            mkdir -p "$dmg_stage"
+            cp -R "$app" "$dmg_stage/Radar.app"
+            ln -s /Applications "$dmg_stage/Applications"
+            hdiutil create -volname "Radar" -srcfolder "$dmg_stage" -ov -format UDZO "$dmg_path"
+            codesign --force --timestamp --keychain "$KEYCHAIN_PATH" --sign "$APPLE_SIGN_IDENTITY" "$dmg_path"
+            if [[ "$NOTARIZE" == "true" ]]; then
+              xcrun notarytool submit "$dmg_path" \
+                --key "$NOTARY_KEY_PATH" \
+                --key-id "$APPLE_NOTARY_KEY_ID" \
+                --issuer "$APPLE_NOTARY_ISSUER_ID" \
+                --wait
+              xcrun stapler staple "$dmg_path"
+              xcrun stapler validate "$dmg_path"
+            fi
+
+            # Emit signed .tar.zst update payload
+            ./target/release/radar-release-tool pack-zst \
+              --src "$app" \
+              --root-prefix Radar.app \
+              --out "$zst_path" \
+              --level 19 \
+              --verify
+          done
+      - name: Clean up ephemeral Apple signing credentials
+        if: always()
+        run: |
+          rm -f "${RUNNER_TEMP}/apple-dev-id.p12" "${RUNNER_TEMP}/AuthKey.p8"
+          security delete-keychain "${RUNNER_TEMP}/radar-sign.keychain-db" >/dev/null 2>&1 || true
+      - name: Emit signed macOS SHA-256 digests
+        id: emit-digests
+        run: |
+          python3 scripts/release/verify-digests.py emit \
+            --dir signed-macos \
+            --out signed-macos/digests.json \
+            --github-output "$GITHUB_OUTPUT" \
+            --output-key digests_json
+      - name: Upload signed macOS release packages
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-desktop-macos
+          path: signed-macos/
+          retention-days: 7
+
+  # ── Isolated Windows Authenticode Signing (protected release-sign env) ──────
+  sign-windows:
+    name: Sign Windows Bundles (x86_64 & aarch64)
+    needs: [prepare, build-windows-x64, build-windows-arm64]
+    environment: release-sign
+    runs-on: windows-latest
+    timeout-minutes: 45
+    outputs:
+      digests_json: ${{ steps.emit-digests.outputs.digests_json }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.prepare.outputs.ref }}
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ needs.build-windows-x64.outputs.artifact_name }}
+          path: in-windows/
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ needs.build-windows-arm64.outputs.artifact_name }}
+          path: in-windows/
+      - name: Verify untrusted Windows build artifacts (--require-digests)
+        shell: pwsh
+        env:
+          DIGESTS_X64: ${{ needs.build-windows-x64.outputs.digests_json }}
+          DIGESTS_ARM64: ${{ needs.build-windows-arm64.outputs.digests_json }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          python scripts/release/verify-digests.py verify `
+            --dir in-windows `
+            --require-digests $env:DIGESTS_X64 `
+            --require-digests $env:DIGESTS_ARM64
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Check whether Windows signing secrets are configured
+        id: win-sign-check
+        shell: pwsh
+        env:
+          WINDOWS_SIGN_PFX_BASE64: ${{ secrets.WINDOWS_SIGN_PFX_BASE64 }}
+          WINDOWS_SIGN_METADATA_JSON: ${{ secrets.WINDOWS_SIGN_METADATA_JSON }}
+        run: |
+          if (-not [string]::IsNullOrWhiteSpace($env:WINDOWS_SIGN_PFX_BASE64) -or -not [string]::IsNullOrWhiteSpace($env:WINDOWS_SIGN_METADATA_JSON)) {
+            "enabled=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          } else {
+            "enabled=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          }
+      - name: Cache pinned rune-cli for Windows signing repack
+        if: steps.win-sign-check.outputs.enabled == 'true'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.local/rune-cli
+          key: rune-cli-${{ runner.os }}-${{ runner.arch }}-${{ needs.prepare.outputs.rune_rev }}
+      - name: Prepare rune-cli and radar-release-tool (only when Windows signing is configured)
+        if: steps.win-sign-check.outputs.enabled == 'true'
+        shell: bash
+        env:
+          RUNE_REV: ${{ needs.prepare.outputs.rune_rev }}
+        run: |
+          set -euo pipefail
+          rustup toolchain install
+          mkdir -p "$HOME/.local/rune-cli/bin"
+          if [[ ! -x "$HOME/.local/rune-cli/bin/rune.exe" ]]; then
+            cargo install --locked \
+              --git https://github.com/anomalyco/rune \
+              --rev "$RUNE_REV" \
+              --root "$HOME/.local/rune-cli" \
+              rune-cli --bin rune
+          fi
+          echo "$HOME/.local/rune-cli/bin" >> "$GITHUB_PATH"
+          cargo build --release --locked -p radar-release-tool
+      - name: Authenticode-sign and repack Windows installers, zips, and tar.zst
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          BUILD_MSIX: ${{ needs.prepare.outputs.build_msix }}
+          WINDOWS_SIGN_PFX_BASE64: ${{ secrets.WINDOWS_SIGN_PFX_BASE64 }}
+          WINDOWS_SIGN_PFX_PASS: ${{ secrets.WINDOWS_SIGN_PFX_PASS }}
+          WINDOWS_SIGN_DLIB: ${{ secrets.WINDOWS_SIGN_DLIB }}
+          WINDOWS_SIGN_METADATA_JSON: ${{ secrets.WINDOWS_SIGN_METADATA_JSON }}
+          WINDOWS_SIGN_TIMESTAMP_URL: ${{ secrets.WINDOWS_SIGN_TIMESTAMP_URL }}
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+          RUNE_WINDOWS_PUBLISHER: ${{ vars.RADAR_WINDOWS_PUBLISHER_CN || '' }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $outDir = Join-Path (Get-Location).Path "signed-windows"
+          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+
+          $hasPfx = -not [string]::IsNullOrWhiteSpace($env:WINDOWS_SIGN_PFX_BASE64)
+          $hasTrustedSigning = -not [string]::IsNullOrWhiteSpace($env:WINDOWS_SIGN_METADATA_JSON)
+
+          if (-not $hasPfx -and -not $hasTrustedSigning) {
+            Write-Host "::notice::Windows signing secrets not configured in release-sign; keeping verified unsigned Windows bundles."
+            foreach ($arch in @("x86_64", "aarch64")) {
+              Copy-Item "in-windows/radar-desktop-windows-$arch-setup.exe" $outDir
+              Copy-Item "in-windows/radar-desktop-windows-$arch.zip" $outDir
+              Copy-Item "in-windows/radar-desktop-windows-$arch.tar.zst" $outDir
+              $msix = "in-windows/radar-desktop-windows-$arch.msix"
+              if (Test-Path $msix) { Copy-Item $msix $outDir }
+            }
+            exit 0
+          }
+
+          # Locate signtool.exe from Windows SDK
+          $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe" -ErrorAction SilentlyContinue |
+            Sort-Object FullName -Descending | Select-Object -First 1
+          if ($signtool) {
+            $env:PATH = "$($signtool.DirectoryName);$env:PATH"
+          }
+
+          if ($hasTrustedSigning) {
+            $dmdfPath = Join-Path $env:RUNNER_TEMP "trusted-signing-metadata.json"
+            [System.IO.File]::WriteAllText($dmdfPath, $env:WINDOWS_SIGN_METADATA_JSON)
+            $env:WINDOWS_SIGN_DMDF = $dmdfPath
+            if ([string]::IsNullOrWhiteSpace($env:WINDOWS_SIGN_DLIB)) {
+              $dlibDir = Join-Path $env:RUNNER_TEMP "trusted-signing-dlib"
+              New-Item -ItemType Directory -Force -Path $dlibDir | Out-Null
+              nuget install Microsoft.Trusted.Signing.Client -OutputDirectory $dlibDir -NonInteractive
+              $dlib = Get-ChildItem -Path $dlibDir -Recurse -Filter "Azure.CodeSigning.Dlib.dll" |
+                Where-Object { $_.FullName -match "x64" } | Select-Object -First 1
+              if (-not $dlib) { throw "Azure.CodeSigning.Dlib.dll not found after nuget install" }
+              $env:WINDOWS_SIGN_DLIB = $dlib.FullName
+            }
+            if ([string]::IsNullOrWhiteSpace($env:WINDOWS_SIGN_TIMESTAMP_URL)) {
+              $env:WINDOWS_SIGN_TIMESTAMP_URL = "http://timestamp.acs.microsoft.com"
+            }
+          } else {
+            $pfxPath = Join-Path $env:RUNNER_TEMP "windows-sign.pfx"
+            [System.IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($env:WINDOWS_SIGN_PFX_BASE64))
+            $env:WINDOWS_SIGN_PFX = $pfxPath
+          }
+
+          $formats = "win-dir,win-zip,win-setup"
+          if ($env:BUILD_MSIX -eq "true") { $formats = "$formats,msix" }
+
+          foreach ($spec in @(
+            @{ Arch = "x86_64"; Triple = "x86_64-pc-windows-msvc" },
+            @{ Arch = "aarch64"; Triple = "aarch64-pc-windows-msvc" }
+          )) {
+            $arch = $spec.Arch
+            $triple = $spec.Triple
+            $stage = Join-Path $env:RUNNER_TEMP "sign-win-$arch"
+            if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
+            New-Item -ItemType Directory -Force -Path $stage | Out-Null
+
+            $rawBin = (Resolve-Path "in-windows/radar-desktop-windows-$arch-unsigned.exe").Path
+            rune bundle `
+              --manifest-path crates/radar-desktop/Cargo.toml `
+              --bin-path $rawBin `
+              --target $triple `
+              --version $env:VERSION `
+              --out-dir $stage `
+              --format $formats `
+              --icon deploy/desktop/dev.radar.desktop.ico `
+              --sign
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+            $setupExe = Join-Path $stage "radar-desktop-windows-$arch-setup.exe"
+            $winDir = Join-Path $stage "radar-desktop-windows-$arch"
+            $innerExe = Join-Path $winDir "radar-desktop.exe"
+
+            foreach ($signedFile in @($innerExe, $setupExe)) {
+              $sig = Get-AuthenticodeSignature -FilePath $signedFile
+              if ($sig.Status -ne "Valid") {
+                throw "Authenticode verification failed for $signedFile (status=$($sig.Status))"
+              }
+            }
+
+            $zstOut = Join-Path $outDir "radar-desktop-windows-$arch.tar.zst"
+            & ".\target\release\radar-release-tool.exe" pack-zst `
+              --src $winDir `
+              --out $zstOut `
+              --level 19 `
+              --verify
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+            Copy-Item $setupExe $outDir
+            Copy-Item (Join-Path $stage "radar-desktop-windows-$arch.zip") $outDir
+            if ($env:BUILD_MSIX -eq "true") {
+              Copy-Item (Join-Path $stage "radar-desktop-windows-$arch.msix") $outDir
+            }
+          }
+      - name: Clean up ephemeral Windows signing credentials
+        if: always()
+        shell: pwsh
+        run: |
+          Remove-Item -Force -ErrorAction SilentlyContinue `
+            (Join-Path $env:RUNNER_TEMP "windows-sign.pfx"), `
+            (Join-Path $env:RUNNER_TEMP "trusted-signing-metadata.json")
+      - name: Emit signed Windows SHA-256 digests
+        id: emit-digests
+        shell: bash
+        run: |
+          python3 scripts/release/verify-digests.py emit \
+            --dir signed-windows \
+            --out signed-windows/digests.json \
+            --github-output "$GITHUB_OUTPUT" \
+            --output-key digests_json
+      - name: Upload signed Windows release packages
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-desktop-windows
+          path: signed-windows/
+          retention-days: 7
+
+  # ── Optional rnpatch-v1 Binary Delta Patches (fast-diff, <75% cutoff) ───────
+  generate-deltas:
+    name: Generate Verified rnpatch-v1 Binary Deltas
+    needs: [prepare, build-linux-x64, build-linux-arm64, sign-macos, sign-windows]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    outputs:
+      digests_json: ${{ steps.emit-digests.outputs.digests_json }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.prepare.outputs.ref }}
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ needs.build-linux-x64.outputs.artifact_name }}
+          path: signed-assets/
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ needs.build-linux-arm64.outputs.artifact_name }}
+          path: signed-assets/
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-desktop-macos
+          path: signed-assets/
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-desktop-windows
+          path: signed-assets/
+      - name: Verify signed desktop assets before diffing (--require-digests)
+        env:
+          D_LX64: ${{ needs.build-linux-x64.outputs.digests_json }}
+          D_LARM: ${{ needs.build-linux-arm64.outputs.digests_json }}
+          D_MAC: ${{ needs.sign-macos.outputs.digests_json }}
+          D_WIN: ${{ needs.sign-windows.outputs.digests_json }}
+        run: |
+          set -euo pipefail
+          python3 scripts/release/verify-digests.py verify \
+            --dir signed-assets \
+            --require-digests "$D_LX64" \
+            --require-digests "$D_LARM" \
+            --require-digests "$D_MAC" \
+            --require-digests "$D_WIN"
+      - name: Build radar-release-tool (with rune-update fast-diff)
+        if: needs.prepare.outputs.generate_deltas == 'true'
+        run: |
+          set -euo pipefail
+          rustup toolchain install
+          cargo build --release --locked -p radar-release-tool
+      - name: Generate rnpatch-v1 deltas against up to 4 prior releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GENERATE_DELTAS: ${{ needs.prepare.outputs.generate_deltas }}
+          CURRENT_TAG: ${{ needs.prepare.outputs.tag }}
+          FEED_CHANNEL: ${{ needs.prepare.outputs.feed_channel }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          mkdir -p deltas-out
+          if [[ "$GENERATE_DELTAS" != "true" ]]; then
+            echo '{"schema":1,"patches":[],"discarded":[]}' > deltas-out/deltas-manifest.json
+            exit 0
+          fi
+          python3 scripts/release/generate-deltas.py \
+            --assets-dir signed-assets \
+            --out-dir deltas-out \
+            --manifest-out deltas-out/deltas-manifest.json \
+            --release-tool target/release/radar-release-tool \
+            --repo "$REPO" \
+            --current-tag "$CURRENT_TAG" \
+            --feed-channel "$FEED_CHANNEL" \
+            --max-prior 4 \
+            --max-ratio-percent 75 \
+            --zstd-level 19
+      - name: Emit delta SHA-256 digests
+        id: emit-digests
+        run: |
+          python3 scripts/release/verify-digests.py emit \
+            --dir deltas-out \
+            --out deltas-out/digests.json \
+            --github-output "$GITHUB_OUTPUT" \
+            --output-key digests_json
+      - name: Upload verified delta patches
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-deltas
+          path: deltas-out/
+          retention-days: 7
+
+  # ── Isolated Manifest Signing & Publishing (protected release-publish env) ──
+  publish-release:
+    name: Sign Manifest & Publish Release
+    needs:
+      [
+        prepare,
+        build-linux-x64,
+        build-linux-arm64,
+        sign-macos,
+        sign-windows,
+        build-server-x64,
+        build-server-arm64,
+        build-extension,
+        generate-deltas,
+      ]
+    environment: release-publish
+    permissions:
+      contents: write
+      id-token: write
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.prepare.outputs.ref }}
+          persist-credentials: false
+
+      - name: Download all verified release artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: downloaded/
+
+      - name: Flatten artifacts and enforce strict --require-digests verification
+        env:
+          D_LX64: ${{ needs.build-linux-x64.outputs.digests_json }}
+          D_LARM: ${{ needs.build-linux-arm64.outputs.digests_json }}
+          D_MAC: ${{ needs.sign-macos.outputs.digests_json }}
+          D_WIN: ${{ needs.sign-windows.outputs.digests_json }}
+          D_SRV_X64: ${{ needs.build-server-x64.outputs.digests_json }}
+          D_SRV_ARM: ${{ needs.build-server-arm64.outputs.digests_json }}
+          D_EXT: ${{ needs.build-extension.outputs.digests_json }}
+          D_DELTAS: ${{ needs.generate-deltas.outputs.digests_json }}
+        run: |
+          set -euo pipefail
+          mkdir -p assets
+          for sub in downloaded/*; do
+            [[ -d "$sub" ]] || continue
+            find "$sub" -maxdepth 1 -type f ! -name 'digests.json' ! -name '*.sha256' -exec cp {} assets/ \;
+          done
+          python3 scripts/release/verify-digests.py verify \
+            --dir assets \
+            --require-digests "$D_LX64" \
+            --require-digests "$D_LARM" \
+            --require-digests "$D_MAC" \
+            --require-digests "$D_WIN" \
+            --require-digests "$D_SRV_X64" \
+            --require-digests "$D_SRV_ARM" \
+            --require-digests "$D_EXT" \
+            --require-digests "$D_DELTAS"
           ls -lh assets/
 
-          if [[ "$TAG" == *-* ]]; then
-            EDIT_FLAGS=(--prerelease)
-          else
-            EDIT_FLAGS=(--prerelease=false --latest)
-          fi
+      - name: Cache pinned rune-update-sign binary
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.local/rune-update-sign
+          key: rune-update-sign-${{ runner.os }}-${{ runner.arch }}-${{ needs.prepare.outputs.rune_rev }}
 
-          TAG="$TAG" python3 - <<'PY' > release-notes.md
+      - name: Install pinned rune-update-sign
+        env:
+          RUNE_REV: ${{ needs.prepare.outputs.rune_rev }}
+        run: |
+          set -euo pipefail
+          rustup toolchain install
+          mkdir -p "$HOME/.local/rune-update-sign/bin"
+          if [[ ! -x "$HOME/.local/rune-update-sign/bin/rune-update-sign" ]]; then
+            cargo install --locked \
+              --git https://github.com/anomalyco/rune \
+              --rev "$RUNE_REV" \
+              --root "$HOME/.local/rune-update-sign" \
+              rune-update --features manifest-sign --bin rune-update-sign
+          fi
+          echo "$HOME/.local/rune-update-sign/bin" >> "$GITHUB_PATH"
+          "$HOME/.local/rune-update-sign/bin/rune-update-sign" --help | head -n 6
+
+      - name: Generate release notes
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          RELEASE_CHANNEL: ${{ needs.prepare.outputs.release_channel }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY' > release-notes.md
           import os
           import re
           import textwrap
@@ -432,7 +1090,9 @@ jobs:
           from pathlib import Path
 
           tag = os.environ["TAG"]
-          version = tag.removeprefix("v")
+          version = os.environ["VERSION"]
+          release_channel = os.environ["RELEASE_CHANNEL"]
+
           cargo_lock = tomllib.loads(Path("Cargo.lock").read_text(encoding="utf-8"))
           axum_version = next(
               (pkg["version"] for pkg in cargo_lock.get("package", []) if pkg.get("name") == "axum"),
@@ -449,67 +1109,135 @@ jobs:
               body = (
                   "Release of **Radar** — a Tailscale-only freelance job monitor for Mostaql, "
                   "Khamsat (`community/requests`), Nafezly, and Kafiil with a zero-GPU-idle native "
-                  "OpenCode-styled Rune desktop client for Linux, Windows, and macOS."
+                  "OpenCode-styled Rune desktop client for Linux, macOS, and Windows."
               )
 
-          print(f"## Radar {tag}\n")
+          banner = " (Preview Draft)" if release_channel == "preview" else ""
+          print(f"## Radar {tag}{banner}\n")
           print(body)
           print()
           print(textwrap.dedent(f"""\
-              ### Included Archives
-              - `radar-server-{tag}-x86_64-unknown-linux-gnu.tar.gz` — headless Axum `{axum_version}` sync/SSE/control server (zero Rune dependencies) + `radar-server.service`
-              - `radar-desktop-{tag}-x86_64-unknown-linux-gnu.tar.gz` — native `anomalyco/rune` (`{rune_rev}`) Linux desktop client + `radar-desktop.service` (`--user --minimized`) + `dev.radar.desktop.desktop` + `hicolor/` icons + `install.sh`
-              - `radar-desktop-{tag}-x86_64-pc-windows-msvc.zip` — native `anomalyco/rune` (`{rune_rev}`) Windows desktop client (`radar-desktop.exe`)
-              - `radar-desktop-{tag}-aarch64-apple-darwin.tar.gz` — native `anomalyco/rune` (`{rune_rev}`) macOS (Apple Silicon) desktop client (`radar-desktop`)
-              - `radar-extension-{tag}-chrome-mv3.zip` — **Radar Companion** Chrome Manifest V3 extension bundle (offline sideload fallback)
-              - `radar-extension-{tag}-firefox-mv3.zip` — **Radar Companion** Firefox Manifest V3 extension bundle (offline sideload fallback)
-              - `radar-extension-{tag}-firefox-sources.zip` — **Radar Companion** reproducible WXT source archive for Firefox AMO review
-              - `SHA256SUMS.txt` — SHA-256 checksums for all archives
+              ### Desktop Installers & Update Payloads (`anomalyco/rune` `{rune_rev}`)
+              - **Linux (`x86_64`, `aarch64`, glibc >= 2.31)**: `.AppImage` + `.AppImage.zsync`, `.deb`, `.rpm`, `.tar.gz`, `.tar.zst`
+              - **macOS (`aarch64`, `x86_64`)**: `.dmg`, `.app.zip`, `.tar.zst`
+              - **Windows (`x86_64`, `aarch64`)**: `-setup.exe`, portable `.zip`, `.tar.zst`
+              - **Delta Updates**: optional `rnpatch-v1` binary patches against up to 4 prior releases
+              - **Signed Update Feed**: `latest.json` (`schema: 1`, Ed25519-signed via `rune-update-sign`)
 
-              ### Quick Install
-              ```sh
-              # Verify downloads
-              sha256sum -c SHA256SUMS.txt
-
-              # Server (Azure Linux VM over Tailscale)
-              tar -xzf radar-server-{tag}-x86_64-unknown-linux-gnu.tar.gz
-              sudo install -m 0755 radar-server-{tag}-x86_64-unknown-linux-gnu/radar-server /usr/local/bin/radar-server
-              sudo install -m 0644 radar-server-{tag}-x86_64-unknown-linux-gnu/radar-server.service /etc/systemd/system/radar-server.service
-
-              # Desktop (Linux)
-              tar -xzf radar-desktop-{tag}-x86_64-unknown-linux-gnu.tar.gz
-              ./radar-desktop-{tag}-x86_64-unknown-linux-gnu/install.sh
-              # Optional custom binary location:
-              # ./radar-desktop-{tag}-x86_64-unknown-linux-gnu/install.sh --bin-path /path/to/radar-desktop
-              systemctl --user daemon-reload && systemctl --user enable --now radar-desktop.service
-
-              # Desktop (macOS Apple Silicon)
-              tar -xzf radar-desktop-{tag}-aarch64-apple-darwin.tar.gz
-              ./radar-desktop-{tag}-aarch64-apple-darwin/radar-desktop
-
-              # Desktop (Windows PowerShell)
-              # Expand-Archive radar-desktop-{tag}-x86_64-pc-windows-msvc.zip -DestinationPath .
-              # .\\radar-desktop-{tag}-x86_64-pc-windows-msvc\\radar-desktop.exe
-
-              # Companion extension (unzip and load via Chrome Developer Mode / Firefox temporary add-on)
-              unzip radar-extension-{tag}-chrome-mv3.zip -d radar-extension-chrome
-              unzip radar-extension-{tag}-firefox-mv3.zip -d radar-extension-firefox
-
-              # Uninstall Linux desktop entry and icons (preserves DB, config, binary, and systemd unit)
-              ./radar-desktop-{tag}-x86_64-unknown-linux-gnu/install.sh --uninstall
-              ```"""))
+              ### Headless Server & Companion Extension
+              - `radar-server-{tag}-x86_64-unknown-linux-gnu.tar.gz` and `radar-server-{tag}-aarch64-unknown-linux-gnu.tar.gz` (Axum `{axum_version}`, glibc >= 2.31, zero Rune dependencies)
+              - `radar-extension-{tag}-chrome-mv3.zip`, `radar-extension-{tag}-firefox-mv3.zip`, `radar-extension-{tag}-firefox-sources.zip`
+              - `SHA256SUMS.txt` — SHA-256 checksums covering all release archives"""))
           PY
 
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" assets/*.tar.gz assets/*.zip assets/SHA256SUMS.txt --clobber
-            gh release edit "$TAG" --title "Radar ${TAG}" --notes-file release-notes.md --draft=false "${EDIT_FLAGS[@]}"
-          else
-            gh release create "$TAG" assets/*.tar.gz assets/*.zip assets/SHA256SUMS.txt \
-              --title "Radar ${TAG}" \
-              --notes-file release-notes.md \
-              --verify-tag \
-              --draft
-            gh release edit "$TAG" --draft=false "${EDIT_FLAGS[@]}"
+      - name: Verify complete asset inventory and sign schema:1 latest.json
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          RELEASE_CHANNEL: ${{ needs.prepare.outputs.release_channel }}
+          FEED_CHANNEL: ${{ needs.prepare.outputs.feed_channel }}
+          SEQUENCE: ${{ needs.prepare.outputs.sequence }}
+          REPO: ${{ github.repository }}
+          RADAR_UPDATE_SIGNING_KEY: ${{ secrets.RADAR_UPDATE_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${RADAR_UPDATE_SIGNING_KEY:-}" ]]; then
+            if [[ "$RELEASE_CHANNEL" == "preview" ]]; then
+              echo "::warning::RADAR_UPDATE_SIGNING_KEY not set; generating ephemeral preview-only Ed25519 key via rune-update-sign keygen."
+              EPHEMERAL_SEED_FILE="/tmp/preview-ephemeral.seed"
+              rune-update-sign keygen --out "$EPHEMERAL_SEED_FILE" --force
+              RADAR_UPDATE_SIGNING_KEY="$(cat "$EPHEMERAL_SEED_FILE")"
+              rm -f "$EPHEMERAL_SEED_FILE"
+              export RADAR_UPDATE_SIGNING_KEY
+            else
+              echo "ERROR: RADAR_UPDATE_SIGNING_KEY secret is required in release-publish environment for ${RELEASE_CHANNEL} releases" >&2
+              exit 1
+            fi
           fi
-          rm -f release-notes.md
-          echo "Published Radar ${TAG}"
+
+          python3 scripts/release/sign-manifest.py \
+            --assets-dir assets \
+            --sign-bin "$(command -v rune-update-sign)" \
+            --tag "$TAG" \
+            --version "$VERSION" \
+            --channel "$FEED_CHANNEL" \
+            --sequence "$SEQUENCE" \
+            --url-base "https://github.com/${REPO}/releases/download/${TAG}" \
+            --notes-file release-notes.md \
+            --deltas-manifest assets/deltas-manifest.json \
+            --manifest-out assets/latest.json \
+            --publish-payload-out publish-payload.json
+
+          # Remove internal deltas-manifest.json before generating public SHA256SUMS.txt
+          rm -f assets/deltas-manifest.json
+
+          (
+            cd assets
+            find . -maxdepth 1 -type f ! -name 'SHA256SUMS.txt' -printf '%f\n' | sort | xargs sha256sum > SHA256SUMS.txt
+            sha256sum -c SHA256SUMS.txt
+          )
+          ls -lh assets/
+
+      - name: Upload packages, latest.json, and SHA256SUMS.txt to GitHub Releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          REF: ${{ needs.prepare.outputs.ref }}
+          RELEASE_CHANNEL: ${{ needs.prepare.outputs.release_channel }}
+        run: |
+          set -euo pipefail
+          mapfile -t UPLOAD_FILES < <(find assets -maxdepth 1 -type f | sort)
+
+          if [[ "$RELEASE_CHANNEL" == "preview" ]]; then
+            # Preview builds MUST remain draft releases and NEVER mutate releases/latest or live feeds.
+            if gh release view "$TAG" >/dev/null 2>&1; then
+              gh release upload "$TAG" "${UPLOAD_FILES[@]}" --clobber
+              gh release edit "$TAG" --title "Radar ${TAG} (Preview)" --notes-file release-notes.md --draft --prerelease
+            else
+              gh release create "$TAG" "${UPLOAD_FILES[@]}" \
+                --target "$REF" \
+                --title "Radar ${TAG} (Preview)" \
+                --notes-file release-notes.md \
+                --draft \
+                --prerelease
+            fi
+            echo "Published preview draft release Radar ${TAG} (live update feeds untouched)"
+            exit 0
+          fi
+
+          if [[ "$RELEASE_CHANNEL" == "stable" ]]; then
+            EDIT_FLAGS=(--prerelease=false --latest --draft=false)
+          else
+            EDIT_FLAGS=(--prerelease --draft=false)
+          fi
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "${UPLOAD_FILES[@]}" --clobber
+            gh release edit "$TAG" --title "Radar ${TAG}" --notes-file release-notes.md "${EDIT_FLAGS[@]}"
+          else
+            CREATE_ARGS=(--title "Radar ${TAG}" --notes-file release-notes.md --draft)
+            if [[ "$RELEASE_CHANNEL" == "stable" || "$RELEASE_CHANNEL" == "prerelease" ]]; then
+              if git rev-parse "refs/tags/${TAG}" >/dev/null 2>&1; then
+                CREATE_ARGS+=(--verify-tag)
+              else
+                CREATE_ARGS+=(--target "$REF")
+              fi
+            else
+              CREATE_ARGS+=(--target "$REF")
+            fi
+            gh release create "$TAG" "${UPLOAD_FILES[@]}" "${CREATE_ARGS[@]}"
+            gh release edit "$TAG" "${EDIT_FLAGS[@]}"
+          fi
+          echo "Published GitHub Release Radar ${TAG} (${RELEASE_CHANNEL})"
+
+      - name: Publish signed release metadata to services/update via GitHub Actions OIDC
+        if: needs.prepare.outputs.release_channel != 'preview' && vars.RADAR_UPDATE_SERVICE_URL != ''
+        env:
+          UPDATE_SERVICE_URL: ${{ vars.RADAR_UPDATE_SERVICE_URL }}
+          OIDC_AUDIENCE: ${{ vars.RADAR_UPDATE_OIDC_AUDIENCE || vars.RADAR_UPDATE_SERVICE_URL }}
+        run: |
+          set -euo pipefail
+          python3 scripts/release/publish-update-service.py \
+            --service-url "$UPDATE_SERVICE_URL" \
+            --audience "$OIDC_AUDIENCE" \
+            --payload publish-payload.json

@@ -1,0 +1,586 @@
+name: Build Desktop Target (Reusable)
+
+on:
+  workflow_call:
+    inputs:
+      ref:
+        description: "Git ref, tag, or commit SHA to build"
+        required: true
+        type: string
+      tag:
+        description: "Release tag (e.g. v0.7.0, v0.7.0-rc.1, v0.7.0-preview.42)"
+        required: true
+        type: string
+      version:
+        description: "Release SemVer string without leading v"
+        required: true
+        type: string
+      release_channel:
+        description: "Release pipeline channel (stable, prerelease, nightly, preview)"
+        required: true
+        type: string
+      feed_channel:
+        description: "Updater feed channel (stable or beta)"
+        required: true
+        type: string
+      target:
+        description: "Rust target triple"
+        required: true
+        type: string
+      runner:
+        description: "Native GitHub Actions runner label"
+        required: true
+        type: string
+      artifact_name:
+        description: "Uploaded GitHub Actions artifact name"
+        required: true
+        type: string
+      build_msix:
+        description: "Also build optional Windows .msix package"
+        required: false
+        default: false
+        type: boolean
+      update_server_url:
+        description: "Optional compile-time RADAR_UPDATE_SERVER_URL"
+        required: false
+        default: ""
+        type: string
+      update_public_keys:
+        description: "Optional compile-time RADAR_UPDATE_PUBLIC_KEYS"
+        required: false
+        default: ""
+        type: string
+      update_revoked_key_ids:
+        description: "Optional compile-time RADAR_UPDATE_REVOKED_KEY_IDS"
+        required: false
+        default: ""
+        type: string
+      macos_team_id:
+        description: "Optional compile-time RADAR_MACOS_TEAM_ID"
+        required: false
+        default: ""
+        type: string
+      windows_publisher_cn:
+        description: "Optional compile-time RADAR_WINDOWS_PUBLISHER_CN"
+        required: false
+        default: ""
+        type: string
+    outputs:
+      artifact_name:
+        description: "Uploaded artifact name containing packaged desktop outputs"
+        value: ${{ jobs.build.outputs.artifact_name }}
+      digests_json:
+        description: "Immutable SHA-256 digest map for downstream require-digests verification"
+        value: ${{ jobs.build.outputs.digests_json }}
+
+permissions:
+  contents: read
+
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_DEV_STRIP: debuginfo
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  CARGO_PROFILE_TEST_STRIP: debuginfo
+  APPIMAGETOOL_VERSION: "1.9.1"
+  APPIMAGETOOL_SHA256_X86_64: "ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0"
+  APPIMAGETOOL_SHA256_AARCH64: "f0837e7448a0c1e4e650a93bb3e85802546e60654ef287576f46c71c126a9158"
+  NFPM_VERSION: "2.49.2"
+  NFPM_SHA256_X86_64: "494554fc9105c0bcea5c5e8e6cb9b4ac155ff5b22f27501c9e9e8d8803ca1c15"
+  NFPM_SHA256_ARM64: "c8fbda66464c76d0dff238ac6edbca5d818c14b333a10611f7dd9a492b7cefde"
+
+jobs:
+  build:
+    name: Build & Smoke Test (${{ inputs.target }})
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 90
+    outputs:
+      artifact_name: ${{ inputs.artifact_name }}
+      digests_json: ${{ steps.emit-digests.outputs.digests_json }}
+    env:
+      RADAR_UPDATE_SERVER_URL: ${{ inputs.update_server_url }}
+      RADAR_UPDATE_PUBLIC_KEYS: ${{ inputs.update_public_keys }}
+      RADAR_UPDATE_REVOKED_KEY_IDS: ${{ inputs.update_revoked_key_ids }}
+      RADAR_MACOS_TEAM_ID: ${{ inputs.macos_team_id }}
+      RADAR_WINDOWS_PUBLISHER_CN: ${{ inputs.windows_publisher_cn }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+
+      - name: Resolve pinned anomalyco/rune revision and target metadata
+        id: meta
+        shell: bash
+        env:
+          TARGET: ${{ inputs.target }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import os
+          import tomllib
+          from pathlib import Path
+
+          cargo = tomllib.loads(Path("Cargo.toml").read_text(encoding="utf-8"))
+          rune_rev = cargo["workspace"]["dependencies"]["rune"]["rev"]
+          cargo_ver = cargo["workspace"]["package"]["version"]
+          target = os.environ["TARGET"]
+
+          if "linux" in target:
+              os_kind = "linux"
+          elif "apple-darwin" in target:
+              os_kind = "macos"
+          elif "windows" in target:
+              os_kind = "windows"
+          else:
+              raise SystemExit(f"Unsupported target triple: {target}")
+
+          if target.startswith("x86_64-"):
+              arch = "x86_64"
+              short_arch = "x64"
+              rpm_arch = "x86_64"
+              nfpm_arch = "x86_64"
+          elif target.startswith("aarch64-"):
+              arch = "aarch64"
+              short_arch = "arm64"
+              rpm_arch = "aarch64"
+              nfpm_arch = "arm64"
+          else:
+              raise SystemExit(f"Unsupported architecture in target: {target}")
+
+          print(f"rune_rev={rune_rev}")
+          print(f"cargo_version={cargo_ver}")
+          print(f"os_kind={os_kind}")
+          print(f"arch={arch}")
+          print(f"short_arch={short_arch}")
+          print(f"rpm_arch={rpm_arch}")
+          print(f"nfpm_arch={nfpm_arch}")
+          PY
+
+      # ── Linux host prerequisites & glibc 2.31 container build ────────────────
+      - name: Install Linux packaging, runtime, and smoke-test tools
+        if: steps.meta.outputs.os_kind == 'linux'
+        shell: bash
+        env:
+          ARCH: ${{ steps.meta.outputs.arch }}
+          NFPM_ARCH: ${{ steps.meta.outputs.nfpm_arch }}
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            binutils build-essential cmake clang libclang-dev perl pkg-config \
+            zsync rpm file \
+            mesa-vulkan-drivers libvulkan1 libxkbcommon0 libxkbcommon-x11-0 libwayland-client0
+
+          mkdir -p "$HOME/.local/bin"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+          # Install SHA-256 pinned appimagetool
+          if [[ "$ARCH" == "x86_64" ]]; then
+            AI_SHA="$APPIMAGETOOL_SHA256_X86_64"
+          else
+            AI_SHA="$APPIMAGETOOL_SHA256_AARCH64"
+          fi
+          AI_BIN="$HOME/.local/bin/appimagetool"
+          curl -fsSL \
+            "https://github.com/AppImage/appimagetool/releases/download/${APPIMAGETOOL_VERSION}/appimagetool-${ARCH}.AppImage" \
+            -o "$AI_BIN"
+          echo "${AI_SHA}  ${AI_BIN}" | sha256sum -c -
+          chmod +x "$AI_BIN"
+
+          # Install SHA-256 pinned nfpm for .rpm packaging
+          if [[ "$NFPM_ARCH" == "x86_64" ]]; then
+            NFPM_SHA="$NFPM_SHA256_X86_64"
+          else
+            NFPM_SHA="$NFPM_SHA256_ARM64"
+          fi
+          NFPM_TGZ="/tmp/nfpm_${NFPM_VERSION}_Linux_${NFPM_ARCH}.tar.gz"
+          curl -fsSL \
+            "https://github.com/goreleaser/nfpm/releases/download/v${NFPM_VERSION}/nfpm_${NFPM_VERSION}_Linux_${NFPM_ARCH}.tar.gz" \
+            -o "$NFPM_TGZ"
+          echo "${NFPM_SHA}  ${NFPM_TGZ}" | sha256sum -c -
+          tar -xzf "$NFPM_TGZ" -C "$HOME/.local/bin" nfpm
+          chmod +x "$HOME/.local/bin/nfpm"
+          rm -f "$NFPM_TGZ"
+          nfpm --version
+
+      # ── macOS prerequisites ──────────────────────────────────────────────────
+      - name: Ensure macOS native build tools (Xcode CLT & CMake)
+        if: steps.meta.outputs.os_kind == 'macos'
+        shell: bash
+        run: |
+          set -euo pipefail
+          xcode-select -p
+          if ! command -v cmake >/dev/null 2>&1; then
+            brew install cmake
+          fi
+          cmake --version
+
+      # ── Windows prerequisites ────────────────────────────────────────────────
+      - name: Ensure Windows BoringSSL build tools (LLVM, CMake, NASM, Strawberry Perl)
+        if: steps.meta.outputs.os_kind == 'windows'
+        shell: pwsh
+        env:
+          ARCH: ${{ steps.meta.outputs.arch }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          if ($env:ARCH -eq "x86_64" -and -not (Get-Command nasm -ErrorAction SilentlyContinue)) {
+            choco install -y --no-progress nasm
+          }
+          if (Test-Path "C:\Program Files\NASM") {
+            "C:\Program Files\NASM" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          }
+          if (-not (Test-Path "C:\Program Files\LLVM\bin\libclang.dll")) {
+            choco install -y --no-progress llvm
+          }
+          if (Test-Path "C:\Program Files\LLVM\bin") {
+            "C:\Program Files\LLVM\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+            "LIBCLANG_PATH=C:\Program Files\LLVM\bin" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          }
+          if (-not (Test-Path "C:\Strawberry\perl\bin\perl.exe")) {
+            choco install -y --no-progress strawberryperl
+          }
+          if (Test-Path "C:\Strawberry\perl\bin") {
+            $env:PATH = "C:\Strawberry\perl\bin;$env:PATH"
+            "C:\Strawberry\perl\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          }
+          cmake --version
+          perl -v | Select-Object -First 2
+
+      # ── Rust toolchain & caches ──────────────────────────────────────────────
+      - name: Install pinned Rust toolchain and target
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install
+          rustup target add "${{ inputs.target }}"
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: radar-release-${{ inputs.target }}
+          save-if: ${{ inputs.release_channel == 'stable' }}
+
+      - name: Cache pinned rune-cli binary
+        id: cache-rune-cli
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.local/rune-cli
+          key: rune-cli-${{ runner.os }}-${{ runner.arch }}-${{ steps.meta.outputs.rune_rev }}
+
+      - name: Install pinned rune-cli (rune bundle)
+        shell: bash
+        env:
+          RUNE_REV: ${{ steps.meta.outputs.rune_rev }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.local/rune-cli/bin"
+          if [[ ! -x "$HOME/.local/rune-cli/bin/rune" && ! -x "$HOME/.local/rune-cli/bin/rune.exe" ]]; then
+            cargo install --locked \
+              --git https://github.com/anomalyco/rune \
+              --rev "$RUNE_REV" \
+              --root "$HOME/.local/rune-cli" \
+              rune-cli --bin rune
+          fi
+          echo "$HOME/.local/rune-cli/bin" >> "$GITHUB_PATH"
+          "$HOME/.local/rune-cli/bin/rune" --help | head -n 5
+
+      - name: Build radar-release-tool (host)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --release --locked -p radar-release-tool
+
+      # ── Build radar-desktop binary ───────────────────────────────────────────
+      - name: Build radar-desktop inside glibc 2.31 container (Linux)
+        if: steps.meta.outputs.os_kind == 'linux'
+        shell: bash
+        env:
+          CARGO_BUILD_JOBS: "1"
+          CMAKE_BUILD_PARALLEL_LEVEL: "2"
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "32"
+        run: |
+          set -euo pipefail
+          ./scripts/release/build-linux-glibc231.sh \
+            --package radar-desktop \
+            --target "${{ inputs.target }}" \
+            --target-dir target-glibc231
+
+      - name: Build radar-desktop release binary (macOS)
+        if: steps.meta.outputs.os_kind == 'macos'
+        shell: bash
+        env:
+          CARGO_BUILD_JOBS: "2"
+          CMAKE_BUILD_PARALLEL_LEVEL: "2"
+        run: |
+          set -euo pipefail
+          cargo build --release --locked --target "${{ inputs.target }}" -p radar-desktop
+
+      - name: Build radar-desktop release binary (Windows)
+        if: steps.meta.outputs.os_kind == 'windows'
+        shell: pwsh
+        env:
+          CARGO_BUILD_JOBS: "2"
+          CMAKE_BUILD_PARALLEL_LEVEL: "2"
+        run: |
+          $ErrorActionPreference = "Stop"
+          cargo build --release --locked --target "${{ inputs.target }}" -p radar-desktop
+
+      # ── Package & Smoke Test: Linux ──────────────────────────────────────────
+      - name: Package Linux AppImage (+zsync), deb, rpm, tar.gz, and tar.zst
+        if: steps.meta.outputs.os_kind == 'linux'
+        shell: bash
+        env:
+          ARCH: ${{ steps.meta.outputs.arch }}
+          RPM_ARCH: ${{ steps.meta.outputs.rpm_arch }}
+          TARGET: ${{ inputs.target }}
+          RELEASE_CHANNEL: ${{ inputs.release_channel }}
+          TAG: ${{ inputs.tag }}
+          VERSION: ${{ inputs.version }}
+          CARGO_VERSION: ${{ steps.meta.outputs.cargo_version }}
+        run: |
+          set -euo pipefail
+          BIN_PATH="$(pwd)/target-glibc231/${TARGET}/release/radar-desktop"
+          OUT_DIR="$(pwd)/release-out"
+          STAGE_DIR="$(pwd)/bundle-stage"
+          rm -rf "$OUT_DIR" "$STAGE_DIR"
+          mkdir -p "$OUT_DIR" "$STAGE_DIR"
+
+          # Verify glibc 2.31 ceiling before packaging
+          python3 scripts/release/verify-glibc.py --max-glibc 2.31 "$BIN_PATH"
+
+          # Embed gh-releases-zsync update info into AppImage & generate sibling .AppImage.zsync
+          ZSYNC_TAG="latest"
+          if [[ "$RELEASE_CHANNEL" != "stable" ]]; then
+            ZSYNC_TAG="$TAG"
+          fi
+          UPD_INFO="gh-releases-zsync|MahmoudAhmed184|Radar|${ZSYNC_TAG}|radar-desktop-linux-${ARCH}.AppImage.zsync"
+
+          # Run appimagetool with APPIMAGE_EXTRACT_AND_RUN=1 (no FUSE required on CI runners)
+          # and cwd inside STAGE_DIR so sibling .AppImage.zsync lands alongside the .AppImage.
+          APPIMAGETOOL_PATH="$(command -v appimagetool)"
+          (
+            cd "$STAGE_DIR"
+            APPIMAGE_EXTRACT_AND_RUN=1 \
+            APPIMAGETOOL="$APPIMAGETOOL_PATH" \
+            APPIMAGETOOL_ARGS="-u ${UPD_INFO}" \
+              rune bundle \
+                --manifest-path "${GITHUB_WORKSPACE}/crates/radar-desktop/Cargo.toml" \
+                --bin-path "$BIN_PATH" \
+                --target "$TARGET" \
+                --version "$VERSION" \
+                --out-dir "$STAGE_DIR" \
+                --format linux-dir,tar-gz,deb,appimage \
+                --icon "${GITHUB_WORKSPACE}/deploy/desktop/hicolor/256x256/apps/dev.radar.desktop.png" \
+                --resource "${GITHUB_WORKSPACE}/deploy/systemd/radar-desktop.service:systemd/radar-desktop.service" \
+                --resource "${GITHUB_WORKSPACE}/LICENSE:LICENSE"
+          )
+
+          # Ensure sibling .AppImage.zsync exists next to the AppImage
+          AI_FILE="${STAGE_DIR}/radar-desktop-linux-${ARCH}.AppImage"
+          ZSYNC_FILE="${AI_FILE}.zsync"
+          if [[ ! -s "$ZSYNC_FILE" ]]; then
+            echo "Generating sibling .AppImage.zsync via zsyncmake..."
+            zsyncmake -u "$(basename "$AI_FILE")" -o "$ZSYNC_FILE" "$AI_FILE"
+          fi
+          [[ -s "$AI_FILE" ]] || { echo "ERROR: missing AppImage $AI_FILE"; exit 1; }
+          [[ -s "$ZSYNC_FILE" ]] || { echo "ERROR: missing sibling zsync $ZSYNC_FILE"; exit 1; }
+          chmod +x "$AI_FILE"
+
+          # Emit .tar.zst update payload from bundled linux-dir/usr (bin/ + share/)
+          LINUX_DIR="${STAGE_DIR}/radar-desktop-linux-${ARCH}"
+          ZST_OUT="${OUT_DIR}/radar-desktop-linux-${ARCH}.tar.zst"
+          ./target/release/radar-release-tool pack-zst \
+            --src "${LINUX_DIR}/usr" \
+            --out "$ZST_OUT" \
+            --level 19 \
+            --verify
+
+          # Package .rpm via nfpm (explicitly expand env vars so contents[].src works across all nfpm versions)
+          RPM_VERSION="${VERSION%%-*}"
+          if [[ "$VERSION" == *-* ]]; then
+            PRERELEASE="${VERSION#*-}"
+            RPM_RELEASE="0.${PRERELEASE//-/.}.1"
+          else
+            RPM_RELEASE="1"
+          fi
+          RADAR_RPM_ARCH="$RPM_ARCH" \
+          RADAR_RPM_VERSION="$RPM_VERSION" \
+          RADAR_RPM_RELEASE="$RPM_RELEASE" \
+          RADAR_BIN_PATH="$BIN_PATH" \
+            python3 -c 'import os, pathlib, sys; pathlib.Path(sys.argv[2]).write_text(os.path.expandvars(pathlib.Path(sys.argv[1]).read_text("utf-8")), "utf-8")' \
+              deploy/packaging/nfpm.yaml "${STAGE_DIR}/nfpm.yaml"
+          nfpm package --config "${STAGE_DIR}/nfpm.yaml" --packager rpm --target "$OUT_DIR"
+
+          # Collect final Linux release files
+          cp "$AI_FILE" "$ZSYNC_FILE" "${STAGE_DIR}/radar-desktop-linux-${ARCH}.tar.gz" "$OUT_DIR/"
+          cp "${STAGE_DIR}"/radar-desktop_*.deb "$OUT_DIR/"
+          ls -lh "$OUT_DIR"
+
+          # Seed temp DB and run packaged headless smoke tests on BOTH .tar.zst unpacked binary and .AppImage
+          SMOKE_DIR="/tmp/radar-smoke-linux"
+          rm -rf "$SMOKE_DIR"
+          mkdir -p "$SMOKE_DIR/unpacked"
+          ./target/release/radar-release-tool seed-smoke-db --out "$SMOKE_DIR/smoke.db"
+
+          # Extract .tar.zst via tar --zstd (or python/tar) and smoke test bin/radar-desktop
+          tar --zstd -xf "$ZST_OUT" -C "$SMOKE_DIR/unpacked"
+          python3 scripts/release/smoke-test-desktop.py \
+            --bin "$SMOKE_DIR/unpacked/bin/radar-desktop" \
+            --expected-version "$CARGO_VERSION" \
+            --smoke-db "$SMOKE_DIR/smoke.db" \
+            --out-dir "$SMOKE_DIR/zst-out"
+
+          python3 scripts/release/smoke-test-desktop.py \
+            --appimage "${OUT_DIR}/radar-desktop-linux-${ARCH}.AppImage" \
+            --expected-version "$CARGO_VERSION" \
+            --smoke-db "$SMOKE_DIR/smoke.db" \
+            --out-dir "$SMOKE_DIR/appimage-out"
+
+      # ── Package & Smoke Test: macOS ──────────────────────────────────────────
+      - name: Package macOS .app, .dmg, .app.zip, and .tar.zst + Smoke Test
+        if: steps.meta.outputs.os_kind == 'macos'
+        shell: bash
+        env:
+          ARCH: ${{ steps.meta.outputs.arch }}
+          TARGET: ${{ inputs.target }}
+          VERSION: ${{ inputs.version }}
+          CARGO_VERSION: ${{ steps.meta.outputs.cargo_version }}
+        run: |
+          set -euo pipefail
+          BIN_PATH="$(pwd)/target/${TARGET}/release/radar-desktop"
+          OUT_DIR="$(pwd)/release-out"
+          STAGE_DIR="$(pwd)/bundle-stage"
+          rm -rf "$OUT_DIR" "$STAGE_DIR"
+          mkdir -p "$OUT_DIR" "$STAGE_DIR"
+
+          rune bundle \
+            --manifest-path crates/radar-desktop/Cargo.toml \
+            --bin-path "$BIN_PATH" \
+            --target "$TARGET" \
+            --version "$VERSION" \
+            --out-dir "$STAGE_DIR" \
+            --format app,app-zip,dmg \
+            --icon deploy/desktop/dev.radar.desktop.icns \
+            --category public.app-category.productivity
+
+          APP_DIR="${STAGE_DIR}/Radar.app"
+          [[ -d "$APP_DIR" ]] || { echo "ERROR: missing Radar.app at $APP_DIR"; exit 1; }
+
+          # Emit .tar.zst update payload containing Radar.app/
+          ZST_OUT="${OUT_DIR}/radar-desktop-macos-${ARCH}.tar.zst"
+          ./target/release/radar-release-tool pack-zst \
+            --src "$APP_DIR" \
+            --root-prefix Radar.app \
+            --out "$ZST_OUT" \
+            --level 19 \
+            --verify
+
+          cp "${STAGE_DIR}/radar-desktop-macos-${ARCH}.dmg" "$OUT_DIR/"
+          cp "${STAGE_DIR}/radar-desktop-macos-${ARCH}.app.zip" "$OUT_DIR/"
+
+          # Also preserve Radar.app stage tar for isolated macOS signing/notarization job
+          tar -C "$STAGE_DIR" -cf "${OUT_DIR}/radar-desktop-macos-${ARCH}.app-stage.tar" Radar.app
+          ls -lh "$OUT_DIR"
+
+          # Run packaged headless smoke test (under Rosetta on macos-15 for x86_64)
+          SMOKE_DIR="/tmp/radar-smoke-macos-${ARCH}"
+          rm -rf "$SMOKE_DIR"
+          mkdir -p "$SMOKE_DIR"
+          ./target/release/radar-release-tool seed-smoke-db --out "$SMOKE_DIR/smoke.db"
+
+          ROSETTA_ARGS=()
+          if [[ "$ARCH" == "x86_64" ]]; then
+            ROSETTA_ARGS+=(--rosetta)
+          fi
+          python3 scripts/release/smoke-test-desktop.py \
+            --macos-app "$APP_DIR" \
+            --expected-version "$CARGO_VERSION" \
+            --smoke-db "$SMOKE_DIR/smoke.db" \
+            --out-dir "$SMOKE_DIR/out" \
+            "${ROSETTA_ARGS[@]}"
+
+      # ── Package & Smoke Test: Windows ────────────────────────────────────────
+      - name: Package Windows setup .exe, portable .zip, optional .msix, and .tar.zst + Smoke Test
+        if: steps.meta.outputs.os_kind == 'windows'
+        shell: pwsh
+        env:
+          ARCH: ${{ steps.meta.outputs.arch }}
+          TARGET: ${{ inputs.target }}
+          VERSION: ${{ inputs.version }}
+          CARGO_VERSION: ${{ steps.meta.outputs.cargo_version }}
+          BUILD_MSIX: ${{ inputs.build_msix }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $binPath = (Resolve-Path "target/$env:TARGET/release/radar-desktop.exe").Path
+          $outDir = Join-Path (Get-Location).Path "release-out"
+          $stageDir = Join-Path (Get-Location).Path "bundle-stage"
+          if (Test-Path $outDir) { Remove-Item -Recurse -Force $outDir }
+          if (Test-Path $stageDir) { Remove-Item -Recurse -Force $stageDir }
+          New-Item -ItemType Directory -Force -Path $outDir, $stageDir | Out-Null
+
+          $formats = "win-dir,win-zip,win-setup"
+          if ($env:BUILD_MSIX -eq "true") {
+            $formats = "$formats,msix"
+          }
+
+          rune bundle `
+            --manifest-path crates/radar-desktop/Cargo.toml `
+            --bin-path $binPath `
+            --target $env:TARGET `
+            --version $env:VERSION `
+            --out-dir $stageDir `
+            --format $formats `
+            --icon deploy/desktop/dev.radar.desktop.ico
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $winDir = Join-Path $stageDir "radar-desktop-windows-$env:ARCH"
+          $zstOut = Join-Path $outDir "radar-desktop-windows-$env:ARCH.tar.zst"
+          & ".\target\release\radar-release-tool.exe" pack-zst `
+            --src $winDir `
+            --out $zstOut `
+            --level 19 `
+            --verify
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          Copy-Item (Join-Path $stageDir "radar-desktop-windows-$env:ARCH-setup.exe") $outDir
+          Copy-Item (Join-Path $stageDir "radar-desktop-windows-$env:ARCH.zip") $outDir
+          if ($env:BUILD_MSIX -eq "true") {
+            Copy-Item (Join-Path $stageDir "radar-desktop-windows-$env:ARCH.msix") $outDir
+          }
+          # Preserve raw binary for isolated Windows Authenticode signing job
+          Copy-Item $binPath (Join-Path $outDir "radar-desktop-windows-$env:ARCH-unsigned.exe")
+          Get-ChildItem $outDir
+
+          # Seed temp DB and run packaged headless smoke test on the bundled executable
+          $smokeDir = Join-Path $env:RUNNER_TEMP "radar-smoke-win-$env:ARCH"
+          if (Test-Path $smokeDir) { Remove-Item -Recurse -Force $smokeDir }
+          New-Item -ItemType Directory -Force -Path $smokeDir | Out-Null
+          $smokeDb = Join-Path $smokeDir "smoke.db"
+          & ".\target\release\radar-release-tool.exe" seed-smoke-db --out $smokeDb
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          python scripts/release/smoke-test-desktop.py `
+            --bin (Join-Path $winDir "radar-desktop.exe") `
+            --expected-version $env:CARGO_VERSION `
+            --smoke-db $smokeDb `
+            --out-dir (Join-Path $smokeDir "out")
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      # ── Emit SHA-256 digests and upload untrusted build artifact ─────────────
+      - name: Emit immutable SHA-256 digest manifest for build handoff
+        id: emit-digests
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/release/verify-digests.py emit \
+            --dir release-out \
+            --out release-out/digests.json \
+            --github-output "$GITHUB_OUTPUT" \
+            --output-key digests_json
+
+      - name: Upload built desktop artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ inputs.artifact_name }}
+          path: release-out/
+          retention-days: 7

@@ -11,9 +11,13 @@ Radar monitors freelance job listings on Mostaql, Khamsat (requests), Nafezly, a
 - `crates/radar-server`: headless Axum sync, SSE, tracking, refresh, backup, and control server with zero Rune dependencies.
 - `crates/radar-desktop`: native Linux, Windows, and macOS client built on pinned `anomalyco/rune` (`c0c6c65f1516458136389c8c93b66e73a67eea2a`) with OS system tray integration, native desktop notifications, OS system keyring secrets, launch-at-login (`--minimized`) helpers, and a loopback WebSocket bridge (`ws://127.0.0.1:8788`).
 - `extension/`: WXT Manifest V3 companion extension built with `pnpm` for Chrome and Firefox.
-- `deploy/desktop/`: Linux `.desktop` entry, `hicolor` icons, `generate-icons.sh`, and user-level `install.sh`.
+- `deploy/desktop/`: Linux `.desktop` entry, `hicolor` PNG/SVG icons, Windows `.ico`, macOS `.icns`, `generate-icons.sh`, and user-level `install.sh`.
+- `deploy/packaging/`: declarative `nfpm.yaml` (`.rpm`) and AUR `PKGBUILD.tmpl` (`radar-desktop-bin`) packaging manifests.
 - `deploy/systemd/`: Linux `radar-server.service` and `radar-desktop.service` (`--minimized` autostart).
-- `.github/workflows/`: cross-platform CI (Linux, Windows `x86_64-pc-windows-msvc`, macOS `aarch64-apple-darwin`), server release build (`x86_64-unknown-linux-gnu`), and tagged release packaging.
+- `deploy/windows/`: Win32 application manifest (`PerMonitorV2` DPI awareness, UTF-8 code page) embedded via `crates/radar-desktop/build.rs`.
+- `tools/radar-release-tool/`: deterministic `.tar.zst` payload packer, `rune-update` (`fast-diff`) `rnpatch-v1` delta patch generator, and smoke DB seeder.
+- `scripts/release/`: glibc 2.31 container build, ELF symbol ceiling check, packaged headless smoke test, `--require-digests` handoff verifier, delta orchestration, `rune-update-sign` manifest signing, OIDC update-service publish, and AUR renderer.
+- `.github/workflows/`: cross-platform CI, reusable per-target desktop release builder (`_build-desktop.yml`), multi-channel signed release pipeline (`release.yml`), optional AUR publisher (`publish-aur.yml`), server build (`build-server.yml`), and companion extension store publisher (`publish-extension.yml`).
 
 ## Requirements
 
@@ -106,11 +110,21 @@ systemctl --user enable --now radar-desktop.service
 ./deploy/desktop/install.sh --uninstall
 ```
 
-Regenerate PNG icons from `deploy/desktop/hicolor/scalable/apps/dev.radar.desktop.svg`:
+Regenerate Linux `hicolor` PNGs, Windows `.ico`, and macOS `.icns` from `deploy/desktop/hicolor/scalable/apps/dev.radar.desktop.svg`:
 
 ```sh
 ./deploy/desktop/generate-icons.sh
 ```
+
+## Cross-platform release pipelines & signing environments
+
+`.github/workflows/release.yml` orchestrates native builds via `.github/workflows/_build-desktop.yml` across `stable` (`vX.Y.Z`), `prerelease`/`nightly` (`vX.Y.Z-*`, scheduled, or manual `workflow_dispatch`), and `preview` draft builds (which never mutate `releases/latest` or `services/update`):
+
+- **Linux (`x86_64`, `aarch64`)**: compiled inside `ubuntu:20.04` (glibc 2.31 ceiling verified with `scripts/release/verify-glibc.py`), packaged as `.AppImage` + `.AppImage.zsync`, `.deb`, `.rpm` (`nfpm`), `.tar.gz`, and `.tar.zst`.
+- **macOS (`aarch64`, `x86_64`)**: packaged as `.dmg`, `.app.zip`, and `.tar.zst`; `x86_64` smoke-tested under Rosetta on `macos-15`, with isolated Developer ID signing and `xcrun notarytool` notarization/stapling in the `release-sign` GitHub Environment when Apple secrets are configured.
+- **Windows (`x86_64`, `aarch64`)**: packaged as `-setup.exe` (`win-setup`), portable `.zip`, optional `.msix`, and `.tar.zst`, with isolated Authenticode signing (`signtool` PFX or Azure Trusted Signing `WINDOWS_SIGN_DLIB`) in `release-sign`.
+- **Delta patches & signed manifests**: `rnpatch-v1` deltas (`fast-diff`, `< 75%` full archive cutoff, `to_sha256` verified) and Ed25519-signed `latest.json` (`schema: 1`, `rune-update-sign`) plus `SHA256SUMS.txt` and GitHub Actions OIDC publish to `services/update` (`POST /api/publish`) in the `release-publish` GitHub Environment.
+- **AUR (optional)**: `.github/workflows/publish-aur.yml` updates `radar-desktop-bin` (`PKGBUILD` + `.SRCINFO`) on stable tags when `AUR_SSH_PRIVATE_KEY`, `AUR_USERNAME`, and `AUR_EMAIL` are configured in the `aur` GitHub Environment.
 
 ## Offline server backup restore
 

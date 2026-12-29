@@ -16,3 +16,5 @@ services/update/node_modules/
 services/update/.wrangler/
 .env
 .DS_Store
+__pycache__/
+*.pyc

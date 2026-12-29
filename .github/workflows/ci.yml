@@ -42,6 +42,8 @@ jobs:
         uses: raven-actions/actionlint@b2c081142d48083ced1b35912160cab58b91b816 # v2.3.0
         with:
           version: "1.7.12"
+      - name: Test release helper scripts
+        run: python3 -m unittest discover -s scripts/release -p 'test_*.py' -v
       - name: Install pinned Rust toolchain
         run: rustup toolchain install
       - name: Check formatting
@@ -145,7 +147,7 @@ jobs:
               )
           print(f"OK: {svg_path} is valid QtSvg-safe XML (viewBox={' '.join(view_box)})")
 
-          # 2. PNG existence and exact IHDR dimension checks
+          # 2. PNG, Windows ICO, and macOS ICNS existence and exact dimension checks
           png_sig = b"\x89PNG\r\n\x1a\n"
           for size in SIZES:
               png_path = Path(f"deploy/desktop/hicolor/{size}x{size}/apps/{EXPECTED_ID}.png")
@@ -157,6 +159,51 @@ jobs:
               w, h = struct.unpack(">II", data[16:24])
               assert (w, h) == (size, size), f"{png_path}: expected {size}x{size}, got {w}x{h}"
           print(f"OK: all {len(SIZES)} PNG icons match exact pixel dimensions")
+
+          ico_path = Path(f"deploy/desktop/{EXPECTED_ID}.ico")
+          assert ico_path.is_file(), f"Missing Windows ICO icon: {ico_path}"
+          ico_data = ico_path.read_bytes()
+          reserved, kind, count = struct.unpack("<HHH", ico_data[:6])
+          assert (reserved, kind) == (0, 1) and count >= 7, f"Invalid ICO header: {(reserved, kind, count)}"
+          for idx in range(count):
+              off = 6 + idx * 16
+              w, h, _, _, _, _, size_bytes, img_off = struct.unpack("<BBBBHHII", ico_data[off : off + 16])
+              chunk = ico_data[img_off : img_off + size_bytes]
+              assert chunk[:8] == png_sig and chunk[12:16] == b"IHDR", f"Invalid PNG payload in ICO entry {idx}"
+              pw, ph = struct.unpack(">II", chunk[16:24])
+              exp = 256 if w == 0 else w
+              assert (pw, ph) == (exp, exp), f"ICO entry {idx} dimension mismatch: {(pw, ph)} != {exp}"
+          print(f"OK: {ico_path} validated ({count} PNG-in-ICO entries)")
+
+          icns_path = Path(f"deploy/desktop/{EXPECTED_ID}.icns")
+          assert icns_path.is_file(), f"Missing macOS ICNS icon: {icns_path}"
+          icns_data = icns_path.read_bytes()
+          assert icns_data[:4] == b"icns", f"Invalid ICNS magic: {icns_data[:4]!r}"
+          total_len = struct.unpack(">I", icns_data[4:8])[0]
+          assert total_len == len(icns_data), f"ICNS length mismatch: header={total_len} actual={len(icns_data)}"
+          pos = 8
+          chunk_types = set()
+          while pos < len(icns_data):
+              ctype = icns_data[pos : pos + 4]
+              clen = struct.unpack(">I", icns_data[pos + 4 : pos + 8])[0]
+              assert clen >= 16 and pos + clen <= len(icns_data), f"Malformed ICNS chunk {ctype!r}"
+              payload = icns_data[pos + 8 : pos + clen]
+              assert payload[:8] == png_sig, f"ICNS chunk {ctype!r} is not a PNG payload"
+              chunk_types.add(ctype)
+              pos += clen
+          assert {b"icp4", b"icp5", b"ic07", b"ic08", b"ic09", b"ic10"}.issubset(chunk_types), (
+              f"ICNS missing required Retina/standard chunk types: {chunk_types}"
+          )
+          print(f"OK: {icns_path} validated ({len(chunk_types)} PNG chunks)")
+
+          # 2b. Verify [package.metadata.rune.bundle] parity in crates/radar-desktop/Cargo.toml
+          import tomllib
+          desktop_cargo = tomllib.loads(Path("crates/radar-desktop/Cargo.toml").read_text(encoding="utf-8"))
+          bundle_meta = desktop_cargo["package"]["metadata"]["rune"]["bundle"]
+          assert bundle_meta["id"] == EXPECTED_ID, f"bundle.id mismatch: {bundle_meta['id']!r}"
+          assert bundle_meta["bin"] == "radar-desktop", f"bundle.bin mismatch: {bundle_meta['bin']!r}"
+          assert bundle_meta["name"] == "Radar", f"bundle.name mismatch: {bundle_meta['name']!r}"
+          print("OK: [package.metadata.rune.bundle] metadata parity verified")
 
           # 3. Identifier parity check
           app_id_match = re.search(r'const\s+APP_ID:\s*&str\s*=\s*"([^"]+)"', main_rs)
@@ -359,13 +406,13 @@ jobs:
         with:
           shared-key: radar-desktop-ci
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Clippy desktop client
-        run: cargo clippy --locked -p radar-desktop --all-targets --no-deps -- -D warnings
-      - name: Run desktop tests via nextest (OOM-safe Rune codegen settings from Cargo.toml)
+      - name: Clippy desktop client and release tool
+        run: cargo clippy --locked -p radar-desktop -p radar-release-tool --all-targets --no-deps -- -D warnings
+      - name: Run desktop and release-tool tests via nextest (OOM-safe Rune codegen settings from Cargo.toml)
         shell: bash
         run: |
           set -euo pipefail
-          cargo nextest run --profile ci --locked --no-fail-fast -p radar-desktop
+          cargo nextest run --profile ci --locked --no-fail-fast -p radar-desktop -p radar-release-tool
       - name: Build radar-desktop for headless snapshot verification
         shell: bash
         run: |

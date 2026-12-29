@@ -1,0 +1,142 @@
+name: Publish AUR (radar-desktop-bin)
+
+# Optional AUR publisher for Arch Linux and CachyOS users (#108).
+# Updates PKGBUILD and .SRCINFO on stable vX.Y.Z tags (or manual workflow_dispatch) using
+# verified SHA-256 digests from the published GitHub Release SHA256SUMS.txt.
+on:
+  push:
+    tags:
+      - "v*"
+      - "!v*-*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Stable release tag to publish to AUR (e.g. v0.7.0)"
+        required: true
+        type: string
+      dry_run:
+        description: "Render and validate PKGBUILD/.SRCINFO without pushing to AUR"
+        required: true
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  publish-aur:
+    name: Update AUR PKGBUILD and .SRCINFO
+    environment: aur
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+          persist-credentials: false
+
+      - name: Validate stable tag and fetch release SHA256SUMS.txt
+        id: sums
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "ERROR: AUR publishing requires a stable vX.Y.Z tag, got '$TAG'" >&2
+            exit 1
+          fi
+          VERSION="${TAG#v}"
+
+          # Wait briefly for GitHub Release SHA256SUMS.txt if triggered concurrently with release.yml
+          SUMS_FILE="/tmp/SHA256SUMS.txt"
+          for attempt in $(seq 1 12); do
+            if gh release download "$TAG" --repo "$REPO" --pattern "SHA256SUMS.txt" --output "$SUMS_FILE" --clobber 2>/dev/null; then
+              break
+            fi
+            if [[ "$attempt" -eq 12 ]]; then
+              echo "ERROR: SHA256SUMS.txt not found on release $TAG after retries" >&2
+              exit 1
+            fi
+            echo "Waiting for release $TAG SHA256SUMS.txt (attempt ${attempt}/12)..."
+            sleep 15
+          done
+
+          SHA_X64="$(awk '$2 == "radar-desktop-linux-x86_64.tar.gz" { print $1 }' "$SUMS_FILE")"
+          SHA_ARM64="$(awk '$2 == "radar-desktop-linux-aarch64.tar.gz" { print $1 }' "$SUMS_FILE")"
+          if [[ ! "$SHA_X64" =~ ^[0-9a-f]{64}$ || ! "$SHA_ARM64" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "ERROR: missing Linux tar.gz checksums in SHA256SUMS.txt" >&2
+            cat "$SUMS_FILE" >&2
+            exit 1
+          fi
+          {
+            echo "version=${VERSION}"
+            echo "sha_x64=${SHA_X64}"
+            echo "sha_arm64=${SHA_ARM64}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Render and syntax-check PKGBUILD and .SRCINFO
+        env:
+          VERSION: ${{ steps.sums.outputs.version }}
+          SHA_X64: ${{ steps.sums.outputs.sha_x64 }}
+          SHA_ARM64: ${{ steps.sums.outputs.sha_arm64 }}
+        run: |
+          set -euo pipefail
+          python3 scripts/release/render-aur.py \
+            --template deploy/packaging/aur/PKGBUILD.tmpl \
+            --version "$VERSION" \
+            --sha256-x86-64 "$SHA_X64" \
+            --sha256-aarch64 "$SHA_ARM64" \
+            --out-dir aur-rendered
+          cat aur-rendered/PKGBUILD
+          echo "--- .SRCINFO ---"
+          cat aur-rendered/.SRCINFO
+
+      - name: Push updated PKGBUILD and .SRCINFO to AUR
+        env:
+          VERSION: ${{ steps.sums.outputs.version }}
+          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run || false }}
+          AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
+          AUR_USERNAME: ${{ secrets.AUR_USERNAME }}
+          AUR_EMAIL: ${{ secrets.AUR_EMAIL }}
+        run: |
+          set -euo pipefail
+          if [[ "$DRY_RUN" == "true" ]]; then
+            echo "Dry-run enabled; skipping AUR git push."
+            exit 0
+          fi
+          if [[ -z "${AUR_SSH_PRIVATE_KEY:-}" || -z "${AUR_USERNAME:-}" || -z "${AUR_EMAIL:-}" ]]; then
+            echo "::notice::AUR secrets (AUR_SSH_PRIVATE_KEY, AUR_USERNAME, AUR_EMAIL) are not configured in the aur environment; skipping push."
+            exit 0
+          fi
+
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+          KEY_PATH="${HOME}/.ssh/aur_ed25519"
+          printf '%s\n' "$AUR_SSH_PRIVATE_KEY" > "$KEY_PATH"
+          chmod 600 "$KEY_PATH"
+          ssh-keyscan -t ed25519,rsa aur.archlinux.org >> ~/.ssh/known_hosts 2>/dev/null
+
+          export GIT_SSH_COMMAND="ssh -i ${KEY_PATH} -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes"
+          git clone ssh://aur@aur.archlinux.org/radar-desktop-bin.git aur-repo
+          cp aur-rendered/PKGBUILD aur-rendered/.SRCINFO aur-repo/
+          cd aur-repo
+          git config user.name "$AUR_USERNAME"
+          git config user.email "$AUR_EMAIL"
+          git add PKGBUILD .SRCINFO
+          if git diff --cached --quiet; then
+            echo "AUR package radar-desktop-bin is already up to date at v${VERSION}"
+            exit 0
+          fi
+          git commit -m "radar-desktop-bin ${VERSION}-1"
+          git push origin HEAD:master
+          echo "Published radar-desktop-bin v${VERSION} to AUR"
+
+      - name: Clean up ephemeral AUR SSH key
+        if: always()
+        run: rm -f "${HOME}/.ssh/aur_ed25519"
