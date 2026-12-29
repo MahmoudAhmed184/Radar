@@ -339,6 +339,10 @@ pub fn run_early_cli_and_apply_handoff(data_dir: impl FnOnce() -> Option<PathBuf
     });
 
     rune_update::apply::run_if_asked_with(cfg);
+
+    // Signal main-entry ('M') and wait for supervisor Go ('G') when relaunched by an update
+    // supervisor so the exiting old process releases `single_instance` and `DesktopStore` first.
+    rune::handoff::enter_if_not_yet();
 }
 
 /// Evaluates `rune-update`'s pure process policy deciding whether the self-updater may start.

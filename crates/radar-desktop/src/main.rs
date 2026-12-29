@@ -1837,6 +1837,8 @@ fn main() {
 
     if start_minimized && !headless {
         app = app.windowless();
+        // Windowless tray launches have no Frame 1; signal post-update readiness ('R') directly.
+        rune::handoff::signal_ready();
     }
 
     if !headless {
