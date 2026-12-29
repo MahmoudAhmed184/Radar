@@ -3483,3 +3483,769 @@ fn desktop_engine_applies_proxy_settings_live_to_transport_and_moli() {
     assert_eq!(transport.proxy_config().mode, ProxyMode::Direct);
     assert_eq!(fallback.proxy_config().mode, ProxyMode::Direct);
 }
+
+#[tokio::test]
+async fn issue_99_sse_lag_resync_triggers_jobs_and_tracked_events_catchup() {
+    use radar_core::{
+        TrackedEventKind, TrackedFieldChange, TrackedJob, TrackedSnapshot, TrackingState,
+        UpsertTrackedRequest,
+    };
+
+    let dir = tempdir().unwrap();
+    let server_store = ServerStore::open(dir.path().join("server.db")).unwrap();
+    let desktop_store = DesktopStore::open(dir.path().join("desktop.db")).unwrap();
+    let t0 = Utc.with_ymd_and_hms(2026, 12, 29, 10, 0, 0).unwrap();
+    let clock = FakeClock::new(t0);
+    let transport: Arc<dyn HttpTransport> = Arc::new(FixtureTransport);
+    let sink = Arc::new(RecordingSink::default());
+
+    let server_state = Arc::new(AppState::new(
+        server_store.clone(),
+        Arc::clone(&transport),
+        clock.clone(),
+    ));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    let router = build_router(Arc::clone(&server_state));
+    let server_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+
+    desktop_store.set_server_base_url(&base_url).unwrap();
+    let engine = DesktopEngine::new(
+        desktop_store.clone(),
+        Arc::clone(&transport),
+        clock.clone(),
+        sink.clone(),
+    );
+
+    // Seed an existing job & tracked watch on server before SSE connects.
+    let tracked_seed_job =
+        make_sample_scraped_job(Platform::Mostaql, "trk-99", "Tracked Project 99");
+    server_store
+        .insert_job_if_unseen(&tracked_seed_job)
+        .unwrap()
+        .expect("inserted seed job for tracked watch");
+    let initial_snap = TrackedSnapshot {
+        project_status: Some(radar_core::ProjectStatus::Open),
+        offers_count: Some(2),
+        ..TrackedSnapshot::default()
+    };
+    let (tracked, _, _) = server_store
+        .upsert_tracked(
+            Platform::Mostaql,
+            "trk-99",
+            &UpsertTrackedRequest {
+                is_applied: true,
+                manual_retrack_on_closed: None,
+                baseline_snapshot: Some(initial_snap.clone()),
+                ownership_epoch: Some(1),
+                client_updated_at: t0,
+                first_seen_at: Some(t0),
+                is_tracked: Some(true),
+                tracking_state: Some(TrackingState::Active),
+                stop_reason: None,
+                last_change_at: Some(t0),
+            },
+            t0,
+        )
+        .unwrap();
+
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let sse_engine = engine.clone();
+    let sse_task = tokio::spawn(async move {
+        sse_engine.run_sse_loop(stop_rx).await;
+    });
+
+    let wait_live = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !matches!(
+        engine.connection_state(),
+        ServerConnectionState::Connected { sse_live: true, .. }
+    ) {
+        assert!(
+            tokio::time::Instant::now() < wait_live,
+            "timed out waiting for SSE live connection"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+
+    // Persist a missed job AND a missed tracked event directly into ServerStore, then overflow
+    // the 512-slot broadcast channel synchronously so the SSE subscriber lags and receives
+    // `event: resync` instead of those dropped events.
+    let missed_job = make_sample_scraped_job(
+        Platform::Nafezly,
+        "lag-missed-job",
+        "Missed During Broadcast Lag",
+    );
+    let missed_sj = server_store
+        .insert_job_if_unseen(&missed_job)
+        .unwrap()
+        .expect("inserted missed job");
+
+    let mut updated_tracked: TrackedJob = tracked;
+    let mut changed_snap = initial_snap;
+    changed_snap.project_status = Some(radar_core::ProjectStatus::Closed);
+    changed_snap.offers_count = Some(6);
+    updated_tracked.latest_snapshot = Some(changed_snap.clone());
+    updated_tracked.last_poll_at = Some(t0 + ChronoDuration::minutes(2));
+    updated_tracked.last_change_at = Some(t0 + ChronoDuration::minutes(2));
+    let missed_ev = radar_core::TrackedEvent {
+        event_seq_id: 0,
+        platform: Platform::Mostaql,
+        external_id: "trk-99".into(),
+        event_kind: TrackedEventKind::StatusChanged,
+        changed_fields: vec![TrackedFieldChange {
+            field: "project_status".into(),
+            label: "Status".into(),
+            old_value: Some("Open".into()),
+            new_value: Some("Closed".into()),
+            is_high_signal: true,
+        }],
+        is_high_signal: true,
+        snapshot: changed_snap,
+        recorded_at: t0 + ChronoDuration::minutes(2),
+        job_title: Some("Tracked Project 99".into()),
+    };
+    let persisted_ev = server_store
+        .record_tracked_poll_result(&updated_tracked, Some(&missed_ev), None)
+        .unwrap()
+        .expect("persisted tracked event");
+
+    // Push missed events FIRST, then 600 config events to evict them from the 512-slot channel.
+    let _ = server_state.events_tx.send(radar_core::ServerEvent::Job {
+        job: Box::new(missed_sj.clone()),
+    });
+    let _ = server_state
+        .events_tx
+        .send(radar_core::ServerEvent::Tracked {
+            tracked: Box::new(updated_tracked),
+            event: Some(Box::new(persisted_ev.clone())),
+        });
+    let cfg = server_store.get_config().unwrap();
+    for _ in 0..600 {
+        let _ = server_state
+            .events_tx
+            .send(radar_core::ServerEvent::Config {
+                config: cfg.clone(),
+            });
+    }
+
+    // Desktop must catch up BOTH the dropped job AND the dropped tracked event via resync!
+    let wait_caught_up = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let has_job = desktop_store
+            .get_job_by_composite_key(Platform::Nafezly, "lag-missed-job")
+            .unwrap()
+            .is_some();
+        let events = desktop_store
+            .list_tracked_events(Platform::Mostaql, "trk-99", 50)
+            .unwrap();
+        let has_tracked_ev = events
+            .iter()
+            .any(|e| e.event_seq_id == persisted_ev.event_seq_id);
+        if has_job && has_tracked_ev {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < wait_caught_up,
+            "timed out waiting for resync catch-up (has_job={has_job}, has_tracked_ev={has_tracked_ev})"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+
+    let sync = desktop_store.get_sync_state().unwrap();
+    assert!(sync.last_synced_seq_id >= missed_sj.seq_id);
+    assert!(sync.last_event_seq_id >= persisted_ev.event_seq_id);
+    let recovered_job = desktop_store
+        .get_job_by_composite_key(Platform::Nafezly, "lag-missed-job")
+        .unwrap()
+        .expect("recovered missed job");
+    assert_eq!(
+        recovered_job.notification_state,
+        NotificationState::SuppressedCatchUp,
+        "lagged job must be recovered silently through resync catch-up, not dropped"
+    );
+    assert!(
+        sink.job_notifications.lock().unwrap().is_empty(),
+        "resync catch-up must suppress individual job popups"
+    );
+
+    // Stream remains live and delivers subsequent live jobs normally.
+    let live_after =
+        make_sample_scraped_job(Platform::Kafiil, "post-resync-live", "Live After Resync");
+    let live_sj = server_store
+        .insert_job_if_unseen(&live_after)
+        .unwrap()
+        .expect("inserted post-resync live job");
+    let _ = server_state.events_tx.send(radar_core::ServerEvent::Job {
+        job: Box::new(live_sj),
+    });
+
+    let wait_live_after = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    while desktop_store
+        .get_job_by_composite_key(Platform::Kafiil, "post-resync-live")
+        .unwrap()
+        .is_none()
+    {
+        assert!(
+            tokio::time::Instant::now() < wait_live_after,
+            "timed out waiting for live job after resync"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let delivered_live = desktop_store
+        .get_job_by_composite_key(Platform::Kafiil, "post-resync-live")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        delivered_live.notification_state,
+        NotificationState::Dispatched,
+        "post-resync job must be delivered live over the open SSE stream"
+    );
+
+    let _ = stop_tx.send(true);
+    let _ = sse_task.await;
+    server_task.abort();
+}
+
+#[tokio::test]
+async fn issue_99_sse_chunk_read_timeout_reconnects_stalled_stream_while_keepalive_survives() {
+    use axum::Router;
+    use axum::body::Body;
+    use axum::http::{HeaderValue, StatusCode, header};
+    use axum::response::{IntoResponse, Response};
+    use axum::routing::get;
+    use radar_core::{DetailFetchStatus, ServerJob};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::sync::mpsc;
+
+    let t0 = Utc.with_ymd_and_hms(2026, 12, 29, 10, 0, 0).unwrap();
+    let health_json = serde_json::to_string(&ServerHealthSnapshot {
+        config: radar_core::ServerConfig::default(),
+        platforms: Platform::ALL
+            .iter()
+            .copied()
+            .map(radar_core::PlatformHealth::new)
+            .collect(),
+        latest_seq_id: 0,
+        total_jobs: 0,
+        server_time: t0,
+    })
+    .unwrap();
+    let empty_jobs_json = serde_json::to_string(&radar_core::JobsPage {
+        jobs: Vec::new(),
+        latest_seq_id: 0,
+        has_more: false,
+    })
+    .unwrap();
+    let empty_tracked_json = serde_json::to_string(&radar_core::TrackedEventsResponse {
+        events: Vec::new(),
+        latest_seq_id: 0,
+        pruned_through_seq: 0,
+    })
+    .unwrap();
+
+    // --- Part 1: Stalled half-open SSE stream times out at HTTP chunk layer and reconnects ---
+    let stall_connects = Arc::new(AtomicUsize::new(0));
+    let stall_connects_srv = Arc::clone(&stall_connects);
+    let h1 = health_json.clone();
+    let j1 = empty_jobs_json.clone();
+    let tr1 = empty_tracked_json.clone();
+
+    let stall_router = Router::new()
+        .route(
+            "/health",
+            get(move || {
+                let body = h1.clone();
+                async move {
+                    (
+                        StatusCode::OK,
+                        [(header::CONTENT_TYPE, "application/json")],
+                        body,
+                    )
+                }
+            }),
+        )
+        .route(
+            "/jobs",
+            get(move || {
+                let body = j1.clone();
+                async move {
+                    (
+                        StatusCode::OK,
+                        [(header::CONTENT_TYPE, "application/json")],
+                        body,
+                    )
+                }
+            }),
+        )
+        .route(
+            "/tracked/events",
+            get(move || {
+                let body = tr1.clone();
+                async move {
+                    (
+                        StatusCode::OK,
+                        [(header::CONTENT_TYPE, "application/json")],
+                        body,
+                    )
+                }
+            }),
+        )
+        .route(
+            "/events",
+            get(move || {
+                let attempt = stall_connects_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                async move {
+                    let (tx, rx) = mpsc::channel::<Result<String, std::io::Error>>(8);
+                    tokio::spawn(async move {
+                        if attempt == 1 {
+                            let first_ev = serde_json::to_string(&radar_core::ServerEvent::Job {
+                                job: Box::new(ServerJob {
+                                    seq_id: 1,
+                                    job: make_sample_scraped_job(
+                                        Platform::Mostaql,
+                                        "stall-1",
+                                        "Before Stall",
+                                    ),
+                                    detail_status: DetailFetchStatus::Ready,
+                                    detail_fetched_at: Some(t0),
+                                    detail_last_attempt_at: Some(t0),
+                                    detail_error: None,
+                                }),
+                            })
+                            .unwrap();
+                            let _ = tx
+                                .send(Ok(format!("event: job\nid: 1\ndata: {first_ev}\n\n")))
+                                .await;
+                            // Simulate a silent half-open TCP drop: keep socket open forever with
+                            // zero bytes and zero keep-alive comments.
+                            futures_util::future::pending::<()>().await;
+                        } else {
+                            let second_ev = serde_json::to_string(&radar_core::ServerEvent::Job {
+                                job: Box::new(ServerJob {
+                                    seq_id: 2,
+                                    job: make_sample_scraped_job(
+                                        Platform::Mostaql,
+                                        "stall-2",
+                                        "After Reconnect",
+                                    ),
+                                    detail_status: DetailFetchStatus::Ready,
+                                    detail_fetched_at: Some(t0),
+                                    detail_last_attempt_at: Some(t0),
+                                    detail_error: None,
+                                }),
+                            })
+                            .unwrap();
+                            let _ = tx
+                                .send(Ok(format!("event: job\nid: 2\ndata: {second_ev}\n\n")))
+                                .await;
+                            loop {
+                                tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+                                if tx.send(Ok(": keep-alive\n\n".to_string())).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    });
+                    let stream = futures_util::stream::unfold(rx, |mut rx| async move {
+                        rx.recv().await.map(|chunk| (chunk, rx))
+                    });
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header(
+                            header::CONTENT_TYPE,
+                            HeaderValue::from_static("text/event-stream"),
+                        )
+                        .body(Body::from_stream(stream))
+                        .unwrap()
+                        .into_response()
+                }
+            }),
+        );
+
+    let stall_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let stall_url = format!("http://{}", stall_listener.local_addr().unwrap());
+    let stall_task = tokio::spawn(async move {
+        let _ = axum::serve(stall_listener, stall_router).await;
+    });
+
+    let dir = tempdir().unwrap();
+    let stall_store = DesktopStore::open(dir.path().join("stall.db")).unwrap();
+    stall_store.set_server_base_url(&stall_url).unwrap();
+    let stall_engine = DesktopEngine::new(
+        stall_store.clone(),
+        Arc::new(FixtureTransport),
+        FakeClock::new(t0),
+        Arc::new(RecordingSink::default()),
+    )
+    .with_sse_read_timeout(std::time::Duration::from_millis(350));
+
+    let (stop_tx1, stop_rx1) = watch::channel(false);
+    let e1 = stall_engine.clone();
+    let loop1 = tokio::spawn(async move {
+        e1.run_sse_loop(stop_rx1).await;
+    });
+
+    let deadline1 = tokio::time::Instant::now() + std::time::Duration::from_secs(8);
+    loop {
+        let has_first = stall_store
+            .get_job_by_composite_key(Platform::Mostaql, "stall-1")
+            .unwrap()
+            .is_some();
+        let has_second = stall_store
+            .get_job_by_composite_key(Platform::Mostaql, "stall-2")
+            .unwrap()
+            .is_some();
+        if has_first && has_second {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline1,
+            "stalled SSE stream did not time out and reconnect (connects={}, has_first={has_first}, has_second={has_second})",
+            stall_connects.load(Ordering::SeqCst)
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    }
+    assert!(
+        stall_connects.load(Ordering::SeqCst) >= 2,
+        "expected automatic reconnect after chunk read timeout"
+    );
+
+    let _ = stop_tx1.send(true);
+    let _ = loop1.await;
+    stall_task.abort();
+
+    // --- Part 2: Quiet stream receiving `: keep-alive` comments stays connected past timeout ---
+    let ka_connects = Arc::new(AtomicUsize::new(0));
+    let ka_connects_srv = Arc::clone(&ka_connects);
+    let h2 = health_json;
+    let j2 = empty_jobs_json;
+    let tr2 = empty_tracked_json;
+
+    let ka_router = Router::new()
+        .route(
+            "/health",
+            get(move || {
+                let body = h2.clone();
+                async move {
+                    (
+                        StatusCode::OK,
+                        [(header::CONTENT_TYPE, "application/json")],
+                        body,
+                    )
+                }
+            }),
+        )
+        .route(
+            "/jobs",
+            get(move || {
+                let body = j2.clone();
+                async move {
+                    (
+                        StatusCode::OK,
+                        [(header::CONTENT_TYPE, "application/json")],
+                        body,
+                    )
+                }
+            }),
+        )
+        .route(
+            "/tracked/events",
+            get(move || {
+                let body = tr2.clone();
+                async move {
+                    (
+                        StatusCode::OK,
+                        [(header::CONTENT_TYPE, "application/json")],
+                        body,
+                    )
+                }
+            }),
+        )
+        .route(
+            "/events",
+            get(move || {
+                ka_connects_srv.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    let (tx, rx) = mpsc::channel::<Result<String, std::io::Error>>(16);
+                    tokio::spawn(async move {
+                        // Emit ONLY `: keep-alive` comment chunks every 80ms for ~1,040ms
+                        // (~3x the 350ms read timeout) with zero SSE data events.
+                        for _ in 0..13 {
+                            tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+                            if tx.send(Ok(": keep-alive\n\n".to_string())).await.is_err() {
+                                return;
+                            }
+                        }
+                        let after_quiet = serde_json::to_string(&radar_core::ServerEvent::Job {
+                            job: Box::new(ServerJob {
+                                seq_id: 10,
+                                job: make_sample_scraped_job(
+                                    Platform::Nafezly,
+                                    "keepalive-10",
+                                    "Arrived After Quiet Period",
+                                ),
+                                detail_status: DetailFetchStatus::Ready,
+                                detail_fetched_at: Some(t0),
+                                detail_last_attempt_at: Some(t0),
+                                detail_error: None,
+                            }),
+                        })
+                        .unwrap();
+                        let _ = tx
+                            .send(Ok(format!("event: job\nid: 10\ndata: {after_quiet}\n\n")))
+                            .await;
+                        loop {
+                            tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+                            if tx.send(Ok(": keep-alive\n\n".to_string())).await.is_err() {
+                                break;
+                            }
+                        }
+                    });
+                    let stream = futures_util::stream::unfold(rx, |mut rx| async move {
+                        rx.recv().await.map(|chunk| (chunk, rx))
+                    });
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header(
+                            header::CONTENT_TYPE,
+                            HeaderValue::from_static("text/event-stream"),
+                        )
+                        .body(Body::from_stream(stream))
+                        .unwrap()
+                        .into_response()
+                }
+            }),
+        );
+
+    let ka_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ka_url = format!("http://{}", ka_listener.local_addr().unwrap());
+    let ka_task = tokio::spawn(async move {
+        let _ = axum::serve(ka_listener, ka_router).await;
+    });
+
+    let ka_store = DesktopStore::open(dir.path().join("keepalive.db")).unwrap();
+    ka_store.set_server_base_url(&ka_url).unwrap();
+    let ka_engine = DesktopEngine::new(
+        ka_store.clone(),
+        Arc::new(FixtureTransport),
+        FakeClock::new(t0),
+        Arc::new(RecordingSink::default()),
+    )
+    .with_sse_read_timeout(std::time::Duration::from_millis(350));
+
+    let (stop_tx2, stop_rx2) = watch::channel(false);
+    let e2 = ka_engine.clone();
+    let loop2 = tokio::spawn(async move {
+        e2.run_sse_loop(stop_rx2).await;
+    });
+
+    let deadline2 = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    while ka_store
+        .get_job_by_composite_key(Platform::Nafezly, "keepalive-10")
+        .unwrap()
+        .is_none()
+    {
+        assert!(
+            tokio::time::Instant::now() < deadline2,
+            "timed out waiting for job after quiet keep-alive period (connects={})",
+            ka_connects.load(Ordering::SeqCst)
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert_eq!(
+        ka_connects.load(Ordering::SeqCst),
+        1,
+        "idle SSE stream receiving `: keep-alive` comments must stay on the single connection without reconnecting"
+    );
+
+    let _ = stop_tx2.send(true);
+    let _ = loop2.await;
+    ka_task.abort();
+}
+
+#[tokio::test]
+async fn issue_99_catch_up_and_sse_merge_details_advance_cursor_without_downgrade_or_renotify() {
+    use radar_core::{DetailFetchMeta, DetailFetchStatus, ServerJob};
+
+    let dir = tempdir().unwrap();
+    let server_store = ServerStore::open(dir.path().join("server.db")).unwrap();
+    let desktop_store = DesktopStore::open(dir.path().join("desktop.db")).unwrap();
+    let t0 = Utc.with_ymd_and_hms(2026, 12, 29, 10, 0, 0).unwrap();
+    let t1 = t0 + ChronoDuration::minutes(5);
+    let clock = FakeClock::new(t1);
+    let sink = Arc::new(RecordingSink::default());
+
+    // Local job A: previously scraped via Local IP fallback with Failed Stage 2 details & user triage.
+    let mut local_a = make_sample_scraped_job(Platform::Mostaql, "merge-a", "Job A");
+    local_a.description = "Short local excerpt".into();
+    local_a.skills = vec!["Rust".into()];
+    local_a.budget_min = None;
+    local_a.budget_max = None;
+    let row_a = desktop_store
+        .insert_incoming_job_with_detail(
+            &local_a,
+            JobSource::LocalFallback,
+            None,
+            &[],
+            NotificationState::Dispatched,
+            &DetailFetchMeta::failed_at(t0, "local timeout"),
+        )
+        .unwrap()
+        .expect("inserted local A");
+    desktop_store.set_job_read(row_a.id, true).unwrap();
+    desktop_store.set_job_bookmarked(row_a.id, true).unwrap();
+    desktop_store
+        .set_job_note(row_a.id, "Saved note A")
+        .unwrap();
+
+    // Local job B: already has Ready local Stage 2 details.
+    let mut local_b = make_sample_scraped_job(Platform::Nafezly, "merge-b", "Job B");
+    local_b.description = "Full verified local Stage 2 description for B".into();
+    local_b.skills = vec!["Rust".into()];
+    desktop_store
+        .insert_incoming_job_with_detail(
+            &local_b,
+            JobSource::Local,
+            None,
+            &[],
+            NotificationState::Dispatched,
+            &DetailFetchMeta::ready_at(t0),
+        )
+        .unwrap()
+        .expect("inserted local B");
+
+    // Server has:
+    // - seq 1: Job A with Ready Stage 2 details (richer description, skills, budget)
+    // - seq 2: Job B with Failed details and shorter Stage 1 excerpt
+    // - seq 3: Brand-new Job C with Ready details
+    let mut srv_a = local_a.clone();
+    srv_a.description = "Server Stage 2 full details with omega99search".into();
+    srv_a.skills = vec!["PostgreSQL".into()];
+    srv_a.budget_min = Some(400.0);
+    srv_a.budget_max = Some(800.0);
+    server_store
+        .insert_job_if_unseen_with_detail(&srv_a, &DetailFetchMeta::ready_at(t1))
+        .unwrap();
+
+    let mut srv_b = local_b.clone();
+    srv_b.description = "Truncated Stage 1 excerpt".into();
+    srv_b.skills = vec!["Docker".into()];
+    server_store
+        .insert_job_if_unseen_with_detail(&srv_b, &DetailFetchMeta::failed_at(t1, "HTTP 502"))
+        .unwrap();
+
+    let srv_c = make_sample_scraped_job(Platform::Kafiil, "merge-c", "Brand New Job C");
+    server_store
+        .insert_job_if_unseen_with_detail(&srv_c, &DetailFetchMeta::ready_at(t1))
+        .unwrap();
+
+    let server_state = Arc::new(AppState::new(
+        server_store,
+        Arc::new(FixtureTransport),
+        clock.clone(),
+    ));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    let server_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, build_router(server_state)).await;
+    });
+
+    desktop_store.set_server_base_url(&base_url).unwrap();
+    let engine = DesktopEngine::new(
+        desktop_store.clone(),
+        Arc::new(FixtureTransport),
+        clock,
+        sink.clone(),
+    );
+
+    let inserted_count = engine.catch_up_once().await.unwrap();
+    assert_eq!(
+        inserted_count, 1,
+        "only brand-new Job C counts as newly inserted"
+    );
+    assert!(
+        sink.job_notifications.lock().unwrap().is_empty(),
+        "catch-up must not re-trigger duplicate notifications for existing or caught-up jobs"
+    );
+    assert_eq!(
+        desktop_store.get_sync_state().unwrap().last_synced_seq_id,
+        3
+    );
+
+    // Job A upgraded to Ready with merged Stage 2 details & preserved triage/notes.
+    let after_a = desktop_store
+        .get_job_by_composite_key(Platform::Mostaql, "merge-a")
+        .unwrap()
+        .unwrap();
+    assert_eq!(after_a.detail_status, DetailFetchStatus::Ready);
+    assert_eq!(after_a.detail_error, None);
+    assert_eq!(after_a.server_seq_id, Some(1));
+    assert!(after_a.job.description.contains("omega99search"));
+    assert_eq!(after_a.job.skills, vec!["Rust", "PostgreSQL"]);
+    assert_eq!(after_a.job.budget_min, Some(400.0));
+    assert!(after_a.is_read && after_a.is_bookmarked);
+    assert_eq!(after_a.notes.as_deref(), Some("Saved note A"));
+    assert_eq!(after_a.notification_state, NotificationState::Dispatched);
+    let fts_hits = desktop_store
+        .search_jobs(JobListFilter::AllVisible, None, "omega99search", 20)
+        .unwrap();
+    assert_eq!(fts_hits.len(), 1);
+    assert_eq!(fts_hits[0].id, row_a.id);
+
+    // Job B stays Ready with its full local Stage 2 description intact and unseen skill merged.
+    let after_b = desktop_store
+        .get_job_by_composite_key(Platform::Nafezly, "merge-b")
+        .unwrap()
+        .unwrap();
+    assert_eq!(after_b.detail_status, DetailFetchStatus::Ready);
+    assert_eq!(after_b.detail_error, None);
+    assert_eq!(after_b.server_seq_id, Some(2));
+    assert_eq!(
+        after_b.job.description,
+        "Full verified local Stage 2 description for B"
+    );
+    assert_eq!(after_b.job.skills, vec!["Rust", "Docker"]);
+
+    // Live ServerEvent::Job for an existing local job advances last_synced_seq_id in Radar mode
+    // without re-notifying, and freezes cursor in Local mode.
+    let sse_existing = serde_json::to_string(&radar_core::ServerEvent::Job {
+        job: Box::new(ServerJob {
+            seq_id: 7,
+            job: srv_b.clone(),
+            detail_status: DetailFetchStatus::Failed,
+            detail_fetched_at: None,
+            detail_last_attempt_at: Some(t1),
+            detail_error: Some("HTTP 502".into()),
+        }),
+    })
+    .unwrap();
+    engine.handle_sse_data(&sse_existing);
+    assert_eq!(
+        desktop_store.get_sync_state().unwrap().last_synced_seq_id,
+        7
+    );
+    assert!(sink.job_notifications.lock().unwrap().is_empty());
+
+    engine.set_monitoring_mode(MonitoringMode::Local).unwrap();
+    let sse_existing_local = serde_json::to_string(&radar_core::ServerEvent::Job {
+        job: Box::new(ServerJob {
+            seq_id: 12,
+            job: srv_b,
+            detail_status: DetailFetchStatus::Failed,
+            detail_fetched_at: None,
+            detail_last_attempt_at: Some(t1),
+            detail_error: Some("HTTP 502".into()),
+        }),
+    })
+    .unwrap();
+    engine.handle_sse_data(&sse_existing_local);
+    assert_eq!(
+        desktop_store.get_sync_state().unwrap().last_synced_seq_id,
+        7,
+        "last_synced_seq_id must remain frozen in Local mode"
+    );
+
+    server_task.abort();
+}

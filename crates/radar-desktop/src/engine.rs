@@ -13,15 +13,16 @@ use radar_core::{
     NotificationTraySink, Platform, PlatformHealth, PrefillPricingConfig, PriorityGate,
     ProxyCredentials, ProxyMode, QuietHoursConfig, RefreshCooldown, RefreshCooldownReason,
     ResolvedProxy, ScoreTier, ScrapedJob, ScraperEngine, ScraperStore, ServerConfig, ServerEvent,
-    ServerHealthSnapshot, TrackedCheckResponse, TrackedEvent, TrackedEventKind, TrackedJob,
-    TrackedSnapshot, TrackingFetchOutcome, TrackingState, UpsertTrackedRequest, WreqTransport,
-    apply_detail_block_to_health, check_detail_refresh_cooldown, check_detail_refresh_deferral,
-    check_tracking_manual_cooldown, clamp_tracked_event_retention_days, evaluate_compiled_profiles,
-    evaluate_profiles, evaluate_tracking_age_caps, evaluate_tracking_poll_outcome,
-    is_within_cairo_window, next_jittered_poll_interval, next_tracked_poll_interval,
-    resolve_notification_state, truncate_utc_secs,
+    ServerHealthSnapshot, ServerJob, SseResyncPayload, TrackedCheckResponse, TrackedEvent,
+    TrackedEventKind, TrackedJob, TrackedSnapshot, TrackingFetchOutcome, TrackingState,
+    UpsertTrackedRequest, WreqTransport, apply_detail_block_to_health,
+    check_detail_refresh_cooldown, check_detail_refresh_deferral, check_tracking_manual_cooldown,
+    clamp_tracked_event_retention_days, evaluate_compiled_profiles, evaluate_profiles,
+    evaluate_tracking_age_caps, evaluate_tracking_poll_outcome, is_within_cairo_window,
+    next_jittered_poll_interval, next_tracked_poll_interval, resolve_notification_state,
+    truncate_utc_secs,
 };
-use radar_storage::{DesktopStore, StorageError, SyncState};
+use radar_storage::{CatchUpJobOutcome, DesktopStore, StorageError, SyncState};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{
     Arc, Mutex,
@@ -37,6 +38,32 @@ pub struct UiDirty;
 
 const TRACKED_EVENTS_PAGE_LIMIT: usize = 500;
 const MAX_TRACKED_EVENT_CATCHUP_PAGES: usize = 100;
+const SSE_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Three times `radar-server`'s 15-second SSE keep-alive comment interval so half-open TCP
+/// stalls time out at the HTTP chunk layer while quiet streams receiving `: keep-alive`
+/// comments stay connected (#99).
+const DEFAULT_SSE_READ_TIMEOUT: Duration = Duration::from_secs(45);
+const SSE_TCP_KEEPALIVE: Duration = Duration::from_secs(15);
+const SSE_TCP_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(5);
+const SSE_TCP_KEEPALIVE_RETRIES: u32 = 3;
+
+fn build_sse_client(read_timeout: Duration) -> Result<wreq::Client, wreq::Error> {
+    wreq::Client::builder()
+        .no_proxy()
+        .connect_timeout(SSE_CONNECT_TIMEOUT)
+        .read_timeout(read_timeout)
+        .tcp_keepalive(Some(SSE_TCP_KEEPALIVE))
+        .tcp_keepalive_interval(Some(SSE_TCP_KEEPALIVE_INTERVAL))
+        .tcp_keepalive_retries(Some(SSE_TCP_KEEPALIVE_RETRIES))
+        .build()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CatchUpIngestStatus {
+    Inserted,
+    Merged,
+    Skipped,
+}
 
 impl UiDirty {
     pub const JOBS: u8 = 1 << 0;
@@ -251,6 +278,7 @@ pub struct DesktopEngine {
     sink: Arc<dyn NotificationTraySink>,
     api_client: Option<wreq::Client>,
     sse_client: Option<wreq::Client>,
+    sse_read_timeout: Duration,
     tracker: Arc<Mutex<ConnectionTracker>>,
     quiet_seed: Arc<Mutex<BTreeSet<Platform>>>,
     /// Tracks `(mode, platform)` pairs that have completed at least one poll in the current
@@ -298,13 +326,11 @@ impl DesktopEngine {
         sink.apply_notification_preferences(initial_notif_prefs);
         // Reuse `WreqTransport::plain_local()` (`.no_proxy()`) for Tailscale API requests so
         // system HTTP proxy env vars can never hijack desktop <-> server traffic (#29).
-        // SSE keeps a separate no-proxy client without a total request timeout.
+        // SSE keeps a separate no-proxy client with per-chunk read timeout & TCP keepalive
+        // (no total request timeout) so half-open TCP stalls reconnect while keep-alives survive (#99).
         let api_client = WreqTransport::plain_local().ok().map(|t| t.client());
-        let sse_client = wreq::Client::builder()
-            .no_proxy()
-            .connect_timeout(Duration::from_secs(10))
-            .build()
-            .ok();
+        let sse_read_timeout = DEFAULT_SSE_READ_TIMEOUT;
+        let sse_client = build_sse_client(sse_read_timeout).ok();
         Self {
             store,
             transport,
@@ -312,6 +338,7 @@ impl DesktopEngine {
             sink,
             api_client,
             sse_client,
+            sse_read_timeout,
             tracker: Arc::new(Mutex::new(ConnectionTracker::new(initial_mode))),
             quiet_seed: Arc::new(Mutex::new(BTreeSet::new())),
             local_session_polled: Arc::new(Mutex::new(BTreeSet::new())),
@@ -343,6 +370,13 @@ impl DesktopEngine {
         self.wake_stagger_base = stagger_base;
         self.wake_stagger_step = stagger_step;
         self.wake_coalesce_timeout = coalesce_timeout;
+        self
+    }
+
+    /// Overrides the SSE HTTP chunk idle read timeout (default 45s; primarily for tests).
+    pub fn with_sse_read_timeout(mut self, timeout: Duration) -> Self {
+        self.sse_read_timeout = timeout;
+        self.sse_client = build_sse_client(timeout).ok();
         self
     }
 
@@ -1467,6 +1501,48 @@ impl DesktopEngine {
         self.catch_up_once_for_generation(generation, &url).await
     }
 
+    /// Persists a `ServerJob` during Remote catch-up: inserts unseen rows silently
+    /// (`SuppressedCatchUp` / `NotMatched`), or non-destructively merges Stage 2 details onto
+    /// existing local jobs without downgrading an existing `DetailFetchStatus::Ready` row and
+    /// without firing duplicate notifications (#99).
+    fn ingest_catch_up_server_job(
+        &self,
+        sj: &ServerJob,
+        batch_ctx: &BatchIngestContext,
+    ) -> Result<CatchUpIngestStatus, String> {
+        let enabled = batch_ctx.platform_enabled[platform_slot(sj.job.platform)];
+        if !enabled {
+            self.store
+                .advance_last_synced_seq_id(sj.seq_id)
+                .map_err(|e| e.to_string())?;
+            return Ok(CatchUpIngestStatus::Skipped);
+        }
+
+        let matched_ids = evaluate_compiled_profiles(&sj.job, &batch_ctx.compiled);
+        let alert_eligible = !batch_ctx.has_active_profiles || !matched_ids.is_empty();
+        let notif_state = if !alert_eligible {
+            NotificationState::NotMatched
+        } else {
+            NotificationState::SuppressedCatchUp
+        };
+
+        match self
+            .store
+            .upsert_catch_up_server_job(sj, JobSource::Server, &matched_ids, notif_state)
+            .map_err(|e| e.to_string())?
+        {
+            CatchUpJobOutcome::Inserted(dj) => {
+                self.score_job_statically_on_arrival(&dj, Some(batch_ctx));
+                Ok(CatchUpIngestStatus::Inserted)
+            }
+            CatchUpJobOutcome::Merged(dj) => {
+                self.score_job_statically_on_arrival(&dj, Some(batch_ctx));
+                Ok(CatchUpIngestStatus::Merged)
+            }
+            CatchUpJobOutcome::Unchanged(_) => Ok(CatchUpIngestStatus::Skipped),
+        }
+    }
+
     /// Catches up missed server jobs for a specific URL generation, stopping early if superseded.
     pub async fn catch_up_once_for_generation(
         &self,
@@ -1495,35 +1571,33 @@ impl DesktopEngine {
             // Load ingestion context & compiled filter profiles once per page instead of per job.
             let batch_ctx = BatchIngestContext::load(&self.store).map_err(SyncClientError::Http)?;
             let mut page_inserted = 0usize;
+            let mut page_merged = 0usize;
             for sj in &page.jobs {
                 if self.current_generation() != generation {
                     if page_inserted > 0 {
                         self.refresh_unread_badge();
+                    }
+                    if page_inserted > 0 || page_merged > 0 {
                         self.notify_ui_domains(UiDirty::JOBS);
                     }
                     return Ok(total_inserted);
                 }
                 cursor = cursor.max(sj.seq_id);
-                if let Ok(Some(_)) = self.ingest_job_with_ctx(
-                    &sj.job,
-                    JobSource::Server,
-                    Some(sj.seq_id),
-                    NotificationDispatchMode::CatchUp,
-                    false,
-                    Some(&DetailFetchMeta {
-                        status: sj.detail_status,
-                        fetched_at: sj.detail_fetched_at,
-                        last_attempt_at: sj.detail_last_attempt_at,
-                        error: sj.detail_error.clone(),
-                    }),
-                    Some(&batch_ctx),
-                ) {
-                    total_inserted += 1;
-                    page_inserted += 1;
+                match self.ingest_catch_up_server_job(sj, &batch_ctx) {
+                    Ok(CatchUpIngestStatus::Inserted) => {
+                        total_inserted += 1;
+                        page_inserted += 1;
+                    }
+                    Ok(CatchUpIngestStatus::Merged) => {
+                        page_merged += 1;
+                    }
+                    Ok(CatchUpIngestStatus::Skipped) | Err(_) => {}
                 }
             }
             if page_inserted > 0 {
                 self.refresh_unread_badge();
+            }
+            if page_inserted > 0 || page_merged > 0 {
                 self.notify_ui_domains(UiDirty::JOBS);
             }
             if !page.has_more {
@@ -1680,14 +1754,11 @@ impl DesktopEngine {
                 .get_sync_state()
                 .map(|s| s.last_event_seq_id)
                 .unwrap_or(0);
-            // Reuse the persistent SSE client (10s connect timeout, no total timeout).
+            // Reuse the persistent SSE client (10s connect timeout, per-chunk read timeout,
+            // TCP keepalive, and no total request timeout).
             let sse_client = match &self.sse_client {
                 Some(c) => c.clone(),
-                None => match wreq::Client::builder()
-                    .no_proxy()
-                    .connect_timeout(Duration::from_secs(10))
-                    .build()
-                {
+                None => match build_sse_client(self.sse_read_timeout) {
                     Ok(c) => c,
                     Err(err) => {
                         self.record_connection_error(
@@ -1743,6 +1814,73 @@ impl DesktopEngine {
                                         if self.current_generation() != generation {
                                             retry_secs = 2;
                                             continue 'outer;
+                                        }
+                                        if ev.event == "resync" {
+                                            let skipped = serde_json::from_str::<SseResyncPayload>(
+                                                &ev.data,
+                                            )
+                                            .map(|p| p.skipped)
+                                            .unwrap_or(0);
+                                            warn!(
+                                                url = %target_url,
+                                                skipped,
+                                                "received SSE resync signal; catching up /jobs and /tracked/events"
+                                            );
+                                            let jobs_res = tokio::select! {
+                                                res = self.catch_up_once_for_generation(generation, &target_url) => res,
+                                                res = url_changed.changed() => {
+                                                    if res.is_err() {
+                                                        break 'outer;
+                                                    }
+                                                    retry_secs = 2;
+                                                    continue 'outer;
+                                                }
+                                                res = shutdown_rx.changed() => {
+                                                    if res.is_err() || *shutdown_rx.borrow() {
+                                                        break 'outer;
+                                                    }
+                                                    continue 'outer;
+                                                }
+                                            };
+                                            if let Err(err) = jobs_res {
+                                                warn!(
+                                                    url = %target_url,
+                                                    error = %err,
+                                                    "jobs catch-up failed after SSE resync; reconnecting"
+                                                );
+                                                self.set_sse_live(generation, &target_url, false);
+                                                break;
+                                            }
+                                            let tracked_res = tokio::select! {
+                                                res = self.catch_up_tracked_events_for_generation(generation, &target_url) => res,
+                                                res = url_changed.changed() => {
+                                                    if res.is_err() {
+                                                        break 'outer;
+                                                    }
+                                                    retry_secs = 2;
+                                                    continue 'outer;
+                                                }
+                                                res = shutdown_rx.changed() => {
+                                                    if res.is_err() || *shutdown_rx.borrow() {
+                                                        break 'outer;
+                                                    }
+                                                    continue 'outer;
+                                                }
+                                            };
+                                            if let Err(err) = tracked_res {
+                                                warn!(
+                                                    url = %target_url,
+                                                    error = %err,
+                                                    "tracked event catch-up failed after SSE resync; reconnecting"
+                                                );
+                                                self.set_sse_live(generation, &target_url, false);
+                                                break;
+                                            }
+                                            if self.current_generation() != generation {
+                                                retry_secs = 2;
+                                                continue 'outer;
+                                            }
+                                            continue;
                                         }
                                         self.handle_sse_frame(&ev.event, &ev.data);
                                     }
