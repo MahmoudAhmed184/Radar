@@ -1025,8 +1025,8 @@ fn apply_quota_update(
                  total_bids_count = COALESCE(?4, total_bids_count),
                  waiting_bids_count = COALESCE(?5, waiting_bids_count),
                  max_bids_limit = COALESCE(?6, max_bids_limit),
-                 quota_warning = NULL
-             WHERE platform = ?7",
+                 quota_warning = ?7
+             WHERE platform = ?8",
             params![
                 q.available_bids.map(i64::from),
                 fetched,
@@ -1034,6 +1034,7 @@ fn apply_quota_update(
                 q.total_bids_count.map(i64::from),
                 q.waiting_bids_count.map(i64::from),
                 q.max_bids_limit.map(i64::from),
+                trim_non_empty(quota_warning),
                 platform_str,
             ],
         )?;

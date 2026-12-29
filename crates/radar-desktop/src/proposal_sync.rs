@@ -5,8 +5,10 @@ use radar_core::{
     AuthFetchStatus, IngestResult, Platform, ProposalStatus, ProposalSyncAuthStatus,
     ProposalSyncOutcome, ProposalSyncPayload, ProposalSyncState, SyncedProposal,
     clamp_proposal_auto_sync_interval_mins, parse_kafiil_my_bids_page,
-    parse_khamsat_logged_in_username, parse_khamsat_request_my_proposal, parse_mostaql_bids_page,
-    parse_mostaql_homepage_quota, parse_nafezly_dashboard_offer_counts, parse_nafezly_offers_page,
+    parse_khamsat_logged_in_username, parse_khamsat_notification_request_urls,
+    parse_khamsat_request_my_proposal, parse_mostaql_bids_page, parse_mostaql_homepage_quota,
+    parse_nafezly_dashboard_active_service_deals, parse_nafezly_dashboard_offer_counts,
+    parse_nafezly_deals_page, parse_nafezly_offers_page,
 };
 use radar_storage::{DesktopStore, JobListFilter};
 use std::collections::HashSet;
@@ -155,7 +157,7 @@ fn classify_auth_fetch_error(platform: Platform, res: AuthFetchDispatchResult) -
     }
 }
 
-async fn fetch_ok_body(
+pub(crate) async fn fetch_ok_body(
     port: &dyn AuthFetchPort,
     req_id: &str,
     platform: Platform,
@@ -284,6 +286,61 @@ pub async fn sync_mostaql_proposals(
                 quota_warning = Some(format!("Quota refresh failed: {reason}"));
             }
         }
+
+        // Fall back directly to `/dashboard/bids?status=processing` when homepage HTML omits active counts (`#90`).
+        if quota
+            .as_ref()
+            .and_then(|q| q.active_projects_count)
+            .is_none()
+        {
+            let proc_req_id = format!("mostaql-active-{ts}");
+            let proc_url = "https://mostaql.com/dashboard/bids?status=processing";
+            match fetch_ok_body(port, &proc_req_id, Platform::Mostaql, proc_url).await {
+                Ok(proc_body) => match parse_mostaql_bids_page(&proc_body) {
+                    Ok(parsed_proc) => {
+                        let active_opt = parsed_proc.total_count.or_else(|| {
+                            (parsed_proc.has_next_page_hint != Some(true))
+                                .then_some(parsed_proc.raw_collection_len as u32)
+                        });
+                        if let Some(active_count) = active_opt {
+                            if let Some(ref mut q) = quota {
+                                q.active_projects_count = Some(active_count);
+                            } else {
+                                quota = Some(radar_core::PlatformQuota {
+                                    available_bids: None,
+                                    fetched_at: now,
+                                    active_projects_count: Some(active_count),
+                                    total_bids_count: None,
+                                    waiting_bids_count: None,
+                                    max_bids_limit: None,
+                                });
+                            }
+                        } else {
+                            let warn =
+                                "Active projects list spans multiple pages without a total count.";
+                            quota_warning = Some(match quota_warning {
+                                Some(prev) => format!("{prev} {warn}"),
+                                None => warn.to_string(),
+                            });
+                        }
+                    }
+                    Err(err) => {
+                        let warn = format!("Active projects parse failed: {err}");
+                        quota_warning = Some(match quota_warning {
+                            Some(prev) => format!("{prev} {warn}"),
+                            None => warn,
+                        });
+                    }
+                },
+                Err((_, reason)) => {
+                    let warn = format!("Active projects check failed: {reason}");
+                    quota_warning = Some(match quota_warning {
+                        Some(prev) => format!("{prev} {warn}"),
+                        None => warn,
+                    });
+                }
+            }
+        }
     }
 
     finalize_sync(
@@ -330,6 +387,7 @@ pub async fn sync_nafezly_proposals(
     .await
     {
         Ok(dash_html) => {
+            let service_deals_pending = parse_nafezly_dashboard_active_service_deals(&dash_html);
             if let Some(counts) = parse_nafezly_dashboard_offer_counts(&dash_html) {
                 any_page_succeeded = true;
                 quota = Some(radar_core::PlatformQuota {
@@ -340,6 +398,13 @@ pub async fn sync_nafezly_proposals(
                     waiting_bids_count: None,
                     max_bids_limit: None,
                 });
+                if let Some(pending_svc) = service_deals_pending
+                    && pending_svc > 0
+                {
+                    parse_warnings.push(format!(
+                        "Nafezly dashboard reports {pending_svc} active service sale deal(s) (tracked separately from project offers)."
+                    ));
+                }
                 buckets_to_fetch = [
                     ("waiting", ProposalStatus::Pending, counts.waiting),
                     ("underway", ProposalStatus::InProgress, counts.underway),
@@ -408,6 +473,89 @@ pub async fn sync_nafezly_proposals(
 
             if page_empty || !has_next {
                 break;
+            }
+        }
+    }
+
+    // Cross-check `/deals/list?self=2&type=all` for freelancer-side active/completed/cancelled deals.
+    // Note: `/my/projects/all` was verified buyer-only (`fixtures/nafezly/my_projects_all.html`) and is intentionally skipped.
+    if matches!(
+        outcome,
+        ProposalSyncOutcome::Full | ProposalSyncOutcome::Partial { .. }
+    ) {
+        let deals_req_id = format!("nafezly-deals-{ts}");
+        match fetch_ok_body(
+            port,
+            &deals_req_id,
+            Platform::Nafezly,
+            "https://nafezly.com/deals/list?self=2&type=all",
+        )
+        .await
+        {
+            Ok(deals_html) => match parse_nafezly_deals_page(&deals_html) {
+                Ok(deals_page) => {
+                    parse_warnings.extend(deals_page.warnings);
+                    for deal in deals_page.proposals {
+                        if let Some(existing) = collected.iter_mut().find(|p| {
+                            (deal.external_job_id.is_some()
+                                && p.external_job_id == deal.external_job_id)
+                                || (deal.external_bid_id.is_some()
+                                    && p.external_bid_id == deal.external_bid_id)
+                        }) {
+                            let upgrade_status = matches!(
+                                existing.status,
+                                ProposalStatus::Unknown | ProposalStatus::Pending
+                            ) && matches!(
+                                deal.status,
+                                ProposalStatus::InProgress
+                                    | ProposalStatus::Completed
+                                    | ProposalStatus::Cancelled
+                            );
+                            if upgrade_status {
+                                existing.status = deal.status;
+                                if deal.raw_status.is_some() {
+                                    existing.raw_status = deal.raw_status;
+                                }
+                            }
+                            if existing.bid_amount.is_none() {
+                                existing.bid_amount = deal.bid_amount;
+                                existing.currency = deal.currency;
+                            }
+                            if existing.duration_days.is_none() {
+                                existing.duration_days = deal.duration_days;
+                            }
+                            if existing.submitted_at.is_none() {
+                                existing.submitted_at = deal.submitted_at;
+                            }
+                        } else {
+                            collected.push(deal);
+                        }
+                    }
+                    if deals_page.active_deals_count > 0 {
+                        if let Some(ref mut q) = quota {
+                            let prev = q.active_projects_count.unwrap_or(0);
+                            q.active_projects_count = Some(prev.max(deals_page.active_deals_count));
+                        } else {
+                            quota = Some(radar_core::PlatformQuota {
+                                available_bids: None,
+                                fetched_at: now,
+                                active_projects_count: Some(deals_page.active_deals_count),
+                                total_bids_count: None,
+                                waiting_bids_count: None,
+                                max_bids_limit: None,
+                            });
+                        }
+                    }
+                }
+                Err(err) => {
+                    parse_warnings.push(format!("Nafezly deals parse warning: {err}"));
+                }
+            },
+            Err((true, reason)) => {
+                outcome = ProposalSyncOutcome::AuthExpired { reason };
+            }
+            Err((false, reason)) => {
+                parse_warnings.push(format!("Nafezly deals cross-check skipped: {reason}"));
             }
         }
     }
@@ -497,7 +645,10 @@ pub async fn sync_kafiil_proposals(
     )
 }
 
-fn collect_khamsat_candidate_urls(store: &DesktopStore) -> Vec<String> {
+fn collect_khamsat_candidate_urls(
+    store: &DesktopStore,
+    notification_urls: &[String],
+) -> Vec<String> {
     let mut urls = Vec::new();
     let mut seen = HashSet::new();
     let mut push_url = |raw: &str| {
@@ -529,7 +680,12 @@ fn collect_khamsat_candidate_urls(store: &DesktopStore) -> Vec<String> {
         }
     }
 
-    // 2. Existing non-closed Khamsat proposals to refresh status/body.
+    // 2. Notification-discovered request links (best-effort off-Radar proposal discovery, #90).
+    for url in notification_urls {
+        push_url(url);
+    }
+
+    // 3. Existing non-closed Khamsat proposals to refresh status/body.
     if let Ok(props) = store.list_proposals(true) {
         for p in props {
             if p.platform == Platform::Khamsat
@@ -616,10 +772,39 @@ pub async fn sync_khamsat_proposals(
         );
     };
 
-    let candidates = collect_khamsat_candidate_urls(store);
+    let mut parse_warnings: Vec<String> = Vec::new();
+    let mut notification_urls: Vec<String> = Vec::new();
+    let notif_req_id = format!("khamsat-notifs-{ts}");
+    match fetch_ok_body(
+        port,
+        &notif_req_id,
+        Platform::Khamsat,
+        "https://khamsat.com/notifications",
+    )
+    .await
+    {
+        Ok(notif_html) => {
+            notification_urls = parse_khamsat_notification_request_urls(&notif_html);
+        }
+        Err((true, reason)) => {
+            return finalize_sync(
+                store,
+                Platform::Khamsat,
+                Vec::new(),
+                None,
+                ProposalSyncOutcome::AuthExpired { reason },
+                None,
+                Vec::new(),
+            );
+        }
+        Err((false, reason)) => {
+            parse_warnings.push(format!("Khamsat notifications check skipped: {reason}"));
+        }
+    }
+
+    let candidates = collect_khamsat_candidate_urls(store, &notification_urls);
     let mut collected = Vec::new();
     let mut outcome = ProposalSyncOutcome::Full;
-    let mut parse_warnings: Vec<String> = Vec::new();
 
     for (idx, url) in candidates.iter().enumerate() {
         let c_req_id = format!("khamsat-req-{ts}-{idx}");
