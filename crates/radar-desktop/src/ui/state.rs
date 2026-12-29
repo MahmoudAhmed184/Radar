@@ -35,23 +35,23 @@ use radar_core::{
     DEFAULT_PROPOSAL_POST_PREFILL_DELAY_SECS, DEFAULT_SHORT_TEMPLATE_BODY,
     DEFAULT_SHORT_TEMPLATE_NAME, DEFAULT_SYSTEM_PROMPT_NAME, DEFAULT_SYSTEM_PROMPT_TEXT,
     DEFAULT_TEMPLATE_BODY, DEFAULT_TEMPLATE_NAME, DEFAULT_TRACKED_EVENT_RETENTION_DAYS,
-    DEFAULT_UI_ZOOM, DefaultTemplate, DesktopJob, DetailFetchStatus, DraftStatus, DryRunReport,
-    ExecutionMode, FilterProfile, FreelancerProfile, GEMINI_DEFAULT_MAX_OUTPUT_TOKENS,
-    HealthStatus, HistoryAutoPruneSchedule, HttpTransport, JobCategory, JobOfferEstimate,
-    JobSource, KeywordMode, LocalScraperEntry, MOLI_INSTALL_CMD_UNIX, MOLI_INSTALL_CMD_WINDOWS,
-    MonitoringMode, NotificationClickAction, NotificationPreferences, NotificationState, Platform,
-    PlatformHealth, PrefillPricingConfig, ProjectType, ProjectTypeFilter, PromptTemplate,
-    ProposalDraft, ProposalOrigin, ProposalOutcome, ProposalRecord, ProposalStatus,
-    ProposalSyncAuthStatus, ProposalSyncState, ProxyConfig, ProxyCredentials, ProxyMode,
-    QuietHoursConfig, RestoreResult, ScoreTier, ScrapedJob, ServerConfig, ServerHealthSnapshot,
-    SettingsExport, SettingsImportMode, SettingsImportPreview, SystemPrompt, ThemeMode,
-    TrackedCheckResponse, TrackedEvent, TrackedJob, TrackedSnapshot, TrackingState,
-    check_tracking_manual_cooldown, clamp_moli_timeouts, clamp_ui_zoom, dry_run_profile,
-    evaluate_compiled_profiles, is_within_cairo_window, normalize_moli_path,
-    render_sanitized_health_report_json, strip_proxy_credentials, validate_backup_retention_count,
-    validate_cleanup_cutoff_days, validate_hhmm_pair, validate_moli_timeouts,
-    validate_notification_batch_threshold, validate_proxy_url,
-    validate_tracked_event_retention_days, validate_ui_zoom,
+    DEFAULT_UI_ZOOM, DEFAULT_UPDATE_AUTO_CHECK, DefaultTemplate, DesktopJob, DetailFetchStatus,
+    DraftStatus, DryRunReport, ExecutionMode, FilterProfile, FreelancerProfile,
+    GEMINI_DEFAULT_MAX_OUTPUT_TOKENS, HealthStatus, HistoryAutoPruneSchedule, HttpTransport,
+    JobCategory, JobOfferEstimate, JobSource, KeywordMode, LocalScraperEntry,
+    MOLI_INSTALL_CMD_UNIX, MOLI_INSTALL_CMD_WINDOWS, MonitoringMode, NotificationClickAction,
+    NotificationPreferences, NotificationState, Platform, PlatformHealth, PrefillPricingConfig,
+    ProjectType, ProjectTypeFilter, PromptTemplate, ProposalDraft, ProposalOrigin, ProposalOutcome,
+    ProposalRecord, ProposalStatus, ProposalSyncAuthStatus, ProposalSyncState, ProxyConfig,
+    ProxyCredentials, ProxyMode, QuietHoursConfig, RestoreResult, ScoreTier, ScrapedJob,
+    ServerConfig, ServerHealthSnapshot, SettingsExport, SettingsImportMode, SettingsImportPreview,
+    SystemPrompt, ThemeMode, TrackedCheckResponse, TrackedEvent, TrackedJob, TrackedSnapshot,
+    TrackingState, UpdateChannel, check_tracking_manual_cooldown, clamp_moli_timeouts,
+    clamp_ui_zoom, dry_run_profile, evaluate_compiled_profiles, is_within_cairo_window,
+    normalize_moli_path, render_sanitized_health_report_json, strip_proxy_credentials,
+    validate_backup_retention_count, validate_cleanup_cutoff_days, validate_hhmm_pair,
+    validate_moli_timeouts, validate_notification_batch_threshold, validate_proxy_url,
+    validate_tracked_event_retention_days, validate_ui_zoom, validate_update_server_url,
 };
 use radar_storage::{
     AnalyticsQuery, AnalyticsReport, AnalyticsScope, AnalyticsTimeRange, AnalyticsTimezone,
@@ -540,7 +540,7 @@ impl SettingsTab {
                 "sources marketplaces platforms mostaql khamsat nafezly kafiil enabled disabled health status copy health report"
             }
             SettingsTab::Server => {
-                "server monitoring mode remote radar local tailscale endpoint 12h cairo scrape window pause resume local residential ip scrapers"
+                "server monitoring mode remote radar local tailscale endpoint 12h cairo scrape window pause resume local residential ip scrapers updates update version channel release channel stable beta auto-check check for updates release notes restart download update server url"
             }
             SettingsTab::Network => {
                 "network headless browser fallback moli binary path timeout readiness process outbound proxy http https pac socks5 socks direct system custom bypass"
@@ -784,6 +784,7 @@ pub struct AppState {
     pub cmd_palette_open: bool,
     pub cmd_query: TextEdit,
     quit_now_requested: bool,
+    cancel_quit_requested: bool,
     pub reopen_window: Option<Arc<dyn Fn() + Send + Sync>>,
 
     // Filter profile form state
@@ -997,6 +998,17 @@ pub struct AppState {
     pub analytics_timezone: AnalyticsTimezone,
     pub(crate) analytics_range_loaded_from_store: bool,
 
+    // In-app Rune self-updater (#107)
+    pub updater: Option<crate::updater::DesktopUpdater>,
+    pub update_channel: UpdateChannel,
+    pub update_auto_check: bool,
+    pub update_server_url: String,
+    pub update_server_url_input: TextEdit,
+    pub update_server_url_error: Option<String>,
+    pub(crate) synced_update_server_url: String,
+    pub update_status: crate::updater::UpdateUiStatus,
+    pub update_release_notes: Option<(String, String)>,
+
     // Named freelancer personas (#31)
     pub personas: Vec<radar_core::FreelancerPersona>,
     pub persona_editor: Option<PersonaEditorState>,
@@ -1189,6 +1201,7 @@ impl AppState {
             cmd_palette_open: false,
             cmd_query: TextEdit::new(""),
             quit_now_requested: false,
+            cancel_quit_requested: false,
             reopen_window: None,
             profiles: Vec::new(),
             draft,
@@ -1402,6 +1415,15 @@ impl AppState {
             inbox_show_deferred_banner: true,
             analytics_timezone: AnalyticsTimezone::UtcPlus2,
             analytics_range_loaded_from_store: false,
+            updater: None,
+            update_channel: UpdateChannel::Stable,
+            update_auto_check: DEFAULT_UPDATE_AUTO_CHECK,
+            update_server_url: String::new(),
+            update_server_url_input: TextEdit::new(""),
+            update_server_url_error: None,
+            synced_update_server_url: String::new(),
+            update_status: crate::updater::UpdateUiStatus::Idle,
+            update_release_notes: None,
             personas: Vec::new(),
             persona_editor: None,
             default_templates: Vec::new(),
@@ -2422,6 +2444,15 @@ impl AppState {
                 self.tracked_event_retention_input = TextEdit::new(&ret_str);
                 self.synced_tracked_event_retention = ret_str;
             }
+            self.update_channel = sync.update_channel;
+            self.update_auto_check = sync.update_auto_check;
+            if sync.update_server_url != self.synced_update_server_url
+                && self.update_server_url_input.text == self.synced_update_server_url
+            {
+                self.update_server_url_input = TextEdit::new(&sync.update_server_url);
+                self.synced_update_server_url = sync.update_server_url.clone();
+            }
+            self.update_server_url = sync.update_server_url;
         }
         if load_config {
             if let Ok(quiet) = engine.store.get_quiet_hours() {
@@ -2744,7 +2775,14 @@ impl AppState {
 
     /// Dismisses only the Unsaved changes dialog and leaves the editor untouched (`Stay` / `Esc`).
     pub fn cancel_unsaved_dialog(&mut self) {
-        self.unsaved_dialog = None;
+        if let Some(dialog) = self.unsaved_dialog.take()
+            && dialog.pending == PendingAction::QuitApp
+        {
+            self.cancel_quit_requested = true;
+            if let Some(ref mut upd) = self.updater {
+                upd.cancel_pending_quit();
+            }
+        }
     }
 
     /// Reverts the guarded editor to its saved snapshot and runs the interrupted action (`Discard`).
@@ -2906,6 +2944,147 @@ impl AppState {
 
     pub fn take_quit_now_request(&mut self) -> bool {
         std::mem::take(&mut self.quit_now_requested)
+    }
+
+    pub fn take_cancel_quit_request(&mut self) -> bool {
+        std::mem::take(&mut self.cancel_quit_requested)
+    }
+
+    /// Switches the persisted release channel and notifies the live off-UI updater service (#107).
+    pub fn set_update_channel(&mut self, channel: UpdateChannel) {
+        if self.update_channel == channel {
+            return;
+        }
+        if let Some(engine) = &self.engine
+            && let Err(err) = engine.store.set_update_channel(channel)
+        {
+            self.push_toast(format!("Failed to save update channel: {err}"), None);
+            return;
+        }
+        self.update_channel = channel;
+        if let Some(ref mut upd) = self.updater {
+            upd.switch_channel(channel);
+            self.update_status = upd.status().clone();
+            self.update_release_notes = upd
+                .release_notes()
+                .map(|(v, n)| (v.to_owned(), n.to_owned()));
+        }
+        self.push_toast(
+            format!("Update channel set to {}", channel.display_name()),
+            None,
+        );
+    }
+
+    /// Toggles automatic background update checks and syncs the live `UpdaterService` (#107).
+    pub fn toggle_update_auto_check(&mut self) {
+        let next = !self.update_auto_check;
+        if let Some(engine) = &self.engine
+            && let Err(err) = engine.store.set_update_auto_check(next)
+        {
+            self.push_toast(format!("Failed to save update setting: {err}"), None);
+            return;
+        }
+        self.update_auto_check = next;
+        if let Some(ref mut upd) = self.updater {
+            upd.set_auto_check(next);
+        }
+        self.push_toast(
+            if next {
+                "Automatic update checks enabled"
+            } else {
+                "Automatic update checks disabled"
+            },
+            None,
+        );
+    }
+
+    /// Validates, persists, and applies the optional custom update server URL override (#107).
+    pub fn save_update_server_url(&mut self) {
+        let raw = self.update_server_url_input.text.clone();
+        let normalized = match validate_update_server_url(&raw) {
+            Ok(v) => v,
+            Err(err) => {
+                self.update_server_url_error = Some(err.clone());
+                self.push_toast(err, None);
+                return;
+            }
+        };
+        if let Some(engine) = &self.engine
+            && let Err(err) = engine.store.set_update_server_url(&normalized)
+        {
+            let msg = err.to_string();
+            self.update_server_url_error = Some(msg.clone());
+            self.push_toast(format!("Failed to save update server URL: {msg}"), None);
+            return;
+        }
+        self.update_server_url_error = None;
+        self.update_server_url = normalized.clone();
+        self.synced_update_server_url = normalized.clone();
+        self.update_server_url_input = TextEdit::new(&normalized);
+        if let Some(ref mut upd) = self.updater {
+            upd.set_custom_server_url(normalized.clone());
+        }
+        self.push_toast(
+            if normalized.is_empty() {
+                "Cleared custom update server URL (using default feed)"
+            } else {
+                "Saved custom update server URL"
+            },
+            None,
+        );
+    }
+
+    /// Clears the custom update server URL override so Radar reverts to the default feed (#107).
+    pub fn clear_update_server_url(&mut self) {
+        self.update_server_url_input = TextEdit::new("");
+        self.save_update_server_url();
+    }
+
+    /// Triggers a manual off-UI update check (#107).
+    pub fn check_for_updates(&mut self) {
+        if let Some(ref mut upd) = self.updater {
+            upd.check_now();
+            self.update_status = upd.status().clone();
+        } else {
+            self.update_status = crate::updater::UpdateUiStatus::Checking;
+            self.push_toast(
+                "Update checks are disabled in headless or test sessions",
+                None,
+            );
+        }
+    }
+
+    /// Installs a verified ready update (driving `QuitReason::Update` consent and atomic swap)
+    /// or opens the verified external download URL when in-place swap is unavailable (#107).
+    pub fn install_ready_update(&mut self) {
+        if let Some(ref mut upd) = self.updater {
+            upd.install_now();
+            self.update_status = upd.status().clone();
+            return;
+        }
+        if let crate::updater::UpdateUiStatus::DownloadRequired {
+            url: Some(ref u), ..
+        } = self.update_status
+            && let Err(err) = self.url_launcher.open_url(u)
+        {
+            self.push_toast(format!("Could not open download URL: {err}"), None);
+        }
+    }
+
+    /// Polls the live off-UI `DesktopUpdater` and mirrors status/release notes onto `AppState`.
+    pub fn poll_updater(&mut self) -> crate::updater::UpdaterPollOutcome {
+        let Some(ref mut upd) = self.updater else {
+            return crate::updater::UpdaterPollOutcome::default();
+        };
+        let outcome = upd.poll();
+        self.update_status = upd.status().clone();
+        self.update_release_notes = upd
+            .release_notes()
+            .map(|(v, n)| (v.to_owned(), n.to_owned()));
+        if let Some(ref err) = outcome.toast_error {
+            self.push_toast(err.clone(), None);
+        }
+        outcome
     }
 
     /// Updates an already-loaded job in place without reordering the list or raising the

@@ -6,17 +6,18 @@ use crate::ui::theme::{
     danger_color, health_dot_color, pill_kit, platform_status_indicator, platform_tile, status_dot,
     success_color, theme_mode_to_color_scheme, warning_color,
 };
+use crate::updater::{CURRENT_APP_VERSION, UpdateUiStatus, format_update_bytes};
 use radar_core::{
     AnalyticsTimeRange, AnalyticsTimezone, BackupCadence, BrowserFallbackStatus,
     HISTORY_CLEANUP_PRESETS, HealthStatus, HistoryAutoPruneSchedule, MOLI_INSTALL_CMD_WINDOWS,
     MonitoringMode, NotificationClickAction, Platform, PlatformHealth, ProxyMode,
-    SettingsImportMode, ThemeMode, UI_ZOOM_PRESETS, is_within_cairo_window,
+    SettingsImportMode, ThemeMode, UI_ZOOM_PRESETS, UpdateChannel, is_within_cairo_window,
 };
 use rune::{El, ScrollSpec, TextEdit, Tx, col, el, icon, row, spacer, text};
 use rune_kit::{
     Badge, BadgeVariant, Button, ButtonVariant, ControlSize, Dialog, Divider, IconButton,
-    IconButtonVariant, Keybind, Kit, ScrollBar, SegmentedControl, Select, SelectAppearance,
-    SelectOption, Switch, TextInput,
+    IconButtonVariant, Keybind, Kit, Progress, ScrollBar, SegmentedControl, Select,
+    SelectAppearance, SelectOption, Switch, TextInput,
 };
 use rune_theme_opencode::icons as ic;
 
@@ -1020,7 +1021,302 @@ fn server_pane(s: &AppState, k: &Kit) -> El {
             stack = stack.child(local_mode_section(s, k).key("local-mode-section"));
         }
     }
-    stack
+    stack.child(updates_section(s, k).key("updates-section"))
+}
+
+fn updates_section(s: &AppState, k: &Kit) -> El {
+    let channel_pill_k = pill_kit(k, 28.0, 12.0);
+    let busy = s.update_status.is_busy();
+    let disabled_updates = matches!(s.update_status, UpdateUiStatus::Disabled { .. });
+
+    let status_summary = s.update_status.summary_line(CURRENT_APP_VERSION);
+    let status_color = match &s.update_status {
+        UpdateUiStatus::Ready { .. } | UpdateUiStatus::UpToDate => success_color(k),
+        UpdateUiStatus::Error { .. } => danger_color(k),
+        UpdateUiStatus::Downloading { .. }
+        | UpdateUiStatus::DownloadRequired { .. }
+        | UpdateUiStatus::AwaitingQuit { .. }
+        | UpdateUiStatus::Installing { .. } => warning_color(k),
+        _ => k.c.text_faint,
+    };
+
+    let check_label = if matches!(s.update_status, UpdateUiStatus::Checking) {
+        "Checking…"
+    } else {
+        "Check for updates"
+    };
+    let mut action_btns = row().gap(8.0).center_y().child(
+        Button::new(check_label)
+            .icon(&ic::REFRESH)
+            .variant(ButtonVariant::Neutral)
+            .control_size(ControlSize::Regular)
+            .disabled(busy || disabled_updates)
+            .on_press(|st: &mut AppState| st.check_for_updates())
+            .build(k)
+            .key("updates-check-btn"),
+    );
+
+    match &s.update_status {
+        UpdateUiStatus::Ready { .. } => {
+            action_btns = action_btns.child(
+                Button::new("Restart to update")
+                    .variant(ButtonVariant::Contrast)
+                    .control_size(ControlSize::Regular)
+                    .on_press(|st: &mut AppState| st.install_ready_update())
+                    .build(k)
+                    .key("updates-restart-btn"),
+            );
+        }
+        UpdateUiStatus::DownloadRequired { .. } => {
+            action_btns = action_btns.child(
+                Button::new("Download update")
+                    .variant(ButtonVariant::Contrast)
+                    .control_size(ControlSize::Regular)
+                    .on_press(|st: &mut AppState| st.install_ready_update())
+                    .build(k)
+                    .key("updates-download-btn"),
+            );
+        }
+        _ => {}
+    }
+
+    let status_row = row()
+        .key("updates-status-row")
+        .w_full()
+        .min_w(0.0)
+        .px(16.0)
+        .py(14.0)
+        .gap(16.0)
+        .center_y()
+        .child(
+            col()
+                .gap(3.0)
+                .grow(1.0)
+                .min_w(0.0)
+                .child(
+                    row()
+                        .gap(8.0)
+                        .center_y()
+                        .child(
+                            text("Application version")
+                                .font(k.ty.ui_medium)
+                                .color(k.c.text_base),
+                        )
+                        .child(
+                            Badge::new(format!("v{CURRENT_APP_VERSION}"))
+                                .variant(BadgeVariant::Subtle)
+                                .mono()
+                                .build(k)
+                                .key("updates-current-version-badge"),
+                        ),
+                )
+                .child(
+                    text(status_summary)
+                        .font(k.ty.small)
+                        .color(status_color)
+                        .wrap()
+                        .key("updates-status-text"),
+                ),
+        )
+        .child(action_btns);
+
+    let mut card_rows: Vec<El> = vec![status_row];
+
+    if let UpdateUiStatus::Downloading {
+        version,
+        downloaded,
+        total,
+        step,
+    } = &s.update_status
+    {
+        let fraction = (*total > 0).then(|| (*downloaded as f32 / *total as f32).clamp(0.0, 1.0));
+        let value_text = if *total > 0 {
+            format!(
+                "{} / {}",
+                format_update_bytes(*downloaded),
+                format_update_bytes(*total)
+            )
+        } else {
+            step.to_string()
+        };
+        let step_label = match *step {
+            "patching" => format!("Applying binary delta for v{version}"),
+            "unpacking" => format!("Unpacking v{version}"),
+            "verifying" => format!("Verifying v{version}"),
+            _ => format!("Downloading v{version}"),
+        };
+        let bar = Progress::new(fraction)
+            .label(step_label)
+            .show_value()
+            .value_text(value_text)
+            .height(6.0)
+            .build(k)
+            .key("updates-progress-bar");
+        card_rows.push(
+            col()
+                .key("updates-progress-row")
+                .w_full()
+                .min_w(0.0)
+                .px(16.0)
+                .py(12.0)
+                .child(bar),
+        );
+    }
+
+    if let Some((ref ver, ref notes)) = s.update_release_notes {
+        let preview_box = col()
+            .key("updates-release-notes")
+            .w_full()
+            .min_w(0.0)
+            .px(12.0)
+            .py(10.0)
+            .gap(6.0)
+            .radius(k.radius.md)
+            .fill(k.c.layer_02)
+            .border(0.5, k.c.border_muted)
+            .child(
+                text(format!("Release notes · v{ver}"))
+                    .font(k.ty.small_medium)
+                    .color(k.c.text_base),
+            )
+            .child(
+                text(notes.clone())
+                    .font(k.ty.small)
+                    .color(k.c.text_muted)
+                    .w_full()
+                    .min_w(0.0)
+                    .wrap(),
+            );
+        card_rows.push(
+            col()
+                .key("updates-release-notes-row")
+                .w_full()
+                .min_w(0.0)
+                .px(16.0)
+                .py(12.0)
+                .child(preview_box),
+        );
+    }
+
+    let channel_seg = SegmentedControl::new(&["Stable", "Beta"], Some(s.update_channel.index()))
+        .key("updates-channel-seg")
+        .label("Release channel")
+        .segment_key(0, "updates-channel-stable")
+        .segment_key(1, "updates-channel-beta")
+        .fit()
+        .on_pick(|st: &mut AppState, i: usize, _: &mut Tx| {
+            st.set_update_channel(UpdateChannel::from_index(i));
+        })
+        .build(channel_pill_k);
+
+    card_rows.push(
+        setting_row(
+            "Release channel",
+            Some("Stable tracks vetted releases; Beta receives pre-release builds early"),
+            channel_seg,
+            k,
+        )
+        .key("updates-row-channel"),
+    );
+
+    let autocheck_switch = Switch::new(s.update_auto_check)
+        .key("updates-autocheck-toggle")
+        .label("Automatically check for updates")
+        .hide_label()
+        .on_toggle(|st: &mut AppState| st.toggle_update_auto_check())
+        .build(k);
+
+    card_rows.push(
+        setting_row(
+            "Automatic update checks",
+            Some(
+                "Check in the background off the UI thread and verify Ed25519 signatures before staging",
+            ),
+            autocheck_switch,
+            k,
+        )
+        .key("updates-row-autocheck"),
+    );
+
+    let url_desc = s.update_server_url_error.as_deref().unwrap_or(
+        "Optional https:// update server URL override. Leave blank to use the default service and GitHub Releases fallback. Excluded from Settings Export.",
+    );
+    let mut url_controls = row()
+        .w_full()
+        .min_w(0.0)
+        .gap(6.0)
+        .center_y()
+        .flex_wrap()
+        .child(
+            TextInput::new(&s.update_server_url_input)
+                .label("Custom update server URL")
+                .placeholder("https://updates.radar.dev")
+                .width(Some(240.0))
+                .invalid(s.update_server_url_error.is_some())
+                .on_edit(|st: &mut AppState| &mut st.update_server_url_input)
+                .on_change(|st: &mut AppState, _| st.update_server_url_error = None)
+                .on_submit(|st: &mut AppState, _| st.save_update_server_url())
+                .build(k)
+                .key("updates-server-url-input"),
+        )
+        .child(
+            Button::new("Save")
+                .variant(ButtonVariant::Neutral)
+                .control_size(ControlSize::Regular)
+                .on_press(|st: &mut AppState| st.save_update_server_url())
+                .build(k)
+                .key("updates-server-url-save-btn"),
+        );
+    if !s.update_server_url.is_empty() || !s.update_server_url_input.text.trim().is_empty() {
+        url_controls = url_controls.child(
+            Button::new("Clear")
+                .variant(ButtonVariant::Neutral)
+                .control_size(ControlSize::Regular)
+                .on_press(|st: &mut AppState| st.clear_update_server_url())
+                .build(k)
+                .key("updates-server-url-clear-btn"),
+        );
+    }
+
+    card_rows.push(
+        col()
+            .key("updates-row-server-url")
+            .w_full()
+            .min_w(0.0)
+            .px(16.0)
+            .py(14.0)
+            .gap(10.0)
+            .child(
+                col()
+                    .gap(2.0)
+                    .w_full()
+                    .min_w(0.0)
+                    .child(
+                        text("Custom update server URL")
+                            .font(k.ty.ui_medium)
+                            .color(k.c.text_base),
+                    )
+                    .child(
+                        text(url_desc)
+                            .font(k.ty.small)
+                            .color(if s.update_server_url_error.is_some() {
+                                danger_color(k)
+                            } else {
+                                k.c.text_faint
+                            })
+                            .wrap(),
+                    ),
+            )
+            .child(url_controls),
+    );
+
+    col()
+        .w_full()
+        .min_w(0.0)
+        .gap(8.0)
+        .pt(8.0)
+        .child(section_header("Updates", None, k).key("updates-section-header"))
+        .child(group_card(k, card_rows).key("updates-card"))
 }
 
 fn network_pane(s: &AppState, k: &Kit) -> El {

@@ -17,6 +17,7 @@ rune.workspace = true
 rune-kit = { workspace = true, features = ["chart", "table"] }
 rune-theme-opencode.workspace = true
 rune-notify.workspace = true
+rune-update.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sysinfo.workspace = true
@@ -38,11 +39,13 @@ open.workspace = true
 rune = { workspace = true, features = ["metal-backend", "macos-standard-menus"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
+rune-update = { workspace = true, features = ["authenticode", "win-install"] }
 winreg.workspace = true
 
 [dev-dependencies]
 axum.workspace = true
 radar-server.workspace = true
+rune-update = { workspace = true, features = ["ed25519-sign", "manifest-sign", "packaging", "test-hooks"] }
 rusqlite.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "net"] }

@@ -47,10 +47,20 @@ fn on_quit_request(s: &mut AppState, reason: QuitReason, _: &mut Tx) -> QuitResp
     s.handle_quit_request(reason)
 }
 
+fn default_data_dir() -> Option<PathBuf> {
+    ProjectDirs::from("dev", "radar", "Radar").map(|d| d.data_local_dir().to_path_buf())
+}
+
 fn default_db_path() -> PathBuf {
-    ProjectDirs::from("dev", "radar", "Radar")
-        .map(|d| d.data_local_dir().join("desktop.db"))
+    default_data_dir()
+        .map(|d| d.join("desktop.db"))
         .unwrap_or_else(|| PathBuf::from("desktop.db"))
+}
+
+fn default_updates_dir() -> PathBuf {
+    default_data_dir()
+        .map(|d| d.join("updates"))
+        .unwrap_or_else(|| PathBuf::from("updates"))
 }
 
 struct StartupDeps {
@@ -177,19 +187,103 @@ fn attach_runtime_to_state(app_state: &mut AppState, prep: &PreparedRuntime, dep
     app_state.refresh_proxy_status();
 }
 
+#[allow(clippy::too_many_arguments)]
 fn start_background_services(
     prep: &PreparedRuntime,
     handle: &rune::AppHandle<AppState>,
     deps: &StartupDeps,
     tray_slot: &Arc<Mutex<Option<Tray>>>,
     shutdown_rx: &watch::Receiver<bool>,
+    pending_update_handoff: &Arc<Mutex<Option<radar_desktop::PendingUpdateHandoff>>>,
+    live_store_slot: &Arc<Mutex<Option<DesktopStore>>>,
+    headless: bool,
 ) {
+    *live_store_slot.lock().expect("live store slot mutex") = Some(prep.engine.store.clone());
+
     let ui_handle = handle.clone();
     prep.engine.set_ui_wake(Arc::new(move || {
         ui_handle.update(|s: &mut AppState, _: &mut Tx| {
             s.on_engine_wake();
         });
     }));
+
+    let sync_for_updater = prep.engine.store.get_sync_state().ok();
+    let upd_channel = sync_for_updater
+        .as_ref()
+        .map(|s| s.update_channel)
+        .unwrap_or_default();
+    let upd_auto_check = sync_for_updater
+        .as_ref()
+        .map(|s| s.update_auto_check)
+        .unwrap_or(radar_core::DEFAULT_UPDATE_AUTO_CHECK);
+    let upd_server_url = sync_for_updater
+        .as_ref()
+        .map(|s| s.update_server_url.clone())
+        .unwrap_or_default();
+
+    let quit_handle = handle.clone();
+    let quit_requester: rune_update::service::QuitRequester = Arc::new(move |_attempt, reply| {
+        let reply_slot = Arc::new(Mutex::new(Some(reply)));
+        let wake_after = quit_handle.clone();
+        quit_handle.request_quit_then(QuitReason::Update, move |approved| {
+            let decision = radar_desktop::quit_decision_from_approved(approved);
+            if let Some(cb) = reply_slot.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                cb(decision);
+            }
+            wake_after.update(|s: &mut AppState, tx: &mut Tx| {
+                let upd = s.poll_updater();
+                if upd.cancel_quit {
+                    tx.cancel_quit();
+                }
+                if upd.handoff_quit {
+                    if upd.relaunch {
+                        tx.relaunch();
+                    } else {
+                        tx.quit();
+                    }
+                }
+                tx.request_poll();
+            });
+        });
+    });
+
+    let wake_handle = handle.clone();
+    let upd_waker: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+        wake_handle.update(|s: &mut AppState, tx: &mut Tx| {
+            let upd = s.poll_updater();
+            if upd.cancel_quit {
+                tx.cancel_quit();
+            }
+            if upd.handoff_quit {
+                if upd.relaunch {
+                    tx.relaunch();
+                } else {
+                    tx.quit();
+                }
+            }
+            tx.request_poll();
+        });
+    });
+
+    if let Some(updater) = radar_desktop::DesktopUpdater::start_live(
+        headless,
+        upd_channel,
+        upd_auto_check,
+        upd_server_url,
+        default_updates_dir(),
+        Arc::clone(pending_update_handoff),
+        quit_requester,
+        upd_waker,
+    ) {
+        let mut updater_slot = Some(updater);
+        handle.update(move |s: &mut AppState, tx: &mut Tx| {
+            if let Some(upd) = updater_slot.take() {
+                s.updater = Some(upd);
+                let _ = s.poll_updater();
+                tx.request_poll();
+            }
+        });
+    }
 
     if prep.bridge_enabled {
         let bs = prep.bridge_server.clone();
@@ -520,6 +614,10 @@ fn apply_app_icon() {
 }
 
 fn main() {
+    // Handle `--version`, `--stage-warm`, and `--apply-update` supervisor handoffs BEFORE
+    // opening `DesktopStore` or acquiring `single_instance` (#107).
+    radar_desktop::run_early_cli_and_apply_handoff(default_data_dir);
+
     let headless = rune::is_headless();
     let args: Vec<String> = std::env::args().collect();
     let cli_start_minimized = args.iter().any(|a| a == "--minimized");
@@ -551,6 +649,9 @@ fn main() {
     let mut startup_deps_opt: Option<Arc<StartupDeps>> = None;
     let mut prepared_opt: Option<Arc<PreparedRuntime>> = None;
     let tray_slot: Arc<Mutex<Option<Tray>>> = Arc::new(Mutex::new(None));
+    let pending_update_handoff: Arc<Mutex<Option<radar_desktop::PendingUpdateHandoff>>> =
+        Arc::new(Mutex::new(None));
+    let live_store_slot: Arc<Mutex<Option<DesktopStore>>> = Arc::new(Mutex::new(None));
 
     if !headless {
         let rt = tokio::runtime::Builder::new_multi_thread()
@@ -945,6 +1046,59 @@ fn main() {
             ("settings-server-remote-local-ip", |s: &mut AppState| {
                 s.seed_demo_data();
                 s.toggle_local_scraper(radar_core::Platform::Mostaql);
+                s.dismiss_all_toasts();
+                s.open_settings(SettingsTab::Server);
+            }),
+            ("settings-updates-downloading", |s: &mut AppState| {
+                s.seed_demo_data();
+                s.set_monitoring_mode(MonitoringMode::Local);
+                s.update_channel = radar_core::UpdateChannel::Beta;
+                s.update_auto_check = true;
+                s.update_status = radar_desktop::UpdateUiStatus::Downloading {
+                    version: "0.7.0-beta.1".into(),
+                    downloaded: 6_291_456,
+                    total: 10_485_760,
+                    step: "downloading",
+                };
+                s.update_release_notes = Some((
+                    "0.7.0-beta.1".into(),
+                    "• In-app Rune self-updater with Ed25519 signature verification\n• Binary rnpatch-v1 delta updates for fast downloads\n• Automatic GitHub Releases fallback".into(),
+                ));
+                s.dismiss_all_toasts();
+                s.open_settings(SettingsTab::Server);
+            }),
+            ("settings-updates-ready", |s: &mut AppState| {
+                s.seed_demo_data();
+                s.set_monitoring_mode(MonitoringMode::Local);
+                s.update_channel = radar_core::UpdateChannel::Stable;
+                s.update_auto_check = true;
+                s.update_server_url_input = rune::TextEdit::new("https://updates.radar.dev");
+                s.save_update_server_url();
+                s.update_status = radar_desktop::UpdateUiStatus::Ready {
+                    version: "0.7.0".into(),
+                };
+                s.update_release_notes = Some((
+                    "0.7.0".into(),
+                    "• Added signed in-app self-updates via rune-update\n• Atomic binary swap with WAL checkpoint before restart".into(),
+                ));
+                s.dismiss_all_toasts();
+                s.open_settings(SettingsTab::Server);
+            }),
+            ("settings-updates-ready-light", |s: &mut AppState| {
+                s.seed_demo_data();
+                s.theme_mode = ThemeMode::Light;
+                s.set_monitoring_mode(MonitoringMode::Local);
+                s.update_channel = radar_core::UpdateChannel::Stable;
+                s.update_auto_check = true;
+                s.update_server_url_input = rune::TextEdit::new("https://updates.radar.dev");
+                s.save_update_server_url();
+                s.update_status = radar_desktop::UpdateUiStatus::Ready {
+                    version: "0.7.0".into(),
+                };
+                s.update_release_notes = Some((
+                    "0.7.0".into(),
+                    "• Added signed in-app self-updates via rune-update\n• Atomic binary swap with WAL checkpoint before restart".into(),
+                ));
                 s.dismiss_all_toasts();
                 s.open_settings(SettingsTab::Server);
             }),
@@ -1701,7 +1855,16 @@ fn main() {
             startup_deps_opt.as_ref(),
             shutdown_rx_opt.as_ref(),
         ) {
-            start_background_services(prepared, &handle, deps, &tray_slot, shutdown_rx);
+            start_background_services(
+                prepared,
+                &handle,
+                deps,
+                &tray_slot,
+                shutdown_rx,
+                &pending_update_handoff,
+                &live_store_slot,
+                headless,
+            );
         } else if let (Some(deps), Some(shutdown_rx)) =
             (startup_deps_opt.clone(), shutdown_rx_opt.clone())
         {
@@ -1710,6 +1873,8 @@ fn main() {
             let wake_handle = handle.clone();
             let finish_handle = handle.clone();
             let finish_tray = Arc::clone(&tray_slot);
+            let finish_handoff = Arc::clone(&pending_update_handoff);
+            let finish_store = Arc::clone(&live_store_slot);
             let started_once = Arc::new(Mutex::new(false));
             let finish_cb: Arc<dyn Fn(DesktopStore, String) + Send + Sync> =
                 Arc::new(move |store: DesktopStore, summary_msg: String| {
@@ -1727,6 +1892,9 @@ fn main() {
                         &deps,
                         &finish_tray,
                         &shutdown_rx,
+                        &finish_handoff,
+                        &finish_store,
+                        headless,
                     );
                     let deps_ui = Arc::clone(&deps);
                     let prep_ui = Arc::clone(&prepared);
@@ -1761,5 +1929,28 @@ fn main() {
     }
     if let Some(rt) = rt_opt {
         rt.shutdown_timeout(std::time::Duration::from_secs(2));
+    }
+    drop(prepared_opt);
+    if let Some(store) = live_store_slot
+        .lock()
+        .expect("live store slot mutex")
+        .take()
+        && let Err(err) = store.checkpoint_and_close()
+    {
+        tracing::warn!(
+            error = %err,
+            "failed to checkpoint and close DesktopStore during shutdown"
+        );
+    }
+    if let Some(handoff) = pending_update_handoff
+        .lock()
+        .expect("pending update handoff mutex")
+        .take()
+        && let Err(err) = handoff.execute()
+    {
+        tracing::error!(
+            error = %err,
+            "failed to launch --apply-update supervisor handoff"
+        );
     }
 }

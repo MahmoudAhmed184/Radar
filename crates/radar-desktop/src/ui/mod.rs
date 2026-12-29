@@ -243,12 +243,22 @@ pub fn poll(s: &mut AppState, now: f64, tx: &mut Tx) -> bool {
     let storage_drained = s.drain_storage_async_results();
     let proposals_synced = s.drain_proposal_sync_results();
     let scoring_drained = s.drain_scoring_async_results();
+    let updater_outcome = s.poll_updater();
     let toasts_dirty = s.poll_toasts(now, tx);
     let note_dirty = s.poll_note_autosave(now, tx);
     if let Some(mode) = s.take_pending_color_scheme() {
         tx.set_color_scheme(theme::theme_mode_to_color_scheme(mode));
     }
-    if s.take_quit_now_request() {
+    if updater_outcome.cancel_quit || s.take_cancel_quit_request() {
+        tx.cancel_quit();
+    }
+    if updater_outcome.handoff_quit {
+        if updater_outcome.relaunch {
+            tx.relaunch();
+        } else {
+            tx.quit();
+        }
+    } else if s.take_quit_now_request() {
         tx.quit();
     }
     drained
@@ -264,6 +274,7 @@ pub fn poll(s: &mut AppState, now: f64, tx: &mut Tx) -> bool {
         || storage_drained
         || proposals_synced
         || scoring_drained
+        || updater_outcome.changed
         || toasts_dirty
         || note_dirty
 }
