@@ -367,9 +367,7 @@ impl CachedClientProfile {
     }
 }
 
-/// Returns the public client-profile URL for platforms supporting optional lazy client-profile
-/// fetching (`Khamsat` and `Kafiil`). Nafezly never attempts profile fetches; Mostaql metrics are
-/// parsed inline during Stage 2 detail fetch.
+/// Returns the client-profile URL for every platform supporting lazy client-profile fetching.
 pub fn lazy_client_profile_url(platform: Platform, client_id: &str) -> Option<String> {
     let trimmed = client_id.trim();
     if trimmed.is_empty()
@@ -384,14 +382,124 @@ pub fn lazy_client_profile_url(platform: Platform, client_id: &str) -> Option<St
     match platform {
         Platform::Khamsat => Some(format!("https://khamsat.com/user/{trimmed}")),
         Platform::Kafiil => Some(format!("https://kafiil.com/u/{trimmed}")),
-        Platform::Mostaql | Platform::Nafezly => None,
+        Platform::Nafezly => Some(format!("https://nafezly.com/u/{trimmed}")),
+        Platform::Mostaql => Some(format!("https://mostaql.com/u/{trimmed}")),
     }
 }
 
-/// Optional platform hook for parsing public client-profile pages (Khamsat/Kafiil follow-up).
+/// Returns `true` when live verification confirmed `/u/` or `/user/` requires a signed-in
+/// browser session (`auth_fetch`) rather than public HTTP (`#89`).
+pub fn client_profile_requires_auth(platform: Platform) -> bool {
+    matches!(platform, Platform::Mostaql)
+}
+
+/// Returns `true` when `metrics` is missing fields that `platform`'s `/u/` or `/user/` profile
+/// page can supply, avoiding unnecessary fetches (e.g. Mostaql when inline detail is complete).
+pub fn needs_lazy_client_profile_fetch(platform: Platform, metrics: &ClientMetrics) -> bool {
+    let missing_country = metrics
+        .client_country
+        .as_deref()
+        .map(str::trim)
+        .is_none_or(str::is_empty);
+    match platform {
+        Platform::Mostaql => {
+            metrics.email_verified.is_none()
+                || metrics.phone_verified.is_none()
+                || metrics.identity_verified.is_none()
+                || metrics.payment_verified.is_none()
+                || missing_country
+                || metrics.completed_projects.is_missing()
+                || metrics.last_seen_at.is_none()
+                || metrics.hiring_rate.is_missing()
+                || metrics.in_progress_projects.is_missing()
+                || metrics.client_joined_at.is_none()
+        }
+        Platform::Khamsat => {
+            metrics.client_joined_at.is_none()
+                || missing_country
+                || metrics.rating.is_missing()
+                || metrics.identity_verified.is_none()
+                || metrics.email_verified.is_none()
+                || metrics.phone_verified.is_none()
+                || metrics.last_seen_at.is_none()
+        }
+        Platform::Kafiil => {
+            metrics.client_joined_at.is_none()
+                || missing_country
+                || metrics.buyer_level.is_none()
+                || metrics.rating.is_missing()
+                || metrics.identity_verified.is_none()
+                || metrics.phone_verified.is_none()
+                || metrics.last_seen_at.is_none()
+        }
+        Platform::Nafezly => {
+            metrics.client_joined_at.is_none()
+                || missing_country
+                || metrics.hiring_rate.is_missing()
+                || metrics.completed_projects.is_missing()
+                || metrics.rating.is_missing()
+                || metrics.identity_verified.is_none()
+                || metrics.buyer_level.is_none()
+                || metrics.last_seen_at.is_none()
+        }
+    }
+}
+
+/// Platform hook for parsing client-profile pages (`/u/` and `/user/`).
 pub trait ClientProfileParser: Send + Sync {
     fn platform(&self) -> Platform;
     fn parse_profile(&self, client_id: &str, html: &str) -> Option<ClientMetrics>;
+    /// Parses a client profile page using `now` to resolve relative dates such as `منذ 3 ساعات`
+    /// or `البارحة`. Defaults to [`Self::parse_profile`] for backwards compatibility.
+    fn parse_profile_at(
+        &self,
+        client_id: &str,
+        html: &str,
+        _now: DateTime<Utc>,
+    ) -> Option<ClientMetrics> {
+        self.parse_profile(client_id, html)
+    }
+}
+
+/// Converts a fetched client-profile HTTP status and body into a TTL-classified cache entry.
+pub fn parse_client_profile_response(
+    platform: Platform,
+    client_id: &str,
+    parser: &dyn ClientProfileParser,
+    http_status: u16,
+    body: &str,
+    now: DateTime<Utc>,
+) -> CachedClientProfile {
+    if http_status == 404 || http_status == 410 {
+        return CachedClientProfile::not_found(platform, client_id, http_status, now);
+    }
+    if (200..300).contains(&http_status) {
+        if let Some(mut metrics) = parser.parse_profile_at(client_id, body, now) {
+            if metrics.client_joined_at.is_none()
+                && let Some(raw) = metrics.client_joined.as_deref()
+            {
+                metrics.client_joined_at = crate::text::parse_client_joined_date(raw)
+                    .or_else(|| crate::text::parse_relative_datetime(raw, now));
+            }
+            CachedClientProfile::ok(platform, client_id, metrics, http_status, now)
+        } else {
+            CachedClientProfile::error(
+                platform,
+                client_id,
+                Some(http_status),
+                "Could not extract client profile metrics from response",
+                now,
+            )
+        }
+    } else {
+        CachedClientProfile::error(
+            platform,
+            client_id,
+            Some(http_status),
+            format!("HTTP {http_status} while fetching client profile"),
+            now,
+        )
+    }
 }
 
 /// Executes a single rate-limited lazy public client-profile fetch when the platform supports it
@@ -409,33 +517,12 @@ pub async fn fetch_lazy_client_profile(
         return None;
     }
     match transport.get(HttpRequest::get(url)).await {
-        Ok(resp) if resp.status == 404 || resp.status == 410 => Some(
-            CachedClientProfile::not_found(platform, client_id, resp.status, now),
-        ),
-        Ok(resp) if (200..300).contains(&resp.status) => {
-            if let Some(metrics) = parser.parse_profile(client_id, &resp.body) {
-                Some(CachedClientProfile::ok(
-                    platform,
-                    client_id,
-                    metrics,
-                    resp.status,
-                    now,
-                ))
-            } else {
-                Some(CachedClientProfile::error(
-                    platform,
-                    client_id,
-                    Some(resp.status),
-                    "Could not extract client profile metrics from response",
-                    now,
-                ))
-            }
-        }
-        Ok(resp) => Some(CachedClientProfile::error(
+        Ok(resp) => Some(parse_client_profile_response(
             platform,
             client_id,
-            Some(resp.status),
-            format!("HTTP {} while fetching client profile", resp.status),
+            parser,
+            resp.status,
+            &resp.body,
             now,
         )),
         Err(err) => Some(CachedClientProfile::error(
@@ -3154,11 +3241,32 @@ fn format_client_metrics_untrusted_block(metrics: Option<&ClientMetrics>) -> Str
     if let MetricValue::Value(avg) = m.avg_offer_amount {
         lines.push(format!("Average offer: ${avg:.0}"));
     }
+    if let MetricValue::Value(done) = m.completed_projects {
+        lines.push(format!("Completed/hired projects: {done}"));
+    }
     if let Some(level) = m.buyer_level.as_deref().filter(|s| !s.trim().is_empty()) {
         lines.push(format!("Buyer level: {level}"));
     }
     if let MetricValue::Value(r) = m.rating {
-        lines.push(format!("Rating: {r:.2}"));
+        match m.rating_count {
+            MetricValue::Value(cnt) => lines.push(format!("Rating: {r:.2} ({cnt})")),
+            _ => lines.push(format!("Rating: {r:.2}")),
+        }
+    }
+    let verifications: Vec<&str> = [
+        ("email", m.email_verified),
+        ("phone", m.phone_verified),
+        ("identity", m.identity_verified),
+        ("payment", m.payment_verified),
+    ]
+    .into_iter()
+    .filter_map(|(name, v)| match v {
+        Some(true) => Some(name),
+        _ => None,
+    })
+    .collect();
+    if !verifications.is_empty() {
+        lines.push(format!("Verified: {}", verifications.join(", ")));
     }
     wrap_untrusted_field("CLIENT_METRICS", &lines.join("\n"))
 }

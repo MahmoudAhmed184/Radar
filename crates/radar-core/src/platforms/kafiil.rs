@@ -2,13 +2,16 @@ use crate::model::{
     ClientMetrics, JobDetailData, ListingStub, MetricValue, Platform, ProjectStatus,
 };
 use crate::platforms::{
-    PlatformParser, apply_parsed_budget, element_text, parse_datetime_opt, push_unique_skill,
-    resolve_platform_url, resolve_platform_url_parsed, selector,
+    PlatformParser, apply_parsed_budget, element_text, has_extracted_profile_signals,
+    init_profile_metrics, parse_datetime_opt, parse_joined_with_relative, parse_last_seen,
+    push_unique_skill, resolve_platform_url, resolve_platform_url_parsed, selector,
 };
+use crate::scoring::ClientProfileParser;
 use crate::text::{
     clean_display_text, fold_digits, normalize_text, parse_budget_details, parse_duration_days,
-    parse_offers_count, parse_project_status,
+    parse_metric_percent, parse_metric_u32, parse_offers_count, parse_project_status,
 };
+use chrono::{DateTime, Utc};
 use regex::Regex;
 use scraper::{Html, Selector};
 use std::collections::HashSet;
@@ -379,5 +382,203 @@ impl PlatformParser for KafiilParser {
         }
 
         detail
+    }
+}
+
+static PROFILE_COL_SEL: LazyLock<Selector> = LazyLock::new(|| selector(".user-info-column"));
+static PROFILE_NAME_SEL: LazyLock<Selector> =
+    LazyLock::new(|| selector(".user-info-column p.name a.black-anchor, .user-info-column p.name"));
+static PROFILE_INFO_P_SEL: LazyLock<Selector> =
+    LazyLock::new(|| selector(".user-info-column p.info-content"));
+static PROFILE_SPAN_SEL: LazyLock<Selector> = LazyLock::new(|| selector("span"));
+static PROFILE_B_SEL: LazyLock<Selector> = LazyLock::new(|| selector("b"));
+static PROFILE_THEME_SPAN_SEL: LazyLock<Selector> = LazyLock::new(|| selector("span.theme-color"));
+static PROFILE_FLAG_SEL: LazyLock<Selector> = LazyLock::new(|| selector(".user-info-column i.fi"));
+static PROFILE_STARS_TEXT_SEL: LazyLock<Selector> =
+    LazyLock::new(|| selector(".user-info-column .stars .small-text"));
+static PROFILE_HINT_TEXT_SEL: LazyLock<Selector> = LazyLock::new(|| selector(".hint-text"));
+static PROFILE_VERIF_CONTAINER_SEL: LazyLock<Selector> =
+    LazyLock::new(|| selector(".confirm-user-data"));
+static PROFILE_VERIF_LINE_SEL: LazyLock<Selector> =
+    LazyLock::new(|| selector(".confirm-user-data a.line"));
+static PROFILE_VERIF_TITLE_SEL: LazyLock<Selector> = LazyLock::new(|| selector(".title"));
+static PROFILE_VERIF_AVATAR_SEL: LazyLock<Selector> =
+    LazyLock::new(|| selector(".user-info-column img[src*='verified.svg']"));
+static PROFILE_STATS_TABLE_SEL: LazyLock<Selector> = LazyLock::new(|| selector("table.info-table"));
+static PROFILE_FLOAT_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(\d+(?:\.\d+)?)").expect("valid kafiil float regex"));
+static PROFILE_COUNT_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(\d+)").expect("valid kafiil count regex"));
+
+pub struct KafiilClientProfileParser;
+
+impl ClientProfileParser for KafiilClientProfileParser {
+    fn platform(&self) -> Platform {
+        Platform::Kafiil
+    }
+
+    fn parse_profile(&self, client_id: &str, html: &str) -> Option<ClientMetrics> {
+        self.parse_profile_at(client_id, html, Utc::now())
+    }
+
+    fn parse_profile_at(
+        &self,
+        client_id: &str,
+        html: &str,
+        now: DateTime<Utc>,
+    ) -> Option<ClientMetrics> {
+        let mut metrics = init_profile_metrics(Platform::Kafiil, client_id)?;
+        let doc = Html::parse_document(html);
+        if doc.select(&PROFILE_COL_SEL).next().is_none()
+            && doc.select(&PROFILE_VERIF_CONTAINER_SEL).next().is_none()
+            && doc.select(&PROFILE_STATS_TABLE_SEL).next().is_none()
+        {
+            return None;
+        }
+
+        if let Some(el) = doc.select(&PROFILE_NAME_SEL).next() {
+            let name = element_text(el);
+            if !name.is_empty() {
+                metrics.client_name = Some(name);
+            }
+        }
+        if let Some(flag) = doc.select(&PROFILE_FLAG_SEL).next() {
+            let country = flag
+                .value()
+                .attr("data-original-title")
+                .or_else(|| flag.value().attr("title"))
+                .map(clean_display_text)
+                .filter(|s| !s.is_empty());
+            if country.is_some() {
+                metrics.client_country = country;
+            }
+        }
+
+        for p in doc.select(&PROFILE_INFO_P_SEL) {
+            for sp in p.select(&PROFILE_SPAN_SEL) {
+                let raw = element_text(sp);
+                let norm = normalize_text(&raw);
+                if metrics.buyer_level.is_none()
+                    && (norm.contains("مشتري مستوي") || norm.contains("buyer level"))
+                {
+                    let level = sp
+                        .select(&PROFILE_B_SEL)
+                        .next()
+                        .map(element_text)
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| {
+                            raw.split_once(':')
+                                .map(|(_, rest)| clean_display_text(rest))
+                                .filter(|s| !s.is_empty())
+                        });
+                    if level.is_some() {
+                        metrics.buyer_level = level;
+                    }
+                }
+            }
+            if metrics.last_seen_at.is_none() {
+                let p_norm = normalize_text(&element_text(p));
+                if p_norm.contains("اخر ظهور") || p_norm.contains("last seen") {
+                    let seen_raw = p
+                        .select(&PROFILE_THEME_SPAN_SEL)
+                        .next()
+                        .map(element_text)
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| {
+                            element_text(p)
+                                .split_once(':')
+                                .map(|(_, rest)| clean_display_text(rest))
+                                .filter(|s| !s.is_empty())
+                        });
+                    if let Some(raw) = seen_raw {
+                        metrics.last_seen_at = parse_last_seen(&raw, now);
+                    }
+                }
+            }
+        }
+
+        if let Some(stars_el) = doc.select(&PROFILE_STARS_TEXT_SEL).next() {
+            let count = stars_el
+                .select(&PROFILE_HINT_TEXT_SEL)
+                .next()
+                .and_then(|el| {
+                    let folded = fold_digits(&element_text(el));
+                    PROFILE_COUNT_RE
+                        .captures(&folded)
+                        .and_then(|c| c[1].parse::<u32>().ok())
+                });
+            let mut rating_text = String::new();
+            for node in stars_el.children() {
+                if let Some(t) = node.value().as_text() {
+                    rating_text.push_str(t);
+                }
+            }
+            let rating_folded = fold_digits(&rating_text);
+            let rating = PROFILE_FLOAT_RE
+                .captures(&rating_folded)
+                .and_then(|c| c[1].parse::<f64>().ok())
+                .filter(|v| v.is_finite() && (0.0..=5.0).contains(v));
+            if let Some(cnt) = count {
+                metrics.rating_count = MetricValue::Value(cnt);
+                if cnt == 0 {
+                    metrics.rating = MetricValue::NotCalculated;
+                } else if let Some(r) = rating {
+                    metrics.rating = MetricValue::Value(r);
+                }
+            } else if let Some(r) = rating
+                && r > 0.0
+            {
+                metrics.rating = MetricValue::Value(r);
+            }
+        }
+
+        for tr in doc.select(&TABLE_ROW_SEL) {
+            let cells: Vec<_> = tr.select(&TD_SEL).take(2).collect();
+            if cells.len() < 2 {
+                continue;
+            }
+            let label = normalize_text(&element_text(cells[0]));
+            let value = element_text(cells[1]);
+            if value.is_empty() {
+                continue;
+            }
+            if label.contains("تاريخ التسجيل") || label.contains("joined") {
+                metrics.client_joined_at = parse_joined_with_relative(&value, now);
+                metrics.client_joined = Some(value);
+            } else if (label.contains("اخر ظهور") || label.contains("last seen"))
+                && metrics.last_seen_at.is_none()
+            {
+                metrics.last_seen_at = parse_last_seen(&value, now);
+            } else if label.contains("معدل التوظيف") || label.contains("hiring rate") {
+                metrics.hiring_rate = parse_metric_percent(&value);
+            } else if label.contains("المشاريع المكتمله") || label.contains("المشاريع المنشوره")
+            {
+                metrics.completed_projects = parse_metric_u32(&value);
+            }
+        }
+
+        for line in doc.select(&PROFILE_VERIF_LINE_SEL) {
+            let verified = line.value().classes().any(|c| c == "checked");
+            let title = line
+                .select(&PROFILE_VERIF_TITLE_SEL)
+                .next()
+                .map(|el| normalize_text(&element_text(el)))
+                .unwrap_or_default();
+            if title.contains("الهاتف") || title.contains("الجوال") || title.contains("phone")
+            {
+                metrics.phone_verified = Some(verified);
+            } else if title.contains("الهويه") || title.contains("identity") {
+                metrics.identity_verified = Some(verified);
+            } else if title.contains("البريد") || title.contains("email") {
+                metrics.email_verified = Some(verified);
+            }
+        }
+        if metrics.identity_verified.is_none()
+            && doc.select(&PROFILE_VERIF_AVATAR_SEL).next().is_some()
+        {
+            metrics.identity_verified = Some(true);
+        }
+
+        has_extracted_profile_signals(&metrics).then_some(metrics)
     }
 }

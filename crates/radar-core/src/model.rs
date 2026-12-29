@@ -300,13 +300,17 @@ pub struct ClientMetrics {
     pub ongoing_communications: MetricValue<u32>,
     #[serde(default, skip_serializing_if = "MetricValue::is_missing")]
     pub avg_offer_amount: MetricValue<f64>,
-    // Optional profile-level trust signals for lazy client-profile fetches (#23).
+    #[serde(default, skip_serializing_if = "MetricValue::is_missing")]
+    pub completed_projects: MetricValue<u32>,
+    // Optional profile-level trust signals for lazy client-profile fetches (#23, #89).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub email_verified: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub phone_verified: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub identity_verified: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payment_verified: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub buyer_level: Option<String>,
     #[serde(default, skip_serializing_if = "MetricValue::is_missing")]
@@ -334,9 +338,11 @@ impl Default for ClientMetrics {
             in_progress_projects: MetricValue::Missing,
             ongoing_communications: MetricValue::Missing,
             avg_offer_amount: MetricValue::Missing,
+            completed_projects: MetricValue::Missing,
             email_verified: None,
             phone_verified: None,
             identity_verified: None,
+            payment_verified: None,
             buyer_level: None,
             rating: MetricValue::Missing,
             rating_count: MetricValue::Missing,
@@ -360,9 +366,11 @@ impl ClientMetrics {
             && self.in_progress_projects.is_missing()
             && self.ongoing_communications.is_missing()
             && self.avg_offer_amount.is_missing()
+            && self.completed_projects.is_missing()
             && self.email_verified.is_none()
             && self.phone_verified.is_none()
             && self.identity_verified.is_none()
+            && self.payment_verified.is_none()
             && self.buyer_level.is_none()
             && self.rating.is_missing()
             && self.rating_count.is_missing()
@@ -422,6 +430,7 @@ impl ClientMetrics {
             &incoming.ongoing_communications,
         );
         merge_metric(&mut self.avg_offer_amount, &incoming.avg_offer_amount);
+        merge_metric(&mut self.completed_projects, &incoming.completed_projects);
         if let Some(v) = incoming.email_verified {
             self.email_verified = Some(v);
         }
@@ -430,6 +439,9 @@ impl ClientMetrics {
         }
         if let Some(v) = incoming.identity_verified {
             self.identity_verified = Some(v);
+        }
+        if let Some(v) = incoming.payment_verified {
+            self.payment_verified = Some(v);
         }
         merge_opt_str(&mut self.buyer_level, &incoming.buyer_level);
         merge_metric(&mut self.rating, &incoming.rating);

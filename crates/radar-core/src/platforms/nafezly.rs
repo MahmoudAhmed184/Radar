@@ -1,12 +1,15 @@
-use crate::model::{ClientMetrics, JobDetailData, ListingStub, Platform};
+use crate::model::{ClientMetrics, JobDetailData, ListingStub, MetricValue, Platform};
 use crate::platforms::{
-    PlatformParser, apply_parsed_budget, element_text, parse_datetime_opt, push_unique_skill,
-    resolve_platform_url, selector,
+    PlatformParser, apply_parsed_budget, element_text, has_extracted_profile_signals,
+    init_profile_metrics, parse_datetime_opt, parse_joined_with_relative, parse_last_seen,
+    push_unique_skill, resolve_platform_url, selector,
 };
+use crate::scoring::ClientProfileParser;
 use crate::text::{
-    clean_display_text, normalize_text, parse_budget_details, parse_duration_days,
-    parse_offers_count, parse_project_status,
+    clean_display_text, fold_digits, normalize_text, parse_budget_details, parse_duration_days,
+    parse_metric_percent, parse_offers_count, parse_project_status,
 };
+use chrono::{DateTime, Utc};
 use regex::Regex;
 use scraper::{Html, Selector};
 use serde_json::Value;
@@ -370,5 +373,175 @@ impl PlatformParser for NafezlyParser {
         }
 
         detail
+    }
+}
+
+static PROFILE_BANNER_SEL: LazyLock<Selector> =
+    LazyLock::new(|| selector("#profile-banner-content"));
+static PROFILE_NAME_SEL: LazyLock<Selector> =
+    LazyLock::new(|| selector("#profile-banner-content h1"));
+static PROFILE_META_H3_SEL: LazyLock<Selector> =
+    LazyLock::new(|| selector("#profile-banner-content h3"));
+static PROFILE_BADGE_SEL: LazyLock<Selector> =
+    LazyLock::new(|| selector("span.nafezly-badge-style[data-content]"));
+static PROFILE_STATS_HEADING_SEL: LazyLock<Selector> =
+    LazyLock::new(|| selector(".main-nafez-box-styles h6"));
+static PROFILE_TR_SEL: LazyLock<Selector> = LazyLock::new(|| selector("tbody tr"));
+static PROFILE_TD_SEL: LazyLock<Selector> = LazyLock::new(|| selector("td"));
+static PROFILE_STAR_SEL: LazyLock<Selector> =
+    LazyLock::new(|| selector(".fa-star, .fa-star-half, .fa-star-half-alt"));
+static PROFILE_PROGRESS_SEL: LazyLock<Selector> =
+    LazyLock::new(|| selector(".progress-bar[aria-valuenow]"));
+static PROFILE_PROJECTS_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(\d+)\s*(?:مشاريع|مشروع)").expect("valid nafezly projects re"));
+
+pub struct NafezlyClientProfileParser;
+
+impl ClientProfileParser for NafezlyClientProfileParser {
+    fn platform(&self) -> Platform {
+        Platform::Nafezly
+    }
+
+    fn parse_profile(&self, client_id: &str, html: &str) -> Option<ClientMetrics> {
+        self.parse_profile_at(client_id, html, Utc::now())
+    }
+
+    fn parse_profile_at(
+        &self,
+        client_id: &str,
+        html: &str,
+        now: DateTime<Utc>,
+    ) -> Option<ClientMetrics> {
+        let mut metrics = init_profile_metrics(Platform::Nafezly, client_id)?;
+        let doc = Html::parse_document(html);
+        let stats_box = doc
+            .select(&PROFILE_STATS_HEADING_SEL)
+            .find(|h| {
+                let norm = normalize_text(&element_text(*h));
+                norm == "احصاييات" || norm.contains("احصاييات")
+            })
+            .and_then(|h| {
+                h.ancestors()
+                    .filter_map(scraper::ElementRef::wrap)
+                    .find(|a| a.value().classes().any(|c| c == "main-nafez-box-styles"))
+            });
+        if doc.select(&PROFILE_BANNER_SEL).next().is_none() && stats_box.is_none() {
+            return None;
+        }
+
+        if let Some(el) = doc.select(&PROFILE_NAME_SEL).next() {
+            let name = element_text(el);
+            if !name.is_empty() {
+                metrics.client_name = Some(name);
+            }
+        }
+        if let Some(h3) = doc.select(&PROFILE_META_H3_SEL).next() {
+            let mut after_marker = false;
+            let mut country_parts = Vec::new();
+            for node in h3.children() {
+                if let Some(el) = scraper::ElementRef::wrap(node) {
+                    if el.value().classes().any(|c| c == "fa-map-marker-alt") {
+                        after_marker = true;
+                    } else if after_marker {
+                        break;
+                    }
+                } else if after_marker && let Some(txt) = node.value().as_text() {
+                    let cleaned = clean_display_text(txt);
+                    if !cleaned.is_empty() {
+                        country_parts.push(cleaned);
+                    }
+                }
+            }
+            let country = country_parts.join(" ");
+            if !country.is_empty() {
+                metrics.client_country = Some(country);
+            }
+        }
+
+        for badge in doc.select(&PROFILE_BADGE_SEL) {
+            let Some(raw) = badge.value().attr("data-content") else {
+                continue;
+            };
+            let norm = normalize_text(raw);
+            if norm.contains("توثيق حسابه") {
+                metrics.identity_verified = Some(true);
+            } else if norm.contains("شحن حسابه") {
+                metrics.payment_verified = Some(true);
+            } else if norm.contains("صاحب اعمال مميز") {
+                metrics.buyer_level = Some(clean_display_text(raw));
+            }
+        }
+
+        if let Some(bx) = stats_box {
+            for tr in bx.select(&PROFILE_TR_SEL) {
+                let cells: Vec<_> = tr.select(&PROFILE_TD_SEL).take(2).collect();
+                if cells.len() < 2 {
+                    continue;
+                }
+                let label = normalize_text(&element_text(cells[0]));
+                let value_el = cells[1];
+                let value = element_text(value_el);
+
+                if label.contains("التقييمات") || label.contains("ratings") {
+                    let mut star_icons = 0u32;
+                    let mut star_score = 0.0f64;
+                    for star in value_el.select(&PROFILE_STAR_SEL) {
+                        star_icons += 1;
+                        let is_half = star
+                            .value()
+                            .classes()
+                            .any(|c| c == "fa-star-half" || c == "fa-star-half-alt");
+                        let is_solid = star
+                            .value()
+                            .classes()
+                            .any(|c| c == "fas" || c == "fa-solid");
+                        if is_half {
+                            star_score += 0.5;
+                        } else if is_solid {
+                            star_score += 1.0;
+                        }
+                    }
+                    if star_icons > 0 {
+                        if star_score > 0.0 {
+                            metrics.rating = MetricValue::Value(star_score.clamp(0.0, 5.0));
+                        } else {
+                            metrics.rating = MetricValue::NotCalculated;
+                        }
+                    }
+                } else if label.contains("توظيف") && label.contains("صاحب مشاريع") {
+                    let folded = fold_digits(&value);
+                    if let Some(caps) = PROFILE_PROJECTS_RE.captures(&folded)
+                        && let Ok(n) = caps[1].parse::<u32>()
+                    {
+                        metrics.completed_projects = MetricValue::Value(n);
+                    }
+                } else if label.contains("اتمام الصفقات") && label.contains("صاحب مشاريع")
+                {
+                    let pct = value_el
+                        .select(&PROFILE_PROGRESS_SEL)
+                        .next()
+                        .and_then(|pb| pb.value().attr("aria-valuenow"))
+                        .and_then(|raw| raw.trim().parse::<f64>().ok())
+                        .filter(|v| v.is_finite() && (0.0..=100.0).contains(v))
+                        .map(MetricValue::Value)
+                        .unwrap_or_else(|| parse_metric_percent(&value));
+                    if !pct.is_missing() {
+                        metrics.hiring_rate = pct;
+                    }
+                } else if label.contains("انشاء الحساب") || label.contains("تاريخ التسجيل")
+                {
+                    if !value.is_empty() {
+                        metrics.client_joined_at = parse_joined_with_relative(&value, now);
+                        metrics.client_joined = Some(value);
+                    }
+                } else if (label.contains("اخر تواجد") || label.contains("last seen"))
+                    && !value.is_empty()
+                {
+                    metrics.last_seen_at = parse_last_seen(&value, now);
+                }
+            }
+        }
+
+        has_extracted_profile_signals(&metrics).then_some(metrics)
     }
 }

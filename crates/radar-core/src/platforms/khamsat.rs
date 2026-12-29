@@ -1,8 +1,16 @@
-use crate::model::{ClientMetrics, JobAttachment, JobDetailData, ListingStub, Platform};
-use crate::platforms::{
-    PlatformParser, element_text, parse_datetime_opt, resolve_platform_url, selector,
+use crate::model::{
+    ClientMetrics, JobAttachment, JobDetailData, ListingStub, MetricValue, Platform,
 };
-use crate::text::{normalize_text, parse_budget_details, parse_offers_count, parse_project_status};
+use crate::platforms::{
+    PlatformParser, element_text, has_extracted_profile_signals, init_profile_metrics,
+    parse_datetime_opt, parse_joined_with_relative, parse_last_seen, resolve_platform_url,
+    selector,
+};
+use crate::scoring::ClientProfileParser;
+use crate::text::{
+    fold_digits, normalize_text, parse_budget_details, parse_offers_count, parse_project_status,
+};
+use chrono::{DateTime, Utc};
 use regex::Regex;
 use scraper::{Html, Selector};
 use std::collections::HashSet;
@@ -427,4 +435,229 @@ fn parse_legacy_forum_rows(doc: &Html) -> Vec<ListingStub> {
     }
 
     jobs
+}
+
+static PROFILE_INTRO_SEL: LazyLock<Selector> = LazyLock::new(|| selector("header.profile-intro"));
+static PROFILE_NAME_SEL: LazyLock<Selector> =
+    LazyLock::new(|| selector("header.profile-intro h1.title bdi, header.profile-intro h1.title"));
+static PROFILE_FACTS_SEL: LazyLock<Selector> =
+    LazyLock::new(|| selector("header.profile-intro p.profile-facts"));
+static PROFILE_FACTS_SEP_SEL: LazyLock<Selector> = LazyLock::new(|| selector("span.sep"));
+static PROFILE_BDI_SEL: LazyLock<Selector> = LazyLock::new(|| selector("bdi"));
+static PROFILE_STATS_SEL: LazyLock<Selector> = LazyLock::new(|| selector("#stats"));
+static PROFILE_STAT_ROW_SEL: LazyLock<Selector> =
+    LazyLock::new(|| selector("#stats dl.facts > div"));
+static DT_SEL: LazyLock<Selector> = LazyLock::new(|| selector("dt"));
+static DD_SEL: LazyLock<Selector> = LazyLock::new(|| selector("dd"));
+static PROFILE_RATING_VAL_SEL: LazyLock<Selector> = LazyLock::new(|| selector(".rating b"));
+static PROFILE_RATING_CNT_SEL: LazyLock<Selector> =
+    LazyLock::new(|| selector(".rating .rating-count"));
+static PROFILE_VERIF_SEL: LazyLock<Selector> = LazyLock::new(|| selector("#verifications"));
+static PROFILE_VERIF_ITEM_SEL: LazyLock<Selector> =
+    LazyLock::new(|| selector("#verifications ul.checks li"));
+static PROFILE_VERIF_LABEL_SEL: LazyLock<Selector> =
+    LazyLock::new(|| selector("span:not(.sr-only)"));
+static PROFILE_SR_ONLY_SEL: LazyLock<Selector> = LazyLock::new(|| selector("span.sr-only"));
+static COUNT_NUM_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(\d+)").expect("valid count regex"));
+static FLOAT_NUM_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(\d+(?:\.\d+)?)").expect("valid float regex"));
+
+fn is_known_khamsat_country(value: &str) -> bool {
+    matches!(
+        normalize_text(value).as_str(),
+        "السعوديه"
+            | "المملكه العربيه السعوديه"
+            | "مصر"
+            | "الامارات"
+            | "الكويت"
+            | "قطر"
+            | "البحرين"
+            | "عمان"
+            | "سلطنه عمان"
+            | "الاردن"
+            | "لبنان"
+            | "سوريا"
+            | "العراق"
+            | "فلسطين"
+            | "اليمن"
+            | "المغرب"
+            | "الجزائر"
+            | "تونس"
+            | "ليبيا"
+            | "السودان"
+            | "موريتانيا"
+            | "الصومال"
+            | "جيبوتي"
+            | "جزر القمر"
+            | "تركيا"
+            | "الولايات المتحده"
+            | "بريطانيا"
+            | "المملكه المتحده"
+            | "كندا"
+            | "المانيا"
+            | "فرنسا"
+            | "هولندا"
+            | "ماليزيا"
+            | "saudi arabia"
+            | "egypt"
+            | "uae"
+            | "kuwait"
+            | "qatar"
+            | "bahrain"
+            | "oman"
+            | "jordan"
+            | "lebanon"
+            | "syria"
+            | "iraq"
+            | "palestine"
+            | "yemen"
+            | "morocco"
+            | "algeria"
+            | "tunisia"
+            | "libya"
+            | "sudan"
+            | "turkey"
+            | "usa"
+            | "united states"
+            | "uk"
+            | "united kingdom"
+            | "canada"
+            | "germany"
+            | "france"
+    )
+}
+
+pub struct KhamsatClientProfileParser;
+
+impl ClientProfileParser for KhamsatClientProfileParser {
+    fn platform(&self) -> Platform {
+        Platform::Khamsat
+    }
+
+    fn parse_profile(&self, client_id: &str, html: &str) -> Option<ClientMetrics> {
+        self.parse_profile_at(client_id, html, Utc::now())
+    }
+
+    fn parse_profile_at(
+        &self,
+        client_id: &str,
+        html: &str,
+        now: DateTime<Utc>,
+    ) -> Option<ClientMetrics> {
+        let mut metrics = init_profile_metrics(Platform::Khamsat, client_id)?;
+        let doc = Html::parse_document(html);
+        if doc.select(&PROFILE_INTRO_SEL).next().is_none()
+            && doc.select(&PROFILE_STATS_SEL).next().is_none()
+            && doc.select(&PROFILE_VERIF_SEL).next().is_none()
+        {
+            return None;
+        }
+
+        if let Some(el) = doc.select(&PROFILE_NAME_SEL).next() {
+            let name = element_text(el);
+            if !name.is_empty() {
+                metrics.client_name = Some(name);
+            }
+        }
+        if let Some(facts) = doc.select(&PROFILE_FACTS_SEL).next() {
+            let has_sep = facts.select(&PROFILE_FACTS_SEP_SEL).next().is_some();
+            let bdis: Vec<String> = facts
+                .select(&PROFILE_BDI_SEL)
+                .map(element_text)
+                .filter(|s| !s.is_empty())
+                .collect();
+            if has_sep {
+                if let Some(country) = bdis.last() {
+                    metrics.client_country = Some(country.clone());
+                }
+            } else if bdis.len() == 1 && is_known_khamsat_country(&bdis[0]) {
+                metrics.client_country = Some(bdis[0].clone());
+            }
+        }
+
+        for row in doc.select(&PROFILE_STAT_ROW_SEL) {
+            let Some(dt) = row.select(&DT_SEL).next() else {
+                continue;
+            };
+            let Some(dd) = row.select(&DD_SEL).next() else {
+                continue;
+            };
+            // Tooltip text lives inside `<span class="sr-only">` — keep full label normalized safely.
+            let label = normalize_text(&element_text(dt));
+            let val_raw = element_text(dd);
+            if label.starts_with("اخر التقييمات") || label.starts_with("التقييمات")
+            {
+                let count = dd.select(&PROFILE_RATING_CNT_SEL).next().and_then(|el| {
+                    let folded = fold_digits(&element_text(el));
+                    COUNT_NUM_RE
+                        .captures(&folded)
+                        .and_then(|c| c[1].parse::<u32>().ok())
+                });
+                let rating = dd.select(&PROFILE_RATING_VAL_SEL).next().and_then(|el| {
+                    let folded = fold_digits(&element_text(el));
+                    FLOAT_NUM_RE
+                        .captures(&folded)
+                        .and_then(|c| c[1].parse::<f64>().ok())
+                        .filter(|v| v.is_finite() && (0.0..=5.0).contains(v))
+                });
+                if let Some(cnt) = count {
+                    metrics.rating_count = MetricValue::Value(cnt);
+                    if cnt == 0 {
+                        metrics.rating = MetricValue::NotCalculated;
+                    } else if let Some(r) = rating {
+                        metrics.rating = MetricValue::Value(r);
+                    }
+                } else if let Some(r) = rating
+                    && r > 0.0
+                {
+                    metrics.rating = MetricValue::Value(r);
+                }
+            } else if label.starts_with("مستوي المشتري") || label.contains("buyer level")
+            {
+                if !val_raw.is_empty() {
+                    metrics.buyer_level = Some(val_raw);
+                }
+            } else if label.starts_with("تاريخ التسجيل") || label.starts_with("joined")
+            {
+                if !val_raw.is_empty() {
+                    metrics.client_joined_at = parse_joined_with_relative(&val_raw, now);
+                    metrics.client_joined = Some(val_raw);
+                }
+            } else if (label.starts_with("اخر تواجد") || label.starts_with("last seen"))
+                && !val_raw.is_empty()
+            {
+                metrics.last_seen_at = parse_last_seen(&val_raw, now);
+            }
+            // Note: `نجاح التواصلات`, `إكمال الطلبات`, `إعادة التوظيف`, and `مستوى البائع`
+            // are seller-only metrics on Khamsat and are intentionally NOT mapped to buyer fields.
+        }
+
+        for item in doc.select(&PROFILE_VERIF_ITEM_SEL) {
+            let label = item
+                .select(&PROFILE_VERIF_LABEL_SEL)
+                .next()
+                .map(|el| normalize_text(&element_text(el)))
+                .unwrap_or_else(|| normalize_text(&element_text(item)));
+            let sr = item
+                .select(&PROFILE_SR_ONLY_SEL)
+                .next()
+                .map(|el| normalize_text(&element_text(el)))
+                .unwrap_or_default();
+            let done = item.value().classes().any(|c| c == "is-done")
+                || (sr.contains("موثق") && !sr.contains("غير موثق"));
+            if label.contains("الهويه") || label.contains("identity") {
+                metrics.identity_verified = Some(done);
+            } else if label.contains("البريد") || label.contains("email") {
+                metrics.email_verified = Some(done);
+            } else if label.contains("الجوال")
+                || label.contains("الهاتف")
+                || label.contains("phone")
+            {
+                metrics.phone_verified = Some(done);
+            }
+        }
+
+        has_extracted_profile_signals(&metrics).then_some(metrics)
+    }
 }

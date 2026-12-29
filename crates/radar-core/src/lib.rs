@@ -50,7 +50,10 @@ pub use health_report::{
 };
 pub use model::*;
 pub use persona::*;
-pub use platforms::{PlatformParser, is_anti_bot_block, is_private_or_removed_403, parser_for};
+pub use platforms::{
+    PlatformParser, client_profile_parser_for, is_anti_bot_block, is_private_or_removed_403,
+    parser_for,
+};
 pub use prefill::*;
 pub use proposal::*;
 pub use proposal_sync::*;

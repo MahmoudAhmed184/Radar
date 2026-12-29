@@ -19,7 +19,7 @@ static EN_REL_PART_RE: LazyLock<Regex> = LazyLock::new(|| {
 });
 static AR_REL_NUM_PART_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"^(\d+)\s*(ثانيه|ثوان|ثواني|ث|دقيقه|دقائق|د|ساعه|ساعات|س|يوم|ايام|اسبوع|اسابيع|شهر|اشهر|شهور|سنه|سنوات|سنين|عام|اعوام)(?:\s+واحد[ه]?|\s+)?",
+        r"^(\d+)\s*(ثانيه|ثوان|ثواني|دقيقه|دقائق|ساعه|ساعات|يوم|ايام|اسبوع|اسابيع|شهر|اشهر|شهور|سنه|سنوات|سنين|عام|اعوام|ث|د|س)(?:\s+واحد[ه]?|\s+|$)",
     )
     .expect("valid arabic numeric relative time regex")
 });
@@ -954,5 +954,30 @@ mod tests {
         assert_eq!(parse_client_joined_date("32 كانون الثاني 2024"), None);
         assert_eq!(parse_client_joined_date("15 كانون 2024"), None);
         assert_eq!(parse_client_joined_date(""), None);
+    }
+
+    #[test]
+    fn parse_relative_datetime_prefers_full_arabic_units_over_single_letter_aliases() {
+        let now = utc_date(2026, 12, 29);
+        assert_eq!(
+            parse_relative_datetime("منذ 5 سنوات", now),
+            Some(now - Duration::days(5 * 365))
+        );
+        assert_eq!(
+            parse_relative_datetime("منذ 6 سنوات", now),
+            Some(now - Duration::days(6 * 365))
+        );
+        assert_eq!(
+            parse_relative_datetime("منذ 3 ساعات", now),
+            Some(now - Duration::hours(3))
+        );
+        assert_eq!(
+            parse_relative_datetime("منذ 23 دقيقة", now),
+            Some(now - Duration::minutes(23))
+        );
+        assert_eq!(
+            parse_relative_datetime("البارحة", now),
+            Some(now - Duration::days(1))
+        );
     }
 }

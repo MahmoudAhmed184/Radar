@@ -1,13 +1,16 @@
 use crate::model::{ClientMetrics, JobDetailData, ListingStub, MetricValue, Platform, ProjectType};
 use crate::platforms::{
-    PlatformParser, apply_parsed_budget, element_text, parse_datetime_opt, push_unique_skill,
-    resolve_platform_url, selector,
+    PlatformParser, apply_parsed_budget, element_text, has_extracted_profile_signals,
+    init_profile_metrics, parse_datetime_opt, parse_joined_with_relative, parse_last_seen,
+    push_unique_skill, resolve_platform_url, selector,
 };
+use crate::scoring::ClientProfileParser;
 use crate::text::{
     normalize_text, parse_budget_details, parse_client_joined_date, parse_duration_days,
     parse_metric_percent, parse_metric_u32, parse_offers_count, parse_project_status,
     parse_project_type_label, parse_renewal_period,
 };
+use chrono::{DateTime, Utc};
 use regex::Regex;
 use scraper::{ElementRef, Html, Selector};
 use std::collections::HashSet;
@@ -479,4 +482,132 @@ fn parse_row(row: ElementRef<'_>, seen: &mut HashSet<String>) -> Option<ListingS
     stub.posted_at = posted_at;
     stub.posted_raw = posted_raw;
     Some(stub)
+}
+
+static PROFILE_CARD_SEL: LazyLock<Selector> = LazyLock::new(|| selector(".profile-card"));
+static PROFILE_NAME_SEL: LazyLock<Selector> =
+    LazyLock::new(|| selector(".profile-card .profile-name bdi, .profile-card h1.profile-name"));
+static PROFILE_TYPE_SEL: LazyLock<Selector> =
+    LazyLock::new(|| selector(".profile-card li.profile-type"));
+static PROFILE_LOCATION_SEL: LazyLock<Selector> =
+    LazyLock::new(|| selector(".profile-card li.profile-location"));
+static PROFILE_USER_STATS_SEL: LazyLock<Selector> = LazyLock::new(|| selector("#user-stats"));
+static PROFILE_STATS_TR_SEL: LazyLock<Selector> =
+    LazyLock::new(|| selector("#user-stats table.table-meta tr"));
+static PROFILE_VERIF_SEL: LazyLock<Selector> = LazyLock::new(|| selector("#profile-stats"));
+static PROFILE_VERIF_TD_SEL: LazyLock<Selector> =
+    LazyLock::new(|| selector("#profile-stats table.table-meta td"));
+static PROFILE_TD_SEL: LazyLock<Selector> = LazyLock::new(|| selector("td"));
+static FA_CHECK_SEL: LazyLock<Selector> = LazyLock::new(|| selector("i.fa-check"));
+static FA_TIMES_SEL: LazyLock<Selector> = LazyLock::new(|| selector("i.fa-times"));
+
+pub struct MostaqlClientProfileParser;
+
+impl ClientProfileParser for MostaqlClientProfileParser {
+    fn platform(&self) -> Platform {
+        Platform::Mostaql
+    }
+
+    fn parse_profile(&self, client_id: &str, html: &str) -> Option<ClientMetrics> {
+        self.parse_profile_at(client_id, html, Utc::now())
+    }
+
+    fn parse_profile_at(
+        &self,
+        client_id: &str,
+        html: &str,
+        now: DateTime<Utc>,
+    ) -> Option<ClientMetrics> {
+        let mut metrics = init_profile_metrics(Platform::Mostaql, client_id)?;
+        let doc = Html::parse_document(html);
+        let has_user_stats = doc.select(&PROFILE_USER_STATS_SEL).next().is_some();
+        let has_verifs = doc.select(&PROFILE_VERIF_SEL).next().is_some();
+        let has_card = doc.select(&PROFILE_CARD_SEL).next().is_some();
+        if !has_user_stats && !has_verifs && !has_card {
+            return None;
+        }
+        if !has_user_stats && !has_verifs && html.contains("يجب تسجيل الدخول لتتمكن من عرض الحساب")
+        {
+            return None;
+        }
+
+        if let Some(el) = doc.select(&PROFILE_NAME_SEL).next() {
+            let name = element_text(el);
+            if !name.is_empty() {
+                metrics.client_name = Some(name);
+            }
+        }
+        if let Some(el) = doc.select(&PROFILE_TYPE_SEL).next() {
+            let kind = element_text(el);
+            if !kind.is_empty() {
+                metrics.client_type = Some(kind);
+            }
+        }
+        if let Some(el) = doc.select(&PROFILE_LOCATION_SEL).next() {
+            let country = element_text(el);
+            if !country.is_empty() {
+                metrics.client_country = Some(country);
+            }
+        }
+
+        for tr in doc.select(&PROFILE_STATS_TR_SEL) {
+            let cells: Vec<_> = tr.select(&PROFILE_TD_SEL).take(2).collect();
+            if cells.len() < 2 {
+                continue;
+            }
+            let label = normalize_text(&element_text(cells[0]));
+            let value = element_text(cells[1]);
+            if value.is_empty() {
+                continue;
+            }
+            if label.contains("معدل التوظيف") || label.contains("hiring rate") {
+                metrics.hiring_rate = parse_metric_percent(&value);
+            } else if label.contains("المشاريع المستلمه") || label.contains("completed projects")
+            {
+                metrics.completed_projects = parse_metric_u32(&value);
+            } else if label.contains("المشاريع المفتوحه") || label.contains("open projects")
+            {
+                metrics.open_projects = parse_metric_u32(&value);
+            } else if label.contains("مشاريع قيد التنفيذ") || label.contains("in progress projects")
+            {
+                metrics.in_progress_projects = parse_metric_u32(&value);
+            } else if label.contains("التواصلات الجاريه") || label.contains("ongoing communications")
+            {
+                metrics.ongoing_communications = parse_metric_u32(&value);
+            } else if label.contains("تاريخ التسجيل") || label.contains("joined") {
+                metrics.client_joined_at = parse_joined_with_relative(&value, now);
+                metrics.client_joined = Some(value);
+            } else if label.contains("اخر تواجد") || label.contains("last seen") {
+                metrics.last_seen_at = parse_last_seen(&value, now);
+            }
+        }
+
+        for td in doc.select(&PROFILE_VERIF_TD_SEL) {
+            let verified = if td.select(&FA_CHECK_SEL).next().is_some() {
+                Some(true)
+            } else if td.select(&FA_TIMES_SEL).next().is_some() {
+                Some(false)
+            } else {
+                None
+            };
+            let Some(verified) = verified else {
+                continue;
+            };
+            let label = normalize_text(&element_text(td));
+            if label.contains("البريد") || label.contains("email") {
+                metrics.email_verified = Some(verified);
+            } else if label.contains("الجوال")
+                || label.contains("الهاتف")
+                || label.contains("phone")
+            {
+                metrics.phone_verified = Some(verified);
+            } else if label.contains("الهويه") || label.contains("identity") {
+                metrics.identity_verified = Some(verified);
+            } else if label.contains("وسيله الدفع") || label.contains("payment") {
+                metrics.payment_verified = Some(verified);
+            }
+        }
+
+        has_extracted_profile_signals(&metrics).then_some(metrics)
+    }
 }

@@ -3,9 +3,13 @@ pub mod khamsat;
 pub mod mostaql;
 pub mod nafezly;
 
-use crate::model::{JobDetailData, ListingStub, Platform, host_matches_domain};
+use crate::model::{ClientMetrics, JobDetailData, ListingStub, Platform, host_matches_domain};
+use crate::scoring::{ClientProfileParser, lazy_client_profile_url};
 use crate::seams::HttpResponse;
-use crate::text::ParsedBudget;
+use crate::text::{
+    ParsedBudget, normalize_text, parse_client_joined_date, parse_relative_datetime,
+};
+use chrono::{DateTime, Utc};
 use regex::Regex;
 use scraper::{ElementRef, Html, Selector};
 use std::borrow::Cow;
@@ -31,6 +35,66 @@ pub fn parser_for(platform: Platform) -> &'static dyn PlatformParser {
         Platform::Nafezly => &nafezly::NafezlyParser,
         Platform::Kafiil => &kafiil::KafiilParser,
     }
+}
+
+/// Returns the isolated zero-allocation static client-profile parser for `platform`.
+pub fn client_profile_parser_for(platform: Platform) -> Option<&'static dyn ClientProfileParser> {
+    match platform {
+        Platform::Mostaql => Some(&mostaql::MostaqlClientProfileParser),
+        Platform::Khamsat => Some(&khamsat::KhamsatClientProfileParser),
+        Platform::Nafezly => Some(&nafezly::NafezlyClientProfileParser),
+        Platform::Kafiil => Some(&kafiil::KafiilClientProfileParser),
+    }
+}
+
+pub(crate) fn init_profile_metrics(platform: Platform, client_id: &str) -> Option<ClientMetrics> {
+    let url = lazy_client_profile_url(platform, client_id)?;
+    Some(ClientMetrics {
+        client_id: Some(client_id.trim().to_string()),
+        client_profile_url: Some(url),
+        ..ClientMetrics::default()
+    })
+}
+
+pub(crate) fn has_extracted_profile_signals(metrics: &ClientMetrics) -> bool {
+    metrics.client_name.is_some()
+        || metrics.client_type.is_some()
+        || metrics.client_joined.is_some()
+        || metrics.client_joined_at.is_some()
+        || metrics.client_country.is_some()
+        || !metrics.hiring_rate.is_missing()
+        || !metrics.open_projects.is_missing()
+        || !metrics.in_progress_projects.is_missing()
+        || !metrics.ongoing_communications.is_missing()
+        || !metrics.completed_projects.is_missing()
+        || metrics.email_verified.is_some()
+        || metrics.phone_verified.is_some()
+        || metrics.identity_verified.is_some()
+        || metrics.payment_verified.is_some()
+        || metrics.buyer_level.is_some()
+        || !metrics.rating.is_missing()
+        || !metrics.rating_count.is_missing()
+        || metrics.last_seen_at.is_some()
+}
+
+pub(crate) fn parse_joined_with_relative(raw: &str, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    parse_client_joined_date(raw)
+        .or_else(|| parse_datetime_opt(Some(raw)))
+        .or_else(|| parse_relative_datetime(raw, now))
+}
+
+pub(crate) fn parse_last_seen(raw: &str, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    let norm = normalize_text(raw);
+    if norm.is_empty() {
+        return None;
+    }
+    if matches!(
+        norm.as_str(),
+        "متصل الان" | "متواجد الان" | "متصل" | "online" | "online now"
+    ) {
+        return Some(now);
+    }
+    parse_datetime_opt(Some(raw)).or_else(|| parse_relative_datetime(raw, now))
 }
 
 /// Compiles a static list of literal markers into a single case-insensitive SIMD multi-pattern regex.
