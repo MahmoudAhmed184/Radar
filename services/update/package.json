@@ -1,6 +1,6 @@
 {
   "name": "radar-update-service",
-  "version": "0.6.1",
+  "version": "0.7.0",
   "private": true,
   "type": "module",
   "description": "Cloudflare Worker + D1 signed update metadata service and static manifest generator for radar-desktop (#107)",

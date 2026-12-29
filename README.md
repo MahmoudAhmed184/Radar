@@ -2,7 +2,7 @@
 
 Radar monitors freelance job listings on Mostaql, Khamsat (requests), Nafezly, and Kafiil. It splits the work between a headless Rust server over Tailscale and a native cross-platform desktop client for Linux, Windows, and macOS.
 
-**Version:** `v0.6.1` (Rust 2024 edition, `rustc 1.101`).
+**Version:** `v0.7.0` (Rust 2024 edition, `rustc 1.101`).
 
 ## Workspace layout
 

@@ -3,6 +3,28 @@
 All notable changes to Radar are recorded in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.7.0] - 2026-12-29
+
+Cross-platform desktop builds (Linux, macOS, Windows on `x86_64` and `aarch64`), cryptographic in-app self-updates backed by a Cloudflare Worker + D1 metadata service, automated signed release pipelines, scheduled backups and corruption recovery, quality scoring badges, client profile enrichment, and Companion extension store packaging.
+
+### Added
+- **Cross-platform desktop & release pipelines (`#108`)**:
+  - Native builds across Linux (`x86_64`, `aarch64`, glibc 2.31 ceiling), macOS (`aarch64`, `x86_64` with Rosetta 2 smoke checks), and Windows (`x86_64`, `aarch64`).
+  - Native packages: `.AppImage` + `.AppImage.zsync`, `.deb`, `.rpm`, `.tar.gz`, `.tar.zst`, `.dmg`, `.app.zip`, `-setup.exe`, portable `.zip`, headless glibc 2.31 `radar-server` (`x86_64`/`aarch64`), and Chrome/Firefox MV3 extension archives.
+  - Added `tools/radar-release-tool` for deterministic `.tar.zst` packing, `rnpatch-v1` binary delta generation (`<75%` cutoff, `to_sha256` verification), and smoke DB seeding; packaged headless `--smoke-check` verification on every target; `--require-digests` trust boundaries across build/sign/publish jobs; Ed25519-signed `latest.json` (`schema: 1`) via `rune-update-sign`; GitHub Actions OIDC publish to `services/update`; and optional AUR `radar-desktop-bin` workflow.
+- **In-app self-updater & update metadata service (`#107`)**: wired `rune-update` with embedded Ed25519 verification keys, monotonic sequence anti-rollback, quit-to-apply supervisor handoff, Settings **Updates** tab, Cloudflare Worker + D1 `services/update`, and zero-rate-limit GitHub Releases fallback.
+- **Scheduled backups, restore & startup recovery (`#84`)**: added scheduled SQLite backups, validated in-app restore, and automatic corruption quarantine on startup.
+- **Quality tiers & alerts (`#64`)**: added Inbox quality badges, tooltips, tier filtering/sorting, and low-quality alert muting.
+- **Client profiles, account auto-detect & rich metadata (`#79`, `#85`, `#89`, `#90`)**: added `ClientProfileParser`, verified `auth_fetch` sync routes, account auto-detect confirmation dialog, 50+ lower-bound bid rendering, attachments/deal metrics, and private HTTP `403` vs WAF block distinction.
+- **16-tab Settings, per-feature models & retention (`#95`)**: reorganized Settings into 16 tabs with per-feature AI model configs, preferred browser selection, Cairo analytics timezone, and server `PUT /config/retention` dynamic pruning.
+- **Companion extension store pipeline**: added Firefox `data_collection_permissions`, WXT zip packaging, store metadata/assets, and automated Firefox AMO / Chrome Web Store publishing.
+- **CI & dependency hygiene**: added `cargo-deny`, Renovate, SHA-pinned GitHub Actions, `LICENSE`, and Rust `1.101` / Node `24` toolchain updates.
+
+### Fixed
+- Fixed graceful `SIGTERM` SSE stream shutdown on `radar-server` and `PriorityGate` cancellation deadlocks.
+- Fixed loopback bridge reconnect/rotation races, extension autofill locking, Nafezly logged-out detection, and pre-persona v1 settings import.
+- Fixed Gemini base URL forwarding, decision cache invalidation, Propose scroll overflow, and unread tab auto-read visibility.
+
 ## [0.6.1] - 2026-12-27
 
 Zero-motion desktop and extension polish plus calmer **Filter Profile** modal surfaces.
