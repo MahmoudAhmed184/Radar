@@ -518,14 +518,14 @@ fn khamsat_parser_handles_current_requests_layout_and_detail() {
 </body></html>"##;
 
     let list_resp = html_resp(Platform::Khamsat.listing_url(), 200, listing_html, &[]);
-    assert!(!is_anti_bot_block(&list_resp));
+    assert!(!is_anti_bot_block(&list_resp, Some(Platform::Khamsat)));
     let detail_resp = html_resp(
         "https://khamsat.com/requests/612713-html-deploy",
         200,
         detail_html,
         &[],
     );
-    assert!(!is_anti_bot_block(&detail_resp));
+    assert!(!is_anti_bot_block(&detail_resp, Some(Platform::Khamsat)));
 
     let parser = parser_for(Platform::Khamsat);
     let stubs = parser.parse_listing(listing_html);
@@ -593,7 +593,7 @@ fn mostaql_parser_extracts_breadcrumb_category_and_handles_live_detail_markers()
         detail_html,
         &[],
     );
-    assert!(!is_anti_bot_block(&detail_resp));
+    assert!(!is_anti_bot_block(&detail_resp, Some(Platform::Mostaql)));
 
     let detail = parser_for(Platform::Mostaql).parse_detail(detail_html);
     assert_eq!(
@@ -653,7 +653,7 @@ fn kafiil_detail_ignores_passive_cloudflare_script_and_extracts_all_fields() {
         detail_html,
         &[],
     );
-    assert!(!is_anti_bot_block(&detail_resp));
+    assert!(!is_anti_bot_block(&detail_resp, Some(Platform::Kafiil)));
 
     let detail = parser_for(Platform::Kafiil).parse_detail(detail_html);
     assert_eq!(
@@ -1786,4 +1786,413 @@ async fn outage_gap_excludes_sleep_span_while_catching_awake_outages() {
         .expect("real awake outage outside sleep span must still warn");
     assert_eq!(cw.kind, CoverageGapKind::OutageGap);
     assert_eq!(cw.gap_secs, Some(600));
+}
+
+#[test]
+fn private_403_fixtures_classify_as_inaccessible_on_nafezly_and_kafiil() {
+    use radar_core::is_private_or_removed_403;
+
+    let nafezly_403 = include_str!("../../../fixtures/nafezly/detail_forbidden_403.html");
+    let kafiil_403 = include_str!("../../../fixtures/kafiil/detail_forbidden_403.html");
+    assert!(
+        !nafezly_403.to_ascii_lowercase().contains("<script"),
+        "nafezly 403 fixture must not contain <script> tags"
+    );
+    assert!(
+        !kafiil_403.to_ascii_lowercase().contains("<script"),
+        "kafiil 403 fixture must not contain <script> tags"
+    );
+
+    // Explicit platform (including loopback mock URL and slugs containing "auth").
+    let nf_live = html_resp(
+        "https://nafezly.com/project/60700-sample",
+        403,
+        nafezly_403,
+        &[("server", "cloudflare")],
+    );
+    assert!(is_private_or_removed_403(&nf_live, Some(Platform::Nafezly)));
+    assert!(!is_anti_bot_block(&nf_live, Some(Platform::Nafezly)));
+    // URL host derivation when platform is None.
+    assert!(is_private_or_removed_403(&nf_live, None));
+    assert!(!is_anti_bot_block(&nf_live, None));
+
+    let nf_loopback = html_resp(
+        "http://127.0.0.1:41234/project/60700-auth-service",
+        403,
+        nafezly_403,
+        &[],
+    );
+    assert!(is_private_or_removed_403(
+        &nf_loopback,
+        Some(Platform::Nafezly)
+    ));
+    assert!(!is_anti_bot_block(&nf_loopback, Some(Platform::Nafezly)));
+    // Without platform hint on 127.0.0.1, fails safe back to anti-bot block.
+    assert!(!is_private_or_removed_403(&nf_loopback, None));
+    assert!(is_anti_bot_block(&nf_loopback, None));
+
+    // Kafiil fixture + live-like passive Cloudflare JSD beacon.
+    let kf_live = html_resp(
+        "https://kafiil.com/project/26998",
+        403,
+        kafiil_403,
+        &[("server", "cloudflare"), ("cf-cache-status", "DYNAMIC")],
+    );
+    assert!(is_private_or_removed_403(&kf_live, Some(Platform::Kafiil)));
+    assert!(!is_anti_bot_block(&kf_live, Some(Platform::Kafiil)));
+    assert!(is_private_or_removed_403(&kf_live, None));
+    assert!(!is_anti_bot_block(&kf_live, None));
+
+    let kf_with_passive_jsd = kafiil_403.replace(
+        "</body>",
+        "<script>var u='/cdn-cgi/challenge-platform/scripts/jsd/main.js?ray=abc123def456';</script></body>",
+    );
+    let kf_jsd_resp = html_resp(
+        "https://kafiil.com/project/26994",
+        403,
+        &kf_with_passive_jsd,
+        &[("server", "cloudflare")],
+    );
+    assert!(is_private_or_removed_403(
+        &kf_jsd_resp,
+        Some(Platform::Kafiil)
+    ));
+    assert!(!is_anti_bot_block(&kf_jsd_resp, Some(Platform::Kafiil)));
+    // Passive JSD beacon is only tolerated on Kafiil, not Nafezly.
+    let nf_with_jsd = nafezly_403.replace(
+        "</body>",
+        "<!-- /cdn-cgi/challenge-platform/scripts/jsd/main.js?ray=abc123 --></body>",
+    );
+    let nf_jsd_resp = html_resp("https://nafezly.com/project/60700", 403, &nf_with_jsd, &[]);
+    assert!(!is_private_or_removed_403(
+        &nf_jsd_resp,
+        Some(Platform::Nafezly)
+    ));
+    assert!(is_anti_bot_block(&nf_jsd_resp, Some(Platform::Nafezly)));
+
+    // Unsupported platforms (Mostaql, Khamsat) and mismatched platforms fail safe.
+    assert!(!is_private_or_removed_403(
+        &nf_live,
+        Some(Platform::Mostaql)
+    ));
+    assert!(is_anti_bot_block(&nf_live, Some(Platform::Mostaql)));
+    assert!(!is_private_or_removed_403(
+        &kf_live,
+        Some(Platform::Khamsat)
+    ));
+    assert!(is_anti_bot_block(&kf_live, Some(Platform::Khamsat)));
+    assert!(!is_private_or_removed_403(&nf_live, Some(Platform::Kafiil)));
+    assert!(is_anti_bot_block(&nf_live, Some(Platform::Kafiil)));
+}
+
+#[test]
+fn disguised_waf_and_ambiguous_403_pages_fail_safe_to_anti_bot_block() {
+    use radar_core::is_private_or_removed_403;
+
+    let nafezly_403 = include_str!("../../../fixtures/nafezly/detail_forbidden_403.html");
+    let kafiil_403 = include_str!("../../../fixtures/kafiil/detail_forbidden_403.html");
+
+    // 1. Challenge / rate-limit / auth headers force anti-bot block even on verified body.
+    for (k, v) in [
+        ("cf-mitigated", "challenge"),
+        ("cf-chl-bypass", "1"),
+        ("x-amzn-waf-action", "challenge"),
+        ("retry-after", "60"),
+        ("www-authenticate", "Bearer"),
+        ("x-ratelimit-remaining", "0"),
+    ] {
+        let nf = html_resp(
+            "https://nafezly.com/project/100",
+            403,
+            nafezly_403,
+            &[(k, v)],
+        );
+        assert!(
+            !is_private_or_removed_403(&nf, Some(Platform::Nafezly)),
+            "header {k}={v} must fail safe on Nafezly"
+        );
+        assert!(is_anti_bot_block(&nf, Some(Platform::Nafezly)));
+
+        let kf = html_resp(
+            "https://kafiil.com/project/26998",
+            403,
+            kafiil_403,
+            &[(k, v)],
+        );
+        assert!(
+            !is_private_or_removed_403(&kf, Some(Platform::Kafiil)),
+            "header {k}={v} must fail safe on Kafiil"
+        );
+        assert!(is_anti_bot_block(&kf, Some(Platform::Kafiil)));
+    }
+
+    // 2. Disguised WAF, CAPTCHA, rate-limit, and login-gate markers fail safe.
+    for injected in [
+        "<title>Just a moment...</title>",
+        "<div>Attention Required! | Cloudflare</div>",
+        "<div class=\"cf-wrapper\">blocked</div>",
+        "<div>Error 1020 Access denied</div>",
+        "<div>Cloudflare Ray ID: abc123</div>",
+        "<script src=\"/cdn-cgi/challenge-platform/h/b/orchestrate/chl_page/v1\"></script>",
+        "<div class=\"cf-turnstile\"></div>",
+        "<script>window.gokuProps = {};</script>",
+        "<div>Please solve captcha</div>",
+        "<div>Rate limit exceeded</div>",
+        "<div>Too many requests</div>",
+        "<div>Access Denied</div>",
+        "<input type=\"password\" name=\"pw\">",
+        "<form action=\"/login\"></form>",
+        "<p>يجب تسجيل الدخول</p>",
+    ] {
+        let nf_body = nafezly_403.replace("</body>", &format!("{injected}</body>"));
+        let nf = html_resp("https://nafezly.com/project/100", 403, &nf_body, &[]);
+        assert!(
+            !is_private_or_removed_403(&nf, Some(Platform::Nafezly)),
+            "marker {injected} must fail safe on Nafezly"
+        );
+        assert!(is_anti_bot_block(&nf, Some(Platform::Nafezly)));
+
+        let kf_body = kafiil_403.replace("</body>", &format!("{injected}</body>"));
+        let kf = html_resp("https://kafiil.com/project/26998", 403, &kf_body, &[]);
+        assert!(
+            !is_private_or_removed_403(&kf, Some(Platform::Kafiil)),
+            "marker {injected} must fail safe on Kafiil"
+        );
+        assert!(is_anti_bot_block(&kf, Some(Platform::Kafiil)));
+    }
+
+    // 3. Listing URLs, login redirects, foreign hosts, HTML-comment spoofs, empty/unknown bodies.
+    for bad_url in [
+        "https://nafezly.com/projects",
+        "https://nafezly.com/",
+        "https://nafezly.com/login",
+        "https://nafezly.com/auth/callback",
+        "https://accounts.hsoub.com/login",
+        "https://blocked.example.com/project/100",
+    ] {
+        let resp = html_resp(bad_url, 403, nafezly_403, &[]);
+        assert!(
+            !is_private_or_removed_403(&resp, Some(Platform::Nafezly)),
+            "url {bad_url} must fail safe"
+        );
+        assert!(is_anti_bot_block(&resp, Some(Platform::Nafezly)));
+    }
+
+    let spoofed_comment = html_resp(
+        "https://nafezly.com/project/100",
+        403,
+        "<html><head><title>خطأ 403 | نفذلي</title></head><body><!-- <div class=\"main-nafez-box-styles\"><h3><span class=\"fa-exclamation-triangle\"></span> 403 | غير مصرح لك بتنفيذ هذه العملية</h3></div> --></body></html>",
+        &[],
+    );
+    assert!(!is_private_or_removed_403(
+        &spoofed_comment,
+        Some(Platform::Nafezly)
+    ));
+    assert!(is_anti_bot_block(&spoofed_comment, Some(Platform::Nafezly)));
+
+    for body in ["", "<html><body>403 Forbidden</body></html>"] {
+        let resp = html_resp("https://kafiil.com/project/26998", 403, body, &[]);
+        assert!(!is_private_or_removed_403(&resp, Some(Platform::Kafiil)));
+        assert!(is_anti_bot_block(&resp, Some(Platform::Kafiil)));
+    }
+}
+
+#[tokio::test]
+async fn scraper_engine_private_403_returns_inaccessible_and_stops_tracking_after_two_hits() {
+    use radar_core::{
+        DetailRefreshOutcome, MoliPriority, TrackStopReason, TrackedEventKind, TrackedJob,
+        TrackingFetchOutcome, TrackingState, evaluate_tracking_poll_outcome,
+    };
+    use std::time::Duration;
+
+    let nafezly_403 = include_str!("../../../fixtures/nafezly/detail_forbidden_403.html");
+    let kafiil_403 = include_str!("../../../fixtures/kafiil/detail_forbidden_403.html");
+    let t0 = Utc.with_ymd_and_hms(2026, 12, 29, 10, 0, 0).unwrap();
+    let clock = FakeClock::new(t0);
+    let transport = FakeTransport::new();
+
+    let nf_url = "https://nafezly.com/project/60700-sample";
+    let kf_url = "https://kafiil.com/project/26998";
+    let waf_url = "https://nafezly.com/project/60701-waf";
+
+    transport.push_response(nf_url, html_resp(nf_url, 403, nafezly_403, &[]));
+    transport.push_response(nf_url, html_resp(nf_url, 403, nafezly_403, &[]));
+    transport.push_response(kf_url, html_resp(kf_url, 403, kafiil_403, &[]));
+    transport.push_response(
+        waf_url,
+        html_resp(waf_url, 403, nafezly_403, &[("cf-mitigated", "challenge")]),
+    );
+    transport.push_response(
+        waf_url,
+        html_resp(waf_url, 403, nafezly_403, &[("cf-mitigated", "challenge")]),
+    );
+    // Stage 1 listing 403 with Nafezly 403 template must still fail safe to block & backoff.
+    let nf_list = Platform::Nafezly.listing_url();
+    transport.push_response(nf_list, html_resp(nf_list, 403, nafezly_403, &[]));
+
+    let engine = ScraperEngine::new(transport.clone(), clock.clone());
+
+    // Manual detail refresh returns permanent Inaccessible on verified private 403.
+    let refresh_nf = engine
+        .fetch_job_detail_with_priority(Platform::Nafezly, nf_url, MoliPriority::CheckNow)
+        .await;
+    assert!(matches!(
+        refresh_nf,
+        DetailRefreshOutcome::Inaccessible {
+            http_status: 403,
+            ..
+        }
+    ));
+
+    // Tracked polling maps verified private 403 to NotFound(403) and stops after 2 hits.
+    let tracked = TrackedJob {
+        platform: Platform::Nafezly,
+        external_id: "60700".into(),
+        is_tracked: true,
+        tracking_state: TrackingState::Active,
+        stop_reason: None,
+        is_applied: false,
+        manual_retrack_on_closed: false,
+        next_poll_at: Some(t0),
+        last_poll_at: None,
+        last_change_at: Some(t0),
+        last_manual_check_at: None,
+        consecutive_not_found: 0,
+        consecutive_poll_failures: 0,
+        ownership_epoch: 1,
+        client_updated_at: t0,
+        first_seen_at: t0,
+        latest_snapshot: None,
+        sync_pending: false,
+        has_unread_high_signal: false,
+    };
+
+    let out1 = engine
+        .fetch_tracked_detail(Platform::Nafezly, nf_url, MoliPriority::BackgroundTrack)
+        .await;
+    assert!(matches!(out1, TrackingFetchOutcome::NotFound(403)));
+    let step1 = evaluate_tracking_poll_outcome(
+        &tracked,
+        None,
+        Some("Private Nafezly job"),
+        out1,
+        t0,
+        Duration::from_secs(300),
+    );
+    assert_eq!(step1.updated.tracking_state, TrackingState::Active);
+    assert_eq!(step1.updated.consecutive_not_found, 1);
+    assert!(step1.event.is_none());
+
+    let out2 = engine
+        .fetch_tracked_detail(Platform::Kafiil, kf_url, MoliPriority::BackgroundTrack)
+        .await;
+    assert!(matches!(out2, TrackingFetchOutcome::NotFound(403)));
+    let step2 = evaluate_tracking_poll_outcome(
+        &step1.updated,
+        None,
+        Some("Private Nafezly job"),
+        out2,
+        t0 + ChronoDuration::minutes(5),
+        Duration::from_secs(300),
+    );
+    assert_eq!(step2.updated.tracking_state, TrackingState::Stopped);
+    assert_eq!(step2.updated.stop_reason, Some(TrackStopReason::Removed404));
+    let ev = step2.event.expect("removed event on 2nd 403");
+    assert_eq!(ev.event_kind, TrackedEventKind::Removed);
+    assert!(ev.is_high_signal);
+    assert_eq!(
+        ev.changed_fields[0].new_value.as_deref(),
+        Some("Private or removed (HTTP 403)")
+    );
+
+    // Disguised WAF 403 still classifies as Blocked on both detail refresh and tracked polling.
+    assert!(matches!(
+        engine
+            .fetch_job_detail_with_priority(Platform::Nafezly, waf_url, MoliPriority::CheckNow)
+            .await,
+        DetailRefreshOutcome::Blocked {
+            http_status: 403,
+            ..
+        }
+    ));
+    assert!(matches!(
+        engine
+            .fetch_tracked_detail(Platform::Nafezly, waf_url, MoliPriority::BackgroundTrack)
+            .await,
+        TrackingFetchOutcome::Blocked {
+            http_status: 403,
+            ..
+        }
+    ));
+
+    // Listing poll returning Nafezly's 403 template fails safe to backoff.
+    let store = MemoryScraperStore::default();
+    let poll = engine
+        .poll_platform(
+            Platform::Nafezly,
+            PlatformHealth::new(Platform::Nafezly),
+            &store,
+            true,
+            false,
+            "00:00",
+            "00:00",
+        )
+        .await;
+    assert_eq!(poll.health.consecutive_http_failures, 1);
+    assert_eq!(poll.health.status, HealthStatus::Backoff);
+    assert!(poll.health.backoff_until.is_some());
+
+    // Verify all requests passed explicit platform hints.
+    assert!(
+        transport
+            .recorded_requests()
+            .iter()
+            .all(|r| r.platform.is_some())
+    );
+}
+
+#[tokio::test]
+async fn scraper_engine_initial_detail_private_403_records_clear_failure_without_health_impact() {
+    use radar_core::DetailFetchStatus;
+
+    let nafezly_list = include_str!("../../../fixtures/nafezly/list.html");
+    let nafezly_403 = include_str!("../../../fixtures/nafezly/detail_forbidden_403.html");
+    let stubs = parser_for(Platform::Nafezly).parse_listing(nafezly_list);
+    assert!(!stubs.is_empty());
+
+    let t0 = Utc.with_ymd_and_hms(2026, 12, 29, 10, 0, 0).unwrap();
+    let clock = FakeClock::new(t0);
+    let transport = FakeTransport::new();
+    let list_url = Platform::Nafezly.listing_url();
+    transport.push_response(list_url, html_resp(list_url, 200, nafezly_list, &[]));
+    for stub in &stubs {
+        transport.push_response(&stub.url, html_resp(&stub.url, 403, nafezly_403, &[]));
+    }
+
+    let store = MemoryScraperStore::default();
+    let engine = ScraperEngine::new(transport, clock);
+    let res = engine
+        .poll_platform(
+            Platform::Nafezly,
+            PlatformHealth::new(Platform::Nafezly),
+            &store,
+            true,
+            false,
+            "00:00",
+            "00:00",
+        )
+        .await;
+
+    assert_eq!(res.health.status, HealthStatus::Healthy);
+    assert_eq!(res.health.consecutive_http_failures, 0);
+    assert!(res.health.backoff_until.is_none());
+    assert!(res.warning.is_none());
+    assert_eq!(res.inserted_details.len(), stubs.len());
+    for meta in &res.inserted_details {
+        assert_eq!(meta.status, DetailFetchStatus::Failed);
+        assert_eq!(
+            meta.error.as_deref(),
+            Some("Listing is private or removed (HTTP 403)")
+        );
+    }
 }

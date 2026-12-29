@@ -855,3 +855,200 @@ async fn put_retention_validates_persists_and_drives_tracking_prune() {
 
     server_task.abort();
 }
+
+#[tokio::test]
+async fn private_403_on_refresh_and_tracking_does_not_trigger_backoff_or_health_warnings() {
+    use chrono::Duration as ChronoDuration;
+    use radar_core::{
+        DetailFetchStatus, HealthStatus, HttpRequest, HttpResponse, TrackStopReason,
+        TrackedEventKind, TrackingState, UpsertTrackedRequest,
+    };
+    use std::collections::BTreeMap;
+
+    struct Static403Transport {
+        nafezly_body: &'static str,
+        kafiil_body: &'static str,
+    }
+
+    impl HttpTransport for Static403Transport {
+        fn get(&self, req: HttpRequest) -> BoxFuture<'_, Result<HttpResponse, TransportError>> {
+            let body = match req.resolve_platform() {
+                Some(Platform::Kafiil) => self.kafiil_body,
+                _ => self.nafezly_body,
+            };
+            let url = req.url;
+            Box::pin(async move {
+                Ok(HttpResponse {
+                    status: 403,
+                    url,
+                    headers: BTreeMap::new(),
+                    body: body.to_string(),
+                })
+            })
+        }
+    }
+
+    let nafezly_403 = include_str!("../../../fixtures/nafezly/detail_forbidden_403.html");
+    let kafiil_403 = include_str!("../../../fixtures/kafiil/detail_forbidden_403.html");
+    let dir = tempdir().unwrap();
+    let store = ServerStore::open(dir.path().join("server.db")).unwrap();
+    let now = Utc.with_ymd_and_hms(2026, 12, 29, 12, 0, 0).unwrap();
+    let clock = Arc::new(FixedClock(now));
+    let state = Arc::new(AppState::new(
+        store.clone(),
+        Arc::new(Static403Transport {
+            nafezly_body: nafezly_403,
+            kafiil_body: kafiil_403,
+        }),
+        clock,
+    ));
+
+    let make_job = |platform: Platform, external_id: &str, url: &str| radar_core::ScrapedJob {
+        platform,
+        external_id: external_id.into(),
+        title: format!("Job {external_id}"),
+        description: "desc".into(),
+        url: url.into(),
+        budget_min: Some(100.0),
+        budget_max: Some(200.0),
+        currency: Some("USD".into()),
+        budget_raw: None,
+        category: None,
+        skills: vec![],
+        offers_count: Some(2),
+        offers_count_is_lower_bound: false,
+        project_type: None,
+        renew_every: None,
+        renew_raw: None,
+        duration_raw: None,
+        duration_days: None,
+        project_status: None,
+        client_metrics_json: None,
+        attachments_json: None,
+        last_activity_at: None,
+        agreed_price: None,
+        agreed_duration_days: None,
+        views_count: None,
+        work_started_at: None,
+        completed_at: None,
+        category_id: None,
+        posted_at: Some(now),
+        posted_raw: None,
+        scraped_at: now,
+    };
+
+    store
+        .insert_job_if_unseen(&make_job(
+            Platform::Nafezly,
+            "7901",
+            "https://nafezly.com/project/7901-private",
+        ))
+        .unwrap();
+    store
+        .insert_job_if_unseen(&make_job(
+            Platform::Kafiil,
+            "7902",
+            "https://kafiil.com/project/7902",
+        ))
+        .unwrap();
+
+    let mut health_rx = state.events_tx.subscribe();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, build_router(state)).await;
+    });
+
+    let client = wreq::Client::builder().no_proxy().build().unwrap();
+
+    // 1. Manual detail refresh on Nafezly private 403 returns HTTP 403 without backoff or health warning.
+    let refresh_resp = client
+        .post(format!("{base}/jobs/nafezly/7901/refresh-detail"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(refresh_resp.status().as_u16(), 403);
+    let stored_job = store
+        .get_job_by_composite_key(Platform::Nafezly, "7901")
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored_job.detail_status, DetailFetchStatus::Failed);
+    assert_eq!(
+        stored_job.detail_error.as_deref(),
+        Some("Listing is private or removed (HTTP 403)")
+    );
+    let nf_health = store.get_platform_health(Platform::Nafezly).unwrap();
+    assert_eq!(nf_health.status, HealthStatus::Idle);
+    assert_eq!(nf_health.consecutive_http_failures, 0);
+    assert!(nf_health.backoff_until.is_none());
+
+    // 2. Track Kafiil project and hit two consecutive private 403s -> stops with zero backoff/health warnings.
+    let track_req = UpsertTrackedRequest {
+        is_applied: false,
+        manual_retrack_on_closed: None,
+        baseline_snapshot: None,
+        ownership_epoch: None,
+        client_updated_at: now,
+        first_seen_at: Some(now),
+        is_tracked: Some(true),
+        tracking_state: None,
+        stop_reason: None,
+        last_change_at: Some(now),
+    };
+    let track_resp = client
+        .put(format!("{base}/tracked/kafiil/7902"))
+        .json(&track_req)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(track_resp.status().as_u16(), 200);
+
+    // Call check_tracked_now twice (simulating polls beyond manual cooldown by clearing last_manual_check_at).
+    let state_check_1 = client
+        .post(format!("{base}/tracked/kafiil/7902/check"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(state_check_1.status().as_u16(), 200);
+    let res1: radar_core::TrackedCheckResponse = state_check_1.json().await.unwrap();
+    assert_eq!(res1.tracked.tracking_state, TrackingState::Active);
+    assert_eq!(res1.tracked.consecutive_not_found, 1);
+    assert!(res1.event.is_none());
+
+    // Reset manual check timestamp and poll a 2nd time.
+    let mut t1 = store
+        .get_tracked(Platform::Kafiil, "7902")
+        .unwrap()
+        .unwrap();
+    t1.last_manual_check_at = Some(now - ChronoDuration::minutes(5));
+    store.record_tracked_poll_result(&t1, None, None).unwrap();
+
+    let state_check_2 = client
+        .post(format!("{base}/tracked/kafiil/7902/check"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(state_check_2.status().as_u16(), 200);
+    let res2: radar_core::TrackedCheckResponse = state_check_2.json().await.unwrap();
+    assert_eq!(res2.tracked.tracking_state, TrackingState::Stopped);
+    assert_eq!(res2.tracked.stop_reason, Some(TrackStopReason::Removed404));
+    let ev = res2.event.expect("expected Removed event on 2nd 403");
+    assert_eq!(ev.event_kind, TrackedEventKind::Removed);
+    assert!(ev.is_high_signal);
+
+    let kf_health = store.get_platform_health(Platform::Kafiil).unwrap();
+    assert_eq!(kf_health.status, HealthStatus::Idle);
+    assert_eq!(kf_health.consecutive_http_failures, 0);
+    assert!(kf_health.backoff_until.is_none());
+
+    // Ensure no ServerEvent::Health event was emitted for either platform.
+    while let Ok(evt) = health_rx.try_recv() {
+        assert!(
+            !matches!(evt, ServerEvent::Health { .. }),
+            "unexpected Health event emitted for verified private 403: {evt:?}"
+        );
+    }
+
+    server_task.abort();
+}

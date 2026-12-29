@@ -824,3 +824,134 @@ async fn moli_fetch_passes_dedicated_nafezly_and_kafiil_wait_scripts() {
     }
     assert_eq!(log.lines().filter(|line| *line == "launch").count(), 4);
 }
+
+#[tokio::test]
+async fn wreq_transport_skips_moli_for_verified_private_403_and_fails_safe_on_waf() {
+    use radar_core::Platform;
+
+    let nafezly_403 = include_str!("../../../fixtures/nafezly/detail_forbidden_403.html");
+    let kafiil_403 = include_str!("../../../fixtures/kafiil/detail_forbidden_403.html");
+    let dir = tempdir().unwrap();
+    let moli_response = json!({
+        "final_url": "http://127.0.0.1/project/1",
+        "status": 200,
+        "headers": [{"name": "Content-Type", "value": "text/html; charset=utf-8"}],
+        "html": "<html><body><div class=\"project-row\">moli ran</div></body></html>"
+    });
+    let (script_path, log_path) = fake_moli(
+        dir.path(),
+        &moli_response,
+        "# Netscape HTTP Cookie File\n",
+        FakeMoliBehavior::Normal,
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        // 1. Nafezly verified private 403 (with Platform::Nafezly) -> skip moli
+        let (mut s, _) = listener.accept().await.unwrap();
+        let _ = read_http_request(&mut s).await;
+        write_http_response(
+            &mut s,
+            "403 Forbidden",
+            &[("Content-Type", "text/html; charset=UTF-8")],
+            nafezly_403.as_bytes(),
+        )
+        .await;
+
+        // 2. Kafiil verified private 403 (with Platform::Kafiil) -> skip moli
+        let (mut s, _) = listener.accept().await.unwrap();
+        let _ = read_http_request(&mut s).await;
+        write_http_response(
+            &mut s,
+            "403 Forbidden",
+            &[("Content-Type", "text/html; charset=UTF-8")],
+            kafiil_403.as_bytes(),
+        )
+        .await;
+
+        // 3. Disguised WAF 403 (cf-mitigated header) -> MUST launch moli
+        let (mut s, _) = listener.accept().await.unwrap();
+        let _ = read_http_request(&mut s).await;
+        write_http_response(
+            &mut s,
+            "403 Forbidden",
+            &[
+                ("Content-Type", "text/html; charset=UTF-8"),
+                ("cf-mitigated", "challenge"),
+            ],
+            nafezly_403.as_bytes(),
+        )
+        .await;
+
+        // 4. Loopback 403 without platform hint -> MUST fail safe and launch moli
+        let (mut s, _) = listener.accept().await.unwrap();
+        let _ = read_http_request(&mut s).await;
+        write_http_response(
+            &mut s,
+            "403 Forbidden",
+            &[("Content-Type", "text/html; charset=UTF-8")],
+            nafezly_403.as_bytes(),
+        )
+        .await;
+    });
+
+    let fallback = BrowserFallback::new(&script_path)
+        .with_timeouts(Duration::from_secs(5), Duration::from_secs(10));
+    let transport = WreqTransport::chrome_default()
+        .unwrap()
+        .with_browser_fallback(Some(fallback));
+
+    let r1 = transport
+        .get(
+            HttpRequest::get(format!("http://{addr}/project/60700"))
+                .with_platform(Platform::Nafezly),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r1.status, 403);
+    assert!(
+        read_log(&log_path).is_empty(),
+        "moli must not run on verified Nafezly 403"
+    );
+
+    let r2 = transport
+        .get(
+            HttpRequest::get(format!("http://{addr}/project/26998"))
+                .with_platform(Platform::Kafiil),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r2.status, 403);
+    assert!(
+        read_log(&log_path).is_empty(),
+        "moli must not run on verified Kafiil 403"
+    );
+
+    let r3 = transport
+        .get(
+            HttpRequest::get(format!("http://{addr}/project/60701"))
+                .with_platform(Platform::Nafezly),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r3.status, 200);
+    assert!(r3.body.contains("moli ran"));
+
+    let r4 = transport
+        .get(HttpRequest::get(format!("http://{addr}/project/60702")))
+        .await
+        .unwrap();
+    assert_eq!(r4.status, 200);
+    assert!(r4.body.contains("moli ran"));
+
+    srv.await.unwrap();
+    assert_eq!(
+        read_log(&log_path)
+            .lines()
+            .filter(|line| *line == "launch")
+            .count(),
+        2,
+        "moli should have launched only for disguised WAF 403 and unknown-platform loopback 403"
+    );
+}
