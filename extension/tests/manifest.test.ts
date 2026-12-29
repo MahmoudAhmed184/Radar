@@ -73,4 +73,13 @@ describe('store compliance manifest checks', () => {
     );
     expect(Number(match?.[1])).toBe(BRIDGE_PROTOCOL_VERSION);
   });
+
+  it('references Settings → Connections in the popup pairing token placeholder', () => {
+    const popupHtml = readFileSync(
+      resolve(__dirname, '../entrypoints/popup/index.html'),
+      'utf8'
+    );
+    expect(popupHtml).toContain('Paste from Settings → Connections');
+    expect(popupHtml).not.toContain('Settings → Drafting');
+  });
 });
