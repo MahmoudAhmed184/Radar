@@ -1323,7 +1323,7 @@ pub fn evaluate_stage1_gates(
     //    cap (wherever synced, fail-closed on bid-quota platforms), and quota staleness
     //    (reusing #13's `proposal_sync_state`).
     if ctx.enforce_account_guardrails {
-        let effective_active_limit = policy.active_project_limit.min(profile.active_project_cap);
+        let effective_active_limit = policy.active_project_limit;
         let has_bid_quota = job.platform.has_bid_quota();
         match ctx.sync_state {
             None => {

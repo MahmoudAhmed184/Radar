@@ -1136,7 +1136,7 @@ pub fn handoff_draft_to_prefill(
             trigger_fail_fast_pause(store, sink, &trigger, &job.job.composite_key(), now);
             return Err(trigger.summary());
         }
-        let eff_limit = policy.active_project_limit.min(profile.active_project_cap);
+        let eff_limit = policy.active_project_limit;
         if let Some(active) = st.active_projects_count
             && active >= eff_limit
         {

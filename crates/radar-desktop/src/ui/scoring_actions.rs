@@ -175,11 +175,7 @@ impl AppState {
         self.pol_daily_cap_input = TextEdit::new(pol.daily_cap_cairo.to_string());
         self.pol_cooldown_secs_input = TextEdit::new(pol.cooldown_base_secs.to_string());
         self.pol_credit_floor_input = TextEdit::new(pol.credit_floor.to_string());
-        self.pol_active_limit_input = TextEdit::new(
-            pol.active_project_limit
-                .min(fp.active_project_cap)
-                .to_string(),
-        );
+        self.pol_active_limit_input = TextEdit::new(pol.active_project_limit.to_string());
         self.pol_max_open_input = TextEdit::new(format_opt_u32(pol.max_open_projects));
         self.pol_max_in_progress_input =
             TextEdit::new(format_opt_u32(pol.max_in_progress_projects));
@@ -274,10 +270,7 @@ impl AppState {
             && eq_u32(&self.pol_daily_cap_input.text, pol.daily_cap_cairo)
             && eq_u32(&self.pol_cooldown_secs_input.text, pol.cooldown_base_secs)
             && eq_u32(&self.pol_credit_floor_input.text, pol.credit_floor)
-            && eq_u32(
-                &self.pol_active_limit_input.text,
-                pol.active_project_limit.min(fp.active_project_cap),
-            )
+            && eq_u32(&self.pol_active_limit_input.text, pol.active_project_limit)
             && eq_opt_u32(&self.pol_max_open_input.text, pol.max_open_projects)
             && eq_opt_u32(
                 &self.pol_max_in_progress_input.text,
@@ -395,7 +388,6 @@ impl AppState {
         next_fp.max_budget = max_budget;
         next_fp.min_delivery_days = min_delivery_days;
         next_fp.max_delivery_days = max_delivery_days;
-        next_fp.active_project_cap = active_project_limit;
         next_fp.target_skills = parse_csv_list(&self.fp_target_skills_input.text);
         next_fp.preferred_languages = parse_csv_list(&self.fp_preferred_langs_input.text);
         next_fp.hard_exclusions = parse_csv_list(&self.fp_hard_exclusions_input.text);

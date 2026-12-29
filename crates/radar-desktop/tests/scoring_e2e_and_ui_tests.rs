@@ -410,13 +410,14 @@ fn headless_ui_settings_prefill_instant_save_and_applications_drafts_review_queu
             .any(|t| t.message.contains("Minimum score to apply"))
     );
 
-    // Single unified active projects limit updates both policy and profile caps.
+    // Active projects limit updates `ApplyPolicy.active_project_limit` solely without silently
+    // overwriting `FreelancerProfile.active_project_cap` (#93).
     state.apply_policy.active_project_limit = 5;
     state.freelancer_profile.active_project_cap = 2;
     state.pol_active_limit_input = rune::TextEdit::new("4");
     state.save_scoring_policy_instant(true);
     assert_eq!(state.apply_policy.active_project_limit, 4);
-    assert_eq!(state.freelancer_profile.active_project_cap, 4);
+    assert_eq!(state.freelancer_profile.active_project_cap, 2);
 
     // Editable High / Mid / Low band thresholds and sub-score weights persist & sync lockstep.
     state.pol_high_threshold_input = rune::TextEdit::new("78");

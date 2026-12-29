@@ -324,6 +324,49 @@ fn stage1_three_state_toggles_and_fail_closed_guardrails() {
         }
     )));
 
+    // 3b. `ApplyPolicy.active_project_limit` is the sole active-project cap, independent of
+    //     legacy `FreelancerProfile.active_project_cap` (#93).
+    let mut divergent_profile = profile.clone();
+    divergent_profile.active_project_cap = 1;
+    let mut higher_policy = policy.clone();
+    higher_policy.active_project_limit = 4;
+    let three_active_sync = ProposalSyncState {
+        available_bids: Some(10),
+        active_projects_count: Some(3),
+        ..fresh_sync.clone()
+    };
+    let ctx_div = Stage1Context {
+        sync_state: Some(&three_active_sync),
+        ..ctx.clone()
+    };
+    assert!(
+        evaluate_stage1_gates(
+            &job,
+            Some(&new_client),
+            &divergent_profile,
+            &higher_policy,
+            &ctx_div
+        )
+        .passed,
+        "policy.active_project_limit=4 must permit 3 active projects even when profile.active_project_cap=1"
+    );
+    divergent_profile.active_project_cap = 10;
+    higher_policy.active_project_limit = 2;
+    let res_lower = evaluate_stage1_gates(
+        &job,
+        Some(&new_client),
+        &divergent_profile,
+        &higher_policy,
+        &ctx_div,
+    );
+    assert!(res_lower.failures.iter().any(|f| matches!(
+        f,
+        Stage1GateFailure::ActiveProjectsCapReached {
+            active: 3,
+            limit: 2
+        }
+    )));
+
     let unset_sync = ProposalSyncState::not_connected(Platform::Mostaql);
     let ctx_unset = Stage1Context {
         sync_state: Some(&unset_sync),
