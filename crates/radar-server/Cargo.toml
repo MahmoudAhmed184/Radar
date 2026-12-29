@@ -25,7 +25,6 @@ tracing-subscriber.workspace = true
 directories.workspace = true
 
 [dev-dependencies]
-eventsource-stream.workspace = true
 tempfile.workspace = true
 wreq.workspace = true
 

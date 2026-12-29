@@ -15,6 +15,7 @@ pub mod schedule;
 pub mod scoring;
 pub mod scraper_engine;
 pub mod seams;
+pub mod sse;
 pub mod text;
 pub mod tracking;
 pub mod transport;
@@ -77,6 +78,7 @@ pub use scraper_engine::{
     apply_detail_block_to_health, coverage_gap_threshold_secs,
 };
 pub use seams::*;
+pub use sse::{IntoSseStream, SseError, SseEvent, SseStream};
 pub use text::{
     ParsedBudget, clean_display_text, fold_digits, normalize_text, parse_budget,
     parse_budget_details, parse_client_joined_date, parse_duration_days, parse_metric_percent,

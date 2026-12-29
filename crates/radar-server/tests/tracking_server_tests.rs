@@ -1,9 +1,8 @@
 use chrono::{DateTime, Duration, Utc};
-use eventsource_stream::Eventsource;
 use futures_util::StreamExt;
 use radar_core::{
     BoxFuture, ClientMetrics, Clock, CursorExpiredPayload, HealthStatus, HttpRequest, HttpResponse,
-    HttpTransport, MetricValue, Platform, ProjectStatus, ScrapedJob, ServerEvent,
+    HttpTransport, IntoSseStream, MetricValue, Platform, ProjectStatus, ScrapedJob, ServerEvent,
     TRACKED_ACTIVE_HARD_CAP, TrackedCheckResponse, TrackedEventsResponse, TrackedJob,
     TrackedListResponse, TransportError, UpsertTrackedRequest,
 };
@@ -250,7 +249,7 @@ async fn tracked_api_enforces_25_cap_409_410_cursor_expired_and_60s_check_cooldo
             .unwrap()
             .starts_with("text/event-stream")
     );
-    let mut sse = resp.bytes_stream().eventsource();
+    let mut sse = resp.bytes_stream().sse_events();
     let ev = tokio::time::timeout(std::time::Duration::from_secs(5), sse.next())
         .await
         .unwrap()

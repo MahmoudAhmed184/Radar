@@ -8,7 +8,6 @@ rust-version.workspace = true
 [dependencies]
 chrono.workspace = true
 directories.workspace = true
-eventsource-stream.workspace = true
 futures-util.workspace = true
 radar-core.workspace = true
 radar-storage.workspace = true

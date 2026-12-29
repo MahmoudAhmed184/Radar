@@ -1,14 +1,13 @@
 use crate::power::PowerEvent;
 use crate::sync_client::{ServerClient, SyncClientError, validate_server_url};
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
-use eventsource_stream::Eventsource;
 use futures_util::StreamExt;
 use radar_core::{
     ApplyPolicy, BackupResult, BrowserFallback, BrowserFallbackConfig, BrowserFallbackEnvOverrides,
     CleanupResult, Clock, CompiledProfile, CoverageCheckConfig, CoverageWarning,
     CursorExpiredPayload, DEFAULT_TRACKED_EVENT_RETENTION_DAYS, DeleteTrackedRequest, DesktopJob,
     DetailFetchMeta, DetailFetchStatus, DetailRefreshOutcome, FilterProfile, FreelancerProfile,
-    HealthWarning, HistoryAutoPruneSchedule, HttpTransport, JobSource, MoliPriority,
+    HealthWarning, HistoryAutoPruneSchedule, HttpTransport, IntoSseStream, JobSource, MoliPriority,
     MonitoringMode, NotificationDispatchMode, NotificationPreferences, NotificationState,
     NotificationTraySink, Platform, PlatformHealth, PrefillPricingConfig, PriorityGate,
     ProxyCredentials, ProxyMode, QuietHoursConfig, RefreshCooldown, RefreshCooldownReason,
@@ -1805,7 +1804,7 @@ impl DesktopEngine {
                     info!(url = %events_url, "connected to Radar server SSE stream");
                     retry_secs = 2;
                     self.set_sse_live(generation, &target_url, true);
-                    let mut stream = r.bytes_stream().eventsource();
+                    let mut stream = r.bytes_stream().sse_events();
                     loop {
                         tokio::select! {
                             next = stream.next() => {

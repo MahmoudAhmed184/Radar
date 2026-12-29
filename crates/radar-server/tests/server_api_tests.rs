@@ -1,9 +1,8 @@
 use chrono::{DateTime, TimeZone, Utc};
-use eventsource_stream::Eventsource;
 use futures_util::StreamExt;
 use radar_core::{
-    BoxFuture, Clock, HttpRequest, HttpResponse, HttpTransport, JobsPage, Platform, ServerConfig,
-    ServerEvent, ServerHealthSnapshot, TransportError,
+    BoxFuture, Clock, HttpRequest, HttpResponse, HttpTransport, IntoSseStream, JobsPage, Platform,
+    ServerConfig, ServerEvent, ServerHealthSnapshot, TransportError,
 };
 use radar_server::{AppState, build_router, validate_tailscale_ip};
 use radar_storage::ServerStore;
@@ -103,7 +102,7 @@ async fn axum_server_exposes_catchup_sse_stream_and_control_endpoints() {
     // Subscribe to live SSE stream before running a poll cycle.
     let sse_resp = client.get(format!("{base}/events")).send().await.unwrap();
     assert_eq!(sse_resp.status().as_u16(), 200);
-    let mut sse_stream = sse_resp.bytes_stream().eventsource();
+    let mut sse_stream = sse_resp.bytes_stream().sse_events();
 
     // Trigger scrape -> SQLite -> SSE broadcast.
     state.run_poll_once(Platform::Nafezly).await.unwrap();
@@ -532,7 +531,7 @@ async fn graceful_shutdown_closes_connected_sse_streams_promptly() {
     // Connect two concurrent SSE clients (one plain, one with Last-Event-ID).
     let sse_resp_a = client.get(format!("{base}/events")).send().await.unwrap();
     assert_eq!(sse_resp_a.status().as_u16(), 200);
-    let mut sse_stream_a = sse_resp_a.bytes_stream().eventsource();
+    let mut sse_stream_a = sse_resp_a.bytes_stream().sse_events();
 
     let sse_resp_b = client
         .get(format!("{base}/events"))
@@ -541,7 +540,7 @@ async fn graceful_shutdown_closes_connected_sse_streams_promptly() {
         .await
         .unwrap();
     assert_eq!(sse_resp_b.status().as_u16(), 200);
-    let mut sse_stream_b = sse_resp_b.bytes_stream().eventsource();
+    let mut sse_stream_b = sse_resp_b.bytes_stream().sse_events();
 
     // Verify both SSE handlers are actively streaming live events before triggering shutdown.
     let _ = state.events_tx.send(ServerEvent::Config {
@@ -600,7 +599,7 @@ async fn sse_stream_closes_immediately_when_shutdown_is_already_signaled() {
     let client = wreq::Client::builder().no_proxy().build().unwrap();
     let sse_resp = client.get(format!("{base}/events")).send().await.unwrap();
     assert_eq!(sse_resp.status().as_u16(), 200);
-    let mut sse_stream = sse_resp.bytes_stream().eventsource();
+    let mut sse_stream = sse_resp.bytes_stream().sse_events();
 
     let next = tokio::time::timeout(std::time::Duration::from_secs(2), sse_stream.next())
         .await
@@ -1074,7 +1073,7 @@ async fn sse_emits_resync_event_on_broadcast_lag_and_continues_streaming() {
     let client = wreq::Client::builder().no_proxy().build().unwrap();
     let sse_resp = client.get(format!("{base}/events")).send().await.unwrap();
     assert_eq!(sse_resp.status().as_u16(), 200);
-    let mut sse_stream = sse_resp.bytes_stream().eventsource();
+    let mut sse_stream = sse_resp.bytes_stream().sse_events();
 
     // Verify subscriber is live before triggering broadcast overflow.
     let _ = state.events_tx.send(ServerEvent::Config {
