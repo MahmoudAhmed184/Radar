@@ -194,7 +194,7 @@ async fn e2e_scrape_score_cache_draft_prefill_and_fail_fast_pause_on_auth_error(
 
     // Offline static run (`llm = None`) succeeds with zero API calls and marks StaticOnly provenance.
     let static_run = evaluate_and_draft_job(
-        &store, &clock, &NoopHttp, None, None, &sink, &dj, true, true, false,
+        &store, &clock, &NoopHttp, None, None, None, &sink, &dj, true, true, false,
     )
     .await
     .unwrap();
@@ -216,6 +216,7 @@ async fn e2e_scrape_score_cache_draft_prefill_and_fail_fast_pause_on_auth_error(
         &store,
         &clock,
         &NoopHttp,
+        None,
         None,
         Some(&llm),
         &sink,
@@ -255,7 +256,7 @@ async fn e2e_scrape_score_cache_draft_prefill_and_fail_fast_pause_on_auth_error(
     // Second run hits Stage 2a cache AND skips Stage 2b auto-drafting because a draft already exists
     // — even with `llm = None` (no API key) and `allow_drafting = true`!
     let out2 = evaluate_and_draft_job(
-        &store, &clock, &NoopHttp, None, None, &sink, &dj, true, true, false,
+        &store, &clock, &NoopHttp, None, None, None, &sink, &dj, true, true, false,
     )
     .await
     .unwrap();
@@ -273,6 +274,7 @@ async fn e2e_scrape_score_cache_draft_prefill_and_fail_fast_pause_on_auth_error(
         &store,
         &clock,
         &NoopHttp,
+        None,
         None,
         Some(&llm),
         &sink,
@@ -299,6 +301,7 @@ async fn e2e_scrape_score_cache_draft_prefill_and_fail_fast_pause_on_auth_error(
         &store,
         &clock,
         &NoopHttp,
+        None,
         None,
         Some(&llm),
         &sink,
@@ -798,4 +801,481 @@ fn headless_inbox_displays_quality_badges_tooltips_filter_and_sort() {
         rt.pointer_move(10.0, 10.0);
         rt.frame(0.01);
     }
+}
+
+type HttpResponder = Box<dyn Fn(&str) -> Result<HttpResponse, TransportError> + Send + Sync>;
+type AuthFetchResponder =
+    Box<dyn Fn(Platform, &str) -> radar_desktop::bridge::AuthFetchDispatchResult + Send + Sync>;
+
+struct ScriptedHttp {
+    calls: Mutex<Vec<String>>,
+    responder: HttpResponder,
+}
+impl HttpTransport for ScriptedHttp {
+    fn get(&self, req: HttpRequest) -> BoxFuture<'_, Result<HttpResponse, TransportError>> {
+        self.calls.lock().unwrap().push(req.url.clone());
+        let res = (self.responder)(&req.url);
+        Box::pin(async move { res })
+    }
+}
+
+struct ScriptedAuthFetch {
+    connected: bool,
+    calls: Mutex<Vec<(Platform, String)>>,
+    responder: AuthFetchResponder,
+}
+impl radar_desktop::proposal_sync::AuthFetchPort for ScriptedAuthFetch {
+    fn is_connected(&self) -> bool {
+        self.connected
+    }
+    fn auth_fetch<'a>(
+        &'a self,
+        _request_id: &'a str,
+        platform: Platform,
+        url: &'a str,
+    ) -> radar_desktop::proposal_sync::AuthFetchFuture<'a> {
+        self.calls.lock().unwrap().push((platform, url.to_string()));
+        let res = (self.responder)(platform, url);
+        Box::pin(async move { res })
+    }
+}
+
+fn make_job(
+    platform: Platform,
+    external_id: &str,
+    metrics: radar_core::ClientMetrics,
+    now: chrono::DateTime<Utc>,
+) -> ScrapedJob {
+    ScrapedJob {
+        platform,
+        external_id: external_id.into(),
+        title: "Build Rust API Service".into(),
+        description: "Need a clean Rust + SQLite REST service.".into(),
+        url: format!("https://{}/project/{external_id}", platform.host()),
+        budget_min: Some(250.0),
+        budget_max: Some(600.0),
+        currency: Some("USD".into()),
+        budget_raw: Some("$250 - $600".into()),
+        category: Some("برمجة وتطوير".into()),
+        skills: vec!["Rust".into(), "SQLite".into()],
+        offers_count: Some(2),
+        offers_count_is_lower_bound: false,
+        project_type: None,
+        renew_every: None,
+        renew_raw: None,
+        duration_raw: Some("10 أيام".into()),
+        duration_days: Some(10),
+        project_status: None,
+        client_metrics_json: metrics.to_json_if_non_empty(),
+        attachments_json: None,
+        last_activity_at: None,
+        agreed_price: None,
+        agreed_duration_days: None,
+        views_count: None,
+        work_started_at: None,
+        completed_at: None,
+        category_id: None,
+        posted_at: Some(now - Duration::minutes(10)),
+        posted_raw: None,
+        scraped_at: now,
+    }
+}
+
+#[tokio::test]
+async fn lazy_client_profile_routing_auth_fetch_caching_and_non_destructive_merge() {
+    let dir = tempdir().unwrap();
+    let store = DesktopStore::open(dir.path().join("desktop.db")).unwrap();
+    let now = Utc.with_ymd_and_hms(2026, 12, 29, 12, 0, 0).unwrap();
+    let clock = FixedClock(now);
+    let sink = RecordingSink::new();
+
+    // 1. Kafiil uses public HTTP, populates client_profiles_cache, preserves inline fields,
+    //    and serves subsequent evaluations from cache with zero repeat HTTP calls.
+    let kafiil_inline = radar_core::ClientMetrics {
+        client_id: Some("example-client".into()),
+        client_name: Some("Inline Kafiil Name".into()),
+        client_profile_url: Some("https://kafiil.com/u/example-client".into()),
+        project_status_raw: Some("مفتوح".into()),
+        avg_offer_amount: radar_core::MetricValue::Value(310.0),
+        ..radar_core::ClientMetrics::default()
+    };
+    let kafiil_dj = store
+        .insert_incoming_job(
+            &make_job(Platform::Kafiil, "88001", kafiil_inline, now),
+            JobSource::Server,
+            Some(1),
+            &[],
+            NotificationState::NotMatched,
+        )
+        .unwrap()
+        .unwrap();
+    let kf_http = ScriptedHttp {
+        calls: Mutex::new(Vec::new()),
+        responder: Box::new(|url| {
+            Ok(HttpResponse {
+                status: 200,
+                url: url.to_string(),
+                headers: std::collections::BTreeMap::new(),
+                body: include_str!("../../../fixtures/kafiil/profile.html").into(),
+            })
+        }),
+    };
+    let _ = evaluate_and_draft_job(
+        &store,
+        &clock,
+        &kf_http,
+        None,
+        radar_core::client_profile_parser_for(Platform::Kafiil),
+        None,
+        &sink,
+        &kafiil_dj,
+        false,
+        false,
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(kf_http.calls.lock().unwrap().len(), 1);
+    let kf_audit = store.list_apply_audit_log(1).unwrap().pop().unwrap();
+    let kf_merged = radar_core::ClientMetrics::from_json_str(
+        kf_audit.client_metrics_snapshot_json.as_deref().unwrap(),
+    )
+    .unwrap();
+    assert_eq!(kf_merged.client_name.as_deref(), Some("Inline Kafiil Name"));
+    assert_eq!(kf_merged.project_status_raw.as_deref(), Some("مفتوح"));
+    assert_eq!(
+        kf_merged.avg_offer_amount,
+        radar_core::MetricValue::Value(310.0)
+    );
+    assert_eq!(
+        kf_merged.client_profile_url.as_deref(),
+        Some("https://kafiil.com/u/example-client")
+    );
+    assert_eq!(
+        kf_merged.client_country.as_deref(),
+        Some("المملكة العربية السعودية")
+    );
+    assert_eq!(kf_merged.buyer_level.as_deref(), Some("1"));
+    assert_eq!(kf_merged.identity_verified, Some(true));
+    assert_eq!(kf_merged.phone_verified, Some(true));
+    assert_eq!(kf_merged.rating, radar_core::MetricValue::Value(5.0));
+    assert!(
+        store
+            .get_fresh_client_profile(Platform::Kafiil, "example-client", now + Duration::hours(1))
+            .unwrap()
+            .is_some()
+    );
+    let _ = evaluate_and_draft_job(
+        &store,
+        &clock,
+        &kf_http,
+        None,
+        radar_core::client_profile_parser_for(Platform::Kafiil),
+        None,
+        &sink,
+        &kafiil_dj,
+        false,
+        false,
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(kf_http.calls.lock().unwrap().len(), 1, "expected cache hit");
+
+    // 2. Khamsat WAF HTTP 202 falls back to connected auth_fetch and caches Ok.
+    let kh_inline = radar_core::ClientMetrics {
+        client_id: Some("example_client".into()),
+        client_name: Some("Inline Khamsat Name".into()),
+        client_profile_url: Some("https://khamsat.com/user/example_client".into()),
+        project_status_raw: Some("مفتوح".into()),
+        ..radar_core::ClientMetrics::default()
+    };
+    let kh_dj = store
+        .insert_incoming_job(
+            &make_job(Platform::Khamsat, "88002", kh_inline, now),
+            JobSource::Server,
+            Some(1),
+            &[],
+            NotificationState::NotMatched,
+        )
+        .unwrap()
+        .unwrap();
+    let waf_http = ScriptedHttp {
+        calls: Mutex::new(Vec::new()),
+        responder: Box::new(|url| {
+            Ok(HttpResponse {
+                status: 202,
+                url: url.to_string(),
+                headers: std::collections::BTreeMap::new(),
+                body: String::new(),
+            })
+        }),
+    };
+    let kh_auth = ScriptedAuthFetch {
+        connected: true,
+        calls: Mutex::new(Vec::new()),
+        responder: Box::new(
+            |_, url| radar_desktop::bridge::AuthFetchDispatchResult::Response {
+                request_id: "r-kh".into(),
+                status: radar_core::AuthFetchStatus::Ok,
+                http_status: Some(200),
+                content_type: Some("text/html".into()),
+                final_url: Some(url.to_string()),
+                body: Some(include_str!("../../../fixtures/khamsat/profile.html").into()),
+                login_detected: false,
+                challenge_detected: false,
+                retry_after_ms: None,
+                error: None,
+            },
+        ),
+    };
+    let _ = evaluate_and_draft_job(
+        &store,
+        &clock,
+        &waf_http,
+        Some(&kh_auth),
+        radar_core::client_profile_parser_for(Platform::Khamsat),
+        None,
+        &sink,
+        &kh_dj,
+        false,
+        false,
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(waf_http.calls.lock().unwrap().len(), 1);
+    assert_eq!(kh_auth.calls.lock().unwrap().len(), 1);
+    let kh_cached = store
+        .get_fresh_client_profile(Platform::Khamsat, "example_client", now)
+        .unwrap()
+        .unwrap();
+    assert_eq!(kh_cached.status, radar_core::ClientProfileCacheStatus::Ok);
+    assert_eq!(kh_cached.profile.unwrap().phone_verified, Some(false));
+
+    // 3. Mostaql skips public HTTP when auth_fetch is disconnected (no 401 cache pollution),
+    //    then routes through auth_fetch once connected and preserves inline fields.
+    let ms_inline = radar_core::ClientMetrics {
+        client_id: Some("example_client".into()),
+        client_name: Some("Inline Mostaql Name".into()),
+        client_profile_url: Some("https://mostaql.com/u/example_client".into()),
+        project_status_raw: Some("مفتوح".into()),
+        avg_offer_amount: radar_core::MetricValue::Value(420.0),
+        open_projects: radar_core::MetricValue::Value(3),
+        ongoing_communications: radar_core::MetricValue::Value(4),
+        hiring_rate: radar_core::MetricValue::Value(80.0),
+        ..radar_core::ClientMetrics::default()
+    };
+    let ms_dj = store
+        .insert_incoming_job(
+            &make_job(Platform::Mostaql, "88003", ms_inline, now),
+            JobSource::Server,
+            Some(1),
+            &[],
+            NotificationState::NotMatched,
+        )
+        .unwrap()
+        .unwrap();
+    let forbid_http = ScriptedHttp {
+        calls: Mutex::new(Vec::new()),
+        responder: Box::new(|_| panic!("Mostaql /u/ must not call unauthenticated public HTTP")),
+    };
+    let disconnected_auth = ScriptedAuthFetch {
+        connected: false,
+        calls: Mutex::new(Vec::new()),
+        responder: Box::new(|_, _| panic!("disconnected auth_fetch must not be called")),
+    };
+    let _ = evaluate_and_draft_job(
+        &store,
+        &clock,
+        &forbid_http,
+        Some(&disconnected_auth),
+        radar_core::client_profile_parser_for(Platform::Mostaql),
+        None,
+        &sink,
+        &ms_dj,
+        false,
+        false,
+        false,
+    )
+    .await
+    .unwrap();
+    assert!(
+        store
+            .get_fresh_client_profile(Platform::Mostaql, "example_client", now)
+            .unwrap()
+            .is_none()
+    );
+
+    let ms_auth = ScriptedAuthFetch {
+        connected: true,
+        calls: Mutex::new(Vec::new()),
+        responder: Box::new(
+            |_, url| radar_desktop::bridge::AuthFetchDispatchResult::Response {
+                request_id: "r-ms".into(),
+                status: radar_core::AuthFetchStatus::Ok,
+                http_status: Some(200),
+                content_type: Some("text/html".into()),
+                final_url: Some(url.to_string()),
+                body: Some(include_str!("../../../fixtures/mostaql/profile.html").into()),
+                login_detected: false,
+                challenge_detected: false,
+                retry_after_ms: None,
+                error: None,
+            },
+        ),
+    };
+    let _ = evaluate_and_draft_job(
+        &store,
+        &clock,
+        &forbid_http,
+        Some(&ms_auth),
+        radar_core::client_profile_parser_for(Platform::Mostaql),
+        None,
+        &sink,
+        &ms_dj,
+        false,
+        false,
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(ms_auth.calls.lock().unwrap().len(), 1);
+    assert_eq!(
+        ms_auth.calls.lock().unwrap()[0],
+        (
+            Platform::Mostaql,
+            "https://mostaql.com/u/example_client".to_string()
+        )
+    );
+    let ms_audit = store.list_apply_audit_log(1).unwrap().pop().unwrap();
+    let ms_merged = radar_core::ClientMetrics::from_json_str(
+        ms_audit.client_metrics_snapshot_json.as_deref().unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        ms_merged.client_name.as_deref(),
+        Some("Inline Mostaql Name")
+    );
+    assert_eq!(ms_merged.project_status_raw.as_deref(), Some("مفتوح"));
+    assert_eq!(
+        ms_merged.avg_offer_amount,
+        radar_core::MetricValue::Value(420.0)
+    );
+    assert_eq!(ms_merged.hiring_rate, radar_core::MetricValue::Value(80.0));
+    assert_eq!(ms_merged.open_projects, radar_core::MetricValue::Value(3));
+    assert_eq!(
+        ms_merged.ongoing_communications,
+        radar_core::MetricValue::Value(4)
+    );
+    assert_eq!(ms_merged.client_country.as_deref(), Some("السعودية"));
+    assert_eq!(
+        ms_merged.completed_projects,
+        radar_core::MetricValue::Value(6)
+    );
+    assert_eq!(ms_merged.email_verified, Some(true));
+    assert_eq!(ms_merged.identity_verified, Some(false));
+    assert_eq!(ms_merged.payment_verified, Some(true));
+
+    // 4. Mostaql skips auth_fetch completely when inline metrics already have all profile fields.
+    let ms_complete_dj = store
+        .insert_incoming_job(
+            &make_job(Platform::Mostaql, "88004", ms_merged.clone(), now),
+            JobSource::Server,
+            Some(1),
+            &[],
+            NotificationState::NotMatched,
+        )
+        .unwrap()
+        .unwrap();
+    let never_auth = ScriptedAuthFetch {
+        connected: true,
+        calls: Mutex::new(Vec::new()),
+        responder: Box::new(|_, _| panic!("complete inline Mostaql card must skip fetch")),
+    };
+    let _ = evaluate_and_draft_job(
+        &store,
+        &clock,
+        &forbid_http,
+        Some(&never_auth),
+        radar_core::client_profile_parser_for(Platform::Mostaql),
+        None,
+        &sink,
+        &ms_complete_dj,
+        false,
+        false,
+        false,
+    )
+    .await
+    .unwrap();
+    assert!(never_auth.calls.lock().unwrap().is_empty());
+
+    // 5. AppState::score_job_now wires client_profile_parser_for and state.auth_fetch_port.
+    let engine = DesktopEngine::new(
+        store,
+        std::sync::Arc::new(NoopHttp),
+        std::sync::Arc::new(FixedClock(now)),
+        std::sync::Arc::new(RecordingSink::new()),
+    );
+    let mut state = AppState::empty();
+    state.engine = Some(engine.clone());
+    state.tokio_handle = Some(tokio::runtime::Handle::current());
+    state.ai_http_transport = Some(std::sync::Arc::new(ScriptedHttp {
+        calls: Mutex::new(Vec::new()),
+        responder: Box::new(|_| panic!("Mostaql score_job_now must use auth_fetch")),
+    }));
+    let score_auth = std::sync::Arc::new(ScriptedAuthFetch {
+        connected: true,
+        calls: Mutex::new(Vec::new()),
+        responder: Box::new(
+            |_, url| radar_desktop::bridge::AuthFetchDispatchResult::Response {
+                request_id: "r-ui".into(),
+                status: radar_core::AuthFetchStatus::Ok,
+                http_status: Some(200),
+                content_type: Some("text/html".into()),
+                final_url: Some(url.to_string()),
+                body: Some(include_str!("../../../fixtures/mostaql/profile.html").into()),
+                login_detected: false,
+                challenge_detected: false,
+                retry_after_ms: None,
+                error: None,
+            },
+        ),
+    });
+    state.auth_fetch_port = Some(score_auth.clone());
+    let ui_inline = radar_core::ClientMetrics {
+        client_id: Some("ui_client".into()),
+        client_name: Some("UI Inline Client".into()),
+        client_profile_url: Some("https://mostaql.com/u/ui_client".into()),
+        ..radar_core::ClientMetrics::default()
+    };
+    let ui_dj = engine
+        .store
+        .insert_incoming_job(
+            &make_job(Platform::Mostaql, "88005", ui_inline, now),
+            JobSource::Server,
+            Some(1),
+            &[],
+            NotificationState::NotMatched,
+        )
+        .unwrap()
+        .unwrap();
+    state.jobs = vec![ui_dj.clone()];
+    state.score_job_now(ui_dj.id);
+    for _ in 0..50 {
+        if state.drain_scoring_async_results() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert_eq!(score_auth.calls.lock().unwrap().len(), 1);
+    let ui_cached = engine
+        .store
+        .get_fresh_client_profile(Platform::Mostaql, "ui_client", now)
+        .unwrap()
+        .expect("score_job_now populated client_profiles_cache");
+    assert_eq!(
+        ui_cached.profile.unwrap().completed_projects,
+        radar_core::MetricValue::Value(6)
+    );
 }

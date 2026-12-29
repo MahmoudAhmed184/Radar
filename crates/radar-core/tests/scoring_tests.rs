@@ -10,9 +10,10 @@ use radar_core::{
     STAGE2A_MAX_OUTPUT_TOKENS, ScoreLlmRequest, ScoreProvenance, ScoreSubScores, ScoreTier,
     ScoreWeights, ScrapedJob, Stage1Context, Stage1GateFailure, StyleExampleSource, ThinkingLevel,
     TransportError, build_stage2a_scoring_prompt, build_stage2b_draft_prompt, cairo_day_bounds_utc,
-    compute_job_content_hash, compute_weighted_score, count_timestamps_in_cairo_day,
-    evaluate_cheap_job_gates, evaluate_stage1_gates, fetch_lazy_client_profile,
-    lazy_client_profile_url, lint_proposal_draft, merge_static_and_llm_refinement,
+    client_profile_parser_for, client_profile_requires_auth, compute_job_content_hash,
+    compute_weighted_score, count_timestamps_in_cairo_day, evaluate_cheap_job_gates,
+    evaluate_stage1_gates, fetch_lazy_client_profile, lazy_client_profile_url, lint_proposal_draft,
+    merge_static_and_llm_refinement, needs_lazy_client_profile_fetch,
     parse_and_validate_score_response, parser_for, rank_drafts_for_review,
     redact_and_bound_excerpt, render_prompt, resolve_final_decision, rolling_30d_bid_usage,
     score_job_static, select_scoring_style_examples, stage2a_response_schema,
@@ -734,8 +735,17 @@ async fn lazy_profile_fetch_hook_ttls_and_gemini_single_call_no_retry() {
         lazy_client_profile_url(Platform::Kafiil, "sara99").as_deref(),
         Some("https://kafiil.com/u/sara99")
     );
-    assert_eq!(lazy_client_profile_url(Platform::Nafezly, "any"), None);
-    assert_eq!(lazy_client_profile_url(Platform::Mostaql, "any"), None);
+    assert_eq!(
+        lazy_client_profile_url(Platform::Nafezly, "omar_x").as_deref(),
+        Some("https://nafezly.com/u/omar_x")
+    );
+    assert_eq!(
+        lazy_client_profile_url(Platform::Mostaql, "khaled_dev").as_deref(),
+        Some("https://mostaql.com/u/khaled_dev")
+    );
+    assert_eq!(lazy_client_profile_url(Platform::Mostaql, "bad/id"), None);
+    assert_eq!(lazy_client_profile_url(Platform::Kafiil, "../x"), None);
+    assert_eq!(lazy_client_profile_url(Platform::Khamsat, " "), None);
 
     let now = utc(2026, 12, 25, 12, 0, 0);
     let ok_t = StubTransport {
@@ -1788,4 +1798,202 @@ fn apply_decision_effective_tier_tooltip_reasons_and_sort_rank() {
     assert_eq!(tips[0], "Missing budget");
     assert!(tips[1].contains("wordpress"));
     assert!(tips[2].contains("30 offers"));
+}
+
+#[tokio::test]
+async fn client_profile_parsers_parse_all_four_platforms_and_merge_non_destructively() {
+    let now = utc(2026, 12, 29, 12, 0, 0);
+    assert!(client_profile_requires_auth(Platform::Mostaql));
+    assert!(!client_profile_requires_auth(Platform::Khamsat));
+    assert!(!client_profile_requires_auth(Platform::Kafiil));
+    assert!(!client_profile_requires_auth(Platform::Nafezly));
+
+    // Khamsat profile fixture (mixed verification badges, seller metrics ignored).
+    let kh_html = include_str!("../../../fixtures/khamsat/profile.html");
+    let kh_parser = client_profile_parser_for(Platform::Khamsat).expect("khamsat parser");
+    assert_eq!(kh_parser.platform(), Platform::Khamsat);
+    let kh = kh_parser
+        .parse_profile_at("example_client", kh_html, now)
+        .expect("khamsat profile parsed");
+    assert_eq!(kh.client_id.as_deref(), Some("example_client"));
+    assert_eq!(
+        kh.client_profile_url.as_deref(),
+        Some("https://khamsat.com/user/example_client")
+    );
+    assert_eq!(kh.client_name.as_deref(), Some("عميل خمسات"));
+    assert_eq!(kh.client_country.as_deref(), Some("السعودية"));
+    assert_eq!(kh.rating, MetricValue::Value(5.0));
+    assert_eq!(kh.rating_count, MetricValue::Value(2));
+    assert_eq!(kh.hiring_rate, MetricValue::Missing);
+    assert_eq!(kh.buyer_level, None);
+    assert_eq!(kh.client_joined.as_deref(), Some("11 أكتوبر 2026"));
+    assert_eq!(kh.client_joined_at, Some(utc(2026, 10, 11, 0, 0, 0)));
+    assert_eq!(kh.last_seen_at, Some(now - Duration::days(1)));
+    assert_eq!(kh.identity_verified, Some(true));
+    assert_eq!(kh.email_verified, Some(true));
+    assert_eq!(kh.phone_verified, Some(false));
+
+    // Khamsat single-bdi country vs non-country specialty and 0.0 (0) unrated.
+    let kh_buyer_html = r#"<header class="profile-intro"><h1 class="title"><bdi>سالم</bdi></h1><p class="meta profile-facts"><bdi>الإمارات</bdi></p></header><section id="stats"><dl class="facts"><div><dt>آخر التقييمات</dt><dd><span class="rating"><b>0.0</b><span class="rating-count">(0)</span></span></dd></div></dl></section>"#;
+    let kh_b = kh_parser
+        .parse_profile_at("salem", kh_buyer_html, now)
+        .unwrap();
+    assert_eq!(kh_b.client_country.as_deref(), Some("الإمارات"));
+    assert_eq!(kh_b.rating, MetricValue::NotCalculated);
+    assert_eq!(kh_b.rating_count, MetricValue::Value(0));
+
+    let kh_spec_only = r#"<header class="profile-intro"><h1 class="title"><bdi>سالم</bdi></h1><p class="meta profile-facts"><bdi>مبرمج Rust</bdi></p></header>"#;
+    let kh_s = kh_parser
+        .parse_profile_at("salem", kh_spec_only, now)
+        .unwrap();
+    assert_eq!(kh_s.client_country, None);
+
+    // Kafiil verified/rated & new unverified fixtures.
+    let kf_html = include_str!("../../../fixtures/kafiil/profile.html");
+    let kf_parser = client_profile_parser_for(Platform::Kafiil).expect("kafiil parser");
+    assert_eq!(kf_parser.platform(), Platform::Kafiil);
+    let kf = kf_parser
+        .parse_profile_at("example-client", kf_html, now)
+        .expect("kafiil profile parsed");
+    assert_eq!(kf.client_name.as_deref(), Some("عميل كفيل الموثق"));
+    assert_eq!(
+        kf.client_country.as_deref(),
+        Some("المملكة العربية السعودية")
+    );
+    assert_eq!(kf.buyer_level.as_deref(), Some("1"));
+    assert_eq!(kf.rating, MetricValue::Value(5.0));
+    assert_eq!(kf.rating_count, MetricValue::Value(120));
+    assert_eq!(kf.client_joined.as_deref(), Some("منذ 5 سنوات"));
+    assert_eq!(kf.client_joined_at, Some(now - Duration::days(5 * 365)));
+    assert_eq!(kf.last_seen_at, Some(now - Duration::hours(7)));
+    assert_eq!(kf.phone_verified, Some(true));
+    assert_eq!(kf.identity_verified, Some(true));
+
+    let kf_new_html = include_str!("../../../fixtures/kafiil/profile_new.html");
+    let kf_new = kf_parser
+        .parse_profile_at("new-buyer", kf_new_html, now)
+        .expect("kafiil new profile parsed");
+    assert_eq!(kf_new.buyer_level.as_deref(), Some("جديد"));
+    assert_eq!(kf_new.rating, MetricValue::NotCalculated);
+    assert_eq!(kf_new.rating_count, MetricValue::Value(0));
+    assert_eq!(kf_new.client_country.as_deref(), Some("الولايات المتحدة"));
+    assert_eq!(kf_new.client_joined.as_deref(), Some("منذ يوم"));
+    assert_eq!(kf_new.client_joined_at, Some(now - Duration::days(1)));
+    assert_eq!(kf_new.last_seen_at, Some(now - Duration::days(1)));
+    assert_eq!(kf_new.phone_verified, Some(false));
+    assert_eq!(kf_new.identity_verified, Some(false));
+
+    // Nafezly fixture (employer-side metrics only, badges, stars).
+    let nf_html = include_str!("../../../fixtures/nafezly/profile.html");
+    let nf_parser = client_profile_parser_for(Platform::Nafezly).expect("nafezly parser");
+    assert_eq!(nf_parser.platform(), Platform::Nafezly);
+    let nf = nf_parser
+        .parse_profile_at("example-client", nf_html, now)
+        .expect("nafezly profile parsed");
+    assert_eq!(nf.client_name.as_deref(), Some("عميل نفذلي"));
+    assert_eq!(nf.client_country.as_deref(), Some("مصر"));
+    assert_eq!(nf.identity_verified, Some(true));
+    assert_eq!(nf.payment_verified, Some(true));
+    assert_eq!(nf.buyer_level.as_deref(), Some("صاحب أعمال مميز"));
+    assert_eq!(nf.rating, MetricValue::Value(5.0));
+    assert_eq!(nf.completed_projects, MetricValue::Value(74));
+    assert_eq!(nf.hiring_rate, MetricValue::Value(95.0));
+    assert_eq!(nf.client_joined.as_deref(), Some("منذ 6 سنوات"));
+    assert_eq!(nf.client_joined_at, Some(now - Duration::days(6 * 365)));
+    assert_eq!(nf.last_seen_at, Some(now - Duration::hours(5)));
+
+    let nf_unrated = r#"<div class="main-nafez-box-styles"><h6>احصائيات</h6><table><tbody><tr><td>التقييمات</td><td><span class="fal fa-star"></span><span class="fal fa-star"></span><span class="fal fa-star"></span><span class="fal fa-star"></span><span class="fal fa-star"></span></td></tr></tbody></table></div>"#;
+    let nf_u = nf_parser
+        .parse_profile_at("unrated", nf_unrated, now)
+        .unwrap();
+    assert_eq!(nf_u.rating, MetricValue::NotCalculated);
+
+    // Mostaql fixture & auth-gated 401 rejection.
+    let ms_html = include_str!("../../../fixtures/mostaql/profile.html");
+    let ms_parser = client_profile_parser_for(Platform::Mostaql).expect("mostaql parser");
+    assert_eq!(ms_parser.platform(), Platform::Mostaql);
+    let ms = ms_parser
+        .parse_profile_at("example_client", ms_html, now)
+        .expect("mostaql profile parsed");
+    assert_eq!(ms.client_name.as_deref(), Some("عميل مستقل"));
+    assert_eq!(ms.client_type.as_deref(), Some("صاحب مشاريع"));
+    assert_eq!(ms.client_country.as_deref(), Some("السعودية"));
+    assert_eq!(ms.hiring_rate, MetricValue::Value(57.14));
+    assert_eq!(ms.completed_projects, MetricValue::Value(6));
+    assert_eq!(ms.in_progress_projects, MetricValue::Value(1));
+    assert_eq!(ms.client_joined.as_deref(), Some("26 يناير 2025"));
+    assert_eq!(ms.client_joined_at, Some(utc(2025, 1, 26, 0, 0, 0)));
+    assert_eq!(ms.last_seen_at, Some(now - Duration::hours(3)));
+    assert_eq!(ms.email_verified, Some(true));
+    assert_eq!(ms.phone_verified, Some(true));
+    assert_eq!(ms.identity_verified, Some(false));
+    assert_eq!(ms.payment_verified, Some(true));
+
+    let ms_login = "<html><body><h1>يجب تسجيل الدخول لتتمكن من عرض الحساب</h1></body></html>";
+    assert_eq!(ms_parser.parse_profile_at("x", ms_login, now), None);
+    for p in Platform::ALL {
+        let parser = client_profile_parser_for(p).unwrap();
+        assert_eq!(
+            parser.parse_profile_at("x", "<html><body></body></html>", now),
+            None
+        );
+    }
+
+    // Mostaql lazy fetch skips only when all profile-level fields are already present.
+    assert!(!needs_lazy_client_profile_fetch(Platform::Mostaql, &ms));
+    let mut inline = ClientMetrics {
+        client_id: Some("example_client".into()),
+        client_name: Some("الاسم من الصفحة".into()),
+        client_profile_url: Some("https://mostaql.com/u/example_client".into()),
+        project_status_raw: Some("مفتوح".into()),
+        avg_offer_amount: MetricValue::Value(340.0),
+        open_projects: MetricValue::Value(2),
+        ongoing_communications: MetricValue::Value(3),
+        ..ClientMetrics::default()
+    };
+    assert!(needs_lazy_client_profile_fetch(Platform::Mostaql, &inline));
+
+    // Non-destructive merge direction: profile fills missing slots, inline fields stay intact.
+    let mut merged = ms.clone();
+    merged.merge(&inline);
+    inline = merged;
+    assert_eq!(inline.client_name.as_deref(), Some("الاسم من الصفحة"));
+    assert_eq!(inline.project_status_raw.as_deref(), Some("مفتوح"));
+    assert_eq!(inline.avg_offer_amount, MetricValue::Value(340.0));
+    assert_eq!(
+        inline.client_profile_url.as_deref(),
+        Some("https://mostaql.com/u/example_client")
+    );
+    assert_eq!(inline.open_projects, MetricValue::Value(2));
+    assert_eq!(inline.ongoing_communications, MetricValue::Value(3));
+    assert_eq!(inline.client_country.as_deref(), Some("السعودية"));
+    assert_eq!(inline.completed_projects, MetricValue::Value(6));
+    assert_eq!(inline.email_verified, Some(true));
+    assert_eq!(inline.phone_verified, Some(true));
+    assert_eq!(inline.identity_verified, Some(false));
+    assert_eq!(inline.payment_verified, Some(true));
+
+    // fetch_lazy_client_profile passes `now` into `parse_profile_at` deterministically.
+    let tr = StubTransport {
+        calls: AtomicUsize::new(0),
+        next: Mutex::new(Ok(HttpResponse {
+            status: 200,
+            url: "https://nafezly.com/u/example-client".into(),
+            headers: BTreeMap::new(),
+            body: nf_html.into(),
+        })),
+    };
+    let fetched = fetch_lazy_client_profile(
+        &tr,
+        Some(nf_parser),
+        Platform::Nafezly,
+        "example-client",
+        now,
+    )
+    .await
+    .expect("fetched entry");
+    assert_eq!(fetched.status, ClientProfileCacheStatus::Ok);
+    let fp = fetched.profile.unwrap();
+    assert_eq!(fp.last_seen_at, Some(now - Duration::hours(5)));
+    assert_eq!(fp.client_joined_at, Some(now - Duration::days(6 * 365)));
 }

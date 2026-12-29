@@ -547,3 +547,65 @@ fn v26_to_v27_migration_persists_bands_weights_tier_reasons_and_provenance() {
     let migrated_dec = latest.get(&dj.id).expect("decision preserved");
     assert_eq!(migrated_dec.provenance(), ScoreProvenance::LlmRefined);
 }
+
+#[test]
+fn client_profile_cache_round_trips_full_parsed_metrics_and_ttls() {
+    let dir = tempdir().unwrap();
+    let store = DesktopStore::open(dir.path().join("desktop.db")).unwrap();
+    let now = utc(2026, 12, 29, 12, 0, 0);
+
+    let fixtures = [
+        (
+            Platform::Khamsat,
+            "example_client",
+            include_str!("../../../fixtures/khamsat/profile.html"),
+        ),
+        (
+            Platform::Kafiil,
+            "example-client",
+            include_str!("../../../fixtures/kafiil/profile.html"),
+        ),
+        (
+            Platform::Nafezly,
+            "example-client",
+            include_str!("../../../fixtures/nafezly/profile.html"),
+        ),
+        (
+            Platform::Mostaql,
+            "example_client",
+            include_str!("../../../fixtures/mostaql/profile.html"),
+        ),
+    ];
+
+    for (platform, client_id, html) in fixtures {
+        let parser = radar_core::client_profile_parser_for(platform).expect("parser registered");
+        let parsed = parser
+            .parse_profile_at(client_id, html, now)
+            .expect("fixture parsed");
+        let entry = CachedClientProfile::ok(platform, client_id, parsed.clone(), 200, now);
+        store.upsert_cached_client_profile(&entry).unwrap();
+
+        let hit = store
+            .get_fresh_client_profile(platform, client_id, now + Duration::hours(23))
+            .unwrap()
+            .expect("fresh within 24h TTL");
+        assert_eq!(hit.profile.as_ref(), Some(&parsed));
+        assert!(
+            store
+                .get_fresh_client_profile(platform, client_id, now + Duration::hours(24))
+                .unwrap()
+                .is_none(),
+            "expected 24h TTL expiry for {platform:?}"
+        );
+    }
+
+    let nf_cached = store
+        .get_fresh_client_profile(Platform::Nafezly, "example-client", now)
+        .unwrap()
+        .unwrap()
+        .profile
+        .unwrap();
+    assert_eq!(nf_cached.completed_projects, MetricValue::Value(74));
+    assert_eq!(nf_cached.payment_verified, Some(true));
+    assert_eq!(nf_cached.buyer_level.as_deref(), Some("صاحب أعمال مميز"));
+}
