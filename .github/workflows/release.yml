@@ -1025,10 +1025,53 @@ jobs:
           ref: ${{ needs.prepare.outputs.ref }}
           persist-credentials: false
 
-      - name: Download all verified release artifacts
+      - name: Download verified Linux x86_64 desktop artifacts
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          path: downloaded/
+          name: ${{ needs.build-linux-x64.outputs.artifact_name }}
+          path: downloaded/linux-x64/
+
+      - name: Download verified Linux aarch64 desktop artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ needs.build-linux-arm64.outputs.artifact_name }}
+          path: downloaded/linux-arm64/
+
+      - name: Download signed macOS desktop artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-desktop-macos
+          path: downloaded/macos/
+
+      - name: Download signed Windows desktop artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-desktop-windows
+          path: downloaded/windows/
+
+      - name: Download headless server x86_64 artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-server-x64
+          path: downloaded/server-x64/
+
+      - name: Download headless server aarch64 artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-server-arm64
+          path: downloaded/server-arm64/
+
+      - name: Download companion extension artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-extension
+          path: downloaded/extension/
+
+      - name: Download verified rnpatch-v1 delta artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-deltas
+          path: downloaded/deltas/
 
       - name: Flatten artifacts and enforce strict --require-digests verification
         env:
