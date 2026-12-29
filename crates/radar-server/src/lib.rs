@@ -13,12 +13,13 @@ use radar_core::{
     DEFAULT_TRACKED_EVENT_RETENTION_DAYS, DeleteTrackedRequest, DetailFetchMeta,
     DetailRefreshOutcome, HttpTransport, JobsPage, MoliPriority, Platform, PlatformHealth,
     PlatformToggleRequest, PriorityGate, RetentionUpdateRequest, ScheduleUpdateRequest, ScrapedJob,
-    ScraperEngine, ScraperStore, ServerConfig, ServerEvent, ServerJob, TrackedCheckResponse,
-    TrackedEventsResponse, TrackedJob, TrackedSnapshot, TrackingFetchOutcome, UpsertTrackedRequest,
-    apply_detail_block_to_health, check_detail_refresh_cooldown, check_detail_refresh_deferral,
-    check_tracking_manual_cooldown, clamp_tracked_event_retention_days, evaluate_tracking_age_caps,
-    evaluate_tracking_poll_outcome, is_within_cairo_window, next_jittered_poll_interval,
-    next_tracked_poll_interval, validate_hhmm_pair, validate_tracked_event_retention_days,
+    ScraperEngine, ScraperStore, ServerConfig, ServerEvent, ServerJob, SseResyncPayload,
+    TrackedCheckResponse, TrackedEventsResponse, TrackedJob, TrackedSnapshot, TrackingFetchOutcome,
+    UpsertTrackedRequest, apply_detail_block_to_health, check_detail_refresh_cooldown,
+    check_detail_refresh_deferral, check_tracking_manual_cooldown,
+    clamp_tracked_event_retention_days, evaluate_tracking_age_caps, evaluate_tracking_poll_outcome,
+    is_within_cairo_window, next_jittered_poll_interval, next_tracked_poll_interval,
+    validate_hhmm_pair, validate_tracked_event_retention_days,
 };
 use radar_storage::{BACKUP_TEMP_PREFIX, BACKUP_TEMP_SUFFIX, ServerStore, StorageError};
 use serde::Deserialize;
@@ -845,7 +846,14 @@ async fn sse_events(
                             yield Ok(sse_ev);
                         }
                         Err(broadcast::error::RecvError::Lagged(skipped)) => {
-                            warn!(skipped, "SSE subscriber lagged; client should catch up via /jobs?since_seq and /tracked/events?since_seq");
+                            warn!(
+                                skipped,
+                                "SSE subscriber lagged; emitting resync event for /jobs?since_seq and /tracked/events?since_seq"
+                            );
+                            let payload = SseResyncPayload::lagged(skipped);
+                            if let Ok(json) = serde_json::to_string(&payload) {
+                                yield Ok(Event::default().event("resync").data(json));
+                            }
                             continue;
                         }
                         Err(broadcast::error::RecvError::Closed) => {

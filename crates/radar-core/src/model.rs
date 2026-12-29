@@ -1985,6 +1985,22 @@ pub enum ServerEvent {
     },
 }
 
+/// SSE `resync` event payload emitted when a subscriber falls behind the server broadcast buffer (#99).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SseResyncPayload {
+    pub reason: String,
+    pub skipped: u64,
+}
+
+impl SseResyncPayload {
+    pub fn lagged(skipped: u64) -> Self {
+        Self {
+            reason: "lagged".to_string(),
+            skipped,
+        }
+    }
+}
+
 /// Mode-scoped local scraper toggle and telemetry persisted in `local_scraper_state`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LocalScraperEntry {

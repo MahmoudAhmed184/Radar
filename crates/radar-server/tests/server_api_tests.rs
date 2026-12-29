@@ -1052,3 +1052,131 @@ async fn private_403_on_refresh_and_tracking_does_not_trigger_backoff_or_health_
 
     server_task.abort();
 }
+
+#[tokio::test]
+async fn sse_emits_resync_event_on_broadcast_lag_and_continues_streaming() {
+    use radar_core::SseResyncPayload;
+
+    let dir = tempdir().unwrap();
+    let store = ServerStore::open(dir.path().join("server.db")).unwrap();
+    let clock = Arc::new(FixedClock(
+        Utc.with_ymd_and_hms(2026, 12, 29, 10, 0, 0).unwrap(),
+    ));
+    let state = Arc::new(AppState::new(store, Arc::new(FixtureTransport), clock));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let app = build_router(Arc::clone(&state));
+    let server_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let client = wreq::Client::builder().no_proxy().build().unwrap();
+    let sse_resp = client.get(format!("{base}/events")).send().await.unwrap();
+    assert_eq!(sse_resp.status().as_u16(), 200);
+    let mut sse_stream = sse_resp.bytes_stream().eventsource();
+
+    // Verify subscriber is live before triggering broadcast overflow.
+    let _ = state.events_tx.send(ServerEvent::Config {
+        config: state.store.get_config().unwrap(),
+    });
+    let initial = tokio::time::timeout(std::time::Duration::from_secs(5), sse_stream.next())
+        .await
+        .expect("timed out waiting for initial SSE frame")
+        .expect("stream ended")
+        .expect("valid SSE frame");
+    assert_eq!(initial.event, "config");
+
+    // Overflow the 512-slot broadcast buffer synchronously before the SSE stream drains.
+    let cfg = state.store.get_config().unwrap();
+    for _ in 0..600 {
+        let _ = state.events_tx.send(ServerEvent::Config {
+            config: cfg.clone(),
+        });
+    }
+
+    // Stream must emit an explicit `event: resync` frame rather than silently dropping events.
+    let resync_frame = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while let Some(item) = sse_stream.next().await {
+            let ev = item.expect("valid SSE frame");
+            if ev.event == "resync" {
+                return ev;
+            }
+        }
+        panic!("SSE stream ended before emitting resync frame");
+    })
+    .await
+    .expect("timed out waiting for resync frame");
+
+    let payload: SseResyncPayload = serde_json::from_str(&resync_frame.data).unwrap();
+    assert_eq!(payload.reason, "lagged");
+    assert!(
+        payload.skipped > 0,
+        "expected skipped > 0 in resync payload, got {payload:?}"
+    );
+
+    // Subsequent live events continue flowing on the same stream after resync.
+    let mut live_job = radar_core::ScrapedJob {
+        platform: Platform::Nafezly,
+        external_id: "9901".into(),
+        title: "Post-lag live job".into(),
+        description: "Delivered after resync".into(),
+        url: "https://nafezly.com/project/9901".into(),
+        budget_min: Some(150.0),
+        budget_max: Some(300.0),
+        currency: Some("USD".into()),
+        budget_raw: Some("$150 - $300".into()),
+        category: Some("Development".into()),
+        skills: vec!["Rust".into()],
+        offers_count: Some(1),
+        offers_count_is_lower_bound: false,
+        project_type: None,
+        renew_every: None,
+        renew_raw: None,
+        duration_raw: None,
+        duration_days: None,
+        project_status: None,
+        client_metrics_json: None,
+        attachments_json: None,
+        last_activity_at: None,
+        agreed_price: None,
+        agreed_duration_days: None,
+        views_count: None,
+        work_started_at: None,
+        completed_at: None,
+        category_id: None,
+        posted_at: None,
+        posted_raw: None,
+        scraped_at: Utc.with_ymd_and_hms(2026, 12, 29, 10, 5, 0).unwrap(),
+    };
+    let sj = state
+        .store
+        .insert_job_if_unseen(&live_job)
+        .unwrap()
+        .expect("inserted live job");
+    live_job.title = sj.job.title.clone();
+    let _ = state.events_tx.send(ServerEvent::Job {
+        job: Box::new(sj.clone()),
+    });
+
+    let post_lag_job = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while let Some(item) = sse_stream.next().await {
+            let ev = item.expect("valid SSE frame");
+            if ev.event == "job" {
+                let parsed: ServerEvent = serde_json::from_str(&ev.data).unwrap();
+                if let ServerEvent::Job { job } = parsed
+                    && job.job.external_id == "9901"
+                {
+                    return *job;
+                }
+            }
+        }
+        panic!("SSE stream ended before delivering post-lag job");
+    })
+    .await
+    .expect("timed out waiting for post-lag live job");
+    assert_eq!(post_lag_job.seq_id, sj.seq_id);
+    assert_eq!(post_lag_job.job.title, live_job.title);
+
+    server_task.abort();
+}
