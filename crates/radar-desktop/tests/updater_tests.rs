@@ -1248,3 +1248,25 @@ fn headless_settings_updates_controls_render_validate_persist_and_suppress_backg
     assert!(trust.enforce_monotonic_sequence);
     assert!(!trust.ed25519_public_keys.is_empty());
 }
+
+#[test]
+fn macos_preferred_targets_prioritize_tar_zst_then_app_zip_fallback() {
+    assert_eq!(
+        radar_desktop::macos_preferred_targets(TargetArch::Aarch64),
+        vec![
+            "macos-arm64-zst",
+            "darwin-aarch64-zst",
+            "darwin-aarch64",
+            "macos-arm64",
+        ]
+    );
+    assert_eq!(
+        radar_desktop::macos_preferred_targets(TargetArch::X86_64),
+        vec![
+            "macos-x64-zst",
+            "darwin-x86_64-zst",
+            "darwin-x86_64",
+            "macos-x64",
+        ]
+    );
+}

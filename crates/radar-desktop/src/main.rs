@@ -600,7 +600,9 @@ fn apply_app_icon() {
             .ok()
             .and_then(|exe| Some(exe.parent()?.parent()?.join("Resources")))
             .is_some_and(|res| {
-                res.join("icon.icns").is_file() || res.join("AppIcon.icns").is_file()
+                res.join(format!("{APP_ID}.icns")).is_file()
+                    || res.join("icon.icns").is_file()
+                    || res.join("AppIcon.icns").is_file()
             });
         if bundled {
             return;
@@ -613,14 +615,162 @@ fn apply_app_icon() {
     }
 }
 
+/// Runs an offline packaged headless smoke launch (`--smoke-check [--tree <json>]`) in both
+/// release and debug builds without requiring Wayland, X11, AppKit, Win32, D-Bus, or a GPU (#108).
+///
+/// Verifies end-to-end inside the packaged binary:
+/// - SQLite WAL `DesktopStore` open + schema migrations + FTS5 readback + clean `checkpoint_and_close`
+/// - BoringSSL (`btls-sys` / `wreq`) TLS transport initialization
+/// - Embedded OpenCode font loading, Taffy layout, element tree, and accessibility tree rendering
+fn run_packaged_smoke_check(args: &[String]) -> ! {
+    let mut tree_out: Option<PathBuf> = None;
+    let mut i = 1usize;
+    while i < args.len() {
+        if args[i] == "--tree"
+            && let Some(val) = args.get(i + 1)
+        {
+            tree_out = Some(PathBuf::from(val));
+            i += 2;
+            continue;
+        }
+        if let Some(val) = args[i].strip_prefix("--tree=") {
+            tree_out = Some(PathBuf::from(val));
+        }
+        i += 1;
+    }
+
+    let raw_db_path = std::env::var("RADAR_DB_PATH").unwrap_or_default();
+    if raw_db_path.trim().is_empty() {
+        eprintln!("radar-desktop: --smoke-check requires RADAR_DB_PATH pointing to a temporary DB");
+        std::process::exit(2);
+    }
+    let db_path = PathBuf::from(raw_db_path.trim());
+
+    let store = match open_or_quarantine_store(&db_path, chrono::Utc::now()) {
+        Ok(StartupDbOutcome::Ready(store)) => store,
+        Ok(StartupDbOutcome::Quarantined { reason, .. }) => {
+            eprintln!(
+                "radar-desktop: smoke database at {} was quarantined: {reason}",
+                db_path.display()
+            );
+            std::process::exit(1);
+        }
+        Err(err) => {
+            eprintln!(
+                "radar-desktop: failed to open smoke database at {}: {err}",
+                db_path.display()
+            );
+            std::process::exit(1);
+        }
+    };
+
+    let transport = match WreqTransport::chrome_default_with_proxy(ProxyConfig::direct()) {
+        Ok(t) => Arc::new(t),
+        Err(err) => {
+            eprintln!("radar-desktop: failed to initialize wreq/BoringSSL transport: {err}");
+            std::process::exit(1);
+        }
+    };
+    let tray_slot: Arc<Mutex<Option<Tray>>> = Arc::new(Mutex::new(None));
+    let clock = Arc::new(SystemClock);
+    let sink = Arc::new(RuneNotificationTraySink::new(tray_slot));
+    let engine = DesktopEngine::new(store.clone(), transport, clock, sink);
+
+    let mut app_state = AppState::empty();
+    app_state.engine = Some(engine);
+    app_state.window_open = true;
+    app_state.reload_from_store_immediate();
+    let jobs_loaded = app_state.jobs.len();
+
+    let env = rune::Env {
+        system_dark: true,
+        scale: 1.0,
+    };
+    let mut rt = rune::Runtime::new(app_state, radar_desktop::ui::view, (1280.0, 800.0), env);
+    for font in rune_theme_opencode::FONTS {
+        rt.add_static_font(font);
+    }
+    let (sans, mono) = rune_theme_opencode::FAMILIES;
+    rt.set_font_families(sans, mono);
+    rt.poll = Some(radar_desktop::ui::poll);
+    rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+
+    let raw_elements = rt.elements();
+    let mut warnings: Vec<String> = Vec::new();
+    let mut elements_json = Vec::with_capacity(raw_elements.len());
+    for el in &raw_elements {
+        if el.exiting {
+            continue;
+        }
+        let [x, y, w, h] = el.rect;
+        if matches!(el.role, "button" | "tab" | "switch" | "checkbox") && (w <= 0.0 || h <= 0.0) {
+            warnings.push(format!(
+                "zero-size interactive element role={} key={:?} label={:?}",
+                el.role, el.key, el.label
+            ));
+        }
+        elements_json.push(serde_json::json!({
+            "path": el.path,
+            "key": el.key,
+            "role": el.role,
+            "label": el.label,
+            "text": el.text,
+            "accessible_name": el.accessible_name,
+            "rect": [x, y, w, h],
+        }));
+    }
+
+    let payload = serde_json::json!({
+        "version": radar_desktop::CURRENT_APP_VERSION,
+        "jobs_loaded": jobs_loaded,
+        "warnings": warnings,
+        "elements": elements_json,
+    });
+    let serialized = serde_json::to_string_pretty(&payload).expect("serialize smoke tree");
+    if let Some(path) = tree_out {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+            && let Err(err) = std::fs::create_dir_all(parent)
+        {
+            eprintln!("radar-desktop: failed to create smoke tree parent dir: {err}");
+            std::process::exit(1);
+        }
+        if let Err(err) = std::fs::write(&path, format!("{serialized}\n")) {
+            eprintln!(
+                "radar-desktop: failed to write smoke tree {}: {err}",
+                path.display()
+            );
+            std::process::exit(1);
+        }
+    } else {
+        println!("{serialized}");
+    }
+
+    drop(rt);
+    if let Err(err) = store.checkpoint_and_close() {
+        eprintln!("radar-desktop: failed to checkpoint/close smoke DB: {err}");
+        std::process::exit(1);
+    }
+    std::process::exit(0);
+}
+
 fn main() {
     // Handle `--version`, `--stage-warm`, and `--apply-update` supervisor handoffs BEFORE
     // opening `DesktopStore` or acquiring `single_instance` (#107).
     radar_desktop::run_early_cli_and_apply_handoff(default_data_dir);
 
-    let headless = rune::is_headless();
     let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--smoke-check") {
+        run_packaged_smoke_check(&args);
+    }
+
+    let headless = rune::is_headless();
     let cli_start_minimized = args.iter().any(|a| a == "--minimized");
+    let has_scene_arg = args
+        .iter()
+        .any(|a| a == "--scene" || a.starts_with("--scene="));
     let mut start_minimized = cli_start_minimized;
 
     if !headless {
@@ -745,6 +895,45 @@ fn main() {
         shutdown_tx_opt = Some(shutdown_tx);
         shutdown_rx_opt = Some(shutdown_rx);
         rt_opt = Some(rt);
+    } else if !has_scene_arg
+        && let Ok(raw_db_path) = std::env::var("RADAR_DB_PATH")
+        && !raw_db_path.trim().is_empty()
+    {
+        // Packaged headless smoke-launch mode (#108): open and migrate the seeded temporary
+        // SQLite database and initialize the BoringSSL/wreq transport offline without starting
+        // background network/tray/bridge tasks or acquiring `single_instance`.
+        let db_path = PathBuf::from(raw_db_path.trim());
+        match open_or_quarantine_store(&db_path, chrono::Utc::now()) {
+            Ok(StartupDbOutcome::Ready(store)) => {
+                let transport = Arc::new(
+                    WreqTransport::chrome_default_with_proxy(ProxyConfig::direct())
+                        .expect("failed to init direct wreq transport in headless smoke mode"),
+                );
+                let clock = Arc::new(SystemClock);
+                let sink = Arc::new(RuneNotificationTraySink::new(Arc::clone(&tray_slot)));
+                let engine = DesktopEngine::new(store.clone(), transport, clock, sink);
+                let mut app_state = AppState::empty();
+                app_state.engine = Some(engine);
+                app_state.window_open = true;
+                app_state.reload_from_store_immediate();
+                *live_store_slot.lock().expect("live store slot mutex") = Some(store);
+                init_state_cell = Some(app_state);
+            }
+            Ok(StartupDbOutcome::Quarantined { reason, .. }) => {
+                eprintln!(
+                    "radar-desktop: headless smoke database at {} was quarantined: {reason}",
+                    db_path.display()
+                );
+                std::process::exit(1);
+            }
+            Err(err) => {
+                eprintln!(
+                    "radar-desktop: failed to open headless smoke database at {}: {err}",
+                    db_path.display()
+                );
+                std::process::exit(1);
+            }
+        }
     }
 
     let initial_color_scheme = init_state_cell

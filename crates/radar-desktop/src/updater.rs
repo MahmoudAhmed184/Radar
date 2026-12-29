@@ -248,6 +248,25 @@ pub fn radar_trust_policy(key_set: &SigningKeySet) -> TrustPolicy {
     }
 }
 
+/// Returns preferred manifest target keys for macOS builds, preferring `.tar.zst` (streaming
+/// unpack + `rnpatch-v1` delta patches) with `.app.zip` (`darwin-*` / `macos-*`) fallback.
+pub fn macos_preferred_targets(arch: TargetArch) -> Vec<String> {
+    match arch {
+        TargetArch::Aarch64 => vec![
+            "macos-arm64-zst".to_owned(),
+            "darwin-aarch64-zst".to_owned(),
+            "darwin-aarch64".to_owned(),
+            "macos-arm64".to_owned(),
+        ],
+        TargetArch::X86_64 => vec![
+            "macos-x64-zst".to_owned(),
+            "darwin-x86_64-zst".to_owned(),
+            "darwin-x86_64".to_owned(),
+            "macos-x64".to_owned(),
+        ],
+    }
+}
+
 /// Builds Radar's [`UpdaterConfig`] for the given channel, auto-check flag, updates dir, and keys.
 pub fn radar_updater_config(
     channel: UpdateChannel,
@@ -812,11 +831,7 @@ impl CheckOnlyExternalPlatform {
             };
             (
                 target_platform,
-                vec![
-                    format!("macos-{arch_short}"),
-                    format!("macos-{arch_short}-zst"),
-                    target_platform.target_key().to_owned(),
-                ],
+                macos_preferred_targets(arch),
                 format!("macos-{arch_short}-dmg"),
             )
         };
@@ -1000,7 +1015,11 @@ pub fn build_native_platform(
 
     #[cfg(target_os = "macos")]
     let native: Option<Arc<dyn Platform>> = {
-        let mac_cfg = rune_update::macos::MacUpdateConfig::default();
+        let arch = TargetArch::current().unwrap_or(TargetArch::Aarch64);
+        let mac_cfg = rune_update::macos::MacUpdateConfig {
+            preferred_targets: macos_preferred_targets(arch),
+            ..rune_update::macos::MacUpdateConfig::default()
+        };
         rune_update::macos::MacPlatform::with_engine(
             exe,
             updater_cfg,

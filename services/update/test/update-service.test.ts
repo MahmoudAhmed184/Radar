@@ -785,4 +785,35 @@ describe("services/update Cloudflare Worker + D1 update service", () => {
     expect(rolled.release?.version).toBe("0.7.0");
     sqlite.close();
   });
+
+  it("matches both macos-* and darwin-* target keys on macOS manifest endpoints", async () => {
+    const { filterTargetsForPlatform } = await import("../src/worker.ts");
+    const dummy = {
+      url: "https://github.com/MahmoudAhmed184/Radar/releases/download/v0.7.0/test",
+      size: 1234,
+      sha256: "aa".repeat(32),
+      signature: "sig",
+    };
+    const all = {
+      "macos-arm64-zst": dummy,
+      "macos-arm64-dmg": dummy,
+      "darwin-aarch64": dummy,
+      "darwin-aarch64-dmg": dummy,
+      "macos-x64-zst": dummy,
+      "darwin-x86_64": dummy,
+      "linux-arm64-zst": dummy,
+      "windows-arm64-zst": dummy,
+    };
+
+    expect(Object.keys(filterTargetsForPlatform(all, "macos", "aarch64")).sort()).toEqual([
+      "darwin-aarch64",
+      "darwin-aarch64-dmg",
+      "macos-arm64-dmg",
+      "macos-arm64-zst",
+    ]);
+    expect(Object.keys(filterTargetsForPlatform(all, "macos", "x86_64")).sort()).toEqual([
+      "darwin-x86_64",
+      "macos-x64-zst",
+    ]);
+  });
 });

@@ -74,7 +74,7 @@ pub use updater::{
     PendingUpdateHandoff, RadarUpdateFeed, RadarUpdateHooks, ReleaseNotesSlot, UPDATE_APP_NAME,
     UPDATE_APP_SLUG, UPDATE_BUNDLE_ID, UpdateUiStatus, UpdaterPollOutcome,
     build_primary_manifest_url, compiled_build_channel, decode_ed25519_public_key,
-    evaluate_start_policy, format_update_bytes, parse_signing_key_set, quit_decision_from_approved,
-    radar_signing_key_set, radar_trust_policy, radar_updater_config, resolve_primary_server_url,
-    run_early_cli_and_apply_handoff, to_build_channel,
+    evaluate_start_policy, format_update_bytes, macos_preferred_targets, parse_signing_key_set,
+    quit_decision_from_approved, radar_signing_key_set, radar_trust_policy, radar_updater_config,
+    resolve_primary_server_url, run_early_cli_and_apply_handoff, to_build_channel,
 };

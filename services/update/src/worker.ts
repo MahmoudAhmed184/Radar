@@ -80,8 +80,9 @@ function normalizeArch(raw: string): "x86_64" | "aarch64" | null {
 
 /**
  * Selects target keys from `allTargets` belonging to `(targetOs, arch)`.
- * Supports both canonical short aliases (`linux-x64-zst`, `macos-arm64`, `windows-x64`) and
- * long arch aliases (`linux-x86_64-zst`, `macos-aarch64`, `windows-x86_64`).
+ * Supports both canonical short aliases (`linux-x64-zst`, `macos-arm64-zst`, `windows-x64-zst`),
+ * long arch aliases (`linux-x86_64-zst`, `macos-aarch64`, `windows-x86_64`), and `rune-update`'s
+ * `darwin-*` aliases (`darwin-aarch64`, `darwin-aarch64-dmg`, `darwin-x86_64`) for macOS.
  */
 export function filterTargetsForPlatform(
   allTargets: Record<string, SignedTargetDescriptor>,
@@ -89,7 +90,8 @@ export function filterTargetsForPlatform(
   arch: "x86_64" | "aarch64",
 ): Record<string, SignedTargetDescriptor> {
   const archTokens = arch === "x86_64" ? ["x64", "x86_64"] : ["arm64", "aarch64"];
-  const prefixes = archTokens.map((a) => `${targetOs}-${a}`);
+  const osTokens = targetOs === "macos" ? ["macos", "darwin"] : [targetOs];
+  const prefixes = osTokens.flatMap((os) => archTokens.map((a) => `${os}-${a}`));
   const filtered: Record<string, SignedTargetDescriptor> = {};
   for (const [key, descriptor] of Object.entries(allTargets)) {
     const lower = key.toLowerCase();
