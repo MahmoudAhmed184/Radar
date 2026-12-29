@@ -212,13 +212,23 @@ pub fn pane(s: &AppState, k: &Kit) -> El {
         .child(section_header(
             "Templates",
             Some(
-                Button::new("New template")
-                    .icon(&ic::PLUS)
-                    .variant(ButtonVariant::Neutral)
-                    .control_size(ControlSize::Small)
-                    .on_press(|st: &mut AppState| st.open_new_default_template_editor())
-                    .build(k)
-                    .key("new-default-tpl-open-btn"),
+                row()
+                    .gap(6.0)
+                    .center_y()
+                    .child(crate::ui::profile_detect::detect_button(
+                        s,
+                        "detect-profile-prefill-btn",
+                        k,
+                    ))
+                    .child(
+                        Button::new("New template")
+                            .icon(&ic::PLUS)
+                            .variant(ButtonVariant::Neutral)
+                            .control_size(ControlSize::Small)
+                            .on_press(|st: &mut AppState| st.open_new_default_template_editor())
+                            .build(k)
+                            .key("new-default-tpl-open-btn"),
+                    ),
             ),
             k,
         ))
@@ -427,6 +437,11 @@ pub(crate) fn personas_section(s: &AppState, k: &Kit) -> El {
     let personas_header_trailing = row()
         .gap(8.0)
         .center_y()
+        .child(crate::ui::profile_detect::detect_button(
+            s,
+            "detect-profile-drafting-btn",
+            k,
+        ))
         .child(
             text(format!("{}/{PERSONA_MAX_COUNT}", s.personas.len()))
                 .font(k.ty.small.mono())

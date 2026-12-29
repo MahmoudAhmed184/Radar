@@ -522,15 +522,17 @@ impl SettingsTab {
                 "bridge browser bridge websocket port 8788 pairing copy rotate token reset origin companion extension chrome web store firefox add-ons release zip auto-click generate close cold-launched tab"
             }
             SettingsTab::Drafting => {
-                "drafting proposal mode browser bridge gemini api target claude chatgpt model id thinking level temperature max output tokens include style examples past proposal examples count max style example characters prompt templates system prompts writing personas language tone experience portfolio restore defaults"
+                "drafting proposal mode browser bridge gemini api target claude chatgpt model id thinking level temperature max output tokens include style examples past proposal examples count max style example characters prompt templates system prompts writing personas language tone experience portfolio restore defaults detect auto-detect connected accounts profile"
             }
             SettingsTab::Estimates => {
                 "estimates offer estimation mode gemini decisions api gemini-decision-2 fallback chat model id thinking level temperature max output tokens browser bridge target claude chatgpt price position extra delivery days example bid preview"
             }
             SettingsTab::Scoring => {
-                "scoring pause automatic apply draft thresholds high mid low score bands weights client trust fit budget client screening hiring rate account age new clients missing stats budget workload limits open in-progress conversations offers safety limits daily action limit cairo cooldown minimum bids remaining maximum active projects job preferences skills languages excluded keywords khamsat platform quotas quota_stale_hours staleness decision history audit refinement 145"
+                "scoring pause automatic apply draft thresholds high mid low score bands weights client trust fit budget client screening hiring rate account age new clients missing stats budget workload limits open in-progress conversations offers safety limits daily action limit cairo cooldown minimum bids remaining maximum active projects job preferences skills languages excluded keywords khamsat platform quotas quota_stale_hours staleness decision history audit refinement 145 detect auto-detect connected accounts profile"
             }
-            SettingsTab::Prefill => "prefill templates static plain-text default template category",
+            SettingsTab::Prefill => {
+                "prefill templates static plain-text default template category detect auto-detect connected accounts profile"
+            }
             SettingsTab::Applications => {
                 "applications proposal auto-sync toggle interval min post-prefill sync delay sec"
             }
@@ -1066,6 +1068,11 @@ pub struct AppState {
     pub draft_regenerate_confirm: Option<i64>,
     pub scoring_in_flight_jobs: BTreeSet<i64>,
     pub(crate) scoring_async_results: Arc<Mutex<Vec<ScoringAsyncResult>>>,
+
+    // Auto-detect freelancer profile defaults from connected accounts (#90)
+    pub profile_detect_in_flight: bool,
+    pub profile_detect_dialog: Option<crate::ui::profile_detect::ProfileDetectDialogState>,
+    pub(crate) profile_detect_async_result: Arc<Mutex<Option<radar_core::DetectedAccountDefaults>>>,
 }
 
 /// Completed background task results for Settings -> Maintenance and General actions (#28, #106).
@@ -1503,6 +1510,9 @@ impl AppState {
             draft_regenerate_confirm: None,
             scoring_in_flight_jobs: BTreeSet::new(),
             scoring_async_results: Arc::new(Mutex::new(Vec::new())),
+            profile_detect_in_flight: false,
+            profile_detect_dialog: None,
+            profile_detect_async_result: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -2566,6 +2576,7 @@ impl AppState {
             || self.prefill_preview.is_some()
             || self.prefill_already_applied.is_some()
             || self.prefill_overwrite_confirm.is_some()
+            || self.profile_detect_dialog.is_some()
             || self.draft_regenerate_confirm.is_some()
             || self.confirm_delete_filter.is_some()
             || self.unsaved_dialog.is_some()
@@ -2620,6 +2631,7 @@ impl AppState {
             return true;
         }
         if self.prefill_overwrite_confirm.take().is_some()
+            || self.profile_detect_dialog.take().is_some()
             || self.draft_regenerate_confirm.take().is_some()
             || self.prefill_already_applied.take().is_some()
             || self.prefill_preview.take().is_some()

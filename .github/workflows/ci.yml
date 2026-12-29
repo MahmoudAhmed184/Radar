@@ -383,6 +383,7 @@ jobs:
             settings-sources settings-server settings-network
             settings-network-proxy-custom settings-maintenance
             settings-maintenance-light settings-maintenance-restore-dialog
+            profile-detect profile-detect-light
             startup-recovery startup-recovery-light startup-recovery-empty
             prefill-preview prefill-preview-light
             filter-form filter-form-light cmd-palette composer applications

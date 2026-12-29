@@ -1494,6 +1494,75 @@ fn main() {
                     busy: false,
                 });
             }),
+            ("profile-detect", |s: &mut AppState| {
+                s.seed_demo_data();
+                s.open_settings(SettingsTab::Scoring);
+                let mut handles = std::collections::BTreeMap::new();
+                handles.insert(radar_core::Platform::Mostaql, "sample_user".to_string());
+                handles.insert(radar_core::Platform::Khamsat, "sample_user".to_string());
+                handles.insert(radar_core::Platform::Nafezly, "sample_user".to_string());
+                let detected = radar_core::DetectedAccountDefaults {
+                    handles,
+                    target_skills: vec![
+                        "NestJS".to_string(),
+                        "TypeScript".to_string(),
+                        "SQLite".to_string(),
+                        "جافا سكريبت".to_string(),
+                    ],
+                    preferred_languages: vec!["ar".to_string(), "en".to_string()],
+                    khamsat_categories: vec![
+                        "برمجة وتطوير".to_string(),
+                        "ذكاء اصطناعي وتعلم الآلة".to_string(),
+                    ],
+                    bio_seed: Some(
+                        "مرحبًا، أنا مطور ويب متكامل (Full Stack)، أساعد أصحاب المشاريع على بناء تطبيقات ويب منظمة وقابلة للتطوير."
+                            .to_string(),
+                    ),
+                    portfolio_seed: Some(
+                        "- تطوير منصة متكاملة للأسئلة والأجوبة (https://mostaql.com/portfolio/1001001-sample-qa-platform)\n- سأصمم لك Landing Page احترافية (https://khamsat.com/programming/custom-website-development/1002001-landing-page)"
+                            .to_string(),
+                    ),
+                    platform_profiles: Vec::new(),
+                    errors: vec![(
+                        radar_core::Platform::Kafiil,
+                        "Kafiil session expired — sign in in your browser.".to_string(),
+                    )],
+                };
+                s.profile_detect_dialog = Some(
+                    radar_desktop::ui::profile_detect::ProfileDetectDialogState::from_detected(
+                        s, detected,
+                    ),
+                );
+            }),
+            ("profile-detect-light", |s: &mut AppState| {
+                s.seed_demo_data();
+                s.theme_mode = ThemeMode::Light;
+                s.open_settings(SettingsTab::Drafting);
+                let mut handles = std::collections::BTreeMap::new();
+                handles.insert(radar_core::Platform::Mostaql, "sample_user".to_string());
+                handles.insert(radar_core::Platform::Khamsat, "sample_user".to_string());
+                let detected = radar_core::DetectedAccountDefaults {
+                    handles,
+                    target_skills: vec!["NestJS".to_string(), "SQLite".to_string()],
+                    preferred_languages: vec!["ar".to_string()],
+                    khamsat_categories: vec!["برمجة وتطوير".to_string()],
+                    bio_seed: Some(
+                        "مطور ويب متكامل بخبرة في بناء واجهات API ولوحات الإدارة."
+                            .to_string(),
+                    ),
+                    portfolio_seed: Some(
+                        "- تطوير منصة متجر كتب (https://mostaql.com/portfolio/1001002-sample-book-store)"
+                            .to_string(),
+                    ),
+                    platform_profiles: Vec::new(),
+                    errors: Vec::new(),
+                };
+                s.profile_detect_dialog = Some(
+                    radar_desktop::ui::profile_detect::ProfileDetectDialogState::from_detected(
+                        s, detected,
+                    ),
+                );
+            }),
             ("template-editor", |s: &mut AppState| {
                 s.seed_demo_data();
                 s.open_settings(SettingsTab::Drafting);

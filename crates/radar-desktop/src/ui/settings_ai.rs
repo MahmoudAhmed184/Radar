@@ -2323,7 +2323,15 @@ fn scoring_policy_sections(s: &AppState, k: &Kit, now_ms: i64, layer: &mut Vec<E
             .key("settings-freelancer-profile-section")
             .w_full()
             .gap(8.0)
-            .child(section_header("Job preferences", None, k))
+            .child(section_header(
+                "Job preferences",
+                Some(crate::ui::profile_detect::detect_button(
+                    s,
+                    "detect-profile-scoring-btn",
+                    k,
+                )),
+                k,
+            ))
             .child(profile_card),
         col()
             .key("settings-quota-readout-section")

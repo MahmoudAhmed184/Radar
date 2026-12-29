@@ -150,7 +150,7 @@ impl AppState {
         .any(|input| input.focused)
     }
 
-    fn sync_scoring_inputs_from_models(&mut self) {
+    pub(crate) fn sync_scoring_inputs_from_models(&mut self) {
         let fp = &self.freelancer_profile;
         let pol = &self.apply_policy;
         self.fp_min_budget_input = TextEdit::new(format_opt_f64(fp.min_budget));
@@ -548,7 +548,7 @@ impl AppState {
 
     /// Re-applies updated band thresholds and sub-score weights to cached decisions so the Inbox
     /// updates immediately without requiring any API call (`#92`).
-    fn recompute_visible_scores_for_policy(&mut self, now: chrono::DateTime<Utc>) {
+    pub(crate) fn recompute_visible_scores_for_policy(&mut self, now: chrono::DateTime<Utc>) {
         let weights = self.apply_policy.score_weights();
         for job in &self.jobs {
             if let Some(existing) = self.apply_decisions.get_mut(&job.id)

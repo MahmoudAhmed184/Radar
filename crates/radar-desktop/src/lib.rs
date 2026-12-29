@@ -5,6 +5,7 @@ pub mod desktop_sink;
 pub mod engine;
 pub mod notification_prefill;
 pub mod power;
+pub mod profile_detect;
 pub mod proposal_sync;
 pub mod recovery;
 pub mod scoring;
@@ -44,6 +45,7 @@ pub use notification_prefill::{
 #[cfg(target_os = "linux")]
 pub use power::run_linux_sleep_wake_listener;
 pub use power::{PowerEvent, classify_prepare_for_sleep};
+pub use profile_detect::detect_connected_account_defaults;
 pub use proposal_sync::{
     AuthFetchFuture, AuthFetchPort, KAFIIL_BIDS_MAX_PAGES, KHAMSAT_MAX_CANDIDATE_REQUESTS,
     MOSTAQL_BIDS_MAX_PAGES, NAFEZLY_OFFERS_MAX_PAGES, PROPOSAL_AUTO_SYNC_INTERVAL,

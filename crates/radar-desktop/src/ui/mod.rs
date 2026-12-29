@@ -6,6 +6,7 @@ pub mod filters;
 pub mod inbox;
 pub mod notes;
 pub mod prefill;
+pub mod profile_detect;
 pub mod recovery;
 pub mod scoring_actions;
 pub mod settings;
@@ -237,6 +238,7 @@ pub fn poll(s: &mut AppState, now: f64, tx: &mut Tx) -> bool {
     let bridge_drained = s.drain_bridge_async_result();
     let prefill_drained = s.drain_prefill_async_results();
     let offer_estimate_drained = s.drain_offer_estimate_async_result();
+    let detect_drained = s.drain_profile_detect_result();
     let test_drained = s.drain_gemini_test_async_result();
     let storage_drained = s.drain_storage_async_results();
     let proposals_synced = s.drain_proposal_sync_results();
@@ -257,6 +259,7 @@ pub fn poll(s: &mut AppState, now: f64, tx: &mut Tx) -> bool {
         || bridge_drained
         || prefill_drained
         || offer_estimate_drained
+        || detect_drained
         || test_drained
         || storage_drained
         || proposals_synced
@@ -1127,6 +1130,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     prefill::build_preview_dialog(s, k, &mut layer);
     prefill::build_already_applied_dialog(s, k, &mut layer);
     prefill::build_overwrite_user_edited_dialog(s, k, &mut layer);
+    profile_detect::build_dialog(s, k, &mut layer);
     applications::build_draft_regenerate_confirm_dialog(s, k, &mut layer);
     filters::build_dialog(s, k, win_w, win_h, &mut layer);
     composer::build_dialog(s, k, win_w, win_h, &mut layer);
