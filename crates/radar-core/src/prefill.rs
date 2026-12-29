@@ -1180,14 +1180,14 @@ pub fn build_offer_estimate_prompt(
     }
 }
 
-struct DecisionDeliveryBucket {
+pub(crate) struct DecisionDeliveryBucket {
     key: &'static str,
     midpoint_days: f64,
     label: &'static str,
     criteria: &'static str,
 }
 
-const DECISION_DELIVERY_BUCKETS: &[DecisionDeliveryBucket] = &[
+pub(crate) const DECISION_DELIVERY_BUCKETS: &[DecisionDeliveryBucket] = &[
     DecisionDeliveryBucket {
         key: "d1_2",
         midpoint_days: 2.0,
@@ -1296,6 +1296,77 @@ const DECISION_BUDGET_BUCKETS: &[DecisionBudgetBucket] = &[
     },
 ];
 
+pub(crate) fn build_decision_delivery_question(
+    platform: Platform,
+    form_limits: PrefillFormLimits,
+) -> GeminiDecisionChoice {
+    let eff_limits = form_limits.with_platform_baselines(platform);
+    let mut delivery_criteria = BTreeMap::new();
+    for b in DECISION_DELIVERY_BUCKETS {
+        if let Some(max_d) = eff_limits.days_max
+            && b.midpoint_days > f64::from(max_d) * 1.5
+        {
+            continue;
+        }
+        delivery_criteria.insert(b.key.to_string(), b.criteria.to_string());
+    }
+    if delivery_criteria.len() < 2 {
+        for b in DECISION_DELIVERY_BUCKETS {
+            delivery_criteria.insert(b.key.to_string(), b.criteria.to_string());
+        }
+    }
+    GeminiDecisionChoice {
+        instructions: format!(
+            "Select the most realistic calendar delivery timeline in days for an Arab freelance marketplace developer on {}.",
+            platform.display_name()
+        ),
+        criteria: delivery_criteria,
+    }
+}
+
+pub(crate) fn parse_decision_delivery_answer(
+    ans: &crate::gemini::GeminiDecisionAnswer,
+    platform: Platform,
+    form_limits: PrefillFormLimits,
+) -> Result<(u32, &'static str), String> {
+    let winner_key = ans
+        .choice
+        .as_deref()
+        .or_else(|| {
+            ans.probabilities
+                .iter()
+                .max_by(|a, b| a.1.total_cmp(b.1))
+                .map(|(k, _)| k.as_str())
+        })
+        .ok_or_else(|| "Decisions API omitted delivery_bucket choice.".to_string())?;
+    let winner_bucket = DECISION_DELIVERY_BUCKETS
+        .iter()
+        .find(|b| b.key == winner_key)
+        .ok_or_else(|| format!("Decisions API returned unknown delivery bucket '{winner_key}'."))?;
+
+    // Probability-weighted expected delivery days when full distribution is returned,
+    // otherwise winner bucket midpoint.
+    let (weighted_sum, total_prob) =
+        DECISION_DELIVERY_BUCKETS
+            .iter()
+            .fold((0.0_f64, 0.0_f64), |(sum, wt), bucket| {
+                let p = ans.probabilities.get(bucket.key).copied().unwrap_or(0.0);
+                (sum + bucket.midpoint_days * p, wt + p)
+            });
+    let raw_days = if total_prob > 0.5 {
+        (weighted_sum / total_prob).round().max(1.0) as u32
+    } else {
+        winner_bucket.midpoint_days.round().max(1.0) as u32
+    };
+    let (clamped_days, _) = clamp_delivery_days(raw_days, platform, form_limits).map_err(|r| {
+        format!(
+            "Cannot clamp Decisions delivery estimate: {}",
+            r.display_label()
+        )
+    })?;
+    Ok((clamped_days, winner_bucket.label))
+}
+
 /// Builds a Gemini Decisions API request (`POST /v1beta/decisions`) for fast, 0-output-token,
 /// calibrated-probability estimation of MENA USD budget band and delivery days (`#62`).
 pub fn build_offer_estimate_decision_request(
@@ -1335,30 +1406,9 @@ pub fn build_offer_estimate_decision_request(
     );
 
     if !is_recurring {
-        let eff_limits = form_limits.with_platform_baselines(job.platform);
-        let mut delivery_criteria = BTreeMap::new();
-        for b in DECISION_DELIVERY_BUCKETS {
-            if let Some(max_d) = eff_limits.days_max
-                && b.midpoint_days > f64::from(max_d) * 1.5
-            {
-                continue;
-            }
-            delivery_criteria.insert(b.key.to_string(), b.criteria.to_string());
-        }
-        if delivery_criteria.len() < 2 {
-            for b in DECISION_DELIVERY_BUCKETS {
-                delivery_criteria.insert(b.key.to_string(), b.criteria.to_string());
-            }
-        }
         questions.insert(
             "delivery_bucket".to_string(),
-            GeminiDecisionChoice {
-                instructions: format!(
-                    "Select the most realistic calendar delivery timeline in days for an Arab freelance marketplace developer on {}.",
-                    job.platform.display_name()
-                ),
-                criteria: delivery_criteria,
-            },
+            build_decision_delivery_question(job.platform, form_limits),
         );
     }
 
@@ -1439,50 +1489,11 @@ pub fn parse_decision_offer_estimate(
     let delivery_days = if is_recurring {
         None
     } else if let Some(ans) = resp.answers.get("delivery_bucket") {
-        let winner_key = ans
-            .choice
-            .as_deref()
-            .or_else(|| {
-                ans.probabilities
-                    .iter()
-                    .max_by(|a, b| a.1.total_cmp(b.1))
-                    .map(|(k, _)| k.as_str())
-            })
-            .ok_or_else(|| "Decisions API omitted delivery_bucket choice.".to_string())?;
-        let winner_bucket = DECISION_DELIVERY_BUCKETS
-            .iter()
-            .find(|b| b.key == winner_key)
-            .ok_or_else(|| {
-                format!("Decisions API returned unknown delivery bucket '{winner_key}'.")
-            })?;
-
-        // Probability-weighted expected delivery days when full distribution is returned,
-        // otherwise winner bucket midpoint.
-        let (weighted_sum, total_prob) =
-            DECISION_DELIVERY_BUCKETS
-                .iter()
-                .fold((0.0_f64, 0.0_f64), |(sum, wt), bucket| {
-                    let p = ans.probabilities.get(bucket.key).copied().unwrap_or(0.0);
-                    (sum + bucket.midpoint_days * p, wt + p)
-                });
-        let raw_days = if total_prob > 0.5 {
-            (weighted_sum / total_prob).round().max(1.0) as u32
-        } else {
-            winner_bucket.midpoint_days.round().max(1.0) as u32
-        };
-        let (clamped_days, _) =
-            clamp_delivery_days(raw_days, job.platform, form_limits).map_err(|r| {
-                format!(
-                    "Cannot clamp Decisions delivery estimate: {}",
-                    r.display_label()
-                )
-            })?;
+        let (clamped_days, bucket_label) =
+            parse_decision_delivery_answer(ans, job.platform, form_limits)?;
         let pct = (ans.confidence * 100.0).round().clamp(0.0, 100.0) as u8;
         conf_values.push(ans.confidence);
-        rationale_parts.push(format!(
-            "{clamped_days}d ({pct}% in {})",
-            winner_bucket.label
-        ));
+        rationale_parts.push(format!("{clamped_days}d ({pct}% in {bucket_label})"));
         Some(clamped_days)
     } else {
         None
@@ -1528,7 +1539,7 @@ struct RawAiOfferEstimate {
     confidence: Option<String>,
 }
 
-fn strip_invisible_json_chars(raw: &str) -> String {
+pub(crate) fn strip_invisible_json_chars(raw: &str) -> String {
     raw.chars()
         .filter(|&c| {
             !matches!(
@@ -1542,7 +1553,7 @@ fn strip_invisible_json_chars(raw: &str) -> String {
         .collect()
 }
 
-fn normalize_typographic_quotes(raw: &str) -> String {
+pub(crate) fn normalize_typographic_quotes(raw: &str) -> String {
     raw.chars()
         .map(|c| match c {
             '\u{201C}' | '\u{201D}' | '\u{201E}' | '\u{201F}' => '"',
@@ -1553,7 +1564,7 @@ fn normalize_typographic_quotes(raw: &str) -> String {
 
 /// Collects candidate `{ ... }` slices from `text`, prioritizing fenced code blocks first
 /// and then every balanced `{ ... }` span so prose braces before/after the JSON never break parsing.
-fn extract_json_object_candidates(text: &str) -> Vec<&str> {
+pub(crate) fn extract_json_object_candidates(text: &str) -> Vec<&str> {
     let mut candidates = Vec::new();
     let trimmed = text.trim();
 

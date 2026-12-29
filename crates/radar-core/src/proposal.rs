@@ -855,8 +855,8 @@ impl EstimateModelConfig {
     }
 }
 
-/// Schema-ready, disabled-by-default model execution config slot for Job Scoring refinement (#145).
-/// Zero runtime model calls are made from this slot.
+/// Per-feature model execution config for Job Scoring refinement (`#145`).
+/// Disabled by default so scoring stays strictly deterministic with zero model calls until enabled.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ScoringModelConfig {
     #[serde(default)]
@@ -913,7 +913,7 @@ impl ScoringModelConfig {
 
     pub fn normalized(&self) -> Self {
         Self {
-            enabled: false,
+            enabled: self.enabled,
             mode: self.mode,
             bridge_target: self.bridge_target,
             decisions_model_id: self.effective_decisions_model_id().to_string(),
@@ -925,7 +925,7 @@ impl ScoringModelConfig {
     }
 }
 
-/// Singleton drafting, estimate, scoring-slot, and bridge configuration persisted in `ai_settings` (zero secrets).
+/// Singleton drafting, estimate, scoring-refinement, and bridge configuration persisted in `ai_settings` (zero secrets).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AiSettings {
     pub auto_click_generate: bool,

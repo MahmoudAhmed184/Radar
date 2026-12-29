@@ -497,7 +497,7 @@ pub struct GeminiDecisionRequest {
 }
 
 /// Parsed choice answer returned by `POST /v1beta/decisions`.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GeminiDecisionAnswer {
     pub choice: Option<String>,
     pub confidence: f64,
