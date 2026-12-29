@@ -392,6 +392,21 @@ function parseManifestRoute(pathname: string): ParsedManifestRoute | null {
   return null;
 }
 
+function matchesIfNoneMatch(header: string | undefined, currentEtag: string): boolean {
+  if (!header) {
+    return false;
+  }
+  const normalize = (tag: string) => tag.trim().replace(/^W\//i, "");
+  const expected = normalize(currentEtag);
+  for (const part of header.split(",")) {
+    const trimmed = part.trim();
+    if (trimmed === "*" || normalize(trimmed) === expected) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function storageUnavailableResponse(env: Env): Response {
   const retryAfter = parseIntEnv(env.RETRY_AFTER_SECONDS, 30, 1, 3600);
   return jsonResponse(
@@ -596,7 +611,7 @@ async function handleManifestRead(
     "X-Content-Type-Options": "nosniff",
   };
 
-  if (ifNoneMatch && ifNoneMatch === cached.etag) {
+  if (matchesIfNoneMatch(ifNoneMatch, cached.etag)) {
     logger.log({
       event: "manifest_not_modified",
       route: "/v1/manifest",

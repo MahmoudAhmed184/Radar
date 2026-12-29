@@ -225,15 +225,17 @@ describe("services/update Cloudflare Worker + D1 update service", () => {
     expect(await headRes.text()).toBe("");
     expect(storage.readCount).toBe(1);
 
-    // 3. Matching If-None-Match returns 304 Not Modified without hitting storage.
-    const notModRes = await app.fetch(
-      new Request("https://updates.radar.dev/v1/stable/linux/x86_64/latest.json", {
-        headers: { "If-None-Match": etag! },
-      }),
-      env,
-    );
-    expect(notModRes.status).toBe(304);
-    expect(storage.readCount).toBe(1);
+    // 3. Matching If-None-Match (strong, Cloudflare weak W/, and comma-separated list) returns 304.
+    for (const candidate of [etag!, `W/${etag!}`, `"stale-tag", W/${etag!}`]) {
+      const notModRes = await app.fetch(
+        new Request("https://updates.radar.dev/v1/stable/linux/x86_64/latest.json", {
+          headers: { "If-None-Match": candidate },
+        }),
+        env,
+      );
+      expect(notModRes.status).toBe(304);
+      expect(storage.readCount).toBe(1);
+    }
 
     // 4. macOS aarch64 and Windows x64 return their respective filtered targets.
     const macRes = await app.fetch(
