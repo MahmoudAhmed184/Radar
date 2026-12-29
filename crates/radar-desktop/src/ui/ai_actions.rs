@@ -1908,6 +1908,18 @@ impl AppState {
         self.push_toast("Provider settings saved", None);
     }
 
+    fn notify_bridge_runtime_config(&self) {
+        if let Some(tx) = &self.bridge_config_tx {
+            let _ = tx.send(crate::bridge::BridgeRuntimeConfig {
+                enabled: self.ai_settings.bridge_enabled,
+                port: self.ai_settings.bridge_port,
+            });
+        }
+        if let Some(tx) = &self.proposal_sync_trigger {
+            let _ = tx.send(crate::proposal_sync::ProposalSyncTrigger::SettingsChanged);
+        }
+    }
+
     pub fn save_bridge_settings(&mut self) {
         let raw_port = self.bridge_port_input.text.trim();
         let parsed = match raw_port.parse::<u16>() {
@@ -1938,6 +1950,7 @@ impl AppState {
             self.push_toast(format!("Failed to save bridge settings: {err}"), None);
             return;
         }
+        self.notify_bridge_runtime_config();
         self.push_toast("Bridge settings saved", None);
     }
 
@@ -1951,6 +1964,7 @@ impl AppState {
             self.push_toast(format!("Failed to save bridge settings: {err}"), None);
             return;
         }
+        self.notify_bridge_runtime_config();
         self.push_toast(
             if next {
                 "Loopback bridge enabled"

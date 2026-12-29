@@ -24,8 +24,8 @@ pub use autostart::{
     AutostartStatus, LINUX_SYSTEMD_UNIT_NAME, MemoryAutostart, SystemAutostart,
 };
 pub use bridge::{
-    AuthFetchDispatchResult, AutofillDispatchResult, BridgeServer, BridgeServerStatus,
-    map_autofill_dispatch_result,
+    AuthFetchDispatchResult, AutofillDispatchResult, BridgeRuntimeConfig, BridgeServer,
+    BridgeServerStatus, BridgeSupervisorEvent, map_autofill_dispatch_result, run_bridge_supervisor,
 };
 pub use desktop_sink::{
     JOB_NOTIFICATION_EXPIRE_AFTER, RuneNotificationTraySink, build_coverage_gap_notification,

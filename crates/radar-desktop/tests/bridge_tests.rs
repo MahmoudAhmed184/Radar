@@ -5,8 +5,8 @@ use radar_core::{
 };
 use radar_desktop::{
     AuthFetchDispatchResult, AutofillDispatchResult, BridgeDispatchPort, BridgeDispatchResult,
-    BridgeServer, MemoryClipboard, RecordingUrlLauncher, SecretStore,
-    dispatch_bridge_with_fallback,
+    BridgeRuntimeConfig, BridgeServer, BridgeSupervisorEvent, MemoryClipboard,
+    RecordingUrlLauncher, SecretStore, dispatch_bridge_with_fallback, run_bridge_supervisor,
 };
 use radar_storage::DesktopStore;
 use std::net::{IpAddr, Ipv4Addr};
@@ -994,4 +994,152 @@ async fn bridge_fails_in_flight_requests_immediately_on_shutdown() {
         started.elapsed()
     );
     assert_eq!(read_close_code(&mut ws).await, 1001);
+}
+
+async fn reserve_ephemeral_port() -> u16 {
+    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    listener.local_addr().unwrap().port()
+}
+
+#[tokio::test]
+async fn bridge_supervisor_reloads_port_toggles_enabled_and_reports_bind_errors_live() {
+    let dir = tempdir().unwrap();
+    let store = DesktopStore::open(dir.path().join("desktop.db")).unwrap();
+    let secrets = SecretStore::in_memory();
+    let token = secrets.get_or_create_bridge_token().unwrap();
+    let server = BridgeServer::new(store, secrets);
+
+    let port_a = reserve_ephemeral_port().await;
+    let mut port_b = reserve_ephemeral_port().await;
+    while port_b == port_a {
+        port_b = reserve_ephemeral_port().await;
+    }
+
+    let (cfg_tx, cfg_rx) = watch::channel(BridgeRuntimeConfig {
+        enabled: true,
+        port: port_a,
+    });
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let (ev_tx, mut ev_rx) = tokio::sync::mpsc::unbounded_channel();
+
+    let sup_handle = tokio::spawn({
+        let s = server.clone();
+        async move {
+            run_bridge_supervisor(s, cfg_rx, shutdown_rx, move |ev| {
+                let _ = ev_tx.send(ev);
+            })
+            .await;
+        }
+    });
+
+    // 1. Starts bound on port_a and accepts an authenticated WebSocket client.
+    let ev = tokio::time::timeout(Duration::from_secs(2), ev_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(ev, BridgeSupervisorEvent::Bound { port: port_a });
+    assert!(server.status().running);
+    assert!(server.status().last_error.is_none());
+
+    let addr_a = std::net::SocketAddr::from((Ipv4Addr::LOCALHOST, port_a));
+    let mut ws_a = connect_and_auth(addr_a, "chrome-extension://ext-live", &token).await;
+    assert!(server.is_connected());
+
+    // 2. Changing port live stops port_a (disconnecting ws_a & freeing port_a) and binds port_b.
+    cfg_tx
+        .send(BridgeRuntimeConfig {
+            enabled: true,
+            port: port_b,
+        })
+        .unwrap();
+    let ev = tokio::time::timeout(Duration::from_secs(2), ev_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(ev, BridgeSupervisorEvent::Bound { port: port_b });
+    assert_eq!(read_close_code(&mut ws_a).await, 1001);
+    assert!(
+        TcpStream::connect(addr_a).await.is_err(),
+        "old port_a listener must be closed after live port reload"
+    );
+
+    let addr_b = std::net::SocketAddr::from((Ipv4Addr::LOCALHOST, port_b));
+    let mut ws_b = connect_and_auth(addr_b, "chrome-extension://ext-live", &token).await;
+    assert!(server.is_connected());
+
+    // 3. Disabling bridge live shuts down port_b and clears running/connected state.
+    cfg_tx
+        .send(BridgeRuntimeConfig {
+            enabled: false,
+            port: port_b,
+        })
+        .unwrap();
+    let ev = tokio::time::timeout(Duration::from_secs(2), ev_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(ev, BridgeSupervisorEvent::Stopped);
+    assert_eq!(read_close_code(&mut ws_b).await, 1001);
+    assert!(!server.status().running);
+    assert!(!server.status().connected);
+    assert!(server.status().last_error.is_none());
+    assert!(
+        TcpStream::connect(addr_b).await.is_err(),
+        "port_b listener must be closed while bridge is disabled"
+    );
+
+    // 4. Attempting to bind an occupied port reports BindFailed and sets status.last_error.
+    let blocker = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let blocked_port = blocker.local_addr().unwrap().port();
+    cfg_tx
+        .send(BridgeRuntimeConfig {
+            enabled: true,
+            port: blocked_port,
+        })
+        .unwrap();
+    let ev = tokio::time::timeout(Duration::from_secs(2), ev_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    match ev {
+        BridgeSupervisorEvent::BindFailed { port, error } => {
+            assert_eq!(port, blocked_port);
+            assert!(error.contains(&blocked_port.to_string()));
+        }
+        other => panic!("expected BindFailed, got {other:?}"),
+    }
+    assert!(!server.status().running);
+    assert!(
+        server
+            .status()
+            .last_error
+            .as_deref()
+            .is_some_and(|e| e.contains(&blocked_port.to_string()))
+    );
+
+    // 5. Dropping the blocker and re-sending the same port recovers live and clears last_error.
+    drop(blocker);
+    cfg_tx
+        .send(BridgeRuntimeConfig {
+            enabled: true,
+            port: blocked_port,
+        })
+        .unwrap();
+    let ev = tokio::time::timeout(Duration::from_secs(2), ev_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(ev, BridgeSupervisorEvent::Bound { port: blocked_port });
+    assert!(server.status().running);
+    assert!(server.status().last_error.is_none());
+
+    let _ = shutdown_tx.send(true);
+    tokio::time::timeout(Duration::from_secs(2), sup_handle)
+        .await
+        .unwrap()
+        .unwrap();
 }

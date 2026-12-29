@@ -35,6 +35,21 @@ pub struct BridgeServerStatus {
     pub last_error: Option<String>,
 }
 
+/// Live desired configuration for the restartable loopback bridge supervisor (#93).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BridgeRuntimeConfig {
+    pub enabled: bool,
+    pub port: u16,
+}
+
+/// Lifecycle events emitted by [`run_bridge_supervisor`] for UI status/toast updates (#93).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BridgeSupervisorEvent {
+    Bound { port: u16 },
+    BindFailed { port: u16, error: String },
+    Stopped,
+}
+
 struct ActiveClient {
     conn_id: u64,
     outbound: mpsc::UnboundedSender<OutboundFrame>,
@@ -175,6 +190,29 @@ impl BridgeServer {
 
     pub fn status(&self) -> BridgeServerStatus {
         self.inner.lock().expect("bridge mutex").status.clone()
+    }
+
+    /// Marks the bridge as actively listening and clears any previous bind error.
+    pub fn mark_listening(&self) {
+        let mut inner = self.inner.lock().expect("bridge mutex");
+        inner.status.running = true;
+        inner.status.last_error = None;
+    }
+
+    /// Marks the bridge as cleanly stopped (disabled) and clears any previous bind error.
+    pub fn mark_stopped(&self) {
+        let mut inner = self.inner.lock().expect("bridge mutex");
+        inner.status.running = false;
+        inner.status.connected = false;
+        inner.status.last_error = None;
+    }
+
+    /// Records a listener bind failure so Settings -> Bridge displays the exact error.
+    pub fn record_bind_error(&self, err: impl Into<String>) {
+        let mut inner = self.inner.lock().expect("bridge mutex");
+        inner.status.running = false;
+        inner.status.connected = false;
+        inner.status.last_error = Some(err.into());
     }
 
     pub fn is_connected(&self) -> bool {
@@ -1502,6 +1540,112 @@ fn base64_encode(input: &[u8]) -> String {
         }
     }
     out
+}
+
+/// Supervises the loopback WebSocket bridge listener, restarting or stopping it live whenever
+/// `config_rx` receives an updated [`BridgeRuntimeConfig`] (e.g. toggling `bridge_enabled` or
+/// changing `bridge_port` in Settings -> Bridge) until `shutdown_rx` signals exit (#93).
+pub async fn run_bridge_supervisor<F>(
+    bridge: BridgeServer,
+    mut config_rx: watch::Receiver<BridgeRuntimeConfig>,
+    mut shutdown_rx: watch::Receiver<bool>,
+    on_event: F,
+) where
+    F: Fn(BridgeSupervisorEvent) + Send + Sync + 'static,
+{
+    struct ActiveListener {
+        port: u16,
+        stop_tx: watch::Sender<bool>,
+        handle: tokio::task::JoinHandle<()>,
+    }
+
+    async fn stop_active(active: &mut Option<ActiveListener>) {
+        if let Some(running) = active.take() {
+            let _ = running.stop_tx.send(true);
+            let _ = running.handle.await;
+        }
+    }
+
+    let mut active: Option<ActiveListener> = None;
+    let mut desired = *config_rx.borrow_and_update();
+
+    loop {
+        if *shutdown_rx.borrow() {
+            stop_active(&mut active).await;
+            break;
+        }
+
+        if !desired.enabled {
+            stop_active(&mut active).await;
+            bridge.mark_stopped();
+            on_event(BridgeSupervisorEvent::Stopped);
+        } else {
+            let already_running_same_port = active
+                .as_ref()
+                .is_some_and(|a| a.port == desired.port && !a.handle.is_finished());
+            if !already_running_same_port {
+                stop_active(&mut active).await;
+                match radar_core::validate_bridge_port(desired.port) {
+                    Err(err) => {
+                        warn!(port = desired.port, error = %err, "refusing invalid loopback bridge port");
+                        bridge.record_bind_error(&err);
+                        on_event(BridgeSupervisorEvent::BindFailed {
+                            port: desired.port,
+                            error: err,
+                        });
+                    }
+                    Ok(port) => {
+                        match BridgeServer::bind_loopback(
+                            IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+                            port,
+                        )
+                        .await
+                        {
+                            Ok(listener) => {
+                                let bound_port =
+                                    listener.local_addr().map(|a| a.port()).unwrap_or(port);
+                                bridge.mark_listening();
+                                let (stop_tx, stop_rx) = watch::channel(false);
+                                let bs = bridge.clone();
+                                let handle = tokio::spawn(async move {
+                                    if let Err(err) = bs.serve(listener, stop_rx).await {
+                                        warn!(error = %err, "loopback bridge stopped with error");
+                                    }
+                                });
+                                active = Some(ActiveListener {
+                                    port,
+                                    stop_tx,
+                                    handle,
+                                });
+                                on_event(BridgeSupervisorEvent::Bound { port: bound_port });
+                            }
+                            Err(err) => {
+                                warn!(port, error = %err, "failed to bind loopback bridge");
+                                bridge.record_bind_error(&err);
+                                on_event(BridgeSupervisorEvent::BindFailed { port, error: err });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        tokio::select! {
+            _ = shutdown_rx.changed() => {
+                if *shutdown_rx.borrow() {
+                    stop_active(&mut active).await;
+                    break;
+                }
+            }
+            changed = config_rx.changed() => {
+                if changed.is_err() {
+                    stop_active(&mut active).await;
+                    break;
+                }
+                desired = *config_rx.borrow_and_update();
+            }
+        }
+    }
 }
 
 #[cfg(test)]

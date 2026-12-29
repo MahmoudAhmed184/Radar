@@ -3,7 +3,7 @@ use crate::actions::{
     PrefillTransportPort, RecordingUrlLauncher, SystemFileDialog, UrlLauncher,
 };
 use crate::autostart::{AutostartPort, AutostartStatus, MemoryAutostart};
-use crate::bridge::{BridgeServer, BridgeServerStatus};
+use crate::bridge::{BridgeRuntimeConfig, BridgeServer, BridgeServerStatus};
 use crate::engine::{
     DesktopEngine, DesktopRefreshOutcome, DetailRefreshRoute, ServerConnectionState, UiDirty,
     resolve_detail_refresh_route,
@@ -942,6 +942,7 @@ pub struct AppState {
     pub url_launcher: Arc<dyn UrlLauncher>,
     pub bridge_dispatch: Option<Arc<dyn BridgeDispatchPort>>,
     pub bridge_server: Option<BridgeServer>,
+    pub bridge_config_tx: Option<tokio::sync::watch::Sender<BridgeRuntimeConfig>>,
     pub ai_http_transport: Option<Arc<dyn HttpTransport>>,
     pub(crate) ai_async_result: AiAsyncResultSlot,
     pub(crate) gemini_test_async_result: GeminiTestAsyncResultSlot,
@@ -1365,6 +1366,7 @@ impl AppState {
             url_launcher: Arc::new(RecordingUrlLauncher::default()),
             bridge_dispatch: None,
             bridge_server: None,
+            bridge_config_tx: None,
             ai_http_transport: None,
             ai_async_result: Arc::new(Mutex::new(None)),
             gemini_test_async_result: Arc::new(Mutex::new(None)),

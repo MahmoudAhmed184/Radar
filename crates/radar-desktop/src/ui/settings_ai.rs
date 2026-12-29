@@ -1,7 +1,7 @@
 use crate::ui::settings::{group_card, section_header, setting_row, stacked_setting_row};
 use crate::ui::state::AppState;
 use crate::ui::theme::{
-    ConfirmDeleteSpec, confirm_delete_dialog, empty_state_card, pill_kit, status_dot,
+    ConfirmDeleteSpec, confirm_delete_dialog, danger_color, empty_state_card, pill_kit, status_dot,
     success_color, warning_color,
 };
 use chrono::{DateTime, Utc};
@@ -198,10 +198,22 @@ pub fn providers_pane(s: &AppState, k: &Kit) -> El {
 /// auto-click Generate, and cold-launched tab closing.
 pub fn bridge_pane(s: &AppState, k: &Kit) -> El {
     let bridge_connected = s.bridge_status.connected;
-    let bridge_desc = match (bridge_connected, &s.bridge_status.pinned_origin) {
-        (true, Some(orig)) => format!("Connected · paired with {orig}"),
-        (false, Some(orig)) => format!("Disconnected · paired with {orig}"),
-        _ => "Disconnected · waiting for extension pairing".to_string(),
+    let (bridge_dot_color, bridge_desc) = if !s.ai_settings.bridge_enabled {
+        (k.c.text_faint, "Disabled".to_string())
+    } else if let Some(err) = s.bridge_status.last_error.as_deref() {
+        (danger_color(k), format!("Error · {err}"))
+    } else if bridge_connected {
+        let desc = match &s.bridge_status.pinned_origin {
+            Some(orig) => format!("Connected · paired with {orig}"),
+            None => "Connected".to_string(),
+        };
+        (success_color(k), desc)
+    } else {
+        let desc = match &s.bridge_status.pinned_origin {
+            Some(orig) => format!("Disconnected · paired with {orig}"),
+            None => "Disconnected · waiting for extension pairing".to_string(),
+        };
+        (warning_color(k), desc)
     };
 
     let bridge_card = group_card(
@@ -213,14 +225,7 @@ pub fn bridge_pane(s: &AppState, k: &Kit) -> El {
                 row()
                     .gap(8.0)
                     .center_y()
-                    .child(status_dot(
-                        if bridge_connected {
-                            success_color(k)
-                        } else {
-                            warning_color(k)
-                        },
-                        7.0,
-                    ))
+                    .child(status_dot(bridge_dot_color, 7.0))
                     .child(
                         Switch::new(s.ai_settings.bridge_enabled)
                             .key("bridge-enabled-toggle")

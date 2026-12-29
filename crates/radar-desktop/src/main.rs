@@ -77,8 +77,8 @@ struct StartupDeps {
 struct PreparedRuntime {
     engine: DesktopEngine,
     bridge_server: radar_desktop::BridgeServer,
-    bridge_enabled: bool,
-    bridge_port: u16,
+    bridge_config_tx: watch::Sender<radar_desktop::BridgeRuntimeConfig>,
+    bridge_config_rx: Mutex<Option<watch::Receiver<radar_desktop::BridgeRuntimeConfig>>>,
     ai_http_transport: Arc<radar_core::WreqTransport>,
     proposal_sync_gate: radar_desktop::ProposalSyncGate,
     proposal_sync_tx: mpsc::UnboundedSender<radar_desktop::ProposalSyncTrigger>,
@@ -147,14 +147,18 @@ fn prepare_live_runtime(
         .with_wreq_transport(Arc::clone(&transport));
     let bridge_server = radar_desktop::BridgeServer::new(store.clone(), deps.secrets.clone());
     let bridge_cfg = store.get_ai_settings().unwrap_or_default();
+    let (bridge_config_tx, bridge_config_rx) = watch::channel(radar_desktop::BridgeRuntimeConfig {
+        enabled: bridge_cfg.bridge_enabled,
+        port: bridge_cfg.bridge_port,
+    });
     let proposal_sync_gate = radar_desktop::ProposalSyncGate::default();
     let (proposal_sync_tx, proposal_sync_rx) = mpsc::unbounded_channel();
 
     PreparedRuntime {
         engine,
         bridge_server,
-        bridge_enabled: bridge_cfg.bridge_enabled,
-        bridge_port: bridge_cfg.bridge_port,
+        bridge_config_tx,
+        bridge_config_rx: Mutex::new(Some(bridge_config_rx)),
         ai_http_transport: transport,
         proposal_sync_gate,
         proposal_sync_tx,
@@ -181,6 +185,7 @@ fn attach_runtime_to_state(app_state: &mut AppState, prep: &PreparedRuntime, dep
     app_state.proposal_sync_trigger = Some(prep.proposal_sync_tx.clone());
     app_state.bridge_status = prep.bridge_server.status();
     app_state.bridge_server = Some(prep.bridge_server.clone());
+    app_state.bridge_config_tx = Some(prep.bridge_config_tx.clone());
     app_state.ai_http_transport =
         Some(Arc::clone(&prep.ai_http_transport) as Arc<dyn radar_core::HttpTransport>);
     app_state.reload_from_store_immediate();
@@ -285,26 +290,33 @@ fn start_background_services(
         });
     }
 
-    if prep.bridge_enabled {
+    if let Some(bridge_config_rx) = prep
+        .bridge_config_rx
+        .lock()
+        .expect("bridge_config_rx mutex")
+        .take()
+    {
         let bs = prep.bridge_server.clone();
         let brx = shutdown_rx.clone();
-        let port = prep.bridge_port;
+        let bridge_ui_handle = handle.clone();
+        let bridge_for_ui = prep.bridge_server.clone();
+        let sync_trigger_for_bridge = prep.proposal_sync_tx.clone();
         deps.rt_handle.spawn(async move {
-            match radar_desktop::BridgeServer::bind_loopback(
-                std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
-                port,
-            )
-            .await
-            {
-                Ok(listener) => {
-                    if let Err(err) = bs.serve(listener, brx).await {
-                        tracing::warn!(error = %err, "loopback bridge stopped with error");
+            radar_desktop::run_bridge_supervisor(bs, bridge_config_rx, brx, move |event| {
+                let _ = sync_trigger_for_bridge
+                    .send(radar_desktop::ProposalSyncTrigger::SettingsChanged);
+                let status = bridge_for_ui.status();
+                bridge_ui_handle.update(move |s: &mut AppState, tx: &mut Tx| {
+                    s.bridge_status = status.clone();
+                    if let radar_desktop::BridgeSupervisorEvent::BindFailed { ref error, .. } =
+                        event
+                    {
+                        s.push_toast(error.clone(), None);
                     }
-                }
-                Err(err) => {
-                    tracing::warn!(port, error = %err, "failed to bind loopback bridge");
-                }
-            }
+                    tx.request_poll();
+                });
+            })
+            .await;
         });
     }
 
