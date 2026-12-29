@@ -39,7 +39,28 @@ jobs:
           ref: ${{ inputs.tag || github.ref }}
           persist-credentials: false
 
+      - name: Check whether AUR publishing should run
+        id: aur-check
+        env:
+          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run || false }}
+          AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
+          AUR_USERNAME: ${{ secrets.AUR_USERNAME }}
+          AUR_EMAIL: ${{ secrets.AUR_EMAIL }}
+        run: |
+          set -euo pipefail
+          if [[ "$DRY_RUN" == "true" ]]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [[ -z "${AUR_SSH_PRIVATE_KEY:-}" || -z "${AUR_USERNAME:-}" || -z "${AUR_EMAIL:-}" ]]; then
+            echo "::notice::AUR secrets (AUR_SSH_PRIVATE_KEY, AUR_USERNAME, AUR_EMAIL) are not configured in the aur environment; skipping AUR publish."
+            echo "run=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "run=true" >> "$GITHUB_OUTPUT"
+
       - name: Validate stable tag and fetch release SHA256SUMS.txt
+        if: steps.aur-check.outputs.run == 'true'
         id: sums
         env:
           GH_TOKEN: ${{ github.token }}
@@ -53,17 +74,17 @@ jobs:
           fi
           VERSION="${TAG#v}"
 
-          # Wait briefly for GitHub Release SHA256SUMS.txt if triggered concurrently with release.yml
+          # Wait for GitHub Release SHA256SUMS.txt if triggered concurrently with release.yml
           SUMS_FILE="/tmp/SHA256SUMS.txt"
-          for attempt in $(seq 1 12); do
+          for attempt in $(seq 1 180); do
             if gh release download "$TAG" --repo "$REPO" --pattern "SHA256SUMS.txt" --output "$SUMS_FILE" --clobber 2>/dev/null; then
               break
             fi
-            if [[ "$attempt" -eq 12 ]]; then
+            if [[ "$attempt" -eq 180 ]]; then
               echo "ERROR: SHA256SUMS.txt not found on release $TAG after retries" >&2
               exit 1
             fi
-            echo "Waiting for release $TAG SHA256SUMS.txt (attempt ${attempt}/12)..."
+            echo "Waiting for release $TAG SHA256SUMS.txt (attempt ${attempt}/180)..."
             sleep 15
           done
 
@@ -81,6 +102,7 @@ jobs:
           } >> "$GITHUB_OUTPUT"
 
       - name: Render and syntax-check PKGBUILD and .SRCINFO
+        if: steps.aur-check.outputs.run == 'true'
         env:
           VERSION: ${{ steps.sums.outputs.version }}
           SHA_X64: ${{ steps.sums.outputs.sha_x64 }}
@@ -98,6 +120,7 @@ jobs:
           cat aur-rendered/.SRCINFO
 
       - name: Push updated PKGBUILD and .SRCINFO to AUR
+        if: steps.aur-check.outputs.run == 'true'
         env:
           VERSION: ${{ steps.sums.outputs.version }}
           DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run || false }}

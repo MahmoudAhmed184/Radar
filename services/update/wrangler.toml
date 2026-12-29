@@ -6,19 +6,18 @@ compatibility_date = "2026-01-01"
 APP_ID = "radar-desktop"
 ARTIFACT_ID = "radar-desktop"
 GITHUB_REPOSITORY = "MahmoudAhmed184/Radar"
-OIDC_AUDIENCE = "https://updates.radar.dev"
+OIDC_AUDIENCE = "https://radar-update-service.radar-update-service.workers.dev"
 OIDC_JWKS_URL = "https://token.actions.githubusercontent.com/.well-known/jwks"
 ALLOWED_GITHUB_REF_PREFIX = "refs/tags/v"
+ALLOWED_GITHUB_WORKFLOW_REF = "MahmoudAhmed184/Radar/.github/workflows/release.yml@"
 CACHE_TTL_SECONDS = "60"
 RETRY_AFTER_SECONDS = "30"
 
-# Configure D1 binding before deploying:
-#   wrangler d1 create radar-updates
-#   wrangler d1 migrations apply radar-updates --remote
+# D1 database (`wrangler d1 migrations apply radar-updates --remote`)
 [[d1_databases]]
 binding = "DB"
 database_name = "radar-updates"
-database_id = "00000000-0000-0000-0000-000000000000"
+database_id = "91f70f77-e7b2-4182-bb62-58c229d513f7"
 migrations_dir = "migrations"
 
 # Required secrets (set via `wrangler secret put`):
