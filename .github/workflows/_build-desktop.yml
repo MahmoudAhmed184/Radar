@@ -244,6 +244,16 @@ jobs:
             $env:PATH = "C:\Strawberry\perl\bin;$env:PATH"
             "C:\Strawberry\perl\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
           }
+          if ($env:ARCH -eq "aarch64") {
+            # Native windows-11-arm hits host == target in btls-sys, bypassing its
+            # cross-compile OPENSSL_NO_ASM workaround; MSVC has no GAS assembler for ARM64 .S files.
+            $toolchainPath = (Join-Path $env:RUNNER_TEMP "boringssl-win-arm64.cmake") -replace '\\', '/'
+            @(
+              'set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreadedDLL" CACHE STRING "" FORCE)'
+              'set(OPENSSL_NO_ASM ON CACHE BOOL "" FORCE)'
+            ) | Set-Content -Path $toolchainPath -Encoding ascii
+            "CMAKE_TOOLCHAIN_FILE=$toolchainPath" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          }
           cmake --version
           perl -v | Select-Object -First 2
 
@@ -258,7 +268,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: radar-release-${{ inputs.target }}
-          save-if: ${{ inputs.release_channel == 'stable' }}
+          save-if: ${{ inputs.release_channel == 'stable' || inputs.release_channel == 'preview' }}
 
       - name: Cache pinned rune-cli binary
         id: cache-rune-cli
@@ -281,8 +291,13 @@ jobs:
               --root "$HOME/.local/rune-cli" \
               rune-cli --bin rune
           fi
-          echo "$HOME/.local/rune-cli/bin" >> "$GITHUB_PATH"
-          "$HOME/.local/rune-cli/bin/rune" --help | head -n 5
+          RUNE_BIN_DIR="$HOME/.local/rune-cli/bin"
+          if command -v cygpath >/dev/null 2>&1; then
+            cygpath -w "$RUNE_BIN_DIR" >> "$GITHUB_PATH"
+          else
+            echo "$RUNE_BIN_DIR" >> "$GITHUB_PATH"
+          fi
+          "$RUNE_BIN_DIR/rune" --help | head -n 5
 
       - name: Build radar-release-tool (host)
         shell: bash
@@ -488,16 +503,20 @@ jobs:
           mkdir -p "$SMOKE_DIR"
           ./target/release/radar-release-tool seed-smoke-db --out "$SMOKE_DIR/smoke.db"
 
-          ROSETTA_ARGS=()
           if [[ "$ARCH" == "x86_64" ]]; then
-            ROSETTA_ARGS+=(--rosetta)
+            python3 scripts/release/smoke-test-desktop.py \
+              --macos-app "$APP_DIR" \
+              --expected-version "$CARGO_VERSION" \
+              --smoke-db "$SMOKE_DIR/smoke.db" \
+              --out-dir "$SMOKE_DIR/out" \
+              --rosetta
+          else
+            python3 scripts/release/smoke-test-desktop.py \
+              --macos-app "$APP_DIR" \
+              --expected-version "$CARGO_VERSION" \
+              --smoke-db "$SMOKE_DIR/smoke.db" \
+              --out-dir "$SMOKE_DIR/out"
           fi
-          python3 scripts/release/smoke-test-desktop.py \
-            --macos-app "$APP_DIR" \
-            --expected-version "$CARGO_VERSION" \
-            --smoke-db "$SMOKE_DIR/smoke.db" \
-            --out-dir "$SMOKE_DIR/out" \
-            "${ROSETTA_ARGS[@]}"
 
       # ── Package & Smoke Test: Windows ────────────────────────────────────────
       - name: Package Windows setup .exe, portable .zip, optional .msix, and .tar.zst + Smoke Test
@@ -523,7 +542,10 @@ jobs:
             $formats = "$formats,msix"
           }
 
-          rune bundle `
+          $runeExe = Join-Path $env:USERPROFILE ".local\rune-cli\bin\rune.exe"
+          if (-not (Test-Path $runeExe)) { $runeExe = "rune" }
+
+          & $runeExe bundle `
             --manifest-path crates/radar-desktop/Cargo.toml `
             --bin-path $binPath `
             --target $env:TARGET `

@@ -764,7 +764,12 @@ jobs:
               --root "$HOME/.local/rune-cli" \
               rune-cli --bin rune
           fi
-          echo "$HOME/.local/rune-cli/bin" >> "$GITHUB_PATH"
+          RUNE_BIN_DIR="$HOME/.local/rune-cli/bin"
+          if command -v cygpath >/dev/null 2>&1; then
+            cygpath -w "$RUNE_BIN_DIR" >> "$GITHUB_PATH"
+          else
+            echo "$RUNE_BIN_DIR" >> "$GITHUB_PATH"
+          fi
           cargo build --release --locked -p radar-release-tool
       - name: Authenticode-sign and repack Windows installers, zips, and tar.zst
         shell: pwsh
@@ -842,8 +847,10 @@ jobs:
             if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
             New-Item -ItemType Directory -Force -Path $stage | Out-Null
 
+            $runeExe = Join-Path $env:USERPROFILE ".local\rune-cli\bin\rune.exe"
+            if (-not (Test-Path $runeExe)) { $runeExe = "rune" }
             $rawBin = (Resolve-Path "in-windows/radar-desktop-windows-$arch-unsigned.exe").Path
-            rune bundle `
+            & $runeExe bundle `
               --manifest-path crates/radar-desktop/Cargo.toml `
               --bin-path $rawBin `
               --target $triple `
