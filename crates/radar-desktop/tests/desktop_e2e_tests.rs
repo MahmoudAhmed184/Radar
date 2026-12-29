@@ -1150,6 +1150,7 @@ async fn disabled_platform_drops_sse_and_catchup_jobs_advances_cursor_and_suppre
             global_paused: false,
             enabled_platforms: vec![Platform::Mostaql, Platform::Nafezly],
             tracked_event_retention_days: 90,
+            tuning: radar_core::ServerTuning::default(),
         },
     })
     .unwrap();
@@ -1433,6 +1434,7 @@ async fn reconcile_fetches_fresh_snapshot_puts_only_mismatches_and_isolates_fail
                             // Kafiil=true (matches enabled!).
                             enabled_platforms: vec![Platform::Mostaql, Platform::Kafiil],
                             tracked_event_retention_days: 90,
+                            tuning: radar_core::ServerTuning::default(),
                         },
                         platforms: Platform::ALL
                             .into_iter()
@@ -1468,6 +1470,7 @@ async fn reconcile_fetches_fresh_snapshot_puts_only_mismatches_and_isolates_fail
                                 global_paused: false,
                                 enabled_platforms: vec![Platform::Khamsat, Platform::Kafiil],
                                 tracked_event_retention_days: 90,
+                                tuning: radar_core::ServerTuning::default(),
                             })
                             .unwrap(),
                         )

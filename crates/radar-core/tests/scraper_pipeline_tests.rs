@@ -1351,6 +1351,7 @@ async fn coverage_gap_outage_threshold_and_suppression_rules() {
                 configured_poll_interval: Duration::from_secs(45),
                 check_outage_gap: false,
                 sleep_span_secs: 0,
+                ..CoverageCheckConfig::default()
             },
         )
         .await;
@@ -1754,6 +1755,7 @@ async fn outage_gap_excludes_sleep_span_while_catching_awake_outages() {
                 configured_poll_interval: Duration::from_secs(45),
                 check_outage_gap: true,
                 sleep_span_secs: 8 * 3600,
+                ..CoverageCheckConfig::default()
             },
         )
         .await;
@@ -1778,6 +1780,7 @@ async fn outage_gap_excludes_sleep_span_while_catching_awake_outages() {
                 configured_poll_interval: Duration::from_secs(45),
                 check_outage_gap: true,
                 sleep_span_secs: 8 * 3600,
+                ..CoverageCheckConfig::default()
             },
         )
         .await;

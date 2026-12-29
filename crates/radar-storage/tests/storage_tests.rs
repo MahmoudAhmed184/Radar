@@ -1640,7 +1640,7 @@ fn issue_85_metadata_persists_in_server_desktop_sync_and_reevaluation() {
     let dir = tempdir().unwrap();
     let srv = ServerStore::open(dir.path().join("server.db")).unwrap();
     let desk = DesktopStore::open(dir.path().join("desktop.db")).unwrap();
-    assert_eq!(srv.user_version().unwrap(), 7);
+    assert_eq!(srv.user_version().unwrap(), 8);
 
     let ts = Utc.with_ymd_and_hms(2026, 12, 14, 12, 0, 0).unwrap();
     let mut job = make_job(Platform::Mostaql, "5001", "Crowded 50+ job");

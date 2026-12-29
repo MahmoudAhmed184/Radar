@@ -938,7 +938,7 @@ fn v31_to_v32_migration_and_issue_95_export_round_trip_omit_preferred_browser() 
 
     // 1. ServerStore v6 -> v7 adds tracked_event_retention_days = 90 and validates bounds.
     let srv = radar_storage::ServerStore::open(&srv_path).unwrap();
-    assert_eq!(srv.user_version().unwrap(), 7);
+    assert_eq!(srv.user_version().unwrap(), 8);
     assert_eq!(srv.get_config().unwrap().tracked_event_retention_days, 90);
     assert_eq!(
         srv.update_retention_days(45)
@@ -1773,4 +1773,170 @@ fn v34_to_v35_migration_settings_export_policy_and_checkpoint_close() {
     // Main DB file alone (even if -wal is absent/empty) contains the checkpointed row.
     let reopened = DesktopStore::open(&dst_path).unwrap();
     assert!(reopened.has_job(Platform::Mostaql, "ckpt-1").unwrap());
+}
+
+#[test]
+fn advanced_tuning_migration_clamping_caps_and_settings_export_roundtrip() {
+    use radar_core::{ServerTuning, TuningSettings};
+
+    let dir = tempdir().unwrap();
+    let srv = ServerStore::open(dir.path().join("server.db")).unwrap();
+    assert_eq!(srv.user_version().unwrap(), 8);
+    assert_eq!(srv.get_config().unwrap().tuning, ServerTuning::default());
+
+    let updated = srv
+        .update_tuning(&ServerTuning {
+            discovery_poll_min_secs: 5,
+            discovery_poll_max_secs: 12,
+            tracked_warning_cap: 1,
+            tracked_active_cap: 2,
+            tracked_active_poll_min_mins: 2,
+            tracked_active_poll_max_mins: 4,
+            ..ServerTuning::default()
+        })
+        .unwrap();
+    assert_eq!(updated.tuning.discovery_poll_min_secs, 20);
+    assert_eq!(updated.tuning.discovery_poll_max_secs, 20);
+    assert_eq!(updated.tuning.tracked_warning_cap, 1);
+    assert_eq!(updated.tuning.tracked_active_cap, 2);
+
+    // Server upsert_tracked enforces custom active cap = 2.
+    let now = chrono::DateTime::parse_from_rfc3339("2026-12-29T10:00:00Z")
+        .unwrap()
+        .to_utc();
+    for i in 1..=3 {
+        let j = make_job(&format!("t-{i}"), &format!("Track {i}"), now);
+        srv.insert_job_if_unseen(&j).unwrap();
+    }
+    let req = || radar_core::UpsertTrackedRequest {
+        is_applied: false,
+        manual_retrack_on_closed: None,
+        baseline_snapshot: None,
+        ownership_epoch: None,
+        client_updated_at: now,
+        first_seen_at: Some(now),
+        is_tracked: Some(true),
+        tracking_state: None,
+        stop_reason: None,
+        last_change_at: None,
+    };
+    srv.upsert_tracked(Platform::Mostaql, "t-1", &req(), now)
+        .unwrap();
+    srv.upsert_tracked(Platform::Mostaql, "t-2", &req(), now)
+        .unwrap();
+    assert!(
+        srv.upsert_tracked(Platform::Mostaql, "t-3", &req(), now)
+            .is_err()
+    );
+
+    // Staggering uses custom 2–4 minute bounds (120s..=240s).
+    srv.stagger_tracked_next_polls(now).unwrap();
+    let t1 = srv.get_tracked(Platform::Mostaql, "t-1").unwrap().unwrap();
+    let t2 = srv.get_tracked(Platform::Mostaql, "t-2").unwrap().unwrap();
+    assert_eq!(
+        t1.next_poll_at
+            .unwrap()
+            .signed_duration_since(now)
+            .num_seconds(),
+        120
+    );
+    assert_eq!(
+        t2.next_poll_at
+            .unwrap()
+            .signed_duration_since(now)
+            .num_seconds(),
+        240
+    );
+
+    // Desktop persistence + SettingsExport roundtrip + legacy default + tampered clamping.
+    let src_path = dir.path().join("src.db");
+    let src = DesktopStore::open(&src_path).unwrap();
+    let src_ver: i64 = Connection::open(&src_path)
+        .unwrap()
+        .query_row("PRAGMA user_version;", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(src_ver, radar_storage::CURRENT_DESKTOP_SCHEMA_VERSION);
+    assert_eq!(src.get_tuning().unwrap(), TuningSettings::default());
+
+    let custom = TuningSettings {
+        server: ServerTuning {
+            discovery_poll_min_secs: 25,
+            discovery_poll_max_secs: 55,
+            coverage_gap_outage_mins: 8,
+            coverage_gap_min_listings: 12,
+            tracked_warning_cap: 3,
+            tracked_active_cap: 4,
+            tracked_manual_check_cooldown_secs: 30,
+            ..ServerTuning::default()
+        },
+        gemini_http_timeout_secs: 90,
+        bridge_prompt_max_chars: 15_000,
+        mostaql_bids_max_pages: 7,
+        nafezly_offers_max_pages: 5,
+        kafiil_bids_max_pages: 4,
+        khamsat_max_candidate_requests: 6,
+        proposal_linter_min_chars: 80,
+        note_autosave_debounce_ms: 900,
+        toast_duration_secs: 4.5,
+        search_result_limit: 250,
+    };
+    src.set_tuning(&custom).unwrap();
+    let json = src.export_settings_json().unwrap();
+    let dst = DesktopStore::open(dir.path().join("dst.db")).unwrap();
+    let parsed = parse_settings_import_json(json.as_bytes()).unwrap();
+    dst.import_settings(&parsed, SettingsImportMode::Replace)
+        .unwrap();
+    assert_eq!(dst.get_tuning().unwrap(), custom);
+
+    // Legacy SettingsExport JSON without `tuning` deserializes cleanly to defaults.
+    let mut legacy: serde_json::Value = serde_json::from_str(&json).unwrap();
+    legacy.as_object_mut().unwrap().remove("tuning");
+    let legacy_parsed = parse_settings_import_json(&serde_json::to_vec(&legacy).unwrap()).unwrap();
+    assert_eq!(legacy_parsed.tuning, TuningSettings::default());
+
+    // Tampered SettingsExport JSON with unsafe values is clamped before persisting.
+    let mut tampered: serde_json::Value = serde_json::from_str(&json).unwrap();
+    tampered["tuning"] = serde_json::json!({
+        "server": {
+            "discovery_poll_min_secs": 1,
+            "discovery_poll_max_secs": 2,
+            "coverage_gap_outage_mins": 0,
+            "coverage_gap_min_listings": 1,
+            "tracked_warning_cap": 999,
+            "tracked_active_cap": 500,
+            "tracked_manual_check_cooldown_secs": 0
+        },
+        "gemini_http_timeout_secs": 0,
+        "bridge_prompt_max_chars": 100,
+        "mostaql_bids_max_pages": 0,
+        "nafezly_offers_max_pages": 999,
+        "kafiil_bids_max_pages": 0,
+        "khamsat_max_candidate_requests": 999,
+        "proposal_linter_min_chars": 1,
+        "note_autosave_debounce_ms": 1,
+        "toast_duration_secs": 999.0,
+        "search_result_limit": 99999
+    });
+    let tampered_parsed =
+        parse_settings_import_json(&serde_json::to_vec(&tampered).unwrap()).unwrap();
+    dst.import_settings(&tampered_parsed, SettingsImportMode::Replace)
+        .unwrap();
+    let got = dst.get_tuning().unwrap();
+    assert_eq!(got.server.discovery_poll_min_secs, 20);
+    assert_eq!(got.server.discovery_poll_max_secs, 20);
+    assert_eq!(got.server.coverage_gap_outage_mins, 1);
+    assert_eq!(got.server.coverage_gap_min_listings, 3);
+    assert_eq!(got.server.tracked_warning_cap, 100);
+    assert_eq!(got.server.tracked_active_cap, 100);
+    assert_eq!(got.server.tracked_manual_check_cooldown_secs, 10);
+    assert_eq!(got.gemini_http_timeout_secs, 5);
+    assert_eq!(got.bridge_prompt_max_chars, 2_000);
+    assert_eq!(got.mostaql_bids_max_pages, 1);
+    assert_eq!(got.nafezly_offers_max_pages, 50);
+    assert_eq!(got.kafiil_bids_max_pages, 1);
+    assert_eq!(got.khamsat_max_candidate_requests, 50);
+    assert_eq!(got.proposal_linter_min_chars, 10);
+    assert_eq!(got.note_autosave_debounce_ms, 100);
+    assert!((got.toast_duration_secs - 30.0).abs() < 1e-9);
+    assert_eq!(got.search_result_limit, 2_000);
 }

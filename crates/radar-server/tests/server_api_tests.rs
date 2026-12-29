@@ -1053,6 +1053,140 @@ async fn private_403_on_refresh_and_tracking_does_not_trigger_backoff_or_health_
 }
 
 #[tokio::test]
+async fn put_tuning_clamps_persists_broadcasts_and_drives_manual_check_cooldown() {
+    use chrono::Duration as ChronoDuration;
+    use radar_core::{ScrapedJob, ServerTuning, UpsertTrackedRequest};
+    use std::sync::Mutex;
+
+    struct MutableClock(Mutex<DateTime<Utc>>);
+    impl Clock for MutableClock {
+        fn now_utc(&self) -> DateTime<Utc> {
+            *self.0.lock().unwrap()
+        }
+    }
+
+    let dir = tempdir().unwrap();
+    let store = ServerStore::open(dir.path().join("server.db")).unwrap();
+    let now = Utc.with_ymd_and_hms(2026, 12, 29, 12, 0, 0).unwrap();
+    let clock = Arc::new(MutableClock(Mutex::new(now)));
+    let app_state = Arc::new(AppState::new(
+        store.clone(),
+        Arc::new(FixtureTransport),
+        clock.clone(),
+    ));
+    let mut rx = app_state.events_tx.subscribe();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, build_router(app_state)).await;
+    });
+    let client = wreq::Client::builder().no_proxy().build().unwrap();
+
+    // Unsafe values are strictly clamped before persisting and returning.
+    let put_resp = client
+        .put(format!("{base}/config/tuning"))
+        .json(&ServerTuning {
+            discovery_poll_min_secs: 5,
+            discovery_poll_max_secs: 10,
+            coverage_gap_outage_mins: 0,
+            coverage_gap_min_listings: 1,
+            tracked_warning_cap: 50,
+            tracked_active_cap: 15,
+            tracked_manual_check_cooldown_secs: 1,
+            ..ServerTuning::default()
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(put_resp.status().as_u16(), 200);
+    let updated: ServerConfig = put_resp.json().await.unwrap();
+    assert_eq!(updated.tuning.discovery_poll_min_secs, 20);
+    assert_eq!(updated.tuning.discovery_poll_max_secs, 20);
+    assert_eq!(updated.tuning.coverage_gap_outage_mins, 1);
+    assert_eq!(updated.tuning.coverage_gap_min_listings, 3);
+    assert_eq!(updated.tuning.tracked_warning_cap, 15);
+    assert_eq!(updated.tuning.tracked_active_cap, 15);
+    assert_eq!(updated.tuning.tracked_manual_check_cooldown_secs, 10);
+    assert_eq!(store.get_config().unwrap().tuning, updated.tuning);
+
+    // SSE broadcasts updated config.
+    let evt = rx.try_recv().expect("expected Config SSE event");
+    match evt {
+        ServerEvent::Config { config } => assert_eq!(config.tuning, updated.tuning),
+        other => panic!("unexpected event: {other:?}"),
+    }
+
+    // Updated manual check cooldown (10s) governs POST /tracked/{p}/{id}/check.
+    let job = ScrapedJob {
+        platform: Platform::Mostaql,
+        external_id: "9601".into(),
+        title: "Tuning cooldown job".into(),
+        description: "Test description".into(),
+        url: "https://mostaql.com/project/9601".into(),
+        budget_min: Some(100.0),
+        budget_max: Some(200.0),
+        currency: Some("USD".into()),
+        budget_raw: Some("$100 - $200".into()),
+        category: None,
+        skills: Vec::new(),
+        offers_count: Some(1),
+        offers_count_is_lower_bound: false,
+        project_type: None,
+        renew_every: None,
+        renew_raw: None,
+        duration_raw: None,
+        duration_days: None,
+        project_status: None,
+        client_metrics_json: None,
+        attachments_json: None,
+        last_activity_at: None,
+        agreed_price: None,
+        agreed_duration_days: None,
+        views_count: None,
+        work_started_at: None,
+        completed_at: None,
+        category_id: None,
+        posted_at: Some(now),
+        posted_raw: None,
+        scraped_at: now,
+    };
+    store.insert_job_if_unseen(&job).unwrap();
+    store
+        .upsert_tracked(
+            Platform::Mostaql,
+            "9601",
+            &UpsertTrackedRequest {
+                is_applied: false,
+                manual_retrack_on_closed: None,
+                baseline_snapshot: None,
+                ownership_epoch: None,
+                client_updated_at: now,
+                first_seen_at: Some(now),
+                is_tracked: Some(true),
+                tracking_state: None,
+                stop_reason: None,
+                last_change_at: None,
+            },
+            now,
+        )
+        .unwrap();
+    let _ = store
+        .set_tracked_manual_check_at(Platform::Mostaql, "9601", now)
+        .unwrap();
+    *clock.0.lock().unwrap() = now + ChronoDuration::seconds(5);
+    let cd_resp = client
+        .post(format!("{base}/tracked/mostaql/9601/check"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cd_resp.status().as_u16(), 429);
+    let cd_body: serde_json::Value = cd_resp.json().await.unwrap();
+    assert_eq!(cd_body["retry_after_secs"], 5);
+
+    server_task.abort();
+}
+
+#[tokio::test]
 async fn sse_emits_resync_event_on_broadcast_lag_and_continues_streaming() {
     use radar_core::SseResyncPayload;
 
