@@ -1,3 +1,4 @@
+use crate::actions::validate_external_url;
 use crate::ui::state::{
     AppState, InboxSortOrder, InboxTab, LIST_AT_TOP_THRESHOLD_PX, QualityTierFilter, SidebarView,
     TrackedTab,
@@ -1741,8 +1742,7 @@ fn build_inspector_rail(
     tracking_history: Option<El>,
     k: &Kit,
 ) -> El {
-    let show_three_state_slots =
-        item.job.platform == Platform::Mostaql || metrics.is_some_and(|m| !m.is_empty());
+    let show_three_state_slots = item.job.platform == Platform::Mostaql;
 
     let mut client_group = col()
         .key("detail-client-meta")
@@ -1760,6 +1760,30 @@ fn build_inspector_rail(
         client_group = client_group.child(rail_kv_text("Name", name, false, k));
         has_client_row = true;
     }
+    if let Some(client_id) = metrics
+        .and_then(|m| m.client_id.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        client_group = client_group.child(rail_kv_text("ID", client_id.to_string(), true, k));
+        has_client_row = true;
+    }
+    if let Some(client_type) = metrics
+        .and_then(|m| m.client_type.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        client_group = client_group.child(rail_kv_text("Type", client_type.to_string(), false, k));
+        has_client_row = true;
+    }
+    if let Some(country) = metrics
+        .and_then(|m| m.client_country.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        client_group = client_group.child(rail_kv_text("Country", country.to_string(), false, k));
+        has_client_row = true;
+    }
     if let Some(joined) = snap
         .client_joined
         .clone()
@@ -1767,6 +1791,25 @@ fn build_inspector_rail(
         .filter(|s| !s.trim().is_empty())
     {
         client_group = client_group.child(rail_kv_text("Joined", joined, true, k));
+        has_client_row = true;
+    }
+    if let Some(profile_url) = metrics
+        .and_then(|m| m.client_profile_url.as_deref())
+        .and_then(|raw| validate_external_url(raw).ok())
+    {
+        let open_url = profile_url.clone();
+        client_group = client_group.child(rail_kv(
+            "Profile",
+            Button::new("View profile")
+                .icon(&ic::SQUARE_ARROW_TOP_RIGHT)
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Mini)
+                .help(profile_url)
+                .on_press(move |st: &mut AppState| st.open_url_with_toast(&open_url))
+                .build(k)
+                .key("detail-client-profile-btn"),
+            k,
+        ));
         has_client_row = true;
     }
     let m = metrics;
@@ -1814,7 +1857,10 @@ fn build_inspector_rail(
         ));
         has_client_row = true;
     }
-    if let Some(avg) = snap.avg_offer_amount {
+    let avg_offer = snap
+        .avg_offer_amount
+        .or_else(|| metrics.and_then(|x| x.avg_offer_amount.as_value().copied()));
+    if let Some(avg) = avg_offer {
         client_group =
             client_group.child(rail_kv_text("Avg offer", format_money_full(avg), true, k));
         has_client_row = true;

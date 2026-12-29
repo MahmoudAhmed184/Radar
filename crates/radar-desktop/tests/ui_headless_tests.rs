@@ -3246,3 +3246,249 @@ fn settings_server_proxy_card_controls_validation_and_keyring_auth() {
         "proxy-settings-card overflowed 960x620 viewport: {card_rect:?}"
     );
 }
+
+#[test]
+fn inspector_client_details_narrow_three_state_slots_and_validate_profile_url() {
+    use radar_core::{ClientMetrics, MetricValue};
+
+    let make_desktop_job = |id: i64, platform: Platform, metrics: ClientMetrics| -> DesktopJob {
+        let now = Utc.with_ymd_and_hms(2026, 12, 28, 12, 0, 0).unwrap();
+        let url = match platform {
+            Platform::Mostaql => format!("https://mostaql.com/project/{id}"),
+            Platform::Khamsat => format!("https://khamsat.com/community/requests/{id}"),
+            Platform::Kafiil => format!("https://kafiil.com/projects/{id}"),
+            Platform::Nafezly => format!("https://nafezly.com/project/{id}"),
+        };
+        let mut job = ScrapedJob::merge(
+            radar_core::ListingStub::new(
+                platform,
+                id.to_string(),
+                format!("{} job {id}", platform.display_name()),
+                url,
+            ),
+            None,
+            now,
+        );
+        job.description = "Build a reliable Rust service with tests.".into();
+        job.budget_min = Some(100.0);
+        job.budget_max = Some(250.0);
+        job.currency = Some("USD".into());
+        job.budget_raw = Some("$100 - $250".into());
+        job.category = Some("Development".into());
+        job.offers_count = Some(3);
+        job.skills = vec!["Rust".into()];
+        job.duration_raw = Some("5 days".into());
+        job.duration_days = Some(5);
+        job.client_metrics_json = metrics.to_json_if_non_empty();
+        job.posted_at = Some(now);
+        job.scraped_at = now;
+        DesktopJob {
+            id,
+            server_seq_id: None,
+            source: JobSource::Server,
+            job,
+            is_read: true,
+            is_bookmarked: false,
+            is_applied: false,
+            is_hidden: false,
+            is_matched: false,
+            matched_profile_ids: Vec::new(),
+            notification_state: NotificationState::NotMatched,
+            detail_status: radar_core::DetailFetchStatus::Ready,
+            detail_fetched_at: Some(now),
+            detail_last_attempt_at: Some(now),
+            detail_error: None,
+            notes: None,
+        }
+    };
+
+    // 1. Khamsat with only client_name omits empty three-state Missing rows.
+    let khamsat_name_only = make_desktop_job(
+        101,
+        Platform::Khamsat,
+        ClientMetrics {
+            client_name: Some("Khamsat Buyer".into()),
+            ..ClientMetrics::default()
+        },
+    );
+    // 2. Kafiil with parsed profile fields + one populated count + avg_offer_amount.
+    let kafiil_full = make_desktop_job(
+        102,
+        Platform::Kafiil,
+        ClientMetrics {
+            client_id: Some("ahmed-dev".into()),
+            client_name: Some("Ahmed Dev".into()),
+            client_type: Some("شركة".into()),
+            client_country: Some("مصر".into()),
+            client_profile_url: Some("https://kafiil.com/u/ahmed-dev".into()),
+            open_projects: MetricValue::Value(2),
+            avg_offer_amount: MetricValue::Value(310.0),
+            ..ClientMetrics::default()
+        },
+    );
+    // 3. Nafezly with unsafe javascript: URL blocks clickable profile button.
+    let nafezly_unsafe = make_desktop_job(
+        103,
+        Platform::Nafezly,
+        ClientMetrics {
+            client_name: Some("Unsafe Link Client".into()),
+            client_profile_url: Some("javascript:alert(1)".into()),
+            ..ClientMetrics::default()
+        },
+    );
+    // 4. Nafezly with file:// URL also blocks clickable profile button.
+    let nafezly_file = make_desktop_job(
+        104,
+        Platform::Nafezly,
+        ClientMetrics {
+            client_profile_url: Some("file:///etc/passwd".into()),
+            ..ClientMetrics::default()
+        },
+    );
+    // 5. Mostaql retains all three-state slots (Not calculated and N/A for Missing).
+    let mostaql_slots = make_desktop_job(
+        105,
+        Platform::Mostaql,
+        ClientMetrics {
+            client_name: Some("New Mostaql Client".into()),
+            client_id: Some("very_long_mostaql_client_identifier_for_overflow_check".into()),
+            client_type: Some("Independent Agency".into()),
+            client_country: Some("Saudi Arabia".into()),
+            client_profile_url: Some("https://mostaql.com/u/new_client".into()),
+            open_projects: MetricValue::NotCalculated,
+            in_progress_projects: MetricValue::Missing,
+            ongoing_communications: MetricValue::Missing,
+            avg_offer_amount: MetricValue::Value(420.0),
+            ..ClientMetrics::default()
+        },
+    );
+    // 6. Non-Mostaql job with only a valid client_profile_url still displays CLIENT section.
+    let khamsat_url_only = make_desktop_job(
+        106,
+        Platform::Khamsat,
+        ClientMetrics {
+            client_profile_url: Some("https://khamsat.com/user/only_link".into()),
+            ..ClientMetrics::default()
+        },
+    );
+
+    let url_rec = radar_desktop::actions::RecordingUrlLauncher::default();
+    let mut s = AppState::empty();
+    s.url_launcher = std::sync::Arc::new(url_rec.clone());
+    s.jobs = vec![
+        khamsat_name_only,
+        kafiil_full,
+        nafezly_unsafe,
+        nafezly_file,
+        mostaql_slots,
+        khamsat_url_only,
+    ];
+    s.selected_job_id = Some(101);
+
+    let env = Env {
+        system_dark: true,
+        scale: 1.0,
+    };
+    let mut rt = Runtime::new(s, view, (1280.0 * UI_ZOOM, 800.0 * UI_ZOOM), env);
+    rt.poll = Some(poll);
+    rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
+
+    // Check #1: Khamsat name-only omits Open / In progress / Ongoing / N/A / Not calculated.
+    let kh_txt = text_inside(&rt, "detail-client-meta");
+    assert!(kh_txt.contains("Khamsat Buyer"), "got: {kh_txt}");
+    for absent in ["Open", "In progress", "Ongoing", "N/A", "Not calculated"] {
+        assert!(
+            !kh_txt.contains(absent),
+            "unexpected '{absent}' on non-Mostaql name-only row: {kh_txt}"
+        );
+    }
+    assert!(!has_elem(&rt, "detail-client-profile-btn"));
+
+    // Check #2: Kafiil shows client_id, client_type, client_country, validated profile button,
+    // populated Open count, and Avg offer; omits unpopulated In progress / Ongoing.
+    rt.update(|st, _| st.select_job(102));
+    rt.frame(1.0 / 60.0);
+    let kf_txt = text_inside(&rt, "detail-client-meta");
+    for expected in ["Ahmed Dev", "ahmed-dev", "شركة", "مصر", "Open", "$310"] {
+        assert!(
+            kf_txt.contains(expected),
+            "missing '{expected}' in Kafiil client meta: {kf_txt}"
+        );
+    }
+    for absent in ["In progress", "Ongoing", "N/A", "Not calculated"] {
+        assert!(
+            !kf_txt.contains(absent),
+            "unexpected '{absent}' on Kafiil row: {kf_txt}"
+        );
+    }
+    assert!(has_elem(&rt, "detail-client-profile-btn"));
+    tap(&mut rt, "detail-client-profile-btn");
+    assert_eq!(url_rec.opened(), vec!["https://kafiil.com/u/ahmed-dev"]);
+
+    // Check #3: javascript: URL is blocked.
+    rt.update(|st, _| st.select_job(103));
+    rt.frame(1.0 / 60.0);
+    assert!(has_elem(&rt, "detail-client-meta"));
+    assert!(!has_elem(&rt, "detail-client-profile-btn"));
+
+    // Check #4: file:// URL is blocked and CLIENT section stays hidden when nothing else exists.
+    rt.update(|st, _| st.select_job(104));
+    rt.frame(1.0 / 60.0);
+    assert!(!has_elem(&rt, "detail-client-meta"));
+    assert!(!has_elem(&rt, "detail-client-profile-btn"));
+
+    // Check #5: Mostaql preserves all three-state slots + renders Avg offer & new fields.
+    rt.update(|st, _| st.select_job(105));
+    rt.frame(1.0 / 60.0);
+    let ms_txt = text_inside(&rt, "detail-client-meta");
+    for expected in [
+        "New Mostaql Client",
+        "Independent Agency",
+        "Saudi Arabia",
+        "Open",
+        "Not calculated",
+        "In progress",
+        "Ongoing",
+        "N/A",
+        "$420",
+    ] {
+        assert!(
+            ms_txt.contains(expected),
+            "missing '{expected}' in Mostaql client meta: {ms_txt}"
+        );
+    }
+    assert!(has_elem(&rt, "detail-client-profile-btn"));
+
+    // Check #6: Valid client_profile_url alone still shows the CLIENT section and button.
+    rt.update(|st, _| st.select_job(106));
+    rt.frame(1.0 / 60.0);
+    assert!(has_elem(&rt, "detail-client-meta"));
+    assert!(has_elem(&rt, "detail-client-profile-btn"));
+    tap(&mut rt, "detail-client-profile-btn");
+    assert_eq!(
+        url_rec.opened(),
+        vec![
+            "https://kafiil.com/u/ahmed-dev",
+            "https://khamsat.com/user/only_link"
+        ]
+    );
+
+    // Compact viewport check: long Mostaql client details stay inside horizontal bounds.
+    let mut compact_state = AppState::empty();
+    compact_state.jobs = rt.state.jobs.clone();
+    compact_state.select_job(105);
+    let mut rt_compact = Runtime::new(compact_state, view, (960.0, 620.0), env);
+    rt_compact.poll = Some(poll);
+    rt_compact.frame(0.0);
+    let meta_rect = rect_of(&rt_compact, "detail-client-meta");
+    assert!(
+        meta_rect[2] > 0.0 && meta_rect[0] >= 0.0 && meta_rect[0] + meta_rect[2] <= 960.0,
+        "detail-client-meta overflowed 960x620 viewport: {meta_rect:?}"
+    );
+    let btn_rect = rect_of(&rt_compact, "detail-client-profile-btn");
+    assert!(
+        btn_rect[2] > 0.0 && btn_rect[0] >= 0.0 && btn_rect[0] + btn_rect[2] <= 960.0,
+        "detail-client-profile-btn overflowed 960x620 viewport: {btn_rect:?}"
+    );
+}
