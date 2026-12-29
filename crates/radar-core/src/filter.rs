@@ -271,7 +271,7 @@ impl CompiledProfile {
     }
 }
 
-fn normalize_job_haystack(job: &ScrapedJob) -> String {
+pub(crate) fn normalize_job_haystack(job: &ScrapedJob) -> String {
     let mut out = String::with_capacity(
         job.title.len()
             + job.description.len()

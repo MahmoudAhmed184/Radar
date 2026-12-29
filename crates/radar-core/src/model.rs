@@ -1611,10 +1611,11 @@ pub struct DesktopJob {
     pub notes: Option<String>,
 }
 
-/// Include keyword matching mode inside a Filter Profile.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// Include keyword matching mode inside a Filter Profile or Apply Rule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum KeywordMode {
+    #[default]
     Any,
     All,
 }

@@ -2440,6 +2440,7 @@ pub struct DefaultTemplate {
 /// Explains why a `DefaultTemplate` was chosen for a job during Prefill resolution.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TemplateMatchReason {
+    ApplyRule,
     CategoryMatch,
     GlobalDefault,
 }

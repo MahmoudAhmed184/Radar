@@ -1,3 +1,4 @@
+use crate::apply_rules::{ApplyAction, ApplyRule};
 use crate::browser_fallback::{
     DEFAULT_MOLI_PROCESS_TIMEOUT_SECS, DEFAULT_MOLI_READINESS_TIMEOUT_SECS,
 };
@@ -217,6 +218,10 @@ pub struct SettingsExport {
     pub update_auto_check: bool,
     #[serde(default)]
     pub tuning: crate::tuning::TuningSettings,
+    #[serde(default)]
+    pub default_apply_action: ApplyAction,
+    #[serde(default)]
+    pub apply_rules: Vec<ApplyRule>,
 }
 
 /// Strategy for applying incoming `filter_profiles` during settings import (#28).
