@@ -11,12 +11,12 @@ use futures_util::Stream;
 use radar_core::{
     BrowserFallback, Clock, CoverageCheckConfig, CursorExpiredPayload,
     DEFAULT_TRACKED_EVENT_RETENTION_DAYS, DeleteTrackedRequest, DetailFetchMeta,
-    DetailRefreshOutcome, HttpTransport, JobsPage, MoliPriority, Platform, PlatformHealth,
-    PlatformToggleRequest, PriorityGate, RetentionUpdateRequest, ScheduleUpdateRequest, ScrapedJob,
-    ScraperEngine, ScraperStore, ServerConfig, ServerEvent, ServerJob, ServerTuning,
-    SseResyncPayload, TrackedCheckResponse, TrackedEventsResponse, TrackedJob, TrackedSnapshot,
-    TrackingFetchOutcome, UpsertTrackedRequest, apply_detail_block_to_health,
-    check_detail_refresh_cooldown, check_detail_refresh_deferral,
+    DetailRefreshOutcome, HttpTransport, JobsPage, ListingSourceMode, ListingSourceUpdateRequest,
+    MoliPriority, Platform, PlatformHealth, PlatformToggleRequest, PriorityGate,
+    RetentionUpdateRequest, ScheduleUpdateRequest, ScrapedJob, ScraperEngine, ScraperStore,
+    ServerConfig, ServerEvent, ServerJob, ServerTuning, SseResyncPayload, TrackedCheckResponse,
+    TrackedEventsResponse, TrackedJob, TrackedSnapshot, TrackingFetchOutcome, UpsertTrackedRequest,
+    apply_detail_block_to_health, check_detail_refresh_cooldown, check_detail_refresh_deferral,
     check_tracking_manual_cooldown_with_secs, clamp_tracked_event_retention_days,
     evaluate_tracking_age_caps_with_days, evaluate_tracking_poll_outcome_with_tuning,
     is_within_cairo_window, next_jittered_poll_interval_with_bounds,
@@ -247,7 +247,7 @@ impl AppState {
         // assigned `seq_id`s without a post-poll `latest_seq_id` + `jobs_since` re-read.
         let capturing = CapturingServerStore::new(&self.store);
         let result = engine
-            .poll_platform_with_coverage(
+            .poll_platform_with_source(
                 platform,
                 health,
                 &capturing,
@@ -256,6 +256,7 @@ impl AppState {
                 &config.window_start_eet,
                 &config.window_end_eet,
                 coverage_cfg,
+                config.listing_source_for(platform),
             )
             .await;
 
@@ -702,6 +703,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/config/schedule", put(put_schedule))
         .route("/config/retention", put(put_retention))
         .route("/config/tuning", put(put_tuning))
+        .route(
+            "/config/platforms/{platform}/source",
+            put(put_platform_listing_source),
+        )
         .route("/control/pause", post(post_pause))
         .route("/control/resume", post(post_resume))
         .route("/control/platforms/{platform}", put(put_platform_toggle))
@@ -1190,6 +1195,37 @@ async fn put_platform_toggle(
             state.broadcast_config(&cfg);
             (StatusCode::OK, Json(cfg)).into_response()
         }
+        Err(err) => api_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+    }
+}
+
+async fn put_platform_listing_source(
+    State(state): State<Arc<AppState>>,
+    Path(platform_raw): Path<String>,
+    Json(body): Json<ListingSourceUpdateRequest>,
+) -> Response {
+    let platform = match parse_platform(&platform_raw) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    if !platform.supports_rss() && body.listing_source_mode != ListingSourceMode::HtmlOnly {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            format!(
+                "{} does not support RSS listing discovery",
+                platform.display_name()
+            ),
+        );
+    }
+    match state
+        .store
+        .set_platform_listing_source(platform, body.listing_source_mode)
+    {
+        Ok(cfg) => {
+            state.broadcast_config(&cfg);
+            (StatusCode::OK, Json(cfg)).into_response()
+        }
+        Err(StorageError::Validation(msg)) => api_error(StatusCode::BAD_REQUEST, msg),
         Err(err) => api_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
     }
 }

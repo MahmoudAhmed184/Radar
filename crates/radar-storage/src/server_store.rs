@@ -2,9 +2,9 @@ use crate::{StorageError, ensure_column, fmt_dt, open_wal_connection};
 use chrono::{DateTime, Utc};
 use radar_core::{
     CoverageWarning, DEFAULT_TRACKED_EVENT_RETENTION_DAYS, DetailFetchMeta, DetailFetchStatus,
-    HealthStatus, JobDetailData, Platform, PlatformHealth, ProjectStatus, ProjectType,
-    RenewalPeriod, ScrapedJob, ScraperStore, ServerConfig, ServerHealthSnapshot, ServerJob,
-    ServerTuning, clamp_tracked_event_retention_days, format_utc_secs,
+    HealthStatus, JobDetailData, ListingSourceMode, Platform, PlatformHealth, ProjectStatus,
+    ProjectType, RenewalPeriod, ScrapedJob, ScraperStore, ServerConfig, ServerHealthSnapshot,
+    ServerJob, ServerTuning, clamp_tracked_event_retention_days, format_utc_secs,
     merge_detail_non_destructive, truncate_utc_secs, validate_tracked_event_retention_days,
 };
 use rusqlite::{Connection, OptionalExtension, params};
@@ -316,6 +316,29 @@ impl ServerStore {
         Ok(cfg)
     }
 
+    /// Persists the Stage 1 listing source mode for `platform` in `server_config.listing_sources_json` (#82).
+    pub fn set_platform_listing_source(
+        &self,
+        platform: Platform,
+        mode: ListingSourceMode,
+    ) -> Result<ServerConfig, StorageError> {
+        if !platform.supports_rss() && mode != ListingSourceMode::HtmlOnly {
+            return Err(StorageError::Validation(format!(
+                "{} does not support RSS listing discovery",
+                platform.display_name()
+            )));
+        }
+        let conn = self.conn.lock().expect("server db mutex poisoned");
+        let mut cfg = get_config_conn(&conn)?;
+        cfg.set_listing_source(platform, mode);
+        let json = serde_json::to_string(&cfg.listing_sources)?;
+        conn.execute(
+            "UPDATE server_config SET listing_sources_json = ?1 WHERE id = 1",
+            params![json],
+        )?;
+        Ok(cfg)
+    }
+
     pub fn get_platform_health(&self, platform: Platform) -> Result<PlatformHealth, StorageError> {
         let conn = self.conn.lock().expect("server db mutex poisoned");
         get_platform_health_conn(&conn, platform)
@@ -406,7 +429,7 @@ pub(crate) fn get_server_tuning_conn(conn: &Connection) -> ServerTuning {
 fn get_config_conn(conn: &Connection) -> Result<ServerConfig, StorageError> {
     let mut stmt = conn.prepare_cached(
         "SELECT window_start_eet, window_end_eet, global_paused, enabled_platforms_json,
-                tracked_event_retention_days, tuning_json
+                tracked_event_retention_days, tuning_json, listing_sources_json
          FROM server_config WHERE id = 1",
     )?;
     stmt.query_row([], |r| {
@@ -416,12 +439,16 @@ fn get_config_conn(conn: &Connection) -> Result<ServerConfig, StorageError> {
         let enabled_json: String = r.get(3)?;
         let retention_days_raw: i64 = r.get(4)?;
         let tuning_json: String = r.get(5)?;
+        let listing_sources_json: String = r.get(6)?;
         let enabled_platforms: Vec<Platform> =
             serde_json::from_str(&enabled_json).unwrap_or_else(|_| Platform::ALL.to_vec());
         let tracked_event_retention_days = clamp_tracked_event_retention_days(
             u32::try_from(retention_days_raw).unwrap_or(DEFAULT_TRACKED_EVENT_RETENTION_DAYS),
         );
         let tuning = ServerTuning::from_json_clamped(&tuning_json);
+        let mut listing_sources: std::collections::BTreeMap<Platform, ListingSourceMode> =
+            serde_json::from_str(&listing_sources_json).unwrap_or_default();
+        listing_sources.retain(|p, m| p.supports_rss() && *m != ListingSourceMode::HtmlOnly);
         Ok(ServerConfig {
             window_start_eet: start,
             window_end_eet: end,
@@ -429,6 +456,7 @@ fn get_config_conn(conn: &Connection) -> Result<ServerConfig, StorageError> {
             enabled_platforms,
             tracked_event_retention_days,
             tuning,
+            listing_sources,
         })
     })
     .map_err(StorageError::from)
@@ -442,7 +470,8 @@ fn get_platform_health_conn(
         "SELECT platform, status, last_check_at, last_success_at, last_new_job_at,
                 last_http_status, consecutive_http_failures, consecutive_zero_parses,
                 backoff_until, last_etag, last_modified, last_error, total_inserted,
-                coverage_warning_json, last_listing_ids_json
+                coverage_warning_json, last_listing_ids_json,
+                last_rss_etag, last_rss_modified, rss_fallback_active
          FROM platform_health WHERE platform = ?1",
     )?;
     let health = stmt
@@ -467,8 +496,9 @@ fn save_platform_health_conn(conn: &Connection, h: &PlatformHealth) -> Result<()
             platform, status, last_check_at, last_success_at, last_new_job_at,
             last_http_status, consecutive_http_failures, consecutive_zero_parses,
             backoff_until, last_etag, last_modified, last_error, total_inserted,
-            coverage_warning_json, last_listing_ids_json
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+            coverage_warning_json, last_listing_ids_json,
+            last_rss_etag, last_rss_modified, rss_fallback_active
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
          ON CONFLICT(platform) DO UPDATE SET
             status = excluded.status,
             last_check_at = excluded.last_check_at,
@@ -483,7 +513,10 @@ fn save_platform_health_conn(conn: &Connection, h: &PlatformHealth) -> Result<()
             last_error = excluded.last_error,
             total_inserted = excluded.total_inserted,
             coverage_warning_json = excluded.coverage_warning_json,
-            last_listing_ids_json = excluded.last_listing_ids_json",
+            last_listing_ids_json = excluded.last_listing_ids_json,
+            last_rss_etag = excluded.last_rss_etag,
+            last_rss_modified = excluded.last_rss_modified,
+            rss_fallback_active = excluded.rss_fallback_active",
         params![
             h.platform.as_str(),
             h.status.as_str(),
@@ -500,6 +533,9 @@ fn save_platform_health_conn(conn: &Connection, h: &PlatformHealth) -> Result<()
             h.total_inserted as i64,
             coverage_warning_json,
             last_listing_ids_json,
+            h.last_rss_etag,
+            h.last_rss_modified,
+            h.rss_fallback_active as i64,
         ],
     )?;
     Ok(())
@@ -510,7 +546,8 @@ fn list_platform_health_conn(conn: &Connection) -> Result<Vec<PlatformHealth>, S
         "SELECT platform, status, last_check_at, last_success_at, last_new_job_at,
                 last_http_status, consecutive_http_failures, consecutive_zero_parses,
                 backoff_until, last_etag, last_modified, last_error, total_inserted,
-                coverage_warning_json, last_listing_ids_json
+                coverage_warning_json, last_listing_ids_json,
+                last_rss_etag, last_rss_modified, rss_fallback_active
          FROM platform_health",
     )?;
     let stored = stmt
@@ -661,6 +698,9 @@ fn row_to_health(r: &rusqlite::Row<'_>) -> rusqlite::Result<PlatformHealth> {
         backoff_until: crate::col_dt(r, 8)?,
         last_etag: r.get(9)?,
         last_modified: r.get(10)?,
+        last_rss_etag: r.get(15)?,
+        last_rss_modified: r.get(16)?,
+        rss_fallback_active: r.get::<_, i64>(17)? != 0,
         last_error: r.get(11)?,
         total_inserted: inserted.max(0) as u64,
         coverage_warning: warning_json
@@ -706,6 +746,42 @@ fn migrate_server_store(conn: &mut Connection) -> Result<(), StorageError> {
     if version < 8 {
         migrate_v7_to_v8(conn)?;
     }
+    let version: i64 = conn.query_row("PRAGMA user_version;", [], |r| r.get(0))?;
+    if version < 9 {
+        migrate_v8_to_v9(conn)?;
+    }
+    Ok(())
+}
+
+/// Additive transactional migration `v8 -> v9` (#82).
+/// Adds per-platform listing source mode map on `server_config` and separate RSS conditional
+/// headers plus fallback-active flag on `platform_health`.
+fn migrate_v8_to_v9(conn: &mut Connection) -> Result<(), StorageError> {
+    let tx = conn.transaction()?;
+    ensure_column(
+        &tx,
+        "server_config",
+        "listing_sources_json",
+        "ALTER TABLE server_config ADD COLUMN listing_sources_json TEXT NOT NULL DEFAULT '{}'",
+    )?;
+    for (col, sql) in [
+        (
+            "last_rss_etag",
+            "ALTER TABLE platform_health ADD COLUMN last_rss_etag TEXT",
+        ),
+        (
+            "last_rss_modified",
+            "ALTER TABLE platform_health ADD COLUMN last_rss_modified TEXT",
+        ),
+        (
+            "rss_fallback_active",
+            "ALTER TABLE platform_health ADD COLUMN rss_fallback_active INTEGER NOT NULL DEFAULT 0",
+        ),
+    ] {
+        ensure_column(&tx, "platform_health", col, sql)?;
+    }
+    tx.pragma_update(None, "user_version", 9_i64)?;
+    tx.commit()?;
     Ok(())
 }
 

@@ -10,13 +10,13 @@ use crate::{DesktopStore, ServerStore, StorageError, open_wal_connection};
 use chrono::{DateTime, Duration, NaiveDateTime, Utc};
 use radar_core::{
     AutoVacuumMode, BackupResult, BackupSnapshotInfo, BackupValidationInfo, CleanupPreview,
-    CleanupResult, FilterProfile, FreelancerPersona, MAX_SETTINGS_IMPORT_BYTES, PERSONA_MAX_COUNT,
-    Platform, PlatformPreferenceExport, PrefillPricingConfig, ProxyMode, RestoreResult,
-    SETTINGS_EXPORT_SCHEMA_VERSION, SettingsExport, SettingsImportMode, SettingsImportPreview,
-    SettingsImportResult, clamp_moli_timeouts, format_utc_secs, strip_proxy_credentials,
-    truncate_utc_secs, validate_backup_retention_count, validate_cleanup_cutoff_days,
-    validate_hhmm_pair, validate_notification_batch_threshold, validate_persona_export,
-    validate_proposal_auto_sync_settings, validate_proxy_url,
+    CleanupResult, FilterProfile, FreelancerPersona, ListingSourceMode, MAX_SETTINGS_IMPORT_BYTES,
+    PERSONA_MAX_COUNT, Platform, PlatformPreferenceExport, PrefillPricingConfig, ProxyMode,
+    RestoreResult, SETTINGS_EXPORT_SCHEMA_VERSION, SettingsExport, SettingsImportMode,
+    SettingsImportPreview, SettingsImportResult, clamp_moli_timeouts, format_utc_secs,
+    strip_proxy_credentials, truncate_utc_secs, validate_backup_retention_count,
+    validate_cleanup_cutoff_days, validate_hhmm_pair, validate_notification_batch_threshold,
+    validate_persona_export, validate_proposal_auto_sync_settings, validate_proxy_url,
     validate_tracked_event_retention_days, validate_ui_zoom,
 };
 use rusqlite::{Connection, OpenFlags, params};
@@ -1118,20 +1118,31 @@ impl DesktopStore {
         let default_persona_id = personas.iter().find(|p| p.is_default).map(|p| p.id.clone());
 
         let mut stmt = conn.prepare_cached(
-            "SELECT platform, enabled, alerts_muted FROM platform_preferences ORDER BY platform ASC",
+            "SELECT platform, enabled, alerts_muted, listing_source_mode FROM platform_preferences ORDER BY platform ASC",
         )?;
         let rows = stmt.query_map([], |r| {
             let p_raw: String = r.get(0)?;
-            Ok((p_raw, r.get::<_, i64>(1)? != 0, r.get::<_, i64>(2)? != 0))
+            let mode_raw: String = r.get(3)?;
+            Ok((
+                p_raw,
+                r.get::<_, i64>(1)? != 0,
+                r.get::<_, i64>(2)? != 0,
+                mode_raw,
+            ))
         })?;
         let mut platform_preferences = Vec::new();
         for row in rows {
-            let (p_raw, enabled, alerts_muted) = row?;
+            let (p_raw, enabled, alerts_muted, mode_raw) = row?;
             if let Ok(platform) = p_raw.parse::<Platform>() {
+                let listing_source_mode = mode_raw
+                    .parse::<ListingSourceMode>()
+                    .unwrap_or(ListingSourceMode::HtmlOnly)
+                    .normalized_for(platform);
                 platform_preferences.push(PlatformPreferenceExport {
                     platform,
                     enabled,
                     alerts_muted,
+                    listing_source_mode,
                 });
             }
         }
@@ -1430,14 +1441,19 @@ impl DesktopStore {
             ],
         )?;
         for pref in &export.platform_preferences {
+            let listing_source_mode = pref.listing_source_mode.normalized_for(pref.platform);
             tx.execute(
-                "INSERT INTO platform_preferences (platform, enabled, alerts_muted)
-                 VALUES (?1, ?2, ?3)
-                 ON CONFLICT(platform) DO UPDATE SET enabled = ?2, alerts_muted = ?3",
+                "INSERT INTO platform_preferences (platform, enabled, alerts_muted, listing_source_mode)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(platform) DO UPDATE SET
+                    enabled = ?2,
+                    alerts_muted = ?3,
+                    listing_source_mode = ?4",
                 params![
                     pref.platform.as_str(),
                     pref.enabled as i64,
                     pref.alerts_muted as i64,
+                    listing_source_mode.as_str(),
                 ],
             )?;
         }

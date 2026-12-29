@@ -11,16 +11,17 @@ use radar_core::{
     DEFAULT_NOTIFICATION_BATCH_THRESHOLD, DEFAULT_TRACKED_EVENT_RETENTION_DAYS, DEFAULT_UI_ZOOM,
     DesktopJob, DetailFetchMeta, DetailFetchStatus, FilterProfile, HealthStatus,
     HistoryAutoPruneSchedule, JobCategory, JobDetailData, JobSource, KeywordMode,
-    LocalScraperEntry, MonitoringMode, NotificationClickAction, NotificationPreferences,
-    NotificationState, Platform, PlatformHealth, ProjectStatus, ProjectType, ProjectTypeFilter,
-    ProxyConfig, ProxyCredentials, ProxyMode, QuietHoursConfig, RenewalPeriod, ScrapedJob,
-    ServerJob, ThemeMode, TuningSettings, UpdateChannel, clamp_backup_retention_count,
-    clamp_cleanup_cutoff_days, clamp_moli_timeouts, clamp_notification_batch_threshold,
-    clamp_tracked_event_retention_days, clamp_ui_zoom, evaluate_compiled_profiles, format_utc_secs,
-    merge_detail_non_destructive, normalize_moli_path, strip_proxy_credentials, truncate_utc_secs,
-    validate_backup_retention_count, validate_cleanup_cutoff_days, validate_moli_timeouts,
-    validate_notification_batch_threshold, validate_proxy_url,
-    validate_tracked_event_retention_days, validate_ui_zoom, validate_update_server_url,
+    ListingSourceMode, LocalScraperEntry, MonitoringMode, NotificationClickAction,
+    NotificationPreferences, NotificationState, Platform, PlatformHealth, ProjectStatus,
+    ProjectType, ProjectTypeFilter, ProxyConfig, ProxyCredentials, ProxyMode, QuietHoursConfig,
+    RenewalPeriod, ScrapedJob, ServerJob, ThemeMode, TuningSettings, UpdateChannel,
+    clamp_backup_retention_count, clamp_cleanup_cutoff_days, clamp_moli_timeouts,
+    clamp_notification_batch_threshold, clamp_tracked_event_retention_days, clamp_ui_zoom,
+    evaluate_compiled_profiles, format_utc_secs, merge_detail_non_destructive, normalize_moli_path,
+    strip_proxy_credentials, truncate_utc_secs, validate_backup_retention_count,
+    validate_cleanup_cutoff_days, validate_moli_timeouts, validate_notification_batch_threshold,
+    validate_proxy_url, validate_tracked_event_retention_days, validate_ui_zoom,
+    validate_update_server_url,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::BTreeMap;
@@ -68,6 +69,7 @@ pub struct PlatformPreference {
     pub platform: Platform,
     pub enabled: bool,
     pub alerts_muted: bool,
+    pub listing_source_mode: ListingSourceMode,
 }
 
 /// Outcome of inserting or non-destructively merging a `ServerJob` during Remote catch-up (#99).
@@ -227,7 +229,7 @@ const FTS_BACKFILL_BATCH_SIZE: usize = 200;
 
 /// Latest desktop SQLite `PRAGMA user_version`. Keep in sync with the highest migration in
 /// `DesktopStore::init_connection` so existing databases always run newly added migrations.
-pub const CURRENT_DESKTOP_SCHEMA_VERSION: i64 = 36;
+pub const CURRENT_DESKTOP_SCHEMA_VERSION: i64 = 37;
 
 /// Local desktop SQLite (WAL mode) repository mirroring synced/fallback jobs,
 /// filter profiles, quiet hours, local fallback config, and v2 drafting tables:
@@ -530,6 +532,7 @@ impl DesktopStore {
         migrate_v33_to_v34(&mut conn)?;
         migrate_v34_to_v35(&mut conn)?;
         migrate_v35_to_v36(&mut conn)?;
+        migrate_v36_to_v37(&mut conn)?;
         crate::analytics::normalize_job_timestamps(&mut conn)?;
 
         Ok(conn)
@@ -1448,8 +1451,9 @@ impl DesktopStore {
     /// Lists desktop-owned preferences for all four platforms in canonical order.
     pub fn list_platform_preferences(&self) -> Result<Vec<PlatformPreference>, StorageError> {
         let conn = self.conn.lock().expect("desktop db mutex poisoned");
-        let mut stmt = conn
-            .prepare_cached("SELECT platform, enabled, alerts_muted FROM platform_preferences")?;
+        let mut stmt = conn.prepare_cached(
+            "SELECT platform, enabled, alerts_muted, listing_source_mode FROM platform_preferences",
+        )?;
         let stored = stmt
             .query_map([], |r| {
                 let raw: String = r.get(0)?;
@@ -1460,10 +1464,15 @@ impl DesktopStore {
                         Box::new(std::io::Error::new(std::io::ErrorKind::InvalidData, err)),
                     )
                 })?;
+                let mode_raw: String = r.get(3)?;
+                let listing_source_mode = ListingSourceMode::from_str(&mode_raw)
+                    .unwrap_or(ListingSourceMode::HtmlOnly)
+                    .normalized_for(platform);
                 Ok(PlatformPreference {
                     platform,
                     enabled: r.get::<_, i64>(1)? != 0,
                     alerts_muted: r.get::<_, i64>(2)? != 0,
+                    listing_source_mode,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -1476,10 +1485,51 @@ impl DesktopStore {
                     platform,
                     enabled: true,
                     alerts_muted: false,
+                    listing_source_mode: ListingSourceMode::HtmlOnly,
                 });
             }
         }
         Ok(out)
+    }
+
+    /// Returns the persisted Stage 1 listing source mode for `platform` (#82).
+    pub fn get_platform_listing_source(
+        &self,
+        platform: Platform,
+    ) -> Result<ListingSourceMode, StorageError> {
+        if !platform.supports_rss() {
+            return Ok(ListingSourceMode::HtmlOnly);
+        }
+        let conn = self.conn.lock().expect("desktop db mutex poisoned");
+        let mut stmt = conn.prepare_cached(
+            "SELECT listing_source_mode FROM platform_preferences WHERE platform = ?1",
+        )?;
+        let val: Option<String> = stmt
+            .query_row(params![platform.as_str()], |r| r.get(0))
+            .optional()?;
+        Ok(val
+            .as_deref()
+            .and_then(|s| ListingSourceMode::from_str(s).ok())
+            .unwrap_or(ListingSourceMode::HtmlOnly)
+            .normalized_for(platform))
+    }
+
+    /// Persists the Stage 1 listing source mode for `platform` without modifying `enabled`,
+    /// `alerts_muted`, or local scraper telemetry (#82).
+    pub fn set_platform_listing_source(
+        &self,
+        platform: Platform,
+        mode: ListingSourceMode,
+    ) -> Result<(), StorageError> {
+        let normalized = mode.normalized_for(platform);
+        let conn = self.conn.lock().expect("desktop db mutex poisoned");
+        conn.execute(
+            "INSERT INTO platform_preferences (platform, enabled, alerts_muted, listing_source_mode)
+             VALUES (?1, 1, 0, ?2)
+             ON CONFLICT(platform) DO UPDATE SET listing_source_mode = excluded.listing_source_mode",
+            params![platform.as_str(), normalized.as_str()],
+        )?;
+        Ok(())
     }
 
     /// Returns whether `platform` is enabled on desktop (defaults to `true` if row is absent).
@@ -1653,7 +1703,8 @@ impl DesktopStore {
             "SELECT mode, platform, local_ip, status, last_check_at, last_success_at,
                     last_new_job_at, last_http_status, consecutive_http_failures,
                     consecutive_zero_parses, backoff_until, last_etag, last_modified,
-                    last_error, total_inserted, coverage_warning_json, last_listing_ids_json
+                    last_error, total_inserted, coverage_warning_json, last_listing_ids_json,
+                    last_rss_etag, last_rss_modified, rss_fallback_active
              FROM local_scraper_state
              WHERE mode = ?1 AND platform = ?2",
         )?;
@@ -1677,7 +1728,8 @@ impl DesktopStore {
             "SELECT mode, platform, local_ip, status, last_check_at, last_success_at,
                     last_new_job_at, last_http_status, consecutive_http_failures,
                     consecutive_zero_parses, backoff_until, last_etag, last_modified,
-                    last_error, total_inserted, coverage_warning_json, last_listing_ids_json
+                    last_error, total_inserted, coverage_warning_json, last_listing_ids_json,
+                    last_rss_etag, last_rss_modified, rss_fallback_active
              FROM local_scraper_state
              WHERE mode = ?1",
         )?;
@@ -1745,8 +1797,9 @@ impl DesktopStore {
                 consecutive_http_failures = ?6, consecutive_zero_parses = ?7,
                 backoff_until = ?8, last_etag = ?9, last_modified = ?10,
                 last_error = ?11, total_inserted = ?12,
-                coverage_warning_json = ?13, last_listing_ids_json = ?14
-             WHERE mode = ?15 AND platform = ?16",
+                coverage_warning_json = ?13, last_listing_ids_json = ?14,
+                last_rss_etag = ?15, last_rss_modified = ?16, rss_fallback_active = ?17
+             WHERE mode = ?18 AND platform = ?19",
             params![
                 h.status.as_str(),
                 fmt_dt(h.last_check_at),
@@ -1762,6 +1815,9 @@ impl DesktopStore {
                 h.total_inserted as i64,
                 coverage_warning_json,
                 last_listing_ids_json,
+                h.last_rss_etag,
+                h.last_rss_modified,
+                h.rss_fallback_active as i64,
                 mode.as_str(),
                 h.platform.as_str(),
             ],
@@ -1782,7 +1838,8 @@ impl DesktopStore {
                 "SELECT mode, platform, local_ip, status, last_check_at, last_success_at,
                         last_new_job_at, last_http_status, consecutive_http_failures,
                         consecutive_zero_parses, backoff_until, last_etag, last_modified,
-                        last_error, total_inserted, coverage_warning_json, last_listing_ids_json
+                        last_error, total_inserted, coverage_warning_json, last_listing_ids_json,
+                        last_rss_etag, last_rss_modified, rss_fallback_active
                  FROM local_scraper_state
                  WHERE mode = ?1 AND platform = ?2",
                 params![mode.as_str(), platform.as_str()],
@@ -2666,6 +2723,45 @@ fn migrate_v35_to_v36(conn: &mut Connection) -> Result<(), StorageError> {
         )?;
     }
     tx.pragma_update(None, "user_version", 36_i64)?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// Additive v36 -> v37 migration adding per-platform listing source mode and separate RSS
+/// conditional GET headers plus fallback-active flag (#82).
+fn migrate_v36_to_v37(conn: &mut Connection) -> Result<(), StorageError> {
+    let version: i64 = conn.query_row("PRAGMA user_version;", [], |r| r.get(0))?;
+    if version >= 37 {
+        return Ok(());
+    }
+    let tx = conn.transaction()?;
+    if table_exists(&tx, "platform_preferences")? {
+        ensure_column(
+            &tx,
+            "platform_preferences",
+            "listing_source_mode",
+            "ALTER TABLE platform_preferences ADD COLUMN listing_source_mode TEXT NOT NULL DEFAULT 'html_only'",
+        )?;
+    }
+    if table_exists(&tx, "local_scraper_state")? {
+        for (col, sql) in [
+            (
+                "last_rss_etag",
+                "ALTER TABLE local_scraper_state ADD COLUMN last_rss_etag TEXT",
+            ),
+            (
+                "last_rss_modified",
+                "ALTER TABLE local_scraper_state ADD COLUMN last_rss_modified TEXT",
+            ),
+            (
+                "rss_fallback_active",
+                "ALTER TABLE local_scraper_state ADD COLUMN rss_fallback_active INTEGER NOT NULL DEFAULT 0",
+            ),
+        ] {
+            ensure_column(&tx, "local_scraper_state", col, sql)?;
+        }
+    }
+    tx.pragma_update(None, "user_version", 37_i64)?;
     tx.commit()?;
     Ok(())
 }
@@ -3757,6 +3853,9 @@ fn row_to_local_scraper(r: &rusqlite::Row<'_>) -> rusqlite::Result<LocalScraperE
             backoff_until: crate::col_dt(r, 10)?,
             last_etag: r.get(11)?,
             last_modified: r.get(12)?,
+            last_rss_etag: r.get(17)?,
+            last_rss_modified: r.get(18)?,
+            rss_fallback_active: r.get::<_, i64>(19)? != 0,
             last_error: r.get(13)?,
             total_inserted: inserted.max(0) as u64,
             coverage_warning: warning_json
