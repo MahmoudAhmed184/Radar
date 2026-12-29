@@ -1,4 +1,5 @@
 use crate::model::Platform;
+use crate::prefill::PrefillFormLimits;
 use crate::proposal::BridgeTarget;
 use serde::{Deserialize, Serialize};
 use url::Url;
@@ -326,6 +327,8 @@ pub enum BridgeMessage {
         status: AutofillStatus,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         fields: Vec<AutofillFieldResult>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        form_limits: Option<PrefillFormLimits>,
         #[serde(skip_serializing_if = "Option::is_none")]
         tab_url: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -591,5 +594,50 @@ mod tests {
                 "{method} {url} ({platform:?})"
             );
         }
+    }
+
+    #[test]
+    fn autofill_proposal_result_round_trips_optional_form_limits() {
+        let with_limits = BridgeMessage::AutofillProposalResult {
+            id: "req-limits-1".into(),
+            protocol_version: BRIDGE_PROTOCOL_VERSION,
+            status: AutofillStatus::Applied,
+            fields: vec![AutofillFieldResult {
+                field: "body".into(),
+                outcome: AutofillFieldOutcome::Filled,
+            }],
+            form_limits: Some(PrefillFormLimits {
+                bid_min: Some(10.0),
+                bid_max: Some(100.0),
+                bid_step: Some(5.0),
+                days_min: Some(1),
+                days_max: Some(90),
+                days_step: Some(1),
+                body_max_length: Some(5000),
+            }),
+            tab_url: Some("https://nafezly.com/project/60803".into()),
+            error: None,
+        };
+        let encoded = serde_json::to_string(&with_limits).unwrap();
+        assert!(encoded.contains("\"form_limits\""));
+        assert!(encoded.contains("\"body_max_length\":5000"));
+        let decoded: BridgeMessage = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, with_limits);
+
+        // Backwards compatibility: older extension messages omitting `form_limits` still deserialize.
+        let legacy_json = r#"{"kind":"autofill_proposal_result","id":"req-legacy","protocol_version":1,"status":"already_bid","error":"Already bid"}"#;
+        let legacy: BridgeMessage = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(
+            legacy,
+            BridgeMessage::AutofillProposalResult {
+                id: "req-legacy".into(),
+                protocol_version: 1,
+                status: AutofillStatus::AlreadyBid,
+                fields: Vec::new(),
+                form_limits: None,
+                tab_url: None,
+                error: Some("Already bid".into()),
+            }
+        );
     }
 }

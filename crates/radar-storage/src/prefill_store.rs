@@ -763,7 +763,10 @@ impl DesktopStore {
     ) -> Result<bool, StorageError> {
         if !matches!(
             status,
-            DraftStatus::Prefilled | DraftStatus::Failed | DraftStatus::Expired
+            DraftStatus::Prefilled
+                | DraftStatus::Failed
+                | DraftStatus::Expired
+                | DraftStatus::Draft
         ) {
             return Err(StorageError::Validation(format!(
                 "Invalid Prefill terminal status: {}",

@@ -48,63 +48,157 @@ impl PrefillPricingConfig {
     }
 }
 
-/// Optional platform bid-form and duration bounds used to clamp computed prefill values (`#32`, `#62`).
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
+/// Optional platform bid-form and duration bounds used to clamp computed prefill values (`#32`, `#62`, `#88`).
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
 pub struct PrefillFormLimits {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bid_min: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bid_max: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bid_step: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub days_min: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub days_max: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub days_step: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body_max_length: Option<usize>,
 }
 
 impl PrefillFormLimits {
-    /// Verified live platform delivery-duration baselines used when live DOM bounds are unavailable (`#62`).
+    /// Returns `true` when no bounds or limits are populated.
+    pub fn is_empty(&self) -> bool {
+        self.bid_min.is_none()
+            && self.bid_max.is_none()
+            && self.bid_step.is_none()
+            && self.days_min.is_none()
+            && self.days_max.is_none()
+            && self.days_step.is_none()
+            && self.body_max_length.is_none()
+    }
+
+    /// Drops non-finite numbers and non-positive steps/lengths while preserving explicit min/max bounds.
+    pub fn sanitized(self) -> Self {
+        Self {
+            bid_min: self.bid_min.filter(|v| v.is_finite()),
+            bid_max: self.bid_max.filter(|v| v.is_finite()),
+            bid_step: self.bid_step.filter(|v| v.is_finite() && *v > 0.0),
+            days_min: self.days_min,
+            days_max: self.days_max,
+            days_step: self.days_step.filter(|s| *s > 0),
+            body_max_length: self.body_max_length.filter(|len| *len > 0),
+        }
+    }
+
+    /// Overlays populated fields from `self` on top of `fallback`.
+    pub fn merge_over(self, fallback: Self) -> Self {
+        let primary = self.sanitized();
+        let base = fallback.sanitized();
+        Self {
+            bid_min: primary.bid_min.or(base.bid_min),
+            bid_max: primary.bid_max.or(base.bid_max),
+            bid_step: primary.bid_step.or(base.bid_step),
+            days_min: primary.days_min.or(base.days_min),
+            days_max: primary.days_max.or(base.days_max),
+            days_step: primary.days_step.or(base.days_step),
+            body_max_length: primary.body_max_length.or(base.body_max_length),
+        }
+    }
+
+    /// Verified live platform bid/duration/body baselines used when live DOM bounds are unavailable (`#62`, `#88`).
     ///
-    /// - Mostaql: `>= 1`
-    /// - Nafezly: `1..=90`
-    /// - Kafiil: `1..=90`
+    /// - Mostaql: `bid >= $25`, `days >= 1`
+    /// - Nafezly: `days 1..=90`, `body_max_length = 5000`
+    /// - Kafiil: `days 1..=90` (`step = 1` integer `<select>` options)
     /// - Khamsat: unbounded until `#48` verifies live selectors
     pub fn baseline_for_platform(platform: Platform) -> Self {
         match platform {
             Platform::Mostaql => Self {
+                bid_min: Some(platform_min_bid_usd(Platform::Mostaql) as f64),
                 days_min: Some(1),
                 ..Default::default()
             },
-            Platform::Nafezly | Platform::Kafiil => Self {
+            Platform::Nafezly => Self {
                 days_min: Some(1),
                 days_max: Some(90),
+                body_max_length: Some(5_000),
+                ..Default::default()
+            },
+            Platform::Kafiil => Self {
+                days_min: Some(1),
+                days_max: Some(90),
+                days_step: Some(1),
                 ..Default::default()
             },
             Platform::Khamsat => Self::default(),
         }
     }
 
-    /// Merges live captured bounds with verified platform baselines (`#62`).
+    /// Merges live captured bounds with verified platform baselines (`#62`, `#88`).
     /// Live bounds always take precedence; explicitly inverted live bounds are preserved so callers
-    /// still report `InvalidFormDurationRange`.
+    /// still report `InvalidFormDurationRange` or `InvalidFormBudgetRange`.
     pub fn with_platform_baselines(self, platform: Platform) -> Self {
-        if let (Some(dmin), Some(dmax)) = (self.days_min, self.days_max)
-            && dmin > dmax
-        {
-            return self;
-        }
+        let live = self.sanitized();
         let baseline = Self::baseline_for_platform(platform);
-        let days_min = self.days_min.or_else(|| {
-            baseline
-                .days_min
-                .filter(|b| self.days_max.is_none_or(|m| *b <= m))
-        });
-        let days_max = self.days_max.or_else(|| {
-            baseline
-                .days_max
-                .filter(|b| self.days_min.is_none_or(|m| m <= *b))
-        });
+
+        let inverted_days = matches!((live.days_min, live.days_max), (Some(a), Some(b)) if a > b);
+        let (days_min, days_max) = if inverted_days {
+            (live.days_min, live.days_max)
+        } else {
+            (
+                live.days_min.or_else(|| {
+                    baseline
+                        .days_min
+                        .filter(|b| live.days_max.is_none_or(|m| *b <= m))
+                }),
+                live.days_max.or_else(|| {
+                    baseline
+                        .days_max
+                        .filter(|b| live.days_min.is_none_or(|m| m <= *b))
+                }),
+            )
+        };
+
+        let inverted_bid = matches!((live.bid_min, live.bid_max), (Some(a), Some(b)) if a > b);
+        let (bid_min, bid_max) = if inverted_bid {
+            (live.bid_min, live.bid_max)
+        } else {
+            (
+                live.bid_min.or_else(|| {
+                    baseline
+                        .bid_min
+                        .filter(|b| live.bid_max.is_none_or(|m| *b <= m))
+                }),
+                live.bid_max.or_else(|| {
+                    baseline
+                        .bid_max
+                        .filter(|b| live.bid_min.is_none_or(|m| m <= *b))
+                }),
+            )
+        };
+
         Self {
+            bid_min,
+            bid_max,
+            bid_step: live.bid_step.or(baseline.bid_step),
             days_min,
             days_max,
-            ..self
+            days_step: live.days_step.or(baseline.days_step),
+            body_max_length: live.body_max_length.or(baseline.body_max_length),
         }
     }
+}
+
+/// Result of inspecting an authenticated project page via read-only `auth_fetch` prior to
+/// launching browser Autofill (`#88`).
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct PrefillPagePrecheck {
+    pub already_bid: bool,
+    pub login_required: bool,
+    pub recurring_form: bool,
+    pub form_limits: PrefillFormLimits,
 }
 
 /// Minimum matching historical samples required before estimating missing delivery days (`#62`).
@@ -480,8 +574,42 @@ pub struct DeliveryEstimateInput<'a> {
     pub saved_ai_estimate: Option<&'a JobOfferEstimate>,
 }
 
+fn snap_i64_to_step(
+    value: i64,
+    step: i64,
+    base: i64,
+    min: Option<i64>,
+    max: Option<i64>,
+) -> Option<i64> {
+    if step <= 1 {
+        return Some(value);
+    }
+    let offset = value.saturating_sub(base);
+    let rem = offset.rem_euclid(step);
+    let down = value.checked_sub(rem);
+    let up = if rem == 0 {
+        Some(value)
+    } else {
+        down.and_then(|d| d.checked_add(step))
+    };
+    let in_bounds = |v: i64| min.is_none_or(|lo| v >= lo) && max.is_none_or(|hi| v <= hi);
+    match (down.filter(|&v| in_bounds(v)), up.filter(|&v| in_bounds(v))) {
+        (Some(d), Some(u)) => {
+            if value.saturating_sub(d) < u.saturating_sub(value) {
+                Some(d)
+            } else {
+                Some(u)
+            }
+        }
+        (Some(d), None) => Some(d),
+        (None, Some(u)) => Some(u),
+        (None, None) => None,
+    }
+}
+
 /// Clamps a positive delivery-day count against live `PrefillFormLimits` (or verified platform
-/// baselines when live bounds are absent). Returns `(clamped_days, was_clamped)`.
+/// baselines when live bounds are absent), honoring `days_step` when present.
+/// Returns `(clamped_days, was_clamped)`.
 pub fn clamp_delivery_days(
     raw_days: u32,
     platform: Platform,
@@ -498,12 +626,28 @@ pub fn clamp_delivery_days(
     {
         return Err(DurationSkipReason::InvalidFormDurationRange);
     }
-    let mut clamped = raw_days.max(1);
-    if let Some(dmin) = effective.days_min {
-        clamped = clamped.max(dmin);
+    let min_days = effective.days_min.unwrap_or(1).max(1);
+    let max_days = effective.days_max;
+    if let Some(dmax) = max_days
+        && min_days > dmax
+    {
+        return Err(DurationSkipReason::InvalidFormDurationRange);
     }
-    if let Some(dmax) = effective.days_max {
+    let mut clamped = raw_days.max(min_days);
+    if let Some(dmax) = max_days {
         clamped = clamped.min(dmax);
+    }
+    if let Some(step) = effective.days_step.filter(|&s| s > 1) {
+        let snapped = snap_i64_to_step(
+            i64::from(clamped),
+            i64::from(step),
+            i64::from(min_days),
+            Some(i64::from(min_days)),
+            max_days.map(i64::from),
+        )
+        .and_then(|v| u32::try_from(v).ok())
+        .ok_or(DurationSkipReason::InvalidFormDurationRange)?;
+        clamped = snapped;
     }
     Ok((clamped, clamped != raw_days))
 }
@@ -1820,6 +1964,19 @@ fn compute_bid_usd(
         return (None, Some(BidSkipReason::InvalidFormBudgetRange));
     }
 
+    // Enforce Mostaql's verified $25 minimum bid floor even when live form bounds are absent (#88).
+    let platform_floor = if job.platform == Platform::Mostaql {
+        Some(platform_min_bid_usd(Platform::Mostaql) as f64)
+    } else {
+        None
+    };
+    let effective_bid_min = match (bid_min_limit, platform_floor) {
+        (Some(live), Some(floor)) => Some(live.max(floor)),
+        (Some(live), None) => Some(live),
+        (None, Some(floor)) => Some(floor),
+        (None, None) => None,
+    };
+
     // Scale USD bounds to integer cents so fractional inputs (e.g. 100.50) stay exact.
     // Guard against extreme magnitudes that would overflow i64 during cent scaling.
     const MAX_USD: f64 = 1.0e12;
@@ -1837,25 +1994,412 @@ fn compute_bid_usd(
         return (None, Some(BidSkipReason::MissingBudget));
     };
 
-    if let Some(bmin) = bid_min_limit {
-        let min_int = bmin.ceil() as i64;
-        if let Some(bmax) = bid_max_limit {
-            let max_int = bmax.floor() as i64;
-            if min_int > max_int {
+    let min_int = effective_bid_min.map(|b| b.ceil() as i64);
+    let max_int = bid_max_limit.map(|b| b.floor() as i64);
+    if let (Some(lo), Some(hi)) = (min_int, max_int)
+        && lo > hi
+    {
+        return (None, Some(BidSkipReason::InvalidFormBudgetRange));
+    }
+    if let Some(lo) = min_int
+        && bid < lo
+    {
+        bid = lo;
+    }
+    if let Some(hi) = max_int
+        && bid > hi
+    {
+        bid = hi;
+    }
+
+    if let Some(step_f) = form_limits.bid_step.filter(|v| v.is_finite() && *v >= 1.0) {
+        let step_int = step_f.round() as i64;
+        if step_int > 1 && (step_f - step_int as f64).abs() < 1e-6 {
+            let base = min_int.unwrap_or(0);
+            let Some(snapped) = snap_i64_to_step(bid, step_int, base, min_int, max_int) else {
                 return (None, Some(BidSkipReason::InvalidFormBudgetRange));
-            }
-            bid = bid.clamp(min_int, max_int);
-        } else if bid < min_int {
-            bid = min_int;
-        }
-    } else if let Some(bmax) = bid_max_limit {
-        let max_int = bmax.floor() as i64;
-        if bid > max_int {
-            bid = max_int;
+            };
+            bid = snapped;
         }
     }
 
     (Some(bid), None)
+}
+
+fn parse_attr_f64(el: &scraper::ElementRef<'_>, names: &[&str]) -> Option<f64> {
+    for name in names {
+        let Some(raw) = el.value().attr(name) else {
+            continue;
+        };
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("any") {
+            continue;
+        }
+        if let Ok(v) = trimmed.parse::<f64>()
+            && v.is_finite()
+        {
+            return Some(v);
+        }
+    }
+    None
+}
+
+fn parse_attr_usize(el: &scraper::ElementRef<'_>, names: &[&str]) -> Option<usize> {
+    for name in names {
+        let Some(raw) = el.value().attr(name) else {
+            continue;
+        };
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Ok(v) = trimmed.parse::<usize>()
+            && v > 0
+        {
+            return Some(v);
+        }
+    }
+    None
+}
+
+fn is_element_hidden_or_disabled(el: &scraper::ElementRef<'_>) -> bool {
+    let val = el.value();
+    if val.attr("hidden").is_some()
+        || val.attr("disabled").is_some()
+        || val
+            .attr("aria-hidden")
+            .is_some_and(|v| v.eq_ignore_ascii_case("true"))
+        || val
+            .attr("aria-disabled")
+            .is_some_and(|v| v.eq_ignore_ascii_case("true"))
+        || val
+            .attr("type")
+            .is_some_and(|t| t.eq_ignore_ascii_case("hidden"))
+    {
+        return true;
+    }
+    if let Some(style) = val.attr("style") {
+        let compact: String = style
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect::<String>()
+            .to_ascii_lowercase();
+        if compact.contains("display:none") || compact.contains("visibility:hidden") {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_element_writable(el: &scraper::ElementRef<'_>) -> bool {
+    !is_element_hidden_or_disabled(el) && el.value().attr("readonly").is_none()
+}
+
+fn select_first_matching<'a>(
+    doc: &'a scraper::Html,
+    selectors: &[&str],
+    require_writable: bool,
+) -> Option<scraper::ElementRef<'a>> {
+    for raw_sel in selectors {
+        let Ok(sel) = scraper::Selector::parse(raw_sel) else {
+            continue;
+        };
+        for el in doc.select(&sel) {
+            if require_writable {
+                if is_element_writable(&el) {
+                    return Some(el);
+                }
+            } else if !is_element_hidden_or_disabled(&el) {
+                return Some(el);
+            }
+        }
+    }
+    None
+}
+
+fn extract_select_day_bounds(
+    el: &scraper::ElementRef<'_>,
+) -> (Option<u32>, Option<u32>, Option<u32>) {
+    let Ok(opt_sel) = scraper::Selector::parse("option") else {
+        return (None, None, None);
+    };
+    let mut vals: Vec<u32> = el
+        .select(&opt_sel)
+        .filter(|opt| opt.value().attr("disabled").is_none())
+        .filter_map(|opt| opt.value().attr("value")?.trim().parse::<u32>().ok())
+        .filter(|&v| v > 0)
+        .collect();
+    if vals.is_empty() {
+        return (None, None, None);
+    }
+    vals.sort_unstable();
+    vals.dedup();
+    let min_v = vals.first().copied();
+    let max_v = vals.last().copied();
+    let step = if vals.len() >= 2 {
+        let first_diff = vals[1].saturating_sub(vals[0]);
+        if first_diff > 0
+            && vals
+                .windows(2)
+                .all(|w| w[1].saturating_sub(w[0]) == first_diff)
+        {
+            Some(first_diff)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    (min_v, max_v, step)
+}
+
+fn detect_mostaql_recurring_form(doc: &scraper::Html) -> bool {
+    if let Ok(period_sel) = scraper::Selector::parse("#bid__period")
+        && let Some(period) = doc.select(&period_sel).next()
+    {
+        let val = period.value();
+        let is_readonly = val.attr("readonly").is_some();
+        let is_disabled = val.attr("disabled").is_some();
+        let is_text_without_period_name = val
+            .attr("type")
+            .is_some_and(|t| t.eq_ignore_ascii_case("text"))
+            && val.attr("name") != Some("period");
+        if is_readonly || is_disabled || is_text_without_period_name {
+            return true;
+        }
+    }
+    if let Ok(label_sel) = scraper::Selector::parse("label[for=\"bid__period\"]")
+        && doc.select(&label_sel).any(|lbl| {
+            let txt: String = lbl.text().collect();
+            txt.contains("يتجدد") || txt.to_ascii_lowercase().contains("renew")
+        })
+    {
+        return true;
+    }
+    let has_bid_form = scraper::Selector::parse("form#project__bid, form[action*=\"/bid\"]")
+        .ok()
+        .is_some_and(|sel| doc.select(&sel).next().is_some());
+    let has_writable_period = select_first_matching(
+        doc,
+        &[
+            "#bid__period",
+            "form#project__bid input[name=\"period\"]",
+            "#add-bid input[name=\"period\"]",
+        ],
+        true,
+    )
+    .is_some();
+    if has_bid_form
+        && !has_writable_period
+        && let Ok(meta_sel) = scraper::Selector::parse("#project-meta-panel")
+        && let Some(meta) = doc.select(&meta_sel).next()
+    {
+        let txt: String = meta.text().collect();
+        if txt.contains("عقد متجدد") || txt.contains("يتجدد كل") {
+            return true;
+        }
+    }
+    false
+}
+
+/// Parses an authenticated project page HTML document (returned by read-only `auth_fetch`)
+/// to detect `already_bid`, `login_required`, Mostaql recurring-contract bid forms, and live
+/// `PrefillFormLimits` before opening a browser tab for Autofill (`#88`).
+pub fn parse_prefill_page_precheck(platform: Platform, html: &str) -> PrefillPagePrecheck {
+    let doc = scraper::Html::parse_document(html);
+
+    let (body_sels, bid_sels, days_sels, already_bid_sels): (&[&str], &[&str], &[&str], &[&str]) =
+        match platform {
+            Platform::Mostaql => (
+                &[
+                    "#bid__details",
+                    "form#project__bid textarea[name=\"details\"]",
+                    "#add-bid textarea[name=\"details\"]",
+                    "textarea[name=\"details\"]",
+                ],
+                &[
+                    "#bid__cost",
+                    "form#project__bid input[name=\"cost\"]",
+                    "#add-bid input[name=\"cost\"]",
+                    "input[name=\"cost\"]",
+                ],
+                &[
+                    "#bid__period",
+                    "form#project__bid input[name=\"period\"]",
+                    "#add-bid input[name=\"period\"]",
+                    "input[name=\"period\"]",
+                ],
+                &[
+                    "[data-already-bid=\"true\"]",
+                    ".already-bid",
+                    ".bid-submitted",
+                    "#my-bid",
+                ],
+            ),
+            Platform::Nafezly => (
+                &[
+                    "#offer_description",
+                    "form#offer-form textarea[name=\"offer_description\"]",
+                    "textarea[name=\"offer_description\"]",
+                    "#add-offer textarea[name=\"description\"]",
+                ],
+                &[
+                    "#cost",
+                    "form#offer-form input[name=\"cost\"]",
+                    "input[name=\"cost\"]",
+                    "input[name=\"price\"]",
+                ],
+                &[
+                    "#period",
+                    "form#offer-form input[name=\"period\"]",
+                    "input[name=\"period\"]",
+                    "input[name=\"duration\"]",
+                ],
+                &[
+                    "[data-already-bid=\"true\"]",
+                    ".already-bid",
+                    ".offer-submitted",
+                ],
+            ),
+            Platform::Kafiil => (
+                &[
+                    "form[action*=\"/projectBid\"] textarea[name=\"description\"]",
+                    "textarea[name=\"description\"]",
+                ],
+                &[
+                    "form[action*=\"/projectBid\"] input[name=\"price\"]",
+                    "input[name=\"price\"]",
+                ],
+                &[
+                    "form[action*=\"/projectBid\"] select[name=\"duration\"]",
+                    "select[name=\"duration\"]",
+                ],
+                &[
+                    "[data-already-bid=\"true\"]",
+                    ".already-bid",
+                    ".bid-submitted",
+                ],
+            ),
+            Platform::Khamsat => (
+                &[
+                    "#proposal-form textarea",
+                    "form#new_reply textarea",
+                    "textarea[name=\"reply[content]\"]",
+                ],
+                &["input[name=\"price\"]", "input[name=\"cost\"]"],
+                &["input[name=\"duration\"]", "input[name=\"period\"]"],
+                &["[data-already-bid=\"true\"]", ".already-bid"],
+            ),
+        };
+
+    let body_el = select_first_matching(&doc, body_sels, true);
+    let has_already_bid_marker = select_first_matching(&doc, already_bid_sels, false).is_some();
+
+    let has_login_form = select_first_matching(
+        &doc,
+        &[
+            "input[type=\"password\"]",
+            "form[action*=\"login\"]",
+            "form[action*=\"signin\"]",
+            "form[action*=\"accounts.hsoub.com\"]",
+        ],
+        false,
+    )
+    .is_some();
+    let has_login_link = select_first_matching(
+        &doc,
+        &[
+            "a[href=\"/login\"]",
+            "a[href$=\"/login\"]",
+            "a[href*=\"/login?\"]",
+            "a[href*=\"/signin\"]",
+            "a[href*=\"accounts.hsoub.com/login\"]",
+        ],
+        false,
+    )
+    .is_some();
+
+    if has_login_form || (body_el.is_none() && !has_already_bid_marker && has_login_link) {
+        return PrefillPagePrecheck {
+            login_required: true,
+            ..Default::default()
+        };
+    }
+
+    let body_text: String = doc
+        .select(&scraper::Selector::parse("body").expect("valid body selector"))
+        .flat_map(|b| b.text())
+        .collect();
+    let body_text_lower = body_text.to_ascii_lowercase();
+
+    let already_bid_by_text = body_el.is_none()
+        && match platform {
+            Platform::Mostaql | Platform::Kafiil => {
+                body_text.contains("لقد قدمت عرض")
+                    || body_text.contains("عرضك على هذا المشروع")
+                    || body_text_lower.contains("you have already bid")
+                    || body_text_lower.contains("you have already submitted")
+            }
+            Platform::Nafezly => {
+                body_text.contains("لقد قدمت عرض")
+                    || body_text_lower.contains("you have already bid")
+                    || body_text_lower.contains("you have already applied")
+            }
+            Platform::Khamsat => {
+                body_text.contains("لقد أضفت رد")
+                    || body_text_lower.contains("you have already replied")
+            }
+        };
+
+    if has_already_bid_marker || already_bid_by_text {
+        return PrefillPagePrecheck {
+            already_bid: true,
+            ..Default::default()
+        };
+    }
+
+    let recurring_form = platform == Platform::Mostaql && detect_mostaql_recurring_form(&doc);
+    let bid_el = select_first_matching(&doc, bid_sels, true);
+    let days_el = if recurring_form {
+        None
+    } else {
+        select_first_matching(&doc, days_sels, true)
+    };
+
+    let mut form_limits = PrefillFormLimits::default();
+    if let Some(el) = body_el {
+        form_limits.body_max_length = parse_attr_usize(&el, &["maxlength", "data-maxlength"]);
+    }
+    if let Some(el) = bid_el {
+        form_limits.bid_min = parse_attr_f64(&el, &["min", "data-min"]);
+        form_limits.bid_max = parse_attr_f64(&el, &["max", "data-max"]);
+        form_limits.bid_step = parse_attr_f64(&el, &["step"]).filter(|v| *v > 0.0);
+    }
+    if let Some(el) = days_el {
+        if el.value().name().eq_ignore_ascii_case("select") {
+            let (dmin, dmax, dstep) = extract_select_day_bounds(&el);
+            form_limits.days_min = dmin;
+            form_limits.days_max = dmax;
+            form_limits.days_step = dstep;
+        } else {
+            form_limits.days_min = parse_attr_f64(&el, &["min", "data-min"])
+                .filter(|v| *v >= 0.0)
+                .map(|v| v.ceil() as u32);
+            form_limits.days_max = parse_attr_f64(&el, &["max", "data-max"])
+                .filter(|v| *v >= 0.0)
+                .map(|v| v.floor() as u32);
+            form_limits.days_step = parse_attr_f64(&el, &["step"])
+                .filter(|v| *v >= 1.0)
+                .map(|v| v.round() as u32);
+        }
+    }
+
+    PrefillPagePrecheck {
+        already_bid: false,
+        login_required: false,
+        recurring_form,
+        form_limits: form_limits.sanitized(),
+    }
 }
 
 /// OS notification / `rune-notify` action ID for the matched job notification Prefill button.
@@ -3206,5 +3750,213 @@ mod tests {
         assert_eq!(est.confidence, DeliveryEstimateConfidence::High);
         assert!(est.rationale.contains("$25–$50 (62%, alt $50–$100 28%)"));
         assert!(est.rationale.contains("4d (78% in 3–5d)"));
+    }
+
+    #[test]
+    fn mostaql_enforces_25_usd_minimum_bid_floor_and_step_snapping() {
+        let mut mostaql_low = sample_job(
+            Platform::Mostaql,
+            "https://mostaql.com/project/1301610",
+            Some(10.0),
+        );
+        mostaql_low.budget_max = Some(20.0);
+        let out = compute_prefill_numbers(
+            &mostaql_low,
+            PrefillPricingConfig {
+                price_position_pct: 50,
+                extra_days: 0,
+            },
+            PrefillFormLimits::default(),
+        );
+        assert_eq!(out.bid_usd, Some(25));
+        assert_eq!(out.bid_skip_reason, None);
+
+        // If a Mostaql form caps max below the $25 floor, report InvalidFormBudgetRange.
+        let impossible = compute_prefill_numbers(
+            &mostaql_low,
+            PrefillPricingConfig::default(),
+            PrefillFormLimits {
+                bid_max: Some(20.0),
+                ..Default::default()
+            },
+        );
+        assert_eq!(impossible.bid_usd, None);
+        assert_eq!(
+            impossible.bid_skip_reason,
+            Some(BidSkipReason::InvalidFormBudgetRange)
+        );
+
+        // Non-Mostaql platforms (e.g. Nafezly) allow budgets below $25 unless constrained by form_limits.
+        let mut nafezly_low = sample_job(
+            Platform::Nafezly,
+            "https://nafezly.com/project/60803",
+            Some(10.0),
+        );
+        nafezly_low.budget_max = Some(15.0);
+        let naf_out = compute_prefill_numbers(
+            &nafezly_low,
+            PrefillPricingConfig {
+                price_position_pct: 0,
+                extra_days: 0,
+            },
+            PrefillFormLimits::default(),
+        );
+        assert_eq!(naf_out.bid_usd, Some(10));
+
+        // bid_step and days_step snap computed values onto valid step increments.
+        let mut stepped = sample_job(
+            Platform::Nafezly,
+            "https://nafezly.com/project/60804",
+            Some(52.0),
+        );
+        stepped.budget_max = Some(52.0);
+        stepped.duration_days = Some(6);
+        let step_out = compute_prefill_numbers(
+            &stepped,
+            PrefillPricingConfig::default(),
+            PrefillFormLimits {
+                bid_min: Some(10.0),
+                bid_max: Some(100.0),
+                bid_step: Some(5.0),
+                days_min: Some(1),
+                days_max: Some(90),
+                days_step: Some(2),
+                body_max_length: Some(5000),
+            },
+        );
+        assert_eq!(step_out.bid_usd, Some(50));
+        assert_eq!(step_out.delivery_days, Some(7));
+    }
+
+    #[test]
+    fn prefill_form_limits_serde_baselines_and_merge() {
+        let limits = PrefillFormLimits {
+            bid_min: Some(25.0),
+            bid_max: Some(500.0),
+            bid_step: Some(5.0),
+            days_min: Some(1),
+            days_max: Some(90),
+            days_step: Some(1),
+            body_max_length: Some(5000),
+        };
+        let json = serde_json::to_string(&limits).unwrap();
+        let decoded: PrefillFormLimits = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, limits);
+
+        // Sparse JSON omits None fields and deserializes cleanly.
+        let sparse: PrefillFormLimits = serde_json::from_str(r#"{"bid_min":25}"#).unwrap();
+        assert_eq!(sparse.bid_min, Some(25.0));
+        assert_eq!(sparse.body_max_length, None);
+
+        // Baselines reflect verified live platform limits.
+        let m_base = PrefillFormLimits::baseline_for_platform(Platform::Mostaql);
+        assert_eq!(m_base.bid_min, Some(25.0));
+        assert_eq!(m_base.days_min, Some(1));
+        let n_base = PrefillFormLimits::baseline_for_platform(Platform::Nafezly);
+        assert_eq!(n_base.days_min, Some(1));
+        assert_eq!(n_base.days_max, Some(90));
+        assert_eq!(n_base.body_max_length, Some(5000));
+        let k_base = PrefillFormLimits::baseline_for_platform(Platform::Kafiil);
+        assert_eq!(k_base.days_step, Some(1));
+
+        // merge_over prioritizes primary non-None fields over fallback.
+        let merged = PrefillFormLimits {
+            bid_min: Some(10.0),
+            bid_max: Some(100.0),
+            ..Default::default()
+        }
+        .merge_over(n_base);
+        assert_eq!(merged.bid_min, Some(10.0));
+        assert_eq!(merged.bid_max, Some(100.0));
+        assert_eq!(merged.days_max, Some(90));
+        assert_eq!(merged.body_max_length, Some(5000));
+    }
+
+    #[test]
+    fn parse_prefill_page_precheck_detects_live_forms_recurring_and_already_bid() {
+        // 1. Live Mostaql fixed project bid form.
+        let mostaql_fixed = r#"
+        <html><body>
+          <form id="project__bid" action="https://mostaql.com/bid">
+            <input type="tel" id="bid__cost" name="cost" min="25" data-min="25" />
+            <input type="tel" id="bid__period" name="period" min="1" data-min="1" />
+            <textarea id="bid__details" name="details"></textarea>
+          </form>
+        </body></html>"#;
+        let pre = parse_prefill_page_precheck(Platform::Mostaql, mostaql_fixed);
+        assert!(!pre.already_bid);
+        assert!(!pre.login_required);
+        assert!(!pre.recurring_form);
+        assert_eq!(pre.form_limits.bid_min, Some(25.0));
+        assert_eq!(pre.form_limits.days_min, Some(1));
+
+        // 2. Live Mostaql recurring project bid form (readonly text #bid__period without name).
+        let mostaql_recurring = r#"
+        <html><body>
+          <div id="project-meta-panel"><span>عقد متجدد</span><span>يتجدد كل شهر</span></div>
+          <form id="project__bid" action="https://mostaql.com/bid">
+            <input type="tel" id="bid__cost" name="cost" min="25" data-min="25" />
+            <label for="bid__period">يتجدد تلقائيا كل</label>
+            <input type="text" id="bid__period" value="شهر" readonly="" />
+            <textarea id="bid__details" name="details"></textarea>
+          </form>
+        </body></html>"#;
+        let rec = parse_prefill_page_precheck(Platform::Mostaql, mostaql_recurring);
+        assert!(!rec.already_bid);
+        assert!(rec.recurring_form);
+        assert_eq!(rec.form_limits.bid_min, Some(25.0));
+        assert_eq!(rec.form_limits.days_min, None);
+
+        // 3. Mostaql already_bid page.
+        let mostaql_already = r#"
+        <html><body>
+          <div id="my-bid">لقد قدمت عرضاً على هذا المشروع</div>
+        </body></html>"#;
+        let ab = parse_prefill_page_precheck(Platform::Mostaql, mostaql_already);
+        assert!(ab.already_bid);
+        assert!(!ab.login_required);
+
+        // 4. Live Nafezly bid form (dynamic cost min/max + 5000 maxlength).
+        let nafezly_html = r#"
+        <html><body>
+          <form id="offer-form" action="https://nafezly.com/offer/create">
+            <input type="number" id="period" name="period" min="1" max="90" />
+            <input type="number" id="cost" name="cost" min="10" max="100" />
+            <textarea id="offer_description" name="offer_description" maxlength="5000"></textarea>
+          </form>
+        </body></html>"#;
+        let naf = parse_prefill_page_precheck(Platform::Nafezly, nafezly_html);
+        assert!(!naf.already_bid);
+        assert_eq!(naf.form_limits.bid_min, Some(10.0));
+        assert_eq!(naf.form_limits.bid_max, Some(100.0));
+        assert_eq!(naf.form_limits.days_min, Some(1));
+        assert_eq!(naf.form_limits.days_max, Some(90));
+        assert_eq!(naf.form_limits.body_max_length, Some(5000));
+
+        // 5. Live Kafiil bid form (price min + select duration options).
+        let kafiil_html = r#"
+        <html><body>
+          <form action="https://kafiil.com/projectBid">
+            <select name="duration">
+              <option value="" disabled>مدة التسليم</option>
+              <option value="1">يوم</option>
+              <option value="2">يومين</option>
+              <option value="3">3 أيام</option>
+            </select>
+            <input type="number" name="price" min="25" />
+            <textarea name="description"></textarea>
+          </form>
+        </body></html>"#;
+        let kaf = parse_prefill_page_precheck(Platform::Kafiil, kafiil_html);
+        assert_eq!(kaf.form_limits.bid_min, Some(25.0));
+        assert_eq!(kaf.form_limits.days_min, Some(1));
+        assert_eq!(kaf.form_limits.days_max, Some(3));
+        assert_eq!(kaf.form_limits.days_step, Some(1));
+
+        // 6. Login page detected cleanly.
+        let login_html = r#"<html><body><a href="/login">تسجيل دخول</a></body></html>"#;
+        let log = parse_prefill_page_precheck(Platform::Nafezly, login_html);
+        assert!(log.login_required);
+        assert!(!log.already_bid);
     }
 }
