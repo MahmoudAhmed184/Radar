@@ -142,6 +142,33 @@ pub fn build_job_summary_notification(
         .expires_after(JOB_NOTIFICATION_EXPIRE_AFTER)
 }
 
+/// Builds the OS notification payload for a high-signal tracked-project event (#18, #81).
+/// Returns `None` when `event.is_high_signal` is `false`.
+pub fn build_tracked_event_notification(
+    event: &TrackedEvent,
+    title: &str,
+    sound_enabled: bool,
+) -> Option<Notification> {
+    if !event.is_high_signal {
+        return None;
+    }
+    // Stable key per tracked project lets `rune-notify` replace older popups via `replaces_id`.
+    let key = format!("tracked-{}", event.composite_key());
+    let heading = if title.trim().is_empty() {
+        format!("Tracked update: {}", event.external_id)
+    } else {
+        format!("Tracked update: {}", title.trim())
+    };
+    Some(
+        Notification::new(&key, heading)
+            .body(event.summary_line())
+            .info("job_key", event.composite_key())
+            .info("view", "tracked")
+            .urgency(Urgency::Normal)
+            .sound(sound_enabled),
+    )
+}
+
 /// Builds the OS notification payload for a scraper health warning honoring sound preference (#94).
 pub fn build_health_warning_notification(
     warning: &HealthWarning,
@@ -428,23 +455,11 @@ impl NotificationTraySink for RuneNotificationTraySink {
     }
 
     fn notify_tracked_event(&self, event: &TrackedEvent, title: &str) -> Result<(), String> {
-        if !event.is_high_signal {
-            return Ok(());
-        }
-        // Stable key per tracked project lets `rune-notify` replace older popups via `replaces_id`.
-        let key = format!("tracked-{}", event.composite_key());
-        let heading = if title.trim().is_empty() {
-            format!("Tracked update: {}", event.external_id)
-        } else {
-            format!("Tracked update: {}", title.trim())
-        };
         let sound_enabled = self.notification_preferences().sound_enabled;
-        let note = Notification::new(&key, heading)
-            .body(event.summary_line())
-            .info("job_key", event.composite_key())
-            .info("view", "tracked")
-            .urgency(Urgency::Normal)
-            .sound(sound_enabled);
+        let Some(note) = build_tracked_event_notification(event, title, sound_enabled) else {
+            return Ok(());
+        };
+        let key = format!("tracked-{}", event.composite_key());
         post_notification("tracked", &key, &note)
     }
 
