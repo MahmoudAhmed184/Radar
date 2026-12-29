@@ -2,7 +2,7 @@ use crate::model::{ClientMetrics, JobDetailData, ListingStub, MetricValue, Platf
 use crate::platforms::{
     PlatformParser, apply_parsed_budget, element_text, has_extracted_profile_signals,
     init_profile_metrics, parse_datetime_opt, parse_joined_with_relative, parse_last_seen,
-    push_unique_skill, resolve_platform_url, selector,
+    push_unique_skill, resolve_platform_url, resolve_platform_url_parsed, rss, selector,
 };
 use crate::scoring::ClientProfileParser;
 use crate::text::{
@@ -21,6 +21,8 @@ static BASE_URL: LazyLock<Url> =
     LazyLock::new(|| Url::parse("https://nafezly.com").expect("valid nafezly base url"));
 static PROJECT_ID_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"/project/(\d+)").expect("valid nafezly id regex"));
+static RSS_PROJECT_PATH_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^/project/(\d+)(?:[/-]|$)").expect("valid nafezly rss path re"));
 static JSON_LD_INDUSTRY_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#""industry"\s*:\s*"([^"]+)""#).expect("valid industry regex"));
 static JSON_LD_DATE_POSTED_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -55,6 +57,19 @@ static CLIENT_LINK_SEL: LazyLock<Selector> =
 static CLIENT_ID_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"/u/([^/?#]+)").expect("valid nafezly client id regex"));
 
+fn canonicalize_nafezly_rss_link(raw_link: &str) -> Option<(String, String)> {
+    let mut url = resolve_platform_url_parsed(&BASE_URL, "nafezly.com", Some(raw_link))?;
+    let path = url.path();
+    if path.contains("/create") {
+        return None;
+    }
+    let caps = RSS_PROJECT_PATH_RE.captures(path)?;
+    let external_id = caps[1].to_string();
+    url.set_query(None);
+    url.set_fragment(None);
+    Some((external_id, url.into()))
+}
+
 pub struct NafezlyParser;
 
 impl PlatformParser for NafezlyParser {
@@ -64,6 +79,10 @@ impl PlatformParser for NafezlyParser {
 
     fn listing_url(&self) -> &'static str {
         Platform::Nafezly.listing_url()
+    }
+
+    fn parse_rss(&self, xml: &str) -> Result<Vec<ListingStub>, String> {
+        rss::parse_rss_items(Platform::Nafezly, xml, canonicalize_nafezly_rss_link)
     }
 
     fn parse_listing(&self, html: &str) -> Vec<ListingStub> {

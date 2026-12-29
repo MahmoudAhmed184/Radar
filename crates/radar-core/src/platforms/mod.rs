@@ -2,6 +2,7 @@ pub mod kafiil;
 pub mod khamsat;
 pub mod mostaql;
 pub mod nafezly;
+pub mod rss;
 
 use crate::model::{ClientMetrics, JobDetailData, ListingStub, Platform, host_matches_domain};
 use crate::scoring::{ClientProfileParser, lazy_client_profile_url};
@@ -23,6 +24,17 @@ use url::Url;
 pub trait PlatformParser: Send + Sync {
     fn platform(&self) -> Platform;
     fn listing_url(&self) -> &'static str;
+    /// Returns the public RSS 2.0 feed URL when supported by this platform (#82).
+    fn rss_url(&self) -> Option<&'static str> {
+        self.platform().rss_url()
+    }
+    /// Parses a public RSS 2.0 XML listing feed into deduplicated `ListingStub` records (#82).
+    fn parse_rss(&self, _xml: &str) -> Result<Vec<ListingStub>, String> {
+        Err(format!(
+            "{} does not support RSS listing discovery",
+            self.platform().display_name()
+        ))
+    }
     /// Returns the paginated listing URL for `page` (`1`-indexed) when the platform supports
     /// bounded paginated catch-up (#80). Returns `None` otherwise.
     fn paginated_listing_url(&self, _page: u32) -> Option<String> {

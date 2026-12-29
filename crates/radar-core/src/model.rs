@@ -1,6 +1,7 @@
 use crate::text::{parse_budget_details, parse_duration_days, parse_relative_datetime};
 use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fmt;
 use std::str::FromStr;
 
@@ -525,6 +526,20 @@ impl Platform {
             Platform::Nafezly => "https://nafezly.com/projects",
             Platform::Kafiil => "https://kafiil.com/projects",
         }
+    }
+
+    /// Returns the public RSS 2.0 listing feed URL when supported by this marketplace (#82).
+    pub fn rss_url(self) -> Option<&'static str> {
+        match self {
+            Platform::Mostaql => Some("https://mostaql.com/rss"),
+            Platform::Nafezly => Some("https://nafezly.com/feed"),
+            Platform::Khamsat | Platform::Kafiil => None,
+        }
+    }
+
+    /// Whether this marketplace exposes a supported public RSS listing feed (#82).
+    pub fn supports_rss(self) -> bool {
+        self.rss_url().is_some()
     }
 
     pub fn host(self) -> &'static str {
@@ -1778,6 +1793,97 @@ impl Default for QuietHoursConfig {
     }
 }
 
+/// Per-platform Stage 1 listing discovery source mode (#82).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ListingSourceMode {
+    /// Poll HTML listing pages only (default).
+    #[default]
+    HtmlOnly,
+    /// Poll HTML listing pages and switch to RSS after repeated anti-bot blocks, returning to
+    /// HTML once healthy.
+    RssFallback,
+    /// Poll public RSS feed first and rely on Stage 2 detail fetch for budgets, offers, skills,
+    /// and client metrics.
+    RssPrimary,
+}
+
+impl ListingSourceMode {
+    pub const ALL: [ListingSourceMode; 3] = [
+        ListingSourceMode::HtmlOnly,
+        ListingSourceMode::RssFallback,
+        ListingSourceMode::RssPrimary,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ListingSourceMode::HtmlOnly => "html_only",
+            ListingSourceMode::RssFallback => "rss_fallback",
+            ListingSourceMode::RssPrimary => "rss_primary",
+        }
+    }
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            ListingSourceMode::HtmlOnly => "HTML only",
+            ListingSourceMode::RssFallback => "RSS fallback",
+            ListingSourceMode::RssPrimary => "RSS primary",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            ListingSourceMode::HtmlOnly => "HTML",
+            ListingSourceMode::RssFallback => "Fallback",
+            ListingSourceMode::RssPrimary => "RSS",
+        }
+    }
+
+    pub fn index(self) -> usize {
+        match self {
+            ListingSourceMode::HtmlOnly => 0,
+            ListingSourceMode::RssFallback => 1,
+            ListingSourceMode::RssPrimary => 2,
+        }
+    }
+
+    pub fn from_index(idx: usize) -> Self {
+        match idx {
+            1 => ListingSourceMode::RssFallback,
+            2 => ListingSourceMode::RssPrimary,
+            _ => ListingSourceMode::HtmlOnly,
+        }
+    }
+
+    /// Clamps unsupported platforms to `HtmlOnly`.
+    pub fn normalized_for(self, platform: Platform) -> Self {
+        if platform.supports_rss() {
+            self
+        } else {
+            ListingSourceMode::HtmlOnly
+        }
+    }
+}
+
+impl fmt::Display for ListingSourceMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for ListingSourceMode {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "html_only" => Ok(ListingSourceMode::HtmlOnly),
+            "rss_fallback" => Ok(ListingSourceMode::RssFallback),
+            "rss_primary" => Ok(ListingSourceMode::RssPrimary),
+            other => Err(format!("unknown listing source mode: {other}")),
+        }
+    }
+}
+
 /// Remote server scraping configuration persisted in server SQLite.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ServerConfig {
@@ -1789,6 +1895,8 @@ pub struct ServerConfig {
     pub tracked_event_retention_days: u32,
     #[serde(default)]
     pub tuning: crate::tuning::ServerTuning,
+    #[serde(default)]
+    pub listing_sources: BTreeMap<Platform, ListingSourceMode>,
 }
 
 impl Default for ServerConfig {
@@ -1800,6 +1908,7 @@ impl Default for ServerConfig {
             enabled_platforms: Platform::ALL.to_vec(),
             tracked_event_retention_days: DEFAULT_TRACKED_EVENT_RETENTION_DAYS,
             tuning: crate::tuning::ServerTuning::default(),
+            listing_sources: BTreeMap::new(),
         }
     }
 }
@@ -1807,6 +1916,25 @@ impl Default for ServerConfig {
 impl ServerConfig {
     pub fn is_platform_enabled(&self, platform: Platform) -> bool {
         self.enabled_platforms.contains(&platform)
+    }
+
+    pub fn listing_source_for(&self, platform: Platform) -> ListingSourceMode {
+        if !platform.supports_rss() {
+            return ListingSourceMode::HtmlOnly;
+        }
+        self.listing_sources
+            .get(&platform)
+            .copied()
+            .unwrap_or(ListingSourceMode::HtmlOnly)
+    }
+
+    pub fn set_listing_source(&mut self, platform: Platform, mode: ListingSourceMode) {
+        let normalized = mode.normalized_for(platform);
+        if normalized == ListingSourceMode::HtmlOnly {
+            self.listing_sources.remove(&platform);
+        } else {
+            self.listing_sources.insert(platform, normalized);
+        }
     }
 }
 
@@ -1914,6 +2042,12 @@ pub struct PlatformHealth {
     pub backoff_until: Option<DateTime<Utc>>,
     pub last_etag: Option<String>,
     pub last_modified: Option<String>,
+    #[serde(default)]
+    pub last_rss_etag: Option<String>,
+    #[serde(default)]
+    pub last_rss_modified: Option<String>,
+    #[serde(default)]
+    pub rss_fallback_active: bool,
     pub last_error: Option<String>,
     pub total_inserted: u64,
     #[serde(default)]
@@ -1936,6 +2070,9 @@ impl PlatformHealth {
             backoff_until: None,
             last_etag: None,
             last_modified: None,
+            last_rss_etag: None,
+            last_rss_modified: None,
+            rss_fallback_active: false,
             last_error: None,
             total_inserted: 0,
             coverage_warning: None,
@@ -2044,6 +2181,12 @@ pub struct ScheduleUpdateRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlatformToggleRequest {
     pub enabled: bool,
+}
+
+/// Request payload for `PUT /config/platforms/{platform}/source` (#82).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListingSourceUpdateRequest {
+    pub listing_source_mode: ListingSourceMode,
 }
 
 /// Request payload for `PUT /config/retention` (#95).

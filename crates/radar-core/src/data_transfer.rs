@@ -5,7 +5,8 @@ use crate::model::{
     AnalyticsTimeRange, AnalyticsTimezone, BackupCadence, DEFAULT_BACKUP_RETENTION_COUNT,
     DEFAULT_CLEANUP_CUTOFF_DAYS, DEFAULT_NOTIFICATION_BATCH_THRESHOLD,
     DEFAULT_TRACKED_EVENT_RETENTION_DAYS, DEFAULT_UI_ZOOM, FilterProfile, HistoryAutoPruneSchedule,
-    MonitoringMode, NotificationClickAction, Platform, QuietHoursConfig, ThemeMode, UpdateChannel,
+    ListingSourceMode, MonitoringMode, NotificationClickAction, Platform, QuietHoursConfig,
+    ThemeMode, UpdateChannel,
 };
 use crate::persona::FreelancerPersona;
 use crate::proposal::{
@@ -99,13 +100,15 @@ pub const MAX_SETTINGS_IMPORT_BYTES: usize = 1024 * 1024;
 /// Preset cutoff windows (in days, evaluated against `scraped_at`) for safe history cleanup (#28).
 pub const HISTORY_CLEANUP_PRESETS: [u32; 4] = [30, 60, 90, 180];
 
-/// Per-platform desktop preferences included in `SettingsExport` (#11, #26, #28).
+/// Per-platform desktop preferences included in `SettingsExport` (#11, #26, #28, #82).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlatformPreferenceExport {
     pub platform: Platform,
     pub enabled: bool,
     #[serde(default)]
     pub alerts_muted: bool,
+    #[serde(default)]
+    pub listing_source_mode: ListingSourceMode,
 }
 
 /// Versioned desktop settings JSON payload (#28).

@@ -1,6 +1,6 @@
 # Fixtures and live probe results
 
-This directory stores 43 offline fixtures used by `radar-core`, `radar-server`, and `radar-desktop` tests.
+This directory stores 45 offline fixtures used by `radar-core`, `radar-server`, and `radar-desktop` tests.
 
 Regenerate the file list and count:
 
@@ -58,7 +58,14 @@ Each signed-in marketplace account was inspected on Dec 29, 2026 for `#90` to ve
 | **Kafiil** | `https://kafiil.com/` & `/project/my-bids` | `200` | Both expose signed-in handle in `a.link[href*="/u/"]` (`الملف الشخصي`) and `.user-info-column .name a.black-anchor[href*="/u/"]` (no `"/"` allowlist widening needed for Kafiil) |
 | **Kafiil** | `https://kafiil.com/u/<you>` & `/portfolios` | `200` | Exposes specialty (`.dashboard-sidebar-tag .theme-color`), title (`.user-info-column p.info-content`), full bio (`.col-12.col-lg-9 .block .desc-font`, avoiding truncated sidebar summary), skills (`.hashtags a.hashtag`), and portfolio cards (`.transformer-area .service-slider-box a.desc`) |
 
-## Fixture inventory (43 files)
+## Public RSS feed probe results (Dec 29, 2026)
+
+| Platform | Endpoint | Live `wreq` / browser result | Format & findings |
+| --- | --- | --- | --- |
+| **Mostaql** | `https://mostaql.com/rss` | `wreq` `HTTP 200` (`nginx`, 18,278 bytes, 20 items); browser `HTTP 200` (`text/xml; charset=utf-8`, 17,769 bytes, 20 items); plain `curl` got `403` from `awselb/2.0` | `<link>` uses `https://mostaql.com/go/<id>` (redirects `200` to `/project/<id>-...`, identical destination to `/project/<id>`). Descriptions are plain text and truncated with `...` on long projects. RFC 2822 `pubDate`. |
+| **Nafezly** | `https://nafezly.com/feed` | `wreq` `HTTP 200` (`cloudflare`, 32,395 bytes, 20 items); plain HTTP `200` (`text/xml; charset=UTF-8`, 31,069 bytes, 20 items) | Leading blank line before `<?xml ...?>` declaration. `<link>` uses `https://nafezly.com/project/<id>-<percent-encoded-slug>`. Descriptions contain full plain-text project details. RFC 2822 `pubDate`. |
+
+## Fixture inventory (45 files)
 
 All HTML fixtures are sanitized to contain no `<script>` tags (enforced by CI).
 
@@ -66,9 +73,10 @@ All HTML fixtures are sanitized to contain no `<script>` tags (enforced by CI).
 
 - `bridge/messages.json`: sample `protocol_version: 1` loopback WebSocket bridge envelopes verified by `crates/radar-core/tests/bridge_contract_tests.rs`.
 
-### Mostaql (12 files)
+### Mostaql (13 files)
 
 - `mostaql/list.html`: modern project listing rows (`tr.project-row`), derived from `MahmoudAhmed184/Rasid`.
+- `mostaql/rss.xml`: sanitized RSS 2.0 feed captured from `https://mostaql.com/rss` on 2026-12-29 (5 items: `/go/<id>` links, truncated and full descriptions, RFC 2822 `pubDate`).
 - `mostaql/detail.html`: project detail metadata (`.meta-row`), derived from `MahmoudAhmed184/Rasid`.
 - `mostaql/detail_client_card.html`: project detail page with client metrics card used by `scoring_tests.rs` and `scoring_e2e_and_ui_tests.rs`.
 - `mostaql/detail_recurring.html`: sanitized recurring contract detail page captured on 2026-12-25.
@@ -92,9 +100,10 @@ All HTML fixtures are sanitized to contain no `<script>` tags (enforced by CI).
 - `khamsat/notifications.html`: sanitized authenticated notifications list (`/notifications`) captured on 2026-12-29.
 - `khamsat_request_proposals.html`: sample user request proposals page used by `ui_applications_tests.rs`.
 
-### Nafezly (10 files)
+### Nafezly (11 files)
 
 - `nafezly/list.html`: project listing, derived from `MahmoudAhmed184/Rasid`.
+- `nafezly/feed.xml`: sanitized RSS 2.0 feed captured from `https://nafezly.com/feed` on 2026-12-29 (5 items: leading blank line before XML declaration, `/project/<id>-...` links, full descriptions, RFC 2822 `pubDate`).
 - `nafezly/detail.html`: project detail page, derived from `MahmoudAhmed184/Rasid`.
 - `nafezly/detail_forbidden_403.html`: sanitized private/removed HTTP `403` error page captured from `https://nafezly.com/project/60700` (identical heading verified on `/project/100`) on 2026-12-29.
 - `nafezly/profile.html`: sanitized user profile page (`/u/<id>`) captured on 2026-12-29.

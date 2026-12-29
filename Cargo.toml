@@ -31,6 +31,7 @@ wreq = { version = "0.16.5", features = ["cookies", "gzip", "brotli", "deflate",
 # `emulation-compression` is an empty feature in `wreq-util 0.2.1`.
 wreq-util = { version = "0.2.1", features = ["emulation"] }
 scraper = "0.29.0"
+roxmltree = "0.21.3"
 
 # Storage (`cache` required for `Connection::prepare_cached`, drops wasm-only default feature).
 rusqlite = { version = "0.44.0", default-features = false, features = ["bundled", "cache"] }

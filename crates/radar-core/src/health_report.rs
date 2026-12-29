@@ -40,8 +40,8 @@ impl From<&CoverageWarning> for SanitizedCoverageWarning {
 }
 
 /// Allowlisted per-platform telemetry for local diagnostics export (#27).
-/// Intentionally omits `last_etag`, `last_modified`, `last_listing_ids`, raw error bodies,
-/// URLs, tokens, paths, and any job content.
+/// Intentionally omits `last_etag`, `last_modified`, `last_rss_etag`, `last_rss_modified`,
+/// `last_listing_ids`, raw error bodies, URLs, tokens, paths, and any job content.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SanitizedPlatformHealth {
     pub platform: Platform,
@@ -291,6 +291,8 @@ mod tests {
             h.last_error = Some(raw.to_string());
             h.last_etag = Some("\"secret-etag-value\"".to_string());
             h.last_modified = Some("Mon, 01 Jan 2026 00:00:00 GMT".to_string());
+            h.last_rss_etag = Some("\"secret-rss-etag-value\"".to_string());
+            h.last_rss_modified = Some("Tue, 02 Jan 2026 00:00:00 GMT".to_string());
             h.last_listing_ids = vec!["123456".to_string()];
 
             let json =
@@ -325,8 +327,11 @@ mod tests {
                 "C:\\\\Users\\\\mahmoud",
                 "eyJhbGciOiJIUzI1NiJ9",
                 "secret-etag-value",
+                "secret-rss-etag-value",
                 "last_etag",
                 "last_modified",
+                "last_rss_etag",
+                "last_rss_modified",
                 "last_listing_ids",
             ] {
                 assert!(

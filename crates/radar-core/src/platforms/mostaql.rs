@@ -2,7 +2,7 @@ use crate::model::{ClientMetrics, JobDetailData, ListingStub, MetricValue, Platf
 use crate::platforms::{
     PlatformParser, apply_parsed_budget, element_text, has_extracted_profile_signals,
     init_profile_metrics, parse_datetime_opt, parse_joined_with_relative, parse_last_seen,
-    push_unique_skill, resolve_platform_url, selector,
+    push_unique_skill, resolve_platform_url, resolve_platform_url_parsed, rss, selector,
 };
 use crate::scoring::ClientProfileParser;
 use crate::text::{
@@ -21,6 +21,11 @@ static BASE_URL: LazyLock<Url> =
     LazyLock::new(|| Url::parse("https://mostaql.com").expect("valid mostaql base url"));
 static PROJECT_ID_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"/projects?/(\d+)").expect("valid mostaql id regex"));
+static RSS_GO_PATH_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^/go/(\d+)/?$").expect("valid mostaql rss go regex"));
+static RSS_PROJECT_PATH_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^/projects?/(\d+)(?:[/-]|$)").expect("valid mostaql rss path re")
+});
 static ROW_SEL: LazyLock<Selector> = LazyLock::new(|| {
     selector("tr.project-row, div.project-row, div.list-group-item, li.project-row")
 });
@@ -96,6 +101,10 @@ impl PlatformParser for MostaqlParser {
 
     fn listing_url(&self) -> &'static str {
         Platform::Mostaql.listing_url()
+    }
+
+    fn parse_rss(&self, xml: &str) -> Result<Vec<ListingStub>, String> {
+        rss::parse_rss_items(Platform::Mostaql, xml, canonicalize_mostaql_rss_link)
     }
 
     fn parse_listing(&self, html: &str) -> Vec<ListingStub> {
@@ -406,6 +415,26 @@ impl PlatformParser for MostaqlParser {
 
         detail
     }
+}
+
+fn canonicalize_mostaql_rss_link(raw_link: &str) -> Option<(String, String)> {
+    let mut url = resolve_platform_url_parsed(&BASE_URL, "mostaql.com", Some(raw_link))?;
+    let path = url.path();
+    if path.contains("/create") {
+        return None;
+    }
+    if let Some(caps) = RSS_GO_PATH_RE.captures(path) {
+        let external_id = caps[1].to_string();
+        return Some((
+            external_id.clone(),
+            format!("https://mostaql.com/project/{external_id}"),
+        ));
+    }
+    let caps = RSS_PROJECT_PATH_RE.captures(path)?;
+    let external_id = caps[1].to_string();
+    url.set_query(None);
+    url.set_fragment(None);
+    Some((external_id, url.into()))
 }
 
 fn parse_row(row: ElementRef<'_>, seen: &mut HashSet<String>) -> Option<ListingStub> {
