@@ -502,6 +502,9 @@ fn appearance_pane(s: &AppState, k: &Kit) -> El {
                 ),
             ],
         ))
+        .child(crate::ui::settings_advanced::appearance_advanced_section(
+            s, k,
+        ))
 }
 
 fn inbox_pane(s: &AppState, k: &Kit) -> El {
@@ -1021,7 +1024,9 @@ fn server_pane(s: &AppState, k: &Kit) -> El {
             stack = stack.child(local_mode_section(s, k).key("local-mode-section"));
         }
     }
-    stack.child(updates_section(s, k).key("updates-section"))
+    stack
+        .child(crate::ui::settings_advanced::server_advanced_section(s, k))
+        .child(updates_section(s, k).key("updates-section"))
 }
 
 fn updates_section(s: &AppState, k: &Kit) -> El {
@@ -1526,16 +1531,20 @@ fn local_mode_section(s: &AppState, k: &Kit) -> El {
                 .key("local-window-save"),
         );
 
+    let local_mode_desc = if s.local_paused {
+        "Paused — no local marketplace requests will run".to_string()
+    } else {
+        format!(
+            "Polling directly from this computer ({}–{}s jittered)",
+            s.tuning.server.discovery_poll_min_secs, s.tuning.server.discovery_poll_max_secs
+        )
+    };
     group_card(
         k,
         vec![
             setting_row(
                 "Local scraping",
-                Some(if s.local_paused {
-                    "Paused — no local marketplace requests will run"
-                } else {
-                    "Polling directly from this computer (30–45s jittered)"
-                }),
+                Some(&local_mode_desc),
                 Button::new(if s.local_paused {
                     "Resume local"
                 } else {
@@ -2255,6 +2264,7 @@ fn sources_pane(s: &AppState, k: &Kit, now_ms: i64) -> El {
         .gap(12.0)
         .child(section_header("Platforms", Some(copy_report_btn), k))
         .child(group_card(k, rows))
+        .child(crate::ui::settings_advanced::sources_advanced_section(s, k))
 }
 
 fn maintenance_pane(s: &AppState, k: &Kit) -> El {

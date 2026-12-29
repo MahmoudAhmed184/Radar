@@ -5,7 +5,7 @@ use radar_core::{
     ApplyAuditEntry, ApplyDecisionKind, ApplyDecisionRecord, ApplyPolicy, ClientMetrics,
     DraftStatus, ExecutionMode, FreelancerProfile, GeminiLlmClient, LinterFlag, PREFILL_TTL_SECS,
     Platform, PrefillRequest, ProposalDraft, ScoreTier, compute_prefill_numbers,
-    compute_weighted_score, generate_uuid_v4, lint_proposal_draft, score_job_static,
+    compute_weighted_score, generate_uuid_v4, lint_proposal_draft_with_min_chars, score_job_static,
     truncate_utc_secs,
 };
 use radar_storage::DraftSaveOutcome;
@@ -744,7 +744,8 @@ impl AppState {
             return;
         };
         let new_text = self.draft_editor_body.text.clone();
-        let flags: Vec<String> = lint_proposal_draft(&new_text)
+        let linter_min = self.tuning.proposal_linter_min_chars as usize;
+        let flags: Vec<String> = lint_proposal_draft_with_min_chars(&new_text, linter_min)
             .into_iter()
             .map(|f| f.as_str().to_string())
             .collect();
@@ -815,10 +816,12 @@ impl AppState {
                 "I reviewed \"{}\" carefully and can deliver a clean, well-tested implementation matching your requirements and timeline.",
                 job.job.title
             );
-            let flags: Vec<String> = lint_proposal_draft(&regenerated_body)
-                .into_iter()
-                .map(|f| f.as_str().to_string())
-                .collect();
+            let linter_min = self.tuning.proposal_linter_min_chars as usize;
+            let flags: Vec<String> =
+                lint_proposal_draft_with_min_chars(&regenerated_body, linter_min)
+                    .into_iter()
+                    .map(|f| f.as_str().to_string())
+                    .collect();
             if let Some(d) = self.all_drafts.iter_mut().find(|d| d.id == draft_id) {
                 d.draft_text = regenerated_body.clone();
                 d.user_edited = false;

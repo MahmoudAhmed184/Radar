@@ -192,6 +192,9 @@ pub fn providers_pane(s: &AppState, k: &Kit) -> El {
         .gap(12.0)
         .child(section_header("Gemini API", None, k))
         .child(gemini_card)
+        .child(crate::ui::settings_advanced::providers_advanced_section(
+            s, k,
+        ))
 }
 
 /// Settings -> Bridge: shared loopback browser bridge, port, pairing, extension links,
@@ -391,6 +394,7 @@ pub fn bridge_pane(s: &AppState, k: &Kit) -> El {
         .gap(12.0)
         .child(section_header("Browser bridge", None, k))
         .child(bridge_card)
+        .child(crate::ui::settings_advanced::bridge_advanced_section(s, k))
 }
 
 /// Settings -> Drafting: independent per-feature mode + model configuration, style example
@@ -891,6 +895,9 @@ pub fn drafting_pane(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
                 .child(group_card(k, sp_rows)),
         )
         .child(crate::ui::settings_templates::personas_section(s, k))
+        .child(crate::ui::settings_advanced::drafting_advanced_section(
+            s, k,
+        ))
 }
 
 /// Settings -> Estimates: independent per-feature mode + model configuration (separate Decisions
@@ -1251,6 +1258,9 @@ pub fn applications_pane(s: &AppState, k: &Kit) -> El {
         .gap(12.0)
         .child(section_header("Proposal auto-sync", None, k))
         .child(auto_sync_card)
+        .child(crate::ui::settings_advanced::applications_advanced_section(
+            s, k,
+        ))
 }
 
 /// Settings -> Scoring: deterministic scoring policy, score bands and weights, screening,

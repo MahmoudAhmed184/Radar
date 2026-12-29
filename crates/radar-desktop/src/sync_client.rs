@@ -2,8 +2,8 @@ use futures_util::StreamExt;
 use radar_core::{
     DEFAULT_MOLI_PROCESS_TIMEOUT_SECS, DeleteTrackedRequest, JobsPage, Platform, PlatformHealth,
     PlatformToggleRequest, RetentionUpdateRequest, ScheduleUpdateRequest, ServerConfig,
-    ServerHealthSnapshot, ServerJob, TrackedCheckResponse, TrackedEventsResponse, TrackedJob,
-    TrackedListResponse, UpsertTrackedRequest, WreqTransport,
+    ServerHealthSnapshot, ServerJob, ServerTuning, TrackedCheckResponse, TrackedEventsResponse,
+    TrackedJob, TrackedListResponse, UpsertTrackedRequest, WreqTransport,
 };
 use std::io::Write;
 use std::path::Path;
@@ -123,6 +123,14 @@ impl ServerClient {
             tracked_event_retention_days: days,
         };
         send_json(self.client.put(&url).json(&body)).await
+    }
+
+    pub async fn update_tuning(
+        &self,
+        tuning: &ServerTuning,
+    ) -> Result<ServerConfig, SyncClientError> {
+        let url = format!("{}/config/tuning", self.base_url);
+        send_json(self.client.put(&url).json(&tuning.clamped())).await
     }
 
     pub async fn set_paused(&self, paused: bool) -> Result<ServerConfig, SyncClientError> {

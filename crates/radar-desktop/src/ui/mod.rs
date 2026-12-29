@@ -10,6 +10,7 @@ pub mod profile_detect;
 pub mod recovery;
 pub mod scoring_actions;
 pub mod settings;
+pub mod settings_advanced;
 pub mod settings_ai;
 pub mod settings_templates;
 pub mod state;

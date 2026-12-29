@@ -792,7 +792,7 @@ pub fn view(
         let active_badge = format!(
             "{}/{}",
             s.active_tracked_count(),
-            radar_core::TRACKED_ACTIVE_HARD_CAP
+            s.tuning.server.tracked_active_cap
         );
         let stopped_badge = s.stopped_tracked_count().to_string();
         list_top = list_top.child(

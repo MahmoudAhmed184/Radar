@@ -218,7 +218,11 @@ pub async fn sync_mostaql_proposals(
     let mut outcome = ProposalSyncOutcome::Full;
     let mut parse_warnings: Vec<String> = Vec::new();
 
-    for page_num in 1..=MOSTAQL_BIDS_MAX_PAGES {
+    let max_pages = store
+        .get_tuning()
+        .map(|t| t.mostaql_bids_max_pages)
+        .unwrap_or(MOSTAQL_BIDS_MAX_PAGES);
+    for page_num in 1..=max_pages {
         let req_id = format!("mostaql-bids-{ts}-p{page_num}");
         let url = format!("https://mostaql.com/dashboard/bids?page={page_num}");
         let body = match fetch_ok_body(port, &req_id, Platform::Mostaql, &url).await {
@@ -425,8 +429,12 @@ pub async fn sync_nafezly_proposals(
         }
     }
 
+    let max_pages = store
+        .get_tuning()
+        .map(|t| t.nafezly_offers_max_pages)
+        .unwrap_or(NAFEZLY_OFFERS_MAX_PAGES);
     'buckets: for (bucket, default_status) in buckets_to_fetch {
-        for page_num in 1..=NAFEZLY_OFFERS_MAX_PAGES {
+        for page_num in 1..=max_pages {
             let req_id = format!("nafezly-offers-{ts}-{bucket}-p{page_num}");
             let url = if page_num == 1 {
                 format!("https://nafezly.com/my/offers/{bucket}")
@@ -584,7 +592,11 @@ pub async fn sync_kafiil_proposals(
     let mut outcome = ProposalSyncOutcome::Full;
     let mut parse_warnings: Vec<String> = Vec::new();
 
-    for page_num in 1..=KAFIIL_BIDS_MAX_PAGES {
+    let max_pages = store
+        .get_tuning()
+        .map(|t| t.kafiil_bids_max_pages)
+        .unwrap_or(KAFIIL_BIDS_MAX_PAGES);
+    for page_num in 1..=max_pages {
         let req_id = format!("kafiil-bids-{ts}-p{page_num}");
         let url = if page_num == 1 {
             "https://kafiil.com/project/my-bids".to_string()
@@ -648,12 +660,13 @@ pub async fn sync_kafiil_proposals(
 fn collect_khamsat_candidate_urls(
     store: &DesktopStore,
     notification_urls: &[String],
+    max_candidates: usize,
 ) -> Vec<String> {
     let mut urls = Vec::new();
     let mut seen = HashSet::new();
     let mut push_url = |raw: &str| {
         let trimmed = raw.trim();
-        if urls.len() >= KHAMSAT_MAX_CANDIDATE_REQUESTS {
+        if urls.len() >= max_candidates {
             return;
         }
         if radar_core::is_allowed_auth_fetch(Platform::Khamsat, trimmed, "GET")
@@ -802,7 +815,11 @@ pub async fn sync_khamsat_proposals(
         }
     }
 
-    let candidates = collect_khamsat_candidate_urls(store, &notification_urls);
+    let max_candidates = store
+        .get_tuning()
+        .map(|t| t.khamsat_max_candidate_requests as usize)
+        .unwrap_or(KHAMSAT_MAX_CANDIDATE_REQUESTS);
+    let candidates = collect_khamsat_candidate_urls(store, &notification_urls, max_candidates);
     let mut collected = Vec::new();
     let mut outcome = ProposalSyncOutcome::Full;
 

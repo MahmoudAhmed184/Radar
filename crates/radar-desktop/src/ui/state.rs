@@ -45,13 +45,14 @@ use radar_core::{
     ProjectType, ProjectTypeFilter, PromptTemplate, ProposalDraft, ProposalOrigin, ProposalOutcome,
     ProposalRecord, ProposalStatus, ProposalSyncAuthStatus, ProposalSyncState, ProxyConfig,
     ProxyCredentials, ProxyMode, QuietHoursConfig, RestoreResult, ScoreTier, ScrapedJob,
-    ServerConfig, ServerHealthSnapshot, SettingsExport, SettingsImportMode, SettingsImportPreview,
-    SystemPrompt, ThemeMode, TrackedCheckResponse, TrackedEvent, TrackedJob, TrackedSnapshot,
-    TrackingState, UpdateChannel, check_tracking_manual_cooldown, clamp_moli_timeouts,
-    clamp_ui_zoom, dry_run_profile, evaluate_compiled_profiles, is_within_cairo_window,
-    normalize_moli_path, render_sanitized_health_report_json, strip_proxy_credentials,
-    validate_backup_retention_count, validate_cleanup_cutoff_days, validate_hhmm_pair,
-    validate_moli_timeouts, validate_notification_batch_threshold, validate_proxy_url,
+    ServerConfig, ServerHealthSnapshot, ServerTuning, SettingsExport, SettingsImportMode,
+    SettingsImportPreview, SystemPrompt, ThemeMode, TrackedCheckResponse, TrackedEvent, TrackedJob,
+    TrackedSnapshot, TrackingState, TuningSettings, UpdateChannel,
+    check_tracking_manual_cooldown_with_secs, clamp_moli_timeouts, clamp_ui_zoom, dry_run_profile,
+    evaluate_compiled_profiles, is_within_cairo_window, normalize_moli_path,
+    render_sanitized_health_report_json, strip_proxy_credentials, validate_backup_retention_count,
+    validate_cleanup_cutoff_days, validate_hhmm_pair, validate_moli_timeouts,
+    validate_notification_batch_threshold, validate_proxy_url,
     validate_tracked_event_retention_days, validate_ui_zoom, validate_update_server_url,
 };
 use radar_storage::{
@@ -505,7 +506,7 @@ impl SettingsTab {
                 "general launch login autostart startup minimized tray preferred browser custom executable path"
             }
             SettingsTab::Appearance => {
-                "appearance theme auto light dark system preference zoom ui zoom scale dpi presets custom"
+                "appearance theme auto light dark system preference zoom ui zoom scale dpi presets custom advanced note autosave debounce toast duration search result limit"
             }
             SettingsTab::Inbox => {
                 "inbox auto-read mark read selection deferred arrival banner buffer live incoming"
@@ -517,13 +518,13 @@ impl SettingsTab {
                 "notifications platform alerts mute mostaql khamsat nafezly kafiil desktop quiet hours silent window cairo test delivery tracked health warning coverage gap os popup sound tray badge unread dot batch threshold summary click action browser url low quality tier"
             }
             SettingsTab::Providers => {
-                "providers gemini api key system keyring custom base url test connection privacy confirmation"
+                "providers connections gemini api key system keyring custom base url test connection privacy confirmation reset advanced http timeout"
             }
             SettingsTab::Bridge => {
-                "bridge browser bridge websocket port 8788 pairing copy rotate token reset origin companion extension chrome web store firefox add-ons release zip auto-click generate close cold-launched tab"
+                "bridge connections browser bridge websocket port 8788 pairing copy rotate token reset origin companion extension chrome web store firefox add-ons release zip auto-click generate close cold-launched tab advanced prompt character cap"
             }
             SettingsTab::Drafting => {
-                "drafting proposal mode browser bridge gemini api target claude chatgpt model id thinking level temperature max output tokens include style examples past proposal examples count max style example characters prompt templates system prompts writing personas language tone experience portfolio restore defaults detect auto-detect connected accounts profile"
+                "drafting prompts proposal mode browser bridge gemini api target claude chatgpt model id thinking level temperature max output tokens include style examples past proposal examples count max style example characters prompt templates system prompts writing personas language tone experience portfolio restore defaults detect auto-detect connected accounts profile advanced linter minimum length"
             }
             SettingsTab::Estimates => {
                 "estimates offer estimation mode gemini decisions api gemini-decision-2 fallback chat model id thinking level temperature max output tokens browser bridge target claude chatgpt price position extra delivery days example bid preview"
@@ -535,13 +536,13 @@ impl SettingsTab {
                 "prefill templates static plain-text default template category detect auto-detect connected accounts profile"
             }
             SettingsTab::Applications => {
-                "applications proposal auto-sync toggle interval min post-prefill sync delay sec"
+                "applications connections proposal auto-sync toggle interval min post-prefill sync delay sec advanced mostaql bids max pages nafezly offers kafiil khamsat candidate requests"
             }
             SettingsTab::Sources => {
-                "sources marketplaces platforms mostaql khamsat nafezly kafiil enabled disabled health status copy health report"
+                "sources marketplaces platforms mostaql khamsat nafezly kafiil enabled disabled health status copy health report advanced tracked warning cap active cap poll interval slow poll inactivity days max age manual check cooldown"
             }
             SettingsTab::Server => {
-                "server monitoring mode remote radar local tailscale endpoint 12h cairo scrape window pause resume local residential ip scrapers updates update version channel release channel stable beta auto-check check for updates release notes restart download update server url"
+                "server monitoring mode remote radar local tailscale endpoint 12h cairo scrape window pause resume local residential ip scrapers updates update version channel release channel stable beta auto-check check for updates release notes restart download update server url advanced discovery poll interval coverage gap outage threshold min listings"
             }
             SettingsTab::Network => {
                 "network headless browser fallback moli binary path timeout readiness process outbound proxy http https pac socks5 socks direct system custom bypass"
@@ -985,7 +986,7 @@ pub struct AppState {
     pub recovery_complete_cb: Option<Arc<dyn Fn(DesktopStore, String) + Send + Sync>>,
     pub recovery_ui_wake: Option<Arc<dyn Fn() + Send + Sync>>,
     pub file_dialog: Arc<dyn FileDialogPort>,
-    storage_async_results: Arc<Mutex<Vec<StorageAsyncEvent>>>,
+    pub(crate) storage_async_results: Arc<Mutex<Vec<StorageAsyncEvent>>>,
 
     // Appearance & desktop basics (#95)
     pub ui_zoom: f32,
@@ -1000,6 +1001,17 @@ pub struct AppState {
     pub inbox_show_deferred_banner: bool,
     pub analytics_timezone: AnalyticsTimezone,
     pub(crate) analytics_range_loaded_from_store: bool,
+
+    // Collapsible Advanced tuning sections (#96)
+    pub tuning: TuningSettings,
+    pub tuning_inputs: crate::ui::settings_advanced::TuningInputs,
+    pub advanced_server_expanded: bool,
+    pub advanced_sources_expanded: bool,
+    pub advanced_providers_expanded: bool,
+    pub advanced_bridge_expanded: bool,
+    pub advanced_applications_expanded: bool,
+    pub advanced_drafting_expanded: bool,
+    pub advanced_appearance_expanded: bool,
 
     // In-app Rune self-updater (#107)
     pub updater: Option<crate::updater::DesktopUpdater>,
@@ -1106,6 +1118,11 @@ pub(crate) enum StorageAsyncEvent {
     RetentionUpdated {
         days: u32,
         server_result: Result<(), String>,
+    },
+    TuningUpdated {
+        label: &'static str,
+        clamped: bool,
+        server_result: Result<ServerTuning, String>,
     },
 }
 
@@ -1421,6 +1438,15 @@ impl AppState {
             inbox_show_deferred_banner: true,
             analytics_timezone: AnalyticsTimezone::UtcPlus2,
             analytics_range_loaded_from_store: false,
+            tuning: TuningSettings::default(),
+            tuning_inputs: crate::ui::settings_advanced::TuningInputs::default(),
+            advanced_server_expanded: false,
+            advanced_sources_expanded: false,
+            advanced_providers_expanded: false,
+            advanced_bridge_expanded: false,
+            advanced_applications_expanded: false,
+            advanced_drafting_expanded: false,
+            advanced_appearance_expanded: false,
             updater: None,
             update_channel: UpdateChannel::Stable,
             update_auto_check: DEFAULT_UPDATE_AUTO_CHECK,
@@ -2101,6 +2127,7 @@ impl AppState {
                 global_paused: false,
                 enabled_platforms: vec![Platform::Mostaql, Platform::Khamsat, Platform::Kafiil],
                 tracked_event_retention_days: DEFAULT_TRACKED_EVENT_RETENTION_DAYS,
+                tuning: ServerTuning::default(),
             },
             platforms: vec![
                 PlatformHealth {
@@ -2460,6 +2487,12 @@ impl AppState {
                 self.synced_update_server_url = sync.update_server_url.clone();
             }
             self.update_server_url = sync.update_server_url;
+            let loaded_tuning = sync.tuning.clamped();
+            if loaded_tuning != self.tuning && !self.tuning_inputs.any_server_input_focused() {
+                self.tuning = loaded_tuning;
+                self.tuning_inputs =
+                    crate::ui::settings_advanced::TuningInputs::from_tuning(&loaded_tuning);
+            }
         }
         if load_config {
             if let Ok(quiet) = engine.store.get_quiet_hours() {
@@ -2506,6 +2539,14 @@ impl AppState {
             (&self.connection_state, &self.server_health)
             && self.synced_schedule_url.as_deref() != Some(url.as_str())
         {
+            if !self.tuning_inputs.any_server_input_focused()
+                && snap.config.tuning != self.tuning.server
+            {
+                self.tuning.server = snap.config.tuning.clamped();
+                self.tuning_inputs
+                    .sync_server_discovery(&self.tuning.server);
+                self.tuning_inputs.sync_server_tracking(&self.tuning.server);
+            }
             if self.server_start_input.text == self.last_synced_server_start {
                 self.server_start_input = TextEdit::new(&snap.config.window_start_eet);
                 self.last_synced_server_start = snap.config.window_start_eet.clone();
@@ -3575,9 +3616,14 @@ impl AppState {
 
     pub fn tracked_cooldown_secs(&self, item: &DesktopJob, now_utc: DateTime<Utc>) -> Option<u64> {
         let t = self.tracked_for_job(item)?;
-        check_tracking_manual_cooldown(t.last_manual_check_at, None, now_utc)
-            .err()
-            .map(|cd| cd.retry_after_secs)
+        check_tracking_manual_cooldown_with_secs(
+            t.last_manual_check_at,
+            None,
+            now_utc,
+            self.tuning.server.tracked_manual_check_cooldown_secs,
+        )
+        .err()
+        .map(|cd| cd.retry_after_secs)
     }
 
     pub fn drain_tracked_async_results(&mut self) -> bool {
@@ -3603,7 +3649,7 @@ impl AppState {
                                 format!(
                                     "Warning: {}/{} active tracked jobs",
                                     self.active_tracked_count(),
-                                    radar_core::TRACKED_ACTIVE_HARD_CAP
+                                    self.tuning.server.tracked_active_cap
                                 ),
                                 None,
                             );
@@ -3684,7 +3730,12 @@ impl AppState {
                 .tracked_jobs
                 .get(&key)
                 .is_some_and(TrackedJob::is_active_watch);
-            match radar_core::check_track_cap(active, already) {
+            match radar_core::check_track_cap_with_limits(
+                active,
+                already,
+                self.tuning.server.tracked_warning_cap as usize,
+                self.tuning.server.tracked_active_cap as usize,
+            ) {
                 Ok(cap) => {
                     let snap = TrackedSnapshot::from_job(&job.job);
                     let (st, manual) = radar_core::initial_tracking_state(
@@ -3721,8 +3772,7 @@ impl AppState {
                         self.push_toast(
                             format!(
                                 "Warning: {}/{} active tracked jobs",
-                                cap.active_count_after,
-                                radar_core::TRACKED_ACTIVE_HARD_CAP
+                                cap.active_count_after, self.tuning.server.tracked_active_cap
                             ),
                             None,
                         );
@@ -4151,7 +4201,7 @@ impl AppState {
                 filter,
                 self.single_platform_filter(),
                 &self.search_query.text,
-                SEARCH_RESULT_LIMIT,
+                self.tuning.search_result_limit as usize,
             ) {
                 Ok(rows) => {
                     self.search_results = Some(
@@ -4469,12 +4519,16 @@ impl AppState {
         self.note_autosave_needs_arm = false;
     }
 
-    /// Updates `note_save_state` and arms the 600ms debounce timer when the user edits text (#35).
+    pub fn note_autosave_debounce_secs(&self) -> f64 {
+        self.tuning.note_autosave_debounce_secs()
+    }
+
+    /// Updates `note_save_state` and arms the configured debounce timer when the user edits text (#35).
     pub fn on_note_editor_changed(&mut self) {
         if self.is_note_dirty() {
             self.note_save_state = NoteSaveState::Unsaved;
             self.note_save_error = None;
-            self.note_autosave_due = Some(self.last_clock + NOTE_AUTOSAVE_DEBOUNCE_SECS);
+            self.note_autosave_due = Some(self.last_clock + self.note_autosave_debounce_secs());
             self.note_autosave_needs_arm = true;
         } else {
             self.note_save_state = NoteSaveState::Clean;
@@ -4484,13 +4538,13 @@ impl AppState {
         }
     }
 
-    /// Drives the `#30` 600ms debounced auto-save timers on Rune's poll clock (#35, #13).
+    /// Drives the `#30` debounced auto-save timers on Rune's poll clock (#35, #13).
     pub fn poll_note_autosave(&mut self, now: f64, tx: &mut Tx) -> bool {
         let mut dirty = false;
         if self.note_autosave_needs_arm {
             self.note_autosave_needs_arm = false;
             if self.is_note_dirty() {
-                let due = now + NOTE_AUTOSAVE_DEBOUNCE_SECS;
+                let due = now + self.note_autosave_debounce_secs();
                 self.note_autosave_due = Some(due);
                 tx.wake_at_key(NOTE_WAKE_KEY, due);
                 dirty = true;
@@ -4514,7 +4568,7 @@ impl AppState {
         if self.proposal_note_autosave_needs_arm {
             self.proposal_note_autosave_needs_arm = false;
             if self.is_proposal_note_dirty() {
-                let due = now + NOTE_AUTOSAVE_DEBOUNCE_SECS;
+                let due = now + self.note_autosave_debounce_secs();
                 self.proposal_note_autosave_due = Some(due);
                 tx.wake_at_key(PROPOSAL_NOTE_WAKE_KEY, due);
                 dirty = true;
@@ -5261,7 +5315,7 @@ impl AppState {
                     latest.undo_job_id.unwrap_or(0),
                     latest.persistent as u8
                 );
-                let secs = (!latest.persistent).then_some(TOAST_TIMEOUT_SECS);
+                let secs = (!latest.persistent).then_some(self.tuning.toast_duration_secs);
                 let effects = self.toasts.step(ToastEvent::Shown {
                     key,
                     options: latest,
@@ -6606,6 +6660,40 @@ impl AppState {
                         format!("Saved {days} days locally; server sync failed: {err}"),
                         None,
                     );
+                }
+                StorageAsyncEvent::TuningUpdated {
+                    label,
+                    clamped,
+                    server_result: Ok(server_tuning),
+                } => {
+                    if let Some(snap) = self.server_health.as_mut() {
+                        snap.config.tuning = server_tuning;
+                    }
+                    self.tuning.server = server_tuning;
+                    if !self.tuning_inputs.any_server_input_focused() {
+                        self.tuning_inputs.sync_server_discovery(&server_tuning);
+                        self.tuning_inputs.sync_server_tracking(&server_tuning);
+                    }
+                    if clamped {
+                        self.push_toast(
+                            format!("{label} saved and synced (clamped to safe bounds)"),
+                            None,
+                        );
+                    } else {
+                        self.push_toast(format!("{label} saved and synced"), None);
+                    }
+                }
+                StorageAsyncEvent::TuningUpdated {
+                    label,
+                    clamped,
+                    server_result: Err(err),
+                } => {
+                    let prefix = if clamped {
+                        format!("{label} saved locally (clamped);")
+                    } else {
+                        format!("{label} saved locally;")
+                    };
+                    self.push_toast(format!("{prefix} server sync failed: {err}"), None);
                 }
             }
         }

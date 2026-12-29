@@ -13,10 +13,11 @@ use radar_core::{
     ThinkingLevel, build_stage2a_scoring_prompt, build_stage2b_draft_prompt,
     classify_http_or_bridge_pause, client_profile_requires_auth, compute_job_content_hash,
     compute_prefill_numbers, evaluate_cheap_job_gates, evaluate_stage1_gates,
-    fetch_lazy_client_profile, generate_uuid_v4, lazy_client_profile_url, lint_proposal_draft,
-    merge_static_and_llm_refinement, needs_lazy_client_profile_fetch,
-    parse_and_validate_score_response, parse_client_profile_response, score_job_static,
-    select_scoring_style_examples, should_auto_draft, truncate_utc_secs, validate_bid_and_duration,
+    fetch_lazy_client_profile, generate_uuid_v4, lazy_client_profile_url,
+    lint_proposal_draft_with_min_chars, merge_static_and_llm_refinement,
+    needs_lazy_client_profile_fetch, parse_and_validate_score_response,
+    parse_client_profile_response, score_job_static, select_scoring_style_examples,
+    should_auto_draft, truncate_utc_secs, validate_bid_and_duration,
 };
 use radar_storage::{DesktopStore, DraftSaveOutcome};
 
@@ -1015,7 +1016,11 @@ async fn draft_proposal_for_job_inner(
     };
 
     let draft_text = llm.draft_proposal(&req).await.map_err(|e| e.to_string())?;
-    let lint_flags = lint_proposal_draft(&draft_text);
+    let linter_min_chars = store
+        .get_tuning()
+        .map(|t| t.proposal_linter_min_chars as usize)
+        .unwrap_or(radar_core::DEFAULT_PROPOSAL_LINTER_MIN_CHARS as usize);
+    let lint_flags = lint_proposal_draft_with_min_chars(&draft_text, linter_min_chars);
     let linter_flag_strings: Vec<String> =
         lint_flags.iter().map(|f| f.as_str().to_string()).collect();
 

@@ -12,14 +12,15 @@ use radar_core::{
     NotificationTraySink, Platform, PlatformHealth, PrefillPricingConfig, PriorityGate,
     ProxyCredentials, ProxyMode, QuietHoursConfig, RefreshCooldown, RefreshCooldownReason,
     ResolvedProxy, ScoreTier, ScrapedJob, ScraperEngine, ScraperStore, ServerConfig, ServerEvent,
-    ServerHealthSnapshot, ServerJob, SseResyncPayload, TrackedCheckResponse, TrackedEvent,
-    TrackedEventKind, TrackedJob, TrackedSnapshot, TrackingFetchOutcome, TrackingState,
-    UpsertTrackedRequest, WreqTransport, apply_detail_block_to_health,
-    check_detail_refresh_cooldown, check_detail_refresh_deferral, check_tracking_manual_cooldown,
-    clamp_tracked_event_retention_days, evaluate_compiled_profiles, evaluate_profiles,
-    evaluate_tracking_age_caps, evaluate_tracking_poll_outcome, is_within_cairo_window,
-    next_jittered_poll_interval, next_tracked_poll_interval, resolve_notification_state,
-    truncate_utc_secs,
+    ServerHealthSnapshot, ServerJob, ServerTuning, SseResyncPayload, TrackedCheckResponse,
+    TrackedEvent, TrackedEventKind, TrackedJob, TrackedSnapshot, TrackingFetchOutcome,
+    TrackingState, UpsertTrackedRequest, WreqTransport, apply_detail_block_to_health,
+    check_detail_refresh_cooldown, check_detail_refresh_deferral,
+    check_tracking_manual_cooldown_with_secs, clamp_tracked_event_retention_days,
+    evaluate_compiled_profiles, evaluate_profiles, evaluate_tracking_age_caps_with_days,
+    evaluate_tracking_poll_outcome_with_tuning, is_within_cairo_window,
+    next_jittered_poll_interval_with_bounds, next_tracked_poll_interval_with_tuning,
+    resolve_notification_state, truncate_utc_secs,
 };
 use radar_storage::{CatchUpJobOutcome, DesktopStore, StorageError, SyncState};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -2182,11 +2183,9 @@ impl DesktopEngine {
         let check_outage_gap = already_polled_this_session;
         let sleep_span_secs =
             self.recorded_sleep_overlap_secs(entry.health.last_success_at, self.clock.now_utc());
-        let coverage_cfg = CoverageCheckConfig {
-            configured_poll_interval: Duration::from_secs(45),
-            check_outage_gap,
-            sleep_span_secs,
-        };
+        let tuning = self.store.get_tuning().unwrap_or_default().server;
+        let coverage_cfg =
+            CoverageCheckConfig::from_tuning(&tuning, check_outage_gap, sleep_span_secs);
         let prev_status = entry.health.status;
         let prev_error = entry.health.last_error.clone();
         let prev_warning_present = entry.health.coverage_warning.is_some();
@@ -2474,9 +2473,14 @@ impl DesktopEngine {
                         if sleep_rx.borrow().suspended {
                             continue;
                         }
+                        let tuning = engine.store.get_tuning().unwrap_or_default().server;
                         let wait = {
                             let mut rng = rand::rng();
-                            next_jittered_poll_interval(&mut rng)
+                            next_jittered_poll_interval_with_bounds(
+                                &mut rng,
+                                tuning.discovery_poll_min_secs,
+                                tuning.discovery_poll_max_secs,
+                            )
                         };
                         tokio::select! {
                             _ = tokio::time::sleep(wait) => {}
@@ -3035,6 +3039,17 @@ impl DesktopEngine {
         let (generation, url) = self.capture_target()?;
         let client = self.server_client(url)?;
         let cfg = client.update_retention_days(days).await?;
+        self.apply_config_if_current(generation, cfg.clone());
+        Ok(cfg)
+    }
+
+    pub async fn update_server_tuning(
+        &self,
+        tuning: &ServerTuning,
+    ) -> Result<ServerConfig, SyncClientError> {
+        let (generation, url) = self.capture_target()?;
+        let client = self.server_client(url)?;
+        let cfg = client.update_tuning(tuning).await?;
         self.apply_config_if_current(generation, cfg.clone());
         Ok(cfg)
     }
@@ -3980,14 +3995,18 @@ impl DesktopEngine {
             ));
         }
         let now = self.clock.now_utc();
+        let tuning = self.store.get_tuning().unwrap_or_default().server;
         let health_backoff = self
             .store
             .get_local_scraper_health(mode, platform)
             .ok()
             .and_then(|h| h.backoff_until);
-        if let Err(cd) =
-            check_tracking_manual_cooldown(tracked.last_manual_check_at, health_backoff, now)
-        {
+        if let Err(cd) = check_tracking_manual_cooldown_with_secs(
+            tracked.last_manual_check_at,
+            health_backoff,
+            now,
+            tuning.tracked_manual_check_cooldown_secs,
+        ) {
             return Err(format!(
                 "Check now cooldown active ({}s left)",
                 cd.retry_after_secs
@@ -4261,11 +4280,17 @@ impl DesktopEngine {
             .map_err(|e| e.to_string())?
             .ok_or_else(|| format!("job {}:{} not found", tracked.platform, tracked.external_id))?;
 
+        let tuning = self.store.get_tuning().unwrap_or_default().server;
         // Fast-path age/inactivity caps before hitting the network for background polls;
         // manual Check now (`MoliPriority::CheckNow`) remains able to run on demand.
         if priority == MoliPriority::BackgroundTrack
-            && let Some(cap_reason) =
-                evaluate_tracking_age_caps(tracked, existing_job.job.posted_at, now)
+            && let Some(cap_reason) = evaluate_tracking_age_caps_with_days(
+                tracked,
+                existing_job.job.posted_at,
+                now,
+                i64::from(tuning.tracked_inactivity_days),
+                i64::from(tuning.tracked_max_age_days),
+            )
         {
             let mut stopped = tracked.clone();
             stopped.tracking_state = TrackingState::Stopped;
@@ -4346,16 +4371,17 @@ impl DesktopEngine {
 
         let next_interval = {
             let mut rng = rand::rng();
-            next_tracked_poll_interval(tracked.tracking_state, &mut rng)
+            next_tracked_poll_interval_with_tuning(tracked.tracking_state, &tuning, &mut rng)
         };
         let poll_now = self.clock.now_utc();
-        let transition = evaluate_tracking_poll_outcome(
+        let transition = evaluate_tracking_poll_outcome_with_tuning(
             tracked,
             existing_job.job.posted_at,
             Some(&existing_job.job.title),
             outcome,
             poll_now,
             next_interval,
+            &tuning,
         );
         let detail_meta = transition
             .merged_detail

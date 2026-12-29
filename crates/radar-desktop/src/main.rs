@@ -1935,6 +1935,48 @@ fn main() {
                     ),
                 );
             }),
+            ("settings-server-adv", |s: &mut AppState| {
+                s.seed_demo_data();
+                s.advanced_server_expanded = true;
+                s.open_settings(SettingsTab::Server);
+            }),
+            ("settings-server-adv-light", |s: &mut AppState| {
+                s.seed_demo_data();
+                s.theme_mode = ThemeMode::Light;
+                s.advanced_server_expanded = true;
+                s.open_settings(SettingsTab::Server);
+            }),
+            ("settings-sources-adv", |s: &mut AppState| {
+                s.seed_demo_data();
+                s.advanced_sources_expanded = true;
+                s.open_settings(SettingsTab::Sources);
+            }),
+            ("settings-providers-adv", |s: &mut AppState| {
+                s.seed_demo_data();
+                s.ai_settings.gemini_privacy_confirmed = true;
+                s.advanced_providers_expanded = true;
+                s.open_settings(SettingsTab::Providers);
+            }),
+            ("settings-bridge-adv", |s: &mut AppState| {
+                s.seed_demo_data();
+                s.advanced_bridge_expanded = true;
+                s.open_settings(SettingsTab::Bridge);
+            }),
+            ("settings-applications-adv", |s: &mut AppState| {
+                s.seed_demo_data();
+                s.advanced_applications_expanded = true;
+                s.open_settings(SettingsTab::Applications);
+            }),
+            ("settings-drafting-adv", |s: &mut AppState| {
+                s.seed_demo_data();
+                s.advanced_drafting_expanded = true;
+                s.open_settings(SettingsTab::Drafting);
+            }),
+            ("settings-appearance-adv", |s: &mut AppState| {
+                s.seed_demo_data();
+                s.advanced_appearance_expanded = true;
+                s.open_settings(SettingsTab::Appearance);
+            }),
             ("template-editor", |s: &mut AppState| {
                 s.seed_demo_data();
                 s.open_settings(SettingsTab::Drafting);

@@ -978,8 +978,10 @@ impl AppState {
             let scraped = job.job.clone();
             let base_url = normalize_custom_base_url(self.ai_settings.gemini_base_url.as_deref());
 
+            let gemini_timeout =
+                std::time::Duration::from_secs(self.tuning.gemini_http_timeout_secs);
             if mode == EstimateExecutionMode::GeminiDecisions {
-                let dreq = build_offer_estimate_decision_request(
+                let mut dreq = build_offer_estimate_decision_request(
                     api_key.clone(),
                     est_cfg.effective_decisions_model_id(),
                     base_url.clone(),
@@ -988,6 +990,7 @@ impl AppState {
                     observed_prices.as_ref(),
                     form_limits,
                 );
+                dreq.timeout = gemini_timeout;
                 rt.spawn(async move {
                     let res = match create_gemini_decision(transport.as_ref(), &dreq).await {
                         Ok(resp) => {
@@ -1010,6 +1013,7 @@ impl AppState {
                                 observed_prices.as_ref(),
                                 form_limits,
                                 now,
+                                gemini_timeout,
                             )
                             .await
                         }
@@ -1039,6 +1043,7 @@ impl AppState {
                     observed_prices.as_ref(),
                     form_limits,
                     now,
+                    gemini_timeout,
                 )
                 .await;
                 *slot.lock().expect("offer estimate result mutex") =
@@ -1814,6 +1819,7 @@ async fn run_direct_gemini_offer_estimate(
     observed_prices: Option<&ObservedPlatformPriceStats>,
     form_limits: PrefillFormLimits,
     now: chrono::DateTime<Utc>,
+    gemini_timeout: std::time::Duration,
 ) -> Result<JobOfferEstimate, String> {
     let prompt =
         build_offer_estimate_prompt(scraped, historical_stats, observed_prices, form_limits);
@@ -1827,6 +1833,7 @@ async fn run_direct_gemini_offer_estimate(
     req.thinking_level = Some(est_cfg.thinking_level);
     req.temperature = est_cfg.temperature;
     req.max_output_tokens = est_cfg.max_output_tokens;
+    req.timeout = gemini_timeout;
     req.response_mime_type = Some("application/json".to_string());
     req.response_schema = Some(offer_estimate_response_schema());
     // Attempt Google Search grounding first so Gemini can check live comparable

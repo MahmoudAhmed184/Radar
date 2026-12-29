@@ -1,8 +1,7 @@
 use crate::actions::{BridgeDispatchResult, apply_bridge_fallback, dispatch_bridge_with_fallback};
 use crate::ui::state::{
-    AppState, ApplicationsTab, InFlightDraftMeta, NOTE_AUTOSAVE_DEBOUNCE_SECS, NoteSaveState,
-    PromptTemplateEditorState, ProposalComposerState, ProposalSyncAsyncEvent,
-    SystemPromptEditorState, ToastItem,
+    AppState, ApplicationsTab, InFlightDraftMeta, NoteSaveState, PromptTemplateEditorState,
+    ProposalComposerState, ProposalSyncAsyncEvent, SystemPromptEditorState, ToastItem,
 };
 use crate::ui::unsaved::{DirtyEditor, PromptTemplateSnapshot, SystemPromptSnapshot};
 use chrono::{Duration, Utc};
@@ -10,10 +9,10 @@ use radar_core::{
     BridgeTarget, DEFAULT_GEMINI_MODEL_ID, DraftStatus, ExecutionMode, GeminiRequest,
     PREFILL_TTL_SECS, Platform, PrefillRequest, ProposalDraft, ProposalOutcome, ProposalRecord,
     ProposalStatus, ProposalSyncOutcome, ProposalSyncState, RADAR_SERVER_RESERVED_PORT,
-    build_bridge_prompt, generate_uuid_v4, generate_with_gemini, lint_proposal_draft,
-    render_prompt_with_examples_and_persona, select_scoring_style_examples,
-    test_gemini_connection_with_base, truncate_utc_secs, validate_bridge_port,
-    validate_custom_base_url, validate_proposal_auto_sync_settings,
+    build_bridge_prompt_with_limit, generate_uuid_v4, generate_with_gemini,
+    lint_proposal_draft_with_min_chars, render_prompt_with_examples_and_persona,
+    select_scoring_style_examples, test_gemini_connection_with_base_and_timeout, truncate_utc_secs,
+    validate_bridge_port, validate_custom_base_url, validate_proposal_auto_sync_settings,
 };
 use radar_storage::normalize_note;
 use rune::TextEdit;
@@ -93,7 +92,8 @@ impl AppState {
         let rendered = render_prompt_with_examples_and_persona(
             sys_text, tpl_body, &job.job, &examples, persona,
         );
-        let bridge = build_bridge_prompt(&rendered);
+        let bridge =
+            build_bridge_prompt_with_limit(&rendered, self.tuning.bridge_prompt_max_chars as usize);
         RenderedJobPrompt {
             system: rendered.system,
             user: rendered.user,
@@ -805,10 +805,12 @@ impl AppState {
         let suggested_days = parse_composer_opt_days(&comp.days_input.text)
             .ok()
             .flatten();
-        let linter_flags: Vec<String> = lint_proposal_draft(&comp.body.text)
-            .into_iter()
-            .map(|f| f.as_str().to_string())
-            .collect();
+        let linter_min = self.tuning.proposal_linter_min_chars as usize;
+        let linter_flags: Vec<String> =
+            lint_proposal_draft_with_min_chars(&comp.body.text, linter_min)
+                .into_iter()
+                .map(|f| f.as_str().to_string())
+                .collect();
         let draft = ProposalDraft {
             id: existing_id.unwrap_or(0),
             job_id: Some(comp.job_id),
@@ -851,7 +853,8 @@ impl AppState {
 
     fn persist_draft_from_meta(&mut self, meta: &InFlightDraftMeta, text: &str) -> Option<i64> {
         let now = Utc::now();
-        let linter_flags: Vec<String> = lint_proposal_draft(text)
+        let linter_min = self.tuning.proposal_linter_min_chars as usize;
+        let linter_flags: Vec<String> = lint_proposal_draft_with_min_chars(text, linter_min)
             .into_iter()
             .map(|f| f.as_str().to_string())
             .collect();
@@ -1069,6 +1072,7 @@ impl AppState {
         req.thinking_level = Some(drafting.thinking_level);
         req.temperature = drafting.temperature;
         req.max_output_tokens = drafting.max_output_tokens;
+        req.timeout = std::time::Duration::from_secs(self.tuning.gemini_http_timeout_secs);
         let meta = self.capture_in_flight_meta(mode, target);
         let seq = meta.seq;
         self.in_flight_ai = Some(meta);
@@ -1107,10 +1111,13 @@ impl AppState {
                 && let Some(d) = self.all_drafts.iter_mut().find(|x| x.id == did)
             {
                 d.draft_text = output.clone();
-                d.linter_flags = lint_proposal_draft(&d.draft_text)
-                    .into_iter()
-                    .map(|f| f.as_str().to_string())
-                    .collect();
+                d.linter_flags = lint_proposal_draft_with_min_chars(
+                    &d.draft_text,
+                    self.tuning.proposal_linter_min_chars as usize,
+                )
+                .into_iter()
+                .map(|f| f.as_str().to_string())
+                .collect();
                 if let Some(eng) = &self.engine {
                     let _ = eng.store.update_draft(d);
                 }
@@ -1161,10 +1168,13 @@ impl AppState {
                     && let Some(d) = self.all_drafts.iter_mut().find(|x| x.id == did)
                 {
                     d.draft_text = output;
-                    d.linter_flags = lint_proposal_draft(&d.draft_text)
-                        .into_iter()
-                        .map(|f| f.as_str().to_string())
-                        .collect();
+                    d.linter_flags = lint_proposal_draft_with_min_chars(
+                        &d.draft_text,
+                        self.tuning.proposal_linter_min_chars as usize,
+                    )
+                    .into_iter()
+                    .map(|f| f.as_str().to_string())
+                    .collect();
                     if let Some(eng) = &self.engine {
                         let _ = eng.store.update_draft(d);
                     }
@@ -1247,10 +1257,13 @@ impl AppState {
                         && let Some(d) = self.all_drafts.iter_mut().find(|d| d.id == draft_id)
                     {
                         d.draft_text = text;
-                        d.linter_flags = lint_proposal_draft(&d.draft_text)
-                            .into_iter()
-                            .map(|f| f.as_str().to_string())
-                            .collect();
+                        d.linter_flags = lint_proposal_draft_with_min_chars(
+                            &d.draft_text,
+                            self.tuning.proposal_linter_min_chars as usize,
+                        )
+                        .into_iter()
+                        .map(|f| f.as_str().to_string())
+                        .collect();
                         if let Some(eng) = &self.engine {
                             let _ = eng.store.update_draft(d);
                         }
@@ -1400,7 +1413,8 @@ impl AppState {
         if self.is_proposal_note_dirty() {
             self.proposal_note_save_state = NoteSaveState::Unsaved;
             self.proposal_note_save_error = None;
-            self.proposal_note_autosave_due = Some(self.last_clock + NOTE_AUTOSAVE_DEBOUNCE_SECS);
+            self.proposal_note_autosave_due =
+                Some(self.last_clock + self.note_autosave_debounce_secs());
             self.proposal_note_autosave_needs_arm = true;
         } else {
             self.proposal_note_save_state = NoteSaveState::Clean;
@@ -2230,14 +2244,16 @@ impl AppState {
         };
         self.gemini_testing = true;
         self.gemini_test_status = Some("Testing...".into());
+        let gemini_timeout = std::time::Duration::from_secs(self.tuning.gemini_http_timeout_secs);
         let slot = std::sync::Arc::clone(&self.gemini_test_async_result);
         let engine_opt = self.engine.clone();
         rt.spawn(async move {
-            let res = test_gemini_connection_with_base(
+            let res = test_gemini_connection_with_base_and_timeout(
                 transport.as_ref(),
                 &key,
                 &model_id,
                 base_url.as_deref(),
+                gemini_timeout,
             )
             .await
             .map_err(|e| e.to_string());
