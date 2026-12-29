@@ -3,8 +3,8 @@ use chrono::{DateTime, Utc};
 use radar_core::{
     DesktopJob, DetailFetchMeta, JobDetailData, Platform, ServerJob, TrackStopReason, TrackedEvent,
     TrackedEventKind, TrackedFieldChange, TrackedJob, TrackedListResponse, TrackedSnapshot,
-    TrackingState, UpsertTrackedRequest, check_track_cap, format_utc_secs, initial_tracking_state,
-    staggered_initial_poll_at, truncate_utc_secs,
+    TrackingState, UpsertTrackedRequest, check_track_cap_with_limits, format_utc_secs,
+    initial_tracking_state, staggered_initial_poll_at_with_bounds, truncate_utc_secs,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::HashMap;
@@ -144,6 +144,8 @@ pub(crate) fn migrate_desktop_tracking_v23_to_v24(
 fn stagger_tracked_next_polls_conn(
     tx: &Connection,
     now: DateTime<Utc>,
+    active_min_secs: u64,
+    active_max_secs: u64,
 ) -> Result<usize, StorageError> {
     let keys: Vec<(String, String)> = {
         let mut stmt = tx.prepare_cached(
@@ -156,7 +158,13 @@ fn stagger_tracked_next_polls_conn(
     };
     let total = keys.len();
     for (idx, (plat, ext_id)) in keys.into_iter().enumerate() {
-        let next_at = staggered_initial_poll_at(now, idx, total);
+        let next_at = staggered_initial_poll_at_with_bounds(
+            now,
+            idx,
+            total,
+            active_min_secs,
+            active_max_secs,
+        );
         tx.execute(
             "UPDATE tracked_jobs SET next_poll_at = ?1 WHERE platform = ?2 AND external_id = ?3",
             params![format_utc_secs(next_at), plat, ext_id],
@@ -517,9 +525,15 @@ impl ServerStore {
 
         let will_be_active = want_tracked && target_state.counts_toward_cap();
         if will_be_active {
+            let tuning = crate::server_store::get_server_tuning_conn(&tx);
             let active_count = count_active_tracked_conn(&tx)?;
-            check_track_cap(active_count, already_active)
-                .map_err(StorageError::TrackCapExceeded)?;
+            check_track_cap_with_limits(
+                active_count,
+                already_active,
+                tuning.tracked_warning_cap as usize,
+                tuning.tracked_active_cap as usize,
+            )
+            .map_err(StorageError::TrackCapExceeded)?;
         }
 
         let first_seen_at = existing
@@ -813,7 +827,13 @@ impl ServerStore {
     pub fn stagger_tracked_next_polls(&self, now: DateTime<Utc>) -> Result<usize, StorageError> {
         let mut conn = self.conn.lock().expect("server db mutex poisoned");
         let tx = conn.transaction()?;
-        let total = stagger_tracked_next_polls_conn(&tx, now)?;
+        let tuning = crate::server_store::get_server_tuning_conn(&tx);
+        let total = stagger_tracked_next_polls_conn(
+            &tx,
+            now,
+            tuning.tracked_active_poll_min_secs(),
+            tuning.tracked_active_poll_max_secs(),
+        )?;
         tx.commit()?;
         Ok(total)
     }
@@ -976,8 +996,14 @@ impl DesktopStore {
         };
 
         let (tracking_state, manual_retrack_on_closed, stop_reason) = if enabled {
-            let cap = check_track_cap(count_active_tracked_conn(&tx)?, already_active)
-                .map_err(StorageError::TrackCapExceeded)?;
+            let tuning = crate::desktop_store::get_desktop_tuning_conn(&tx).server;
+            let cap = check_track_cap_with_limits(
+                count_active_tracked_conn(&tx)?,
+                already_active,
+                tuning.tracked_warning_cap as usize,
+                tuning.tracked_active_cap as usize,
+            )
+            .map_err(StorageError::TrackCapExceeded)?;
             warn_20 = cap.warn_threshold_reached;
             let (st, manual) =
                 initial_tracking_state(platform, merged_snap.as_ref(), is_applied, None);
@@ -1494,7 +1520,13 @@ impl DesktopStore {
     pub fn stagger_tracked_next_polls(&self, now: DateTime<Utc>) -> Result<usize, StorageError> {
         let mut conn = self.conn.lock().expect("desktop db mutex poisoned");
         let tx = conn.transaction()?;
-        let total = stagger_tracked_next_polls_conn(&tx, now)?;
+        let tuning = crate::desktop_store::get_desktop_tuning_conn(&tx).server;
+        let total = stagger_tracked_next_polls_conn(
+            &tx,
+            now,
+            tuning.tracked_active_poll_min_secs(),
+            tuning.tracked_active_poll_max_secs(),
+        )?;
         tx.commit()?;
         Ok(total)
     }

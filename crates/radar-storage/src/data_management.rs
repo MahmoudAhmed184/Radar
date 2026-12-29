@@ -1192,6 +1192,7 @@ impl DesktopStore {
             scoring_model_config: ai_settings.scoring,
             update_channel: sync.update_channel,
             update_auto_check: sync.update_auto_check,
+            tuning: sync.tuning.clamped(),
         })
     }
 
@@ -1271,6 +1272,8 @@ impl DesktopStore {
             .transpose()
             .map_err(StorageError::SettingsImport)?
             .unwrap_or_default();
+        let clamped_tuning = export.tuning.clamped();
+        let tuning_json = serde_json::to_string(&clamped_tuning)?;
         tx.execute(
             "UPDATE sync_state
              SET theme_mode = ?1,
@@ -1302,7 +1305,8 @@ impl DesktopStore {
                  backup_cadence = ?27,
                  backup_retention_count = ?28,
                  update_channel = ?29,
-                 update_auto_check = ?30
+                 update_auto_check = ?30,
+                 tuning_json = ?31
              WHERE id = 1",
             params![
                 export.theme_mode.as_str(),
@@ -1335,6 +1339,7 @@ impl DesktopStore {
                 i64::from(export.backup_retention_count),
                 export.update_channel.as_str(),
                 export.update_auto_check as i64,
+                tuning_json,
             ],
         )?;
         let d = export.drafting_model_config.normalized();

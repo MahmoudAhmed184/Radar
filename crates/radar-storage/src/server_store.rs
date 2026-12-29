@@ -4,8 +4,8 @@ use radar_core::{
     CoverageWarning, DEFAULT_TRACKED_EVENT_RETENTION_DAYS, DetailFetchMeta, DetailFetchStatus,
     HealthStatus, JobDetailData, Platform, PlatformHealth, ProjectStatus, ProjectType,
     RenewalPeriod, ScrapedJob, ScraperStore, ServerConfig, ServerHealthSnapshot, ServerJob,
-    clamp_tracked_event_retention_days, format_utc_secs, merge_detail_non_destructive,
-    truncate_utc_secs, validate_tracked_event_retention_days,
+    ServerTuning, clamp_tracked_event_retention_days, format_utc_secs,
+    merge_detail_non_destructive, truncate_utc_secs, validate_tracked_event_retention_days,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use std::path::{Path, PathBuf};
@@ -282,6 +282,18 @@ impl ServerStore {
         get_config_conn(&conn)
     }
 
+    /// Clamps and persists server-side operational tuning in `server_config.tuning_json` (#96).
+    pub fn update_tuning(&self, tuning: &ServerTuning) -> Result<ServerConfig, StorageError> {
+        let clamped = tuning.clamped();
+        let json = serde_json::to_string(&clamped)?;
+        let conn = self.conn.lock().expect("server db mutex poisoned");
+        conn.execute(
+            "UPDATE server_config SET tuning_json = ?1 WHERE id = 1",
+            params![json],
+        )?;
+        get_config_conn(&conn)
+    }
+
     pub fn set_platform_enabled(
         &self,
         platform: Platform,
@@ -381,10 +393,20 @@ fn total_jobs_conn(conn: &Connection) -> Result<u64, StorageError> {
     Ok(count.max(0) as u64)
 }
 
+pub(crate) fn get_server_tuning_conn(conn: &Connection) -> ServerTuning {
+    let raw: Result<String, _> = conn.query_row(
+        "SELECT tuning_json FROM server_config WHERE id = 1",
+        [],
+        |r| r.get(0),
+    );
+    raw.map(|s| ServerTuning::from_json_clamped(&s))
+        .unwrap_or_default()
+}
+
 fn get_config_conn(conn: &Connection) -> Result<ServerConfig, StorageError> {
     let mut stmt = conn.prepare_cached(
         "SELECT window_start_eet, window_end_eet, global_paused, enabled_platforms_json,
-                tracked_event_retention_days
+                tracked_event_retention_days, tuning_json
          FROM server_config WHERE id = 1",
     )?;
     stmt.query_row([], |r| {
@@ -393,17 +415,20 @@ fn get_config_conn(conn: &Connection) -> Result<ServerConfig, StorageError> {
         let paused: i64 = r.get(2)?;
         let enabled_json: String = r.get(3)?;
         let retention_days_raw: i64 = r.get(4)?;
+        let tuning_json: String = r.get(5)?;
         let enabled_platforms: Vec<Platform> =
             serde_json::from_str(&enabled_json).unwrap_or_else(|_| Platform::ALL.to_vec());
         let tracked_event_retention_days = clamp_tracked_event_retention_days(
             u32::try_from(retention_days_raw).unwrap_or(DEFAULT_TRACKED_EVENT_RETENTION_DAYS),
         );
+        let tuning = ServerTuning::from_json_clamped(&tuning_json);
         Ok(ServerConfig {
             window_start_eet: start,
             window_end_eet: end,
             global_paused: paused != 0,
             enabled_platforms,
             tracked_event_retention_days,
+            tuning,
         })
     })
     .map_err(StorageError::from)
@@ -677,6 +702,25 @@ fn migrate_server_store(conn: &mut Connection) -> Result<(), StorageError> {
     if version < 7 {
         migrate_v6_to_v7(conn)?;
     }
+    let version: i64 = conn.query_row("PRAGMA user_version;", [], |r| r.get(0))?;
+    if version < 8 {
+        migrate_v7_to_v8(conn)?;
+    }
+    Ok(())
+}
+
+/// Additive transactional migration `v7 -> v8` (#96).
+/// Adds clamped operational tuning JSON column `tuning_json` on `server_config`.
+fn migrate_v7_to_v8(conn: &mut Connection) -> Result<(), StorageError> {
+    let tx = conn.transaction()?;
+    ensure_column(
+        &tx,
+        "server_config",
+        "tuning_json",
+        "ALTER TABLE server_config ADD COLUMN tuning_json TEXT NOT NULL DEFAULT '{}'",
+    )?;
+    tx.pragma_update(None, "user_version", 8_i64)?;
+    tx.commit()?;
     Ok(())
 }
 

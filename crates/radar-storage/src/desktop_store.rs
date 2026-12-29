@@ -14,10 +14,10 @@ use radar_core::{
     LocalScraperEntry, MonitoringMode, NotificationClickAction, NotificationPreferences,
     NotificationState, Platform, PlatformHealth, ProjectStatus, ProjectType, ProjectTypeFilter,
     ProxyConfig, ProxyCredentials, ProxyMode, QuietHoursConfig, RenewalPeriod, ScrapedJob,
-    ServerJob, ThemeMode, UpdateChannel, clamp_backup_retention_count, clamp_cleanup_cutoff_days,
-    clamp_moli_timeouts, clamp_notification_batch_threshold, clamp_tracked_event_retention_days,
-    clamp_ui_zoom, evaluate_compiled_profiles, format_utc_secs, merge_detail_non_destructive,
-    normalize_moli_path, strip_proxy_credentials, truncate_utc_secs,
+    ServerJob, ThemeMode, TuningSettings, UpdateChannel, clamp_backup_retention_count,
+    clamp_cleanup_cutoff_days, clamp_moli_timeouts, clamp_notification_batch_threshold,
+    clamp_tracked_event_retention_days, clamp_ui_zoom, evaluate_compiled_profiles, format_utc_secs,
+    merge_detail_non_destructive, normalize_moli_path, strip_proxy_credentials, truncate_utc_secs,
     validate_backup_retention_count, validate_cleanup_cutoff_days, validate_moli_timeouts,
     validate_notification_batch_threshold, validate_proxy_url,
     validate_tracked_event_retention_days, validate_ui_zoom, validate_update_server_url,
@@ -140,6 +140,7 @@ pub struct SyncState {
     pub update_channel: UpdateChannel,
     pub update_auto_check: bool,
     pub update_server_url: String,
+    pub tuning: TuningSettings,
 }
 
 impl SyncState {
@@ -226,7 +227,7 @@ const FTS_BACKFILL_BATCH_SIZE: usize = 200;
 
 /// Latest desktop SQLite `PRAGMA user_version`. Keep in sync with the highest migration in
 /// `DesktopStore::init_connection` so existing databases always run newly added migrations.
-pub const CURRENT_DESKTOP_SCHEMA_VERSION: i64 = 35;
+pub const CURRENT_DESKTOP_SCHEMA_VERSION: i64 = 36;
 
 /// Local desktop SQLite (WAL mode) repository mirroring synced/fallback jobs,
 /// filter profiles, quiet hours, local fallback config, and v2 drafting tables:
@@ -528,6 +529,7 @@ impl DesktopStore {
         crate::proposal_store::migrate_v32_to_v33(&mut conn)?;
         migrate_v33_to_v34(&mut conn)?;
         migrate_v34_to_v35(&mut conn)?;
+        migrate_v35_to_v36(&mut conn)?;
         crate::analytics::normalize_job_timestamps(&mut conn)?;
 
         Ok(conn)
@@ -1296,6 +1298,24 @@ impl DesktopStore {
             params![i64::from(validated)],
         )?;
         Ok(validated)
+    }
+
+    /// Reads and clamps persisted Advanced tuning settings from `sync_state.tuning_json` (#96).
+    pub fn get_tuning(&self) -> Result<TuningSettings, StorageError> {
+        let conn = self.conn.lock().expect("desktop db mutex poisoned");
+        Ok(get_desktop_tuning_conn(&conn))
+    }
+
+    /// Clamps and persists Advanced tuning settings into `sync_state.tuning_json` (#96).
+    pub fn set_tuning(&self, tuning: &TuningSettings) -> Result<TuningSettings, StorageError> {
+        let clamped = tuning.clamped();
+        let json = serde_json::to_string(&clamped)?;
+        let conn = self.conn.lock().expect("desktop db mutex poisoned");
+        conn.execute(
+            "UPDATE sync_state SET tuning_json = ?1 WHERE id = 1",
+            params![json],
+        )?;
+        Ok(clamped)
     }
 
     pub fn set_auto_backup_enabled(&self, enabled: bool) -> Result<(), StorageError> {
@@ -2630,6 +2650,26 @@ fn migrate_v34_to_v35(conn: &mut Connection) -> Result<(), StorageError> {
     Ok(())
 }
 
+/// Additive v35 -> v36 migration adding collapsible Advanced tuning JSON column (#96).
+fn migrate_v35_to_v36(conn: &mut Connection) -> Result<(), StorageError> {
+    let version: i64 = conn.query_row("PRAGMA user_version;", [], |r| r.get(0))?;
+    if version >= 36 {
+        return Ok(());
+    }
+    let tx = conn.transaction()?;
+    if table_exists(&tx, "sync_state")? {
+        ensure_column(
+            &tx,
+            "sync_state",
+            "tuning_json",
+            "ALTER TABLE sync_state ADD COLUMN tuning_json TEXT NOT NULL DEFAULT '{}'",
+        )?;
+    }
+    tx.pragma_update(None, "user_version", 36_i64)?;
+    tx.commit()?;
+    Ok(())
+}
+
 fn update_job_searchable_text_conn(
     conn: &Connection,
     job_id: i64,
@@ -2770,6 +2810,15 @@ fn query_jobs_conn(
     }
     Ok(out)
 }
+pub(crate) fn get_desktop_tuning_conn(conn: &Connection) -> TuningSettings {
+    let raw: Result<String, _> =
+        conn.query_row("SELECT tuning_json FROM sync_state WHERE id = 1", [], |r| {
+            r.get(0)
+        });
+    raw.map(|s| TuningSettings::from_json_clamped(&s))
+        .unwrap_or_default()
+}
+
 pub(crate) fn get_sync_state_conn(conn: &Connection) -> Result<SyncState, StorageError> {
     let mut stmt = conn.prepare_cached(
         "SELECT server_base_url, monitoring_mode, local_paused,
@@ -2788,7 +2837,7 @@ pub(crate) fn get_sync_state_conn(conn: &Connection) -> Result<SyncState, Storag
                 last_history_prune_at, tracked_event_retention_days,
                 auto_backup_enabled, backup_cadence, backup_retention_count,
                 backup_dir, last_auto_backup_at,
-                update_channel, update_auto_check, update_server_url
+                update_channel, update_auto_check, update_server_url, tuning_json
          FROM sync_state WHERE id = 1",
     )?;
     stmt.query_row([], |r| {
@@ -2817,6 +2866,8 @@ pub(crate) fn get_sync_state_conn(conn: &Connection) -> Result<SyncState, Storag
         let update_channel_raw = crate::col_str(r, 40)?;
         let update_auto_check = r.get::<_, i64>(41)? != 0;
         let update_server_url_raw: String = r.get(42)?;
+        let tuning_json: String = r.get(43)?;
+        let tuning = TuningSettings::from_json_clamped(&tuning_json);
         let (readiness_secs, process_secs) = clamp_moli_timeouts(
             u64::try_from(readiness_raw).unwrap_or(DEFAULT_MOLI_READINESS_TIMEOUT_SECS),
             u64::try_from(process_raw).unwrap_or(DEFAULT_MOLI_PROCESS_TIMEOUT_SECS),
@@ -2895,6 +2946,7 @@ pub(crate) fn get_sync_state_conn(conn: &Connection) -> Result<SyncState, Storag
                 .unwrap_or(UpdateChannel::Stable),
             update_auto_check,
             update_server_url: update_server_url_raw.trim().to_string(),
+            tuning,
         })
     })
     .map_err(StorageError::from)
