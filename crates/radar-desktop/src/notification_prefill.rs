@@ -245,6 +245,26 @@ fn format_prefill_failure_guidance(
     }
 }
 
+fn schedule_post_prefill_sync(deps: &NotificationPrefillDeps<'_>, platform: Platform) {
+    if !deps.bridge_enabled {
+        return;
+    }
+    let Some(tx) = deps.proposal_sync_trigger else {
+        return;
+    };
+    let ai_settings = deps.store.get_ai_settings().unwrap_or_default();
+    if !ai_settings.proposal_auto_sync_enabled {
+        return;
+    }
+    let delay_secs = radar_core::clamp_proposal_post_prefill_delay_secs(
+        ai_settings.proposal_post_prefill_delay_secs,
+    );
+    let _ = tx.send(ProposalSyncTrigger::DelayedPlatform {
+        platform,
+        delay: Duration::from_secs(u64::from(delay_secs)),
+    });
+}
+
 /// Reusable tray-preserving Prefill handler invoked by the OS notification **Prefill**
 /// action button (`#16`).
 ///
@@ -445,6 +465,7 @@ pub fn handle_notification_prefill(
 
     match &outcome {
         AutofillDispatchOutcome::Prefilled { .. } => {
+            schedule_post_prefill_sync(deps, job.job.platform);
             tracing::info!(
                 job_key = %job_key,
                 proposal_source,
@@ -459,6 +480,7 @@ pub fn handle_notification_prefill(
             }
         }
         AutofillDispatchOutcome::Partial { .. } => {
+            schedule_post_prefill_sync(deps, job.job.platform);
             let (title, message) =
                 format_prefill_failure_guidance(job.job.platform, &outcome, false, false);
             let _ = deps

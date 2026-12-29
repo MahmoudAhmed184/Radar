@@ -916,3 +916,149 @@ fn prefill_handler_handles_already_bid_and_auth_fetch_precheck_cleanly() {
         Some(150.0)
     );
 }
+
+#[test]
+fn prefill_handler_schedules_delayed_sync_on_prefilled_and_partial_respecting_settings() {
+    let dir = tempdir().unwrap();
+    let store = DesktopStore::open(dir.path().join("desktop.db")).unwrap();
+    let clock = FixedClock(Utc.with_ymd_and_hms(2026, 12, 25, 10, 0, 0).unwrap());
+    let sink = RecordingSink::default();
+    let clipboard = MemoryClipboard::default();
+    let launcher = RecordingUrlLauncher::default();
+    store
+        .create_default_template("Default", None, "Notification prefill body", true)
+        .unwrap();
+    insert_job(
+        &store,
+        1,
+        sample_job(
+            Platform::Mostaql,
+            "10201",
+            "https://mostaql.com/project/10201",
+        ),
+    );
+    insert_job(
+        &store,
+        2,
+        sample_job(
+            Platform::Nafezly,
+            "10202",
+            "https://nafezly.com/project/10202",
+        ),
+    );
+
+    let mut ai = store.get_ai_settings().unwrap();
+    ai.bridge_enabled = true;
+    ai.proposal_auto_sync_enabled = true;
+    ai.proposal_post_prefill_delay_secs = 75;
+    store.update_ai_settings(&ai).unwrap();
+
+    let (sync_tx, mut sync_rx) = tokio::sync::mpsc::unbounded_channel();
+
+    // 1. Prefilled schedules DelayedPlatform with configured post-prefill delay.
+    let transport_prefilled = ScriptedTransport::new(AutofillDispatchOutcome::Prefilled {
+        request_id: "ok-102".into(),
+        tab_url: Some("https://mostaql.com/project/10201".into()),
+        form_limits: None,
+    });
+    let deps_prefilled = NotificationPrefillDeps {
+        store: &store,
+        clock: &clock,
+        sink: &sink,
+        transport: &transport_prefilled,
+        clipboard: &clipboard,
+        launcher: &launcher,
+        bridge_enabled: true,
+        proposal_sync_trigger: Some(&sync_tx),
+        form_limits_cache: None,
+        auth_fetch: None,
+    };
+    let res1 = handle_notification_prefill(&deps_prefilled, "mostaql:10201", None);
+    assert!(matches!(
+        res1,
+        NotificationPrefillOutcome::Dispatched {
+            outcome: AutofillDispatchOutcome::Prefilled { .. },
+            ..
+        }
+    ));
+    let trig1 = sync_rx
+        .try_recv()
+        .expect("expected DelayedPlatform trigger on notification Prefilled");
+    assert!(matches!(
+        trig1,
+        radar_desktop::ProposalSyncTrigger::DelayedPlatform {
+            platform: Platform::Mostaql,
+            delay,
+        } if delay == std::time::Duration::from_secs(75)
+    ));
+
+    // 2. Partial also schedules DelayedPlatform with configured post-prefill delay.
+    let transport_partial = ScriptedTransport::new(AutofillDispatchOutcome::Partial {
+        request_id: "part-102".into(),
+        summary: "Delivery days left blank.".into(),
+        tab_url: Some("https://nafezly.com/project/10202".into()),
+        form_limits: None,
+    });
+    let deps_partial = NotificationPrefillDeps {
+        store: &store,
+        clock: &clock,
+        sink: &sink,
+        transport: &transport_partial,
+        clipboard: &clipboard,
+        launcher: &launcher,
+        bridge_enabled: true,
+        proposal_sync_trigger: Some(&sync_tx),
+        form_limits_cache: None,
+        auth_fetch: None,
+    };
+    let res2 = handle_notification_prefill(&deps_partial, "nafezly:10202", None);
+    assert!(matches!(
+        res2,
+        NotificationPrefillOutcome::Dispatched {
+            outcome: AutofillDispatchOutcome::Partial { .. },
+            ..
+        }
+    ));
+    let trig2 = sync_rx
+        .try_recv()
+        .expect("expected DelayedPlatform trigger on notification Partial");
+    assert!(matches!(
+        trig2,
+        radar_desktop::ProposalSyncTrigger::DelayedPlatform {
+            platform: Platform::Nafezly,
+            delay,
+        } if delay == std::time::Duration::from_secs(75)
+    ));
+
+    // 3. Respects proposal_auto_sync_enabled = false for both Prefilled and Partial.
+    ai.proposal_auto_sync_enabled = false;
+    store.update_ai_settings(&ai).unwrap();
+    let _ = handle_notification_prefill(&deps_prefilled, "mostaql:10201", None);
+    let _ = handle_notification_prefill(&deps_partial, "nafezly:10202", None);
+    assert!(
+        sync_rx.try_recv().is_err(),
+        "must not schedule delayed sync when proposal_auto_sync_enabled is false"
+    );
+
+    // 4. Respects bridge_enabled = false.
+    ai.proposal_auto_sync_enabled = true;
+    store.update_ai_settings(&ai).unwrap();
+    let deps_disabled_bridge = NotificationPrefillDeps {
+        store: &store,
+        clock: &clock,
+        sink: &sink,
+        transport: &transport_prefilled,
+        clipboard: &clipboard,
+        launcher: &launcher,
+        bridge_enabled: false,
+        proposal_sync_trigger: Some(&sync_tx),
+        form_limits_cache: None,
+        auth_fetch: None,
+    };
+    let res3 = handle_notification_prefill(&deps_disabled_bridge, "mostaql:10201", None);
+    assert!(matches!(res3, NotificationPrefillOutcome::Failed { .. }));
+    assert!(
+        sync_rx.try_recv().is_err(),
+        "must not schedule delayed sync when bridge_enabled is false"
+    );
+}
