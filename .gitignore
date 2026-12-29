@@ -12,5 +12,7 @@
 extension/node_modules/
 extension/dist/
 extension/.wxt/
+services/update/node_modules/
+services/update/.wrangler/
 .env
 .DS_Store

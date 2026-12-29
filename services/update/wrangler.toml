@@ -1,0 +1,28 @@
+name = "radar-update-service"
+main = "src/worker.ts"
+compatibility_date = "2026-01-01"
+
+[vars]
+APP_ID = "radar-desktop"
+ARTIFACT_ID = "radar-desktop"
+GITHUB_REPOSITORY = "MahmoudAhmed184/Radar"
+OIDC_AUDIENCE = "https://updates.radar.dev"
+OIDC_JWKS_URL = "https://token.actions.githubusercontent.com/.well-known/jwks"
+ALLOWED_GITHUB_REF_PREFIX = "refs/tags/v"
+CACHE_TTL_SECONDS = "60"
+RETRY_AFTER_SECONDS = "30"
+
+# Configure D1 binding before deploying:
+#   wrangler d1 create radar-updates
+#   wrangler d1 migrations apply radar-updates --remote
+[[d1_databases]]
+binding = "DB"
+database_name = "radar-updates"
+database_id = "00000000-0000-0000-0000-000000000000"
+migrations_dir = "migrations"
+
+# Required secrets (set via `wrangler secret put`):
+#   ADMIN_TOKEN          - high-entropy bearer token for /admin/{activate,minimum,rollout}
+# Optional secrets/vars:
+#   ED25519_PUBLIC_KEYS  - comma-separated hex/base64 public keys to validate published target signatures
+#   ALLOWED_GITHUB_WORKFLOW_REF - exact workflow ref prefix e.g. "MahmoudAhmed184/Radar/.github/workflows/release.yml@"
