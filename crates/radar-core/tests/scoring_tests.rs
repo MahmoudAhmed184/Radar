@@ -134,16 +134,15 @@ fn mostaql_detail_prioritizes_profile_card_over_earlier_profile_links() {
         Some("https://mostaql.com/u/carda_client")
     );
 
-    // Generic `a[href*='/u/']` is used only when neither container matches.
+    // Bare page-wide `a[href*='/u/']` outside `.profile_card` / `.carda__body` is never matched.
     let generic_only = r#"<!doctype html><html lang="ar" dir="rtl"><body>
         <a href="https://mostaql.com/u/fallback_client">عميل</a>
     </body></html>"#;
     let d3 = parser_for(Platform::Mostaql).parse_detail(generic_only);
-    let m3 = ClientMetrics::from_json_str(d3.client_metrics_json.as_deref().unwrap()).unwrap();
-    assert_eq!(m3.client_id.as_deref(), Some("fallback_client"));
-    assert_eq!(
-        m3.client_profile_url.as_deref(),
-        Some("https://mostaql.com/u/fallback_client")
+    assert!(
+        d3.client_metrics_json.is_none(),
+        "expected no client attribution for bare page-wide /u/ link, got {:?}",
+        d3.client_metrics_json
     );
 
     // External non-Mostaql `/u/` link inside `.profile_card` is skipped for the valid one.
@@ -160,6 +159,142 @@ fn mostaql_detail_prioritizes_profile_card_over_earlier_profile_links() {
         m4.client_profile_url.as_deref(),
         Some("https://mostaql.com/u/valid_relative")
     );
+}
+
+#[test]
+fn mostaql_detail_ignores_logged_in_portfolio_and_navbar_links_when_profile_card_has_no_link() {
+    // Mirrors a live logged-in Mostaql project page where the client has no public `/u/` link.
+    let logged_in_no_client_link = r#"<!doctype html><html lang="ar" dir="rtl"><body class="hsoub-header-exist hsoub">
+        <div class="hsoub-tab-bar">
+            <ul class="hsoub-sidebar-menu">
+                <li><a class="hsoub-sidebar-menu-item-link" href="https://mostaql.com/u/my_account">my_account</a></li>
+                <li><a class="hsoub-sidebar-menu-item-link" href="https://mostaql.com/u/my_account/portfolio">أعمالي</a></li>
+            </ul>
+        </div>
+        <header class="hsoub-header">
+            <nav>
+                <a class="hsoub-dropdown-item-link" href="https://mostaql.com/u/my_account">حسابي</a>
+                <a class="hsoub-menu-item-link" href="https://mostaql.com/u/my_account/portfolio">أعمالي</a>
+            </nav>
+        </header>
+        <aside class="hsoub-sidebar">
+            <a class="hsoub-sidebar-menu-item-link" href="https://mostaql.com/u/my_account/portfolio">أعمالي</a>
+        </aside>
+        <div class="carda__body" id="projectDetailsTab">
+            <p>راجع <a href="https://mostaql.com/u/mentioned_user">هذا المثال</a></p>
+        </div>
+        <div class="carda__body collapse in list-group" id="add-bid">
+            <div id="bid-form_container">
+                <form>
+                    <ul class="help-block text-zeta">
+                        <li>قم بالاهتمام <a target="_blank" href="https://mostaql.com/u/my_account/portfolio">بمعرض أعمالك</a> بدلا منها</li>
+                    </ul>
+                </form>
+            </div>
+        </div>
+        <div class="carda__body" id="bidsCollection-panel">
+            <div class="bid list-group-item" data-bid-item="1">
+                <h5 class="profile__name"><bdi>Bidder X.</bdi></h5>
+                <a href="https://mostaql.com/u/bidder_x">عرض</a>
+            </div>
+        </div>
+        <div class="carda__body" id="project-meta-panel">
+            <div class="profile_card">
+                <h5 class="postcard__title profile__name mrg--an"><bdi>Hussain M.</bdi></h5>
+                <ul class="meta_items">
+                    <li><a href="https://mostaql.com/freelancers/researcher">باحث</a></li>
+                </ul>
+            </div>
+        </div>
+    </body></html>"#;
+    let d1 = parser_for(Platform::Mostaql).parse_detail(logged_in_no_client_link);
+    let m1 = ClientMetrics::from_json_str(d1.client_metrics_json.as_deref().unwrap()).unwrap();
+    assert_eq!(m1.client_id, None);
+    assert_eq!(m1.client_profile_url, None);
+    assert_eq!(m1.client_name.as_deref(), Some("Hussain M."));
+
+    // Even if `.profile_card` is absent, `/u/<user>/portfolio` (and encoded-slash variants)
+    // inside `.carda__body` and header `/u/<user>` must not be attributed as client or client_name.
+    let portfolio_in_carda_only = r#"<!doctype html><html lang="ar" dir="rtl"><body>
+        <header><a href="https://mostaql.com/u/my_account">حسابي</a></header>
+        <div class="carda__body">
+            <a href="https://mostaql.com/u/my_account/portfolio">بمعرض أعمالك</a>
+            <a href="https://mostaql.com/u/my_account%2Fportfolio">أعمالي</a>
+        </div>
+    </body></html>"#;
+    let d2 = parser_for(Platform::Mostaql).parse_detail(portfolio_in_carda_only);
+    assert!(
+        d2.client_metrics_json.is_none(),
+        "expected no client attribution for portfolio/header links, got {:?}",
+        d2.client_metrics_json
+    );
+
+    // Even with a bare `/u/<user>` (no subpath), `#add-bid`, `#projectDetailsTab`, and
+    // `#bidsCollection-panel` `.carda__body` panels are non-owner containers.
+    let bare_links_in_non_owner_carda = r#"<!doctype html><html lang="ar" dir="rtl"><body>
+        <div class="carda__body" id="add-bid"><a href="https://mostaql.com/u/my_account">حسابي</a></div>
+        <div class="carda__body" id="projectDetailsTab"><a href="https://mostaql.com/u/mentioned_user">مثال</a></div>
+        <div class="carda__body" id="bidsCollection-panel">
+            <div data-bid-item="42">
+                <h5 class="profile__name">Bidder Y.</h5>
+                <a href="https://mostaql.com/u/bidder_y">مقدم عرض</a>
+            </div>
+        </div>
+    </body></html>"#;
+    let d3 = parser_for(Platform::Mostaql).parse_detail(bare_links_in_non_owner_carda);
+    assert!(
+        d3.client_metrics_json.is_none(),
+        "expected no client attribution from non-owner carda__body panels, got {:?}",
+        d3.client_metrics_json
+    );
+
+    // When `.profile_card` exists with no `/u/` link, do not fall through to another `.carda__body`.
+    let profile_card_without_link_blocks_carda = r#"<!doctype html><html lang="ar" dir="rtl"><body>
+        <div class="carda__body"><a href="https://mostaql.com/u/other_user">آخر</a></div>
+        <div class="profile_card">
+            <h5 class="profile__name"><bdi>Anonymous Client</bdi></h5>
+        </div>
+    </body></html>"#;
+    let d4 = parser_for(Platform::Mostaql).parse_detail(profile_card_without_link_blocks_carda);
+    let m4 = ClientMetrics::from_json_str(d4.client_metrics_json.as_deref().unwrap()).unwrap();
+    assert_eq!(m4.client_id, None);
+    assert_eq!(m4.client_profile_url, None);
+    assert_eq!(m4.client_name.as_deref(), Some("Anonymous Client"));
+
+    // Portfolio link inside `.profile_card` is skipped in favor of the actual profile root link.
+    let profile_card_skips_portfolio_subpath = r#"<!doctype html><html lang="ar" dir="rtl"><body>
+        <header><a href="https://mostaql.com/u/my_account">حسابي</a></header>
+        <div class="carda__body" id="add-bid"><a href="https://mostaql.com/u/my_account/portfolio">بمعرض أعمالك</a></div>
+        <div class="profile_card">
+            <a href="https://mostaql.com/u/real_client/portfolio">أعمال العميل</a>
+            <h5 class="profile__name"><a href="https://mostaql.com/u/real_client/">خالد المنصور</a></h5>
+        </div>
+    </body></html>"#;
+    let d5 = parser_for(Platform::Mostaql).parse_detail(profile_card_skips_portfolio_subpath);
+    let m5 = ClientMetrics::from_json_str(d5.client_metrics_json.as_deref().unwrap()).unwrap();
+    assert_eq!(m5.client_id.as_deref(), Some("real_client"));
+    assert_eq!(
+        m5.client_profile_url.as_deref(),
+        Some("https://mostaql.com/u/real_client/")
+    );
+    assert_eq!(m5.client_name.as_deref(), Some("خالد المنصور"));
+
+    // Bidder `h5.profile__name` earlier in document order must not win over `.profile_card h5.profile__name`.
+    let bidder_name_ignored = r#"<!doctype html><html lang="ar" dir="rtl"><body>
+        <div class="carda__body" id="bidsCollection-panel">
+            <div data-bid-item="7">
+                <h5 class="profile__name"><bdi>Bidder First</bdi></h5>
+            </div>
+        </div>
+        <div class="profile_card">
+            <h5 class="profile__name"><bdi>Real Owner</bdi></h5>
+        </div>
+    </body></html>"#;
+    let d6 = parser_for(Platform::Mostaql).parse_detail(bidder_name_ignored);
+    let m6 = ClientMetrics::from_json_str(d6.client_metrics_json.as_deref().unwrap()).unwrap();
+    assert_eq!(m6.client_name.as_deref(), Some("Real Owner"));
+    assert_eq!(m6.client_id, None);
+    assert_eq!(m6.client_profile_url, None);
 }
 
 #[test]

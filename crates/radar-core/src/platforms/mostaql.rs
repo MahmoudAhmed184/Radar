@@ -66,15 +66,16 @@ static STATUS_BADGE_SEL: LazyLock<Selector> = LazyLock::new(|| {
         "[data-type='project-status'], .label-prj-open, .label-prj-processing, .label-prj-closed, .label-prj-completed, .label-prj-canceled, .label-prj-private, [class*='label-prj-']",
     )
 });
-static CLIENT_LINK_SEL: LazyLock<Selector> =
-    LazyLock::new(|| selector("h5.profile__name, .carda__body a[href*='/u/']"));
+static DETAIL_PROFILE_CARD_SEL: LazyLock<Selector> = LazyLock::new(|| selector(".profile_card"));
+static CLIENT_PROFILE_CARD_NAME_SEL: LazyLock<Selector> =
+    LazyLock::new(|| selector(".profile_card h5.profile__name"));
+static CLIENT_NAME_SEL: LazyLock<Selector> = LazyLock::new(|| selector("h5.profile__name"));
 static CLIENT_PROFILE_CARD_ANCHOR_SEL: LazyLock<Selector> =
     LazyLock::new(|| selector(".profile_card a[href*='/u/']"));
 static CLIENT_CARD_BODY_ANCHOR_SEL: LazyLock<Selector> =
     LazyLock::new(|| selector(".carda__body a[href*='/u/']"));
-static CLIENT_GENERIC_ANCHOR_SEL: LazyLock<Selector> = LazyLock::new(|| selector("a[href*='/u/']"));
-static CLIENT_ID_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"/u/([^/?#]+)").expect("valid mostaql client id regex"));
+static CLIENT_PROFILE_PATH_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^/u/([^/?#]+)/?$").expect("valid mostaql client path regex"));
 static CLIENT_TYPE_SEL: LazyLock<Selector> =
     LazyLock::new(|| selector(".profile_card ul.meta_items li"));
 static BREADCRUMB_CAT_SEL: LazyLock<Selector> = LazyLock::new(|| {
@@ -311,31 +312,42 @@ impl PlatformParser for MostaqlParser {
             }
         }
 
-        // Client name, profile URL/ID, & role fallback from profile card (priority order).
-        let profile_url = [
-            &*CLIENT_PROFILE_CARD_ANCHOR_SEL,
-            &*CLIENT_CARD_BODY_ANCHOR_SEL,
-            &*CLIENT_GENERIC_ANCHOR_SEL,
-        ]
-        .into_iter()
-        .find_map(|sel| {
-            doc.select(sel).find_map(|el| {
-                let href = el.value().attr("href")?;
-                resolve_platform_url(&BASE_URL, "mostaql.com", Some(href))
+        // Client name, profile URL/ID, & role fallback from client-owner containers only.
+        // Never fall back to page-wide `a[href*='/u/']` links, which match the logged-in
+        // user's header/sidebar/tab-bar links on authenticated pages (#114).
+        let has_profile_card = doc.select(&DETAIL_PROFILE_CARD_SEL).next().is_some();
+        let matched_profile = if has_profile_card {
+            doc.select(&CLIENT_PROFILE_CARD_ANCHOR_SEL)
+                .find_map(|el| parse_client_profile_link(el).map(|link| (el, link)))
+        } else {
+            doc.select(&CLIENT_CARD_BODY_ANCHOR_SEL).find_map(|el| {
+                if is_non_owner_container(el) {
+                    return None;
+                }
+                parse_client_profile_link(el).map(|link| (el, link))
             })
-        });
-        if let Some(profile_url) = profile_url {
-            if let Some(caps) = CLIENT_ID_RE.captures(&profile_url) {
-                metrics.client_id = Some(caps[1].to_string());
-            }
+        };
+        let matched_profile_el = if let Some((el, (client_id, profile_url))) = matched_profile {
+            metrics.client_id = Some(client_id);
             metrics.client_profile_url = Some(profile_url);
-        }
-        if metrics.client_name.is_none()
-            && let Some(el) = doc.select(&CLIENT_LINK_SEL).next()
-        {
-            let txt = element_text(el);
-            if !txt.is_empty() {
-                metrics.client_name = Some(txt);
+            Some(el)
+        } else {
+            None
+        };
+        if metrics.client_name.is_none() {
+            let name_el = doc
+                .select(&CLIENT_PROFILE_CARD_NAME_SEL)
+                .next()
+                .or_else(|| {
+                    doc.select(&CLIENT_NAME_SEL)
+                        .find(|el| !is_non_owner_container(*el))
+                })
+                .or(matched_profile_el);
+            if let Some(el) = name_el {
+                let txt = element_text(el);
+                if !txt.is_empty() {
+                    metrics.client_name = Some(txt);
+                }
             }
         }
         if metrics.client_type.is_none()
@@ -415,6 +427,53 @@ impl PlatformParser for MostaqlParser {
 
         detail
     }
+}
+
+fn parse_client_profile_link(el: ElementRef<'_>) -> Option<(String, String)> {
+    let href = el.value().attr("href")?;
+    let url = resolve_platform_url_parsed(&BASE_URL, "mostaql.com", Some(href))?;
+    let caps = CLIENT_PROFILE_PATH_RE.captures(url.path())?;
+    let client_id = &caps[1];
+    if client_id.is_empty() || client_id.contains("%2f") || client_id.contains("%2F") {
+        return None;
+    }
+    let client_id = client_id.to_string();
+    Some((client_id, url.into()))
+}
+
+fn is_non_owner_container(el: ElementRef<'_>) -> bool {
+    std::iter::once(el)
+        .chain(el.ancestors().filter_map(ElementRef::wrap))
+        .any(|anc| {
+            let v = anc.value();
+            if matches!(v.name(), "header" | "nav" | "aside" | "footer" | "form") {
+                return true;
+            }
+            if v.attr("data-bid-item").is_some() {
+                return true;
+            }
+            if matches!(
+                v.id(),
+                Some(
+                    "add-bid" | "bid-form_container" | "bidsCollection-panel" | "projectDetailsTab"
+                )
+            ) {
+                return true;
+            }
+            v.classes().any(|cls| {
+                matches!(
+                    cls,
+                    "hsoub-header"
+                        | "hsoub-sidebar"
+                        | "hsoub-tab-bar"
+                        | "hsoub-dropdown"
+                        | "hsoub-menu"
+                        | "hsoub-sidebar-menu-item-link"
+                        | "hsoub-dropdown-item-link"
+                        | "hsoub-menu-item-link"
+                )
+            })
+        })
 }
 
 fn canonicalize_mostaql_rss_link(raw_link: &str) -> Option<(String, String)> {
