@@ -226,17 +226,18 @@ pub fn bridge_pane(s: &AppState, k: &Kit) -> El {
                             .key("bridge-enabled-toggle")
                             .label("Enable loopback bridge")
                             .hide_label()
-                            .on_toggle(|st: &mut AppState| {
-                                st.ai_settings.bridge_enabled = !st.ai_settings.bridge_enabled;
-                                st.save_bridge_settings();
-                            })
+                            .on_toggle(|st: &mut AppState| st.toggle_bridge_enabled())
                             .build(k),
                     ),
                 k,
             ),
             setting_row(
                 "Bridge port (127.0.0.1)",
-                Some("Canonical port 8788 (8787 reserved for radar-server)"),
+                Some(
+                    s.bridge_port_error
+                        .as_deref()
+                        .unwrap_or("Canonical port 8788 (8787 reserved for radar-server)"),
+                ),
                 row()
                     .gap(6.0)
                     .center_y()
@@ -244,7 +245,10 @@ pub fn bridge_pane(s: &AppState, k: &Kit) -> El {
                         TextInput::new(&s.bridge_port_input)
                             .label("Bridge port")
                             .width(Some(72.0))
+                            .invalid(s.bridge_port_error.is_some())
                             .on_edit(|st: &mut AppState| &mut st.bridge_port_input)
+                            .on_change(|st: &mut AppState, _| st.bridge_port_error = None)
+                            .on_submit(|st: &mut AppState, _| st.save_bridge_settings())
                             .build(k)
                             .key("bridge-port-input"),
                     )
@@ -265,10 +269,7 @@ pub fn bridge_pane(s: &AppState, k: &Kit) -> El {
                     .key("bridge-autoclick-toggle")
                     .label("Auto-click Generate")
                     .hide_label()
-                    .on_toggle(|st: &mut AppState| {
-                        st.ai_settings.auto_click_generate = !st.ai_settings.auto_click_generate;
-                        st.save_bridge_settings();
-                    })
+                    .on_toggle(|st: &mut AppState| st.toggle_bridge_auto_click_generate())
                     .build(k),
                 k,
             ),

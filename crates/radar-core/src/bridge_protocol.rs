@@ -5,6 +5,8 @@ use url::Url;
 
 /// Canonical `#14` loopback WebSocket bridge defaults and close codes.
 pub const BRIDGE_DEFAULT_PORT: u16 = 8788;
+/// Port reserved for `radar-server` (must not be bound by the desktop bridge).
+pub const RADAR_SERVER_RESERVED_PORT: u16 = 8787;
 pub const BRIDGE_PROTOCOL_VERSION: u32 = 1;
 pub const BRIDGE_CLOSE_DISPLACED: u16 = 4001;
 pub const BRIDGE_CLOSE_AUTH_FAILED: u16 = 4002;
@@ -13,6 +15,21 @@ pub const BRIDGE_AUTH_TIMEOUT_SECS: u64 = 2;
 pub const AUTH_FETCH_MAX_BYTES: usize = 2 * 1024 * 1024;
 pub const AUTH_FETCH_TIMEOUT_MS: u64 = 15_000;
 pub const AUTOFILL_TTL_MS: u64 = 5 * 60 * 1000;
+
+/// Validates a loopback bridge port, rejecting port `0` and the reserved `radar-server` port (`8787`).
+pub fn validate_bridge_port(port: u16) -> Result<u16, String> {
+    if port == 0 {
+        return Err(format!(
+            "Bridge port must be between 1 and 65535 ({RADAR_SERVER_RESERVED_PORT} is reserved for radar-server)."
+        ));
+    }
+    if port == RADAR_SERVER_RESERVED_PORT {
+        return Err(format!(
+            "Port {RADAR_SERVER_RESERVED_PORT} is reserved for radar-server. Choose another port (default {BRIDGE_DEFAULT_PORT})."
+        ));
+    }
+    Ok(port)
+}
 
 /// Canonical per-platform read-only HTTPS GET path prefixes for bridge `auth_fetch`.
 /// Note: `"/"` matches exact root path only, never as an open wildcard.
@@ -337,6 +354,16 @@ impl BridgeMessage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn validates_bridge_port_rejecting_zero_and_reserved_server_port() {
+        assert!(validate_bridge_port(0).is_err());
+        let err_8787 = validate_bridge_port(RADAR_SERVER_RESERVED_PORT).unwrap_err();
+        assert!(err_8787.contains("8787"));
+        assert_eq!(validate_bridge_port(BRIDGE_DEFAULT_PORT), Ok(8788));
+        assert_eq!(validate_bridge_port(1), Ok(1));
+        assert_eq!(validate_bridge_port(65535), Ok(65535));
+    }
 
     #[test]
     fn validates_extension_origins_and_constant_time_tokens() {

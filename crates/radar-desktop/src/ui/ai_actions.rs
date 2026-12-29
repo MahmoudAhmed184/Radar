@@ -10,10 +10,10 @@ use radar_core::{
     BridgeTarget, DEFAULT_GEMINI_MODEL_ID, DraftStatus, ExecutionMode, GeminiRequest,
     MAX_STYLE_EXAMPLES, PREFILL_TTL_SECS, Platform, PrefillFormLimits, PrefillRequest,
     ProposalDraft, ProposalOutcome, ProposalRecord, ProposalStatus, ProposalSyncOutcome,
-    ProposalSyncState, build_bridge_prompt, generate_uuid_v4, generate_with_gemini,
-    lint_proposal_draft, render_prompt_with_examples_and_persona, select_scoring_style_examples,
-    test_gemini_connection_with_base, truncate_utc_secs, validate_custom_base_url,
-    validate_proposal_auto_sync_settings,
+    ProposalSyncState, RADAR_SERVER_RESERVED_PORT, build_bridge_prompt, generate_uuid_v4,
+    generate_with_gemini, lint_proposal_draft, render_prompt_with_examples_and_persona,
+    select_scoring_style_examples, test_gemini_connection_with_base, truncate_utc_secs,
+    validate_bridge_port, validate_custom_base_url, validate_proposal_auto_sync_settings,
 };
 use radar_storage::normalize_note;
 use rune::TextEdit;
@@ -216,7 +216,12 @@ impl AppState {
             sync_edit(&mut self.scoring_max_tokens_input, &s_max);
             // Bridge & Applications inputs
             let next_port = settings.bridge_port.to_string();
-            sync_edit(&mut self.bridge_port_input, &next_port);
+            if !self.bridge_port_input.focused
+                && self.bridge_port_error.is_none()
+                && self.bridge_port_input.text != next_port
+            {
+                self.bridge_port_input = TextEdit::new(&next_port);
+            }
             let next_interval = settings.proposal_auto_sync_interval_mins.to_string();
             sync_edit(&mut self.proposal_auto_sync_interval_input, &next_interval);
             let next_delay = settings.proposal_post_prefill_delay_secs.to_string();
@@ -1904,14 +1909,65 @@ impl AppState {
     }
 
     pub fn save_bridge_settings(&mut self) {
-        if let Ok(p) = self.bridge_port_input.text.trim().parse::<u16>()
-            && p > 0
-        {
-            self.ai_settings.bridge_port = p;
-        }
+        let raw_port = self.bridge_port_input.text.trim();
+        let parsed = match raw_port.parse::<u16>() {
+            Ok(p) => p,
+            Err(_) => {
+                let err = format!(
+                    "Bridge port must be a whole number between 1 and 65535 ({RADAR_SERVER_RESERVED_PORT} is reserved for radar-server)."
+                );
+                self.bridge_port_error = Some(err.clone());
+                self.push_toast(err, None);
+                return;
+            }
+        };
+        let validated = match validate_bridge_port(parsed) {
+            Ok(p) => p,
+            Err(err) => {
+                self.bridge_port_error = Some(err.clone());
+                self.push_toast(err, None);
+                return;
+            }
+        };
+        self.bridge_port_error = None;
+        self.ai_settings.bridge_port = validated;
+        self.bridge_port_input = TextEdit::new(validated.to_string());
         if let Some(engine) = &self.engine
             && let Err(err) = engine.store.update_ai_settings(&self.ai_settings)
         {
+            self.push_toast(format!("Failed to save bridge settings: {err}"), None);
+            return;
+        }
+        self.push_toast("Bridge settings saved", None);
+    }
+
+    pub fn toggle_bridge_enabled(&mut self) {
+        let next = !self.ai_settings.bridge_enabled;
+        self.ai_settings.bridge_enabled = next;
+        if let Some(engine) = &self.engine
+            && let Err(err) = engine.store.update_ai_settings(&self.ai_settings)
+        {
+            self.ai_settings.bridge_enabled = !next;
+            self.push_toast(format!("Failed to save bridge settings: {err}"), None);
+            return;
+        }
+        self.push_toast(
+            if next {
+                "Loopback bridge enabled"
+            } else {
+                "Loopback bridge disabled"
+            },
+            None,
+        );
+    }
+
+    pub fn toggle_bridge_auto_click_generate(&mut self) {
+        let next = !self.ai_settings.auto_click_generate;
+        self.ai_settings.auto_click_generate = next;
+        if let Some(engine) = &self.engine
+            && let Err(err) = engine.store.update_ai_settings(&self.ai_settings)
+        {
+            self.ai_settings.auto_click_generate = !next;
             self.push_toast(format!("Failed to save bridge settings: {err}"), None);
             return;
         }

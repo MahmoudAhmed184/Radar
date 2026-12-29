@@ -927,6 +927,7 @@ pub struct AppState {
     pub scoring_mode_select: SelectState,
     pub scoring_thinking_select: SelectState,
     pub bridge_port_input: TextEdit,
+    pub bridge_port_error: Option<String>,
     pub proposal_auto_sync_interval_input: TextEdit,
     pub proposal_post_prefill_delay_input: TextEdit,
     pub proposal_auto_sync_error: Option<String>,
@@ -1345,6 +1346,7 @@ impl AppState {
             scoring_mode_select: SelectState::default(),
             scoring_thinking_select: SelectState::default(),
             bridge_port_input: TextEdit::new("8788"),
+            bridge_port_error: None,
             proposal_auto_sync_interval_input: TextEdit::new(
                 DEFAULT_PROPOSAL_AUTO_SYNC_INTERVAL_MINS.to_string(),
             ),

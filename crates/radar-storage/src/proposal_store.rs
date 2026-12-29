@@ -3,8 +3,8 @@ use crate::search::{build_search_text_norm, parse_search_query};
 use crate::{DesktopStore, StorageError, ensure_column, fmt_dt, parse_dt};
 use chrono::Utc;
 use radar_core::{
-    AiSettings, BridgeTarget, DEFAULT_CLARIFYING_TEMPLATE_BODY, DEFAULT_CLARIFYING_TEMPLATE_NAME,
-    DEFAULT_GEMINI_DECISION_MODEL_ID, DEFAULT_GEMINI_MODEL_ID,
+    AiSettings, BRIDGE_DEFAULT_PORT, BridgeTarget, DEFAULT_CLARIFYING_TEMPLATE_BODY,
+    DEFAULT_CLARIFYING_TEMPLATE_NAME, DEFAULT_GEMINI_DECISION_MODEL_ID, DEFAULT_GEMINI_MODEL_ID,
     DEFAULT_PROPOSAL_AUTO_SYNC_INTERVAL_MINS, DEFAULT_PROPOSAL_POST_PREFILL_DELAY_SECS,
     DEFAULT_SHORT_TEMPLATE_BODY, DEFAULT_SHORT_TEMPLATE_NAME, DEFAULT_SYSTEM_PROMPT_NAME,
     DEFAULT_SYSTEM_PROMPT_TEXT, DEFAULT_TEMPLATE_BODY, DEFAULT_TEMPLATE_NAME, DraftStatus,
@@ -15,7 +15,7 @@ use radar_core::{
     ThinkingLevel, clamp_optional_gemini_max_output_tokens, clamp_optional_gemini_temperature,
     clamp_proposal_auto_sync_interval_mins, clamp_proposal_post_prefill_delay_secs,
     derive_outcome_from_status, detect_job_language_fields, detect_text_language, format_utc_secs,
-    truncate_utc_secs,
+    truncate_utc_secs, validate_bridge_port,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use std::str::FromStr;
@@ -1175,7 +1175,10 @@ pub(crate) fn get_ai_settings_conn(conn: &Connection) -> Result<AiSettings, Stor
                 gemini_base_url: radar_core::normalize_custom_base_url(base_raw.as_deref()),
                 gemini_privacy_confirmed: r.get::<_, i64>(2)? != 0,
                 bridge_enabled: r.get::<_, i64>(3)? != 0,
-                bridge_port: u16::try_from(port.clamp(1, 65535)).unwrap_or(8788),
+                bridge_port: u16::try_from(port)
+                    .ok()
+                    .and_then(|p| validate_bridge_port(p).ok())
+                    .unwrap_or(BRIDGE_DEFAULT_PORT),
                 bridge_pinned_origin: r.get(5)?,
                 proposal_auto_sync_enabled: r.get::<_, i64>(6)? != 0,
                 proposal_auto_sync_interval_mins: clamp_proposal_auto_sync_interval_mins(
@@ -1240,6 +1243,7 @@ pub(crate) fn update_ai_settings_conn(
     s: &AiSettings,
 ) -> Result<(), StorageError> {
     let base_url = radar_core::normalize_custom_base_url(s.gemini_base_url.as_deref());
+    let bridge_port = validate_bridge_port(s.bridge_port).map_err(StorageError::Validation)?;
     let interval_mins = clamp_proposal_auto_sync_interval_mins(s.proposal_auto_sync_interval_mins);
     let prefill_delay_secs =
         clamp_proposal_post_prefill_delay_secs(s.proposal_post_prefill_delay_secs);
@@ -1302,7 +1306,7 @@ pub(crate) fn update_ai_settings_conn(
             base_url,
             s.gemini_privacy_confirmed as i64,
             s.bridge_enabled as i64,
-            i64::from(s.bridge_port.max(1)),
+            i64::from(bridge_port),
             s.bridge_pinned_origin,
             s.proposal_auto_sync_enabled as i64,
             i64::from(interval_mins),
