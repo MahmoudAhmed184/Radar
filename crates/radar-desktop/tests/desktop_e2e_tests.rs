@@ -159,9 +159,31 @@ async fn end_to_end_scrape_sse_catchup_quiet_hours_and_local_fallback() {
     let server_store = ServerStore::open(dir.path().join("server.db")).unwrap();
     let desktop_store = DesktopStore::open(dir.path().join("desktop.db")).unwrap();
 
+    // Wrap `FixtureTransport` so Khamsat request 801895 (`sql`) has a fresh publish date
+    // relative to this test's clock (2026-12-23T06:00Z) rather than the static fixture date (#80).
+    struct FreshKhamsatTransport;
+    impl HttpTransport for FreshKhamsatTransport {
+        fn get(&self, req: HttpRequest) -> BoxFuture<'_, Result<HttpResponse, TransportError>> {
+            let fut = FixtureTransport.get(req.clone());
+            Box::pin(async move {
+                let mut resp = fut.await?;
+                if req.url == Platform::Khamsat.listing_url() {
+                    resp.body = resp
+                        .body
+                        .replace("2026-12-06T17:56:40Z", "2026-12-23T05:00:00Z");
+                } else if req.url.contains("khamsat.com/community/requests/801895") {
+                    resp.body = resp
+                        .body
+                        .replace("2026-05-21T21:00:00+03:00", "2026-12-23T05:00:00Z");
+                }
+                Ok(resp)
+            })
+        }
+    }
+
     // Start at 12:00 EET (10:00 UTC) — active window, outside overnight quiet hours 23:00-07:00.
     let clock = FakeClock::new(Utc.with_ymd_and_hms(2026, 12, 22, 10, 0, 0).unwrap());
-    let transport: Arc<dyn HttpTransport> = Arc::new(FixtureTransport);
+    let transport: Arc<dyn HttpTransport> = Arc::new(FreshKhamsatTransport);
     let sink = Arc::new(RecordingSink::default());
 
     let server_state = Arc::new(AppState::new(

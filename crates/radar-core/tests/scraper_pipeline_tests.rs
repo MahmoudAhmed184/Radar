@@ -2199,3 +2199,478 @@ async fn scraper_engine_initial_detail_private_403_records_clear_failure_without
         );
     }
 }
+
+/// Builds a Kafiil listing HTML page containing `ids` using the exact card markup recorded in
+/// `fixtures/kafiil/list.html` so parser selectors and pagination logic run together end to end.
+fn make_kafiil_listing_html(ids: &[u64]) -> String {
+    let cards: String = ids
+        .iter()
+        .map(|id| {
+            format!(
+                r#"<div class="project-box active">
+  <div class="project-head collapsed">
+    <div class="right">
+      <div class="info">
+        <a href="https://kafiil.com/project/{id}-sample-project" class="name bold-text stopPropagation">
+          <span class="tag">مفتوح</span>
+          مشروع تجريبي رقم {id}
+        </a>
+        <div class="down">
+          <a href="https://kafiil.com/u/example-user" class="text user">Example Client</a>
+          <span class="text"><i class="far fa-clock"></i> منذ ساعتين</span>
+          <span class="text"><i class="fas fa-hand-holding-usd"></i> 3 عروض</span>
+        </div>
+      </div>
+    </div>
+    <div class="left"><p class="price">$50 - $100</p></div>
+  </div>
+  <div id="project{id}" class="collapse">
+    <div class="inner">
+      <p class="info-content">وصف مختصر للمشروع رقم {id}</p>
+      <div class="hashtags"><a href="https://kafiil.com/projects?tags=1" class="hashtag">Rust</a></div>
+    </div>
+  </div>
+</div>"#
+            )
+        })
+        .collect();
+    format!(
+        r#"<!doctype html><html lang="ar" dir="rtl"><head><meta charset="utf-8"><title>المشاريع</title></head><body><div id="projects">{cards}</div></body></html>"#
+    )
+}
+
+fn stub_kafiil_page_and_details(transport: &FakeTransport, url: &str, ids: &[u64]) {
+    transport.push_response(
+        url,
+        html_resp(url, 200, &make_kafiil_listing_html(ids), &[]),
+    );
+    for id in ids {
+        let d_url = format!("https://kafiil.com/project/{id}-sample-project");
+        transport.set_default(&d_url, html_resp(&d_url, 200, KAFIIL_DETAIL, &[]));
+    }
+}
+
+#[test]
+fn kafiil_paginated_listing_url_matches_verified_live_query_param() {
+    let kafiil = parser_for(Platform::Kafiil);
+    assert_eq!(kafiil.paginated_listing_url(0), None);
+    assert_eq!(
+        kafiil.paginated_listing_url(1).as_deref(),
+        Some("https://kafiil.com/projects")
+    );
+    assert_eq!(
+        kafiil.paginated_listing_url(2).as_deref(),
+        Some("https://kafiil.com/projects?page=2")
+    );
+    assert_eq!(
+        kafiil.paginated_listing_url(3).as_deref(),
+        Some("https://kafiil.com/projects?page=3")
+    );
+    for other in [Platform::Mostaql, Platform::Khamsat, Platform::Nafezly] {
+        assert_eq!(parser_for(other).paginated_listing_url(2), None);
+    }
+}
+
+#[tokio::test]
+async fn kafiil_catchup_paginates_up_to_three_pages_and_caps_stage2_details() {
+    use radar_core::{
+        CoverageCheckConfig, DEFAULT_CATCHUP_MAX_DETAIL_FETCHES, DEFAULT_CATCHUP_MAX_PAGES,
+        DetailFetchStatus, PaginatedCatchUpConfig,
+    };
+    use std::time::Duration;
+
+    let now = Utc.with_ymd_and_hms(2026, 12, 29, 12, 0, 0).unwrap();
+    let clock = FakeClock::new(now);
+    let transport = FakeTransport::new();
+    let store = MemoryScraperStore::default();
+
+    let p1: Vec<u64> = (3001..=3010).rev().collect();
+    let p2: Vec<u64> = (2991..=3000).rev().collect();
+    let p3: Vec<u64> = (2981..=2990).rev().collect();
+    let p4: Vec<u64> = (2971..=2980).rev().collect();
+    stub_kafiil_page_and_details(&transport, "https://kafiil.com/projects", &p1);
+    stub_kafiil_page_and_details(&transport, "https://kafiil.com/projects?page=2", &p2);
+    stub_kafiil_page_and_details(&transport, "https://kafiil.com/projects?page=3", &p3);
+    stub_kafiil_page_and_details(&transport, "https://kafiil.com/projects?page=4", &p4);
+
+    let engine = ScraperEngine::new(transport.clone(), clock.clone()).with_catchup_config(
+        PaginatedCatchUpConfig {
+            max_pages: DEFAULT_CATCHUP_MAX_PAGES,
+            inter_page_delay: Duration::ZERO,
+            max_detail_fetches: DEFAULT_CATCHUP_MAX_DETAIL_FETCHES,
+        },
+    );
+
+    // Simulate waking from system sleep: OutageGap warning is suppressed via sleep_span_secs
+    // and check_outage_gap=false, yet raw elapsed time (>5m) MUST still trigger catch-up.
+    let mut prev_health = PlatformHealth::new(Platform::Kafiil);
+    prev_health.status = HealthStatus::Idle;
+    prev_health.last_success_at = Some(now - ChronoDuration::hours(2));
+    prev_health.last_listing_ids = (1001..=1010).map(|id| id.to_string()).collect();
+
+    let res = engine
+        .poll_platform_with_coverage(
+            Platform::Kafiil,
+            prev_health,
+            &store,
+            true,
+            false,
+            "00:00",
+            "00:00",
+            CoverageCheckConfig {
+                check_outage_gap: false,
+                sleep_span_secs: 2 * 3600,
+                ..CoverageCheckConfig::default()
+            },
+        )
+        .await;
+
+    assert!(res.coverage_warning.is_none(), "warning stays suppressed");
+    assert_eq!(res.pages_fetched, 3);
+    assert_eq!(res.inserted_jobs.len(), 30);
+    assert_eq!(res.detail_fetches_deferred, 15);
+    assert_eq!(res.health.status, HealthStatus::Healthy);
+    assert_eq!(
+        res.health.last_listing_ids,
+        p1.iter().map(ToString::to_string).collect::<Vec<_>>(),
+        "last_listing_ids tracks page 1 baseline only"
+    );
+
+    let reqs = transport.recorded_requests();
+    let listing_urls: Vec<&str> = reqs
+        .iter()
+        .map(|r| r.url.as_str())
+        .filter(|u| u.starts_with("https://kafiil.com/projects"))
+        .collect();
+    assert_eq!(
+        listing_urls,
+        vec![
+            "https://kafiil.com/projects",
+            "https://kafiil.com/projects?page=2",
+            "https://kafiil.com/projects?page=3",
+        ],
+        "must stop at page 3 and never request page 4"
+    );
+    let detail_reqs: Vec<&str> = reqs
+        .iter()
+        .map(|r| r.url.as_str())
+        .filter(|u| u.contains("/project/"))
+        .collect();
+    assert_eq!(detail_reqs.len(), 15, "Stage 2 detail fetches capped at 15");
+
+    let ready_count = res
+        .inserted_details
+        .iter()
+        .filter(|m| m.status == DetailFetchStatus::Ready)
+        .count();
+    let deferred_count = res
+        .inserted_details
+        .iter()
+        .filter(|m| m.status == DetailFetchStatus::Deferred)
+        .count();
+    assert_eq!(ready_count, 15);
+    assert_eq!(deferred_count, 15);
+    assert!(
+        res.inserted_details
+            .iter()
+            .skip(15)
+            .all(|m| m.error.as_deref() == Some("catch-up detail fetch cap reached"))
+    );
+
+    // Next-page requests must not reuse page 1 conditional ETag/If-Modified-Since headers.
+    assert!(
+        reqs.iter()
+            .filter(|r| r.url.contains("?page="))
+            .all(|r| r.if_none_match.is_none() && r.if_modified_since.is_none())
+    );
+}
+
+#[tokio::test]
+async fn kafiil_catchup_stop_conditions_known_id_empty_parse_antibot_and_fresh_db() {
+    use radar_core::{CoverageCheckConfig, PaginatedCatchUpConfig};
+    use std::time::Duration;
+
+    let now = Utc.with_ymd_and_hms(2026, 12, 29, 12, 0, 0).unwrap();
+    let catchup_zero = PaginatedCatchUpConfig {
+        max_pages: 3,
+        inter_page_delay: Duration::ZERO,
+        max_detail_fetches: 15,
+    };
+
+    // 1. Fresh DB (no prev_success_at, empty last_listing_ids) stays on page 1.
+    let t1 = FakeTransport::new();
+    let s1 = MemoryScraperStore::default();
+    let p1: Vec<u64> = (4001..=4010).rev().collect();
+    stub_kafiil_page_and_details(&t1, "https://kafiil.com/projects", &p1);
+    let r1 = ScraperEngine::new(t1.clone(), FakeClock::new(now))
+        .with_catchup_config(catchup_zero)
+        .poll_platform(
+            Platform::Kafiil,
+            PlatformHealth::new(Platform::Kafiil),
+            &s1,
+            true,
+            false,
+            "00:00",
+            "00:00",
+        )
+        .await;
+    assert_eq!(r1.pages_fetched, 1);
+    assert_eq!(r1.inserted_jobs.len(), 10);
+
+    // 2. Known external_id on page 1 stops immediately without requesting page 2 (even with delay).
+    let t2 = FakeTransport::new();
+    let s2 = MemoryScraperStore::default();
+    let mut existing = ScrapedJob::merge(
+        parser_for(Platform::Kafiil)
+            .parse_listing(&make_kafiil_listing_html(&[4005]))
+            .remove(0),
+        None,
+        now,
+    );
+    existing.external_id = "4005".into();
+    s2.insert_job(&existing).unwrap();
+    stub_kafiil_page_and_details(&t2, "https://kafiil.com/projects", &p1);
+    let mut h2 = PlatformHealth::new(Platform::Kafiil);
+    h2.last_success_at = Some(now - ChronoDuration::minutes(30));
+    let start = tokio::time::Instant::now();
+    let r2 = ScraperEngine::new(t2.clone(), FakeClock::new(now))
+        .with_catchup_config(PaginatedCatchUpConfig {
+            max_pages: 3,
+            inter_page_delay: Duration::from_secs(5),
+            max_detail_fetches: 15,
+        })
+        .poll_platform(Platform::Kafiil, h2, &s2, true, false, "00:00", "00:00")
+        .await;
+    assert!(
+        start.elapsed() < Duration::from_secs(2),
+        "must not sleep inter_page_delay when stopping at page 1"
+    );
+    assert_eq!(r2.pages_fetched, 1);
+    assert_eq!(r2.inserted_jobs.len(), 9);
+    assert!(
+        !t2.recorded_requests()
+            .iter()
+            .any(|r| r.url.contains("?page=2"))
+    );
+
+    // 3. Zero overlap within catch-up window triggers page 2; known ID on page 2 stops before page 3.
+    let t3 = FakeTransport::new();
+    let s3 = MemoryScraperStore::default();
+    let known_p2 = ScrapedJob::merge(
+        parser_for(Platform::Kafiil)
+            .parse_listing(&make_kafiil_listing_html(&[3995]))
+            .remove(0),
+        None,
+        now,
+    );
+    s3.insert_job(&known_p2).unwrap();
+    let p2_overlap: Vec<u64> = (3992..=4001).rev().collect(); // 4001 duplicates page 1 boundary
+    stub_kafiil_page_and_details(&t3, "https://kafiil.com/projects", &p1);
+    stub_kafiil_page_and_details(&t3, "https://kafiil.com/projects?page=2", &p2_overlap);
+    let mut h3 = PlatformHealth::new(Platform::Kafiil);
+    h3.status = HealthStatus::Idle;
+    h3.last_success_at = Some(now - ChronoDuration::seconds(30)); // within 5m window
+    h3.last_listing_ids = (1001..=1010).map(|id| id.to_string()).collect();
+    let r3 = ScraperEngine::new(t3.clone(), FakeClock::new(now))
+        .with_catchup_config(catchup_zero)
+        .poll_platform_with_coverage(
+            Platform::Kafiil,
+            h3,
+            &s3,
+            true,
+            false,
+            "00:00",
+            "00:00",
+            CoverageCheckConfig::default(),
+        )
+        .await;
+    assert!(r3.coverage_warning.is_none(), "Idle suppresses warning");
+    assert_eq!(r3.pages_fetched, 2);
+    // 10 from page 1 + 9 from page 2 (4001 deduplicated, 3995 known) = 18 unseen unique!
+    assert_eq!(r3.inserted_jobs.len(), 18);
+    assert_eq!(r3.detail_fetches_deferred, 3);
+    assert_eq!(
+        t3.recorded_requests()
+            .iter()
+            .filter(|r| r.url.contains("/project/"))
+            .count(),
+        15
+    );
+    assert!(
+        !t3.recorded_requests()
+            .iter()
+            .any(|r| r.url.contains("?page=3"))
+    );
+
+    // 4. Empty parse on page 2 stops cleanly without incrementing consecutive_zero_parses.
+    let t4 = FakeTransport::new();
+    let s4 = MemoryScraperStore::default();
+    stub_kafiil_page_and_details(&t4, "https://kafiil.com/projects", &p1);
+    t4.push_response(
+        "https://kafiil.com/projects?page=2",
+        html_resp(
+            "https://kafiil.com/projects?page=2",
+            200,
+            "<html><body><div id=\"projects\"></div></body></html>",
+            &[],
+        ),
+    );
+    let mut h4 = PlatformHealth::new(Platform::Kafiil);
+    h4.last_success_at = Some(now - ChronoDuration::minutes(20));
+    let r4 = ScraperEngine::new(t4.clone(), FakeClock::new(now))
+        .with_catchup_config(catchup_zero)
+        .poll_platform(Platform::Kafiil, h4, &s4, true, false, "00:00", "00:00")
+        .await;
+    assert_eq!(r4.pages_fetched, 2);
+    assert_eq!(r4.inserted_jobs.len(), 10);
+    assert_eq!(r4.health.consecutive_zero_parses, 0);
+    assert_eq!(r4.health.status, HealthStatus::Healthy);
+    assert!(
+        !t4.recorded_requests()
+            .iter()
+            .any(|r| r.url.contains("?page=3"))
+    );
+
+    // 5. Anti-bot block on page 2 aborts immediately: no page 3, no Stage 2 details, no inserts,
+    // preserves old ETag/last_listing_ids/last_success_at, and triggers 3-strike warning from 2->3.
+    let t5 = FakeTransport::new();
+    let s5 = MemoryScraperStore::default();
+    t5.push_response(
+        "https://kafiil.com/projects",
+        html_resp(
+            "https://kafiil.com/projects",
+            200,
+            &make_kafiil_listing_html(&p1),
+            &[("etag", "\"new-etag\"")],
+        ),
+    );
+    t5.push_response(
+        "https://kafiil.com/projects?page=2",
+        html_resp(
+            "https://kafiil.com/projects?page=2",
+            403,
+            "<html><title>Just a moment...</title></html>",
+            &[],
+        ),
+    );
+    let old_ts = now - ChronoDuration::minutes(40);
+    let old_ids: Vec<String> = (1001..=1010).map(|id| id.to_string()).collect();
+    let mut h5 = PlatformHealth::new(Platform::Kafiil);
+    h5.last_success_at = Some(old_ts);
+    h5.last_etag = Some("\"old-etag\"".into());
+    h5.last_listing_ids = old_ids.clone();
+    h5.consecutive_http_failures = 2;
+    let r5 = ScraperEngine::new(t5.clone(), FakeClock::new(now))
+        .with_catchup_config(catchup_zero)
+        .poll_platform(Platform::Kafiil, h5, &s5, true, false, "00:00", "00:00")
+        .await;
+    assert_eq!(r5.pages_fetched, 2);
+    assert!(r5.inserted_jobs.is_empty());
+    assert_eq!(r5.health.status, HealthStatus::Warning);
+    assert_eq!(r5.health.consecutive_http_failures, 3);
+    assert!(r5.warning.is_some());
+    assert!(r5.health.backoff_until.is_some());
+    assert_eq!(r5.health.last_etag.as_deref(), Some("\"old-etag\""));
+    assert_eq!(r5.health.last_listing_ids, old_ids);
+    assert_eq!(r5.health.last_success_at, Some(old_ts));
+    assert!(
+        !t5.recorded_requests()
+            .iter()
+            .any(|r| r.url.contains("?page=3") || r.url.contains("/project/"))
+    );
+}
+
+#[tokio::test]
+async fn kafiil_catchup_honors_inter_page_delay_and_non_kafiil_stays_single_page() {
+    use radar_core::{CoverageCheckConfig, PaginatedCatchUpConfig};
+    use std::time::Duration;
+
+    let now = Utc.with_ymd_and_hms(2026, 12, 29, 12, 0, 0).unwrap();
+    let t_delay = FakeTransport::new();
+    let s_delay = MemoryScraperStore::default();
+    let p1: Vec<u64> = (5001..=5010).rev().collect();
+    let p2: Vec<u64> = (4991..=5000).rev().collect();
+    stub_kafiil_page_and_details(&t_delay, "https://kafiil.com/projects", &p1);
+    stub_kafiil_page_and_details(&t_delay, "https://kafiil.com/projects?page=2", &p2);
+    t_delay.push_response(
+        "https://kafiil.com/projects?page=3",
+        html_resp(
+            "https://kafiil.com/projects?page=3",
+            200,
+            "<html><body></body></html>",
+            &[],
+        ),
+    );
+    let mut h_delay = PlatformHealth::new(Platform::Kafiil);
+    h_delay.last_success_at = Some(now - ChronoDuration::minutes(10));
+    let start = tokio::time::Instant::now();
+    let res = ScraperEngine::new(t_delay.clone(), FakeClock::new(now))
+        .with_catchup_config(PaginatedCatchUpConfig {
+            max_pages: 3,
+            inter_page_delay: Duration::from_millis(30),
+            max_detail_fetches: 5,
+        })
+        .poll_platform(
+            Platform::Kafiil,
+            h_delay,
+            &s_delay,
+            true,
+            false,
+            "00:00",
+            "00:00",
+        )
+        .await;
+    assert!(
+        start.elapsed() >= Duration::from_millis(55),
+        "expected >=2 inter-page sleeps totaling ~60ms, got {:?}",
+        start.elapsed()
+    );
+    assert_eq!(res.pages_fetched, 3);
+    assert_eq!(res.inserted_jobs.len(), 20);
+    assert_eq!(res.detail_fetches_deferred, 15);
+
+    // Non-Kafiil (Mostaql) never paginates even when raw gap exceeds threshold.
+    let t_mostaql = FakeTransport::new();
+    let s_mostaql = MemoryScraperStore::default();
+    let m_ids: Vec<u64> = (9001..=9010).collect();
+    t_mostaql.push_response(
+        "https://mostaql.com/projects",
+        html_resp(
+            "https://mostaql.com/projects",
+            200,
+            &make_mostaql_listing_html(&m_ids),
+            &[],
+        ),
+    );
+    for id in &m_ids {
+        let u = format!("https://mostaql.com/project/{id}-sample");
+        t_mostaql.set_default(&u, html_resp(&u, 200, MOSTAQL_DETAIL, &[]));
+    }
+    let mut h_mostaql = PlatformHealth::new(Platform::Mostaql);
+    h_mostaql.last_success_at = Some(now - ChronoDuration::hours(1));
+    let m_res = ScraperEngine::new(t_mostaql.clone(), FakeClock::new(now))
+        .with_catchup_config(PaginatedCatchUpConfig {
+            max_pages: 3,
+            inter_page_delay: Duration::ZERO,
+            max_detail_fetches: 2,
+        })
+        .poll_platform_with_coverage(
+            Platform::Mostaql,
+            h_mostaql,
+            &s_mostaql,
+            true,
+            false,
+            "00:00",
+            "00:00",
+            CoverageCheckConfig::default(),
+        )
+        .await;
+    assert_eq!(m_res.pages_fetched, 1);
+    assert_eq!(m_res.detail_fetches_deferred, 0);
+    assert!(
+        !t_mostaql
+            .recorded_requests()
+            .iter()
+            .any(|r| r.url.contains("?page="))
+    );
+}
