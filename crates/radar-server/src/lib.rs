@@ -13,13 +13,15 @@ use radar_core::{
     DEFAULT_TRACKED_EVENT_RETENTION_DAYS, DeleteTrackedRequest, DetailFetchMeta,
     DetailRefreshOutcome, HttpTransport, JobsPage, MoliPriority, Platform, PlatformHealth,
     PlatformToggleRequest, PriorityGate, RetentionUpdateRequest, ScheduleUpdateRequest, ScrapedJob,
-    ScraperEngine, ScraperStore, ServerConfig, ServerEvent, ServerJob, SseResyncPayload,
-    TrackedCheckResponse, TrackedEventsResponse, TrackedJob, TrackedSnapshot, TrackingFetchOutcome,
-    UpsertTrackedRequest, apply_detail_block_to_health, check_detail_refresh_cooldown,
-    check_detail_refresh_deferral, check_tracking_manual_cooldown,
-    clamp_tracked_event_retention_days, evaluate_tracking_age_caps, evaluate_tracking_poll_outcome,
-    is_within_cairo_window, next_jittered_poll_interval, next_tracked_poll_interval,
-    validate_hhmm_pair, validate_tracked_event_retention_days,
+    ScraperEngine, ScraperStore, ServerConfig, ServerEvent, ServerJob, ServerTuning,
+    SseResyncPayload, TrackedCheckResponse, TrackedEventsResponse, TrackedJob, TrackedSnapshot,
+    TrackingFetchOutcome, UpsertTrackedRequest, apply_detail_block_to_health,
+    check_detail_refresh_cooldown, check_detail_refresh_deferral,
+    check_tracking_manual_cooldown_with_secs, clamp_tracked_event_retention_days,
+    evaluate_tracking_age_caps_with_days, evaluate_tracking_poll_outcome_with_tuning,
+    is_within_cairo_window, next_jittered_poll_interval_with_bounds,
+    next_tracked_poll_interval_with_tuning, validate_hhmm_pair,
+    validate_tracked_event_retention_days,
 };
 use radar_storage::{BACKUP_TEMP_PREFIX, BACKUP_TEMP_SUFFIX, ServerStore, StorageError};
 use serde::Deserialize;
@@ -239,11 +241,7 @@ impl AppState {
         let engine = ScraperEngine::new(Arc::clone(&self.transport), Arc::clone(&self.clock));
 
         let skip_outage = self.take_outage_grace(platform);
-        let coverage_cfg = CoverageCheckConfig {
-            configured_poll_interval: Duration::from_secs(45),
-            check_outage_gap: !skip_outage,
-            sleep_span_secs: 0,
-        };
+        let coverage_cfg = CoverageCheckConfig::from_tuning(&config.tuning, !skip_outage, 0);
 
         // Capture inserted `ServerJob` rows directly during scraping so we broadcast their exact
         // assigned `seq_id`s without a post-poll `latest_seq_id` + `jobs_since` re-read.
@@ -294,6 +292,11 @@ impl AppState {
         priority: MoliPriority,
     ) -> Result<TrackedPollResult, String> {
         let now = self.clock.now_utc();
+        let tuning = self
+            .store
+            .get_config()
+            .map(|c| c.tuning.clamped())
+            .unwrap_or_default();
         let existing_job = self
             .store
             .get_job_by_composite_key(tracked.platform, &tracked.external_id)
@@ -302,8 +305,13 @@ impl AppState {
 
         // Fast-path age/inactivity caps before hitting the network.
         if priority == MoliPriority::BackgroundTrack
-            && let Some(cap_reason) =
-                evaluate_tracking_age_caps(tracked, existing_job.job.posted_at, now)
+            && let Some(cap_reason) = evaluate_tracking_age_caps_with_days(
+                tracked,
+                existing_job.job.posted_at,
+                now,
+                i64::from(tuning.tracked_inactivity_days),
+                i64::from(tuning.tracked_max_age_days),
+            )
         {
             let mut stopped = tracked.clone();
             stopped.tracking_state = radar_core::TrackingState::Stopped;
@@ -370,16 +378,17 @@ impl AppState {
 
         let next_interval = {
             let mut rng = rand::rng();
-            next_tracked_poll_interval(tracked.tracking_state, &mut rng)
+            next_tracked_poll_interval_with_tuning(tracked.tracking_state, &tuning, &mut rng)
         };
         let poll_now = self.clock.now_utc();
-        let transition = evaluate_tracking_poll_outcome(
+        let transition = evaluate_tracking_poll_outcome_with_tuning(
             tracked,
             existing_job.job.posted_at,
             Some(&existing_job.job.title),
             outcome,
             poll_now,
             next_interval,
+            &tuning,
         );
 
         let detail_meta = transition
@@ -639,9 +648,18 @@ pub fn spawn_scraper_loops(
                     if let Err(err) = st.run_poll_once(platform).await {
                         warn!(platform = %platform, error = %err, "scrape cycle error");
                     }
+                    let tuning = st
+                        .store
+                        .get_config()
+                        .map(|c| c.tuning.clamped())
+                        .unwrap_or_default();
                     let wait = {
                         let mut rng = rand::rng();
-                        next_jittered_poll_interval(&mut rng)
+                        next_jittered_poll_interval_with_bounds(
+                            &mut rng,
+                            tuning.discovery_poll_min_secs,
+                            tuning.discovery_poll_max_secs,
+                        )
                     };
                     tokio::select! {
                         _ = tokio::time::sleep(wait) => {}
@@ -683,6 +701,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         )
         .route("/config/schedule", put(put_schedule))
         .route("/config/retention", put(put_retention))
+        .route("/config/tuning", put(put_tuning))
         .route("/control/pause", post(post_pause))
         .route("/control/resume", post(post_resume))
         .route("/control/platforms/{platform}", put(put_platform_toggle))
@@ -1018,9 +1037,12 @@ async fn post_check_tracked(
         return platform_disabled_response(platform);
     }
     let now = state.clock.now_utc();
-    if let Err(cooldown) =
-        check_tracking_manual_cooldown(tracked.last_manual_check_at, health.backoff_until, now)
-    {
+    if let Err(cooldown) = check_tracking_manual_cooldown_with_secs(
+        tracked.last_manual_check_at,
+        health.backoff_until,
+        now,
+        config.tuning.tracked_manual_check_cooldown_secs,
+    ) {
         return throttled_response(
             cooldown.to_string(),
             cooldown.reason.as_str(),
@@ -1108,6 +1130,20 @@ async fn put_retention(
         Err(err) => return api_error(StatusCode::BAD_REQUEST, err),
     };
     match state.store.update_retention_days(days) {
+        Ok(cfg) => {
+            state.broadcast_config(&cfg);
+            (StatusCode::OK, Json(cfg)).into_response()
+        }
+        Err(err) => api_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+    }
+}
+
+async fn put_tuning(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<ServerTuning>,
+) -> Response {
+    let clamped = body.clamped();
+    match state.store.update_tuning(&clamped) {
         Ok(cfg) => {
             state.broadcast_config(&cfg);
             (StatusCode::OK, Json(cfg)).into_response()
