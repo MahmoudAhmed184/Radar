@@ -2358,8 +2358,8 @@ impl DesktopStore {
                 draft_text = ?1, status = ?2, user_edited = ?3,
                 error_reason = ?4, suggested_bid = ?5, suggested_days = ?6,
                 currency = ?7, style_example_ids_json = ?8, linter_flags_json = ?9,
-                persona_id = ?10, persona_name = ?11, updated_at = ?12
-             WHERE id = ?13",
+                persona_id = ?10, persona_name = ?11, request_id = ?12, updated_at = ?13
+             WHERE id = ?14",
             params![
                 d.draft_text,
                 d.status.as_str(),
@@ -2372,6 +2372,7 @@ impl DesktopStore {
                 flags_json,
                 d.persona_id,
                 d.persona_name,
+                d.request_id,
                 now_utc_str(),
                 d.id,
             ],

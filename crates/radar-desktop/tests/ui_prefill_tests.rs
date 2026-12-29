@@ -1211,3 +1211,168 @@ fn composer_prefill_already_bid_keeps_saved_draft_non_failed_marks_applied_and_s
     assert!(!toasts[0].persistent);
     assert!(toasts[0].copy_and_open.is_none());
 }
+
+#[test]
+fn composer_prefill_persists_request_id_across_reload_and_schedules_delayed_sync() {
+    use chrono::Utc;
+    use radar_storage::DesktopStore;
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = DesktopStore::open(dir.path().join("composer_prefill.db")).unwrap();
+    let mut ai = store.get_ai_settings().unwrap();
+    ai.bridge_enabled = true;
+    ai.proposal_auto_sync_enabled = true;
+    ai.proposal_post_prefill_delay_secs = 45;
+    store.update_ai_settings(&ai).unwrap();
+
+    let job = radar_core::ScrapedJob {
+        platform: Platform::Nafezly,
+        external_id: "60699".into(),
+        title: "Build Rust desktop tool".into(),
+        description: "Need a Rust engineer for a desktop app.".into(),
+        url: "https://nafezly.com/project/60699".into(),
+        budget_min: Some(100.0),
+        budget_max: Some(250.0),
+        currency: Some("USD".into()),
+        budget_raw: Some("$100 - $250".into()),
+        category: Some("برمجة وتطوير".into()),
+        skills: vec!["Rust".into()],
+        offers_count: Some(2),
+        offers_count_is_lower_bound: false,
+        project_type: Some(radar_core::ProjectType::Fixed),
+        renew_every: None,
+        renew_raw: None,
+        duration_raw: Some("5 أيام".into()),
+        duration_days: Some(5),
+        project_status: None,
+        client_metrics_json: None,
+        attachments_json: None,
+        last_activity_at: None,
+        agreed_price: None,
+        agreed_duration_days: None,
+        views_count: None,
+        work_started_at: None,
+        completed_at: None,
+        category_id: None,
+        posted_at: Some(Utc::now()),
+        posted_raw: None,
+        scraped_at: Utc::now(),
+    };
+    let saved_job = store
+        .insert_incoming_job(
+            &job,
+            radar_core::JobSource::Server,
+            Some(1),
+            &[],
+            radar_core::NotificationState::NotMatched,
+        )
+        .unwrap()
+        .unwrap();
+
+    struct NoopTransport;
+    impl radar_core::HttpTransport for NoopTransport {
+        fn get(
+            &self,
+            _req: radar_core::HttpRequest,
+        ) -> radar_core::BoxFuture<'_, Result<radar_core::HttpResponse, radar_core::TransportError>>
+        {
+            Box::pin(async { Err(radar_core::TransportError::Network("unused".into())) })
+        }
+    }
+    struct NoopClock;
+    impl radar_core::Clock for NoopClock {
+        fn now_utc(&self) -> chrono::DateTime<Utc> {
+            Utc::now()
+        }
+    }
+    struct NoopSink;
+    impl radar_core::NotificationTraySink for NoopSink {
+        fn notify_job(&self, _: &radar_core::ScrapedJob, _: &[String]) -> Result<(), String> {
+            Ok(())
+        }
+        fn notify_job_summary(&self, _: Platform, _: usize) -> Result<(), String> {
+            Ok(())
+        }
+        fn notify_health_warning(&self, _: &radar_core::HealthWarning) -> Result<(), String> {
+            Ok(())
+        }
+        fn notify_admin_message(&self, _: &str, _: &str, _: Option<&str>) -> Result<(), String> {
+            Ok(())
+        }
+        fn notify_test(&self) -> Result<(), String> {
+            Ok(())
+        }
+        fn set_unread_badge(&self, _: u32) {}
+    }
+
+    let tokio_rt = tokio::runtime::Runtime::new().unwrap();
+    let engine = radar_desktop::DesktopEngine::new(
+        store.clone(),
+        Arc::new(NoopTransport),
+        Arc::new(NoopClock),
+        Arc::new(NoopSink),
+    );
+    let mut s = AppState::from_engine(engine, tokio_rt.handle().clone(), true);
+    // Use synchronous dispatch in this test (handle_prefill_outcome runs inline).
+    s.tokio_handle = None;
+
+    let (sync_tx, mut sync_rx) = tokio::sync::mpsc::unbounded_channel();
+    s.proposal_sync_trigger = Some(sync_tx);
+
+    let transport = Arc::new(FakePrefillTransport::new(
+        AutofillDispatchOutcome::Prefilled {
+            request_id: String::new(),
+            tab_url: Some("https://nafezly.com/project/60699".into()),
+            form_limits: None,
+        },
+    ));
+    s.prefill_transport = Some(transport.clone());
+
+    s.open_composer_for_job(saved_job.id);
+    if let Some(comp) = s.composer.as_mut() {
+        comp.body = rune::TextEdit::new("Custom Composer proposal for issue 102.");
+    }
+    s.prefill_from_composer();
+
+    let dispatched_req_id = transport.calls()[0].request_id.clone();
+    assert!(!dispatched_req_id.is_empty());
+
+    // Reloaded in-memory drafts AND SQLite store both preserve request_id and Prefilled status.
+    let in_mem = s
+        .all_drafts
+        .iter()
+        .find(|d| {
+            d.job_id == Some(saved_job.id)
+                && d.draft_text == "Custom Composer proposal for issue 102."
+        })
+        .expect("reloaded draft present in AppState");
+    assert_eq!(in_mem.status, DraftStatus::Prefilled);
+    assert_eq!(
+        in_mem.request_id.as_deref(),
+        Some(dispatched_req_id.as_str())
+    );
+
+    let persisted = store
+        .list_drafts_for_job(saved_job.id)
+        .unwrap()
+        .into_iter()
+        .find(|d| d.id == in_mem.id)
+        .expect("draft persisted in SQLite");
+    assert_eq!(persisted.status, DraftStatus::Prefilled);
+    assert_eq!(
+        persisted.request_id.as_deref(),
+        Some(dispatched_req_id.as_str())
+    );
+
+    // Delayed platform sync scheduled with configured post-prefill delay.
+    let trig = sync_rx
+        .try_recv()
+        .expect("expected delayed proposal sync trigger after Composer Prefilled");
+    assert!(matches!(
+        trig,
+        radar_desktop::ProposalSyncTrigger::DelayedPlatform {
+            platform: Platform::Nafezly,
+            delay,
+        } if delay == std::time::Duration::from_secs(45)
+    ));
+}

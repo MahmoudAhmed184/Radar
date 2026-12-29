@@ -1447,3 +1447,101 @@ fn v20_to_v21_migration_backfills_linked_proposals_without_overwriting_manual_ou
     // Manual outcome preserved!
     assert_eq!(manual_p.outcome, Some(ProposalOutcome::Lost));
 }
+
+#[test]
+fn update_draft_persists_request_id_across_reload() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("draft_request_id.db");
+    let store = DesktopStore::open(&db_path).unwrap();
+
+    let job = make_job(Platform::Mostaql, "draft-req-1");
+    let saved_job = store
+        .insert_incoming_job(
+            &job,
+            JobSource::Server,
+            Some(1),
+            &[],
+            NotificationState::NotMatched,
+        )
+        .unwrap()
+        .unwrap();
+
+    let mut draft = ProposalDraft {
+        id: 0,
+        job_id: Some(saved_job.id),
+        platform: Platform::Mostaql,
+        external_job_id: Some("draft-req-1".into()),
+        system_prompt_id: None,
+        template_id: None,
+        prompt_template_id: None,
+        draft_text: "Initial saved composer draft".into(),
+        model_name: None,
+        execution_mode: None,
+        provider: None,
+        prompt_snapshot: None,
+        suggested_bid: Some(150.0),
+        suggested_days: Some(5),
+        currency: Some("USD".into()),
+        request_id: None,
+        error_reason: None,
+        expires_at: None,
+        user_edited: true,
+        style_example_ids: vec![],
+        linter_flags: vec![],
+        persona_id: None,
+        persona_name: None,
+        status: DraftStatus::Draft,
+        created_at: Utc::now(),
+        updated_at: Utc::now(),
+    };
+
+    let mut created = store.create_draft(&draft).unwrap();
+    assert_eq!(created.request_id, None);
+
+    // Updating request_id + status must persist across list_drafts() and DB reopen.
+    created.status = DraftStatus::Prefilled;
+    created.request_id = Some("req-composer-102".into());
+    store.update_draft(&created).unwrap();
+
+    let reloaded = store.list_drafts().unwrap();
+    let found = reloaded.iter().find(|d| d.id == created.id).unwrap();
+    assert_eq!(found.status, DraftStatus::Prefilled);
+    assert_eq!(found.request_id.as_deref(), Some("req-composer-102"));
+
+    let by_job = store.list_drafts_for_job(saved_job.id).unwrap();
+    assert_eq!(by_job[0].request_id.as_deref(), Some("req-composer-102"));
+
+    drop(store);
+    let reopened = DesktopStore::open(&db_path).unwrap();
+    let persisted = reopened
+        .list_drafts()
+        .unwrap()
+        .into_iter()
+        .find(|d| d.id == created.id)
+        .unwrap();
+    assert_eq!(persisted.request_id.as_deref(), Some("req-composer-102"));
+
+    // Subsequent update to a new request_id and clearing to None both persist cleanly.
+    draft = persisted;
+    draft.request_id = Some("req-composer-102-v2".into());
+    reopened.update_draft(&draft).unwrap();
+    assert_eq!(
+        reopened
+            .list_drafts_for_job(saved_job.id)
+            .unwrap()
+            .first()
+            .and_then(|d| d.request_id.as_deref()),
+        Some("req-composer-102-v2")
+    );
+
+    draft.request_id = None;
+    reopened.update_draft(&draft).unwrap();
+    assert_eq!(
+        reopened
+            .list_drafts_for_job(saved_job.id)
+            .unwrap()
+            .first()
+            .and_then(|d| d.request_id.as_deref()),
+        None
+    );
+}
