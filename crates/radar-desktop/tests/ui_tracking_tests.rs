@@ -1,8 +1,25 @@
 use chrono::Utc;
-use radar_core::{ProjectStatus, TrackStopReason, TrackingState};
+use radar_core::{CommsAlertConfidence, ProjectStatus, TrackStopReason, TrackingState};
+use radar_desktop::build_tracked_event_notification;
 use radar_desktop::ui::state::{AppState, SidebarView};
 use radar_desktop::ui::{UI_ZOOM, view};
 use rune::{Env, Runtime};
+
+fn all_text(rt: &Runtime<AppState>) -> String {
+    let mut parts = Vec::new();
+    for e in rt.elements() {
+        if e.exiting {
+            continue;
+        }
+        if let Some(t) = &e.text {
+            parts.push(t.as_str().to_string());
+        }
+        if let Some(l) = &e.label {
+            parts.push(l.as_str().to_string());
+        }
+    }
+    parts.join(" ")
+}
 
 fn init_tracked_demo() -> AppState {
     let mut state = AppState::empty();
@@ -99,4 +116,114 @@ fn tracked_sidebar_button_metadata_history_and_stop_reasons() {
         tracked.latest_snapshot.as_ref().unwrap().project_status,
         Some(ProjectStatus::Open)
     );
+}
+
+fn render_text(state: AppState) -> String {
+    let mut rt = Runtime::new(
+        state,
+        view,
+        (1220.0 * UI_ZOOM, 760.0 * UI_ZOOM),
+        Env::default(),
+    );
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+    all_text(&rt)
+}
+
+#[test]
+fn tracked_timeline_and_notifications_reflect_mostaql_comms_confidence() {
+    let uncertain_state = init_tracked_demo();
+    let first_job = uncertain_state.selected_job().unwrap().clone();
+    let key = first_job.job.composite_key();
+    let uncertain_ev = uncertain_state.tracked_events[&key][0].clone();
+    assert_eq!(
+        uncertain_ev.comms_alert_confidence(),
+        Some(CommsAlertConfidence::Uncertain)
+    );
+    assert!(uncertain_ev.is_high_signal);
+
+    // Demo Mostaql event has open = 1, in_progress = 2 -> timeline and notification include note.
+    let rendered_uncertain = render_text(uncertain_state);
+    assert!(
+        rendered_uncertain
+            .contains("Client has other active projects; chat may belong to another listing"),
+        "expected uncertain note in timeline: {rendered_uncertain}"
+    );
+    let uncertain_note = format!(
+        "{:?}",
+        build_tracked_event_notification(&uncertain_ev, &first_job.job.title, true)
+            .expect("uncertain CommsIncreased remains high-signal")
+    );
+    assert!(
+        uncertain_note
+            .contains("Client has other active projects; chat may belong to another listing"),
+        "expected uncertain note in notification: {uncertain_note}"
+    );
+
+    // Switching to open = 1, in_progress = 0, Open removes the note in both timeline and notification.
+    let mut confident_ev = uncertain_ev;
+    confident_ev.snapshot.project_status = Some(ProjectStatus::Open);
+    confident_ev.snapshot.project_status_raw = Some("مفتوح".into());
+    confident_ev.snapshot.client_open_projects = Some(1);
+    confident_ev.snapshot.client_in_progress_projects = Some(0);
+    assert_eq!(
+        confident_ev.comms_alert_confidence(),
+        Some(CommsAlertConfidence::Confident)
+    );
+    let mut confident_state = init_tracked_demo();
+    confident_state.tracked_events.get_mut(&key).unwrap()[0] = confident_ev.clone();
+    let rendered_confident = render_text(confident_state);
+    assert!(
+        rendered_confident.contains("Ongoing comms: 0 to 2 · Offers: 10 to 14"),
+        "expected plain summary in timeline: {rendered_confident}"
+    );
+    assert!(
+        !rendered_confident.contains("chat may belong to another listing"),
+        "unexpected uncertainty note in confident timeline: {rendered_confident}"
+    );
+    let confident_note = format!(
+        "{:?}",
+        build_tracked_event_notification(&confident_ev, &first_job.job.title, true)
+            .expect("confident CommsIncreased remains high-signal")
+    );
+    assert!(
+        confident_note.contains("Ongoing comms: 0 to 2 · Offers: 10 to 14"),
+        "expected plain summary in notification: {confident_note}"
+    );
+    assert!(
+        !confident_note.contains("chat may belong to another listing"),
+        "unexpected uncertainty note in confident notification: {confident_note}"
+    );
+
+    // Missing counts also keep high-signal eligibility and surface the uncertainty note.
+    let mut missing_ev = confident_ev;
+    missing_ev.snapshot.client_open_projects = None;
+    assert_eq!(
+        missing_ev.comms_alert_confidence(),
+        Some(CommsAlertConfidence::Uncertain)
+    );
+    let mut missing_state = init_tracked_demo();
+    missing_state.tracked_events.get_mut(&key).unwrap()[0] = missing_ev.clone();
+    let rendered_missing = render_text(missing_state);
+    assert!(
+        rendered_missing
+            .contains("Client may have other active projects; chat may belong to another listing"),
+        "expected missing-count note in timeline: {rendered_missing}"
+    );
+    let missing_note = format!(
+        "{:?}",
+        build_tracked_event_notification(&missing_ev, &first_job.job.title, true)
+            .expect("missing-count CommsIncreased remains high-signal")
+    );
+    assert!(
+        missing_note
+            .contains("Client may have other active projects; chat may belong to another listing"),
+        "expected missing-count note in notification: {missing_note}"
+    );
+
+    // Non-high-signal event still produces no notification.
+    let mut silent_ev = missing_ev;
+    silent_ev.is_high_signal = false;
+    assert!(build_tracked_event_notification(&silent_ev, &first_job.job.title, true).is_none());
 }

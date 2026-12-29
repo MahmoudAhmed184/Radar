@@ -1760,4 +1760,296 @@ mod tests {
         // Already-active updates bypass hard cap.
         assert!(check_track_cap(25, true).is_ok());
     }
+
+    #[test]
+    fn mostaql_comms_confidence_and_summary_cover_all_boundaries() {
+        let mk_comms_event =
+            |platform: Platform,
+             status: Option<ProjectStatus>,
+             raw: Option<&str>,
+             open: Option<u32>,
+             in_progress: Option<u32>,
+             changed_fields: Vec<TrackedFieldChange>| {
+                TrackedEvent {
+                    event_seq_id: 1,
+                    platform,
+                    external_id: "100".into(),
+                    event_kind: TrackedEventKind::CommsIncreased,
+                    changed_fields,
+                    is_high_signal: true,
+                    snapshot: TrackedSnapshot {
+                        project_status: status,
+                        project_status_raw: raw.map(ToOwned::to_owned),
+                        ongoing_communications: Some(2),
+                        client_open_projects: open,
+                        client_in_progress_projects: in_progress,
+                        ..TrackedSnapshot::default()
+                    },
+                    recorded_at: Utc::now(),
+                    job_title: Some("Build API".into()),
+                }
+            };
+        let comms_change = || {
+            vec![TrackedFieldChange {
+                field: "ongoing_communications".into(),
+                label: "Ongoing comms".into(),
+                old_value: Some("0".into()),
+                new_value: Some("2".into()),
+                is_high_signal: true,
+            }]
+        };
+
+        // Confident: open Mostaql project with open == 1 and in_progress == 0.
+        for (status, raw) in [
+            (Some(ProjectStatus::Open), Some("مفتوح")),
+            (Some(ProjectStatus::Open), None),
+            (None, Some("مفتوح")),
+            (None, Some("open")),
+        ] {
+            let ev = mk_comms_event(
+                Platform::Mostaql,
+                status,
+                raw,
+                Some(1),
+                Some(0),
+                comms_change(),
+            );
+            assert_eq!(
+                ev.comms_alert_confidence(),
+                Some(CommsAlertConfidence::Confident)
+            );
+            assert!(ev.is_high_signal);
+            assert_eq!(ev.summary_line(), "Ongoing comms: 0 to 2");
+            let (_, body) = format_coalesced_tracking_summary(std::slice::from_ref(&ev));
+            assert_eq!(body, "Ongoing comms: 0 to 2");
+        }
+
+        // Uncertain with confirmed other active projects.
+        for (status, raw, open, in_progress) in [
+            (Some(ProjectStatus::Open), Some("مفتوح"), Some(2), Some(0)),
+            (Some(ProjectStatus::Open), Some("مفتوح"), Some(1), Some(1)),
+            (Some(ProjectStatus::Open), Some("مفتوح"), Some(2), Some(1)),
+            (Some(ProjectStatus::Open), Some("مفتوح"), Some(2), None),
+            (Some(ProjectStatus::Open), Some("مفتوح"), None, Some(1)),
+            (Some(ProjectStatus::Closed), Some("مغلق"), Some(1), Some(0)),
+            (
+                Some(ProjectStatus::InProgress),
+                Some("قيد التنفيذ"),
+                Some(1),
+                Some(0),
+            ),
+            (
+                Some(ProjectStatus::InProgress),
+                Some("قيد التنفيذ"),
+                Some(0),
+                Some(2),
+            ),
+            (Some(ProjectStatus::Open), Some("مغلق"), Some(1), Some(0)),
+            (
+                Some(ProjectStatus::Open),
+                Some("cancelled"),
+                Some(1),
+                Some(0),
+            ),
+            (Some(ProjectStatus::Open), Some("خاص"), Some(1), Some(0)),
+            (Some(ProjectStatus::Completed), None, Some(1), Some(0)),
+        ] {
+            let ev = mk_comms_event(
+                Platform::Mostaql,
+                status,
+                raw,
+                open,
+                in_progress,
+                comms_change(),
+            );
+            assert_eq!(
+                ev.comms_alert_confidence(),
+                Some(CommsAlertConfidence::Uncertain),
+                "case ({status:?}, {raw:?}, {open:?}, {in_progress:?})"
+            );
+            assert!(ev.is_high_signal);
+            assert_eq!(
+                ev.summary_line(),
+                format!("Ongoing comms: 0 to 2 · {MOSTAQL_UNCERTAIN_OTHER_ACTIVE_NOTE}"),
+                "case ({status:?}, {raw:?}, {open:?}, {in_progress:?})"
+            );
+        }
+
+        // Uncertain without proving other active projects (missing counts / zero / unknown status).
+        for (status, raw, open, in_progress) in [
+            (Some(ProjectStatus::Open), Some("مفتوح"), Some(0), Some(0)),
+            (Some(ProjectStatus::Open), Some("مفتوح"), None, Some(0)),
+            (Some(ProjectStatus::Open), Some("مفتوح"), Some(1), None),
+            (Some(ProjectStatus::Open), Some("مفتوح"), None, None),
+            (Some(ProjectStatus::Unknown), None, Some(1), Some(0)),
+            (None, None, Some(1), Some(0)),
+            (
+                Some(ProjectStatus::InProgress),
+                Some("قيد التنفيذ"),
+                Some(0),
+                Some(1),
+            ),
+        ] {
+            let ev = mk_comms_event(
+                Platform::Mostaql,
+                status,
+                raw,
+                open,
+                in_progress,
+                comms_change(),
+            );
+            assert_eq!(
+                ev.comms_alert_confidence(),
+                Some(CommsAlertConfidence::Uncertain),
+                "case ({status:?}, {raw:?}, {open:?}, {in_progress:?})"
+            );
+            assert!(ev.is_high_signal);
+            assert_eq!(
+                ev.summary_line(),
+                format!("Ongoing comms: 0 to 2 · {MOSTAQL_UNCERTAIN_MAY_HAVE_OTHER_ACTIVE_NOTE}"),
+                "case ({status:?}, {raw:?}, {open:?}, {in_progress:?})"
+            );
+        }
+
+        // Empty changed_fields fallback still carries uncertainty note when uncertain.
+        let fallback_ev = mk_comms_event(
+            Platform::Mostaql,
+            Some(ProjectStatus::Open),
+            Some("مفتوح"),
+            Some(2),
+            Some(0),
+            vec![],
+        );
+        assert_eq!(
+            fallback_ev.summary_line(),
+            format!("Ongoing comms increased · {MOSTAQL_UNCERTAIN_OTHER_ACTIVE_NOTE}")
+        );
+
+        // Single-event coalesced summary preserves the uncertainty note; multi-event stays compact.
+        let uncertain = mk_comms_event(
+            Platform::Mostaql,
+            Some(ProjectStatus::Open),
+            Some("مفتوح"),
+            Some(2),
+            Some(0),
+            comms_change(),
+        );
+        let (_, single_body) = format_coalesced_tracking_summary(std::slice::from_ref(&uncertain));
+        assert_eq!(
+            single_body,
+            format!("Ongoing comms: 0 to 2 · {MOSTAQL_UNCERTAIN_OTHER_ACTIVE_NOTE}")
+        );
+        let confident = mk_comms_event(
+            Platform::Mostaql,
+            Some(ProjectStatus::Open),
+            Some("مفتوح"),
+            Some(1),
+            Some(0),
+            comms_change(),
+        );
+        let (_, multi_body) = format_coalesced_tracking_summary(&[uncertain, confident]);
+        assert_eq!(multi_body, "2 new comms — open Tracked view for details.");
+
+        // Non-Mostaql CommsIncreased and non-CommsIncreased Mostaql events return None.
+        for platform in [Platform::Khamsat, Platform::Nafezly, Platform::Kafiil] {
+            let ev = mk_comms_event(
+                platform,
+                Some(ProjectStatus::Open),
+                None,
+                Some(3),
+                Some(2),
+                comms_change(),
+            );
+            assert_eq!(ev.comms_alert_confidence(), None);
+            assert_eq!(ev.summary_line(), "Ongoing comms: 0 to 2");
+        }
+        for kind in [
+            TrackedEventKind::Baseline,
+            TrackedEventKind::FieldChanged,
+            TrackedEventKind::StatusChanged,
+            TrackedEventKind::Removed,
+            TrackedEventKind::AutoStopped,
+            TrackedEventKind::PollWarning,
+        ] {
+            let mut ev = mk_comms_event(
+                Platform::Mostaql,
+                Some(ProjectStatus::Open),
+                Some("مفتوح"),
+                Some(3),
+                Some(2),
+                vec![TrackedFieldChange {
+                    field: "offers_count".into(),
+                    label: "Offers".into(),
+                    old_value: Some("1".into()),
+                    new_value: Some("2".into()),
+                    is_high_signal: false,
+                }],
+            );
+            ev.event_kind = kind;
+            assert_eq!(ev.comms_alert_confidence(), None);
+            assert_eq!(ev.summary_line(), "Offers: 1 to 2");
+        }
+
+        // Simultaneous Open -> InProgress transition + comms increase stays CommsIncreased and is uncertain.
+        let now = Utc::now();
+        let tracked = TrackedJob {
+            platform: Platform::Mostaql,
+            external_id: "100".into(),
+            is_tracked: true,
+            tracking_state: TrackingState::Active,
+            stop_reason: None,
+            is_applied: true,
+            manual_retrack_on_closed: false,
+            next_poll_at: Some(now),
+            last_poll_at: None,
+            last_change_at: Some(now),
+            last_manual_check_at: None,
+            consecutive_not_found: 0,
+            consecutive_poll_failures: 0,
+            ownership_epoch: 1,
+            client_updated_at: now,
+            first_seen_at: now,
+            latest_snapshot: Some(TrackedSnapshot {
+                project_status: Some(ProjectStatus::Open),
+                project_status_raw: Some("مفتوح".into()),
+                ongoing_communications: Some(0),
+                client_open_projects: Some(1),
+                client_in_progress_projects: Some(0),
+                ..TrackedSnapshot::default()
+            }),
+            sync_pending: false,
+            has_unread_high_signal: false,
+        };
+        let detail = JobDetailData {
+            project_status: Some(ProjectStatus::InProgress),
+            client_metrics_json: ClientMetrics {
+                project_status_raw: Some("قيد التنفيذ".into()),
+                ongoing_communications: MetricValue::Value(1),
+                open_projects: MetricValue::Value(1),
+                in_progress_projects: MetricValue::Value(0),
+                ..ClientMetrics::default()
+            }
+            .to_json_if_non_empty(),
+            ..JobDetailData::default()
+        };
+        let transition = evaluate_tracking_poll_outcome(
+            &tracked,
+            Some(now),
+            Some("Build API"),
+            TrackingFetchOutcome::Detail(Box::new(detail)),
+            now,
+            Duration::from_secs(300),
+        );
+        let ev = transition.event.expect("transition event");
+        assert_eq!(ev.event_kind, TrackedEventKind::CommsIncreased);
+        assert!(ev.is_high_signal);
+        assert_eq!(
+            ev.comms_alert_confidence(),
+            Some(CommsAlertConfidence::Uncertain)
+        );
+        assert!(
+            ev.summary_line()
+                .contains(MOSTAQL_UNCERTAIN_OTHER_ACTIVE_NOTE)
+        );
+    }
 }

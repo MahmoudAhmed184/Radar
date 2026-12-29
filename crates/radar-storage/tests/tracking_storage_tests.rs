@@ -609,12 +609,26 @@ fn desktop_store_record_local_tracked_poll_with_detail_is_atomic() {
             .ongoing_communications,
         Some(3)
     );
+    let stored_events = store
+        .list_tracked_events(Platform::Mostaql, "801", 20)
+        .unwrap();
     assert_eq!(
-        store
-            .list_tracked_events(Platform::Mostaql, "801", 20)
-            .unwrap()
-            .len(),
+        stored_events.len(),
         2 // baseline + comms_increased
+    );
+    let comms_ev = stored_events
+        .iter()
+        .find(|e| e.event_kind == TrackedEventKind::CommsIncreased)
+        .expect("persisted CommsIncreased event");
+    assert_eq!(
+        comms_ev.comms_alert_confidence(),
+        Some(radar_core::CommsAlertConfidence::Confident),
+        "persisted Mostaql CommsIncreased derives confidence without schema changes"
+    );
+    assert!(
+        !comms_ev
+            .summary_line()
+            .contains("chat may belong to another listing")
     );
     // Server cursors remain untouched in local poll path.
     let sync = store.get_sync_state().unwrap();
