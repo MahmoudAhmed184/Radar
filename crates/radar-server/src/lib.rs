@@ -1241,6 +1241,23 @@ async fn post_refresh_job_detail(
                 Err(err) => api_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
             }
         }
+        DetailRefreshOutcome::Inaccessible { http_status, error } => {
+            let attempt_at = state.clock.now_utc();
+            let meta = DetailFetchMeta::failed_at(attempt_at, error.clone());
+            if let Ok(Some(updated)) =
+                state
+                    .store
+                    .update_job_detail(platform, &external_id, None, &meta)
+            {
+                let _ = state.events_tx.send(ServerEvent::Job {
+                    job: Box::new(updated),
+                });
+            }
+            api_error(
+                StatusCode::from_u16(http_status).unwrap_or(StatusCode::FORBIDDEN),
+                error,
+            )
+        }
         DetailRefreshOutcome::Blocked {
             http_status,
             retry_after_secs,

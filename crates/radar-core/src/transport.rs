@@ -327,6 +327,7 @@ impl HttpTransport for WreqTransport {
             } else {
                 req.timeout
             };
+            let req_platform = req.resolve_platform();
             let request_url = req.url;
 
             let response =
@@ -334,7 +335,7 @@ impl HttpTransport for WreqTransport {
 
             if let Some(fallback) = &fallback
                 && fallback.is_enabled()
-                && is_anti_bot_block(&response)
+                && is_anti_bot_block(&response, req_platform)
             {
                 info!(
                     url = %request_url,
@@ -342,7 +343,7 @@ impl HttpTransport for WreqTransport {
                     "plain HTTP hit anti-bot challenge; invoking headless browser fallback"
                 );
                 match fallback
-                    .fetch_with_priority(&request_url, req.moli_priority)
+                    .fetch_with_priority_and_platform(&request_url, req.moli_priority, req_platform)
                     .await
                 {
                     Ok(page) => {

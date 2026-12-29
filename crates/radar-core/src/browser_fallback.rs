@@ -1,3 +1,4 @@
+use crate::model::Platform;
 use crate::platforms::is_anti_bot_block;
 use crate::proxy::{PROXY_ENV_VAR_NAMES, ProxyConfig, redact_proxy_url_credentials};
 use crate::seams::HttpResponse;
@@ -603,6 +604,18 @@ impl BrowserFallback {
         url: &str,
         priority: MoliPriority,
     ) -> Result<BrowserPage, BrowserFallbackError> {
+        self.fetch_with_priority_and_platform(url, priority, None)
+            .await
+    }
+
+    /// Fetches `url` with Moli while preserving an explicit [`Platform`] hint for
+    /// platform-aware anti-bot classification (#79).
+    pub async fn fetch_with_priority_and_platform(
+        &self,
+        url: &str,
+        priority: MoliPriority,
+        platform: Option<Platform>,
+    ) -> Result<BrowserPage, BrowserFallbackError> {
         if !self.is_enabled() {
             return Err(BrowserFallbackError::Disabled);
         }
@@ -612,13 +625,14 @@ impl BrowserFallback {
         if !cfg.enabled {
             return Err(BrowserFallbackError::Disabled);
         }
-        self.fetch_locked(url, &cfg).await
+        self.fetch_locked(url, &cfg, platform).await
     }
 
     async fn fetch_locked(
         &self,
         url: &str,
         cfg: &BrowserFallbackConfig,
+        platform: Option<Platform>,
     ) -> Result<BrowserPage, BrowserFallbackError> {
         let temp_dir = tempfile::Builder::new()
             .prefix("radar-moli-")
@@ -775,7 +789,8 @@ impl BrowserFallback {
             headers,
             body: output.html,
         };
-        if is_anti_bot_block(&response) {
+        let effective_platform = platform.or_else(|| Platform::from_url(url));
+        if is_anti_bot_block(&response, effective_platform) {
             return Err(BrowserFallbackError::Challenge);
         }
 

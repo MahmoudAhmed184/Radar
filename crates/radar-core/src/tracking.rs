@@ -103,7 +103,7 @@ impl TrackStopReason {
             TrackStopReason::UserUntracked => "Untracked",
             TrackStopReason::TerminalStatus => "Terminal status",
             TrackStopReason::ClosedNotApplied => "Closed (not applied)",
-            TrackStopReason::Removed404 => "Removed (404/410)",
+            TrackStopReason::Removed404 => "Removed / private",
             TrackStopReason::InactivityCap => "Inactive 14d",
             TrackStopReason::MaxAgeCap => "Age cap 45d",
         }
@@ -385,7 +385,7 @@ impl TrackedEvent {
         }
         match self.event_kind {
             TrackedEventKind::Baseline => "Tracking started".to_string(),
-            TrackedEventKind::Removed => "Listing confirmed removed (404/410)".to_string(),
+            TrackedEventKind::Removed => "Listing confirmed removed or private".to_string(),
             TrackedEventKind::AutoStopped => "Tracking auto-stopped".to_string(),
             TrackedEventKind::PollWarning => "Temporary poll warning".to_string(),
             TrackedEventKind::CommsIncreased => "Ongoing comms increased".to_string(),
@@ -1033,7 +1033,11 @@ pub fn evaluate_tracking_poll_outcome(
                         field: "removed".to_string(),
                         label: "Availability".to_string(),
                         old_value: Some("Available".to_string()),
-                        new_value: Some(format!("Removed (HTTP {status})")),
+                        new_value: Some(if status == 403 {
+                            "Private or removed (HTTP 403)".to_string()
+                        } else {
+                            format!("Removed (HTTP {status})")
+                        }),
                         is_high_signal: true,
                     }],
                     is_high_signal: true,
@@ -1349,9 +1353,41 @@ mod tests {
             second.updated.stop_reason,
             Some(TrackStopReason::Removed404)
         );
+        assert_eq!(
+            TrackStopReason::Removed404.display_name(),
+            "Removed / private"
+        );
         let ev = second.event.expect("removed event");
         assert_eq!(ev.event_kind, TrackedEventKind::Removed);
         assert!(ev.is_high_signal);
+
+        // Consecutive private HTTP 403 responses stop identically with a 403-specific summary.
+        let p1 = evaluate_tracking_poll_outcome(
+            &tracked,
+            None,
+            Some("Build API"),
+            TrackingFetchOutcome::NotFound(403),
+            now,
+            Duration::from_secs(300),
+        );
+        assert_eq!(p1.updated.tracking_state, TrackingState::Active);
+        assert_eq!(p1.updated.consecutive_not_found, 1);
+        let p2 = evaluate_tracking_poll_outcome(
+            &p1.updated,
+            None,
+            Some("Build API"),
+            TrackingFetchOutcome::NotFound(403),
+            now + ChronoDuration::minutes(5),
+            Duration::from_secs(300),
+        );
+        assert_eq!(p2.updated.tracking_state, TrackingState::Stopped);
+        assert_eq!(p2.updated.stop_reason, Some(TrackStopReason::Removed404));
+        assert_eq!(
+            p2.event.expect("403 removed event").changed_fields[0]
+                .new_value
+                .as_deref(),
+            Some("Private or removed (HTTP 403)")
+        );
 
         // Soft warning never stops even after circuit breaker threshold.
         let mut warn_job = tracked.clone();

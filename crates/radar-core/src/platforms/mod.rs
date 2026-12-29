@@ -3,11 +3,12 @@ pub mod khamsat;
 pub mod mostaql;
 pub mod nafezly;
 
-use crate::model::{JobDetailData, ListingStub, Platform};
+use crate::model::{JobDetailData, ListingStub, Platform, host_matches_domain};
 use crate::seams::HttpResponse;
 use crate::text::ParsedBudget;
 use regex::Regex;
-use scraper::{ElementRef, Selector};
+use scraper::{ElementRef, Html, Selector};
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::sync::OnceLock;
 use url::Url;
@@ -92,10 +93,263 @@ fn anti_bot_marker_re() -> &'static Regex {
     })
 }
 
+fn passive_kafiil_jsd_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)/cdn-cgi/challenge-platform/scripts/jsd/main\.js(?:\?[a-z0-9=&_-]*)?")
+            .expect("static passive jsd regex")
+    })
+}
+
+fn private_403_disqualifier_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        compile_icase_literals(&[
+            "error 1020",
+            "error 1015",
+            "error 1006",
+            "error 1007",
+            "error 1008",
+            "error 1010",
+            "cloudflare ray id",
+            "cf-ray",
+            "cf-error-details",
+            "cf-error-overview",
+            "cf-wrapper",
+            "sorry, you have been blocked",
+            "enable javascript and cookies to continue",
+            "checking your browser",
+            "captcha",
+            "recaptcha",
+            "hcaptcha",
+            "arkoselabs",
+            "geetest",
+            "rate limit",
+            "rate-limit",
+            "too many requests",
+            "you are being rate limited",
+            "access denied",
+            "x-amzn-waf",
+            "aws-waf",
+            "please log in",
+            "please sign in",
+            "must be logged in",
+            "sign in to continue",
+            "تسجيل الدخول",
+            "يجب تسجيل الدخول",
+            "قم بتسجيل الدخول",
+            "سجل الدخول للمتابعة",
+        ])
+    })
+}
+
+fn has_challenge_or_rate_limit_headers(resp: &HttpResponse) -> bool {
+    if resp.header("x-amzn-waf-action").is_some()
+        || resp.header("cf-mitigated").is_some()
+        || resp.header("cf-chl-bypass").is_some()
+        || resp.header("retry-after").is_some()
+        || resp.header("www-authenticate").is_some()
+    {
+        return true;
+    }
+    resp.header("x-ratelimit-remaining")
+        .is_some_and(|v| v.trim() == "0")
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    host.eq_ignore_ascii_case("localhost")
+        || host == "127.0.0.1"
+        || host == "[::1]"
+        || host == "::1"
+}
+
+fn has_auth_path_segment(path: &str) -> bool {
+    path.split('/').any(|seg| {
+        matches!(
+            seg.to_ascii_lowercase().as_str(),
+            "login" | "signin" | "sign-in" | "auth"
+        )
+    })
+}
+
+fn is_disallowed_403_url(url: &str, expected_platform: Platform) -> bool {
+    let Ok(parsed) = Url::parse(url) else {
+        return false;
+    };
+    if let Some(host) = parsed.host_str() {
+        if host_matches_domain(host, "accounts.hsoub.com") {
+            return true;
+        }
+        if !is_loopback_host(host) && !host_matches_domain(host, expected_platform.host()) {
+            return true;
+        }
+    }
+    let path = parsed.path().trim_end_matches('/');
+    if has_auth_path_segment(path) {
+        return true;
+    }
+    path.is_empty()
+        || matches!(
+            path,
+            "/projects" | "/requests" | "/community/requests" | "/home"
+        )
+}
+
+fn has_login_form_markup(doc: &Html) -> bool {
+    static PW_SEL: OnceLock<Selector> = OnceLock::new();
+    static FORM_SEL: OnceLock<Selector> = OnceLock::new();
+    let pw_sel = PW_SEL.get_or_init(|| selector("input[type='password']"));
+    if doc.select(pw_sel).next().is_some() {
+        return true;
+    }
+    let form_sel = FORM_SEL.get_or_init(|| selector("form[action]"));
+    doc.select(form_sel).any(|form| {
+        let Some(action) = form.value().attr("action") else {
+            return false;
+        };
+        let path = Url::parse(action)
+            .map(|u| u.path().to_string())
+            .unwrap_or_else(|_| {
+                action
+                    .split(['?', '#'])
+                    .next()
+                    .unwrap_or(action)
+                    .to_string()
+            });
+        has_auth_path_segment(&path)
+    })
+}
+
+fn matches_nafezly_private_403_markup(doc: &Html) -> bool {
+    static TITLE_SEL: OnceLock<Selector> = OnceLock::new();
+    static META_SEL: OnceLock<Selector> = OnceLock::new();
+    static HEADING_SEL: OnceLock<Selector> = OnceLock::new();
+    static ICON_SEL: OnceLock<Selector> = OnceLock::new();
+
+    let title_ok = doc
+        .select(TITLE_SEL.get_or_init(|| selector("title")))
+        .any(|el| element_text(el).contains("خطأ 403 | نفذلي"))
+        || doc
+            .select(META_SEL.get_or_init(|| selector("meta[name='nafezly-title']")))
+            .any(|el| {
+                el.value()
+                    .attr("content")
+                    .is_some_and(|c| c.contains("خطأ 403 | نفذلي"))
+            });
+    if !title_ok {
+        return false;
+    }
+
+    let heading_sel = HEADING_SEL.get_or_init(|| selector(".main-nafez-box-styles h3"));
+    let icon_sel = ICON_SEL.get_or_init(|| selector(".fa-exclamation-triangle"));
+    doc.select(heading_sel).any(|h3| {
+        h3.select(icon_sel).next().is_some()
+            && element_text(h3).contains("403 | غير مصرح لك بتنفيذ هذه العملية")
+    })
+}
+
+fn matches_kafiil_private_403_markup(doc: &Html) -> bool {
+    static SITE_SEL: OnceLock<Selector> = OnceLock::new();
+    static HELP_SEL: OnceLock<Selector> = OnceLock::new();
+    static IMG_SEL: OnceLock<Selector> = OnceLock::new();
+    static DESC_SEL: OnceLock<Selector> = OnceLock::new();
+
+    let site_ok = doc
+        .select(SITE_SEL.get_or_init(|| selector("meta[property='og:site_name']")))
+        .any(|el| {
+            el.value()
+                .attr("content")
+                .is_some_and(|c| c.trim().eq_ignore_ascii_case("kaf"))
+        });
+    if !site_ok {
+        return false;
+    }
+
+    let help_sel = HELP_SEL.get_or_init(|| selector(".help-center"));
+    let img_sel = IMG_SEL.get_or_init(|| selector("img[src]"));
+    let desc_sel = DESC_SEL.get_or_init(|| selector("p.about-desc"));
+    doc.select(help_sel).any(|container| {
+        let has_forbidden_bg = container
+            .value()
+            .attr("style")
+            .is_some_and(|s| s.to_ascii_lowercase().contains("forbidden.png"));
+        let has_no_entry_img = container.select(img_sel).any(|img| {
+            img.value()
+                .attr("src")
+                .is_some_and(|src| src.to_ascii_lowercase().contains("no-entry.png"))
+        });
+        let has_403_text = container.select(desc_sel).any(|p| {
+            element_text(p).contains("403 | غير مصرح لك بإتخاذ هذا الإجراء أو الدخول إلى هذه الصفحة")
+        });
+        has_forbidden_bg && has_no_entry_img && has_403_text
+    })
+}
+
+/// Returns `true` only when `resp` is a verified origin-served private or removed HTTP `403`
+/// project error page on Nafezly or Kafiil with no challenge, WAF, CAPTCHA, rate-limit, or
+/// login-gate signals. Fails safe to `false` on any ambiguity or unrecognized markup (#79).
+pub fn is_private_or_removed_403(resp: &HttpResponse, platform: Option<Platform>) -> bool {
+    if resp.status != 403 {
+        return false;
+    }
+    let Some(effective_platform) = platform.or_else(|| Platform::from_url(&resp.url)) else {
+        return false;
+    };
+    if !matches!(effective_platform, Platform::Nafezly | Platform::Kafiil) {
+        return false;
+    }
+    if has_challenge_or_rate_limit_headers(resp) {
+        return false;
+    }
+    if is_disallowed_403_url(&resp.url, effective_platform) {
+        return false;
+    }
+
+    let body = resp.body.as_str();
+    if body.trim().is_empty() {
+        return false;
+    }
+
+    // Live Kafiil origin pages (including its 403 error page) include Cloudflare's passive
+    // JS detection beacon `/cdn-cgi/challenge-platform/scripts/jsd/main.js`. Strip only that
+    // exact beacon path so real challenge-platform interstitials still fail safe to block.
+    let anti_bot_checked: Cow<'_, str> = if effective_platform == Platform::Kafiil {
+        match passive_kafiil_jsd_re().replace_all(body, "") {
+            Cow::Borrowed(_) => Cow::Borrowed(body),
+            Cow::Owned(cleaned) => Cow::Owned(cleaned),
+        }
+    } else {
+        Cow::Borrowed(body)
+    };
+    if anti_bot_marker_re().is_match(&anti_bot_checked)
+        || private_403_disqualifier_re().is_match(body)
+    {
+        return false;
+    }
+
+    let doc = Html::parse_document(body);
+    if has_login_form_markup(&doc) {
+        return false;
+    }
+
+    match effective_platform {
+        Platform::Nafezly => matches_nafezly_private_403_markup(&doc),
+        Platform::Kafiil => matches_kafiil_private_403_markup(&doc),
+        Platform::Mostaql | Platform::Khamsat => false,
+    }
+}
+
 /// Detects HTTP 403/429/202 rate limits and WAF/Cloudflare anti-bot challenge responses
 /// (including AWS WAF HTTP 202 `x-amzn-waf-action: challenge` and Cloudflare `cf-mitigated`).
-pub fn is_anti_bot_block(resp: &HttpResponse) -> bool {
-    if resp.status == 403 || resp.status == 429 || resp.status == 202 {
+///
+/// Verified origin-served private/removed HTTP `403` error pages on Nafezly and Kafiil return
+/// `false` so tracked polling does not trigger `moli` or platform backoff; every ambiguous or
+/// challenge-bearing `403` fails safe to `true` (#79).
+pub fn is_anti_bot_block(resp: &HttpResponse, platform: Option<Platform>) -> bool {
+    if resp.status == 403 {
+        return !is_private_or_removed_403(resp, platform);
+    }
+    if resp.status == 429 || resp.status == 202 {
         return true;
     }
     if resp.header("x-amzn-waf-action").is_some()
@@ -128,11 +382,7 @@ pub(crate) fn resolve_platform_url_parsed(
         return None;
     }
     let host = url.host_str()?;
-    let matches_host = host.eq_ignore_ascii_case(expected_host)
-        || (host.len() > expected_host.len() + 1
-            && host.as_bytes()[host.len() - expected_host.len() - 1] == b'.'
-            && host[host.len() - expected_host.len()..].eq_ignore_ascii_case(expected_host));
-    if !matches_host {
+    if !host_matches_domain(host, expected_host) {
         return None;
     }
     if !url.username().is_empty() || url.password().is_some() {

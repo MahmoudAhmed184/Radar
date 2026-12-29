@@ -28,6 +28,7 @@ pub enum TransportError {
 #[derive(Debug, Clone, Default)]
 pub struct HttpRequest {
     pub url: String,
+    pub platform: Option<Platform>,
     pub if_none_match: Option<String>,
     pub if_modified_since: Option<String>,
     pub extra_headers: BTreeMap<String, String>,
@@ -41,6 +42,7 @@ impl HttpRequest {
     pub fn get(url: impl Into<String>) -> Self {
         Self {
             url: url.into(),
+            platform: None,
             if_none_match: None,
             if_modified_since: None,
             extra_headers: BTreeMap::new(),
@@ -53,6 +55,7 @@ impl HttpRequest {
     pub fn post(url: impl Into<String>, body: impl Into<String>) -> Self {
         Self {
             url: url.into(),
+            platform: None,
             if_none_match: None,
             if_modified_since: None,
             extra_headers: BTreeMap::new(),
@@ -60,6 +63,16 @@ impl HttpRequest {
             timeout: Duration::from_secs(45),
             moli_priority: MoliPriority::Discovery,
         }
+    }
+
+    pub fn with_platform(mut self, platform: Platform) -> Self {
+        self.platform = Some(platform);
+        self
+    }
+
+    /// Returns the explicit `platform` when set, otherwise derives it from `self.url`'s host.
+    pub fn resolve_platform(&self) -> Option<Platform> {
+        self.platform.or_else(|| Platform::from_url(&self.url))
     }
 
     pub fn with_moli_priority(mut self, priority: MoliPriority) -> Self {

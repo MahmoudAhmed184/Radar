@@ -3,7 +3,7 @@ use crate::model::{
     CoverageGapKind, CoverageWarning, DetailFetchMeta, HealthStatus, HealthWarning, JobDetailData,
     Platform, PlatformHealth, ScrapedJob, WarningKind, has_usable_detail,
 };
-use crate::platforms::{PlatformParser, is_anti_bot_block, parser_for};
+use crate::platforms::{PlatformParser, is_anti_bot_block, is_private_or_removed_403, parser_for};
 use crate::schedule::{compute_backoff, is_within_cairo_window};
 use crate::seams::{Clock, HttpRequest, HttpTransport};
 use crate::tracking::{TrackingFetchOutcome, is_soft_404_or_login_redirect};
@@ -187,6 +187,12 @@ pub enum DetailRefreshOutcome {
         detail: Box<JobDetailData>,
         fetched_at: DateTime<Utc>,
     },
+    /// Verified permanent private or removed error page (e.g., Nafezly/Kafiil HTTP `403`, #79).
+    /// Must NOT trigger `moli`, advance platform HTTP failure counters, or start backoff.
+    Inaccessible {
+        http_status: u16,
+        error: String,
+    },
     Blocked {
         http_status: u16,
         retry_after_secs: Option<u64>,
@@ -303,7 +309,9 @@ impl ScraperEngine {
         priority: MoliPriority,
     ) -> DetailRefreshOutcome {
         let now = self.clock.now_utc();
-        let req = HttpRequest::get(url).with_moli_priority(priority);
+        let req = HttpRequest::get(url)
+            .with_platform(platform)
+            .with_moli_priority(priority);
         let resp = match self.transport.get(req).await {
             Ok(r) => r,
             Err(err) => {
@@ -313,7 +321,16 @@ impl ScraperEngine {
             }
         };
 
-        if is_anti_bot_block(&resp) {
+        if is_private_or_removed_403(&resp, Some(platform)) {
+            let status = resp.status;
+            drop(resp);
+            return DetailRefreshOutcome::Inaccessible {
+                http_status: status,
+                error: format!("Listing is private or removed (HTTP {status})"),
+            };
+        }
+
+        if is_anti_bot_block(&resp, Some(platform)) {
             let retry_after_secs = resp.retry_after_secs(now);
             let status = resp.status;
             drop(resp);
@@ -349,7 +366,7 @@ impl ScraperEngine {
     }
 
     /// Runs a single tracked-project detail poll using the shared `HttpTransport`, `Clock`,
-    /// platform parser, and soft-404 / redirect / anti-bot classification (#18).
+    /// platform parser, and soft-404 / redirect / anti-bot classification (#18, #79).
     pub async fn fetch_tracked_detail(
         &self,
         platform: Platform,
@@ -357,16 +374,18 @@ impl ScraperEngine {
         priority: MoliPriority,
     ) -> TrackingFetchOutcome {
         let now = self.clock.now_utc();
-        let req = HttpRequest::get(url).with_moli_priority(priority);
+        let req = HttpRequest::get(url)
+            .with_platform(platform)
+            .with_moli_priority(priority);
         let resp = match self.transport.get(req).await {
             Ok(r) => r,
             Err(err) => return TrackingFetchOutcome::SoftWarning(err.to_string()),
         };
 
-        if matches!(resp.status, 404 | 410) {
+        if matches!(resp.status, 404 | 410) || is_private_or_removed_403(&resp, Some(platform)) {
             return TrackingFetchOutcome::NotFound(resp.status);
         }
-        if is_anti_bot_block(&resp) {
+        if is_anti_bot_block(&resp, Some(platform)) {
             let retry_after_secs = resp.retry_after_secs(now);
             let status = resp.status;
             drop(resp);
@@ -528,6 +547,7 @@ impl ScraperEngine {
 
         health.last_check_at = Some(now);
         let req = HttpRequest::get(parser.listing_url())
+            .with_platform(platform)
             .with_etag(health.last_etag.clone())
             .with_last_modified(health.last_modified.clone());
 
@@ -578,7 +598,7 @@ impl ScraperEngine {
             };
         }
 
-        if is_anti_bot_block(&resp) {
+        if is_anti_bot_block(&resp, Some(platform)) {
             let retry_after = resp.retry_after_secs(now);
             let status = resp.status;
             let (_, warning) = apply_detail_block_to_health(
@@ -697,11 +717,14 @@ impl ScraperEngine {
             }
 
             let attempt_at = self.clock.now_utc();
-            let (detail, detail_meta) = match self.transport.get(HttpRequest::get(&stub.url)).await
+            let (detail, detail_meta) = match self
+                .transport
+                .get(HttpRequest::get(&stub.url).with_platform(platform))
+                .await
             {
                 Ok(detail_resp)
                     if (200..300).contains(&detail_resp.status)
-                        && !is_anti_bot_block(&detail_resp) =>
+                        && !is_anti_bot_block(&detail_resp, Some(platform)) =>
                 {
                     let parsed = parser.parse_detail(&detail_resp.body);
                     drop(detail_resp); // Raw detail HTML discarded immediately.
@@ -713,6 +736,22 @@ impl ScraperEngine {
                             DetailFetchMeta::failed_at(attempt_at, "parsed empty detail page"),
                         )
                     }
+                }
+                Ok(detail_resp) if is_private_or_removed_403(&detail_resp, Some(platform)) => {
+                    let status = detail_resp.status;
+                    debug!(
+                        platform = %platform,
+                        external_id = %stub.external_id,
+                        status,
+                        "detail fetch returned verified private or removed error page"
+                    );
+                    (
+                        None,
+                        DetailFetchMeta::failed_at(
+                            attempt_at,
+                            format!("Listing is private or removed (HTTP {status})"),
+                        ),
+                    )
                 }
                 Ok(detail_resp) => {
                     let status = detail_resp.status;

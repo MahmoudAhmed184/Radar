@@ -523,6 +523,26 @@ impl Platform {
             Platform::Kafiil => "kafiil.com",
         }
     }
+
+    /// Derives the marketplace [`Platform`] from an `http`/`https` URL's host
+    /// (exact match or subdomain), returning `None` for unknown or local hosts.
+    pub fn from_url(raw_url: &str) -> Option<Self> {
+        let parsed = url::Url::parse(raw_url).ok()?;
+        if !matches!(parsed.scheme(), "http" | "https") {
+            return None;
+        }
+        let host = parsed.host_str()?;
+        Self::ALL
+            .into_iter()
+            .find(|platform| host_matches_domain(host, platform.host()))
+    }
+}
+
+pub(crate) fn host_matches_domain(host: &str, expected_host: &str) -> bool {
+    host.eq_ignore_ascii_case(expected_host)
+        || (host.len() > expected_host.len() + 1
+            && host.as_bytes()[host.len() - expected_host.len() - 1] == b'.'
+            && host[host.len() - expected_host.len()..].eq_ignore_ascii_case(expected_host))
 }
 
 impl fmt::Display for Platform {

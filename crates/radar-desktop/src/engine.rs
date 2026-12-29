@@ -3123,6 +3123,21 @@ impl DesktopEngine {
                     },
                 }
             }
+            DetailRefreshOutcome::Inaccessible { http_status, error } => {
+                let attempt_at = self.clock.now_utc();
+                let meta = DetailFetchMeta::failed_at(attempt_at, error.clone());
+                let updated = self
+                    .store
+                    .update_job_detail(platform, external_id, None, &meta)
+                    .ok()
+                    .flatten();
+                self.notify_ui();
+                DesktopRefreshOutcome::Failed {
+                    status: Some(http_status),
+                    error,
+                    job: updated.or(Some(existing)),
+                }
+            }
             DetailRefreshOutcome::Blocked {
                 http_status,
                 retry_after_secs,
