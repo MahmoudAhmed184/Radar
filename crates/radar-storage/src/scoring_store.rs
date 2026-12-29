@@ -4,9 +4,10 @@ use radar_core::{
     ApplyAuditEntry, ApplyDecisionKind, ApplyDecisionRecord, ApplyPolicy, CachedClientProfile,
     ClientMetrics, ClientProfileCacheStatus, DEFAULT_HIGH_SCORE_THRESHOLD,
     DEFAULT_MID_SCORE_THRESHOLD, DEFAULT_WEIGHT_BUDGET, DEFAULT_WEIGHT_CLIENT_TRUST,
-    DEFAULT_WEIGHT_FIT, FreelancerProfile, MAX_AUDIT_EXCERPT_CHARS, Platform, ProposalDraft,
-    ProposalSyncState, ScoreSubScores, ScoreTier, Stage1GateFailure, ThinkingLevel,
-    cairo_day_bounds_utc, format_utc_secs, redact_and_bound_excerpt, truncate_utc_secs,
+    DEFAULT_WEIGHT_FIT, EstimateExecutionMode, FreelancerProfile, MAX_AUDIT_EXCERPT_CHARS,
+    Platform, ProposalDraft, ProposalSyncState, ScoreSubScores, ScoreTier, Stage1GateFailure,
+    ThinkingLevel, cairo_day_bounds_utc, format_utc_secs, redact_and_bound_excerpt,
+    truncate_utc_secs,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::BTreeMap;
@@ -311,6 +312,47 @@ pub(crate) fn migrate_v26_to_v27(conn: &mut Connection) -> Result<(), StorageErr
     )?;
 
     tx.pragma_update(None, "user_version", 27_i64)?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// Additive migration `v38 -> v39` for `#145`:
+/// - Stores deterministic baseline fields alongside Stage 2a refined fields in `apply_decisions`
+///   and records `refinement_mode` (`gemini_decisions`, `direct_api`, `web_bridge`) so cache
+///   lookups distinguish provider modes cleanly.
+pub(crate) fn migrate_v38_to_v39(conn: &mut Connection) -> Result<(), StorageError> {
+    let version: i64 = conn.query_row("PRAGMA user_version;", [], |r| r.get(0))?;
+    if version >= 39 {
+        return Ok(());
+    }
+    let tx = conn.transaction()?;
+
+    for (col, ddl) in [
+        (
+            "baseline_score",
+            "ALTER TABLE apply_decisions ADD COLUMN baseline_score INTEGER",
+        ),
+        (
+            "baseline_sub_scores_json",
+            "ALTER TABLE apply_decisions ADD COLUMN baseline_sub_scores_json TEXT",
+        ),
+        (
+            "baseline_score_tier",
+            "ALTER TABLE apply_decisions ADD COLUMN baseline_score_tier TEXT",
+        ),
+        (
+            "baseline_decision",
+            "ALTER TABLE apply_decisions ADD COLUMN baseline_decision TEXT",
+        ),
+        (
+            "refinement_mode",
+            "ALTER TABLE apply_decisions ADD COLUMN refinement_mode TEXT",
+        ),
+    ] {
+        crate::ensure_column(&tx, "apply_decisions", col, ddl)?;
+    }
+
+    tx.pragma_update(None, "user_version", 39_i64)?;
     tx.commit()?;
     Ok(())
 }
@@ -751,6 +793,7 @@ impl DesktopStore {
 
     // --- Stage 1 + Stage 2a cached decisions (`apply_decisions`) ---
 
+    #[allow(clippy::too_many_arguments)]
     pub fn get_cached_apply_decision(
         &self,
         job_id: i64,
@@ -758,21 +801,25 @@ impl DesktopStore {
         profile_version: i64,
         job_content_hash: &str,
         model_name: &str,
-        thinking_level: ThinkingLevel,
+        thinking_level: Option<ThinkingLevel>,
+        refinement_mode: EstimateExecutionMode,
     ) -> Result<Option<ApplyDecisionRecord>, StorageError> {
         let conn = self.conn.lock().expect("desktop db mutex poisoned");
         conn.query_row(
             "SELECT id, job_id, rules_version, profile_version, stage1_passed, gate_failures_json,
                     score, sub_scores_json, score_tier, decision, rationale, top_reasons_json,
                     risk_flags_json, suggested_bid, suggested_days, model_name, job_content_hash,
-                    thinking_level, llm_refined, evaluated_at
+                    thinking_level, llm_refined, evaluated_at,
+                    baseline_score, baseline_sub_scores_json, baseline_score_tier,
+                    baseline_decision, refinement_mode
              FROM apply_decisions
              WHERE job_id = ?1
                AND rules_version = ?2
                AND profile_version = ?3
                AND job_content_hash = ?4
                AND model_name = ?5
-               AND thinking_level = ?6
+               AND COALESCE(thinking_level, '') = ?6
+               AND COALESCE(refinement_mode, '') = ?7
                AND llm_refined = 1",
             params![
                 job_id,
@@ -780,7 +827,8 @@ impl DesktopStore {
                 profile_version,
                 job_content_hash,
                 model_name,
-                thinking_level.as_str(),
+                thinking_level.map(ThinkingLevel::as_str).unwrap_or(""),
+                refinement_mode.as_str(),
             ],
             row_to_decision,
         )
@@ -800,7 +848,9 @@ impl DesktopStore {
             "SELECT id, job_id, rules_version, profile_version, stage1_passed, gate_failures_json,
                     score, sub_scores_json, score_tier, decision, rationale, top_reasons_json,
                     risk_flags_json, suggested_bid, suggested_days, model_name, job_content_hash,
-                    thinking_level, llm_refined, evaluated_at
+                    thinking_level, llm_refined, evaluated_at,
+                    baseline_score, baseline_sub_scores_json, baseline_score_tier,
+                    baseline_decision, refinement_mode
              FROM apply_decisions
              WHERE job_id = ?1
                AND rules_version = ?2
@@ -826,6 +876,8 @@ impl DesktopStore {
                         rationale, top_reasons_json, risk_flags_json, suggested_bid,
                         suggested_days, model_name, job_content_hash, thinking_level,
                         llm_refined, evaluated_at,
+                        baseline_score, baseline_sub_scores_json, baseline_score_tier,
+                        baseline_decision, refinement_mode,
                         ROW_NUMBER() OVER (
                             PARTITION BY job_id
                             ORDER BY evaluated_at DESC, id DESC
@@ -836,7 +888,9 @@ impl DesktopStore {
                     gate_failures_json, score, sub_scores_json, score_tier, decision,
                     rationale, top_reasons_json, risk_flags_json, suggested_bid,
                     suggested_days, model_name, job_content_hash, thinking_level,
-                    llm_refined, evaluated_at
+                    llm_refined, evaluated_at,
+                    baseline_score, baseline_sub_scores_json, baseline_score_tier,
+                    baseline_decision, refinement_mode
              FROM ranked
              WHERE rn = 1",
         )?;
@@ -866,6 +920,14 @@ impl DesktopStore {
         let evaluated_ts = truncate_utc_secs(rec.evaluated_at);
         let evaluated_str = format_utc_secs(evaluated_ts);
         let thinking_str = rec.thinking_level.map(ThinkingLevel::as_str);
+        let baseline_sub_json = rec
+            .baseline_sub_scores
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()?;
+        let baseline_tier_str = rec.baseline_score_tier.map(ScoreTier::as_str);
+        let baseline_decision_str = rec.baseline_decision.map(ApplyDecisionKind::as_str);
+        let refinement_mode_str = rec.refinement_mode.map(EstimateExecutionMode::as_str);
 
         let id: i64 = conn
             .prepare_cached(
@@ -873,12 +935,16 @@ impl DesktopStore {
                     job_id, rules_version, profile_version, stage1_passed, gate_failures_json,
                     score, sub_scores_json, score_tier, decision, rationale, top_reasons_json,
                     risk_flags_json, suggested_bid, suggested_days, model_name, job_content_hash,
-                    thinking_level, llm_refined, evaluated_at
+                    thinking_level, llm_refined, evaluated_at,
+                    baseline_score, baseline_sub_scores_json, baseline_score_tier,
+                    baseline_decision, refinement_mode
                  ) VALUES (
                     ?1, ?2, ?3, ?4, ?5,
                     ?6, ?7, ?8, ?9, ?10, ?11,
                     ?12, ?13, ?14, ?15, ?16,
-                    ?17, ?18, ?19
+                    ?17, ?18, ?19,
+                    ?20, ?21, ?22,
+                    ?23, ?24
                  )
                  ON CONFLICT(job_id, rules_version, profile_version) DO UPDATE SET
                     stage1_passed = excluded.stage1_passed,
@@ -896,7 +962,12 @@ impl DesktopStore {
                     job_content_hash = excluded.job_content_hash,
                     thinking_level = excluded.thinking_level,
                     llm_refined = excluded.llm_refined,
-                    evaluated_at = excluded.evaluated_at
+                    evaluated_at = excluded.evaluated_at,
+                    baseline_score = excluded.baseline_score,
+                    baseline_sub_scores_json = excluded.baseline_sub_scores_json,
+                    baseline_score_tier = excluded.baseline_score_tier,
+                    baseline_decision = excluded.baseline_decision,
+                    refinement_mode = excluded.refinement_mode
                  RETURNING id",
             )?
             .query_row(
@@ -920,6 +991,11 @@ impl DesktopStore {
                     thinking_str,
                     i64::from(rec.llm_refined),
                     evaluated_str,
+                    rec.baseline_score.map(i64::from),
+                    baseline_sub_json,
+                    baseline_tier_str,
+                    baseline_decision_str,
+                    refinement_mode_str,
                 ],
                 |r| r.get(0),
             )?;
@@ -1345,6 +1421,11 @@ fn row_to_decision(r: &rusqlite::Row<'_>) -> rusqlite::Result<ApplyDecisionRecor
     let days: Option<i64> = r.get(14)?;
     let thinking_raw = crate::col_opt_str(r, 17)?;
     let llm_refined = r.get::<_, i64>(18)? != 0;
+    let baseline_score: Option<i64> = r.get(20)?;
+    let baseline_sub_json = crate::col_opt_str(r, 21)?;
+    let baseline_tier_raw = crate::col_opt_str(r, 22)?;
+    let baseline_decision_raw = crate::col_opt_str(r, 23)?;
+    let refinement_mode_raw = crate::col_opt_str(r, 24)?;
     Ok(ApplyDecisionRecord {
         id: r.get(0)?,
         job_id: r.get(1)?,
@@ -1366,6 +1447,12 @@ fn row_to_decision(r: &rusqlite::Row<'_>) -> rusqlite::Result<ApplyDecisionRecor
         job_content_hash: r.get(16)?,
         thinking_level: thinking_raw.and_then(|s| ThinkingLevel::from_str(s).ok()),
         llm_refined,
+        baseline_score: baseline_score.and_then(|v| u8::try_from(v).ok()),
+        baseline_sub_scores: baseline_sub_json
+            .and_then(|s| serde_json::from_str::<ScoreSubScores>(s).ok()),
+        baseline_score_tier: baseline_tier_raw.and_then(|s| ScoreTier::from_str(s).ok()),
+        baseline_decision: baseline_decision_raw.and_then(|s| ApplyDecisionKind::from_str(s).ok()),
+        refinement_mode: refinement_mode_raw.and_then(|s| EstimateExecutionMode::from_str(s).ok()),
         evaluated_at: crate::col_dt(r, 19)?.unwrap_or_else(Utc::now),
     })
 }
