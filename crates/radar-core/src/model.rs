@@ -1767,6 +1767,8 @@ pub struct ServerConfig {
     pub enabled_platforms: Vec<Platform>,
     #[serde(default = "default_tracked_event_retention_days")]
     pub tracked_event_retention_days: u32,
+    #[serde(default)]
+    pub tuning: crate::tuning::ServerTuning,
 }
 
 impl Default for ServerConfig {
@@ -1777,6 +1779,7 @@ impl Default for ServerConfig {
             global_paused: false,
             enabled_platforms: Platform::ALL.to_vec(),
             tracked_event_retention_days: DEFAULT_TRACKED_EVENT_RETENTION_DAYS,
+            tuning: crate::tuning::ServerTuning::default(),
         }
     }
 }

@@ -212,6 +212,8 @@ pub struct SettingsExport {
     pub update_channel: UpdateChannel,
     #[serde(default = "default_true")]
     pub update_auto_check: bool,
+    #[serde(default)]
+    pub tuning: crate::tuning::TuningSettings,
 }
 
 /// Strategy for applying incoming `filter_profiles` during settings import (#28).

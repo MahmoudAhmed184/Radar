@@ -422,6 +422,24 @@ pub async fn test_gemini_connection_with_base(
     model_id: &str,
     base_url: Option<&str>,
 ) -> Result<(), GeminiError> {
+    test_gemini_connection_with_base_and_timeout(
+        transport,
+        api_key,
+        model_id,
+        base_url,
+        Duration::from_secs(GEMINI_TIMEOUT_SECS),
+    )
+    .await
+}
+
+/// Variant of [`test_gemini_connection_with_base`] accepting a configured HTTP timeout (#96).
+pub async fn test_gemini_connection_with_base_and_timeout(
+    transport: &dyn HttpTransport,
+    api_key: &str,
+    model_id: &str,
+    base_url: Option<&str>,
+    timeout: Duration,
+) -> Result<(), GeminiError> {
     if api_key.trim().is_empty() {
         return Err(GeminiError::new(
             GeminiErrorCategory::Authentication,
@@ -443,7 +461,11 @@ pub async fn test_gemini_connection_with_base(
     req.thinking_level = Some(ThinkingLevel::Minimal);
     req.temperature = None;
     req.max_output_tokens = Some(16);
-    req.timeout = Duration::from_secs(GEMINI_TIMEOUT_SECS);
+    req.timeout = if timeout.is_zero() {
+        Duration::from_secs(GEMINI_TIMEOUT_SECS)
+    } else {
+        timeout
+    };
     let resp = transport
         .post(build_http_request(&req))
         .await

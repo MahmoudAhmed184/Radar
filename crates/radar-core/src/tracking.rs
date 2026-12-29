@@ -482,27 +482,44 @@ pub struct TrackCapStatus {
     pub warn_threshold_reached: bool,
 }
 
-/// Enforces the 25-active-job cap (counting only `active` and `slow_poll` watches).
-pub fn check_track_cap(
+/// Enforces configurable warning / active-job caps (counting only `active` and `slow_poll` watches).
+pub fn check_track_cap_with_limits(
     current_active_count: usize,
     already_active: bool,
+    warning_threshold: usize,
+    hard_cap: usize,
 ) -> Result<TrackCapStatus, String> {
+    let cap = hard_cap.max(1);
+    let warn = warning_threshold.clamp(1, cap);
     if already_active {
         return Ok(TrackCapStatus {
             active_count_after: current_active_count,
-            warn_threshold_reached: current_active_count >= TRACKED_ACTIVE_WARNING_THRESHOLD,
+            warn_threshold_reached: current_active_count >= warn,
         });
     }
-    if current_active_count >= TRACKED_ACTIVE_HARD_CAP {
+    if current_active_count >= cap {
         return Err(format!(
-            "Active tracking limit reached ({TRACKED_ACTIVE_HARD_CAP}/{TRACKED_ACTIVE_HARD_CAP}). Stop an existing watch before tracking another project."
+            "Active tracking limit reached ({cap}/{cap}). Stop an existing watch before tracking another project."
         ));
     }
     let after = current_active_count + 1;
     Ok(TrackCapStatus {
         active_count_after: after,
-        warn_threshold_reached: after >= TRACKED_ACTIVE_WARNING_THRESHOLD,
+        warn_threshold_reached: after >= warn,
     })
+}
+
+/// Enforces the 25-active-job cap (counting only `active` and `slow_poll` watches).
+pub fn check_track_cap(
+    current_active_count: usize,
+    already_active: bool,
+) -> Result<TrackCapStatus, String> {
+    check_track_cap_with_limits(
+        current_active_count,
+        already_active,
+        TRACKED_ACTIVE_WARNING_THRESHOLD,
+        TRACKED_ACTIVE_HARD_CAP,
+    )
 }
 
 /// Returns `true` when `status` / `raw` represents Mostaql's reversible `مغلق` (closed) state.
@@ -813,32 +830,82 @@ pub fn is_soft_404_or_login_redirect(
     None
 }
 
+/// Computes the next jittered poll interval using configured [`crate::tuning::ServerTuning`] bounds.
+pub fn next_tracked_poll_interval_with_tuning<R: rand::Rng + ?Sized>(
+    state: TrackingState,
+    tuning: &crate::tuning::ServerTuning,
+    rng: &mut R,
+) -> Duration {
+    let t = tuning.clamped();
+    let (min_s, max_s) = match state {
+        TrackingState::SlowPoll => (
+            t.tracked_slow_poll_min_secs(),
+            t.tracked_slow_poll_max_secs(),
+        ),
+        TrackingState::Active | TrackingState::Stopped => (
+            t.tracked_active_poll_min_secs(),
+            t.tracked_active_poll_max_secs(),
+        ),
+    };
+    if max_s <= min_s {
+        return Duration::from_secs(min_s);
+    }
+    Duration::from_secs(rng.random_range(min_s..=max_s))
+}
+
 /// Computes the next jittered poll interval for active (5–10m) or slow-poll (30–60m) watches.
 pub fn next_tracked_poll_interval<R: rand::Rng + ?Sized>(
     state: TrackingState,
     rng: &mut R,
 ) -> Duration {
-    let (min_s, max_s) = match state {
-        TrackingState::SlowPoll => (TRACKED_SLOW_POLL_MIN_SECS, TRACKED_SLOW_POLL_MAX_SECS),
-        TrackingState::Active | TrackingState::Stopped => {
-            (TRACKED_ACTIVE_POLL_MIN_SECS, TRACKED_ACTIVE_POLL_MAX_SECS)
-        }
+    next_tracked_poll_interval_with_tuning(state, &crate::tuning::ServerTuning::default(), rng)
+}
+
+/// Staggers initial `next_poll_at` timestamps evenly across `[active_min_secs, active_max_secs]`.
+pub fn staggered_initial_poll_at_with_bounds(
+    now: DateTime<Utc>,
+    index: usize,
+    total: usize,
+    active_min_secs: u64,
+    active_max_secs: u64,
+) -> DateTime<Utc> {
+    let now = truncate_utc_secs(now);
+    let min_s = active_min_secs;
+    let max_s = active_max_secs.max(min_s);
+    let span = max_s - min_s;
+    let offset_secs = if total <= 1 {
+        0
+    } else {
+        let ratio = (index.min(total - 1) as f64) / ((total - 1) as f64);
+        min_s + (ratio * span as f64).round() as u64
     };
-    Duration::from_secs(rng.random_range(min_s..=max_s))
+    now + ChronoDuration::seconds(offset_secs as i64)
 }
 
 /// Staggers initial `next_poll_at` timestamps evenly across the 5–10 minute window on server
 /// startup and active-window resume so tracked jobs never stampede the browser gate.
 pub fn staggered_initial_poll_at(now: DateTime<Utc>, index: usize, total: usize) -> DateTime<Utc> {
-    let now = truncate_utc_secs(now);
-    let span = TRACKED_ACTIVE_POLL_MAX_SECS - TRACKED_ACTIVE_POLL_MIN_SECS;
-    let offset_secs = if total <= 1 {
-        0
-    } else {
-        let ratio = (index.min(total - 1) as f64) / ((total - 1) as f64);
-        TRACKED_ACTIVE_POLL_MIN_SECS + (ratio * span as f64).round() as u64
-    };
-    now + ChronoDuration::seconds(offset_secs as i64)
+    staggered_initial_poll_at_with_bounds(
+        now,
+        index,
+        total,
+        TRACKED_ACTIVE_POLL_MIN_SECS,
+        TRACKED_ACTIVE_POLL_MAX_SECS,
+    )
+}
+
+/// Enforces the configured manual Check now cooldown and any active platform backoff.
+pub fn check_tracking_manual_cooldown_with_secs(
+    last_manual_check_at: Option<DateTime<Utc>>,
+    backoff_until: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+    cooldown_secs: u64,
+) -> Result<(), RefreshCooldown> {
+    let bounded = cooldown_secs.clamp(
+        crate::tuning::MIN_TRACKED_MANUAL_CHECK_COOLDOWN_SECS,
+        crate::tuning::MAX_TRACKED_MANUAL_CHECK_COOLDOWN_SECS,
+    );
+    crate::model::check_cooldown(last_manual_check_at, backoff_until, now, bounded)
 }
 
 /// Enforces the 60-second manual Check now cooldown and any active platform backoff.
@@ -847,12 +914,41 @@ pub fn check_tracking_manual_cooldown(
     backoff_until: Option<DateTime<Utc>>,
     now: DateTime<Utc>,
 ) -> Result<(), RefreshCooldown> {
-    crate::model::check_cooldown(
+    check_tracking_manual_cooldown_with_secs(
         last_manual_check_at,
         backoff_until,
         now,
         TRACKED_MANUAL_CHECK_COOLDOWN_SECS,
     )
+}
+
+/// Evaluates whether a tracked watch has exceeded the configured max-age or inactivity caps.
+pub fn evaluate_tracking_age_caps_with_days(
+    tracked: &TrackedJob,
+    posted_at: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+    inactivity_days: i64,
+    max_age_days: i64,
+) -> Option<TrackStopReason> {
+    let max_age = max_age_days.clamp(
+        crate::tuning::MIN_TRACKED_MAX_AGE_DAYS as i64,
+        crate::tuning::MAX_TRACKED_MAX_AGE_DAYS as i64,
+    );
+    let inactivity = inactivity_days.clamp(
+        crate::tuning::MIN_TRACKED_INACTIVITY_DAYS as i64,
+        max_age.min(crate::tuning::MAX_TRACKED_INACTIVITY_DAYS as i64),
+    );
+    let age_anchor = posted_at.unwrap_or(tracked.first_seen_at);
+    if now.signed_duration_since(age_anchor) >= ChronoDuration::days(max_age) {
+        return Some(TrackStopReason::MaxAgeCap);
+    }
+    let inactivity_anchor = tracked.last_change_at.unwrap_or(tracked.first_seen_at);
+    if tracked.tracking_state == TrackingState::Active
+        && now.signed_duration_since(inactivity_anchor) >= ChronoDuration::days(inactivity)
+    {
+        return Some(TrackStopReason::InactivityCap);
+    }
+    None
 }
 
 /// Evaluates whether a tracked watch has exceeded the 45-day age cap or 14-day inactivity cap.
@@ -861,18 +957,13 @@ pub fn evaluate_tracking_age_caps(
     posted_at: Option<DateTime<Utc>>,
     now: DateTime<Utc>,
 ) -> Option<TrackStopReason> {
-    let age_anchor = posted_at.unwrap_or(tracked.first_seen_at);
-    if now.signed_duration_since(age_anchor) >= ChronoDuration::days(TRACKED_MAX_AGE_CAP_DAYS) {
-        return Some(TrackStopReason::MaxAgeCap);
-    }
-    let inactivity_anchor = tracked.last_change_at.unwrap_or(tracked.first_seen_at);
-    if tracked.tracking_state == TrackingState::Active
-        && now.signed_duration_since(inactivity_anchor)
-            >= ChronoDuration::days(TRACKED_INACTIVITY_CAP_DAYS)
-    {
-        return Some(TrackStopReason::InactivityCap);
-    }
-    None
+    evaluate_tracking_age_caps_with_days(
+        tracked,
+        posted_at,
+        now,
+        TRACKED_INACTIVITY_CAP_DAYS,
+        TRACKED_MAX_AGE_CAP_DAYS,
+    )
 }
 
 /// Capped exponential backoff for tracking poll failures / warnings (5m -> 10m -> 20m -> 40m -> 60m).
@@ -922,6 +1013,32 @@ pub fn evaluate_tracking_poll_outcome(
     now: DateTime<Utc>,
     next_interval: Duration,
 ) -> TrackingPollTransition {
+    evaluate_tracking_poll_outcome_with_tuning(
+        current,
+        posted_at,
+        job_title,
+        outcome,
+        now,
+        next_interval,
+        &crate::tuning::ServerTuning::default(),
+    )
+}
+
+/// Variant of [`evaluate_tracking_poll_outcome`] applying configured [`crate::tuning::ServerTuning`]
+/// slow-poll floor and inactivity/max-age caps (#96).
+pub fn evaluate_tracking_poll_outcome_with_tuning(
+    current: &TrackedJob,
+    posted_at: Option<DateTime<Utc>>,
+    job_title: Option<&str>,
+    outcome: TrackingFetchOutcome,
+    now: DateTime<Utc>,
+    next_interval: Duration,
+    tuning: &crate::tuning::ServerTuning,
+) -> TrackingPollTransition {
+    let t = tuning.clamped();
+    let slow_poll_min_secs = t.tracked_slow_poll_min_secs();
+    let inactivity_days = i64::from(t.tracked_inactivity_days);
+    let max_age_days = i64::from(t.tracked_max_age_days);
     let now = truncate_utc_secs(now);
     let mut updated = current.clone();
     updated.last_poll_at = Some(now);
@@ -969,7 +1086,7 @@ pub fn evaluate_tracking_poll_outcome(
                     updated.stop_reason = None;
                     updated.next_poll_at = Some(
                         now + ChronoDuration::seconds(
-                            next_interval.as_secs().max(TRACKED_SLOW_POLL_MIN_SECS) as i64,
+                            next_interval.as_secs().max(slow_poll_min_secs) as i64,
                         ),
                     );
                 } else {
@@ -981,7 +1098,13 @@ pub fn evaluate_tracking_poll_outcome(
                         kind = TrackedEventKind::StatusChanged;
                     }
                 }
-            } else if let Some(cap_reason) = evaluate_tracking_age_caps(&updated, posted_at, now) {
+            } else if let Some(cap_reason) = evaluate_tracking_age_caps_with_days(
+                &updated,
+                posted_at,
+                now,
+                inactivity_days,
+                max_age_days,
+            ) {
                 updated.tracking_state = TrackingState::Stopped;
                 updated.stop_reason = Some(cap_reason);
                 updated.next_poll_at = None;

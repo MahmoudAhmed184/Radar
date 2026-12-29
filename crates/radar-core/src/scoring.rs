@@ -2903,13 +2903,22 @@ static TELEGRAM_LINT_RE: LazyLock<Regex> = LazyLock::new(|| {
 
 /// Runs the deterministic pre-submit proposal linter on a draft body (`#23`).
 pub fn lint_proposal_draft(body: &str) -> Vec<LinterFlag> {
+    lint_proposal_draft_with_min_chars(body, MIN_PROPOSAL_BODY_CHARS)
+}
+
+/// Variant of [`lint_proposal_draft`] with a configurable minimum character threshold (#96).
+pub fn lint_proposal_draft_with_min_chars(body: &str, min_chars: usize) -> Vec<LinterFlag> {
+    let min_len = min_chars.clamp(
+        crate::tuning::MIN_PROPOSAL_LINTER_MIN_CHARS as usize,
+        crate::tuning::MAX_PROPOSAL_LINTER_MIN_CHARS as usize,
+    );
     let trimmed = body.trim();
     if trimmed.is_empty() {
         return vec![LinterFlag::EmptyBody];
     }
 
     let mut flags = Vec::new();
-    if trimmed.chars().count() < MIN_PROPOSAL_BODY_CHARS {
+    if trimmed.chars().count() < min_len {
         flags.push(LinterFlag::TooShort);
     }
 

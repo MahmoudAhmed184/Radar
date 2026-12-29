@@ -20,15 +20,23 @@ pub const MIN_ZERO_OVERLAP_LISTINGS: usize = 10;
 /// Cap on persisted listing IDs used for zero-overlap detection.
 const MAX_LISTING_IDS_BASELINE: usize = 200;
 
-/// Computes the outage-gap threshold: `max(5 minutes, 3 * configured_poll_interval)`.
-pub fn coverage_gap_threshold_secs(configured_poll_interval: Duration) -> u64 {
+/// Computes the outage-gap threshold: `max(min_outage_secs, 3 * configured_poll_interval)`.
+pub fn coverage_gap_threshold_secs_with_min(
+    configured_poll_interval: Duration,
+    min_outage_secs: u64,
+) -> u64 {
     configured_poll_interval
         .as_secs()
         .saturating_mul(3)
-        .max(DEFAULT_COVERAGE_GAP_MIN_SECS)
+        .max(min_outage_secs)
 }
 
-/// Per-poll configuration controlling coverage-gap detection (#27, #77).
+/// Computes the outage-gap threshold: `max(5 minutes, 3 * configured_poll_interval)`.
+pub fn coverage_gap_threshold_secs(configured_poll_interval: Duration) -> u64 {
+    coverage_gap_threshold_secs_with_min(configured_poll_interval, DEFAULT_COVERAGE_GAP_MIN_SECS)
+}
+
+/// Per-poll configuration controlling coverage-gap detection (#27, #77, #96).
 #[derive(Debug, Clone, Copy)]
 pub struct CoverageCheckConfig {
     pub configured_poll_interval: Duration,
@@ -38,6 +46,10 @@ pub struct CoverageCheckConfig {
     /// Total seconds inside `[prev_success_at, now]` attributable to recorded system suspend,
     /// subtracted before evaluating `OutageGap` (#77).
     pub sleep_span_secs: u64,
+    /// Minimum elapsed seconds before firing `OutageGap` (default 300s / 5m).
+    pub outage_threshold_min_secs: u64,
+    /// Minimum non-pinned listing count required before firing `ZeroOverlap` (default 10).
+    pub min_zero_overlap_listings: usize,
 }
 
 impl Default for CoverageCheckConfig {
@@ -46,6 +58,25 @@ impl Default for CoverageCheckConfig {
             configured_poll_interval: Duration::from_secs(45),
             check_outage_gap: true,
             sleep_span_secs: 0,
+            outage_threshold_min_secs: DEFAULT_COVERAGE_GAP_MIN_SECS,
+            min_zero_overlap_listings: MIN_ZERO_OVERLAP_LISTINGS,
+        }
+    }
+}
+
+impl CoverageCheckConfig {
+    pub fn from_tuning(
+        tuning: &crate::tuning::ServerTuning,
+        check_outage_gap: bool,
+        sleep_span_secs: u64,
+    ) -> Self {
+        let t = tuning.clamped();
+        Self {
+            configured_poll_interval: Duration::from_secs(t.discovery_poll_max_secs),
+            check_outage_gap,
+            sleep_span_secs,
+            outage_threshold_min_secs: t.coverage_gap_outage_min_secs(),
+            min_zero_overlap_listings: t.coverage_gap_min_listings as usize,
         }
     }
 }
@@ -85,7 +116,10 @@ fn evaluate_outage_gap(
     let elapsed = now.signed_duration_since(prev);
     let raw_gap_secs = u64::try_from(elapsed.num_seconds()).ok()?;
     let gap_secs = raw_gap_secs.saturating_sub(cfg.sleep_span_secs);
-    let threshold_secs = coverage_gap_threshold_secs(cfg.configured_poll_interval);
+    let threshold_secs = coverage_gap_threshold_secs_with_min(
+        cfg.configured_poll_interval,
+        cfg.outage_threshold_min_secs,
+    );
     if gap_secs <= threshold_secs {
         return None;
     }
@@ -130,15 +164,13 @@ fn evaluate_zero_overlap(
     prev_success_at: Option<DateTime<Utc>>,
     now: DateTime<Utc>,
     already_raised_outage: bool,
+    min_listings: usize,
 ) -> Option<CoverageWarning> {
     if matches!(prev_status, HealthStatus::Idle | HealthStatus::Disabled) {
         return None;
     }
     let prev_ids = &health.last_listing_ids;
-    if already_raised_outage
-        || prev_ids.len() < MIN_ZERO_OVERLAP_LISTINGS
-        || current_ids.len() < MIN_ZERO_OVERLAP_LISTINGS
-    {
+    if already_raised_outage || prev_ids.len() < min_listings || current_ids.len() < min_listings {
         return None;
     }
     let prev_set: HashSet<&str> = prev_ids.iter().map(String::as_str).collect();
@@ -696,6 +728,7 @@ impl ScraperEngine {
             prev_success_at,
             now,
             outage_warning.is_some(),
+            coverage_cfg.min_zero_overlap_listings,
         );
         let coverage_warning = outage_warning.or(zero_overlap_warning);
         if let Some(cw) = &coverage_warning {

@@ -108,20 +108,42 @@ pub fn next_cairo_window_start_utc(
     None
 }
 
+/// Randomized jittered poll interval between `min_secs` and `max_secs` using a triangular
+/// distribution biased toward `min_secs + 1s`. Enforces the hard 20s minimum floor (#96).
+pub fn next_jittered_poll_interval_with_bounds<R: rand::Rng + ?Sized>(
+    rng: &mut R,
+    min_secs: u64,
+    max_secs: u64,
+) -> Duration {
+    let clamped_min = min_secs.clamp(
+        crate::tuning::MIN_DISCOVERY_POLL_SECS,
+        crate::tuning::MAX_DISCOVERY_POLL_MIN_SECS,
+    );
+    let clamped_max = max_secs.clamp(clamped_min, crate::tuning::MAX_DISCOVERY_POLL_MAX_SECS);
+    if clamped_max <= clamped_min {
+        return Duration::from_secs(clamped_min);
+    }
+    let min = clamped_min as f64;
+    let max = clamped_max as f64;
+    let mode = (min + 1.0).min(max);
+    let u: f64 = rng.random_range(0.0_f64..1.0_f64);
+    let c = (mode - min) / (max - min);
+    let secs = if u < c {
+        min + (u * (max - min) * (mode - min)).sqrt()
+    } else {
+        max - ((1.0 - u) * (max - min) * (max - mode)).sqrt()
+    };
+    Duration::from_secs_f64(secs.clamp(min, max))
+}
+
 /// Randomized jittered poll interval between 30 and 45 seconds (~35s average)
 /// using a triangular distribution (`min = 30.0, mode = 31.0, max = 45.0` -> mean `35.33s`).
 pub fn next_jittered_poll_interval<R: rand::Rng + ?Sized>(rng: &mut R) -> Duration {
-    const MIN: f64 = 30.0;
-    const MODE: f64 = 31.0;
-    const MAX: f64 = 45.0;
-    let u: f64 = rng.random_range(0.0_f64..1.0_f64);
-    let c = (MODE - MIN) / (MAX - MIN);
-    let secs = if u < c {
-        MIN + (u * (MAX - MIN) * (MODE - MIN)).sqrt()
-    } else {
-        MAX - ((1.0 - u) * (MAX - MIN) * (MAX - MODE)).sqrt()
-    };
-    Duration::from_secs_f64(secs.clamp(MIN, MAX))
+    next_jittered_poll_interval_with_bounds(
+        rng,
+        crate::tuning::DEFAULT_DISCOVERY_POLL_MIN_SECS,
+        crate::tuning::DEFAULT_DISCOVERY_POLL_MAX_SECS,
+    )
 }
 
 pub(crate) fn compute_exp_backoff(
