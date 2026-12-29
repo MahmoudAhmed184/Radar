@@ -513,7 +513,7 @@ impl SettingsTab {
                 "estimates offer estimation mode gemini decisions api gemini-decision-2 fallback chat model id thinking level temperature max output tokens browser bridge target claude chatgpt price position extra delivery days example bid preview"
             }
             SettingsTab::Scoring => {
-                "scoring pause automatic apply draft thresholds high mid low score bands weights client trust fit budget client screening hiring rate account age new clients missing stats budget workload limits open in-progress conversations offers safety limits daily action limit cairo cooldown minimum bids remaining maximum active projects job preferences skills languages excluded keywords khamsat platform quotas quota_stale_hours staleness decision history audit refinement 145 detect auto-detect connected accounts profile"
+                "scoring pause automatic apply draft thresholds high mid low score bands weights client trust fit budget client screening hiring rate account age new clients missing stats budget workload limits open in-progress conversations offers safety limits daily action limit cairo cooldown minimum bids remaining maximum active projects job preferences skills languages excluded keywords khamsat platform quotas quota_stale_hours staleness decision history audit refinement mode gemini decisions api gemini-decision-2 fallback bridge target claude chatgpt thinking level temperature max output tokens detect auto-detect connected accounts profile"
             }
             SettingsTab::Prefill => {
                 "prefill templates static plain-text default template category detect auto-detect connected accounts profile"
@@ -907,13 +907,14 @@ pub struct AppState {
     pub gemini_privacy_dialog_open: bool,
     pub pending_gemini_key_save: Option<String>,
     pub pending_offer_ai_estimate: Option<i64>,
+    pub pending_scoring_job: Option<i64>,
     pub gemini_key_configured: bool,
     pub gemini_key_input: TextEdit,
     pub gemini_base_url_input: TextEdit,
     pub gemini_base_url_error: Option<String>,
     pub gemini_test_status: Option<String>,
     pub gemini_testing: bool,
-    // Per-feature model config inputs (Drafting, Estimates, disabled Scoring preview)
+    // Per-feature model config inputs (Drafting, Estimates, Scoring refinement)
     pub drafting_model_input: TextEdit,
     pub drafting_temp_enabled: bool,
     pub drafting_temp_input: TextEdit,
@@ -929,6 +930,7 @@ pub struct AppState {
     pub estimate_thinking_select: SelectState,
     pub scoring_decisions_model_input: TextEdit,
     pub scoring_model_input: TextEdit,
+    pub scoring_temp_enabled: bool,
     pub scoring_temp_input: TextEdit,
     pub scoring_max_tokens_input: TextEdit,
     pub scoring_mode_select: SelectState,
@@ -1356,6 +1358,7 @@ impl AppState {
             gemini_privacy_dialog_open: false,
             pending_gemini_key_save: None,
             pending_offer_ai_estimate: None,
+            pending_scoring_job: None,
             gemini_key_configured: false,
             gemini_key_input: TextEdit::new("").secure(),
             gemini_base_url_input: TextEdit::new(""),
@@ -1377,6 +1380,7 @@ impl AppState {
             estimate_thinking_select: SelectState::default(),
             scoring_decisions_model_input: TextEdit::new(DEFAULT_GEMINI_DECISION_MODEL_ID),
             scoring_model_input: TextEdit::new(DEFAULT_GEMINI_MODEL_ID),
+            scoring_temp_enabled: false,
             scoring_temp_input: TextEdit::new(""),
             scoring_max_tokens_input: TextEdit::new(GEMINI_DEFAULT_MAX_OUTPUT_TOKENS.to_string()),
             scoring_mode_select: SelectState::default(),

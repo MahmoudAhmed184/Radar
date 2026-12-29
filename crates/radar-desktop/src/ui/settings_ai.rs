@@ -10,9 +10,6 @@ use radar_core::{
     DEFAULT_GEMINI_DECISION_MODEL_ID, DEFAULT_GEMINI_MODEL_ID, DETAIL_PROMPT_PLACEHOLDERS,
     EstimateExecutionMode, ExecutionMode, Platform, ThinkingLevel, rolling_30d_bid_usage,
 };
-
-/// Tracking issue for optional model refinement during job scoring.
-pub const SCORING_MODEL_ISSUE_URL: &str = "https://github.com/MahmoudAhmed184/Radar/issues/145";
 use rune::{Direction, El, Tx, col, row, spacer, text};
 use rune_kit::{
     Badge, BadgeVariant, Button, ButtonVariant, Checkbox, ControlSize, Dialog, Field, IconButton,
@@ -122,7 +119,7 @@ pub fn providers_pane(s: &AppState, k: &Kit) -> El {
             stacked_setting_row(
                 "Gemini API key",
                 Some(if s.gemini_key_configured {
-                    "Stored in system keyring (shared by Drafting and Estimates)"
+                    "Stored in system keyring (shared by Drafting, Estimates, and Scoring)"
                 } else {
                     "Not configured. Stored only in system keyring"
                 }),
@@ -1263,9 +1260,9 @@ pub fn applications_pane(s: &AppState, k: &Kit) -> El {
         ))
 }
 
-/// Settings -> Scoring: deterministic scoring policy, score bands and weights, screening,
-/// workload limits, safety limits, job preferences, quotas, decision history, and the disabled
-/// schema-ready job scoring refinement slot tracked by issue #145.
+/// Settings -> Scoring: optional job scoring refinement, deterministic scoring policy,
+/// score bands and weights, screening, workload limits, safety limits, job preferences,
+/// quotas, and decision history.
 pub fn scoring_pane(s: &AppState, k: &Kit, now_ms: i64, layer: &mut Vec<El>) -> El {
     let mut stack = col().w_full().min_w(0.0).gap(18.0);
     for section in scoring_policy_sections(s, k, now_ms, layer) {
@@ -1290,121 +1287,295 @@ fn scoring_policy_sections(s: &AppState, k: &Kit, now_ms: i64, layer: &mut Vec<E
             .child(unit_text(unit))
     };
 
-    // --- Disabled schema-ready job scoring refinement slot (#145) ---
-    let scoring_mode_options = EstimateExecutionMode::ALL
-        .into_iter()
-        .map(|m| SelectOption::new(m.as_str(), m.display_name()));
-    let scoring_mode_select = Select::options("scoring-model-mode-select", scoring_mode_options)
-        .label("Scoring refinement mode")
-        .appearance(SelectAppearance::Field)
-        .control_size(ControlSize::Regular)
-        .width(196.0)
-        .disabled(true)
-        .current(Some(s.ai_settings.scoring.mode.as_str()))
-        .open_state(&s.scoring_mode_select, |st: &mut AppState| {
-            &mut st.scoring_mode_select
-        })
-        .build(k, layer);
-    let scoring_thinking_options = ThinkingLevel::ALL
-        .into_iter()
-        .map(|lvl| SelectOption::new(lvl.as_str(), lvl.display_name()));
-    let scoring_thinking_select =
-        Select::options("scoring-model-thinking-select", scoring_thinking_options)
-            .label("Scoring refinement thinking level")
-            .appearance(SelectAppearance::Field)
-            .control_size(ControlSize::Regular)
-            .width(136.0)
-            .disabled(true)
-            .current(Some(s.ai_settings.scoring.thinking_level.as_str()))
-            .open_state(&s.scoring_thinking_select, |st: &mut AppState| {
-                &mut st.scoring_thinking_select
-            })
-            .build(k, layer);
-    let scoring_model_card = group_card(
+    // --- Optional job scoring refinement (#145) ---
+    let pill_k = pill_kit(k, 26.0, 12.0);
+    let scoring_enabled = s.ai_settings.scoring.enabled;
+    let scoring_mode = s.ai_settings.scoring.mode;
+    let mut scoring_model_rows = vec![setting_row(
+        "Enable model refinement",
+        Some(if scoring_enabled {
+            "Refines deterministic scores using the provider configured below. Falls back cleanly to deterministic scores on errors."
+        } else {
+            "Off by default. Job scoring stays strictly deterministic with zero model calls."
+        }),
+        Switch::new(scoring_enabled)
+            .key("scoring-model-enabled-toggle")
+            .label("Enable job scoring refinement")
+            .hide_label()
+            .on_toggle(|st: &mut AppState| st.toggle_scoring_model_enabled())
+            .build(k),
         k,
-        vec![
-            setting_row(
-                "Enable model refinement",
-                Some(
-                    "Job scoring is deterministic right now. Optional model refinement is tracked in issue #145 and makes zero runtime calls.",
-                ),
-                Switch::new(false)
-                    .key("scoring-model-enabled-toggle")
-                    .label("Enable job scoring refinement")
-                    .hide_label()
-                    .disabled(true)
-                    .build(k),
+    )];
+
+    if scoring_enabled {
+        if scoring_mode.uses_gemini_api() && !s.ai_settings.gemini_privacy_confirmed {
+            scoring_model_rows.push(
+                setting_row(
+                    "Privacy notice",
+                    Some("Confirm the Gemini API privacy notice before scoring sends job text."),
+                    Button::new("Review notice")
+                        .variant(ButtonVariant::Neutral)
+                        .control_size(ControlSize::Small)
+                        .on_press(|st: &mut AppState| st.open_gemini_privacy_dialog())
+                        .build(k)
+                        .key("scoring-privacy-review-btn"),
+                    k,
+                )
+                .key("scoring-privacy-warning-row"),
+            );
+        }
+
+        let scoring_mode_options = EstimateExecutionMode::ALL
+            .into_iter()
+            .map(|m| SelectOption::new(m.as_str(), m.display_name()));
+        let scoring_mode_select =
+            Select::options("scoring-model-mode-select", scoring_mode_options)
+                .label("Scoring refinement mode")
+                .appearance(SelectAppearance::Field)
+                .control_size(ControlSize::Regular)
+                .width(196.0)
+                .current(Some(scoring_mode.as_str()))
+                .open_state(&s.scoring_mode_select, |st: &mut AppState| {
+                    &mut st.scoring_mode_select
+                })
+                .on_choose(|st: &mut AppState, id, _: &mut Tx| {
+                    if let Ok(mode) = id.parse::<EstimateExecutionMode>() {
+                        st.ai_settings.scoring.mode = mode;
+                        st.save_scoring_model_settings();
+                    }
+                })
+                .build(k, layer);
+        scoring_model_rows.push(setting_row(
+            "Refinement mode",
+            Some("Independent provider used when refining deterministic job scores"),
+            scoring_mode_select,
+            k,
+        ));
+
+        match scoring_mode {
+            EstimateExecutionMode::WebBridge => {
+                let target_idx = match s.ai_settings.scoring.bridge_target {
+                    BridgeTarget::Claude => 0,
+                    BridgeTarget::Chatgpt => 1,
+                    BridgeTarget::Gemini => 2,
+                };
+                let target_seg =
+                    SegmentedControl::new(&["Claude", "ChatGPT", "Gemini"], Some(target_idx))
+                        .key("scoring-bridge-target-seg")
+                        .label("Scoring bridge target")
+                        .segment_key(0, "scoring-bridge-claude")
+                        .segment_key(1, "scoring-bridge-chatgpt")
+                        .segment_key(2, "scoring-bridge-gemini")
+                        .fit()
+                        .on_pick(|st: &mut AppState, i: usize, _: &mut Tx| {
+                            st.ai_settings.scoring.bridge_target = BridgeTarget::ALL[i.min(2)];
+                            st.save_scoring_model_settings();
+                        })
+                        .build(pill_k);
+                scoring_model_rows.push(setting_row(
+                    "Bridge target",
+                    Some("Browser chat provider used for job scoring refinement"),
+                    target_seg,
+                    k,
+                ));
+            }
+            EstimateExecutionMode::GeminiDecisions => {
+                scoring_model_rows.push(setting_row(
+                    "Decisions model ID",
+                    Some("Used for POST /v1beta/decisions (default gemini-decision-2)"),
+                    row()
+                        .gap(6.0)
+                        .center_y()
+                        .child(
+                            TextInput::new(&s.scoring_decisions_model_input)
+                                .label("Scoring Decisions model ID")
+                                .placeholder(DEFAULT_GEMINI_DECISION_MODEL_ID)
+                                .width(Some(180.0))
+                                .on_edit(|st: &mut AppState| &mut st.scoring_decisions_model_input)
+                                .on_submit(|st: &mut AppState, _| st.save_scoring_model_settings())
+                                .build(k)
+                                .key("scoring-model-decisions-input"),
+                        )
+                        .child(
+                            Button::new("Save")
+                                .variant(ButtonVariant::Neutral)
+                                .control_size(ControlSize::Regular)
+                                .on_press(|st: &mut AppState| st.save_scoring_model_settings())
+                                .build(k)
+                                .key("scoring-decisions-save-btn"),
+                        ),
+                    k,
+                ));
+                scoring_model_rows.push(setting_row(
+                    "Fallback Gemini model ID",
+                    Some("Used if the Decisions API is unavailable or rate-limited"),
+                    row()
+                        .gap(6.0)
+                        .center_y()
+                        .child(
+                            TextInput::new(&s.scoring_model_input)
+                                .label("Scoring fallback Gemini model ID")
+                                .placeholder(DEFAULT_GEMINI_MODEL_ID)
+                                .width(Some(180.0))
+                                .on_edit(|st: &mut AppState| &mut st.scoring_model_input)
+                                .on_submit(|st: &mut AppState, _| st.save_scoring_model_settings())
+                                .build(k)
+                                .key("scoring-model-gemini-input"),
+                        )
+                        .child(
+                            Button::new("Save")
+                                .variant(ButtonVariant::Neutral)
+                                .control_size(ControlSize::Regular)
+                                .on_press(|st: &mut AppState| st.save_scoring_model_settings())
+                                .build(k)
+                                .key("scoring-gemini-save-btn"),
+                        ),
+                    k,
+                ));
+            }
+            EstimateExecutionMode::DirectApi => {
+                scoring_model_rows.push(setting_row(
+                    "Gemini model ID",
+                    Some("Default gemini-helium (independent from Drafting and Estimates)"),
+                    row()
+                        .gap(6.0)
+                        .center_y()
+                        .child(
+                            TextInput::new(&s.scoring_model_input)
+                                .label("Scoring Gemini model ID")
+                                .placeholder(DEFAULT_GEMINI_MODEL_ID)
+                                .width(Some(180.0))
+                                .on_edit(|st: &mut AppState| &mut st.scoring_model_input)
+                                .on_submit(|st: &mut AppState, _| st.save_scoring_model_settings())
+                                .build(k)
+                                .key("scoring-model-gemini-input"),
+                        )
+                        .child(
+                            Button::new("Save")
+                                .variant(ButtonVariant::Neutral)
+                                .control_size(ControlSize::Regular)
+                                .on_press(|st: &mut AppState| st.save_scoring_model_settings())
+                                .build(k)
+                                .key("scoring-gemini-save-btn"),
+                        ),
+                    k,
+                ));
+            }
+        }
+    }
+
+    let scoring_model_params_section =
+        (scoring_enabled && scoring_mode.uses_gemini_api()).then(|| {
+            let scoring_thinking_options = ThinkingLevel::ALL
+                .into_iter()
+                .map(|lvl| SelectOption::new(lvl.as_str(), lvl.display_name()));
+            let scoring_thinking_select =
+                Select::options("scoring-model-thinking-select", scoring_thinking_options)
+                    .label("Scoring refinement thinking level")
+                    .appearance(SelectAppearance::Field)
+                    .control_size(ControlSize::Regular)
+                    .width(136.0)
+                    .current(Some(s.ai_settings.scoring.thinking_level.as_str()))
+                    .open_state(&s.scoring_thinking_select, |st: &mut AppState| {
+                        &mut st.scoring_thinking_select
+                    })
+                    .on_choose(|st: &mut AppState, id, _: &mut Tx| {
+                        if let Ok(lvl) = id.parse::<ThinkingLevel>() {
+                            st.ai_settings.scoring.thinking_level = lvl;
+                            st.save_scoring_model_settings();
+                        }
+                    })
+                    .build(k, layer);
+            let params_title = if scoring_mode == EstimateExecutionMode::GeminiDecisions {
+                "Fallback generation parameters"
+            } else {
+                "Generation parameters"
+            };
+            let params_card = group_card(
                 k,
-            ),
-            setting_row(
-                "Refinement mode",
-                Some("Schema-ready provider slot (disabled until issue #145)"),
-                scoring_mode_select,
-                k,
-            ),
-            setting_row(
-                "Decisions model ID",
-                Some("Reserved for POST /v1beta/decisions refinement"),
-                TextInput::new(&s.scoring_decisions_model_input)
-                    .label("Scoring Decisions model ID")
-                    .placeholder(DEFAULT_GEMINI_DECISION_MODEL_ID)
-                    .width(Some(180.0))
-                    .disabled(true)
-                    .on_edit(|st: &mut AppState| &mut st.scoring_decisions_model_input)
-                    .build(k)
-                    .key("scoring-model-decisions-input"),
-                k,
-            ),
-            setting_row(
-                "Fallback Gemini model ID",
-                Some("Reserved chat Gemini model ID and thinking level"),
-                row()
-                    .gap(6.0)
-                    .center_y()
-                    .flex_wrap()
-                    .child(
-                        TextInput::new(&s.scoring_model_input)
-                            .label("Scoring Gemini model ID")
-                            .placeholder(DEFAULT_GEMINI_MODEL_ID)
-                            .width(Some(160.0))
-                            .disabled(true)
-                            .on_edit(|st: &mut AppState| &mut st.scoring_model_input)
-                            .build(k)
-                            .key("scoring-model-gemini-input"),
-                    )
-                    .child(scoring_thinking_select),
-                k,
-            ),
-            setting_row(
-                "Temperature and output limit",
-                Some("Reserved generation limits (disabled until issue #145)"),
-                row()
-                    .gap(6.0)
-                    .center_y()
-                    .child(
-                        TextInput::new(&s.scoring_temp_input)
-                            .label("Scoring temperature")
-                            .placeholder("Default")
-                            .width(Some(72.0))
-                            .disabled(true)
-                            .on_edit(|st: &mut AppState| &mut st.scoring_temp_input)
-                            .build(k)
-                            .key("scoring-model-temp-input"),
-                    )
-                    .child(
-                        TextInput::new(&s.scoring_max_tokens_input)
-                            .label("Scoring max output tokens")
-                            .placeholder("8192")
-                            .width(Some(72.0))
-                            .disabled(true)
-                            .on_edit(|st: &mut AppState| &mut st.scoring_max_tokens_input)
-                            .build(k)
-                            .key("scoring-model-max-tokens-input"),
+                vec![
+                    setting_row(
+                        "Thinking level",
+                        Some("Sent via generationConfig.thinkingConfig.thinkingLevel"),
+                        scoring_thinking_select,
+                        k,
                     ),
-                k,
-            ),
-        ],
-    );
+                    setting_row(
+                        "Custom temperature",
+                        Some("Omitted by default. Enable only when you need explicit control"),
+                        row()
+                            .gap(8.0)
+                            .center_y()
+                            .child(
+                                Checkbox::new(s.scoring_temp_enabled)
+                                    .label("Enabled")
+                                    .on_toggle(|st: &mut AppState| {
+                                        st.scoring_temp_enabled = !st.scoring_temp_enabled;
+                                        if st.scoring_temp_enabled
+                                            && st.scoring_temp_input.text.trim().is_empty()
+                                        {
+                                            st.scoring_temp_input = rune::TextEdit::new("0.4");
+                                        }
+                                        st.save_scoring_model_settings();
+                                    })
+                                    .build(k)
+                                    .key("scoring-temp-enable"),
+                            )
+                            .child(
+                                TextInput::new(&s.scoring_temp_input)
+                                    .label("Scoring temperature")
+                                    .placeholder("0.4")
+                                    .width(Some(62.0))
+                                    .disabled(!s.scoring_temp_enabled)
+                                    .on_edit(|st: &mut AppState| &mut st.scoring_temp_input)
+                                    .on_submit(|st: &mut AppState, _| {
+                                        st.save_scoring_model_settings()
+                                    })
+                                    .build(k)
+                                    .key("scoring-model-temp-input"),
+                            ),
+                        k,
+                    ),
+                    setting_row(
+                        "Max output tokens",
+                        Some("Default 8192 maxOutputTokens (blank omits field)"),
+                        row()
+                            .gap(6.0)
+                            .center_y()
+                            .child(
+                                TextInput::new(&s.scoring_max_tokens_input)
+                                    .label("Scoring max output tokens")
+                                    .placeholder("8192")
+                                    .width(Some(88.0))
+                                    .on_edit(|st: &mut AppState| &mut st.scoring_max_tokens_input)
+                                    .on_submit(|st: &mut AppState, _| {
+                                        st.save_scoring_model_settings()
+                                    })
+                                    .build(k)
+                                    .key("scoring-model-max-tokens-input"),
+                            )
+                            .child(
+                                Button::new("Save")
+                                    .variant(ButtonVariant::Neutral)
+                                    .control_size(ControlSize::Regular)
+                                    .on_press(|st: &mut AppState| st.save_scoring_model_settings())
+                                    .build(k)
+                                    .key("scoring-max-tokens-save-btn"),
+                            ),
+                        k,
+                    ),
+                ],
+            );
+            col()
+                .w_full()
+                .min_w(0.0)
+                .gap(8.0)
+                .pt(4.0)
+                .child(section_header(params_title, None, k))
+                .child(params_card)
+                .key("scoring-gemini-params-card")
+        });
+    let scoring_model_card = group_card(k, scoring_model_rows);
 
     // --- Scoring policy ---
     let pause_desc = if s.apply_policy.global_paused {
@@ -2266,37 +2437,36 @@ fn scoring_policy_sections(s: &AppState, k: &Kit, now_ms: i64, layer: &mut Vec<E
         group_card(k, audit_rows).key("scoring-audit-log-list")
     };
 
+    let mut scoring_model_section = col()
+        .key("settings-scoring-model-section")
+        .w_full()
+        .min_w(0.0)
+        .gap(8.0)
+        .child(section_header(
+            "Job scoring refinement",
+            Some(
+                Badge::new(if scoring_enabled {
+                    "Active"
+                } else {
+                    "Deterministic only"
+                })
+                .variant(if scoring_enabled {
+                    BadgeVariant::Success
+                } else {
+                    BadgeVariant::Subtle
+                })
+                .build(k)
+                .key("scoring-model-status-badge"),
+            ),
+            k,
+        ))
+        .child(scoring_model_card);
+    if let Some(params_sec) = scoring_model_params_section {
+        scoring_model_section = scoring_model_section.child(params_sec);
+    }
+
     vec![
-        col()
-            .key("settings-scoring-model-section")
-            .w_full()
-            .min_w(0.0)
-            .gap(8.0)
-            .child(section_header(
-                "Job scoring refinement",
-                Some(
-                    row()
-                        .gap(6.0)
-                        .center_y()
-                        .child(
-                            Badge::new("Coming soon")
-                                .variant(BadgeVariant::Subtle)
-                                .build(k),
-                        )
-                        .child(
-                            Button::new("Issue #145")
-                                .variant(ButtonVariant::Ghost)
-                                .control_size(ControlSize::Small)
-                                .on_press(|st: &mut AppState| {
-                                    st.open_url_with_toast(SCORING_MODEL_ISSUE_URL);
-                                })
-                                .build(k)
-                                .key("scoring-model-issue-link"),
-                        ),
-                ),
-                k,
-            ))
-            .child(scoring_model_card),
+        scoring_model_section,
         col()
             .key("settings-scoring-policy-section")
             .w_full()

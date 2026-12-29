@@ -1708,6 +1708,7 @@ pub struct ScoreSectionKeys {
     pub tier_badge: &'static str,
     pub provenance_badge: &'static str,
     pub rationale: Option<&'static str>,
+    pub baseline: Option<&'static str>,
 }
 
 /// Maps a [`ScoreTier`] to a consistent semantic [`BadgeVariant`] across Inbox and inspector views.
@@ -1842,6 +1843,39 @@ pub fn decision_score_section(
             .w_full()
             .wrap(),
         );
+    }
+    if dec.llm_refined
+        && let Some(base) = dec.baseline_score
+    {
+        let base_label = match dec.score {
+            Some(refined) => {
+                let delta = i16::from(refined) - i16::from(base);
+                let sign = if delta > 0 { "+" } else { "" };
+                format!("Base {base} ({sign}{delta})")
+            }
+            None => match dec.baseline_score_tier {
+                Some(bt) => format!("Base {base} ({})", bt.display_name()),
+                None => format!("Base {base}"),
+            },
+        };
+        let mut parts = vec![base_label];
+        if let Some(mode) = dec.refinement_mode {
+            let short_mode = match mode {
+                radar_core::EstimateExecutionMode::GeminiDecisions => "Decisions",
+                radar_core::EstimateExecutionMode::DirectApi => "Gemini API",
+                radar_core::EstimateExecutionMode::WebBridge => "Bridge",
+            };
+            parts.push(short_mode.to_string());
+        }
+        let mut base_el = text(parts.join(" · "))
+            .font(k.ty.small.mono())
+            .color(k.c.text_faint)
+            .w_full()
+            .wrap();
+        if let Some(bk) = keys.baseline {
+            base_el = base_el.key(bk);
+        }
+        card = card.child(base_el);
     }
     let summary_text = dec
         .rationale

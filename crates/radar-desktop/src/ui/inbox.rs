@@ -1473,6 +1473,7 @@ pub fn view(
                 s.apply_decisions.get(&item_id),
                 &s.apply_policy,
                 s.scoring_in_flight_jobs.contains(&item_id),
+                s.ai_settings.scoring.enabled,
                 tracking_history_section,
                 k,
             )
@@ -1702,12 +1703,13 @@ fn build_decision_score_section(
     decision: Option<&ApplyDecisionRecord>,
     policy: &ApplyPolicy,
     scoring: bool,
+    refinement_enabled: bool,
     k: &Kit,
 ) -> El {
     let btn_label = if scoring {
         "Scoring…"
     } else if let Some(dec) = decision {
-        if dec.llm_refined {
+        if dec.llm_refined || !refinement_enabled {
             "Re-score"
         } else {
             "Refine with AI"
@@ -1743,6 +1745,7 @@ fn build_decision_score_section(
             tier_badge: "detail-tier-badge",
             provenance_badge: "detail-score-provenance-badge",
             rationale: Some("detail-decision-rationale"),
+            baseline: Some("detail-baseline-score"),
         },
         dec,
         policy,
@@ -1766,6 +1769,7 @@ fn build_inspector_rail(
     decision: Option<&ApplyDecisionRecord>,
     policy: &ApplyPolicy,
     scoring: bool,
+    refinement_enabled: bool,
     tracking_history: Option<El>,
     k: &Kit,
 ) -> El {
@@ -1938,7 +1942,8 @@ fn build_inspector_rail(
         k,
     ));
 
-    let scoring_section = build_decision_score_section(item.id, decision, policy, scoring, k);
+    let scoring_section =
+        build_decision_score_section(item.id, decision, policy, scoring, refinement_enabled, k);
 
     let sync_group = col()
         .w_full()

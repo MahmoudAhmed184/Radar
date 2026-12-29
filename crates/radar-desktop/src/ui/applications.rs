@@ -1937,6 +1937,7 @@ pub fn view(
                                 tier_badge: "draft-detail-tier-badge",
                                 provenance_badge: "draft-detail-provenance-badge",
                                 rationale: None,
+                                baseline: Some("draft-baseline-score"),
                             },
                             dec,
                             &s.apply_policy,

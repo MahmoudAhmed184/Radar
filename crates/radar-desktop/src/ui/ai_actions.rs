@@ -195,7 +195,7 @@ impl AppState {
                 .map(|m| m.to_string())
                 .unwrap_or_default();
             sync_edit(&mut self.estimate_max_tokens_input, &e_max);
-            // Scoring disabled preview inputs
+            // Scoring refinement inputs
             sync_edit(
                 &mut self.scoring_decisions_model_input,
                 &settings.scoring.decisions_model_id,
@@ -204,6 +204,7 @@ impl AppState {
                 &mut self.scoring_model_input,
                 &settings.scoring.gemini_model_id,
             );
+            self.scoring_temp_enabled = settings.scoring.temperature.is_some();
             let s_temp = settings
                 .scoring
                 .temperature
@@ -1878,12 +1879,16 @@ impl AppState {
         if let Some(job_id) = self.pending_offer_ai_estimate.take() {
             self.start_job_offer_ai_estimate(job_id);
         }
+        if let Some(job_id) = self.pending_scoring_job.take() {
+            self.start_score_job_now(job_id);
+        }
     }
 
     pub fn cancel_gemini_privacy_dialog(&mut self) {
         self.gemini_privacy_dialog_open = false;
         self.pending_gemini_key_save = None;
         self.pending_offer_ai_estimate = None;
+        self.pending_scoring_job = None;
     }
 
     fn commit_gemini_api_key(&mut self, key: &str) {
@@ -2077,6 +2082,99 @@ impl AppState {
             return;
         }
         self.push_toast("Estimate settings saved", None);
+    }
+
+    pub fn toggle_scoring_model_enabled(&mut self) {
+        let next = !self.ai_settings.scoring.enabled;
+        self.ai_settings.scoring.enabled = next;
+        if let Some(engine) = &self.engine
+            && let Err(err) = engine.store.update_ai_settings(&self.ai_settings)
+        {
+            self.ai_settings.scoring.enabled = !next;
+            self.push_toast(
+                format!("Failed to save scoring refinement toggle: {err}"),
+                None,
+            );
+            return;
+        }
+        self.push_toast(
+            if next {
+                "Job scoring refinement enabled"
+            } else {
+                "Job scoring refinement disabled — deterministic scoring only"
+            },
+            None,
+        );
+    }
+
+    pub fn save_scoring_model_settings(&mut self) {
+        let next_temp = if self.scoring_temp_enabled {
+            let raw = self.scoring_temp_input.text.trim();
+            if raw.is_empty() {
+                Some(self.ai_settings.scoring.temperature.unwrap_or(0.4))
+            } else {
+                match raw.parse::<f64>() {
+                    Ok(t) if t.is_finite() => Some(t.clamp(0.0, 2.0)),
+                    _ => {
+                        self.push_toast(
+                            "Scoring temperature must be a valid number between 0 and 2.",
+                            None,
+                        );
+                        return;
+                    }
+                }
+            }
+        } else {
+            None
+        };
+        let next_max_tokens = {
+            let raw = self.scoring_max_tokens_input.text.trim();
+            if raw.is_empty() {
+                None
+            } else {
+                match raw.parse::<u32>() {
+                    Ok(mt) => Some(mt.clamp(16, 65_536)),
+                    Err(_) => {
+                        self.push_toast(
+                            "Scoring max output tokens must be a whole number (16–65536).",
+                            None,
+                        );
+                        return;
+                    }
+                }
+            }
+        };
+        let d_model = self.scoring_decisions_model_input.text.trim();
+        self.ai_settings.scoring.decisions_model_id = if d_model.is_empty() {
+            radar_core::DEFAULT_GEMINI_DECISION_MODEL_ID.to_string()
+        } else {
+            d_model.to_string()
+        };
+        let model = self.scoring_model_input.text.trim();
+        self.ai_settings.scoring.gemini_model_id = if model.is_empty() {
+            DEFAULT_GEMINI_MODEL_ID.to_string()
+        } else {
+            model.to_string()
+        };
+        self.ai_settings.scoring.temperature = next_temp;
+        self.ai_settings.scoring.max_output_tokens = next_max_tokens;
+        self.scoring_decisions_model_input =
+            TextEdit::new(&self.ai_settings.scoring.decisions_model_id);
+        self.scoring_model_input = TextEdit::new(&self.ai_settings.scoring.gemini_model_id);
+        self.scoring_temp_input =
+            TextEdit::new(next_temp.map(|t| format!("{t}")).unwrap_or_default());
+        self.scoring_max_tokens_input =
+            TextEdit::new(next_max_tokens.map(|m| m.to_string()).unwrap_or_default());
+        if let Some(engine) = &self.engine
+            && let Err(err) = engine.store.update_ai_settings(&self.ai_settings)
+        {
+            self.push_toast(
+                format!("Failed to save scoring refinement settings: {err}"),
+                None,
+            );
+            return;
+        }
+        self.push_toast("Scoring refinement settings saved", None);
     }
 
     pub fn save_application_sync_settings(&mut self) {

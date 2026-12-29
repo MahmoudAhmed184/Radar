@@ -1,4 +1,6 @@
-use crate::actions::{AutofillDispatchOutcome, PrefillTransportPort};
+use crate::actions::{
+    AutofillDispatchOutcome, BridgeDispatchPort, BridgeDispatchResult, PrefillTransportPort,
+};
 use crate::bridge::{AuthFetchDispatchResult, BridgeServer};
 use crate::form_limits::PrefillFormLimitsCache;
 use crate::proposal_sync::{AuthFetchPort, ProposalSyncTrigger};
@@ -6,20 +8,23 @@ use chrono::{DateTime, Duration, Utc};
 use radar_core::{
     AccountReadback, ApplyAuditEntry, ApplyDecisionKind, ApplyDecisionRecord, ApplyPolicy,
     AuthFetchStatus, CachedClientProfile, ClientMetrics, ClientProfileParser, Clock,
-    DEFAULT_SYSTEM_PROMPT_TEXT, DesktopJob, DraftLlmRequest, DraftStatus, ExecutionMode,
-    FreelancerProfile, HttpTransport, LlmClient, NotificationTraySink, PREFILL_TTL_SECS,
-    PauseTrigger, Platform, PrefillFormLimits, PrefillPricingConfig, PrefillRequest, ProposalDraft,
-    STAGE2A_MAX_OUTPUT_TOKENS, ScoreLlmRequest, Stage1Context, Stage1Result, StaticScoreOutput,
-    ThinkingLevel, build_stage2a_scoring_prompt, build_stage2b_draft_prompt,
+    DEFAULT_SYSTEM_PROMPT_TEXT, DesktopJob, DraftLlmRequest, DraftStatus, EstimateExecutionMode,
+    ExecutionMode, FreelancerProfile, GEMINI_TIMEOUT_SECS, GeminiErrorCategory, GeminiLlmClient,
+    HttpTransport, LlmClient, LlmError, NotificationTraySink, PREFILL_TTL_SECS, PauseTrigger,
+    Platform, PrefillFormLimits, PrefillPricingConfig, PrefillRequest, ProposalDraft,
+    ScoreLlmRequest, Stage1Context, Stage1Result, StaticScoreOutput, build_stage2a_bridge_prompt,
+    build_stage2a_decision_request, build_stage2a_scoring_prompt, build_stage2b_draft_prompt,
     classify_http_or_bridge_pause, client_profile_requires_auth, compute_job_content_hash,
-    compute_prefill_numbers, evaluate_cheap_job_gates, evaluate_stage1_gates,
-    fetch_lazy_client_profile, generate_uuid_v4, lazy_client_profile_url,
+    compute_prefill_numbers, create_gemini_decision, evaluate_cheap_job_gates,
+    evaluate_stage1_gates, fetch_lazy_client_profile, generate_uuid_v4, lazy_client_profile_url,
     lint_proposal_draft_with_min_chars, merge_static_and_llm_refinement,
-    needs_lazy_client_profile_fetch, parse_and_validate_score_response,
-    parse_client_profile_response, score_job_static, select_scoring_style_examples,
-    should_auto_draft, truncate_utc_secs, validate_bid_and_duration,
+    needs_lazy_client_profile_fetch, normalize_custom_base_url, parse_and_validate_score_response,
+    parse_client_profile_response, parse_decision_stage2a_response, parse_stage2a_bridge_response,
+    score_job_static, select_scoring_style_examples, should_auto_draft, truncate_utc_secs,
+    validate_bid_and_duration,
 };
 use radar_storage::{DesktopStore, DraftSaveOutcome};
+use std::time::Duration as StdDuration;
 
 /// Seam 5 (`#23`): Prefill-only submission bridge wrapping `#14`'s WebSocket
 /// `autofill_proposal` dispatch plus optional inbound DOM account readback.
@@ -94,6 +99,24 @@ pub fn trigger_fail_fast_pause(
     }
 }
 
+/// Optional provider handles passed to [`evaluate_and_draft_job`] for Stage 2a refinement
+/// across Gemini Decisions API, Gemini API, and Browser bridge (`#145`).
+#[derive(Default)]
+pub struct ScoringRefinementProviders<'a> {
+    /// Gemini API key from system keyring (used by `GeminiDecisions`, `DirectApi`, and fallback).
+    pub gemini_api_key: Option<&'a str>,
+    /// Optional pre-built `LlmClient` override (used for `DirectApi` calls and Stage 2b drafting).
+    pub llm: Option<&'a dyn LlmClient>,
+    /// Live async companion extension bridge server (used for `WebBridge` mode).
+    pub bridge_server: Option<&'a BridgeServer>,
+    /// Optional synchronous bridge port (used in headless tests / alternate adapters).
+    pub bridge_dispatch: Option<&'a dyn BridgeDispatchPort>,
+    /// Optional live-observed form limits cache for Decisions delivery-bucket clamping.
+    pub form_limits_cache: Option<&'a PrefillFormLimitsCache>,
+    /// Optional timeout for Gemini Decisions / `generateContent` requests.
+    pub gemini_timeout: Option<StdDuration>,
+}
+
 /// Result of running Stage 1 -> static scoring -> optional Stage 2a refinement -> optional Stage 2b.
 #[derive(Debug, Clone)]
 pub struct EvaluateJobOutcome {
@@ -101,6 +124,7 @@ pub struct EvaluateJobOutcome {
     pub from_cache: bool,
     pub draft: Option<ProposalDraft>,
     pub blocked_by_user_edit: Option<i64>,
+    pub fallback_reason: Option<String>,
 }
 
 /// Runs Stage 1 gates and deterministic offline static scoring purely in memory with zero DB
@@ -195,6 +219,11 @@ pub fn persist_static_decision_for_job(
             job_content_hash: Some(job_content_hash),
             thinking_level: None,
             llm_refined: false,
+            baseline_score: None,
+            baseline_sub_scores: None,
+            baseline_score_tier: None,
+            baseline_decision: None,
+            refinement_mode: None,
             evaluated_at: now,
         })
         .map_err(|e| e.to_string())
@@ -383,9 +412,127 @@ async fn fetch_client_profile_via_auth_fetch(
     }
 }
 
+fn gemini_error_code(cat: GeminiErrorCategory) -> &'static str {
+    match cat {
+        GeminiErrorCategory::Authentication => "auth_error",
+        GeminiErrorCategory::RateLimit => "rate_limit",
+        GeminiErrorCategory::Timeout => "timeout",
+        GeminiErrorCategory::Network => "network_error",
+        GeminiErrorCategory::Server => "server_error",
+        GeminiErrorCategory::Safety => "safety_block",
+        GeminiErrorCategory::MaxTokens => "max_tokens",
+        GeminiErrorCategory::EmptyOutput => "empty_output",
+        GeminiErrorCategory::Provider => "provider_error",
+    }
+}
+
+fn llm_error_code(err: &LlmError) -> &'static str {
+    match err {
+        LlmError::Auth(_) => "auth_error",
+        LlmError::RateLimit(_) => "rate_limit",
+        LlmError::Timeout(_) => "timeout",
+        LlmError::Provider(_) => "provider_error",
+    }
+}
+
+enum Stage2aExecResult {
+    Refined {
+        parsed: radar_core::Stage2aScoreOutput,
+        used_mode: EstimateExecutionMode,
+        used_model: String,
+        used_thinking: Option<radar_core::ThinkingLevel>,
+        prompt_excerpt: String,
+        response_excerpt: String,
+    },
+    Fallback {
+        attempted_model: Option<String>,
+        error_code: &'static str,
+        detail: String,
+        prompt_excerpt: Option<String>,
+        response_excerpt: Option<String>,
+    },
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_stage2a_direct_api(
+    http: &dyn HttpTransport,
+    scoring_cfg: &radar_core::ScoringModelConfig,
+    base_url: Option<String>,
+    timeout: StdDuration,
+    api_key: Option<&str>,
+    llm_override: Option<&dyn LlmClient>,
+    job: &radar_core::ScrapedJob,
+    metrics: Option<&ClientMetrics>,
+    profile: &FreelancerProfile,
+) -> Stage2aExecResult {
+    let model_id = scoring_cfg.effective_gemini_model_id().to_string();
+    let (sys_prompt, user_prompt) = build_stage2a_scoring_prompt(job, metrics, profile);
+    let req = ScoreLlmRequest {
+        model_id: model_id.clone(),
+        system_prompt: sys_prompt,
+        user_prompt: user_prompt.clone(),
+        thinking_level: scoring_cfg.thinking_level,
+        temperature: scoring_cfg.temperature,
+        max_output_tokens: scoring_cfg.max_output_tokens,
+    };
+    let raw_res = if let Some(llm) = llm_override {
+        llm.score_job(&req).await
+    } else if let Some(key) = api_key.map(str::trim).filter(|k| !k.is_empty()) {
+        let client = GeminiLlmClient::new(http, key)
+            .with_base_url(base_url)
+            .with_timeout(timeout);
+        client.score_job(&req).await
+    } else {
+        return Stage2aExecResult::Fallback {
+            attempted_model: Some(model_id),
+            error_code: "missing_api_key",
+            detail: "Gemini API key is missing.".to_string(),
+            prompt_excerpt: Some(user_prompt),
+            response_excerpt: None,
+        };
+    };
+
+    let raw_output = match raw_res {
+        Ok(out) => out,
+        Err(err) => {
+            let err_msg = err.to_string();
+            return Stage2aExecResult::Fallback {
+                attempted_model: Some(model_id),
+                error_code: llm_error_code(&err),
+                detail: err_msg.clone(),
+                prompt_excerpt: Some(user_prompt),
+                response_excerpt: Some(err_msg),
+            };
+        }
+    };
+
+    match parse_and_validate_score_response(&raw_output) {
+        Ok(parsed) => Stage2aExecResult::Refined {
+            parsed,
+            used_mode: EstimateExecutionMode::DirectApi,
+            used_model: model_id,
+            used_thinking: Some(scoring_cfg.thinking_level),
+            prompt_excerpt: user_prompt,
+            response_excerpt: raw_output,
+        },
+        Err(parse_err) => Stage2aExecResult::Fallback {
+            attempted_model: Some(model_id),
+            error_code: "schema_mismatch",
+            detail: parse_err.to_string(),
+            prompt_excerpt: Some(user_prompt),
+            response_excerpt: Some(raw_output),
+        },
+    }
+}
+
 /// Runs the full desktop-only Stage 1 -> optional lazy client-profile fetch -> deterministic
-/// static scoring -> optional Stage 2a semantic refinement -> optional Stage 2b drafting workflow
-/// (`#23`, `#89`, `#92`).
+/// static scoring -> optional Stage 2a semantic refinement (gated on `ai_settings.scoring.enabled`
+/// and `gemini_privacy_confirmed`, across Decisions API / Gemini API / Browser bridge) ->
+/// optional Stage 2b drafting workflow (`#23`, `#89`, `#92`, `#145`).
+///
+/// Offline, missing-key, privacy-unconfirmed, rate-limit, API, bridge, and malformed-JSON errors
+/// fall back cleanly to saving the deterministic score and logging in `apply_audit_log` without
+/// returning `Err` or triggering a global pause.
 #[allow(clippy::too_many_arguments)]
 pub async fn evaluate_and_draft_job(
     store: &DesktopStore,
@@ -393,18 +540,20 @@ pub async fn evaluate_and_draft_job(
     http: &dyn HttpTransport,
     auth_fetch: Option<&dyn AuthFetchPort>,
     profile_parser: Option<&dyn ClientProfileParser>,
-    llm: Option<&dyn LlmClient>,
+    providers: ScoringRefinementProviders<'_>,
     sink: &dyn NotificationTraySink,
     job: &DesktopJob,
     enforce_account_guardrails: bool,
     allow_drafting: bool,
     allow_overwrite_user_edited: bool,
 ) -> Result<EvaluateJobOutcome, String> {
+    let _ = sink;
     let now = truncate_utc_secs(clock.now_utc());
     let profile = store.get_freelancer_profile().map_err(|e| e.to_string())?;
     let policy = store.get_apply_policy().map_err(|e| e.to_string())?;
     let pricing = store.get_prefill_settings().unwrap_or_default();
     let ai_cfg = store.get_ai_settings().unwrap_or_default();
+    let scoring_cfg = ai_cfg.scoring.normalized();
     let prefs = store.list_platform_preferences().unwrap_or_default();
     let platform_enabled = prefs
         .iter()
@@ -520,16 +669,6 @@ pub async fn evaluate_and_draft_job(
     );
 
     let job_content_hash = compute_job_content_hash(&job.job, metrics.as_ref(), job.detail_status);
-    let stage2a_thinking_level = match ai_cfg.drafting.thinking_level {
-        ThinkingLevel::Minimal => ThinkingLevel::Minimal,
-        _ => ThinkingLevel::Low,
-    };
-    let stage2a_max_tokens = ai_cfg
-        .drafting
-        .max_output_tokens
-        .map(|n| n.min(STAGE2A_MAX_OUTPUT_TOKENS))
-        .unwrap_or(STAGE2A_MAX_OUTPUT_TOKENS);
-
     let static_out = score_job_static(
         &job.job,
         metrics.as_ref(),
@@ -539,6 +678,38 @@ pub async fn evaluate_and_draft_job(
         Some(&stage1),
         now,
     );
+
+    let save_static = || -> Result<ApplyDecisionRecord, String> {
+        store
+            .upsert_apply_decision(&ApplyDecisionRecord {
+                id: 0,
+                job_id: job.id,
+                rules_version: policy.rules_version,
+                profile_version: profile.profile_version,
+                stage1_passed: true,
+                gate_failures: Vec::new(),
+                score: Some(static_out.score),
+                sub_scores: Some(static_out.sub_scores.clone()),
+                score_tier: Some(static_out.tier),
+                decision: static_out.decision,
+                rationale: Some(static_out.rationale.clone()),
+                top_reasons: static_out.top_reasons.clone(),
+                risk_flags: static_out.risk_flags.clone(),
+                suggested_bid: static_out.suggested_bid,
+                suggested_days: static_out.suggested_days,
+                model_name: None,
+                job_content_hash: Some(job_content_hash.clone()),
+                thinking_level: None,
+                llm_refined: false,
+                baseline_score: None,
+                baseline_sub_scores: None,
+                baseline_score_tier: None,
+                baseline_decision: None,
+                refinement_mode: None,
+                evaluated_at: now,
+            })
+            .map_err(|e| e.to_string())
+    };
 
     if !stage1.passed {
         let decision = store
@@ -562,6 +733,11 @@ pub async fn evaluate_and_draft_job(
                 job_content_hash: Some(job_content_hash),
                 thinking_level: None,
                 llm_refined: false,
+                baseline_score: None,
+                baseline_sub_scores: None,
+                baseline_score_tier: None,
+                baseline_decision: None,
+                refinement_mode: None,
                 evaluated_at: now,
             })
             .map_err(|e| e.to_string())?;
@@ -594,243 +770,513 @@ pub async fn evaluate_and_draft_job(
             from_cache: false,
             draft: None,
             blocked_by_user_edit: None,
+            fallback_reason: None,
         });
     }
 
-    // 3. Optional Stage 2a semantic refinement (or offline static-only when `llm` is `None`).
-    let (decision, from_cache) = if let Some(llm) = llm {
-        if let Ok(Some(cached)) = store.get_cached_apply_decision(
+    // 3. Optional Stage 2a semantic refinement — strictly gated on `ai_settings.scoring.enabled`.
+    if !scoring_cfg.enabled {
+        let (decision, from_cache) =
+            if let Ok(Some(cached)) = store.get_cached_static_apply_decision(
+                job.id,
+                policy.rules_version,
+                profile.profile_version,
+                &job_content_hash,
+            ) && cached.stage1_passed
+            {
+                (cached, true)
+            } else {
+                let saved = save_static()?;
+                let _ = store.append_apply_audit_log(&ApplyAuditEntry {
+                    id: 0,
+                    job_key: job.job.composite_key(),
+                    stage_reached: "stage1_static_scored".to_string(),
+                    gate_failure_reasons: Vec::new(),
+                    client_metrics_snapshot_json: metrics
+                        .as_ref()
+                        .and_then(ClientMetrics::to_json_if_non_empty),
+                    profile_version: profile.profile_version,
+                    rules_version: policy.rules_version,
+                    llm_model: None,
+                    score: saved.score,
+                    rationale: saved.rationale.clone(),
+                    prompt_excerpt: None,
+                    response_excerpt: None,
+                    system_prompt_id: policy.system_prompt_id,
+                    style_example_ids: Vec::new(),
+                    linter_flags: Vec::new(),
+                    action_taken: format!("static_{}", saved.decision.as_str()),
+                    credit_balance_before: credit_before,
+                    credit_balance_after: credit_before,
+                    error_code: None,
+                    occurred_at: now,
+                });
+                (saved, false)
+            };
+        return Ok(EvaluateJobOutcome {
+            decision,
+            from_cache,
+            draft: None,
+            blocked_by_user_edit: None,
+            fallback_reason: None,
+        });
+    }
+
+    let expected_model_label = ApplyDecisionRecord::model_label_for_config(&scoring_cfg);
+    let expected_thinking = match scoring_cfg.mode {
+        EstimateExecutionMode::DirectApi => Some(scoring_cfg.thinking_level),
+        EstimateExecutionMode::GeminiDecisions | EstimateExecutionMode::WebBridge => None,
+    };
+
+    let (decision, from_cache, fallback_reason) = if let Ok(Some(cached)) = store
+        .get_cached_apply_decision(
             job.id,
             policy.rules_version,
             profile.profile_version,
             &job_content_hash,
-            ai_cfg.drafting.effective_model_id(),
-            stage2a_thinking_level,
-        ) && cached.stage1_passed
-            && cached.llm_refined
-        {
-            (cached, true)
-        } else {
-            let (sys_prompt, user_prompt) =
-                build_stage2a_scoring_prompt(&job.job, metrics.as_ref(), &profile);
-            let req = ScoreLlmRequest {
-                model_id: ai_cfg.drafting.effective_model_id().to_string(),
-                system_prompt: sys_prompt,
-                user_prompt: user_prompt.clone(),
-                thinking_level: stage2a_thinking_level,
-                max_output_tokens: stage2a_max_tokens,
-            };
-            let raw_output = match llm.score_job(&req).await {
-                Ok(out) => out,
-                Err(err) => {
-                    let err_msg = err.to_string();
-                    let _ = store.append_apply_audit_log(&ApplyAuditEntry {
-                        id: 0,
-                        job_key: job.job.composite_key(),
-                        stage_reached: "stage2a_error".to_string(),
-                        gate_failure_reasons: Vec::new(),
-                        client_metrics_snapshot_json: metrics
-                            .as_ref()
-                            .and_then(ClientMetrics::to_json_if_non_empty),
-                        profile_version: profile.profile_version,
-                        rules_version: policy.rules_version,
-                        llm_model: Some(req.model_id.clone()),
-                        score: Some(static_out.score),
-                        rationale: Some(static_out.rationale.clone()),
-                        prompt_excerpt: Some(user_prompt),
-                        response_excerpt: Some(err_msg.clone()),
-                        system_prompt_id: policy.system_prompt_id,
-                        style_example_ids: Vec::new(),
-                        linter_flags: Vec::new(),
-                        action_taken: "llm_error".to_string(),
-                        credit_balance_before: credit_before,
-                        credit_balance_after: credit_before,
-                        error_code: Some("llm_call_failed".to_string()),
-                        occurred_at: now,
-                    });
-                    return Err(err_msg);
-                }
-            };
+            &expected_model_label,
+            expected_thinking,
+            scoring_cfg.mode,
+        )
+        && cached.stage1_passed
+        && cached.llm_refined
+    {
+        (cached, true, None)
+    } else {
+        let base_url = normalize_custom_base_url(ai_cfg.gemini_base_url.as_deref());
+        let timeout = providers
+            .gemini_timeout
+            .filter(|d| !d.is_zero())
+            .unwrap_or_else(|| StdDuration::from_secs(GEMINI_TIMEOUT_SECS));
+        let form_limits = providers
+            .form_limits_cache
+            .map(|c| c.resolve_for_job(&job.job))
+            .unwrap_or_else(|| PrefillFormLimits::baseline_for_platform(job.job.platform));
 
-            let parsed = match parse_and_validate_score_response(&raw_output) {
-                Ok(val) => val,
-                Err(parse_err) => {
-                    let trigger = PauseTrigger::SchemaMismatch {
-                        detail: parse_err.to_string(),
-                    };
-                    let _ = store.append_apply_audit_log(&ApplyAuditEntry {
-                        id: 0,
-                        job_key: job.job.composite_key(),
-                        stage_reached: "stage2a_schema_error".to_string(),
-                        gate_failure_reasons: Vec::new(),
-                        client_metrics_snapshot_json: metrics
-                            .as_ref()
-                            .and_then(ClientMetrics::to_json_if_non_empty),
-                        profile_version: profile.profile_version,
-                        rules_version: policy.rules_version,
-                        llm_model: Some(req.model_id.clone()),
-                        score: Some(static_out.score),
-                        rationale: Some(static_out.rationale.clone()),
-                        prompt_excerpt: Some(user_prompt),
-                        response_excerpt: Some(raw_output),
-                        system_prompt_id: policy.system_prompt_id,
-                        style_example_ids: Vec::new(),
-                        linter_flags: Vec::new(),
-                        action_taken: "reject_malformed_score".to_string(),
-                        credit_balance_before: credit_before,
-                        credit_balance_after: credit_before,
-                        error_code: Some(trigger.code().to_string()),
-                        occurred_at: now,
-                    });
-                    trigger_fail_fast_pause(store, sink, &trigger, &job.job.composite_key(), now);
-                    return Err(parse_err.to_string());
-                }
-            };
-
-            let merged = merge_static_and_llm_refinement(
-                &job.job,
-                &static_out,
-                &parsed,
-                &stage1,
-                &policy,
-                pricing,
-            );
-            let mut final_decision = merged.decision;
-            let mut risk_flags = merged.risk_flags;
-            // Validate numeric bid & duration bounds without distorting estimates.
-            if merged.suggested_bid.is_some() || merged.suggested_days.is_some() {
-                let bid_check = validate_bid_and_duration(
-                    &job.job,
-                    &profile,
-                    merged.suggested_bid,
-                    merged.suggested_days,
-                );
-                if !bid_check.valid {
-                    for r in bid_check.reasons {
-                        if !risk_flags.contains(&r) {
-                            risk_flags.push(r);
-                        }
+        let exec_result = match scoring_cfg.mode {
+            EstimateExecutionMode::GeminiDecisions => {
+                if !ai_cfg.gemini_privacy_confirmed {
+                    Stage2aExecResult::Fallback {
+                        attempted_model: Some(expected_model_label.clone()),
+                        error_code: "privacy_not_confirmed",
+                        detail:
+                            "Gemini privacy confirmation is required before scoring refinement."
+                                .to_string(),
+                        prompt_excerpt: None,
+                        response_excerpt: None,
                     }
-                    if final_decision == ApplyDecisionKind::Apply {
-                        final_decision = ApplyDecisionKind::Review;
+                } else if let Some(api_key) = providers
+                    .gemini_api_key
+                    .map(str::trim)
+                    .filter(|k| !k.is_empty())
+                {
+                    let mut dreq = build_stage2a_decision_request(
+                        api_key,
+                        scoring_cfg.effective_decisions_model_id(),
+                        base_url.clone(),
+                        &job.job,
+                        metrics.as_ref(),
+                        &profile,
+                        form_limits,
+                    );
+                    dreq.timeout = timeout;
+                    let prompt_excerpt = dreq.input.clone();
+                    match create_gemini_decision(http, &dreq).await {
+                        Ok(resp) => {
+                            let resp_excerpt = serde_json::to_string(&resp.answers)
+                                .unwrap_or_else(|_| "decisions_response".to_string());
+                            match parse_decision_stage2a_response(&resp, &job.job, form_limits) {
+                                Ok(parsed) => Stage2aExecResult::Refined {
+                                    parsed,
+                                    used_mode: EstimateExecutionMode::GeminiDecisions,
+                                    used_model: scoring_cfg
+                                        .effective_decisions_model_id()
+                                        .to_string(),
+                                    used_thinking: None,
+                                    prompt_excerpt,
+                                    response_excerpt: resp_excerpt,
+                                },
+                                Err(parse_err) => Stage2aExecResult::Fallback {
+                                    attempted_model: Some(
+                                        scoring_cfg.effective_decisions_model_id().to_string(),
+                                    ),
+                                    error_code: "schema_mismatch",
+                                    detail: parse_err.to_string(),
+                                    prompt_excerpt: Some(prompt_excerpt),
+                                    response_excerpt: Some(resp_excerpt),
+                                },
+                            }
+                        }
+                        Err(err)
+                            if matches!(
+                                err.category,
+                                GeminiErrorCategory::RateLimit
+                                    | GeminiErrorCategory::Provider
+                                    | GeminiErrorCategory::Server
+                                    | GeminiErrorCategory::Timeout
+                                    | GeminiErrorCategory::Network
+                            ) =>
+                        {
+                            let err_code = gemini_error_code(err.category);
+                            let err_msg = err.to_string();
+                            let _ = store.append_apply_audit_log(&ApplyAuditEntry {
+                                id: 0,
+                                job_key: job.job.composite_key(),
+                                stage_reached: "stage2a_decisions_fallback".to_string(),
+                                gate_failure_reasons: Vec::new(),
+                                client_metrics_snapshot_json: metrics
+                                    .as_ref()
+                                    .and_then(ClientMetrics::to_json_if_non_empty),
+                                profile_version: profile.profile_version,
+                                rules_version: policy.rules_version,
+                                llm_model: Some(
+                                    scoring_cfg.effective_decisions_model_id().to_string(),
+                                ),
+                                score: Some(static_out.score),
+                                rationale: Some(static_out.rationale.clone()),
+                                prompt_excerpt: Some(prompt_excerpt),
+                                response_excerpt: Some(err_msg),
+                                system_prompt_id: policy.system_prompt_id,
+                                style_example_ids: Vec::new(),
+                                linter_flags: Vec::new(),
+                                action_taken: "fallback_gemini_api".to_string(),
+                                credit_balance_before: credit_before,
+                                credit_balance_after: credit_before,
+                                error_code: Some(err_code.to_string()),
+                                occurred_at: now,
+                            });
+                            run_stage2a_direct_api(
+                                http,
+                                &scoring_cfg,
+                                base_url,
+                                timeout,
+                                Some(api_key),
+                                providers.llm,
+                                &job.job,
+                                metrics.as_ref(),
+                                &profile,
+                            )
+                            .await
+                        }
+                        Err(err) => Stage2aExecResult::Fallback {
+                            attempted_model: Some(
+                                scoring_cfg.effective_decisions_model_id().to_string(),
+                            ),
+                            error_code: gemini_error_code(err.category),
+                            detail: err.to_string(),
+                            prompt_excerpt: Some(prompt_excerpt),
+                            response_excerpt: Some(err.to_string()),
+                        },
+                    }
+                } else {
+                    Stage2aExecResult::Fallback {
+                        attempted_model: Some(expected_model_label.clone()),
+                        error_code: "missing_api_key",
+                        detail: "Gemini API key is missing.".to_string(),
+                        prompt_excerpt: None,
+                        response_excerpt: None,
                     }
                 }
             }
+            EstimateExecutionMode::DirectApi => {
+                if !ai_cfg.gemini_privacy_confirmed {
+                    Stage2aExecResult::Fallback {
+                        attempted_model: Some(expected_model_label.clone()),
+                        error_code: "privacy_not_confirmed",
+                        detail:
+                            "Gemini privacy confirmation is required before scoring refinement."
+                                .to_string(),
+                        prompt_excerpt: None,
+                        response_excerpt: None,
+                    }
+                } else {
+                    run_stage2a_direct_api(
+                        http,
+                        &scoring_cfg,
+                        base_url,
+                        timeout,
+                        providers.gemini_api_key,
+                        providers.llm,
+                        &job.job,
+                        metrics.as_ref(),
+                        &profile,
+                    )
+                    .await
+                }
+            }
+            EstimateExecutionMode::WebBridge => {
+                if !ai_cfg.bridge_enabled {
+                    Stage2aExecResult::Fallback {
+                        attempted_model: Some(expected_model_label.clone()),
+                        error_code: "bridge_disabled",
+                        detail: "Browser bridge is disabled in Settings -> Bridge.".to_string(),
+                        prompt_excerpt: None,
+                        response_excerpt: None,
+                    }
+                } else {
+                    let target = scoring_cfg.bridge_target;
+                    let bridge_prompt =
+                        build_stage2a_bridge_prompt(&job.job, metrics.as_ref(), &profile);
+                    let req_id = format!("score-{}", generate_uuid_v4());
+                    let outcome_opt =
+                        if let Some(srv) = providers.bridge_server.filter(|s| s.is_connected()) {
+                            let (outcome, launched_tab) = srv
+                                .dispatch_ai_generate_with_launch_info(
+                                    &req_id,
+                                    target,
+                                    &bridge_prompt,
+                                    ai_cfg.auto_click_generate,
+                                )
+                                .await;
+                            if launched_tab
+                                && ai_cfg.close_cold_launched_tab
+                                && let BridgeDispatchResult::Completed { ref tab_url, .. } = outcome
+                            {
+                                srv.close_launched_tab(
+                                    tab_url
+                                        .as_deref()
+                                        .unwrap_or_else(|| target.fresh_chat_url()),
+                                );
+                            }
+                            Some(outcome)
+                        } else {
+                            providers
+                                .bridge_dispatch
+                                .filter(|b| b.is_connected())
+                                .map(|port| {
+                                    port.dispatch_ai_generate(
+                                        &req_id,
+                                        target,
+                                        &bridge_prompt,
+                                        ai_cfg.auto_click_generate,
+                                    )
+                                })
+                        };
+                    match outcome_opt {
+                        None => Stage2aExecResult::Fallback {
+                            attempted_model: Some(expected_model_label.clone()),
+                            error_code: "bridge_offline",
+                            detail: "Radar Companion browser bridge is offline.".to_string(),
+                            prompt_excerpt: None,
+                            response_excerpt: None,
+                        },
+                        Some(BridgeDispatchResult::Completed { output, .. }) => {
+                            match parse_stage2a_bridge_response(&output) {
+                                Ok(parsed) => Stage2aExecResult::Refined {
+                                    parsed,
+                                    used_mode: EstimateExecutionMode::WebBridge,
+                                    used_model: expected_model_label.clone(),
+                                    used_thinking: None,
+                                    prompt_excerpt: bridge_prompt,
+                                    response_excerpt: output,
+                                },
+                                Err(parse_err) => Stage2aExecResult::Fallback {
+                                    attempted_model: Some(expected_model_label.clone()),
+                                    error_code: "schema_mismatch",
+                                    detail: parse_err.to_string(),
+                                    prompt_excerpt: Some(bridge_prompt),
+                                    response_excerpt: Some(output),
+                                },
+                            }
+                        }
+                        Some(BridgeDispatchResult::Offline) => Stage2aExecResult::Fallback {
+                            attempted_model: Some(expected_model_label.clone()),
+                            error_code: "bridge_offline",
+                            detail: "Radar Companion browser bridge is offline.".to_string(),
+                            prompt_excerpt: Some(bridge_prompt),
+                            response_excerpt: None,
+                        },
+                        Some(BridgeDispatchResult::Expired) => Stage2aExecResult::Fallback {
+                            attempted_model: Some(expected_model_label.clone()),
+                            error_code: "bridge_timeout",
+                            detail: "Browser bridge request expired before returning a score."
+                                .to_string(),
+                            prompt_excerpt: Some(bridge_prompt),
+                            response_excerpt: None,
+                        },
+                        Some(BridgeDispatchResult::SelectorFailed { reason, .. }) => {
+                            Stage2aExecResult::Fallback {
+                                attempted_model: Some(expected_model_label.clone()),
+                                error_code: "bridge_selector_failed",
+                                detail: reason.clone(),
+                                prompt_excerpt: Some(bridge_prompt),
+                                response_excerpt: Some(reason),
+                            }
+                        }
+                        Some(BridgeDispatchResult::PermissionRequired { provider }) => {
+                            let detail = format!(
+                                "Grant browser permission for {} in Radar Companion.",
+                                provider.display_name()
+                            );
+                            Stage2aExecResult::Fallback {
+                                attempted_model: Some(expected_model_label.clone()),
+                                error_code: "bridge_permission_required",
+                                detail: detail.clone(),
+                                prompt_excerpt: Some(bridge_prompt),
+                                response_excerpt: Some(detail),
+                            }
+                        }
+                        Some(BridgeDispatchResult::Failed { reason, .. }) => {
+                            Stage2aExecResult::Fallback {
+                                attempted_model: Some(expected_model_label.clone()),
+                                error_code: "bridge_error",
+                                detail: reason.clone(),
+                                prompt_excerpt: Some(bridge_prompt),
+                                response_excerpt: Some(reason),
+                            }
+                        }
+                        Some(BridgeDispatchResult::Injected { .. })
+                        | Some(BridgeDispatchResult::Clicked { .. }) => {
+                            Stage2aExecResult::Fallback {
+                                attempted_model: Some(expected_model_label.clone()),
+                                error_code: "bridge_incomplete",
+                                detail:
+                                    "Browser bridge did not return a completed scoring response."
+                                        .to_string(),
+                                prompt_excerpt: Some(bridge_prompt),
+                                response_excerpt: None,
+                            }
+                        }
+                    }
+                }
+            }
+        };
 
-            let saved = store
-                .upsert_apply_decision(&ApplyDecisionRecord {
+        match exec_result {
+            Stage2aExecResult::Fallback {
+                attempted_model,
+                error_code,
+                detail,
+                prompt_excerpt,
+                response_excerpt,
+            } => {
+                let saved = save_static()?;
+                let _ = store.append_apply_audit_log(&ApplyAuditEntry {
                     id: 0,
-                    job_id: job.id,
-                    rules_version: policy.rules_version,
+                    job_key: job.job.composite_key(),
+                    stage_reached: "stage2a_fallback".to_string(),
+                    gate_failure_reasons: Vec::new(),
+                    client_metrics_snapshot_json: metrics
+                        .as_ref()
+                        .and_then(ClientMetrics::to_json_if_non_empty),
                     profile_version: profile.profile_version,
-                    stage1_passed: true,
-                    gate_failures: Vec::new(),
-                    score: Some(merged.score),
-                    sub_scores: Some(merged.sub_scores),
-                    score_tier: Some(merged.tier),
-                    decision: final_decision,
-                    rationale: Some(merged.rationale),
-                    top_reasons: merged.top_reasons,
-                    risk_flags,
-                    suggested_bid: merged.suggested_bid,
-                    suggested_days: merged.suggested_days,
-                    model_name: Some(req.model_id.clone()),
-                    job_content_hash: Some(job_content_hash.clone()),
-                    thinking_level: Some(stage2a_thinking_level),
-                    llm_refined: true,
-                    evaluated_at: now,
-                })
-                .map_err(|e| e.to_string())?;
+                    rules_version: policy.rules_version,
+                    llm_model: attempted_model,
+                    score: saved.score,
+                    rationale: saved.rationale.clone(),
+                    prompt_excerpt,
+                    response_excerpt,
+                    system_prompt_id: policy.system_prompt_id,
+                    style_example_ids: Vec::new(),
+                    linter_flags: Vec::new(),
+                    action_taken: "fallback_static".to_string(),
+                    credit_balance_before: credit_before,
+                    credit_balance_after: credit_before,
+                    error_code: Some(error_code.to_string()),
+                    occurred_at: now,
+                });
+                (saved, false, Some(detail))
+            }
+            Stage2aExecResult::Refined {
+                parsed,
+                used_mode,
+                used_model,
+                used_thinking,
+                prompt_excerpt,
+                response_excerpt,
+            } => {
+                let merged = merge_static_and_llm_refinement(
+                    &job.job,
+                    &static_out,
+                    &parsed,
+                    &stage1,
+                    &policy,
+                    pricing,
+                );
+                let mut final_decision = merged.decision;
+                let mut risk_flags = merged.risk_flags;
+                // Validate numeric bid & duration bounds without distorting estimates.
+                if merged.suggested_bid.is_some() || merged.suggested_days.is_some() {
+                    let bid_check = validate_bid_and_duration(
+                        &job.job,
+                        &profile,
+                        merged.suggested_bid,
+                        merged.suggested_days,
+                    );
+                    if !bid_check.valid {
+                        for r in bid_check.reasons {
+                            if !risk_flags.contains(&r) {
+                                risk_flags.push(r);
+                            }
+                        }
+                        if final_decision == ApplyDecisionKind::Apply {
+                            final_decision = ApplyDecisionKind::Review;
+                        }
+                    }
+                }
 
-            let _ = store.append_apply_audit_log(&ApplyAuditEntry {
-                id: 0,
-                job_key: job.job.composite_key(),
-                stage_reached: "stage2a_refined".to_string(),
-                gate_failure_reasons: Vec::new(),
-                client_metrics_snapshot_json: metrics
-                    .as_ref()
-                    .and_then(ClientMetrics::to_json_if_non_empty),
-                profile_version: profile.profile_version,
-                rules_version: policy.rules_version,
-                llm_model: Some(req.model_id),
-                score: saved.score,
-                rationale: saved.rationale.clone(),
-                prompt_excerpt: Some(user_prompt),
-                response_excerpt: Some(raw_output),
-                system_prompt_id: policy.system_prompt_id,
-                style_example_ids: Vec::new(),
-                linter_flags: Vec::new(),
-                action_taken: format!("decision_{}", saved.decision.as_str()),
-                credit_balance_before: credit_before,
-                credit_balance_after: credit_before,
-                error_code: None,
-                occurred_at: now,
-            });
+                let saved = store
+                    .upsert_apply_decision(&ApplyDecisionRecord {
+                        id: 0,
+                        job_id: job.id,
+                        rules_version: policy.rules_version,
+                        profile_version: profile.profile_version,
+                        stage1_passed: true,
+                        gate_failures: Vec::new(),
+                        score: Some(merged.score),
+                        sub_scores: Some(merged.sub_scores),
+                        score_tier: Some(merged.tier),
+                        decision: final_decision,
+                        rationale: Some(merged.rationale),
+                        top_reasons: merged.top_reasons,
+                        risk_flags,
+                        suggested_bid: merged.suggested_bid,
+                        suggested_days: merged.suggested_days,
+                        model_name: Some(used_model.clone()),
+                        job_content_hash: Some(job_content_hash.clone()),
+                        thinking_level: used_thinking,
+                        llm_refined: true,
+                        baseline_score: Some(static_out.score),
+                        baseline_sub_scores: Some(static_out.sub_scores.clone()),
+                        baseline_score_tier: Some(static_out.tier),
+                        baseline_decision: Some(static_out.decision),
+                        refinement_mode: Some(used_mode),
+                        evaluated_at: now,
+                    })
+                    .map_err(|e| e.to_string())?;
 
-            (saved, false)
+                let _ = store.append_apply_audit_log(&ApplyAuditEntry {
+                    id: 0,
+                    job_key: job.job.composite_key(),
+                    stage_reached: "stage2a_refined".to_string(),
+                    gate_failure_reasons: Vec::new(),
+                    client_metrics_snapshot_json: metrics
+                        .as_ref()
+                        .and_then(ClientMetrics::to_json_if_non_empty),
+                    profile_version: profile.profile_version,
+                    rules_version: policy.rules_version,
+                    llm_model: Some(used_model),
+                    score: saved.score,
+                    rationale: saved.rationale.clone(),
+                    prompt_excerpt: Some(prompt_excerpt),
+                    response_excerpt: Some(response_excerpt),
+                    system_prompt_id: policy.system_prompt_id,
+                    style_example_ids: Vec::new(),
+                    linter_flags: Vec::new(),
+                    action_taken: format!("decision_{}", saved.decision.as_str()),
+                    credit_balance_before: credit_before,
+                    credit_balance_after: credit_before,
+                    error_code: None,
+                    occurred_at: now,
+                });
+
+                (saved, false, None)
+            }
         }
-    } else if let Ok(Some(cached)) = store.get_cached_static_apply_decision(
-        job.id,
-        policy.rules_version,
-        profile.profile_version,
-        &job_content_hash,
-    ) && cached.stage1_passed
-    {
-        (cached, true)
-    } else {
-        let saved = store
-            .upsert_apply_decision(&ApplyDecisionRecord {
-                id: 0,
-                job_id: job.id,
-                rules_version: policy.rules_version,
-                profile_version: profile.profile_version,
-                stage1_passed: true,
-                gate_failures: Vec::new(),
-                score: Some(static_out.score),
-                sub_scores: Some(static_out.sub_scores),
-                score_tier: Some(static_out.tier),
-                decision: static_out.decision,
-                rationale: Some(static_out.rationale),
-                top_reasons: static_out.top_reasons,
-                risk_flags: static_out.risk_flags,
-                suggested_bid: static_out.suggested_bid,
-                suggested_days: static_out.suggested_days,
-                model_name: None,
-                job_content_hash: Some(job_content_hash),
-                thinking_level: None,
-                llm_refined: false,
-                evaluated_at: now,
-            })
-            .map_err(|e| e.to_string())?;
-        let _ = store.append_apply_audit_log(&ApplyAuditEntry {
-            id: 0,
-            job_key: job.job.composite_key(),
-            stage_reached: "stage1_static_scored".to_string(),
-            gate_failure_reasons: Vec::new(),
-            client_metrics_snapshot_json: metrics
-                .as_ref()
-                .and_then(ClientMetrics::to_json_if_non_empty),
-            profile_version: profile.profile_version,
-            rules_version: policy.rules_version,
-            llm_model: None,
-            score: saved.score,
-            rationale: saved.rationale.clone(),
-            prompt_excerpt: None,
-            response_excerpt: None,
-            system_prompt_id: policy.system_prompt_id,
-            style_example_ids: Vec::new(),
-            linter_flags: Vec::new(),
-            action_taken: format!("static_{}", saved.decision.as_str()),
-            credit_balance_before: credit_before,
-            credit_balance_after: credit_before,
-            error_code: None,
-            occurred_at: now,
-        });
-        (saved, false)
     };
 
-    // 4. Optional Stage 2b style-matched drafting (reuses already-loaded profile/policy/ai_cfg/credit).
-    //    Skip auto-drafting when offline (`llm` is `None`) or on cache hits when a draft already exists.
+    // 4. Optional Stage 2b style-matched drafting (only when Stage 2a succeeded/cached, Drafting
+    //    uses Direct Gemini API, and privacy is confirmed).
     let skip_auto_draft_existing = from_cache
         && store
             .list_drafts_for_job(job.id)
@@ -838,40 +1284,100 @@ pub async fn evaluate_and_draft_job(
             .unwrap_or(false);
     if allow_drafting
         && !skip_auto_draft_existing
+        && fallback_reason.is_none()
+        && ai_cfg.gemini_privacy_confirmed
+        && ai_cfg.drafting.normalized_mode() == ExecutionMode::DirectApi
         && should_auto_draft(decision.decision, decision.score, &policy)
-        && let Some(llm) = llm
     {
-        let draft_outcome = draft_proposal_for_job_inner(
-            store,
-            llm,
-            job,
-            metrics.as_ref(),
-            Some(&decision),
-            None,
-            allow_overwrite_user_edited,
-            now,
-            &profile,
-            &policy,
-            &ai_cfg,
-            credit_before,
-        )
-        .await?;
-        match draft_outcome {
-            DraftSaveOutcome::Saved(d) => {
-                return Ok(EvaluateJobOutcome {
-                    decision,
-                    from_cache,
-                    draft: Some(*d),
-                    blocked_by_user_edit: None,
-                });
-            }
-            DraftSaveOutcome::BlockedByUserEdit { existing_draft_id } => {
-                return Ok(EvaluateJobOutcome {
-                    decision,
-                    from_cache,
-                    draft: None,
-                    blocked_by_user_edit: Some(existing_draft_id),
-                });
+        let owned_draft_client = if providers.llm.is_none() {
+            providers
+                .gemini_api_key
+                .map(str::trim)
+                .filter(|k| !k.is_empty())
+                .map(|k| {
+                    let base_url = normalize_custom_base_url(ai_cfg.gemini_base_url.as_deref());
+                    let timeout = providers
+                        .gemini_timeout
+                        .filter(|d| !d.is_zero())
+                        .unwrap_or_else(|| StdDuration::from_secs(GEMINI_TIMEOUT_SECS));
+                    GeminiLlmClient::new(http, k)
+                        .with_base_url(base_url)
+                        .with_timeout(timeout)
+                })
+        } else {
+            None
+        };
+        let draft_llm: Option<&dyn LlmClient> = providers
+            .llm
+            .or_else(|| owned_draft_client.as_ref().map(|c| c as &dyn LlmClient));
+        if let Some(llm) = draft_llm {
+            match draft_proposal_for_job_inner(
+                store,
+                llm,
+                job,
+                metrics.as_ref(),
+                Some(&decision),
+                None,
+                allow_overwrite_user_edited,
+                now,
+                &profile,
+                &policy,
+                &ai_cfg,
+                credit_before,
+            )
+            .await
+            {
+                Ok(DraftSaveOutcome::Saved(d)) => {
+                    return Ok(EvaluateJobOutcome {
+                        decision,
+                        from_cache,
+                        draft: Some(*d),
+                        blocked_by_user_edit: None,
+                        fallback_reason: None,
+                    });
+                }
+                Ok(DraftSaveOutcome::BlockedByUserEdit { existing_draft_id }) => {
+                    return Ok(EvaluateJobOutcome {
+                        decision,
+                        from_cache,
+                        draft: None,
+                        blocked_by_user_edit: Some(existing_draft_id),
+                        fallback_reason: None,
+                    });
+                }
+                Err(err) => {
+                    let _ = store.append_apply_audit_log(&ApplyAuditEntry {
+                        id: 0,
+                        job_key: job.job.composite_key(),
+                        stage_reached: "stage2b_error".to_string(),
+                        gate_failure_reasons: Vec::new(),
+                        client_metrics_snapshot_json: metrics
+                            .as_ref()
+                            .and_then(ClientMetrics::to_json_if_non_empty),
+                        profile_version: profile.profile_version,
+                        rules_version: policy.rules_version,
+                        llm_model: Some(ai_cfg.drafting.effective_model_id().to_string()),
+                        score: decision.score,
+                        rationale: decision.rationale.clone(),
+                        prompt_excerpt: None,
+                        response_excerpt: Some(err.clone()),
+                        system_prompt_id: policy.system_prompt_id,
+                        style_example_ids: Vec::new(),
+                        linter_flags: Vec::new(),
+                        action_taken: "auto_draft_skipped".to_string(),
+                        credit_balance_before: credit_before,
+                        credit_balance_after: credit_before,
+                        error_code: Some("draft_failed".to_string()),
+                        occurred_at: now,
+                    });
+                    return Ok(EvaluateJobOutcome {
+                        decision,
+                        from_cache,
+                        draft: None,
+                        blocked_by_user_edit: None,
+                        fallback_reason: Some(format!("Draft skipped: {err}")),
+                    });
+                }
             }
         }
     }
@@ -881,6 +1387,7 @@ pub async fn evaluate_and_draft_job(
         from_cache,
         draft: None,
         blocked_by_user_edit: None,
+        fallback_reason,
     })
 }
 

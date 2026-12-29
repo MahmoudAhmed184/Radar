@@ -63,9 +63,10 @@ pub use proposal_sync::{
 };
 pub use recovery::{StartupDbOutcome, open_or_quarantine_store};
 pub use scoring::{
-    EvaluateJobOutcome, SubmissionBridge, apply_account_readback, draft_proposal_for_job,
-    evaluate_and_draft_job, evaluate_job_static, evaluate_job_static_with_context,
-    handoff_draft_to_prefill, handoff_draft_to_prefill_with_context, trigger_fail_fast_pause,
+    EvaluateJobOutcome, ScoringRefinementProviders, SubmissionBridge, apply_account_readback,
+    draft_proposal_for_job, evaluate_and_draft_job, evaluate_job_static,
+    evaluate_job_static_with_context, handoff_draft_to_prefill,
+    handoff_draft_to_prefill_with_context, trigger_fail_fast_pause,
 };
 pub use secrets::{
     BRIDGE_TOKEN_SLOT, GEMINI_API_KEY_SLOT, PROXY_CREDENTIALS_SLOT, SecretStore,

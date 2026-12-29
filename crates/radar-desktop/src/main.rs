@@ -1664,6 +1664,32 @@ fn main() {
                 s.dismiss_all_toasts();
                 s.open_settings(SettingsTab::Scoring);
             }),
+            ("settings-scoring-decisions", |s: &mut AppState| {
+                s.seed_demo_data();
+                s.ai_settings.scoring.enabled = true;
+                s.ai_settings.scoring.mode = radar_core::EstimateExecutionMode::GeminiDecisions;
+                s.ai_settings.gemini_privacy_confirmed = true;
+                s.dismiss_all_toasts();
+                s.open_settings(SettingsTab::Scoring);
+            }),
+            ("settings-scoring-api", |s: &mut AppState| {
+                s.seed_demo_data();
+                s.ai_settings.scoring.enabled = true;
+                s.ai_settings.scoring.mode = radar_core::EstimateExecutionMode::DirectApi;
+                s.ai_settings.gemini_privacy_confirmed = false;
+                s.scoring_temp_enabled = true;
+                s.scoring_temp_input = rune::TextEdit::new("0.2");
+                s.dismiss_all_toasts();
+                s.open_settings(SettingsTab::Scoring);
+            }),
+            ("settings-scoring-bridge", |s: &mut AppState| {
+                s.seed_demo_data();
+                s.ai_settings.scoring.enabled = true;
+                s.ai_settings.scoring.mode = radar_core::EstimateExecutionMode::WebBridge;
+                s.ai_settings.scoring.bridge_target = radar_core::BridgeTarget::Chatgpt;
+                s.dismiss_all_toasts();
+                s.open_settings(SettingsTab::Scoring);
+            }),
             ("settings-prefill", |s: &mut AppState| {
                 s.seed_demo_data();
                 s.dismiss_all_toasts();

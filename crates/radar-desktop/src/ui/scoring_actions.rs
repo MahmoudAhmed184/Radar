@@ -1,4 +1,4 @@
-use crate::scoring::{draft_proposal_for_job, evaluate_and_draft_job};
+use crate::scoring::{ScoringRefinementProviders, draft_proposal_for_job, evaluate_and_draft_job};
 use crate::ui::state::{AppState, SidebarView, ToastItem};
 use chrono::{Duration, Utc};
 use radar_core::{
@@ -565,6 +565,15 @@ impl AppState {
                 existing.decision = self
                     .apply_policy
                     .derive_decision(existing.stage1_passed, sc);
+                if let Some(ref base_sub) = existing.baseline_sub_scores {
+                    let bsc = compute_weighted_score(base_sub, weights);
+                    existing.baseline_score = Some(bsc);
+                    existing.baseline_score_tier = Some(self.apply_policy.classify_tier(bsc));
+                    existing.baseline_decision = Some(
+                        self.apply_policy
+                            .derive_decision(existing.stage1_passed, bsc),
+                    );
+                }
                 if let Some(engine) = &self.engine {
                     let _ = engine.store.upsert_apply_decision(existing);
                 }
@@ -624,6 +633,11 @@ impl AppState {
                 job_content_hash: Some(hash),
                 thinking_level: None,
                 llm_refined: false,
+                baseline_score: None,
+                baseline_sub_scores: None,
+                baseline_score_tier: None,
+                baseline_decision: None,
+                refinement_mode: None,
                 evaluated_at: truncate_utc_secs(now),
             };
             if let Some(engine) = &self.engine {
@@ -906,8 +920,28 @@ impl AppState {
         });
     }
 
-    /// Triggers Stage 1 + Stage 2a + optional Stage 2b evaluation for a selected Inbox job.
+    /// Triggers Stage 1 + deterministic static scoring + optional Stage 2a refinement (gated on
+    /// `ai_settings.scoring.enabled` and `gemini_privacy_confirmed`) for a selected Inbox job.
     pub fn score_job_now(&mut self, job_id: i64) {
+        if self.resolve_full_job(job_id).is_none() {
+            return;
+        }
+        if self.scoring_in_flight_jobs.contains(&job_id) {
+            return;
+        }
+        if self.engine.is_some()
+            && self.ai_settings.scoring.enabled
+            && self.ai_settings.scoring.mode.uses_gemini_api()
+            && !self.ai_settings.gemini_privacy_confirmed
+        {
+            self.pending_scoring_job = Some(job_id);
+            self.gemini_privacy_dialog_open = true;
+            return;
+        }
+        self.start_score_job_now(job_id);
+    }
+
+    pub(crate) fn start_score_job_now(&mut self, job_id: i64) {
         let Some(job) = self.resolve_full_job(job_id) else {
             return;
         };
@@ -971,6 +1005,11 @@ impl AppState {
                 job_content_hash: Some(job_content_hash),
                 thinking_level: None,
                 llm_refined: false,
+                baseline_score: None,
+                baseline_sub_scores: None,
+                baseline_score_tier: None,
+                baseline_decision: None,
+                refinement_mode: None,
                 evaluated_at: truncate_utc_secs(now),
             };
             self.apply_decisions.insert(job_id, rec);
@@ -985,15 +1024,30 @@ impl AppState {
             return;
         };
 
-        // Read optional API key without failing early: Stage 1 hard gates and cached Stage 2a
-        // decisions succeed with zero API calls and without writing `stage2a_error` audit rows.
-        let api_key = self
-            .secrets
-            .read_secret(crate::secrets::GEMINI_API_KEY_SLOT)
-            .ok()
-            .flatten()
-            .filter(|k| !k.trim().is_empty());
-        let base_url = self.ai_settings.gemini_base_url.clone();
+        let scoring_enabled = self.ai_settings.scoring.enabled;
+        let scoring_uses_gemini = self.ai_settings.scoring.mode.uses_gemini_api();
+        let privacy_confirmed = self.ai_settings.gemini_privacy_confirmed;
+        let api_key = if scoring_enabled && scoring_uses_gemini && privacy_confirmed {
+            self.secrets
+                .read_secret(crate::secrets::GEMINI_API_KEY_SLOT)
+                .ok()
+                .flatten()
+                .filter(|k| !k.trim().is_empty())
+        } else {
+            None
+        };
+        let bridge_server = if scoring_enabled && !scoring_uses_gemini {
+            self.bridge_server.clone()
+        } else {
+            None
+        };
+        let bridge_dispatch = if scoring_enabled && !scoring_uses_gemini {
+            self.bridge_dispatch.clone()
+        } else {
+            None
+        };
+        let form_limits_cache = self.form_limits_cache.clone();
+        let gemini_timeout = std::time::Duration::from_secs(self.tuning.gemini_http_timeout_secs);
         let enforce_guardrails = self.apply_policy.enforce_account_guardrails;
         let auth_fetch = self.auth_fetch_port.clone();
 
@@ -1001,18 +1055,24 @@ impl AppState {
         let slot = self.scoring_async_results.clone();
         self.push_toast("Scoring job…", None);
         handle.spawn(async move {
-            let llm =
-                api_key.map(|k| GeminiLlmClient::new(http.as_ref(), k).with_base_url(base_url));
             let clock = engine.clock();
             let sink = engine.sink();
             let profile_parser = radar_core::client_profile_parser_for(job.job.platform);
+            let providers = ScoringRefinementProviders {
+                gemini_api_key: api_key.as_deref(),
+                llm: None,
+                bridge_server: bridge_server.as_ref(),
+                bridge_dispatch: bridge_dispatch.as_deref(),
+                form_limits_cache: Some(&form_limits_cache),
+                gemini_timeout: Some(gemini_timeout),
+            };
             let res = evaluate_and_draft_job(
                 &engine.store,
                 clock.as_ref(),
                 http.as_ref(),
                 auth_fetch.as_deref(),
                 profile_parser,
-                llm.as_ref().map(|c| c as &dyn radar_core::LlmClient),
+                providers,
                 sink.as_ref(),
                 &job,
                 enforce_guardrails,
@@ -1132,13 +1192,19 @@ impl AppState {
                                 .effective_tier(&self.apply_policy)
                                 .map(|t| t.display_name())
                                 .unwrap_or_else(|| outcome.decision.decision.display_name());
-                            let label = outcome
+                            let base_label = outcome
                                 .decision
                                 .score
                                 .map(|sc| format!("Scored {sc}/100 ({tier_str} · {prov})"))
                                 .unwrap_or_else(|| {
                                     format!("Stage 1: {}", outcome.decision.decision.display_name())
                                 });
+                            let label = match outcome.fallback_reason {
+                                Some(reason) => {
+                                    format!("{base_label} · fallback ({reason})")
+                                }
+                                None => base_label,
+                            };
                             self.apply_decisions.insert(job_id, outcome.decision);
                             if let Some(d) = outcome.draft {
                                 if let Some(existing) =
@@ -1269,10 +1335,19 @@ impl AppState {
                     risk_flags: vec!["2 ongoing communications".into()],
                     suggested_bid: Some(700.0),
                     suggested_days: Some(7),
-                    model_name: Some(radar_core::DEFAULT_GEMINI_MODEL_ID.into()),
+                    model_name: Some(radar_core::DEFAULT_GEMINI_DECISION_MODEL_ID.into()),
                     job_content_hash: None,
-                    thinking_level: Some(radar_core::ThinkingLevel::Low),
+                    thinking_level: None,
                     llm_refined: true,
+                    baseline_score: Some(82),
+                    baseline_sub_scores: Some(radar_core::ScoreSubScores {
+                        client_trust: 86,
+                        fit: 84,
+                        budget: 78,
+                    }),
+                    baseline_score_tier: Some(ScoreTier::High),
+                    baseline_decision: Some(ApplyDecisionKind::Apply),
+                    refinement_mode: Some(radar_core::EstimateExecutionMode::GeminiDecisions),
                     evaluated_at: now - Duration::minutes(12),
                 },
             );
@@ -1308,6 +1383,11 @@ impl AppState {
                     job_content_hash: None,
                     thinking_level: None,
                     llm_refined: false,
+                    baseline_score: None,
+                    baseline_sub_scores: None,
+                    baseline_score_tier: None,
+                    baseline_decision: None,
+                    refinement_mode: None,
                     evaluated_at: now - Duration::minutes(25),
                 },
             );
@@ -1477,6 +1557,11 @@ impl AppState {
                     job_content_hash: None,
                     thinking_level: None,
                     llm_refined: false,
+                    baseline_score: None,
+                    baseline_sub_scores: None,
+                    baseline_score_tier: None,
+                    baseline_decision: None,
+                    refinement_mode: None,
                     evaluated_at: now,
                 },
             );
