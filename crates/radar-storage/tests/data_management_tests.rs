@@ -938,7 +938,7 @@ fn v31_to_v32_migration_and_issue_95_export_round_trip_omit_preferred_browser() 
 
     // 1. ServerStore v6 -> v7 adds tracked_event_retention_days = 90 and validates bounds.
     let srv = radar_storage::ServerStore::open(&srv_path).unwrap();
-    assert_eq!(srv.user_version().unwrap(), 8);
+    assert_eq!(srv.user_version().unwrap(), 9);
     assert_eq!(srv.get_config().unwrap().tracked_event_retention_days, 90);
     assert_eq!(
         srv.update_retention_days(45)
@@ -1781,7 +1781,7 @@ fn advanced_tuning_migration_clamping_caps_and_settings_export_roundtrip() {
 
     let dir = tempdir().unwrap();
     let srv = ServerStore::open(dir.path().join("server.db")).unwrap();
-    assert_eq!(srv.user_version().unwrap(), 8);
+    assert_eq!(srv.user_version().unwrap(), 9);
     assert_eq!(srv.get_config().unwrap().tuning, ServerTuning::default());
 
     let updated = srv
@@ -1939,4 +1939,117 @@ fn advanced_tuning_migration_clamping_caps_and_settings_export_roundtrip() {
     assert_eq!(got.note_autosave_debounce_ms, 100);
     assert!((got.toast_duration_secs - 30.0).abs() < 1e-9);
     assert_eq!(got.search_result_limit, 2_000);
+}
+
+#[test]
+fn rss_listing_source_migrations_and_settings_export_roundtrip() {
+    use radar_core::{ListingSourceMode, PlatformHealth};
+
+    let dir = tempdir().unwrap();
+
+    // 1. ServerStore persists listing_sources_json and separate RSS conditional headers (v9).
+    let srv = ServerStore::open(dir.path().join("server.db")).unwrap();
+    assert_eq!(srv.user_version().unwrap(), 9);
+    assert_eq!(
+        srv.get_config()
+            .unwrap()
+            .listing_source_for(Platform::Mostaql),
+        ListingSourceMode::HtmlOnly
+    );
+    let cfg = srv
+        .set_platform_listing_source(Platform::Mostaql, ListingSourceMode::RssFallback)
+        .unwrap();
+    assert_eq!(
+        cfg.listing_source_for(Platform::Mostaql),
+        ListingSourceMode::RssFallback
+    );
+    let cfg = srv
+        .set_platform_listing_source(Platform::Nafezly, ListingSourceMode::RssPrimary)
+        .unwrap();
+    assert_eq!(
+        cfg.listing_source_for(Platform::Nafezly),
+        ListingSourceMode::RssPrimary
+    );
+    assert!(
+        srv.set_platform_listing_source(Platform::Khamsat, ListingSourceMode::RssPrimary)
+            .is_err()
+    );
+
+    let mut h = PlatformHealth::new(Platform::Mostaql);
+    h.last_etag = Some("\"html-e\"".into());
+    h.last_modified = Some("Mon, 01 Jan 2026 00:00:00 GMT".into());
+    h.last_rss_etag = Some("\"rss-e\"".into());
+    h.last_rss_modified = Some("Tue, 02 Jan 2026 00:00:00 GMT".into());
+    h.rss_fallback_active = true;
+    srv.save_platform_health(&h).unwrap();
+    let loaded_h = srv.get_platform_health(Platform::Mostaql).unwrap();
+    assert_eq!(loaded_h.last_etag.as_deref(), Some("\"html-e\""));
+    assert_eq!(loaded_h.last_rss_etag.as_deref(), Some("\"rss-e\""));
+    assert_eq!(
+        loaded_h.last_rss_modified.as_deref(),
+        Some("Tue, 02 Jan 2026 00:00:00 GMT")
+    );
+    assert!(loaded_h.rss_fallback_active);
+
+    // 2. DesktopStore v37 persists listing_source_mode without clobbering enabled/alerts_muted
+    //    and persists local_scraper_state RSS fields.
+    let src_path = dir.path().join("desktop_src.db");
+    let src = DesktopStore::open(&src_path).unwrap();
+    src.set_platform_enabled(Platform::Mostaql, false).unwrap();
+    src.set_platform_alerts_muted(Platform::Mostaql, true)
+        .unwrap();
+    src.set_platform_listing_source(Platform::Mostaql, ListingSourceMode::RssFallback)
+        .unwrap();
+    src.set_platform_listing_source(Platform::Nafezly, ListingSourceMode::RssPrimary)
+        .unwrap();
+    // Unsupported platform normalizes cleanly to HtmlOnly.
+    src.set_platform_listing_source(Platform::Kafiil, ListingSourceMode::RssPrimary)
+        .unwrap();
+    assert_eq!(
+        src.get_platform_listing_source(Platform::Kafiil).unwrap(),
+        ListingSourceMode::HtmlOnly
+    );
+    assert!(!src.is_platform_enabled(Platform::Mostaql).unwrap());
+    assert!(src.is_platform_alerts_muted(Platform::Mostaql).unwrap());
+    assert_eq!(
+        src.get_platform_listing_source(Platform::Mostaql).unwrap(),
+        ListingSourceMode::RssFallback
+    );
+
+    src.save_local_scraper_health(radar_core::MonitoringMode::Local, &h)
+        .unwrap();
+    let local_h = src
+        .get_local_scraper_health(radar_core::MonitoringMode::Local, Platform::Mostaql)
+        .unwrap();
+    assert_eq!(local_h.last_etag.as_deref(), Some("\"html-e\""));
+    assert_eq!(local_h.last_rss_etag.as_deref(), Some("\"rss-e\""));
+    assert!(local_h.rss_fallback_active);
+
+    // 3. SettingsExport round-trips listing_source_mode and accepts legacy exports without it.
+    let json = src.export_settings_json().unwrap();
+    let dst = DesktopStore::open(dir.path().join("desktop_dst.db")).unwrap();
+    let parsed = parse_settings_import_json(json.as_bytes()).unwrap();
+    dst.import_settings(&parsed, SettingsImportMode::Replace)
+        .unwrap();
+    assert_eq!(
+        dst.get_platform_listing_source(Platform::Mostaql).unwrap(),
+        ListingSourceMode::RssFallback
+    );
+    assert_eq!(
+        dst.get_platform_listing_source(Platform::Nafezly).unwrap(),
+        ListingSourceMode::RssPrimary
+    );
+
+    let mut legacy_val: serde_json::Value = serde_json::from_str(&json).unwrap();
+    for entry in legacy_val["platform_preferences"].as_array_mut().unwrap() {
+        entry.as_object_mut().unwrap().remove("listing_source_mode");
+    }
+    let legacy_parsed =
+        parse_settings_import_json(&serde_json::to_vec(&legacy_val).unwrap()).unwrap();
+    dst.import_settings(&legacy_parsed, SettingsImportMode::Replace)
+        .unwrap();
+    assert_eq!(
+        dst.get_platform_listing_source(Platform::Mostaql).unwrap(),
+        ListingSourceMode::HtmlOnly
+    );
 }

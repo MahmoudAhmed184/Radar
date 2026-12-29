@@ -1173,6 +1173,7 @@ async fn disabled_platform_drops_sse_and_catchup_jobs_advances_cursor_and_suppre
             enabled_platforms: vec![Platform::Mostaql, Platform::Nafezly],
             tracked_event_retention_days: 90,
             tuning: radar_core::ServerTuning::default(),
+            listing_sources: Default::default(),
         },
     })
     .unwrap();
@@ -1457,6 +1458,7 @@ async fn reconcile_fetches_fresh_snapshot_puts_only_mismatches_and_isolates_fail
                             enabled_platforms: vec![Platform::Mostaql, Platform::Kafiil],
                             tracked_event_retention_days: 90,
                             tuning: radar_core::ServerTuning::default(),
+                            listing_sources: Default::default(),
                         },
                         platforms: Platform::ALL
                             .into_iter()
@@ -1493,6 +1495,7 @@ async fn reconcile_fetches_fresh_snapshot_puts_only_mismatches_and_isolates_fail
                                 enabled_platforms: vec![Platform::Khamsat, Platform::Kafiil],
                                 tracked_event_retention_days: 90,
                                 tuning: radar_core::ServerTuning::default(),
+                                listing_sources: Default::default(),
                             })
                             .unwrap(),
                         )
@@ -4314,6 +4317,150 @@ async fn issue_99_catch_up_and_sse_merge_details_advance_cursor_without_downgrad
         7,
         "last_synced_seq_id must remain frozen in Local mode"
     );
+
+    server_task.abort();
+}
+
+#[tokio::test]
+async fn listing_source_syncs_and_reconciles_in_remote_mode_and_polls_rss_locally() {
+    use axum::extract::Path as AxumPath;
+    use axum::routing::{get, put};
+    use axum::{Json, Router};
+    use radar_core::{ListingSourceMode, ListingSourceUpdateRequest};
+
+    let source_puts: Arc<Mutex<Vec<(String, ListingSourceMode)>>> =
+        Arc::new(Mutex::new(Vec::new()));
+    let puts_clone = Arc::clone(&source_puts);
+
+    let app = Router::new()
+        .route(
+            "/health",
+            get(|| async {
+                let mut server_cfg = radar_core::ServerConfig::default();
+                // Deliberately mismatch Mostaql (server says rss_primary, desktop wants rss_fallback)
+                // and Nafezly (server says html_only, desktop wants rss_primary).
+                server_cfg.set_listing_source(Platform::Mostaql, ListingSourceMode::RssPrimary);
+                Json(ServerHealthSnapshot {
+                    config: server_cfg,
+                    platforms: Platform::ALL
+                        .into_iter()
+                        .map(radar_core::PlatformHealth::new)
+                        .collect(),
+                    latest_seq_id: 0,
+                    total_jobs: 0,
+                    server_time: Utc.with_ymd_and_hms(2026, 12, 29, 12, 0, 0).unwrap(),
+                })
+            }),
+        )
+        .route(
+            "/config/platforms/{platform}/source",
+            put(
+                move |AxumPath(plat): AxumPath<String>,
+                      Json(body): Json<ListingSourceUpdateRequest>| {
+                    let puts = Arc::clone(&puts_clone);
+                    async move {
+                        puts.lock()
+                            .unwrap()
+                            .push((plat.clone(), body.listing_source_mode));
+                        let mut cfg = radar_core::ServerConfig::default();
+                        if let Ok(p) = plat.parse::<Platform>() {
+                            cfg.set_listing_source(p, body.listing_source_mode);
+                        }
+                        Json(cfg)
+                    }
+                },
+            ),
+        );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    let server_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    struct RssStubTransport(Mutex<BTreeMap<String, HttpResponse>>);
+    impl HttpTransport for RssStubTransport {
+        fn get(&self, req: HttpRequest) -> BoxFuture<'_, Result<HttpResponse, TransportError>> {
+            let resp = self.0.lock().unwrap().get(&req.url).cloned();
+            Box::pin(async move {
+                resp.ok_or_else(|| TransportError::Network(format!("no stub for {}", req.url)))
+            })
+        }
+    }
+
+    let dir = tempdir().unwrap();
+    let store = DesktopStore::open(dir.path().join("desktop.db")).unwrap();
+    store.set_server_base_url(&base_url).unwrap();
+    store.set_monitoring_mode(MonitoringMode::Radar).unwrap();
+
+    let nafezly_xml = include_str!("../../../fixtures/nafezly/feed.xml");
+    let transport = Arc::new(RssStubTransport(Mutex::new(BTreeMap::from([(
+        "https://nafezly.com/feed".to_string(),
+        HttpResponse {
+            status: 200,
+            url: "https://nafezly.com/feed".into(),
+            headers: BTreeMap::from([
+                ("content-type".into(), "text/xml; charset=UTF-8".into()),
+                ("etag".into(), "\"local-nf-rss\"".into()),
+            ]),
+            body: nafezly_xml.to_string(),
+        },
+    )]))));
+    let clock = FakeClock::new(Utc.with_ymd_and_hms(2026, 12, 29, 12, 0, 0).unwrap());
+    let sink = RecordingSink::default();
+    let engine = DesktopEngine::new(store.clone(), transport, clock, Arc::new(sink));
+
+    // 1. Direct toggle syncs locally and to server in Remote mode.
+    let outcome = engine
+        .set_platform_listing_source(Platform::Mostaql, ListingSourceMode::RssFallback)
+        .await
+        .unwrap();
+    assert!(matches!(
+        outcome,
+        radar_desktop::engine::PlatformSyncOutcome::Synced(_)
+    ));
+    assert_eq!(
+        store
+            .get_platform_listing_source(Platform::Mostaql)
+            .unwrap(),
+        ListingSourceMode::RssFallback
+    );
+    assert_eq!(
+        source_puts.lock().unwrap().as_slice(),
+        &[("mostaql".to_string(), ListingSourceMode::RssFallback)]
+    );
+
+    // 2. Reconciliation pushes mismatched Nafezly mode (and Mostaql vs stale server snapshot).
+    source_puts.lock().unwrap().clear();
+    store
+        .set_platform_listing_source(Platform::Nafezly, ListingSourceMode::RssPrimary)
+        .unwrap();
+    let reconciled = engine.reconcile_platforms_with_server().await.unwrap();
+    assert_eq!(reconciled, 2);
+    let recorded = source_puts.lock().unwrap().clone();
+    assert!(recorded.contains(&("mostaql".to_string(), ListingSourceMode::RssFallback)));
+    assert!(recorded.contains(&("nafezly".to_string(), ListingSourceMode::RssPrimary)));
+
+    // 3. In Local mode, poll_local_scraper_once honors persisted RssPrimary and saves RSS ETag.
+    source_puts.lock().unwrap().clear();
+    engine.set_monitoring_mode(MonitoringMode::Local).unwrap();
+    store
+        .set_platform_listing_source(Platform::Nafezly, ListingSourceMode::RssPrimary)
+        .unwrap();
+    store
+        .set_local_scraper_enabled(MonitoringMode::Local, Platform::Nafezly, true)
+        .unwrap();
+    let inserted = engine
+        .poll_local_scraper_once(MonitoringMode::Local, Platform::Nafezly)
+        .await
+        .unwrap();
+    assert_eq!(inserted, 5);
+    assert!(source_puts.lock().unwrap().is_empty());
+    let h = store
+        .get_local_scraper_health(MonitoringMode::Local, Platform::Nafezly)
+        .unwrap();
+    assert_eq!(h.last_rss_etag.as_deref(), Some("\"local-nf-rss\""));
+    assert_eq!(h.last_etag, None);
 
     server_task.abort();
 }

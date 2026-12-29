@@ -2674,3 +2674,571 @@ async fn kafiil_catchup_honors_inter_page_delay_and_non_kafiil_stays_single_page
             .any(|r| r.url.contains("?page="))
     );
 }
+
+const MOSTAQL_RSS: &str = include_str!("../../../fixtures/mostaql/rss.xml");
+const NAFEZLY_FEED: &str = include_str!("../../../fixtures/nafezly/feed.xml");
+
+fn xml_resp(url: &str, status: u16, body: &str, headers: &[(&str, &str)]) -> HttpResponse {
+    let mut map = BTreeMap::new();
+    map.insert(
+        "content-type".to_string(),
+        "text/xml; charset=UTF-8".to_string(),
+    );
+    for (k, v) in headers {
+        map.insert(k.to_ascii_lowercase(), (*v).to_string());
+    }
+    HttpResponse {
+        status,
+        url: url.to_string(),
+        headers: map,
+        body: body.to_string(),
+    }
+}
+
+#[test]
+fn recorded_mostaql_and_nafezly_rss_fixtures_parse_canonically() {
+    let mostaql = parser_for(Platform::Mostaql)
+        .parse_rss(MOSTAQL_RSS)
+        .expect("mostaql RSS fixture should parse");
+    assert_eq!(mostaql.len(), 5);
+    assert_eq!(mostaql[0].external_id, "1301496");
+    assert_eq!(mostaql[0].url, "https://mostaql.com/project/1301496");
+    assert!(mostaql[0].url.starts_with("https://mostaql.com/project/"));
+    assert!(mostaql[0].excerpt.as_deref().is_some_and(|s| !s.is_empty()));
+    assert_eq!(
+        mostaql[0].posted_at,
+        Some(Utc.with_ymd_and_hms(2026, 12, 29, 19, 49, 56).unwrap())
+    );
+    assert_eq!(
+        mostaql[0].posted_raw.as_deref(),
+        Some("Tue, 29 Dec 2026 19:49:56 +0000")
+    );
+    assert!(mostaql.iter().all(|s| s.platform == Platform::Mostaql));
+    assert!(mostaql.iter().all(|s| !s.url.contains("/go/")));
+
+    let nafezly = parser_for(Platform::Nafezly)
+        .parse_rss(NAFEZLY_FEED)
+        .expect("nafezly RSS fixture (with leading blank line) should parse");
+    assert_eq!(nafezly.len(), 5);
+    assert_eq!(nafezly[0].external_id, "60810");
+    assert!(
+        nafezly[0]
+            .url
+            .starts_with("https://nafezly.com/project/60810-")
+    );
+    assert!(
+        nafezly[0]
+            .excerpt
+            .as_deref()
+            .is_some_and(|s| s.contains('\n') && s.len() > 200),
+        "expected full multi-paragraph Nafezly description from RSS"
+    );
+    assert_eq!(
+        nafezly[0].posted_at,
+        Some(Utc.with_ymd_and_hms(2026, 12, 29, 20, 17, 37).unwrap())
+    );
+    assert!(nafezly.iter().all(|s| s.platform == Platform::Nafezly));
+
+    // Unsupported platforms reject RSS parsing explicitly.
+    assert!(
+        parser_for(Platform::Khamsat)
+            .parse_rss(MOSTAQL_RSS)
+            .is_err()
+    );
+    assert!(
+        parser_for(Platform::Kafiil)
+            .parse_rss(NAFEZLY_FEED)
+            .is_err()
+    );
+}
+
+#[test]
+fn rss_parser_handles_malformed_xml_unsafe_links_html_and_plain_angle_brackets() {
+    let mp = parser_for(Platform::Mostaql);
+    for bad in [
+        "",
+        "   ",
+        "<html><body>blocked</body></html>",
+        "<rss version=\"2.0\"><channel><item><title>unclosed</channel></rss>",
+        "<rss version=\"2.0\"></rss>",
+        "<feed xmlns=\"http://www.w3.org/2005/Atom\"></feed>",
+    ] {
+        assert!(mp.parse_rss(bad).is_err(), "expected error for: {bad}");
+    }
+
+    let edge_xml = r#"
+    <?xml version="1.0" encoding="UTF-8"?>
+    <rss xmlns:content="http://purl.org/rss/1.0/modules/content/" version="2.0">
+      <channel>
+        <item>
+          <title>Valid go link with query</title>
+          <link>https://mostaql.com/go/999001?utm=rss#top</link>
+          <description>Need x &lt; 5 and y &gt; 3 in Rust</description>
+          <pubDate>Tue, 29 Dec 2026 12:00:00 +0000</pubDate>
+        </item>
+        <item>
+          <title>Duplicate ID should drop</title>
+          <link>https://mostaql.com/project/999001-slug?foo=bar</link>
+          <description>duplicate</description>
+        </item>
+        <item>
+          <title>Insecure HTTP link rejected</title>
+          <link>http://mostaql.com/go/999002</link>
+          <description>bad</description>
+        </item>
+        <item>
+          <title>Foreign host rejected</title>
+          <link>https://evil.example/go/999003</link>
+          <description>bad</description>
+        </item>
+        <item>
+          <title>Userinfo link rejected</title>
+          <link>https://user:pass@mostaql.com/go/999004</link>
+          <description>bad</description>
+        </item>
+        <item>
+          <title>Create link rejected</title>
+          <link>https://mostaql.com/project/create?template=999005</link>
+          <description>bad</description>
+        </item>
+        <item>
+          <title>HTML and content:encoded</title>
+          <link>https://mostaql.com/project/999006-slug?utm=1#frag</link>
+          <description>short</description>
+          <content:encoded><![CDATA[<p>First paragraph</p><p>Second <b>bold</b> paragraph</p>]]></content:encoded>
+        </item>
+      </channel>
+    </rss>"#;
+
+    let parsed = mp.parse_rss(edge_xml).expect("edge feed parses");
+    assert_eq!(parsed.len(), 2);
+    assert_eq!(parsed[0].external_id, "999001");
+    assert_eq!(parsed[0].url, "https://mostaql.com/project/999001");
+    assert_eq!(
+        parsed[0].excerpt.as_deref(),
+        Some("Need x < 5 and y > 3 in Rust")
+    );
+    assert_eq!(parsed[1].external_id, "999006");
+    assert_eq!(parsed[1].url, "https://mostaql.com/project/999006-slug");
+    assert_eq!(
+        parsed[1].excerpt.as_deref(),
+        Some("First paragraph\nSecond bold paragraph")
+    );
+}
+
+#[tokio::test]
+async fn rss_primary_deduplicates_with_html_fills_nafezly_description_and_separates_etags() {
+    use radar_core::{CoverageCheckConfig, ListingSourceMode};
+
+    let now = Utc.with_ymd_and_hms(2026, 12, 29, 12, 0, 0).unwrap();
+    let clock = FakeClock::new(now);
+    let transport = FakeTransport::new();
+    let store = MemoryScraperStore::default();
+
+    // 1. Mostaql RSS item 1293010 matches fixtures/mostaql/list.html external_id 1293010.
+    let matching_mostaql_rss = r#"<?xml version="1.0" encoding="UTF-8"?>
+    <rss version="2.0"><channel>
+      <item>
+        <title>تصميم معماري</title>
+        <link>https://mostaql.com/go/1293010</link>
+        <description>وصف مختصر من RSS</description>
+        <pubDate>Sat, 14 Nov 2026 12:06:32 +0000</pubDate>
+      </item>
+    </channel></rss>"#;
+    transport.push_response(
+        "https://mostaql.com/rss",
+        xml_resp(
+            "https://mostaql.com/rss",
+            200,
+            matching_mostaql_rss,
+            &[
+                ("etag", "\"rss-m-1\""),
+                ("last-modified", "Tue, 29 Dec 2026 10:00:00 GMT"),
+            ],
+        ),
+    );
+    transport.set_default(
+        "https://mostaql.com/project/1293010",
+        html_resp(
+            "https://mostaql.com/project/1293010",
+            200,
+            MOSTAQL_DETAIL,
+            &[],
+        ),
+    );
+    transport.set_default(
+        Platform::Mostaql.listing_url(),
+        html_resp(
+            Platform::Mostaql.listing_url(),
+            200,
+            MOSTAQL_LIST,
+            &[
+                ("etag", "\"html-m-1\""),
+                ("last-modified", "Tue, 29 Dec 2026 09:00:00 GMT"),
+            ],
+        ),
+    );
+    transport.set_default(
+        "https://mostaql.com/project/1293009-ads",
+        html_resp(
+            "https://mostaql.com/project/1293009-ads",
+            200,
+            MOSTAQL_DETAIL,
+            &[],
+        ),
+    );
+
+    let mut m_health = PlatformHealth::new(Platform::Mostaql);
+    m_health.last_etag = Some("\"html-m-prev\"".into());
+    m_health.last_modified = Some("Mon, 28 Dec 2026 08:00:00 GMT".into());
+
+    let engine = ScraperEngine::new(transport.clone(), clock.clone());
+    let r1 = engine
+        .poll_platform_with_source(
+            Platform::Mostaql,
+            m_health,
+            &store,
+            true,
+            false,
+            "00:00",
+            "00:00",
+            CoverageCheckConfig::default(),
+            ListingSourceMode::RssPrimary,
+        )
+        .await;
+    assert!(r1.used_rss);
+    assert_eq!(r1.inserted_jobs.len(), 1);
+    assert_eq!(r1.inserted_jobs[0].external_id, "1293010");
+    assert_eq!(r1.health.last_rss_etag.as_deref(), Some("\"rss-m-1\""));
+    assert_eq!(
+        r1.health.last_rss_modified.as_deref(),
+        Some("Tue, 29 Dec 2026 10:00:00 GMT")
+    );
+    assert_eq!(r1.health.last_etag.as_deref(), Some("\"html-m-prev\""));
+    assert_eq!(
+        r1.health.last_modified.as_deref(),
+        Some("Mon, 28 Dec 2026 08:00:00 GMT")
+    );
+    // First RSS request MUST NOT carry HTML conditional headers.
+    let first_req = &transport.recorded_requests()[0];
+    assert_eq!(first_req.url, "https://mostaql.com/rss");
+    assert_eq!(first_req.if_none_match, None);
+    assert_eq!(first_req.if_modified_since, None);
+
+    // 2. Subsequent RSS 304 sends ONLY RSS conditional headers and preserves HTML headers.
+    transport.push_response(
+        "https://mostaql.com/rss",
+        xml_resp("https://mostaql.com/rss", 304, "", &[]),
+    );
+    let r2 = engine
+        .poll_platform_with_source(
+            Platform::Mostaql,
+            r1.health,
+            &store,
+            true,
+            false,
+            "00:00",
+            "00:00",
+            CoverageCheckConfig::default(),
+            ListingSourceMode::RssPrimary,
+        )
+        .await;
+    let rss_304_req = transport
+        .recorded_requests()
+        .into_iter()
+        .find(|r| r.if_none_match.as_deref() == Some("\"rss-m-1\""))
+        .expect("expected RSS conditional GET");
+    assert_eq!(rss_304_req.url, "https://mostaql.com/rss");
+    assert_eq!(
+        rss_304_req.if_modified_since.as_deref(),
+        Some("Tue, 29 Dec 2026 10:00:00 GMT")
+    );
+    assert_eq!(r2.health.status, HealthStatus::Healthy);
+    assert_eq!(r2.health.last_etag.as_deref(), Some("\"html-m-prev\""));
+
+    // 3. Switch to HTML: inserts ONLY 1293009 (zero duplicate for 1293010!) and sends HTML headers.
+    let r3 = engine
+        .poll_platform_with_source(
+            Platform::Mostaql,
+            r2.health,
+            &store,
+            true,
+            false,
+            "00:00",
+            "00:00",
+            CoverageCheckConfig::default(),
+            ListingSourceMode::HtmlOnly,
+        )
+        .await;
+    assert!(!r3.used_rss);
+    assert_eq!(r3.inserted_jobs.len(), 1);
+    assert_eq!(r3.inserted_jobs[0].external_id, "1293009");
+    let html_req = transport
+        .recorded_requests()
+        .into_iter()
+        .find(|r| r.url == Platform::Mostaql.listing_url())
+        .expect("expected HTML GET");
+    assert_eq!(html_req.if_none_match.as_deref(), Some("\"html-m-prev\""));
+    assert_eq!(r3.health.last_etag.as_deref(), Some("\"html-m-1\""));
+    assert_eq!(r3.health.last_rss_etag.as_deref(), Some("\"rss-m-1\""));
+
+    // 4. Nafezly RSS populates full description even if Stage 2 detail fetch returns 502.
+    let nf_transport = FakeTransport::new();
+    nf_transport.push_response(
+        "https://nafezly.com/feed",
+        xml_resp(
+            "https://nafezly.com/feed",
+            200,
+            NAFEZLY_FEED,
+            &[("etag", "\"nf-rss-1\"")],
+        ),
+    );
+    let nf_engine = ScraperEngine::new(nf_transport.clone(), clock);
+    let nf_res = nf_engine
+        .poll_platform_with_source(
+            Platform::Nafezly,
+            PlatformHealth::new(Platform::Nafezly),
+            &store,
+            true,
+            false,
+            "00:00",
+            "00:00",
+            CoverageCheckConfig::default(),
+            ListingSourceMode::RssPrimary,
+        )
+        .await;
+    assert!(nf_res.used_rss);
+    assert_eq!(nf_res.inserted_jobs.len(), 5);
+    assert!(
+        nf_res.inserted_jobs[0].description.len() > 200,
+        "expected Nafezly RSS description preserved when Stage 2 fails"
+    );
+    assert_eq!(nf_res.health.last_rss_etag.as_deref(), Some("\"nf-rss-1\""));
+    assert_eq!(nf_res.health.last_etag, None);
+
+    // 5. Malformed RSS feed records Warning without corrupting stored ETags.
+    let bad_transport = FakeTransport::new();
+    bad_transport.push_response(
+        "https://mostaql.com/rss",
+        xml_resp(
+            "https://mostaql.com/rss",
+            200,
+            "<rss><broken",
+            &[("etag", "\"bad-etag\"")],
+        ),
+    );
+    let bad_res = ScraperEngine::new(bad_transport, FakeClock::new(now))
+        .poll_platform_with_source(
+            Platform::Mostaql,
+            r3.health,
+            &store,
+            true,
+            false,
+            "00:00",
+            "00:00",
+            CoverageCheckConfig::default(),
+            ListingSourceMode::RssPrimary,
+        )
+        .await;
+    assert_eq!(bad_res.health.status, HealthStatus::Warning);
+    assert!(
+        bad_res
+            .health
+            .last_error
+            .as_deref()
+            .is_some_and(|e| e.contains("malformed RSS XML"))
+    );
+    assert_eq!(bad_res.health.last_etag.as_deref(), Some("\"html-m-1\""));
+    assert_eq!(bad_res.health.last_rss_etag.as_deref(), Some("\"rss-m-1\""));
+}
+
+#[tokio::test]
+async fn rss_fallback_activates_after_three_html_blocks_and_returns_to_html_when_healthy() {
+    use radar_core::{CoverageCheckConfig, ListingSourceMode, RSS_FALLBACK_BLOCK_THRESHOLD};
+
+    let now = Utc.with_ymd_and_hms(2026, 12, 29, 12, 0, 0).unwrap();
+    let clock = FakeClock::new(now);
+    let transport = FakeTransport::new();
+    let store = MemoryScraperStore::default();
+    let engine = ScraperEngine::new(transport.clone(), clock.clone());
+
+    let mut health = PlatformHealth::new(Platform::Mostaql);
+    health.last_etag = Some("\"html-old\"".into());
+    health.last_modified = Some("Mon, 28 Dec 2026 00:00:00 GMT".into());
+
+    // 3 consecutive HTML 202 WAF blocks activate rss_fallback_active.
+    for strike in 1..=RSS_FALLBACK_BLOCK_THRESHOLD {
+        transport.push_response(
+            Platform::Mostaql.listing_url(),
+            html_resp(Platform::Mostaql.listing_url(), 202, "waf challenge", &[]),
+        );
+        let res = engine
+            .poll_platform_with_source(
+                Platform::Mostaql,
+                health,
+                &store,
+                true,
+                false,
+                "00:00",
+                "00:00",
+                CoverageCheckConfig::default(),
+                ListingSourceMode::RssFallback,
+            )
+            .await;
+        assert!(!res.used_rss);
+        assert_eq!(res.health.consecutive_http_failures, strike);
+        health = res.health;
+        if strike < RSS_FALLBACK_BLOCK_THRESHOLD {
+            assert!(!health.rss_fallback_active);
+            clock.advance(ChronoDuration::seconds(
+                health
+                    .backoff_until
+                    .unwrap()
+                    .signed_duration_since(clock.now_utc())
+                    .num_seconds()
+                    + 1,
+            ));
+        } else {
+            assert!(health.rss_fallback_active);
+            assert!(res.warning.is_some());
+        }
+    }
+
+    // While still inside HTML backoff window, poll 4 MUST use RSS with NO HTML conditional headers!
+    let req_before_rss = transport.recorded_requests().len();
+    transport.push_response(
+        "https://mostaql.com/rss",
+        xml_resp(
+            "https://mostaql.com/rss",
+            200,
+            MOSTAQL_RSS,
+            &[("etag", "\"rss-fb-1\"")],
+        ),
+    );
+    let r_fb = engine
+        .poll_platform_with_source(
+            Platform::Mostaql,
+            health,
+            &store,
+            true,
+            false,
+            "00:00",
+            "00:00",
+            CoverageCheckConfig::default(),
+            ListingSourceMode::RssFallback,
+        )
+        .await;
+    assert!(r_fb.used_rss);
+    assert_eq!(r_fb.health.status, HealthStatus::Healthy);
+    assert!(r_fb.health.rss_fallback_active);
+    assert_eq!(r_fb.health.total_inserted, 5);
+    assert_eq!(r_fb.health.last_etag.as_deref(), Some("\"html-old\""));
+    assert_eq!(r_fb.health.last_rss_etag.as_deref(), Some("\"rss-fb-1\""));
+    assert!(r_fb.health.backoff_until.is_some());
+    let fb_req = &transport.recorded_requests()[req_before_rss];
+    assert_eq!(fb_req.url, "https://mostaql.com/rss");
+    assert_eq!(fb_req.if_none_match, None);
+    assert_eq!(fb_req.if_modified_since, None);
+
+    // Once HTML backoff expires, poll 5 probes HTML using HTML ETag and clears rss_fallback_active!
+    let remaining = r_fb
+        .health
+        .backoff_until
+        .unwrap()
+        .signed_duration_since(clock.now_utc())
+        .num_seconds();
+    clock.advance(ChronoDuration::seconds(remaining + 1));
+    let req_before_html = transport.recorded_requests().len();
+    transport.push_response(
+        Platform::Mostaql.listing_url(),
+        html_resp(
+            Platform::Mostaql.listing_url(),
+            200,
+            MOSTAQL_LIST,
+            &[("etag", "\"html-recovered\"")],
+        ),
+    );
+    let r_rec = engine
+        .poll_platform_with_source(
+            Platform::Mostaql,
+            r_fb.health,
+            &store,
+            true,
+            false,
+            "00:00",
+            "00:00",
+            CoverageCheckConfig::default(),
+            ListingSourceMode::RssFallback,
+        )
+        .await;
+    assert!(!r_rec.used_rss);
+    assert!(!r_rec.health.rss_fallback_active);
+    assert_eq!(r_rec.health.consecutive_http_failures, 0);
+    assert_eq!(r_rec.health.backoff_until, None);
+    assert_eq!(
+        r_rec.health.last_etag.as_deref(),
+        Some("\"html-recovered\"")
+    );
+    assert_eq!(r_rec.health.last_rss_etag.as_deref(), Some("\"rss-fb-1\""));
+    let rec_req = &transport.recorded_requests()[req_before_html];
+    assert_eq!(rec_req.url, Platform::Mostaql.listing_url());
+    assert_eq!(rec_req.if_none_match.as_deref(), Some("\"html-old\""));
+}
+
+#[tokio::test]
+async fn unsupported_platform_ignores_rss_mode_and_rss_block_pauses_fallback() {
+    use radar_core::{CoverageCheckConfig, ListingSourceMode};
+
+    let now = Utc.with_ymd_and_hms(2026, 12, 29, 12, 0, 0).unwrap();
+    let transport = FakeTransport::new();
+    let store = MemoryScraperStore::default();
+    transport.push_response(
+        Platform::Khamsat.listing_url(),
+        html_resp(Platform::Khamsat.listing_url(), 200, KHAMSAT_LIST, &[]),
+    );
+    let res = ScraperEngine::new(transport.clone(), FakeClock::new(now))
+        .poll_platform_with_source(
+            Platform::Khamsat,
+            PlatformHealth::new(Platform::Khamsat),
+            &store,
+            true,
+            false,
+            "00:00",
+            "00:00",
+            CoverageCheckConfig::default(),
+            ListingSourceMode::RssPrimary,
+        )
+        .await;
+    assert!(!res.used_rss);
+    assert_eq!(
+        transport.recorded_requests()[0].url,
+        Platform::Khamsat.listing_url()
+    );
+
+    // If RSS itself hits an anti-bot block during fallback, rss_fallback_active resets to false.
+    let mut active_fb = PlatformHealth::new(Platform::Mostaql);
+    active_fb.rss_fallback_active = true;
+    active_fb.consecutive_http_failures = 3;
+    active_fb.backoff_until = Some(now + ChronoDuration::minutes(5));
+    let fb_transport = FakeTransport::new();
+    fb_transport.push_response(
+        "https://mostaql.com/rss",
+        xml_resp("https://mostaql.com/rss", 429, "rate limited", &[]),
+    );
+    let blocked = ScraperEngine::new(fb_transport, FakeClock::new(now))
+        .poll_platform_with_source(
+            Platform::Mostaql,
+            active_fb,
+            &store,
+            true,
+            false,
+            "00:00",
+            "00:00",
+            CoverageCheckConfig::default(),
+            ListingSourceMode::RssFallback,
+        )
+        .await;
+    assert!(blocked.used_rss);
+    assert!(!blocked.health.rss_fallback_active);
+    assert_eq!(blocked.health.consecutive_http_failures, 4);
+}

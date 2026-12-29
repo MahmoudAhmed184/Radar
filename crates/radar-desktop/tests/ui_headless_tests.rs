@@ -3492,3 +3492,78 @@ fn inspector_client_details_narrow_three_state_slots_and_validate_profile_url() 
         "detail-client-profile-btn overflowed 960x620 viewport: {btn_rect:?}"
     );
 }
+
+#[test]
+fn sources_pane_exposes_rss_selector_for_mostaql_and_nafezly_only() {
+    use radar_core::ListingSourceMode;
+
+    let mut state = init_demo();
+    let dir = tempfile::tempdir().unwrap();
+    let store = radar_storage::DesktopStore::open(dir.path().join("desktop.db")).unwrap();
+    let transport = std::sync::Arc::new(radar_core::WreqTransport::plain_local().unwrap());
+    let clock = std::sync::Arc::new(radar_core::SystemClock);
+    let sink = std::sync::Arc::new(StubSink);
+    let engine = radar_desktop::DesktopEngine::new(store.clone(), transport, clock, sink);
+    let rt_tokio = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    state.engine = Some(engine);
+    state.tokio_handle = Some(rt_tokio.handle().clone());
+    state.monitoring_mode = radar_core::MonitoringMode::Local;
+    state.open_settings(SettingsTab::Sources);
+
+    let env = Env {
+        system_dark: true,
+        scale: 1.0,
+    };
+    let mut rt = Runtime::new(state, view, (1280.0, 900.0), env);
+    rt.poll = Some(poll);
+    for _ in 0..4 {
+        rt.frame(1.0 / 60.0);
+    }
+
+    assert!(has_elem(&rt, "src-source-seg-mostaql"));
+    assert!(has_elem(&rt, "src-source-seg-nafezly"));
+    assert!(!has_elem(&rt, "src-source-seg-khamsat"));
+    assert!(!has_elem(&rt, "src-source-seg-kafiil"));
+
+    // Select Fallback for Mostaql and RSS for Nafezly via the SegmentedControl buttons.
+    tap(&mut rt, "src-source-mostaql-fallback");
+    tap(&mut rt, "src-source-nafezly-rss");
+    rt_tokio.block_on(async {
+        tokio::task::yield_now().await;
+    });
+
+    assert_eq!(
+        rt.state.platform_listing_source(Platform::Mostaql),
+        ListingSourceMode::RssFallback
+    );
+    assert_eq!(
+        rt.state.platform_listing_source(Platform::Nafezly),
+        ListingSourceMode::RssPrimary
+    );
+    assert_eq!(
+        store
+            .get_platform_listing_source(Platform::Mostaql)
+            .unwrap(),
+        ListingSourceMode::RssFallback
+    );
+    assert_eq!(
+        store
+            .get_platform_listing_source(Platform::Nafezly)
+            .unwrap(),
+        ListingSourceMode::RssPrimary
+    );
+
+    let mostaql_txt = text_inside(&rt, "health-row-mostaql");
+    let nafezly_txt = text_inside(&rt, "health-row-nafezly");
+    assert!(
+        mostaql_txt.contains("RSS fallback"),
+        "expected Mostaql row to describe RSS fallback: {mostaql_txt}"
+    );
+    assert!(
+        nafezly_txt.contains("Polls public RSS first"),
+        "expected Nafezly row to describe RSS primary: {nafezly_txt}"
+    );
+}

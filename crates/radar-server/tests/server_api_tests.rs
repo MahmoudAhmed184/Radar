@@ -1313,3 +1313,88 @@ async fn sse_emits_resync_event_on_broadcast_lag_and_continues_streaming() {
 
     server_task.abort();
 }
+
+#[tokio::test]
+async fn listing_source_route_validates_persists_and_broadcasts_config() {
+    use radar_core::{ListingSourceMode, ListingSourceUpdateRequest};
+
+    let dir = tempdir().unwrap();
+    let store = ServerStore::open(dir.path().join("server.db")).unwrap();
+    let clock = Arc::new(FixedClock(
+        Utc.with_ymd_and_hms(2026, 12, 29, 12, 0, 0).unwrap(),
+    ));
+    let app_state = Arc::new(AppState::new(
+        store.clone(),
+        Arc::new(FixtureTransport),
+        clock,
+    ));
+    let mut rx = app_state.events_tx.subscribe();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, build_router(app_state)).await;
+    });
+    let client = wreq::Client::builder().no_proxy().build().unwrap();
+
+    let resp = client
+        .put(format!("{base}/config/platforms/mostaql/source"))
+        .json(&ListingSourceUpdateRequest {
+            listing_source_mode: ListingSourceMode::RssFallback,
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 200);
+    let updated: ServerConfig = resp.json().await.unwrap();
+    assert_eq!(
+        updated.listing_source_for(Platform::Mostaql),
+        ListingSourceMode::RssFallback
+    );
+    assert_eq!(
+        store
+            .get_config()
+            .unwrap()
+            .listing_source_for(Platform::Mostaql),
+        ListingSourceMode::RssFallback
+    );
+    match rx.try_recv().expect("expected Config SSE broadcast") {
+        ServerEvent::Config { config } => assert_eq!(
+            config.listing_source_for(Platform::Mostaql),
+            ListingSourceMode::RssFallback
+        ),
+        other => panic!("unexpected event: {other:?}"),
+    }
+
+    // Unsupported platform rejects RSS modes with 400 and accepts html_only.
+    let bad = client
+        .put(format!("{base}/config/platforms/khamsat/source"))
+        .json(&ListingSourceUpdateRequest {
+            listing_source_mode: ListingSourceMode::RssPrimary,
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad.status().as_u16(), 400);
+
+    let ok_html = client
+        .put(format!("{base}/config/platforms/khamsat/source"))
+        .json(&ListingSourceUpdateRequest {
+            listing_source_mode: ListingSourceMode::HtmlOnly,
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok_html.status().as_u16(), 200);
+
+    let unknown = client
+        .put(format!("{base}/config/platforms/unknown/source"))
+        .json(&ListingSourceUpdateRequest {
+            listing_source_mode: ListingSourceMode::RssPrimary,
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unknown.status().as_u16(), 400);
+
+    server_task.abort();
+}

@@ -61,7 +61,7 @@ fn sample_job(platform: Platform, external_id: &str, now: DateTime<Utc>) -> Scra
 fn server_store_enforces_cap_guards_stale_writes_and_persists_prune_watermark() {
     let dir = tempdir().unwrap();
     let store = ServerStore::open(dir.path().join("server.db")).unwrap();
-    assert_eq!(store.user_version().unwrap(), 8);
+    assert_eq!(store.user_version().unwrap(), 9);
     let t0 = DateTime::parse_from_rfc3339("2026-06-01T10:00:00Z")
         .unwrap()
         .with_timezone(&Utc);
