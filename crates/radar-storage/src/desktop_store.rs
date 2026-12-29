@@ -14,13 +14,13 @@ use radar_core::{
     LocalScraperEntry, MonitoringMode, NotificationClickAction, NotificationPreferences,
     NotificationState, Platform, PlatformHealth, ProjectStatus, ProjectType, ProjectTypeFilter,
     ProxyConfig, ProxyCredentials, ProxyMode, QuietHoursConfig, RenewalPeriod, ScrapedJob,
-    ServerJob, ThemeMode, clamp_backup_retention_count, clamp_cleanup_cutoff_days,
+    ServerJob, ThemeMode, UpdateChannel, clamp_backup_retention_count, clamp_cleanup_cutoff_days,
     clamp_moli_timeouts, clamp_notification_batch_threshold, clamp_tracked_event_retention_days,
     clamp_ui_zoom, evaluate_compiled_profiles, format_utc_secs, merge_detail_non_destructive,
     normalize_moli_path, strip_proxy_credentials, truncate_utc_secs,
     validate_backup_retention_count, validate_cleanup_cutoff_days, validate_moli_timeouts,
     validate_notification_batch_threshold, validate_proxy_url,
-    validate_tracked_event_retention_days, validate_ui_zoom,
+    validate_tracked_event_retention_days, validate_ui_zoom, validate_update_server_url,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::BTreeMap;
@@ -113,6 +113,9 @@ pub struct SyncState {
     pub backup_retention_count: u32,
     pub backup_dir: String,
     pub last_auto_backup_at: Option<chrono::DateTime<Utc>>,
+    pub update_channel: UpdateChannel,
+    pub update_auto_check: bool,
+    pub update_server_url: String,
 }
 
 impl SyncState {
@@ -199,7 +202,7 @@ const FTS_BACKFILL_BATCH_SIZE: usize = 200;
 
 /// Latest desktop SQLite `PRAGMA user_version`. Keep in sync with the highest migration in
 /// `DesktopStore::init_connection` so existing databases always run newly added migrations.
-pub const CURRENT_DESKTOP_SCHEMA_VERSION: i64 = 34;
+pub const CURRENT_DESKTOP_SCHEMA_VERSION: i64 = 35;
 
 /// Local desktop SQLite (WAL mode) repository mirroring synced/fallback jobs,
 /// filter profiles, quiet hours, local fallback config, and v2 drafting tables:
@@ -500,6 +503,7 @@ impl DesktopStore {
         migrate_v31_to_v32(&mut conn)?;
         crate::proposal_store::migrate_v32_to_v33(&mut conn)?;
         migrate_v33_to_v34(&mut conn)?;
+        migrate_v34_to_v35(&mut conn)?;
         crate::analytics::normalize_job_timestamps(&mut conn)?;
 
         Ok(conn)
@@ -1488,6 +1492,48 @@ impl DesktopStore {
             "UPDATE sync_state SET last_auto_backup_at = ?1 WHERE id = 1",
             params![format_utc_secs(truncate_utc_secs(at))],
         )?;
+        Ok(())
+    }
+
+    pub fn set_update_channel(&self, channel: UpdateChannel) -> Result<(), StorageError> {
+        let conn = self.conn.lock().expect("desktop db mutex poisoned");
+        conn.execute(
+            "UPDATE sync_state SET update_channel = ?1 WHERE id = 1",
+            params![channel.as_str()],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_update_auto_check(&self, enabled: bool) -> Result<(), StorageError> {
+        let conn = self.conn.lock().expect("desktop db mutex poisoned");
+        conn.execute(
+            "UPDATE sync_state SET update_auto_check = ?1 WHERE id = 1",
+            params![enabled as i64],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_update_server_url(&self, raw_url: &str) -> Result<String, StorageError> {
+        let normalized = validate_update_server_url(raw_url).map_err(StorageError::Validation)?;
+        let conn = self.conn.lock().expect("desktop db mutex poisoned");
+        conn.execute(
+            "UPDATE sync_state SET update_server_url = ?1 WHERE id = 1",
+            params![normalized],
+        )?;
+        Ok(normalized)
+    }
+
+    /// Flushes WAL pages into the main database file (`PRAGMA wal_checkpoint(TRUNCATE)`) and
+    /// releases the on-disk SQLite file handle by replacing the guarded connection with an
+    /// in-memory connection (#107). Call strictly during shutdown right before spawning an
+    /// out-of-process `--apply-update` supervisor handoff.
+    pub fn checkpoint_and_close(&self) -> Result<(), StorageError> {
+        let mut conn = self.conn.lock().expect("desktop db mutex poisoned");
+        let checkpoint_res = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+        let placeholder = Connection::open_in_memory()?;
+        let old_conn = std::mem::replace(&mut *conn, placeholder);
+        drop(old_conn);
+        checkpoint_res?;
         Ok(())
     }
 
@@ -2704,6 +2750,36 @@ fn migrate_v33_to_v34(conn: &mut Connection) -> Result<(), StorageError> {
     Ok(())
 }
 
+/// Additive v34 -> v35 migration adding desktop self-updater preferences (#107).
+fn migrate_v34_to_v35(conn: &mut Connection) -> Result<(), StorageError> {
+    let version: i64 = conn.query_row("PRAGMA user_version;", [], |r| r.get(0))?;
+    if version >= 35 {
+        return Ok(());
+    }
+    let tx = conn.transaction()?;
+    if table_exists(&tx, "sync_state")? {
+        for (col, sql) in [
+            (
+                "update_channel",
+                "ALTER TABLE sync_state ADD COLUMN update_channel TEXT NOT NULL DEFAULT 'stable'",
+            ),
+            (
+                "update_auto_check",
+                "ALTER TABLE sync_state ADD COLUMN update_auto_check INTEGER NOT NULL DEFAULT 1",
+            ),
+            (
+                "update_server_url",
+                "ALTER TABLE sync_state ADD COLUMN update_server_url TEXT NOT NULL DEFAULT ''",
+            ),
+        ] {
+            ensure_column(&tx, "sync_state", col, sql)?;
+        }
+    }
+    tx.pragma_update(None, "user_version", 35_i64)?;
+    tx.commit()?;
+    Ok(())
+}
+
 fn update_job_searchable_text_conn(
     conn: &Connection,
     job_id: i64,
@@ -2861,7 +2937,8 @@ pub(crate) fn get_sync_state_conn(conn: &Connection) -> Result<SyncState, Storag
                 cleanup_cutoff_days, history_auto_prune_schedule,
                 last_history_prune_at, tracked_event_retention_days,
                 auto_backup_enabled, backup_cadence, backup_retention_count,
-                backup_dir, last_auto_backup_at
+                backup_dir, last_auto_backup_at,
+                update_channel, update_auto_check, update_server_url
          FROM sync_state WHERE id = 1",
     )?;
     stmt.query_row([], |r| {
@@ -2887,6 +2964,9 @@ pub(crate) fn get_sync_state_conn(conn: &Connection) -> Result<SyncState, Storag
         let backup_retention_raw: i64 = r.get(37)?;
         let backup_dir_raw: String = r.get(38)?;
         let last_auto_backup_at = crate::col_dt(r, 39)?;
+        let update_channel_raw = crate::col_str(r, 40)?;
+        let update_auto_check = r.get::<_, i64>(41)? != 0;
+        let update_server_url_raw: String = r.get(42)?;
         let (readiness_secs, process_secs) = clamp_moli_timeouts(
             u64::try_from(readiness_raw).unwrap_or(DEFAULT_MOLI_READINESS_TIMEOUT_SECS),
             u64::try_from(process_raw).unwrap_or(DEFAULT_MOLI_PROCESS_TIMEOUT_SECS),
@@ -2961,6 +3041,10 @@ pub(crate) fn get_sync_state_conn(conn: &Connection) -> Result<SyncState, Storag
             backup_retention_count,
             backup_dir: backup_dir_raw.trim().to_string(),
             last_auto_backup_at,
+            update_channel: UpdateChannel::from_str(update_channel_raw)
+                .unwrap_or(UpdateChannel::Stable),
+            update_auto_check,
+            update_server_url: update_server_url_raw.trim().to_string(),
         })
     })
     .map_err(StorageError::from)

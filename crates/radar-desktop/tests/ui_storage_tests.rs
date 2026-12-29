@@ -121,6 +121,8 @@ fn import_settings_and_cleanup_dialogs_render_counts_and_modes() {
         drafting_model_config: radar_core::DraftingModelConfig::default(),
         estimate_model_config: radar_core::EstimateModelConfig::default(),
         scoring_model_config: radar_core::ScoringModelConfig::default(),
+        update_channel: radar_core::UpdateChannel::Stable,
+        update_auto_check: radar_core::DEFAULT_UPDATE_AUTO_CHECK,
     };
     s.pending_settings_import = Some((
         export,

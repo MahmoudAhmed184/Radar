@@ -5,7 +5,7 @@ use crate::model::{
     AnalyticsTimeRange, AnalyticsTimezone, BackupCadence, DEFAULT_BACKUP_RETENTION_COUNT,
     DEFAULT_CLEANUP_CUTOFF_DAYS, DEFAULT_NOTIFICATION_BATCH_THRESHOLD,
     DEFAULT_TRACKED_EVENT_RETENTION_DAYS, DEFAULT_UI_ZOOM, FilterProfile, HistoryAutoPruneSchedule,
-    MonitoringMode, NotificationClickAction, Platform, QuietHoursConfig, ThemeMode,
+    MonitoringMode, NotificationClickAction, Platform, QuietHoursConfig, ThemeMode, UpdateChannel,
 };
 use crate::persona::FreelancerPersona;
 use crate::proposal::{
@@ -111,8 +111,9 @@ pub struct PlatformPreferenceExport {
 /// Versioned desktop settings JSON payload (#28).
 ///
 /// Strictly omits all credentials (including proxy authentication), `SecretStore` entries,
-/// API keys, cookies, browser pairing state, `server_base_url`, machine-specific `moli_path`,
-/// `preferred_browser`, and `backup_dir`, window geometry, and `proposal_sync_state`.
+/// API keys, cookies, browser pairing state, `server_base_url`, custom `update_server_url`,
+/// machine-specific `moli_path`, `preferred_browser`, and `backup_dir`, window geometry,
+/// and `proposal_sync_state`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SettingsExport {
     pub schema_version: u32,
@@ -207,6 +208,10 @@ pub struct SettingsExport {
     pub estimate_model_config: EstimateModelConfig,
     #[serde(default)]
     pub scoring_model_config: ScoringModelConfig,
+    #[serde(default)]
+    pub update_channel: UpdateChannel,
+    #[serde(default = "default_true")]
+    pub update_auto_check: bool,
 }
 
 /// Strategy for applying incoming `filter_profiles` during settings import (#28).

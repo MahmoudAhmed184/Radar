@@ -1669,3 +1669,108 @@ fn desktop_store_open_detects_notadb_and_quick_check_failures_and_quarantines() 
     let reopened = DesktopStore::open(&notadb).unwrap();
     assert!(reopened.has_job(Platform::Mostaql, "good-1").unwrap());
 }
+
+#[test]
+fn v34_to_v35_migration_settings_export_policy_and_checkpoint_close() {
+    let dir = tempdir().unwrap();
+    let src_path = dir.path().join("src_v34.db");
+    let dst_path = dir.path().join("dst_v35.db");
+
+    // 1. Seed a v34-equivalent DB lacking update_channel/update_auto_check/update_server_url,
+    //    then reopen via DesktopStore::open to verify additive v34 -> v35 migration.
+    {
+        let initial = DesktopStore::open(&src_path).unwrap();
+        drop(initial);
+        let raw = rusqlite::Connection::open(&src_path).unwrap();
+        raw.execute_batch(
+            "ALTER TABLE sync_state DROP COLUMN update_channel;
+             ALTER TABLE sync_state DROP COLUMN update_auto_check;
+             ALTER TABLE sync_state DROP COLUMN update_server_url;
+             PRAGMA user_version = 34;",
+        )
+        .unwrap();
+    }
+
+    let src = DesktopStore::open(&src_path).unwrap();
+    let conn = rusqlite::Connection::open(&src_path).unwrap();
+    let ver: i64 = conn
+        .query_row("PRAGMA user_version;", [], |r| r.get(0))
+        .unwrap();
+    drop(conn);
+    assert_eq!(ver, radar_storage::CURRENT_DESKTOP_SCHEMA_VERSION);
+    assert!(ver >= 35);
+
+    let defaults = src.get_sync_state().unwrap();
+    assert_eq!(defaults.update_channel, radar_core::UpdateChannel::Stable);
+    assert!(defaults.update_auto_check);
+    assert_eq!(defaults.update_server_url, "");
+
+    // 2. Persist preferences and validate custom update_server_url enforcement.
+    src.set_update_channel(radar_core::UpdateChannel::Beta)
+        .unwrap();
+    src.set_update_auto_check(false).unwrap();
+    assert_eq!(
+        src.set_update_server_url("https://updates.example.com/")
+            .unwrap(),
+        "https://updates.example.com"
+    );
+    assert!(
+        src.set_update_server_url("http://insecure.example.com")
+            .is_err()
+    );
+    assert!(
+        src.set_update_server_url("https://user:pass@updates.example.com")
+            .is_err()
+    );
+
+    // 3. SettingsExport includes update_channel and update_auto_check, while strictly omitting
+    //    update_server_url (matching server_base_url exclusion).
+    let json = src.export_settings_json().unwrap();
+    assert!(json.contains("\"update_channel\": \"beta\""));
+    assert!(json.contains("\"update_auto_check\": false"));
+    assert!(
+        !json.contains("update_server_url") && !json.contains("updates.example.com"),
+        "custom update_server_url must be omitted from SettingsExport"
+    );
+
+    // 4. Importing into dst updates channel and auto-check while preserving dst's local URL.
+    let dst = DesktopStore::open(&dst_path).unwrap();
+    dst.set_update_server_url("https://local.updates.internal")
+        .unwrap();
+    let parsed = parse_settings_import_json(json.as_bytes()).unwrap();
+    dst.import_settings(&parsed, SettingsImportMode::Replace)
+        .unwrap();
+    let imported = dst.get_sync_state().unwrap();
+    assert_eq!(imported.update_channel, radar_core::UpdateChannel::Beta);
+    assert!(!imported.update_auto_check);
+    assert_eq!(imported.update_server_url, "https://local.updates.internal");
+
+    // 5. Legacy v1 SettingsExport JSON without update_channel / update_auto_check deserializes
+    //    with safe #[serde(default)] values (Stable, true).
+    let mut legacy: serde_json::Value = serde_json::from_str(&json).unwrap();
+    let obj = legacy.as_object_mut().unwrap();
+    obj.remove("update_channel");
+    obj.remove("update_auto_check");
+    let legacy_parsed = parse_settings_import_json(&serde_json::to_vec(&legacy).unwrap()).unwrap();
+    assert_eq!(
+        legacy_parsed.update_channel,
+        radar_core::UpdateChannel::Stable
+    );
+    assert!(legacy_parsed.update_auto_check);
+
+    // 6. checkpoint_and_close flushes WAL data cleanly to disk and releases the DB handle.
+    let now = Utc::now();
+    dst.insert_incoming_job(
+        &make_job("ckpt-1", "Checkpointed job before swap", now),
+        JobSource::LocalFallback,
+        None,
+        &[],
+        NotificationState::NotMatched,
+    )
+    .unwrap();
+    dst.checkpoint_and_close().unwrap();
+
+    // Main DB file alone (even if -wal is absent/empty) contains the checkpointed row.
+    let reopened = DesktopStore::open(&dst_path).unwrap();
+    assert!(reopened.has_job(Platform::Mostaql, "ckpt-1").unwrap());
+}

@@ -2502,6 +2502,118 @@ impl Default for NotificationPreferences {
     }
 }
 
+/// Default setting for automatic background desktop update checks (#107).
+pub const DEFAULT_UPDATE_AUTO_CHECK: bool = true;
+
+/// Release channel selected by the desktop self-updater (#107).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum UpdateChannel {
+    #[default]
+    Stable,
+    Beta,
+}
+
+impl UpdateChannel {
+    pub const ALL: [UpdateChannel; 2] = [UpdateChannel::Stable, UpdateChannel::Beta];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            UpdateChannel::Stable => "stable",
+            UpdateChannel::Beta => "beta",
+        }
+    }
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            UpdateChannel::Stable => "Stable",
+            UpdateChannel::Beta => "Beta",
+        }
+    }
+
+    pub fn index(self) -> usize {
+        match self {
+            UpdateChannel::Stable => 0,
+            UpdateChannel::Beta => 1,
+        }
+    }
+
+    pub fn from_index(idx: usize) -> Self {
+        match idx {
+            1 => UpdateChannel::Beta,
+            _ => UpdateChannel::Stable,
+        }
+    }
+}
+
+impl fmt::Display for UpdateChannel {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for UpdateChannel {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "stable" => Ok(UpdateChannel::Stable),
+            "beta" => Ok(UpdateChannel::Beta),
+            other => Err(format!("unknown update channel: {other}")),
+        }
+    }
+}
+
+/// Validates and normalizes an optional custom Radar update server URL override (#107).
+///
+/// - Empty or whitespace-only input returns `Ok(String::new())`, clearing the override so the
+///   client uses the default update service / GitHub Releases fallback.
+/// - Non-empty URLs must use `https://` (or `http://` strictly for loopback hosts during local
+///   testing), carry no embedded credentials, query string, or fragment, and have a valid host.
+pub fn validate_update_server_url(raw: &str) -> Result<String, String> {
+    if raw.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err("Update server URL must not contain control characters.".to_string());
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
+    let parsed = url::Url::parse(trimmed)
+        .map_err(|_| "Enter a valid https:// update server URL.".to_string())?;
+    let host = parsed
+        .host_str()
+        .filter(|h| !h.is_empty())
+        .ok_or_else(|| "Update server URL must include a host.".to_string())?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("Update server URL must not embed credentials.".to_string());
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err(
+            "Update server URL must not include query parameters or fragments.".to_string(),
+        );
+    }
+    let is_loopback = host.eq_ignore_ascii_case("localhost")
+        || host == "127.0.0.1"
+        || host == "[::1]"
+        || host == "::1";
+    match parsed.scheme() {
+        "https" => {}
+        "http" if is_loopback => {}
+        "http" => {
+            return Err(
+                "Update server URL must use https:// (http:// is allowed only for localhost)."
+                    .to_string(),
+            );
+        }
+        other => {
+            return Err(format!(
+                "Unsupported update server URL scheme '{other}'; use https://."
+            ));
+        }
+    }
+    Ok(parsed.as_str().trim_end_matches('/').to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2834,5 +2946,39 @@ mod tests {
         assert_eq!(lb_job.offers_count, Some(50));
         assert!(lb_job.offers_count_is_lower_bound);
         assert_eq!(lb_job.offers_count_label().as_deref(), Some("50+"));
+    }
+
+    #[test]
+    fn update_channel_and_server_url_validation() {
+        for ch in UpdateChannel::ALL {
+            assert_eq!(UpdateChannel::from_str(ch.as_str()).unwrap(), ch);
+            assert_eq!(UpdateChannel::from_index(ch.index()), ch);
+            let json = serde_json::to_string(&ch).unwrap();
+            assert_eq!(serde_json::from_str::<UpdateChannel>(&json).unwrap(), ch);
+        }
+        assert_eq!(UpdateChannel::default(), UpdateChannel::Stable);
+        assert!(UpdateChannel::from_str("nightly").is_err());
+
+        assert_eq!(validate_update_server_url("").unwrap(), "");
+        assert_eq!(validate_update_server_url("   ").unwrap(), "");
+        assert_eq!(
+            validate_update_server_url("https://updates.radar.dev/").unwrap(),
+            "https://updates.radar.dev"
+        );
+        assert_eq!(
+            validate_update_server_url("http://127.0.0.1:8787/").unwrap(),
+            "http://127.0.0.1:8787"
+        );
+        assert_eq!(
+            validate_update_server_url("http://localhost:9000").unwrap(),
+            "http://localhost:9000"
+        );
+        // Remote plain HTTP, embedded credentials, query/fragment, and bad schemes are rejected.
+        assert!(validate_update_server_url("http://updates.radar.dev").is_err());
+        assert!(validate_update_server_url("https://user:pass@updates.radar.dev").is_err());
+        assert!(validate_update_server_url("https://updates.radar.dev?foo=1").is_err());
+        assert!(validate_update_server_url("https://updates.radar.dev#frag").is_err());
+        assert!(validate_update_server_url("ftp://updates.radar.dev").is_err());
+        assert!(validate_update_server_url("https://updates.radar.dev\n").is_err());
     }
 }

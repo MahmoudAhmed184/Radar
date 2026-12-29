@@ -1190,6 +1190,8 @@ impl DesktopStore {
             drafting_model_config: ai_settings.drafting,
             estimate_model_config: ai_settings.estimates,
             scoring_model_config: ai_settings.scoring,
+            update_channel: sync.update_channel,
+            update_auto_check: sync.update_auto_check,
         })
     }
 
@@ -1255,7 +1257,7 @@ impl DesktopStore {
             }
         }
 
-        // Update only included scalar preferences (never `server_base_url`, `moli_path`, `preferred_browser`, `backup_dir`, or secrets).
+        // Update only included scalar preferences (never `server_base_url`, `update_server_url`, `moli_path`, `preferred_browser`, `backup_dir`, or secrets).
         let (moli_readiness_secs, moli_process_secs) = clamp_moli_timeouts(
             export.moli_readiness_timeout_secs,
             export.moli_process_timeout_secs,
@@ -1298,7 +1300,9 @@ impl DesktopStore {
                  tracked_event_retention_days = ?25,
                  auto_backup_enabled = ?26,
                  backup_cadence = ?27,
-                 backup_retention_count = ?28
+                 backup_retention_count = ?28,
+                 update_channel = ?29,
+                 update_auto_check = ?30
              WHERE id = 1",
             params![
                 export.theme_mode.as_str(),
@@ -1329,6 +1333,8 @@ impl DesktopStore {
                 export.auto_backup_enabled as i64,
                 export.backup_cadence.as_str(),
                 i64::from(export.backup_retention_count),
+                export.update_channel.as_str(),
+                export.update_auto_check as i64,
             ],
         )?;
         let d = export.drafting_model_config.normalized();
