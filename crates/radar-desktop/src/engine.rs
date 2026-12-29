@@ -9,16 +9,16 @@ use radar_core::{
     DetailFetchMeta, DetailFetchStatus, DetailRefreshOutcome, FilterProfile, FreelancerProfile,
     HealthWarning, HistoryAutoPruneSchedule, HttpTransport, IntoSseStream, JobSource, MoliPriority,
     MonitoringMode, NotificationDispatchMode, NotificationPreferences, NotificationState,
-    NotificationTraySink, Platform, PlatformHealth, PrefillPricingConfig, PriorityGate,
-    ProxyCredentials, ProxyMode, QuietHoursConfig, RefreshCooldown, RefreshCooldownReason,
-    ResolvedProxy, ScoreTier, ScrapedJob, ScraperEngine, ScraperStore, ServerConfig, ServerEvent,
-    ServerHealthSnapshot, ServerJob, ServerTuning, SseResyncPayload, TrackedCheckResponse,
-    TrackedEvent, TrackedEventKind, TrackedJob, TrackedSnapshot, TrackingFetchOutcome,
-    TrackingState, UpsertTrackedRequest, WreqTransport, apply_detail_block_to_health,
-    check_detail_refresh_cooldown, check_detail_refresh_deferral,
+    NotificationTraySink, PaginatedCatchUpConfig, Platform, PlatformHealth, PrefillPricingConfig,
+    PriorityGate, ProxyCredentials, ProxyMode, QuietHoursConfig, RefreshCooldown,
+    RefreshCooldownReason, ResolvedProxy, ScoreTier, ScrapedJob, ScraperEngine, ScraperStore,
+    ServerConfig, ServerEvent, ServerHealthSnapshot, ServerJob, ServerTuning, SseResyncPayload,
+    TrackedCheckResponse, TrackedEvent, TrackedEventKind, TrackedJob, TrackedSnapshot,
+    TrackingFetchOutcome, TrackingState, UpsertTrackedRequest, WreqTransport,
+    apply_detail_block_to_health, check_detail_refresh_cooldown, check_detail_refresh_deferral,
     check_tracking_manual_cooldown_with_secs, clamp_tracked_event_retention_days,
     evaluate_compiled_profiles, evaluate_profiles, evaluate_tracking_age_caps_with_days,
-    evaluate_tracking_poll_outcome_with_tuning, is_within_cairo_window,
+    evaluate_tracking_poll_outcome_with_tuning, is_stale_khamsat_listing, is_within_cairo_window,
     next_jittered_poll_interval_with_bounds, next_tracked_poll_interval_with_tuning,
     resolve_notification_state, truncate_utc_secs,
 };
@@ -291,6 +291,7 @@ pub struct DesktopEngine {
     wake_stagger_base: Duration,
     wake_stagger_step: Duration,
     wake_coalesce_timeout: Duration,
+    catchup_cfg: PaginatedCatchUpConfig,
     pending_toasts: Arc<Mutex<Vec<String>>>,
     moli_gate: PriorityGate,
     browser_fallback: Option<BrowserFallback>,
@@ -348,6 +349,7 @@ impl DesktopEngine {
             wake_stagger_base: DEFAULT_WAKE_STAGGER_BASE,
             wake_stagger_step: DEFAULT_WAKE_STAGGER_STEP,
             wake_coalesce_timeout: DEFAULT_WAKE_COALESCE_TIMEOUT,
+            catchup_cfg: PaginatedCatchUpConfig::default(),
             pending_toasts: Arc::new(Mutex::new(Vec::new())),
             moli_gate: PriorityGate::new(),
             browser_fallback: None,
@@ -800,6 +802,11 @@ impl DesktopEngine {
 
     pub fn with_moli_gate(mut self, gate: PriorityGate) -> Self {
         self.moli_gate = gate;
+        self
+    }
+
+    pub fn with_catchup_config(mut self, catchup_cfg: PaginatedCatchUpConfig) -> Self {
+        self.catchup_cfg = catchup_cfg;
         self
     }
 
@@ -1429,7 +1436,18 @@ impl DesktopEngine {
         } else if mode == NotificationDispatchMode::CatchUp {
             NotificationState::SuppressedCatchUp
         } else {
-            resolve_notification_state(alerts_paused, in_quiet, platform_muted, low_quality_muted)
+            let is_stale = is_stale_khamsat_listing(job, now);
+            let base = resolve_notification_state(
+                alerts_paused,
+                in_quiet,
+                platform_muted,
+                low_quality_muted && !is_stale,
+            );
+            if base == NotificationState::Dispatched && is_stale {
+                NotificationState::SuppressedStale
+            } else {
+                base
+            }
         };
 
         let inserted = match detail_meta {
@@ -2192,7 +2210,8 @@ impl DesktopEngine {
         let adapter =
             LocalScraperStoreAdapter::new(self, mode, job_source, dispatch_mode, quiet_seed);
         let scraper =
-            ScraperEngine::for_local_fallback(Arc::clone(&self.transport), Arc::clone(&self.clock));
+            ScraperEngine::for_local_fallback(Arc::clone(&self.transport), Arc::clone(&self.clock))
+                .with_catchup_config(self.catchup_cfg);
         let mut sleep_rx = self.sleep_signal_tx.subscribe();
         let result = tokio::select! {
             biased;

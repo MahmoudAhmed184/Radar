@@ -1474,6 +1474,7 @@ pub enum NotificationState {
     SuppressedQuietHours,
     SuppressedPaused,
     SuppressedPlatformMuted,
+    SuppressedStale,
     SuppressedLowQuality,
     SuppressedCatchUp,
     Failed,
@@ -1487,6 +1488,7 @@ impl NotificationState {
             NotificationState::SuppressedQuietHours => "suppressed_quiet_hours",
             NotificationState::SuppressedPaused => "suppressed_paused",
             NotificationState::SuppressedPlatformMuted => "suppressed_platform_muted",
+            NotificationState::SuppressedStale => "suppressed_stale",
             NotificationState::SuppressedLowQuality => "suppressed_low_quality",
             NotificationState::SuppressedCatchUp => "suppressed_catch_up",
             NotificationState::Failed => "failed",
@@ -1504,12 +1506,30 @@ impl FromStr for NotificationState {
             "suppressed_quiet_hours" => Ok(NotificationState::SuppressedQuietHours),
             "suppressed_paused" => Ok(NotificationState::SuppressedPaused),
             "suppressed_platform_muted" => Ok(NotificationState::SuppressedPlatformMuted),
+            "suppressed_stale" => Ok(NotificationState::SuppressedStale),
             "suppressed_low_quality" => Ok(NotificationState::SuppressedLowQuality),
             "suppressed_catch_up" => Ok(NotificationState::SuppressedCatchUp),
             "failed" => Ok(NotificationState::Failed),
             other => Err(format!("unknown notification state: {other}")),
         }
     }
+}
+
+/// Maximum listing age (24 hours) for a Khamsat request to trigger a new-job popup (#80).
+pub const KHAMSAT_MAX_NOTIFICATION_AGE_SECS: i64 = 24 * 60 * 60;
+
+/// Returns `true` when `job` is a Khamsat community request whose `posted_at` timestamp is
+/// strictly older than 24 hours relative to `now`. Missing `posted_at` returns `false` so
+/// alerts are kept rather than silently dropped.
+pub fn is_stale_khamsat_listing(job: &ScrapedJob, now: DateTime<Utc>) -> bool {
+    if job.platform != Platform::Khamsat {
+        return false;
+    }
+    let Some(posted_at) = job.posted_at else {
+        return false;
+    };
+    now.signed_duration_since(posted_at)
+        > chrono::Duration::seconds(KHAMSAT_MAX_NOTIFICATION_AGE_SECS)
 }
 
 /// Resolves the [`NotificationState`] for an alert-eligible incoming job in strict
@@ -2672,6 +2692,89 @@ mod tests {
             NotificationState::SuppressedLowQuality.as_str(),
             "suppressed_low_quality"
         );
+        assert_eq!(
+            NotificationState::from_str(NotificationState::SuppressedStale.as_str()).unwrap(),
+            NotificationState::SuppressedStale
+        );
+        assert_eq!(
+            NotificationState::SuppressedStale.as_str(),
+            "suppressed_stale"
+        );
+        let json = serde_json::to_string(&NotificationState::SuppressedStale).unwrap();
+        assert_eq!(json, "\"suppressed_stale\"");
+        assert_eq!(
+            serde_json::from_str::<NotificationState>(&json).unwrap(),
+            NotificationState::SuppressedStale
+        );
+    }
+
+    #[test]
+    fn is_stale_khamsat_listing_enforces_24h_boundary_and_keeps_missing_posted_at() {
+        let now = DateTime::parse_from_rfc3339("2026-12-12T12:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let make_job = |platform: Platform, posted_at: Option<DateTime<Utc>>| ScrapedJob {
+            platform,
+            external_id: "101".into(),
+            title: "Test".into(),
+            description: "Desc".into(),
+            url: format!("https://{}/test/101", platform.host()),
+            budget_min: None,
+            budget_max: None,
+            currency: None,
+            budget_raw: None,
+            category: None,
+            skills: vec![],
+            offers_count: None,
+            offers_count_is_lower_bound: false,
+            project_type: None,
+            renew_every: None,
+            renew_raw: None,
+            duration_raw: None,
+            duration_days: None,
+            project_status: None,
+            client_metrics_json: None,
+            attachments_json: None,
+            last_activity_at: Some(now),
+            agreed_price: None,
+            agreed_duration_days: None,
+            views_count: None,
+            work_started_at: None,
+            completed_at: None,
+            category_id: None,
+            posted_at,
+            posted_raw: None,
+            scraped_at: now,
+        };
+
+        let exact_24h = now - chrono::Duration::seconds(KHAMSAT_MAX_NOTIFICATION_AGE_SECS);
+        let over_24h = exact_24h - chrono::Duration::seconds(1);
+        assert!(!is_stale_khamsat_listing(
+            &make_job(Platform::Khamsat, None),
+            now
+        ));
+        assert!(!is_stale_khamsat_listing(
+            &make_job(Platform::Khamsat, Some(now)),
+            now
+        ));
+        assert!(!is_stale_khamsat_listing(
+            &make_job(Platform::Khamsat, Some(now + chrono::Duration::hours(1))),
+            now
+        ));
+        assert!(!is_stale_khamsat_listing(
+            &make_job(Platform::Khamsat, Some(exact_24h)),
+            now
+        ));
+        assert!(is_stale_khamsat_listing(
+            &make_job(Platform::Khamsat, Some(over_24h)),
+            now
+        ));
+        for other in [Platform::Mostaql, Platform::Nafezly, Platform::Kafiil] {
+            assert!(!is_stale_khamsat_listing(
+                &make_job(other, Some(now - chrono::Duration::days(7))),
+                now
+            ));
+        }
     }
 
     #[test]
