@@ -803,27 +803,29 @@ fn zero_active_filters_shows_all_jobs_and_unread_and_updates_tray_badge() {
     assert_eq!(rt.state.visible_jobs().len(), 2);
     assert_eq!(rt.state.unread_inbox_count, 2);
 
-    // Create an active filter matching only "Rust" -> badge drops to 1, while Inbox keeps all 2 jobs.
+    // Create an active filter matching only "Rust" -> badge, Unread tab, and Inbox all drop to 1.
     rt.state.open_new_filter();
     rt.state.draft.name = TextEdit::new("Rust");
     rt.state.draft.include_keywords = TextEdit::new("rust");
     rt.state.save_draft_profile();
     rt.frame(0.0);
     assert_eq!(rt.state.unread_inbox_count, 1);
-    assert_eq!(rt.state.visible_jobs().len(), 2);
+    assert_eq!(rt.state.inbox_tab_counts(), (1, 1));
+    assert_eq!(rt.state.visible_jobs().len(), 1);
     assert_eq!(badges.lock().unwrap().last().copied(), Some(1));
 
-    // Selecting that profile filter narrows Inbox to only the 1 matching job.
+    // Selecting that profile filter keeps Inbox narrowed to the 1 matching job.
     let pid = rt.state.profiles[0].id;
     rt.state.toggle_profile_filter(pid);
     rt.frame(0.0);
     assert_eq!(rt.state.visible_jobs().len(), 1);
 
-    // Disable the active profile -> profile filter clears, Inbox & badge stay at 2!
+    // Disable the active profile -> profile filter clears, Inbox, tab counts & badge return to 2!
     rt.state.toggle_filter_enabled(pid);
     rt.frame(0.0);
     assert_eq!(rt.state.active_profile_filter, None);
     assert_eq!(rt.state.unread_inbox_count, 2);
+    assert_eq!(rt.state.inbox_tab_counts(), (2, 2));
     assert_eq!(rt.state.visible_jobs().len(), 2);
     assert_eq!(badges.lock().unwrap().last().copied(), Some(2));
 }
@@ -1805,8 +1807,14 @@ fn inbox_search_queries_full_archive_beyond_500_moves_selection_and_clears_clean
     rt.poll = Some(poll);
     rt.frame(0.0);
 
-    // Without search, only the newest 500 jobs are loaded in memory.
-    assert_eq!(rt.state.jobs.len(), 500);
+    // Without search, only page 1 (bounded keyset page size) is loaded in memory,
+    // while SQLite tab counts still reflect all 605 visible archive rows (#148).
+    assert_eq!(
+        rt.state.jobs.len(),
+        radar_desktop::ui::state::DEFAULT_JOBS_PAGE_SIZE
+    );
+    assert!(rt.state.jobs_has_more);
+    assert_eq!(rt.state.inbox_tab_counts(), (605, 605));
     assert!(!rt.state.jobs.iter().any(|j| j.id == old_job.id));
     let initial_selected = rt.state.selected_job_id;
     assert_ne!(initial_selected, Some(old_job.id));
@@ -1820,7 +1828,7 @@ fn inbox_search_queries_full_archive_beyond_500_moves_selection_and_clears_clean
     assert_eq!(rt.state.selected_job_id, Some(old_job.id));
     assert!(has_elem(&rt, "job-search-clear"));
 
-    // Selecting/marking read works even for rows outside the 500-row slice.
+    // Selecting/marking read works even for rows outside page 1.
     rt.state.select_job(old_job.id);
     rt.notify_clock_change(ClockChangeKind::SystemClockAdjusted);
     rt.frame(0.0);
@@ -1830,11 +1838,15 @@ fn inbox_search_queries_full_archive_beyond_500_moves_selection_and_clears_clean
         .unwrap();
     assert!(reloaded.is_read);
 
-    // Clearing via the clear button restores normal view ordering immediately.
+    // Clearing via the clear button restores page 1 ordering immediately.
     tap(&mut rt, "job-search-clear");
     assert_eq!(rt.state.search_query.text, "");
     assert!(rt.state.search_results.is_none());
-    assert_eq!(rt.state.visible_jobs().len(), 500);
+    assert_eq!(
+        rt.state.visible_jobs().len(),
+        radar_desktop::ui::state::DEFAULT_JOBS_PAGE_SIZE
+    );
+    assert_eq!(rt.state.inbox_tab_counts(), (605, 604));
     assert_eq!(rt.state.selected_job_id, initial_selected);
 }
 
@@ -2156,8 +2168,8 @@ fn inbox_new_jobs_filtering_dedup_and_in_place_update() {
     )));
     assert!(s.pending_new_job_ids.is_empty());
 
-    // Unmatched job raises banner count on Inbox when no profile filter is selected,
-    // and is filtered out when a specific profile filter is active.
+    // With active filter profiles enabled, unmatched jobs stay excluded from Inbox base scope
+    // regardless of whether a specific profile filter is selected (#148).
     s.active_profile_filter = Some(1);
     assert!(!s.ingest_ui_job(make_live_job(61, Platform::Mostaql, "Unmatched", vec![])));
     assert!(s.pending_new_job_ids.is_empty());
@@ -2165,12 +2177,27 @@ fn inbox_new_jobs_filtering_dedup_and_in_place_update() {
     assert!(!s.ingest_ui_job(make_live_job(
         65,
         Platform::Mostaql,
+        "Unmatched With Active Profiles",
+        vec![]
+    )));
+    assert!(s.pending_new_job_ids.is_empty());
+
+    // When 0 active filter profiles exist, an unmatched job enters Inbox base scope and raises the banner.
+    for p in &mut s.profiles {
+        p.enabled = false;
+    }
+    assert!(!s.ingest_ui_job(make_live_job(
+        66,
+        Platform::Mostaql,
         "Unmatched All",
         vec![]
     )));
     assert_eq!(s.pending_new_job_ids.len(), 1);
     s.flush_pending_new_jobs();
     assert!(s.pending_new_job_ids.is_empty());
+    for p in &mut s.profiles {
+        p.enabled = true;
+    }
 
     // Matching Mostaql job raises count to 1.
     let mut j62 = make_live_job(62, Platform::Mostaql, "First title", vec![1]);
@@ -2435,7 +2462,12 @@ fn inbox_new_jobs_live_store_notifications_decoupled() {
         .unwrap();
     state.reload_from_store();
     assert_eq!(state.pending_new_job_ids.len(), 1);
-    assert_eq!(state.jobs[0].job.description, "Updated from Stage 2");
+    // List rows omit large description blobs while the hydrated detail pane updates in place (#148).
+    assert!(state.jobs[0].job.description.is_empty());
+    assert_eq!(
+        state.selected_job().unwrap().job.description,
+        "Updated from Stage 2"
+    );
 
     // Flushing reveals the deferred job and preserves selected_job_id.
     state.flush_pending_new_jobs();
@@ -3566,4 +3598,580 @@ fn sources_pane_exposes_rss_selector_for_mostaql_and_nafezly_only() {
         nafezly_txt.contains("Polls public RSS first"),
         "expected Nafezly row to describe RSS primary: {nafezly_txt}"
     );
+}
+
+#[test]
+fn issue_148_sidebar_badge_unread_tab_and_list_match_past_rank_500_for_zero_and_active_profiles() {
+    use radar_core::{Clock, HealthWarning, NotificationTraySink, ProjectType};
+    use radar_desktop::DesktopEngine;
+    use radar_desktop::ui::state::DEFAULT_JOBS_PAGE_SIZE;
+    use std::sync::{Arc, Mutex};
+
+    struct FixedClock(chrono::DateTime<Utc>);
+    impl Clock for FixedClock {
+        fn now_utc(&self) -> chrono::DateTime<Utc> {
+            self.0
+        }
+    }
+    struct RecordingSink {
+        badges: Arc<Mutex<Vec<u32>>>,
+    }
+    impl NotificationTraySink for RecordingSink {
+        fn notify_job(
+            &self,
+            _job: &ScrapedJob,
+            _matched_profile_names: &[String],
+        ) -> Result<(), String> {
+            Ok(())
+        }
+        fn notify_job_summary(&self, _platform: Platform, _count: usize) -> Result<(), String> {
+            Ok(())
+        }
+        fn notify_health_warning(&self, _warning: &HealthWarning) -> Result<(), String> {
+            Ok(())
+        }
+        fn notify_admin_message(
+            &self,
+            _title: &str,
+            _body: &str,
+            _url: Option<&str>,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+        fn notify_test(&self) -> Result<(), String> {
+            Ok(())
+        }
+        fn set_unread_badge(&self, count: u32) {
+            self.badges.lock().unwrap().push(count);
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = radar_storage::DesktopStore::open(dir.path().join("desktop.db")).unwrap();
+    let now = Utc.with_ymd_and_hms(2026, 12, 28, 12, 0, 0).unwrap();
+    let badges = Arc::new(Mutex::new(Vec::new()));
+    let engine = DesktopEngine::new(
+        store.clone(),
+        Arc::new(StubTransport),
+        Arc::new(FixedClock(now)),
+        Arc::new(RecordingSink {
+            badges: Arc::clone(&badges),
+        }),
+    );
+
+    // Seed 640 newer read jobs (ranks 1..=640) and 4 older unread jobs sorting at ranks 641..=644.
+    for i in 1_i64..=640 {
+        let mut job = ScrapedJob {
+            platform: Platform::Mostaql,
+            external_id: format!("recent-{i}"),
+            title: if i % 20 == 0 {
+                format!("Rust microservice #{i}")
+            } else {
+                format!("General website #{i}")
+            },
+            description: format!("Large description blob for recent job #{i}"),
+            url: format!("https://mostaql.com/project/recent-{i}"),
+            budget_min: Some(100.0),
+            budget_max: Some(300.0),
+            currency: Some("USD".into()),
+            budget_raw: Some("$100 - $300".into()),
+            category: Some("برمجة، تطوير المواقع والتطبيقات".into()),
+            skills: if i % 20 == 0 {
+                vec!["Rust".into()]
+            } else {
+                vec!["HTML".into()]
+            },
+            offers_count: Some(2),
+            offers_count_is_lower_bound: false,
+            project_type: Some(ProjectType::Fixed),
+            renew_every: None,
+            renew_raw: None,
+            duration_raw: None,
+            duration_days: Some(7),
+            project_status: None,
+            client_metrics_json: None,
+            attachments_json: None,
+            last_activity_at: None,
+            agreed_price: None,
+            agreed_duration_days: None,
+            views_count: None,
+            work_started_at: None,
+            completed_at: None,
+            category_id: None,
+            posted_at: Some(now - ChronoDuration::minutes(i)),
+            posted_raw: None,
+            scraped_at: now,
+        };
+        if i == 635 {
+            job.title = "Bookmarked old job past rank 500".into();
+        }
+        let saved = store
+            .insert_incoming_job(
+                &job,
+                JobSource::Server,
+                Some(i),
+                &[],
+                NotificationState::NotMatched,
+            )
+            .unwrap()
+            .unwrap();
+        store.set_job_read(saved.id, true).unwrap();
+        if i == 635 {
+            store.set_job_bookmarked(saved.id, true).unwrap();
+        }
+    }
+
+    let mut deep_unread_ids = Vec::new();
+    let mut deep_rust_unread_ids = Vec::new();
+    for (idx, (ext, title)) in [
+        ("26829", "Rust deep unread Kafiil 26829"),
+        ("26796", "Design deep unread Kafiil 26796"),
+        ("26795", "Rust deep unread Kafiil 26795"),
+        ("26794", "Copywriting deep unread Kafiil 26794"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let job = ScrapedJob {
+            platform: Platform::Kafiil,
+            external_id: ext.into(),
+            title: title.into(),
+            description: format!("Hydrated full description for {ext}"),
+            url: format!("https://kafiil.com/project/{ext}"),
+            budget_min: Some(250.0),
+            budget_max: Some(500.0),
+            currency: Some("USD".into()),
+            budget_raw: Some("$250 - $500".into()),
+            category: Some("برمجة، تطوير المواقع والتطبيقات".into()),
+            skills: if title.contains("Rust") {
+                vec!["Rust".into()]
+            } else {
+                vec!["Design".into()]
+            },
+            offers_count: Some(1),
+            offers_count_is_lower_bound: false,
+            project_type: Some(ProjectType::Fixed),
+            renew_every: None,
+            renew_raw: None,
+            duration_raw: None,
+            duration_days: Some(5),
+            project_status: None,
+            client_metrics_json: None,
+            attachments_json: None,
+            last_activity_at: None,
+            agreed_price: None,
+            agreed_duration_days: None,
+            views_count: None,
+            work_started_at: None,
+            completed_at: None,
+            category_id: None,
+            posted_at: Some(now - ChronoDuration::days(18 + idx as i64)),
+            posted_raw: None,
+            scraped_at: now + ChronoDuration::seconds(idx as i64),
+        };
+        let saved = store
+            .insert_incoming_job(
+                &job,
+                JobSource::Server,
+                Some(700 + idx as i64),
+                &[],
+                NotificationState::Dispatched,
+            )
+            .unwrap()
+            .unwrap();
+        deep_unread_ids.push(saved.id);
+        if title.contains("Rust") {
+            deep_rust_unread_ids.push(saved.id);
+        }
+    }
+
+    let tokio_rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let s = AppState::from_engine(engine, tokio_rt.handle().clone(), true);
+    let mut rt = Runtime::new(
+        s,
+        view,
+        (1280.0, 800.0),
+        Env {
+            system_dark: true,
+            scale: 1.0,
+        },
+    );
+    rt.poll = Some(poll);
+    rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
+
+    // 1. 0 active profiles: page 1 loads only DEFAULT_JOBS_PAGE_SIZE lightweight rows (omitting
+    //    descriptions), while sidebar badge, Bookmarked count, and Inbox/Unread pills all reflect
+    //    the full 644-row archive.
+    assert_eq!(rt.state.jobs.len(), DEFAULT_JOBS_PAGE_SIZE);
+    assert!(rt.state.jobs_has_more);
+    assert!(rt.state.jobs.iter().all(|j| j.job.description.is_empty()));
+    assert!(
+        rt.state
+            .selected_job()
+            .unwrap()
+            .job
+            .description
+            .contains("Large description blob")
+    );
+    assert_eq!(rt.state.unread_inbox_count, 4);
+    assert_eq!(rt.state.inbox_tab_counts(), (644, 4));
+    assert_eq!(rt.state.bookmarked_count(), 1);
+    assert!(text_inside(&rt, "nav-inbox").contains('4'));
+    assert!(text_inside(&rt, "tab-inbox").contains("644"));
+    assert!(text_inside(&rt, "tab-unread").contains('4'));
+
+    // Switching to Unread reloads page 1 from SQLite and immediately surfaces all 4 deep unread rows!
+    tap(&mut rt, "tab-unread");
+    assert_eq!(rt.state.inbox_tab, InboxTab::Unread);
+    assert_eq!(rt.state.unread_inbox_count, 4);
+    assert_eq!(rt.state.inbox_tab_counts(), (644, 4));
+    assert_eq!(
+        rt.state
+            .visible_jobs()
+            .iter()
+            .map(|j| j.id)
+            .collect::<Vec<_>>(),
+        deep_unread_ids
+    );
+    assert_eq!(rt.state.bookmarked_count(), 1);
+    // Detail pane hydrates full description for the first deep unread job!
+    assert_eq!(
+        rt.state.selected_job().unwrap().job.description,
+        "Hydrated full description for 26829"
+    );
+
+    // 2. Create >0 active filter profiles matching only "Rust" (32 read + 2 deep unread = 34 matched).
+    rt.state.open_new_filter();
+    rt.state.draft.name = TextEdit::new("Rust");
+    rt.state.draft.include_keywords = TextEdit::new("rust");
+    rt.state.save_draft_profile();
+    rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
+
+    assert_eq!(rt.state.unread_inbox_count, 2);
+    assert_eq!(rt.state.inbox_tab_counts(), (34, 2));
+    assert_eq!(
+        rt.state
+            .visible_jobs()
+            .iter()
+            .map(|j| j.id)
+            .collect::<Vec<_>>(),
+        deep_rust_unread_ids
+    );
+    assert_eq!(badges.lock().unwrap().last().copied(), Some(2));
+    assert!(text_inside(&rt, "nav-inbox").contains('2'));
+    assert!(text_inside(&rt, "tab-unread").contains('2'));
+    assert!(text_inside(&rt, "tab-inbox").contains("34"));
+
+    // Clicking the first deep unread Rust job marks it read, decrements badge & tab count to 1,
+    // and keeps it pinned in the reading pane until switching tabs.
+    let first_rust_id = deep_rust_unread_ids[0];
+    tap(&mut rt, &format!("job-row-{first_rust_id}"));
+    assert_eq!(rt.state.unread_inbox_count, 1);
+    assert_eq!(rt.state.inbox_tab_counts(), (34, 1));
+    assert!(has_elem(&rt, &format!("job-row-{first_rust_id}")));
+    assert!(text_inside(&rt, "inbox-detail").contains("Hydrated full description for 26829"));
+}
+
+#[test]
+fn issue_148_temporary_view_filters_keep_base_sidebar_badge_independent_of_filtered_tab_counts() {
+    use radar_core::{
+        ApplyDecisionKind, ApplyDecisionRecord, Clock, HealthWarning, NotificationTraySink,
+        ProjectType, ProjectTypeFilter, ScoreTier,
+    };
+    use radar_desktop::DesktopEngine;
+    use radar_desktop::ui::state::{InboxSortOrder, QualityTierFilter};
+    use std::sync::Arc;
+
+    struct FixedClock(chrono::DateTime<Utc>);
+    impl Clock for FixedClock {
+        fn now_utc(&self) -> chrono::DateTime<Utc> {
+            self.0
+        }
+    }
+    struct NoopSink;
+    impl NotificationTraySink for NoopSink {
+        fn notify_job(&self, _job: &ScrapedJob, _names: &[String]) -> Result<(), String> {
+            Ok(())
+        }
+        fn notify_job_summary(&self, _platform: Platform, _count: usize) -> Result<(), String> {
+            Ok(())
+        }
+        fn notify_health_warning(&self, _warning: &HealthWarning) -> Result<(), String> {
+            Ok(())
+        }
+        fn notify_admin_message(
+            &self,
+            _title: &str,
+            _body: &str,
+            _url: Option<&str>,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+        fn notify_test(&self) -> Result<(), String> {
+            Ok(())
+        }
+        fn set_unread_badge(&self, _count: u32) {}
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = radar_storage::DesktopStore::open(dir.path().join("desktop.db")).unwrap();
+    let now = Utc.with_ymd_and_hms(2026, 12, 28, 12, 0, 0).unwrap();
+
+    // Seed 520 Fixed low-score read jobs + 2 deep unread Recurring high-score jobs + 1 deep unread Fixed high-score job.
+    for i in 1_i64..=520 {
+        let mut job = make_live_job(i, Platform::Mostaql, &format!("Fixed read #{i}"), vec![]).job;
+        job.external_id = format!("fx-{i}");
+        job.project_type = Some(ProjectType::Fixed);
+        job.posted_at = Some(now - ChronoDuration::minutes(i));
+        job.scraped_at = now;
+        let saved = store
+            .insert_incoming_job(
+                &job,
+                JobSource::Server,
+                Some(i),
+                &[],
+                NotificationState::NotMatched,
+            )
+            .unwrap()
+            .unwrap();
+        store.set_job_read(saved.id, true).unwrap();
+    }
+
+    let mut deep_fixed_high_id = 0_i64;
+    for (idx, (ext, pt, score, tier, dec)) in [
+        (
+            "deep-rec-1",
+            ProjectType::Recurring,
+            94_u8,
+            ScoreTier::High,
+            ApplyDecisionKind::Apply,
+        ),
+        (
+            "deep-rec-2",
+            ProjectType::Recurring,
+            90_u8,
+            ScoreTier::High,
+            ApplyDecisionKind::Apply,
+        ),
+        (
+            "deep-fix-1",
+            ProjectType::Fixed,
+            98_u8,
+            ScoreTier::High,
+            ApplyDecisionKind::Apply,
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut job = make_live_job(600 + idx as i64, Platform::Kafiil, ext, vec![]).job;
+        job.external_id = ext.into();
+        job.project_type = Some(pt);
+        job.posted_at = Some(now - ChronoDuration::days(20 + idx as i64));
+        job.scraped_at = now;
+        let saved = store
+            .insert_incoming_job(
+                &job,
+                JobSource::Server,
+                Some(600 + idx as i64),
+                &[],
+                NotificationState::Dispatched,
+            )
+            .unwrap()
+            .unwrap();
+        if ext == "deep-fix-1" {
+            deep_fixed_high_id = saved.id;
+        }
+        store
+            .upsert_apply_decision(&ApplyDecisionRecord {
+                id: 0,
+                job_id: saved.id,
+                rules_version: 1,
+                profile_version: 1,
+                stage1_passed: true,
+                gate_failures: Vec::new(),
+                score: Some(score),
+                sub_scores: None,
+                score_tier: Some(tier),
+                decision: dec,
+                rationale: None,
+                top_reasons: Vec::new(),
+                risk_flags: Vec::new(),
+                suggested_bid: None,
+                suggested_days: None,
+                model_name: None,
+                job_content_hash: None,
+                thinking_level: None,
+                llm_refined: false,
+                evaluated_at: now,
+            })
+            .unwrap();
+    }
+
+    let engine = DesktopEngine::new(
+        store,
+        Arc::new(StubTransport),
+        Arc::new(FixedClock(now)),
+        Arc::new(NoopSink),
+    );
+    let tokio_rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let mut state = AppState::from_engine(engine, tokio_rt.handle().clone(), true);
+
+    // Base state: sidebar badge = 3, tab counts = (523, 3).
+    assert_eq!(state.unread_inbox_count, 3);
+    assert_eq!(state.inbox_tab_counts(), (523, 3));
+
+    // Temporary view filter (Recurring): tab counts narrow to (2, 2), while global sidebar badge
+    // stays truthfully bound to the base Inbox scope (3)!
+    state.set_project_type_filter(ProjectTypeFilter::Recurring);
+    assert_eq!(state.unread_inbox_count, 3);
+    assert_eq!(state.inbox_tab_counts(), (2, 2));
+    assert_eq!(state.visible_jobs().len(), 2);
+
+    // Temporary quality filter (Fixed + High): narrows tab counts to (1, 1), base badge stays 3!
+    state.set_project_type_filter(ProjectTypeFilter::Fixed);
+    state.set_inbox_quality_filter(QualityTierFilter::High);
+    assert_eq!(state.unread_inbox_count, 3);
+    assert_eq!(state.inbox_tab_counts(), (1, 1));
+    assert_eq!(
+        state
+            .visible_jobs()
+            .iter()
+            .map(|j| j.id)
+            .collect::<Vec<_>>(),
+        vec![deep_fixed_high_id]
+    );
+
+    // QualityHighFirst sort pulls the highest-scored deep job (score 98, rank 523) to row 0!
+    state.set_inbox_quality_filter(QualityTierFilter::All);
+    state.set_project_type_filter(ProjectTypeFilter::All);
+    state.set_inbox_sort_order(InboxSortOrder::QualityHighFirst);
+    assert_eq!(state.unread_inbox_count, 3);
+    assert_eq!(state.inbox_tab_counts(), (523, 3));
+    assert_eq!(state.visible_jobs()[0].id, deep_fixed_high_id);
+
+    // Clearing view filters restores base parity.
+    state.clear_list_filters_for_current_view();
+    assert_eq!(state.unread_inbox_count, 3);
+    assert_eq!(state.inbox_tab_counts(), (523, 3));
+}
+
+#[test]
+fn issue_148_keyset_pagination_load_more_contiguous_under_live_inserts() {
+    use radar_core::{Clock, HealthWarning, NotificationTraySink};
+    use radar_desktop::DesktopEngine;
+    use std::collections::HashSet;
+    use std::sync::Arc;
+
+    struct FixedClock(chrono::DateTime<Utc>);
+    impl Clock for FixedClock {
+        fn now_utc(&self) -> chrono::DateTime<Utc> {
+            self.0
+        }
+    }
+    struct NoopSink;
+    impl NotificationTraySink for NoopSink {
+        fn notify_job(&self, _job: &ScrapedJob, _names: &[String]) -> Result<(), String> {
+            Ok(())
+        }
+        fn notify_job_summary(&self, _platform: Platform, _count: usize) -> Result<(), String> {
+            Ok(())
+        }
+        fn notify_health_warning(&self, _warning: &HealthWarning) -> Result<(), String> {
+            Ok(())
+        }
+        fn notify_admin_message(
+            &self,
+            _title: &str,
+            _body: &str,
+            _url: Option<&str>,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+        fn notify_test(&self) -> Result<(), String> {
+            Ok(())
+        }
+        fn set_unread_badge(&self, _count: u32) {}
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = radar_storage::DesktopStore::open(dir.path().join("desktop.db")).unwrap();
+    let now = Utc.with_ymd_and_hms(2026, 12, 28, 12, 0, 0).unwrap();
+
+    for i in 1_i64..=230 {
+        let mut job = make_live_job(i, Platform::Mostaql, &format!("Paged job #{i}"), vec![]).job;
+        job.external_id = format!("pg-{i}");
+        job.posted_at = Some(now - ChronoDuration::minutes(i));
+        job.scraped_at = now;
+        store
+            .insert_incoming_job(
+                &job,
+                JobSource::Server,
+                Some(i),
+                &[],
+                NotificationState::NotMatched,
+            )
+            .unwrap()
+            .unwrap();
+    }
+
+    let engine = DesktopEngine::new(
+        store.clone(),
+        Arc::new(StubTransport),
+        Arc::new(FixedClock(now)),
+        Arc::new(NoopSink),
+    );
+    let tokio_rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let mut state = AppState::from_engine(engine, tokio_rt.handle().clone(), true);
+
+    assert_eq!(state.jobs.len(), 100);
+    assert!(state.jobs_has_more);
+
+    // Insert 5 newer jobs between page 1 and page 2 fetches.
+    for i in 1_i64..=5 {
+        let mut job = make_live_job(
+            900 + i,
+            Platform::Mostaql,
+            &format!("Live insert #{i}"),
+            vec![],
+        )
+        .job;
+        job.external_id = format!("live-new-{i}");
+        job.posted_at = Some(now + ChronoDuration::minutes(i));
+        job.scraped_at = now + ChronoDuration::minutes(i);
+        store
+            .insert_incoming_job(
+                &job,
+                JobSource::Server,
+                Some(900 + i),
+                &[],
+                NotificationState::Dispatched,
+            )
+            .unwrap()
+            .unwrap();
+    }
+
+    assert!(state.load_next_jobs_page());
+    assert_eq!(state.jobs.len(), 200);
+    assert!(state.jobs_has_more);
+
+    assert!(state.load_next_jobs_page());
+    assert_eq!(state.jobs.len(), 230);
+    assert!(!state.jobs_has_more);
+    assert!(!state.load_next_jobs_page());
+
+    let ids: Vec<i64> = state.jobs.iter().map(|j| j.id).collect();
+    let unique: HashSet<i64> = ids.iter().copied().collect();
+    assert_eq!(unique.len(), 230, "loaded pages must be duplicate-free");
 }

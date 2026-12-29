@@ -1,7 +1,8 @@
-use chrono::Utc;
+use chrono::{TimeZone, Utc};
 use radar_core::{
     FilterProfile, HealthStatus, JobCategory, JobSource, KeywordMode, MonitoringMode,
-    NotificationState, Platform, PlatformHealth, QuietHoursConfig, ScrapedJob, ThemeMode,
+    NotificationState, Platform, PlatformHealth, ProjectTypeFilter, QuietHoursConfig, ScrapedJob,
+    ThemeMode,
 };
 use radar_storage::{DesktopStore, JobListFilter, ServerStore};
 use tempfile::tempdir;
@@ -2160,4 +2161,920 @@ fn issue_99_catch_up_merges_stage2_details_without_downgrading_ready_or_clobberi
         )
         .unwrap();
     assert_eq!(desk.get_sync_state().unwrap().last_synced_seq_id, 25);
+}
+
+#[test]
+fn issue_148_counts_and_unread_past_rank_500_for_zero_and_active_profiles() {
+    use chrono::Duration as ChronoDuration;
+    use radar_storage::{InboxCounts, InboxTabCounts, JobListQuery, JobRowProjection};
+
+    let dir = tempdir().unwrap();
+    let store = DesktopStore::open(dir.path().join("desktop.db")).unwrap();
+    let base = Utc.with_ymd_and_hms(2026, 12, 28, 12, 0, 0).unwrap();
+
+    // Seed 620 newer read jobs (ranks 1..=620), 4 older unread jobs (ranks 621..=624, mimicking
+    // Kafiil listings scraped recently with older posted_at), and 5 soft-hidden unread jobs.
+    for i in 1_i64..=620 {
+        let mut job = make_job(
+            if i % 2 == 0 {
+                Platform::Mostaql
+            } else {
+                Platform::Kafiil
+            },
+            &format!("read-{i}"),
+            &if i % 10 == 0 {
+                format!("Rust backend service #{i}")
+            } else {
+                format!("General web project #{i}")
+            },
+        );
+        job.description = format!("Full description body for read job #{i}");
+        job.skills = if i % 10 == 0 {
+            vec!["Rust".into(), "SQLite".into()]
+        } else {
+            vec!["HTML".into()]
+        };
+        job.posted_at = Some(base - ChronoDuration::minutes(i));
+        job.scraped_at = base;
+        let saved = store
+            .insert_incoming_job(
+                &job,
+                JobSource::Server,
+                Some(i),
+                &[],
+                NotificationState::NotMatched,
+            )
+            .unwrap()
+            .unwrap();
+        store.set_job_read(saved.id, true).unwrap();
+        if i == 615 || i == 618 {
+            store.set_job_bookmarked(saved.id, true).unwrap();
+        }
+        if i == 619 {
+            store
+                .set_job_note(saved.id, "Old job note past rank 500")
+                .unwrap();
+        }
+    }
+
+    let mut deep_unread_ids = Vec::new();
+    let mut deep_rust_unread_ids = Vec::new();
+    for (idx, (ext, title)) in [
+        ("26829", "Rust CLI deep unread #1"),
+        ("26796", "General design deep unread #2"),
+        ("26795", "Rust daemon deep unread #3"),
+        ("26794", "Translation deep unread #4"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut job = make_job(Platform::Kafiil, ext, title);
+        job.description = format!("Detailed payload for deep unread {ext}");
+        job.skills = if title.contains("Rust") {
+            vec!["Rust".into()]
+        } else {
+            vec!["Design".into()]
+        };
+        job.client_metrics_json = Some(r#"{"client_name":"Test Client"}"#.into());
+        job.attachments_json = Some(r#"[{"name":"spec.pdf"}]"#.into());
+        // Older posted_at forces rank > 620 even though scraped_at is now.
+        job.posted_at = Some(base - ChronoDuration::days(14 + idx as i64));
+        job.scraped_at = base + ChronoDuration::seconds(idx as i64);
+        let saved = store
+            .insert_incoming_job(
+                &job,
+                JobSource::Server,
+                Some(700 + idx as i64),
+                &[],
+                NotificationState::Dispatched,
+            )
+            .unwrap()
+            .unwrap();
+        deep_unread_ids.push(saved.id);
+        if title.contains("Rust") {
+            deep_rust_unread_ids.push(saved.id);
+        }
+    }
+
+    for i in 1_i64..=5 {
+        let mut hidden = make_job(Platform::Mostaql, &format!("hidden-{i}"), "Rust hidden job");
+        hidden.posted_at = Some(base + ChronoDuration::minutes(i));
+        hidden.scraped_at = base + ChronoDuration::minutes(i);
+        let saved = store
+            .insert_incoming_job(
+                &hidden,
+                JobSource::Server,
+                Some(800 + i),
+                &[],
+                NotificationState::NotMatched,
+            )
+            .unwrap()
+            .unwrap();
+        store.set_job_hidden(saved.id, true).unwrap();
+    }
+
+    // 1. With 0 active filter profiles: counts and Unread list match across all 624 visible rows.
+    let counts = store.inbox_counts().unwrap();
+    assert_eq!(
+        counts,
+        InboxCounts {
+            inbox: 624,
+            unread: 4,
+            bookmarked: 2,
+            job_notes: 1,
+        }
+    );
+    assert_eq!(store.unread_inbox_count().unwrap(), 4);
+    assert_eq!(
+        store.count_inbox_tabs(&JobListQuery::default()).unwrap(),
+        InboxTabCounts {
+            inbox: 624,
+            unread: 4,
+        }
+    );
+
+    let unread_q = JobListQuery {
+        filter: JobListFilter::Unread,
+        projection: JobRowProjection::ListSummary,
+        ..JobListQuery::default()
+    };
+    let unread_page = store.list_jobs_page(&unread_q, None, 100).unwrap();
+    assert!(!unread_page.has_more);
+    assert_eq!(
+        unread_page.items.iter().map(|j| j.id).collect::<Vec<_>>(),
+        deep_unread_ids
+    );
+    // ListSummary omits description, skills, client_metrics_json, and attachments_json while
+    // get_job_by_id hydrates the full row cleanly.
+    for row in &unread_page.items {
+        assert!(row.job.description.is_empty());
+        assert!(row.job.skills.is_empty());
+        assert!(row.job.client_metrics_json.is_none());
+        assert!(row.job.attachments_json.is_none());
+    }
+    let hydrated = store.get_job_by_id(deep_unread_ids[0]).unwrap().unwrap();
+    assert_eq!(
+        hydrated.job.description,
+        "Detailed payload for deep unread 26829"
+    );
+    assert_eq!(hydrated.job.skills, vec!["Rust"]);
+    assert!(hydrated.job.client_metrics_json.is_some());
+    assert!(hydrated.job.attachments_json.is_some());
+
+    // Bookmarked & Notes past rank 500 are also directly queryable.
+    let bmk_q = JobListQuery {
+        filter: JobListFilter::Bookmarked,
+        projection: JobRowProjection::ListSummary,
+        ..JobListQuery::default()
+    };
+    assert_eq!(
+        store.list_jobs_page(&bmk_q, None, 100).unwrap().items.len(),
+        2
+    );
+    assert_eq!(store.list_jobs_with_notes().unwrap().len(), 1);
+
+    // 2. With >0 active filter profiles matching only "Rust":
+    //    62 read jobs (i % 10 == 0) + 2 deep unread Rust jobs = 64 matched jobs, 2 unread.
+    store
+        .create_filter_profile(&FilterProfile {
+            name: "Rust only".into(),
+            enabled: true,
+            include_keywords: vec!["rust".into()],
+            include_mode: KeywordMode::Any,
+            ..FilterProfile::default()
+        })
+        .unwrap();
+
+    let matched_counts = store.inbox_counts().unwrap();
+    assert_eq!(
+        matched_counts,
+        InboxCounts {
+            inbox: 64,
+            unread: 2,
+            bookmarked: 2,
+            job_notes: 1,
+        }
+    );
+    assert_eq!(store.unread_inbox_count().unwrap(), 2);
+    assert_eq!(
+        store.count_inbox_tabs(&JobListQuery::default()).unwrap(),
+        InboxTabCounts {
+            inbox: 64,
+            unread: 2,
+        }
+    );
+    let matched_unread_page = store.list_jobs_page(&unread_q, None, 100).unwrap();
+    assert!(!matched_unread_page.has_more);
+    assert_eq!(
+        matched_unread_page
+            .items
+            .iter()
+            .map(|j| j.id)
+            .collect::<Vec<_>>(),
+        deep_rust_unread_ids
+    );
+}
+
+#[test]
+fn issue_148_keyset_pagination_contiguous_duplicate_free_under_concurrent_inserts() {
+    use chrono::Duration as ChronoDuration;
+    use radar_core::{ApplyDecisionKind, ApplyDecisionRecord, ScoreTier};
+    use radar_storage::{JobListQuery, JobRowProjection, JobSortOrder};
+    use std::collections::HashSet;
+
+    let dir = tempdir().unwrap();
+    let store = DesktopStore::open(dir.path().join("desktop.db")).unwrap();
+    let base = Utc.with_ymd_and_hms(2026, 12, 28, 12, 0, 0).unwrap();
+
+    // Seed 130 jobs with deliberate timestamp ties (groups of 4 sharing identical sort_ts).
+    let mut initial_ids = Vec::new();
+    for i in 1_i64..=130 {
+        let mut job = make_job(
+            Platform::Mostaql,
+            &format!("page-{i}"),
+            &format!("Job #{i}"),
+        );
+        let group_min = (i - 1) / 4;
+        let ts = base - ChronoDuration::minutes(group_min);
+        job.posted_at = if i % 5 == 0 { None } else { Some(ts) };
+        job.scraped_at = ts;
+        let saved = store
+            .insert_incoming_job(
+                &job,
+                JobSource::Server,
+                Some(i),
+                &[],
+                NotificationState::NotMatched,
+            )
+            .unwrap()
+            .unwrap();
+        initial_ids.push(saved.id);
+    }
+
+    // Snapshot the exact full ordering of the initial 130 rows.
+    let expected_initial: Vec<i64> = store
+        .list_jobs(JobListFilter::Inbox, None, 200)
+        .unwrap()
+        .into_iter()
+        .map(|j| j.id)
+        .collect();
+    assert_eq!(expected_initial.len(), 130);
+
+    let q = JobListQuery {
+        filter: JobListFilter::Inbox,
+        projection: JobRowProjection::ListSummary,
+        ..JobListQuery::default()
+    };
+
+    // Fetch page 1 (50 rows).
+    let p1 = store.list_jobs_page(&q, None, 50).unwrap();
+    assert_eq!(p1.items.len(), 50);
+    assert!(p1.has_more);
+    let cursor1 = p1.next_cursor.clone().unwrap();
+
+    // Concurrently insert 12 brand-new jobs at the TOP of the sort order BEFORE fetching page 2.
+    let mut top_inserted = HashSet::new();
+    for i in 1_i64..=12 {
+        let mut job = make_job(
+            Platform::Mostaql,
+            &format!("concurrent-new-{i}"),
+            &format!("Concurrent New #{i}"),
+        );
+        job.posted_at = Some(base + ChronoDuration::minutes(i));
+        job.scraped_at = base + ChronoDuration::minutes(i);
+        let saved = store
+            .insert_incoming_job(
+                &job,
+                JobSource::Server,
+                Some(500 + i),
+                &[],
+                NotificationState::Dispatched,
+            )
+            .unwrap()
+            .unwrap();
+        top_inserted.insert(saved.id);
+    }
+
+    // Fetch pages 2 and 3 via keyset cursor.
+    let p2 = store.list_jobs_page(&q, Some(&cursor1), 50).unwrap();
+    assert_eq!(p2.items.len(), 50);
+    assert!(p2.has_more);
+    let cursor2 = p2.next_cursor.clone().unwrap();
+
+    let p3 = store.list_jobs_page(&q, Some(&cursor2), 50).unwrap();
+    assert_eq!(p3.items.len(), 30);
+    assert!(!p3.has_more);
+    assert!(p3.next_cursor.is_none());
+
+    let walked: Vec<i64> = p1
+        .items
+        .iter()
+        .chain(p2.items.iter())
+        .chain(p3.items.iter())
+        .map(|j| j.id)
+        .collect();
+    let unique: HashSet<i64> = walked.iter().copied().collect();
+    assert_eq!(walked.len(), 130);
+    assert_eq!(
+        unique.len(),
+        130,
+        "keyset pagination must never duplicate rows"
+    );
+    assert!(
+        walked.iter().all(|id| !top_inserted.contains(id)),
+        "newer top inserts must not bleed into older keyset pages"
+    );
+    assert_eq!(
+        walked, expected_initial,
+        "keyset pages must stay 100% contiguous with zero skips or duplicates"
+    );
+
+    // Also verify QualityHighFirst and QualityLowFirst keyset pagination stay exact & duplicate-free.
+    for (idx, &jid) in initial_ids.iter().take(30).enumerate() {
+        let (score, tier, decision) = match idx % 3 {
+            0 => (90_u8, ScoreTier::High, ApplyDecisionKind::Apply),
+            1 => (72_u8, ScoreTier::Mid, ApplyDecisionKind::Review),
+            _ => (35_u8, ScoreTier::Low, ApplyDecisionKind::Skip),
+        };
+        store
+            .upsert_apply_decision(&ApplyDecisionRecord {
+                id: 0,
+                job_id: jid,
+                rules_version: 1,
+                profile_version: 1,
+                stage1_passed: true,
+                gate_failures: Vec::new(),
+                score: Some(score),
+                sub_scores: None,
+                score_tier: Some(tier),
+                decision,
+                rationale: None,
+                top_reasons: Vec::new(),
+                risk_flags: Vec::new(),
+                suggested_bid: None,
+                suggested_days: None,
+                model_name: None,
+                job_content_hash: None,
+                thinking_level: None,
+                llm_refined: false,
+                evaluated_at: base,
+            })
+            .unwrap();
+    }
+
+    for sort_order in [
+        JobSortOrder::QualityHighFirst,
+        JobSortOrder::QualityLowFirst,
+    ] {
+        let sq = JobListQuery {
+            filter: JobListFilter::Inbox,
+            sort_order,
+            projection: JobRowProjection::ListSummary,
+            ..JobListQuery::default()
+        };
+        let full = store.list_jobs_page(&sq, None, 200).unwrap();
+        let full_ids: Vec<i64> = full.items.iter().map(|j| j.id).collect();
+        let mut paged_ids = Vec::new();
+        let mut cur = None;
+        loop {
+            let page = store.list_jobs_page(&sq, cur.as_ref(), 23).unwrap();
+            paged_ids.extend(page.items.iter().map(|j| j.id));
+            if !page.has_more {
+                break;
+            }
+            cur = page.next_cursor;
+        }
+        assert_eq!(
+            paged_ids, full_ids,
+            "quality keyset pagination ({sort_order:?}) must be contiguous and duplicate-free"
+        );
+    }
+}
+
+#[test]
+fn issue_148_explain_query_plan_covering_counts_and_no_temp_btree_lists() {
+    use chrono::Duration as ChronoDuration;
+    use radar_core::ProjectType;
+    use radar_storage::{JobListQuery, JobPageCursor, JobQualityFilter, JobRowProjection};
+
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("desktop.db");
+    let store = DesktopStore::open(&db_path).unwrap();
+    let base = Utc.with_ymd_and_hms(2026, 12, 28, 12, 0, 0).unwrap();
+
+    for i in 1_i64..=650 {
+        let mut job = make_job(
+            if i % 2 == 0 {
+                Platform::Mostaql
+            } else {
+                Platform::Kafiil
+            },
+            &format!("eqp-{i}"),
+            &if i % 4 == 0 {
+                format!("Rust job #{i}")
+            } else {
+                format!("General job #{i}")
+            },
+        );
+        job.project_type = Some(if i % 3 == 0 {
+            ProjectType::Recurring
+        } else {
+            ProjectType::Fixed
+        });
+        job.posted_at = Some(base - ChronoDuration::minutes(i));
+        job.scraped_at = base;
+        let saved = store
+            .insert_incoming_job(
+                &job,
+                JobSource::Server,
+                Some(i),
+                &[],
+                NotificationState::NotMatched,
+            )
+            .unwrap()
+            .unwrap();
+        if i <= 640 {
+            store.set_job_read(saved.id, true).unwrap();
+        }
+        if i % 50 == 0 {
+            store.set_job_bookmarked(saved.id, true).unwrap();
+        }
+    }
+
+    // Reopen so `PRAGMA optimize=0x10002;` refreshes sqlite_stat1 on the populated 650-row table.
+    drop(store);
+    let store = DesktopStore::open(&db_path).unwrap();
+
+    let assert_no_temp_btree = |label: &str, plan: &[String]| {
+        assert!(!plan.is_empty(), "{label}: empty query plan");
+        assert!(
+            !plan.iter().any(|line| line
+                .to_ascii_uppercase()
+                .contains("USE TEMP B-TREE FOR ORDER BY")),
+            "{label}: unexpected temp B-tree sort in plan: {plan:?}"
+        );
+    };
+
+    let sample_cursor = JobPageCursor::Newest {
+        sort_ts: "2026-12-28T10:00:00Z".to_string(),
+        id: 500,
+    };
+
+    // 1. 0 active filter profiles
+    let count_plan_0 = store.explain_inbox_counts_plan().unwrap();
+    assert!(
+        count_plan_0
+            .iter()
+            .any(|l| l.contains("USING COVERING INDEX idx_jobs_visible_counts")),
+        "expected covering index for 0-profile counts, got: {count_plan_0:?}"
+    );
+
+    for (label, query, cursor, expected_idx) in [
+        (
+            "inbox p1 (0 profiles)",
+            JobListQuery {
+                filter: JobListFilter::Inbox,
+                projection: JobRowProjection::ListSummary,
+                ..JobListQuery::default()
+            },
+            None,
+            "idx_jobs_visible_sort",
+        ),
+        (
+            "inbox p2 keyset (0 profiles)",
+            JobListQuery {
+                filter: JobListFilter::Inbox,
+                projection: JobRowProjection::ListSummary,
+                ..JobListQuery::default()
+            },
+            Some(&sample_cursor),
+            "idx_jobs_visible_sort",
+        ),
+        (
+            "unread p1 (0 profiles)",
+            JobListQuery {
+                filter: JobListFilter::Unread,
+                projection: JobRowProjection::ListSummary,
+                ..JobListQuery::default()
+            },
+            None,
+            "idx_jobs_visible_unread_sort",
+        ),
+        (
+            "unread p2 keyset (0 profiles)",
+            JobListQuery {
+                filter: JobListFilter::Unread,
+                projection: JobRowProjection::ListSummary,
+                ..JobListQuery::default()
+            },
+            Some(&sample_cursor),
+            "idx_jobs_visible_unread_sort",
+        ),
+        (
+            "bookmarked p1",
+            JobListQuery {
+                filter: JobListFilter::Bookmarked,
+                projection: JobRowProjection::ListSummary,
+                ..JobListQuery::default()
+            },
+            None,
+            "idx_jobs_visible_bookmarked_sort",
+        ),
+        (
+            "inbox filtered by project_type + quality + platform",
+            JobListQuery {
+                filter: JobListFilter::Inbox,
+                platforms: vec![Platform::Mostaql],
+                project_type: ProjectTypeFilter::Fixed,
+                quality_tier: JobQualityFilter::High,
+                projection: JobRowProjection::ListSummary,
+                ..JobListQuery::default()
+            },
+            Some(&sample_cursor),
+            "idx_jobs_visible_sort",
+        ),
+    ] {
+        let plan = store
+            .explain_list_jobs_page_plan(&query, cursor, 100)
+            .unwrap();
+        assert_no_temp_btree(label, &plan);
+        assert!(
+            plan.iter().any(|l| l.contains(expected_idx)),
+            "{label}: expected index {expected_idx} in plan: {plan:?}"
+        );
+        if cursor.is_some() {
+            assert!(
+                plan.iter()
+                    .any(|l| l.contains("SEARCH") && l.contains("sort_ts<?")),
+                "{label}: expected keyset B-tree SEARCH on sort_ts in plan: {plan:?}"
+            );
+        }
+    }
+
+    // 2. >0 active filter profiles
+    let prof = store
+        .create_filter_profile(&FilterProfile {
+            name: "Rust".into(),
+            enabled: true,
+            include_keywords: vec!["rust".into()],
+            include_mode: KeywordMode::Any,
+            ..FilterProfile::default()
+        })
+        .unwrap();
+
+    let count_plan_1 = store.explain_inbox_counts_plan().unwrap();
+    assert!(
+        count_plan_1
+            .iter()
+            .any(|l| l.contains("USING COVERING INDEX idx_jobs_visible_counts")),
+        "expected covering index for >0-profile counts, got: {count_plan_1:?}"
+    );
+
+    for (label, query, cursor, expected_idx) in [
+        (
+            "inbox p2 keyset (>0 profiles)",
+            JobListQuery {
+                filter: JobListFilter::Inbox,
+                projection: JobRowProjection::ListSummary,
+                ..JobListQuery::default()
+            },
+            Some(&sample_cursor),
+            "idx_jobs_visible_matched_sort",
+        ),
+        (
+            "unread p2 keyset (>0 profiles)",
+            JobListQuery {
+                filter: JobListFilter::Unread,
+                projection: JobRowProjection::ListSummary,
+                ..JobListQuery::default()
+            },
+            Some(&sample_cursor),
+            "idx_jobs_visible_matched_unread_sort",
+        ),
+        (
+            "inbox filtered by specific profile_id (>0 profiles)",
+            JobListQuery {
+                filter: JobListFilter::Inbox,
+                profile_id: Some(prof.id),
+                projection: JobRowProjection::ListSummary,
+                ..JobListQuery::default()
+            },
+            Some(&sample_cursor),
+            "idx_jobs_visible_matched_sort",
+        ),
+    ] {
+        let plan = store
+            .explain_list_jobs_page_plan(&query, cursor, 100)
+            .unwrap();
+        assert_no_temp_btree(label, &plan);
+        assert!(
+            plan.iter().any(|l| l.contains(expected_idx)),
+            "{label}: expected index {expected_idx} in plan: {plan:?}"
+        );
+    }
+}
+
+#[test]
+fn issue_148_v37_to_v38_migration_adds_virtual_columns_drops_legacy_indexes_and_runs_optimize() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("legacy_v37.db");
+
+    // Seed a database and roll back schema markers to simulate a real v37 database with legacy indexes.
+    {
+        let store = DesktopStore::open(&db_path).unwrap();
+        let job = make_job(Platform::Kafiil, "legacy-1", "Legacy Kafiil listing");
+        let saved = store
+            .insert_incoming_job(
+                &job,
+                JobSource::Server,
+                Some(1),
+                &[],
+                NotificationState::NotMatched,
+            )
+            .unwrap()
+            .unwrap();
+        store.set_job_note(saved.id, "Keep this note").unwrap();
+        store.checkpoint_and_close().unwrap();
+    }
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "DROP INDEX IF EXISTS idx_jobs_visible_counts;
+             DROP INDEX IF EXISTS idx_jobs_visible_sort;
+             DROP INDEX IF EXISTS idx_jobs_visible_matched_sort;
+             DROP INDEX IF EXISTS idx_jobs_visible_unread_sort;
+             DROP INDEX IF EXISTS idx_jobs_visible_matched_unread_sort;
+             DROP INDEX IF EXISTS idx_jobs_visible_bookmarked_sort;
+             DROP INDEX IF EXISTS idx_jobs_visible_notes_sort;
+             ALTER TABLE jobs DROP COLUMN sort_ts;
+             ALTER TABLE jobs DROP COLUMN has_note;
+             CREATE INDEX idx_desktop_jobs_flags_id ON jobs(is_hidden, is_matched, is_read, is_bookmarked, is_applied, id DESC);
+             CREATE INDEX idx_jobs_visible_posted ON jobs(is_hidden, COALESCE(posted_at, scraped_at) DESC, id DESC);
+             DELETE FROM sqlite_stat1;
+             PRAGMA user_version = 37;",
+        )
+        .unwrap();
+    }
+
+    // Reopen through DesktopStore::open -> runs v37 -> v38 migration + PRAGMA optimize=0x10002.
+    let migrated = DesktopStore::open(&db_path).unwrap();
+    assert_eq!(migrated.inbox_counts().unwrap().inbox, 1);
+    assert_eq!(migrated.inbox_counts().unwrap().job_notes, 1);
+    migrated.checkpoint_and_close().unwrap();
+
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    let ver: i64 = conn
+        .query_row("PRAGMA user_version;", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(ver, radar_storage::CURRENT_DESKTOP_SCHEMA_VERSION);
+
+    let xcols: Vec<String> = conn
+        .prepare("PRAGMA table_xinfo(jobs)")
+        .unwrap()
+        .query_map([], |r| r.get(1))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert!(xcols.iter().any(|c| c == "sort_ts"));
+    assert!(xcols.iter().any(|c| c == "has_note"));
+
+    let idxs: Vec<String> = conn
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'jobs'")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    for dropped in [
+        "idx_desktop_jobs_triage",
+        "idx_desktop_jobs_flags_id",
+        "idx_jobs_visible_posted",
+    ] {
+        assert!(
+            !idxs.iter().any(|n| n == dropped),
+            "legacy index {dropped} should be dropped"
+        );
+    }
+    for created in [
+        "idx_jobs_visible_counts",
+        "idx_jobs_visible_sort",
+        "idx_jobs_visible_matched_sort",
+        "idx_jobs_visible_unread_sort",
+        "idx_jobs_visible_matched_unread_sort",
+        "idx_jobs_visible_bookmarked_sort",
+        "idx_jobs_visible_notes_sort",
+    ] {
+        assert!(
+            idxs.iter().any(|n| n == created),
+            "missing expected index {created}"
+        );
+    }
+
+    let stat_rows: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_stat1 WHERE tbl = 'jobs'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(
+        stat_rows > 0,
+        "PRAGMA optimize should populate sqlite_stat1 for jobs"
+    );
+}
+
+#[test]
+fn issue_148_sql_pushed_filters_and_filtered_tab_counts() {
+    use radar_core::{ApplyDecisionKind, ApplyDecisionRecord, ProjectType, ScoreTier};
+    use radar_storage::{InboxTabCounts, JobListQuery, JobQualityFilter, JobRowProjection};
+
+    let dir = tempdir().unwrap();
+    let store = DesktopStore::open(dir.path().join("desktop.db")).unwrap();
+    let base = Utc.with_ymd_and_hms(2026, 12, 28, 12, 0, 0).unwrap();
+
+    // Create 12 filter profiles so profile_id=1 vs profile_id=12 tests exact json_each matching.
+    let mut p_ids = Vec::new();
+    for idx in 1..=12 {
+        let p = store
+            .create_filter_profile(&FilterProfile {
+                name: format!("P{idx}"),
+                enabled: true,
+                include_keywords: vec![format!("tok{idx}unique")],
+                include_mode: KeywordMode::Any,
+                ..FilterProfile::default()
+            })
+            .unwrap();
+        p_ids.push(p.id);
+    }
+
+    let mut j1 = make_job(Platform::Mostaql, "f1", "tok1unique fixed high unread");
+    j1.project_type = Some(ProjectType::Fixed);
+    j1.posted_at = Some(base);
+    let d1 = store
+        .insert_incoming_job(
+            &j1,
+            JobSource::Server,
+            Some(1),
+            &[p_ids[0]],
+            NotificationState::NotMatched,
+        )
+        .unwrap()
+        .unwrap();
+
+    let mut j2 = make_job(Platform::Kafiil, "f2", "tok12unique recurring mid read");
+    j2.project_type = Some(ProjectType::Recurring);
+    j2.posted_at = Some(base);
+    let d2 = store
+        .insert_incoming_job(
+            &j2,
+            JobSource::Server,
+            Some(2),
+            &[p_ids[11]],
+            NotificationState::NotMatched,
+        )
+        .unwrap()
+        .unwrap();
+    store.set_job_read(d2.id, true).unwrap();
+
+    let mut j3 = make_job(Platform::Mostaql, "f3", "tok1unique fixed low unread");
+    j3.project_type = Some(ProjectType::Fixed);
+    j3.posted_at = Some(base);
+    let d3 = store
+        .insert_incoming_job(
+            &j3,
+            JobSource::Server,
+            Some(3),
+            &[p_ids[0]],
+            NotificationState::NotMatched,
+        )
+        .unwrap()
+        .unwrap();
+    store.set_job_note(d3.id, "Has private note").unwrap();
+
+    for (jid, score, tier, dec) in [
+        (
+            d1.id,
+            92_u8,
+            Some(ScoreTier::High),
+            ApplyDecisionKind::Apply,
+        ),
+        (d2.id, 70_u8, None, ApplyDecisionKind::Review), // tests score-threshold fallback
+        (d3.id, 30_u8, Some(ScoreTier::Low), ApplyDecisionKind::Skip),
+    ] {
+        store
+            .upsert_apply_decision(&ApplyDecisionRecord {
+                id: 0,
+                job_id: jid,
+                rules_version: 1,
+                profile_version: 1,
+                stage1_passed: true,
+                gate_failures: Vec::new(),
+                score: Some(score),
+                sub_scores: None,
+                score_tier: tier,
+                decision: dec,
+                rationale: None,
+                top_reasons: Vec::new(),
+                risk_flags: Vec::new(),
+                suggested_bid: None,
+                suggested_days: None,
+                model_name: None,
+                job_content_hash: None,
+                thinking_level: None,
+                llm_refined: false,
+                evaluated_at: base,
+            })
+            .unwrap();
+    }
+
+    // Base counts: all 3 matched, 2 unread (d1, d3).
+    assert_eq!(store.inbox_counts().unwrap().inbox, 3);
+    assert_eq!(store.inbox_counts().unwrap().unread, 2);
+
+    // Profile 1 must NOT match profile 12 (`json_each` exact integer match).
+    let p1_q = JobListQuery {
+        filter: JobListFilter::Inbox,
+        profile_id: Some(p_ids[0]),
+        projection: JobRowProjection::ListSummary,
+        ..JobListQuery::default()
+    };
+    assert_eq!(
+        store.list_jobs_page(&p1_q, None, 50).unwrap().items.len(),
+        2
+    );
+    assert_eq!(
+        store.count_inbox_tabs(&p1_q).unwrap(),
+        InboxTabCounts {
+            inbox: 2,
+            unread: 2
+        }
+    );
+
+    // Fixed + High -> only d1; Recurring + Mid -> only d2 (read -> unread=0); has_note_only -> only d3.
+    let fixed_high_q = JobListQuery {
+        filter: JobListFilter::Inbox,
+        project_type: ProjectTypeFilter::Fixed,
+        quality_tier: JobQualityFilter::High,
+        projection: JobRowProjection::ListSummary,
+        ..JobListQuery::default()
+    };
+    assert_eq!(
+        store
+            .list_jobs_page(&fixed_high_q, None, 50)
+            .unwrap()
+            .items
+            .iter()
+            .map(|j| j.id)
+            .collect::<Vec<_>>(),
+        vec![d1.id]
+    );
+    assert_eq!(
+        store.count_inbox_tabs(&fixed_high_q).unwrap(),
+        InboxTabCounts {
+            inbox: 1,
+            unread: 1
+        }
+    );
+
+    let recurring_mid_q = JobListQuery {
+        filter: JobListFilter::Inbox,
+        project_type: ProjectTypeFilter::Recurring,
+        quality_tier: JobQualityFilter::Mid,
+        projection: JobRowProjection::ListSummary,
+        ..JobListQuery::default()
+    };
+    assert_eq!(
+        store
+            .list_jobs_page(&recurring_mid_q, None, 50)
+            .unwrap()
+            .items
+            .iter()
+            .map(|j| j.id)
+            .collect::<Vec<_>>(),
+        vec![d2.id]
+    );
+    assert_eq!(
+        store.count_inbox_tabs(&recurring_mid_q).unwrap(),
+        InboxTabCounts {
+            inbox: 1,
+            unread: 0
+        }
+    );
+
+    let note_q = JobListQuery {
+        filter: JobListFilter::Inbox,
+        has_note_only: true,
+        projection: JobRowProjection::ListSummary,
+        ..JobListQuery::default()
+    };
+    assert_eq!(
+        store
+            .list_jobs_page(&note_q, None, 50)
+            .unwrap()
+            .items
+            .iter()
+            .map(|j| j.id)
+            .collect::<Vec<_>>(),
+        vec![d3.id]
+    );
 }
