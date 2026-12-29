@@ -23,6 +23,11 @@ use url::Url;
 pub trait PlatformParser: Send + Sync {
     fn platform(&self) -> Platform;
     fn listing_url(&self) -> &'static str;
+    /// Returns the paginated listing URL for `page` (`1`-indexed) when the platform supports
+    /// bounded paginated catch-up (#80). Returns `None` otherwise.
+    fn paginated_listing_url(&self, _page: u32) -> Option<String> {
+        None
+    }
     fn parse_listing(&self, html: &str) -> Vec<ListingStub>;
     fn parse_detail(&self, html: &str) -> JobDetailData;
 }

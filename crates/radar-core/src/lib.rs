@@ -76,9 +76,10 @@ pub use schedule::{
 };
 pub use scoring::*;
 pub use scraper_engine::{
-    CoverageCheckConfig, DEFAULT_COVERAGE_GAP_MIN_SECS, DetailRefreshOutcome,
-    MIN_ZERO_OVERLAP_LISTINGS, PollCycleResult, ScraperEngine, ScraperStore,
-    apply_detail_block_to_health, coverage_gap_threshold_secs,
+    CoverageCheckConfig, DEFAULT_CATCHUP_INTER_PAGE_DELAY, DEFAULT_CATCHUP_MAX_DETAIL_FETCHES,
+    DEFAULT_CATCHUP_MAX_PAGES, DEFAULT_COVERAGE_GAP_MIN_SECS, DetailRefreshOutcome,
+    MIN_ZERO_OVERLAP_LISTINGS, PaginatedCatchUpConfig, PollCycleResult, ScraperEngine,
+    ScraperStore, apply_detail_block_to_health, coverage_gap_threshold_secs,
     coverage_gap_threshold_secs_with_min,
 };
 pub use seams::*;

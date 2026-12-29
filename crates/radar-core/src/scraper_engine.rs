@@ -11,14 +11,41 @@ use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 /// Minimum outage gap threshold in seconds (5 minutes) per issue #27.
 pub const DEFAULT_COVERAGE_GAP_MIN_SECS: u64 = 300;
 /// Minimum non-pinned listing count required in both consecutive polls before firing `ZeroOverlap`.
 pub const MIN_ZERO_OVERLAP_LISTINGS: usize = 10;
+/// Default maximum listing pages inspected during bounded paginated catch-up (#80).
+pub const DEFAULT_CATCHUP_MAX_PAGES: usize = 3;
+/// Default polite delay inserted between consecutive paginated catch-up page requests (#80).
+pub const DEFAULT_CATCHUP_INTER_PAGE_DELAY: Duration = Duration::from_secs(2);
+/// Default maximum Stage 2 detail HTTP requests issued during a catch-up poll (#80).
+pub const DEFAULT_CATCHUP_MAX_DETAIL_FETCHES: usize = 15;
 /// Cap on persisted listing IDs used for zero-overlap detection.
 const MAX_LISTING_IDS_BASELINE: usize = 200;
+
+/// Configuration for bounded paginated listing catch-up (enabled for Kafiil, #80).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PaginatedCatchUpConfig {
+    /// Maximum pages fetched including page 1 (clamped to at least 1).
+    pub max_pages: usize,
+    /// Delay inserted between page `N` and page `N + 1` during catch-up (`Duration::ZERO` in tests).
+    pub inter_page_delay: Duration,
+    /// Maximum Stage 2 detail HTTP requests attempted during a catch-up poll.
+    pub max_detail_fetches: usize,
+}
+
+impl Default for PaginatedCatchUpConfig {
+    fn default() -> Self {
+        Self {
+            max_pages: DEFAULT_CATCHUP_MAX_PAGES,
+            inter_page_delay: DEFAULT_CATCHUP_INTER_PAGE_DELAY,
+            max_detail_fetches: DEFAULT_CATCHUP_MAX_DETAIL_FETCHES,
+        }
+    }
+}
 
 /// Computes the outage-gap threshold: `max(min_outage_secs, 3 * configured_poll_interval)`.
 pub fn coverage_gap_threshold_secs_with_min(
@@ -157,6 +184,32 @@ fn collect_non_pinned_ids(stubs: &[crate::model::ListingStub]) -> Vec<String> {
     ids
 }
 
+fn exceeds_catchup_window(
+    prev_success_at: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+    cfg: CoverageCheckConfig,
+) -> bool {
+    let Some(prev) = prev_success_at else {
+        return false;
+    };
+    let Ok(raw_gap_secs) = u64::try_from(now.signed_duration_since(prev).num_seconds()) else {
+        return false;
+    };
+    let threshold_secs = coverage_gap_threshold_secs_with_min(
+        cfg.configured_poll_interval,
+        cfg.outage_threshold_min_secs,
+    );
+    raw_gap_secs > threshold_secs
+}
+
+fn page_has_zero_overlap(prev_ids: &[String], current_ids: &[String], min_listings: usize) -> bool {
+    if prev_ids.len() < min_listings || current_ids.len() < min_listings {
+        return false;
+    }
+    let prev_set: HashSet<&str> = prev_ids.iter().map(String::as_str).collect();
+    !current_ids.iter().any(|id| prev_set.contains(id.as_str()))
+}
+
 fn evaluate_zero_overlap(
     health: &mut PlatformHealth,
     prev_status: HealthStatus,
@@ -169,13 +222,9 @@ fn evaluate_zero_overlap(
     if matches!(prev_status, HealthStatus::Idle | HealthStatus::Disabled) {
         return None;
     }
-    let prev_ids = &health.last_listing_ids;
-    if already_raised_outage || prev_ids.len() < min_listings || current_ids.len() < min_listings {
-        return None;
-    }
-    let prev_set: HashSet<&str> = prev_ids.iter().map(String::as_str).collect();
-    let has_overlap = current_ids.iter().any(|id| prev_set.contains(id.as_str()));
-    if has_overlap {
+    if already_raised_outage
+        || !page_has_zero_overlap(&health.last_listing_ids, current_ids, min_listings)
+    {
         return None;
     }
     let gap_secs = prev_success_at
@@ -306,6 +355,8 @@ pub struct PollCycleResult {
     pub health: PlatformHealth,
     pub warning: Option<HealthWarning>,
     pub coverage_warning: Option<CoverageWarning>,
+    pub pages_fetched: usize,
+    pub detail_fetches_deferred: usize,
 }
 
 /// Shared two-stage HTTP-only scraper engine using injected `HttpTransport` and `Clock` seams.
@@ -314,6 +365,7 @@ pub struct ScraperEngine {
     transport: Arc<dyn HttpTransport>,
     clock: Arc<dyn Clock>,
     from_local_fallback: bool,
+    catchup_cfg: PaginatedCatchUpConfig,
 }
 
 impl ScraperEngine {
@@ -322,6 +374,7 @@ impl ScraperEngine {
             transport,
             clock,
             from_local_fallback: false,
+            catchup_cfg: PaginatedCatchUpConfig::default(),
         }
     }
 
@@ -330,7 +383,13 @@ impl ScraperEngine {
             transport,
             clock,
             from_local_fallback: true,
+            catchup_cfg: PaginatedCatchUpConfig::default(),
         }
+    }
+
+    pub fn with_catchup_config(mut self, catchup_cfg: PaginatedCatchUpConfig) -> Self {
+        self.catchup_cfg = catchup_cfg;
+        self
     }
 
     /// Runs a single Stage 2 detail fetch with explicit `moli` priority tier.
@@ -531,6 +590,8 @@ impl ScraperEngine {
                 health,
                 warning: None,
                 coverage_warning: None,
+                pages_fetched: 0,
+                detail_fetches_deferred: 0,
             };
         }
 
@@ -544,6 +605,8 @@ impl ScraperEngine {
                 health,
                 warning: None,
                 coverage_warning: None,
+                pages_fetched: 0,
+                detail_fetches_deferred: 0,
             };
         }
 
@@ -558,6 +621,8 @@ impl ScraperEngine {
                 health,
                 warning: None,
                 coverage_warning: None,
+                pages_fetched: 0,
+                detail_fetches_deferred: 0,
             };
         }
 
@@ -574,6 +639,8 @@ impl ScraperEngine {
                 health,
                 warning: None,
                 coverage_warning: None,
+                pages_fetched: 0,
+                detail_fetches_deferred: 0,
             };
         }
 
@@ -598,6 +665,8 @@ impl ScraperEngine {
                     health,
                     warning: None,
                     coverage_warning: None,
+                    pages_fetched: 0,
+                    detail_fetches_deferred: 0,
                 };
             }
         };
@@ -627,6 +696,8 @@ impl ScraperEngine {
                 health,
                 warning: None,
                 coverage_warning,
+                pages_fetched: 1,
+                detail_fetches_deferred: 0,
             };
         }
 
@@ -650,6 +721,8 @@ impl ScraperEngine {
                 health,
                 warning,
                 coverage_warning: None,
+                pages_fetched: 1,
+                detail_fetches_deferred: 0,
             };
         }
 
@@ -665,24 +738,27 @@ impl ScraperEngine {
                 health,
                 warning: None,
                 coverage_warning: None,
+                pages_fetched: 1,
+                detail_fetches_deferred: 0,
             };
         }
 
-        if let Some(etag) = resp.etag() {
-            health.last_etag = Some(etag);
-        }
-        if let Some(lm) = resp.last_modified() {
-            health.last_modified = Some(lm);
-        }
+        let page1_etag = resp.etag();
+        let page1_lm = resp.last_modified();
 
         // Parse Stage 1 synchronously; raw HTML is dropped immediately afterward.
-        let stubs = parser.parse_listing(&resp.body);
+        let page1_stubs = parser.parse_listing(&resp.body);
         drop(resp);
 
-        health.consecutive_http_failures = 0;
-        health.backoff_until = None;
-
-        if stubs.is_empty() {
+        if page1_stubs.is_empty() {
+            if let Some(etag) = page1_etag {
+                health.last_etag = Some(etag);
+            }
+            if let Some(lm) = page1_lm {
+                health.last_modified = Some(lm);
+            }
+            health.consecutive_http_failures = 0;
+            health.backoff_until = None;
             health.consecutive_zero_parses = health.consecutive_zero_parses.saturating_add(1);
             health.last_error = Some("parsed 0 listings from HTTP 200 response".to_string());
             health.status = if health.consecutive_zero_parses >= 3 {
@@ -715,10 +791,156 @@ impl ScraperEngine {
                 health,
                 warning,
                 coverage_warning: None,
+                pages_fetched: 1,
+                detail_fetches_deferred: 0,
             };
         }
 
-        let current_ids = collect_non_pinned_ids(&stubs);
+        let current_ids = collect_non_pinned_ids(&page1_stubs);
+        // Compute catch-up trigger independently of suppressed `CoverageWarning` alerts
+        // (startup, resume, system sleep span subtraction, or `Idle` / `Disabled` transitions).
+        let supports_pagination = parser.paginated_listing_url(2).is_some();
+        let raw_gap_triggered = exceeds_catchup_window(prev_success_at, now, coverage_cfg);
+        let zero_overlap_triggered = page_has_zero_overlap(
+            &health.last_listing_ids,
+            &current_ids,
+            coverage_cfg.min_zero_overlap_listings,
+        );
+        let catchup_triggered =
+            supports_pagination && (raw_gap_triggered || zero_overlap_triggered);
+
+        let mut pages_fetched = 1usize;
+        let mut seen_stub_ids = HashSet::new();
+        let mut unseen_stubs = Vec::new();
+        let mut page1_has_known = false;
+        for stub in page1_stubs {
+            if store.has_job(platform, &stub.external_id) {
+                if !stub.is_pinned {
+                    page1_has_known = true;
+                }
+                continue;
+            }
+            if seen_stub_ids.insert(stub.external_id.clone()) {
+                unseen_stubs.push(stub);
+            }
+        }
+
+        // Collect additional catch-up pages BEFORE persisting page 1 or updating page 1 health
+        // metadata (ETag / last_listing_ids / last_success_at), so an anti-bot abort on page 2+
+        // preserves recovery state for the next retry after backoff clears.
+        let max_pages = self.catchup_cfg.max_pages.max(1);
+        if catchup_triggered && !page1_has_known && max_pages >= 2 {
+            info!(
+                platform = %platform,
+                raw_gap_triggered,
+                zero_overlap_triggered,
+                max_pages,
+                "starting bounded paginated catch-up"
+            );
+            for page in 2..=max_pages {
+                let Ok(page_u32) = u32::try_from(page) else {
+                    break;
+                };
+                let Some(page_url) = parser.paginated_listing_url(page_u32) else {
+                    break;
+                };
+                if !self.catchup_cfg.inter_page_delay.is_zero() {
+                    tokio::time::sleep(self.catchup_cfg.inter_page_delay).await;
+                }
+                let page_req = HttpRequest::get(page_url).with_platform(platform);
+                let page_resp = match self.transport.get(page_req).await {
+                    Ok(r) => r,
+                    Err(err) => {
+                        warn!(
+                            platform = %platform,
+                            page,
+                            error = %err,
+                            "catch-up pagination stopped on transport error"
+                        );
+                        break;
+                    }
+                };
+                pages_fetched = pages_fetched.saturating_add(1);
+
+                if is_anti_bot_block(&page_resp, Some(platform)) {
+                    let block_now = self.clock.now_utc();
+                    let retry_after = page_resp.retry_after_secs(block_now);
+                    let status = page_resp.status;
+                    let (_, warning) = apply_detail_block_to_health(
+                        &mut health,
+                        status,
+                        retry_after,
+                        block_now,
+                        self.from_local_fallback,
+                    );
+                    let _ = store.save_health(&health);
+                    return PollCycleResult {
+                        platform,
+                        skipped_reason: None,
+                        inserted_jobs: Vec::new(),
+                        inserted_details: Vec::new(),
+                        health,
+                        warning,
+                        coverage_warning: None,
+                        pages_fetched,
+                        detail_fetches_deferred: 0,
+                    };
+                }
+
+                if !(200..300).contains(&page_resp.status) {
+                    warn!(
+                        platform = %platform,
+                        page,
+                        status = page_resp.status,
+                        "catch-up pagination stopped on non-2xx response"
+                    );
+                    break;
+                }
+
+                let page_stubs = parser.parse_listing(&page_resp.body);
+                drop(page_resp);
+
+                if page_stubs.is_empty() {
+                    debug!(
+                        platform = %platform,
+                        page,
+                        "catch-up pagination stopped on empty parse"
+                    );
+                    break;
+                }
+
+                let mut hit_known = false;
+                for stub in page_stubs {
+                    if store.has_job(platform, &stub.external_id) {
+                        if !stub.is_pinned {
+                            hit_known = true;
+                        }
+                        continue;
+                    }
+                    if seen_stub_ids.insert(stub.external_id.clone()) {
+                        unseen_stubs.push(stub);
+                    }
+                }
+                if hit_known {
+                    debug!(
+                        platform = %platform,
+                        page,
+                        "catch-up pagination stopped on known external_id"
+                    );
+                    break;
+                }
+            }
+        }
+
+        if let Some(etag) = page1_etag {
+            health.last_etag = Some(etag);
+        }
+        if let Some(lm) = page1_lm {
+            health.last_modified = Some(lm);
+        }
+        health.consecutive_http_failures = 0;
+        health.backoff_until = None;
+
         let outage_warning =
             evaluate_outage_gap(&mut health, prev_status, prev_success_at, now, coverage_cfg);
         let zero_overlap_warning = evaluate_zero_overlap(
@@ -741,78 +963,87 @@ impl ScraperEngine {
         health.last_error = None;
         health.status = HealthStatus::Healthy;
 
-        // Stage 2: Fetch detail page ONLY for unseen `(platform, external_id)` pairs.
+        // Stage 2: Fetch detail page ONLY for unseen `(platform, external_id)` pairs,
+        // capped during paginated catch-up polls so recovery never floods Kafiil.
+        let detail_cap = catchup_triggered.then_some(self.catchup_cfg.max_detail_fetches);
+        let mut detail_fetches = 0usize;
+        let mut detail_fetches_deferred = 0usize;
         let mut inserted_jobs = Vec::new();
         let mut inserted_details = Vec::new();
-        for stub in stubs {
-            if store.has_job(platform, &stub.external_id) {
-                continue;
-            }
-
+        for stub in unseen_stubs {
             let attempt_at = self.clock.now_utc();
-            let (detail, detail_meta) = match self
-                .transport
-                .get(HttpRequest::get(&stub.url).with_platform(platform))
-                .await
-            {
-                Ok(detail_resp)
-                    if (200..300).contains(&detail_resp.status)
-                        && !is_anti_bot_block(&detail_resp, Some(platform)) =>
+            let (detail, detail_meta) = if detail_cap.is_some_and(|cap| detail_fetches >= cap) {
+                detail_fetches_deferred = detail_fetches_deferred.saturating_add(1);
+                (
+                    None,
+                    DetailFetchMeta::deferred_at(attempt_at, "catch-up detail fetch cap reached"),
+                )
+            } else {
+                detail_fetches = detail_fetches.saturating_add(1);
+                match self
+                    .transport
+                    .get(HttpRequest::get(&stub.url).with_platform(platform))
+                    .await
                 {
-                    let parsed = parser.parse_detail(&detail_resp.body);
-                    drop(detail_resp); // Raw detail HTML discarded immediately.
-                    if has_usable_detail(&parsed) {
-                        (Some(parsed), DetailFetchMeta::ready_at(attempt_at))
-                    } else {
+                    Ok(detail_resp)
+                        if (200..300).contains(&detail_resp.status)
+                            && !is_anti_bot_block(&detail_resp, Some(platform)) =>
+                    {
+                        let parsed = parser.parse_detail(&detail_resp.body);
+                        drop(detail_resp); // Raw detail HTML discarded immediately.
+                        if has_usable_detail(&parsed) {
+                            (Some(parsed), DetailFetchMeta::ready_at(attempt_at))
+                        } else {
+                            (
+                                Some(parsed),
+                                DetailFetchMeta::failed_at(attempt_at, "parsed empty detail page"),
+                            )
+                        }
+                    }
+                    Ok(detail_resp) if is_private_or_removed_403(&detail_resp, Some(platform)) => {
+                        let status = detail_resp.status;
+                        debug!(
+                            platform = %platform,
+                            external_id = %stub.external_id,
+                            status,
+                            "detail fetch returned verified private or removed error page"
+                        );
                         (
-                            Some(parsed),
-                            DetailFetchMeta::failed_at(attempt_at, "parsed empty detail page"),
+                            None,
+                            DetailFetchMeta::failed_at(
+                                attempt_at,
+                                format!("Listing is private or removed (HTTP {status})"),
+                            ),
                         )
                     }
-                }
-                Ok(detail_resp) if is_private_or_removed_403(&detail_resp, Some(platform)) => {
-                    let status = detail_resp.status;
-                    debug!(
-                        platform = %platform,
-                        external_id = %stub.external_id,
-                        status,
-                        "detail fetch returned verified private or removed error page"
-                    );
-                    (
-                        None,
-                        DetailFetchMeta::failed_at(
-                            attempt_at,
-                            format!("Listing is private or removed (HTTP {status})"),
-                        ),
-                    )
-                }
-                Ok(detail_resp) => {
-                    let status = detail_resp.status;
-                    debug!(
-                        platform = %platform,
-                        external_id = %stub.external_id,
-                        status,
-                        "detail fetch skipped due to non-2xx or challenge response"
-                    );
-                    (
-                        None,
-                        DetailFetchMeta::failed_at(
-                            attempt_at,
-                            format!("HTTP {status} during initial detail fetch"),
-                        ),
-                    )
-                }
-                Err(err) => {
-                    debug!(
-                        platform = %platform,
-                        external_id = %stub.external_id,
-                        error = %err,
-                        "detail fetch failed; keeping listing stub metadata"
-                    );
-                    (
-                        None,
-                        DetailFetchMeta::failed_at(attempt_at, err.to_string()),
-                    )
+                    Ok(detail_resp) => {
+                        let status = detail_resp.status;
+                        debug!(
+                            platform = %platform,
+                            external_id = %stub.external_id,
+                            status,
+                            "detail fetch skipped due to non-2xx or challenge response"
+                        );
+                        (
+                            None,
+                            DetailFetchMeta::failed_at(
+                                attempt_at,
+                                format!("HTTP {status} during initial detail fetch"),
+                            ),
+                        )
+                    }
+                    Err(err) => {
+                        debug!(
+                            platform = %platform,
+                            external_id = %stub.external_id,
+                            error = %err,
+                            "detail fetch failed; keeping listing stub metadata"
+                        );
+                        (
+                            None,
+                            DetailFetchMeta::failed_at(attempt_at, err.to_string()),
+                        )
+                    }
                 }
             };
 
@@ -831,6 +1062,17 @@ impl ScraperEngine {
             }
         }
 
+        if catchup_triggered {
+            info!(
+                platform = %platform,
+                pages_fetched,
+                detail_fetches,
+                detail_fetches_deferred,
+                inserted = inserted_jobs.len(),
+                "completed bounded paginated catch-up"
+            );
+        }
+
         if !inserted_jobs.is_empty() {
             health.last_new_job_at = Some(now);
         }
@@ -844,6 +1086,8 @@ impl ScraperEngine {
             health,
             warning: None,
             coverage_warning,
+            pages_fetched,
+            detail_fetches_deferred,
         }
     }
 }

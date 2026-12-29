@@ -64,6 +64,14 @@ impl PlatformParser for KafiilParser {
         Platform::Kafiil.listing_url()
     }
 
+    fn paginated_listing_url(&self, page: u32) -> Option<String> {
+        match page {
+            0 => None,
+            1 => Some(self.listing_url().to_string()),
+            n => Some(format!("{}?page={n}", self.listing_url())),
+        }
+    }
+
     fn parse_listing(&self, html: &str) -> Vec<ListingStub> {
         let doc = Html::parse_document(html);
         let mut jobs = Vec::new();
