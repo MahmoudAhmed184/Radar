@@ -3201,7 +3201,7 @@ fn truncate_chars_clean(s: &str, max_chars: usize) -> String {
     s[..cut].trim_end().to_string()
 }
 
-fn format_client_metrics_untrusted_block(metrics: Option<&ClientMetrics>) -> String {
+pub fn format_client_metrics_untrusted_block(metrics: Option<&ClientMetrics>) -> String {
     let Some(m) = metrics else {
         return String::new();
     };
@@ -3212,11 +3212,27 @@ fn format_client_metrics_untrusted_block(metrics: Option<&ClientMetrics>) -> Str
     if let Some(name) = m.client_name.as_deref().filter(|s| !s.trim().is_empty()) {
         lines.push(format!("Client name: {name}"));
     }
+    if let Some(client_type) = m.client_type.as_deref().filter(|s| !s.trim().is_empty()) {
+        lines.push(format!("Client type: {}", client_type.trim()));
+    }
     if let Some(joined) = m.client_joined.as_deref().filter(|s| !s.trim().is_empty()) {
         lines.push(format!("Registration date: {joined}"));
     }
     if let Some(country) = m.client_country.as_deref().filter(|s| !s.trim().is_empty()) {
         lines.push(format!("Country: {country}"));
+    }
+    if let Some(last_seen) = m.last_seen_at {
+        lines.push(format!(
+            "Last seen: {}",
+            last_seen.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+        ));
+    }
+    if let Some(status) = m
+        .project_status_raw
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+    {
+        lines.push(format!("Project status: {}", status.trim()));
     }
     let fmt_rate = |v: &MetricValue<f64>| match v {
         MetricValue::Value(x) => format!("{x:.1}%"),
@@ -3247,26 +3263,37 @@ fn format_client_metrics_untrusted_block(metrics: Option<&ClientMetrics>) -> Str
     if let Some(level) = m.buyer_level.as_deref().filter(|s| !s.trim().is_empty()) {
         lines.push(format!("Buyer level: {level}"));
     }
-    if let MetricValue::Value(r) = m.rating {
-        match m.rating_count {
-            MetricValue::Value(cnt) => lines.push(format!("Rating: {r:.2} ({cnt})")),
-            _ => lines.push(format!("Rating: {r:.2}")),
+    match (&m.rating, &m.rating_count) {
+        (MetricValue::Value(r), MetricValue::Value(cnt)) => {
+            lines.push(format!("Rating: {r:.2} ({cnt})"));
         }
+        (MetricValue::Value(r), _) => {
+            lines.push(format!("Rating: {r:.2}"));
+        }
+        (_, MetricValue::Value(cnt)) => {
+            lines.push(format!("Rating count: {cnt}"));
+        }
+        _ => {}
     }
-    let verifications: Vec<&str> = [
+    let mut verified = Vec::new();
+    let mut unverified = Vec::new();
+    for (name, v) in [
         ("email", m.email_verified),
         ("phone", m.phone_verified),
         ("identity", m.identity_verified),
         ("payment", m.payment_verified),
-    ]
-    .into_iter()
-    .filter_map(|(name, v)| match v {
-        Some(true) => Some(name),
-        _ => None,
-    })
-    .collect();
-    if !verifications.is_empty() {
-        lines.push(format!("Verified: {}", verifications.join(", ")));
+    ] {
+        match v {
+            Some(true) => verified.push(name),
+            Some(false) => unverified.push(name),
+            None => {}
+        }
+    }
+    if !verified.is_empty() {
+        lines.push(format!("Verified: {}", verified.join(", ")));
+    }
+    if !unverified.is_empty() {
+        lines.push(format!("Unverified: {}", unverified.join(", ")));
     }
     wrap_untrusted_field("CLIENT_METRICS", &lines.join("\n"))
 }
