@@ -76,6 +76,7 @@ pub struct PlatformPreference {
     pub alerts_muted: bool,
     pub listing_source_mode: ListingSourceMode,
     pub auto_submit_enabled: bool,
+    pub auto_apply_on_arrival_enabled: bool,
 }
 
 /// Outcome of inserting or non-destructively merging a `ServerJob` during Remote catch-up (#99).
@@ -398,7 +399,7 @@ const FTS_BACKFILL_BATCH_SIZE: usize = 200;
 
 /// Latest desktop SQLite `PRAGMA user_version`. Keep in sync with the highest migration in
 /// `DesktopStore::init_connection` so existing databases always run newly added migrations.
-pub const CURRENT_DESKTOP_SCHEMA_VERSION: i64 = 41;
+pub const CURRENT_DESKTOP_SCHEMA_VERSION: i64 = 42;
 
 /// Local desktop SQLite (WAL mode) repository mirroring synced/fallback jobs,
 /// filter profiles, quiet hours, local fallback config, and v2 drafting tables:
@@ -713,6 +714,7 @@ impl DesktopStore {
         crate::scoring_store::migrate_v38_to_v39(&mut conn)?;
         crate::apply_rules_store::migrate_v39_to_v40(&mut conn)?;
         crate::apply_rules_store::migrate_v40_to_v41(&mut conn)?;
+        crate::apply_rules_store::migrate_v41_to_v42(&mut conn)?;
         crate::analytics::normalize_job_timestamps(&mut conn)?;
         conn.execute_batch("PRAGMA optimize=0x10002;")
             .map_err(|e| map_sqlite_err(path, e))?;
@@ -1765,7 +1767,7 @@ impl DesktopStore {
     pub fn list_platform_preferences(&self) -> Result<Vec<PlatformPreference>, StorageError> {
         let conn = self.conn.lock().expect("desktop db mutex poisoned");
         let mut stmt = conn.prepare_cached(
-            "SELECT platform, enabled, alerts_muted, listing_source_mode, auto_submit_enabled FROM platform_preferences",
+            "SELECT platform, enabled, alerts_muted, listing_source_mode, auto_submit_enabled, auto_apply_on_arrival_enabled FROM platform_preferences",
         )?;
         let stored = stmt
             .query_map([], |r| {
@@ -1783,12 +1785,15 @@ impl DesktopStore {
                     .normalized_for(platform);
                 let auto_submit_enabled =
                     platform.supports_auto_submit() && r.get::<_, i64>(4)? != 0;
+                let auto_apply_on_arrival_enabled =
+                    platform.supports_auto_submit() && r.get::<_, i64>(5)? != 0;
                 Ok(PlatformPreference {
                     platform,
                     enabled: r.get::<_, i64>(1)? != 0,
                     alerts_muted: r.get::<_, i64>(2)? != 0,
                     listing_source_mode,
                     auto_submit_enabled,
+                    auto_apply_on_arrival_enabled,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -1803,10 +1808,52 @@ impl DesktopStore {
                     alerts_muted: false,
                     listing_source_mode: ListingSourceMode::HtmlOnly,
                     auto_submit_enabled: false,
+                    auto_apply_on_arrival_enabled: false,
                 });
             }
         }
         Ok(out)
+    }
+
+    /// Returns whether background arrival auto-apply is enabled for `platform` (always `false` on Khamsat until `#48`).
+    pub fn is_platform_auto_apply_on_arrival_enabled(
+        &self,
+        platform: Platform,
+    ) -> Result<bool, StorageError> {
+        if !platform.supports_auto_submit() {
+            return Ok(false);
+        }
+        let conn = self.conn.lock().expect("desktop db mutex poisoned");
+        let mut stmt = conn.prepare_cached(
+            "SELECT auto_apply_on_arrival_enabled FROM platform_preferences WHERE platform = ?1",
+        )?;
+        let val: Option<i64> = stmt
+            .query_row(params![platform.as_str()], |r| r.get(0))
+            .optional()?;
+        Ok(val.is_some_and(|v| v != 0))
+    }
+
+    /// Persists the per-platform arrival auto-apply toggle (`#167`).
+    /// Rejects enabling Khamsat until `#48` verifies live selectors.
+    pub fn set_platform_auto_apply_on_arrival_enabled(
+        &self,
+        platform: Platform,
+        enabled: bool,
+    ) -> Result<(), StorageError> {
+        if enabled && !platform.supports_auto_submit() {
+            return Err(StorageError::Validation(format!(
+                "{} auto-apply is unavailable until live selectors are verified (#48).",
+                platform.display_name()
+            )));
+        }
+        let conn = self.conn.lock().expect("desktop db mutex poisoned");
+        conn.execute(
+            "INSERT INTO platform_preferences (platform, enabled, alerts_muted, auto_apply_on_arrival_enabled)
+             VALUES (?1, 1, 0, ?2)
+             ON CONFLICT(platform) DO UPDATE SET auto_apply_on_arrival_enabled = excluded.auto_apply_on_arrival_enabled",
+            params![platform.as_str(), enabled as i64],
+        )?;
+        Ok(())
     }
 
     /// Returns whether guarded auto-submit is enabled for `platform` (always `false` on Khamsat until `#48`).

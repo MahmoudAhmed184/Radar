@@ -695,6 +695,23 @@ impl DesktopStore {
         get_apply_policy_conn(&conn)
     }
 
+    /// Updates global arrival auto-apply toggle and quiet-hours opt-in without bumping
+    /// `rules_version`, preserving Stage 2a decision caches (`#167`).
+    pub fn set_auto_apply_settings(
+        &self,
+        enabled: bool,
+        respect_quiet_hours: bool,
+        now: DateTime<Utc>,
+    ) -> Result<ApplyPolicy, StorageError> {
+        let conn = self.conn.lock().expect("desktop db mutex poisoned");
+        let ts_str = format_utc_secs(truncate_utc_secs(now));
+        conn.execute(
+            "UPDATE apply_policies SET auto_apply_on_arrival_enabled = ?1, auto_apply_respect_quiet_hours = ?2, updated_at = ?3 WHERE id = 1",
+            params![i64::from(enabled), i64::from(respect_quiet_hours), ts_str],
+        )?;
+        get_apply_policy_conn(&conn)
+    }
+
     // --- Reuse `#13` `proposal_sync_state` for manual / DOM-readback account quota ---
 
     pub fn update_account_quota_readback(
@@ -1263,8 +1280,9 @@ impl DesktopStore {
             .map_err(StorageError::from)
     }
 
-    /// Lists recent auto-submit audit entries (`stage_reached = 'auto_submit'`) newest-first (`#166`).
-    pub fn list_auto_submit_audit_log(
+    /// Lists recent automation audit entries (`stage_reached IN ('auto_submit', 'auto_apply_arrival')`)
+    /// newest-first (`#166`, `#167`).
+    pub fn list_automation_audit_log(
         &self,
         limit: usize,
     ) -> Result<Vec<ApplyAuditEntry>, StorageError> {
@@ -1278,12 +1296,16 @@ impl DesktopStore {
                     action_taken, credit_balance_before, credit_balance_after,
                     error_code, occurred_at
              FROM apply_audit_log
-             WHERE stage_reached = ?1
+             WHERE stage_reached IN (?1, ?2)
              ORDER BY occurred_at DESC, id DESC
-             LIMIT ?2",
+             LIMIT ?3",
         )?;
         let rows = stmt.query_map(
-            params![radar_core::AUTO_SUBMIT_AUDIT_STAGE, cap],
+            params![
+                radar_core::AUTO_SUBMIT_AUDIT_STAGE,
+                radar_core::AUTO_APPLY_ARRIVAL_AUDIT_STAGE,
+                cap
+            ],
             row_to_audit_entry,
         )?;
         rows.collect::<Result<Vec<_>, _>>()
@@ -1337,7 +1359,8 @@ pub(crate) fn get_apply_policy_conn(conn: &Connection) -> Result<ApplyPolicy, St
                 max_offers, allow_new_client_metrics, allow_missing_client_metrics,
                 allow_missing_budget, system_prompt_id, style_example_limit,
                 max_example_chars, quota_stale_hours, enforce_account_guardrails,
-                global_paused, pause_reason, auto_submit_mode, auto_submit_min_score, updated_at
+                global_paused, pause_reason, auto_submit_mode, auto_submit_min_score,
+                auto_apply_on_arrival_enabled, auto_apply_respect_quiet_hours, updated_at
          FROM apply_policies WHERE id = 1",
         [],
         |r| {
@@ -1362,7 +1385,9 @@ pub(crate) fn get_apply_policy_conn(conn: &Connection) -> Result<ApplyPolicy, St
             let stale_h: i64 = r.get(24)?;
             let auto_submit_mode_raw: String = r.get(28)?;
             let auto_submit_min_score_raw: Option<i64> = r.get(29)?;
-            let updated_raw: String = r.get(30)?;
+            let auto_apply_enabled: bool = r.get::<_, i64>(30)? != 0;
+            let auto_apply_respect_quiet: bool = r.get::<_, i64>(31)? != 0;
+            let updated_raw: String = r.get(32)?;
             let high_u8 =
                 u8::try_from(high_thr.clamp(0, 100)).unwrap_or(DEFAULT_HIGH_SCORE_THRESHOLD);
             let mid_u8 = u8::try_from(mid_thr.clamp(0, i64::from(high_u8)))
@@ -1402,6 +1427,8 @@ pub(crate) fn get_apply_policy_conn(conn: &Connection) -> Result<ApplyPolicy, St
                     .unwrap_or_default(),
                 auto_submit_min_score: auto_submit_min_score_raw
                     .and_then(|v| u8::try_from(v.clamp(0, 100)).ok()),
+                auto_apply_on_arrival_enabled: auto_apply_enabled,
+                auto_apply_respect_quiet_hours: auto_apply_respect_quiet,
                 updated_at: parse_dt(Some(updated_raw)).unwrap_or_else(Utc::now),
             })
         },

@@ -601,6 +601,29 @@ impl DesktopStore {
         Ok(None)
     }
 
+    /// Returns `true` when any active draft (`queued`, `final`, `draft`, or `prefilled`) already
+    /// exists for `(job_id)` or `(job_id IS NULL AND platform AND external_job_id)` (`#167`).
+    /// Ignores `archived`, `superseded`, `failed`, and `expired` rows.
+    pub fn has_active_draft_for_job(
+        &self,
+        job_id: i64,
+        platform: Platform,
+        external_job_id: &str,
+    ) -> Result<bool, StorageError> {
+        let conn = self.conn.lock().expect("desktop db mutex poisoned");
+        let found: Option<i64> = conn
+            .query_row(
+                "SELECT 1 FROM drafts
+                 WHERE (job_id = ?1 OR (job_id IS NULL AND platform = ?2 AND external_job_id = ?3))
+                   AND status IN ('queued', 'final', 'draft', 'prefilled')
+                 LIMIT 1",
+                params![job_id, platform.as_str(), external_job_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(found.is_some())
+    }
+
     // --- `#19` Prefill Draft Lifecycle ---
 
     /// Lazily transitions overdue `queued` drafts to `expired` using fixed whole-second UTC `Z`

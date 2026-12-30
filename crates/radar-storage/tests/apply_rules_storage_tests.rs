@@ -77,7 +77,6 @@ fn v39_to_v40_migration_creates_apply_rules_and_default_apply_action_with_fks_on
         .query_row("PRAGMA user_version;", [], |r| r.get(0))
         .unwrap();
     assert_eq!(version, CURRENT_DESKTOP_SCHEMA_VERSION);
-    assert_eq!(version, 41);
 
     // Global default apply action persists cleanly across reopens.
     reopened
@@ -635,7 +634,7 @@ fn v40_to_v41_auto_submit_settings_khamsat_guard_dedup_cap_audit_and_export_roun
         "prefilled draft + synced proposal for the same job must count as 1, not 2"
     );
 
-    // 5. list_auto_submit_audit_log filters strictly to stage_reached = 'auto_submit'.
+    // 5. list_automation_audit_log filters to stage_reached IN ('auto_submit', 'auto_apply_arrival').
     store
         .append_apply_audit_log(&ApplyAuditEntry {
             id: 0,
@@ -708,7 +707,7 @@ fn v40_to_v41_auto_submit_settings_khamsat_guard_dedup_cap_audit_and_export_roun
             occurred_at: now + chrono::Duration::seconds(5),
         })
         .unwrap();
-    let audit = store.list_auto_submit_audit_log(15).unwrap();
+    let audit = store.list_automation_audit_log(15).unwrap();
     assert_eq!(audit.len(), 2);
     assert_eq!(audit[0].action_taken, AUTO_SUBMIT_ACTION_BLOCKED_PREFILLED);
     assert_eq!(audit[1].action_taken, AUTO_SUBMIT_ACTION_SUBMITTED);
@@ -756,4 +755,288 @@ fn v40_to_v41_auto_submit_settings_khamsat_guard_dedup_cap_audit_and_export_roun
             .unwrap()
     );
     assert_eq!(dst.list_apply_rules().unwrap()[0].auto_submit, Some(true));
+}
+
+#[test]
+fn v41_to_v42_auto_apply_on_arrival_migration_draft_guard_khamsat_lock_audit_and_export_round_trip()
+{
+    use radar_core::{
+        AUTO_APPLY_ACTION_SKIPPED, AUTO_APPLY_ARRIVAL_AUDIT_STAGE, AUTO_SUBMIT_ACTION_SUBMITTED,
+        AUTO_SUBMIT_AUDIT_STAGE, ApplyAuditEntry, DraftStatus, ExecutionMode, ProposalDraft,
+    };
+
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("auto_apply.db");
+    let now = chrono::Utc::now();
+
+    // Simulate a v41 database by dropping v42 columns and downgrading user_version to 41.
+    let _ = DesktopStore::open(&db_path).unwrap();
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "ALTER TABLE apply_policies DROP COLUMN auto_apply_on_arrival_enabled;
+             ALTER TABLE apply_policies DROP COLUMN auto_apply_respect_quiet_hours;
+             ALTER TABLE platform_preferences DROP COLUMN auto_apply_on_arrival_enabled;
+             ALTER TABLE apply_rules DROP COLUMN auto_apply_on_arrival;
+             PRAGMA user_version = 41;",
+        )
+        .unwrap();
+    }
+
+    // 1. Reopening migrates cleanly to v42 with safe defaults (off, respect quiet hours on).
+    let store = DesktopStore::open(&db_path).unwrap();
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        let ver: i64 = conn
+            .query_row("PRAGMA user_version;", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ver, CURRENT_DESKTOP_SCHEMA_VERSION);
+    }
+    let policy_before = store.get_apply_policy().unwrap();
+    assert!(!policy_before.auto_apply_on_arrival_enabled);
+    assert!(policy_before.auto_apply_respect_quiet_hours);
+    assert!(
+        !store
+            .is_platform_auto_apply_on_arrival_enabled(Platform::Mostaql)
+            .unwrap()
+    );
+    assert!(
+        !store
+            .is_platform_auto_apply_on_arrival_enabled(Platform::Khamsat)
+            .unwrap()
+    );
+
+    // 2. set_auto_apply_settings persists without bumping rules_version.
+    let updated = store.set_auto_apply_settings(true, false, now).unwrap();
+    assert!(updated.auto_apply_on_arrival_enabled);
+    assert!(!updated.auto_apply_respect_quiet_hours);
+    assert_eq!(updated.rules_version, policy_before.rules_version);
+
+    // 3. Khamsat stays locked false until #48; Mostaql persists true.
+    assert!(
+        store
+            .set_platform_auto_apply_on_arrival_enabled(Platform::Khamsat, true)
+            .is_err()
+    );
+    assert!(
+        !store
+            .is_platform_auto_apply_on_arrival_enabled(Platform::Khamsat)
+            .unwrap()
+    );
+    store
+        .set_platform_auto_apply_on_arrival_enabled(Platform::Mostaql, true)
+        .unwrap();
+    assert!(
+        store
+            .is_platform_auto_apply_on_arrival_enabled(Platform::Mostaql)
+            .unwrap()
+    );
+
+    // 4. has_active_draft_for_job blocks Queued|Final|Draft|Prefilled and ignores terminal states.
+    let job_id = store
+        .insert_incoming_job(
+            &sample_job(Platform::Mostaql, "arr-1", "Rust Job", "Build Rust service"),
+            JobSource::Server,
+            Some(1),
+            &[],
+            NotificationState::Dispatched,
+        )
+        .unwrap()
+        .unwrap()
+        .id;
+    let make_draft = |jid: Option<i64>, ext: &str, status: DraftStatus| ProposalDraft {
+        id: 0,
+        job_id: jid,
+        platform: Platform::Mostaql,
+        external_job_id: Some(ext.into()),
+        system_prompt_id: None,
+        template_id: None,
+        prompt_template_id: None,
+        draft_text: "body".into(),
+        model_name: None,
+        execution_mode: Some(ExecutionMode::Prefill),
+        provider: None,
+        prompt_snapshot: None,
+        suggested_bid: Some(100.0),
+        suggested_days: Some(5),
+        currency: Some("USD".into()),
+        request_id: None,
+        error_reason: None,
+        expires_at: None,
+        user_edited: false,
+        style_example_ids: Vec::new(),
+        linter_flags: Vec::new(),
+        persona_id: None,
+        persona_name: None,
+        status,
+        created_at: now,
+        updated_at: now,
+    };
+    for ignored in [
+        DraftStatus::Archived,
+        DraftStatus::Superseded,
+        DraftStatus::Failed,
+        DraftStatus::Expired,
+    ] {
+        let d = store
+            .create_draft(&make_draft(Some(job_id), "arr-1", ignored))
+            .unwrap();
+        assert!(
+            !store
+                .has_active_draft_for_job(job_id, Platform::Mostaql, "arr-1")
+                .unwrap(),
+            "status {ignored:?} should not block arrival"
+        );
+        store.delete_draft(d.id).unwrap();
+    }
+    for blocking in [
+        DraftStatus::Queued,
+        DraftStatus::Final,
+        DraftStatus::Draft,
+        DraftStatus::Prefilled,
+    ] {
+        let d = store
+            .create_draft(&make_draft(Some(job_id), "arr-1", blocking))
+            .unwrap();
+        assert!(
+            store
+                .has_active_draft_for_job(job_id, Platform::Mostaql, "arr-1")
+                .unwrap(),
+            "status {blocking:?} should block arrival"
+        );
+        store.delete_draft(d.id).unwrap();
+    }
+    // Also matches unlinked draft by (platform, external_job_id).
+    store
+        .create_draft(&make_draft(None, "arr-1", DraftStatus::Prefilled))
+        .unwrap();
+    assert!(
+        store
+            .has_active_draft_for_job(job_id, Platform::Mostaql, "arr-1")
+            .unwrap()
+    );
+
+    // 5. list_automation_audit_log includes both auto_submit and auto_apply_arrival.
+    store
+        .append_apply_audit_log(&ApplyAuditEntry {
+            id: 0,
+            job_key: "mostaql:arr-1".into(),
+            stage_reached: "stage2a".into(),
+            gate_failure_reasons: Vec::new(),
+            client_metrics_snapshot_json: None,
+            profile_version: 1,
+            rules_version: 1,
+            llm_model: None,
+            score: Some(80),
+            rationale: None,
+            prompt_excerpt: None,
+            response_excerpt: None,
+            system_prompt_id: None,
+            style_example_ids: Vec::new(),
+            linter_flags: Vec::new(),
+            action_taken: "scored".into(),
+            credit_balance_before: None,
+            credit_balance_after: None,
+            error_code: None,
+            occurred_at: now,
+        })
+        .unwrap();
+    store
+        .append_apply_audit_log(&ApplyAuditEntry {
+            id: 0,
+            job_key: "mostaql:arr-1".into(),
+            stage_reached: AUTO_SUBMIT_AUDIT_STAGE.into(),
+            gate_failure_reasons: Vec::new(),
+            client_metrics_snapshot_json: None,
+            profile_version: 1,
+            rules_version: 1,
+            llm_model: None,
+            score: Some(88),
+            rationale: None,
+            prompt_excerpt: None,
+            response_excerpt: None,
+            system_prompt_id: None,
+            style_example_ids: Vec::new(),
+            linter_flags: Vec::new(),
+            action_taken: AUTO_SUBMIT_ACTION_SUBMITTED.into(),
+            credit_balance_before: Some(10),
+            credit_balance_after: None,
+            error_code: None,
+            occurred_at: now,
+        })
+        .unwrap();
+    store
+        .append_apply_audit_log(&ApplyAuditEntry {
+            id: 0,
+            job_key: "mostaql:arr-2".into(),
+            stage_reached: AUTO_APPLY_ARRIVAL_AUDIT_STAGE.into(),
+            gate_failure_reasons: vec!["Quiet hours active".into()],
+            client_metrics_snapshot_json: None,
+            profile_version: 1,
+            rules_version: 1,
+            llm_model: None,
+            score: Some(85),
+            rationale: None,
+            prompt_excerpt: None,
+            response_excerpt: None,
+            system_prompt_id: None,
+            style_example_ids: Vec::new(),
+            linter_flags: Vec::new(),
+            action_taken: AUTO_APPLY_ACTION_SKIPPED.into(),
+            credit_balance_before: Some(10),
+            credit_balance_after: None,
+            error_code: Some("quiet_hours_active".into()),
+            occurred_at: now + chrono::Duration::seconds(5),
+        })
+        .unwrap();
+    let audit = store.list_automation_audit_log(10).unwrap();
+    assert_eq!(audit.len(), 2);
+    assert_eq!(audit[0].stage_reached, AUTO_APPLY_ARRIVAL_AUDIT_STAGE);
+    assert_eq!(audit[1].stage_reached, AUTO_SUBMIT_AUDIT_STAGE);
+
+    // 6. Export/import round-trips v42 fields and clamps tampered Khamsat false.
+    store
+        .create_apply_rule(&ApplyRule {
+            name: "Arrival Rule".into(),
+            enabled: true,
+            platforms: vec![Platform::Mostaql],
+            auto_apply_on_arrival: Some(true),
+            ..ApplyRule::default()
+        })
+        .unwrap();
+    let json = store.export_settings_json().unwrap();
+    let mut parsed = parse_settings_import_json(json.as_bytes()).unwrap();
+    assert!(parsed.auto_apply_on_arrival_enabled);
+    assert!(!parsed.auto_apply_respect_quiet_hours);
+    assert_eq!(parsed.apply_rules[0].auto_apply_on_arrival, Some(true));
+    assert!(
+        parsed
+            .platform_preferences
+            .iter()
+            .any(|p| p.platform == Platform::Mostaql && p.auto_apply_on_arrival_enabled)
+    );
+    for pref in &mut parsed.platform_preferences {
+        if pref.platform == Platform::Khamsat {
+            pref.auto_apply_on_arrival_enabled = true;
+        }
+    }
+    let dst_dir = TempDir::new().unwrap();
+    let dst = DesktopStore::open(dst_dir.path().join("dst.db")).unwrap();
+    dst.import_settings(&parsed, SettingsImportMode::Replace)
+        .unwrap();
+    let dst_pol = dst.get_apply_policy().unwrap();
+    assert!(dst_pol.auto_apply_on_arrival_enabled);
+    assert!(!dst_pol.auto_apply_respect_quiet_hours);
+    assert!(
+        dst.is_platform_auto_apply_on_arrival_enabled(Platform::Mostaql)
+            .unwrap()
+    );
+    assert!(
+        !dst.is_platform_auto_apply_on_arrival_enabled(Platform::Khamsat)
+            .unwrap()
+    );
+    assert_eq!(
+        dst.list_apply_rules().unwrap()[0].auto_apply_on_arrival,
+        Some(true)
+    );
 }

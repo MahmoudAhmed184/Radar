@@ -24,7 +24,7 @@ const APPLY_RULE_SELECT_COLS: &str =
      project_type_filter, include_keywords_json, include_mode, exclude_keywords_json,
      language, min_budget, max_budget, max_offers, min_score, filter_profile_id,
      apply_action, default_template_id, persona_id, system_prompt_id, prompt_template_id,
-     include_style_examples, price_position_pct, extra_days, auto_submit";
+     include_style_examples, price_position_pct, extra_days, auto_submit, auto_apply_on_arrival";
 
 fn row_to_apply_rule(r: &rusqlite::Row<'_>) -> rusqlite::Result<ApplyRule> {
     let platforms_json: String = r.get(4)?;
@@ -41,6 +41,7 @@ fn row_to_apply_rule(r: &rusqlite::Row<'_>) -> rusqlite::Result<ApplyRule> {
     let price_pct_raw: Option<i64> = r.get(22)?;
     let extra_days_raw: Option<i64> = r.get(23)?;
     let auto_submit_raw: Option<i64> = r.get(24)?;
+    let auto_apply_raw: Option<i64> = r.get(25)?;
 
     Ok(ApplyRule {
         id: r.get(0)?,
@@ -71,6 +72,7 @@ fn row_to_apply_rule(r: &rusqlite::Row<'_>) -> rusqlite::Result<ApplyRule> {
         extra_days: extra_days_raw
             .and_then(|v| u16::try_from(v.clamp(0, i64::from(radar_core::EXTRA_DAYS_MAX))).ok()),
         auto_submit: auto_submit_raw.map(|v| v != 0),
+        auto_apply_on_arrival: auto_apply_raw.map(|v| v != 0),
     })
 }
 
@@ -182,6 +184,56 @@ pub(crate) fn migrate_v40_to_v41(conn: &mut Connection) -> Result<(), StorageErr
     Ok(())
 }
 
+/// Additive `v41 -> v42` migration (`#167`):
+/// - Adds `apply_policies.auto_apply_on_arrival_enabled` (default `0`).
+/// - Adds `apply_policies.auto_apply_respect_quiet_hours` (default `1`).
+/// - Adds `platform_preferences.auto_apply_on_arrival_enabled` (default `0`).
+/// - Adds `apply_rules.auto_apply_on_arrival` (`NULL` = inherit, `0` = off, `1` = on).
+pub(crate) fn migrate_v41_to_v42(conn: &mut Connection) -> Result<(), StorageError> {
+    let version: i64 = conn.query_row("PRAGMA user_version;", [], |r| r.get(0))?;
+    if version >= 42 {
+        return Ok(());
+    }
+    let tx = conn.transaction()?;
+
+    if table_exists(&tx, "apply_policies")? {
+        ensure_column(
+            &tx,
+            "apply_policies",
+            "auto_apply_on_arrival_enabled",
+            "ALTER TABLE apply_policies ADD COLUMN auto_apply_on_arrival_enabled INTEGER NOT NULL DEFAULT 0",
+        )?;
+        ensure_column(
+            &tx,
+            "apply_policies",
+            "auto_apply_respect_quiet_hours",
+            "ALTER TABLE apply_policies ADD COLUMN auto_apply_respect_quiet_hours INTEGER NOT NULL DEFAULT 1",
+        )?;
+    }
+
+    if table_exists(&tx, "platform_preferences")? {
+        ensure_column(
+            &tx,
+            "platform_preferences",
+            "auto_apply_on_arrival_enabled",
+            "ALTER TABLE platform_preferences ADD COLUMN auto_apply_on_arrival_enabled INTEGER NOT NULL DEFAULT 0",
+        )?;
+    }
+
+    if table_exists(&tx, "apply_rules")? {
+        ensure_column(
+            &tx,
+            "apply_rules",
+            "auto_apply_on_arrival",
+            "ALTER TABLE apply_rules ADD COLUMN auto_apply_on_arrival INTEGER",
+        )?;
+    }
+
+    tx.pragma_update(None, "user_version", 42_i64)?;
+    tx.commit()?;
+    Ok(())
+}
+
 pub(crate) fn list_apply_rules_conn(conn: &Connection) -> Result<Vec<ApplyRule>, StorageError> {
     let sql =
         format!("SELECT {APPLY_RULE_SELECT_COLS} FROM apply_rules ORDER BY sort_order ASC, id ASC");
@@ -262,13 +314,15 @@ pub(crate) fn insert_apply_rule_for_import_conn(
                 project_type_filter, include_keywords_json, include_mode, exclude_keywords_json,
                 language, min_budget, max_budget, max_offers, min_score, filter_profile_id,
                 apply_action, default_template_id, persona_id, system_prompt_id, prompt_template_id,
-                include_style_examples, price_position_pct, extra_days, auto_submit, created_at, updated_at
+                include_style_examples, price_position_pct, extra_days, auto_submit,
+                auto_apply_on_arrival, created_at, updated_at
              ) VALUES (
                 ?1, ?2, ?3, ?4, ?5, ?6,
                 ?7, ?8, ?9, ?10,
                 ?11, ?12, ?13, ?14, ?15, ?16,
                 ?17, ?18, ?19, ?20, ?21,
-                ?22, ?23, ?24, ?25, ?26, ?26
+                ?22, ?23, ?24, ?25,
+                ?26, ?27, ?27
              )",
             params![
                 clean.id,
@@ -296,6 +350,7 @@ pub(crate) fn insert_apply_rule_for_import_conn(
                 clean.price_position_pct.map(i64::from),
                 clean.extra_days.map(i64::from),
                 clean.auto_submit.map(i64::from),
+                clean.auto_apply_on_arrival.map(i64::from),
                 now,
             ],
         )?;
@@ -306,13 +361,15 @@ pub(crate) fn insert_apply_rule_for_import_conn(
                 project_type_filter, include_keywords_json, include_mode, exclude_keywords_json,
                 language, min_budget, max_budget, max_offers, min_score, filter_profile_id,
                 apply_action, default_template_id, persona_id, system_prompt_id, prompt_template_id,
-                include_style_examples, price_position_pct, extra_days, auto_submit, created_at, updated_at
+                include_style_examples, price_position_pct, extra_days, auto_submit,
+                auto_apply_on_arrival, created_at, updated_at
              ) VALUES (
                 ?1, ?2, ?3, ?4, ?5,
                 ?6, ?7, ?8, ?9,
                 ?10, ?11, ?12, ?13, ?14, ?15,
                 ?16, ?17, ?18, ?19, ?20,
-                ?21, ?22, ?23, ?24, ?25, ?25
+                ?21, ?22, ?23, ?24,
+                ?25, ?26, ?26
              )",
             params![
                 clean.name,
@@ -339,6 +396,7 @@ pub(crate) fn insert_apply_rule_for_import_conn(
                 clean.price_position_pct.map(i64::from),
                 clean.extra_days.map(i64::from),
                 clean.auto_submit.map(i64::from),
+                clean.auto_apply_on_arrival.map(i64::from),
                 now,
             ],
         )?;
@@ -363,8 +421,8 @@ pub(crate) fn update_apply_rule_for_import_conn(
             apply_action = ?16, default_template_id = ?17, persona_id = ?18,
             system_prompt_id = ?19, prompt_template_id = ?20,
             include_style_examples = ?21, price_position_pct = ?22, extra_days = ?23,
-            auto_submit = ?24, updated_at = ?25
-         WHERE id = ?26",
+            auto_submit = ?24, auto_apply_on_arrival = ?25, updated_at = ?26
+         WHERE id = ?27",
         params![
             clean.name,
             clean.enabled as i64,
@@ -390,6 +448,7 @@ pub(crate) fn update_apply_rule_for_import_conn(
             clean.price_position_pct.map(i64::from),
             clean.extra_days.map(i64::from),
             clean.auto_submit.map(i64::from),
+            clean.auto_apply_on_arrival.map(i64::from),
             now,
             clean.id,
         ],
@@ -497,13 +556,15 @@ impl DesktopStore {
                 project_type_filter, include_keywords_json, include_mode, exclude_keywords_json,
                 language, min_budget, max_budget, max_offers, min_score, filter_profile_id,
                 apply_action, default_template_id, persona_id, system_prompt_id, prompt_template_id,
-                include_style_examples, price_position_pct, extra_days, auto_submit, created_at, updated_at
+                include_style_examples, price_position_pct, extra_days, auto_submit,
+                auto_apply_on_arrival, created_at, updated_at
              ) VALUES (
                 ?1, ?2, ?3, ?4, ?5,
                 ?6, ?7, ?8, ?9,
                 ?10, ?11, ?12, ?13, ?14, ?15,
                 ?16, ?17, ?18, ?19, ?20,
-                ?21, ?22, ?23, ?24, ?25, ?25
+                ?21, ?22, ?23, ?24,
+                ?25, ?26, ?26
              )",
             params![
                 clean.name,
@@ -530,6 +591,7 @@ impl DesktopStore {
                 clean.price_position_pct.map(i64::from),
                 clean.extra_days.map(i64::from),
                 clean.auto_submit.map(i64::from),
+                clean.auto_apply_on_arrival.map(i64::from),
                 now,
             ],
         )?;
@@ -555,8 +617,8 @@ impl DesktopStore {
                 apply_action = ?16, default_template_id = ?17, persona_id = ?18,
                 system_prompt_id = ?19, prompt_template_id = ?20,
                 include_style_examples = ?21, price_position_pct = ?22, extra_days = ?23,
-                auto_submit = ?24, updated_at = ?25
-             WHERE id = ?26",
+                auto_submit = ?24, auto_apply_on_arrival = ?25, updated_at = ?26
+             WHERE id = ?27",
             params![
                 clean.name,
                 clean.enabled as i64,
@@ -582,6 +644,7 @@ impl DesktopStore {
                 clean.price_position_pct.map(i64::from),
                 clean.extra_days.map(i64::from),
                 clean.auto_submit.map(i64::from),
+                clean.auto_apply_on_arrival.map(i64::from),
                 now,
                 clean.id,
             ],

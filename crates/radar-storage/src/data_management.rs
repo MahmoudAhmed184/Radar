@@ -1133,7 +1133,7 @@ impl DesktopStore {
         let default_persona_id = personas.iter().find(|p| p.is_default).map(|p| p.id.clone());
 
         let mut stmt = conn.prepare_cached(
-            "SELECT platform, enabled, alerts_muted, listing_source_mode, auto_submit_enabled FROM platform_preferences ORDER BY platform ASC",
+            "SELECT platform, enabled, alerts_muted, listing_source_mode, auto_submit_enabled, auto_apply_on_arrival_enabled FROM platform_preferences ORDER BY platform ASC",
         )?;
         let rows = stmt.query_map([], |r| {
             let p_raw: String = r.get(0)?;
@@ -1144,11 +1144,13 @@ impl DesktopStore {
                 r.get::<_, i64>(2)? != 0,
                 mode_raw,
                 r.get::<_, i64>(4)? != 0,
+                r.get::<_, i64>(5)? != 0,
             ))
         })?;
         let mut platform_preferences = Vec::new();
         for row in rows {
-            let (p_raw, enabled, alerts_muted, mode_raw, auto_submit_enabled) = row?;
+            let (p_raw, enabled, alerts_muted, mode_raw, auto_submit_enabled, auto_apply_enabled) =
+                row?;
             if let Ok(platform) = p_raw.parse::<Platform>() {
                 let listing_source_mode = mode_raw
                     .parse::<ListingSourceMode>()
@@ -1160,6 +1162,8 @@ impl DesktopStore {
                     alerts_muted,
                     listing_source_mode,
                     auto_submit_enabled: platform.supports_auto_submit() && auto_submit_enabled,
+                    auto_apply_on_arrival_enabled: platform.supports_auto_submit()
+                        && auto_apply_enabled,
                 });
             }
         }
@@ -1225,6 +1229,8 @@ impl DesktopStore {
             apply_rules,
             auto_submit_mode: apply_policy.auto_submit_mode,
             auto_submit_min_score: apply_policy.auto_submit_min_score,
+            auto_apply_on_arrival_enabled: apply_policy.auto_apply_on_arrival_enabled,
+            auto_apply_respect_quiet_hours: apply_policy.auto_apply_respect_quiet_hours,
         })
     }
 
@@ -1467,20 +1473,24 @@ impl DesktopStore {
             let listing_source_mode = pref.listing_source_mode.normalized_for(pref.platform);
             let auto_submit_enabled =
                 pref.platform.supports_auto_submit() && pref.auto_submit_enabled;
+            let auto_apply_enabled =
+                pref.platform.supports_auto_submit() && pref.auto_apply_on_arrival_enabled;
             tx.execute(
-                "INSERT INTO platform_preferences (platform, enabled, alerts_muted, listing_source_mode, auto_submit_enabled)
-                 VALUES (?1, ?2, ?3, ?4, ?5)
+                "INSERT INTO platform_preferences (platform, enabled, alerts_muted, listing_source_mode, auto_submit_enabled, auto_apply_on_arrival_enabled)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
                  ON CONFLICT(platform) DO UPDATE SET
                     enabled = ?2,
                     alerts_muted = ?3,
                     listing_source_mode = ?4,
-                    auto_submit_enabled = ?5",
+                    auto_submit_enabled = ?5,
+                    auto_apply_on_arrival_enabled = ?6",
                 params![
                     pref.platform.as_str(),
                     pref.enabled as i64,
                     pref.alerts_muted as i64,
                     listing_source_mode.as_str(),
                     auto_submit_enabled as i64,
+                    auto_apply_enabled as i64,
                 ],
             )?;
         }
@@ -1505,13 +1515,20 @@ impl DesktopStore {
             Utc::now(),
         )?;
 
-        // Persist global auto-submit kill switch and optional min score (#166).
+        // Persist global auto-submit kill switch, optional min score (#166), and arrival auto-apply settings (#167).
         let clamped_min_score = export.auto_submit_min_score.map(|s| s.min(100));
         tx.execute(
-            "UPDATE apply_policies SET auto_submit_mode = ?1, auto_submit_min_score = ?2 WHERE id = 1",
+            "UPDATE apply_policies SET
+                auto_submit_mode = ?1,
+                auto_submit_min_score = ?2,
+                auto_apply_on_arrival_enabled = ?3,
+                auto_apply_respect_quiet_hours = ?4
+             WHERE id = 1",
             params![
                 export.auto_submit_mode.as_str(),
                 clamped_min_score.map(i64::from),
+                export.auto_apply_on_arrival_enabled as i64,
+                export.auto_apply_respect_quiet_hours as i64,
             ],
         )?;
 
