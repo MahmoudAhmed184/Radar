@@ -367,7 +367,7 @@ fn direct_gemini_ai_prefill_runs_non_blocking_with_concurrent_estimate_and_rule_
         .unwrap();
 
     let (gate_tx, gate_rx) = tokio::sync::watch::channel(false);
-    let http = ScriptedHttp::with_gate(Duration::from_millis(120), gate_rx, |req| {
+    let http = ScriptedHttp::with_gate(Duration::ZERO, gate_rx, |req| {
         let body = req.body.as_deref().unwrap_or("");
         if body.contains("responseSchema") {
             (200, gemini_ok_body(&gemini_estimate_json(400, 600, 10)))
@@ -411,9 +411,9 @@ fn direct_gemini_ai_prefill_runs_non_blocking_with_concurrent_estimate_and_rule_
     assert!(!elem_of(&rt, "apply-btn").disabled);
     assert!(has_elem(&rt, "job-ai-prefill-status-2"));
 
-    // Wait until both draft and offer estimate HTTP requests have arrived concurrently, then
-    // release the gate and measure overlapped completion time.
-    let wait_deadline = Instant::now() + Duration::from_secs(2);
+    // Wait until both draft and offer estimate HTTP requests have arrived concurrently while
+    // blocked on the watch gate (if sequential, the first request would block forever at len=1).
+    let wait_deadline = Instant::now() + Duration::from_secs(5);
     while http.calls().len() < 2 && Instant::now() < wait_deadline {
         std::thread::sleep(Duration::from_millis(5));
     }
@@ -422,20 +422,12 @@ fn direct_gemini_ai_prefill_runs_non_blocking_with_concurrent_estimate_and_rule_
         2,
         "expected draft + estimate HTTP calls to run concurrently"
     );
-    let release_start = Instant::now();
     let _ = gate_tx.send(true);
 
     // Wait for generation + concurrent estimate + bridge prefill completion.
     wait_until_drained(&mut rt, |st| {
         st.ai_prefill_in_flight.is_empty() && !prefill_transport.calls().is_empty()
     });
-    let elapsed = release_start.elapsed();
-    // Both 120ms calls overlapped after gate release (well under 240ms sequential).
-    assert!(
-        elapsed < Duration::from_millis(220),
-        "expected concurrent draft + estimate, took {:?}",
-        elapsed
-    );
 
     // Saved draft carries resolved Apply Rule settings and estimate.
     assert_eq!(rt.state.all_drafts.len(), 1);
