@@ -870,6 +870,7 @@ pub(crate) fn append_advanced_rows(
         .py(12.0)
         .gap(8.0)
         .center_y()
+        .focusable(true)
         .cursor(Cursor::Pointer)
         .on_press(on_toggle)
         .child(

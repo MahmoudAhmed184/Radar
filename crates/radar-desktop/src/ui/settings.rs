@@ -3387,6 +3387,7 @@ pub fn build_dialog(
             .gap(10.0)
             .center_y()
             .radius(k.radius.md)
+            .focusable(true)
             .cursor(rune::Cursor::Pointer)
             .on_press(move |st: &mut AppState| st.request_switch_settings_tab(tab))
             .child(icon(tab_icon(tab), 15.0).color(if selected {
@@ -3607,7 +3608,8 @@ pub fn build_dialog(
             .label("Close settings")
             .on_press(|st: &mut AppState| st.request_close_settings())
             .build(k)
-            .key("settings-close-btn"),
+            .key("settings-close-btn")
+            .tab_index(1),
     );
 
     let body = row()

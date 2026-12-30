@@ -797,3 +797,59 @@ fn ai_actions_and_prefill_dispatch_exact_per_feature_models_params_and_bridge_ta
     assert_eq!(scoring_http.calls().len(), 0);
     assert_eq!(scoring_bridge.targets().len(), 0);
 }
+
+#[test]
+fn settings_search_is_not_autofocused_or_sticky_on_tab_or_advanced_clicks() {
+    let mut s = init_demo();
+    s.open_settings(SettingsTab::General);
+    let mut rt = Runtime::new(s, view, (1280.0, 820.0), Env::new(true, 1.0));
+    rt.poll = Some(poll);
+    rt.frame(0.0);
+    rt.settle_all();
+    rt.frame(1.0 / 60.0);
+
+    // 1. Opening Settings must NOT autofocus the Search input.
+    assert!(
+        !rt.state.settings_search_input.focused,
+        "settings search box must not be autofocused on modal open"
+    );
+
+    // 2. Clicking another tab and expanding Advanced must NOT focus Search.
+    tap(&mut rt, "settings-tab-inbox");
+    assert!(!rt.state.settings_search_input.focused);
+    tap(&mut rt, "adv-inbox-toggle");
+    assert!(has_elem(&rt, "adv-inbox-search-limit"));
+    assert!(!rt.state.settings_search_input.focused);
+
+    // 3. Clicking the Search input explicitly focuses it; clicking a tab or Advanced leaves it cleanly.
+    tap(&mut rt, "settings-search-input");
+    assert!(
+        rt.state.settings_search_input.focused,
+        "explicitly clicking Search must still focus it"
+    );
+    tap(&mut rt, "settings-tab-general");
+    assert!(
+        !rt.state.settings_search_input.focused,
+        "switching tabs must release focus from Search"
+    );
+    tap(&mut rt, "settings-search-input");
+    assert!(rt.state.settings_search_input.focused);
+    tap(&mut rt, "adv-general-toggle");
+    assert!(
+        !rt.state.settings_search_input.focused,
+        "clicking Advanced must release focus from Search"
+    );
+
+    // 4. Unmounting a focused pane input when switching tabs must NOT rescue focus to Search.
+    tap(&mut rt, "settings-tab-inbox");
+    assert!(has_elem(&rt, "adv-inbox-search-limit"));
+    tap(&mut rt, "adv-inbox-search-limit");
+    assert!(rt.state.tuning_inputs.search_result_limit.focused);
+    tap(&mut rt, "settings-tab-general");
+    rt.settle_all();
+    rt.frame(1.0 / 60.0);
+    assert!(
+        !rt.state.settings_search_input.focused,
+        "modal focus rescue must not snap focus onto Search"
+    );
+}
