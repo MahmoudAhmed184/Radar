@@ -15,16 +15,24 @@ export interface PlatformAdapter {
    * Unverified adapters immediately return `unsupported`.
    */
   readonly selectorsVerified: boolean;
+  /**
+   * False when the live submit button selector has not been verified (#48 Khamsat).
+   * Guarded auto-submit refuses to click Submit whenever this is false.
+   */
+  readonly submitSelectorsVerified: boolean;
   readonly bodySelectors: readonly string[];
   readonly bidSelectors: readonly string[];
   readonly daysSelectors: readonly string[];
+  readonly submitSelectors: readonly string[];
   readonly alreadyBidSelectors: readonly string[];
   readonly formContainerSelectors: readonly string[];
   matchesPage(rawUrl: string): boolean;
   detectLogin(doc: Document): boolean;
   detectAlreadyBid(doc: Document): boolean;
+  detectCaptcha(doc: Document, container: HTMLElement | null): boolean;
   isRecurringForm?(doc: Document): boolean;
   findFormFields(doc: Document): AutofillFormFields;
+  findSubmitButton(doc: Document, container: HTMLElement | null): HTMLElement | null;
 }
 
 export function isVisibleFormElement(

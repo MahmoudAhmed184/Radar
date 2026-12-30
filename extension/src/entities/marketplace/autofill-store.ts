@@ -76,9 +76,21 @@ export function upsertPendingAutofill(
 }
 
 /**
- * Per `#14` spec: keep pending draft stored after `login_required` (and transient
- * non-terminal states). Clear ONLY on `applied`, `already_bid`, `cancel`, or TTL expiry.
+ * Per `#14` and `#166`:
+ * - When `isSubmit` is `true`, ALWAYS clear on any outcome so a submit action is never replayed.
+ * - For prefill-only requests, keep pending draft stored after `login_required` (and transient
+ *   non-terminal states), clearing on `applied`, `already_bid`, `submitted`, `submit_blocked`,
+ *   `cancel`, or TTL expiry.
  */
-export function shouldClearPendingAutofill(status: AutofillStatus): boolean {
-  return status === 'applied' || status === 'already_bid';
+export function shouldClearPendingAutofill(
+  status: AutofillStatus,
+  isSubmit = false
+): boolean {
+  if (isSubmit) return true;
+  return (
+    status === 'applied' ||
+    status === 'already_bid' ||
+    status === 'submitted' ||
+    status === 'submit_blocked'
+  );
 }

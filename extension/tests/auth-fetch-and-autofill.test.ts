@@ -25,6 +25,7 @@ import {
   runAutofillInDocument,
   type AutofillTaskOutcome,
 } from '../src/autofill-bridge';
+import { getMarketplacePlatformAdapter } from '../src/entities/marketplace/platform-registry';
 import { AUTOFILL_TTL_MS } from '../src/bridge/protocol';
 import { createRadarManifest } from '../wxt.config';
 
@@ -1153,7 +1154,7 @@ describe('autofill_proposal adapters and pending store', () => {
     }
   });
 
-  it('respects force_overwrite, dispatches input/change events, and never submits', () => {
+  it('respects force_overwrite, dispatches input/change events, and never submits when submit is false', () => {
     const prevHtmlEl = (globalThis as any).HTMLElement;
     const prevTextArea = (globalThis as any).HTMLTextAreaElement;
     const prevInput = (globalThis as any).HTMLInputElement;
@@ -1895,5 +1896,559 @@ describe('autofill_proposal adapters and pending store', () => {
       (globalThis as any).HTMLTextAreaElement = prevTextArea;
       (globalThis as any).HTMLInputElement = prevInput;
     }
+  });
+});
+
+describe('guarded auto-submit (#166)', () => {
+  class SubmittableButton {
+    disabled = false;
+    hidden = false;
+    isConnected = true;
+    style: Record<string, string> = {};
+    clicks = 0;
+    tagName: string;
+    constructor(
+      tagName: string,
+      public attrs: Record<string, string> = {}
+    ) {
+      this.tagName = tagName;
+    }
+    hasAttribute(k: string) {
+      return k in this.attrs;
+    }
+    getAttribute(k: string) {
+      return this.attrs[k] ?? null;
+    }
+    click() {
+      this.clicks += 1;
+    }
+  }
+
+  class TaggedInput extends FakeInput {
+    constructor(
+      public tagName: string,
+      initialValue = '',
+      attrs: Record<string, string> = {}
+    ) {
+      super(initialValue, attrs);
+    }
+  }
+
+  function makeFormDoc(opts: {
+    hostname: string;
+    href: string;
+    bodyField: FakeInput | null;
+    bidField: FakeInput | null;
+    daysField: FakeInput | null;
+    bodySel: string;
+    bidSel: string;
+    daysSel: string;
+    containerSel: string;
+    submitSel: string;
+    submitBtn: SubmittableButton | null;
+    formValid?: boolean;
+    formCaptcha?: unknown;
+    pageCaptchas?: unknown[];
+    bodyText?: string;
+    isRecurring?: boolean;
+  }): Document {
+    const container = Object.assign(Object.create((globalThis as any).HTMLElement.prototype), {
+      hidden: false,
+      isConnected: true,
+      style: {},
+      hasAttribute: () => false,
+      getAttribute: () => null,
+      checkValidity: () => opts.formValid ?? true,
+      querySelector: (sel: string) =>
+        sel.includes('captcha') || sel.includes('turnstile')
+          ? (opts.formCaptcha ?? null)
+          : null,
+      querySelectorAll: (sel: string) =>
+        sel === opts.submitSel && opts.submitBtn ? [opts.submitBtn] : [],
+    });
+    return {
+      location: { hostname: opts.hostname, href: opts.href },
+      querySelector: (sel: string) => {
+        if (opts.isRecurring && sel === '#bid__period') return opts.daysField;
+        if (opts.isRecurring && sel === 'label[for="bid__period"]') {
+          return { textContent: 'يتجدد تلقائيا كل' };
+        }
+        return null;
+      },
+      querySelectorAll: (sel: string) => {
+        if (sel === opts.bodySel) return opts.bodyField ? [opts.bodyField] : [];
+        if (sel === opts.bidSel) return opts.bidField ? [opts.bidField] : [];
+        if (sel === opts.daysSel) return opts.daysField ? [opts.daysField] : [];
+        if (sel === opts.containerSel) return [container];
+        if (sel.includes('challenges.cloudflare.com')) {
+          return opts.pageCaptchas ?? [];
+        }
+        return [];
+      },
+      body: { textContent: opts.bodyText ?? '' },
+    } as unknown as Document;
+  }
+
+  it('clicks verified submit buttons for Mostaql (ignoring hidden Stripe iframe), Nafezly (with keyup on #cost), and Kafiil; never submits when submit=false', () => {
+    const prevHtmlEl = (globalThis as any).HTMLElement;
+    const prevTextArea = (globalThis as any).HTMLTextAreaElement;
+    const prevInput = (globalThis as any).HTMLInputElement;
+    (globalThis as any).HTMLElement = Object;
+    (globalThis as any).HTMLTextAreaElement = TaggedInput;
+    (globalThis as any).HTMLInputElement = TaggedInput;
+    // Allow FakeInput and SubmittableButton to satisfy `instanceof HTMLElement`.
+    (globalThis as any).HTMLElement = class {};
+    Object.setPrototypeOf(FakeInput.prototype, (globalThis as any).HTMLElement.prototype);
+    Object.setPrototypeOf(
+      SubmittableButton.prototype,
+      (globalThis as any).HTMLElement.prototype
+    );
+
+    try {
+      // 1. Mostaql: hidden 1x1 js.stripe.com iframe outside form container must NOT block auto-submit.
+      const mBody = new TaggedInput('TEXTAREA', '');
+      const mBid = new TaggedInput('INPUT', '', { min: '25' });
+      const mDays = new TaggedInput('INPUT', '', { min: '1' });
+      const mBtn = new SubmittableButton('BUTTON', { type: 'submit', id: 'bid__submit' });
+      const hiddenStripe = {
+        tagName: 'IFRAME',
+        hidden: false,
+        isConnected: true,
+        style: { visibility: 'hidden', pointerEvents: 'none' },
+        getAttribute: (k: string) =>
+          k === 'src'
+            ? 'https://js.stripe.com/v3/hcaptcha-invisible-abc.html'
+            : k === 'style'
+              ? 'visibility: hidden; width: 1px; height: 1px; pointer-events: none;'
+              : null,
+        getBoundingClientRect: () => ({ width: 1, height: 1 }),
+      };
+      const mDoc = makeFormDoc({
+        hostname: 'mostaql.com',
+        href: 'https://mostaql.com/project/1301637',
+        bodyField: mBody,
+        bidField: mBid,
+        daysField: mDays,
+        bodySel: '#bid__details',
+        bidSel: '#bid__cost',
+        daysSel: '#bid__period',
+        containerSel: 'form#project__bid',
+        submitSel: 'button#bid__submit[type="submit"]',
+        submitBtn: mBtn,
+        pageCaptchas: [hiddenStripe],
+      });
+
+      const noSubmit = runAutofillInDocument(
+        {
+          id: 'ms-no-submit',
+          payload: {
+            platform: 'mostaql',
+            project_url: 'https://mostaql.com/project/1301637',
+            body: 'Proposal text',
+            bid_usd: 150,
+            delivery_days: 5,
+            force_overwrite: true,
+            submit: false,
+          },
+        },
+        mDoc
+      );
+      expect(noSubmit.status).toBe('applied');
+      expect(mBtn.clicks).toBe(0);
+
+      const mSubmitted = runAutofillInDocument(
+        {
+          id: 'ms-submit',
+          payload: {
+            platform: 'mostaql',
+            project_url: 'https://mostaql.com/project/1301637',
+            body: 'Proposal text',
+            bid_usd: 150,
+            delivery_days: 5,
+            force_overwrite: true,
+            submit: true,
+          },
+        },
+        mDoc
+      );
+      expect(mSubmitted.status).toBe('submitted');
+      expect(mBtn.clicks).toBe(1);
+
+      // 2. Mostaql recurring contract succeeds without delivery_days.
+      const rPeriod = new TaggedInput('INPUT', 'شهر', { type: 'text', readonly: '' });
+      rPeriod.readOnly = true;
+      const rBtn = new SubmittableButton('BUTTON', { type: 'submit', id: 'bid__submit' });
+      const rDoc = makeFormDoc({
+        hostname: 'mostaql.com',
+        href: 'https://mostaql.com/project/1301615',
+        bodyField: new TaggedInput('TEXTAREA', ''),
+        bidField: new TaggedInput('INPUT', '', { min: '25' }),
+        daysField: rPeriod,
+        bodySel: '#bid__details',
+        bidSel: '#bid__cost',
+        daysSel: '#bid__period',
+        containerSel: 'form#project__bid',
+        submitSel: 'button#bid__submit[type="submit"]',
+        submitBtn: rBtn,
+        isRecurring: true,
+      });
+      expect(
+        runAutofillInDocument(
+          {
+            id: 'ms-rec-submit',
+            payload: {
+              platform: 'mostaql',
+              project_url: 'https://mostaql.com/project/1301615',
+              body: 'Monthly proposal',
+              bid_usd: 300,
+              force_overwrite: true,
+              submit: true,
+            },
+          },
+          rDoc
+        ).status
+      ).toBe('submitted');
+      expect(rBtn.clicks).toBe(1);
+
+      // 3. Nafezly clicks #make-offer and dispatches keyup on #cost (not on textarea).
+      const nBody = new TaggedInput('TEXTAREA', '');
+      const nCost = new TaggedInput('INPUT', '', {
+        min: '10',
+        max: '100',
+        onkeyup: "$('#gain_value').val(...)",
+      });
+      const nDays = new TaggedInput('INPUT', '', { min: '1', max: '90' });
+      const nBtn = new SubmittableButton('BUTTON', { id: 'make-offer' });
+      const nDoc = makeFormDoc({
+        hostname: 'nafezly.com',
+        href: 'https://nafezly.com/project/60814',
+        bodyField: nBody,
+        bidField: nCost,
+        daysField: nDays,
+        bodySel: '#offer_description',
+        bidSel: '#cost',
+        daysSel: '#period',
+        containerSel: 'form#offer-form',
+        submitSel: 'button#make-offer',
+        submitBtn: nBtn,
+      });
+      const nRes = runAutofillInDocument(
+        {
+          id: 'nf-submit',
+          payload: {
+            platform: 'nafezly',
+            project_url: 'https://nafezly.com/project/60814',
+            body: 'Nafezly proposal',
+            bid_usd: 60,
+            delivery_days: 4,
+            force_overwrite: true,
+            submit: true,
+          },
+        },
+        nDoc
+      );
+      expect(nRes.status).toBe('submitted');
+      expect(nBtn.clicks).toBe(1);
+      expect(nBody.events).toEqual(['input', 'change']);
+      expect(nCost.events).toEqual(['input', 'change', 'keyup']);
+
+      // 4. Kafiil clicks input[type="submit"].
+      const kBtn = new SubmittableButton('INPUT', { type: 'submit' });
+      const kDoc = makeFormDoc({
+        hostname: 'kafiil.com',
+        href: 'https://kafiil.com/project/27022',
+        bodyField: new TaggedInput('TEXTAREA', ''),
+        bidField: new TaggedInput('INPUT', '', { min: '25' }),
+        daysField: new TaggedInput('INPUT', '', { min: '1' }),
+        bodySel: 'form[action*="/projectBid"] textarea[name="description"]',
+        bidSel: 'form[action*="/projectBid"] input[name="price"]',
+        daysSel: 'form[action*="/projectBid"] select[name="duration"]',
+        containerSel: 'form[action*="/projectBid"]',
+        submitSel: 'input[type="submit"]',
+        submitBtn: kBtn,
+      });
+      expect(
+        runAutofillInDocument(
+          {
+            id: 'kf-submit',
+            payload: {
+              platform: 'kafiil',
+              project_url: 'https://kafiil.com/project/27022',
+              body: 'Kafiil proposal',
+              bid_usd: 80,
+              delivery_days: 3,
+              force_overwrite: true,
+              submit: true,
+            },
+          },
+          kDoc
+        ).status
+      ).toBe('submitted');
+      expect(kBtn.clicks).toBe(1);
+    } finally {
+      Object.setPrototypeOf(FakeInput.prototype, Object.prototype);
+      (globalThis as any).HTMLElement = prevHtmlEl;
+      (globalThis as any).HTMLTextAreaElement = prevTextArea;
+      (globalThis as any).HTMLInputElement = prevInput;
+    }
+  });
+
+  it('blocks auto-submit fail-closed on CAPTCHA, Khamsat, skipped/missing fields, invalid form, and missing/disabled button', () => {
+    const prevHtmlEl = (globalThis as any).HTMLElement;
+    const prevTextArea = (globalThis as any).HTMLTextAreaElement;
+    const prevInput = (globalThis as any).HTMLInputElement;
+    (globalThis as any).HTMLElement = class {};
+    (globalThis as any).HTMLTextAreaElement = TaggedInput;
+    (globalThis as any).HTMLInputElement = TaggedInput;
+    Object.setPrototypeOf(FakeInput.prototype, (globalThis as any).HTMLElement.prototype);
+    Object.setPrototypeOf(
+      SubmittableButton.prototype,
+      (globalThis as any).HTMLElement.prototype
+    );
+
+    try {
+      // Khamsat submit selectors remain strictly unverified (#48).
+      const khamsat = getMarketplacePlatformAdapter('khamsat');
+      expect(khamsat.submitSelectorsVerified).toBe(false);
+      expect(khamsat.submitSelectors).toEqual([]);
+      expect(khamsat.findSubmitButton({} as Document, {} as HTMLElement)).toBeNull();
+
+      const cases: Array<{
+        name: string;
+        docOpts?: Partial<Parameters<typeof makeFormDoc>[0]>;
+        bidField?: FakeInput | null;
+        daysField?: FakeInput | null;
+        bid_usd?: number;
+        delivery_days?: number;
+        force_overwrite?: boolean;
+        expected: string;
+      }> = [
+        {
+          name: 'form-level captcha input',
+          docOpts: { formCaptcha: { tagName: 'INPUT', name: 'cf-turnstile-response' } },
+          expected: 'captcha_detected',
+        },
+        {
+          name: 'visible page challenge iframe',
+          docOpts: {
+            pageCaptchas: [
+              Object.assign(
+                Object.create((globalThis as any).HTMLElement.prototype),
+                {
+                  tagName: 'IFRAME',
+                  hidden: false,
+                  isConnected: true,
+                  style: {},
+                  hasAttribute: () => false,
+                  getAttribute: (k: string) =>
+                    k === 'src'
+                      ? 'https://challenges.cloudflare.com/cdn-cgi/turnstile'
+                      : null,
+                }
+              ),
+            ],
+          },
+          expected: 'captcha_detected',
+        },
+        {
+          name: 'skipped non-empty bid',
+          bidField: new TaggedInput('INPUT', '999', { min: '25' }),
+          force_overwrite: false,
+          expected: 'field_skipped_non_empty',
+        },
+        {
+          name: 'missing bid field',
+          bid_usd: undefined,
+          expected: 'missing_required_field',
+        },
+        {
+          name: 'missing delivery_days on non-recurring form',
+          delivery_days: undefined,
+          expected: 'missing_required_field',
+        },
+        {
+          name: 'form checkValidity failure',
+          docOpts: { formValid: false },
+          expected: 'form_validation_failed',
+        },
+        {
+          name: 'missing submit button',
+          docOpts: { submitBtn: null },
+          expected: 'submit_button_not_found',
+        },
+        {
+          name: 'disabled submit button',
+          docOpts: {
+            submitBtn: new SubmittableButton('BUTTON', {
+              type: 'submit',
+              id: 'bid__submit',
+              disabled: '',
+            }),
+          },
+          expected: 'submit_button_disabled',
+        },
+      ];
+
+      for (const tc of cases) {
+        const btn =
+          tc.docOpts && 'submitBtn' in tc.docOpts
+            ? (tc.docOpts.submitBtn ?? null)
+            : new SubmittableButton('BUTTON', { type: 'submit', id: 'bid__submit' });
+        const body = new TaggedInput('TEXTAREA', '');
+        const bid =
+          tc.bidField !== undefined
+            ? tc.bidField
+            : new TaggedInput('INPUT', '', { min: '25' });
+        const days =
+          tc.daysField !== undefined
+            ? tc.daysField
+            : new TaggedInput('INPUT', '', { min: '1' });
+        const doc = makeFormDoc({
+          hostname: 'mostaql.com',
+          href: 'https://mostaql.com/project/1301637',
+          bodyField: body,
+          bidField: bid,
+          daysField: days,
+          bodySel: '#bid__details',
+          bidSel: '#bid__cost',
+          daysSel: '#bid__period',
+          containerSel: 'form#project__bid',
+          submitSel: 'button#bid__submit[type="submit"]',
+          ...tc.docOpts,
+          submitBtn: btn,
+        });
+        const res = runAutofillInDocument(
+          {
+            id: `block-${tc.name}`,
+            payload: {
+              platform: 'mostaql',
+              project_url: 'https://mostaql.com/project/1301637',
+              body: 'Blocked proposal text',
+              ...(tc.bid_usd === undefined && 'bid_usd' in tc
+                ? {}
+                : { bid_usd: tc.bid_usd ?? 150 }),
+              ...(tc.delivery_days === undefined && 'delivery_days' in tc
+                ? {}
+                : { delivery_days: tc.delivery_days ?? 5 }),
+              force_overwrite: tc.force_overwrite ?? true,
+              submit: true,
+            },
+          },
+          doc
+        );
+        expect(res.status, tc.name).toBe('submit_blocked');
+        expect(res.submitBlockReason, tc.name).toBe(tc.expected);
+        expect(body.value, `${tc.name} leaves body prefilled`).toBe('Blocked proposal text');
+        if (btn) expect(btn.clicks, `${tc.name} never clicks`).toBe(0);
+      }
+    } finally {
+      Object.setPrototypeOf(FakeInput.prototype, Object.prototype);
+      (globalThis as any).HTMLElement = prevHtmlEl;
+      (globalThis as any).HTMLTextAreaElement = prevTextArea;
+      (globalThis as any).HTMLInputElement = prevInput;
+    }
+  });
+
+  it('always clears submit=true pending entries, consumes before dispatch, dedupes sendResponse, and swallows post-send navigation errors', async () => {
+    for (const status of [
+      'applied',
+      'partial',
+      'submitted',
+      'submit_blocked',
+      'login_required',
+      'form_not_found',
+      'permission_required',
+      'expired',
+    ] as const) {
+      expect(shouldClearPendingAutofill(status, true), status).toBe(true);
+    }
+
+    // Consume-before-dispatch + dedupe sendResponse vs runtime.onMessage.
+    const entry: PendingAutofillDraft = {
+      id: 'sub-once-1',
+      tabId: 7,
+      createdAt: 1_000,
+      expiresAt: 1_000 + AUTOFILL_TTL_MS,
+      payload: {
+        platform: 'mostaql',
+        project_url: 'https://mostaql.com/project/1301637',
+        body: 'Auto submit body',
+        bid_usd: 150,
+        delivery_days: 5,
+        force_overwrite: true,
+        submit: true,
+      },
+    };
+    let pending: PendingAutofillDraft[] = [entry];
+    let pendingLenAtDispatch = -1;
+    const sentOutcomes: AutofillTaskOutcome[] = [];
+    const dispatcher = createAutofillDispatcher({
+      loadPendingAutofill: async () => [...pending],
+      savePendingAutofill: async (items) => {
+        pending = [...items];
+      },
+      pruneAndExpireAutofill: async () => [...pending],
+      getTab: async () => ({ url: entry.payload.project_url }),
+      hasPermission: async () => true,
+      injectScript: async () => {},
+      sendAutofillTask: async () => {
+        pendingLenAtDispatch = pending.length;
+        return {
+          id: entry.id,
+          status: 'submitted',
+          fields: [{ field: 'body', outcome: 'filled' }],
+          tabUrl: entry.payload.project_url,
+        };
+      },
+      sendBridgeResult: async (outcome) => {
+        sentOutcomes.push(outcome);
+      },
+      now: () => 2_000,
+    });
+
+    await dispatcher.injectAndDispatchAutofill(entry, 7);
+    expect(pendingLenAtDispatch).toBe(0);
+    expect(pending).toHaveLength(0);
+    expect(sentOutcomes).toHaveLength(1);
+    expect(sentOutcomes[0].status).toBe('submitted');
+
+    // Duplicate runtime.onMessage outcome for the same ID is dropped.
+    await dispatcher.sendAutofillResult(
+      {
+        id: entry.id,
+        status: 'submitted',
+        fields: [{ field: 'body', outcome: 'filled' }],
+        tabUrl: entry.payload.project_url,
+      },
+      true
+    );
+    expect(sentOutcomes).toHaveLength(1);
+
+    // Post-send port-closed error (from synchronous POST navigation) is swallowed without bogus retry/failure.
+    const entryNav: PendingAutofillDraft = { ...entry, id: 'sub-nav-2' };
+    let pendingNav: PendingAutofillDraft[] = [entryNav];
+    const navOutcomes: AutofillTaskOutcome[] = [];
+    const navDispatcher = createAutofillDispatcher({
+      loadPendingAutofill: async () => [...pendingNav],
+      savePendingAutofill: async (items) => {
+        pendingNav = [...items];
+      },
+      pruneAndExpireAutofill: async () => [...pendingNav],
+      getTab: async () => ({ url: entryNav.payload.project_url }),
+      hasPermission: async () => true,
+      injectScript: async () => {},
+      sendAutofillTask: async () => {
+        throw new Error('The message port closed before a response was received.');
+      },
+      sendBridgeResult: async (outcome) => {
+        navOutcomes.push(outcome);
+      },
+      now: () => 2_000,
+    });
+    await expect(
+      navDispatcher.injectAndDispatchAutofill(entryNav, 8)
+    ).resolves.toBeUndefined();
+    expect(pendingNav).toHaveLength(0);
+    expect(navOutcomes).toHaveLength(0);
   });
 });
