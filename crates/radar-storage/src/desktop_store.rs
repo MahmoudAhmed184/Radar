@@ -1718,16 +1718,6 @@ impl DesktopStore {
         Ok(())
     }
 
-    pub fn get_app_apply_action(&self) -> Result<ApplyAction, StorageError> {
-        let conn = self.conn.lock().expect("desktop db mutex poisoned");
-        let raw: String = conn.query_row(
-            "SELECT app_apply_action FROM sync_state WHERE id = 1",
-            [],
-            |r| r.get(0),
-        )?;
-        Ok(ApplyAction::from_str(&raw).unwrap_or(ApplyAction::PrefillTemplate))
-    }
-
     pub fn set_app_apply_action(&self, action: ApplyAction) -> Result<(), StorageError> {
         let conn = self.conn.lock().expect("desktop db mutex poisoned");
         conn.execute(
@@ -1735,16 +1725,6 @@ impl DesktopStore {
             params![action.as_str()],
         )?;
         Ok(())
-    }
-
-    pub fn get_notification_apply_action(&self) -> Result<ApplyAction, StorageError> {
-        let conn = self.conn.lock().expect("desktop db mutex poisoned");
-        let raw: String = conn.query_row(
-            "SELECT notification_apply_action FROM sync_state WHERE id = 1",
-            [],
-            |r| r.get(0),
-        )?;
-        Ok(ApplyAction::from_str(&raw).unwrap_or(ApplyAction::PrefillTemplate))
     }
 
     pub fn set_notification_apply_action(&self, action: ApplyAction) -> Result<(), StorageError> {
@@ -1756,16 +1736,6 @@ impl DesktopStore {
         Ok(())
     }
 
-    pub fn get_app_apply_auto_submit(&self) -> Result<bool, StorageError> {
-        let conn = self.conn.lock().expect("desktop db mutex poisoned");
-        let raw: i64 = conn.query_row(
-            "SELECT app_apply_auto_submit FROM sync_state WHERE id = 1",
-            [],
-            |r| r.get(0),
-        )?;
-        Ok(raw != 0)
-    }
-
     pub fn set_app_apply_auto_submit(&self, enabled: bool) -> Result<(), StorageError> {
         let conn = self.conn.lock().expect("desktop db mutex poisoned");
         conn.execute(
@@ -1773,16 +1743,6 @@ impl DesktopStore {
             params![enabled as i64],
         )?;
         Ok(())
-    }
-
-    pub fn get_notification_apply_auto_submit(&self) -> Result<bool, StorageError> {
-        let conn = self.conn.lock().expect("desktop db mutex poisoned");
-        let raw: i64 = conn.query_row(
-            "SELECT notification_apply_auto_submit FROM sync_state WHERE id = 1",
-            [],
-            |r| r.get(0),
-        )?;
-        Ok(raw != 0)
     }
 
     pub fn set_notification_apply_auto_submit(&self, enabled: bool) -> Result<(), StorageError> {
@@ -1794,16 +1754,6 @@ impl DesktopStore {
         Ok(())
     }
 
-    pub fn get_app_apply_override_rules(&self) -> Result<bool, StorageError> {
-        let conn = self.conn.lock().expect("desktop db mutex poisoned");
-        let raw: i64 = conn.query_row(
-            "SELECT app_apply_override_rules FROM sync_state WHERE id = 1",
-            [],
-            |r| r.get(0),
-        )?;
-        Ok(raw != 0)
-    }
-
     pub fn set_app_apply_override_rules(&self, enabled: bool) -> Result<(), StorageError> {
         let conn = self.conn.lock().expect("desktop db mutex poisoned");
         conn.execute(
@@ -1811,16 +1761,6 @@ impl DesktopStore {
             params![enabled as i64],
         )?;
         Ok(())
-    }
-
-    pub fn get_notification_apply_override_rules(&self) -> Result<bool, StorageError> {
-        let conn = self.conn.lock().expect("desktop db mutex poisoned");
-        let raw: i64 = conn.query_row(
-            "SELECT notification_apply_override_rules FROM sync_state WHERE id = 1",
-            [],
-            |r| r.get(0),
-        )?;
-        Ok(raw != 0)
     }
 
     pub fn set_notification_apply_override_rules(&self, enabled: bool) -> Result<(), StorageError> {

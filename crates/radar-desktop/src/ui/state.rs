@@ -546,7 +546,7 @@ impl SettingsTab {
                 "analytics timezone utc+2 utc cairo africa/cairo dst saved time range reset 7d 30d 90d"
             }
             SettingsTab::Notifications => {
-                "notifications desktop alerts quiet hours silent window cairo test delivery tracked job alerts scraper health warning missing listings coverage gap popup os sound tray badge unread dot group popups batch threshold summary clicking job popup browser url low band prefill apply button auto-submit override rules composer propose with ai"
+                "notifications desktop alerts quiet hours silent window cairo test delivery tracked job alerts scraper health warning missing listings coverage gap popup os sound tray badge unread dot group popups batch threshold summary clicking job popup browser url low band apply button auto-submit override rules composer propose with ai"
             }
             SettingsTab::Platforms => {
                 "platforms marketplaces mostaql khamsat nafezly kafiil enabled disabled health status copy health report listing source rss html fallback local ip desktop alerts auto-submit auto-apply bid quota available bids active projects manual override khamsat categories allowlist proposal sync page limit"
@@ -7792,13 +7792,13 @@ impl AppState {
         self.app_apply_auto_submit = enabled;
     }
 
-    /// Persists the default action for the job popup **Prefill** button (`Settings -> Notifications`).
+    /// Persists the default action for the job popup **Apply** button (`Settings -> Notifications`).
     pub fn set_notification_apply_action_now(&mut self, action: ApplyAction) {
         if let Some(engine) = &self.engine
             && let Err(err) = engine.store.set_notification_apply_action(action)
         {
             self.push_toast(
-                format!("Failed to save popup Prefill button action: {err}"),
+                format!("Failed to save popup Apply button action: {err}"),
                 None,
             );
             return;
@@ -7806,13 +7806,13 @@ impl AppState {
         self.notification_apply_action = action;
     }
 
-    /// Persists whether clicking a job popup's **Prefill** button attempts guarded auto-submit.
+    /// Persists whether clicking a job popup's **Apply** button attempts guarded auto-submit.
     pub fn set_notification_apply_auto_submit_now(&mut self, enabled: bool) {
         if let Some(engine) = &self.engine
             && let Err(err) = engine.store.set_notification_apply_auto_submit(enabled)
         {
             self.push_toast(
-                format!("Failed to save popup auto-submit setting: {err}"),
+                format!("Failed to save popup Apply auto-submit setting: {err}"),
                 None,
             );
             return;
@@ -7834,13 +7834,13 @@ impl AppState {
         self.app_apply_override_rules = enabled;
     }
 
-    /// Persists whether the job popup **Prefill** button ignores Apply Rules overrides.
+    /// Persists whether the job popup **Apply** button ignores Apply Rules overrides.
     pub fn set_notification_apply_override_rules_now(&mut self, enabled: bool) {
         if let Some(engine) = &self.engine
             && let Err(err) = engine.store.set_notification_apply_override_rules(enabled)
         {
             self.push_toast(
-                format!("Failed to save popup override setting: {err}"),
+                format!("Failed to save popup Apply override setting: {err}"),
                 None,
             );
             return;

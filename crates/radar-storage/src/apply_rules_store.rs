@@ -244,11 +244,9 @@ pub(crate) fn migrate_v41_to_v42(conn: &mut Connection) -> Result<(), StorageErr
 }
 
 /// Additive `v43 -> v44` migration:
-/// - Adds separate App Apply button and Notification Prefill button defaults, auto-submit
-///   toggles, and rule-override toggles to `sync_state` (keeping `default_apply_action` intact
-///   and seeding the two new action columns from it on upgrade).
-/// - Adds separate per-button action and auto-submit override columns (`NULL` = inherit) to
-///   `apply_rules`.
+/// - Adds separate App and Notification Apply button defaults, auto-submit toggles, and
+///   override toggles to `sync_state` (seeding both action columns from `default_apply_action`).
+/// - Adds per-button override columns (`NULL` = inherit) to `apply_rules`.
 pub(crate) fn migrate_v43_to_v44(conn: &mut Connection) -> Result<(), StorageError> {
     let version: i64 = conn.query_row("PRAGMA user_version;", [], |r| r.get(0))?;
     if version >= 44 {

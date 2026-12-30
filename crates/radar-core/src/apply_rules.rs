@@ -20,7 +20,7 @@ fn default_true() -> bool {
     true
 }
 
-/// Action triggered by clicking the unified **Apply** button (or notification **Prefill**)
+/// Action triggered by clicking the unified **Apply** button (in Radar or on a job popup)
 /// when no saved draft already exists for the job (`#63`, `#165`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -674,7 +674,7 @@ impl ResolvedApplySettings {
     }
 
     /// Returns whether auto-submit is armed for a direct button click (`App Apply` or
-    /// `Popup Prefill`), before runtime score/cap/quota/content/DOM guardrails execute.
+    /// `Popup Apply`), before runtime score/cap/quota/content/DOM guardrails execute.
     pub fn is_button_auto_submit_armed(
         &self,
         action: ApplyAction,
@@ -691,6 +691,23 @@ impl ResolvedApplySettings {
                 action,
                 ApplyAction::PrefillTemplate | ApplyAction::AiGenerateAndPrefill
             )
+    }
+
+    /// Returns whether the configured auto-submit toggle is enabled for `trigger`.
+    pub fn is_trigger_auto_submit_enabled(
+        &self,
+        trigger: crate::auto_submit::AutoSubmitTrigger,
+        mode: AutoSubmitMode,
+    ) -> bool {
+        match trigger {
+            crate::auto_submit::AutoSubmitTrigger::App => self.app_apply_auto_submit.value,
+            crate::auto_submit::AutoSubmitTrigger::Notification => {
+                self.notification_apply_auto_submit.value
+            }
+            crate::auto_submit::AutoSubmitTrigger::Arrival => {
+                mode != AutoSubmitMode::Off && self.auto_submit.value
+            }
+        }
     }
 
     /// Distinct winning rules that supplied any Prefill-relevant setting (`apply_action`,

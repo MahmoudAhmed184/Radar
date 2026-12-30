@@ -1,8 +1,8 @@
 use chrono::{DateTime, TimeZone, Utc};
 use radar_core::{
-    AutofillStatus, Clock, DetailFetchStatus, HealthWarning, JobSource, NotificationState,
-    NotificationTraySink, PREFILL_NOTIFICATION_ACTION_ID, PREFILL_NOTIFICATION_ACTION_LABEL,
-    Platform, PrefillPricingConfig, PrefillRequest, ScrapedJob, ServerJob,
+    APPLY_NOTIFICATION_ACTION_ID, APPLY_NOTIFICATION_ACTION_LABEL, AutofillStatus, Clock,
+    DetailFetchStatus, HealthWarning, JobSource, NotificationState, NotificationTraySink, Platform,
+    PrefillPricingConfig, PrefillRequest, ScrapedJob, ServerJob,
 };
 use radar_desktop::{
     AutofillDispatchOutcome, MemoryClipboard, NotificationClickRoute, NotificationPrefillDeps,
@@ -144,8 +144,8 @@ fn insert_job(store: &DesktopStore, seq: i64, job: ScrapedJob) -> i64 {
 
 #[test]
 fn build_job_notification_attaches_prefill_action_for_all_four_platforms() {
-    assert_eq!(PREFILL_NOTIFICATION_ACTION_ID, "prefill");
-    assert_eq!(PREFILL_NOTIFICATION_ACTION_LABEL, "Prefill");
+    assert_eq!(APPLY_NOTIFICATION_ACTION_ID, "apply");
+    assert_eq!(APPLY_NOTIFICATION_ACTION_LABEL, "Apply");
     assert_eq!(
         radar_desktop::JOB_NOTIFICATION_EXPIRE_AFTER,
         std::time::Duration::from_secs(30)
@@ -163,8 +163,8 @@ fn build_job_notification_attaches_prefill_action_for_all_four_platforms() {
         let note = build_job_notification(&job, &["Rust".to_string()]);
         let dbg = format!("{note:?}");
         assert!(
-            dbg.contains(PREFILL_NOTIFICATION_ACTION_ID)
-                && dbg.contains(PREFILL_NOTIFICATION_ACTION_LABEL),
+            dbg.contains(APPLY_NOTIFICATION_ACTION_ID)
+                && dbg.contains(APPLY_NOTIFICATION_ACTION_LABEL),
             "expected Prefill button for {platform}: {dbg}"
         );
         assert!(
@@ -176,7 +176,7 @@ fn build_job_notification_attaches_prefill_action_for_all_four_platforms() {
     let bad = sample_job(Platform::Mostaql, "102", "http://mostaql.com/project/102");
     let dbg_bad = format!("{:?}", build_job_notification(&bad, &[]));
     assert!(
-        !dbg_bad.contains(PREFILL_NOTIFICATION_ACTION_ID),
+        !dbg_bad.contains(APPLY_NOTIFICATION_ACTION_ID),
         "must omit Prefill action for invalid URL: {dbg_bad}"
     );
 }
@@ -196,7 +196,7 @@ fn classify_notification_click_routes_body_prefill_external_and_unknown() {
     // Prefill action button.
     assert_eq!(
         classify_notification_click(
-            Some("prefill"),
+            Some("apply"),
             Some("kafiil:26974"),
             None,
             None,
@@ -210,9 +210,9 @@ fn classify_notification_click_routes_body_prefill_external_and_unknown() {
 
     // Prefill action with missing job_key degrades safely to no-op.
     assert_eq!(
-        classify_notification_click(Some("prefill"), None, None, None, None),
+        classify_notification_click(Some("apply"), None, None, None, None),
         NotificationClickRoute::IgnoreUnknownAction {
-            action: "prefill".into(),
+            action: "apply".into(),
         }
     );
 
@@ -415,7 +415,7 @@ fn notification_builders_honor_sound_preference_and_job_url_click_action() {
     // Prefill button always routes to Prefill regardless of body click action.
     assert_eq!(
         classify_notification_click_with_action(
-            Some("prefill"),
+            Some("apply"),
             Some("mostaql:555"),
             None,
             None,
@@ -1693,7 +1693,7 @@ fn notification_defaults_and_rule_overrides_are_independent_of_app_and_global_mo
         NotificationPrefillOutcome::OpenComposer { job_id: id, .. } if id == job_id
     ));
 
-    // 3. Turning on notification_apply_override_rules ignores all Apply Rule overrides for popup Prefill.
+    // 3. Turning on notification_apply_override_rules ignores all Apply Rule overrides for popup Apply.
     store.set_notification_apply_override_rules(true).unwrap();
     let out3 = handle_notification_prefill(&deps, "mostaql:77011", None);
     assert!(matches!(

@@ -300,10 +300,10 @@ fn summarize_overrides(rule: &ApplyRule, s: &AppState) -> String {
         parts.push(act.display_name().to_string());
     }
     if let Some(act) = rule.app_apply_action {
-        parts.push(format!("App button: {}", act.short_label()));
+        parts.push(format!("App Apply: {}", act.short_label()));
     }
     if let Some(act) = rule.notification_apply_action {
-        parts.push(format!("Popup button: {}", act.short_label()));
+        parts.push(format!("Popup Apply: {}", act.short_label()));
     }
     if let Some(tid) = rule.default_template_id {
         let name = s
@@ -457,7 +457,7 @@ pub fn pane(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
         Some(s.default_apply_action.index()),
     )
     .key("settings-default-apply-action-seg")
-    .label("Default Apply action")
+    .label("Arrival Apply action")
     .segment_key(0, "default-apply-prefill")
     .segment_key(1, "default-apply-composer")
     .segment_key(2, "default-apply-ai-prefill")
@@ -470,10 +470,8 @@ pub fn pane(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
     let default_card = group_card(
         k,
         vec![setting_row(
-            "Default Apply action",
-            Some(
-                "Used by auto-apply on arrival when no rule matches (button defaults live in Scoring and Notifications)",
-            ),
+            "Arrival Apply action",
+            Some("Default action for auto-apply on arrival when no rule matches"),
             default_action_seg,
             k,
         )],
@@ -724,7 +722,7 @@ pub fn pane(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
                 ),
                 preview_row(
                     "ar-prev-app-auto-submit",
-                    "App auto-submit",
+                    "App Apply auto-submit",
                     if resolved.app_apply_auto_submit.value {
                         "On".to_string()
                     } else {
@@ -735,7 +733,7 @@ pub fn pane(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
                 ),
                 preview_row(
                     "ar-prev-notif-action",
-                    "Popup Prefill button",
+                    "Popup Apply button",
                     resolved
                         .notification_apply_action
                         .value
@@ -746,7 +744,7 @@ pub fn pane(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
                 ),
                 preview_row(
                     "ar-prev-notif-auto-submit",
-                    "Popup auto-submit",
+                    "Popup Apply auto-submit",
                     if resolved.notification_apply_auto_submit.value {
                         "On".to_string()
                     } else {
@@ -1554,7 +1552,7 @@ pub fn build_editor_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
                 }
             }
             let action_select = Select::options("ar-apply-action", action_opts())
-                .label("Apply action")
+                .label("Arrival Apply action")
                 .appearance(SelectAppearance::Field)
                 .control_size(ControlSize::Regular)
                 .width(196.0)
@@ -1584,7 +1582,7 @@ pub fn build_editor_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
                 })
                 .build(k, layer);
             let notif_action_select = Select::options("ar-notif-apply-action", action_opts())
-                .label("Popup Prefill button")
+                .label("Popup Apply button")
                 .appearance(SelectAppearance::Field)
                 .control_size(ControlSize::Regular)
                 .width(196.0)
@@ -1779,7 +1777,7 @@ pub fn build_editor_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
                 .label("App Apply auto-submit")
                 .appearance(SelectAppearance::Field)
                 .control_size(ControlSize::Regular)
-                .width(136.0)
+                .width(196.0)
                 .current(Some(tri_select_val(ed.app_apply_auto_submit)))
                 .open_state(&s.ar_app_auto_submit_select, |st: &mut AppState| {
                     &mut st.ar_app_auto_submit_select
@@ -1792,10 +1790,10 @@ pub fn build_editor_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
                 .build(k, layer);
 
             let notif_auto_sub_select = Select::options("ar-notif-auto-submit", tri_opts())
-                .label("Popup Prefill auto-submit")
+                .label("Popup Apply auto-submit")
                 .appearance(SelectAppearance::Field)
                 .control_size(ControlSize::Regular)
-                .width(136.0)
+                .width(196.0)
                 .current(Some(tri_select_val(ed.notification_apply_auto_submit)))
                 .open_state(&s.ar_notif_auto_submit_select, |st: &mut AppState| {
                     &mut st.ar_notif_auto_submit_select
@@ -1811,14 +1809,14 @@ pub fn build_editor_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
                 k,
                 vec![
                     setting_row(
-                        "Apply action",
+                        "Arrival Apply action",
                         Some("Override the action for auto-apply on arrival"),
                         action_select,
                         k,
                     ),
                     setting_row(
                         "App Apply button",
-                        Some("Override the Apply button setting from Scoring"),
+                        Some("Override the Apply button action from Scoring"),
                         app_action_select,
                         k,
                     ),
@@ -1829,14 +1827,14 @@ pub fn build_editor_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
                         k,
                     ),
                     setting_row(
-                        "Popup Prefill button",
-                        Some("Override the Popup Prefill button setting from Notifications"),
+                        "Popup Apply button",
+                        Some("Override the Apply button action from Notifications"),
                         notif_action_select,
                         k,
                     ),
                     setting_row(
-                        "Popup Prefill auto-submit",
-                        Some("Override Auto-submit on popup Prefill from Notifications"),
+                        "Popup Apply auto-submit",
+                        Some("Override Auto-submit on Apply from Notifications"),
                         notif_auto_sub_select,
                         k,
                     ),
@@ -1903,7 +1901,7 @@ pub fn build_editor_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
                         k,
                     ),
                     setting_row(
-                        "Auto-submit",
+                        "Arrival auto-submit",
                         Some("Override auto-submit for auto-apply on arrival"),
                         auto_sub_select,
                         k,
