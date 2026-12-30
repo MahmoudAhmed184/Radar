@@ -77,7 +77,7 @@ fn v39_to_v40_migration_creates_apply_rules_and_default_apply_action_with_fks_on
         .query_row("PRAGMA user_version;", [], |r| r.get(0))
         .unwrap();
     assert_eq!(version, CURRENT_DESKTOP_SCHEMA_VERSION);
-    assert_eq!(version, 40);
+    assert_eq!(version, 41);
 
     // Global default apply action persists cleanly across reopens.
     reopened
@@ -481,4 +481,279 @@ fn ai_generate_and_prefill_persists_resolves_and_round_trips_export_import() {
         imported[0].apply_action,
         Some(ApplyAction::AiGenerateAndPrefill)
     );
+}
+
+#[test]
+fn v40_to_v41_auto_submit_settings_khamsat_guard_dedup_cap_audit_and_export_round_trip() {
+    use radar_core::{
+        AUTO_SUBMIT_ACTION_BLOCKED_PREFILLED, AUTO_SUBMIT_ACTION_SUBMITTED,
+        AUTO_SUBMIT_AUDIT_STAGE, ApplyAuditEntry, AutoSubmitMode, DraftStatus, ExecutionMode,
+        ProposalDraft,
+    };
+
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("auto_submit.db");
+    let now = Utc.with_ymd_and_hms(2026, 12, 30, 10, 0, 0).unwrap();
+
+    // 1. Migrate a simulated v40 database (without #166 columns) to v41.
+    {
+        let store = DesktopStore::open(&db_path).unwrap();
+        drop(store);
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "ALTER TABLE apply_policies DROP COLUMN auto_submit_mode;
+             ALTER TABLE apply_policies DROP COLUMN auto_submit_min_score;
+             ALTER TABLE apply_rules DROP COLUMN auto_submit;
+             ALTER TABLE platform_preferences DROP COLUMN auto_submit_enabled;
+             PRAGMA user_version = 40;",
+        )
+        .unwrap();
+    }
+
+    let store = DesktopStore::open(&db_path).unwrap();
+    let policy_before = store.get_apply_policy().unwrap();
+    assert_eq!(policy_before.auto_submit_mode, AutoSubmitMode::Off);
+    assert_eq!(policy_before.auto_submit_min_score, None);
+    assert!(
+        !store
+            .is_platform_auto_submit_enabled(Platform::Mostaql)
+            .unwrap()
+    );
+    assert!(
+        !store
+            .is_platform_auto_submit_enabled(Platform::Khamsat)
+            .unwrap()
+    );
+
+    // 2. set_auto_submit_settings persists without bumping rules_version and validates 0..=100.
+    let updated = store
+        .set_auto_submit_settings(AutoSubmitMode::RulesOnly, Some(80), now)
+        .unwrap();
+    assert_eq!(updated.auto_submit_mode, AutoSubmitMode::RulesOnly);
+    assert_eq!(updated.auto_submit_min_score, Some(80));
+    assert_eq!(updated.rules_version, policy_before.rules_version);
+    assert!(
+        store
+            .set_auto_submit_settings(AutoSubmitMode::RulesOnly, Some(101), now)
+            .is_err()
+    );
+
+    // 3. Khamsat toggle rejects enabling until #48 is completed.
+    assert!(
+        store
+            .set_platform_auto_submit_enabled(Platform::Khamsat, true)
+            .is_err()
+    );
+    assert!(
+        !store
+            .is_platform_auto_submit_enabled(Platform::Khamsat)
+            .unwrap()
+    );
+    store
+        .set_platform_auto_submit_enabled(Platform::Mostaql, true)
+        .unwrap();
+    assert!(
+        store
+            .is_platform_auto_submit_enabled(Platform::Mostaql)
+            .unwrap()
+    );
+
+    // 4. count_cairo_day_actions deduplicates a prefilled draft and its synced proposal row to 1.
+    let sj = radar_core::ServerJob {
+        seq_id: 1,
+        job: sample_job(Platform::Mostaql, "dup-100", "Rust job", "Need Rust"),
+        detail_status: radar_core::DetailFetchStatus::Ready,
+        detail_fetched_at: None,
+        detail_last_attempt_at: None,
+        detail_error: None,
+    };
+    let (saved_job, _) = store
+        .upsert_server_job(&sj, JobSource::Server, &[], NotificationState::Dispatched)
+        .unwrap();
+    store
+        .create_draft(&ProposalDraft {
+            id: 0,
+            job_id: Some(saved_job.id),
+            platform: Platform::Mostaql,
+            external_job_id: Some("dup-100".into()),
+            system_prompt_id: None,
+            template_id: None,
+            prompt_template_id: None,
+            draft_text: "Detailed Rust proposal body for testing dedup.".into(),
+            model_name: None,
+            execution_mode: Some(ExecutionMode::Prefill),
+            provider: None,
+            prompt_snapshot: None,
+            suggested_bid: Some(250.0),
+            suggested_days: Some(5),
+            currency: Some("USD".into()),
+            request_id: None,
+            error_reason: None,
+            expires_at: None,
+            user_edited: false,
+            style_example_ids: Vec::new(),
+            linter_flags: Vec::new(),
+            persona_id: None,
+            persona_name: None,
+            status: DraftStatus::Prefilled,
+            created_at: now,
+            updated_at: now,
+        })
+        .unwrap();
+    assert_eq!(
+        store
+            .count_cairo_day_actions(Platform::Mostaql, now)
+            .unwrap(),
+        1
+    );
+    store
+        .ingest_synced_proposals(&radar_core::ProposalSyncPayload {
+            platform: Platform::Mostaql,
+            proposals: vec![radar_core::SyncedProposal {
+                external_bid_id: Some("prop-1".into()),
+                external_job_id: Some("dup-100".into()),
+                project_title: Some("Rust job".into()),
+                project_url: Some(saved_job.job.url.clone()),
+                status: radar_core::ProposalStatus::Pending,
+                raw_status: None,
+                bid_amount: Some(250.0),
+                currency: Some("USD".into()),
+                duration_days: Some(5),
+                body: Some("Detailed Rust proposal body for testing dedup.".into()),
+                submitted_at: Some(now),
+            }],
+            quota: None,
+            outcome: radar_core::ProposalSyncOutcome::Full,
+            quota_warning: None,
+        })
+        .unwrap();
+    assert_eq!(
+        store
+            .count_cairo_day_actions(Platform::Mostaql, now)
+            .unwrap(),
+        1,
+        "prefilled draft + synced proposal for the same job must count as 1, not 2"
+    );
+
+    // 5. list_auto_submit_audit_log filters strictly to stage_reached = 'auto_submit'.
+    store
+        .append_apply_audit_log(&ApplyAuditEntry {
+            id: 0,
+            job_key: "mostaql:dup-100".into(),
+            stage_reached: "stage2a".into(),
+            gate_failure_reasons: Vec::new(),
+            client_metrics_snapshot_json: None,
+            profile_version: 1,
+            rules_version: 1,
+            llm_model: None,
+            score: Some(85),
+            rationale: Some("Stage 2a score".into()),
+            prompt_excerpt: None,
+            response_excerpt: None,
+            system_prompt_id: None,
+            style_example_ids: Vec::new(),
+            linter_flags: Vec::new(),
+            action_taken: "scored".into(),
+            credit_balance_before: Some(12),
+            credit_balance_after: None,
+            error_code: None,
+            occurred_at: now,
+        })
+        .unwrap();
+    store
+        .append_apply_audit_log(&ApplyAuditEntry {
+            id: 0,
+            job_key: "mostaql:dup-100".into(),
+            stage_reached: AUTO_SUBMIT_AUDIT_STAGE.into(),
+            gate_failure_reasons: Vec::new(),
+            client_metrics_snapshot_json: None,
+            profile_version: 1,
+            rules_version: 1,
+            llm_model: None,
+            score: Some(88),
+            rationale: Some("Armed by rule".into()),
+            prompt_excerpt: None,
+            response_excerpt: None,
+            system_prompt_id: None,
+            style_example_ids: Vec::new(),
+            linter_flags: Vec::new(),
+            action_taken: AUTO_SUBMIT_ACTION_SUBMITTED.into(),
+            credit_balance_before: Some(12),
+            credit_balance_after: None,
+            error_code: None,
+            occurred_at: now,
+        })
+        .unwrap();
+    store
+        .append_apply_audit_log(&ApplyAuditEntry {
+            id: 0,
+            job_key: "mostaql:dup-101".into(),
+            stage_reached: AUTO_SUBMIT_AUDIT_STAGE.into(),
+            gate_failure_reasons: vec!["score 60 < 80".into()],
+            client_metrics_snapshot_json: None,
+            profile_version: 1,
+            rules_version: 1,
+            llm_model: None,
+            score: Some(60),
+            rationale: Some("Blocked".into()),
+            prompt_excerpt: None,
+            response_excerpt: None,
+            system_prompt_id: None,
+            style_example_ids: Vec::new(),
+            linter_flags: Vec::new(),
+            action_taken: AUTO_SUBMIT_ACTION_BLOCKED_PREFILLED.into(),
+            credit_balance_before: Some(12),
+            credit_balance_after: None,
+            error_code: Some("score_below_threshold".into()),
+            occurred_at: now + chrono::Duration::seconds(5),
+        })
+        .unwrap();
+    let audit = store.list_auto_submit_audit_log(15).unwrap();
+    assert_eq!(audit.len(), 2);
+    assert_eq!(audit[0].action_taken, AUTO_SUBMIT_ACTION_BLOCKED_PREFILLED);
+    assert_eq!(audit[1].action_taken, AUTO_SUBMIT_ACTION_SUBMITTED);
+
+    // 6. Export / import round-trips auto_submit fields and clamps Khamsat false on import.
+    store
+        .create_apply_rule(&ApplyRule {
+            name: "Auto Rule".into(),
+            enabled: true,
+            platforms: vec![Platform::Mostaql],
+            auto_submit: Some(true),
+            ..ApplyRule::default()
+        })
+        .unwrap();
+    let json = store.export_settings_json().unwrap();
+    let mut parsed = parse_settings_import_json(json.as_bytes()).unwrap();
+    assert_eq!(parsed.auto_submit_mode, AutoSubmitMode::RulesOnly);
+    assert_eq!(parsed.auto_submit_min_score, Some(80));
+    assert_eq!(parsed.apply_rules[0].auto_submit, Some(true));
+    assert!(
+        parsed
+            .platform_preferences
+            .iter()
+            .any(|p| p.platform == Platform::Mostaql && p.auto_submit_enabled)
+    );
+    // Simulate a tampered export claiming Khamsat auto_submit_enabled = true.
+    for pref in &mut parsed.platform_preferences {
+        if pref.platform == Platform::Khamsat {
+            pref.auto_submit_enabled = true;
+        }
+    }
+    let dst_dir = TempDir::new().unwrap();
+    let dst = DesktopStore::open(dst_dir.path().join("dst.db")).unwrap();
+    dst.import_settings(&parsed, SettingsImportMode::Replace)
+        .unwrap();
+    let dst_policy = dst.get_apply_policy().unwrap();
+    assert_eq!(dst_policy.auto_submit_mode, AutoSubmitMode::RulesOnly);
+    assert_eq!(dst_policy.auto_submit_min_score, Some(80));
+    assert!(
+        dst.is_platform_auto_submit_enabled(Platform::Mostaql)
+            .unwrap()
+    );
+    assert!(
+        !dst.is_platform_auto_submit_enabled(Platform::Khamsat)
+            .unwrap()
+    );
+    assert_eq!(dst.list_apply_rules().unwrap()[0].auto_submit, Some(true));
 }
