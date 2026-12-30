@@ -448,7 +448,7 @@ fn start_background_services(
                     tracing::warn!(url = %url, error = %err, "failed to open notification URL");
                 }
             }
-            radar_desktop::NotificationClickRoute::Prefill {
+            radar_desktop::NotificationClickRoute::Apply {
                 job_key,
                 activation_token,
             } => {
@@ -471,7 +471,7 @@ fn start_background_services(
                         .get_ai_settings()
                         .map(|cfg| cfg.bridge_enabled)
                         .unwrap_or(true);
-                    let deps = radar_desktop::NotificationPrefillDeps {
+                    let deps = radar_desktop::NotificationApplyDeps {
                         store: &engine.store,
                         clock: clock.as_ref(),
                         sink: sink.as_ref(),
@@ -483,15 +483,15 @@ fn start_background_services(
                         form_limits_cache: Some(&form_limits_cache),
                         auth_fetch: Some(&bridge),
                     };
-                    let outcome = radar_desktop::handle_notification_prefill(
+                    let outcome = radar_desktop::handle_notification_apply(
                         &deps,
                         &job_key,
                         activation_token.as_deref(),
                     );
                     // Keep Radar closed in tray: update state silently without open()/activate().
                     match outcome {
-                        radar_desktop::NotificationPrefillOutcome::NoOp { .. } => {}
-                        radar_desktop::NotificationPrefillOutcome::OpenComposer {
+                        radar_desktop::NotificationApplyOutcome::NoOp { .. } => {}
+                        radar_desktop::NotificationApplyOutcome::OpenComposer {
                             job_key: open_key,
                             ..
                         } => {
@@ -505,7 +505,7 @@ fn start_background_services(
                                 ui_handle.open();
                             }
                         }
-                        radar_desktop::NotificationPrefillOutcome::NeedsGeminiPrivacy {
+                        radar_desktop::NotificationApplyOutcome::NeedsGeminiPrivacy {
                             job_id,
                             job_key: open_key,
                         } => {
@@ -525,7 +525,7 @@ fn start_background_services(
                                 ui_handle.open();
                             }
                         }
-                        radar_desktop::NotificationPrefillOutcome::AiGenerateAndPrefill {
+                        radar_desktop::NotificationApplyOutcome::AiGenerateAndPrefill {
                             job_id,
                             job_key: open_key,
                             auto_submit_requested,
@@ -771,7 +771,7 @@ fn start_background_services(
                                 }
                             });
                         }
-                        radar_desktop::NotificationPrefillOutcome::Dispatched {
+                        radar_desktop::NotificationApplyOutcome::Dispatched {
                             outcome:
                                 radar_desktop::AutofillDispatchOutcome::AlreadyBid { reason, .. },
                             ..
@@ -781,15 +781,15 @@ fn start_background_services(
                                 s.push_toast(reason, None);
                             });
                         }
-                        radar_desktop::NotificationPrefillOutcome::NoProposalOpenedBrowser {
+                        radar_desktop::NotificationApplyOutcome::NoProposalOpenedBrowser {
                             ..
                         }
-                        | radar_desktop::NotificationPrefillOutcome::Dispatched { .. } => {
+                        | radar_desktop::NotificationApplyOutcome::Dispatched { .. } => {
                             ui_handle.update(|s: &mut AppState, _: &mut Tx| {
                                 s.reload_from_store();
                             });
                         }
-                        radar_desktop::NotificationPrefillOutcome::Failed {
+                        radar_desktop::NotificationApplyOutcome::Failed {
                             job_url,
                             proposal_text,
                             message,

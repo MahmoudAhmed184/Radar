@@ -6,7 +6,7 @@ pub mod bridge;
 pub mod desktop_sink;
 pub mod engine;
 pub mod form_limits;
-pub mod notification_prefill;
+pub mod notification_apply;
 pub mod power;
 pub mod profile_detect;
 pub mod proposal_sync;
@@ -52,10 +52,10 @@ pub use form_limits::{
     PrefillFormLimitsCache, apply_precheck_to_prefill_request,
     precheck_prefill_page_via_auth_fetch, run_precheck_blocking,
 };
-pub use notification_prefill::{
-    NotificationClickRoute, NotificationPrefillDeps, NotificationPrefillOutcome,
+pub use notification_apply::{
+    NotificationApplyDeps, NotificationApplyOutcome, NotificationClickRoute,
     classify_notification_click, classify_notification_click_with_action,
-    handle_notification_prefill,
+    handle_notification_apply,
 };
 #[cfg(target_os = "linux")]
 pub use power::run_linux_sleep_wake_listener;
