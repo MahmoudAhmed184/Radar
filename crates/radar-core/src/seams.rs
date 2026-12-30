@@ -238,6 +238,18 @@ pub trait NotificationTraySink: Send + Sync {
     ) -> Result<(), String> {
         self.notify_prefill_failure(job_key, title, body, job_url)
     }
+    /// Dispatches a summary notification for a background arrival auto-apply decision (`#167`).
+    fn notify_auto_apply_outcome(
+        &self,
+        _job_key: &str,
+        _title: &str,
+        _body: &str,
+        _job_url: Option<&str>,
+        _view: &str,
+        _is_submitted: bool,
+    ) -> Result<(), String> {
+        Ok(())
+    }
     fn notify_test(&self) -> Result<(), String>;
     fn set_unread_badge(&self, count: u32);
     /// Synchronizes OS system tray menu items whenever monitoring mode, scraper pause state,

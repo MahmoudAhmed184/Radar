@@ -578,6 +578,10 @@ impl Default for FreelancerProfile {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
 /// Prefill-only scoring & drafting policy configuration (`apply_policies`, `#23`).
 ///
 /// Strictly omits unattended `submit_proposal`, `CURRENT_RISK_ACK_VERSION`, and `submission_locks`.
@@ -627,9 +631,16 @@ pub struct ApplyPolicy {
     /// Global opt-in kill switch and default mode for guarded auto-submit (`#166`).
     #[serde(default)]
     pub auto_submit_mode: crate::apply_rules::AutoSubmitMode,
-    /// Optional minimum job score (`0..=100`) required before auto-submit clicks Submit (`#166`).
+    /// Optional minimum job score (`0..=100`) required before auto-submit clicks Submit
+    /// or arrival auto-apply starts processing (`#166`, `#167`).
     #[serde(default)]
     pub auto_submit_min_score: Option<u8>,
+    /// Global master kill switch for opt-in background arrival auto-apply (`#167`, default `false`).
+    #[serde(default)]
+    pub auto_apply_on_arrival_enabled: bool,
+    /// When `true` (default), arrival auto-apply skips jobs while `quiet_hours_config` is active (`#167`).
+    #[serde(default = "default_true")]
+    pub auto_apply_respect_quiet_hours: bool,
     pub updated_at: DateTime<Utc>,
 }
 
@@ -666,6 +677,8 @@ impl Default for ApplyPolicy {
             pause_reason: None,
             auto_submit_mode: crate::apply_rules::AutoSubmitMode::Off,
             auto_submit_min_score: None,
+            auto_apply_on_arrival_enabled: false,
+            auto_apply_respect_quiet_hours: true,
             updated_at: truncate_utc_secs(Utc::now()),
         }
     }

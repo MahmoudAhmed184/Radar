@@ -237,6 +237,9 @@ pub struct ApplyRule {
     /// Separate opt-in auto-submit override (`None` = inherit, `Some(true)` = arm, `Some(false)` = force off) (`#166`).
     #[serde(default)]
     pub auto_submit: Option<bool>,
+    /// Separate opt-in background arrival auto-apply override (`None` = inherit, `Some(true)` = enable, `Some(false)` = force off) (`#167`).
+    #[serde(default)]
+    pub auto_apply_on_arrival: Option<bool>,
 }
 
 impl Default for ApplyRule {
@@ -267,6 +270,7 @@ impl Default for ApplyRule {
             price_position_pct: None,
             extra_days: None,
             auto_submit: None,
+            auto_apply_on_arrival: None,
         }
     }
 }
@@ -370,6 +374,7 @@ pub fn validate_apply_rule(rule: &ApplyRule) -> Result<ApplyRule, String> {
         price_position_pct: rule.price_position_pct,
         extra_days: rule.extra_days,
         auto_submit: rule.auto_submit,
+        auto_apply_on_arrival: rule.auto_apply_on_arrival,
     })
 }
 
@@ -575,6 +580,7 @@ pub struct ResolvedApplySettings {
     pub winning_rules: Vec<MatchedApplyRule>,
     pub apply_action: ResolvedSetting<ApplyAction>,
     pub auto_submit: ResolvedSetting<bool>,
+    pub auto_apply_on_arrival: ResolvedSetting<bool>,
     pub default_template: Option<ResolvedSetting<DefaultTemplate>>,
     pub persona: Option<ResolvedSetting<FreelancerPersona>>,
     pub system_prompt: Option<ResolvedSetting<SystemPrompt>>,
@@ -659,13 +665,34 @@ impl ResolvedApplySettings {
             )
     }
 
+    /// Returns whether background arrival auto-apply is armed by global/platform/rule gating
+    /// (before schedule/score/cap/quota/bridge/content guardrails execute) (`#167`).
+    pub fn is_auto_apply_on_arrival_armed(
+        &self,
+        global_enabled: bool,
+        platform: Platform,
+        platform_enabled: bool,
+        global_paused: bool,
+    ) -> bool {
+        !global_paused
+            && global_enabled
+            && platform.supports_auto_submit()
+            && platform_enabled
+            && self.auto_apply_on_arrival.value
+            && matches!(
+                self.apply_action.value,
+                ApplyAction::PrefillTemplate | ApplyAction::AiGenerateAndPrefill
+            )
+    }
+
     /// Distinct winning rules that supplied any Prefill-relevant setting (`apply_action`,
-    /// `auto_submit`, `default_template`, `price_position_pct`, `extra_days`).
+    /// `auto_submit`, `auto_apply_on_arrival`, `default_template`, `price_position_pct`, `extra_days`).
     pub fn prefill_winning_rules(&self) -> Vec<MatchedApplyRule> {
         collect_distinct_rules(
             [
                 Some(&self.apply_action.source),
                 Some(&self.auto_submit.source),
+                Some(&self.auto_apply_on_arrival.source),
                 self.default_template.as_ref().map(|r| &r.source),
                 Some(&self.price_position_pct.source),
                 Some(&self.extra_days.source),
@@ -782,6 +809,7 @@ pub fn resolve_apply_settings(
     let mut matched_rules: Vec<MatchedApplyRule> = Vec::new();
     let mut apply_action: Option<ResolvedSetting<ApplyAction>> = None;
     let mut auto_submit: Option<ResolvedSetting<bool>> = None;
+    let mut auto_apply_on_arrival: Option<ResolvedSetting<bool>> = None;
     let mut default_template: Option<ResolvedSetting<DefaultTemplate>> = None;
     let mut persona: Option<ResolvedSetting<FreelancerPersona>> = None;
     let mut system_prompt: Option<ResolvedSetting<SystemPrompt>> = None;
@@ -890,6 +918,15 @@ pub fn resolve_apply_settings(
                 source: source(),
             });
         }
+
+        if auto_apply_on_arrival.is_none()
+            && let Some(arr) = rule.auto_apply_on_arrival
+        {
+            auto_apply_on_arrival = Some(ResolvedSetting {
+                value: arr,
+                source: source(),
+            });
+        }
     }
 
     let clamped_pricing = defaults.prefill_pricing.clamped();
@@ -900,6 +937,10 @@ pub fn resolve_apply_settings(
     });
     let auto_submit = auto_submit.unwrap_or(ResolvedSetting {
         value: defaults.auto_submit_mode == AutoSubmitMode::DefaultOn,
+        source: ApplySettingSource::GlobalDefault,
+    });
+    let auto_apply_on_arrival = auto_apply_on_arrival.unwrap_or(ResolvedSetting {
+        value: false,
         source: ApplySettingSource::GlobalDefault,
     });
     let default_template = default_template.or_else(|| {
@@ -951,6 +992,7 @@ pub fn resolve_apply_settings(
         [
             Some(&apply_action.source),
             Some(&auto_submit.source),
+            Some(&auto_apply_on_arrival.source),
             default_template.as_ref().map(|r| &r.source),
             persona.as_ref().map(|r| &r.source),
             system_prompt.as_ref().map(|r| &r.source),
@@ -968,6 +1010,7 @@ pub fn resolve_apply_settings(
         winning_rules,
         apply_action,
         auto_submit,
+        auto_apply_on_arrival,
         default_template,
         persona,
         system_prompt,
@@ -1801,5 +1844,62 @@ mod tests {
             true,
             false
         ));
+    }
+
+    #[test]
+    fn auto_apply_on_arrival_defaults_off_and_stacks_explicit_overrides() {
+        let tpls = sample_templates();
+        let personas = sample_personas();
+        let sys = sample_system_prompts();
+        let pts = sample_prompt_templates();
+        let job = make_job(
+            Platform::Mostaql,
+            "Build Rust API",
+            "Need Rust service",
+            Some("برمجة، تطوير المواقع والتطبيقات"),
+            Some((400.0, 800.0)),
+            Some(3),
+        );
+        let ctx = ApplyRuleMatchContext::from_job(&job, Some(88), &[]);
+        let d = make_defaults(&tpls, &personas, &sys, &pts);
+
+        // Unmatched always resolves false.
+        let unmatched = resolve_apply_settings(&[], &ctx, &d);
+        assert!(!unmatched.auto_apply_on_arrival.value);
+        assert_eq!(
+            unmatched.auto_apply_on_arrival.source,
+            ApplySettingSource::GlobalDefault
+        );
+
+        // High-priority exclusion rule (Some(false)) blocks lower-priority enable rule (Some(true)).
+        let exclude_rule = ApplyRule {
+            id: 1,
+            name: "Exclude high offers".into(),
+            enabled: true,
+            sort_order: 0,
+            max_offers: Some(5),
+            auto_apply_on_arrival: Some(false),
+            ..ApplyRule::default()
+        };
+        let enable_rule = ApplyRule {
+            id: 2,
+            name: "Auto Rust".into(),
+            enabled: true,
+            sort_order: 1,
+            auto_apply_on_arrival: Some(true),
+            ..ApplyRule::default()
+        };
+        let excluded = resolve_apply_settings(&[exclude_rule, enable_rule.clone()], &ctx, &d);
+        assert!(!excluded.auto_apply_on_arrival.value);
+        assert!(!excluded.is_auto_apply_on_arrival_armed(true, Platform::Mostaql, true, false));
+
+        // Enable rule alone arms Mostaql when global + platform toggles are on and not paused.
+        let enabled = resolve_apply_settings(&[enable_rule], &ctx, &d);
+        assert!(enabled.auto_apply_on_arrival.value);
+        assert!(enabled.is_auto_apply_on_arrival_armed(true, Platform::Mostaql, true, false));
+        assert!(!enabled.is_auto_apply_on_arrival_armed(false, Platform::Mostaql, true, false));
+        assert!(!enabled.is_auto_apply_on_arrival_armed(true, Platform::Mostaql, false, false));
+        assert!(!enabled.is_auto_apply_on_arrival_armed(true, Platform::Mostaql, true, true));
+        assert!(!enabled.is_auto_apply_on_arrival_armed(true, Platform::Khamsat, true, false));
     }
 }

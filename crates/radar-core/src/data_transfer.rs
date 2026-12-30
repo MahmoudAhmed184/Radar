@@ -112,6 +112,8 @@ pub struct PlatformPreferenceExport {
     pub listing_source_mode: ListingSourceMode,
     #[serde(default)]
     pub auto_submit_enabled: bool,
+    #[serde(default)]
+    pub auto_apply_on_arrival_enabled: bool,
 }
 
 /// Versioned desktop settings JSON payload (#28).
@@ -228,6 +230,10 @@ pub struct SettingsExport {
     pub auto_submit_mode: AutoSubmitMode,
     #[serde(default)]
     pub auto_submit_min_score: Option<u8>,
+    #[serde(default)]
+    pub auto_apply_on_arrival_enabled: bool,
+    #[serde(default = "default_true")]
+    pub auto_apply_respect_quiet_hours: bool,
 }
 
 /// Strategy for applying incoming `filter_profiles` during settings import (#28).
