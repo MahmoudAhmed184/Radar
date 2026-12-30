@@ -2,6 +2,7 @@
   "name": "radar-update-service",
   "version": "0.8.0",
   "private": true,
+  "license": "UNLICENSED",
   "type": "module",
   "description": "Cloudflare Worker + D1 signed update metadata service and static manifest generator for radar-desktop (#107)",
   "packageManager": "pnpm@12.30.1",
