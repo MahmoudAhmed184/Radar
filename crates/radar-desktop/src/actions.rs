@@ -634,6 +634,74 @@ impl AutofillDispatchOutcome {
 pub trait PrefillTransportPort: Send + Sync {
     fn is_connected(&self) -> bool;
     fn dispatch_autofill(&self, req: &PrefillRequest, submit: bool) -> AutofillDispatchOutcome;
+    /// Same as [`Self::dispatch_autofill`], but never cold-launches a browser window when offline (`#167`).
+    fn dispatch_autofill_no_launch(
+        &self,
+        req: &PrefillRequest,
+        submit: bool,
+    ) -> AutofillDispatchOutcome {
+        self.dispatch_autofill(req, submit)
+    }
+}
+
+/// Shared classifier mapping an [`AutofillDispatchOutcome`] into the audit row tuple
+/// `(action_taken, gate_failure_reasons, error_code)` (`#166`, `#167`).
+pub fn classify_autofill_audit_outcome(
+    outcome: &AutofillDispatchOutcome,
+    submit_sent: bool,
+    fallback_reasons: &[String],
+    fallback_error_code: Option<&str>,
+    prefill_only_action: &'static str,
+) -> (&'static str, Vec<String>, Option<String>) {
+    match outcome {
+        AutofillDispatchOutcome::Submitted { .. } => {
+            (radar_core::AUTO_SUBMIT_ACTION_SUBMITTED, Vec::new(), None)
+        }
+        AutofillDispatchOutcome::SubmitBlocked {
+            reason, message, ..
+        } => (
+            radar_core::AUTO_SUBMIT_ACTION_BLOCKED_PREFILLED,
+            vec![message.clone()],
+            Some(reason.as_str().to_string()),
+        ),
+        AutofillDispatchOutcome::Prefilled { .. } | AutofillDispatchOutcome::Partial { .. }
+            if !submit_sent =>
+        {
+            (
+                prefill_only_action,
+                fallback_reasons.to_vec(),
+                fallback_error_code.map(ToOwned::to_owned),
+            )
+        }
+        AutofillDispatchOutcome::Disconnected { .. } | AutofillDispatchOutcome::Expired { .. }
+            if submit_sent =>
+        {
+            (
+                radar_core::AUTO_SUBMIT_ACTION_AMBIGUOUS,
+                vec!["Auto-submit outcome unknown after disconnect or timeout.".to_string()],
+                Some("submit_ambiguous".to_string()),
+            )
+        }
+        AutofillDispatchOutcome::AlreadyBid { reason, .. } => (
+            radar_core::AUTO_SUBMIT_ACTION_BLOCKED_ABORTED,
+            vec![reason.clone()],
+            Some("already_bid".to_string()),
+        ),
+        AutofillDispatchOutcome::Rejected { status, reason, .. } => (
+            if submit_sent {
+                radar_core::AUTO_SUBMIT_ACTION_FAILED
+            } else {
+                radar_core::AUTO_SUBMIT_ACTION_BLOCKED_ABORTED
+            },
+            vec![reason.clone()],
+            Some(format!("{status:?}").to_ascii_lowercase()),
+        ),
+        _ => (
+            prefill_only_action,
+            fallback_reasons.to_vec(),
+            fallback_error_code.map(ToOwned::to_owned),
+        ),
+    }
 }
 
 /// Seam 4c: Web bridge dispatch port wrapping `#14`'s loopback WebSocket bridge.
@@ -646,6 +714,16 @@ pub trait BridgeDispatchPort: Send + Sync {
         prompt: &str,
         auto_click: bool,
     ) -> BridgeDispatchResult;
+    /// Same as [`Self::dispatch_ai_generate`], but never cold-launches a browser tab when offline (`#167`).
+    fn dispatch_ai_generate_no_launch(
+        &self,
+        request_id: &str,
+        target: BridgeTarget,
+        prompt: &str,
+        auto_click: bool,
+    ) -> BridgeDispatchResult {
+        self.dispatch_ai_generate(request_id, target, prompt, auto_click)
+    }
 }
 
 /// User-facing summary produced after running `dispatch_bridge_with_fallback`.

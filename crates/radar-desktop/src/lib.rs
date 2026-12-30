@@ -1,5 +1,6 @@
 pub mod actions;
 pub mod ai_pipeline;
+pub mod auto_apply;
 pub mod autostart;
 pub mod bridge;
 pub mod desktop_sink;
@@ -19,7 +20,12 @@ pub mod updater;
 pub use actions::{
     AutofillDispatchOutcome, BridgeDispatchPort, BridgeDispatchResult, BridgeFallbackOutcome,
     ClipboardPort, MemoryClipboard, PrefillTransportPort, RecordingUrlLauncher, SystemClipboard,
-    SystemUrlLauncher, UrlLauncher, dispatch_bridge_with_fallback, validate_external_url,
+    SystemUrlLauncher, UrlLauncher, classify_autofill_audit_outcome, dispatch_bridge_with_fallback,
+    validate_external_url,
+};
+pub use auto_apply::{
+    AUTO_APPLY_MAX_QUEUE_AGE_SECS, AUTO_APPLY_MAX_QUEUE_PER_PLATFORM, ArrivalProcessResult,
+    AutoApplyDeps, AutoApplyHandle, process_single_arrival_job, spawn_auto_apply_workers,
 };
 pub use autostart::{
     AUTOSTART_APP_ID, AUTOSTART_ARG, AUTOSTART_DISPLAY_NAME, AutostartBackend, AutostartPort,

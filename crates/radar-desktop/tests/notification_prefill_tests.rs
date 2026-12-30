@@ -1389,7 +1389,7 @@ fn notification_auto_submit_passes_blocks_safely_excludes_saved_drafts_and_handl
         drop(calls);
         let job = store.get_job_by_id(job_id).unwrap().unwrap();
         assert!(job.is_applied);
-        let audit = store.list_auto_submit_audit_log(10).unwrap();
+        let audit = store.list_automation_audit_log(10).unwrap();
         assert_eq!(audit.len(), 1);
         assert_eq!(audit[0].action_taken, AUTO_SUBMIT_ACTION_SUBMITTED);
     }
@@ -1447,7 +1447,7 @@ fn notification_auto_submit_passes_blocks_safely_excludes_saved_drafts_and_handl
         drop(calls);
         assert!(!store.get_job_by_id(job_id).unwrap().unwrap().is_applied);
         assert!(!sink.prefill_failures.lock().unwrap().is_empty());
-        let audit = store.list_auto_submit_audit_log(10).unwrap();
+        let audit = store.list_automation_audit_log(10).unwrap();
         assert_eq!(audit.len(), 1);
         assert_eq!(audit[0].action_taken, AUTO_SUBMIT_ACTION_BLOCKED_PREFILLED);
     }
@@ -1501,7 +1501,7 @@ fn notification_auto_submit_passes_blocks_safely_excludes_saved_drafts_and_handl
         assert!(transport.calls.lock().unwrap()[0].1);
         assert!(launcher.opened().is_empty(), "must not open duplicate tab");
         assert!(!store.get_job_by_id(job_id).unwrap().unwrap().is_applied);
-        let audit = store.list_auto_submit_audit_log(10).unwrap();
+        let audit = store.list_automation_audit_log(10).unwrap();
         assert_eq!(audit.len(), 1);
         assert_eq!(audit[0].action_taken, AUTO_SUBMIT_ACTION_AMBIGUOUS);
     }

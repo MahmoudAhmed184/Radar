@@ -519,6 +519,31 @@ impl NotificationTraySink for RuneNotificationTraySink {
         post_notification("prefill_failure", &key, &note)
     }
 
+    fn notify_auto_apply_outcome(
+        &self,
+        job_key: &str,
+        title: &str,
+        body: &str,
+        job_url: Option<&str>,
+        view: &str,
+        is_submitted: bool,
+    ) -> Result<(), String> {
+        let key = format!("auto-apply-{job_key}");
+        let sound_enabled = is_submitted && self.notification_preferences().sound_enabled;
+        let mut note = Notification::new(&key, title)
+            .body(body)
+            .info("job_key", job_key)
+            .info("view", view)
+            .urgency(Urgency::Normal)
+            .sound(sound_enabled);
+        if let Some(raw_url) = job_url
+            && let Ok(valid) = validate_external_url(raw_url)
+        {
+            note = note.info("external_url", valid);
+        }
+        post_notification("auto_apply", &key, &note)
+    }
+
     fn notify_test(&self) -> Result<(), String> {
         let key = next_test_notification_key();
         let sound_enabled = self.notification_preferences().sound_enabled;

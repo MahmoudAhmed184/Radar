@@ -503,6 +503,25 @@ impl BridgeServer {
         }
     }
 
+    /// Acquires `ai_bridge_gate` and dispatches `ai_generate` strictly over an existing live
+    /// extension connection, returning `Offline` without cold-launching any browser tab (`#167`).
+    pub async fn dispatch_ai_generate_no_launch(
+        &self,
+        request_id: &str,
+        target: BridgeTarget,
+        prompt: &str,
+        auto_click: bool,
+    ) -> BridgeDispatchResult {
+        let Ok(_permit) = self.ai_bridge_gate.acquire().await else {
+            return BridgeDispatchResult::Offline;
+        };
+        if !self.is_connected() {
+            return BridgeDispatchResult::Offline;
+        }
+        self.dispatch_ai_generate_async(request_id, target, prompt, auto_click, false)
+            .await
+    }
+
     pub async fn dispatch_ai_generate_async(
         &self,
         request_id: &str,
@@ -1351,6 +1370,25 @@ impl PrefillTransportPort for BridgeServer {
         req: &radar_core::PrefillRequest,
         submit: bool,
     ) -> AutofillDispatchOutcome {
+        self.dispatch_autofill_inner(req, submit, true)
+    }
+
+    fn dispatch_autofill_no_launch(
+        &self,
+        req: &radar_core::PrefillRequest,
+        submit: bool,
+    ) -> AutofillDispatchOutcome {
+        self.dispatch_autofill_inner(req, submit, false)
+    }
+}
+
+impl BridgeServer {
+    fn dispatch_autofill_inner(
+        &self,
+        req: &radar_core::PrefillRequest,
+        submit: bool,
+        allow_cold_launch: bool,
+    ) -> AutofillDispatchOutcome {
         let payload = match req.to_autofill_payload(false, submit) {
             Ok(p) => p,
             Err(err) => {
@@ -1371,10 +1409,14 @@ impl PrefillTransportPort for BridgeServer {
             let res = run_bridge_blocking(
                 &handle,
                 async move {
-                    let (connected, _) = server
-                        .ensure_connected_or_launch(&payload.project_url)
-                        .await;
-                    if !connected {
+                    if allow_cold_launch {
+                        let (connected, _) = server
+                            .ensure_connected_or_launch(&payload.project_url)
+                            .await;
+                        if !connected {
+                            return AutofillDispatchResult::Offline;
+                        }
+                    } else if !server.is_connected() {
                         return AutofillDispatchResult::Offline;
                     }
                     server

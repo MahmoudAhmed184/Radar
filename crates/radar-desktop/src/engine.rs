@@ -137,6 +137,8 @@ type LocalDispatchCandidate = (i64, ScrapedJob, Vec<String>, ScoreTier);
 
 /// Optional UI wake callback notified whenever background sync or local fallback changes state.
 pub type UiWake = Arc<dyn Fn() + Send + Sync>;
+/// Optional live-arrival callback invoked for newly inserted, filter-matched jobs (`#167`).
+pub type ArrivalHook = Arc<dyn Fn(DesktopJob) + Send + Sync>;
 
 /// Per-loop state for the desktop local tracking coordinator (#76), tracking startup stagger,
 /// scrape-window open transitions, and hourly 90-day event pruning.
@@ -301,6 +303,7 @@ pub struct DesktopEngine {
     local_config_notify: Arc<Notify>,
     dirty_domains: Arc<AtomicU8>,
     ui_wake: Arc<Mutex<Option<UiWake>>>,
+    arrival_hook: Arc<Mutex<Option<ArrivalHook>>>,
 }
 
 impl DesktopEngine {
@@ -359,6 +362,23 @@ impl DesktopEngine {
             local_config_notify: Arc::new(Notify::new()),
             dirty_domains: Arc::new(AtomicU8::new(0)),
             ui_wake: Arc::new(Mutex::new(None)),
+            arrival_hook: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    /// Registers a hook called for every newly inserted live job that passes Inbox Filters (`#167`).
+    pub fn set_arrival_hook(&self, hook: ArrivalHook) {
+        *self.arrival_hook.lock().expect("arrival_hook mutex") = Some(hook);
+    }
+
+    fn notify_arrival_hook(&self, job: DesktopJob) {
+        let cb = self
+            .arrival_hook
+            .lock()
+            .expect("arrival_hook mutex")
+            .clone();
+        if let Some(f) = cb {
+            f(job);
         }
     }
 
@@ -2060,7 +2080,7 @@ impl DesktopEngine {
                 if job.seq_id <= last_seq {
                     return;
                 }
-                let _ = self.ingest_job_inner(
+                if let Ok(Some(dj)) = self.ingest_job_inner(
                     &job.job,
                     JobSource::Server,
                     Some(job.seq_id),
@@ -2072,7 +2092,10 @@ impl DesktopEngine {
                         last_attempt_at: job.detail_last_attempt_at,
                         error: job.detail_error.clone(),
                     }),
-                );
+                ) && dj.notification_state != NotificationState::NotMatched
+                {
+                    self.notify_arrival_hook(dj);
+                }
             }
             ServerEvent::Health { health, warning } => {
                 let coverage_warning = health.unacknowledged_coverage_warning().cloned();
@@ -2225,7 +2248,7 @@ impl DesktopEngine {
         let result = tokio::select! {
             biased;
             _ = sleep_rx.wait_for(|s| s.suspended) => {
-                let (inserted, _) = adapter.into_results();
+                let (inserted, _, _) = adapter.into_results();
                 if inserted > 0 {
                     self.refresh_unread_badge();
                     self.notify_ui_domains(UiDirty::JOBS);
@@ -2250,7 +2273,7 @@ impl DesktopEngine {
             ) => res,
         };
 
-        let (inserted, dispatch_candidates) = adapter.into_results();
+        let (inserted, dispatch_candidates, arrival_candidates) = adapter.into_results();
 
         if result.skipped_reason.is_none() {
             self.local_session_polled
@@ -2313,6 +2336,9 @@ impl DesktopEngine {
                 let _ = self
                     .store
                     .set_notification_state_batch(&ids, NotificationState::Failed);
+            }
+            for dj in arrival_candidates {
+                self.notify_arrival_hook(dj);
             }
         }
 
@@ -4591,6 +4617,7 @@ struct LocalScraperStoreAdapter<'a> {
     batch_ctx: Mutex<Option<BatchIngestContext>>,
     inserted_count: Mutex<usize>,
     dispatch_candidates: Mutex<Vec<LocalDispatchCandidate>>,
+    arrival_candidates: Mutex<Vec<DesktopJob>>,
 }
 
 impl<'a> LocalScraperStoreAdapter<'a> {
@@ -4610,6 +4637,7 @@ impl<'a> LocalScraperStoreAdapter<'a> {
             batch_ctx: Mutex::new(None),
             inserted_count: Mutex::new(0),
             dispatch_candidates: Mutex::new(Vec::new()),
+            arrival_candidates: Mutex::new(Vec::new()),
         }
     }
 
@@ -4647,6 +4675,12 @@ impl<'a> LocalScraperStoreAdapter<'a> {
             .inserted_count
             .lock()
             .expect("local inserted_count mutex") += 1;
+        if !self.quiet_seed && dj.notification_state != NotificationState::NotMatched {
+            self.arrival_candidates
+                .lock()
+                .expect("local arrival_candidates mutex")
+                .push(dj.clone());
+        }
         if !self.quiet_seed && dj.notification_state == NotificationState::Dispatched {
             let matched_names: Vec<String> = batch_ctx
                 .profiles
@@ -4662,10 +4696,11 @@ impl<'a> LocalScraperStoreAdapter<'a> {
         Ok(true)
     }
 
-    fn into_results(self) -> (usize, Vec<LocalDispatchCandidate>) {
+    fn into_results(self) -> (usize, Vec<LocalDispatchCandidate>, Vec<DesktopJob>) {
         let count = self.inserted_count.into_inner().unwrap_or(0);
         let candidates = self.dispatch_candidates.into_inner().unwrap_or_default();
-        (count, candidates)
+        let arrivals = self.arrival_candidates.into_inner().unwrap_or_default();
+        (count, candidates, arrivals)
     }
 }
 

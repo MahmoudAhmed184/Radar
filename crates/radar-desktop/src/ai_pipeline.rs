@@ -1,5 +1,6 @@
 use crate::actions::{
     AutofillDispatchOutcome, BridgeDispatchPort, BridgeDispatchResult, PrefillTransportPort,
+    classify_autofill_audit_outcome,
 };
 use crate::bridge::BridgeServer;
 use crate::engine::DesktopEngine;
@@ -9,23 +10,22 @@ use crate::form_limits::{
 use crate::proposal_sync::{AuthFetchPort, ProposalSyncTrigger};
 use chrono::{Duration, Utc};
 use radar_core::{
-    AUTO_SUBMIT_ACTION_AMBIGUOUS, AUTO_SUBMIT_ACTION_BLOCKED_ABORTED,
-    AUTO_SUBMIT_ACTION_BLOCKED_PREFILLED, AUTO_SUBMIT_ACTION_FAILED, AUTO_SUBMIT_ACTION_SUBMITTED,
-    AUTO_SUBMIT_AUDIT_STAGE, ApplyAuditEntry, ApplyPolicy, AutoSubmitGuardrailInput,
-    AutoSubmitMode, AutoSubmitSource, AutoSubmitTrigger, BidSkipReason, BridgeTarget,
-    DeliveryEstimateInput, DesktopJob, DraftStatus, DurationSkipReason, EstimateExecutionMode,
-    EstimateModelConfig, ExecutionMode, FreelancerPersona, FreelancerProfile, GeminiErrorCategory,
-    GeminiRequest, HistoricalDurationStats, HttpTransport, JobOfferEstimate,
-    ObservedPlatformPriceStats, PREFILL_TTL_SECS, Platform, PrefillEstimate, PrefillFormLimits,
-    PrefillPagePrecheck, PrefillPricingConfig, PrefillRequest, ProposalDraft, ProposalRecord,
-    ProposalSyncState, ResolvedApplySettings, ScrapedJob, build_bridge_prompt_with_limit,
-    build_offer_estimate_decision_request, build_offer_estimate_prompt,
-    clamp_proposal_post_prefill_delay_secs, compute_prefill_numbers_with_estimate,
-    create_gemini_decision, evaluate_auto_submit_guardrails, format_auto_submit_audit_rationale,
-    generate_uuid_v4, generate_with_gemini, lint_proposal_draft_with_min_chars,
-    normalize_custom_base_url, offer_estimate_response_schema, parse_ai_offer_estimate,
-    parse_decision_offer_estimate, render_prompt_with_examples_and_persona,
-    select_scoring_style_examples, truncate_utc_secs,
+    AUTO_APPLY_ARRIVAL_AUDIT_STAGE, AUTO_SUBMIT_ACTION_BLOCKED_ABORTED,
+    AUTO_SUBMIT_ACTION_BLOCKED_PREFILLED, AUTO_SUBMIT_AUDIT_STAGE, ApplyAuditEntry, ApplyPolicy,
+    AutoSubmitGuardrailInput, AutoSubmitMode, AutoSubmitSource, AutoSubmitTrigger, BidSkipReason,
+    BridgeTarget, DeliveryEstimateInput, DesktopJob, DraftStatus, DurationSkipReason,
+    EstimateExecutionMode, EstimateModelConfig, ExecutionMode, FreelancerPersona,
+    FreelancerProfile, GeminiErrorCategory, GeminiRequest, HistoricalDurationStats, HttpTransport,
+    JobOfferEstimate, ObservedPlatformPriceStats, PREFILL_TTL_SECS, Platform, PrefillEstimate,
+    PrefillFormLimits, PrefillPagePrecheck, PrefillPricingConfig, PrefillRequest, ProposalDraft,
+    ProposalRecord, ProposalSyncState, ResolvedApplySettings, ScrapedJob,
+    build_bridge_prompt_with_limit, build_offer_estimate_decision_request,
+    build_offer_estimate_prompt, clamp_proposal_post_prefill_delay_secs,
+    compute_prefill_numbers_with_estimate, create_gemini_decision, evaluate_auto_submit_guardrails,
+    format_auto_submit_audit_rationale, generate_uuid_v4, generate_with_gemini,
+    lint_proposal_draft_with_min_chars, normalize_custom_base_url, offer_estimate_response_schema,
+    parse_ai_offer_estimate, parse_decision_offer_estimate,
+    render_prompt_with_examples_and_persona, select_scoring_style_examples, truncate_utc_secs,
 };
 use radar_storage::DesktopStore;
 use std::sync::Arc;
@@ -332,6 +332,97 @@ pub struct AiPrefillDraftMeta {
     pub pricing: PrefillPricingConfig,
 }
 
+/// Shared prompt rendering and draft metadata snapshot helper used by UI AI Prefill,
+/// notification Prefill, and arrival auto-apply (`#165`, `#167`).
+#[allow(clippy::too_many_arguments)]
+pub fn snapshot_ai_prefill_prompt_and_meta(
+    seq: u64,
+    job: &DesktopJob,
+    resolved: &ResolvedApplySettings,
+    sent_applications: &[ProposalRecord],
+    default_templates: &[radar_core::DefaultTemplate],
+    fallback_persona: Option<&FreelancerPersona>,
+    apply_policy: &ApplyPolicy,
+    drafting_cfg: &radar_core::DraftingModelConfig,
+    bridge_prompt_max_chars: usize,
+) -> (RenderedJobPromptParts, AiPrefillDraftMeta) {
+    let persona = resolved
+        .persona
+        .as_ref()
+        .map(|r| &r.value)
+        .or(fallback_persona);
+    let persona_id = persona.map(|p| p.id.clone());
+    let persona_name = persona.map(|p| p.name.clone());
+    let system_prompt_id = resolved.system_prompt.as_ref().map(|r| r.value.id);
+    let prompt_template_id = resolved.prompt_template.as_ref().map(|r| r.value.id);
+    let sys_text = resolved
+        .system_prompt
+        .as_ref()
+        .map(|r| r.value.prompt_text.as_str())
+        .unwrap_or("");
+    let tpl_body = resolved
+        .prompt_template
+        .as_ref()
+        .map(|r| r.value.body.as_str())
+        .unwrap_or("{title}\n\n{description}");
+    let style_limit = apply_policy.effective_style_example_limit();
+    let style_example_ids: Vec<i64> = if resolved.include_style_examples.value {
+        select_scoring_style_examples(
+            &job.job,
+            sent_applications,
+            default_templates,
+            style_limit,
+            apply_policy.max_example_chars,
+        )
+        .into_iter()
+        .filter_map(|e| e.proposal_id())
+        .take(style_limit)
+        .collect()
+    } else {
+        Vec::new()
+    };
+    let examples: Vec<&ProposalRecord> = style_example_ids
+        .iter()
+        .filter_map(|id| sent_applications.iter().find(|p| p.id == *id))
+        .take(style_limit)
+        .collect();
+    let parts = render_job_prompt_parts(
+        sys_text,
+        tpl_body,
+        &job.job,
+        &examples,
+        persona,
+        bridge_prompt_max_chars,
+    );
+
+    let mode = drafting_cfg.normalized_mode();
+    let target = drafting_cfg.bridge_target;
+    let model_name =
+        (mode == ExecutionMode::DirectApi).then(|| drafting_cfg.effective_model_id().to_string());
+    let provider = match mode {
+        ExecutionMode::DirectApi => Some("gemini".to_string()),
+        ExecutionMode::WebBridge => Some(target.as_str().to_string()),
+        ExecutionMode::Prefill => None,
+    };
+    let meta = AiPrefillDraftMeta {
+        seq,
+        job_id: job.id,
+        platform: job.job.platform,
+        external_job_id: job.job.external_id.clone(),
+        mode,
+        provider,
+        model_name,
+        system_prompt_id,
+        prompt_template_id,
+        prompt_snapshot: parts.bridge_text.clone(),
+        style_example_ids,
+        persona_id,
+        persona_name,
+        pricing: resolved.pricing_config(),
+    };
+    (parts, meta)
+}
+
 /// Optional `#166` guarded auto-submit context captured when **AI Generate & Prefill** is armed.
 #[derive(Debug, Clone)]
 pub struct AiPrefillAutoSubmitContext {
@@ -344,6 +435,8 @@ pub struct AiPrefillAutoSubmitContext {
     pub cached_score: Option<u8>,
     pub sync_state: Option<ProposalSyncState>,
     pub cairo_day_actions_count: u32,
+    /// When `true`, returns the audit entry without persisting a separate `apply_audit_log` row.
+    pub suppress_audit_persist: bool,
 }
 
 /// Complete self-contained input for [`run_ai_prefill_pipeline`]. Runs strictly off the UI thread
@@ -361,6 +454,7 @@ pub struct AiPrefillPipelineInput {
     pub gemini_base_url: Option<String>,
     pub gemini_timeout: std::time::Duration,
     pub bridge_enabled: bool,
+    pub allow_cold_launch: bool,
     pub auto_click_generate: bool,
     pub close_cold_launched_tab: bool,
     pub proposal_auto_sync_enabled: bool,
@@ -451,10 +545,15 @@ struct PipelineAuditBuild<'a> {
 }
 
 fn record_pipeline_audit(input: PipelineAuditBuild<'_>) -> Box<ApplyAuditEntry> {
+    let stage = if input.ctx.trigger == AutoSubmitTrigger::Arrival {
+        AUTO_APPLY_ARRIVAL_AUDIT_STAGE
+    } else {
+        AUTO_SUBMIT_AUDIT_STAGE
+    };
     let entry = ApplyAuditEntry {
         id: 0,
         job_key: input.job_key.to_string(),
-        stage_reached: AUTO_SUBMIT_AUDIT_STAGE.to_string(),
+        stage_reached: stage.to_string(),
         gate_failure_reasons: input.gate_failure_reasons,
         client_metrics_snapshot_json: None,
         profile_version: input.ctx.profile.profile_version,
@@ -477,7 +576,9 @@ fn record_pipeline_audit(input: PipelineAuditBuild<'_>) -> Box<ApplyAuditEntry> 
         error_code: input.error_code,
         occurred_at: input.now,
     };
-    if let Some(store) = input.store {
+    if !input.ctx.suppress_audit_persist
+        && let Some(store) = input.store
+    {
         let _ = store.append_apply_audit_log(&entry);
     }
     Box::new(entry)
@@ -503,79 +604,18 @@ pub fn build_ai_prefill_input_from_store(
     let apply_policy = store.get_apply_policy().unwrap_or_default();
     let sent = store.list_proposals(false).unwrap_or_default();
     let default_templates = store.list_default_templates().unwrap_or_default();
-
-    let persona = resolved.persona.as_ref().map(|r| &r.value);
-    let persona_id = persona.map(|p| p.id.clone());
-    let persona_name = persona.map(|p| p.name.clone());
-    let system_prompt_id = resolved.system_prompt.as_ref().map(|r| r.value.id);
-    let prompt_template_id = resolved.prompt_template.as_ref().map(|r| r.value.id);
-    let sys_text = resolved
-        .system_prompt
-        .as_ref()
-        .map(|r| r.value.prompt_text.as_str())
-        .unwrap_or("");
-    let tpl_body = resolved
-        .prompt_template
-        .as_ref()
-        .map(|r| r.value.body.as_str())
-        .unwrap_or("{title}\n\n{description}");
-    let style_limit = apply_policy.effective_style_example_limit();
-    let style_example_ids: Vec<i64> = if resolved.include_style_examples.value {
-        select_scoring_style_examples(
-            &job.job,
-            &sent,
-            &default_templates,
-            style_limit,
-            apply_policy.max_example_chars,
-        )
-        .into_iter()
-        .filter_map(|e| e.proposal_id())
-        .take(style_limit)
-        .collect()
-    } else {
-        Vec::new()
-    };
-    let examples: Vec<&ProposalRecord> = style_example_ids
-        .iter()
-        .filter_map(|id| sent.iter().find(|p| p.id == *id))
-        .take(style_limit)
-        .collect();
-    let rendered = render_job_prompt_parts(
-        sys_text,
-        tpl_body,
-        &job.job,
-        &examples,
-        persona,
+    let drafting_cfg = ai_settings.drafting.clone();
+    let (rendered, meta) = snapshot_ai_prefill_prompt_and_meta(
+        seq,
+        job,
+        resolved,
+        &sent,
+        &default_templates,
+        None,
+        &apply_policy,
+        &drafting_cfg,
         tuning.bridge_prompt_max_chars as usize,
     );
-
-    let drafting_cfg = ai_settings.drafting.clone();
-    let mode = drafting_cfg.normalized_mode();
-    let target = drafting_cfg.bridge_target;
-    let model_name =
-        (mode == ExecutionMode::DirectApi).then(|| drafting_cfg.effective_model_id().to_string());
-    let provider = match mode {
-        ExecutionMode::DirectApi => Some("gemini".to_string()),
-        ExecutionMode::WebBridge => Some(target.as_str().to_string()),
-        ExecutionMode::Prefill => None,
-    };
-
-    let meta = AiPrefillDraftMeta {
-        seq,
-        job_id: job.id,
-        platform: job.job.platform,
-        external_job_id: job.job.external_id.clone(),
-        mode,
-        provider,
-        model_name,
-        system_prompt_id,
-        prompt_template_id,
-        prompt_snapshot: rendered.bridge_text.clone(),
-        style_example_ids,
-        persona_id,
-        persona_name,
-        pricing: resolved.pricing_config(),
-    };
 
     let existing_saved_estimate = store.get_job_estimate(job.id).ok().flatten();
     let historical_stats = store
@@ -614,6 +654,7 @@ pub fn build_ai_prefill_input_from_store(
                 cached_score,
                 sync_state,
                 cairo_day_actions_count,
+                suppress_audit_persist: false,
             }
         });
 
@@ -628,6 +669,7 @@ pub fn build_ai_prefill_input_from_store(
         gemini_base_url: normalize_custom_base_url(ai_settings.gemini_base_url.as_deref()),
         gemini_timeout: std::time::Duration::from_secs(tuning.gemini_http_timeout_secs),
         bridge_enabled: ai_settings.bridge_enabled,
+        allow_cold_launch: true,
         auto_click_generate: ai_settings.auto_click_generate,
         close_cold_launched_tab: ai_settings.close_cold_launched_tab,
         proposal_auto_sync_enabled: ai_settings.proposal_auto_sync_enabled,
@@ -662,6 +704,7 @@ struct BridgeGenerateCtx {
     store: Option<DesktopStore>,
     close_tab_fallback: bool,
     auto_click: bool,
+    allow_cold_launch: bool,
 }
 
 async fn run_bridge_ai_generate(
@@ -671,6 +714,11 @@ async fn run_bridge_ai_generate(
     prompt: String,
 ) -> BridgeDispatchResult {
     if let Some(srv) = ctx.bridge_server {
+        if !ctx.allow_cold_launch {
+            return srv
+                .dispatch_ai_generate_no_launch(&req_id, target, &prompt, ctx.auto_click)
+                .await;
+        }
         let (res, launched) = srv
             .dispatch_ai_generate_with_launch_info(&req_id, target, &prompt, ctx.auto_click)
             .await;
@@ -692,8 +740,13 @@ async fn run_bridge_ai_generate(
         }
         res
     } else if let Some(port) = ctx.bridge_dispatch {
+        let allow_launch = ctx.allow_cold_launch;
         tokio::task::spawn_blocking(move || {
-            port.dispatch_ai_generate(&req_id, target, &prompt, ctx.auto_click)
+            if allow_launch {
+                port.dispatch_ai_generate(&req_id, target, &prompt, ctx.auto_click)
+            } else {
+                port.dispatch_ai_generate_no_launch(&req_id, target, &prompt, ctx.auto_click)
+            }
         })
         .await
         .unwrap_or(BridgeDispatchResult::Offline)
@@ -970,6 +1023,7 @@ pub async fn run_ai_prefill_pipeline(
         let store = input.store.clone();
         let close_tab = input.close_cold_launched_tab;
         let auto_click = input.auto_click_generate;
+        let allow_cold_launch = input.allow_cold_launch;
         let req_id = est_req_id.clone();
         async move {
             match plan {
@@ -1002,6 +1056,7 @@ pub async fn run_ai_prefill_pipeline(
                             store,
                             close_tab_fallback: close_tab,
                             auto_click,
+                            allow_cold_launch,
                         },
                         req_id,
                         est_cfg.bridge_target,
@@ -1063,6 +1118,7 @@ pub async fn run_ai_prefill_pipeline(
                         store: input.store.clone(),
                         close_tab_fallback: input.close_cold_launched_tab,
                         auto_click: input.auto_click_generate,
+                        allow_cold_launch: input.allow_cold_launch,
                     },
                     draft_req_id,
                     target,
@@ -1277,7 +1333,6 @@ pub async fn run_ai_prefill_pipeline(
                     cairo_day_actions_count: ctx.cairo_day_actions_count,
                     linter_min_chars: input.proposal_linter_min_chars,
                     pricing: input.meta.pricing,
-                    historical_stats: input.historical_stats.as_ref(),
                     precheck_already_bid: precheck_opt.as_ref().is_some_and(|p| p.already_bid),
                     precheck_login_required: precheck_opt
                         .as_ref()
@@ -1312,8 +1367,13 @@ pub async fn run_ai_prefill_pipeline(
     } else if let Some(port) = input.prefill_transport.clone() {
         let limits_cache = input.form_limits_cache.clone();
         let job_key_c = job_key.clone();
+        let allow_launch = input.allow_cold_launch;
         tokio::task::spawn_blocking(move || {
-            let out = port.dispatch_autofill(&req, submit_sent);
+            let out = if allow_launch {
+                port.dispatch_autofill(&req, submit_sent)
+            } else {
+                port.dispatch_autofill_no_launch(&req, submit_sent)
+            };
             if let Some(limits) = out.form_limits() {
                 limits_cache.record(platform, job_key_c.as_deref(), limits);
             }
@@ -1389,52 +1449,13 @@ pub async fn run_ai_prefill_pipeline(
             let audit_key = job_key
                 .clone()
                 .unwrap_or_else(|| format!("{}:{}", platform.as_str(), input.meta.job_id));
-            let (action_taken, gate_reasons, error_code) = match &autofill_outcome {
-                AutofillDispatchOutcome::Submitted { .. } => {
-                    (AUTO_SUBMIT_ACTION_SUBMITTED, Vec::new(), None)
-                }
-                AutofillDispatchOutcome::SubmitBlocked {
-                    reason, message, ..
-                } => (
-                    AUTO_SUBMIT_ACTION_BLOCKED_PREFILLED,
-                    vec![message.clone()],
-                    Some(reason.as_str().to_string()),
-                ),
-                AutofillDispatchOutcome::Prefilled { .. }
-                | AutofillDispatchOutcome::Partial { .. }
-                    if !submit_sent =>
-                {
-                    (
-                        AUTO_SUBMIT_ACTION_BLOCKED_PREFILLED,
-                        v.failure_reasons(),
-                        v.primary_error_code().map(ToOwned::to_owned),
-                    )
-                }
-                _ if is_ambiguous_submit => (
-                    AUTO_SUBMIT_ACTION_AMBIGUOUS,
-                    vec!["Auto-submit outcome unknown after disconnect or timeout.".to_string()],
-                    Some("submit_ambiguous".to_string()),
-                ),
-                AutofillDispatchOutcome::AlreadyBid { reason, .. } => (
-                    AUTO_SUBMIT_ACTION_BLOCKED_ABORTED,
-                    vec![reason.clone()],
-                    Some("already_bid".to_string()),
-                ),
-                AutofillDispatchOutcome::Rejected { status, reason, .. } => (
-                    if submit_sent {
-                        AUTO_SUBMIT_ACTION_FAILED
-                    } else {
-                        AUTO_SUBMIT_ACTION_BLOCKED_ABORTED
-                    },
-                    vec![reason.clone()],
-                    Some(format!("{status:?}").to_ascii_lowercase()),
-                ),
-                _ => (
-                    AUTO_SUBMIT_ACTION_BLOCKED_PREFILLED,
-                    v.failure_reasons(),
-                    v.primary_error_code().map(ToOwned::to_owned),
-                ),
-            };
+            let (action_taken, gate_reasons, error_code) = classify_autofill_audit_outcome(
+                &autofill_outcome,
+                submit_sent,
+                &v.failure_reasons(),
+                v.primary_error_code(),
+                AUTO_SUBMIT_ACTION_BLOCKED_PREFILLED,
+            );
             Some(record_pipeline_audit(PipelineAuditBuild {
                 store: input.store.as_ref(),
                 ctx,

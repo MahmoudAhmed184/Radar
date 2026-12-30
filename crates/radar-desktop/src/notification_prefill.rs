@@ -1,6 +1,6 @@
 use crate::actions::{
     AutofillDispatchOutcome, ClipboardPort, PrefillTransportPort, UrlLauncher,
-    validate_external_url,
+    classify_autofill_audit_outcome, validate_external_url,
 };
 use crate::form_limits::{
     PrefillFormLimitsCache, apply_precheck_to_prefill_request, run_precheck_blocking,
@@ -542,13 +542,10 @@ pub fn handle_notification_prefill(
         apply_precheck_to_prefill_request(&mut req, job.job.platform, pre);
     }
 
-    let auto_submit_intent = proposal_source == "template"
-        && deps
-            .store
-            .get_apply_policy()
-            .is_ok_and(|p| p.auto_submit_mode != radar_core::AutoSubmitMode::Off)
-        && resolved.auto_submit.value;
     let apply_policy = deps.store.get_apply_policy().unwrap_or_default();
+    let auto_submit_intent = proposal_source == "template"
+        && apply_policy.auto_submit_mode != radar_core::AutoSubmitMode::Off
+        && resolved.auto_submit.value;
     let freelancer_profile = deps.store.get_freelancer_profile().unwrap_or_default();
     let sync_state = deps.store.get_proposal_sync_state(job.job.platform).ok();
     let cached_score = deps
@@ -595,7 +592,6 @@ pub fn handle_notification_prefill(
             cairo_day_actions_count,
             linter_min_chars,
             pricing,
-            historical_stats: historical_stats.as_ref(),
             precheck_already_bid: precheck.as_ref().is_some_and(|p| p.already_bid),
             precheck_login_required: precheck.as_ref().is_some_and(|p| p.login_required),
             precheck_challenge_detected: false,
@@ -627,56 +623,13 @@ pub fn handle_notification_prefill(
     }
 
     if let Some(ref v) = verdict {
-        let (action_taken, gate_reasons, error_code) = match &outcome {
-            AutofillDispatchOutcome::Submitted { .. } => {
-                (radar_core::AUTO_SUBMIT_ACTION_SUBMITTED, Vec::new(), None)
-            }
-            AutofillDispatchOutcome::SubmitBlocked {
-                reason, message, ..
-            } => (
-                radar_core::AUTO_SUBMIT_ACTION_BLOCKED_PREFILLED,
-                vec![message.clone()],
-                Some(reason.as_str().to_string()),
-            ),
-            AutofillDispatchOutcome::Prefilled { .. } | AutofillDispatchOutcome::Partial { .. }
-                if !v.allow_submit =>
-            {
-                (
-                    radar_core::AUTO_SUBMIT_ACTION_BLOCKED_PREFILLED,
-                    v.failure_reasons(),
-                    v.primary_error_code().map(ToOwned::to_owned),
-                )
-            }
-            AutofillDispatchOutcome::Disconnected { .. }
-            | AutofillDispatchOutcome::Expired { .. }
-                if should_submit =>
-            {
-                (
-                    radar_core::AUTO_SUBMIT_ACTION_AMBIGUOUS,
-                    vec!["Auto-submit outcome unknown after disconnect or timeout.".to_string()],
-                    Some("submit_ambiguous".to_string()),
-                )
-            }
-            AutofillDispatchOutcome::AlreadyBid { reason, .. } => (
-                radar_core::AUTO_SUBMIT_ACTION_BLOCKED_ABORTED,
-                vec![reason.clone()],
-                Some("already_bid".to_string()),
-            ),
-            AutofillDispatchOutcome::Rejected { status, reason, .. } => (
-                if should_submit {
-                    radar_core::AUTO_SUBMIT_ACTION_FAILED
-                } else {
-                    radar_core::AUTO_SUBMIT_ACTION_BLOCKED_ABORTED
-                },
-                vec![reason.clone()],
-                Some(format!("{status:?}").to_ascii_lowercase()),
-            ),
-            _ => (
-                radar_core::AUTO_SUBMIT_ACTION_BLOCKED_PREFILLED,
-                v.failure_reasons(),
-                v.primary_error_code().map(ToOwned::to_owned),
-            ),
-        };
+        let (action_taken, gate_reasons, error_code) = classify_autofill_audit_outcome(
+            &outcome,
+            should_submit,
+            &v.failure_reasons(),
+            v.primary_error_code(),
+            radar_core::AUTO_SUBMIT_ACTION_BLOCKED_PREFILLED,
+        );
         let _ = deps
             .store
             .append_apply_audit_log(&radar_core::ApplyAuditEntry {
