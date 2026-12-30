@@ -1,4 +1,5 @@
 pub mod analytics;
+pub mod analytics_applications;
 mod apply_rules_store;
 pub mod data_management;
 pub mod desktop_store;
@@ -11,12 +12,20 @@ pub mod server_store;
 mod tracking_store;
 
 pub use analytics::{
-    ANALYTICS_TZ_LABEL, AnalyticsKpi, AnalyticsQuery, AnalyticsReport, AnalyticsScope,
-    AnalyticsTimeRange, AnalyticsTimezone, BUDGET_BUCKET_LABELS, BudgetBucket, BudgetDistribution,
-    BudgetStats, CategoryCount, PlatformShareRow, PostingTimeMode, PostingTimePatterns,
-    ProfilePipelineRow, SkillCount, TimeGranularity, TrendBucket, TrendMode, analytics_tz_offset,
-    build_analytics_report_in_memory, format_hm_in_tz, format_hm_utc2, local_components_in_tz,
-    truncate_axis_label,
+    AnalyticsKpi, AnalyticsQuery, AnalyticsReport, AnalyticsScope, AnalyticsTimeRange,
+    AnalyticsTimezone, BUDGET_BUCKET_LABELS, BudgetBucket, BudgetDistribution, BudgetStats,
+    CategoryCount, PlatformShareRow, PostingTimeMode, PostingTimePatterns, ProfilePipelineRow,
+    SkillCount, TimeGranularity, TrendBucket, TrendMode, analytics_tz_offset,
+    build_analytics_report_in_memory, format_hm_in_tz, local_components_in_tz, truncate_axis_label,
+};
+pub use analytics_applications::{
+    AnalyticsExtraInputs, ApplicationsAnalyticsKpi, ApplicationsAnalyticsReport,
+    AvgOfferComparison, BidValueTotals, BreakdownDimension, COMMS_BUCKET_LABELS,
+    DURATION_BUCKET_LABELS, DailyCommsActivity, DraftFunnelCounts, DurationStats,
+    KafiilAgreedMetrics, LabeledCount, MostaqlCommsActivity, OFFER_COUNT_LABELS,
+    OutcomeBreakdownRow, OutcomeBreakdowns, PlatformOfferStats, ProposalResultBucket,
+    QuotaEfficiencyRow, RESPONSE_SPEED_LABELS, ResponseSpeedSummary, ResultCountRow,
+    classify_proposal_result,
 };
 pub use data_management::{
     AUTO_BACKUP_PREFIX, AUTO_BACKUP_SUFFIX, BACKUP_TEMP_PREFIX, BACKUP_TEMP_SUFFIX,

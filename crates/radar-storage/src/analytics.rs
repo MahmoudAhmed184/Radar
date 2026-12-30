@@ -6,6 +6,10 @@
 //! `idx_desktop_jobs_effective_posted_platform` and include soft-hidden jobs (`is_hidden = 1`).
 
 use crate::StorageError;
+use crate::analytics_applications::{
+    AnalyticsExtraInputs, ApplicationsAnalyticsReport, query_applications_analytics_conn,
+    seed_applications_tables_in_memory,
+};
 use crate::desktop_store::DesktopStore;
 use chrono::{
     DateTime, Datelike, Duration, FixedOffset, NaiveDate, NaiveTime, TimeZone, Timelike, Utc,
@@ -19,17 +23,9 @@ use rusqlite::{Connection, params};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::str::FromStr;
 
-/// Fixed timezone label displayed on Analytics charts and timestamps.
-pub const ANALYTICS_TZ_LABEL: &str = "UTC+2";
-
-/// Fixed `UTC+02:00` offset used exclusively by Analytics so summer DST never skews buckets.
+/// Fixed `UTC+02:00` offset used when `AnalyticsTimezone::UtcPlus2` is selected so summer DST never skews buckets.
 pub fn analytics_tz_offset() -> FixedOffset {
     FixedOffset::east_opt(2 * 3600).expect("valid fixed UTC+02:00 offset")
-}
-
-/// Formats a UTC instant as `HH:MM` in fixed `UTC+02:00`.
-pub fn format_hm_utc2(dt: DateTime<Utc>) -> String {
-    format_hm_in_tz(dt, AnalyticsTimezone::UtcPlus2)
 }
 
 /// Formats a UTC instant as `HH:MM` in the selected [`AnalyticsTimezone`] (#95).
@@ -150,7 +146,10 @@ pub struct AnalyticsKpi {
     pub match_rate_pct: Option<f64>,
     pub median_usd_budget: Option<f64>,
     pub bookmarked_count: u64,
+    /// Real count from `proposals` in the active filter slice (no longer `jobs.is_applied`).
     pub proposals_count: u64,
+    pub proposals_won: u64,
+    pub proposals_pending: u64,
 }
 
 /// Single zero-filled bucket on the job volume trend chart.
@@ -251,12 +250,12 @@ pub struct ProfilePipelineRow {
     pub proposals: u64,
 }
 
-/// Complete typed report backing all seven Analytics panels.
+/// Complete typed report backing all Analytics tabs and panels.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AnalyticsReport {
     pub query: AnalyticsQuery,
     pub generated_at_utc: DateTime<Utc>,
-    pub updated_hm_utc2: String,
+    pub updated_hm: String,
     pub granularity: TimeGranularity,
     pub kpi: AnalyticsKpi,
     pub trend: Vec<TrendBucket>,
@@ -266,6 +265,7 @@ pub struct AnalyticsReport {
     pub top_categories: Vec<CategoryCount>,
     pub top_skills: Vec<SkillCount>,
     pub profiles: Vec<ProfilePipelineRow>,
+    pub applications: ApplicationsAnalyticsReport,
 }
 
 /// Truncates a label to at most `max_chars` Unicode scalar values, appending `…` when clipped.
@@ -283,7 +283,7 @@ pub fn truncate_axis_label(label: &str, max_chars: usize) -> String {
     }
 }
 
-fn platform_index(p: Platform) -> usize {
+pub(crate) fn platform_index(p: Platform) -> usize {
     match p {
         Platform::Mostaql => 0,
         Platform::Khamsat => 1,
@@ -292,7 +292,7 @@ fn platform_index(p: Platform) -> usize {
     }
 }
 
-fn date_start_utc(date: NaiveDate, tz: AnalyticsTimezone) -> DateTime<Utc> {
+pub(crate) fn date_start_utc(date: NaiveDate, tz: AnalyticsTimezone) -> DateTime<Utc> {
     match tz {
         AnalyticsTimezone::UtcPlus2 => {
             let offset = analytics_tz_offset();
@@ -326,7 +326,7 @@ fn next_month(date: NaiveDate) -> NaiveDate {
     NaiveDate::from_ymd_opt(y, m, 1).expect("valid next month")
 }
 
-fn bucket_index_for_usd(value: f64) -> usize {
+pub(crate) fn bucket_index_for_usd(value: f64) -> usize {
     if value < 50.0 {
         0
     } else if value < 100.0 {
@@ -360,7 +360,7 @@ fn percentile_sorted(sorted: &[f64], pct: f64) -> f64 {
     }
 }
 
-fn compute_budget_stats(values: &mut [f64]) -> Option<BudgetStats> {
+pub(crate) fn compute_budget_stats(values: &mut [f64]) -> Option<BudgetStats> {
     if values.is_empty() {
         return None;
     }
@@ -374,7 +374,7 @@ fn compute_budget_stats(values: &mut [f64]) -> Option<BudgetStats> {
     })
 }
 
-fn parse_effective_utc(raw: &str) -> Option<DateTime<Utc>> {
+pub(crate) fn parse_effective_utc(raw: &str) -> Option<DateTime<Utc>> {
     DateTime::parse_from_rfc3339(raw)
         .ok()
         .map(|dt| dt.with_timezone(&Utc))
@@ -572,12 +572,16 @@ pub(crate) fn query_analytics_conn(
     let same_scope_as_base =
         effective_query.scope == AnalyticsScope::All && effective_query.profile_ids.is_empty();
 
+    // 1b. Query Applications analytics (real proposals, drafts, tracked_events, score tiers,
+    //     platform-scoped bid comparisons) so KPI totals and profile pipeline rows use real bids.
+    let apps_output = query_applications_analytics_conn(conn, &effective_query)?;
+    let linked_proposal_job_ids = apps_output.linked_proposal_job_ids;
+
     // 2. Single-pass scan over filtered rows for KPI totals, trend counts, budget classification,
     //    posting times, top categories, top normalized skills, and (when unscoped) profile pipeline.
     let mut total_jobs = 0_u64;
     let mut matched_jobs = 0_u64;
     let mut bookmarked_count = 0_u64;
-    let mut proposals_count = 0_u64;
     let mut platform_counts = [0_u64; 4];
     let mut posting_time = PostingTimePatterns::default();
     let mut budget = BudgetDistribution::default();
@@ -595,7 +599,7 @@ pub(crate) fn query_analytics_conn(
 
     {
         let sql = format!(
-            "SELECT platform, COALESCE(posted_at, scraped_at), is_matched, is_bookmarked,
+            "SELECT id, platform, COALESCE(posted_at, scraped_at), is_matched, is_bookmarked,
                     is_applied, budget_min, budget_max, currency, budget_raw,
                     category, skills_json, is_read, matched_profile_ids_json
              FROM jobs
@@ -605,28 +609,26 @@ pub(crate) fn query_analytics_conn(
         let mut rows = stmt.query(rusqlite::params_from_iter(binds_filtered))?;
         while let Some(r) = rows.next()? {
             total_jobs += 1;
-            let plat_str = crate::col_str(r, 0)?;
+            let job_id: i64 = r.get(0)?;
+            let plat_str = crate::col_str(r, 1)?;
             let platform = Platform::from_str(plat_str).unwrap_or(Platform::Mostaql);
-            let ts_raw = crate::col_str(r, 1)?;
-            let is_matched = r.get::<_, i64>(2)? != 0;
-            let is_bookmarked = r.get::<_, i64>(3)? != 0;
-            let is_applied = r.get::<_, i64>(4)? != 0;
-            let budget_min: Option<f64> = r.get(5)?;
-            let budget_max: Option<f64> = r.get(6)?;
-            let currency = crate::col_opt_str(r, 7)?;
-            let budget_raw = crate::col_opt_str(r, 8)?;
-            let category_raw = crate::col_opt_str(r, 9)?;
-            let skills_json = crate::col_str(r, 10)?;
-            let is_read = r.get::<_, i64>(11)? != 0;
+            let ts_raw = crate::col_str(r, 2)?;
+            let is_matched = r.get::<_, i64>(3)? != 0;
+            let is_bookmarked = r.get::<_, i64>(4)? != 0;
+            let is_applied = r.get::<_, i64>(5)? != 0 || linked_proposal_job_ids.contains(&job_id);
+            let budget_min: Option<f64> = r.get(6)?;
+            let budget_max: Option<f64> = r.get(7)?;
+            let currency = crate::col_opt_str(r, 8)?;
+            let budget_raw = crate::col_opt_str(r, 9)?;
+            let category_raw = crate::col_opt_str(r, 10)?;
+            let skills_json = crate::col_str(r, 11)?;
+            let is_read = r.get::<_, i64>(12)? != 0;
 
             if is_matched {
                 matched_jobs += 1;
             }
             if is_bookmarked {
                 bookmarked_count += 1;
-            }
-            if is_applied {
-                proposals_count += 1;
             }
             platform_counts[platform_index(platform)] += 1;
 
@@ -716,7 +718,7 @@ pub(crate) fn query_analytics_conn(
 
             // Profile pipeline aggregation when base scope == filtered scope (saves 2 extra scans).
             if same_scope_as_base {
-                let matched_json = crate::col_str(r, 12)?;
+                let matched_json = crate::col_str(r, 13)?;
                 if matched_json.len() > 2
                     && let Ok(pids) = serde_json::from_str::<Vec<i64>>(matched_json)
                 {
@@ -750,7 +752,9 @@ pub(crate) fn query_analytics_conn(
         match_rate_pct: (total_jobs > 0).then_some(matched_jobs as f64 * 100.0 / total_jobs as f64),
         median_usd_budget: budget.stats.as_ref().map(|s| s.median),
         bookmarked_count,
-        proposals_count,
+        proposals_count: apps_output.report.kpi.total_proposals,
+        proposals_won: apps_output.report.kpi.won,
+        proposals_pending: apps_output.report.kpi.pending,
     };
 
     // 3. Build zero-filled job volume trend buckets through today in UTC+2.
@@ -851,7 +855,7 @@ pub(crate) fn query_analytics_conn(
         } else {
             let (where_base, binds_base) = build_filter_clauses(&effective_query, false, "");
             let sql = format!(
-                "SELECT is_read, is_bookmarked, is_applied, matched_profile_ids_json
+                "SELECT id, is_read, is_bookmarked, is_applied, matched_profile_ids_json
                  FROM jobs {where_base}"
             );
             let mut stmt = conn.prepare_cached(&sql)?;
@@ -859,13 +863,15 @@ pub(crate) fn query_analytics_conn(
             let mut base_total = 0_u64;
             while let Some(r) = rows.next()? {
                 base_total += 1;
-                let matched_json = crate::col_str(r, 3)?;
+                let matched_json = crate::col_str(r, 4)?;
                 if matched_json.len() > 2
                     && let Ok(pids) = serde_json::from_str::<Vec<i64>>(matched_json)
                 {
-                    let is_read = r.get::<_, i64>(0)? != 0;
-                    let is_bookmarked = r.get::<_, i64>(1)? != 0;
-                    let is_applied = r.get::<_, i64>(2)? != 0;
+                    let job_id: i64 = r.get(0)?;
+                    let is_read = r.get::<_, i64>(1)? != 0;
+                    let is_bookmarked = r.get::<_, i64>(2)? != 0;
+                    let is_applied =
+                        r.get::<_, i64>(3)? != 0 || linked_proposal_job_ids.contains(&job_id);
                     row_seen_pids.clear();
                     for pid in pids {
                         if !row_seen_pids.contains(&pid) {
@@ -944,7 +950,7 @@ pub(crate) fn query_analytics_conn(
     Ok(AnalyticsReport {
         query: effective_query,
         generated_at_utc: query.now_utc,
-        updated_hm_utc2: format_hm_in_tz(query.now_utc, query.timezone),
+        updated_hm: format_hm_in_tz(query.now_utc, query.timezone),
         granularity,
         kpi,
         trend,
@@ -954,6 +960,7 @@ pub(crate) fn query_analytics_conn(
         top_categories,
         top_skills,
         profiles,
+        applications: apps_output.report,
     })
 }
 
@@ -1019,6 +1026,7 @@ fn canonicalize_rfc3339(raw: &str) -> Option<String> {
 pub fn build_analytics_report_in_memory(
     jobs: &[DesktopJob],
     profiles: &[FilterProfile],
+    extra: Option<&AnalyticsExtraInputs<'_>>,
     query: &AnalyticsQuery,
 ) -> Result<AnalyticsReport, StorageError> {
     let mut conn = Connection::open_in_memory()?;
@@ -1026,12 +1034,17 @@ pub fn build_analytics_report_in_memory(
         "CREATE TABLE jobs (
             id INTEGER PRIMARY KEY,
             platform TEXT NOT NULL,
+            external_id TEXT NOT NULL,
             budget_min REAL,
             budget_max REAL,
             currency TEXT,
             budget_raw TEXT,
             category TEXT,
             skills_json TEXT NOT NULL,
+            offers_count INTEGER,
+            client_metrics_json TEXT,
+            agreed_price REAL,
+            agreed_duration_days INTEGER,
             posted_at TEXT,
             scraped_at TEXT NOT NULL,
             is_read INTEGER NOT NULL DEFAULT 0,
@@ -1058,11 +1071,12 @@ pub fn build_analytics_report_in_memory(
             }
             let mut job_stmt = tx.prepare_cached(
                 "INSERT INTO jobs (
-                    id, platform, budget_min, budget_max, currency, budget_raw,
-                    category, skills_json, posted_at, scraped_at,
+                    id, platform, external_id, budget_min, budget_max, currency, budget_raw,
+                    category, skills_json, offers_count, client_metrics_json,
+                    agreed_price, agreed_duration_days, posted_at, scraped_at,
                     is_read, is_bookmarked, is_applied, is_hidden,
                     is_matched, matched_profile_ids_json
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)",
             )?;
             for j in jobs {
                 let skills_json = serde_json::to_string(&j.job.skills)?;
@@ -1070,12 +1084,17 @@ pub fn build_analytics_report_in_memory(
                 job_stmt.execute(params![
                     j.id,
                     j.job.platform.as_str(),
+                    j.job.external_id,
                     j.job.budget_min,
                     j.job.budget_max,
                     j.job.currency,
                     j.job.budget_raw,
                     j.job.category,
                     skills_json,
+                    j.job.offers_count.map(i64::from),
+                    j.job.client_metrics_json,
+                    j.job.agreed_price,
+                    j.job.agreed_duration_days.map(i64::from),
                     j.job.posted_at.map(format_utc_secs),
                     format_utc_secs(j.job.scraped_at),
                     j.is_read as i64,
@@ -1088,6 +1107,9 @@ pub fn build_analytics_report_in_memory(
             }
         }
         tx.commit()?;
+    }
+    if let Some(extra_inputs) = extra {
+        seed_applications_tables_in_memory(&mut conn, extra_inputs)?;
     }
     query_analytics_conn(&conn, query)
 }
